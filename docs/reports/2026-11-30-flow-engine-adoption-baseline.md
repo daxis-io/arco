@@ -12,6 +12,14 @@ production code.
 PROPOSED only when the harness executed it at the pinned revision. Source
 reading and historical test runs are recorded as inventory, never as results.
 
+**Update, 2026-11-30: `G0-PROPOSED-PUB-GATE` adopted.** The owner adopted
+this proposal: downstream tasks wait for owner-verified upstream output. The
+change titled "downstream tasks wait for owner-verified upstream output"
+implements it for new manual runs and reruns. Its two cases now run by default
+under the id `G0-PUB-GATE` and pass. Section 4 records the post-change run,
+section 6 the decision, and section 8 the coverage. The other baseline figures
+below are unchanged from `551f1c49`.
+
 **Case categories.**
 - **PASS:** established required behaviour, met today; runs in CI.
 - **KNOWN-GAP** (`G0 known gap <id>`): established required behaviour, not met
@@ -23,6 +31,48 @@ reading and historical test runs are recorded as inventory, never as results.
   current contract establishes the behaviour. The case records a candidate
   requirement and the observed behaviour for an owner decision; ignored.
   Section 6 gives the arguments for and against each.
+
+## Follow-up: automation planning in PR #535
+
+The original observations below are retained at their original pin. The
+PR #535 follow-up changes three known gaps to passing cases:
+`G0-AUTO-DEPS`, `G0-AUTO-PLAN`, and `G0-BACKFILL-PARTITIONS`. The schedule
+case selects all four assets explicitly; automation uses the manual default
+and does not add unselected upstream assets. The backfill case selects one
+asset and verifies one run per canonical partition key. The harness uses the
+shared manifest-backed range resolver and request-recovery path. The focused
+`cargo test -j 1 -p arco-api --all-features --test flow_engine_baseline_g0 g0_f_ -- --nocapture`
+run passed four collected cases, including all three listed above; two separate
+entry-point limitation cases remained ignored. On PR #535's merged validation
+head `0fb6dd6cdf27c397605c2235bc4b940e4184ed29`, the complete default G0
+harness collected 18 cases: 12 passed and 6 remained ignored. The three known
+gaps listed above flipped to passing in this PR.
+
+## Follow-up: upstream partition scope
+
+The owner adopted `G0-PROPOSED-UPSTREAM-PARTITION`. A later change implements
+it in the shared manifest planner (`plan_manifest_tasks` in
+`crates/arco-flow/src/orchestration/interim_manifest_planning.rs`), which
+manual runs and automation both use. A selected key reaches only partitioned
+assets whose declaration accepts it. Unpartitioned upstreams and downstreams
+are planned, dispatched and recorded without a key, and a partitioned asset
+that does not accept the key rejects the plan. Reruns validate each inherited
+key against the task's frozen partition declaration: unpartitioned assets run
+without a key, and a key a partitioned asset does not accept rejects the
+rerun. Plans accepted before the change are frozen and recover with the keys
+they were accepted with. The contract is in the orchestration product contract's "Partition
+scope" section (`docs/guide/src/reference/orchestration-product-contract.md`).
+
+`g0_b_unpartitioned_upstreams_carry_no_partition_key` is no longer ignored. On
+that change's base, main `98d864188cd3902cbf9208694c4c1a23fb2bdc74`, plus the
+change, the default G0 run collected 18 cases: 13 passed (12 G0 cases plus
+the self-check) and 5 remained ignored. The ignored run (`-- --ignored`) gave
+5 failed, each at the assertion its ignore reason names. The remaining
+ignored cases are two entry-point limitations and three proposed-requirement
+cases covering `G0-PROPOSED-PUB-GATE` and `G0-PROPOSED-PARTITION-SET`.
+That run predates the publication gate; with both changes and the
+backfill-control case merged, the default run gives 16 passed and 3 ignored
+(section 4).
 
 ## 1. Pins and toolchains
 
@@ -79,11 +129,11 @@ cloud credentials are needed.
 
 | Surface | What the harness uses |
 | --- | --- |
-| Public API | `ServerBuilder::test_router` in dev posture: manifest deploy, run trigger, backfill create, run detail, and worker task callbacks |
+| Public API | `ServerBuilder::test_router` in dev posture: manifest deploy, run trigger, backfill create, pause and cancel, run detail, and worker task callbacks |
 | Dispatch | The packaged dispatcher router (`dispatcher_service::router`, `POST /run`). It is constructed fresh for every activation, as a new process would be |
 | Repair and retry | The packaged sweeper router (`sweeper_service::router`, `POST /run`), also fresh per activation |
 | Worker | A deterministic worker behind the operator queue seam (`HttpTaskEnqueuer`). It receives the real dispatch envelopes and answers with the typed worker contract (`TaskStartedRequest`, `TaskCompletedRequest`, `PublicationDescriptor`). It records the manifest identity and entry point from each payload in a test-visible execution log and in its Parquet output |
-| Automation | The automation reconciler's request handler is private to its binary, so the harness composes the same controllers in the same order against one loaded state: `ScheduleController`, `BackfillController` (with the packaged explicit-only resolver), then `RunRequestProcessor`. Sensors are omitted because every packaged evaluator is a no-op. No timers fire in these cases |
+| Automation | The harness composes `ScheduleController`, `BackfillController` with the shared manifest resolver, and `RunRequestProcessor` against one loaded state. The packaged reconciler also sweeps cancelled backfills for outstanding child cancellations and rechecks admissions under the append lock. The reconciler binary tests cover those two paths |
 | State reads | The pointer-published projection (`MicroCompactor::load_state`, task graph from the per-edge dependency rows), the API run detail, and the verified output objects |
 
 **Automation parity.** The schedule and backfill cases compare against a
@@ -156,6 +206,47 @@ When a gap is fixed, an interface is defined, or a requirement is accepted,
 remove that case's `#[ignore]` in the same change. A proposed requirement the
 owner rejects is deleted or inverted rather than fixed.
 
+**After `G0-PUB-GATE` was adopted.** The change that implements the
+publication gate removes the `#[ignore]` from both of its cases and adds
+assertions on the run and task states. It adds no case, so the target still
+collects 18 test cases from 18 test functions. The default run gives **11
+passed (10 G0 cases plus the self-check), 7 ignored**. The ignored run gives
+**7 failed**, each at the same assertion as before:
+- 3 known gaps;
+- 2 entry-point limitations;
+- 2 proposed-requirement cases, covering 2 ids.
+
+Both runs used the same commands as below, on the change merged with main
+after #530 landed (`b025d200`), and after touching every changed source file
+and `arco-worker-contract`. The two `G0-PUB-GATE` rows in the table below
+record that post-change run; every other row is the `551f1c49` baseline.
+
+With PR #535's three automation flips also merged, the same target still
+collects 18 test cases from 18 test functions. The default run gives **14
+passed (13 G0 cases plus the self-check), 4 ignored**. The ignored run gives
+**4 failed**, each at its case assertion:
+- 2 entry-point limitations;
+- 2 proposed-requirement cases, covering 2 ids.
+
+Automation-created runs freeze their plans through the same path as manual
+runs, so they bind the same dependency-release rule. The scheduled-run
+`G0-AUTO-DEPS` case therefore runs under the gate, and it passes.
+
+With the upstream-partition change (`G0-PROPOSED-UPSTREAM-PARTITION`, see
+"Follow-up: upstream partition scope") also merged, the target still collects
+18 test cases from 18 test functions. The default run gives **15 passed (14 G0
+cases plus the self-check), 3 ignored**: the 12 cases passing after PR #535,
+the upstream-partition case, and the two `G0-PUB-GATE` cases. The ignored run
+gives **3 failed**, each at its case assertion:
+- 2 entry-point limitations;
+- 1 proposed-requirement case, `G0-PROPOSED-PARTITION-SET`.
+
+PR #575 adds the backfill-control case
+`g0_backfill_cancel_while_one_child_is_awaiting_publication`, which runs by
+default. With it merged, the target collects 19 test cases from 19 test
+functions. The default run gives **16 passed (15 G0 cases plus the
+self-check), 3 ignored**, and the ignored run gives the same **3 failed**.
+
 **Evidence boundary for these figures.**
 
 | | |
@@ -185,13 +276,13 @@ self-check.
 | (a) | `g0_a_dependency_order_join_waits_for_both_sources` | PASS | The first dispatch held only the two sources. With `g0.src_a` succeeded and `g0.src_b` still running, a dispatch pass handed nothing to the queue. `g0.joined` dispatched only after both sources were acknowledged, and the aggregate only after the join, with key `region=s:ZWFzdA`. Run `SUCCEEDED`; all four outputs `VISIBLE` |
 | (b) | `g0_b_partition_runs_plan_one_aggregate_task_per_key` | PASS | The manual partitioned baseline has the representative shape: three aggregate tasks with exactly the three keys, one each, each over `g0.joined` and both sources. Each aggregate envelope carried its key; all runs `SUCCEEDED` |
 | (b) | `g0_b_one_run_selects_the_partition_set` | PROPOSED `G0-PROPOSED-PARTITION-SET` | See section 6. The established requirement (three partitions, one task each) is met by the per-partition runs above |
-| (b) | `g0_b_unpartitioned_upstreams_carry_no_partition_key` | PROPOSED `G0-PROPOSED-UPSTREAM-PARTITION` | See section 6 |
+| (b) | `g0_b_unpartitioned_upstreams_carry_no_partition_key` | PROPOSED `G0-PROPOSED-UPSTREAM-PARTITION` at this pin; adopted and passing since (see "Follow-up: upstream partition scope") | See section 6 |
 | (c) | `g0_c_failing_source_leaves_downstream_not_run` | PASS | `g0.src_a` failed with a non-retryable error. Only the two sources were ever dispatched. API states: `g0.src_a` `FAILED`, `g0.src_b` `SUCCEEDED`, `g0.joined` `SKIPPED`, `g0.region_totals` `SKIPPED`, run `FAILED`. A sweeper activation afterwards created no repairs |
 | (d) | `g0_d_one_injected_failure_is_retried_exactly_once` | PASS | `g0.src_b` attempt 1 failed (retryable) and entered `RETRY_WAIT`. Its durable deadline fell just under 30 s after the failure callback was acknowledged (29,981 ms in the recorded run; the value varies by a few milliseconds per run). Timing is judged from reliable action times, not from when a call returned (see "Retry timing" below). Recorded verdicts: early dispatch pass, early sweeper activation and early re-dispatch pass `NO-RETRY-ACTION`. The sweeper activation after the deadline was `ON-TIME`, with `DispatchRequested` 1,516 ms after the deadline. Dispatch and delivery was `ON-TIME`, with `DispatchEnqueued` and the queue handoff both 1,551 ms after it. Run result: **CONCLUSIVE**, meaning no window was `INCONCLUSIVE`. Across all sweeper activations exactly one retry repair was created. Dispatch counts were `src_a` ×1, `src_b` ×2, `joined` ×1 and aggregate ×1. Run `SUCCEEDED`, `retryAttribution.retries = 1`. **Retry owner:** see below |
 | (e) | `g0_e_missing_publication_cannot_complete_run` | PASS | The aggregate reported success with no publication. Read after the workflow quiesced: run `RUNNING`, task `SUCCEEDED`, output visibility `PENDING`. This matches the publication contract (`docs/guide/src/reference/publication-contract-030.md`): required-output computation with no publication state remains pending in public run inspection |
 | (e) | `g0_e_forged_publication_cannot_complete_run` | PASS | The aggregate claimed a checksum that does not match its object. Read after quiescence: visibility `FAILED`, `publishError = "publication checksum mismatch"`, run `FAILED` |
-| (e) | `g0_e_forged_upstream_publication_holds_downstream` | PROPOSED `G0-PROPOSED-PUB-GATE` | See section 6 |
-| (e) | `g0_e_missing_upstream_publication_holds_downstream` | PROPOSED `G0-PROPOSED-PUB-GATE` | See section 6 |
+| (e) | `g0_e_forged_upstream_publication_holds_downstream` | PASS `G0-PUB-GATE` (adopted; previously PROPOSED) | `g0.src_a` reported a forged descriptor; its visibility was `FAILED` and the task `FAILED`. Only `g0.src_a` and `g0.src_b` were dispatched. `g0.joined` and `g0.region_totals` were `SKIPPED` with `errorMessage = "upstream_output_unverified: upstream task g0.src_a output failed verification"`, and the run was `FAILED`. At `551f1c49`, `g0.joined` and then `g0.region_totals` were dispatched and the run ended `FAILED` |
+| (e) | `g0_e_missing_upstream_publication_holds_downstream` | PASS `G0-PUB-GATE` (adopted; previously PROPOSED) | `g0.src_a` reported success with no descriptor; its visibility stayed `PENDING`. Only `g0.src_a` and `g0.src_b` were dispatched. `g0.joined` and `g0.region_totals` stayed `PENDING`, and the run stayed `RUNNING`. At `551f1c49`, `g0.joined` and then `g0.region_totals` were dispatched |
 | (f) | `g0_f_schedule_tick_runs_the_representative_workflow` | LIMITATION `G0-LIMIT-SCHEDULE-PARTITIONS` | Schedule ticks carry no partition selection. The first scheduled run's shape was `[(None, {"g0.region_totals": []})]`, against the baseline's three keyed aggregates over the full graph. The worker's execution log shows one aggregate attempt with partition `None`, not one per key. Driven through the worker, it broke dependency order: `g0.joined` was dispatched before both sources succeeded, and `g0.region_totals` before `g0.joined`. The run still reached `SUCCEEDED` |
 | (f) | `g0_f_schedule_tick_plans_and_runs_the_representative_graph` | KNOWN-GAP `G0-AUTO-DEPS` | This case covers what a schedule can express, an asset selection over the four assets. The scheduled run's graph was `{"g0.joined": [], "g0.region_totals": [], "g0.src_a": [], "g0.src_b": []}`, while the baseline graph has the representative edges. Driven through the worker, it showed the same three order violations, and the run ended `SUCCEEDED` |
 | (f) | `g0_f_schedule_tick_run_binds_an_accepted_plan` | KNOWN-GAP `G0-AUTO-PLAN` | The scheduled run has no labels, so no accepted-plan binding exists, and its dispatch payloads carry no manifest identity |
@@ -320,7 +411,7 @@ process.
 - Range and filter backfills are UNTESTED: the packaged resolver resolves no
   partitions.
 - Sensors are UNTESTED: every packaged evaluator is a no-op.
-- Cancellation and reruns are outside the G0 case list and UNTESTED.
+- The backfill-control case exercises the cancel route with an executing child and a child awaiting publication. Direct run cancellation and reruns remain outside the G0 case list.
 - Observed while building the schedule cases: a newly deployed hourly
   schedule, with the manifest defaults (24-hour catch-up window, one tick per
   activation), emits its *oldest* due tick first. Successive automation
@@ -337,8 +428,8 @@ process.
 | KNOWN-GAP | `G0-BACKFILL-PARTITIONS` | A backfill chunk with more than one partition plans and runs a single task with no partition key | `g0_f_backfill_plans_and_runs_one_aggregate_task_per_partition` |
 | LIMITATION | `G0-LIMIT-SCHEDULE-PARTITIONS` | Schedule ticks cannot select partitions | `g0_f_schedule_tick_runs_the_representative_workflow` |
 | LIMITATION | `G0-LIMIT-BACKFILL-ASSETS` | A backfill selects one asset, so it cannot plan the aggregate with its upstreams | `g0_f_backfill_runs_the_representative_workflow` |
-| PROPOSED | `G0-PROPOSED-PUB-GATE` | Downstream dispatch waits for upstream output verification | `g0_e_forged_upstream_publication_holds_downstream`, `g0_e_missing_upstream_publication_holds_downstream` |
-| PROPOSED | `G0-PROPOSED-UPSTREAM-PARTITION` | Unpartitioned upstream tasks carry no selected partition | `g0_b_unpartitioned_upstreams_carry_no_partition_key` |
+| ADOPTED, PASS | `G0-PUB-GATE` (was `G0-PROPOSED-PUB-GATE`) | Downstream dispatch waits for upstream output verification (adopted by owner decision 2026-11-30; implemented and running by default) | `g0_e_forged_upstream_publication_holds_downstream`, `g0_e_missing_upstream_publication_holds_downstream` |
+| ADOPTED, PASS | `G0-PROPOSED-UPSTREAM-PARTITION` | Unpartitioned upstream tasks carry no selected partition (adopted by owner decision; passing since the follow-up above) | `g0_b_unpartitioned_upstreams_carry_no_partition_key` |
 | PROPOSED | `G0-PROPOSED-PARTITION-SET` | One run selects a partition set and plans one aggregate task per key under one join | `g0_b_one_run_selects_the_partition_set` |
 
 ## 6. Proposed requirements awaiting a contract decision
@@ -349,6 +440,36 @@ the observed behaviour. The owner decides whether to adopt, reject or amend
 it.
 
 ### `G0-PROPOSED-PUB-GATE`: downstream dispatch waits for upstream publication verification
+
+**Decision (2026-11-30): adopted, and implemented as `G0-PUB-GATE`.** The
+owner adopted the requirement, with these terms:
+- **Required output.** An upstream that requires a visible output releases its
+  dependents only once that output is owner-verified (`Visible`). A late
+  publication, bound by a completion replay of the same attempt, releases them
+  when it is verified.
+- **Computation-only upstreams.** An upstream declared with
+  `publishes_output=False` releases its dependents on computation success. This
+  is the per-asset opt-out the "Against" list below asked for.
+- **Failed verification.** A definitive rejection is treated as an upstream
+  failure: the upstream task fails, dependents are `SKIPPED` with an
+  `upstream_output_unverified` reason, and the run ends `FAILED`. Transient
+  owner I/O records no verdict, so the output stays `Pending` until a
+  completion replay verifies it.
+- **Pending verification.** Dependents wait, and the run stays `RUNNING`.
+  There is no publication deadline yet; that is backlog (section 10).
+- **Versioning.** The rule is bound per run by the server-authored fold
+  capability `dependency_release.verified_output.v1` on the frozen run and plan
+  events.
+  Before the first bound run, the writer publishes the shared fold-capability
+  barrier (ADR-046) and checks that the selected manifest supports the
+  capability. Manual, rerun and automation-created plans are frozen through the
+  same path (decision D-9). Runs accepted earlier keep releasing dependencies
+  on computation success.
+
+The publication contract and the orchestration product contract
+(`docs/guide/src/reference/orchestration-product-contract.md`, "Dependency
+release") now define downstream scheduling. The rest of this subsection is the
+proposal as it was recorded before the decision.
 
 **Candidate requirement.** A downstream task does not dispatch while a
 required output of an upstream task is missing (`PENDING`) or failed
@@ -395,6 +516,10 @@ about when downstream tasks may dispatch.
   than in a pre-adoption patch.
 
 ### `G0-PROPOSED-UPSTREAM-PARTITION`: unpartitioned upstream tasks carry no selected partition
+
+**Decision.** Adopted by the owner and implemented; see "Follow-up: upstream
+partition scope". The case now passes. The observation and arguments below are
+kept as recorded at `551f1c49`.
 
 **Candidate requirement.** When a run selects a partition of a partitioned
 asset and plans its unpartitioned upstreams, the upstream tasks, their
@@ -485,7 +610,7 @@ otherwise.
 | Planning, rerun | `routes/orchestration.rs` `rerun_run` → `task_defs_for_rerun` | Graph from the parent run's projection; accepted plan carries parent payloads. Refused in the worker-pull pilot |
 | Planning, automation | `controllers/run_request_processor.rs` `build_tasks` | No edges; keeps a partition key only when exactly one is selected; no accepted plan |
 | Planning, unwired | `crates/arco-flow/src/planning/compiler.rs`, `controllers/run_bridge.rs` | Only tests construct `RunBridgeController` |
-| Dependency progression and readiness | `compactor/fold.rs` `satisfy_downstream_edges`, `propagate_failure` | Readiness follows computation success, not output verification (see `G0-PROPOSED-PUB-GATE`) |
+| Dependency progression and readiness | `compactor/fold.rs` `satisfy_downstream_edges`, `propagate_failure`; for bound runs `release_verified_output` and `propagate_unverified_output` | At `551f1c49`, readiness followed computation success, not output verification. Runs bound to `verified-output-v1` now release a required output's dependents on `Visible` (`G0-PUB-GATE`) |
 | Dispatch of ready work | `controllers/ready_dispatch.rs`, `controllers/dispatcher.rs`, run by `dispatcher_service.rs` `POST /run` | Needs an external activation |
 | Retries, push path | `compactor/fold.rs` `fold_task_finished` (non-Rivers branch) and `retry_backoff`; next attempt from `controllers/anti_entropy.rs` `retry_wait_bootstrap` via `sweeper_service.rs` | Executed in case (d) |
 | Retries, worker-pull path | `retry_policy.rs` → vendored `rivers_retry::should_retry` and `compute_delay`; selected per event in `compactor/service.rs`; bound at acceptance by `AcceptedRunPlan::with_rivers_retry_policy` | Not executed here |
@@ -505,18 +630,18 @@ otherwise.
 | One static partition per run | Supported | One-key backfill chunk only | (b) PASS |
 | Partition set in one run | Not supported | Schedules: none (`G0-LIMIT-SCHEDULE-PARTITIONS`). Backfills: a chunk with more than one key loses the key (`G0-BACKFILL-PARTITIONS`) | PROPOSED `G0-PROPOSED-PARTITION-SET` |
 | Representative workflow end to end | Supported as three per-partition runs | Schedule cannot select partitions; backfill cannot select upstreams | (b) PASS; two LIMITATION cases |
-| Unpartitioned upstream of a partitioned asset | Key stamped on upstream | Not planned | PROPOSED `G0-PROPOSED-UPSTREAM-PARTITION` |
+| Unpartitioned upstream of a partitioned asset | Key stamped on upstream (at this pin); planned without a key since the follow-up | Not planned | `G0-PROPOSED-UPSTREAM-PARTITION`: PROPOSED at this pin, now adopted and passing |
 | Multi-output asset | Not representable | Not representable | UNSUPPORTED |
 | Failure propagation | Supported | Same fold | (c) PASS |
 | Retry (push) | Legacy fold policy plus sweeper | Same | (d) PASS |
 | Retry (worker-pull) | Vendored Rivers profile | Not available in the pilot | UNTESTED |
 | Required verified output | Supported | Same callbacks | (e) PASS |
-| Downstream gating on verified output | Not gated | Not gated | PROPOSED `G0-PROPOSED-PUB-GATE` |
+| Downstream gating on verified output | Gated for new manual runs and reruns (owner decision 2026-11-30) | Gated: automation plans are frozen through the same path and bind the same rule (decision D-9) | (e) PASS `G0-PUB-GATE` |
 | Accepted-plan immutability | Supported | No accepted plan | (g) PASS; `G0-AUTO-PLAN` |
 | Multi-asset backfill | n/a | Refused; nothing recorded | (f) PASS (invariant); `G0-LIMIT-BACKFILL-ASSETS` |
 | Range and filter backfill | n/a | Packaged resolver returns none | UNTESTED |
 | Sensors | Push evaluate only | No-op evaluator | UNTESTED |
-| Cancellation | Supported | n/a | UNTESTED |
+| Direct run cancellation | Supported | n/a | UNTESTED |
 | Reruns | Supported (push only) | n/a | UNTESTED |
 
 ## 9. Entry points
@@ -544,13 +669,24 @@ otherwise.
 - A limitation case flips when its entry point gains the needed selector.
   The case's request may need to change to the new interface; its required
   outcome does not.
-- Proposed requirements (`G0-PROPOSED-PUB-GATE`,
-  `G0-PROPOSED-UPSTREAM-PARTITION`, `G0-PROPOSED-PARTITION-SET`) need an
-  owner decision first. If adopted, the id
-  becomes a known gap; if rejected, the case is deleted or inverted.
+- The remaining proposed requirement (`G0-PROPOSED-PARTITION-SET`) needs an
+  owner decision first. If adopted, the id becomes a known gap; if rejected,
+  the case is deleted or inverted. `G0-PROPOSED-PUB-GATE` and
+  `G0-PROPOSED-UPSTREAM-PARTITION` were each adopted and implemented in one
+  change, so their cases went straight to passing (the first as
+  `G0-PUB-GATE`).
+- Backlog from `G0-PUB-GATE`: there is no publication deadline. A required
+  output that is never published leaves its dependents waiting and its run
+  `RUNNING`. The run can be cancelled while dependents still wait. Once every
+  task has finished, it only awaits publication and is not cancellable (`409`
+  `run_awaiting_publication`). Retention, which expires only terminal runs,
+  keeps it. A deadline would need a durable, replay-stable expiry that fails
+  the output, plus the same propagation.
+- Automation runs gained accepted plans in PR #535. Decision D-9 binds them to
+  the same dependency-release rule through the shared freeze path.
 - A replacement engine must keep every PASS case passing. The multi-asset
   backfill invariant must hold either way: refuse with nothing recorded, or
   plan every selected asset.
 - G0 does not cover process crashes, lost acknowledgments, duplicate or late
-  callbacks, the worker-pull retry profile, cancellation, reruns, or
+  callbacks, the worker-pull retry profile, direct run cancellation, reruns, or
   zero-idle activation. Those remain for later gates.

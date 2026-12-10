@@ -124,7 +124,7 @@ class _HeartbeatRecordingClient:
         with self.lock:
             self.completed_calls.append(kwargs)
 
-    def upload_logs(self, **kwargs: Any) -> None:
+    def upload_task_logs(self, **kwargs: Any) -> None:
         _ = kwargs
 
     def close(self) -> None:
@@ -145,15 +145,28 @@ def test_handle_dispatch_heartbeats_during_long_asset_execution(
 
     client = _HeartbeatRecordingClient()
     seen_enough = threading.Event()
+    heartbeat_arrived = threading.Condition()
 
     original_heartbeat = client.task_heartbeat
 
     def counting_heartbeat(**kwargs: Any) -> None:
-        original_heartbeat(**kwargs)
-        if len(client.heartbeat_calls) >= 2:
-            seen_enough.set()
+        with heartbeat_arrived:
+            original_heartbeat(**kwargs)
+            if len(client.heartbeat_calls) >= 2:
+                seen_enough.set()
+            heartbeat_arrived.notify_all()
 
     client.task_heartbeat = counting_heartbeat  # type: ignore[method-assign]
+
+    heartbeats_during_upload: list[int] = []
+
+    def slow_logs(**_kwargs: Any) -> None:
+        with heartbeat_arrived:
+            before = len(client.heartbeat_calls)
+            heartbeat_arrived.wait_for(lambda: len(client.heartbeat_calls) > before, timeout=2)
+            heartbeats_during_upload.append(len(client.heartbeat_calls) - before)
+
+    client.upload_task_logs = slow_logs  # type: ignore[method-assign]
 
     def slow_asset(_ctx: AssetContext) -> AssetOut:
         assert seen_enough.wait(timeout=10), "no heartbeats observed during execution"
@@ -176,6 +189,7 @@ def test_handle_dispatch_heartbeats_during_long_asset_execution(
     envelope = WorkerDispatchEnvelope.from_dict(_sample_envelope_dict())
     worker.handle_dispatch(envelope)
 
+    assert heartbeats_during_upload and heartbeats_during_upload[0] > 0
     assert len(client.heartbeat_calls) >= 2
     first = client.heartbeat_calls[0]
     assert first["task_id"] == "ct1_run-123_daily-sales"

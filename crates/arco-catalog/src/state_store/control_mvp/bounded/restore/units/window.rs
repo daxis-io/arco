@@ -555,49 +555,49 @@ async fn read_side(
     };
     let consumed_floor = matches!(cursor, SideCursor::After { position, key_b64url } if *key_b64url == position.leaf.last_b64url);
     let (candidate, blocked) = load(io, route, position, sequence).await?;
-    if let SideCursor::After { position, .. } = cursor {
-        if !consumed_floor {
-            drop(decode_with_reservation(
-                io,
-                route,
-                Some(MODEL_BYTES),
-                || {
-                    let input = candidate
-                        .as_ref()
-                        .ok_or_else(|| invariant_violation("saved cursor leaf missing"))?;
-                    if position_witness(root_b64, input)? != *position
-                        || input
-                            .rows
-                            .value()
-                            .binary_search_by(|row| {
-                                row.key
-                                    .as_slice()
-                                    .cmp(key.value().as_deref().unwrap_or_default())
-                            })
-                            .is_err()
-                    {
-                        return Err(invariant_violation(
-                            "saved cursor path or key is not authenticated",
-                        ));
-                    }
-                    Ok(())
-                },
-            )?);
-        }
+    if let SideCursor::After { position, .. } = cursor
+        && !consumed_floor
+    {
+        drop(decode_with_reservation(
+            io,
+            route,
+            Some(MODEL_BYTES),
+            || {
+                let input = candidate
+                    .as_ref()
+                    .ok_or_else(|| invariant_violation("saved cursor leaf missing"))?;
+                if position_witness(root_b64, input)? != *position
+                    || input
+                        .rows
+                        .value()
+                        .binary_search_by(|row| {
+                            row.key
+                                .as_slice()
+                                .cmp(key.value().as_deref().unwrap_or_default())
+                        })
+                        .is_err()
+                {
+                    return Err(invariant_violation(
+                        "saved cursor path or key is not authenticated",
+                    ));
+                }
+                Ok(())
+            },
+        )?);
     }
     drop(decode_with_reservation(io, route, Some(64 * 1024), || {
         if matches!(cursor, SideCursor::End) && (candidate.is_some() || blocked.is_some()) {
             return Err(invariant_violation("end cursor omits remaining input"));
         }
-        if let Some(input) = &candidate {
-            if input.rows.value().iter().any(|r| {
+        if let Some(input) = &candidate
+            && input.rows.value().iter().any(|r| {
                 key.value().as_deref().is_none_or(|k| r.key.as_slice() > k)
                     && global.is_some_and(|g| r.key.as_slice() <= g)
-            }) {
-                return Err(invariant_violation(
-                    "side cursor omits input before global cut",
-                ));
-            }
+            })
+        {
+            return Err(invariant_violation(
+                "side cursor omits input before global cut",
+            ));
         }
         Ok(())
     })?);

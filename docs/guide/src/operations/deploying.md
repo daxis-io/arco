@@ -123,7 +123,8 @@ families, operations and conditional-write requirements for each component.
   `ARCO_INTERNAL_AUTH_ALLOWED_EMAILS`); enforcement is on once configured, and
   `ARCO_INTERNAL_AUTH_ENFORCE=false` is rejected. Their mutation routes (for
   example `/compact`, `/internal/sync-compact`, `/internal/reconcile` and the
-  orchestration compactor's `/rebuild`) then require an OIDC bearer token
+  orchestration compactor's `/export`, `/restore` and `/legacy/salvage-rebuild`) then
+  require an OIDC bearer token
   signed by the keys at `ARCO_INTERNAL_AUTH_JWKS_URL`. That URL defaults to
   Google's public JWKS endpoint; point it at your identity provider's keys.
 - The API authenticates to the catalog compactor with
@@ -165,14 +166,35 @@ Arco's `limitBytes`; the Python worker still reports it as an oversized
 output. Outputs larger than your front doors allow need a direct upload that
 bypasses the API. That is planned, not available.
 
-Uploads are buffered in the API process. Each process serves at most
-`ARCO_FLOW_TASK_OUTPUT_MAX_CONCURRENT_UPLOADS` uploads at once (default 8) and
+Workers also read their upstream inputs through the API
+(`GET /api/v1/tasks/{taskId}/inputs/{inputName}`), so the largest input a task
+can read is bounded by `ARCO_FLOW_TASK_INPUT_MAX_BYTES` (default 4 MiB, at most
+256 MiB) and by the response limits of the same front doors. A synchronous
+serverless function invocation returns about 6 MB, and may base64-encode a
+binary body; the 4 MiB default fits. Raise the input cap only as far as your
+narrowest front door returns. Reading the stored object directly, without the
+API, is planned, not available.
+
+Uploads and input reads are buffered in the API process and share one pool of
+permits. Each process serves at most
+`ARCO_FLOW_TASK_OUTPUT_MAX_CONCURRENT_UPLOADS` of them at once (default 8) and
 answers further ones with 503 and `Retry-After`, which the Python worker
-retries. Each upload holds about its body plus one 8 MiB comparison range, so
-plan for roughly `(ARCO_FLOW_TASK_OUTPUT_MAX_BYTES + 8 MiB) x
+retries. Each transfer holds the buffered file and may hold one extra 8 MiB
+range during verification or comparison. A read holds its permit until the
+response bytes are released. Plan for roughly
+`(max(ARCO_FLOW_TASK_OUTPUT_MAX_BYTES, ARCO_FLOW_TASK_INPUT_MAX_BYTES) + 8 MiB) x
 ARCO_FLOW_TASK_OUTPUT_MAX_CONCURRENT_UPLOADS` of memory per API process:
 (4 MiB + 8 MiB) x 8 = 96 MiB at the defaults. This is an approximate bound;
 request buffers and storage-adapter allocations add to it.
+
+Task logs use a separate pool controlled by
+`ARCO_FLOW_TASK_LOG_MAX_CONCURRENT_UPLOADS` (default 2, range 1 to 32).
+Log saturation returns 503 with `Retry-After` without using an output
+permit. Budget roughly 6 MiB per log permit for the bounded streaming
+buffer and framed log copy, plus transport and storage-adapter overhead.
+Add this to the output estimate: about 108 MiB per API process at the
+defaults, before overhead. The log request cap is 2 MiB plus four bytes
+of framing.
 
 ## Flow compactor reconciliation
 

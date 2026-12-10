@@ -228,6 +228,17 @@ impl OrchestrationReconciler {
     ) -> Result<OrchestrationRepairResult> {
         let protected = self.current_references().await?;
         let report_ready_for_delete = self.report_ready_for_delete(report);
+        if scope.allows_generic_cleanup()
+            && report_ready_for_delete
+            && protected.current_manifest_path.is_none()
+            && !(report.orphan_manifest_snapshots.is_empty()
+                && report.orphan_base_dirs.is_empty()
+                && report.orphan_l0_dirs.is_empty())
+        {
+            return Err(Error::storage(
+                "refusing destructive repair without a selected orchestration pointer",
+            ));
+        }
         let mut result = OrchestrationRepairResult::default();
 
         for manifest_path in &report.orphan_manifest_snapshots {
@@ -490,10 +501,10 @@ impl OrchestrationReconciler {
 
         for meta in metas {
             let path = meta.path.to_string();
-            if let Some(rest) = path.strip_prefix(&scoped_prefix) {
-                if let Some((dir, _)) = rest.split_once('/') {
-                    dirs.insert(format!("{prefix}/{dir}"));
-                }
+            if let Some(rest) = path.strip_prefix(&scoped_prefix)
+                && let Some((dir, _)) = rest.split_once('/')
+            {
+                dirs.insert(format!("{prefix}/{dir}"));
             }
         }
 
@@ -589,6 +600,8 @@ mod tests {
             epoch: 1,
             previous_manifest_path,
             schema_version: 1,
+            fold_capabilities: BTreeSet::default(),
+            fold_capability_base_schema_version: None,
             revision_ulid: "01HQXYZ123REV".to_string(),
             published_at: Utc::now(),
             watermarks: Default::default(),
@@ -619,10 +632,12 @@ mod tests {
                 },
                 deletions: None,
                 deletion_count: 0,
+                task_acceptance_ordered: false,
             }],
             l0_count: 1,
             l0_limits: Default::default(),
             publication_witness: None,
+            replay: None,
             worker_pull: None,
         };
 
@@ -799,6 +814,22 @@ mod tests {
             "repair must not delete sibling-prefix data"
         );
 
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn destructive_repair_refuses_missing_selection() -> Result<()> {
+        let storage = create_storage().await?;
+        let (manifest, _, _) = seed_current_manifest(&storage).await?;
+        storage
+            .delete(orchestration_manifest_pointer_path())
+            .await?;
+        let reconciler = OrchestrationReconciler::new(storage.clone());
+        let mut report = reconciler.check().await?;
+        report.checked_at -= Duration::hours(2);
+        assert!(report.orphan_manifest_snapshots.contains(&manifest));
+        assert!(reconciler.repair(&report).await.is_err());
+        assert!(storage.head_raw(&manifest).await?.is_some());
         Ok(())
     }
 

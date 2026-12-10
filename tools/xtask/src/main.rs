@@ -25,7 +25,7 @@ use arco_storage::from_bucket;
 
 /// Expected tool versions (should match CI)
 mod versions {
-    pub const RUST_CHANNEL: &str = "1.88";
+    pub const RUST_CHANNEL: &str = "1.95";
     pub const CARGO_DENY_MIN: &str = "0.18.9";
     pub const BUF_VERSION: &str = "1.70.0";
 }
@@ -1065,32 +1065,32 @@ fn report_dangling_doc_references(warnings: &[String]) -> Result<()> {
     );
     println!("================================================================\n");
 
-    if let Ok(summary_path) = std::env::var("GITHUB_STEP_SUMMARY") {
-        if !summary_path.is_empty() {
-            let mut summary = String::new();
-            summary.push_str("### Dangling doc references (warn-only)\n\n");
-            summary.push_str(&format!(
-                "`repo-hygiene-check` found **{}** citation(s) of documents that are not \
+    if let Ok(summary_path) = std::env::var("GITHUB_STEP_SUMMARY")
+        && !summary_path.is_empty()
+    {
+        let mut summary = String::new();
+        summary.push_str("### Dangling doc references (warn-only)\n\n");
+        summary.push_str(&format!(
+            "`repo-hygiene-check` found **{}** citation(s) of documents that are not \
                  tracked on this branch. This does not fail the build yet.\n\n",
-                warnings.len()
-            ));
-            for warning in warnings {
-                summary.push_str(&format!("- `{warning}`\n"));
-            }
-            summary.push_str(&format!(
-                "\nSet `{DANGLING_DOC_REFERENCES_FATAL_ENV}=1` to fail on these, and flip \
+            warnings.len()
+        ));
+        for warning in warnings {
+            summary.push_str(&format!("- `{warning}`\n"));
+        }
+        summary.push_str(&format!(
+            "\nSet `{DANGLING_DOC_REFERENCES_FATAL_ENV}=1` to fail on these, and flip \
                  `DANGLING_DOC_REFERENCES_FATAL` in `tools/xtask/src/main.rs` once the list \
                  is empty.\n"
-            ));
+        ));
 
-            let mut file = std::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(&summary_path)
-                .with_context(|| format!("open GITHUB_STEP_SUMMARY at {summary_path}"))?;
-            file.write_all(summary.as_bytes())
-                .with_context(|| format!("write GITHUB_STEP_SUMMARY at {summary_path}"))?;
-        }
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&summary_path)
+            .with_context(|| format!("open GITHUB_STEP_SUMMARY at {summary_path}"))?;
+        file.write_all(summary.as_bytes())
+            .with_context(|| format!("write GITHUB_STEP_SUMMARY at {summary_path}"))?;
     }
 
     Ok(())
@@ -1648,12 +1648,12 @@ fn scan_workflow_credential_wiring(path: &str, text: &str) -> Vec<String> {
         if dense.contains("secrets[") || dense.contains("toJSON(secrets)") {
             findings.push(format!("{path}:{number}: reads the secrets context"));
         }
-        if let Some(value) = trimmed.strip_prefix("secrets:") {
-            if value.trim() == "inherit" {
-                findings.push(format!(
-                    "{path}:{number}: passes secrets to another workflow"
-                ));
-            }
+        if let Some(value) = trimmed.strip_prefix("secrets:")
+            && value.trim() == "inherit"
+        {
+            findings.push(format!(
+                "{path}:{number}: passes secrets to another workflow"
+            ));
         }
     }
     findings
@@ -2312,12 +2312,12 @@ fn run_parity_matrix_check() -> Result<()> {
 
         for evidence_field in [code, tests, ci] {
             for span in extract_backtick_spans(evidence_field) {
-                if let Some(path) = normalize_repo_path(&span) {
-                    if !Path::new(&path).exists() {
-                        errors.push(format!(
-                            "{location}: evidence references missing path '{path}'"
-                        ));
-                    }
+                if let Some(path) = normalize_repo_path(&span)
+                    && !Path::new(&path).exists()
+                {
+                    errors.push(format!(
+                        "{location}: evidence references missing path '{path}'"
+                    ));
                 }
             }
         }
@@ -3361,7 +3361,7 @@ fn check_rust_version() -> Result<String> {
     let version = String::from_utf8_lossy(&output.stdout);
     let version = version.trim();
 
-    // Extract version number (e.g., "rustc 1.88.0 (..." -> "1.88.0")
+    // Extract version number (e.g., "rustc 1.95.0 (..." -> "1.95.0")
     let parts: Vec<&str> = version.split_whitespace().collect();
     let rust_version = parts.get(1).unwrap_or(&"unknown");
 

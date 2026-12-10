@@ -5,6 +5,8 @@
 mod spy_backend;
 #[path = "support/control_plane_transactions.rs"]
 mod support;
+#[path = "support/transaction_runs.rs"]
+mod transaction_runs;
 
 use std::sync::Arc;
 
@@ -17,8 +19,9 @@ use arco_proto::arco::controlplane::v1::CommitRootTransactionResponse;
 use spy_backend::{SpyBackend, SpyOp};
 use support::{
     TENANT, WORKSPACE, load_idempotency_record, load_root_tx_record, post_protobuf, root_request,
-    test_router_with_backend,
+    scoped_storage, test_router_with_backend,
 };
+use transaction_runs::seed_runs;
 
 fn scoped_path(path: &str) -> String {
     format!("tenant={TENANT}/workspace={WORKSPACE}/{path}")
@@ -28,6 +31,7 @@ fn scoped_path(path: &str) -> String {
 async fn replay_repairs_missing_root_tx_record_from_visible_idempotency_without_listing()
 -> Result<()> {
     let inner: Arc<dyn StorageBackend> = Arc::new(MemoryBackend::new());
+    seed_runs(&scoped_storage(inner.clone()), &["run-root-repair-tx-01"]).await?;
     let spy = Arc::new(SpyBackend::new(inner));
     let backend: Arc<dyn StorageBackend> = spy.clone();
     let router = test_router_with_backend(backend.clone());
@@ -100,6 +104,7 @@ async fn replay_repairs_missing_root_tx_record_from_visible_idempotency_without_
 async fn replay_repairs_missing_visible_idempotency_from_root_tx_record_without_listing()
 -> Result<()> {
     let inner: Arc<dyn StorageBackend> = Arc::new(MemoryBackend::new());
+    seed_runs(&scoped_storage(inner.clone()), &["run-root-repair-idem-01"]).await?;
     let spy = Arc::new(SpyBackend::new(inner));
     let backend: Arc<dyn StorageBackend> = spy.clone();
     let router = test_router_with_backend(backend.clone());

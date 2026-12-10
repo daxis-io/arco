@@ -2703,6 +2703,329 @@
         ]
       }
     },
+    "/api/v1/tasks/{task_id}/inputs/{input_name}": {
+      "get": {
+        "tags": [
+          "Worker Callbacks"
+        ],
+        "summary": "Reads one upstream input of the task's current attempt.",
+        "description": "Authenticated only by the task token and fenced to the current attempt like\nthe callbacks: the task must exist in the token's tenant and workspace\n(404), the token must be for the current attempt (401), and that attempt\nmust be dispatched or running (409 otherwise). The run's accepted plan\nbinds `inputName`, the upstream asset's canonical key, to an upstream task\nin the same run. Arco serves only owner-verified publications at the\nupstream attempt's server-minted upload key,\nafter checking the stored object's version, size and SHA-256 against the\nbound descriptor; the whole object is read and checked before the response\nstarts, so a storage error or mismatch never yields partial bytes. Each\nAPI process serves a bounded number of reads and uploads at once. The\nworker-pull pilot blocks this route with the legacy task callbacks.",
+        "operationId": "read_task_input_route",
+        "parameters": [
+          {
+            "name": "task_id",
+            "in": "path",
+            "description": "Opaque task ID from the dispatch envelope",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "input_name",
+            "in": "path",
+            "description": "Input name from the dispatch envelope's inputs: the upstream asset's canonical key",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "attempt",
+            "in": "query",
+            "description": "Current one-indexed attempt number",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            }
+          },
+          {
+            "name": "attemptId",
+            "in": "query",
+            "description": "Current attempt identifier",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The upstream's verified Parquet output; the x-arco-input-checksum-sha256 header carries its SHA-256",
+            "content": {
+              "application/vnd.apache.parquet": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary",
+                  "description": "Raw bytes of one verified upstream Parquet output."
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Missing attempt identity",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CallbackErrorResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Invalid or missing task token",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CallbackErrorResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Task not found, or no input of this name is bound to it",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CallbackErrorResponse"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Attempt conflict, or input_not_visible with upstreamState and Retry-After",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/CallbackErrorResponse"
+                    },
+                    {
+                      "type": "object",
+                      "properties": {
+                        "upstreamState": {
+                          "type": [
+                            "string",
+                            "null"
+                          ],
+                          "description": "Upstream task state when its output is not visible yet."
+                        }
+                      }
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "The upstream output exceeds the input read limit",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CallbackErrorResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Input not in this run, not published, or not at the server-minted upload key",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CallbackErrorResponse"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "input_integrity_mismatch: the verified publication did not match storage; non-retryable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CallbackErrorResponse"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "input_capacity_exhausted or input_storage_unavailable; retry after Retry-After",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CallbackErrorResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "taskAuth": []
+          }
+        ]
+      }
+    },
+    "/api/v1/tasks/{task_id}/logs": {
+      "post": {
+        "tags": [
+          "Worker Callbacks"
+        ],
+        "summary": "Stores captured logs for the task token's active attempt. The write is create-only.",
+        "operationId": "upload_task_logs",
+        "parameters": [
+          {
+            "name": "task_id",
+            "in": "path",
+            "description": "Task ID from dispatch",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "attempt",
+            "in": "query",
+            "description": "Current one-indexed attempt number",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 1
+            }
+          },
+          {
+            "name": "attemptId",
+            "in": "query",
+            "description": "Current attempt identifier",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "description": "Four-byte unsigned big-endian stdout length, followed by UTF-8 stdout and stderr (at most 2 MiB combined)",
+          "content": {
+            "application/octet-stream": {
+              "schema": {
+                "type": "string",
+                "format": "binary",
+                "description": "Framed UTF-8 stdout and stderr for one attempt."
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Logs stored",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RunLogsResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid attempt query or log framing",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CallbackErrorResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Invalid, missing or superseded task token",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CallbackErrorResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Task not found in this scope",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CallbackErrorResponse"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Attempt mismatch or not executing, or logs already exist (even if identical)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CallbackErrorResponse"
+                }
+              }
+            }
+          },
+          "410": {
+            "description": "Task is terminal",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CallbackErrorResponse"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "Log body exceeds 2 MiB plus four framing bytes",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CallbackErrorResponse"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Failed to read orchestration state or store logs",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Concurrent log upload limit reached; retry after Retry-After seconds",
+            "headers": {
+              "Retry-After": {
+                "schema": {
+                  "type": "string"
+                },
+                "description": "Seconds to wait before trying again"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CallbackErrorResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "taskAuth": []
+          }
+        ]
+      }
+    },
     "/api/v1/tasks/{task_id}/output": {
       "put": {
         "tags": [
@@ -2729,7 +3052,7 @@
             "schema": {
               "type": "integer",
               "format": "int32",
-              "minimum": 0
+              "minimum": 1
             }
           },
           {
@@ -3492,6 +3815,81 @@
         ]
       }
     },
+    "/api/v1/workspaces/{workspace_id}/backfills/{backfill_id}/cancel": {
+      "post": {
+        "tags": [
+          "Orchestration"
+        ],
+        "summary": "Cancel the backfill and stop new admissions.",
+        "description": "The backfill becomes `CANCELLED` immediately and requests cancellation of children still executing.\nChildren awaiting publication may finish publishing and their chunks settle normally.\nA cancelled child's chunk shows `FAILED`. Requested chunks with no started child stay `PLANNED`.\nA multi-partition chunk whose children were partly cancelled and partly never started stays\n`RUNNING`. If a child cancellation request fails, retry this endpoint to finish outstanding\nrequests.",
+        "operationId": "cancel_backfill",
+        "parameters": [
+          {
+            "name": "workspace_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "backfill_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Resulting backfill",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BackfillResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Backfill or workspace not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Backfill cannot be cancelled",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Backfill is cancelled; retry outstanding child cancellations",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ]
+      }
+    },
     "/api/v1/workspaces/{workspace_id}/backfills/{backfill_id}/chunks": {
       "get": {
         "tags": [
@@ -3561,6 +3959,134 @@
           },
           "404": {
             "description": "Backfill not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ]
+      }
+    },
+    "/api/v1/workspaces/{workspace_id}/backfills/{backfill_id}/pause": {
+      "post": {
+        "tags": [
+          "Orchestration"
+        ],
+        "summary": "Pause new chunk and child-run admissions. In-flight runs continue.",
+        "operationId": "pause_backfill",
+        "parameters": [
+          {
+            "name": "workspace_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "backfill_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Resulting backfill",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BackfillResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Backfill or workspace not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Backfill cannot be paused",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ]
+      }
+    },
+    "/api/v1/workspaces/{workspace_id}/backfills/{backfill_id}/resume": {
+      "post": {
+        "tags": [
+          "Orchestration"
+        ],
+        "summary": "Resume a paused backfill from its existing chunks if its persisted shape remains supported.",
+        "operationId": "resume_backfill",
+        "parameters": [
+          {
+            "name": "workspace_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "backfill_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Resulting backfill",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BackfillResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Backfill or workspace not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Backfill cannot be resumed",
             "content": {
               "application/json": {
                 "schema": {
@@ -4030,6 +4556,87 @@
         ]
       }
     },
+    "/api/v1/workspaces/{workspace_id}/runs/preview-selection": {
+      "post": {
+        "tags": [
+          "Orchestration"
+        ],
+        "summary": "Preview the direct upstreams omitted by a fresh manual selection.",
+        "description": "Reads the deployed manifest without creating a run or checking input availability.",
+        "operationId": "preview_selection",
+        "parameters": [
+          {
+            "name": "workspace_id",
+            "in": "path",
+            "description": "Workspace ID",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PreviewSelectionRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Selection preview",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PreviewSelectionResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid selection, missing manifest, query parameters, or Idempotency-Key",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Authentication required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Workspace not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Unsupported or invalid request field"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ]
+      }
+    },
     "/api/v1/workspaces/{workspace_id}/runs/run-key/backfill": {
       "post": {
         "tags": [
@@ -4235,7 +4842,7 @@
             }
           },
           "409": {
-            "description": "Run already completed",
+            "description": "Run already completed, or code run_awaiting_publication: every task has finished and the run awaits owner verification of its output",
             "content": {
               "application/json": {
                 "schema": {
@@ -4369,7 +4976,7 @@
         "tags": [
           "Orchestration"
         ],
-        "summary": "Upload task logs for a run.",
+        "summary": "Retired. Upload attempt logs to `POST /api/v1/tasks/{task_id}/logs` using a task token before completing the attempt.",
         "operationId": "upload_run_logs",
         "parameters": [
           {
@@ -4391,29 +4998,9 @@
             }
           }
         ],
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/RunLogsRequest"
-              }
-            }
-          },
-          "required": true
-        },
         "responses": {
-          "200": {
-            "description": "Logs stored",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/RunLogsResponse"
-                }
-              }
-            }
-          },
-          "400": {
-            "description": "Invalid request",
+          "401": {
+            "description": "Invalid or missing bearer token",
             "content": {
               "application/json": {
                 "schema": {
@@ -4432,8 +5019,8 @@
               }
             }
           },
-          "409": {
-            "description": "Log already exists",
+          "410": {
+            "description": "Workspace log uploads are retired for all attempts",
             "content": {
               "application/json": {
                 "schema": {
@@ -4443,6 +5030,7 @@
             }
           }
         },
+        "deprecated": true,
         "security": [
           {
             "bearerAuth": []
@@ -5757,6 +6345,13 @@
             "description": "Zero-indexed chunk number.",
             "minimum": 0
           },
+          "failureReason": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "First partition planning failure, when present."
+          },
           "partitionKeys": {
             "type": "array",
             "items": {
@@ -5764,20 +6359,59 @@
             },
             "description": "Partition keys in this chunk."
           },
+          "partitionRuns": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/BackfillPartitionRunResponse"
+            },
+            "description": "Per-partition run keys and their resolved IDs for run-per-partition chunks."
+          },
           "runId": {
             "type": [
               "string",
               "null"
             ],
-            "description": "Run ID if resolved."
+            "description": "Legacy chunk run ID if resolved; omitted for run-per-partition chunks."
           },
           "runKey": {
             "type": "string",
-            "description": "Run key for this chunk."
+            "description": "Legacy run key, or a versioned prefix for per-partition run keys."
           },
           "state": {
             "$ref": "#/components/schemas/ChunkStateResponse",
             "description": "Chunk state."
+          }
+        }
+      },
+      "BackfillPartitionRunResponse": {
+        "type": "object",
+        "description": "Run associated with one partition in a backfill chunk.",
+        "required": [
+          "partitionKey",
+          "runKey"
+        ],
+        "properties": {
+          "failureReason": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Planning rejection reason, when the request was rejected."
+          },
+          "partitionKey": {
+            "type": "string",
+            "description": "Partition key included in this run."
+          },
+          "runId": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Run ID once the request has been folded."
+          },
+          "runKey": {
+            "type": "string",
+            "description": "Deterministic run key."
           }
         }
       },
@@ -5822,10 +6456,17 @@
             "format": "date-time",
             "description": "When the backfill was created."
           },
+          "failureReason": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Stable reason when a legacy backfill cannot be planned."
+          },
           "maxConcurrentRuns": {
             "type": "integer",
             "format": "int32",
-            "description": "Maximum concurrent chunk runs.",
+            "description": "Maximum concurrent partition runs.",
             "minimum": 0
           },
           "partitionSelector": {
@@ -5950,7 +6591,7 @@
               "null"
             ],
             "format": "int64",
-            "description": "Largest accepted request body in bytes, on a `payload_too_large` (413)\nrejection of a task output upload.",
+            "description": "Size limit in bytes, on a `payload_too_large` (413) rejection: the\nlargest task output upload, or the largest task input read.",
             "minimum": 0
           },
           "message": {
@@ -6315,16 +6956,27 @@
       "CommitResponse": {
         "type": "object",
         "required": [
-          "version",
-          "delta_log_path"
+          "version"
         ],
         "properties": {
           "delta_log_path": {
-            "type": "string"
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The committed Delta log path. Absent in a status-only replay."
+          },
+          "status": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "`\"committed\"` in a status-only replay (ADR-045 section 7.3): the key's\ncommit is durable, and its table or placement is gone, so no current\nread authorization can admit the protected fields."
           },
           "version": {
             "type": "integer",
-            "format": "int64"
+            "format": "int64",
+            "description": "The committed Delta version."
           }
         }
       },
@@ -6364,7 +7016,7 @@
               "null"
             ],
             "format": "int32",
-            "description": "Maximum concurrent chunk runs (0 uses default).",
+            "description": "Maximum concurrent partition runs (0 uses default).",
             "minimum": 0
           },
           "partitionSelector": {
@@ -7555,6 +8207,24 @@
           }
         }
       },
+      "OmittedUpstream": {
+        "type": "object",
+        "description": "Direct dependency outside the expanded selection, in canonical dotted keys.",
+        "required": [
+          "taskKey",
+          "upstreamAssetKey"
+        ],
+        "properties": {
+          "taskKey": {
+            "type": "string",
+            "description": "Selected task."
+          },
+          "upstreamAssetKey": {
+            "type": "string",
+            "description": "Direct upstream asset omitted from the selection."
+          }
+        }
+      },
       "PartitionSelectorRequest": {
         "oneOf": [
           {
@@ -7812,6 +8482,65 @@
           "value": {
             "type": "string",
             "description": "Partition value."
+          }
+        }
+      },
+      "PreviewSelectionRequest": {
+        "type": "object",
+        "description": "Asset selection for a fresh manual run.",
+        "required": [
+          "selection"
+        ],
+        "properties": {
+          "includeDownstream": {
+            "type": "boolean",
+            "description": "Include downstream dependents of the selection."
+          },
+          "includeUpstream": {
+            "type": "boolean",
+            "description": "Include upstream dependencies of the selection."
+          },
+          "selection": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Root asset keys, in dotted or slash form.",
+            "maxItems": 10000,
+            "minItems": 1
+          }
+        },
+        "additionalProperties": false
+      },
+      "PreviewSelectionResponse": {
+        "type": "object",
+        "description": "Advisory result for the currently deployed workspace manifest.",
+        "required": [
+          "manifestId",
+          "manifestSha256",
+          "codeVersionId",
+          "omittedUpstreams"
+        ],
+        "properties": {
+          "codeVersionId": {
+            "type": "string",
+            "description": "Code version of the deployed manifest."
+          },
+          "manifestId": {
+            "type": "string",
+            "description": "Deployed manifest identifier."
+          },
+          "manifestSha256": {
+            "type": "string",
+            "description": "SHA-256 of the exact stored manifest bytes."
+          },
+          "omittedUpstreams": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/OmittedUpstream"
+            },
+            "description": "Unique pairs sorted by task key, then upstream asset key.",
+            "uniqueItems": true
           }
         }
       },
@@ -8309,34 +9038,6 @@
               "null"
             ],
             "description": "Filter by task key."
-          }
-        }
-      },
-      "RunLogsRequest": {
-        "type": "object",
-        "description": "Request to upload logs for a task run.",
-        "required": [
-          "taskKey",
-          "attempt"
-        ],
-        "properties": {
-          "attempt": {
-            "type": "integer",
-            "format": "int32",
-            "description": "Attempt number (1-indexed).",
-            "minimum": 0
-          },
-          "stderr": {
-            "type": "string",
-            "description": "Captured stderr."
-          },
-          "stdout": {
-            "type": "string",
-            "description": "Captured stdout."
-          },
-          "taskKey": {
-            "type": "string",
-            "description": "Task key that produced the logs."
           }
         }
       },

@@ -118,7 +118,7 @@ compiled into the binaries.
 
 ### Prerequisites
 
-- Rust `1.88` or newer
+- Rust `1.95` or newer
 - `protoc` (Protocol Buffers compiler)
 - Buf `1.70.0`
 - `mdbook` (for documentation builds)

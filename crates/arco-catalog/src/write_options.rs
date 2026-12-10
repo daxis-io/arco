@@ -7,7 +7,30 @@
 //!
 //! This is the catalog-facing equivalent of HTTP request context.
 
+use std::sync::Arc;
+
+use crate::authz::enforce::CatalogCaller;
 use crate::writer::CatalogTransactionRequest;
+
+/// The decision-audit sink that receives a write's best-effort shadow
+/// records, such as the `would_deny` of a create without a principal
+/// (ADR-045 sections 4.1 and 15.3, class D).
+#[derive(Clone)]
+pub struct DecisionSink(pub(crate) Arc<arco_core::audit::DurableAuditSink>);
+
+impl DecisionSink {
+    /// Wraps a durable decision-audit sink.
+    #[must_use]
+    pub const fn new(sink: Arc<arco_core::audit::DurableAuditSink>) -> Self {
+        Self(sink)
+    }
+}
+
+impl std::fmt::Debug for DecisionSink {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("DecisionSink")
+    }
+}
 
 /// Strongly-typed idempotency key for write operations.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -97,6 +120,16 @@ pub struct WriteOptions {
     pub(crate) validated_transaction_request_hash: Option<String>,
     /// Decision committed atomically with a release-2 control authority mutation.
     pub(crate) decision_audit: Option<Box<arco_core::audit::DecisionAuditRecord>>,
+    /// The verified caller (ADR-045 section 1.1).
+    ///
+    /// With a caller, the write records the principal as its actor, checks
+    /// bound records on replay, and, once the scope's format-capability
+    /// marker is active, records the principal as the owner of a create and
+    /// binds its receipts and claims. Without one, a create stays unowned and
+    /// records `would_deny`. The caller decides no allow or deny here.
+    pub(crate) caller: Option<CatalogCaller>,
+    /// Sink for the write's best-effort shadow decision records.
+    pub(crate) decision_sink: Option<DecisionSink>,
 }
 
 impl WriteOptions {
@@ -151,6 +184,30 @@ impl WriteOptions {
     #[must_use]
     pub fn with_request_id(mut self, request_id: impl Into<String>) -> Self {
         self.request_id = Some(request_id.into());
+        self
+    }
+
+    /// Sets the verified caller (ADR-045 section 1.1).
+    ///
+    /// The caller's principal and scope must come from verified server
+    /// context (see [`CatalogCaller::new`]). The write refuses a caller whose
+    /// scope is not the scope it writes to.
+    #[must_use]
+    pub fn with_caller(mut self, caller: CatalogCaller) -> Self {
+        self.caller = Some(caller);
+        self
+    }
+
+    /// The verified caller, if any.
+    #[must_use]
+    pub const fn caller(&self) -> Option<&CatalogCaller> {
+        self.caller.as_ref()
+    }
+
+    /// Sends the write's best-effort shadow decision records to `sink`.
+    #[must_use]
+    pub fn with_decision_sink(mut self, sink: DecisionSink) -> Self {
+        self.decision_sink = Some(sink);
         self
     }
 

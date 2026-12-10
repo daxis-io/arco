@@ -236,7 +236,7 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@4be9e76fd7c4901c61fb841f559994984270fce7 # stable
         with:
-          toolchain: 1.88
+          toolchain: 1.95.0
 
       - name: Install cargo-sbom
         uses: taiki-e/install-action@ab49d3c64680143e184118bed66a46419fc15519 # v2

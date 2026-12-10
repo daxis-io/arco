@@ -311,6 +311,7 @@ async fn seed_legacy_default_namespace_snapshot(
                 storage_root: None,
                 created_at: now,
                 updated_at: now,
+                owner_principal_id: None,
             }])
             .expect("serialize legacy namespaces"),
             WritePrecondition::DoesNotExist,
@@ -335,6 +336,7 @@ async fn seed_legacy_default_namespace_snapshot(
                 properties_json: None,
                 created_at: now,
                 updated_at: now,
+                owner_principal_id: None,
             }])
             .expect("serialize legacy tables"),
             WritePrecondition::DoesNotExist,
@@ -520,13 +522,14 @@ fn catalog_snapshot_put_bytes(ops: &[SpyOp]) -> (usize, usize, usize) {
     let mut total_bytes = 0;
     let mut commits_bytes = 0;
     for op in ops {
-        if let SpyOp::Put { path, byte_len, .. } = op {
-            if path.contains("snapshots/catalog/") && path.ends_with(".parquet") {
-                put_count += 1;
-                total_bytes += byte_len;
-                if path.ends_with("commits.parquet") {
-                    commits_bytes += byte_len;
-                }
+        if let SpyOp::Put { path, byte_len, .. } = op
+            && path.contains("snapshots/catalog/")
+            && path.ends_with(".parquet")
+        {
+            put_count += 1;
+            total_bytes += byte_len;
+            if path.ends_with("commits.parquet") {
+                commits_bytes += byte_len;
             }
         }
     }
@@ -1203,6 +1206,7 @@ async fn tier1_sync_compaction_rejects_stale_fencing_and_leaves_visible_head_unc
         storage_root: None,
         created_at: 1_710_000_000_000,
         updated_at: 1_710_000_000_000,
+        owner_principal_id: None,
     };
     let event_id = writer
         .append_ledger_event(

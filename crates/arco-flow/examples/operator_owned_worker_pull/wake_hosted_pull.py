@@ -22,9 +22,12 @@ native_delta.rs (advance returns Json<AdvanceReply>):
 - Every other status, including 503, is ambiguous and stops the run.
 
 Timing (pilot constants):
-- Slot k starts at start + 8 s * k. A send must start within 0.5 s of its slot,
-  measured after the sleep and after the receipt write. Otherwise the run stops with
-  missed_slot. Slots are never caught up.
+- Slot k starts at start + 8 s * k. The top of the loop first decides whether slot k
+  is planned (slot + 4 s fits before the cutoff). Only a planned slot is judged for
+  lateness, measured after the sleep. A send that starts more than 0.5 s late stops
+  the run with missed_slot. Slots are never caught up. Receipt fsync time after an
+  accepted wake creates no slot, so a slow final fsync cannot cause missed_slot for a
+  slot that was never planned.
 - Each attempt is bounded: curl --max-time 3.5 s covers DNS, connect, headers, and
   body. Python's subprocess timeout is a 4.0 s backstop. A slot is planned only if
   its slot plus 4.0 s fits inside --duration-seconds. Because a send starts at most
@@ -49,12 +52,15 @@ Outcomes and receipts:
   the slot, the send start as an offset from run start, the HTTP status, the elapsed
   time, and the four reply fields. A stopped row holds a fixed reason and, for status
   failures, the status code. Bodies, headers, and curl diagnostics are never stored.
-- The run succeeds only when both hold: the process exits 0, and the receipt ends
-  with a finished row whose accepted count equals the number of wake rows and is at
-  least 1. Zero accepted wakes always fails.
-- If a receipt write or fsync fails, the run sends nothing more and exits 1. Any
-  finished row that was written before the failure is followed by a stopped row, so
-  the receipt can never end in a success marker.
+- Success needs both parts: the process exits 0, and the receipt verifies. A verified
+  receipt ends in a finished row with endedBy planned_end, whose accepted count equals
+  the number of wake rows and is at least 1. Zero accepted wakes always fails. Either
+  part alone is not success.
+- If a receipt write or fsync fails, the run sends nothing more and exits 1. Appending
+  a stopped row afterwards is best-effort. If the disk still fails, that append fails
+  too, and the receipt has no terminal row, which can never verify. If the append
+  succeeds after a finished row was written, that stopped row is last, so the receipt
+  still cannot verify as success.
 
 Exit status: 0 succeeded (see above), 1 stopped or failed, 2 invalid invocation,
 missing bearer, unsupported curl, or an existing receipt. No request is sent before
@@ -293,9 +299,6 @@ def run(url, token, receipt_path, duration, *, interval=SLOT_SECONDS,
                    "startOffsetMs": round((began - start) * 1000, 2),
                    "elapsedMs": elapsed, **reply})
             index += 1
-            # Receipt writes count against the next slot too.
-            if clock() - (start + index * interval) > LATE_SECONDS:
-                raise Stop("missed_slot")
         if accepted == 0:
             raise Stop("no_accepted_wake")
         write({"event": "finished", "accepted": accepted, "endedBy": ended})

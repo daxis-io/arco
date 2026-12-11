@@ -212,6 +212,20 @@ class WakeDriverTests(unittest.TestCase):
         self.assertEqual(starts, [0.0, 8.5, 16.0])
         self.assertEqual(rows[-1]["accepted"], 3)
 
+    def test_slow_final_fsync_after_two_wakes_is_planned_end_not_missed_slot(self):
+        # Slots 0 and 8 fit a 12 s cutoff. The fsync of the second wake row takes 8.5 s and
+        # ends at 16.6 s. Slot 16 is not planned because 16 + 4 > 12, so the run succeeds.
+        summary, starts, rows, error = fake_run(12.0, cost=0.1, sync_extra=[0.0, 8.5])
+        self.assertIsNone(error)
+        self.assertTrue(summary["completed"])
+        self.assertEqual(starts, [0.0, 8.0])
+        self.assertEqual([row["event"] for row in rows], ["wake", "wake", "finished"])
+        self.assertEqual(rows[-1], {"event": "finished", "accepted": 2, "endedBy": "planned_end"})
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / "receipt.jsonl"
+            path.write_text("".join(json.dumps(row) + "\n" for row in rows))
+            verify_receipt(path)
+
     def test_a_send_more_than_half_a_second_late_fails_the_run(self):
         summary, starts, rows, _ = fake_run(20.0, cost=0.1, sync_extra=[8.5])
         self.assertIsNone(_)

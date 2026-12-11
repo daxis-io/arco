@@ -52,6 +52,11 @@
   ],
   "roots": [
     {
+      "id": "allocation-registry",
+      "template": "tenant={tenant}/workspace={workspace}/",
+      "description": "the separately configured registry bucket outside the catalog failure boundary; runtime can only read its allocation record"
+    },
+    {
       "id": "workspace",
       "template": "tenant={tenant}/workspace={workspace}/",
       "description": "every workspace-scoped object in the catalog bucket or container named by ARCO_STORAGE_BUCKET; a component that serves one workspace needs access only under that workspace's root"
@@ -92,6 +97,11 @@
       "id": "metastore-bootstrap",
       "binary": "arco-api bootstrap-metastore",
       "role": "offline operator only: bootstrap and forward-only orphan recovery; never grant these permissions to the serving API"
+    },
+    {
+      "id": "catalog-provisioner",
+      "binary": "arco-api provision-catalog",
+      "role": "offline allocation and enrollment in an independently retained registry; runtime receives read-only registry credentials"
     },
     {
       "id": "control-store-worker",
@@ -140,6 +150,10 @@
     }
   ],
   "gates": [
+    {
+      "id": "catalog-enrollment",
+      "enabled_when": "arco-api is invoked as serve-enrolled with an allocation configuration file"
+    },
     {
       "id": "control-v1",
       "enabled_when": "the API binds a control/v1 catalog root: ARCO_CATALOG_CONTROL_V1_TENANT_ID and ARCO_CATALOG_CONTROL_V1_WORKSPACE_ID are set (with ARCO_CATALOG_CONTROL_V1_CURSOR_KEY)"
@@ -816,6 +830,15 @@
         ]
       },
       "access": [
+        {
+          "component": "catalog-provisioner",
+          "operations": [
+            "read",
+            "create",
+            "overwrite"
+          ],
+          "when": []
+        },
         {
           "component": "api",
           "operations": [
@@ -1822,6 +1845,110 @@
       ]
     },
     {
+      "id": "catalog-allocation-registry",
+      "root": "allocation-registry",
+      "prefix": "admin/catalog-storage-allocation.json",
+      "key_template": "admin/catalog-storage-allocation.json",
+      "description": "the offline provisioner reserves one operation create-only and marks it ready by version match; enrolled runtime only reads the independent record",
+      "conditions": {
+        "create": [
+          "if-absent"
+        ],
+        "overwrite": [
+          "if-match"
+        ]
+      },
+      "access": [
+        {
+          "component": "catalog-provisioner",
+          "operations": [
+            "read",
+            "create",
+            "overwrite"
+          ],
+          "when": []
+        },
+        {
+          "component": "api",
+          "operations": [
+            "read"
+          ],
+          "when": [
+            "catalog-enrollment"
+          ]
+        }
+      ],
+      "unreached_writer": null,
+      "shared_prefix_group": null,
+      "code": [
+        {
+          "file": "crates/arco-catalog/src/storage_allocation.rs",
+          "item": "const ALLOCATION_RECORD",
+          "shows": [
+            "key"
+          ]
+        },
+        {
+          "file": "crates/arco-catalog/src/storage_allocation.rs",
+          "item": "fn provision",
+          "shows": [
+            "create",
+            "overwrite"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "catalog-storage-identity",
+      "root": "workspace",
+      "prefix": "manifests/storage-identity.json",
+      "key_template": "manifests/storage-identity.json",
+      "description": "the offline provisioner creates the claim once; runtime checks it and cannot create, replace, or delete it",
+      "conditions": {
+        "create": [
+          "if-absent"
+        ],
+        "overwrite": []
+      },
+      "access": [
+        {
+          "component": "catalog-provisioner",
+          "operations": [
+            "read",
+            "create"
+          ],
+          "when": []
+        },
+        {
+          "component": "api",
+          "operations": [
+            "read"
+          ],
+          "when": [
+            "catalog-enrollment"
+          ]
+        }
+      ],
+      "unreached_writer": null,
+      "shared_prefix_group": null,
+      "code": [
+        {
+          "file": "crates/arco-catalog/src/storage_allocation.rs",
+          "item": "const IDENTITY_CLAIM",
+          "shows": [
+            "key"
+          ]
+        },
+        {
+          "file": "crates/arco-catalog/src/storage_allocation.rs",
+          "item": "fn provision",
+          "shows": [
+            "create"
+          ]
+        }
+      ]
+    },
+    {
       "id": "catalog-bootstrap-record",
       "root": "workspace",
       "prefix": "manifests/bootstrap.json",
@@ -1836,6 +1963,15 @@
         ]
       },
       "access": [
+        {
+          "component": "catalog-provisioner",
+          "operations": [
+            "read",
+            "create",
+            "overwrite"
+          ],
+          "when": []
+        },
         {
           "component": "api",
           "operations": [
@@ -1889,6 +2025,15 @@
         ]
       },
       "access": [
+        {
+          "component": "catalog-provisioner",
+          "operations": [
+            "read",
+            "create",
+            "overwrite"
+          ],
+          "when": []
+        },
         {
           "component": "api",
           "operations": [
@@ -1956,6 +2101,19 @@
       },
       "access": [
         {
+          "component": "catalog-provisioner",
+          "operations": [
+            "read",
+            "create",
+            "overwrite"
+          ],
+          "when": [],
+          "except": [
+            "manifests/format-capability-marker.json",
+            "manifests/storage-identity.json"
+          ]
+        },
+        {
           "component": "api",
           "operations": [
             "read",
@@ -1964,7 +2122,8 @@
           ],
           "when": [],
           "except": [
-            "manifests/format-capability-marker.json"
+            "manifests/format-capability-marker.json",
+            "manifests/storage-identity.json"
           ]
         },
         {
@@ -1976,7 +2135,8 @@
           ],
           "when": [],
           "except": [
-            "manifests/format-capability-marker.json"
+            "manifests/format-capability-marker.json",
+            "manifests/storage-identity.json"
           ]
         },
         {
@@ -2059,6 +2219,14 @@
       },
       "access": [
         {
+          "component": "catalog-provisioner",
+          "operations": [
+            "read",
+            "create"
+          ],
+          "when": []
+        },
+        {
           "component": "api",
           "operations": [
             "read",
@@ -2129,6 +2297,18 @@
       },
       "access": [
         {
+          "component": "catalog-provisioner",
+          "operations": [
+            "read",
+            "create"
+          ],
+          "when": [],
+          "except": [
+            "manifests/format-capability-marker.json",
+            "manifests/storage-identity.json"
+          ]
+        },
+        {
           "component": "api",
           "operations": [
             "read",
@@ -2136,7 +2316,8 @@
           ],
           "when": [],
           "except": [
-            "manifests/format-capability-marker.json"
+            "manifests/format-capability-marker.json",
+            "manifests/storage-identity.json"
           ]
         },
         {
@@ -2147,7 +2328,8 @@
           ],
           "when": [],
           "except": [
-            "manifests/format-capability-marker.json"
+            "manifests/format-capability-marker.json",
+            "manifests/storage-identity.json"
           ]
         },
         {
@@ -2213,7 +2395,8 @@
           ],
           "when": [],
           "except": [
-            "manifests/format-capability-marker.json"
+            "manifests/format-capability-marker.json",
+            "manifests/storage-identity.json"
           ]
         },
         {
@@ -6444,6 +6627,27 @@
   ],
   "write_exclusions": [
     {
+      "family": "catalog-storage-identity",
+      "root": "workspace",
+      "key": "manifests/storage-identity.json",
+      "denied_operations": [
+        "create",
+        "overwrite",
+        "delete"
+      ],
+      "excluded_from": [
+        "catalog-provisioner:catalog-domain-pointers",
+        "api:catalog-domain-pointers",
+        "compactor:catalog-domain-pointers",
+        "catalog-provisioner:catalog-manifest-snapshots",
+        "api:catalog-manifest-snapshots",
+        "compactor:catalog-manifest-snapshots",
+        "api:orchestration-deploy-manifests"
+      ],
+      "only_writer": "the offline catalog provisioner",
+      "reason": "runtime must not recreate a lost storage identity or change the allocation it serves"
+    },
+    {
       "family": "format-capability-marker",
       "root": "workspace",
       "key": "manifests/format-capability-marker.json",
@@ -6453,8 +6657,10 @@
         "delete"
       ],
       "excluded_from": [
+        "catalog-provisioner:catalog-domain-pointers",
         "api:catalog-domain-pointers",
         "compactor:catalog-domain-pointers",
+        "catalog-provisioner:catalog-manifest-snapshots",
         "api:catalog-manifest-snapshots",
         "compactor:catalog-manifest-snapshots",
         "api:orchestration-deploy-manifests"
@@ -6472,8 +6678,10 @@
         "delete"
       ],
       "excluded_from": [
+        "catalog-provisioner:catalog-domain-pointers",
         "api:catalog-domain-pointers",
         "compactor:catalog-domain-pointers",
+        "catalog-provisioner:catalog-manifest-snapshots",
         "api:catalog-manifest-snapshots",
         "compactor:catalog-manifest-snapshots",
         "api:orchestration-deploy-manifests"

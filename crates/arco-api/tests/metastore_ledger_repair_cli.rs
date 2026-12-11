@@ -18,16 +18,10 @@ fn repair_help_and_unavailable_admin_commands_identify_their_phase() -> std::io:
     ] {
         assert!(help.contains(expected), "{help}");
     }
-    for (args, phase) in [
-        (["authz-cutover", "--activate-protocol"], "P3d cutover"),
-        (
-            ["bootstrap-metastore", "--recover-orphaned-slot"],
-            "P3b bootstrap",
-        ),
-    ] {
-        let output = Command::new(binary).args(args).output()?;
-        assert!(!output.status.success());
-        assert!(String::from_utf8_lossy(&output.stderr).contains(phase));
-    }
+    let output = Command::new(binary)
+        .args(["authz-cutover", "--activate-protocol"])
+        .output()?;
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("P3d cutover"));
     Ok(())
 }

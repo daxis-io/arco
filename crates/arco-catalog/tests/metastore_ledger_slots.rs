@@ -59,6 +59,8 @@ enum Fault {
 
 struct Pause {
     suffix: String,
+    contains: String,
+    after: bool,
     arrived: Option<oneshot::Sender<()>>,
     release: Option<oneshot::Receiver<()>>,
 }
@@ -109,10 +111,16 @@ impl SlotBackend {
 
     /// Pauses the next PUT of a key ending with `suffix`, before its effect.
     fn pause_put(&self, suffix: &str) -> Paused {
+        self.pause_matching_put(suffix, "", false)
+    }
+
+    fn pause_matching_put(&self, suffix: &str, contains: &str, after: bool) -> Paused {
         let (arrived_tx, arrived_rx) = oneshot::channel();
         let (release_tx, release_rx) = oneshot::channel();
         self.pauses.lock().expect("pauses").push(Pause {
             suffix: suffix.to_string(),
+            contains: contains.to_string(),
+            after,
             arrived: Some(arrived_tx),
             release: Some(release_rx),
         });
@@ -163,17 +171,19 @@ impl SlotBackend {
 
     fn take_fault(&self, path: &str) -> Option<Fault> {
         let mut faults = self.faults.lock().expect("faults");
-        let index = faults
-            .iter()
-            .position(|(_, suffix)| path.ends_with(suffix.as_str()))?;
+        let index = faults.iter().position(|(_, suffix)| {
+            path.ends_with(suffix.as_str()) || (suffix.ends_with('/') && path.contains(suffix))
+        })?;
         Some(faults.remove(index).0)
     }
 
-    fn take_pause(&self, path: &str) -> Option<Pause> {
+    fn take_pause(&self, path: &str, data: &Bytes) -> Option<Pause> {
         let mut pauses = self.pauses.lock().expect("pauses");
-        let index = pauses
-            .iter()
-            .position(|pause| path.ends_with(pause.suffix.as_str()))?;
+        let index = pauses.iter().position(|pause| {
+            path.ends_with(pause.suffix.as_str())
+                && (pause.contains.is_empty()
+                    || String::from_utf8_lossy(data).contains(&pause.contains))
+        })?;
         Some(pauses.remove(index))
     }
 
@@ -207,13 +217,25 @@ impl StorageBackend for SlotBackend {
         data: Bytes,
         precondition: WritePrecondition,
     ) -> arco_core::Result<WriteResult> {
-        let pause = self.take_pause(path);
-        if let Some(mut pause) = pause {
+        if let Some(mut pause) = self.take_pause(path, &data) {
+            let result = if pause.after {
+                let result = self
+                    .inner
+                    .put(path, data.clone(), precondition.clone())
+                    .await?;
+                self.record_create(path, &result);
+                Some(result)
+            } else {
+                None
+            };
             if let Some(arrived) = pause.arrived.take() {
                 let _ = arrived.send(());
             }
             if let Some(release) = pause.release.take() {
                 let _ = release.await;
+            }
+            if let Some(result) = result {
+                return Ok(result);
             }
         }
         match self.take_fault(path) {
@@ -1661,3 +1683,6 @@ async fn a_landed_event_with_different_bytes_cannot_settle_an_intent() {
         .expect_err("different bytes");
     assert!(read(&fixture.storage, LATEST).await.is_none());
 }
+
+#[path = "metastore_ledger_slots/bootstrap.rs"]
+mod bootstrap;

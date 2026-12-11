@@ -325,4 +325,70 @@ mod tests {
         );
         Ok(())
     }
+
+    #[tokio::test]
+    async fn replay_binding_scope_preserves_the_owner_permit() -> inline::Result<()> {
+        let (owner, version) = activate("inline-proof-rolling-native-owner").await?;
+        let (foreign, foreign_version) = activate("inline-proof-rolling-native-foreign").await?;
+        assert_eq!(version, foreign_version);
+        let binding = |storage: &ScopedStorage| {
+            ReplayBinding::new(storage.scope(), "caller", "create_catalog", "a".repeat(64))
+        };
+        let owner_binding = binding(&owner)?;
+        let foreign_binding = binding(&foreign)?;
+        let receipt_key = b"same-receipt-key";
+        let mut publisher = Rolling::native_retry(foreign.workspace_id().to_owned());
+        let state = publisher
+            .native_retry
+            .as_ref()
+            .ok_or("missing fixture state")?;
+        *state.rejected.lock().map_err(invalid)? = Some(RejectedCreate {
+            version: version.clone(),
+            request: CreateBinding {
+                receipt_key: receipt_key.to_vec(),
+                caller: owner_binding.clone(),
+            },
+        });
+
+        let (_, foreign_candidate) = publisher
+            .open(
+                &foreign,
+                Some(InlineCatalogCreate {
+                    receipt_key,
+                    binding: Some(&foreign_binding),
+                }),
+            )
+            .await?;
+        assert!(
+            foreign_candidate.is_none(),
+            "foreign replay binding borrowed the owner permit"
+        );
+
+        // Reconfigure this fixture in place so the owner can claim the same slot.
+        let state = publisher
+            .native_retry
+            .as_mut()
+            .and_then(Arc::get_mut)
+            .ok_or("fixture state is shared")?;
+        state.workspace = owner.workspace_id().to_owned();
+        let (_, owner_candidate) = publisher
+            .open(
+                &owner,
+                Some(InlineCatalogCreate {
+                    receipt_key,
+                    binding: Some(&owner_binding),
+                }),
+            )
+            .await?;
+        assert!(
+            owner_candidate.is_some(),
+            "foreign request spent the owner permit"
+        );
+        assert_eq!(inline::pin_image(&owner).await?.1.version, version);
+        assert_eq!(
+            inline::pin_image(&foreign).await?.1.version,
+            foreign_version
+        );
+        Ok(())
+    }
 }

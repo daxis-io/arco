@@ -49,6 +49,7 @@ required-features = ["qualification"]
 [[example]]
 name = "moraine_one_put"
 required-features = ["qualification"]
+test = true
 
 [[example]]
 name = "moraine_one_put_staging"

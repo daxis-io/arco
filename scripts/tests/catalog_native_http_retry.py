@@ -441,7 +441,7 @@ def changed_before_retry(t):
         second, winner = publish_competitor(
             t, "inline-canonical", SUCCESSOR, inline["written_etag"], 9
         )
-        # Keep the slot empty so only the version guard fences the original permit.
+        # The canonical successor has an empty inline payload and a new HEAD version.
         assert winner["head"]["inline"] == {} and winner["written_etag"] != version
         writer.fault = None
         t.phase(writer, "retry-changed-version", status=503, code=UNKNOWN)

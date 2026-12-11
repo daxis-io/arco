@@ -3089,7 +3089,9 @@ mod tests {
 
     fn test_storage() -> ScopedStorage {
         let backend = Arc::new(MemoryBackend::new());
-        ScopedStorage::new(backend, "tenant", "workspace").expect("scoped storage")
+        let storage = ScopedStorage::new(backend, "tenant", "workspace").expect("scoped storage");
+        futures::executor::block_on(MicroCompactor::provision_workspace(&storage)).unwrap();
+        storage
     }
 
     async fn seed_events(

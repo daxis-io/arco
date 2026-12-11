@@ -3089,7 +3089,7 @@
       "root": "workspace",
       "prefix": "state/orchestration/manifest.pointer.json",
       "key_template": "state/orchestration/manifest.pointer.json",
-      "description": "every orchestration compaction publishes the manifest pointer, create-only the first time and by version match after that",
+      "description": "provisioning and exact fenced restore can create a pointer; live publishers must replace an existing pointer by version match",
       "conditions": {
         "create": [
           "if-absent"
@@ -3118,7 +3118,6 @@
         {
           "component": "api",
           "operations": [
-            "create",
             "overwrite"
           ],
           "when": [
@@ -3135,7 +3134,6 @@
         {
           "component": "flow-dispatcher",
           "operations": [
-            "create",
             "overwrite"
           ],
           "when": [
@@ -3152,7 +3150,6 @@
         {
           "component": "flow-sweeper",
           "operations": [
-            "create",
             "overwrite"
           ],
           "when": [
@@ -3169,7 +3166,6 @@
         {
           "component": "flow-automation-reconciler",
           "operations": [
-            "create",
             "overwrite"
           ],
           "when": [
@@ -3180,7 +3176,6 @@
           "component": "flow-timer-ingest",
           "operations": [
             "read",
-            "create",
             "overwrite"
           ],
           "when": [
@@ -3206,11 +3201,57 @@
           ]
         },
         {
+          "file": "crates/arco-flow/src/orchestration/compactor/bootstrap.rs",
+          "item": "fn provision_workspace",
+          "shows": [
+            "create"
+          ]
+        },
+        {
           "file": "crates/arco-core/src/publish.rs",
           "item": "fn publish_snapshot_pointer_transaction",
           "shows": [
-            "create",
             "overwrite"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "orchestration-bootstrap-reservation",
+      "root": "workspace",
+      "prefix": "state/orchestration/bootstrap-reservation.v1",
+      "key_template": "state/orchestration/bootstrap-reservation.v1",
+      "description": "permanent create-only allocation record for operator provisioning and exact restore",
+      "conditions": {
+        "create": [
+          "if-absent"
+        ],
+        "overwrite": []
+      },
+      "access": [
+        {
+          "component": "flow-compactor",
+          "operations": [
+            "create"
+          ],
+          "when": []
+        }
+      ],
+      "unreached_writer": null,
+      "shared_prefix_group": null,
+      "code": [
+        {
+          "file": "crates/arco-flow/src/orchestration/compactor/bootstrap.rs",
+          "item": "const RESERVATION",
+          "shows": [
+            "key"
+          ]
+        },
+        {
+          "file": "crates/arco-flow/src/orchestration/compactor/bootstrap.rs",
+          "item": "fn reserve",
+          "shows": [
+            "create"
           ]
         }
       ]

@@ -259,6 +259,8 @@ def provision_with_native_api(root, binary, seeder, env, bucket, prefix):
 
 def exercise(root, binary, seeder, aws, env, bucket, placed=False, prefix="", native_provision=False, worker=None):
     hosted = bool(prefix)
+    if not hosted:
+        pilot.provision_private_minio(binary, env, bucket)
     if hosted:
         env = {**env, "ARCO_MANAGED_DELTA_ROOT": f"s3://{bucket}/{prefix}/analytical",
                "ARCO_NATIVE_DELTA_QUALIFICATION_PREFIX": prefix}

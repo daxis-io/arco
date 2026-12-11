@@ -349,7 +349,19 @@ def verify_s3(root, aws, env, bucket, prefix, hosted, scenario):
     return {"scope": prefix + "/", "lock": lock_id, "pointer": pointer_id, "manifest": manifest_id}
 
 
+def provision_private_minio(binary, env, bucket, prefix=""):
+    # Called only for a fresh bucket in the MinIO process owned by the harness.
+    command = [str(binary.with_name("arco_flow_compactor")), "provision-workspace"]
+    if prefix:
+        command.append(prefix)
+    subprocess.run(command, env={**env, "ARCO_TENANT_ID": TENANT,
+                   "ARCO_WORKSPACE_ID": WORKSPACE, "ARCO_STORAGE_BUCKET": f"s3://{bucket}"},
+                   check=True, timeout=20)
+
+
 def qualify(binary, root, aws, env, bucket, prefix, hosted):
+    if not hosted:
+        provision_private_minio(binary, env, bucket, prefix)
     with socket.socket() as http, socket.socket() as grpc:
         http.bind(("127.0.0.1", 0))
         grpc.bind(("127.0.0.1", 0))

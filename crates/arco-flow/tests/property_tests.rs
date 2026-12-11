@@ -177,6 +177,9 @@ async fn compact_state_for_path_order(path_order: &[usize]) -> FoldState {
     let events = orchestration_invariant_events();
     let backend = Arc::new(MemoryBackend::new());
     let storage = ScopedStorage::new(backend, "tenant", "workspace").expect("scoped storage");
+    MicroCompactor::provision_workspace(&storage)
+        .await
+        .expect("new fixture workspace");
 
     let mut paths = Vec::with_capacity(events.len());
     for event in &events {
@@ -213,6 +216,9 @@ async fn crash_replay_state(split_index: usize) -> FoldState {
     let events = orchestration_invariant_events();
     let backend = Arc::new(MemoryBackend::new());
     let storage = ScopedStorage::new(backend, "tenant", "workspace").expect("scoped storage");
+    MicroCompactor::provision_workspace(&storage)
+        .await
+        .expect("new fixture workspace");
 
     let mut paths = Vec::with_capacity(events.len());
     for event in &events {

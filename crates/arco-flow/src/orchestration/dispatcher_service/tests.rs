@@ -70,6 +70,7 @@ impl HttpTaskEnqueuer for DispatchQueue {
 async fn seed_dispatches(task_count: usize) -> ScopedStorage {
     let storage =
         ScopedStorage::new(Arc::new(MemoryBackend::new()), "tenant", "workspace").unwrap();
+    MicroCompactor::provision_workspace(&storage).await.unwrap();
     let event = |data| OrchestrationEvent::new("tenant", "workspace", data);
     let mut events = vec![event(OrchestrationEventData::RunTriggered {
         run_id: "run".into(),

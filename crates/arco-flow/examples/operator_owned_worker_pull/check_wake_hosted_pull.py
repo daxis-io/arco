@@ -1,4 +1,4 @@
-"""Regression checks for wake_hosted_pull.py. Loopback fake servers and a fake clock only.
+"""Regression checks for wake_hosted_pull.py. Loopback fake servers, a fake clock, real curl.
 
 Run with: python3 -B crates/arco-flow/examples/operator_owned_worker_pull/check_wake_hosted_pull.py
 """
@@ -7,17 +7,22 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import contextlib
 import io
 import json
+import os
 from pathlib import Path
 import signal
+import stat
 import sys
 import tempfile
 import threading
 import time
+from unittest import mock
 import unittest
 
 sys.dont_write_bytecode = True
 from wake_hosted_pull import (
-    ENV_NAME, REPLY_KEYS, bearer_from_env, build_parser, main, origin_url, run,
+    ATTEMPT_SECONDS, ENV_NAME, REPLY_KEYS, TRANSFER_SECONDS, ReceiptError,
+    bearer_from_env, build_parser, curl_version_ok, curl_wake, main, origin_url, run,
+    verify_receipt,
 )
 
 TOKEN = "wake-test-control-token-0000000000000000"
@@ -38,8 +43,8 @@ def resp(body=b"", status=200, headers=None, delay=0.0):
             "delay": delay}
 
 
-def raw(data, delay=0.0):
-    return {"kind": "raw", "bytes": data, "delay": delay}
+def raw(data):
+    return {"kind": "raw", "bytes": data}
 
 
 def trickle(body, gap):
@@ -70,7 +75,6 @@ class Handler(BaseHTTPRequestHandler):
                 self.end_headers()
                 self.wfile.write(action["body"])
             elif action["kind"] == "raw":
-                time.sleep(action["delay"])
                 self.wfile.write(action["bytes"])
             elif action["kind"] == "trickle":
                 self.send_response(200)
@@ -82,11 +86,11 @@ class Handler(BaseHTTPRequestHandler):
                     time.sleep(action["gap"])
             self.wfile.flush()
         except OSError:
-            pass  # the driver may already have timed out and closed the socket
+            pass  # the driver may already have cut the connection
 
 
 class Fake:
-    """A loopback server that replays one action per request, repeating the last."""
+    """A loopback server that replays one action per request, repeating the last one."""
 
     def __init__(self, actions):
         self.actions = list(actions)
@@ -109,105 +113,135 @@ class Fake:
         self.server.server_close()
 
 
-def real_run(actions, duration=1.0, interval=0.25, timeout=0.2, token=TOKEN):
+def read_rows(path):
+    return [json.loads(line) for line in path.read_text().splitlines()]
+
+
+def real_run(actions, duration=ATTEMPT_SECONDS, token=TOKEN, sync=None):
     """Run against a real loopback server with the real clock and real curl."""
     with tempfile.TemporaryDirectory() as root, Fake(actions) as fake:
         receipt = Path(root) / "receipt.jsonl"
         started = time.monotonic()
-        summary = run(fake.url, token, receipt, duration, interval, timeout)
+        summary = run(fake.url, token, receipt, duration, sync=sync)
         elapsed = time.monotonic() - started
-        text = receipt.read_text()
-    rows = [json.loads(line) for line in text.splitlines()]
+        text = receipt.read_text() if receipt.exists() else ""
+        rows = read_rows(receipt) if text else []
     return summary, fake.seen, rows, text, elapsed
 
 
 class FakeClock:
     def __init__(self):
         self.now = 0.0
-        self.sleeps = []
 
     def __call__(self):
         return self.now
 
-    def sleep(self, seconds):
-        self.sleeps.append(seconds)
-        self.now += seconds
+    def sleeper(self, overshoot):
+        def sleep(seconds):
+            self.now += seconds + overshoot
+        return sleep
 
 
-def fake_run(duration, interval, timeout, cost=0.0, sync_extra=(), fail_on=None):
-    """Run with a deterministic clock. Attempts cost `cost` seconds; each receipt sync adds
-    the next value in sync_extra. fail_on raises from the Nth attempt."""
+def fake_run(duration, interval=8.0, cost=0.0, sync_extra=(), overshoot=0.0, fail_on=None,
+              sync_fail_on=None):
+    """Deterministic run. Attempts cost `cost` seconds. Each receipt sync adds the next value
+    in sync_extra. fail_on raises from that attempt number, and sync_fail_on raises from
+    that sync call number."""
     clock = FakeClock()
     starts, calls = [], []
     extras = iter(sync_extra)
+    syncs = []
 
     def attempt(url, token, max_time):
-        starts.append(clock.now)
+        starts.append(round(clock.now, 6))
         calls.append(max_time)
+        if clock.now + TRANSFER_SECONDS > duration + 1e-9:
+            raise AssertionError("attempt started without run budget")
         if fail_on is not None and len(calls) == fail_on:
             raise RuntimeError("injected failure")
-        if clock.now + max_time > start + duration + 1e-9:
-            raise AssertionError("attempt started without run budget")
         clock.now += cost
         return 200, ok_body()
 
     def sync(_fd):
+        syncs.append(1)
+        if sync_fail_on is not None and len(syncs) == sync_fail_on:
+            raise OSError("injected fsync failure")
         clock.now += next(extras, 0.0)
 
     with tempfile.TemporaryDirectory() as root:
         receipt = Path(root) / "receipt.jsonl"
-        start = clock.now
-        error = None
-        summary = None
+        summary, error = None, None
         try:
             summary = run("http://127.0.0.1:9/worker-pull/run", TOKEN, receipt, duration,
-                          interval, timeout, clock=clock, sleep=clock.sleep,
+                          interval=interval, clock=clock, sleep=clock.sleeper(overshoot),
                           attempt=attempt, sync=sync)
-        except RuntimeError as exc:
+        except (RuntimeError, OSError) as exc:
             error = exc
-        text = receipt.read_text()
-    rows = [json.loads(line) for line in text.splitlines()]
-    return summary, starts, calls, rows, error
+        rows = read_rows(receipt)
+    return summary, starts, rows, error
 
 
 class WakeDriverTests(unittest.TestCase):
-    def test_success_sends_fixed_ticks_with_bearer_and_exact_receipt(self):
-        summary, seen, rows, text, _ = real_run([resp(ok_body())], duration=1.0,
-                                                 interval=0.25, timeout=0.2)
-        self.assertEqual(len(seen), 4)
-        for request in seen:
-            self.assertEqual(request["path"], "/worker-pull/run")
-            self.assertEqual(request["auth"], "Bearer " + TOKEN)
-        self.assertTrue(summary["completed"])
-        self.assertEqual((summary["ticks"], summary["ok"], summary["advanced"]), (4, 4, 4))
-        self.assertEqual(rows[-1], {"event": "finished", "ticks": 4})
-        for row in rows[:-1]:
-            self.assertEqual(set(row), {"event", "tick", "outcome", "httpStatus", "elapsedMs"}
-                             | REPLY_KEYS)
+    def test_success_one_slot_and_a_verified_receipt(self):
+        summary, seen, rows, text, _ = real_run([resp(ok_body())])
+        self.assertEqual(len(seen), 1)
+        self.assertEqual(seen[0]["path"], "/worker-pull/run")
+        self.assertEqual(seen[0]["auth"], "Bearer " + TOKEN)
+        self.assertEqual(summary, {"completed": True, "reason": None, "accepted": 1})
+        self.assertEqual(rows[-1], {"event": "finished", "accepted": 1,
+                                    "endedBy": "planned_end"})
+        self.assertEqual(set(rows[0]), {"event", "tick", "outcome", "httpStatus",
+                                        "startOffsetMs", "elapsedMs"} | REPLY_KEYS)
         self.assertNotIn(TOKEN, text)
 
-    def test_send_is_refused_when_the_attempt_budget_is_gone(self):
-        # Ticks at 0, 0.25, 0.5 each leave room for a 0.2 s attempt before 0.9 s.
-        # The tick at 0.75 would end at 0.95, so it must not be sent.
-        summary, starts, calls, rows, error = fake_run(0.9, 0.25, 0.2)
-        self.assertIsNone(error)
-        self.assertEqual(starts, [0.0, 0.25, 0.5])
-        self.assertEqual(summary["ticks"], 3)
-        self.assertEqual(rows[-1], {"event": "finished", "ticks": 3})
+    def test_fixed_grid_sends_once_per_slot_with_no_catch_up(self):
+        summary, starts, rows, _ = fake_run(20.0, cost=0.1)
+        self.assertEqual(starts, [0.0, 8.0, 16.0])
+        self.assertEqual([row["startOffsetMs"] for row in rows[:-1]], [0.0, 8000.0, 16000.0])
+        self.assertEqual(rows[-1], {"event": "finished", "accepted": 3, "endedBy": "planned_end"})
 
-    def test_trickled_body_is_cut_off_by_the_total_budget(self):
-        summary, seen, rows, _text, elapsed = real_run(
-            [trickle(ok_body(), gap=0.3)], duration=1.0, interval=0.5, timeout=0.5)
-        self.assertEqual(summary["reason"], "transport_ambiguous")
-        self.assertEqual(len(seen), 1)
-        self.assertLess(elapsed, 1.5)  # bounded by timeout, not by the trickle length
+    def test_planned_end_stops_sending_before_a_slot_cannot_finish(self):
+        # The slot at 16 s would need its 4 s backstop to end at 20 s, which is past 19.9 s.
+        summary, starts, rows, _ = fake_run(19.9, cost=0.1)
+        self.assertEqual(starts, [0.0, 8.0])
+        self.assertEqual(rows[-1]["endedBy"], "planned_end")
 
-    def test_slow_headers_are_cut_off_by_the_total_budget(self):
+    def test_a_send_starting_half_a_second_late_is_allowed_and_then_the_grid_resumes(self):
+        # Tick 0 costs 8.4 s in receipt sync, so tick 1 starts at 8.5 s, exactly 0.5 s late.
+        _summary, starts, rows, _ = fake_run(20.0, cost=0.1, sync_extra=[8.4])
+        self.assertEqual(starts, [0.0, 8.5, 16.0])
+        self.assertEqual(rows[-1]["accepted"], 3)
+
+    def test_a_send_more_than_half_a_second_late_fails_the_run(self):
+        summary, starts, rows, _ = fake_run(20.0, cost=0.1, sync_extra=[8.5])
+        self.assertIsNone(_)
+        self.assertEqual(summary["reason"], "missed_slot")
+        self.assertEqual(starts, [0.0])
+        self.assertEqual(rows[-1], {"event": "stopped", "tick": 1, "reason": "missed_slot"})
+
+    def test_sleep_overshoot_within_lateness_still_sends_and_beyond_it_is_missed_slot(self):
+        # Slot 1 is planned (8 + 4 <= 12.2). A 0.4 s overshoot is within lateness and sends.
+        _s, starts, rows, _ = fake_run(12.2, cost=0.1, overshoot=0.4)
+        self.assertEqual(starts, [0.0, 8.4])
+        self.assertEqual(rows[-1]["endedBy"], "planned_end")
+        # A 0.6 s overshoot is one tick later than the lateness limit, so it fails.
+        summary, starts, rows, _ = fake_run(12.2, cost=0.1, overshoot=0.6)
+        self.assertEqual(summary["reason"], "missed_slot")
+        self.assertEqual(starts, [0.0])
+        self.assertNotIn("finished", [row["event"] for row in rows])
+
+    def test_trickled_body_is_cut_off_by_the_transfer_budget(self):
         summary, seen, _rows, _text, elapsed = real_run(
-            [resp(ok_body(), delay=2.0)], duration=1.0, interval=0.5, timeout=0.5)
+            [trickle(ok_body(), gap=0.3)])
         self.assertEqual(summary["reason"], "transport_ambiguous")
         self.assertEqual(len(seen), 1)
-        self.assertLess(elapsed, 1.5)
+        self.assertLess(elapsed, ATTEMPT_SECONDS + 0.5)
+
+    def test_slow_headers_are_cut_off_by_the_transfer_budget(self):
+        summary, seen, _rows, _text, elapsed = real_run([resp(ok_body(), delay=5.0)])
+        self.assertEqual(summary["reason"], "transport_ambiguous")
+        self.assertEqual(len(seen), 1)
+        self.assertLess(elapsed, ATTEMPT_SECONDS + 0.5)
 
     def test_premature_eof_is_ambiguous_even_when_the_bytes_are_valid_json(self):
         body = ok_body()
@@ -224,15 +258,12 @@ class WakeDriverTests(unittest.TestCase):
         }
         for label, action in cases.items():
             with self.subTest(label):
-                summary, seen, _rows, _text, _elapsed = real_run([action], duration=2.0,
-                                                                 interval=1.0, timeout=1.0)
+                summary, seen, _rows, _text, _elapsed = real_run([action])
                 self.assertEqual(summary["reason"], "transport_ambiguous")
                 self.assertEqual(len(seen), 1)
 
     def test_bare_503_is_never_retried(self):
-        summary, seen, rows, _text, _elapsed = real_run(
-            [resp(b"", status=503), resp(ok_body()), resp(ok_body())],
-            duration=2.0, interval=0.5, timeout=0.2)
+        summary, seen, rows, _text, _elapsed = real_run([resp(b"", status=503)])
         self.assertEqual(summary["reason"], "unexpected_status")
         self.assertEqual(len(seen), 1)
         self.assertEqual(rows[-1], {"event": "stopped", "tick": 0,
@@ -242,9 +273,8 @@ class WakeDriverTests(unittest.TestCase):
         for status in (300, 301, 302, 303, 305, 307, 308):
             with self.subTest(status=status), Fake([resp(ok_body())]) as target:
                 with Fake([resp(b"", status=status, headers={"Location": target.url})]) as origin:
-                    summary, seen, rows, text, _elapsed = real_run_against(origin, 1.0, 0.25, 0.2)
+                    summary, seen, _rows, text, _elapsed = real_run_against(origin)
                 self.assertEqual(summary["reason"], "unexpected_status")
-                self.assertEqual(summary["ticks"], 1)
                 self.assertEqual(len(seen), 1)
                 self.assertEqual(target.seen, [])
                 self.assertNotIn(target.url, text)
@@ -254,12 +284,19 @@ class WakeDriverTests(unittest.TestCase):
         for status in (201, 204, 401, 409, 500, 503):
             with self.subTest(status=status):
                 summary, seen, _rows, text, _elapsed = real_run(
-                    [resp(b"leaked-secret-body", status=status)], duration=1.0,
-                    interval=0.25, timeout=0.2)
+                    [resp(b"leaked-secret-body", status=status)])
                 self.assertEqual(summary["reason"], "unexpected_status")
                 self.assertEqual(len(seen), 1)
                 self.assertNotIn("leaked-secret-body", text)
                 self.assertNotIn(TOKEN, text)
+
+    def test_curl_globbing_cannot_turn_one_config_into_several_posts(self):
+        with Fake([resp(ok_body())]) as fake:
+            base = fake.url.removesuffix("/worker-pull/run") + "/worker-pull/run/"
+            status, body = curl_wake(base + "{a,b}[1-3]", TOKEN, 3.5)
+        self.assertEqual((status, len(fake.seen)), (200, 1))
+        self.assertEqual(fake.seen[0]["path"], "/worker-pull/run/{a,b}[1-3]")
+        self.assertIn(b"observedRevision", body)
 
     def test_malformed_200_replies_stop_after_one_request(self):
         deep = b"[" * 5000 + b"]" * 5000
@@ -268,11 +305,14 @@ class WakeDriverTests(unittest.TestCase):
             "absent nextDeadline": json.dumps({"observedRevision": REVISION, "advanced": 0,
                                                "immediateWork": False}).encode(),
             "naive deadline": ok_body(nextDeadline="2026-12-11T00:00:15"),
-            "offset-less fraction": ok_body(nextDeadline="2026-12-11T00:00:15.12Z"),
+            "two-digit fraction": ok_body(nextDeadline="2026-12-11T00:00:15.12Z"),
             "boolean advanced": ok_body(advanced=True),
             "float advanced": ok_body(advanced=1.0),
             "negative advanced": ok_body(advanced=-1),
-            "bad revision": ok_body(observedRevision="not-a-ulid"),
+            "advanced above u64": ok_body(advanced=2 ** 64),
+            "revision top digit 8": ok_body(observedRevision="8" + REVISION[1:]),
+            "revision top digit 9": ok_body(observedRevision="9" + REVISION[1:]),
+            "bad revision alphabet": ok_body(observedRevision="not-a-ulid"),
             "duplicate key": b'{"observedRevision":"%s","advanced":0,"advanced":1,'
                              b'"immediateWork":false,"nextDeadline":null}' % REVISION.encode(),
             "NaN constant": b'{"observedRevision":"%s","advanced":NaN,"immediateWork":false,'
@@ -286,76 +326,116 @@ class WakeDriverTests(unittest.TestCase):
         }
         for label, body in cases.items():
             with self.subTest(label):
-                summary, seen, _rows, _text, _elapsed = real_run([resp(body)], duration=1.0,
-                                                                 interval=0.25, timeout=0.2)
+                summary, seen, _rows, _text, _elapsed = real_run([resp(body)])
                 self.assertEqual(summary["reason"], "malformed_response")
                 self.assertEqual(len(seen), 1)
+
+    def test_u64_and_ulid_edges_are_accepted(self):
+        body = ok_body(advanced=2 ** 64 - 1, observedRevision="7" + REVISION[1:])
+        summary, seen, rows, _text, _elapsed = real_run([resp(body)])
+        self.assertTrue(summary["completed"])
+        self.assertEqual(rows[0]["advanced"], 2 ** 64 - 1)
 
     def test_reflected_bearer_is_refused_even_when_escaped_or_ulid_shaped(self):
         escaped = "".join("\\u%04x" % ord(c) for c in ULID_TOKEN)
         cases = {
-            "raw ULID-shaped token as observedRevision":
-                ok_body(observedRevision=ULID_TOKEN),
+            "raw ULID-shaped token as observedRevision": ok_body(observedRevision=ULID_TOKEN),
             "escaped token inside observedRevision":
                 b'{"observedRevision":"' + escaped.encode() + b'","advanced":0,'
                 b'"immediateWork":false,"nextDeadline":null}',
         }
         for label, body in cases.items():
             with self.subTest(label):
-                summary, seen, _rows, text, _elapsed = real_run(
-                    [resp(body)], duration=1.0, interval=0.25, timeout=0.2, token=ULID_TOKEN)
+                summary, seen, _rows, text, _elapsed = real_run([resp(body)], token=ULID_TOKEN)
                 self.assertEqual(summary["reason"], "bearer_reflected")
                 self.assertEqual(len(seen), 1)
                 self.assertNotIn(ULID_TOKEN, text)
 
-    def test_receipt_gap_that_misses_the_next_slot_fails_without_a_second_request(self):
-        # The first receipt sync costs 2.5 s, so the next slot at 1.0 s is missed by 1.6 s.
-        summary, starts, calls, rows, error = fake_run(
-            10.0, 1.0, 0.5, cost=0.1, sync_extra=[2.5])
-        self.assertIsNone(error)
-        self.assertEqual(summary["reason"], "missed_slot")
-        self.assertEqual(starts, [0.0])
-        self.assertEqual([row["event"] for row in rows], ["wake", "stopped"])
-        self.assertEqual(rows[-1], {"event": "stopped", "tick": 1, "reason": "missed_slot"})
-
-    def test_lateness_at_the_tolerance_is_sent_and_then_cadence_resumes_on_grid(self):
-        # Receipt sync for tick 0 costs 1.9 s, so tick 1 starts exactly at tolerance (2.0 s).
-        # Its slot is 1.0 s, so the tolerance is one second. Later slots return to the grid.
-        summary, starts, _calls, rows, error = fake_run(
-            3.5, 1.0, 0.5, cost=0.1, sync_extra=[1.9])
-        self.assertIsNone(error)
-        self.assertTrue(summary["completed"])
-        self.assertEqual(starts, [0.0, 2.0, 2.1, 3.0])
-
     def test_unexpected_failure_never_leaves_a_finished_receipt(self):
-        summary, starts, calls, rows, error = fake_run(
-            3.0, 1.0, 0.5, cost=0.1, fail_on=2)
+        summary, starts, rows, error = fake_run(20.0, cost=0.1, fail_on=2)
         self.assertIsInstance(error, RuntimeError)
-        self.assertEqual(len(calls), 2)
+        self.assertEqual(len(starts), 2)
         self.assertNotIn("finished", [row["event"] for row in rows])
-        self.assertEqual(rows[-1], {"event": "stopped", "tick": 1,
-                                    "reason": "unexpected_error"})
+        self.assertEqual(rows[-1], {"event": "stopped", "tick": 1, "reason": "unexpected_error"})
 
-    def test_boundaries_reject_out_of_range_cadence_runtime_and_endpoint(self):
+    def test_final_sync_failure_cannot_leave_a_success_marker(self):
+        # One slot. Sync call 1 is the wake row, 2 is the finished row, 3 is the stop row.
+        summary, starts, rows, error = fake_run(ATTEMPT_SECONDS, cost=0.1, sync_fail_on=2)
+        self.assertIsInstance(error, OSError)
+        self.assertEqual(starts, [0.0])
+        self.assertEqual([row["event"] for row in rows], ["wake", "finished", "stopped"])
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / "receipt.jsonl"
+            path.write_text("".join(json.dumps(row) + "\n" for row in rows))
+            with self.assertRaises(ReceiptError):
+                verify_receipt(path)
+
+    def test_verifier_rejects_zero_accepted_and_mismatched_or_unfinished_receipts(self):
+        wake = {"event": "wake", "tick": 0, "outcome": "ok", "httpStatus": 200}
+        finished = {"event": "finished", "accepted": 1, "endedBy": "planned_end"}
+        cases = {
+            "zero accepted": [{"event": "finished", "accepted": 0, "endedBy": "planned_end"}],
+            "count mismatch": [wake, {**finished, "accepted": 2}],
+            "no terminal row": [wake],
+            "stop before finish": [wake, {"event": "stopped", "reason": "x"}, finished],
+            "not a planned end": [wake, {**finished, "endedBy": "other"}],
+        }
+        for label, rows in cases.items():
+            with self.subTest(label), tempfile.TemporaryDirectory() as root:
+                path = Path(root) / "receipt.jsonl"
+                path.write_text("".join(json.dumps(row) + "\n" for row in rows))
+                with self.assertRaises(ReceiptError):
+                    verify_receipt(path)
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / "receipt.jsonl"
+            path.write_text(json.dumps(wake) + "\n" + json.dumps(finished) + "\n")
+            verify_receipt(path)
+
+    def test_curl_version_gate_accepts_8_4_0_and_refuses_older_or_unknown(self):
+        self.assertTrue(curl_version_ok("curl 8.4.0 (x86_64) libcurl/8.4.0"))
+        self.assertTrue(curl_version_ok("curl 8.7.1 (x86_64-apple-darwin25.0)"))
+        self.assertFalse(curl_version_ok("curl 8.3.9 (x86_64)"))
+        self.assertFalse(curl_version_ok("curl 7.88.1 (x86_64)"))
+        self.assertFalse(curl_version_ok("not curl"))
+
+    def test_old_curl_is_refused_before_any_receipt_or_request(self):
+        with tempfile.TemporaryDirectory() as bindir, tempfile.TemporaryDirectory() as root:
+            log = Path(root) / "invocations.log"
+            script = Path(bindir) / "curl"
+            script.write_text(
+                "#!/bin/sh\n"
+                'if [ "$1" = "-q" ] && [ "$2" = "--version" ]; then\n'
+                "  echo 'curl 8.3.9 (fake)'; exit 0\n"
+                "fi\n"
+                f'echo "$@" >> "{log}"; exit 0\n')
+            script.chmod(script.stat().st_mode | stat.S_IXUSR)
+            receipt = Path(root) / "receipt.jsonl"
+            with mock.patch.dict(os.environ, {"PATH": bindir}):
+                with contextlib.redirect_stderr(io.StringIO()) as err:
+                    code = main(["--endpoint", "http://127.0.0.1:9", "--receipt", str(receipt),
+                                 "--duration-seconds", "5"], environ={ENV_NAME: TOKEN})
+            self.assertEqual(code, 2)
+            self.assertIn("8.4.0", err.getvalue())
+            self.assertFalse(receipt.exists())
+            self.assertFalse(log.exists())
+
+    def test_boundaries_reject_ambiguous_hosts_and_out_of_range_runtime(self):
         parser = build_parser()
         base = ["--receipt", "r.jsonl", "--endpoint", "https://example.test"]
         quiet = io.StringIO()
-        for bad in (["--duration-seconds", "0"], ["--duration-seconds", "1801"],
-                    ["--duration-seconds", "5", "--interval-seconds", "0"],
-                    ["--duration-seconds", "5", "--interval-seconds", "11"],
-                    ["--duration-seconds", "5", "--timeout-seconds", "0"]):
-            with self.subTest(bad=bad), self.assertRaises(SystemExit), \
+        for duration in ("3", "1801"):  # range is enforced by main, not by argparse types
+            with self.subTest(duration=duration), self.assertRaises(SystemExit), \
                     contextlib.redirect_stderr(quiet):
-                parser.parse_args(base + bad)
+                main(base + ["--duration-seconds", duration], environ={ENV_NAME: TOKEN})
         with self.assertRaises(SystemExit), contextlib.redirect_stderr(quiet):
-            main(base + ["--duration-seconds", "5", "--interval-seconds", "8",
-                         "--timeout-seconds", "9"], environ={ENV_NAME: TOKEN})
+            parser.parse_args(base + ["--duration-seconds", "5", "--interval-seconds", "8"])
         with self.assertRaises(SystemExit), contextlib.redirect_stderr(quiet):
-            main(base + ["--duration-seconds", "2", "--interval-seconds", "8",
-                         "--timeout-seconds", "5"], environ={ENV_NAME: TOKEN})
+            main(base + ["--duration-seconds", "3"], environ={ENV_NAME: TOKEN})
         for endpoint in ("http://example.test", "https://user:pw@example.test",
                          "https://example.test/path", "https://example.test?x=1",
-                         'https://example.test"', "ftp://example.test",
+                         "https://example.test{a,b}", "https://ex[1-3].test",
+                         "https://*.example.test", "https://%41.example.test",
+                         'https://example.test"', "https://[::1]:8080", "ftp://example.test",
                          "https://example.test:notaport"):
             with self.subTest(endpoint=endpoint), self.assertRaises(SystemExit):
                 origin_url(endpoint)
@@ -378,8 +458,8 @@ class WakeDriverTests(unittest.TestCase):
                 receipt = Path(root) / "receipt.jsonl"
                 argv = ["--endpoint", "http://127.0.0.1:%d" % fake.server.server_port,
                         "--receipt", str(receipt), "--duration-seconds", "5"]
-                with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
-                    main(argv, environ={})
+                with contextlib.redirect_stderr(io.StringIO()):
+                    self.assertEqual(main(argv, environ={}), 2)
                 self.assertFalse(receipt.exists())
                 receipt.write_text("previous evidence\n")
                 with contextlib.redirect_stderr(io.StringIO()):
@@ -389,14 +469,43 @@ class WakeDriverTests(unittest.TestCase):
         finally:
             signal.signal(signal.SIGTERM, previous)
 
+    def test_driver_fails_when_the_receipt_cannot_be_persisted_in_main(self):
+        previous = signal.getsignal(signal.SIGTERM)
+        real_fsync = os.fsync
+        calls = []
 
-def real_run_against(fake, duration, interval, timeout):
+        def failing_fsync(fd):
+            calls.append(fd)
+            if len(calls) == 2:  # the finished row
+                raise OSError("injected fsync failure")
+            real_fsync(fd)
+
+        try:
+            with Fake([resp(ok_body())]) as fake, tempfile.TemporaryDirectory() as root:
+                receipt = Path(root) / "receipt.jsonl"
+                argv = ["--endpoint", "http://127.0.0.1:%d" % fake.server.server_port,
+                        "--receipt", str(receipt), "--duration-seconds", "5"]
+                out, err = io.StringIO(), io.StringIO()
+                with mock.patch("wake_hosted_pull.os.fsync", side_effect=failing_fsync), \
+                        contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                    code = main(argv, environ={ENV_NAME: TOKEN})
+                self.assertEqual(code, 1)
+                self.assertNotIn("accepted", out.getvalue())  # no success summary printed
+                self.assertEqual(len(fake.seen), 1)
+                self.assertEqual(read_rows(receipt)[-1]["event"], "stopped")
+                with self.assertRaises(ReceiptError):
+                    verify_receipt(receipt)
+        finally:
+            signal.signal(signal.SIGTERM, previous)
+
+
+def real_run_against(fake, duration=ATTEMPT_SECONDS):
     """Like real_run, but against a server the caller already owns."""
     with tempfile.TemporaryDirectory() as root:
         receipt = Path(root) / "receipt.jsonl"
-        summary = run(fake.url, TOKEN, receipt, duration, interval, timeout)
+        summary = run(fake.url, TOKEN, receipt, duration)
         text = receipt.read_text()
-    rows = [json.loads(line) for line in text.splitlines()]
+        rows = read_rows(receipt)
     return summary, fake.seen, rows, text, 0.0
 
 

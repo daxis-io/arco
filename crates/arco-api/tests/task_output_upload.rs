@@ -487,41 +487,6 @@ async fn completion_receipt_replays_after_advance_and_lease_loss_is_structured()
 }
 
 #[tokio::test]
-async fn heartbeat_rejects_conflicting_body_for_current_token_without_writing() -> Result<()> {
-    let harness = Harness::new(Arc::new(MemoryBackend::new()), DEFAULT_CAP).await?;
-    let token = harness.token();
-    let before = harness.storage.list("ledger/orchestration/").await?.len();
-    for (attempt, attempt_id, code) in [
-        (harness.attempt, "other-attempt", "attempt_id_mismatch"),
-        (
-            harness.attempt + 1,
-            &*harness.attempt_id,
-            "attempt_mismatch",
-        ),
-        (harness.attempt + 1, "future", "attempt_mismatch"),
-    ] {
-        let (status, response) = harness
-            .callback("heartbeat", &token, attempt, attempt_id)
-            .await?;
-        assert_eq!(status, StatusCode::CONFLICT, "{response}");
-        assert_eq!(response["error"], code);
-        assert!(response.get("reason").is_none(), "{response}");
-        assert!(response.get("state").is_none(), "{response}");
-    }
-    assert_eq!(
-        harness.storage.list("ledger/orchestration/").await?.len(),
-        before
-    );
-
-    let (status, response) = harness
-        .callback("heartbeat", &token, harness.attempt, &harness.attempt_id)
-        .await?;
-    assert_eq!(status, StatusCode::OK, "{response}");
-    assert_eq!(response["acknowledged"], true);
-    Ok(())
-}
-
-#[tokio::test]
 async fn expired_attempt_rejects_completion_and_heartbeat_without_false_success() -> Result<()> {
     let harness = Harness::new(Arc::new(MemoryBackend::new()), DEFAULT_CAP).await?;
     let token = harness.token();
@@ -758,43 +723,86 @@ async fn upload_and_lifecycle_callbacks_enforce_their_attempt_scope() -> Result<
     let current = harness.token();
     let superseded = harness.token_for(&harness.task_id, harness.attempt, "att-superseded");
 
-    // Each callback body disagrees with its signed bearer identity. Uploads
-    // retain the current-row token validation used by the data routes.
+    // Uploads validate against the current row. Heartbeat can authenticate
+    // a stale attempt reporting its own identity, but none of these bodies
+    // matches the identity signed in its bearer.
+    let before = harness.storage.list("ledger/orchestration/").await?.len();
     let cases = [
         (
             "token scoped to a superseded attempt",
-            &superseded,
+            superseded.as_str(),
             harness.attempt,
-            harness.attempt_id.clone(),
+            harness.attempt_id.as_str(),
             StatusCode::UNAUTHORIZED,
+            Some("invalid_token"),
         ),
         (
-            "stale attempt number",
-            &current,
+            "conflicting attempt number",
+            current.as_str(),
             harness.attempt + 1,
-            harness.attempt_id.clone(),
+            harness.attempt_id.as_str(),
             StatusCode::CONFLICT,
+            Some("attempt_mismatch"),
         ),
         (
-            "stale attempt id",
-            &current,
+            "conflicting attempt id",
+            current.as_str(),
             harness.attempt,
-            "att-superseded".to_string(),
+            "att-superseded",
             StatusCode::CONFLICT,
+            Some("attempt_id_mismatch"),
+        ),
+        (
+            "conflicting attempt number and id",
+            current.as_str(),
+            harness.attempt + 1,
+            "future",
+            StatusCode::CONFLICT,
+            Some("attempt_mismatch"),
+        ),
+        (
+            "invalid bearer",
+            "not-a-task-token",
+            harness.attempt,
+            harness.attempt_id.as_str(),
+            StatusCode::UNAUTHORIZED,
+            None,
         ),
     ];
-    for (name, token, attempt, attempt_id, expected) in cases {
+    for (name, token, attempt, attempt_id, expected, heartbeat_error) in cases {
         let (upload, body) = harness
-            .upload(token, attempt, &attempt_id, parquet_bytes(&[1]))
+            .upload(token, attempt, attempt_id, parquet_bytes(&[1]))
             .await?;
-        let (heartbeat, _) = harness
-            .callback("heartbeat", token, attempt, &attempt_id)
+        let (heartbeat, response) = harness
+            .callback("heartbeat", token, attempt, attempt_id)
             .await?;
         assert_eq!(upload, expected, "{name}: {body}");
-        assert_eq!(heartbeat, StatusCode::UNAUTHORIZED, "{name}");
+        assert_eq!(heartbeat, expected, "{name}: {response}");
+        if let Some(error) = heartbeat_error {
+            assert_eq!(response["error"], error, "{name}: {response}");
+        }
+        assert!(response.get("reason").is_none(), "{name}: {response}");
+        assert!(response.get("state").is_none(), "{name}: {response}");
     }
     assert!(harness.stored_output().await?.is_none());
+    assert_eq!(
+        harness.storage.list("ledger/orchestration/").await?.len(),
+        before
+    );
 
+    let (status, response) = harness
+        .callback("heartbeat", &current, harness.attempt, &harness.attempt_id)
+        .await?;
+    assert_eq!(status, StatusCode::OK, "{response}");
+    assert_eq!(response["acknowledged"], true);
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn upload_rejects_missing_attempt_and_terminal_task() -> Result<()> {
+    let harness = Harness::new(Arc::new(MemoryBackend::new()), DEFAULT_CAP).await?;
+    let current = harness.token();
     let (status, missing) = harness
         .upload_with(Some(&current), "", Body::from(parquet_bytes(&[1])))
         .await?;

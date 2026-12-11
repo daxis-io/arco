@@ -283,6 +283,9 @@ impl Harness {
             storage: ScopedStorage::new(shared, TENANT, WORKSPACE).expect("scope"),
             queue: Arc::new(Queue::default()),
         };
+        MicroCompactor::provision_workspace(&h.storage)
+            .await
+            .unwrap();
         let manifest = json!({
             "manifestVersion": "1.0",
             "codeVersionId": "gate-v1",

@@ -174,10 +174,12 @@ struct ParquetTaskStateLookup {
 impl ParquetTaskStateLookup {
     async fn load(storage: ScopedStorage, run_id_scope: Option<String>) -> Result<Self, ApiError> {
         let compactor = MicroCompactor::new(storage.clone());
-        let (manifest, state) = compactor
-            .load_state()
-            .await
-            .map_err(|e| ApiError::internal(format!("failed to load orchestration state: {e}")))?;
+        let (manifest, state) = compactor.load_state().await.map_err(|error| match error {
+            arco_flow::error::Error::MissingManifestPointer { .. } => {
+                ApiError::conflict(error.to_string())
+            }
+            error => ApiError::internal(format!("failed to load orchestration state: {error}")),
+        })?;
         Ok(Self {
             state: Arc::new(state),
             run_id_scope,
@@ -1596,7 +1598,7 @@ fn publication_inspection_from_row(
         (status = 200, description = "Owner-verified publication", body = PublicationInspectionResponse),
         (status = 401, description = "Invalid or missing task token", body = ApiErrorBody),
         (status = 404, description = "Task or verified publication not found", body = ApiErrorBody),
-        (status = 409, description = "Publication remains unverified", body = ApiErrorBody),
+        (status = 409, description = "Publication remains unverified or orchestration manifest pointer is missing", body = ApiErrorBody),
     ),
     tag = "Worker Callbacks",
     security(("taskAuth" = []))

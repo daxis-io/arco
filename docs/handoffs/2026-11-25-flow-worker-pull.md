@@ -63,7 +63,7 @@ python3 crates/arco-flow/examples/operator_owned_worker_pull/qualify.py \
 
 The supervisor invokes the pull router in a fresh process for each request. Each invocation reopens the same local disk fixture. The driver exercises backlog progress across multiple bounded calls, admission with no wake registration, a later deadline hint that would hide newly ready work, and an earlier hint made stale by a committed heartbeat. The file fixture supports sequential process ownership. Provider operation, live rollout, cross-attempt native writes, and native publication receipts remain outside this qualification.
 
-The native lifecycle proof seeds fixture privileges, creates the root and table through Arco HTTP, commits Delta metadata, and exercises Flow recovery and revocation with the UC API disabled. Use copied AWS-feature `arco-api` and `worker_pull_delta_fixture` executables with local versioned MinIO.
+The native lifecycle proof seeds fixture privileges, creates the root and table through Arco HTTP, commits Delta metadata, and exercises Flow recovery and revocation with the UC API disabled. Use copied AWS-feature `arco-api` and `worker_pull_delta_fixture` executables with local versioned MinIO. Place a matching `arco_flow_compactor` beside the API executable so the harness can provision its fresh bucket.
 
 ```sh
 python3 crates/arco-api/tests/worker_pull_native_delta_recovery_proof.py \
@@ -71,4 +71,4 @@ python3 crates/arco-api/tests/worker_pull_native_delta_recovery_proof.py \
   --api-sha256 <api-sha256> --seeder-sha256 <seeder-sha256> --native-provision
 ```
 
-Add `--worker /path/to/arco_flow_worker --worker-sha256 <worker-sha256>` to run the workload in the packaged worker process. The driver interrupts the API before it returns the publication result, observes the independent wake recover it, and checks the Delta log, worker replay, and the released permit. For the hosted run, use the same options with `--hosted-run <run-id>` and pass the approved Ohio conformance prefix's scoped STS credential document on standard input.
+Add `--worker /path/to/arco_flow_worker --worker-sha256 <worker-sha256>` to run the workload in the packaged worker process. The driver interrupts the API before it returns the publication result, observes the independent wake recover it, and checks the Delta log, worker replay, and the released permit. The hosted native recovery and hosted S3 race drivers still require an empty prefix at preflight. That conflicts with the one-time Flow provisioning step. Keep those qualification runs pending until their owner integrates a trusted scope allocator and updates the preflight. The normal API pilot accepts an externally provisioned scope with the exact configured storage prefix. See the [provisioning runbook](../runbooks/control-plane-repair-and-dark-launch.md#provisioning-a-flow-workspace).

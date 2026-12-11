@@ -50,6 +50,12 @@ const SIDE: &str = "analytics.side";
 const DOWN: &str = "analytics.down";
 const TAIL: &str = "analytics.tail";
 
+async fn fresh_storage() -> ScopedStorage {
+    let storage = ScopedStorage::new(Arc::new(MemoryBackend::new()), TENANT, WORKSPACE).unwrap();
+    MicroCompactor::provision_workspace(&storage).await.unwrap();
+    storage
+}
+
 fn base_time() -> DateTime<Utc> {
     Utc.with_ymd_and_hms(2026, 11, 30, 12, 0, 0).unwrap()
 }
@@ -338,7 +344,7 @@ fn snapshot(state: &FoldState) -> Value {
 
 #[tokio::test]
 async fn old_shape_history_folds_to_the_pre_rule_projection() {
-    let storage = ScopedStorage::new(Arc::new(MemoryBackend::new()), TENANT, WORKSPACE).unwrap();
+    let storage = fresh_storage().await;
     let sha256 = old_shape_plan().persist(&storage, RUN, PLAN).await.unwrap();
     let accepted = load_accepted_run_plan(&storage, RUN, PLAN, &sha256)
         .await
@@ -367,7 +373,7 @@ async fn old_shape_history_folds_to_the_pre_rule_projection() {
 #[tokio::test]
 async fn historical_run_with_the_formerly_valid_label_replays_identically() {
     const CLIENT_LABEL: (&str, &str) = ("arco.dependency_release", "verified-output-v1");
-    let storage = ScopedStorage::new(Arc::new(MemoryBackend::new()), TENANT, WORKSPACE).unwrap();
+    let storage = fresh_storage().await;
     let sha256 = old_shape_plan_with_labels(&[CLIENT_LABEL])
         .persist(&storage, RUN, PLAN)
         .await
@@ -402,7 +408,7 @@ async fn historical_run_with_the_formerly_valid_label_replays_identically() {
 /// before the run event follow the plan's binding.
 #[tokio::test]
 async fn binding_marks_the_run_and_plan_events() {
-    let storage = ScopedStorage::new(Arc::new(MemoryBackend::new()), TENANT, WORKSPACE).unwrap();
+    let storage = fresh_storage().await;
     let plan = old_shape_plan().with_verified_output_release().unwrap();
     assert!(plan.binds_verified_output_release());
     for event in &plan.events {
@@ -433,7 +439,7 @@ async fn binding_marks_the_run_and_plan_events() {
 async fn a_plan_must_bind_both_events_or_neither() {
     use sha2::Digest as _;
     const MISMATCH: &str = "the run and plan events bind different fold capabilities";
-    let storage = ScopedStorage::new(Arc::new(MemoryBackend::new()), TENANT, WORKSPACE).unwrap();
+    let storage = fresh_storage().await;
     let unbind_plan_event = |plan: &mut AcceptedRunPlan| {
         plan.events
             .iter_mut()
@@ -483,7 +489,7 @@ async fn a_plan_must_bind_both_events_or_neither() {
 /// before the barrier do against `MANIFEST_SCHEMA_VERSION_FOLD_CAPABILITIES`.
 #[tokio::test]
 async fn compactor_refuses_unimplemented_fold_capabilities() {
-    let storage = ScopedStorage::new(Arc::new(MemoryBackend::new()), TENANT, WORKSPACE).unwrap();
+    let storage = fresh_storage().await;
     let ledger = LedgerWriter::new(storage.clone());
     let mut future_run = old_shape_plan().events.remove(0);
     future_run
@@ -504,7 +510,7 @@ async fn compactor_refuses_unimplemented_fold_capabilities() {
     assert!(state.runs.is_empty(), "the event must not be folded");
 
     // A manifest that records a capability this build lacks halts compaction.
-    let storage = ScopedStorage::new(Arc::new(MemoryBackend::new()), TENANT, WORKSPACE).unwrap();
+    let storage = fresh_storage().await;
     let ledger = LedgerWriter::new(storage.clone());
     append_events_and_compact(&ledger, None, old_shape_plan().events)
         .await
@@ -539,7 +545,7 @@ async fn compactor_refuses_unimplemented_fold_capabilities() {
 
 #[tokio::test]
 async fn bound_history_releases_dependents_only_after_verification_across_compactions() {
-    let storage = ScopedStorage::new(Arc::new(MemoryBackend::new()), TENANT, WORKSPACE).unwrap();
+    let storage = fresh_storage().await;
     let plan = old_shape_plan().with_verified_output_release().unwrap();
     let sha256 = plan.persist(&storage, RUN, PLAN).await.unwrap();
     let ledger = LedgerWriter::new(storage.clone());
@@ -642,7 +648,7 @@ async fn commit(
 async fn late_claim_with_a_lower_event_id_survives_reload_without_lease_readiness() {
     use arco_flow::orchestration::fold_capabilities::LEASE_EXPIRY_V1;
 
-    let storage = ScopedStorage::new(Arc::new(MemoryBackend::new()), TENANT, WORKSPACE).unwrap();
+    let storage = fresh_storage().await;
     let compactor = MicroCompactor::new(storage.clone()).with_lease_expiry_fold_support(false);
     let ledger = LedgerWriter::new(storage.clone());
     // The writer establishes the barrier before the bound run.
@@ -750,7 +756,7 @@ async fn late_claim_with_a_lower_event_id_survives_reload_without_lease_readines
 /// dependency-release barrier, as a clean ledger rebuild does: one compaction
 /// that folds every event in event-ID order.
 async fn rebuild(events: Vec<OrchestrationEvent>) -> FoldState {
-    let storage = ScopedStorage::new(Arc::new(MemoryBackend::new()), TENANT, WORKSPACE).unwrap();
+    let storage = fresh_storage().await;
     let compactor = MicroCompactor::new(storage.clone()).with_lease_expiry_fold_support(false);
     compactor
         .require_fold_capabilities(&BTreeSet::from([
@@ -806,7 +812,7 @@ async fn barrier_then_bound_ledger_events(storage: &ScopedStorage) -> LedgerRebu
 /// ledger events written after the barrier still applies the new rule.
 #[tokio::test]
 async fn barrier_precedes_bound_events_and_a_capability_aware_rebuild_replays_them() {
-    let storage = ScopedStorage::new(Arc::new(MemoryBackend::new()), TENANT, WORKSPACE).unwrap();
+    let storage = fresh_storage().await;
     let ledger_paths = barrier_then_bound_ledger_events(&storage).await;
     let compactor = MicroCompactor::new(storage.clone());
 
@@ -867,7 +873,7 @@ async fn barrier_precedes_bound_events_and_a_capability_aware_rebuild_replays_th
 /// build does not implement and the same `/rebuild` code path is exercised.
 #[tokio::test]
 async fn rebuild_by_a_compactor_without_the_capability_fails_closed() {
-    let storage = ScopedStorage::new(Arc::new(MemoryBackend::new()), TENANT, WORKSPACE).unwrap();
+    let storage = fresh_storage().await;
     let ledger_paths = barrier_then_bound_ledger_events(&storage).await;
     let pointer: Value = serde_json::from_slice(
         &storage

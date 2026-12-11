@@ -1822,11 +1822,64 @@
       ]
     },
     {
+      "id": "catalog-bootstrap-record",
+      "root": "workspace",
+      "prefix": "manifests/bootstrap.json",
+      "key_template": "manifests/bootstrap.json",
+      "description": "the legacy writer conditionally creates a provisioning record, completes it by version match, and validates initialized state without rewriting the record; validated legacy catalogs register completion with create-if-absent",
+      "conditions": {
+        "create": [
+          "if-absent"
+        ],
+        "overwrite": [
+          "if-match"
+        ]
+      },
+      "access": [
+        {
+          "component": "api",
+          "operations": [
+            "read",
+            "create",
+            "overwrite"
+          ],
+          "when": []
+        }
+      ],
+      "unreached_writer": null,
+      "shared_prefix_group": null,
+      "code": [
+        {
+          "file": "crates/arco-core/src/catalog_paths.rs",
+          "item": "const BOOTSTRAP",
+          "shows": [
+            "key"
+          ]
+        },
+        {
+          "file": "crates/arco-catalog/src/tier1_writer.rs",
+          "item": "fn initialize_inner",
+          "shows": [
+            "read",
+            "create",
+            "overwrite"
+          ]
+        },
+        {
+          "file": "crates/arco-catalog/src/catalog_authority.rs",
+          "item": "fn legacy",
+          "shows": [
+            "caller"
+          ]
+        }
+      ]
+    },
+    {
       "id": "catalog-root-manifest",
       "root": "workspace",
       "prefix": "manifests/root.manifest.json",
       "key_template": "manifests/root.manifest.json",
-      "description": "every legacy catalog write re-publishes the root manifest without a precondition",
+      "description": "provisioning and validated legacy migration publish the root manifest without a precondition under the domain lock; initialized catalogs validate it without rewriting it",
       "conditions": {
         "create": [
           "unconditional"
@@ -1872,7 +1925,7 @@
         },
         {
           "file": "crates/arco-catalog/src/tier1_writer.rs",
-          "item": "fn initialize",
+          "item": "fn bootstrap_manifests",
           "shows": [
             "create",
             "overwrite"
@@ -1995,7 +2048,7 @@
       "root": "workspace",
       "prefix": "manifests/executions.manifest.json",
       "key_template": "manifests/executions.manifest.json",
-      "description": "the legacy writer creates the executions manifest if absent; the executions compactor advances it by version match",
+      "description": "the legacy writer creates the executions manifest during provisioning and validates it when reopening initialized state; the executions compactor advances it by version match",
       "conditions": {
         "create": [
           "if-absent"
@@ -2008,6 +2061,7 @@
         {
           "component": "api",
           "operations": [
+            "read",
             "create"
           ],
           "when": []
@@ -2040,7 +2094,7 @@
         },
         {
           "file": "crates/arco-catalog/src/tier1_writer.rs",
-          "item": "fn initialize",
+          "item": "fn bootstrap_manifests",
           "shows": [
             "create"
           ]

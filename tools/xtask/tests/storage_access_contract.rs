@@ -2202,6 +2202,49 @@ fn manifest_families() -> Vec<Family> {
             note: "the ADR-045 activation check reads the scope's format-capability marker on every catalog read and write path; a marker it cannot read fails closed with FORMAT_MARKER_UNREADABLE and is never treated as absent; the compactor reads it before it publishes a snapshot with owned rows",
         },
         Family {
+            id: "catalog-bootstrap-record",
+            root: Root::Workspace,
+            prefix: CatalogPaths::BOOTSTRAP.into(),
+            key_template: "manifests/bootstrap.json",
+            samples: strings([CatalogPaths::BOOTSTRAP]),
+            access: vec![always(Api, &[Read, Create, Overwrite])],
+            create: CREATE_ONLY,
+            overwrite: COMPARE_AND_SWAP,
+            unreached: None,
+            shared_prefix_group: None,
+            anchors: vec![
+                key(
+                    CATALOG_PATHS,
+                    Item::Const("BOOTSTRAP"),
+                    r#""manifests/bootstrap.json""#,
+                ),
+                does(
+                    Read,
+                    TIER1_WRITER,
+                    Item::Fn("initialize_inner"),
+                    "self.storage.head_raw(CatalogPaths::BOOTSTRAP)",
+                ),
+                does(
+                    Create,
+                    TIER1_WRITER,
+                    Item::Fn("initialize_inner"),
+                    "WritePrecondition::DoesNotExist,",
+                ),
+                does(
+                    Overwrite,
+                    TIER1_WRITER,
+                    Item::Fn("initialize_inner"),
+                    "WritePrecondition::MatchesVersion(meta.version)",
+                ),
+                caller(
+                    CATALOG_AUTHORITY,
+                    Item::Fn("legacy"),
+                    "writer.initialize().await?;",
+                ),
+            ],
+            note: "the legacy writer conditionally creates a provisioning record, completes it by version match, and validates initialized state without rewriting the record; validated legacy catalogs register completion with create-if-absent",
+        },
+        Family {
             id: "catalog-root-manifest",
             root: Root::Workspace,
             prefix: CatalogPaths::ROOT_MANIFEST.into(),
@@ -2225,13 +2268,13 @@ fn manifest_families() -> Vec<Family> {
                 does(
                     Create,
                     TIER1_WRITER,
-                    Item::Fn("initialize"),
+                    Item::Fn("bootstrap_manifests"),
                     "WritePrecondition::None,",
                 ),
                 does(
                     Overwrite,
                     TIER1_WRITER,
-                    Item::Fn("initialize"),
+                    Item::Fn("bootstrap_manifests"),
                     "WritePrecondition::None,",
                 ),
                 does(
@@ -2241,7 +2284,7 @@ fn manifest_families() -> Vec<Family> {
                     ".get_raw(CatalogPaths::ROOT_MANIFEST)",
                 ),
             ],
-            note: "every legacy catalog write re-publishes the root manifest without a precondition",
+            note: "provisioning and validated legacy migration publish the root manifest without a precondition under the domain lock; initialized catalogs validate it without rewriting it",
         },
         Family {
             id: "catalog-domain-pointers",
@@ -2323,7 +2366,7 @@ fn manifest_families() -> Vec<Family> {
             key_template: "manifests/executions.manifest.json",
             samples: vec![CatalogPaths::domain_manifest(CatalogDomain::Executions)],
             access: vec![
-                always(Api, &[Create]),
+                always(Api, &[Read, Create]),
                 always(Compactor, &[Read, Overwrite]),
                 always(AntiEntropy, &[Read]),
             ],
@@ -2340,7 +2383,7 @@ fn manifest_families() -> Vec<Family> {
                 does(
                     Create,
                     TIER1_WRITER,
-                    Item::Fn("initialize"),
+                    Item::Fn("bootstrap_manifests"),
                     "self.ensure_json_exists(&root.executions_manifest_path, &ExecutionsManifest::new())",
                 ),
                 does(
@@ -2356,7 +2399,7 @@ fn manifest_families() -> Vec<Family> {
                     "WritePrecondition::MatchesVersion(current_version.to_string()),",
                 ),
             ],
-            note: "the legacy writer creates the executions manifest if absent; the executions compactor advances it by version match",
+            note: "the legacy writer creates the executions manifest during provisioning and validates it when reopening initialized state; the executions compactor advances it by version match",
         },
         Family {
             id: "catalog-manifest-snapshots",

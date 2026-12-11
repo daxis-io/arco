@@ -111,7 +111,7 @@ def main():
     )
     assert validation.returncode == 0, validation
     receipt = json.loads((root / "runner/receipt.json").read_text())
-    assert receipt["passed"] and receipt["inventoryCalls"] == receipt["provisioningReads"] == 0
+    assert receipt["passed"] and receipt["inventoryCalls"] == 0
     assert set(receipt["cases"]) == {"race", "reply-loss"}
     expired = {"Credentials": dict(document["Credentials"], Expiration=instant.isoformat())}
     try:

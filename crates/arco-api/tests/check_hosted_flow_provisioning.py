@@ -7,12 +7,14 @@ import sys
 import time
 import unittest
 from datetime import UTC, datetime, timedelta
+from functools import partial
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 sys.dont_write_bytecode = True
+# The native driver imports the pilot helper that adds the sibling Flow driver directory.
 import worker_pull_native_delta_recovery_proof as native
 from qualify_hosted_s3 import BUCKET, OWNER, Inventory, evidence_root, run
 
@@ -154,23 +156,54 @@ class HostedProvisioningTests(unittest.TestCase):
                 ):
                     self.inventory().verify_provisioned(ROOT, Path(directory))
 
-    def test_marker_reads_have_a_separate_fixed_budget(self):
+    def test_marker_reads_count_towards_the_eight_request_limit(self):
         inventory = self.inventory()
-        with TemporaryDirectory() as directory:
-            for name in ("race", "reply-loss"):
-                prefix = ROOT + "/" + name
-                provider = Provider(prefix)
-                with patch("qualify_hosted_s3.subprocess.run", side_effect=provider):
-                    inventory.verify_provisioned(prefix, Path(directory))
-            with patch("qualify_hosted_s3.subprocess.run") as provider:
-                with self.assertRaisesRegex(RuntimeError, "provisioning read limit"):
-                    inventory.verify_provisioned(
-                        ROOT + "/rivers-retry", Path(directory)
-                    )
-                provider.assert_not_called()
-        self.assertEqual((inventory.calls, inventory.provisioning_reads), (2, 4))
+        provider = Provider(ROOT + "/race")
+        with (
+            TemporaryDirectory() as directory,
+            patch("qualify_hosted_s3.subprocess.run", side_effect=provider) as aws,
+        ):
+            inventory.verify_provisioned(ROOT + "/race", Path(directory))
+            self.assertEqual(inventory.calls, 3)
+            for _ in range(5):
+                inventory.call(
+                    "list-objects-v2",
+                    "--prefix",
+                    provider.prefix,
+                    "--max-keys",
+                    "2",
+                    "--no-paginate",
+                )
+            with self.assertRaisesRegex(RuntimeError, "inventory limit"):
+                inventory.call("get-object")
+        self.assertEqual((inventory.calls, aws.call_count), (8, 8))
 
-    def test_hosted_case_verifies_before_seeding(self):
+    def test_two_live_cases_refuse_before_provider_lookup_or_scenario(self):
+        for cases in (None, ["race", "reply-loss"]):
+            with self.subTest(cases=cases), TemporaryDirectory() as directory:
+                binary = Path(__file__)
+                args = SimpleNamespace(
+                    run=RUN,
+                    output=Path(directory) / "case",
+                    binary=binary,
+                    expected_binary_sha256=native.pilot.sha256(binary),
+                    validate_only=False,
+                    case=cases,
+                )
+                with (
+                    patch("qualify_hosted_s3.shutil.which") as which,
+                    patch("qualify_hosted_s3.HostedCase") as case,
+                    patch("qualify_hosted_s3.subprocess.run") as aws,
+                ):
+                    self.assertEqual(run(args, ENV), 1)
+                which.assert_not_called()
+                case.assert_not_called()
+                aws.assert_not_called()
+                receipt = json.loads((args.output / "receipt.json").read_text())
+                self.assertEqual(receipt["inventoryCalls"], 0)
+                self.assertIn("12 inventory calls (limit 8)", receipt["error"])
+
+    def test_hosted_case_verifies_before_scenario(self):
         for reject in (False, True):
             with self.subTest(reject=reject), TemporaryDirectory() as directory:
                 binary = Path(__file__)
@@ -185,39 +218,31 @@ class HostedProvisioningTests(unittest.TestCase):
                 provider = Provider(ROOT + "/race")
                 self.replace_pointer(provider, reject)
 
-                def seed(case, provider=provider):
-                    self.assertEqual(case.prefix, ROOT + "/race")
-                    self.assertEqual(
-                        provider.events, ["list-objects-v2", "get-object", "get-object"]
-                    )
+                def record(event, _case, provider=provider):
+                    provider.events.append(event)
                     return {}
 
-                def verify(inventory, _case):
-                    self.assertEqual(inventory.calls, 1)
-                    self.assertEqual(inventory.provisioning_reads, 2)
-                    return {}
-
-                scenario = Mock(side_effect=seed)
+                scenario = Mock(side_effect=partial(record, "scenario"))
                 with (
                     patch("qualify_hosted_s3.shutil.which", return_value=str(binary)),
                     patch("qualify_hosted_s3.subprocess.run", side_effect=provider),
                     patch("qualify_hosted_s3.SCENARIOS", {"race": scenario}),
                     patch.object(
-                        Inventory, "verify", autospec=True, side_effect=verify
+                        Inventory, "verify", side_effect=partial(record, "post-case")
                     ) as final,
                 ):
                     self.assertEqual(run(args, ENV), int(reject))
                 self.assertEqual(scenario.call_count, int(not reject))
                 self.assertEqual(final.call_count, int(not reject))
-                self.assertEqual(
-                    provider.events, ["list-objects-v2", "get-object", "get-object"]
-                )
+                expected = ["list-objects-v2", "get-object", "get-object"]
+                if not reject:
+                    self.assertEqual(scenario.call_args.args[0].prefix, ROOT + "/race")
+                    expected += ["scenario", "post-case"]
+                self.assertEqual(provider.events, expected)
                 receipt = json.loads((args.output / "receipt.json").read_text())
-                self.assertEqual(
-                    (receipt["inventoryCalls"], receipt["provisioningReads"]), (1, 2)
-                )
+                self.assertEqual(receipt["inventoryCalls"], 3)
 
-    def test_native_hosted_run_verifies_before_catalog_provision_or_seed(self):
+    def test_native_hosted_run_verifies_before_exercise(self):
         for catalog in (False, True):
             for reject in (False, True):
                 with (
@@ -251,26 +276,8 @@ class HostedProvisioningTests(unittest.TestCase):
                     provider = Provider(ROOT)
                     self.replace_pointer(provider, reject)
 
-                    def exercise(
-                        _root,
-                        _api,
-                        _seeder,
-                        _aws,
-                        _env,
-                        bucket,
-                        placed,
-                        prefix,
-                        *,
-                        catalog=catalog,
-                        provider=provider,
-                        **options,
-                    ):
-                        self.assertEqual((bucket, placed, prefix), (BUCKET, True, ROOT))
-                        self.assertEqual(options["native_provision"], catalog)
-                        self.assertEqual(
-                            provider.events,
-                            ["list-objects-v2", "get-object", "get-object"],
-                        )
+                    def exercise(*_args, provider=provider, **_options):
+                        provider.events.append("exercise")
                         return {}
 
                     writer = Mock(side_effect=exercise)
@@ -293,9 +300,16 @@ class HostedProvisioningTests(unittest.TestCase):
                         else:
                             native.main()
                     self.assertEqual(writer.call_count, int(not reject))
-                    self.assertEqual(
-                        provider.events, ["list-objects-v2", "get-object", "get-object"]
-                    )
+                    expected = ["list-objects-v2", "get-object", "get-object"]
+                    if not reject:
+                        self.assertEqual(
+                            writer.call_args.args[-3:], (BUCKET, True, ROOT)
+                        )
+                        self.assertEqual(
+                            writer.call_args.kwargs["native_provision"], catalog
+                        )
+                        expected.append("exercise")
+                    self.assertEqual(provider.events, expected)
 
     @staticmethod
     def inventory():

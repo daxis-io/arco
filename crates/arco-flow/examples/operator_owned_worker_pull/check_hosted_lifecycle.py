@@ -143,34 +143,29 @@ def check_case_isolation(binary, root):
                 return {"result": "verified"}
             return execute
 
-        supervisor = SimpleNamespace(
-            run="isolated", output=root / f"failure-{failed_case}", binary=binary,
-            expected_binary_sha256=sha256(binary), validate_only=False, case=None,
-        )
-        inventory = Mock()
-        inventory.calls = 0
-        inventory.provisioning_reads = 0
-        inventory.verify.return_value = {"currentObjects": 2}
-        fixtures = {
-            name: Mock(counts=Mock(return_value={}), deadline=0) for name in ("race", "reply-loss")
-        }
-        with (
-            patch("qualify_hosted_s3.HostedCase", side_effect=list(fixtures.values())),
-            patch("qualify_hosted_s3.Inventory", return_value=inventory),
-            patch("qualify_hosted_s3.shutil.which", return_value=str(binary)),
-            patch("qualify_hosted_s3.SCENARIOS", {name: exercise(name) for name in fixtures}),
-        ):
-            assert run(supervisor, {
-                "AWS_ACCESS_KEY_ID": "dummy-key", "AWS_SECRET_ACCESS_KEY": "dummy-secret",
-                "AWS_SESSION_TOKEN": "dummy-token",
-            }) == 1
+        for name in ("race", "reply-loss"):
+            supervisor = SimpleNamespace(
+                run=f"isolated-{failed_case}-{name}", output=root / f"{failed_case}-{name}", binary=binary,
+                expected_binary_sha256=sha256(binary), validate_only=False, case=[name],
+            )
+            fixture = Mock(counts=Mock(return_value={}), deadline=0)
+            inventory = Mock(calls=0)
+            inventory.verify.return_value = {"currentObjects": 2}
+            with (
+                patch("qualify_hosted_s3.HostedCase", return_value=fixture),
+                patch("qualify_hosted_s3.Inventory", return_value=inventory),
+                patch("qualify_hosted_s3.shutil.which", return_value=str(binary)),
+                patch("qualify_hosted_s3.SCENARIOS", {name: exercise(name)}),
+            ):
+                assert run(supervisor, {
+                    "AWS_ACCESS_KEY_ID": "dummy-key", "AWS_SECRET_ACCESS_KEY": "dummy-secret",
+                    "AWS_SESSION_TOKEN": "dummy-token",
+                }) == int(name == failed_case)
+            proof = json.loads((supervisor.output / "receipt.json").read_text())
+            assert proof["cases"][name]["passed"] == (name != failed_case)
+            inventory.verify_provisioned.assert_called_once()
+            assert fixture.close.called
         assert results == ["race", "reply-loss"]
-        assert inventory.verify_provisioned.call_count == len(fixtures)
-        proof = json.loads((supervisor.output / "receipt.json").read_text())
-        assert proof["cases"][failed_case]["passed"] is False
-        successful_case = next(name for name in fixtures if name != failed_case)
-        assert proof["cases"][successful_case]["passed"] is True
-        assert all(fixture.close.called for fixture in fixtures.values())
 
 
 if __name__ == "__main__":

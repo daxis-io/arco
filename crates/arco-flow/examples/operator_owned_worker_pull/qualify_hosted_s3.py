@@ -1,4 +1,4 @@
-"""Run two worker-pull cases on the approved, existing Ohio S3 fixture."""
+"""Qualify a worker-pull case on the approved, existing Ohio S3 fixture."""
 
 import argparse
 from datetime import datetime, timezone
@@ -24,7 +24,10 @@ CASE_SECONDS = {"race": 60, "reply-loss": 120, "rivers-retry": 150}
 SECONDS = 180
 CLI_LIMIT = 12
 OBJECT_LIMIT = 256
-# Pinned Flow compactor bootstrap bytes. Neither body encodes scope identity.
+INVENTORY_CALL_LIMIT = 8
+# Per case: preflight LIST + two marker GETs, then final LIST + two identity HEADs.
+CASE_INVENTORY_CALLS = 6
+# Flow compactor bootstrap.rs wire bytes. Neither body encodes scope identity.
 FLOW_MARKERS = {
     "bootstrap-reservation.v1": b"v1",
     "manifest.pointer.json": b'{"bootstrap":"pending-v1"}',
@@ -190,17 +193,11 @@ class Inventory:
     def __init__(self, aws, env, deadline):
         self.aws, self.env, self.deadline = aws, env, deadline
         self.calls = 0
-        self.provisioning_reads = 0
 
     def call(self, operation, *options):
-        if self.calls >= 8:
+        if self.calls >= INVENTORY_CALL_LIMIT or time.monotonic() >= self.deadline:
             raise RuntimeError("hosted fixture reached its inventory limit")
         self.calls += 1
-        return self._call(operation, *options)
-
-    def _call(self, operation, *options):
-        if time.monotonic() >= self.deadline:
-            raise RuntimeError("hosted fixture reached its inventory deadline")
         result = subprocess.run(
             [self.aws, "--region", REGION, "--no-cli-pager", "--no-cli-auto-prompt",
              "s3api", operation, "--bucket", BUCKET, "--expected-bucket-owner", OWNER,
@@ -214,9 +211,6 @@ class Inventory:
 
     def verify_provisioned(self, prefix, root):
         """Check current state only. The operator supplies the unused-scope evidence."""
-        # Keep the eight-call LIST/HEAD budget. Allow two exact marker reads per case.
-        if self.provisioning_reads + len(FLOW_MARKERS) > 4:
-            raise RuntimeError("hosted fixture reached its provisioning read limit")
         prefix += "/"
         expected = {f"{prefix}tenant=proof/workspace=wake/state/orchestration/{name}": body
                     for name, body in FLOW_MARKERS.items()}
@@ -244,9 +238,10 @@ class Inventory:
             path = Path(directory) / "marker"
             for key, body in expected.items():
                 size = len(body)
-                self.provisioning_reads += 1
-                meta = self._call("get-object", "--key", key, "--if-match", tags[key],
-                                  "--range", f"bytes=0-{size}", str(path))
+                meta = self.call(
+                    "get-object", "--key", key, "--if-match", tags[key],
+                    "--range", f"bytes=0-{size}", str(path),
+                )
                 if (not isinstance(meta, dict) or meta.get("ETag") != tags[key]
                         or type(meta.get("ContentLength")) is not int or meta["ContentLength"] != size
                         or meta.get("ContentRange") != f"bytes 0-{size - 1}/{size}"):
@@ -306,6 +301,11 @@ def run(args, env):
     inventory = None
     try:
         names = args.case or DEFAULT_CASES
+        if not args.validate_only and len(names) * CASE_INVENTORY_CALLS > INVENTORY_CALL_LIMIT:
+            raise RuntimeError(
+                f"{len(names)} hosted cases require {len(names) * CASE_INVENTORY_CALLS} inventory calls "
+                f"(limit {INVENTORY_CALL_LIMIT}). Select one --case per fresh --run."
+            )
         cases = {name: HostedCase(root, binary, env, name, prefix, deadline) for name in names}
         if args.validate_only:
             for name, case in cases.items():
@@ -348,7 +348,6 @@ def run(args, env):
     finally:
         receipt["processes"] = {name: case.counts() for name, case in cases.items()}
         receipt["inventoryCalls"] = inventory.calls if inventory else 0
-        receipt["provisioningReads"] = inventory.provisioning_reads if inventory else 0
         for case in cases.values():
             case.close()
         save(root / "receipt.json", receipt)
@@ -370,13 +369,14 @@ def main():
     parser.add_argument("--run", required=True,
                         help="operator-allocated slug in conformance/s3/flow-worker-pull-RUN/CASE")
     parser.add_argument("--expected-binary-sha256", required=True)
-    parser.add_argument("--case", choices=CASE_LIMITS, action="append")
+    parser.add_argument("--case", choices=CASE_LIMITS, action="append",
+                        help="select one case per live run. Validation-only defaults to race and reply-loss")
     parser.add_argument("--validate-only", action="store_true")
     args = parser.parse_args()
     if args.case and len(set(args.case)) != len(args.case):
         parser.error("repeat each requested case at most once")
     if args.case and len(args.case) > 2:
-        parser.error("run at most two cases per scoped inventory")
+        parser.error("validate at most two cases per run")
     try:
         data = sys.stdin.buffer.read(65_537)
         if len(data) > 65_536:

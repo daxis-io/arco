@@ -23,7 +23,6 @@ from urllib.error import URLError
 from urllib.parse import quote, unquote, urlparse
 
 import worker_pull_pilot_proof as pilot
-from qualify_hosted_s3 import CLI_LIMIT, Inventory, evidence_root
 
 
 LOCK = "locks/orchestration.compaction.lock.json"
@@ -582,6 +581,9 @@ def main():
     aws = shutil.which("aws")
     assert aws
     if args.hosted_run:
+        # The pilot helper adds the sibling Flow driver directory for direct invocation.
+        from qualify_hosted_s3 import CLI_LIMIT, Inventory, evidence_root
+
         assert args.placed and re.fullmatch(r"[0-9]{8}t[0-9]{6}z-[a-f0-9]{8}", args.hosted_run)
         credentials = sys.stdin.buffer.read(65_537)
         assert len(credentials) <= 65_536

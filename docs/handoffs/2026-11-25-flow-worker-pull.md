@@ -75,12 +75,25 @@ Add `--worker /path/to/arco_flow_worker --worker-sha256 <worker-sha256>` to run 
 
 ### Hosted qualification handoff
 
+Hosted runs remain pending until the qualification owner approves the allocation and
+provisioning workflow and attaches owner-side evidence that the exact physical scope has
+never been used. This handoff does not authorize a live run, certify a production
+allocator, or migrate legacy scopes.
+
 The authorized qualification operator independently allocates and records a never-used physical scope in the approved fixture bucket, with tenant `proof` and workspace `wake`. Record the exact prefix without a trailing slash.
+Use a unique `RUN` for each invocation and never share one between the two drivers.
+Do not reuse an allocated prefix, its parent, or its children as another driver's scope.
 
 | Driver | Physical prefix to reserve |
 | --- | --- |
 | `worker_pull_native_delta_recovery_proof.py --hosted-run RUN` | `conformance/s3/flow-worker-pull-RUN`, where RUN has form `YYYYMMDDtHHMMSSz-1234abcd` |
-| `qualify_hosted_s3.py --run RUN [--case CASE]` | `conformance/s3/flow-worker-pull-RUN/CASE`, one per requested case. The defaults are `race` and `reply-loss`. |
+| `qualify_hosted_s3.py --run RUN --case CASE` | `conformance/s3/flow-worker-pull-RUN/CASE`, one live case per run. Offline `--validate-only` defaults to `race` and `reply-loss`. |
+
+The hosted S3 driver keeps its eight-request inventory cap. Each case uses a LIST
+and two marker GETs before the scenario, then a LIST and two independent identity
+HEADs afterwards. Two live cases require 12 requests and are
+refused before S3 access. The native driver's hosted preflight uses one LIST and two
+marker GETs. Its recovery and post-case checks are unchanged.
 
 With all other writers and restore jobs stopped, the operator runs the matching `arco_flow_compactor provision-workspace "$PREFIX"` once per recorded prefix. Use the approved fixture bucket as `ARCO_STORAGE_BUCKET`, set `ARCO_TENANT_ID=proof` and `ARCO_WORKSPACE_ID=wake`, and use the operator's authorized credentials. Hand off the exact run and case identifiers only after provisioning succeeds. If the outcome is uncertain, quarantine the scope and allocate a different never-used one. Do not retry provisioning or delete its reservation. See the [provisioning runbook](../runbooks/control-plane-repair-and-dark-launch.md#provisioning-a-flow-workspace).
 

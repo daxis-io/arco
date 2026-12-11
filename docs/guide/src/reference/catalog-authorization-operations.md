@@ -220,18 +220,27 @@ authenticated walk through positive genesis provides an alternative when a
 landing witness cannot close the window.
 
 A timestamp regression ends the authenticated prefix at the last valid child.
-The rejected predecessor is excluded from proof evidence. A legacy row can
-still map when its version-checked landing witness and immediate predecessor
-edge close the window inside that prefix. A row that needs the rejected edge
-or older evidence reports `catalog_chronology_regressed`. An observed control
-regression defeats the monotone-writer assumption, so a clean control prefix
-alone cannot bound timestamps beyond that edge.
+The rejected predecessor is excluded from proof evidence. Control/v1 refuses
+all time-based historical mappings after an observed regression because its
+monotone-writer premise no longer holds. A legacy row can still map if its
+version-checked landing witness and immediate predecessor edge close the
+window inside the authenticated prefix.
 
 The walk reads at most 128 manifests, with a 64 MiB metadata budget for
-`control/v1`. `chronology_budget_exhausted`, truncated
-history, an unavailable snapshot, and a crossed restore are reported on rows
-whose windows lack that evidence. An older gap can leave a recent mapping
-provable. Exact approvals and direct dispositions use their own pre-state.
+`control/v1`. The report records two independent limits in `pre_state`.
+`catalog_history_chronology_boundary` gives the chronology reason and the
+last authenticated manifest at that stop, when known. This can be a budget,
+a missing predecessor, a rejected timestamp edge, a restore, or an invalid
+legacy genesis declaration. `catalog_history_rows_unavailable_at` identifies
+the first authenticated revision whose snapshot rows could not be loaded.
+The summary `catalog_history_boundary` prefers the chronology reason if both
+are present.
+
+A row that lacks snapshot data for its admission window reports
+`retained_catalog_rows_unavailable`. If its snapshot data is available but
+the window cannot be closed, it reports the chronology reason. Control/v1
+timestamp regression takes precedence for every time-based mapping. An older
+gap can leave a recent mapping provable. Exact approvals and direct dispositions use their own pre-state.
 Missing or unverifiable metastore events suppress mapping proposals and the
 comparison.
 No schema or parent is invented. Opaque names indistinguishable from stable

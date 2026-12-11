@@ -113,6 +113,10 @@ struct PreState {
     catalog_head: Option<Revision>,
     catalog_objects_sha256: Option<String>,
     catalog_history_boundary: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    catalog_history_chronology_boundary: Option<history::ChronologyBoundary>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    catalog_history_rows_unavailable_at: Option<Revision>,
     tenant_identity_head: Option<IdentityHead>,
     protocol_activation_id: Option<String>,
     format_marker_id: Option<String>,
@@ -604,7 +608,9 @@ async fn read_cut(
         metastore_history_complete: retained.complete,
         catalog_head: history.head.clone(),
         catalog_objects_sha256: history.digest()?,
-        catalog_history_boundary: history.boundary,
+        catalog_history_boundary: history.boundary_reason(),
+        catalog_history_chronology_boundary: history.chronology_boundary.clone(),
+        catalog_history_rows_unavailable_at: history.rows_unavailable_at.clone(),
         tenant_identity_head: identity_cut
             .map(|(token, pointer_version)| {
                 Ok::<_, CatalogError>(IdentityHead {

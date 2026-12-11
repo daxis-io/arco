@@ -1744,6 +1744,112 @@ async fn legacy_regression_stops_only_proofs_that_need_the_bad_edge() {
 }
 
 #[tokio::test]
+async fn legacy_reports_missing_rows_and_the_older_chronology_failure() {
+    for (regression, expected_reason, last) in [
+        (true, "catalog_chronology_regressed", 2),
+        (false, "retained_legacy_genesis_invalid", 0),
+    ] {
+        let mut fixture = Fixture::default();
+        let first = fixture
+            .legacy(
+                1,
+                if regression { ADMISSION } else { OLD - 1 },
+                vec![table(X, "name")],
+                false,
+            )
+            .await;
+        let writer = fixture.writer();
+        if !regression {
+            let genesis_path = CatalogPaths::domain_manifest_snapshot(
+                CatalogDomain::Catalog,
+                crate::manifest::INITIAL_MANIFEST_ID,
+            );
+            let invalid_genesis = CatalogDomainManifest {
+                snapshot_path: "invalid-zero-state".into(),
+                updated_at: DateTime::from_timestamp_millis(OLD - 2).unwrap(),
+                ..CatalogDomainManifest::new()
+            };
+            let bytes = serde_json::to_vec(&invalid_genesis).unwrap();
+            let mut first_manifest: CatalogDomainManifest =
+                serde_json::from_slice(&writer.get_raw(&first).await.unwrap()).unwrap();
+            first_manifest.parent_hash = Some(compute_manifest_hash(&bytes));
+            for (path, payload) in [
+                (genesis_path, bytes),
+                (first, serde_json::to_vec(&first_manifest).unwrap()),
+            ] {
+                writer
+                    .put_raw(&path, payload.into(), WritePrecondition::None)
+                    .await
+                    .unwrap();
+            }
+        }
+        fixture.legacy(2, OLD, vec![table(X, "name")], false).await;
+        let unreadable = fixture
+            .legacy(3, RENAME, vec![table(X, "name")], false)
+            .await;
+        let head = fixture
+            .legacy(4, REUSE, vec![table(X, "name")], false)
+            .await;
+        let unreadable: CatalogDomainManifest =
+            serde_json::from_slice(&writer.get_raw(&unreadable).await.unwrap()).unwrap();
+        fixture
+            .delete(&format!(
+                "{}/tables.parquet",
+                unreadable.snapshot_path.trim_end_matches('/')
+            ))
+            .await;
+        fixture
+            .stamps
+            .insert(format!("{}/{head}", writer.scope().prefix()), REUSE + 10);
+
+        fixture.principal("p", PrincipalKind::User, true).await;
+        for (id, stamp) in [
+            ("recent", REUSE + 4_000),
+            ("needs_chronology", REUSE + 2_000),
+            ("needs_rows", RENAME + 4_000),
+            ("older", OLD - 5_000),
+        ] {
+            fixture
+                .grant(
+                    id,
+                    grant(id, "c.s.name", Type::Table, "SELECT", stamp),
+                    stamp,
+                )
+                .await;
+        }
+
+        let report = fixture.report(options()).await;
+        assert!(finding(&report, expected_reason, Some("needs_chronology")));
+        for id in ["needs_rows", "older"] {
+            assert!(finding(
+                &report,
+                "retained_catalog_rows_unavailable",
+                Some(id)
+            ));
+        }
+        let [recent] = report.plan.history_derived_mappings.as_slice() else {
+            panic!("only the row with independent landing and complete snapshot evidence can map");
+        };
+        assert_eq!(recent.pre_state.legacy_grant.grant_id, "recent");
+        assert_eq!(recent.target.id, X);
+        let output = serde_json::to_value(&report).unwrap();
+        let pre = &output["plan"]["pre_state"];
+        assert_eq!(
+            pre["catalog_history_chronology_boundary"]["reason"],
+            expected_reason
+        );
+        assert_eq!(
+            pre["catalog_history_chronology_boundary"]["last_authenticated_manifest"]["id"],
+            format_manifest_id(last)
+        );
+        assert_eq!(
+            pre["catalog_history_rows_unavailable_at"]["id"],
+            format_manifest_id(3)
+        );
+    }
+}
+
+#[tokio::test]
 async fn legacy_landing_witness_preserves_recent_proofs_across_budget_and_truncation() {
     let mut fixture = Fixture::default();
     let mut paths = Vec::new();
@@ -1818,16 +1924,15 @@ async fn legacy_landing_witness_preserves_recent_proofs_across_budget_and_trunca
 }
 
 #[cfg(feature = "test-utils")]
-#[tokio::test]
-#[allow(clippy::await_holding_invalid_type)] // The fixture clock is current-thread only.
-async fn control_writer_chronology_preserves_recent_proof_across_budget_and_truncation() {
+#[allow(clippy::await_holding_invalid_type, clippy::future_not_send)] // The fixture clock is current-thread only.
+async fn long_control_history() -> (Fixture, String, Vec<String>) {
     use std::num::NonZeroU64;
 
     use arco_core::test_inputs::FixedInputs;
 
-    use crate::state_store::{ControlMvpPaths, ControlMvpStateStore, TxnOptions};
+    use crate::state_store::{ControlMvpStateStore, TxnOptions};
 
-    let mut fixture = Fixture::default();
+    let fixture = Fixture::default();
     let storage = fixture.writer();
     let scope = StateScope::new("acme", "ws", "catalog");
     let authority = ControlCatalogAuthority::new(storage.clone(), scope.clone())
@@ -1857,6 +1962,15 @@ async fn control_writer_chronology_preserves_recent_proof_across_budget_and_trun
         manifest_ids.push(outcome.state_token().authority_manifest_id().to_owned());
     }
 
+    (fixture, catalog.id, manifest_ids)
+}
+
+#[cfg(feature = "test-utils")]
+#[tokio::test]
+async fn control_writer_chronology_preserves_recent_proof_across_budget_and_truncation() {
+    use crate::state_store::ControlMvpPaths;
+
+    let (mut fixture, catalog_id, manifest_ids) = long_control_history().await;
     fixture.principal("p", PrincipalKind::User, true).await;
     for (id, stamp) in [("old", OLD + 3_000), ("recent", OLD + 263_000)] {
         fixture
@@ -1877,7 +1991,7 @@ async fn control_writer_chronology_preserves_recent_proof_across_budget_and_trun
             panic!("recent proof should survive {boundary}");
         };
         assert_eq!(recent.pre_state.legacy_grant.grant_id, "recent");
-        assert_eq!(recent.target.id, catalog.id);
+        assert_eq!(recent.target.id, catalog_id);
         let Proof::RetainedCatalogHistory { revisions, .. } = &recent.proof else {
             panic!("expected a scoped chronology proof");
         };
@@ -1897,6 +2011,82 @@ async fn control_writer_chronology_preserves_recent_proof_across_budget_and_trun
                 .await;
         }
     }
+}
+
+#[cfg(feature = "test-utils")]
+#[tokio::test]
+async fn control_reports_unavailable_rows_before_ancestry_budget_exhaustion() {
+    use crate::state_store::ControlMvpPaths;
+
+    let (mut fixture, catalog_id, manifest_ids) = long_control_history().await;
+    let path = ControlMvpPaths::new("catalog");
+    let unreadable: Value = serde_json::from_slice(
+        &fixture
+            .writer()
+            .get_raw(&path.manifest_object(&manifest_ids[127]))
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let tx_id = unreadable["payload"]["tx_refs"][0]["tx_id"]
+        .as_str()
+        .unwrap();
+    fixture.delete(&path.tx_object(tx_id)).await;
+
+    fixture.principal("p", PrincipalKind::User, true).await;
+    for (id, stamp) in [
+        ("old", OLD + 3_000),
+        ("needs_rows", OLD + 257_500),
+        ("recent", OLD + 263_000),
+    ] {
+        fixture
+            .grant(id, grant(id, "name", Type::Catalog, "SELECT", stamp), stamp)
+            .await;
+    }
+
+    let report = fixture
+        .report(PlanOptions {
+            authority: CatalogAuthorityKind::ControlV1,
+            ..options()
+        })
+        .await;
+    for id in ["needs_rows", "old"] {
+        assert!(finding(
+            &report,
+            "retained_catalog_rows_unavailable",
+            Some(id)
+        ));
+    }
+    let [recent] = report.plan.history_derived_mappings.as_slice() else {
+        panic!("only the proof above the missing snapshot may map");
+    };
+    assert_eq!(recent.pre_state.legacy_grant.grant_id, "recent");
+    assert_eq!(recent.target.id, catalog_id);
+    let Proof::RetainedCatalogHistory { revisions, .. } = &recent.proof else {
+        panic!("expected scoped retained history");
+    };
+    assert_eq!(
+        revisions.iter().map(|rev| &rev.id).collect::<Vec<_>>(),
+        [&manifest_ids[129], &manifest_ids[128]]
+    );
+    let output = serde_json::to_value(&report).unwrap();
+    let pre = &output["plan"]["pre_state"];
+    assert_eq!(
+        pre["catalog_history_boundary"],
+        "chronology_budget_exhausted"
+    );
+    assert_eq!(
+        pre["catalog_history_chronology_boundary"]["reason"],
+        "chronology_budget_exhausted"
+    );
+    assert_eq!(
+        pre["catalog_history_chronology_boundary"]["last_authenticated_manifest"]["id"],
+        manifest_ids[2]
+    );
+    assert_eq!(
+        pre["catalog_history_rows_unavailable_at"]["id"],
+        manifest_ids[127]
+    );
 }
 
 #[cfg(feature = "test-utils")]

@@ -22,6 +22,7 @@ use crate::state_store::{
 };
 
 const MAX_REVISIONS: usize = 128;
+const ROWS_UNAVAILABLE: &str = "retained_catalog_rows_unavailable";
 
 #[derive(Debug, Clone, Serialize)]
 pub(super) struct Revision {
@@ -34,6 +35,21 @@ pub(super) struct Revision {
 
 pub(super) type Objects = BTreeMap<ObjectRef, Object>;
 
+#[derive(Debug, Clone, Serialize)]
+pub(super) struct ChronologyBoundary {
+    reason: &'static str,
+    last_authenticated_manifest: Option<Revision>,
+}
+
+impl ChronologyBoundary {
+    fn at(reason: &'static str, revision: &Revision) -> Self {
+        Self {
+            reason,
+            last_authenticated_manifest: Some(revision.clone()),
+        }
+    }
+}
+
 pub(super) struct History {
     pub(super) current: Objects,
     pub(super) head: Option<Revision>,
@@ -42,7 +58,8 @@ pub(super) struct History {
     genesis: bool,
     terminal: bool,
     legacy_clock_skew_ms: Option<i64>,
-    pub(super) boundary: Option<&'static str>,
+    pub(super) chronology_boundary: Option<ChronologyBoundary>,
+    pub(super) rows_unavailable_at: Option<Revision>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -77,7 +94,7 @@ pub(super) async fn read(
 async fn control(storage: &ScopedStorage, oldest_needed: Option<i64>) -> Result<History> {
     let scope = StateScope::from_authority_scope(storage.scope(), "catalog")?;
     let store = ControlMvpStateStore::new(storage.clone(), scope)?;
-    let mut selected = store
+    let selected = store
         .migration_revisions(oldest_needed, MAX_REVISIONS)
         .await?;
     if selected.revisions.is_empty() {
@@ -85,6 +102,7 @@ async fn control(storage: &ScopedStorage, oldest_needed: Option<i64>) -> Result<
     }
     let mut revisions = Vec::new();
     let mut chronology_suffix = Vec::new();
+    let mut rows_unavailable_at = None;
     for (token, at_ms) in selected.revisions {
         let revision = control_revision(&token, at_ms)?;
         if !chronology_suffix.is_empty() {
@@ -99,10 +117,7 @@ async fn control(storage: &ScopedStorage, oldest_needed: Option<i64>) -> Result<
             Ok(objects) => revisions.push((revision, objects)),
             Err(error) if revisions.is_empty() => return Err(error),
             Err(_) => {
-                selected.genesis = false;
-                if selected.boundary != Some("catalog_chronology_regressed") {
-                    selected.boundary = Some("retained_catalog_rows_unavailable");
-                }
+                rows_unavailable_at = Some(revision.clone());
                 chronology_suffix.push(revision);
             }
         }
@@ -115,15 +130,26 @@ async fn control(storage: &ScopedStorage, oldest_needed: Option<i64>) -> Result<
             "selected control/v1 catalog history returned no revision",
         ));
     };
+    let genesis = selected.genesis && rows_unavailable_at.is_none();
+    let chronology_boundary = selected.boundary.map(|reason| {
+        ChronologyBoundary::at(
+            reason,
+            chronology_suffix
+                .last()
+                .or_else(|| revisions.last().map(|(revision, _)| revision))
+                .unwrap_or(head),
+        )
+    });
     Ok(History {
         current: current.clone(),
         head: Some(head.clone()),
         revisions,
         chronology_suffix,
-        genesis: selected.genesis,
-        terminal: selected.genesis || selected.restore,
+        genesis,
+        terminal: genesis || selected.restore,
         legacy_clock_skew_ms: None,
-        boundary: selected.boundary,
+        chronology_boundary,
+        rows_unavailable_at,
     })
 }
 
@@ -145,7 +171,11 @@ fn missing_head() -> History {
         genesis: false,
         terminal: false,
         legacy_clock_skew_ms: None,
-        boundary: Some("catalog_authority_pointer_missing"),
+        chronology_boundary: Some(ChronologyBoundary {
+            reason: "catalog_authority_pointer_missing",
+            last_authenticated_manifest: None,
+        }),
+        rows_unavailable_at: None,
     }
 }
 
@@ -177,7 +207,8 @@ async fn legacy(storage: &ScopedStorage, timing: Option<(i64, i64)>) -> Result<H
         genesis: false,
         terminal: false,
         legacy_clock_skew_ms: timing.map(|(_, margin)| margin),
-        boundary: None,
+        chronology_boundary: None,
+        rows_unavailable_at: None,
     };
     let Some((lower, margin)) = timing else {
         return Ok(history);
@@ -188,37 +219,42 @@ async fn legacy(storage: &ScopedStorage, timing: Option<(i64, i64)>) -> Result<H
         if selected.snapshot_version == 0 {
             if legacy_objects(storage, &selected).await.is_ok() {
                 history.terminal = true;
-                history.genesis = history.boundary.is_none();
+                history.genesis = history.rows_unavailable_at.is_none();
             } else {
-                history.boundary = Some("retained_legacy_history_incomplete");
+                history.chronology_boundary = Some(ChronologyBoundary::at(
+                    "retained_legacy_genesis_invalid",
+                    &child_revision,
+                ));
             }
             break;
         }
+        let incomplete =
+            || ChronologyBoundary::at("retained_legacy_history_incomplete", &child_revision);
         let (Some(path), Some(expected)) =
             (&selected.previous_manifest_path, &selected.parent_hash)
         else {
-            history
-                .boundary
-                .get_or_insert("retained_legacy_history_incomplete");
+            history.chronology_boundary = Some(incomplete());
             break;
         };
         if seen == MAX_REVISIONS {
-            history
-                .boundary
-                .get_or_insert("chronology_budget_exhausted");
+            history.chronology_boundary = Some(ChronologyBoundary::at(
+                "chronology_budget_exhausted",
+                &child_revision,
+            ));
             break;
         }
         let Ok((revision, parent)) = legacy_predecessor(storage, &selected, path, expected).await
         else {
-            history
-                .boundary
-                .get_or_insert("retained_legacy_history_incomplete");
+            history.chronology_boundary = Some(incomplete());
             break;
         };
         if revision.at_ms > child_revision.at_ms {
             // The rejected parent is outside the proof prefix, even if it
             // declares genesis or would be the window base's look-behind.
-            history.boundary = Some("catalog_chronology_regressed");
+            history.chronology_boundary = Some(ChronologyBoundary::at(
+                "catalog_chronology_regressed",
+                &child_revision,
+            ));
             break;
         }
         if child_revision.landed_before(lower, margin) {
@@ -227,11 +263,15 @@ async fn legacy(storage: &ScopedStorage, timing: Option<(i64, i64)>) -> Result<H
         }
         let needs_rows = child_revision.at_ms >= lower;
         child_revision = revision.clone();
-        if needs_rows && history.boundary.is_none() {
+        if needs_rows && history.rows_unavailable_at.is_none() {
             if let Ok(objects) = legacy_objects(storage, &parent).await {
                 history.revisions.push((revision, objects));
             } else {
-                history.boundary = Some("retained_catalog_rows_unavailable");
+                // An invalid zero-state manifest is diagnosed by the
+                // terminal check rather than by a missing snapshot row.
+                if parent.snapshot_version != 0 {
+                    history.rows_unavailable_at = Some(revision.clone());
+                }
                 history.chronology_suffix.push(revision);
             }
         } else {
@@ -486,6 +526,17 @@ impl Revision {
 }
 
 impl History {
+    fn chronology_reason(&self) -> Option<&'static str> {
+        self.chronology_boundary
+            .as_ref()
+            .map(|boundary| boundary.reason)
+    }
+
+    pub(super) fn boundary_reason(&self) -> Option<&'static str> {
+        self.chronology_reason()
+            .or_else(|| self.rows_unavailable_at.as_ref().map(|_| ROWS_UNAVAILABLE))
+    }
+
     pub(super) fn prove(
         &self,
         kind: Type,
@@ -493,8 +544,14 @@ impl History {
         lower: i64,
         upper: i64,
     ) -> std::result::Result<(ObjectRef, Vec<Revision>), Failure> {
-        let incomplete = Failure::Incomplete(self.boundary.unwrap_or("incomplete_catalog_history"));
-        let regressed = self.boundary == Some("catalog_chronology_regressed");
+        let reason = self.chronology_reason();
+        let incomplete = Failure::Incomplete(reason.unwrap_or("incomplete_catalog_history"));
+        let regressed = reason == Some("catalog_chronology_regressed");
+        if regressed && self.legacy_clock_skew_ms.is_none() {
+            // Control's timestamp proof depends on the writer's monotone
+            // order. A row gap cannot hide evidence that order was violated.
+            return Err(incomplete);
+        }
         let mut evidence = Vec::new();
         let mut within = None;
         let mut skew_ambiguous = false;
@@ -528,11 +585,6 @@ impl History {
                     } else {
                         return Err(incomplete);
                     }
-                } else if regressed {
-                    // A known broken edge defeats the writer's monotone-stamp
-                    // guarantee. A clean control prefix supplies no separate
-                    // time bound on the excluded ancestry.
-                    return Err(incomplete);
                 } else if let Some(predecessor) = older.next() {
                     evidence.push(predecessor.clone());
                 } else if !self.terminal {
@@ -550,7 +602,11 @@ impl History {
             within = Some(resolution);
         }
         if !self.genesis || regressed {
-            Err(incomplete)
+            if self.rows_unavailable_at.is_some() {
+                Err(Failure::Incomplete(ROWS_UNAVAILABLE))
+            } else {
+                Err(incomplete)
+            }
         } else if within.as_ref().is_some_and(|matches| !matches.is_empty()) {
             Err(Failure::SkewAmbiguous)
         } else {
@@ -644,7 +700,7 @@ mod tests {
                 owner: None,
             },
         )]);
-        let revisions = [30, 20, 10].map(|at_ms| {
+        let [head, base, missing_rows] = [30, 20, 10].map(|at_ms| {
             (
                 Revision {
                     id: at_ms.to_string(),
@@ -657,17 +713,24 @@ mod tests {
         });
         let mut history = History {
             current: objects,
-            head: Some(revisions[0].0.clone()),
-            revisions: revisions.into(),
-            chronology_suffix: Vec::new(),
+            head: Some(head.0.clone()),
+            revisions: vec![head, base],
+            chronology_suffix: vec![missing_rows.0.clone()],
             genesis: false,
             terminal: false,
             legacy_clock_skew_ms: None,
-            boundary: Some("retained_control_history_incomplete"),
+            chronology_boundary: Some(ChronologyBoundary {
+                reason: "retained_control_history_incomplete",
+                last_authenticated_manifest: None,
+            }),
+            rows_unavailable_at: Some(missing_rows.0),
         };
         // A normal retention gap allows the writer's monotone ordering.
         assert!(history.prove(Type::Catalog, "name", 25, 28).is_ok());
-        history.boundary = Some("catalog_chronology_regressed");
+        history.chronology_boundary = Some(ChronologyBoundary {
+            reason: "catalog_chronology_regressed",
+            last_authenticated_manifest: None,
+        });
         // An observed regression defeats that assumption about older stamps.
         for (lower, upper) in [(25, 28), (15, 18), (5, 8)] {
             assert_eq!(

@@ -122,6 +122,9 @@ The staging example and loopback example call the same mutation functions.
 The runner builds into an isolated target under its evidence directory unless
 `CARGO_TARGET_DIR` is explicit. Actors emit their compiled source-build identity
 before provider work; the runner and replay require it to match the manifest.
+Set `ARCO_QUALIFICATION_PROFILE=release` for performance runs on the benchmark
+host. The default is `dev`; the retained build command records the selected
+profile. Reuse an explicitly owned `CARGO_TARGET_DIR` for repeated builds.
 Historical traces without this marker require their original verifier.
 Rehearse with synthetic credentials on a numeric loopback listener first:
 

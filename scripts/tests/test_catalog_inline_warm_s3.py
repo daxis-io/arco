@@ -1,6 +1,8 @@
 """Negative controls for the warm-client evidence replay."""
 
 import unittest
+from pathlib import Path
+from unittest.mock import patch
 
 from catalog_inline_warm_s3 import (
     FAMILIES,
@@ -9,7 +11,7 @@ from catalog_inline_warm_s3 import (
     marker_heads,
     median_pair_delta_ms,
 )
-from moraine_one_put_staging import source_build_id, verify_actor_build
+from moraine_one_put_staging import build, source_build_id, verify_actor_build
 
 
 def marker_response(status, retry=0):
@@ -20,6 +22,15 @@ def marker_response(status, retry=0):
 
 
 class EvidenceTests(unittest.TestCase):
+    def test_invalid_build_profile_is_rejected_before_build_or_provider_work(self):
+        with (
+            patch.dict("os.environ", {"ARCO_QUALIFICATION_PROFILE": "custom"}),
+            patch("moraine_one_put_staging.capture") as capture,
+            self.assertRaisesRegex(ValueError, "expected dev or release"),
+        ):
+            build(Path("unused"), True)
+        capture.assert_not_called()
+
     def test_actor_must_report_the_source_identity_compiled_into_its_executable(self):
         manifest = {"head": "pinned-head", "sources": {"actor.rs": "source-digest"}}
         expected = source_build_id(manifest["head"], manifest["sources"])

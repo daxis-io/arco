@@ -85,6 +85,8 @@ def build_sources(extra_sources):
 
 
 def build(evidence, hosted, extra_sources=()):
+    profile = os.environ.get("ARCO_QUALIFICATION_PROFILE", "dev")
+    require(profile in {"dev", "release"}, "expected dev or release build profile")
     head = capture("git", "rev-parse", "HEAD")
     dirty = bool(capture("git", "status", "--porcelain"))
     require(not hosted or not dirty, "hosted run requires committed source")
@@ -97,6 +99,8 @@ def build(evidence, hosted, extra_sources=()):
         *cargo,
         "build",
         "--locked",
+        "--profile",
+        profile,
         "--target-dir",
         os.environ.get("CARGO_TARGET_DIR", str(evidence / "target")),
         "-j",

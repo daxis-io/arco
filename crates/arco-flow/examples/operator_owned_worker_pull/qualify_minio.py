@@ -143,6 +143,8 @@ class Case:
                 "claimKey": [33] * 32, "controlToken": CONTROL, "sessions": SESSIONS,
             },
         })
+        if self.env.get("ARCO_PULL_TEST_MODE") != "hosted":
+            assert self.invoke("provision-workspace")["provisioned"]
         plan = make_plan(count=task_count)
         for task in plan["events"][1]["data"]["tasks"]:
             task["heartbeat_timeout_sec"] = heartbeat

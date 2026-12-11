@@ -36,8 +36,17 @@ use arco_flow::orchestration::events::{
     OrchestrationEvent, OrchestrationEventData, OutputVisibilityState, TaskOutcome,
 };
 
+#[path = "support/flow_workspace.rs"]
+mod flow_workspace;
+
 fn test_router() -> axum::Router {
-    ServerBuilder::new().debug(true).build().test_router()
+    let backend = Arc::new(arco_core::MemoryBackend::new());
+    flow_workspace::provision(backend.clone());
+    ServerBuilder::new()
+        .debug(true)
+        .storage_backend(backend)
+        .build()
+        .test_router()
 }
 
 #[derive(Debug, Deserialize)]
@@ -815,6 +824,7 @@ fn test_state_and_router() -> Result<(Arc<AppState>, axum::Router)> {
     };
 
     let state = Arc::new(AppState::with_memory_storage(config));
+    flow_workspace::provision(state.storage_backend()?);
     let auth_layer = middleware::from_fn_with_state(state.clone(), auth_middleware);
 
     let router = axum::Router::new()

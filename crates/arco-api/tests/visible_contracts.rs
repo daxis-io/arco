@@ -17,7 +17,7 @@ use axum::http::StatusCode;
 use arco_core::ControlPlaneTxDomain;
 use arco_core::catalog_paths::{CatalogDomain, CatalogPaths};
 use arco_core::control_plane_transactions::ControlPlaneTxStatus;
-use arco_core::storage::StorageBackend;
+use arco_core::storage::{MemoryBackend, StorageBackend};
 use arco_flow::orchestration_manifest_pointer_path;
 use arco_proto::arco::controlplane::v1::{
     ApplyCatalogDdlResponse, CommitOrchestrationBatchResponse,
@@ -101,6 +101,7 @@ async fn apply_catalog_ddl_keeps_visible_success_when_pointer_readback_fails() -
         CatalogPaths::domain_manifest_pointer(CatalogDomain::Catalog)
     );
     let backend: Arc<dyn StorageBackend> = Arc::new(FailReadsAfterTriggerPutBackend::new(
+        Arc::new(MemoryBackend::new()),
         pointer_path.clone(),
         3,
         vec![pointer_path],
@@ -303,18 +304,16 @@ async fn commit_orchestration_batch_keeps_visible_success_when_pointer_readback_
         "tenant={TENANT}/workspace={WORKSPACE}/{}",
         orchestration_manifest_pointer_path()
     );
+    let inner = Arc::new(MemoryBackend::new());
+    seed_runs(&scoped_storage(inner.clone()), &["run-visible-boundary-01"]).await?;
     let backend: Arc<dyn StorageBackend> = Arc::new(FailReadsAfterTriggerPutBackend::new(
+        inner,
         pointer_path.clone(),
-        2,
+        1,
         vec![pointer_path.clone()],
         vec![pointer_path],
         2,
     ));
-    seed_runs(
-        &scoped_storage(backend.clone()),
-        &["run-visible-boundary-01"],
-    )
-    .await?;
     let router = test_router_with_backend(backend.clone());
 
     let first = orchestration_request(

@@ -243,12 +243,19 @@ impl MicroCompactor {
             return Err(invalid("sealed projection digest mismatch"));
         }
         let destination = self.storage.head_raw(pointer_path).await?;
-        let observed = destination.as_ref().map(|meta| meta.version.as_str());
+        let physical_version = destination.as_ref().map(|meta| meta.version.as_str());
+        let current = if destination.is_some() {
+            Some(self.storage.get_raw(pointer_path).await?)
+        } else {
+            None
+        };
+        let selected = current.filter(|bytes| bytes.as_ref() != super::bootstrap::PENDING);
+        let observed = selected.as_ref().and(physical_version);
         let mut replay = self.offline_stage()?;
+
         let mut start = 0;
         let mut installed = false;
-        if destination.is_some() {
-            let current = self.storage.get_raw(pointer_path).await?;
+        if let Some(current) = selected {
             let (prefix_chain, prefix) = self.cut_inventory(&current).await?;
             let selected = prefix_chain
                 .last()
@@ -296,6 +303,9 @@ impl MicroCompactor {
             return Err(Error::from(arco_core::Error::PreconditionFailed {
                 message: "destination head changed".into(),
             }));
+        }
+        if start == 0 {
+            Self::provision_workspace(&replay.storage).await?;
         }
         let current_key = sha256_prefixed(self.tenant_secret.expose());
         let mut events_processed = 0u32;
@@ -378,12 +388,16 @@ impl MicroCompactor {
             }
             return Ok(restored(head, observed.unwrap_or_default().into(), 0));
         }
+        if destination.is_none() {
+            // A verified, fenced cut can restore a lost head even if its permanent reservation survived.
+            super::bootstrap::reserve(&self.storage).await?;
+        }
         for (path, data) in objects {
             put_immutable(&self.storage, &path, data).await?;
         }
         self.validate_fencing_lock(Some(fence), Some(lock_path))
             .await?;
-        let condition = observed.map_or(WritePrecondition::DoesNotExist, |v| {
+        let condition = physical_version.map_or(WritePrecondition::DoesNotExist, |v| {
             WritePrecondition::MatchesVersion(v.into())
         });
         match self

@@ -362,6 +362,14 @@ async fn managed_delta_allocation_records_its_owner_after_the_marker() {
     );
 }
 
+/// Exercises `POST /api/v1/managed-delta/ensure` through the production RS256
+/// router with separate in-memory catalog and analytical storage backends.
+/// After the format marker, it checks table ownership, the create-event
+/// principal, and the persisted caller binding. A same-caller retry leaves
+/// one create event, and authorization denials disclose no placement.
+///
+/// This does not qualify S3 or other providers, the Delta commit path,
+/// revocation, or cutover.
 #[tokio::test]
 async fn production_managed_delta_ensure_binds_create_and_replay_after_marker() {
     let backend: Arc<dyn StorageBackend> = Arc::new(MemoryBackend::new());

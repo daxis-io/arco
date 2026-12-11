@@ -49,22 +49,33 @@ with pq.ParquetWriter("timestamp-us.parquet", timestamp.schema) as writer:
 
 ## Reproduction
 
-Run the worker admission test from the repository root.
+The workspace runs both tests below on Arrow/Parquet 54.3.1. The unit test
+calls the production matcher directly with all four Arrow duration units
+and a UTC timestamp control. Removing only the duration alternative makes
+that test fail. The integration test still exercises worker admission with
+the original Parquet bytes and rejects the annotated control. On 54.3.1,
+the duration fixture is inferred as Int64, so that test alone cannot
+detect removal of the duration alternative.
 
 ```sh
+cargo shared test --locked -p arco-uc --lib routes::table_reads::delta::tests::delta_long_accepts_arrow_duration_but_not_timestamp -- --exact
 cargo shared test --locked -p arco-uc --test native_delta_parquet
 ```
 
-The 60.2.0 admission trial used the same test and production function in a
-temporary copy. As in #581, only the UC reader imports switched to
+The 60.2.0 admission check is a manual trial, not a workspace CI gate.
+In a temporary copy of the review candidate based on `f9214676`, native
+Delta append admission used
 `arrow_schema::DataType` and `parquet_reader::arrow::arrow_reader::ParquetRecordBatchReaderBuilder`,
 with `arrow-schema = "=60.2.0"` and `parquet-reader = { package = "parquet",
 version = "=60.2.0", default-features = false, features = ["arrow"] }` in
-the copy's UC dependencies. The base rule rejected the duration row. The
-revised rule accepted it and rejected the annotated control on both versions.
+the copy's UC dependencies. The same `native_delta_parquet` integration
+test rejected the duration row without the duration alternative. With
+the alternative restored, it accepted the duration row and still rejected
+the annotated timestamp control.
 
-Use the qualification package from [#580](https://github.com/daxis-io/arco/pull/580)
-to run the independent Kernel test before that package lands. Its lock includes
+The isolated official Kernel test requires the qualification manifest
+from [#580](https://github.com/daxis-io/arco/pull/580). It does not run in
+the production workspace. The experiment lock includes
 the `arco-delta` dependencies at `300b8a54`. At `6ea0c6aa` that crate also
 depends on `arco-catalog`, so use the complete pinned source for this check.
 Run these commands from this branch with the #580 commit available locally.
@@ -80,11 +91,13 @@ cargo shared test --locked --manifest-path "$manifest" --test parquet_long
 cargo deny --manifest-path "$manifest" --locked check --config "$PWD/deny.toml"
 ```
 
-On 2026-12-07 cargo-deny 0.18.9 reported RUSTSEC-2026-0649 and
-RUSTSEC-2026-0650 on both the base workspace lock (`serde_json` 1.0.151) and
-the #580 lock (1.0.156). Updating only `serde_json` to 1.0.157 in the temporary
-Kernel lock passed the test and all four repository policy checks. The owner locks still
-need remediation.
+[#596](https://github.com/daxis-io/arco/pull/596) updated the production
+workspace lock to `serde_json` 1.0.157 for RUSTSEC-2026-0649 and
+RUSTSEC-2026-0650. The workspace advisories check passed on reviewed
+head `f9214676`. This does not update the separate #580 experiment lock
+at `300b8a54`, which pins `serde_json` 1.0.156. Updating only that pin
+in the temporary Kernel checkout passed the test and repository policy
+checks in the original qualification.
 
 Production descriptor and bundle reads still use Arco's append-only replay.
 #580 owns the finalized, digest-verified history test with a removal and a

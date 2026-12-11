@@ -96,21 +96,26 @@ pub async fn validate_native_delta_append(
     let staged = reader.schema().fields();
     if fields.len() != staged.len()
         || !fields.iter().zip(staged).all(|(table, file)| {
-            let compatible = matches!(
-                (table.kind.as_str(), file.data_type()),
-                ("date", DataType::Date32)
-                    // Parquet 60 restores the Arrow duration hint on a Parquet long.
-                    | ("long", DataType::Int64 | DataType::Duration(_))
-                    | ("integer", DataType::Int32)
-                    | ("string", DataType::Utf8 | DataType::LargeUtf8)
-                    | ("boolean", DataType::Boolean)
-            );
-            compatible && &table.name == file.name() && (table.nullable || !file.is_nullable())
+            compatible_parquet_type(&table.kind, file.data_type())
+                && &table.name == file.name()
+                && (table.nullable || !file.is_nullable())
         })
     {
         return Err(bad_request("native_delta_parquet_schema_mismatch"));
     }
     Ok(())
+}
+
+fn compatible_parquet_type(kind: &str, data_type: &DataType) -> bool {
+    matches!(
+        (kind, data_type),
+        ("date", DataType::Date32)
+            // Parquet 60 restores the Arrow duration hint on a Parquet long.
+            | ("long", DataType::Int64 | DataType::Duration(_))
+            | ("integer", DataType::Int32)
+            | ("string", DataType::Utf8 | DataType::LargeUtf8)
+            | ("boolean", DataType::Boolean)
+    )
 }
 
 pub(super) enum Disclosure {
@@ -806,5 +811,28 @@ fn limit_exceeded() -> UnityCatalogError {
 fn changed_object() -> UnityCatalogError {
     UnityCatalogError::Conflict {
         message: "delta_read_object_identity_mismatch".to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use arrow::datatypes::TimeUnit;
+
+    use super::{DataType, compatible_parquet_type};
+
+    #[test]
+    fn delta_long_accepts_arrow_duration_but_not_timestamp() {
+        use TimeUnit::{Microsecond, Millisecond, Nanosecond, Second};
+
+        for unit in [Second, Millisecond, Microsecond, Nanosecond] {
+            assert!(
+                compatible_parquet_type("long", &DataType::Duration(unit)),
+                "Delta long must accept an Arrow duration in {unit:?}"
+            );
+        }
+        assert!(!compatible_parquet_type(
+            "long",
+            &DataType::Timestamp(Microsecond, Some("UTC".into()))
+        ));
     }
 }

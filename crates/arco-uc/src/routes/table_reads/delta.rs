@@ -6,9 +6,11 @@ use std::time::Duration;
 use arco_catalog::authz::privileges::Privilege;
 use arco_catalog::credential_vending::{CredentialOperation, DEFAULT_CREDENTIAL_TTL};
 use arco_catalog::managed_delta::{PLACEMENT_PROPERTY, TABLE_COLUMNS, resolve_analytical_storage};
+use arco_catalog::managed_delta_snapshot::{retain_verified_snapshot, supports_local_reader_holds};
 use arco_catalog::storage_governance::{PathDecision, path_normalization::GovernedPath};
 use arco_catalog::{Column, Table};
 use arco_core::canonical_json::to_canonical_bytes;
+use arco_core::managed_delta_snapshot::{ManagedDeltaSnapshotObject, ManagedDeltaSnapshotRef};
 use arco_core::storage::StorageBackend as _;
 use arco_core::{DeltaPaths, ScopedStorage, TableFormat};
 use arco_delta::coordinator::MAX_PINNED_DELTA_VERSION;
@@ -29,7 +31,7 @@ use super::{
 };
 use crate::audit;
 use crate::context::UnityCatalogRequestContext;
-use crate::routes::common::{map_catalog_error, scoped_storage};
+use crate::routes::common::{authoritative_catalog_reader, map_catalog_error, scoped_storage};
 use crate::routes::credentials::{
     AuthorizedCredentialPath, authorize_path_access, authorize_table_access,
 };
@@ -165,6 +167,125 @@ async fn disclose_snapshot(
     expected_snapshot_id: Option<&str>,
     disclosure: Disclosure,
 ) -> UnityCatalogResult<Response> {
+    let VerifiedSnapshot {
+        table,
+        columns,
+        identity,
+        snapshot,
+        authorization,
+    } = verify_snapshot(state, ctx, table_id, version, expected_snapshot_id, false).await?;
+    match disclosure {
+        Disclosure::Descriptor => dataset_descriptor_response(
+            &table,
+            &descriptor_schema(snapshot.fields, &columns),
+            &identity,
+            &json!({
+                "object": "bounded_delta_snapshot_v1", "snapshot": "explicit_committed_delta_version",
+                "row_filter": "unsupported", "column_mask": "unsupported",
+            }),
+        ),
+        Disclosure::Bundle => json_response(&json!({
+            "input_identity": identity,
+            "objects": snapshot.objects.into_iter().map(SnapshotObject::into_wire).collect::<Vec<_>>(),
+            "authorization": {
+                "permission_watermark": authorization.observed.published.ledger_watermark,
+                "audit_event_id": authorization.decision.audit_event_id,
+                "principal_sha256": sha256_hex(ctx.user_id.as_deref().unwrap_or_default().as_bytes()),
+            },
+        })),
+    }
+}
+struct VerifiedSnapshot {
+    table: Table,
+    columns: Vec<Column>,
+    identity: Value,
+    snapshot: Snapshot,
+    authorization: AuthorizedCredentialPath,
+}
+
+/// Authorizes and selects a finite hold for Flow's local read-only task.
+///
+/// # Errors
+///
+/// Refuses unbound catalog identity, wrong pins, unauthorized reads, and
+/// profiles whose analytical objects are outside the local retention authority.
+pub async fn retain_managed_delta_input(
+    state: &UnityCatalogState,
+    ctx: &UnityCatalogRequestContext,
+    table_id: Uuid,
+    version: i64,
+    expected_snapshot_id: &str,
+    plan_id: &str,
+) -> UnityCatalogResult<(ManagedDeltaSnapshotRef, String)> {
+    let storage = scoped_storage(state, ctx)?;
+    if !state.config.table_reads_enabled || !supports_local_reader_holds(&storage) {
+        return Err(unsupported_hold());
+    }
+    if !(0..=MAX_PINNED_DELTA_VERSION).contains(&version)
+        || !is_lowercase_sha256(expected_snapshot_id)
+    {
+        return Err(bad_request("delta_read_explicit_pin_required"));
+    }
+    let table_id = table_id.to_string();
+    let verified = tokio::time::timeout(
+        READ_TIMEOUT,
+        verify_snapshot(
+            state,
+            ctx,
+            &table_id,
+            version,
+            Some(expected_snapshot_id),
+            true,
+        ),
+    )
+    .await
+    .map_err(|_| unsupported_hold())??;
+    let authority = authoritative_catalog_reader(state, ctx)
+        .await?
+        .ok_or_else(unsupported_hold)?;
+    let catalog = authority
+        .explicit_table_catalog_id(&table_id, &verified.table.namespace_id)
+        .await
+        .map_err(map_catalog_error)?
+        .and_then(|id| Uuid::parse_str(&id).ok())
+        .ok_or_else(unsupported_hold)?;
+    let (table, columns) = load_table(state, ctx, &table_id).await?;
+    if table_fingerprint(&table, &columns)?
+        != table_fingerprint(&verified.table, &verified.columns)?
+    {
+        return Err(table_read_conflict());
+    }
+    verified.authorization.revalidate(state, ctx).await?;
+    retain_verified_snapshot(
+        &storage,
+        plan_id,
+        catalog,
+        verified.identity,
+        verified
+            .snapshot
+            .objects
+            .into_iter()
+            .map(|object| object.identity)
+            .collect(),
+    )
+    .await
+    .map_err(map_catalog_error)
+}
+
+fn unsupported_hold() -> UnityCatalogError {
+    UnityCatalogError::ServiceUnavailable {
+        message: "managed_delta_reader_hold_authority_unavailable".into(),
+    }
+}
+
+async fn verify_snapshot(
+    state: &UnityCatalogState,
+    ctx: &UnityCatalogRequestContext,
+    table_id: &str,
+    version: i64,
+    expected_snapshot_id: Option<&str>,
+    require_co_located: bool,
+) -> UnityCatalogResult<VerifiedSnapshot> {
     let table_auth = authorize_table_access(state, ctx, table_id, Privilege::Select).await?;
     let (table, columns) = load_table(state, ctx, table_id).await?;
     let storage = scoped_storage(state, ctx)?;
@@ -172,6 +293,9 @@ async fn disclose_snapshot(
         resolve_analytical_storage(state.managed_delta_storage.as_ref(), &storage, &table)
             .await
             .map_err(map_catalog_error)?;
+    if require_co_located && analytical.is_some() {
+        return Err(unsupported_hold());
+    }
     let root = DeltaRoot::resolve(state, ctx, &table, analytical.is_some())?;
     let fingerprint = table_fingerprint(&table, &columns)?;
     let authorization = authorize_path_access(
@@ -240,26 +364,13 @@ async fn disclose_snapshot(
         &final_authorization.decision,
     );
 
-    match disclosure {
-        Disclosure::Descriptor => dataset_descriptor_response(
-            &final_table,
-            &descriptor_schema(snapshot.fields, &final_columns),
-            &identity,
-            &json!({
-                "object": "bounded_delta_snapshot_v1", "snapshot": "explicit_committed_delta_version",
-                "row_filter": "unsupported", "column_mask": "unsupported",
-            }),
-        ),
-        Disclosure::Bundle => json_response(&json!({
-            "input_identity": identity,
-            "objects": snapshot.objects.into_iter().map(SnapshotObject::into_wire).collect::<Vec<_>>(),
-            "authorization": {
-                "permission_watermark": final_authorization.observed.published.ledger_watermark,
-                "audit_event_id": final_authorization.decision.audit_event_id,
-                "principal_sha256": sha256_hex(ctx.user_id.as_deref().unwrap_or_default().as_bytes()),
-            },
-        })),
-    }
+    Ok(VerifiedSnapshot {
+        table: final_table,
+        columns: final_columns,
+        identity,
+        snapshot,
+        authorization: final_authorization,
+    })
 }
 
 pub(in crate::routes) struct DeltaRoot {
@@ -480,15 +591,8 @@ async fn load_snapshot(
     })
 }
 
-#[derive(Serialize)]
-struct ObjectIdentity {
-    path: String,
-    byte_size: u64,
-    sha256: String,
-}
-
 struct SnapshotObject {
-    identity: ObjectIdentity,
+    identity: ManagedDeltaSnapshotObject,
     bytes: Bytes,
 }
 
@@ -533,7 +637,7 @@ async fn read_object(
         return Err(changed_object());
     }
     Ok(SnapshotObject {
-        identity: ObjectIdentity {
+        identity: ManagedDeltaSnapshotObject {
             path: relative.to_string(),
             byte_size: meta.size,
             sha256: expected_sha256.to_string(),

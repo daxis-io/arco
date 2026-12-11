@@ -2,6 +2,9 @@
 
 // serde_json object reads return Null for absent fields; writes below target known objects.
 #![allow(clippy::indexing_slicing, reason = "string keys index JSON objects")]
+#[path = "rolling.rs"]
+pub mod rolling;
+
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -24,7 +27,7 @@ const CAP: usize = 64 * 1024;
 const HEAD: &str = "control/v1/domains/catalog/head/current.json";
 type Objects = BTreeMap<String, Bytes>;
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Head {
     format_version: u32,
@@ -174,7 +177,7 @@ async fn open_cut(store: &ScopedStorage, workspace: &str, mut head: Head) -> Res
     })
 }
 
-async fn pin(store: &ScopedStorage, allow_stock_seed: bool) -> Result<(Head, String)> {
+async fn pin_image(store: &ScopedStorage) -> Result<(Value, String)> {
     let before = store
         .head_raw(HEAD)
         .await?
@@ -191,7 +194,11 @@ async fn pin(store: &ScopedStorage, allow_stock_seed: bool) -> Result<(Head, Str
     {
         return Err("HEAD changed while pinning".into());
     }
-    let value: Value = serde_json::from_slice(&bytes)?;
+    Ok((serde_json::from_slice(&bytes)?, before.version))
+}
+
+async fn pin(store: &ScopedStorage, allow_stock_seed: bool) -> Result<(Head, String)> {
+    let (value, version) = pin_image(store).await?;
     let head = if allow_stock_seed && value["format_version"] == 9 && sequence(&value)? == 1 {
         Head {
             format_version: VERSION,
@@ -201,7 +208,7 @@ async fn pin(store: &ScopedStorage, allow_stock_seed: bool) -> Result<(Head, Str
     } else {
         serde_json::from_value(value)?
     };
-    Ok((head, before.version))
+    Ok((head, version))
 }
 
 async fn materialize(store: &ScopedStorage, objects: Objects) -> Result<()> {
@@ -257,6 +264,26 @@ async fn exact(memory: ScopedStorage, scope: StateScope) -> Result<Value> {
             .collect::<serde_json::Result<_>>()?,
     );
     Ok(result)
+}
+
+async fn candidate_objects(
+    memory: &ScopedStorage,
+    before: &[arco_core::scoped_storage::ScopedPath],
+) -> Result<Objects> {
+    let paths = ControlMvpPaths::new("catalog");
+    let mut objects = Objects::new();
+    for path in memory.list(&paths.base_prefix()).await? {
+        if path.as_str() != HEAD && !before.contains(&path) {
+            objects.insert(
+                path.as_str().to_owned(),
+                memory.get_raw(path.as_str()).await?,
+            );
+        }
+    }
+    if objects.len() != 4 || objects.values().any(|data| data.len() > CAP) {
+        return Err("candidate exceeds small-create closure".into());
+    }
+    Ok(objects)
 }
 
 pub async fn operation(
@@ -318,18 +345,7 @@ pub async fn operation(
     if command == "inline-replay" {
         return Err("missing committed receipt".into());
     }
-    let mut objects = Objects::new();
-    for path in memory.list(&paths.base_prefix()).await? {
-        if path.as_str() != HEAD && !before.contains(&path) {
-            objects.insert(
-                path.as_str().to_owned(),
-                memory.get_raw(path.as_str()).await?,
-            );
-        }
-    }
-    if objects.len() != 4 || objects.values().any(|data| data.len() > CAP) {
-        return Err("candidate exceeds small-create closure".into());
-    }
+    let objects = candidate_objects(&memory, &before).await?;
     let head = Head {
         format_version: VERSION,
         pointer,

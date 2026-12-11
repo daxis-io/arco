@@ -66,7 +66,8 @@ operation selects the existing HEAD/range-GET/HEAD fallback; read failures and
 invalid responses fail closed. Bounded recovery retains its original reads,
 pre-I/O byte reservations and retry accounting. The final publication still
 requires the observed CAS version. This changes neither the authority format
-nor which scopes use the control authority.
+nor which scopes use the control authority. Current point reads and scans use
+the pinned result directly instead of issuing a preliminary HEAD probe.
 
 The staging build manifest now includes the shared adapter and core storage
 sources as well as the qualification actors. Builds default to a dedicated

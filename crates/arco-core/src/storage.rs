@@ -159,6 +159,8 @@ pub trait StorageBackend: Send + Sync + std::any::Any {
     /// Adapters must bind content and metadata from one response or snapshot.
     /// The default fails closed: separate HEAD and GET calls cannot establish
     /// this on stores that reuse opaque version tokens, such as content `ETags`.
+    /// Adapters declining this operation must return [`Error::UnsupportedOperation`]
+    /// with operation `get_bounded_with_meta`; other read errors are not fallbacks.
     /// A later CAS must still match the returned opaque version; this read does
     /// not promise that the object remains current after it returns.
     ///

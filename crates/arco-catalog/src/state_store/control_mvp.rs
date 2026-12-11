@@ -6985,10 +6985,9 @@ impl ArcoStateReader for ControlMvpStateStore {
                 .filter(|value| !value.tombstone)
                 .map(|value| value.bytes));
         }
-        let Some(_pointer_meta) = self.storage.head(&self.paths.current_pointer()).await? else {
+        let Some((pointer, _, _)) = self.load_pinned_pointer().await? else {
             return Ok(None);
         };
-        let pointer = self.load_pointer().await?;
         let manifest = self.load_manifest_for_pointer(&pointer).await?;
         self.get_from_manifest(&manifest, key).await
     }
@@ -7018,11 +7017,9 @@ impl ArcoStateReader for ControlMvpStateStore {
             }
             (manifest, Some(token.clone()))
         } else {
-            let Some(_pointer_meta) = self.storage.head(&self.paths.current_pointer()).await?
-            else {
+            let Some((pointer, _, _)) = self.load_pinned_pointer().await? else {
                 return build_scan_page(&self.scope, request, None, Vec::new());
             };
-            let pointer = self.load_pointer().await?;
             let manifest = self.load_manifest_for_pointer(&pointer).await?;
             (
                 manifest,
@@ -11518,7 +11515,7 @@ mod tests {
         inner: MemoryBackend,
         native_reply: Mutex<Option<arco_core::Result<(Bytes, ObjectMeta)>>>,
         native_reads: AtomicUsize,
-        head_reads: AtomicUsize,
+        pointer_head_reads: AtomicUsize,
         gate: Mutex<Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>>,
         gate_path: Mutex<String>,
         delete_gate: Mutex<Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>>,
@@ -11541,7 +11538,7 @@ mod tests {
                 inner: MemoryBackend::new(),
                 native_reply: Mutex::new(None),
                 native_reads: AtomicUsize::new(0),
-                head_reads: AtomicUsize::new(0),
+                pointer_head_reads: AtomicUsize::new(0),
                 gate: Mutex::new(None),
                 gate_path: Mutex::new("/checkpoints/".to_string()),
                 delete_gate: Mutex::new(None),
@@ -11600,7 +11597,7 @@ mod tests {
         let bytes = backend.inner.get(&path).await.unwrap();
         let meta = backend.inner.head(&path).await.unwrap().unwrap();
         backend.native_reads.store(0, Ordering::SeqCst);
-        backend.head_reads.store(0, Ordering::SeqCst);
+        backend.pointer_head_reads.store(0, Ordering::SeqCst);
         backend.evidence_gets.store(0, Ordering::SeqCst);
         (backend, store, bytes, meta)
     }
@@ -11614,7 +11611,7 @@ mod tests {
         assert_eq!(pinned, bytes);
         assert_eq!(version, meta.version);
         assert_eq!(backend.native_reads.load(Ordering::SeqCst), 1);
-        assert_eq!(backend.head_reads.load(Ordering::SeqCst), 0);
+        assert_eq!(backend.pointer_head_reads.load(Ordering::SeqCst), 0);
         assert_eq!(backend.evidence_gets.load(Ordering::SeqCst), 0);
 
         let mut txn = store
@@ -11640,6 +11637,29 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn native_head_point_reads_and_scans_skip_redundant_head_probes() {
+        for scan in [false, true] {
+            let (backend, store, bytes, meta) = native_head_store().await;
+            *backend.native_reply.lock().unwrap() = Some(Ok((bytes, meta)));
+            if scan {
+                let page = store.scan(ScanRequest::new(b"key".to_vec())).await.unwrap();
+                assert_eq!(page.entries().len(), 1);
+                assert_eq!(
+                    page.entries()[0].value().bytes(),
+                    &Bytes::from_static(b"value")
+                );
+            } else {
+                assert_eq!(
+                    store.get(b"key").await.unwrap(),
+                    Some(Bytes::from_static(b"value"))
+                );
+            }
+            assert_eq!(backend.native_reads.load(Ordering::SeqCst), 1);
+            assert_eq!(backend.pointer_head_reads.load(Ordering::SeqCst), 0);
+        }
+    }
+
+    #[tokio::test]
     async fn native_head_pin_rejects_invalid_bytes_and_metadata_without_fallback() {
         for fault in 0..4 {
             let (backend, store, mut bytes, mut meta) = native_head_store().await;
@@ -11660,7 +11680,7 @@ mod tests {
             *backend.native_reply.lock().unwrap() = Some(Ok((bytes, meta)));
             assert!(store.load_pinned_pointer().await.is_err());
             assert_eq!(backend.native_reads.load(Ordering::SeqCst), 1);
-            assert_eq!(backend.head_reads.load(Ordering::SeqCst), 0);
+            assert_eq!(backend.pointer_head_reads.load(Ordering::SeqCst), 0);
             assert_eq!(backend.evidence_gets.load(Ordering::SeqCst), 0);
         }
     }
@@ -11670,7 +11690,7 @@ mod tests {
         let (backend, store, _, _) = native_head_store().await;
         assert!(store.load_pinned_pointer().await.unwrap().is_some());
         assert_eq!(backend.native_reads.load(Ordering::SeqCst), 1);
-        assert_eq!(backend.head_reads.load(Ordering::SeqCst), 2);
+        assert_eq!(backend.pointer_head_reads.load(Ordering::SeqCst), 2);
         assert_eq!(backend.evidence_gets.load(Ordering::SeqCst), 1);
         for error in [
             arco_core::Error::storage("injected native failure"),
@@ -11680,13 +11700,13 @@ mod tests {
         ] {
             *backend.native_reply.lock().unwrap() = Some(Err(error));
             assert!(store.load_pinned_pointer().await.is_err());
-            assert_eq!(backend.head_reads.load(Ordering::SeqCst), 2);
+            assert_eq!(backend.pointer_head_reads.load(Ordering::SeqCst), 2);
             assert_eq!(backend.evidence_gets.load(Ordering::SeqCst), 1);
         }
         *backend.native_reply.lock().unwrap() =
             Some(Err(arco_core::Error::NotFound("head".into())));
         assert!(store.load_pinned_pointer().await.unwrap().is_none());
-        assert_eq!(backend.head_reads.load(Ordering::SeqCst), 2);
+        assert_eq!(backend.pointer_head_reads.load(Ordering::SeqCst), 2);
         assert_eq!(backend.evidence_gets.load(Ordering::SeqCst), 1);
     }
 
@@ -12032,7 +12052,9 @@ mod tests {
         }
 
         async fn head(&self, path: &str) -> arco_core::Result<Option<ObjectMeta>> {
-            self.head_reads.fetch_add(1, Ordering::SeqCst);
+            if path.ends_with("/head/current.json") {
+                self.pointer_head_reads.fetch_add(1, Ordering::SeqCst);
+            }
             self.inner.head(path).await
         }
 

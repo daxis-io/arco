@@ -437,7 +437,15 @@ async fn legacy_name_reuse_reports_x_additions_and_y_removals_with_identical_byt
     fixture
         .legacy(1, OLD - 1, vec![table(X, "before")], false)
         .await;
-    fixture.legacy(2, OLD, vec![table(X, "name")], false).await;
+    let margin = options().clock_skew_ms.unwrap();
+    let landing_at_equality = ADMISSION - 2 * margin;
+    let base = fixture
+        .legacy(2, landing_at_equality, vec![table(X, "name")], false)
+        .await;
+    fixture.stamps.insert(
+        format!("{}/{base}", fixture.writer().scope().prefix()),
+        landing_at_equality,
+    );
     fixture
         .legacy(3, RENAME, vec![table(X, "renamed")], false)
         .await;
@@ -482,9 +490,16 @@ async fn legacy_name_reuse_reports_x_additions_and_y_removals_with_identical_byt
         (X, "grant-x")
     );
     assert!(only.destination_rows.is_empty());
-    let Proof::RetainedCatalogHistory { revisions, .. } = &only.proof else {
+    let Proof::RetainedCatalogHistory {
+        lower_bound_ms,
+        revisions,
+        ..
+    } = &only.proof
+    else {
         panic!("expected authenticated chronology");
     };
+    // Equality does not stop the walk early. This proof reaches positive genesis.
+    assert_eq!(landing_at_equality + margin, *lower_bound_ms);
     assert_eq!(
         revisions
             .iter()
@@ -1638,34 +1653,94 @@ async fn direct_proven_and_approved_rows_expose_one_duplicate_destination() {
 }
 
 #[tokio::test]
-async fn backdated_legacy_ancestor_cannot_hide_behind_the_window_base() {
+async fn legacy_regression_stops_only_proofs_that_need_the_bad_edge() {
     let mut fixture = Fixture::default();
     fixture
         .legacy(1, ADMISSION, vec![table(Y, "name")], false)
         .await;
-    let base = fixture.legacy(2, OLD, vec![table(X, "name")], false).await;
-    fixture.stamps.insert(
-        format!("{}/{base}", fixture.writer().scope().prefix()),
-        OLD + 10,
-    );
+    let margin = options().clock_skew_ms.unwrap();
+    let recent_admission = RENAME + 2_010;
+    let landing_at_equality = recent_admission - 2 * margin;
+    let affected_base = fixture.legacy(2, OLD, vec![table(X, "name")], false).await;
+    let recent_base = fixture
+        .legacy(3, RENAME, vec![table(X, "name")], false)
+        .await;
+    let prefix = fixture.writer().scope().prefix().clone();
     fixture
-        .legacy(3, REUSE, vec![table(X, "name"), table(Y, "other")], false)
+        .stamps
+        .insert(format!("{prefix}/{affected_base}"), OLD + 10);
+    let recent_path = format!("{prefix}/{recent_base}");
+    fixture
+        .stamps
+        .insert(recent_path.clone(), landing_at_equality - 1);
+    fixture
+        .legacy(4, REUSE, vec![table(X, "renamed"), table(Y, "name")], false)
         .await;
     fixture.principal("p", PrincipalKind::User, true).await;
-    fixture
-        .grant(
-            "admit",
-            grant("g", "c.s.name", Type::Table, "SELECT", ADMISSION),
-            ADMISSION,
-        )
-        .await;
+    for (id, stamp) in [
+        ("recent", recent_admission),
+        ("needs_bad_edge", ADMISSION),
+        ("older", OLD - 5_000),
+    ] {
+        fixture
+            .grant(
+                id,
+                grant(id, "c.s.name", Type::Table, "SELECT", stamp),
+                stamp,
+            )
+            .await;
+    }
+
     let report = fixture.report(options()).await;
-    assert!(report.plan.history_derived_mappings.is_empty());
-    assert!(finding(&report, "catalog_chronology_regressed", Some("g")));
     assert_eq!(
         report.plan.pre_state.catalog_history_boundary,
         Some("catalog_chronology_regressed")
     );
+    assert!(!finding(
+        &report,
+        "catalog_chronology_regressed",
+        Some("recent")
+    ));
+    for id in ["needs_bad_edge", "older"] {
+        assert!(
+            finding(&report, "catalog_chronology_regressed", Some(id)),
+            "{id}"
+        );
+    }
+    let [recent] = report.plan.history_derived_mappings.as_slice() else {
+        panic!("expected one proof that closes above the bad edge");
+    };
+    assert_eq!(recent.pre_state.legacy_grant.grant_id, "recent");
+    assert_eq!(recent.target.id, X);
+    let Proof::RetainedCatalogHistory {
+        lower_bound_ms,
+        revisions,
+        ..
+    } = &recent.proof
+    else {
+        panic!("expected retained legacy witnesses");
+    };
+    assert_eq!(landing_at_equality - 1 + margin, lower_bound_ms - 1);
+    assert_eq!(
+        serde_json::to_value(&revisions[1]).unwrap()["manifest_last_modified_ms"],
+        landing_at_equality - 1,
+    );
+    assert_eq!(
+        revisions
+            .iter()
+            .map(|revision| revision.id.clone())
+            .collect::<Vec<_>>(),
+        [4, 3, 2].map(format_manifest_id)
+    );
+
+    fixture.stamps.insert(recent_path, landing_at_equality);
+    let report = fixture.report(options()).await;
+    assert!(report.plan.history_derived_mappings.is_empty());
+    assert!(finding(
+        &report,
+        "catalog_chronology_regressed",
+        Some("recent")
+    ));
 }
 
 #[tokio::test]

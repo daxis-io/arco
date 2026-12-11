@@ -7110,6 +7110,10 @@ impl ControlMvpStateStore {
                     if revisions.is_empty() {
                         return Err(error);
                     }
+                    // The walker never delivers the rejected parent to
+                    // consider, and an error cannot establish a terminal.
+                    genesis = false;
+                    restore = false;
                     boundary = Some(match error {
                         CatalogError::AmbiguousAuthorityOutcome { message }
                             if message.ends_with(ANCESTRY_COUNT_BUDGET)
@@ -12154,7 +12158,13 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(selected.revisions.len(), 1);
+        assert_eq!(
+            selected.revisions[0].0.authority_manifest_id(),
+            manifest.manifest_id
+        );
+        assert!(selected.predecessor.is_none());
         assert!(!selected.genesis);
+        assert!(!selected.restore);
         assert_eq!(selected.boundary, Some("catalog_chronology_regressed"));
     }
 

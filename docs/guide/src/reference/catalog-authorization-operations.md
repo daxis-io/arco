@@ -200,10 +200,12 @@ truncates the proof. A missing or inconsistent selected file refuses the
 report. The planner does not use audit projections, wall-clock time of the
 plan, or a name's current resolution to infer a destination ID. Each historical
 mapping needs a continuous selected lineage through its own admission window.
-For `control/v1` manifest format 9, the writer clamps child stamps to their
-parent across commits and layout changes. The planner authenticates the base below the
-window and its predecessor edge before relying on that ordering. Authenticated
-genesis and restore boundaries end the walk. A window that crosses a restore
+For `control/v1` manifest format 9, commits clamp their clock to the pinned
+parent's timestamp. Maintenance uses the later of the job's preparation stamp
+and the publication parent's stamp for both layout consolidation and
+retention-horizon changes. The planner authenticates the base below the window
+and its predecessor edge before relying on that ordering. Authenticated genesis
+and restore boundaries end the walk. A window that crosses a restore
 cannot be proved on that branch.
 
 Legacy writers record wall-clock stamps. A legacy base can bound earlier
@@ -212,10 +214,18 @@ bound, is strictly before the window and the predecessor edge checks out.
 Both legacy publishers select the visible parent before writing the successor
 manifest, so earlier publications precede that manifest's landing. Use this
 bound only with preserved original storage timestamps and a margin that covers
-writer and storage clock offsets and timestamp precision. Without that
-witness, the legacy proof needs authenticated ancestry through positive
-genesis. A timestamp regression observed on either walk invalidates historical
-inference from that history.
+writer and storage clock offsets and timestamp precision. Equality with the
+window's lower bound is insufficient for early stopping. A completed
+authenticated walk through positive genesis provides an alternative when a
+landing witness cannot close the window.
+
+A timestamp regression ends the authenticated prefix at the last valid child.
+The rejected predecessor is excluded from proof evidence. A legacy row can
+still map when its version-checked landing witness and immediate predecessor
+edge close the window inside that prefix. A row that needs the rejected edge
+or older evidence reports `catalog_chronology_regressed`. An observed control
+regression defeats the monotone-writer assumption, so a clean control prefix
+alone cannot bound timestamps beyond that edge.
 
 The walk reads at most 128 manifests, with a 64 MiB metadata budget for
 `control/v1`. `chronology_budget_exhausted`, truncated

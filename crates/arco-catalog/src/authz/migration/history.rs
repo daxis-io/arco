@@ -216,6 +216,8 @@ async fn legacy(storage: &ScopedStorage, timing: Option<(i64, i64)>) -> Result<H
             break;
         };
         if revision.at_ms > child_revision.at_ms {
+            // The rejected parent is outside the proof prefix, even if it
+            // declares genesis or would be the window base's look-behind.
             history.boundary = Some("catalog_chronology_regressed");
             break;
         }
@@ -492,11 +494,10 @@ impl History {
         upper: i64,
     ) -> std::result::Result<(ObjectRef, Vec<Revision>), Failure> {
         let incomplete = Failure::Incomplete(self.boundary.unwrap_or("incomplete_catalog_history"));
-        if self.boundary == Some("catalog_chronology_regressed") {
-            return Err(incomplete);
-        }
+        let regressed = self.boundary == Some("catalog_chronology_regressed");
         let mut evidence = Vec::new();
         let mut within = None;
+        let mut skew_ambiguous = false;
         for (index, (revision, objects)) in self.revisions.iter().enumerate() {
             // Include all newer witnesses up to the selected base in the plan.
             evidence.push(revision.clone());
@@ -504,10 +505,10 @@ impl History {
                 continue;
             }
             let resolution = matching_names(objects, kind, name);
-            if within
+            skew_ambiguous |= within
                 .as_ref()
-                .is_some_and(|previous| previous != &resolution)
-            {
+                .is_some_and(|previous| previous != &resolution);
+            if skew_ambiguous && !regressed {
                 return Err(Failure::SkewAmbiguous);
             }
             if revision.at_ms < lower {
@@ -522,15 +523,23 @@ impl History {
                         && let Some(predecessor) = older.next()
                     {
                         evidence.push(predecessor.clone());
-                    } else if self.terminal {
+                    } else if self.terminal && !regressed {
                         evidence.extend(older.cloned());
                     } else {
                         return Err(incomplete);
                     }
+                } else if regressed {
+                    // A known broken edge defeats the writer's monotone-stamp
+                    // guarantee. A clean control prefix supplies no separate
+                    // time bound on the excluded ancestry.
+                    return Err(incomplete);
                 } else if let Some(predecessor) = older.next() {
                     evidence.push(predecessor.clone());
                 } else if !self.terminal {
                     return Err(incomplete);
+                }
+                if skew_ambiguous {
+                    return Err(Failure::SkewAmbiguous);
                 }
                 return match resolution.as_slice() {
                     [(object, _)] => Ok((object.clone(), evidence)),
@@ -540,7 +549,7 @@ impl History {
             }
             within = Some(resolution);
         }
-        if !self.genesis {
+        if !self.genesis || regressed {
             Err(incomplete)
         } else if within.as_ref().is_some_and(|matches| !matches.is_empty()) {
             Err(Failure::SkewAmbiguous)
@@ -618,4 +627,53 @@ pub(super) async fn read_optional(storage: &ScopedStorage, path: &str) -> Result
 fn decode<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T> {
     serde_json::from_slice(bytes)
         .map_err(|error| invalid(format!("invalid legacy catalog metadata: {error}")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn control_prefix_does_not_attest_to_time_after_a_rejected_edge() {
+        let target = ObjectRef::new(Type::Catalog, "catalog");
+        let objects = Objects::from([(
+            target,
+            Object {
+                name: "name".into(),
+                parent: None,
+                owner: None,
+            },
+        )]);
+        let revisions = [30, 20, 10].map(|at_ms| {
+            (
+                Revision {
+                    id: at_ms.to_string(),
+                    sha256: "fixture".into(),
+                    at_ms,
+                    manifest_last_modified_ms: None,
+                },
+                objects.clone(),
+            )
+        });
+        let mut history = History {
+            current: objects,
+            head: Some(revisions[0].0.clone()),
+            revisions: revisions.into(),
+            chronology_suffix: Vec::new(),
+            genesis: false,
+            terminal: false,
+            legacy_clock_skew_ms: None,
+            boundary: Some("retained_control_history_incomplete"),
+        };
+        // A normal retention gap allows the writer's monotone ordering.
+        assert!(history.prove(Type::Catalog, "name", 25, 28).is_ok());
+        history.boundary = Some("catalog_chronology_regressed");
+        // An observed regression defeats that assumption about older stamps.
+        for (lower, upper) in [(25, 28), (15, 18), (5, 8)] {
+            assert_eq!(
+                history.prove(Type::Catalog, "name", lower, upper).err(),
+                Some(Failure::Incomplete("catalog_chronology_regressed"))
+            );
+        }
+    }
 }

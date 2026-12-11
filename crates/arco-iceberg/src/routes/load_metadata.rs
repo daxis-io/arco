@@ -124,10 +124,10 @@ fn validate_v3_lineage<'a>(
     bytes: &[u8],
 ) -> IcebergResult<V3Lineage<'a>> {
     let fields: V3LineageFields = serde_json::from_slice(bytes).map_err(invalid_metadata)?;
-    if match fields.next_row_id {
-        Some(value) => value < 0,
-        None => metadata.extra.contains_key("next-row-id"),
-    } {
+    if fields.next_row_id.map_or_else(
+        || metadata.extra.contains_key("next-row-id"),
+        |value| value < 0,
+    ) {
         return Err(invalid_metadata(
             "v3 next-row-id must be a nonnegative long",
         ));
@@ -139,6 +139,7 @@ fn validate_v3_lineage<'a>(
         ));
     }
     let mut unassigned = Vec::new();
+    let mut assigned = Vec::new();
     let mut ids = HashSet::with_capacity(metadata.snapshots.len());
     for (snapshot, range) in metadata.snapshots.iter().zip(fields.snapshots) {
         if !ids.insert(snapshot.snapshot_id) {
@@ -146,25 +147,39 @@ fn validate_v3_lineage<'a>(
         }
         match (range.first_row_id, range.added_rows) {
             (None, None) => unassigned.push(snapshot),
-            (Some(first), Some(added))
-                if first >= 0
-                    && added >= 0
-                    && first
-                        .checked_add(added)
-                        .zip(fields.next_row_id)
-                        .is_some_and(|(end, next)| end <= next) => {}
-            _ => {
-                return Err(invalid_metadata(format!(
-                    "v3 snapshot {} has an invalid row range",
-                    snapshot.snapshot_id
-                )));
+            (Some(first), Some(added)) if first >= 0 && added >= 0 => {
+                let Some(end) = first
+                    .checked_add(added)
+                    .filter(|end| fields.next_row_id.is_some_and(|next| *end <= next))
+                else {
+                    return Err(invalid_row_range(snapshot));
+                };
+                if first < end {
+                    assigned.push((first, end));
+                }
             }
+            _ => return Err(invalid_row_range(snapshot)),
         }
+    }
+    assigned.sort_unstable();
+    if assigned
+        .iter()
+        .zip(assigned.iter().skip(1))
+        .any(|((_, end), (next_start, _))| next_start < end)
+    {
+        return Err(invalid_metadata("v3 snapshot row ranges overlap"));
     }
     Ok(V3Lineage {
         counter: fields.next_row_id,
         unassigned,
     })
+}
+
+fn invalid_row_range(snapshot: &Snapshot) -> IcebergError {
+    invalid_metadata(format!(
+        "v3 snapshot {} has an invalid row range",
+        snapshot.snapshot_id
+    ))
 }
 
 async fn prove_v3_history(
@@ -175,35 +190,7 @@ async fn prove_v3_history(
     head: &TableMetadata,
     lineage: &V3Lineage<'_>,
 ) -> IcebergResult<()> {
-    // For a committed pending pointer, current still names the published base.
-    let anchor = if effective.is_pending {
-        Some(pointer.current_metadata_location.as_str())
-    } else {
-        pointer.previous_metadata_location.as_deref()
-    };
-    let (Some(anchor), Some(last)) = (anchor, head.metadata_log.last()) else {
-        return Err(missing_v2_predecessor());
-    };
-    if last.metadata_file != anchor
-        || effective.last_sequence_number != head.last_sequence_number
-        || effective.snapshot_id != head.current_snapshot_id
-    {
-        return Err(missing_v2_predecessor());
-    }
-
-    let Some((directory, head_name)) = effective.metadata_location.rsplit_once('/') else {
-        return Err(missing_v2_predecessor());
-    };
-    let mut seen = HashSet::from([effective.metadata_location.as_str()]);
-    if head
-        .metadata_log
-        .iter()
-        .any(|entry| !seen.insert(&entry.metadata_file))
-    {
-        return Err(invalid_metadata(
-            "v3 metadata history has a cycle or repeated location",
-        ));
-    }
+    let (directory, head_name) = published_history_head(pointer, effective, head)?;
 
     // Each hop is the next retained entry from the published head, corroborated
     // by the preceding file. Imported log entries lose authority at registration.
@@ -211,6 +198,7 @@ async fn prove_v3_history(
     if head_name == registered {
         return Err(missing_v2_predecessor());
     }
+    let initial_create = format!("00000-{}.metadata.json", pointer.table_uuid);
     let mut newer = None;
     let mut child_counter = lineage.counter;
     for (depth, entry) in head.metadata_log.iter().rev().enumerate() {
@@ -233,7 +221,16 @@ async fn prove_v3_history(
         let Some((parent, name)) = entry.metadata_file.rsplit_once('/') else {
             return Err(missing_v2_predecessor());
         };
-        if parent != directory || !name.ends_with(".metadata.json") {
+        // Create/register preserve a trailing slash in the table location;
+        // commits trim it. Compare only those exact writer spellings.
+        let table_location = head.location.trim_end_matches('/');
+        let initial_path = (name == registered || name == initial_create)
+            && parent
+                .strip_suffix("/metadata")
+                .map(|base| base.trim_end_matches('/'))
+                == Some(table_location)
+            && directory.strip_suffix("/metadata") == Some(table_location);
+        if (parent != directory && !initial_path) || !name.ends_with(".metadata.json") {
             return Err(invalid_metadata(
                 "v3 metadata predecessor is outside its published directory",
             ));
@@ -241,9 +238,10 @@ async fn prove_v3_history(
 
         let bytes = read_published_predecessor(storage, ctx, &entry.metadata_file).await?;
         let (previous, used_defaults) = project_metadata(&bytes)?;
+        let previous_timestamp_matches = previous.last_updated_ms == entry.timestamp_ms;
         if previous.table_uuid != head.table_uuid
-            || previous.location != head.location
-            || previous.last_updated_ms != entry.timestamp_ms
+            || previous.location.trim_end_matches('/') != table_location
+            || !previous_timestamp_matches
             || previous.last_sequence_number > child.last_sequence_number
             || (depth == 0
                 && effective.is_pending
@@ -255,6 +253,7 @@ async fn prove_v3_history(
 
         match previous.format_version {
             2 if !previous.extra.contains_key("next-row-id") => {
+                verify_carried_ranges(child, &previous, 0)?;
                 if used_defaults {
                     serde_json::from_slice::<IcebergMetadata>(&bytes).map_err(invalid_metadata)?;
                 }
@@ -270,6 +269,7 @@ async fn prove_v3_history(
                         "v3 metadata history has a decreasing row counter",
                     ));
                 }
+                verify_carried_ranges(child, &previous, predecessor_lineage.counter.unwrap_or(0))?;
                 child_counter = predecessor_lineage.counter;
                 newer = Some(previous);
             }
@@ -277,6 +277,44 @@ async fn prove_v3_history(
         }
     }
     Err(missing_v2_predecessor())
+}
+
+fn published_history_head<'a>(
+    pointer: &IcebergTablePointer,
+    effective: &'a EffectivePointer,
+    head: &TableMetadata,
+) -> IcebergResult<(&'a str, &'a str)> {
+    // For a committed pending pointer, current still names the published base.
+    let anchor = if effective.is_pending {
+        Some(pointer.current_metadata_location.as_str())
+    } else {
+        pointer.previous_metadata_location.as_deref()
+    };
+    let (Some(anchor), Some(last)) = (anchor, head.metadata_log.last()) else {
+        return Err(missing_v2_predecessor());
+    };
+    if last.metadata_file != anchor
+        || effective.last_sequence_number != head.last_sequence_number
+        || effective.snapshot_id != head.current_snapshot_id
+    {
+        return Err(missing_v2_predecessor());
+    }
+
+    let mut seen = HashSet::from([effective.metadata_location.as_str()]);
+    if head
+        .metadata_log
+        .iter()
+        .any(|entry| !seen.insert(&entry.metadata_file))
+    {
+        return Err(invalid_metadata(
+            "v3 metadata history has a cycle or repeated location",
+        ));
+    }
+
+    effective
+        .metadata_location
+        .rsplit_once('/')
+        .ok_or_else(missing_v2_predecessor)
 }
 
 async fn read_published_predecessor(
@@ -327,6 +365,38 @@ fn matches_published_base(
         && pointer.previous_metadata_location.is_none()
         && pointer.refs.is_empty()
         && is_registered
+}
+
+fn verify_carried_ranges(
+    child: &TableMetadata,
+    previous: &TableMetadata,
+    next: i64,
+) -> IcebergResult<()> {
+    // Expired snapshots can leave gaps above the predecessor's counter.
+    let by_id: HashMap<_, _> = previous
+        .snapshots
+        .iter()
+        .map(|snapshot| (snapshot.snapshot_id, row_range(snapshot)))
+        .collect();
+    for snapshot in &child.snapshots {
+        let range = row_range(snapshot);
+        if let Some(old) = by_id.get(&snapshot.snapshot_id) {
+            if range != *old || (previous.format_version == 2 && range != (None, None)) {
+                return Err(invalid_metadata(
+                    "v3 metadata history changes a retained snapshot row range",
+                ));
+            }
+        } else if range
+            .0
+            .and_then(Value::as_i64)
+            .is_some_and(|first| first < next)
+        {
+            return Err(invalid_metadata(
+                "v3 snapshot allocates row IDs below the predecessor counter",
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn verify_upgrade_snapshots(current: &[&Snapshot], previous: &[Snapshot]) -> IcebergResult<()> {

@@ -44,8 +44,10 @@ can fill omitted empty `snapshots`, `snapshot-log`, `metadata-log`, and
 a sequence number.
 
 For v3, an existing counter must be a nonnegative long. A snapshot with a row
-range must carry both numeric bounds, and the end of the range must fit under
-the counter. A counter-present v3 document that already decodes with Arco's
+range must carry both numeric bounds, fit under the counter, and be disjoint
+from the other nonempty ranges. A verified history hop also checks that
+carried ranges agree and newly seen snapshots start at or above the older
+counter. A counter-present v3 document that already decodes with Arco's
 wire model can still be served if the upstream library refuses its schema or
 summary and the lineage checks pass. The response carries the recorded
 fields. [Iceberg row lineage for upgraded tables](https://iceberg.apache.org/spec/#row-lineage-for-upgraded-tables)
@@ -56,7 +58,9 @@ location for a committed pending update, the reader follows the current
 metadata log backwards. At each hop, the newer file's last log entry must
 match the next entry from the head's log. The referenced object must be in
 the same published metadata directory and match the table UUID, table
-location, and log timestamp. Every retained snapshot used in the proof must
+location, and log timestamp. Create and register can preserve a trailing
+slash that commit paths trim, so the reader recognizes both exact spellings
+for the table's initial metadata file. Every retained snapshot used in the proof must
 match at every hop. The walk stops at v2, a v3 registration boundary, or 100
 predecessor reads. A registered v2 object can establish a pre-upgrade
 snapshot. A v3 import's log cannot establish publication history before

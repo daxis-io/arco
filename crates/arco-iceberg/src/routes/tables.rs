@@ -2313,7 +2313,8 @@ mod tests {
         let state = IcebergState::new(backend.clone());
         let uuid = uuid::Uuid::parse_str(&seed_table(&state, "sales", "orders").await).unwrap();
         let storage = ScopedStorage::new(Arc::clone(&state.storage), "acme", "analytics").unwrap();
-        let v2_path = "warehouse/table/metadata/1-v2.metadata.json";
+        // Registration preserves the trailing slash. Both commit writers trim it.
+        let v2_path = format!("warehouse/table//metadata/arco-registered-{uuid}.metadata.json");
         let upgrade_path = "warehouse/table/metadata/2-upgrade.metadata.json";
         let head_path = "warehouse/table/metadata/3-v3.metadata.json";
         let pointer_path = IcebergTablePointer::storage_path(&uuid);
@@ -2323,11 +2324,11 @@ mod tests {
         ))
         .unwrap();
         v2["table-uuid"] = json!(uuid);
-        v2["location"] = json!("warehouse/table");
+        v2["location"] = json!("warehouse/table/");
         v2["metadata-log"] = json!([]);
         let upgraded = serde_json::from_value::<IcebergMetadata>(v2.clone())
             .unwrap()
-            .into_builder(Some(v2_path.into()))
+            .into_builder(Some(v2_path.clone()))
             .upgrade_format_version(FormatVersion::V3)
             .unwrap()
             .build()
@@ -2366,7 +2367,7 @@ mod tests {
         pointer.current_snapshot_id = Some(2);
         let tx_id = uuid::Uuid::now_v7().to_string();
         let mut pending = IcebergTablePointer::new(uuid, upgrade_path.into());
-        pending.previous_metadata_location = Some(v2_path.into());
+        pending.previous_metadata_location = Some(v2_path.clone());
         pending.last_sequence_number = 1;
         pending.current_snapshot_id = Some(1);
         let pending = pending.with_pending(PendingPointerUpdate {
@@ -2389,6 +2390,40 @@ mod tests {
             .unwrap()
             .unwrap()
             .version;
+        let mut overlapping = head.clone();
+        let mut new_snapshot = head["snapshots"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|snapshot| snapshot["snapshot-id"] == 2)
+            .unwrap()
+            .clone();
+        new_snapshot["snapshot-id"] = json!(3);
+        new_snapshot["first-row-id"] = json!(9);
+        new_snapshot["added-rows"] = json!(1);
+        overlapping["snapshots"]
+            .as_array_mut()
+            .unwrap()
+            .push(new_snapshot);
+        let mut behind_counter = upgrade.clone();
+        // Model a predecessor that has expired snapshots but retains their allocation.
+        behind_counter["next-row-id"] = json!(1);
+        let mut v2_with_forged_range = v2.clone();
+        let mut upgrade_with_forged_range = upgrade.clone();
+        let carried = head["snapshots"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|snapshot| snapshot["snapshot-id"] == 2)
+            .unwrap();
+        for old in [&mut v2_with_forged_range, &mut upgrade_with_forged_range] {
+            old["snapshots"]
+                .as_array_mut()
+                .unwrap()
+                .push(carried.clone());
+            old["last-sequence-number"] = json!(2);
+        }
+        upgrade_with_forged_range["next-row-id"] = json!(10);
         let mut mismatched_log = upgrade.clone();
         mismatched_log["metadata-log"][0]["timestamp-ms"] = json!(1);
         let mut different_v2 = v2.clone();
@@ -2403,7 +2438,7 @@ mod tests {
             .unwrap()
             .remove(0);
 
-        let foreign = "s3://foreign/tenant=acme/workspace=analytics/warehouse/table/metadata/1-v2.metadata.json";
+        let foreign = format!("s3://foreign/tenant=acme/workspace=analytics/{v2_path}");
         let mut foreign_head = head.clone();
         let mut foreign_upgrade = upgrade.clone();
         foreign_head["metadata-log"][0]["metadata-file"] = json!(foreign);
@@ -2412,6 +2447,30 @@ mod tests {
         for (head, upgrade, base, pointer, status_expected, read_v2) in [
             (&head, &upgrade, Some(&v2), &pointer, StatusCode::OK, true),
             (&head, &upgrade, Some(&v2), &pending, StatusCode::OK, true),
+            (
+                &overlapping,
+                &upgrade,
+                Some(&v2),
+                &pointer,
+                StatusCode::INTERNAL_SERVER_ERROR,
+                false,
+            ),
+            (
+                &head,
+                &behind_counter,
+                Some(&v2),
+                &pointer,
+                StatusCode::INTERNAL_SERVER_ERROR,
+                false,
+            ),
+            (
+                &head,
+                &upgrade_with_forged_range,
+                Some(&v2_with_forged_range),
+                &pointer,
+                StatusCode::INTERNAL_SERVER_ERROR,
+                true,
+            ),
             (
                 &head,
                 &mismatched_log,
@@ -2497,14 +2556,14 @@ mod tests {
             if let Some(base) = base {
                 storage
                     .put_raw(
-                        v2_path,
+                        &v2_path,
                         Bytes::from(base.to_string()),
                         WritePrecondition::None,
                     )
                     .await
                     .unwrap();
             } else {
-                storage.delete(v2_path).await.unwrap();
+                storage.delete(&v2_path).await.unwrap();
             }
 
             backend.clear_operations();
@@ -2528,7 +2587,7 @@ mod tests {
                 backend
                     .operations()
                     .iter()
-                    .any(|op| matches!(op, StorageOp::Get { path } if path.ends_with(v2_path))),
+                    .any(|op| matches!(op, StorageOp::Get { path } if path.ends_with(&v2_path))),
                 read_v2,
             );
             assert_eq!(storage.get_raw(&record_path).await.unwrap(), record_bytes);

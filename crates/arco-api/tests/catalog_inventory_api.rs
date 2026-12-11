@@ -18,23 +18,26 @@ async fn catalog_mutation_refuses_to_reinitialize_missing_state() -> Result<()> 
         CatalogPaths::domain_manifest_pointer(CatalogDomain::Catalog),
     ] {
         let (router, backend) = test_router_with_backend();
-        let (status, _): (_, serde_json::Value) = helpers::post_json(
+        post_json_in_workspace(
             router.clone(),
+            "test-workspace",
             "/api/v1/namespaces",
             serde_json::json!({"name": "existing"}),
         )
         .await?;
-        assert_eq!(status, StatusCode::CREATED);
         let storage = ScopedStorage::new(backend, "test-tenant", "test-workspace")?;
         storage.delete(&path).await?;
 
-        let (status, _): (_, serde_json::Value) = helpers::post_json(
-            router,
+        let request = helpers::make_request(
+            Method::POST,
             "/api/v1/namespaces",
-            serde_json::json!({"name": "after_loss"}),
-        )
-        .await?;
-        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+            Some(serde_json::json!({"name": "after_loss"})),
+        )?;
+        let response = router.oneshot(request).await.map_err(|err| match err {})?;
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let body = axum::body::to_bytes(response.into_body(), 64 * 1024).await?;
+        let payload: serde_json::Value = serde_json::from_slice(&body)?;
+        assert_eq!(payload["code"], "CATALOG_AUTHORITY_CORRUPT");
         assert!(storage.head_raw(&path).await?.is_none());
     }
     Ok(())

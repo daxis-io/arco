@@ -108,7 +108,9 @@ def build(evidence, hosted, extra_sources=()):
     ]
     records = map(
         json.loads,
-        capture(*args, env={**os.environ, "ARCO_QUALIFICATION_BUILD_ID": build_id}).splitlines(),
+        capture(
+            *args, env={**os.environ, "ARCO_QUALIFICATION_BUILD_ID": build_id}
+        ).splitlines(),
     )
     (built,) = [
         r["executable"]
@@ -123,18 +125,17 @@ def build(evidence, hosted, extra_sources=()):
     )
     actor = evidence / EXAMPLE
     shutil.copy2(built, actor)
-    save(
-        evidence / "build.json",
-        {
-            "head": head,
-            "dirty": dirty,
-            "command": args,
-            "rustc": capture("rustc", "-Vv"),
-            "executable_sha256": digest(actor),
-            "build_id": build_id,
-            "sources": sources,
-        },
-    )
+    manifest = {
+        "head": head,
+        "dirty": dirty,
+        "command": args,
+        "rustc": capture("rustc", "-Vv"),
+        "executable_sha256": digest(actor),
+        "build_id": build_id,
+        "sources": sources,
+    }
+    save(evidence / "build.json", manifest)
+    verify_actor_build([json.loads(capture(str(actor), "--build-id"))], manifest)
     return actor
 
 

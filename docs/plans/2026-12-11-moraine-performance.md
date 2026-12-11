@@ -64,7 +64,8 @@ sources as well as the qualification actors. Builds default to a dedicated
 target under the evidence directory and honor an explicit `CARGO_TARGET_DIR`.
 Each actor reports a compile-time digest of the pinned revision and source
 inventory before any HTTP operation; execution and offline replay reject a
-different or missing digest. A recorded source inventory alone cannot prove
+different or missing digest. The build queries this identity before provider
+admission. A recorded source inventory alone cannot prove
 that a shared target supplied the matching executable. Rehearse the warm-pair and combined
 recovery/collection runners from committed source before a provider run:
 

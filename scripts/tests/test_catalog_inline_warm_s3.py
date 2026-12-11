@@ -2,8 +2,6 @@
 
 import unittest
 
-from moraine_one_put_staging import source_build_id, verify_actor_build
-
 from catalog_inline_warm_s3 import (
     FAMILIES,
     MARKER,
@@ -11,6 +9,7 @@ from catalog_inline_warm_s3 import (
     marker_heads,
     median_pair_delta_ms,
 )
+from moraine_one_put_staging import source_build_id, verify_actor_build
 
 
 def marker_response(status, retry=0):

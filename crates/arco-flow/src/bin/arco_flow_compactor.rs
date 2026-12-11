@@ -396,6 +396,31 @@ async fn refresh_fold_capability_handler(
     Ok(StatusCode::NO_CONTENT)
 }
 
+async fn refresh_verified_output_handler(
+    State(state): State<AppState>,
+) -> std::result::Result<StatusCode, ApiError> {
+    use arco_flow::orchestration::fold_capabilities::{
+        DEPENDENCY_RELEASE_VERIFIED_OUTPUT_V1 as CAPABILITY, manifest_supports,
+    };
+    let manifest = state.compactor.load_current_manifest_only().await?;
+    if manifest.uses_worker_pull() {
+        return Err(ApiError {
+            status: StatusCode::CONFLICT,
+            message: "fold capability refresh is not supported for worker-pull workspaces".into(),
+        });
+    }
+    if !manifest_supports(&manifest, CAPABILITY) {
+        arco_flow::orchestration::flow_service::establish_fold_capability_barrier(
+            &state.storage,
+            &state.compactor,
+            None,
+            &[CAPABILITY.to_owned()].into(),
+        )
+        .await?;
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
 async fn compact_handler(
     State(state): State<AppState>,
     Json(raw_request): Json<serde_json::Value>,
@@ -927,6 +952,10 @@ fn build_router(state: AppState, internal_auth: Arc<InternalAuthState>) -> Route
         .route(
             "/internal/refresh-fold-capability",
             post(refresh_fold_capability_handler),
+        )
+        .route(
+            "/internal/refresh-verified-output",
+            post(refresh_verified_output_handler),
         )
         .route("/legacy/salvage-rebuild", post(salvage_rebuild_handler))
         .route("/restore", post(restore_handler))
@@ -1648,6 +1677,32 @@ mod tests {
         let (manifest, _) = on.compactor.load_state().await.expect("published manifest");
         assert!(manifest_supports(&manifest, LEASE_EXPIRY_V1));
         assert!(manifest.epoch > 0);
+    }
+
+    #[tokio::test]
+    async fn verified_output_refresh_publishes_once_under_the_compactors_fence() {
+        use arco_flow::orchestration::fold_capabilities::{
+            DEPENDENCY_RELEASE_VERIFIED_OUTPUT_V1, manifest_supports,
+        };
+        let state = test_state();
+        let router = build_router(state.clone(), test_internal_auth_state());
+        for authenticated in [false, true, true] {
+            let mut request = refresh_request(authenticated);
+            *request.uri_mut() = "/internal/refresh-verified-output".parse().unwrap();
+            let status = router.clone().oneshot(request).await.unwrap().status();
+            if !authenticated {
+                assert_eq!(status, StatusCode::UNAUTHORIZED);
+                assert_refresh_lock_absent(&state).await;
+                continue;
+            }
+            assert_eq!(status, StatusCode::NO_CONTENT);
+            let manifest = state.compactor.visible_manifest().await.unwrap().unwrap();
+            assert!(manifest_supports(
+                &manifest,
+                DEPENDENCY_RELEASE_VERIFIED_OUTPUT_V1
+            ));
+            assert_eq!(manifest.epoch, 1);
+        }
     }
 
     /// B2 (review r4): the generic fenced `/compact` route cannot first enable

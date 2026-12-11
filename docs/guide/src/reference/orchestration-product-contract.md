@@ -91,8 +91,9 @@ created. Assets publish output by default.
 Automation binds the currently deployed workspace manifest when a run is
 accepted. Its frozen plan contains the manifest checksum, task declarations,
 and dependency graph; recovery uses that plan rather than current definitions.
-Unavailable manifest storage prevents acceptance and can be retried. Backfill
-creation rejects malformed or mismatched manifest metadata with HTTP 400.
+A corrupt deployed manifest blocks new automation acceptance until repaired.
+Backfill creation returns HTTP 503 when manifest storage is temporarily
+unavailable and HTTP 400 for malformed or mismatched manifest metadata.
 Backfill chunks group work for progress tracking; each partition key has a
 separate run. Each run's key is scoped to its tasks as described in
 [Partition scope](#partition-scope). Range and filter backfills bind the manifest used
@@ -106,9 +107,23 @@ unsupported by the worker-pull pilot. Chunk `runKey` is a versioned prefix for
 new chunks, `runId` is omitted, and `partitionRuns` lists each partition run.
 Month and year windows use the start date (`d:YYYY-MM-01` and `d:YYYY-01-01`).
 A partition planning rejection fails its chunk and causes the backfill to fail
-once its chunks have settled. If a redeploy removes the selected asset or makes
-the pinned range or filter incompatible with its partitioning, planning fails
-the entire backfill once instead of rejecting each partition.
+once its chunks have settled. A removed asset, renamed dimension, or changed
+time granularity fails a pinned range or filter once, before accepting a run
+under the new declaration. For explicit keys and static-to-time changes,
+automation rejects each invalid key separately.
+
+Backfill automation admits at most one batch per published cut, limited to the
+remaining `maxConcurrentRuns` slots visible at that cut. A later repair can
+fold a previously appended batch after a newer cut has admitted work.
+An empty fenced compaction repairs a released acquisition that advanced past
+the published epoch. Sustained writes from another workspace can still exhaust
+the retry budget because the compaction lock is bucket-wide. Each attempt
+with plannable work can acquire that lock for repair and publish an empty
+manifest. Chunk planning and run admission each have a retry budget, so one
+activation can perform up to `2 × (ARCO_FLOW_BACKFILL_CAS_RETRIES + 1)`
+such repairs (eight at the default). A conditional acquisition for the
+proposed batch can follow each repair. One workspace per bucket is the
+supported dogfood topology until the D1 per-workspace lock.
 
 Operators control a backfill with `POST /api/v1/workspaces/{workspace_id}/backfills/{backfill_id}/pause`,
 `/resume`, and `/cancel`. Pause stops new chunks and child-run admissions. In-flight
@@ -296,7 +311,11 @@ barrier:
   request and keeps the marker. The writer
   that binds the first run publishes `dependency_release.verified_output.v1`
   through the fenced compaction path and checks that it is visible. If it
-  cannot, the work keeps the old rules.
+  cannot, the work keeps the old rules. Automation checks once before loading its
+  planning cut. If the marker is missing, it asks the remote compactor to publish
+  it through `POST /internal/refresh-verified-output`. An older server can
+  refuse without acquiring the compaction lock. Each frozen plan keeps the
+  activation’s decision, and conditional appends carry its required capabilities.
 - A published capability is never removed.
 - In a workspace with any capability enabled, projection deltas keep the order
   in which the compactor accepted their facts. A late publication claim

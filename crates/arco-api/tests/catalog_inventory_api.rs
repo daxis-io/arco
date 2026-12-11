@@ -10,6 +10,37 @@ mod support;
 use support::{helpers, test_router_with_backend};
 
 #[tokio::test]
+async fn catalog_mutation_refuses_to_reinitialize_missing_state() -> Result<()> {
+    use arco_core::{CatalogDomain, CatalogPaths, ScopedStorage};
+
+    for path in [
+        CatalogPaths::ROOT_MANIFEST.to_string(),
+        CatalogPaths::domain_manifest_pointer(CatalogDomain::Catalog),
+    ] {
+        let (router, backend) = test_router_with_backend();
+        let (status, _): (_, serde_json::Value) = helpers::post_json(
+            router.clone(),
+            "/api/v1/namespaces",
+            serde_json::json!({"name": "existing"}),
+        )
+        .await?;
+        assert_eq!(status, StatusCode::CREATED);
+        let storage = ScopedStorage::new(backend, "test-tenant", "test-workspace")?;
+        storage.delete(&path).await?;
+
+        let (status, _): (_, serde_json::Value) = helpers::post_json(
+            router,
+            "/api/v1/namespaces",
+            serde_json::json!({"name": "after_loss"}),
+        )
+        .await?;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert!(storage.head_raw(&path).await?.is_none());
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn catalog_inventory_reports_manifest_identity_and_safe_counts() -> Result<()> {
     let (router, _backend) = test_router_with_backend();
     seed_workspace(

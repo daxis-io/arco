@@ -32,7 +32,7 @@ use arco_catalog::parquet_util::NamespaceRecord;
 use arco_catalog::tier1_events::CatalogDdlEvent;
 use arco_catalog::write_options::WriteOptions;
 use arco_catalog::{CatalogWriter, Tier1Compactor, Tier1Writer};
-use arco_core::CatalogDomain;
+use arco_core::{CatalogDomain, CatalogPaths};
 
 // ============================================================================
 // FailingBackend - Configurable failure injection
@@ -46,6 +46,8 @@ pub struct FailingBackend {
     inner: MemoryBackend,
     /// Paths that should fail on next write (exact match).
     fail_on_write: Arc<RwLock<HashSet<String>>>,
+    /// Paths whose next successful write loses its response.
+    fail_after_write: Arc<RwLock<HashSet<String>>>,
     /// Paths that should return a synthetic precondition failure on next write.
     fail_precondition_on_write: Arc<RwLock<HashSet<String>>>,
     /// Paths that should fail on next read (exact match).
@@ -60,6 +62,7 @@ impl FailingBackend {
         Self {
             inner: MemoryBackend::new(),
             fail_on_write: Arc::new(RwLock::new(HashSet::new())),
+            fail_after_write: Arc::new(RwLock::new(HashSet::new())),
             fail_precondition_on_write: Arc::new(RwLock::new(HashSet::new())),
             fail_on_read: Arc::new(RwLock::new(HashSet::new())),
             fail_all: AtomicBool::new(false),
@@ -168,7 +171,16 @@ impl StorageBackend for FailingBackend {
                 .map_or_else(|| "0".to_string(), |meta| meta.version);
             return Ok(WriteResult::PreconditionFailed { current_version });
         }
-        self.inner.put(path, data, precondition).await
+        let result = self.inner.put(path, data, precondition).await?;
+        if matches!(result, WriteResult::Success { .. })
+            && self.fail_after_write.write().unwrap().remove(path)
+        {
+            return Err(CoreError::Storage {
+                message: format!("Injected lost write response: {path}"),
+                source: None,
+            });
+        }
+        Ok(result)
     }
 
     async fn delete(&self, path: &str) -> CoreResult<()> {
@@ -498,6 +510,143 @@ async fn tier1_catalog_projection_read_failure_preserves_visible_catalogs() {
         "the committed catalog must remain visible"
     );
     assert_eq!(catalogs[0].name, "default");
+}
+
+/// Every interrupted scaffolding write can be resumed by a new writer.
+#[tokio::test]
+async fn tier1_initialize_resumes_interrupted_provisioning() {
+    let mut paths = vec![
+        CatalogPaths::BOOTSTRAP.to_string(),
+        CatalogPaths::ROOT_MANIFEST.to_string(),
+        CatalogPaths::domain_manifest(CatalogDomain::Executions),
+    ];
+    for domain in [
+        CatalogDomain::Catalog,
+        CatalogDomain::Lineage,
+        CatalogDomain::Search,
+    ] {
+        paths.push(CatalogPaths::domain_manifest_pointer(domain));
+        paths.push(CatalogPaths::domain_manifest_snapshot(
+            domain,
+            arco_catalog::manifest::INITIAL_MANIFEST_ID,
+        ));
+    }
+    for path in paths {
+        let backend = Arc::new(FailingBackend::new());
+        let storage =
+            ScopedStorage::new(backend.clone(), TEST_TENANT, TEST_WORKSPACE).expect("scope");
+        backend.fail_on_write(&scoped_path(TEST_TENANT, TEST_WORKSPACE, &path));
+        assert!(
+            CatalogWriter::new(storage.clone())
+                .initialize()
+                .await
+                .is_err(),
+            "expected failure at {path}"
+        );
+
+        CatalogWriter::new(storage.clone())
+            .initialize()
+            .await
+            .expect("resume with a new writer");
+        let manifest = Tier1Writer::new(storage.clone())
+            .read_manifest()
+            .await
+            .expect("complete catalog");
+        assert_eq!(manifest.catalog.snapshot_version, 0);
+        assert_eq!(
+            storage
+                .get_raw(CatalogPaths::BOOTSTRAP)
+                .await
+                .expect("bootstrap")
+                .as_ref(),
+            b"\"initialized\""
+        );
+    }
+}
+
+/// Completion errors, conflicts, and lost responses never authorize a fresh bootstrap.
+#[tokio::test]
+async fn tier1_initialize_reconciles_completion_failures() {
+    for fault in ["error", "conflict", "lost_response"] {
+        let backend = Arc::new(FailingBackend::new());
+        let storage =
+            ScopedStorage::new(backend.clone(), TEST_TENANT, TEST_WORKSPACE).expect("scope");
+        backend.fail_on_write(&scoped_path(
+            TEST_TENANT,
+            TEST_WORKSPACE,
+            CatalogPaths::ROOT_MANIFEST,
+        ));
+        assert!(
+            CatalogWriter::new(storage.clone())
+                .initialize()
+                .await
+                .is_err()
+        );
+        let marker_path = scoped_path(TEST_TENANT, TEST_WORKSPACE, CatalogPaths::BOOTSTRAP);
+        match fault {
+            "error" => backend.fail_on_write(&marker_path),
+            "conflict" => backend.fail_precondition_on_write(&marker_path),
+            _ => {
+                backend
+                    .fail_after_write
+                    .write()
+                    .unwrap()
+                    .insert(marker_path);
+            }
+        }
+        assert!(
+            CatalogWriter::new(storage.clone())
+                .initialize()
+                .await
+                .is_err()
+        );
+        let pointer_path = CatalogPaths::domain_manifest_pointer(CatalogDomain::Catalog);
+        let pointer = storage.get_raw(&pointer_path).await.expect("pointer");
+        CatalogWriter::new(storage.clone())
+            .initialize()
+            .await
+            .expect("reconcile completion");
+        assert_eq!(
+            storage.get_raw(&pointer_path).await.expect("pointer"),
+            pointer
+        );
+        Tier1Writer::new(storage)
+            .read_manifest()
+            .await
+            .expect("complete catalog");
+    }
+}
+
+/// A transient read failure must not turn an initialized catalog into empty state.
+#[tokio::test]
+async fn tier1_initialize_preserves_state_on_read_failure() {
+    let backend = Arc::new(FailingBackend::new());
+    let storage = ScopedStorage::new(backend.clone(), TEST_TENANT, TEST_WORKSPACE).expect("scope");
+    let writer = CatalogWriter::new(storage.clone());
+    writer.initialize().await.expect("initialize");
+    let root = storage
+        .get_raw(CatalogPaths::ROOT_MANIFEST)
+        .await
+        .expect("root");
+    for path in [
+        CatalogPaths::BOOTSTRAP.to_string(),
+        CatalogPaths::ROOT_MANIFEST.to_string(),
+        CatalogPaths::domain_manifest_pointer(CatalogDomain::Lineage),
+    ] {
+        backend.fail_on_read(&scoped_path(TEST_TENANT, TEST_WORKSPACE, &path));
+        assert!(matches!(
+            writer.initialize().await,
+            Err(arco_catalog::CatalogError::Storage { .. })
+        ));
+        assert_eq!(
+            storage
+                .get_raw(CatalogPaths::ROOT_MANIFEST)
+                .await
+                .expect("root"),
+            root
+        );
+        writer.initialize().await.expect("retry read");
+    }
 }
 
 /// Test idempotent initialization survives backend hiccups.

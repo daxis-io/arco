@@ -10,6 +10,7 @@
 //! tenant={tenant}/workspace={workspace}/
 //! ├── manifests/
 //! │   ├── root.manifest.json
+//! │   ├── bootstrap.json                # Catalog initialization state
 //! │   ├── catalog.manifest.json          # Retired compatibility path
 //! │   ├── lineage.manifest.json          # Retired compatibility path
 //! │   ├── executions.manifest.json       # Current executions manifest path
@@ -116,6 +117,9 @@ impl CatalogPaths {
 
     /// Root manifest file path (entry point for whole-manifest and external readers).
     pub const ROOT_MANIFEST: &'static str = "manifests/root.manifest.json";
+
+    /// Durable catalog initialization record, retained independently of the root manifest.
+    pub const BOOTSTRAP: &'static str = "manifests/bootstrap.json";
 
     // =========================================================================
     // Manifest Paths

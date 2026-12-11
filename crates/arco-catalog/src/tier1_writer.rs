@@ -130,6 +130,13 @@ enum SelectedCatalogCommitHistoryAvailability {
     RequiresHistoryScan,
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum BootstrapState {
+    Provisioning,
+    Initialized,
+}
+
 /// Tier 1 writer for catalog manifests.
 ///
 /// Owns:
@@ -199,7 +206,9 @@ impl Tier1Writer {
     ///
     /// # Errors
     ///
-    /// Returns an error if storage operations fail.
+    /// Returns an error if storage operations fail or initialized state is missing.
+    /// Existing catalogs are validated before migration; incomplete provisioning
+    /// resumes only when its durable bootstrap record permits it.
     pub async fn initialize(&self) -> Result<()> {
         let guard = self
             .lock
@@ -211,17 +220,89 @@ impl Tier1Writer {
             .await
             .map_err(CatalogError::from)?;
 
-        let mut root = match self.storage.get_raw(CatalogPaths::ROOT_MANIFEST).await {
-            Ok(bytes) => serde_json::from_slice::<RootManifest>(&bytes).map_err(|e| {
+        let result = self.initialize_inner(&guard).await;
+        let release = guard.release().await.map_err(CatalogError::from);
+        result?;
+        release
+    }
+
+    async fn initialize_inner(&self, guard: &LockGuard<dyn StorageBackend>) -> Result<()> {
+        let bootstrap_meta = self.storage.head_raw(CatalogPaths::BOOTSTRAP).await?;
+        let bootstrap = if bootstrap_meta.is_some() {
+            Some(
+                self.read_json::<BootstrapState>(CatalogPaths::BOOTSTRAP)
+                    .await?,
+            )
+        } else {
+            None
+        };
+        if matches!(bootstrap, Some(BootstrapState::Initialized)) {
+            self.read_manifest().await.map_err(recovery_required)?;
+            return Ok(());
+        }
+
+        let root_bytes = self.get_raw_if_exists(CatalogPaths::ROOT_MANIFEST).await?;
+        let root = match &root_bytes {
+            Some(bytes) => serde_json::from_slice::<RootManifest>(bytes).map_err(|e| {
                 CatalogError::Serialization {
                     message: format!("parse JSON at {}: {e}", CatalogPaths::ROOT_MANIFEST),
                 }
             })?,
-            Err(arco_core::Error::NotFound(_) | arco_core::Error::ResourceNotFound { .. }) => {
-                RootManifest::new()
-            }
-            Err(error) => return Err(CatalogError::from(error)),
+            None => RootManifest::new(),
         };
+        let bootstrap_precondition = if let Some(meta) = bootstrap_meta {
+            WritePrecondition::MatchesVersion(meta.version)
+        } else if root_bytes.is_some() {
+            self.validate_existing_bootstrap(&root)
+                .await
+                .map_err(recovery_required)?;
+            WritePrecondition::DoesNotExist
+        } else {
+            // shortcut: total prefix loss looks new; detecting replacement needs an external storage identity.
+            if !self.storage.list("manifests/").await?.is_empty() {
+                return Err(CatalogError::InvariantViolation {
+                    message: "catalog recovery required; manifests exist without a root or bootstrap record".into(),
+                });
+            }
+            match self
+                .storage
+                .put_raw(
+                    CatalogPaths::BOOTSTRAP,
+                    json_bytes(&BootstrapState::Provisioning)?,
+                    WritePrecondition::DoesNotExist,
+                )
+                .await?
+            {
+                WriteResult::Success { version } => WritePrecondition::MatchesVersion(version),
+                WriteResult::PreconditionFailed { .. } => {
+                    return Err(CatalogError::PreconditionFailed {
+                        message: "catalog bootstrap changed; retry initialization".into(),
+                    });
+                }
+            }
+        };
+        self.bootstrap_manifests(guard, root).await?;
+        match self
+            .storage
+            .put_raw(
+                CatalogPaths::BOOTSTRAP,
+                json_bytes(&BootstrapState::Initialized)?,
+                bootstrap_precondition,
+            )
+            .await?
+        {
+            WriteResult::Success { .. } => Ok(()),
+            WriteResult::PreconditionFailed { .. } => Err(CatalogError::PreconditionFailed {
+                message: "catalog bootstrap changed; retry initialization".into(),
+            }),
+        }
+    }
+
+    async fn bootstrap_manifests(
+        &self,
+        guard: &LockGuard<dyn StorageBackend>,
+        mut root: RootManifest,
+    ) -> Result<()> {
         let legacy_root = root.clone();
         root.normalize_paths();
         self.bootstrap_tier1_manifest(
@@ -284,7 +365,46 @@ impl Tier1Writer {
         self.repair_legacy_catalog_manifest_history(guard.fencing_token().sequence())
             .await?;
 
-        guard.release().await.map_err(CatalogError::from)
+        self.read_manifest().await.map_err(recovery_required)?;
+        Ok(())
+    }
+
+    async fn validate_existing_bootstrap(&self, root: &RootManifest) -> Result<()> {
+        self.validate_bootstrap_domain::<CatalogDomainManifest>(
+            CatalogDomain::Catalog,
+            &root.catalog_manifest_path,
+        )
+        .await?;
+        self.validate_bootstrap_domain::<LineageManifest>(
+            CatalogDomain::Lineage,
+            &root.lineage_manifest_path,
+        )
+        .await?;
+        self.validate_bootstrap_domain::<SearchManifest>(
+            CatalogDomain::Search,
+            &root.search_manifest_path,
+        )
+        .await?;
+        let mut root = root.clone();
+        root.normalize_paths();
+        self.read_json::<ExecutionsManifest>(&root.executions_manifest_path)
+            .await?;
+        Ok(())
+    }
+
+    async fn validate_bootstrap_domain<T: serde::de::DeserializeOwned>(
+        &self,
+        domain: CatalogDomain,
+        root_path: &str,
+    ) -> Result<()> {
+        let pointer_path = CatalogPaths::domain_manifest_pointer(domain);
+        if root_path == pointer_path || self.storage.head_raw(&pointer_path).await?.is_some() {
+            self.read_current_domain_manifest::<T>(domain).await?;
+        } else {
+            self.read_json::<T>(&legacy_manifest_candidate_path(domain, root_path))
+                .await?;
+        }
+        Ok(())
     }
 
     /// Reads the current catalog manifest by loading domain manifests.
@@ -2061,6 +2181,19 @@ impl Tier1Writer {
     }
 }
 
+fn recovery_required(error: CatalogError) -> CatalogError {
+    match error {
+        CatalogError::NotFound { .. } | CatalogError::Serialization { .. } => {
+            CatalogError::InvariantViolation {
+                message: format!(
+                    "catalog recovery required; refusing to initialize missing or invalid state: {error}"
+                ),
+            }
+        }
+        other => other,
+    }
+}
+
 fn next_commit_ulid(previous: Option<&str>) -> Result<String> {
     let candidate = Ulid::new();
 
@@ -2182,6 +2315,42 @@ mod tests {
         serde_json::from_slice(bytes).map_err(|e| CatalogError::Serialization {
             message: format!("failed to parse json: {e}"),
         })
+    }
+
+    async fn write_bootstrap_dependencies(
+        storage: &ScopedStorage,
+        pointerized: bool,
+    ) -> Result<()> {
+        for (domain, bytes) in [
+            (CatalogDomain::Lineage, json_bytes(&LineageManifest::new())?),
+            (CatalogDomain::Search, json_bytes(&SearchManifest::new())?),
+        ] {
+            let path = if pointerized {
+                CatalogPaths::domain_manifest_snapshot(domain, INITIAL_MANIFEST_ID)
+            } else {
+                CatalogPaths::domain_manifest(domain)
+            };
+            storage
+                .put_raw(&path, bytes, WritePrecondition::DoesNotExist)
+                .await?;
+            if pointerized {
+                storage
+                    .put_raw(
+                        &CatalogPaths::domain_manifest_pointer(domain),
+                        json_bytes(&DomainManifestPointer::new(domain))?,
+                        WritePrecondition::DoesNotExist,
+                    )
+                    .await?;
+            }
+        }
+        storage
+            .put_raw(
+                &CatalogPaths::domain_manifest(CatalogDomain::Executions),
+                json_bytes(&ExecutionsManifest::new())?,
+                WritePrecondition::DoesNotExist,
+            )
+            .await?;
+        Ok(())
     }
 
     #[derive(Debug)]
@@ -3555,13 +3724,175 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_initialize_rejects_missing_initialized_state() -> Result<()> {
+        let mut paths = vec![
+            CatalogPaths::ROOT_MANIFEST.to_string(),
+            CatalogPaths::domain_manifest(CatalogDomain::Executions),
+        ];
+        for domain in [
+            CatalogDomain::Catalog,
+            CatalogDomain::Lineage,
+            CatalogDomain::Search,
+        ] {
+            paths.push(CatalogPaths::domain_manifest_pointer(domain));
+            paths.push(CatalogPaths::domain_manifest_snapshot(
+                domain,
+                INITIAL_MANIFEST_ID,
+            ));
+        }
+
+        for (path, remove_bootstrap) in paths
+            .into_iter()
+            .flat_map(|path| [(path.clone(), false), (path, true)])
+        {
+            let storage = ScopedStorage::new(Arc::new(MemoryBackend::new()), "acme", "production")?;
+            let writer = Tier1Writer::new(storage.clone());
+            writer.initialize().await?;
+            storage.delete(&path).await?;
+            if remove_bootstrap {
+                storage.delete(CatalogPaths::BOOTSTRAP).await?;
+            }
+
+            let error = writer
+                .initialize()
+                .await
+                .expect_err(&format!("must not recreate {path}"));
+            assert!(
+                matches!(error, CatalogError::InvariantViolation { .. }),
+                "{path}: {error}"
+            );
+            assert!(storage.head_raw(&path).await?.is_none(), "recreated {path}");
+            if remove_bootstrap {
+                assert!(storage.head_raw(CatalogPaths::BOOTSTRAP).await?.is_none());
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_initialize_does_not_roll_back_to_legacy_manifest() -> Result<()> {
+        let storage = ScopedStorage::new(Arc::new(MemoryBackend::new()), "acme", "production")?;
+        let writer = Tier1Writer::new(storage.clone());
+        writer.initialize().await?;
+        writer
+            .update(|manifest| {
+                manifest.snapshot_version = 7;
+                Ok(())
+            })
+            .await?;
+        let pointer_path = CatalogPaths::domain_manifest_pointer(CatalogDomain::Catalog);
+        let pointer: DomainManifestPointer = parse_json(&storage.get_raw(&pointer_path).await?)?;
+        let published = storage.get_raw(&pointer.manifest_path).await?;
+        storage
+            .put_raw(
+                &CatalogPaths::domain_manifest(CatalogDomain::Catalog),
+                json_bytes(&CatalogDomainManifest::new())?,
+                WritePrecondition::DoesNotExist,
+            )
+            .await?;
+        storage.delete(&pointer_path).await?;
+        storage.delete(CatalogPaths::BOOTSTRAP).await?;
+
+        let error = writer
+            .initialize()
+            .await
+            .expect_err("missing canonical pointer requires recovery");
+        assert!(matches!(error, CatalogError::InvariantViolation { .. }));
+        assert!(storage.head_raw(&pointer_path).await?.is_none());
+        assert_eq!(storage.get_raw(&pointer.manifest_path).await?, published);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_initialize_rejects_invalid_bootstrap_record() -> Result<()> {
+        for bytes in [
+            Bytes::from_static(b"invalid json"),
+            Bytes::from_static(b"\"unknown_state\""),
+        ] {
+            let storage = ScopedStorage::new(Arc::new(MemoryBackend::new()), "acme", "production")?;
+            storage
+                .put_raw(
+                    CatalogPaths::BOOTSTRAP,
+                    bytes.clone(),
+                    WritePrecondition::DoesNotExist,
+                )
+                .await?;
+            assert!(
+                Tier1Writer::new(storage.clone())
+                    .initialize()
+                    .await
+                    .is_err()
+            );
+            assert!(
+                storage
+                    .head_raw(CatalogPaths::ROOT_MANIFEST)
+                    .await?
+                    .is_none()
+            );
+            assert_eq!(storage.get_raw(CatalogPaths::BOOTSTRAP).await?, bytes);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_initialize_adopts_existing_catalog_without_rewriting_heads() -> Result<()> {
+        let storage = ScopedStorage::new(Arc::new(MemoryBackend::new()), "acme", "production")?;
+        let writer = Tier1Writer::new(storage.clone());
+        writer.initialize().await?;
+        writer
+            .update(|manifest| {
+                manifest.snapshot_version = 7;
+                Ok(())
+            })
+            .await?;
+        let pointer_path = CatalogPaths::domain_manifest_pointer(CatalogDomain::Catalog);
+        let pointer = storage.get_raw(&pointer_path).await?;
+        storage.delete(CatalogPaths::BOOTSTRAP).await?;
+
+        writer.initialize().await?;
+        assert_eq!(writer.read_manifest().await?.catalog.snapshot_version, 7);
+        assert_eq!(storage.get_raw(&pointer_path).await?, pointer);
+        assert!(matches!(
+            writer
+                .read_json::<BootstrapState>(CatalogPaths::BOOTSTRAP)
+                .await?,
+            BootstrapState::Initialized
+        ));
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn test_initialize_idempotent() -> Result<()> {
         let backend = Arc::new(MemoryBackend::new());
         let storage = ScopedStorage::new(backend, "acme", "production")?;
-        let writer = Tier1Writer::new(storage);
+        let writer = Tier1Writer::new(storage.clone());
 
         writer.initialize().await?;
+        let root = storage
+            .head_raw(CatalogPaths::ROOT_MANIFEST)
+            .await?
+            .expect("root");
+        let bootstrap = storage
+            .head_raw(CatalogPaths::BOOTSTRAP)
+            .await?
+            .expect("bootstrap");
         writer.initialize().await?;
+        assert_eq!(
+            storage
+                .head_raw(CatalogPaths::ROOT_MANIFEST)
+                .await?
+                .expect("root")
+                .version,
+            root.version
+        );
+        assert_eq!(
+            storage
+                .head_raw(CatalogPaths::BOOTSTRAP)
+                .await?
+                .expect("bootstrap")
+                .version,
+            bootstrap.version
+        );
 
         Ok(())
     }
@@ -3749,6 +4080,14 @@ mod tests {
     async fn test_initialize_migrates_legacy_tier1_heads_to_pointers() -> Result<()> {
         let backend = Arc::new(MemoryBackend::new());
         let storage = ScopedStorage::new(backend, "acme", "production")?;
+        let writer = Tier1Writer::new(storage.clone());
+
+        writer
+            .ensure_json_exists(
+                &CatalogPaths::domain_manifest(CatalogDomain::Executions),
+                &ExecutionsManifest::new(),
+            )
+            .await?;
 
         let legacy_root = RootManifest {
             version: 1,
@@ -3758,23 +4097,18 @@ mod tests {
             search_manifest_path: CatalogPaths::domain_manifest(CatalogDomain::Search),
             updated_at: Utc::now(),
         };
-        storage
-            .put_raw(
-                CatalogPaths::ROOT_MANIFEST,
-                json_bytes(&legacy_root)?,
-                WritePrecondition::DoesNotExist,
-            )
+        writer
+            .ensure_json_exists(CatalogPaths::ROOT_MANIFEST, &legacy_root)
             .await?;
 
         let mut legacy_catalog = CatalogDomainManifest::new();
         legacy_catalog.manifest_id = "00000000000000000007".to_string();
         legacy_catalog.snapshot_version = 7;
         legacy_catalog.snapshot_path = CatalogPaths::snapshot_dir(CatalogDomain::Catalog, 7);
-        storage
-            .put_raw(
+        writer
+            .ensure_json_exists(
                 &CatalogPaths::domain_manifest(CatalogDomain::Catalog),
-                json_bytes(&legacy_catalog)?,
-                WritePrecondition::DoesNotExist,
+                &legacy_catalog,
             )
             .await?;
 
@@ -3782,11 +4116,10 @@ mod tests {
         legacy_lineage.manifest_id = "00000000000000000003".to_string();
         legacy_lineage.snapshot_version = 3;
         legacy_lineage.edges_path = CatalogPaths::snapshot_dir(CatalogDomain::Lineage, 3);
-        storage
-            .put_raw(
+        writer
+            .ensure_json_exists(
                 &CatalogPaths::domain_manifest(CatalogDomain::Lineage),
-                json_bytes(&legacy_lineage)?,
-                WritePrecondition::DoesNotExist,
+                &legacy_lineage,
             )
             .await?;
 
@@ -3794,15 +4127,13 @@ mod tests {
         legacy_search.manifest_id = "00000000000000000005".to_string();
         legacy_search.snapshot_version = 5;
         legacy_search.base_path = CatalogPaths::snapshot_dir(CatalogDomain::Search, 5);
-        storage
-            .put_raw(
+        writer
+            .ensure_json_exists(
                 &CatalogPaths::domain_manifest(CatalogDomain::Search),
-                json_bytes(&legacy_search)?,
-                WritePrecondition::DoesNotExist,
+                &legacy_search,
             )
             .await?;
 
-        let writer = Tier1Writer::new(storage.clone());
         writer.initialize().await?;
 
         let root_bytes = storage.get_raw(CatalogPaths::ROOT_MANIFEST).await?;
@@ -3820,48 +4151,20 @@ mod tests {
             CatalogPaths::domain_manifest_pointer(CatalogDomain::Search)
         );
 
-        let catalog_pointer: DomainManifestPointer = parse_json(
-            &storage
-                .get_raw(&CatalogPaths::domain_manifest_pointer(
-                    CatalogDomain::Catalog,
-                ))
-                .await?,
-        )?;
-        let migrated_catalog: CatalogDomainManifest =
-            parse_json(&storage.get_raw(&catalog_pointer.manifest_path).await?)?;
-        assert_eq!(migrated_catalog.manifest_id, legacy_catalog.manifest_id);
+        let migrated = writer.read_manifest().await?;
+        assert_eq!(migrated.catalog.manifest_id, legacy_catalog.manifest_id);
         assert_eq!(
-            migrated_catalog.snapshot_version,
+            migrated.catalog.snapshot_version,
             legacy_catalog.snapshot_version
         );
-
-        let lineage_pointer: DomainManifestPointer = parse_json(
-            &storage
-                .get_raw(&CatalogPaths::domain_manifest_pointer(
-                    CatalogDomain::Lineage,
-                ))
-                .await?,
-        )?;
-        let migrated_lineage: LineageManifest =
-            parse_json(&storage.get_raw(&lineage_pointer.manifest_path).await?)?;
-        assert_eq!(migrated_lineage.manifest_id, legacy_lineage.manifest_id);
+        assert_eq!(migrated.lineage.manifest_id, legacy_lineage.manifest_id);
         assert_eq!(
-            migrated_lineage.snapshot_version,
+            migrated.lineage.snapshot_version,
             legacy_lineage.snapshot_version
         );
-
-        let search_pointer: DomainManifestPointer = parse_json(
-            &storage
-                .get_raw(&CatalogPaths::domain_manifest_pointer(
-                    CatalogDomain::Search,
-                ))
-                .await?,
-        )?;
-        let migrated_search: SearchManifest =
-            parse_json(&storage.get_raw(&search_pointer.manifest_path).await?)?;
-        assert_eq!(migrated_search.manifest_id, legacy_search.manifest_id);
+        assert_eq!(migrated.search.manifest_id, legacy_search.manifest_id);
         assert_eq!(
-            migrated_search.snapshot_version,
+            migrated.search.snapshot_version,
             legacy_search.snapshot_version
         );
 
@@ -3872,6 +4175,7 @@ mod tests {
     async fn test_initialize_roots_self_referential_legacy_catalog_history() -> Result<()> {
         let backend = Arc::new(MemoryBackend::new());
         let storage = ScopedStorage::new(backend, "acme", "production")?;
+        write_bootstrap_dependencies(&storage, false).await?;
 
         let legacy_root = RootManifest {
             version: 1,
@@ -3934,6 +4238,7 @@ mod tests {
     async fn test_initialize_repairs_pointerized_legacy_catalog_history() -> Result<()> {
         let backend = Arc::new(MemoryBackend::new());
         let storage = ScopedStorage::new(backend, "acme", "production")?;
+        write_bootstrap_dependencies(&storage, true).await?;
 
         let root = RootManifest::new();
         storage

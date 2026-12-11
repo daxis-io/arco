@@ -24,7 +24,8 @@ use arco_core::lock::{DEFAULT_LOCK_TTL, DistributedLock};
 use arco_core::storage::StorageBackend;
 
 use crate::compaction_client::{
-    compact_orchestration_events_fenced_requiring, refresh_remote_capability,
+    compact_orchestration_events_fenced_requiring, publish_fenced_compaction,
+    refresh_remote_capability,
 };
 use crate::error::Result;
 use crate::orchestration::LedgerWriter;
@@ -86,7 +87,7 @@ pub async fn refresh_lease_expiry_support(
     let refreshed = async {
         // A remote controller must not take a fence an older compactor cannot publish.
         if let Some(url) = orch_compactor_url {
-            refresh_remote_capability(url).await?;
+            refresh_remote_capability(url, "refresh-fold-capability").await?;
         } else {
             publish_lease_expiry_marker(storage, compactor).await?;
         }
@@ -227,60 +228,176 @@ pub async fn append_events_and_compact_from_snapshot(
     if events.is_empty() {
         return Ok(());
     }
+    append_checked_events_and_compact(ledger, orch_compactor_url, async |storage| {
+        if let Some(manifest) = planned_from {
+            check_backfill_admissions(storage, manifest, &events).await?;
+        }
+        Ok(events)
+    })
+    .await
+    .map(|_| ())
+}
 
+/// Admits an event batch under the same lock that fences its append and compaction.
+pub(super) async fn append_checked_events_and_compact(
+    ledger: &LedgerWriter,
+    orch_compactor_url: Option<&str>,
+    admit: impl AsyncFnOnce(&ScopedStorage) -> Result<Vec<OrchestrationEvent>>,
+) -> Result<usize> {
     let storage = ledger.storage();
-    let lock_path = orchestration_compaction_lock_path();
     let guard = orchestration_compaction_lock(&storage)
         .acquire(DEFAULT_LOCK_TTL, 10)
         .await?;
-    if let Some(manifest) = planned_from
-        && let Err(error) = check_backfill_admissions(&storage, manifest, &events).await
-    {
-        guard.release().await?;
-        return Err(error);
-    }
-    let event_paths: Vec<String> = events.iter().map(LedgerWriter::event_path).collect();
-    // A remote compactor must see the fold capabilities the events depend on,
-    // so one that predates them refuses instead of mis-folding.
-    let required_fold_capabilities = fold_capabilities::required_by(&events);
-    ledger.append_all(events).await?;
+    let events = match admit(&storage).await {
+        Ok(events) => events,
+        Err(error) => {
+            if let Err(release_error) = guard.release().await {
+                tracing::warn!(%release_error, "failed to release compaction lock after backfill admission check failed");
+            }
+            return Err(error);
+        }
+    };
+    let count = events.len();
+    let compactor = MicroCompactor::new(storage);
+    append_with_guard(ledger, orch_compactor_url, events, guard, &compactor).await?;
+    Ok(count)
+}
 
-    if let Some(url) = orch_compactor_url {
-        let response = compact_orchestration_events_fenced_requiring(
-            url,
-            event_paths,
-            guard.fencing_token().sequence(),
-            lock_path,
-            None,
-            &required_fold_capabilities,
-        )
-        .await?;
-        if response.visibility_status != arco_core::VisibilityStatus::Visible {
-            return Err(crate::error::Error::dispatch(format!(
-                "orchestration compaction did not become visible: {}",
-                response.visibility_status.as_str()
-            )));
-        }
-    } else {
-        let compactor = MicroCompactor::new(storage.clone());
-        let result = compactor
-            .compact_events_fenced(event_paths, guard.fencing_token().sequence(), lock_path)
-            .await?;
-        if result.visibility_status.as_str() != arco_core::VisibilityStatus::Visible.as_str() {
-            return Err(crate::error::Error::dispatch(format!(
-                "orchestration compaction did not become visible: {}",
-                result.visibility_status.as_str()
-            )));
-        }
+/// Publishes proposals only if no acquisition followed the projection used to plan them.
+/// Returns false on contention, leaving the winning writer's epoch intact.
+///
+/// # Errors
+/// Returns storage or compaction failures.
+pub async fn append_events_at_epoch(
+    ledger: &LedgerWriter,
+    orch_compactor_url: Option<&str>,
+    events: Vec<OrchestrationEvent>,
+    epoch: u64,
+) -> Result<bool> {
+    let Some(guard) = orchestration_compaction_lock(&ledger.storage())
+        .try_acquire_after(DEFAULT_LOCK_TTL, epoch)
+        .await?
+    else {
+        return Ok(false);
+    };
+    let compactor = MicroCompactor::new(ledger.storage());
+    append_with_guard(ledger, orch_compactor_url, events, guard, &compactor).await?;
+    Ok(true)
+}
+
+/// Loads a coherent backfill planning cut and repairs a released acquisition
+/// which did not publish by fencing an empty compaction under a fresh lease.
+///
+/// The repair is intentionally limited to running backfills and the one
+/// witness state that proves an acquisition advanced past this manifest's
+/// epoch. Worker-pull, held, missing, reset and persisted-only states remain
+/// fail-closed because an empty push compaction cannot safely settle them.
+///
+/// # Errors
+///
+/// Returns storage, compaction, or remote-compactor errors.
+pub async fn load_backfill_cut(
+    ledger: &LedgerWriter,
+    compactor: &MicroCompactor,
+    orch_compactor_url: Option<&str>,
+) -> Result<(OrchestrationManifest, FoldState, LedgerFreshness)> {
+    let storage = ledger.storage();
+    let (mut manifest, mut state) = compactor.load_state().await?;
+    let mut witness = ledger_freshness_witness(&storage, &manifest).await;
+    if !repairable_unpublished_backfill_cut(&manifest, &state, &witness) {
+        return Ok((manifest, state, freshness_from_witness(witness)));
     }
+    let observed_epoch = manifest.epoch;
+
+    // Another writer may have closed the epoch after the first witness. Reload
+    // before taking the bucket-wide lease so a repair does not add needless churn.
+    (manifest, state) = compactor.load_state().await?;
+    witness = ledger_freshness_witness(&storage, &manifest).await;
+    if manifest.epoch != observed_epoch
+        || !repairable_unpublished_backfill_cut(&manifest, &state, &witness)
+    {
+        return Ok((manifest, state, freshness_from_witness(witness)));
+    }
+
+    let guard = orchestration_compaction_lock(&storage)
+        .acquire(DEFAULT_LOCK_TTL, 10)
+        .await?;
+    append_with_guard(ledger, orch_compactor_url, Vec::new(), guard, compactor).await?;
+    (manifest, state) = compactor.load_state().await?;
+    witness = ledger_freshness_witness(&storage, &manifest).await;
+    if witness.is_ok() {
+        metrics::counter!(crate::metrics::names::BACKFILL_CAS_TOTAL, "outcome" => "stale_repaired")
+            .increment(1);
+    }
+    Ok((manifest, state, freshness_from_witness(witness)))
+}
+
+fn repairable_unpublished_backfill_cut(
+    manifest: &OrchestrationManifest,
+    state: &FoldState,
+    witness: &std::result::Result<(), WitnessGap>,
+) -> bool {
+    !manifest.uses_worker_pull()
+        && matches!(witness, Err(WitnessGap::UnpublishedAcquisition { .. }))
+        && state
+            .backfills
+            .values()
+            .any(|backfill| backfill.state == crate::orchestration::events::BackfillState::Running)
+}
+
+async fn append_with_guard(
+    ledger: &LedgerWriter,
+    orch_compactor_url: Option<&str>,
+    events: Vec<OrchestrationEvent>,
+    guard: arco_core::lock::LockGuard<dyn StorageBackend>,
+    local_compactor: &MicroCompactor,
+) -> Result<()> {
+    let event_paths: Vec<String> = events.iter().map(LedgerWriter::event_path).collect();
+    let required_fold_capabilities = fold_capabilities::required_by(&events);
+    let lock_path = orchestration_compaction_lock_path();
+    let result = async {
+        ledger.append_all(events).await?;
+        if let Some(url) = orch_compactor_url {
+            let response = publish_fenced_compaction(
+                url,
+                &event_paths,
+                guard.fencing_token().sequence(),
+                lock_path,
+                None,
+                &required_fold_capabilities,
+            )
+            .await?;
+            if response.visibility_status != arco_core::VisibilityStatus::Visible {
+                return Err(crate::error::Error::dispatch(format!(
+                    "orchestration compaction did not become visible: {}",
+                    response.visibility_status.as_str()
+                )));
+            }
+        } else {
+            let result = Box::pin(local_compactor.compact_events_fenced(
+                event_paths,
+                guard.fencing_token().sequence(),
+                lock_path,
+            ))
+            .await?;
+            if result.visibility_status.as_str() != arco_core::VisibilityStatus::Visible.as_str() {
+                return Err(crate::error::Error::dispatch(format!(
+                    "orchestration compaction did not become visible: {}",
+                    result.visibility_status.as_str()
+                )));
+            }
+        }
+        Ok(())
+    }
+    .await;
 
     if let Err(error) = guard.release().await {
         tracing::warn!(
             error = %error,
-            "failed to release orchestration compaction lock after successful compaction; relying on TTL cleanup"
+            "failed to release orchestration compaction lock; relying on TTL cleanup"
         );
     }
-    Ok(())
+    result
 }
 
 async fn check_backfill_admissions(
@@ -356,8 +473,8 @@ async fn check_backfill_admissions(
 ///
 /// # When it reports Stale
 ///
-/// Every other case reports [`LedgerFreshness::Stale`], which keeps the
-/// wall-clock compaction-lag guard in force:
+/// Every other case reports [`LedgerFreshness::Stale`]. Backfill planning waits
+/// for a current cut, and the sweeper applies its freshness rules:
 ///
 /// - the manifest's committed and visible watermarks differ (a persisted-only
 ///   publish);
@@ -425,7 +542,11 @@ pub async fn orchestration_ledger_freshness(
     storage: &ScopedStorage,
     manifest: &OrchestrationManifest,
 ) -> LedgerFreshness {
-    match ledger_freshness_witness(storage, manifest).await {
+    freshness_from_witness(ledger_freshness_witness(storage, manifest).await)
+}
+
+fn freshness_from_witness(witness: std::result::Result<(), WitnessGap>) -> LedgerFreshness {
+    match witness {
         Ok(()) => LedgerFreshness::Current,
         Err(gap) => {
             if gap.is_anomalous() {
@@ -434,14 +555,14 @@ pub async fn orchestration_ledger_freshness(
                     lock_sequence = gap.lock_sequence(),
                     published_epoch = gap.published_epoch(),
                     error = gap.error(),
-                    "orchestration ledger freshness witness is unavailable; keeping the compaction-lag guard"
+                    "orchestration ledger freshness witness is unavailable"
                 );
             } else {
                 tracing::debug!(
                     reason = gap.reason(),
                     lock_sequence = gap.lock_sequence(),
                     published_epoch = gap.published_epoch(),
-                    "orchestration ledger freshness is stale; keeping the compaction-lag guard"
+                    "orchestration ledger freshness is stale"
                 );
             }
             LedgerFreshness::Stale
@@ -759,7 +880,7 @@ mod tests {
     use super::test_support::ListDeniedBackend;
     use super::*;
     use crate::orchestration::compactor::MicroCompactor;
-    use crate::orchestration::events::{OrchestrationEventData, TriggerInfo};
+    use crate::orchestration::events::{OrchestrationEventData, PartitionSelector, TriggerInfo};
 
     #[derive(Debug)]
     struct LockReleaseFailureBackend {
@@ -817,10 +938,71 @@ mod tests {
         }
     }
 
+    #[cfg(any(feature = "gcp", feature = "test-utils", feature = "http-client"))]
+    #[tokio::test]
+    async fn remotely_compacts_the_fence_when_admission_discards_all_verdicts() {
+        use arco_core::{
+            OrchestrationCompactRequest, OrchestrationCompactionResponse, VisibilityStatus,
+        };
+        use axum::{Json, Router, routing::post};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let storage = memory_storage();
+        let compactor = MicroCompactor::new(storage.clone());
+        let route = post(move |Json(request): Json<OrchestrationCompactRequest>| {
+            let compactor = compactor.clone();
+            async move {
+                assert!(request.event_paths.is_empty());
+                let result = compactor
+                    .compact_events_fenced(
+                        request.event_paths,
+                        request.fencing_token,
+                        &request.lock_path,
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(result.visibility_status, CompactionVisibility::Visible);
+                Json(OrchestrationCompactionResponse {
+                    events_processed: result.events_processed,
+                    delta_id: result.delta_id,
+                    manifest_id: result.manifest_id,
+                    manifest_revision: result.manifest_revision,
+                    pointer_version: result.pointer_version,
+                    visibility_status: VisibilityStatus::Visible,
+                    repair_pending: result.repair_pending,
+                })
+            }
+        });
+        let server = tokio::spawn(async move {
+            axum::serve(listener, Router::new().route("/compact", route))
+                .await
+                .unwrap();
+        });
+        let count = append_checked_events_and_compact(
+            &LedgerWriter::new(storage.clone()),
+            Some(&url),
+            async |_| Ok(vec![]),
+        )
+        .await
+        .unwrap();
+        assert_eq!(count, 0);
+        let manifest = MicroCompactor::new(storage.clone())
+            .load_current_manifest_only()
+            .await
+            .unwrap();
+        assert_eq!(
+            orchestration_ledger_freshness(&storage, &manifest).await,
+            LedgerFreshness::Current
+        );
+        server.abort();
+    }
+
     #[tokio::test]
     async fn append_events_and_compact_makes_inline_writes_visible_without_remote_compactor() {
         let backend = Arc::new(MemoryBackend::new());
         let storage = ScopedStorage::new(backend, "tenant", "workspace").expect("storage");
+        MicroCompactor::provision_workspace(&storage).await.unwrap();
         let ledger = LedgerWriter::new(storage.clone());
         let compactor = MicroCompactor::new(storage);
 
@@ -857,6 +1039,7 @@ mod tests {
     async fn append_events_and_compact_succeeds_when_lock_release_fails_after_visible_compaction() {
         let backend = Arc::new(LockReleaseFailureBackend::new());
         let storage = ScopedStorage::new(backend, "tenant", "workspace").expect("storage");
+        MicroCompactor::provision_workspace(&storage).await.unwrap();
         let ledger = LedgerWriter::new(storage.clone());
         let compactor = MicroCompactor::new(storage);
 
@@ -909,7 +1092,10 @@ mod tests {
     }
 
     fn memory_storage() -> ScopedStorage {
-        ScopedStorage::new(Arc::new(MemoryBackend::new()), "tenant", "workspace").expect("storage")
+        let storage = ScopedStorage::new(Arc::new(MemoryBackend::new()), "tenant", "workspace")
+            .expect("storage");
+        futures::executor::block_on(MicroCompactor::provision_workspace(&storage)).unwrap();
+        storage
     }
 
     async fn load_manifest(storage: &ScopedStorage) -> OrchestrationManifest {
@@ -938,6 +1124,94 @@ mod tests {
             .acquire(DEFAULT_LOCK_TTL, 1)
             .await
             .expect("acquire the orchestration compaction lock")
+    }
+
+    #[tokio::test]
+    async fn competing_admissions_from_one_cut_publish_only_one_batch() {
+        let storage = memory_storage();
+        let manifest = publish(&storage, "seed").await;
+        let ledger = LedgerWriter::new(storage.clone());
+        let (left, right) = tokio::join!(
+            append_events_at_epoch(&ledger, None, vec![sample_event("left")], manifest.epoch),
+            append_events_at_epoch(&ledger, None, vec![sample_event("right")], manifest.epoch),
+        );
+        assert_ne!(left.unwrap(), right.unwrap());
+        let (current, state) = MicroCompactor::new(storage.clone())
+            .load_state()
+            .await
+            .unwrap();
+        assert_eq!(current.epoch, manifest.epoch + 1);
+        assert_eq!(state.runs.len(), 2);
+        assert_eq!(
+            orchestration_ledger_freshness(&storage, &current).await,
+            LedgerFreshness::Current
+        );
+    }
+
+    #[tokio::test]
+    async fn load_backfill_cut_repairs_a_released_unpublished_acquisition() {
+        let storage = memory_storage();
+        let ledger = LedgerWriter::new(storage.clone());
+        let compactor = MicroCompactor::new(storage.clone()).with_lease_expiry_fold_support(false);
+        let event = OrchestrationEvent::new(
+            "tenant",
+            "workspace",
+            OrchestrationEventData::BackfillCreated {
+                backfill_id: "bf".into(),
+                client_request_id: "request".into(),
+                asset_selection: vec!["a.x".into()],
+                code_version: None,
+                partition_selector: PartitionSelector::Explicit {
+                    partition_keys: vec!["region=s:YQ".into()],
+                },
+                total_partitions: 1,
+                chunk_size: 1,
+                max_concurrent_runs: 1,
+                parent_backfill_id: None,
+            },
+        );
+        let guard = acquire(&storage).await;
+        ledger.append(event.clone()).await.expect("append backfill");
+        compactor
+            .compact_events_fenced(
+                vec![LedgerWriter::event_path(&event)],
+                guard.fencing_token().sequence(),
+                orchestration_compaction_lock_path(),
+            )
+            .await
+            .expect("publish configured compactor");
+        guard.release().await.expect("release seed lock");
+        let before = load_manifest(&storage).await;
+        assert!(!manifest_supports(&before, LEASE_EXPIRY_V1));
+        acquire(&storage)
+            .await
+            .release()
+            .await
+            .expect("release unpublished acquisition");
+
+        // Use the opposite of the process default so constructing a new compactor cannot pass.
+        let enable_marker = !MicroCompactor::new(storage.clone()).lease_expiry_fold_enabled();
+        let compactor = compactor.with_lease_expiry_fold_support(enable_marker);
+        let (repaired, state, freshness) = load_backfill_cut(&ledger, &compactor, None)
+            .await
+            .expect("repair cut");
+
+        assert_eq!(freshness, LedgerFreshness::Current);
+        assert_eq!(repaired.epoch, before.epoch + 2);
+        assert_eq!(
+            repaired.watermarks.last_visible_event_id,
+            before.watermarks.last_visible_event_id
+        );
+        assert_eq!(
+            manifest_supports(&repaired, LEASE_EXPIRY_V1),
+            enable_marker,
+            "repair must preserve the supplied local compactor configuration"
+        );
+        assert!(state.backfills.contains_key("bf"));
+        assert_eq!(
+            orchestration_ledger_freshness(&storage, &repaired).await,
+            LedgerFreshness::Current
+        );
     }
 
     #[tokio::test]
@@ -982,7 +1256,7 @@ mod tests {
             LedgerFreshness::Current
         ));
         assert!(
-            refresh_remote_capability(&format!("http://{address}"))
+            refresh_remote_capability(&format!("http://{address}"), "refresh-fold-capability")
                 .await
                 .is_err()
         );
@@ -1023,6 +1297,11 @@ mod tests {
     async fn ledger_freshness_is_current_after_a_published_append_without_list_permission() {
         let backend = Arc::new(ListDeniedBackend::default());
         let storage = ScopedStorage::new(backend.clone(), "tenant", "workspace").expect("storage");
+        MicroCompactor::provision_workspace(
+            &ScopedStorage::new(backend.full_access(), "tenant", "workspace").unwrap(),
+        )
+        .await
+        .unwrap();
         let manifest = publish(&storage, "run_published").await;
         backend.take_operations();
 
@@ -1116,6 +1395,11 @@ mod tests {
     async fn ledger_freshness_is_stale_when_the_lock_record_is_missing_unreadable_or_malformed() {
         let backend = Arc::new(ListDeniedBackend::default());
         let storage = ScopedStorage::new(backend.clone(), "tenant", "workspace").expect("storage");
+        MicroCompactor::provision_workspace(
+            &ScopedStorage::new(backend.full_access(), "tenant", "workspace").unwrap(),
+        )
+        .await
+        .unwrap();
         let manifest = publish(&storage, "run_published").await;
         let epoch = manifest.epoch;
         let raw = backend.full_access();
@@ -1390,6 +1674,8 @@ mod tests {
         let backend: Arc<dyn StorageBackend> = Arc::new(MemoryBackend::new());
         let this = ScopedStorage::new(backend.clone(), "tenant", "workspace").expect("storage");
         let other = ScopedStorage::new(backend, "tenant", "other-workspace").expect("storage");
+        MicroCompactor::provision_workspace(&this).await.unwrap();
+        MicroCompactor::provision_workspace(&other).await.unwrap();
         let manifest = publish(&this, "run_this").await;
         let other_manifest = publish(&other, "run_other").await;
 

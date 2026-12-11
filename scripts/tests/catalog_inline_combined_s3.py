@@ -13,7 +13,7 @@ from pathlib import Path
 
 from catalog_inline_lost_ack import ack_from_cut, revision
 from catalog_inline_successor import HEAD, check_exact, request
-from catalog_inline_warm_s3 import EXTRA, load
+from catalog_inline_warm_s3 import EXTRA, MARKER, load, marker_heads
 from moraine_one_put_rehearsal import rehearsal
 from moraine_one_put_staging import (
     ROOT,
@@ -36,9 +36,6 @@ SOURCES = [
     Path(__file__).with_name("catalog_inline_lost_ack.py"),
     Path(__file__).with_name("catalog_inline_retention.py"),
     STORAGE / "examples/moraine/combined.rs",
-    ROOT / "crates/arco-catalog/src/catalog_authority.rs",
-    ROOT / "vendor/object_store-0.11.2/src/client/retry.rs",
-    ROOT / "vendor/object_store-0.11.2/src/lib.rs",
 ]
 
 
@@ -176,6 +173,15 @@ def reconcile(evidence, mode):
             json.loads(line)
             for line in (evidence / rec["trace"]).read_text().splitlines()
         ]
+        marker_heads(
+            [
+                {"dispatch": r["dispatch"], "object": MARKER}
+                if r.get("object") == MARKER
+                else r
+                for r in rows
+            ],
+            command in {"seed", "first", "successor"},
+        )
         dispatch = [r for r in rows if "dispatch" in r]
         http = [r for r in rows if "method" in r]
         assert http and Counter(r["dispatch"] for r in dispatch) == Counter(
@@ -203,7 +209,16 @@ def reconcile(evidence, mode):
         if label == "orphan":
             assert puts[0]["object"] == ORPHAN
         if label == "gc":
-            assert [r["status"] for r in http if r["method"] == "DELETE"] == [204]
+            checks = [
+                (row["dispatch"], row["object"], response["status"])
+                for row, response in zip(rows[-9:-1:2], rows[-8:-1:2], strict=True)
+            ]
+            assert checks == [
+                ("GET", "LIST", 200),
+                ("HEAD", ORPHAN, 200),
+                ("HEAD", HEAD, 200),
+                ("DELETE", ORPHAN, 204),
+            ]
         timeline.append(
             {
                 "actor": label,

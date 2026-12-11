@@ -11,8 +11,17 @@ use tower::ServiceExt;
 
 use arco_api::server::ServerBuilder;
 
+#[path = "support/flow_workspace.rs"]
+mod flow_workspace;
+
 fn test_router() -> axum::Router {
-    ServerBuilder::new().debug(true).build().test_router()
+    let backend = Arc::new(arco_core::MemoryBackend::new());
+    flow_workspace::provision(backend.clone());
+    ServerBuilder::new()
+        .debug(true)
+        .storage_backend(backend)
+        .build()
+        .test_router()
 }
 
 async fn deploy_partitioned_manifest(router: axum::Router) -> Result<()> {
@@ -117,6 +126,7 @@ const PREVIEW: &str = "/api/v1/workspaces/test-workspace/runs/preview-selection"
 
 fn preview_router() -> (axum::Router, Arc<TracingMemoryBackend>) {
     let backend = Arc::new(TracingMemoryBackend::new());
+    flow_workspace::provision(backend.clone());
     let router = ServerBuilder::new()
         .debug(true)
         .storage_backend(backend.clone())
@@ -358,6 +368,7 @@ async fn manual_and_backfill_partition_keys_share_window_rules() -> Result<()> {
     use arco_flow::orchestration::interim_manifest_planning::load_deployed_manifest;
     use std::sync::Arc;
     let backend = Arc::new(MemoryBackend::new());
+    flow_workspace::provision(backend.clone());
     let router = ServerBuilder::new()
         .debug(true)
         .storage_backend(backend.clone())
@@ -427,6 +438,7 @@ async fn legacy_backfill_rejects_resume_but_cancels_its_child() -> Result<()> {
     };
     use std::sync::Arc;
     let backend = Arc::new(MemoryBackend::new());
+    flow_workspace::provision(backend.clone());
     let router = ServerBuilder::new()
         .debug(true)
         .storage_backend(backend.clone())
@@ -531,6 +543,7 @@ async fn create_backfill_reports_invalid_deployed_manifest_as_bad_request() -> R
     use arco_core::{ApiPaths, ScopedStorage, WritePrecondition, storage::MemoryBackend};
     use std::sync::Arc;
     let backend = Arc::new(MemoryBackend::new());
+    flow_workspace::provision(backend.clone());
     let router = ServerBuilder::new()
         .debug(true)
         .storage_backend(backend.clone())
@@ -546,6 +559,18 @@ async fn create_backfill_reports_invalid_deployed_manifest_as_bad_request() -> R
             WritePrecondition::None,
         )
         .await?;
+
+    let (status, response): (_, ApiErrorResponse) = helpers::post_json_with_headers(
+        router.clone(),
+        "/api/v1/workspaces/test-workspace/backfills",
+        serde_json::json!({"assetSelection": ["analytics.daily_sales"], "partitionSelector": {"type": "range", "start": "2025-01-01", "end": "2025-01-02"}, "clientRequestId": "missing_manifest"}),
+        &[],
+    ).await?;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        response.message,
+        "deployed manifest temporarily unavailable"
+    );
 
     for (bytes, expected) in [
         ("{", "invalid deployed manifest"),

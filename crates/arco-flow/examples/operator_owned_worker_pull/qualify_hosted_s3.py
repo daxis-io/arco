@@ -1,4 +1,4 @@
-"""Run two worker-pull cases on the approved, existing Ohio S3 fixture."""
+"""Qualify a worker-pull case on the approved, existing Ohio S3 fixture."""
 
 import argparse
 from datetime import datetime, timezone
@@ -10,6 +10,7 @@ import shutil
 import subprocess
 import sys
 import time
+from tempfile import TemporaryDirectory
 
 sys.dont_write_bytecode = True
 from qualify_minio import Case, SCENARIOS, iso, pull, save, sha256
@@ -23,6 +24,14 @@ CASE_SECONDS = {"race": 60, "reply-loss": 120, "rivers-retry": 150}
 SECONDS = 180
 CLI_LIMIT = 12
 OBJECT_LIMIT = 256
+INVENTORY_CALL_LIMIT = 8
+# Per case: preflight LIST + two marker GETs, then final LIST + two identity HEADs.
+CASE_INVENTORY_CALLS = 6
+# Flow compactor bootstrap.rs wire bytes. Neither body encodes scope identity.
+FLOW_MARKERS = {
+    "bootstrap-reservation.v1": b"v1",
+    "manifest.pointer.json": b'{"bootstrap":"pending-v1"}',
+}
 
 
 def session_environment(document, now):
@@ -186,7 +195,7 @@ class Inventory:
         self.calls = 0
 
     def call(self, operation, *options):
-        if self.calls >= 8 or time.monotonic() >= self.deadline:
+        if self.calls >= INVENTORY_CALL_LIMIT or time.monotonic() >= self.deadline:
             raise RuntimeError("hosted fixture reached its inventory limit")
         self.calls += 1
         result = subprocess.run(
@@ -199,6 +208,49 @@ class Inventory:
         if result.returncode != 0:
             raise RuntimeError(f"{operation} failed: {redact(result.stderr, self.env).strip()}")
         return json.loads(result.stdout)
+
+    def verify_provisioned(self, prefix, root):
+        """Check current state only. The operator supplies the unused-scope evidence."""
+        prefix += "/"
+        expected = {f"{prefix}tenant=proof/workspace=wake/state/orchestration/{name}": body
+                    for name, body in FLOW_MARKERS.items()}
+        listing = self.call("list-objects-v2", "--prefix", prefix, "--max-keys", "2", "--no-paginate")
+        if (not isinstance(listing, dict) or listing.get("IsTruncated") is not False
+                or listing.get("Name") != BUCKET or listing.get("Prefix") != prefix
+                or type(listing.get("KeyCount")) is not int or listing["KeyCount"] != len(expected)
+                or any(field in listing for field in (
+                    "ContinuationToken", "NextContinuationToken", "NextToken", "Delimiter", "StartAfter",
+                )) or listing.get("CommonPrefixes", []) != []):
+            raise RuntimeError("hosted provisioning inventory is incomplete or ambiguous")
+        entries = listing.get("Contents")
+        if not isinstance(entries, list) or len(entries) != len(expected):
+            raise RuntimeError("hosted scope must contain exactly the two Flow provisioning markers")
+        tags = {}
+        for entry in entries:
+            key = entry.get("Key") if isinstance(entry, dict) else None
+            if (not isinstance(key, str) or key not in expected or key in tags
+                    or type(entry.get("Size")) is not int or entry["Size"] != len(expected[key])
+                    or not isinstance(entry.get("ETag"), str) or not entry["ETag"]):
+                raise RuntimeError("hosted scope has unexpected Flow provisioning entries")
+            tags[key] = entry["ETag"]
+
+        with TemporaryDirectory(dir=root) as directory:
+            path = Path(directory) / "marker"
+            for key, body in expected.items():
+                size = len(body)
+                meta = self.call(
+                    "get-object", "--key", key, "--if-match", tags[key],
+                    "--range", f"bytes=0-{size}", str(path),
+                )
+                if (not isinstance(meta, dict) or meta.get("ETag") != tags[key]
+                        or type(meta.get("ContentLength")) is not int or meta["ContentLength"] != size
+                        or meta.get("ContentRange") != f"bytes 0-{size - 1}/{size}"):
+                    raise RuntimeError("hosted Flow provisioning marker changed or has an invalid size")
+                with path.open("rb") as stream:
+                    if stream.read(size + 1) != body:
+                        raise RuntimeError(f"invalid hosted Flow provisioning marker {Path(key).name}")
+                path.unlink()
+        save(root / "objects-before.json", listing)
 
     def scoped_objects(self, case, label, limit=OBJECT_LIMIT):
         prefix = case.prefix + "/"
@@ -249,6 +301,11 @@ def run(args, env):
     inventory = None
     try:
         names = args.case or DEFAULT_CASES
+        if not args.validate_only and len(names) * CASE_INVENTORY_CALLS > INVENTORY_CALL_LIMIT:
+            raise RuntimeError(
+                f"{len(names)} hosted cases require {len(names) * CASE_INVENTORY_CALLS} inventory calls "
+                f"(limit {INVENTORY_CALL_LIMIT}). Select one --case per fresh --run."
+            )
         cases = {name: HostedCase(root, binary, env, name, prefix, deadline) for name in names}
         if args.validate_only:
             for name, case in cases.items():
@@ -269,10 +326,9 @@ def run(args, env):
             for name, case in cases.items():
                 case.deadline = min(deadline, time.monotonic() + CASE_SECONDS[name])
                 inventory.deadline = case.deadline
-                phase = "prefix"
+                phase = "provisioning-preflight"
                 try:
-                    if inventory.scoped_objects(case, "before", limit=1):
-                        raise RuntimeError("hosted qualification prefix already contains objects")
+                    inventory.verify_provisioned(case.prefix, case.root)
                     phase = "scenario"
                     verdict = SCENARIOS[name](case)
                     phase = "inventory"
@@ -302,18 +358,25 @@ def run(args, env):
 def main():
     if sys.flags.optimize:
         raise SystemExit("qualification requires assertions enabled")
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(
+        description=__doc__,
+        epilog="The qualification operator records never-used case prefixes and provisions each once "
+               "with arco_flow_compactor provision-workspace PREFIX for proof/wake. "
+               "Quarantine uncertain scopes. This runner verifies current markers only and never provisions.",
+    )
     parser.add_argument("binary", type=Path)
     parser.add_argument("output", type=Path)
-    parser.add_argument("--run", required=True)
+    parser.add_argument("--run", required=True,
+                        help="operator-allocated slug in conformance/s3/flow-worker-pull-RUN/CASE")
     parser.add_argument("--expected-binary-sha256", required=True)
-    parser.add_argument("--case", choices=CASE_LIMITS, action="append")
+    parser.add_argument("--case", choices=CASE_LIMITS, action="append",
+                        help="select one case per live run. Validation-only defaults to race and reply-loss")
     parser.add_argument("--validate-only", action="store_true")
     args = parser.parse_args()
     if args.case and len(set(args.case)) != len(args.case):
         parser.error("repeat each requested case at most once")
     if args.case and len(args.case) > 2:
-        parser.error("run at most two cases per scoped inventory")
+        parser.error("validate at most two cases per run")
     try:
         data = sys.stdin.buffer.read(65_537)
         if len(data) > 65_536:

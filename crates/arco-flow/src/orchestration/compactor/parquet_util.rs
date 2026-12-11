@@ -3994,6 +3994,52 @@ mod tests {
         assert_eq!(parsed[0].row_version, "01HQXYZ789");
     }
 
+    /// A row without a materialization version round-trips without one, and a
+    /// `partition_status` file written before the column existed reads the
+    /// same row: legacy rows keep the single ordering after a reload.
+    #[test]
+    fn partition_status_without_materialization_version_reads_as_legacy() {
+        let row = PartitionStatusRow {
+            tenant_id: "tenant".to_string(),
+            workspace_id: "workspace".to_string(),
+            asset_key: "analytics.daily".to_string(),
+            partition_key: "2025-01-15".to_string(),
+            last_materialization_run_id: Some("run_01".to_string()),
+            last_materialization_at: Some(Utc.with_ymd_and_hms(2025, 1, 15, 10, 0, 0).unwrap()),
+            last_materialization_code_version: Some("v1".to_string()),
+            last_materialization_version: None,
+            last_attempt_run_id: Some("run_02".to_string()),
+            last_attempt_at: Some(Utc.with_ymd_and_hms(2025, 1, 15, 11, 0, 0).unwrap()),
+            last_attempt_outcome: Some(TaskOutcome::Failed),
+            stale_since: None,
+            stale_reason_code: None,
+            partition_values: HashMap::new(),
+            delta_table: Some("analytics.daily".to_string()),
+            delta_version: Some(42),
+            delta_partition: Some("2025-01-15".to_string()),
+            execution_lineage_ref: None,
+            row_version: "01HQXYZ789".to_string(),
+        };
+
+        let bytes = write_partition_status(std::slice::from_ref(&row)).expect("write");
+        assert_eq!(
+            read_partition_status(&bytes).expect("read"),
+            vec![row.clone()]
+        );
+
+        let mut legacy = read_batches(&bytes).expect("batches").remove(0);
+        let column = legacy
+            .schema()
+            .index_of("last_materialization_version")
+            .expect("column");
+        legacy.remove_column(column);
+        let legacy_bytes = write_single_batch(legacy.schema(), &legacy).expect("write legacy");
+        assert_eq!(
+            read_partition_status(&legacy_bytes).expect("read legacy"),
+            vec![row]
+        );
+    }
+
     #[test]
     fn test_backfills_roundtrip() {
         let rows = vec![BackfillRow {

@@ -2,6 +2,10 @@
 
 // serde_json object reads return Null for absent fields; writes below target known objects.
 #![allow(clippy::indexing_slicing, reason = "string keys index JSON objects")]
+#[allow(dead_code, reason = "only the loopback actor uses rolling activation")]
+#[path = "rolling.rs"]
+pub mod rolling;
+
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -29,7 +33,7 @@ const CAP: usize = 64 * 1024;
 const HEAD: &str = "control/v1/domains/catalog/head/current.json";
 type Objects = BTreeMap<String, Bytes>;
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Head {
     format_version: u32,
@@ -182,7 +186,7 @@ async fn open_cut(store: &ScopedStorage, workspace: &str, mut head: Head) -> Res
     })
 }
 
-async fn pin_value(store: &ScopedStorage) -> Result<(Value, ObjectMeta)> {
+async fn pin_image(store: &ScopedStorage) -> Result<(Value, ObjectMeta)> {
     let before = store
         .head_raw(HEAD)
         .await?
@@ -205,7 +209,7 @@ async fn pin_value(store: &ScopedStorage) -> Result<(Value, ObjectMeta)> {
 }
 
 async fn pin(store: &ScopedStorage, seed_format: Option<u32>) -> Result<(Head, ObjectMeta)> {
-    let (value, before) = pin_value(store).await?;
+    let (value, meta) = pin_image(store).await?;
     let head = if let Some(format) = seed_format
         && value["format_version"] == 9
         && sequence(&value)? == 1
@@ -218,7 +222,7 @@ async fn pin(store: &ScopedStorage, seed_format: Option<u32>) -> Result<(Head, O
     } else {
         serde_json::from_value(value)?
     };
-    Ok((head, before))
+    Ok((head, meta))
 }
 
 async fn materialize(store: &ScopedStorage, objects: Objects) -> Result<()> {
@@ -322,6 +326,44 @@ async fn read_ticket(
     exact(cut.memory, StateScope::new(TENANT, workspace, "catalog")).await
 }
 
+async fn candidate_objects(
+    memory: &ScopedStorage,
+    before: &[arco_core::scoped_storage::ScopedPath],
+) -> Result<Objects> {
+    let paths = ControlMvpPaths::new("catalog");
+    let mut objects = Objects::new();
+    for path in memory.list(&paths.base_prefix()).await? {
+        if path.as_str() != HEAD && !before.contains(&path) {
+            objects.insert(
+                path.as_str().to_owned(),
+                memory.get_raw(path.as_str()).await?,
+            );
+        }
+    }
+    if objects.len() != 4 || objects.values().any(|data| data.len() > CAP) {
+        return Err("candidate exceeds small-create closure".into());
+    }
+    Ok(objects)
+}
+
+async fn replay(
+    authority: &ControlCatalogAuthority,
+    key: &str,
+    name: &str,
+    description: &str,
+) -> Result<Value> {
+    let Some((catalog, receipt)) = authority
+        .replay_inline_fixture_create(key, name, description)
+        .await?
+    else {
+        return Ok(json!({"status": "unresolved", "boundary": "receipt-absent"}));
+    };
+    Ok(json!({
+        "status": "replayed", "value": super::keyed::catalog_value(&catalog),
+        "receipt": serde_json::from_slice::<Value>(&receipt)?
+    }))
+}
+
 // Shared source is also compiled by the loopback-only example.
 #[cfg(feature = "moraine-staging")]
 #[allow(dead_code, reason = "only the staging actor opens both warm cuts")]
@@ -330,7 +372,7 @@ pub async fn verify_pair(store: &ScopedStorage, workspace: &str, arm: &str) -> R
         return Err("invalid verification arm".into());
     }
     let stock = arm == "stock";
-    let (value, meta) = pin_value(store).await?;
+    let (value, meta) = pin_image(store).await?;
     let head = if stock {
         Head {
             format_version: VERSION,
@@ -348,7 +390,8 @@ pub async fn verify_pair(store: &ScopedStorage, workspace: &str, arm: &str) -> R
     {
         return Err("unexpected final layout".into());
     }
-    for path in head.inline.keys() {
+    let deferred: Vec<_> = head.inline.keys().cloned().collect();
+    for path in &deferred {
         if store.head_raw(path).await?.is_some() {
             return Err("selected slot already canonical".into());
         }
@@ -371,28 +414,10 @@ pub async fn verify_pair(store: &ScopedStorage, workspace: &str, arm: &str) -> R
     .await?;
     let seed = parent_pointer(&parent, &prior.manifest)?;
     let scope = StateScope::new(TENANT, workspace, "catalog");
-    Ok(json!({"status":"verified","debt":debt,
+    Ok(json!({"status":"verified","deferred":deferred,
         "revisions":[revision(&seed),revision(&parent),revision(&latest)],
         "first":exact(prior.memory, scope.clone()).await?,
         "second":exact(cut.memory, scope).await?}))
-}
-
-async fn replay(
-    authority: &ControlCatalogAuthority,
-    key: &str,
-    name: &str,
-    description: &str,
-) -> Result<Value> {
-    let Some((catalog, receipt)) = authority
-        .replay_inline_fixture_create(key, name, description)
-        .await?
-    else {
-        return Ok(json!({"status": "unresolved", "boundary": "receipt-absent"}));
-    };
-    Ok(json!({
-        "status": "replayed", "value": super::keyed::catalog_value(&catalog),
-        "receipt": serde_json::from_slice::<Value>(&receipt)?
-    }))
 }
 
 pub async fn operation(
@@ -400,6 +425,7 @@ pub async fn operation(
     workspace: &str,
     command: &str,
     args: &[String],
+    report_deferred: bool,
 ) -> Result<Value> {
     if !workspace.starts_with("inline-proof-") {
         return Err("dedicated inline-proof workspace required".into());
@@ -436,7 +462,7 @@ pub async fn operation(
     let seq = sequence(&previous)?;
     let inline = match (command, seq, spill.len()) {
         ("inline-replay", _, _)
-        | ("inline-first" | "inline-retention-first", 2..=3, _)
+        | ("inline-first", 2..=3, _)
         | ("inline-successor" | "inline-canonical", 3, _) => {
             return replay(&authority, key, name, description).await;
         }
@@ -451,18 +477,7 @@ pub async fn operation(
     if pointer == previous {
         return Ok(json!({"status": "replayed", "value": value}));
     }
-    let mut objects = Objects::new();
-    for path in memory.list(&paths.base_prefix()).await? {
-        if path.as_str() != HEAD && !before.contains(&path) {
-            objects.insert(
-                path.as_str().to_owned(),
-                memory.get_raw(path.as_str()).await?,
-            );
-        }
-    }
-    if objects.len() != 4 || objects.values().any(|data| data.len() > CAP) {
-        return Err("candidate exceeds small-create closure".into());
-    }
+    let objects = candidate_objects(&memory, &before).await?;
     if format == retention::VERSION {
         retention::check_successor(&objects, &pointer, &previous)?;
     }
@@ -489,7 +504,12 @@ pub async fn operation(
     let condition = WritePrecondition::MatchesVersion(meta.version);
     match store.put_raw(HEAD, bytes.into(), condition).await {
         Ok(WriteResult::Success { .. }) => {
-            Ok(json!({"status":"returned", "value":value, "revision":revision(&head.pointer)}))
+            let mut ack =
+                json!({"status":"returned", "value":value, "revision":revision(&head.pointer)});
+            if report_deferred {
+                ack["deferred"] = json!(head.inline.keys().collect::<Vec<_>>());
+            }
+            Ok(ack)
         }
         Ok(WriteResult::PreconditionFailed { .. }) => Err("HEAD CAS lost".into()),
         Err(error) => Ok(json!({

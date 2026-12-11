@@ -688,10 +688,12 @@ impl GarbageCollector {
         let mut snapshots = Vec::new();
         let mut exports = Vec::new();
         let mut loaded_targets = BTreeSet::new();
+        let mut delta_paths = BTreeSet::new();
         for selected in &selected_pins {
             let target = selected.latest_revision()?.target().clone();
             if selected.status_at(now)? != RetentionStatus::Active
-                || !loaded_targets.insert(target.id().to_string())
+                || (!matches!(target, RetentionTarget::ManagedDeltaSnapshot { .. })
+                    && !loaded_targets.insert(target.id().to_string()))
             {
                 continue;
             }
@@ -706,6 +708,16 @@ impl GarbageCollector {
                     let bytes = retention.get_raw(&export_path).await?;
                     exports.push(decode_export_manifest(&bytes)?);
                 }
+                RetentionTarget::ManagedDeltaSnapshot { .. } => {
+                    let (paths, _) = crate::managed_delta_snapshot::protection(
+                        &self.storage,
+                        selected.initial_revision()?,
+                        selected.latest_revision()?,
+                        &mut crate::workspace_io_budget::WorkspaceIoBudget::new(),
+                    )
+                    .await?;
+                    delta_paths.extend(paths);
+                }
                 RetentionTarget::Maintenance(id) => {
                     // Generic GC only deletes legacy catalog namespaces. Validate
                     // each complete control closure, then discard it before the next
@@ -718,7 +730,7 @@ impl GarbageCollector {
             }
         }
 
-        build_protection_set(
+        let mut protection = build_protection_set(
             now,
             ReachabilityInventory {
                 current_heads,
@@ -726,7 +738,11 @@ impl GarbageCollector {
                 exports,
                 selected_pins,
             },
-        )
+        )?;
+        for path in delta_paths {
+            protection.protect_exact(path);
+        }
+        Ok(protection)
     }
 
     /// Gets all snapshot paths referenced by current manifests.

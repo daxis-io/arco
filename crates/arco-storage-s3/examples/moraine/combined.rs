@@ -1,5 +1,6 @@
 //! Isolated lost-ack, successor and collection actors.
 use super::{Result, SCOPE, TENANT, emit, inline, keyed_create, moraine};
+use arco_catalog::authz::formats::{FormatAccess, load_format_gate};
 use arco_catalog::{ControlCatalogAuthority, StateScope};
 use arco_core::ScopedStorage;
 use arco_core::storage::{WritePrecondition, WriteResult};
@@ -39,8 +40,8 @@ pub fn admit(
             .strip_prefix(root)
             .filter(|p| {
                 p.starts_with(CATALOG)
-                    || (command == "seed"
-                        && method == "HEAD"
+                    || (matches!(command, "seed" | "first" | "successor")
+                        && matches!(method, "HEAD" | "GET")
                         && *p == "manifests/format-capability-marker.json")
             })
             .ok_or("catalog path")?;
@@ -118,7 +119,15 @@ pub async fn run(
                 "collect" => "inline-collect",
                 _ => return Err("unknown operation".into()),
             };
-            Box::pin(inline::operation(store, workspace, operation, args)).await
+            // Like the warm benchmark, the private renderer requires a pre-marker scope.
+            if matches!(command, "first" | "successor")
+                && load_format_gate(&store, FormatAccess::Write)
+                    .await?
+                    .is_active()
+            {
+                return Err("combined inline qualification requires a pre-marker scope".into());
+            }
+            Box::pin(inline::operation(store, workspace, operation, args, false)).await
         }
     }
 }

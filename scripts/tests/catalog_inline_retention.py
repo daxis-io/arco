@@ -128,6 +128,9 @@ class DiskFixture(Fixture):
             assert actor.release.wait(30), actor.label
         if method == "GET" and self.fault == ("missing", key):
             return error(404, "NoSuchKey")
+        if actor.label == "abandoned-render" and method == "PUT" and key.endswith(HEAD):
+            actor.process.kill()
+            return "dropped", {}, b""
         status, headers, data = super().dispatch(actor, row, body)
         if "Last-Modified" in headers or row["applied"]:
             stamp = self.modified(key)
@@ -212,6 +215,12 @@ def exercise(fixture, executable, layout, concurrent_gc):
             )
             assert all(fixture.get(p) for p in pending)
             assert exact(run, root, "latest-before-cas", ticket, prior) == before
+            # Leave a real losing render whose manifest ages past the floor at expiry.
+            rows = failed(run, "abandoned-render", root, "inline-canonical", second)
+            render_orphans = {r["path"] for r in rows if r["applied"]}
+            assert len(render_orphans) == 4 and render_orphans.isdisjoint(
+                orphans | slot.keys() | pending | {head}
+            )
             writer.release.set()
             b, rows = writer.collect()
             assert rows[-1]["path"] == head and rows[-1]["applied"]
@@ -266,7 +275,8 @@ def exercise(fixture, executable, layout, concurrent_gc):
     no_put(rows)
     assert replay["status"] == "replayed" and replay["value"] == a["value"]
     fixture.advance(SKEW)
-    collect("gc-at-skew-boundary", set(), True)
+    (orphan_manifest,) = (p for p in render_orphans if "/manifests/" in p)
+    collect("gc-at-skew-boundary", render_orphans - {orphan_manifest}, True)
     assert exact(run, root, "at-skew-boundary", ticket, prior) == before
     assert slot.keys() <= {
         r["path"]
@@ -287,8 +297,20 @@ def exercise(fixture, executable, layout, concurrent_gc):
             "displaced token expired",
         )
     )
-    collect("gc-expired", {manifest}, False)
-    assert all(fixture[p][0] == data for p, data in slot.items() if p != manifest)
+    collect("gc-expired", {orphan_manifest}, False)
+    successor_head = json.loads(fixture[head][0])
+    successor_path = f"control/v1/domains/catalog/manifests/{b['revision'][2]}.json"
+    successor_bytes = (
+        base64.b64decode(successor_head["inline"][successor_path])
+        if successor_head["inline"]
+        else fixture[prefix + successor_path][0]
+    )
+    link = json.loads(successor_bytes)["payload"]
+    assert link["base_manifest_id"] == ticket[2]
+    assert link["parent_manifest_sha256"] == ticket[3]
+    assert manifest == f"{prefix}control/v1/domains/catalog/manifests/{ticket[2]}.json"
+    assert hashlib.sha256(fixture[manifest][0]).hexdigest() == ticket[3]
+    assert all(fixture[p][0] == data for p, data in slot.items())
     exact(run, root, "latest-after-delete", b["revision"], [*prior, (second, b)])
     collect("gc-repeat", set(), False)
     return {
@@ -297,7 +319,8 @@ def exercise(fixture, executable, layout, concurrent_gc):
         "successor": b["revision"],
         "orphan_paths": sorted(orphans),
         "displacement": displacement,
-        "reclaimed": manifest,
+        "linked_manifest": manifest,
+        "reclaimed_render_paths": sorted(render_orphans),
         "shared": sorted(slot.keys() - {manifest}),
     }
 

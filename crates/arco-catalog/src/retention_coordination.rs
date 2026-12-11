@@ -86,6 +86,8 @@ pub enum RetentionMutationKind {
     IdentityReferencePublish,
     /// Activation of a descriptor-identified internal maintenance retention root.
     MaintenanceRootPublish,
+    /// Selects or releases a bounded managed Delta reader hold.
+    ManagedDeltaReaderHold,
     /// A reconciler repair pass deleting orphaned or superseded artifacts
     /// (reclamation only).
     CatalogRepair,

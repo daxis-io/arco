@@ -16,17 +16,25 @@ use ulid::Ulid;
 use crate::dispatch::{EnqueueResult, HttpTaskEnqueuer, enqueue_worker_dispatch};
 use crate::error::Error;
 use crate::orchestration::LedgerWriter;
-use crate::orchestration::compactor::MicroCompactor;
+use crate::orchestration::callbacks::{
+    ScopedStoragePublicationVerifier, mint_after, publication_verdict, task_output_path,
+};
 use crate::orchestration::compactor::fold::DispatchOutboxRow;
+use crate::orchestration::compactor::{
+    FoldState, MicroCompactor, OrchestrationManifest, RunRow, TaskRow, TaskState,
+};
 use crate::orchestration::controllers::{AntiEntropySweeper, Repair};
-use crate::orchestration::events::{OrchestrationEvent, OrchestrationEventData, TaskOutcome};
+use crate::orchestration::events::{
+    OrchestrationEvent, OrchestrationEventData, OutputVisibilityState, TaskOutcome,
+};
 use crate::orchestration::flow_service::{
-    append_events_and_compact, orchestration_ledger_freshness, refresh_lease_expiry_support,
+    append_checked_events_and_compact, append_events_and_compact, orchestration_ledger_freshness,
+    refresh_lease_expiry_support,
 };
 use crate::orchestration::ids::{cloud_task_id, deterministic_attempt_id};
 use crate::orchestration::worker_contract::{DispatchEnvelopeSpec, dispatch_envelope_for_attempt};
 use arco_core::{Redacted, ScopedStorage, TaskTokenConfig, mint_task_token_for_attempt};
-use arco_worker_contract::callback_task_id;
+use arco_worker_contract::{PublicationDescriptor, callback_task_id};
 
 /// Operator-selected Flow sweeper endpoints and authentication settings.
 #[derive(Clone)]
@@ -147,6 +155,8 @@ struct RunError {
 
 #[derive(Debug, Serialize)]
 struct RunSummary {
+    publication_verdicts_recorded: usize,
+    publication_verification_unavailable: usize,
     repairs_created: usize,
     redispatch_attempted: usize,
     redispatch_enqueued: usize,
@@ -163,6 +173,7 @@ struct ErrorResponse {
 
 #[derive(Debug)]
 struct ApiError {
+    status: StatusCode,
     message: String,
     summary: Option<RunSummary>,
 }
@@ -170,6 +181,7 @@ struct ApiError {
 impl ApiError {
     fn from_summary(summary: RunSummary) -> Self {
         Self {
+            status: StatusCode::INTERNAL_SERVER_ERROR,
             message: "sweeper run completed with errors".to_string(),
             summary: Some(summary),
         }
@@ -178,8 +190,14 @@ impl ApiError {
 
 impl From<Error> for ApiError {
     fn from(error: Error) -> Self {
+        let message = error.missing_manifest_pointer_message();
         Self {
-            message: error.to_string(),
+            status: if message.is_some() {
+                StatusCode::CONFLICT
+            } else {
+                StatusCode::INTERNAL_SERVER_ERROR
+            },
+            message: message.unwrap_or_else(|| error.to_string()),
             summary: None,
         }
     }
@@ -187,7 +205,10 @@ impl From<Error> for ApiError {
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
-        let status = StatusCode::INTERNAL_SERVER_ERROR;
+        if self.status == StatusCode::CONFLICT {
+            return crate::service::flow_conflict_response(&self.message);
+        }
+        let status = self.status;
         if let Some(summary) = self.summary {
             return (status, Json(summary)).into_response();
         }
@@ -488,7 +509,9 @@ async fn run_handler(
         .await?;
     }
 
-    let summary = RunSummary {
+    let mut summary = RunSummary {
+        publication_verdicts_recorded: 0,
+        publication_verification_unavailable: 0,
         repairs_created,
         redispatch_attempted,
         redispatch_enqueued,
@@ -497,12 +520,121 @@ async fn run_handler(
         skipped_due_to_lag,
         errors,
     };
+    retry_pending_publications(&state, &manifest, &fold_state, &mut summary).await?;
 
     if summary.errors.is_empty() {
         Ok(Json(summary))
     } else {
         Err(ApiError::from_summary(summary))
     }
+}
+
+/// Only the winner's own upload key delegates an autonomous owner read.
+fn pending_output<'a>(
+    run: &RunRow,
+    task: &'a TaskRow,
+) -> Option<(&'a str, &'a PublicationDescriptor)> {
+    if task.state != TaskState::Succeeded
+        || task.output_visibility_state != Some(OutputVisibilityState::Pending)
+        || run.state.is_terminal()
+    {
+        return None;
+    }
+    let attempt_id = task.attempt_id.as_deref()?;
+    let claim = task.publication.as_ref()?;
+    (claim.object_path == task_output_path(&task.run_id, &task.task_key, task.attempt, attempt_id))
+        .then_some((attempt_id, claim))
+}
+
+async fn retry_pending_publications(
+    state: &SweeperServiceState,
+    manifest: &OrchestrationManifest,
+    fold: &FoldState,
+    summary: &mut RunSummary,
+) -> Result<(), Error> {
+    const MAX_VERIFICATIONS: usize = 4;
+    let verifier = ScopedStoragePublicationVerifier::new(state.storage.clone());
+    // The projection's freshly seeded map avoids always taking the same unavailable prefix.
+    let pending = fold
+        .tasks
+        .iter()
+        .filter_map(|(key, task)| {
+            let (id, claim) = pending_output(fold.runs.get(&task.run_id)?, task)?;
+            let verifier = &verifier;
+            Some(async move {
+                let result = publication_verdict(
+                    Some(verifier),
+                    &task.run_id,
+                    &task.task_key,
+                    task.attempt,
+                    id,
+                    claim.clone(),
+                )
+                .await;
+                (key, task, result)
+            })
+        })
+        .take(MAX_VERIFICATIONS);
+    let mut verdicts = Vec::new();
+    for (key, task, result) in futures::future::join_all(pending).await {
+        match result {
+            Ok(data) => verdicts.push((key, task, data)),
+            Err(reason) => {
+                summary.publication_verification_unavailable += 1;
+                tracing::debug!(
+                    run_id = %task.run_id,
+                    task_key = %task.task_key,
+                    attempt = task.attempt,
+                    %reason,
+                    "publication verification deferred"
+                );
+            }
+        }
+    }
+    if verdicts.is_empty() {
+        return Ok(());
+    }
+    // Owner I/O runs outside the lock. Recheck the winner under the append fence.
+    summary.publication_verdicts_recorded = append_checked_events_and_compact(
+        &state.ledger,
+        state.orch_compactor_url.as_ref().map(Redacted::expose_str),
+        async |_| {
+            let selected = state.compactor.load_current_manifest_only().await?;
+            if selected.uses_worker_pull() {
+                return Err(Error::configuration(
+                    "use the worker-pull host for this workspace",
+                ));
+            }
+            let current = if selected.revision_ulid == manifest.revision_ulid {
+                fold
+            } else {
+                &state.compactor.load_manifest_projection(&selected).await?
+            };
+            Ok(verdicts
+                .into_iter()
+                .filter_map(|(key, observed, data)| {
+                    let task = current.tasks.get(key)?;
+                    let run = current.runs.get(&task.run_id)?;
+                    let (id, bound) = pending_output(run, task)?;
+                    if task.attempt != observed.attempt
+                        || observed.attempt_id.as_deref() != Some(id)
+                        || !observed.publication.as_ref()?.same_immutable_claim(bound)
+                    {
+                        return None;
+                    }
+                    let mut event =
+                        OrchestrationEvent::new(&state.tenant_id, &state.workspace_id, data);
+                    mint_after(
+                        &mut event,
+                        std::slice::from_ref((&task.row_version).max(&run.row_version)),
+                    );
+                    Some(event)
+                })
+                .collect())
+        },
+    )
+    .await?;
+    Ok(())
 }
 
 fn redispatch_cloud_task_id(original_dispatch_id: &str, repair_epoch: &str) -> String {
@@ -699,7 +831,9 @@ mod tests {
 
     fn memory_storage() -> ScopedStorage {
         let backend: Arc<dyn StorageBackend> = Arc::new(MemoryBackend::new());
-        ScopedStorage::new(backend, TENANT, WORKSPACE).expect("scoped storage")
+        let storage = ScopedStorage::new(backend, TENANT, WORKSPACE).expect("scoped storage");
+        futures::executor::block_on(MicroCompactor::provision_workspace(&storage)).unwrap();
+        storage
     }
 
     /// Appends events through the real ledger and folds them with the real
@@ -1305,6 +1439,7 @@ mod tests {
             ScopedStorage::new(backend.clone(), TENANT, WORKSPACE).expect("scoped storage");
         let inspection =
             ScopedStorage::new(backend.full_access(), TENANT, WORKSPACE).expect("scoped storage");
+        futures::executor::block_on(MicroCompactor::provision_workspace(&inspection)).unwrap();
         (backend, storage, inspection)
     }
 
@@ -1556,9 +1691,12 @@ mod tests {
                 axum::serve(listener, Router::new()).await.unwrap();
             });
             assert!(
-                crate::compaction_client::refresh_remote_capability(&format!("http://{address}"))
-                    .await
-                    .is_err()
+                crate::compaction_client::refresh_remote_capability(
+                    &format!("http://{address}"),
+                    "refresh-fold-capability"
+                )
+                .await
+                .is_err()
             );
             assert!(matches!(
                 orchestration_ledger_freshness(&state.storage, &manifest).await,
@@ -1766,5 +1904,14 @@ mod tests {
         assert_eq!(retry_repair_cloud_id, repair_cloud_id);
         assert_ne!(later_repair_cloud_id, original_cloud_id);
         assert_ne!(later_repair_cloud_id, repair_cloud_id);
+    }
+
+    #[test]
+    fn sweeper_maps_missing_pointer_to_conflict() {
+        let response = ApiError::from(Error::MissingManifestPointer {
+            reason: crate::error::MissingPointerReason::CanonicalSnapshots(Vec::new()),
+        })
+        .into_response();
+        assert_eq!(response.status(), StatusCode::CONFLICT);
     }
 }

@@ -1005,10 +1005,10 @@ fn fold_order_does_not_change_the_materialization_or_the_run_completion() {
     }
 }
 
-/// Sets an event's ID to the `seq`-th ULID of a fixed millisecond, so a test
+/// Sets an event's ID within a fixed historical time range, so a test
 /// can give causally related facts IDs in any order.
 fn with_id(mut event: OrchestrationEvent, seq: u64) -> OrchestrationEvent {
-    event.event_id = Ulid::from_parts(1_800_000_000_000 + seq, u128::from(seq)).to_string();
+    event.event_id = Ulid::from_parts(1_700_000_000_000 + seq, u128::from(seq)).to_string();
     event
 }
 
@@ -1665,6 +1665,178 @@ fn a_populated_partition_orders_attempts_and_materializations_independently() {
     );
 }
 
+mod exact_recovery {
+    use super::*;
+    use crate::orchestration::compactor::{MicroCompactor, OrchestrationManifest};
+    use crate::orchestration::ledger::LedgerWriter;
+    use crate::orchestration::state::validate_selected_orchestration_publication;
+    use crate::paths::orchestration_compaction_lock_path;
+    use arco_core::{DistributedLock, MemoryBackend, ScopedStorage, WritePrecondition};
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    async fn publish(
+        compactor: &MicroCompactor,
+        storage: &ScopedStorage,
+        mut batch: Vec<OrchestrationEvent>,
+    ) -> crate::error::Result<()> {
+        for event in &mut batch {
+            let millis = Ulid::from_string(&event.event_id).unwrap().timestamp_ms();
+            event.timestamp =
+                DateTime::from_timestamp_millis(i64::try_from(millis).unwrap()).unwrap();
+        }
+        let paths = batch.iter().map(LedgerWriter::event_path).collect();
+        LedgerWriter::new(storage.clone()).append_all(batch).await?;
+        compactor.compact_events(paths).await?;
+        Ok(())
+    }
+
+    async fn assert_shipped_history_readable(
+        storage: &ScopedStorage,
+        pending_head: &OrchestrationManifest,
+        restored: &FoldState,
+    ) -> crate::error::Result<()> {
+        // Recreate the shipped #547 manifest shape, which predates replay inputs.
+        for object in storage.list_meta("state/orchestration/manifests/").await? {
+            let path = object.path.to_string();
+            let mut manifest: OrchestrationManifest =
+                serde_json::from_slice(&storage.get_raw(&path).await?).unwrap();
+            manifest.replay = None;
+            storage
+                .put_raw(
+                    &path,
+                    serde_json::to_vec_pretty(&manifest).unwrap().into(),
+                    WritePrecondition::MatchesVersion(object.version),
+                )
+                .await?;
+        }
+        let legacy = MicroCompactor::new(storage.clone());
+        assert_eq!(&legacy.load_state().await?.1, restored);
+        validate_selected_orchestration_publication(
+            storage,
+            &pending_head.manifest_id,
+            &pending_head.revision_ulid,
+            pending_head.epoch,
+            None,
+            pending_head.publication_witness.as_ref().unwrap(),
+        )
+        .await?;
+        let error = legacy
+            .export_selected_cut()
+            .await
+            .expect_err("pre-format history lacks replay inputs");
+        assert!(
+            error.to_string().contains("missing replay inputs"),
+            "{error}"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn exact_restore_preserves_pending_then_verified_output_across_a_later_failed_attempt()
+    -> crate::error::Result<()> {
+        let storage = ScopedStorage::new(Arc::new(MemoryBackend::new()), "tenant", "workspace")?;
+        MicroCompactor::provision_workspace(&storage).await?;
+        let live = MicroCompactor::new(storage.clone()).with_lease_expiry_fold_support(false);
+        let mut populated = run_on_up("p", false, false, 1);
+        populated.push(with_id(
+            for_run(completion_event("up", 1, TaskOutcome::Succeeded, None), "p"),
+            10,
+        ));
+        publish(&live, &storage, populated).await?;
+        assert_eq!(
+            materialized_by(&live.load_state().await?.1, "up").as_deref(),
+            Some("p")
+        );
+        live.require_fold_capabilities(&BTreeSet::from([
+            DEPENDENCY_RELEASE_VERIFIED_OUTPUT_V1.to_owned()
+        ]))
+        .await?;
+        publish(&live, &storage, run_on_up(RUN, true, true, 11)).await?;
+        publish(&live, &storage, run_on_up("b", true, true, 21)).await?;
+        let completed = with_id(
+            completion_event(
+                "up",
+                1,
+                TaskOutcome::Succeeded,
+                Some(OutputVisibilityState::Pending),
+            ),
+            40,
+        );
+        publish(&live, &storage, vec![completed.clone()]).await?;
+        let failed = failed_terminally("b", 50);
+        publish(&live, &storage, vec![failed.clone()]).await?;
+
+        let target = ScopedStorage::new(Arc::new(MemoryBackend::new()), "tenant", "workspace")?;
+        let exact = MicroCompactor::new(target.clone()).with_lease_expiry_fold_support(true);
+        let path = orchestration_compaction_lock_path();
+        let guard = DistributedLock::new(target.backend().clone(), path)
+            .acquire(Duration::from_secs(30), 1)
+            .await?;
+        let fence = guard.fencing_token().sequence();
+        let prefix = exact
+            .restore_selected_cut(&live.export_selected_cut().await?, None, fence, path)
+            .await?;
+        let (pending_head, pending) = exact.load_state().await?;
+        assert_eq!(pending, live.load_state().await?.1);
+        assert_eq!(
+            task(&pending, "up").output_visibility_state,
+            Some(OutputVisibilityState::Pending)
+        );
+        assert_eq!(materialized_by(&pending, "up").as_deref(), Some("p"));
+        assert_eq!(
+            partition_of(&pending, "up").last_attempt_run_id.as_deref(),
+            Some("b")
+        );
+        assert_eq!(
+            pending_head.fold_capabilities,
+            BTreeSet::from([DEPENDENCY_RELEASE_VERIFIED_OUTPUT_V1.to_owned()])
+        );
+
+        // Verification arrives after B's failure, with an ID below both completions.
+        let mut verified = with_id(claimed_visibility("up", OutputVisibilityState::Visible), 35);
+        let OrchestrationEventData::TaskOutputVisibilityChanged { published_at, .. } =
+            &mut verified.data
+        else {
+            unreachable!("expected an output visibility fact");
+        };
+        // Owner publication time differs from envelope time and has sub-millisecond precision.
+        *published_at = DateTime::from_timestamp(1_700_000_123, 546_467_319);
+        publish(&live, &storage, vec![verified]).await?;
+        let result = exact
+            .restore_selected_cut(
+                &live.export_selected_cut().await?,
+                Some(&prefix.pointer_version),
+                fence,
+                path,
+            )
+            .await?;
+        guard.release().await?;
+        assert_eq!(result.events_processed, 1);
+        let (_, restored) = exact.load_state().await?;
+        assert_eq!(restored, live.load_state().await?.1);
+        assert_eq!(
+            task(&restored, "up").output_visibility_state,
+            Some(OutputVisibilityState::Visible)
+        );
+        let row = partition_of(&restored, "up");
+        assert_eq!(row.last_attempt_run_id.as_deref(), Some("b"));
+        assert_eq!(row.last_attempt_outcome, Some(TaskOutcome::Failed));
+        assert_eq!(row.row_version, failed.event_id);
+        assert_eq!(row.last_materialization_run_id.as_deref(), Some(RUN));
+        assert_eq!(
+            row.last_materialization_version.as_ref(),
+            Some(&completed.event_id)
+        );
+        assert_eq!(
+            row.last_materialization_at,
+            DateTime::from_timestamp_millis(1_700_000_123_546)
+        );
+
+        assert_shipped_history_readable(&storage, &pending_head, &restored).await
+    }
+}
+
 /// Scoping: a partition touched only by runs without the binding keeps the
 /// single legacy ordering and never records a materialization version, so
 /// those rows serialize exactly as before.
@@ -1686,4 +1858,471 @@ fn unbound_runs_keep_the_single_partition_ordering() {
     assert_eq!(partition.last_materialization_version, None);
     let json = serde_json::to_value(partition).unwrap();
     assert!(json.get("last_materialization_version").is_none(), "{json}");
+}
+
+/// Sets the code version a completion records.
+fn with_code_version(mut event: OrchestrationEvent, code: &str) -> OrchestrationEvent {
+    if let OrchestrationEventData::TaskCompletionRecorded { code_version, .. } = &mut event.data {
+        *code_version = Some(code.into());
+    }
+    event
+}
+
+/// Every order of `items`.
+fn permutations<T: Copy>(items: &[T]) -> Vec<Vec<T>> {
+    if items.len() <= 1 {
+        return vec![items.to_vec()];
+    }
+    let mut orders = Vec::new();
+    for (index, first) in items.iter().enumerate() {
+        let mut rest = items.to_vec();
+        rest.remove(index);
+        for mut order in permutations(&rest) {
+            order.insert(0, *first);
+            orders.push(order);
+        }
+    }
+    orders
+}
+
+/// Folds `legacy` in a workspace that has not enabled the partition ordering
+/// rule, then `events` after it has, as the compactor folds batches on either
+/// side of that barrier.
+fn fold_across_barrier<'a>(
+    legacy: impl IntoIterator<Item = &'a OrchestrationEvent>,
+    events: impl IntoIterator<Item = &'a OrchestrationEvent>,
+) -> FoldState {
+    let mut state = fold_all(legacy);
+    state.partition_materialization_order = true;
+    for event in events {
+        state.fold_event(event);
+    }
+    state
+}
+
+/// A history on partition `up` that mixes bound and unbound runs.
+///
+/// Before the workspace enables the partition ordering rule, unbound run `p`
+/// materializes at 10 with `code-p`. After it, bound run A (`RUN`) completes
+/// at 40 with `code-a`, its output awaiting verification, and is verified at
+/// 60; unbound run `b` fails terminally at 50; and unbound, computation-only
+/// run `c` materializes at 45 with `code-c`.
+struct MixedHistory {
+    legacy: Vec<OrchestrationEvent>,
+    setup: Vec<OrchestrationEvent>,
+    a_completed: OrchestrationEvent,
+    a_verified: OrchestrationEvent,
+    b_failed: OrchestrationEvent,
+    c_completed: OrchestrationEvent,
+}
+
+fn unbound_success(run: &str, seq: u64, code: &str) -> OrchestrationEvent {
+    with_code_version(
+        with_id(
+            for_run(completion_event("up", 1, TaskOutcome::Succeeded, None), run),
+            seq,
+        ),
+        code,
+    )
+}
+
+fn mixed_history() -> MixedHistory {
+    MixedHistory {
+        legacy: run_on_up("p", false, false, 1)
+            .into_iter()
+            .chain([unbound_success("p", 10, "code-p")])
+            .collect(),
+        setup: [
+            run_on_up(RUN, true, true, 11),
+            run_on_up("b", false, false, 21),
+            run_on_up("c", false, false, 31),
+        ]
+        .concat(),
+        a_completed: with_code_version(
+            with_id(
+                completion_event(
+                    "up",
+                    1,
+                    TaskOutcome::Succeeded,
+                    Some(OutputVisibilityState::Pending),
+                ),
+                40,
+            ),
+            "code-a",
+        ),
+        a_verified: with_id(claimed_visibility("up", OutputVisibilityState::Visible), 60),
+        b_failed: failed_terminally("b", 50),
+        c_completed: unbound_success("c", 45, "code-c"),
+    }
+}
+
+fn order_label(order: &[(&str, &OrchestrationEvent)]) -> String {
+    order
+        .iter()
+        .map(|(name, _)| *name)
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// Review counterexample for mixed histories. In every fold order of A's
+/// completion at 40, `b`'s failure at 50 and A's verification at 60
+/// (verification first included, held until the completion folds), A owns the
+/// latest materialization, with its version, code version and freshness, and
+/// `b` owns the latest attempt. When `b`'s failure folds before A's facts it
+/// records `p`'s version, so A's verification is ordered against `p`'s
+/// materialization rather than against `b`'s failure.
+#[test]
+fn an_unbound_failure_keeps_the_version_of_the_materialization_it_follows() {
+    use crate::orchestration::controllers::partition_status::{
+        FreshnessPolicy, StalenessReason, compute_staleness,
+    };
+
+    let history = mixed_history();
+    let policy = FreshnessPolicy {
+        maximum_lag_minutes: u32::MAX,
+    };
+    let facts = [
+        ("A40", &history.a_completed),
+        ("B50", &history.b_failed),
+        ("V60", &history.a_verified),
+    ];
+    let mut partitions = Vec::new();
+    for order in permutations(&facts) {
+        let label = order_label(&order);
+        let state = fold_across_barrier(
+            &history.legacy,
+            history
+                .setup
+                .iter()
+                .chain(order.iter().map(|(_, event)| *event)),
+        );
+        let partition = partition_of(&state, "up").clone();
+        assert_eq!(
+            partition.last_attempt_run_id.as_deref(),
+            Some("b"),
+            "{label}"
+        );
+        assert_eq!(
+            partition.last_attempt_outcome,
+            Some(TaskOutcome::Failed),
+            "{label}"
+        );
+        assert_eq!(partition.row_version, history.b_failed.event_id, "{label}");
+        assert_eq!(
+            partition.last_materialization_run_id.as_deref(),
+            Some(RUN),
+            "{label}"
+        );
+        assert_eq!(
+            partition.last_materialization_version.as_deref(),
+            Some(history.a_completed.event_id.as_str()),
+            "{label}"
+        );
+        assert_eq!(
+            partition.last_materialization_code_version.as_deref(),
+            Some("code-a"),
+            "{label}"
+        );
+        assert_eq!(
+            partition.last_materialization_at,
+            Some(history.a_verified.timestamp),
+            "{label}"
+        );
+        let now = history.a_verified.timestamp;
+        assert!(
+            !compute_staleness(&partition, &policy, Some("code-a"), now).is_stale,
+            "{label}"
+        );
+        assert_eq!(
+            compute_staleness(&partition, &policy, Some("code-p"), now).reason,
+            Some(StalenessReason::CodeChanged),
+            "{label}"
+        );
+        partitions.push(partition);
+    }
+    assert_eq!(partitions.len(), 6);
+    assert!(partitions.windows(2).all(|pair| pair[0] == pair[1]));
+
+    // Negative control: the same facts folded without the workspace flag, as
+    // the fold before this fix treated every unbound fact, leave `p` as the
+    // materialization when `b`'s failure folds first.
+    let mut flagless = fold_all(&history.legacy);
+    for event in
+        history
+            .setup
+            .iter()
+            .chain([&history.b_failed, &history.a_completed, &history.a_verified])
+    {
+        flagless.fold_event(event);
+    }
+    assert_eq!(materialized_by(&flagless, "up").as_deref(), Some("p"));
+}
+
+/// With `c`'s computation-only completion at 45 among the facts, every fold
+/// order of the four ends with `c`'s materialization, the latest after A's at
+/// 40, and `b`'s failure at 50 as the latest attempt.
+#[test]
+fn a_later_unbound_materialization_replaces_a_verified_one_in_any_fold_order() {
+    use crate::orchestration::controllers::partition_status::{
+        FreshnessPolicy, StalenessReason, compute_staleness,
+    };
+
+    let history = mixed_history();
+    let policy = FreshnessPolicy {
+        maximum_lag_minutes: u32::MAX,
+    };
+    let facts = [
+        ("A40", &history.a_completed),
+        ("C45", &history.c_completed),
+        ("B50", &history.b_failed),
+        ("V60", &history.a_verified),
+    ];
+    let mut partitions = Vec::new();
+    for order in permutations(&facts) {
+        let label = order_label(&order);
+        let state = fold_across_barrier(
+            &history.legacy,
+            history
+                .setup
+                .iter()
+                .chain(order.iter().map(|(_, event)| *event)),
+        );
+        let partition = partition_of(&state, "up").clone();
+        assert_eq!(
+            partition.last_attempt_run_id.as_deref(),
+            Some("b"),
+            "{label}"
+        );
+        assert_eq!(partition.row_version, history.b_failed.event_id, "{label}");
+        assert_eq!(
+            partition.last_materialization_run_id.as_deref(),
+            Some("c"),
+            "{label}"
+        );
+        assert_eq!(
+            partition.last_materialization_version.as_deref(),
+            Some(history.c_completed.event_id.as_str()),
+            "{label}"
+        );
+        assert_eq!(
+            partition.last_materialization_code_version.as_deref(),
+            Some("code-c"),
+            "{label}"
+        );
+        assert_eq!(
+            partition.last_materialization_at,
+            Some(history.c_completed.timestamp),
+            "{label}"
+        );
+        let now = history.a_verified.timestamp;
+        assert!(
+            !compute_staleness(&partition, &policy, Some("code-c"), now).is_stale,
+            "{label}"
+        );
+        assert_eq!(
+            compute_staleness(&partition, &policy, Some("code-a"), now).reason,
+            Some(StalenessReason::CodeChanged),
+            "{label}"
+        );
+        partitions.push(partition);
+    }
+    assert_eq!(partitions.len(), 24);
+    assert!(partitions.windows(2).all(|pair| pair[0] == pair[1]));
+
+    // Negative control: without the workspace flag, as the fold before this
+    // fix treated every unbound fact, `b`'s failure folded first hides `p`'s
+    // version, so neither A's verified materialization nor `c`'s later one is
+    // recorded.
+    let mut flagless = fold_all(&history.legacy);
+    for event in history.setup.iter().chain([
+        &history.b_failed,
+        &history.a_completed,
+        &history.a_verified,
+        &history.c_completed,
+    ]) {
+        flagless.fold_event(event);
+    }
+    assert_eq!(materialized_by(&flagless, "up").as_deref(), Some("p"));
+}
+
+/// Replaces `state`'s partition rows with their Parquet round trip, as the
+/// next compaction reads them back from its projection.
+fn reload_partitions(state: &mut FoldState) {
+    use crate::orchestration::compactor::parquet_util::{
+        read_partition_status, write_partition_status,
+    };
+
+    let rows: Vec<_> = state.partition_status.values().cloned().collect();
+    state.partition_status = read_partition_status(&write_partition_status(&rows).unwrap())
+        .unwrap()
+        .into_iter()
+        .map(|row| ((row.asset_key.clone(), row.partition_key.clone()), row))
+        .collect();
+}
+
+/// `p`'s version, recorded by `b`'s failure, survives the Parquet projection:
+/// A's facts folded after the reload are still ordered against it.
+#[test]
+fn a_recorded_materialization_version_survives_a_reload() {
+    let history = mixed_history();
+    let p_completed = history.legacy.last().unwrap();
+    let mut state = fold_across_barrier(
+        &history.legacy,
+        history.setup.iter().chain([&history.b_failed]),
+    );
+    reload_partitions(&mut state);
+    assert_eq!(state.partition_status.len(), 1);
+    let partition = partition_of(&state, "up");
+    assert_eq!(partition.last_materialization_run_id.as_deref(), Some("p"));
+    assert_eq!(
+        partition.last_materialization_version.as_deref(),
+        Some(p_completed.event_id.as_str())
+    );
+    assert_eq!(partition.row_version, history.b_failed.event_id);
+
+    for event in [&history.a_completed, &history.a_verified] {
+        state.fold_event(event);
+    }
+    let partition = partition_of(&state, "up");
+    assert_eq!(partition.last_materialization_run_id.as_deref(), Some(RUN));
+    assert_eq!(
+        partition.last_materialization_version.as_deref(),
+        Some(history.a_completed.event_id.as_str())
+    );
+    assert_eq!(partition.last_attempt_run_id.as_deref(), Some("b"));
+    assert_eq!(partition.row_version, history.b_failed.event_id);
+
+    // Negative control: without the workspace flag, as the fold before this
+    // fix treated every unbound fact, `b`'s failure records no version, the
+    // reloaded row has none, and A's verification is then dropped.
+    let mut flagless = fold_all(
+        history
+            .legacy
+            .iter()
+            .chain(&history.setup)
+            .chain([&history.b_failed]),
+    );
+    reload_partitions(&mut flagless);
+    assert_eq!(
+        partition_of(&flagless, "up").last_materialization_version,
+        None
+    );
+    for event in [&history.a_completed, &history.a_verified] {
+        flagless.fold_event(event);
+    }
+    assert_eq!(materialized_by(&flagless, "up").as_deref(), Some("p"));
+}
+
+/// A workspace that never enabled the rule folds unbound history exactly as
+/// before: `c`'s completion at 45, folded after `q`'s failure at 50, is
+/// dropped and the row records no materialization version. Once the workspace
+/// has enabled the rule, the same facts order materializations independently
+/// and `c` replaces `p`.
+#[test]
+fn unbound_history_keeps_the_single_ordering_until_the_workspace_enables_the_rule() {
+    let facts: Vec<_> = run_on_up("p", false, false, 1)
+        .into_iter()
+        .chain([unbound_success("p", 10, "code-p")])
+        .chain(run_on_up("q", false, false, 21))
+        .chain(run_on_up("c", false, false, 31))
+        .chain([
+            failed_terminally("q", 50),
+            unbound_success("c", 45, "code-c"),
+        ])
+        .collect();
+
+    let legacy = fold_all(&facts);
+    let partition = partition_of(&legacy, "up");
+    assert_eq!(partition.last_materialization_run_id.as_deref(), Some("p"));
+    assert_eq!(partition.last_attempt_run_id.as_deref(), Some("q"));
+    assert_eq!(partition.last_materialization_version, None);
+    let json = serde_json::to_value(partition).unwrap();
+    assert!(json.get("last_materialization_version").is_none(), "{json}");
+
+    let enabled = fold_across_barrier(std::iter::empty(), &facts);
+    let partition = partition_of(&enabled, "up");
+    assert_eq!(partition.last_materialization_run_id.as_deref(), Some("c"));
+    assert_eq!(
+        partition.last_materialization_code_version.as_deref(),
+        Some("code-c")
+    );
+    assert_eq!(partition.last_attempt_run_id.as_deref(), Some("q"));
+    assert_eq!(
+        partition.last_materialization_version.as_deref(),
+        Some(facts.last().unwrap().event_id.as_str())
+    );
+}
+
+/// History folded before the workspace enabled the rule can leave a row whose
+/// materialization has no recorded version: `p` materialized at 10 and `q`
+/// failed at 30 under the single ordering, which keeps only 30. No persisted
+/// fact recovers 10. The row is ordered by 30, its version at its first
+/// independent fact and an upper bound of `p`'s version, which is recorded
+/// then: `d`'s materialization at 20 sorts below it and is dropped, as the
+/// single ordering drops it, and A's verified materialization at 40 replaces
+/// `p` whichever of A's completion and `b`'s failure folds first.
+#[test]
+fn a_legacy_row_without_its_materialization_version_is_ordered_by_its_row_version() {
+    let history = mixed_history();
+    let q_failed = failed_terminally("q", 30);
+    let legacy: Vec<_> = history
+        .legacy
+        .iter()
+        .cloned()
+        .chain(run_on_up("q", false, false, 5))
+        .chain([q_failed.clone()])
+        .collect();
+    let d_facts: Vec<_> = run_on_up("d", false, false, 15)
+        .into_iter()
+        .chain([unbound_success("d", 20, "code-d")])
+        .collect();
+
+    for (label, order) in [
+        (
+            "A40, B50, V60",
+            [&history.a_completed, &history.b_failed, &history.a_verified],
+        ),
+        (
+            "B50, A40, V60",
+            [&history.b_failed, &history.a_completed, &history.a_verified],
+        ),
+    ] {
+        let mut state = fold_across_barrier(&legacy, history.setup.iter().chain(&d_facts));
+        let partition = partition_of(&state, "up");
+        assert_eq!(
+            partition.last_materialization_run_id.as_deref(),
+            Some("p"),
+            "{label}"
+        );
+        assert_eq!(partition.last_materialization_version, None, "{label}");
+        assert_eq!(partition.row_version, q_failed.event_id, "{label}");
+
+        state.fold_event(order[0]);
+        assert_eq!(
+            partition_of(&state, "up")
+                .last_materialization_version
+                .as_deref(),
+            Some(q_failed.event_id.as_str()),
+            "{label}: the first independent fact records the row's version"
+        );
+        for event in &order[1..] {
+            state.fold_event(event);
+        }
+        let partition = partition_of(&state, "up");
+        assert_eq!(
+            partition.last_materialization_run_id.as_deref(),
+            Some(RUN),
+            "{label}"
+        );
+        assert_eq!(
+            partition.last_materialization_version.as_deref(),
+            Some(history.a_completed.event_id.as_str()),
+            "{label}"
+        );
+        assert_eq!(
+            partition.last_attempt_run_id.as_deref(),
+            Some("b"),
+            "{label}"
+        );
+    }
 }

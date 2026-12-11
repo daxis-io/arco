@@ -53,7 +53,7 @@ impl Fixture {
         ScopedStorage::new(self.backend.clone(), "acme", "ws").unwrap()
     }
 
-    fn reader(&self, drift: Option<String>) -> (ScopedStorage, Arc<ReadOnly>) {
+    fn reader(&self, drift: Option<(String, usize)>) -> (ScopedStorage, Arc<ReadOnly>) {
         let readonly = Arc::new(ReadOnly {
             memory: self.backend.clone(),
             stamps: self.stamps.clone(),
@@ -253,7 +253,7 @@ impl Fixture {
 struct ReadOnly {
     memory: Arc<MemoryBackend>,
     stamps: BTreeMap<String, i64>,
-    drift: Option<String>,
+    drift: Option<(String, usize)>,
     probes: AtomicUsize,
     writes: AtomicUsize,
 }
@@ -326,9 +326,9 @@ impl StorageBackend for ReadOnly {
         let mut meta = self.memory.head(path).await?;
         if let Some(meta) = &mut meta {
             self.stamp(meta);
-            if self.drift.as_deref() == Some(path)
-                && self.probes.fetch_add(1, Ordering::Relaxed) > 0
-            {
+            if self.drift.as_ref().is_some_and(|(target, stable_probes)| {
+                target == path && self.probes.fetch_add(1, Ordering::Relaxed) >= *stable_probes
+            }) {
                 meta.version.push_str("-moved");
             }
         }
@@ -740,7 +740,7 @@ async fn moving_catalog_cut_is_refused() {
         fixture.writer().scope().prefix(),
         history::pointer_path(CatalogAuthorityKind::Legacy)
     );
-    let (storage, backend) = fixture.reader(Some(path));
+    let (storage, backend) = fixture.reader(Some((path, 1)));
     let error = plan(storage, options()).await.unwrap_err();
     assert!(matches!(error, CatalogError::CasFailed { .. }));
     backend.assert_read_only();
@@ -1314,7 +1314,8 @@ async fn both_present_uses_the_selected_root_and_control_pointer_drift_refuses()
         );
     }
     let pointer = history::pointer_path(CatalogAuthorityKind::ControlV1);
-    let (storage, backend) = fixture.reader(Some(format!("{}/{pointer}", writer.scope().prefix())));
+    let (storage, backend) =
+        fixture.reader(Some((format!("{}/{pointer}", writer.scope().prefix()), 1)));
     let error = plan(
         storage,
         PlanOptions {
@@ -1608,12 +1609,12 @@ async fn tenant_identity_grants_require_exact_retained_admission_but_use_current
         "tenant=acme/identity/{}",
         ControlMvpPaths::new("principals").current_pointer()
     );
-    let (_, drift) = fixture.reader(Some(identity_head));
+    // Let both HEAD reads of the initial pin agree. Change the version
+    // before the final pin, not inside the initial pin's retry loop.
+    let (_, drift) = fixture.reader(Some((identity_head, 2)));
     let storage = ScopedStorage::new_metastore_scoped(drift.clone(), &scope).unwrap();
-    assert!(matches!(
-        plan(storage, options()).await,
-        Err(CatalogError::CasFailed { .. })
-    ));
+    let error = plan(storage, options()).await.unwrap_err();
+    assert!(matches!(error, CatalogError::CasFailed { .. }), "{error}");
     drift.assert_read_only();
 }
 

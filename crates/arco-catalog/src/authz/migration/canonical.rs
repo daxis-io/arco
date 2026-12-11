@@ -1,5 +1,5 @@
 //! Plan-only RFC 8785 JSON for the report's string, Boolean and safe integer
-//! domain. The shared serde_jcs 0.1 formatter sorts encoded key bytes, not
+//! domain. The shared `serde_jcs` 0.1 formatter sorts encoded key bytes, not
 //! UTF-16 units of decoded names. Existing ledger/approval digests stay stable.
 
 use serde::Serialize;
@@ -16,7 +16,7 @@ pub(super) fn plan_hash(value: &impl Serialize) -> Result<String> {
 }
 
 fn plan_bytes(value: &impl Serialize) -> Result<Vec<u8>> {
-    let value = serde_json::to_value(value).map_err(json_error)?;
+    let value = serde_json::to_value(value).map_err(|error| json_error(&error))?;
     let mut bytes = Vec::new();
     encode(&value, &mut bytes)?;
     Ok(bytes)
@@ -32,7 +32,7 @@ fn encode(value: &Value, bytes: &mut Vec<u8>) -> Result<()> {
                 if i != 0 {
                     bytes.push(b',');
                 }
-                serde_json::to_writer(&mut *bytes, key).map_err(json_error)?;
+                serde_json::to_writer(&mut *bytes, key).map_err(|error| json_error(&error))?;
                 bytes.push(b':');
                 encode(child, bytes)?;
             }
@@ -49,21 +49,21 @@ fn encode(value: &Value, bytes: &mut Vec<u8>) -> Result<()> {
             bytes.push(b']');
         }
         Value::Number(number)
-            if !number.as_u64().is_some_and(|n| n <= MAX_SAFE_INTEGER)
-                && !number
+            if number.as_u64().is_none_or(|n| n > MAX_SAFE_INTEGER)
+                && number
                     .as_i64()
-                    .is_some_and(|n| n.unsigned_abs() <= MAX_SAFE_INTEGER) =>
+                    .is_none_or(|n| n.unsigned_abs() > MAX_SAFE_INTEGER) =>
         {
             return Err(invalid(
                 "plan contains a number outside the interoperable JSON integer range",
             ));
         }
-        scalar => serde_json::to_writer(bytes, scalar).map_err(json_error)?,
+        scalar => serde_json::to_writer(bytes, scalar).map_err(|error| json_error(&error))?,
     }
     Ok(())
 }
 
-fn json_error(error: serde_json::Error) -> CatalogError {
+fn json_error(error: &serde_json::Error) -> CatalogError {
     CatalogError::Serialization {
         message: format!("canonical plan JSON: {error}"),
     }

@@ -286,9 +286,9 @@ async fn legacy_objects(
         legacy_file(storage, info, dir, "tables.parquet"),
     )?;
     let state = CatalogState {
-        catalogs: checked_rows(catalogs, read_catalogs)?,
-        namespaces: checked_rows(namespaces, read_namespaces)?,
-        tables: checked_rows(tables, read_tables)?,
+        catalogs: checked_rows(&catalogs, read_catalogs)?,
+        namespaces: checked_rows(&namespaces, read_namespaces)?,
+        tables: checked_rows(&tables, read_tables)?,
         ..CatalogState::empty()
     };
     objects(state)
@@ -320,7 +320,7 @@ async fn legacy_file(
     Ok((bytes, file.row_count))
 }
 
-fn checked_rows<T>(file: (Bytes, u64), read: fn(&Bytes) -> Result<Vec<T>>) -> Result<Vec<T>> {
+fn checked_rows<T>(file: &(Bytes, u64), read: fn(&Bytes) -> Result<Vec<T>>) -> Result<Vec<T>> {
     let rows = read(&file.0)?;
     if rows.len() as u64 != file.1 {
         return Err(invalid("legacy snapshot identity row count mismatch"));

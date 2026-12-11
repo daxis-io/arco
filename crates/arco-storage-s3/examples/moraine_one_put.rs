@@ -41,6 +41,18 @@ async fn keyed_create(
     Ok(catalog_value(&result))
 }
 
+fn catalog_authority(storage: ScopedStorage, scope: StateScope) -> Result<ControlCatalogAuthority> {
+    let authority = ControlCatalogAuthority::new(storage, scope)?
+        .with_projection_notifier(Arc::new(moraine::NoDelivery));
+    match std::env::var_os("ARCO_QUALIFY_ROLLING_CREATE") {
+        None => Ok(authority),
+        Some(value) if value == "1" => {
+            Ok(authority.with_inline_catalog_fixture(Arc::new(inline::rolling::Rolling)))
+        }
+        _ => Err("expected ARCO_QUALIFY_ROLLING_CREATE=1".into()),
+    }
+}
+
 async fn loopback_operation(
     storage: ScopedStorage,
     workspace: &str,
@@ -53,8 +65,7 @@ async fn loopback_operation(
             "catalog-create" | "stock-warm-create" | "stock-timed-create",
             [key, name, description],
         ) => {
-            let authority = ControlCatalogAuthority::new(storage, scope)?
-                .with_projection_notifier(Arc::new(moraine::NoDelivery));
+            let authority = catalog_authority(storage, scope)?;
             if command == "stock-warm-create" {
                 authority
                     .get_catalog("seed")
@@ -65,9 +76,8 @@ async fn loopback_operation(
             Ok(json!({"status": "returned", "value": value}))
         }
         ("stock-get", [name]) => {
-            let catalog = ControlCatalogAuthority::new(storage, scope)?
-                .get_catalog(name)
-                .await?;
+            let authority = catalog_authority(storage, scope)?;
+            let catalog = authority.get_catalog(name).await?;
             Ok(json!({"status": "read", "value": catalog.as_ref().map(catalog_value)}))
         }
         ("stock-claim", []) => {

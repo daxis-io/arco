@@ -49,6 +49,8 @@ class CallbackProxy:
         self.first_response = None
         self.replay_status = None
         self.replay_response = None
+        self.replay_count = 0
+        self.drop_count = 0
         self.arrived = Event()
         self.release = Event()
         self.dropped = Event()
@@ -84,6 +86,10 @@ class CallbackProxy:
     def url(self):
         return f"http://127.0.0.1:{self.server.server_port}"
 
+    def fault_counts(self):
+        with self.lock:
+            return self.drop_count, self.replay_count
+
     def handle(self, request):
         path = urlsplit(request.path)
         if path.netloc or path.scheme or not path.path.startswith("/api/v1/tasks/"):
@@ -116,6 +122,7 @@ class CallbackProxy:
                     if first:
                         self.first = claim
                     else:
+                        self.replay_count += 1
                         self.replay = claim
                         replay = True
         if first and self.fault == "crash":
@@ -154,4 +161,6 @@ class CallbackProxy:
         # The worker sees a transport failure with zero HTTP response bytes.
         request.close_connection = True
         request.connection.shutdown(socket.SHUT_RDWR)
+        with self.lock:
+            self.drop_count += 1
         self.dropped.set()

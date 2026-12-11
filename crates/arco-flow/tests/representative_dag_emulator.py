@@ -12,6 +12,7 @@ import hashlib
 import importlib.metadata
 import io
 import json
+import os
 import shutil
 import signal
 import subprocess
@@ -38,9 +39,11 @@ LEASE_GRACE = timedelta(seconds=30)  # RUNNING_TASK_STALENESS_GRACE in anti_entr
 POLL_TIMEOUT = 60
 ROLLOUT = {
     "ARCO_FLOW_LEASE_EXPIRY_FOLD_READY": "true",
-    "ARCO_FLOW_TASK_TIMEOUT_SECS": "120",
     "ARCO_FLOW_PARTITION_MATERIALIZATION_ORDER_READY": "false",
 }
+LEASE_CAPABILITY = "lease_expiry.v1"
+PARTITION_ORDER_CAPABILITY = "partition_status.materialization_order.v1"
+CONTROLLER_TASK_TIMEOUT = "120"
 COMPLETION = {
     "task_finished",
     "task_completion_recorded",
@@ -123,6 +126,7 @@ class HostControl(dogfood.Stack):
     def _controller_env(self, port, compactor_url):
         env = super()._controller_env(port, compactor_url)
         env["ARCO_FLOW_CALLBACK_BASE_URL"] = self.config.worker_env["ARCO_FLOW_API_URL"]
+        env["ARCO_FLOW_TASK_TIMEOUT_SECS"] = CONTROLLER_TASK_TIMEOUT
         return env
 
 
@@ -214,7 +218,7 @@ class Scenario:
         )["Body"] as body:
             return body.read()
 
-    def raw_completion_ids(self, key):
+    def raw_events(self, key, kinds):
         paths = self.s3.get_paginator("list_objects_v2").paginate(
             Bucket=self.stack.config.s3_bucket,
             Prefix=self.prefix + "ledger/orchestration/",
@@ -225,16 +229,19 @@ class Scenario:
                 event = json.loads(self.read(entry["Key"].removeprefix(self.prefix)))
                 if event["data"].get("run_id") == self.run_id:
                     events.append(event)
-        return sorted(event_ids(events_of(events, key, COMPLETION)))
+        return events_of(events, key, kinds)
+
+    def raw_completion_ids(self, key):
+        return sorted(event_ids(self.raw_events(key, COMPLETION)))
 
     def selected_manifest(self):
         pointer = json.loads(self.read("state/orchestration/manifest.pointer.json"))
         return pointer["manifest_path"], json.loads(self.read(pointer["manifest_path"]))
 
-    def selected_events(self):
-        path, manifest = self.selected_manifest()
+    def selected_events(self, snapshot=None, *, after=None):
+        path, manifest = snapshot or self.selected_manifest()
         events = {}
-        while path:
+        while path and path != after:
             for entry in manifest.get("publication_witness", {}).get("events", []):
                 data = self.read(entry["path"])
                 assert entry["checksum_sha256"] == "sha256:" + sha256(data), entry[
@@ -242,10 +249,18 @@ class Scenario:
                 ]
                 event = json.loads(data)
                 if event["data"].get("run_id") == self.run_id:
+                    event["selection"] = {
+                        "eventId": event["event_id"],
+                        "manifestPath": path,
+                        "manifestId": int(manifest["manifest_id"]),
+                        "ledgerPath": entry["path"],
+                        "checksumSha256": entry["checksum_sha256"],
+                    }
                     events[event["event_id"]] = event
             path = manifest.get("previous_manifest_path")
-            if path:
+            if path and path != after:
                 manifest = json.loads(self.read(path))
+        assert after is None or path == after, "checkpoint left the selected history"
         return [events[key] for key in sorted(events)]
 
     def verified(self, envelope):
@@ -279,7 +294,9 @@ class Scenario:
         assert len(completions) == 1 and len(visibility) == 1, event_ids(selected)
         assert len(selected) == 2, event_ids(selected)
         completion, verdict = completions[0], visibility[0]
-        assert completion["event_id"] < verdict["event_id"]
+        assert (
+            completion["selection"]["manifestId"] < verdict["selection"]["manifestId"]
+        )
         for event in (completion, verdict):
             data = event["data"]
             assert (data["attempt"], data["attempt_id"]) == (
@@ -362,18 +379,46 @@ class Scenario:
             time.sleep(remaining + 0.02)
         due = self.tick("sweeper")
         assert due["repairs_created"] == 1, due
-        reaped = events_of(self.selected_events(), SRC_A, {"task_lease_expired"})
+        checkpoint = self.selected_manifest()
+        selected = self.selected_events(checkpoint)
+        reaped = events_of(selected, SRC_A, {"task_lease_expired"})
         assert (
             len(reaped) == 1 and reaped[0]["data"]["attempt_id"] == first["attemptId"]
         )
         assert reaped[0]["data"]["attempt"] == 1
         assert datetime.fromisoformat(reaped[0]["timestamp"]) > expires
-        assert "lease_expiry.v1" in self.selected_manifest()[1]["fold_capabilities"]
-        self.receipt["crash"]["leaseExpiredEventId"] = reaped[0]["event_id"]
-        assert self.task(SRC_A)["state"] == "PENDING"  # API projection of RETRY_WAIT.
+        assert LEASE_CAPABILITY in checkpoint[1]["fold_capabilities"]
+        selected_dispatches = events_of(selected, SRC_A, {"dispatch_requested"})
+        selected_attempts = [event["data"]["attempt"] for event in selected_dispatches]
+        raw_attempts = [
+            event["data"]["attempt"]
+            for event in self.raw_events(SRC_A, {"dispatch_requested"})
+        ]
+        assert selected_attempts == raw_attempts == [1]
+        assert not events_of(selected, JOINED, {"dispatch_requested"})
+        envelopes = self.envelopes()
+        assert all(env["taskKey"] != JOINED for env in envelopes)
+        accepted_attempts = [
+            env["attempt"] for env in envelopes if env["taskKey"] == SRC_A
+        ]
+        assert accepted_attempts == [1]
+        row = self.task(SRC_A)
+        assert (row["attempt"], row["state"]) == (
+            1,
+            "PENDING",
+        )  # RETRY_WAIT in the API.
         assert not self.raw_completion_ids(SRC_A)
-        self.dispatch()
-        assert self.envelope(JOINED) is None
+        self.receipt["crash"]["leaseExpiredEventId"] = reaped[0]["event_id"]
+        self.receipt["crash"]["expiryCheckpoint"] = {
+            "selectedManifestPath": checkpoint[0],
+            "selectedManifestId": int(checkpoint[1]["manifest_id"]),
+            "leaseExpiry": reaped[0]["selection"],
+            "selectedDispatchAttempts": selected_attempts,
+            "rawDispatchAttempts": raw_attempts,
+            "ingressAttempts": accepted_attempts,
+            "taskAttempt": row["attempt"],
+            "taskState": row["state"],
+        }
 
         # Let the real sweeper schedule the retry when its durable delay is due.
         self.stack.config.worker_env["G0_FIXTURE_WORKER"] = "replacement"
@@ -389,6 +434,25 @@ class Scenario:
             first["attemptId"] != second["attemptId"]
             and first["taskId"] == second["taskId"]
         )
+        # The retry must be witnessed after the exact checkpoint where attempt 1 expired.
+        dispatches = events_of(
+            self.selected_events(after=checkpoint[0]), SRC_A, {"dispatch_requested"}
+        )
+        assert len(dispatches) == 1, event_ids(dispatches)
+        dispatch = dispatches[0]
+        for ledger_key, envelope_key in (
+            ("attempt", "attempt"),
+            ("attempt_id", "attemptId"),
+            ("dispatch_id", "dispatchId"),
+        ):
+            assert dispatch["data"][ledger_key] == second[envelope_key], ledger_key
+        self.receipt["crash"]["retryDispatch"] = {
+            **dispatch["selection"],
+            "selectedAncestorManifestPath": checkpoint[0],
+            "attempt": second["attempt"],
+            "attemptId": second["attemptId"],
+            "dispatchId": second["dispatchId"],
+        }
         wait_for("replacement output visibility", lambda: self.visible(SRC_A))
         assert self.envelope(JOINED) is None
         before = self.verified(second)
@@ -430,11 +494,23 @@ class Scenario:
             self.proxy.replay_status == 200
             and self.proxy.replay_response["acknowledged"] is True
         )
+        wait_for(
+            "the SDK dispatch response after completion replay",
+            lambda: any(
+                json.loads(record["body"])["dispatchId"] == first["dispatchId"]
+                and record["state"] == "delivered"
+                for record in self.stack.ingress.records()
+            ),
+        )
+        drops, replays = self.proxy.fault_counts()
+        assert (drops, replays) == (1, 1)
         after = self.verified(first)
         assert after == before and self.selected_completion(first, after) == evidence
         self.receipt["lostAcknowledgment"] = {
             "committedStatus": self.proxy.first_status,
             "responseDroppedAtSocket": True,
+            "responsesDropped": drops,
+            "sdkReplays": replays,
             "replayedStatus": self.proxy.replay_status,
             "completionBodySha256": sha256(claim.body),
             "beforeAndAfter": evidence,
@@ -554,7 +630,8 @@ class Scenario:
                 )
                 assert (
                     len(visibility) == 1
-                    and visibility[0]["event_id"] < dispatch[0]["event_id"]
+                    and visibility[0]["selection"]["manifestId"]
+                    < dispatch[0]["selection"]["manifestId"]
                 )
         self.receipt["dispatch"] = [
             {key: env[key] for key in ("taskKey", "attempt", "attemptId", "dispatchId")}
@@ -569,6 +646,13 @@ class Scenario:
             ]
         )
         self.receipt["state"] = self.run()["state"]
+        path, manifest = self.selected_manifest()
+        capabilities = manifest["fold_capabilities"]
+        assert PARTITION_ORDER_CAPABILITY not in capabilities
+        self.receipt["rolloutEvidence"] = {
+            "selectedManifestPath": path,
+            "foldCapabilities": capabilities,
+        }
 
 
 def run_region(bin_dir, region, port, receipt):
@@ -622,6 +706,10 @@ def main():
     parser.add_argument("--port-base", default=5580, type=int)
     args = parser.parse_args()
 
+    env = dogfood.clean_environment()
+    os.environ.clear()
+    os.environ.update(env)
+
     receipt = {
         "status": "failed",
         "purpose": "manual-api-host-control",
@@ -635,6 +723,17 @@ def main():
             "worker": "packaged SDK HTTP",
             "activations": "caller-driven HTTP",
             "rollout": ROLLOUT,
+            "controllerTaskTimeoutSeconds": int(CONTROLLER_TASK_TIMEOUT),
+            "loopbackIsolation": {
+                name: env[name]
+                for name in (
+                    "AWS_CONFIG_FILE",
+                    "AWS_SHARED_CREDENTIALS_FILE",
+                    "BOTO_CONFIG",
+                    "AWS_EC2_METADATA_DISABLED",
+                    "NO_PROXY",
+                )
+            },
             "leaseGraceSeconds": 30,
         },
     }

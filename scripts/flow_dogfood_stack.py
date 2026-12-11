@@ -101,9 +101,10 @@ LOCAL_ONLY_BANNER = (
     "LOCAL ONLY dogfood stack: the resident driver polls the controllers; this is "
     "not zero-idle, not a durable wake and not a production deployment."
 )
-STRIPPED_ENV_PREFIXES = ("ARCO_", "AWS_", "GOOGLE_", "GCP_", "AZURE_", "CLOUDSDK_")
-STRIPPED_ENV_NAMES = frozenset({"PORT", "PYTHONOPTIMIZE"})
-PROXY_ENV_NAMES = frozenset({"http_proxy", "https_proxy", "all_proxy"})
+STRIPPED_ENV_PREFIXES = ("ARCO_", "AWS_", "GOOGLE_", "GCP_", "AZURE_", "CLOUDSDK_", "MOTO_")
+STRIPPED_ENV_NAMES = frozenset(
+    {"PORT", "PYTHONOPTIMIZE", "BOTO_CONFIG", "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY"}
+)
 HTTP_ACCEPTED = 202
 HTTP_CONFLICT = 409
 HTTP_TOO_MANY_REQUESTS = 429
@@ -140,15 +141,21 @@ def hs256_jwt(secret: str, claims: Mapping[str, object]) -> str:
 
 def clean_environment(source: Mapping[str, str] | None = None) -> dict[str, str]:
     """Build a color-free child environment without ambient service credentials."""
-    env = dict(os.environ if source is None else source)
-    env["NO_COLOR"] = "1"
-    return {
+    source = os.environ if source is None else source
+    env = {
         key: value
-        for key, value in env.items()
-        if not key.startswith(STRIPPED_ENV_PREFIXES)
-        and key not in STRIPPED_ENV_NAMES
-        and key.lower() not in PROXY_ENV_NAMES
+        for key, value in source.items()
+        if not key.upper().startswith(STRIPPED_ENV_PREFIXES) and key.upper() not in STRIPPED_ENV_NAMES
     }
+    env.update(
+        AWS_CONFIG_FILE=os.devnull,
+        AWS_SHARED_CREDENTIALS_FILE=os.devnull,
+        BOTO_CONFIG=os.devnull,
+        AWS_EC2_METADATA_DISABLED="true",
+        NO_PROXY="*",
+        NO_COLOR="1",
+    )
+    return env
 
 
 class _RejectRedirect(HTTPRedirectHandler):

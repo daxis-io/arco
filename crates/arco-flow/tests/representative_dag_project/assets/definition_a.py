@@ -42,9 +42,6 @@ def joined_v1(
 def region_totals_v1(ctx: AssetContext, joined: AssetIn[JOINED]) -> pa.Table:
     region = ctx.partition_key.dimensions["region"].value
     rows = joined.read()
-    return (
-        rows.filter(pc.equal(rows["region"], region))
-        .group_by("region")
-        .aggregate([("amount", "sum")])
-        .rename_columns(["region", "total"])
-    )
+    rows = rows.filter(pc.equal(rows["region"], region))
+    totals = rows.group_by("region").aggregate([("amount", "sum")])
+    return pa.table({"region": totals["region"], "total": totals["amount_sum"]})

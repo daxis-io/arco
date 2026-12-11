@@ -82,6 +82,9 @@ class ProxyTest(unittest.TestCase):
             self.assertTrue(proxy.replayed.wait(5))
             self.assertEqual(received, [(PATH, HEADERS["Authorization"], BODY)] * 2)
             self.assertEqual(proxy.first.body, proxy.replay.body)
+            self.assertEqual(proxy.fault_counts(), (1, 1))
+            exchange(proxy.server.server_port, "POST", PATH, HEADERS, BODY)
+            self.assertEqual(proxy.fault_counts(), (1, 2))
 
 
 if __name__ == "__main__":

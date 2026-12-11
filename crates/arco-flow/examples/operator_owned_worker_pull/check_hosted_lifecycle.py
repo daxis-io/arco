@@ -149,7 +149,7 @@ def check_case_isolation(binary, root):
         )
         inventory = Mock()
         inventory.calls = 0
-        inventory.scoped_objects.return_value = []
+        inventory.provisioning_reads = 0
         inventory.verify.return_value = {"currentObjects": 2}
         fixtures = {
             name: Mock(counts=Mock(return_value={}), deadline=0) for name in ("race", "reply-loss")
@@ -165,6 +165,7 @@ def check_case_isolation(binary, root):
                 "AWS_SESSION_TOKEN": "dummy-token",
             }) == 1
         assert results == ["race", "reply-loss"]
+        assert inventory.verify_provisioned.call_count == len(fixtures)
         proof = json.loads((supervisor.output / "receipt.json").read_text())
         assert proof["cases"][failed_case]["passed"] is False
         successful_case = next(name for name in fixtures if name != failed_case)

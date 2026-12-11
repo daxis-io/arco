@@ -10,6 +10,7 @@ import shutil
 import subprocess
 import sys
 import time
+from tempfile import TemporaryDirectory
 
 sys.dont_write_bytecode = True
 from qualify_minio import Case, SCENARIOS, iso, pull, save, sha256
@@ -23,6 +24,11 @@ CASE_SECONDS = {"race": 60, "reply-loss": 120, "rivers-retry": 150}
 SECONDS = 180
 CLI_LIMIT = 12
 OBJECT_LIMIT = 256
+# Pinned Flow compactor bootstrap bytes. Neither body encodes scope identity.
+FLOW_MARKERS = {
+    "bootstrap-reservation.v1": b"v1",
+    "manifest.pointer.json": b'{"bootstrap":"pending-v1"}',
+}
 
 
 def session_environment(document, now):
@@ -184,11 +190,17 @@ class Inventory:
     def __init__(self, aws, env, deadline):
         self.aws, self.env, self.deadline = aws, env, deadline
         self.calls = 0
+        self.provisioning_reads = 0
 
     def call(self, operation, *options):
-        if self.calls >= 8 or time.monotonic() >= self.deadline:
+        if self.calls >= 8:
             raise RuntimeError("hosted fixture reached its inventory limit")
         self.calls += 1
+        return self._call(operation, *options)
+
+    def _call(self, operation, *options):
+        if time.monotonic() >= self.deadline:
+            raise RuntimeError("hosted fixture reached its inventory deadline")
         result = subprocess.run(
             [self.aws, "--region", REGION, "--no-cli-pager", "--no-cli-auto-prompt",
              "s3api", operation, "--bucket", BUCKET, "--expected-bucket-owner", OWNER,
@@ -199,6 +211,51 @@ class Inventory:
         if result.returncode != 0:
             raise RuntimeError(f"{operation} failed: {redact(result.stderr, self.env).strip()}")
         return json.loads(result.stdout)
+
+    def verify_provisioned(self, prefix, root):
+        """Check current state only. The operator supplies the unused-scope evidence."""
+        # Keep the eight-call LIST/HEAD budget. Allow two exact marker reads per case.
+        if self.provisioning_reads + len(FLOW_MARKERS) > 4:
+            raise RuntimeError("hosted fixture reached its provisioning read limit")
+        prefix += "/"
+        expected = {f"{prefix}tenant=proof/workspace=wake/state/orchestration/{name}": body
+                    for name, body in FLOW_MARKERS.items()}
+        listing = self.call("list-objects-v2", "--prefix", prefix, "--max-keys", "2", "--no-paginate")
+        if (not isinstance(listing, dict) or listing.get("IsTruncated") is not False
+                or listing.get("Name") != BUCKET or listing.get("Prefix") != prefix
+                or type(listing.get("KeyCount")) is not int or listing["KeyCount"] != len(expected)
+                or any(field in listing for field in (
+                    "ContinuationToken", "NextContinuationToken", "NextToken", "Delimiter", "StartAfter",
+                )) or listing.get("CommonPrefixes", []) != []):
+            raise RuntimeError("hosted provisioning inventory is incomplete or ambiguous")
+        entries = listing.get("Contents")
+        if not isinstance(entries, list) or len(entries) != len(expected):
+            raise RuntimeError("hosted scope must contain exactly the two Flow provisioning markers")
+        tags = {}
+        for entry in entries:
+            key = entry.get("Key") if isinstance(entry, dict) else None
+            if (not isinstance(key, str) or key not in expected or key in tags
+                    or type(entry.get("Size")) is not int or entry["Size"] != len(expected[key])
+                    or not isinstance(entry.get("ETag"), str) or not entry["ETag"]):
+                raise RuntimeError("hosted scope has unexpected Flow provisioning entries")
+            tags[key] = entry["ETag"]
+
+        with TemporaryDirectory(dir=root) as directory:
+            path = Path(directory) / "marker"
+            for key, body in expected.items():
+                size = len(body)
+                self.provisioning_reads += 1
+                meta = self._call("get-object", "--key", key, "--if-match", tags[key],
+                                  "--range", f"bytes=0-{size}", str(path))
+                if (not isinstance(meta, dict) or meta.get("ETag") != tags[key]
+                        or type(meta.get("ContentLength")) is not int or meta["ContentLength"] != size
+                        or meta.get("ContentRange") != f"bytes 0-{size - 1}/{size}"):
+                    raise RuntimeError("hosted Flow provisioning marker changed or has an invalid size")
+                with path.open("rb") as stream:
+                    if stream.read(size + 1) != body:
+                        raise RuntimeError(f"invalid hosted Flow provisioning marker {Path(key).name}")
+                path.unlink()
+        save(root / "objects-before.json", listing)
 
     def scoped_objects(self, case, label, limit=OBJECT_LIMIT):
         prefix = case.prefix + "/"
@@ -269,10 +326,9 @@ def run(args, env):
             for name, case in cases.items():
                 case.deadline = min(deadline, time.monotonic() + CASE_SECONDS[name])
                 inventory.deadline = case.deadline
-                phase = "prefix"
+                phase = "provisioning-preflight"
                 try:
-                    if inventory.scoped_objects(case, "before", limit=1):
-                        raise RuntimeError("hosted qualification prefix already contains objects")
+                    inventory.verify_provisioned(case.prefix, case.root)
                     phase = "scenario"
                     verdict = SCENARIOS[name](case)
                     phase = "inventory"
@@ -292,6 +348,7 @@ def run(args, env):
     finally:
         receipt["processes"] = {name: case.counts() for name, case in cases.items()}
         receipt["inventoryCalls"] = inventory.calls if inventory else 0
+        receipt["provisioningReads"] = inventory.provisioning_reads if inventory else 0
         for case in cases.values():
             case.close()
         save(root / "receipt.json", receipt)
@@ -302,10 +359,16 @@ def run(args, env):
 def main():
     if sys.flags.optimize:
         raise SystemExit("qualification requires assertions enabled")
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(
+        description=__doc__,
+        epilog="The qualification operator records never-used case prefixes and provisions each once "
+               "with arco_flow_compactor provision-workspace PREFIX for proof/wake. "
+               "Quarantine uncertain scopes. This runner verifies current markers only and never provisions.",
+    )
     parser.add_argument("binary", type=Path)
     parser.add_argument("output", type=Path)
-    parser.add_argument("--run", required=True)
+    parser.add_argument("--run", required=True,
+                        help="operator-allocated slug in conformance/s3/flow-worker-pull-RUN/CASE")
     parser.add_argument("--expected-binary-sha256", required=True)
     parser.add_argument("--case", choices=CASE_LIMITS, action="append")
     parser.add_argument("--validate-only", action="store_true")

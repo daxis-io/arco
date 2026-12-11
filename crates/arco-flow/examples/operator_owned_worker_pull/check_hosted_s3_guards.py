@@ -88,6 +88,7 @@ def main():
         scenario(f"prefix-{variant}", replacement={"ARCO_PULL_TEST_PREFIX": variant},
                  error="invalid hosted worker-pull physical prefix")
     scenario("lock-break", action="validate-s3:break-fixture-lock", error="action is outside")
+    scenario("flow-provision", action="validate-s3:provision-workspace", error="action is outside")
     scenario("raw-snapshot", action="validate-s3:snapshot:00000000000000000001", error="action is outside")
     scenario("crash-fault", replacement={"ARCO_PULL_TEST_FAULT": "stop-after"},
              error="invalid fixture pointer fault")
@@ -110,7 +111,7 @@ def main():
     )
     assert validation.returncode == 0, validation
     receipt = json.loads((root / "runner/receipt.json").read_text())
-    assert receipt["passed"] and receipt["inventoryCalls"] == 0
+    assert receipt["passed"] and receipt["inventoryCalls"] == receipt["provisioningReads"] == 0
     assert set(receipt["cases"]) == {"race", "reply-loss"}
     expired = {"Credentials": dict(document["Credentials"], Expiration=instant.isoformat())}
     try:
@@ -131,22 +132,21 @@ def main():
     state.update({"lockEtag": etag, "pointerEtag": etag})
     case = SimpleNamespace(root=mock_root, prefix=f"{prefix}/race", inspect=lambda _label: state)
     responses = [subprocess.CompletedProcess([], 0, json.dumps(value), "") for value in [
-        {"Contents": []},
         {"Contents": [{"Key": key, "ETag": etag} for key in (lock_key, pointer_key)]},
         {"ETag": etag, "VersionId": version},
         {"ETag": etag, "VersionId": version},
     ]]
     with patch("qualify_hosted_s3.subprocess.run", side_effect=responses) as provider:
         inventory = Inventory("/fixture/aws", base, time.monotonic() + 5)
-        assert inventory.scoped_objects(case, "before", limit=1) == []
         assert inventory.verify(case)["currentObjects"] == 2
         commands = [call.args[0] for call in provider.mock_calls]
         assert [command[command.index("s3api") + 1] for command in commands] == [
-            "list-objects-v2", "list-objects-v2", "head-object", "head-object",
+            "list-objects-v2", "head-object", "head-object",
         ]
         assert all(command[command.index("--expected-bucket-owner") + 1] == OWNER for command in commands)
-        assert all(command[command.index("--prefix") + 1] == case.prefix + "/" for command in commands[:2])
-        assert all("--no-paginate" in command for command in commands[:2])
+        listing = commands[0]
+        assert listing[listing.index("--prefix") + 1] == case.prefix + "/"
+        assert "--no-paginate" in listing
         save(mock_root / "commands.json", commands)
 
     save(root / "receipt.json", {

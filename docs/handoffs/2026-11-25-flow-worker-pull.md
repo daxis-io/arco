@@ -71,4 +71,17 @@ python3 crates/arco-api/tests/worker_pull_native_delta_recovery_proof.py \
   --api-sha256 <api-sha256> --seeder-sha256 <seeder-sha256> --native-provision
 ```
 
-Add `--worker /path/to/arco_flow_worker --worker-sha256 <worker-sha256>` to run the workload in the packaged worker process. The driver interrupts the API before it returns the publication result, observes the independent wake recover it, and checks the Delta log, worker replay, and the released permit. The hosted native recovery and hosted S3 race drivers still require an empty prefix at preflight. That conflicts with the one-time Flow provisioning step. Keep those qualification runs pending until their owner integrates a trusted scope allocator and updates the preflight. The normal API pilot accepts an externally provisioned scope with the exact configured storage prefix. See the [provisioning runbook](../runbooks/control-plane-repair-and-dark-launch.md#provisioning-a-flow-workspace).
+Add `--worker /path/to/arco_flow_worker --worker-sha256 <worker-sha256>` to run the workload in the packaged worker process. The driver interrupts the API before it returns the publication result, observes the independent wake recover it, and checks the Delta log, worker replay, and the released permit.
+
+### Hosted qualification handoff
+
+The authorized qualification operator independently allocates and records a never-used physical scope in the approved fixture bucket, with tenant `proof` and workspace `wake`. Record the exact prefix without a trailing slash.
+
+| Driver | Physical prefix to reserve |
+| --- | --- |
+| `worker_pull_native_delta_recovery_proof.py --hosted-run RUN` | `conformance/s3/flow-worker-pull-RUN`, where RUN has form `YYYYMMDDtHHMMSSz-1234abcd` |
+| `qualify_hosted_s3.py --run RUN [--case CASE]` | `conformance/s3/flow-worker-pull-RUN/CASE`, one per requested case. The defaults are `race` and `reply-loss`. |
+
+With all other writers and restore jobs stopped, the operator runs the matching `arco_flow_compactor provision-workspace "$PREFIX"` once per recorded prefix. Use the approved fixture bucket as `ARCO_STORAGE_BUCKET`, set `ARCO_TENANT_ID=proof` and `ARCO_WORKSPACE_ID=wake`, and use the operator's authorized credentials. Hand off the exact run and case identifiers only after provisioning succeeds. If the outcome is uncertain, quarantine the scope and allocate a different never-used one. Do not retry provisioning or delete its reservation. See the [provisioning runbook](../runbooks/control-plane-repair-and-dark-launch.md#provisioning-a-flow-workspace).
+
+The hosted runner never provisions Flow or receives operator credentials. Before seeding each case or starting API writers, it checks that the exact prefix contains only the reservation and pending pointer under `tenant=proof/workspace=wake/state/orchestration/`, and checks both current bodies. The bodies carry no scope identity and a current-object listing cannot prove the prefix was never used. That evidence stays with the operator's allocation record. The native driver's `--native-provision` still controls Catalog managed-root and table creation with UC disabled. It does not authorize Flow provisioning.

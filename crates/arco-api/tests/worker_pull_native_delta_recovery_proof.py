@@ -16,12 +16,14 @@ import shutil
 import socket
 import subprocess
 import sys
+import time
 from tempfile import TemporaryDirectory
 from threading import Event, Thread
 from urllib.error import URLError
 from urllib.parse import quote, unquote, urlparse
 
 import worker_pull_pilot_proof as pilot
+from qualify_hosted_s3 import CLI_LIMIT, Inventory, evidence_root
 
 
 LOCK = "locks/orchestration.compaction.lock.json"
@@ -553,10 +555,16 @@ def main():
     parser.add_argument("--seeder-sha256", required=True)
     parser.add_argument("--placed", action="store_true")
     parser.add_argument("--native-provision", action="store_true",
-                        help="create the managed root and table by Arco API with UC disabled")
+                        help="create the Catalog managed root and table by Arco API with UC disabled")
     parser.add_argument("--worker", type=Path, help="exercise the packaged pull-once worker")
     parser.add_argument("--worker-sha256")
-    parser.add_argument("--hosted-run")
+    parser.add_argument(
+        "--hosted-run",
+        help="operator-allocated ID in conformance/s3/flow-worker-pull-RUN. "
+             "The operator records the never-used prefix and runs "
+             "arco_flow_compactor provision-workspace PREFIX once for proof/wake. "
+             "Quarantine uncertain scopes. The hosted runner only verifies current Flow markers.",
+    )
     args = parser.parse_args()
     if args.hosted_run and args.native_provision and not args.worker:
         parser.error("hosted native provisioning requires the packaged worker")
@@ -578,10 +586,8 @@ def main():
         credentials = sys.stdin.buffer.read(65_537)
         assert len(credentials) <= 65_536
         env = pilot.session_environment(json.loads(credentials), datetime.now(timezone.utc))
-        prefix = f"conformance/s3/flow-worker-pull-{args.hosted_run}"
-        empty = pilot.s3_call(aws, env, pilot.BUCKET, True, "list-objects-v2",
-                              "--prefix", prefix + "/", "--max-keys", "1", "--no-paginate")
-        assert empty["KeyCount"] == 0 and not empty.get("IsTruncated")
+        prefix = evidence_root(args.hosted_run)
+        Inventory(aws, env, time.monotonic() + 3 * CLI_LIMIT).verify_provisioned(prefix, root)
         try:
             receipt = exercise(root, api, seeder, aws, env, pilot.BUCKET, True, prefix,
                                native_provision=args.native_provision, worker=args.worker)

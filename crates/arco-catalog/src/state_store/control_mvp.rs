@@ -209,7 +209,8 @@ const RESTORE_PLAN_VERSION_V1: u32 = 1;
 const RESTORE_PLAN_VERSION_V2: u32 = 2;
 const ANCESTRY_COUNT_BUDGET: &str = "authenticated ancestry resolution budget exhausted";
 const ANCESTRY_BYTE_BUDGET: &str = "authenticated ancestry metadata budget exhausted";
-const ANCESTRY_STAMP_REGRESSION: &str = "authenticated ancestry timestamp regressed";
+const ANCESTRY_STAMP_REGRESSION: &str =
+    "invalid authenticated ancestry transition: timestamp regressed";
 
 const CONTROL_MVP_FORMAT_VERSION: u32 = 9;
 const SEGMENT_FORMAT_VERSION: u32 = 2;

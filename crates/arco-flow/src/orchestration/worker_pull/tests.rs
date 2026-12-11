@@ -7,6 +7,7 @@
 
 use super::callbacks::Callback;
 use super::*;
+use crate::error::MissingPointerReason;
 use crate::orchestration::events::{
     OrchestrationEvent, OrchestrationEventData, TaskDef, TriggerInfo,
 };
@@ -93,7 +94,9 @@ fn worker_pull_analytical_location_stays_opaque_in_debug_and_round_trips() {
 }
 
 fn storage() -> ScopedStorage {
-    ScopedStorage::new(Arc::new(MemoryBackend::new()), "tenant", "pull").unwrap()
+    let storage = ScopedStorage::new(Arc::new(MemoryBackend::new()), "tenant", "pull").unwrap();
+    futures::executor::block_on(MicroCompactor::provision_workspace(&storage)).unwrap();
+    storage
 }
 
 fn plan(run_id: &str, tasks: usize) -> AcceptedRunPlan {
@@ -496,11 +499,13 @@ enum Fault {
     PauseHead,
     ChangeReceiptAfter,
     ReadChangedReceipt,
+    OmitSnapshots,
 }
 
 struct FaultBackend {
     inner: Arc<dyn StorageBackend>,
     armed: AtomicU8,
+    pointer_writes: std::sync::Mutex<Vec<(WritePrecondition, WriteResult)>>,
     projection_reads: AtomicUsize,
     lock_acquisitions: AtomicUsize,
     hold_release: AtomicBool,
@@ -511,9 +516,16 @@ struct FaultBackend {
 
 impl FaultBackend {
     fn new(inner: Arc<dyn StorageBackend>) -> Self {
+        let storage = ScopedStorage::new(inner.clone(), "tenant", "pull").unwrap();
+        futures::executor::block_on(MicroCompactor::provision_workspace(&storage)).unwrap();
+        Self::unprovisioned(inner)
+    }
+
+    fn unprovisioned(inner: Arc<dyn StorageBackend>) -> Self {
         Self {
             inner,
             armed: AtomicU8::new(0),
+            pointer_writes: std::sync::Mutex::default(),
             projection_reads: AtomicUsize::new(0),
             lock_acquisitions: AtomicUsize::new(0),
             hold_release: AtomicBool::new(false),
@@ -645,7 +657,14 @@ impl StorageBackend for FaultBackend {
                 current_version: "fixture-conflict".into(),
             });
         }
+        let pointer_condition = Self::pointer(path).then(|| precondition.clone());
         let result = self.inner.put(path, data, precondition).await?;
+        if let Some(condition) = pointer_condition {
+            self.pointer_writes
+                .lock()
+                .unwrap()
+                .push((condition, result.clone()));
+        }
         if matches!(result, WriteResult::Success { .. })
             && lock.is_some_and(|info| !info.is_expired())
         {
@@ -680,7 +699,13 @@ impl StorageBackend for FaultBackend {
     }
 
     async fn list(&self, prefix: &str) -> arco_core::Result<Vec<ObjectMeta>> {
-        self.inner.list(prefix).await
+        let mut objects = self.inner.list(prefix).await?;
+        if prefix.contains("/state/orchestration/")
+            && self.armed.load(Ordering::SeqCst) == Fault::OmitSnapshots as u8
+        {
+            objects.retain(|object| !object.path.contains("/state/orchestration/manifests/"));
+        }
+        Ok(objects)
     }
 
     async fn head(&self, path: &str) -> arco_core::Result<Option<ObjectMeta>> {
@@ -694,6 +719,280 @@ impl StorageBackend for FaultBackend {
     async fn signed_url(&self, path: &str, expiry: Duration) -> arco_core::Result<String> {
         self.inner.signed_url(path, expiry).await
     }
+}
+
+#[tokio::test]
+async fn missing_pointer_refuses_push_and_idle_pull_even_when_list_omits_history() {
+    use crate::orchestration::compactor::OrchestrationReconciler;
+    use crate::paths::{orchestration_manifest_pointer_path, orchestration_manifest_snapshot_path};
+
+    let backend = Arc::new(FaultBackend::new(Arc::new(MemoryBackend::new())));
+    let storage = backend.scope();
+    let host = WorkerPull::new(storage.clone(), config()).unwrap();
+    host.accept_plan(&plan("retained", 1)).await.unwrap();
+    host.advance().await.unwrap();
+    let high = orchestration_manifest_snapshot_path("00000000000000009000");
+    storage
+        .put_raw(
+            &high,
+            Bytes::from_static(b"unselected"),
+            WritePrecondition::DoesNotExist,
+        )
+        .await
+        .unwrap();
+    storage
+        .delete(orchestration_manifest_pointer_path())
+        .await
+        .unwrap();
+    let inventory = || async {
+        storage
+            .list_meta("")
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|m| (m.path.to_string(), m.version))
+            .collect::<BTreeMap<_, _>>()
+    };
+    let before = inventory().await;
+    let compactor = MicroCompactor::new(storage.clone());
+    for hidden in [false, true] {
+        if hidden {
+            backend.arm(Fault::OmitSnapshots);
+        }
+        let assert_refused = |err| {
+            let Error::MissingManifestPointer {
+                reason: MissingPointerReason::CanonicalSnapshots(snapshots),
+            } = err
+            else {
+                panic!("unexpected refusal: {err}");
+            };
+            assert_eq!(snapshots.contains(&high), !hidden);
+        };
+        let paths = vec!["ledger/orchestration/ignored.json".to_owned()];
+        assert_refused(compactor.compact_events(vec![]).await.unwrap_err());
+        assert_refused(compactor.compact_events(paths.clone()).await.unwrap_err());
+        let lock = DistributedLock::new(
+            storage.backend().clone(),
+            orchestration_compaction_lock_path(),
+        );
+        let guard = lock.acquire(DEFAULT_LOCK_TTL, 1).await.unwrap();
+        assert_refused(
+            compactor
+                .compact_events_fenced(
+                    paths,
+                    guard.fencing_token().sequence(),
+                    orchestration_compaction_lock_path(),
+                )
+                .await
+                .unwrap_err(),
+        );
+        guard.release().await.unwrap();
+        let cold = WorkerPull::new(storage.clone(), config()).unwrap();
+        let Err(PullError::Authority(err)) = cold.claim("left", "poll").await else {
+            panic!("idle claim must refuse missing selection");
+        };
+        assert_refused(err);
+        let refusal = MicroCompactor::provision_workspace(&storage)
+            .await
+            .unwrap_err();
+        if hidden {
+            let expected: Vec<_> = before
+                .keys()
+                .filter(|key| {
+                    key.starts_with("state/orchestration/")
+                        && !key.starts_with("state/orchestration/manifests/")
+                })
+                .cloned()
+                .collect();
+            assert!(
+                expected
+                    .iter()
+                    .any(|key| key == "state/orchestration/bootstrap-reservation.v1")
+            );
+            assert!(matches!(refusal, Error::MissingManifestPointer {
+                reason: MissingPointerReason::RetainedKeys { keys, total }
+            } if total == expected.len() && keys == expected[..total.min(8)]));
+        } else {
+            assert_refused(refusal);
+        }
+        assert_eq!(inventory().await, before);
+    }
+    // Even a report aged before a listing omission cannot delete this history.
+    backend.armed.store(Fault::None as u8, Ordering::SeqCst);
+    let reconciler = OrchestrationReconciler::new(storage.clone());
+    let mut report = reconciler.check().await.unwrap();
+    assert!(report.orphan_manifest_snapshots.contains(&high));
+    report.checked_at -= chrono::Duration::days(1);
+    assert!(matches!(
+        reconciler.repair(&report).await,
+        Err(Error::MissingManifestPointer {
+            reason: MissingPointerReason::CanonicalSnapshots(keys),
+        }) if keys.contains(&high)
+    ));
+    assert_eq!(inventory().await, before);
+}
+
+#[tokio::test]
+async fn cold_reader_of_pre_upgrade_scope_refuses_an_omitted_high_snapshot() {
+    let backend = Arc::new(FaultBackend::unprovisioned(Arc::new(MemoryBackend::new())));
+    let storage = backend.scope();
+    let high = crate::paths::orchestration_manifest_snapshot_path("18446744073709551615");
+    storage
+        .put_raw(
+            &high,
+            Bytes::from_static(b"staged or previously selected"),
+            WritePrecondition::DoesNotExist,
+        )
+        .await
+        .unwrap();
+    assert!(
+        matches!(MicroCompactor::provision_workspace(&storage).await, Err(Error::MissingManifestPointer { reason: MissingPointerReason::CanonicalSnapshots(snapshots) }) if snapshots.as_slice() == std::slice::from_ref(&high))
+    );
+    backend.arm(Fault::OmitSnapshots);
+    let host = WorkerPull::new(storage.clone(), config()).unwrap();
+    assert!(
+        matches!(host.claim("left", "idle").await, Err(PullError::Authority(Error::MissingManifestPointer { reason: MissingPointerReason::CanonicalSnapshots(snapshots) })) if snapshots.is_empty())
+    );
+    assert!(matches!(
+        host.compactor.compact_events(vec![]).await,
+        Err(Error::MissingManifestPointer { .. })
+    ));
+    backend.armed.store(Fault::None as u8, Ordering::SeqCst);
+    let paths = storage.list("").await.unwrap();
+    assert_eq!(paths.len(), 1);
+    assert_eq!(paths[0].as_str(), high);
+}
+
+#[tokio::test]
+async fn pending_pointer_cas_loser_retries_from_the_winning_publication() {
+    use crate::orchestration::ledger::LedgerWriter;
+
+    let backend = Arc::new(FaultBackend::new(Arc::new(MemoryBackend::new())));
+    let storage = backend.scope();
+    let pointer = crate::orchestration_manifest_pointer_path();
+    let pending = storage.head_raw(pointer).await.unwrap().unwrap().version;
+    let winner = MicroCompactor::new(storage.clone()).with_lease_expiry_fold_support(false);
+    let loser = MicroCompactor::new(storage.clone()).with_lease_expiry_fold_support(false);
+    let event = plan("winning-run", 1).events.remove(0);
+    let path = LedgerWriter::event_path(&event);
+    LedgerWriter::new(storage.clone())
+        .append(event)
+        .await
+        .unwrap();
+
+    // Pause the empty publication at its pointer CAS so the event publication selects first.
+    backend.arm(Fault::Pause);
+    let (first_attempt, selected) = tokio::join!(loser.compact_events(vec![]), async {
+        tokio::time::timeout(Duration::from_secs(5), backend.arrived.notified())
+            .await
+            .unwrap();
+        let selected = winner.compact_events(vec![path]).await.unwrap();
+        backend.resume.notify_one();
+        selected
+    });
+    assert!(matches!(first_attempt, Err(Error::Storage { message, .. })
+        if message == "manifest publish failed - concurrent write"));
+    let retry = loser.compact_events(vec![]).await.unwrap();
+    assert_eq!(retry.pointer_version, selected.pointer_version);
+    assert_eq!(retry.manifest_revision, selected.manifest_revision);
+    assert!(
+        loser
+            .load_state()
+            .await
+            .unwrap()
+            .1
+            .runs
+            .contains_key("winning-run")
+    );
+    assert!(matches!(
+        backend.pointer_writes.lock().unwrap().as_slice(),
+        [
+            (WritePrecondition::MatchesVersion(a), WriteResult::Success { version }),
+            (WritePrecondition::MatchesVersion(b), WriteResult::PreconditionFailed { current_version }),
+        ] if a == &pending && b == &pending && version == &selected.pointer_version && current_version == version
+    ));
+}
+
+#[tokio::test]
+async fn uncertain_provisioning_never_reissues_a_pending_pointer() {
+    for (fault, pending_exists, diagnostic) in [
+        (
+            Fault::Before,
+            false,
+            "fixture: response lost before pointer CAS",
+        ),
+        (
+            Fault::After,
+            true,
+            "fixture: response lost after pointer CAS",
+        ),
+    ] {
+        let backend = Arc::new(FaultBackend::unprovisioned(Arc::new(MemoryBackend::new())));
+        let storage = backend.scope();
+        backend.arm(fault);
+        let initial = MicroCompactor::provision_workspace(&storage)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(initial, Error::Core(arco_core::Error::Storage { message, .. })
+            if message == diagnostic)
+        );
+        let retry = MicroCompactor::provision_workspace(&storage)
+            .await
+            .unwrap_err();
+        if pending_exists {
+            assert!(matches!(retry, Error::Configuration { message }
+                if message == "workspace already has an orchestration pointer"));
+        } else {
+            assert!(matches!(retry, Error::MissingManifestPointer {
+                reason: MissingPointerReason::RetainedKeys { keys, total: 1 }
+            } if keys == ["state/orchestration/bootstrap-reservation.v1"]));
+        }
+        let cold = MicroCompactor::new(storage.clone());
+        if pending_exists {
+            cold.compact_events(vec![]).await.unwrap();
+            storage
+                .delete(crate::orchestration_manifest_pointer_path())
+                .await
+                .unwrap();
+            backend.arm(Fault::OmitSnapshots);
+        }
+        assert!(matches!(cold.compact_events(vec![]).await,
+            Err(Error::MissingManifestPointer { reason: MissingPointerReason::CanonicalSnapshots(keys) })
+                if keys.is_empty()));
+        assert!(
+            matches!(MicroCompactor::provision_workspace(&storage).await,
+            Err(Error::MissingManifestPointer {
+                reason: MissingPointerReason::RetainedKeys { keys, total: 1 }
+            }) if keys == ["state/orchestration/bootstrap-reservation.v1"])
+        );
+    }
+}
+
+#[tokio::test]
+async fn new_workspace_requires_provisioning_and_only_one_provisioner_can_win() {
+    let storage = ScopedStorage::new(Arc::new(MemoryBackend::new()), "tenant", "pull").unwrap();
+    let host = WorkerPull::new(storage.clone(), config()).unwrap();
+    assert!(matches!(
+        host.claim("left", "poll").await,
+        Err(PullError::Authority(Error::MissingManifestPointer { .. }))
+    ));
+    let (left, right) = tokio::join!(
+        MicroCompactor::provision_workspace(&storage),
+        MicroCompactor::provision_workspace(&storage)
+    );
+    assert_ne!(left.is_ok(), right.is_ok());
+    assert!(matches!(
+        host.claim("left", "poll").await.unwrap(),
+        ClaimReply::Empty
+    ));
+    let selected = host
+        .compactor
+        .selected_worker_pull_manifest()
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(selected.previous_manifest_path.is_none());
 }
 
 #[tokio::test]
@@ -777,6 +1076,27 @@ async fn due_wake_reloads_when_the_selected_predecessor_changes() {
         .map(|row| row.run_id.as_str())
         .collect();
     assert_eq!(dispatched, BTreeSet::from(["concurrent", "first"]));
+}
+
+#[tokio::test]
+async fn claim_http_returns_typed_conflict_when_pointer_is_missing() {
+    let storage = ScopedStorage::new(Arc::new(MemoryBackend::new()), "tenant", "pull").unwrap();
+    let settings = config();
+    let credential = settings.sessions.get("left").unwrap().clone();
+    let host = WorkerPull::new(storage, settings).unwrap();
+    let (status, body) = post(
+        &host.router(),
+        "/api/v1/tasks/claim",
+        credential.expose_str(),
+        &serde_json::json!({"requestId": "missing"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(body["code"], "CONFLICT");
+    assert_eq!(
+        body["message"],
+        "orchestration manifest pointer is missing; bootstrap refused (observed canonical snapshots: [])"
+    );
 }
 
 fn grant(reply: ClaimReply) -> Box<ClaimGrant> {
@@ -1190,6 +1510,9 @@ async fn running_expiry_reopens_full_disk_authority_then_uses_existing_retry_pol
         clock.attach(WorkerPull::new(storage, config()).unwrap())
     };
     let host = reopen();
+    MicroCompactor::provision_workspace(&host.storage)
+        .await
+        .unwrap();
     host.accept_plan(&plan("run", 1)).await.unwrap();
     let original = grant(host.claim("left", "first").await.unwrap());
     assert_eq!(

@@ -58,7 +58,11 @@ invalid descriptor, a missing object, or a version, size, checksum, header,
 schema or format mismatch records `Failed`. A storage read error or the 30-second
 deadline records no verdict: the output stays `Pending`, and the completion
 callback returns a retryable server error so the worker replays the same
-completion and the same immutable claim is verified again.
+completion and the same immutable claim is verified again. The scheduled sweeper
+also retries pending claims at the successful attempt’s own task-output key
+while the run is open. It checks up to four claims per activation and records
+each verdict only if the same attempt and claim are still pending. A controller
+restart resumes from the stored claim without another worker completion.
 
 Arco binds a claim to its attempt before any owner I/O. A late publication is
 a completion replay for an attempt that succeeded without a claim. It first

@@ -18,7 +18,7 @@ use crate::orchestration::events::{
 };
 use crate::orchestration::ledger::LedgerWriter;
 use crate::orchestration_compaction_lock_path;
-use crate::paths::{orchestration_manifest_pointer_path, orchestration_manifest_snapshot_path};
+use crate::paths::orchestration_manifest_snapshot_path;
 
 pub use crate::orchestration::compactor::OrchestrationPublicationWitness;
 
@@ -31,7 +31,7 @@ const LABEL_RERUN_KIND: &str = "arco.rerun.kind";
 /// currently selected immutable manifest lineage.
 ///
 /// The target may be historical. Validation follows only exact predecessor
-/// paths from the current pointer and never lists storage.
+/// paths from the current pointer. Listing is used only to diagnose pointer loss.
 ///
 /// # Errors
 ///
@@ -53,63 +53,11 @@ pub async fn validate_selected_orchestration_publication(
         ));
     }
 
-    let pointer_bytes = storage
-        .get_raw(orchestration_manifest_pointer_path())
-        .await?;
-    let pointer: OrchestrationManifestPointer = serde_json::from_slice(pointer_bytes.as_ref())
-        .map_err(|error| {
-            crate::error::Error::serialization(format!(
-                "failed to decode orchestration manifest pointer: {error}"
-            ))
-        })?;
-    if pointer.manifest_path != orchestration_manifest_snapshot_path(&pointer.manifest_id) {
-        return Err(crate::error::Error::serialization(
-            "orchestration manifest pointer path is non-canonical",
-        ));
-    }
-
+    let pointer_bytes = crate::orchestration::compactor::bootstrap::read_pointer(storage).await?;
+    let mut ancestry = SelectedAncestry::new(storage, &pointer_bytes)?;
     let target_path = orchestration_manifest_snapshot_path(target_manifest_id);
-    let mut current_path = pointer.manifest_path;
-    let mut selected_child: Option<OrchestrationManifest> = None;
-    let mut visited = HashSet::new();
     let mut target_published_at = None;
-
-    loop {
-        if !visited.insert(current_path.clone()) {
-            return Err(crate::error::Error::serialization(
-                "orchestration manifest lineage contains a cycle",
-            ));
-        }
-        let manifest_bytes = storage.get_raw(&current_path).await?;
-        let manifest: OrchestrationManifest = serde_json::from_slice(manifest_bytes.as_ref())
-            .map_err(|error| {
-                crate::error::Error::serialization(format!(
-                    "failed to decode selected orchestration manifest '{current_path}': {error}"
-                ))
-            })?;
-        if current_path != orchestration_manifest_snapshot_path(&manifest.manifest_id) {
-            return Err(crate::error::Error::serialization(
-                "orchestration manifest lineage contains a non-canonical path binding",
-            ));
-        }
-        if selected_child.is_none()
-            && (manifest.manifest_id != pointer.manifest_id || manifest.epoch != pointer.epoch)
-        {
-            return Err(crate::error::Error::serialization(
-                "orchestration manifest pointer diverges from its selected manifest",
-            ));
-        }
-        if let Some(child) = selected_child.as_ref() {
-            child
-                .validate_succession(&manifest)
-                .map_err(crate::error::Error::serialization)?;
-            if child.previous_manifest_path.as_deref() != Some(current_path.as_str()) {
-                return Err(crate::error::Error::serialization(
-                    "orchestration manifest lineage predecessor binding diverges",
-                ));
-            }
-        }
-
+    while let Some((current_path, _, manifest)) = ancestry.next().await? {
         if current_path == target_path {
             if manifest.manifest_id != target_manifest_id
                 || manifest.revision_ulid != target_revision
@@ -136,12 +84,6 @@ pub async fn validate_selected_orchestration_publication(
                 )
             });
         }
-
-        let Some(previous_path) = manifest.previous_manifest_path.clone() else {
-            break;
-        };
-        selected_child = Some(manifest);
-        current_path = previous_path;
     }
 
     if target_published_at.is_none() {
@@ -152,6 +94,78 @@ pub async fn validate_selected_orchestration_publication(
     Err(crate::error::Error::serialization(
         "selected orchestration lineage does not prove the exact reviewed event batch",
     ))
+}
+
+/// Reads only canonical predecessor paths below a pinned pointer. Receipt
+/// validation stops at its witness; retained cuts exhaust the same walk.
+pub(crate) struct SelectedAncestry<'a> {
+    storage: &'a ScopedStorage,
+    pointer: OrchestrationManifestPointer,
+    path: Option<String>,
+    child: Option<OrchestrationManifest>,
+}
+
+impl<'a> SelectedAncestry<'a> {
+    pub(crate) fn new(storage: &'a ScopedStorage, pointer: &[u8]) -> crate::error::Result<Self> {
+        use crate::error::Error;
+        let pointer: OrchestrationManifestPointer =
+            serde_json::from_slice(pointer).map_err(|e| {
+                Error::serialization(format!("invalid orchestration manifest pointer: {e}"))
+            })?;
+        if pointer.manifest_path != orchestration_manifest_snapshot_path(&pointer.manifest_id) {
+            return Err(Error::serialization(
+                "orchestration manifest pointer path is non-canonical",
+            ));
+        }
+        Ok(Self {
+            storage,
+            path: Some(pointer.manifest_path.clone()),
+            pointer,
+            child: None,
+        })
+    }
+
+    pub(crate) async fn next(
+        &mut self,
+    ) -> crate::error::Result<Option<(String, bytes::Bytes, OrchestrationManifest)>> {
+        use crate::error::Error;
+        let Some(path) = self.path.take() else {
+            return Ok(None);
+        };
+        let id = path
+            .rsplit('/')
+            .next()
+            .and_then(|s| s.strip_suffix(".json"))
+            .unwrap_or_default();
+        crate::orchestration::compactor::parse_manifest_id(id).map_err(Error::serialization)?;
+        if path != orchestration_manifest_snapshot_path(id) {
+            return Err(Error::serialization(
+                "non-canonical manifest predecessor path",
+            ));
+        }
+        let bytes = self.storage.get_raw(&path).await?;
+        let manifest: OrchestrationManifest = serde_json::from_slice(&bytes).map_err(|e| {
+            Error::serialization(format!("invalid selected manifest at {path}: {e}"))
+        })?;
+        if id != manifest.manifest_id {
+            return Err(Error::serialization(
+                "orchestration manifest lineage contains a non-canonical path binding",
+            ));
+        }
+        if let Some(child) = &self.child {
+            // Strict numeric descent also rejects cycles, while allowing occupied ID gaps.
+            child
+                .validate_succession(&manifest)
+                .map_err(Error::serialization)?;
+        } else if manifest.epoch != self.pointer.epoch {
+            return Err(Error::serialization(
+                "orchestration manifest pointer diverges from its selected manifest",
+            ));
+        }
+        self.path.clone_from(&manifest.previous_manifest_path);
+        self.child = Some(manifest.clone());
+        Ok(Some((path, bytes, manifest)))
+    }
 }
 
 /// Public run state exposed by flow-owned read models.
@@ -3073,7 +3087,9 @@ mod tests {
 
     fn test_storage() -> ScopedStorage {
         let backend = Arc::new(MemoryBackend::new());
-        ScopedStorage::new(backend, "tenant", "workspace").expect("scoped storage")
+        let storage = ScopedStorage::new(backend, "tenant", "workspace").expect("scoped storage");
+        futures::executor::block_on(MicroCompactor::provision_workspace(&storage)).unwrap();
+        storage
     }
 
     async fn seed_events(

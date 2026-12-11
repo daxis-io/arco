@@ -53,7 +53,14 @@ pub async fn pair(store: ScopedStorage, workspace: &str, args: &[String]) -> Res
             {
                 return Err("warm inline comparison requires a pre-marker scope".into());
             }
-            Box::pin(inline::operation(store.clone(), workspace, command, &args)).await?
+            Box::pin(inline::operation(
+                store.clone(),
+                workspace,
+                command,
+                &args,
+                true,
+            ))
+            .await?
         };
         acks.push(json!({"ack":ack,"elapsed_ns":start.elapsed().as_nanos()}));
     }

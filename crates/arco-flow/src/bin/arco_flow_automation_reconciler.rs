@@ -63,21 +63,31 @@ struct ErrorResponse {
 
 #[derive(Debug)]
 struct ApiError {
+    status: StatusCode,
     message: String,
 }
 
 impl From<Error> for ApiError {
     fn from(error: Error) -> Self {
+        let message = error.missing_manifest_pointer_message();
         Self {
-            message: error.to_string(),
+            status: if message.is_some() {
+                StatusCode::CONFLICT
+            } else {
+                StatusCode::SERVICE_UNAVAILABLE
+            },
+            message: message.unwrap_or_else(|| error.to_string()),
         }
     }
 }
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
+        if self.status == StatusCode::CONFLICT {
+            return arco_flow::service::flow_conflict_response(&self.message);
+        }
         (
-            StatusCode::SERVICE_UNAVAILABLE,
+            self.status,
             Json(ErrorResponse {
                 error: self.message,
             }),
@@ -703,17 +713,19 @@ fn start() -> Result<FlowService> {
         orphan_request_grace: orphan_request_grace_from_env()?,
     };
 
-    let app = Router::new()
-        .route("/health", get(health_handler))
-        .route("/run", post(run_handler))
-        .with_state(state);
-
     Ok(FlowService {
         name: "arco-flow-automation-reconciler",
         port,
-        app,
+        app: router(state),
         metrics: None,
     })
+}
+
+fn router(state: AppState) -> Router {
+    Router::new()
+        .route("/health", get(health_handler))
+        .route("/run", post(run_handler))
+        .with_state(state)
 }
 
 #[cfg(test)]
@@ -728,6 +740,38 @@ mod tests {
         load_deployed_manifest, partition_resolver, pin_backfill_manifest,
     };
     use bytes::Bytes;
+
+    #[tokio::test]
+    async fn run_returns_typed_conflict_when_pointer_is_missing() {
+        use axum::body::{Body, to_bytes};
+        use axum::http::Request;
+        use tower::ServiceExt as _;
+
+        let storage =
+            ScopedStorage::new(Arc::new(MemoryBackend::new()), "tenant", "workspace").unwrap();
+        let app = router(AppState {
+            tenant_id: "tenant".into(),
+            workspace_id: "workspace".into(),
+            compactor: MicroCompactor::new(storage.clone()),
+            ledger: LedgerWriter::new(storage),
+            orch_compactor_url: None,
+            max_reaps: 100,
+            partition_time_string_cutoff: None,
+            orphan_request_grace: RunRequestProcessor::DEFAULT_ORPHAN_REQUEST_GRACE,
+        });
+        let response = app
+            .oneshot(Request::post("/run").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        let bytes = to_bytes(response.into_body(), 4096).await.unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["code"], "CONFLICT");
+        assert_eq!(
+            body["message"],
+            "orchestration manifest pointer is missing; bootstrap refused (observed canonical snapshots: [])"
+        );
+    }
 
     struct FailBackfillPinReads {
         inner: MemoryBackend,
@@ -840,6 +884,7 @@ mod tests {
         ] {
             let storage =
                 ScopedStorage::new(Arc::new(MemoryBackend::new()), "tenant", "workspace").unwrap();
+            MicroCompactor::provision_workspace(&storage).await.unwrap();
             let ledger = LedgerWriter::new(storage.clone());
             let state = AppState {
                 tenant_id: "tenant".into(),
@@ -935,6 +980,7 @@ mod tests {
             fail: std::sync::atomic::AtomicBool::new(true),
         });
         let storage = ScopedStorage::new(backend.clone(), "tenant", "workspace").unwrap();
+        MicroCompactor::provision_workspace(&storage).await.unwrap();
         storage
             .put_raw(
                 arco_core::ApiPaths::manifest_latest_index_path(),
@@ -1051,6 +1097,7 @@ mod tests {
     async fn corrupt_backfill_pin_is_an_integrity_failure() {
         let storage =
             ScopedStorage::new(Arc::new(MemoryBackend::new()), "tenant", "workspace").unwrap();
+        MicroCompactor::provision_workspace(&storage).await.unwrap();
         storage
             .put_raw(
                 "backfill_planning/bf.json",
@@ -1117,6 +1164,7 @@ mod tests {
         };
         let storage =
             ScopedStorage::new(Arc::new(MemoryBackend::new()), "tenant", "workspace").unwrap();
+        MicroCompactor::provision_workspace(&storage).await.unwrap();
         let event = |data| OrchestrationEvent::new("tenant", "workspace", data);
         let triggered = event(OrchestrationEventData::RunTriggered {
             run_id: "manual".into(),
@@ -1255,6 +1303,7 @@ mod tests {
     async fn legacy_backfill_fails_once_and_cancelled_backfill_stays_cancelled() {
         let storage =
             ScopedStorage::new(Arc::new(MemoryBackend::new()), "tenant", "workspace").unwrap();
+        MicroCompactor::provision_workspace(&storage).await.unwrap();
         deploy_test_manifest(
             &storage,
             "current",
@@ -1459,6 +1508,7 @@ mod tests {
     async fn controls_gate_admission_and_recover_partial_chunk_and_cancel() {
         let storage =
             ScopedStorage::new(Arc::new(MemoryBackend::new()), "tenant", "workspace").unwrap();
+        MicroCompactor::provision_workspace(&storage).await.unwrap();
         deploy_test_manifest(
             &storage,
             "current",
@@ -1590,6 +1640,7 @@ mod tests {
     async fn range_resolver_recovers_its_original_manifest() {
         let storage =
             ScopedStorage::new(Arc::new(MemoryBackend::new()), "tenant", "workspace").unwrap();
+        MicroCompactor::provision_workspace(&storage).await.unwrap();
         storage
             .put_raw(
                 arco_core::ApiPaths::manifest_latest_index_path(),

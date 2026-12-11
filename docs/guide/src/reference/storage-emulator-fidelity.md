@@ -129,8 +129,28 @@ real bucket use the same code path:
   `gcs_base_url` to the emulator and `disable_oauth` to `true`, plus
   `ARCO_GCS_USE_ENV_CONFIG=true`. Without that opt-in, the adapter reads no
   `GOOGLE_*` variable and keeps the upstream defaults, so production
-  credential precedence is unchanged. With it, the adapter reads `GOOGLE_*`
-  variables as the upstream builder does, with these restrictions:
+  credential precedence is unchanged. With the opt-in, Arco accepts the
+  following settings from its pinned `object_store` 0.11.2 dependency.
+  Use the uppercase `GOOGLE_` prefix. Suffixes are ASCII case-insensitive.
+
+  | Setting | Supported suffixes |
+  | --- | --- |
+  | Service-account key file | `SERVICE_ACCOUNT`, `SERVICE_ACCOUNT_PATH` |
+  | Inline service-account key | `SERVICE_ACCOUNT_KEY` |
+  | Application credentials file | `APPLICATION_CREDENTIALS` |
+  | Bucket (the constructor argument takes precedence) | `BUCKET`, `BUCKET_NAME` |
+  | HTTP protocol and TLS | `ALLOW_HTTP`, `ALLOW_INVALID_CERTIFICATES`, `HTTP1_ONLY`, `HTTP2_ONLY` |
+  | HTTP/2 connections | `HTTP2_KEEP_ALIVE_INTERVAL`, `HTTP2_KEEP_ALIVE_TIMEOUT`, `HTTP2_KEEP_ALIVE_WHILE_IDLE`, `HTTP2_MAX_FRAME_SIZE` |
+  | Timeouts and connection pool | `CONNECT_TIMEOUT`, `TIMEOUT`, `POOL_IDLE_TIMEOUT`, `POOL_MAX_IDLE_PER_HOST` |
+  | Proxy | `PROXY_URL`, `PROXY_CA_CERTIFICATE`, `PROXY_EXCLUDES` |
+  | Request headers | `DEFAULT_CONTENT_TYPE`, `USER_AGENT` |
+
+  Arco ignores other valid UTF-8 `GOOGLE_*` settings, including `GOOGLE_BASE_URL`,
+  `GOOGLE_BEARER_TOKEN`, `GOOGLE_SKIP_SIGNATURE`, `GOOGLE_DISABLE_SYSTEM_CERTIFICATES`,
+  `GOOGLE_RANDOMIZE_ADDRESSES` and `GOOGLE_READ_TIMEOUT`.
+
+  The following restrictions apply to service-account keys and endpoint overrides.
+
   - The key must be a JSON object. A key file is read once, and its bytes go
     to every client.
   - Unauthenticated access (`disable_oauth`), `GOOGLE_ALLOW_INVALID_CERTIFICATES`,

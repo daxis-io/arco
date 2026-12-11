@@ -149,6 +149,12 @@ pub struct ClassifiedBytes {
 /// The contract is designed for cloud object storage semantics.
 #[async_trait]
 pub trait StorageBackend: Send + Sync + std::any::Any {
+    /// Matches an effective signed, path-style R2 endpoint and bucket with bounded listing.
+    /// This identifies adapter configuration only. It supplies no bucket policy evidence.
+    fn matches_r2_authority(&self, _endpoint: &str, _bucket: &str) -> bool {
+        false
+    }
+
     /// Reads entire object.
     ///
     /// Returns `Error::NotFound` if object doesn't exist.

@@ -1,4 +1,4 @@
-# Local Flow tasks pinned to managed Delta
+# Flow tasks pinned to managed Delta
 
 A keyed worker-pull run can opt one dependency-free task into a read-only
 managed Delta input. Deploy an asset with `publishesOutput: false` and
@@ -7,14 +7,14 @@ managed Delta input. Deploy an asset with `publishesOutput: false` and
 descriptor for that explicit version. The pin is a request for verification,
 not proof. Flow does not resolve a missing version or pin by reading latest.
 
-The local worker-pull pilot file must supply one `snapshotWorkspace` mapping
+The worker-pull pilot file must supply one `snapshotWorkspace` mapping
 for its already configured Arco tenant and workspace. The operator supplies
 the full Turntable workspace `Scope` (all four fields,
 `organization_id`, `application_id`, `environment_id`, and `workspace_id`).
 No field is inferred from the JWT or manifest. The mapping is not a tenant
 authorization claim. Arco checks the authenticated pilot scope separately,
-and refuses snapshot admission when the mapping is missing. This is a local
-operator mapping, not a hosted cross-service identity authority.
+and refuses snapshot admission when the mapping is missing. The operator owns
+the mapping and must review all four IDs against the consumer workspace.
 
 Before creating the run reservation, Arco uses UC's table SELECT and governed
 path checks, the registered table and catalog UUIDs, and the Delta
@@ -34,7 +34,7 @@ opaque `readerLeaseRef` are separate fields outside the key. Neither
 one is a credential. A claim requires its normal Flow session, current
 attempt and permit generation, and a live hold for that exact plan and
 descriptor. A pull that observes an authenticated expiry or release, or the
-definite absence of the selected pin on the local store, uses Flow cancellation
+definite absence of the selected pin on the approved store, uses Flow cancellation
 and settles the claim's permit. The same request ID then replays the selected
 `expired` disposition without credentials. This also applies at first pickup
 or retry. A lost response can still replay the original claim while both
@@ -71,9 +71,9 @@ This is cooperative endpoint fencing. An owner release can race the interval
 between Flow's hold observation and its commit; the absolute TTL still fences
 that commit. The next callback that verifies the hold observes the release.
 Flow cannot stop a worker process or revoke direct provider access. Neither
-the lifecycle envelope nor the callback token grants such access. A hosted
-data path would need independent attempt-bound read authorization and
-release/reclamation coordination.
+the lifecycle envelope nor the callback token grants such access. The buffered endpoint checks the selected hold and active attempt around each
+read. Any future direct provider delivery or physical reclaim path requires its
+own authorization and coordination contract.
 
 A keyed replay returns its original accepted plan before resolving a new
 snapshot and never touches retention metadata. Concurrent first submissions
@@ -82,8 +82,9 @@ the winner is accepted. A definitive loser releases its own hold. If reservation
 or release is uncertain, the unused hold still expires within five minutes and
 counts against the same persisted admission budget.
 
-There is no snapshot read, renewal or release endpoint for workers. Existing
-UC reads require independent current authorization. The hold records
+Workers use the existing attempt-bound buffered read endpoint. Only the Arco
+owner can release a hold internally, and holds have a fixed deadline. UC reads
+require independent current authorization. The hold records
 protection for a snapshot authorized at admission. It does not carry the
 submitter's SELECT right forward or grant one to the worker. Flow callback
 credentials authorize only the existing attempt's lifecycle callbacks.
@@ -120,22 +121,98 @@ credentials authorize only the existing attempt's lifecycle callbacks.
   the metadata inventory, pin/epoch operations, and source reads. The hold
   check uses the same workspace budget and the existing Flow invocation
   deadline. The selected-pin target and epoch kind are new enum values, so
-  the local profile does not hand its storage to older collectors.
+  every GC or repair process for the workspace must understand both values.
 
-## Unsupported profiles
+## Co-located Cloudflare R2 pilot
 
-Only co-located managed Delta on the process-local `MemoryBackend` is
-admitted. It is exercised with an authenticated local API and synthetic
-catalog data. Separately allocated analytical storage is refused even when the
-registered table is managed. UC's managed placement resolver can open another
-backend, but the workspace GC selector enumerates only the workspace storage
-root. That selector cannot bind a different store's deletion authority.
-UC table drop currently removes catalog metadata, and its physical pointer
-delete is Iceberg-only. Delta commit cleanup removes staging payloads, not
-the finalized table log or Parquet files.
+The hosted profile defaults off. The existing process-local `MemoryBackend`
+profile still uses its local configuration. Before opting in, obtain explicit
+owner approval for **one fresh synthetic Arco tenant/workspace**, the exact
+four-field consumer mapping, and a **dedicated private R2 bucket** in the named
+account. Use a dedicated worker-pull deployment with authenticated ingress and
+the existing UC table-read gate and table SELECT and path grants.
 
-Production provider lifecycle rules, external vacuum, hosted read-grant
-authorization, a hosted owner-attested workspace mapping, and coordinated
-protection of analytical storage are blocked
-pending their owner contracts. Nothing here provisions or publishes data to
-a provider. The intended hosted worker remains Axon on Cloudflare.
+- Set `ARCO_STORAGE_BUCKET=s3://<approved-bucket>` and
+  `AWS_ENDPOINT=https://<approved-account-id>.r2.cloudflarestorage.com`.
+  Use the existing path-style, signed R2 S3 adapter with `AWS_REGION=auto` and
+  bucket-scoped Arco credentials. Keep the same endpoint, bucket and scope
+  for the API and every collector or repair process. The physical root is
+  `s3://<bucket>/tenant=<tenant>/workspace=<workspace>/`. Leave
+  `ARCO_MANAGED_DELTA_ROOT` and pilot `storagePrefix` unset.
+- The bucket owner must record the exact account, bucket, workspace, mapping,
+  and write/delete principal inventory in the approval evidence. Confirm that
+  public access is disabled and that outside principals, including Workers,
+  credentials, and operators, cannot independently delete or replace held
+  objects. Exclude applicable completed-object lifecycle expiration,
+  independent Delta vacuum, and checkpoint-driven log cleanup. Keep those
+  controls in effect for the lifetime of the pilot and every extant hold.
+- Run only matching Arco builds for every GC and repair writer that can reach
+  the root. They must recognize the managed Delta pin target and epoch kind,
+  and use the existing workspace retention lock and epoch. Before live use,
+  the operator must verify the exact build and provider configuration can
+  perform conditional PUT, stable reads and bounded ordered listing on the
+  assigned bucket. The owner must also be able to freeze writers and verify
+  terminal provider mutations before using stale epoch recovery.
+
+Add `snapshotRetentionR2` to the existing worker-pull pilot JSON. The
+`tenant`, `workspace` and complete `snapshotWorkspace` inside this object must
+match their existing top-level counterparts exactly.
+
+```json
+{
+  "snapshotRetentionR2": {
+    "accountId": "0123456789abcdef0123456789abcdef",
+    "bucket": "example-private-synthetic-bucket",
+    "tenant": "synthetic-tenant",
+    "workspace": "synthetic-workspace",
+    "snapshotWorkspace": {
+      "organization_id": "synthetic-org",
+      "application_id": "synthetic-app",
+      "environment_id": "pilot",
+      "workspace_id": "synthetic-consumer-workspace"
+    },
+    "deletionBoundaryAttestation": {
+      "privateIsolatedBucket": true,
+      "evidenceRef": "operator-evidence-id"
+    }
+  }
+}
+```
+
+`privateIsolatedBucket: true` affirms the owner controls above, including
+exclusion of external deletion, completed-object expiry, vacuum and log
+cleanup. `evidenceRef` is a non-secret reference to the owner's evidence.
+At startup Arco requires both fields and compares the actual S3 adapter's
+account endpoint and bucket with the approved identity. Remote policy and
+principal verification are operator responsibilities. A mismatched profile
+prevents startup. Omitting the profile disables hosted hold admission and
+verification. Preserve the configuration and the underlying records until
+draining or expiry is complete.
+
+Flow owns the attempt lifecycle. Arco remains the authority for the hold,
+table authorization and disclosed data. The pilot requires neither new
+SnapshotCell permissions nor Axon storage credentials. Separately allocated
+analytical storage and physical Delta reclamation remain outside this
+profile. UC table drop removes catalog metadata, and Delta commit cleanup
+removes only staged payloads. Live R2 qualification requires the approved
+bucket, evidence, and matching deployment identified above.
+
+### Loopback verification
+
+Build the focused integration test and pass the executable path printed by
+Cargo to the loopback runner. The runner requires MinIO, AWS CLI, OpenSSL,
+and Python 3.
+
+```sh
+cargo shared test --locked -p arco-api --test unity_catalog_table_read_production --no-run
+python3 crates/arco-api/tests/hosted_delta_reader_retention_minio.py <test-executable>
+```
+
+The runner starts a private local MinIO process and a loopback-only TLS
+tunnel for a synthetic R2 hostname. It uses local fixture credentials and
+the production S3 adapter. The test finalizes S1 and S2, rebuilds the API
+router and S3 client in the same test process against the same MinIO
+process, and reopens the exact S1 hold. It exercises GC pin recognition and
+the existing buffered endpoint. This is an emulator and fresh-service-state
+check. A real provider and a separate Arco process restart require their own
+qualification.

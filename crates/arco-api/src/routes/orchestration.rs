@@ -4720,8 +4720,13 @@ pub(crate) async fn trigger_run(
             | ReservationResult::FingerprintMismatch { existing, .. } = &result
             && existing.plan_id != plan_id
         {
-            crate::worker_pull_pilot::snapshot::release_unselected(&storage, &plan_id, binding)
-                .await;
+            let retention = state
+                .worker_pull_pilot()
+                .and_then(|pilot| pilot.snapshot_retention_r2.as_deref());
+            crate::worker_pull_pilot::snapshot::release_unselected(
+                &storage, &plan_id, binding, retention,
+            )
+            .await;
         }
         match result {
             ReservationResult::Reserved => {}

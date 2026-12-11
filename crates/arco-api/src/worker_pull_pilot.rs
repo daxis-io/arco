@@ -6,6 +6,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
+use arco_catalog::managed_delta_snapshot::{R2DeletionBoundaryAttestation, R2ReaderHoldProfile};
 use arco_core::managed_delta_snapshot::SnapshotWorkspaceScope;
 use arco_core::storage::{ClassifiedBytes, ListPage, ObjectMeta, StorageBackend};
 use arco_core::{Error, Result, ScopedStorage, WritePrecondition, WriteResult};
@@ -34,6 +35,18 @@ struct PilotFile {
     host: WorkerPullConfig,
     native_delta_table_id: Option<Uuid>,
     snapshot_workspace: Option<SnapshotWorkspaceScope>,
+    snapshot_retention_r2: Option<SnapshotRetentionR2>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct SnapshotRetentionR2 {
+    account_id: String,
+    bucket: String,
+    tenant: String,
+    workspace: String,
+    snapshot_workspace: SnapshotWorkspaceScope,
+    deletion_boundary_attestation: R2DeletionBoundaryAttestation,
 }
 
 pub struct WorkerPullPilot {
@@ -42,12 +55,14 @@ pub struct WorkerPullPilot {
     pub(crate) host: WorkerPull,
     pub(crate) native_delta_table_id: Option<Uuid>,
     pub(crate) snapshot_workspace: Option<SnapshotWorkspaceScope>,
+    pub(crate) snapshot_retention_r2: Option<Arc<R2ReaderHoldProfile>>,
 }
 
 impl WorkerPullPilot {
     pub(crate) fn load(
         path: &Path,
         backend: Arc<dyn StorageBackend>,
+        config: &Config,
     ) -> Result<(Arc<dyn StorageBackend>, Self)> {
         let invalid = || Error::InvalidInput("invalid worker-pull pilot configuration".into());
         let mut bytes = Vec::new();
@@ -66,6 +81,7 @@ impl WorkerPullPilot {
             host,
             native_delta_table_id,
             snapshot_workspace,
+            snapshot_retention_r2,
         } = serde_json::from_slice(&bytes).map_err(|_| invalid())?;
         let callback: axum::http::Uri = host
             .callback_base_url
@@ -84,14 +100,25 @@ impl WorkerPullPilot {
         {
             return Err(invalid());
         }
+        if snapshot_retention_r2.is_some() && storage_prefix.is_some() {
+            return Err(invalid_snapshot_retention());
+        }
         let backend: Arc<dyn StorageBackend> = match storage_prefix {
             Some(prefix) => Arc::new(PrefixedStorage::new(backend, &prefix)?),
             None => backend,
         };
         let storage = ScopedStorage::new(Arc::clone(&backend), &tenant, &workspace)?;
+        let snapshot_retention_r2 = snapshot_retention_r2
+            .map(|profile| profile.approve(config, &storage, snapshot_workspace.as_ref()))
+            .transpose()?
+            .map(Arc::new);
         let mut host = WorkerPull::new(storage, host).map_err(|_| invalid())?;
         if let Some(scope) = &snapshot_workspace {
-            host = host.with_snapshot_hold_check(scope.clone(), snapshot::check_hold);
+            let profile = snapshot_retention_r2.clone();
+            host =
+                host.with_snapshot_hold_check(scope.clone(), move |storage, plan, input, now| {
+                    snapshot::check_hold(storage, plan, input, now, profile.clone())
+                });
         }
         if let Some(table_id) = native_delta_table_id {
             host = host.with_native_delta_table(table_id.to_string());
@@ -104,12 +131,63 @@ impl WorkerPullPilot {
                 host,
                 native_delta_table_id,
                 snapshot_workspace,
+                snapshot_retention_r2,
             },
         ))
     }
 
     pub(crate) fn matches(&self, tenant: &str, workspace: &str) -> bool {
         self.tenant == tenant && self.workspace == workspace
+    }
+}
+
+fn invalid_snapshot_retention() -> Error {
+    Error::InvalidInput("invalid R2 snapshot reader retention profile".into())
+}
+
+impl SnapshotRetentionR2 {
+    fn approve(
+        self,
+        config: &Config,
+        storage: &ScopedStorage,
+        mapping: Option<&SnapshotWorkspaceScope>,
+    ) -> Result<R2ReaderHoldProfile> {
+        let root = format!("s3://{}", self.bucket);
+        let endpoint = format!("https://{}.r2.cloudflarestorage.com", self.account_id);
+        if self.account_id.len() != 32
+            || !self
+                .account_id
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            || !(3..=63).contains(&self.bucket.len())
+            || self.bucket.starts_with('-')
+            || self.bucket.ends_with('-')
+            || !self
+                .bucket
+                .bytes()
+                .all(|b| b.is_ascii_digit() || b.is_ascii_lowercase() || b == b'-')
+            || config.storage.bucket.as_deref() != Some(root.as_str())
+            || config.storage.managed_delta_root.is_some()
+            || self.tenant != storage.tenant_id()
+            || storage.scope().workspace_id() != Some(self.workspace.as_str())
+            || mapping != Some(&self.snapshot_workspace)
+            || !arco_storage::matches_r2_authority(
+                storage.backend().as_ref(),
+                &endpoint,
+                &self.bucket,
+            )
+        {
+            return Err(invalid_snapshot_retention());
+        }
+        R2ReaderHoldProfile::from_operator_attestation(
+            storage.backend().clone(),
+            &endpoint,
+            &self.bucket,
+            &self.tenant,
+            &self.workspace,
+            &self.deletion_boundary_attestation,
+        )
+        .map_err(|_| invalid_snapshot_retention())
     }
 }
 
@@ -389,10 +467,14 @@ mod tests {
             .unwrap(),
         )
         .unwrap();
-        let error = WorkerPullPilot::load(config.path(), Arc::new(MemoryBackend::new()))
-            .err()
-            .unwrap()
-            .to_string();
+        let error = WorkerPullPilot::load(
+            config.path(),
+            Arc::new(MemoryBackend::new()),
+            &Config::default(),
+        )
+        .err()
+        .unwrap()
+        .to_string();
         assert!(error.contains("invalid worker-pull pilot configuration"));
         assert!(
             !error.contains(sentinel),

@@ -67,8 +67,8 @@ use super::fold::{
 use super::manifest::{
     BASE_SNAPSHOT_DELETE_CHANNEL_VERSION, BaseSnapshot, DeltaDeletions, EventRange, L0Delta,
     LedgerRebuildManifest, MANIFEST_SCHEMA_VERSION_DELETE_CHANNEL, OrchestrationManifest,
-    OrchestrationManifestPointer, OrchestrationPublicationWitness, RowCounts, TableArtifact,
-    TablePaths, Watermarks, next_manifest_id,
+    OrchestrationManifestPointer, OrchestrationPublicationWitness, PublicationOrigin,
+    PublicationReplay, RowCounts, TableArtifact, TablePaths, Watermarks, next_manifest_id,
 };
 use super::parquet_util::{
     read_partition_status, write_backfill_chunks, write_backfills, write_catalog_run_index,
@@ -77,6 +77,15 @@ use super::parquet_util::{
     write_schedule_state, write_schedule_ticks, write_sensor_evals, write_sensor_state,
     write_tasks, write_timers,
 };
+
+mod replay;
+
+#[derive(Clone, Copy)]
+enum PublicationMode<'a> {
+    Live(&'a BTreeSet<String>),
+    Salvage,
+    Replay(&'a OrchestrationManifest),
+}
 
 const SENSOR_EVAL_RETENTION_DAYS: i64 = 30;
 const IDEMPOTENCY_KEY_RETENTION_DAYS: i64 = 30;
@@ -342,6 +351,7 @@ impl From<arco_core::error::Error> for PublishManifestError {
 pub struct MicroCompactor {
     storage: ScopedStorage,
     tenant_secret: Redacted<Vec<u8>>,
+    historical_replay_keys: BTreeMap<String, Redacted<Vec<u8>>>,
     durability_mode: DurabilityMode,
     retention_limits: RetentionLimits,
     tombstone_mode: DeltaTombstoneMode,
@@ -371,15 +381,7 @@ impl MicroCompactor {
     /// Creates a new micro-compactor.
     #[must_use]
     pub fn new(storage: ScopedStorage) -> Self {
-        Self {
-            storage,
-            tenant_secret: Redacted::default(),
-            durability_mode: DurabilityMode::Visible,
-            retention_limits: RetentionLimits::from_env_or_default(),
-            tombstone_mode: DeltaTombstoneMode::from_env(),
-            lease_expiry_fold_supported: std::env::var("ARCO_FLOW_LEASE_EXPIRY_FOLD_READY")
-                .is_ok_and(|value| value.eq_ignore_ascii_case("true")),
-        }
+        Self::with_tenant_secret(storage, Vec::new())
     }
 
     /// Creates a new micro-compactor with a tenant HMAC secret.
@@ -388,11 +390,36 @@ impl MicroCompactor {
         Self {
             storage,
             tenant_secret: tenant_secret.into(),
+            historical_replay_keys: BTreeMap::new(),
             durability_mode: DurabilityMode::Visible,
             retention_limits: RetentionLimits::from_env_or_default(),
             tombstone_mode: DeltaTombstoneMode::from_env(),
             lease_expiry_fold_supported: std::env::var("ARCO_FLOW_LEASE_EXPIRY_FOLD_READY")
                 .is_ok_and(|value| value.eq_ignore_ascii_case("true")),
+        }
+    }
+
+    fn publication_replay(
+        &self,
+        mode: PublicationMode<'_>,
+        from_genesis: bool,
+        merged_to_base: bool,
+    ) -> PublicationReplay {
+        PublicationReplay {
+            tenant_id: self.storage.tenant_id().into(),
+            workspace_id: self.storage.workspace_id().into(),
+            format_version: 1,
+            fold_version: 1,
+            origin: Some(match mode {
+                PublicationMode::Salvage => PublicationOrigin::LedgerSalvage,
+                PublicationMode::Live(_) | PublicationMode::Replay(_) => PublicationOrigin::Live,
+            }),
+            from_genesis,
+            emit_tombstones: self.tombstone_mode.emits(),
+            terminal_run_days: self.retention_limits.terminal_run_days,
+            tenant_key_version: sha256_prefixed(self.tenant_secret.expose()),
+            merged_to_base,
+            visible_durability: self.durability_mode == DurabilityMode::Visible,
         }
     }
 
@@ -510,8 +537,15 @@ impl MicroCompactor {
     ///
     /// Returns an error if storage reads/writes or Parquet encoding fail.
     pub async fn compact_events(&self, event_paths: Vec<String>) -> Result<CompactionResult> {
-        self.compact_events_internal(event_paths, None, None, None, None, &BTreeSet::new())
-            .await
+        self.compact_events_internal(
+            event_paths,
+            None,
+            None,
+            None,
+            None,
+            PublicationMode::Live(&BTreeSet::new()),
+        )
+        .await
     }
 
     /// Publishes a manifest that records `capabilities` as required, before any
@@ -531,8 +565,15 @@ impl MicroCompactor {
         &self,
         capabilities: &BTreeSet<String>,
     ) -> Result<CompactionResult> {
-        self.compact_events_internal(Vec::new(), None, None, None, None, capabilities)
-            .await
+        self.compact_events_internal(
+            Vec::new(),
+            None,
+            None,
+            None,
+            None,
+            PublicationMode::Live(capabilities),
+        )
+        .await
     }
 
     /// Fenced form of [`Self::require_fold_capabilities`] for callers that hold
@@ -553,12 +594,12 @@ impl MicroCompactor {
             Some(lock_path),
             None,
             None,
-            capabilities,
+            PublicationMode::Live(capabilities),
         )
         .await
     }
 
-    /// Rebuilds orchestration projection state from an explicit ledger manifest.
+    /// Salvages explicit ledger paths in global ID order, without live-state equivalence.
     ///
     /// This path is deterministic and manifest-driven:
     /// - callers provide explicit ledger event paths
@@ -568,7 +609,7 @@ impl MicroCompactor {
     /// # Errors
     ///
     /// Returns an error if rebuild manifest paths are invalid or compaction fails.
-    pub async fn rebuild_from_ledger_manifest(
+    pub async fn salvage_from_ledger_manifest(
         &self,
         rebuild_manifest: LedgerRebuildManifest,
     ) -> Result<CompactionResult> {
@@ -576,7 +617,15 @@ impl MicroCompactor {
         let event_paths = rebuild_manifest
             .event_paths_after_watermark(&manifest.watermarks)
             .map_err(|message| Error::Core(arco_core::Error::InvalidInput(message)))?;
-        self.compact_events(event_paths).await
+        self.compact_events_internal(
+            event_paths,
+            None,
+            None,
+            None,
+            None,
+            PublicationMode::Salvage,
+        )
+        .await
     }
 
     /// Rebuilds orchestration projection state from a stored rebuild manifest JSON.
@@ -584,7 +633,7 @@ impl MicroCompactor {
     /// # Errors
     ///
     /// Returns an error if the rebuild manifest cannot be read/parsed or replay fails.
-    pub async fn rebuild_from_ledger_manifest_path(
+    pub async fn salvage_from_ledger_manifest_path(
         &self,
         rebuild_manifest_path: &str,
     ) -> Result<CompactionResult> {
@@ -595,7 +644,7 @@ impl MicroCompactor {
                     "failed to parse ledger rebuild manifest at {rebuild_manifest_path}: {e}"
                 )))
             })?;
-        self.rebuild_from_ledger_manifest(rebuild_manifest).await
+        self.salvage_from_ledger_manifest(rebuild_manifest).await
     }
 
     /// Fenced rebuild path for callers that hold the orchestration compaction lock.
@@ -607,7 +656,7 @@ impl MicroCompactor {
     ///
     /// Returns an error if the rebuild manifest cannot be read or the supplied
     /// fencing token is stale.
-    pub async fn rebuild_from_ledger_manifest_path_fenced(
+    pub async fn salvage_from_ledger_manifest_path_fenced(
         &self,
         rebuild_manifest_path: &str,
         fencing_token: u64,
@@ -620,7 +669,7 @@ impl MicroCompactor {
                     "failed to parse ledger rebuild manifest at {rebuild_manifest_path}: {e}"
                 )))
             })?;
-        self.rebuild_from_ledger_manifest_fenced(rebuild_manifest, fencing_token, lock_path)
+        self.salvage_from_ledger_manifest_fenced(rebuild_manifest, fencing_token, lock_path)
             .await
     }
 
@@ -629,7 +678,7 @@ impl MicroCompactor {
     /// # Errors
     ///
     /// Returns an error if replay fails or the supplied fencing token is stale.
-    pub async fn rebuild_from_ledger_manifest_fenced(
+    pub async fn salvage_from_ledger_manifest_fenced(
         &self,
         rebuild_manifest: LedgerRebuildManifest,
         fencing_token: u64,
@@ -645,7 +694,7 @@ impl MicroCompactor {
             Some(lock_path),
             None,
             None,
-            &BTreeSet::new(),
+            PublicationMode::Salvage,
         )
         .await
     }
@@ -687,14 +736,14 @@ impl MicroCompactor {
         fencing_token: u64,
         lock_path: &str,
     ) -> Result<CompactionResult> {
-        self.compact_events_internal(
+        Box::pin(self.compact_events_internal(
             event_paths,
             Some(fencing_token),
             Some(lock_path),
             None,
             None,
-            capabilities,
-        )
+            PublicationMode::Live(capabilities),
+        ))
         .await
     }
 
@@ -717,16 +766,13 @@ impl MicroCompactor {
                 Some(orchestration_compaction_lock_path()),
                 Some(update),
                 capture_projection.then_some(&mut projection),
-                &BTreeSet::new(),
+                PublicationMode::Live(&BTreeSet::new()),
             )
             .await?;
         Ok((result, projection))
     }
 
-    #[tracing::instrument(
-        skip(self, event_paths, pull, projection, requested_capabilities),
-        fields(event_count = event_paths.len())
-    )]
+    #[tracing::instrument(skip(self, event_paths, pull, projection, mode), fields(event_count = event_paths.len()))]
     #[allow(clippy::too_many_lines)]
     async fn compact_events_internal(
         &self,
@@ -735,8 +781,14 @@ impl MicroCompactor {
         lock_path: Option<&str>,
         pull: Option<&PullUpdate<'_>>,
         projection: Option<&mut Option<(OrchestrationManifest, FoldState)>>,
-        requested_capabilities: &BTreeSet<String>,
+        mode: PublicationMode<'_>,
     ) -> Result<CompactionResult> {
+        let empty = BTreeSet::new();
+        let (replay, requested_capabilities) = match mode {
+            PublicationMode::Live(capabilities) => (None, capabilities),
+            PublicationMode::Salvage => (None, &empty),
+            PublicationMode::Replay(selected) => (Some(selected), &selected.fold_capabilities),
+        };
         if let Some(capability) = fold_capabilities::first_unsupported(requested_capabilities) {
             return Err(Error::Core(arco_core::Error::Validation {
                 message: format!(
@@ -807,6 +859,13 @@ impl MicroCompactor {
             }
             let mut visible_pointer_version = pointer_version.clone().unwrap_or_default();
             let previous_manifest = manifest.clone();
+            let from_genesis = previous_pointer.is_none()
+                && pull.is_none()
+                && self
+                    .storage
+                    .head_raw(arco_core::FlowPaths::orchestration_manifest_path())
+                    .await?
+                    .is_none();
             let has_lease_expiry =
                 super::manifest::manifest_supports(&manifest, super::manifest::LEASE_EXPIRY_V1);
             // Compactors configured as ready publish the lease-expiry marker.
@@ -819,11 +878,20 @@ impl MicroCompactor {
                 && has_lease_expiry == lease_expiry_enabled
                 && event_paths.is_empty()
                 && fencing_token.is_none()
+                && replay.is_none_or(|m| m.manifest_id == super::manifest::INITIAL_MANIFEST_ID)
                 && requested_capabilities.is_subset(&manifest.fold_capabilities)
             {
                 let mut visibility_status = CompactionVisibility::Visible;
                 let mut repair_pending = false;
                 if pointer_version.is_none() {
+                    if from_genesis {
+                        manifest.replay = Some(self.publication_replay(mode, true, false));
+                        manifest.publication_witness =
+                            Some(OrchestrationPublicationWitness { events: Vec::new() });
+                    } else {
+                        // A mutable legacy manifest has no independent genesis proof.
+                        manifest.replay = None;
+                    }
                     match self
                         .publish_manifest(
                             &manifest,
@@ -929,6 +997,15 @@ impl MicroCompactor {
 
             // Sort within this batch; selected manifest order governs batches.
             events.sort_by(|a, b| a.1.event_id.cmp(&b.1.event_id));
+
+            if events
+                .windows(2)
+                .any(|pair| matches!(pair, [a, b] if a.1.event_id == b.1.event_id))
+            {
+                return Err(Error::from(arco_core::Error::InvalidInput(
+                    "ambiguous duplicate event ID in publication".into(),
+                )));
+            }
 
             // Fold-capability barrier: never fold work whose semantics this
             // build does not implement, and record what accepted work depends on.
@@ -1060,23 +1137,28 @@ impl MicroCompactor {
                 event_count: u32::try_from(events.len()).unwrap_or(u32::MAX),
             };
 
-            let should_merge_to_base = if has_delta {
-                let mut projected_manifest = manifest.clone();
-                projected_manifest.l0_deltas.push(L0Delta {
-                    delta_id: "pending".to_string(),
-                    created_at: delta_created_at,
-                    event_range: event_range.clone(),
-                    tables: TablePaths::default(),
-                    row_counts: row_counts.clone(),
-                    deletions: None,
-                    deletion_count: deletions.total(),
-                    task_acceptance_ordered,
-                });
-                projected_manifest.l0_count += 1;
-                projected_manifest.should_compact_l0()
-            } else {
-                manifest.should_compact_l0()
-            };
+            let should_merge_to_base = replay.and_then(|m| m.replay.as_ref()).map_or_else(
+                || {
+                    if has_delta {
+                        let mut projected_manifest = manifest.clone();
+                        projected_manifest.l0_deltas.push(L0Delta {
+                            delta_id: "pending".to_string(),
+                            created_at: delta_created_at,
+                            event_range: event_range.clone(),
+                            tables: TablePaths::default(),
+                            row_counts: row_counts.clone(),
+                            deletions: None,
+                            deletion_count: deletions.total(),
+                            task_acceptance_ordered,
+                        });
+                        projected_manifest.l0_count += 1;
+                        projected_manifest.should_compact_l0()
+                    } else {
+                        manifest.should_compact_l0()
+                    }
+                },
+                |inputs| inputs.merged_to_base,
+            );
 
             let had_existing_l0 = !manifest.l0_deltas.is_empty();
             let mut delta_id = None;
@@ -1174,6 +1256,9 @@ impl MicroCompactor {
 
             let watermark_changed =
                 update_watermarks(&mut manifest, &events, &last_event, self.durability_mode);
+            if watermark_changed && let Some(selected) = replay {
+                manifest.watermarks.last_processed_at = selected.watermarks.last_processed_at;
+            }
             let feature_changed = !has_lease_expiry && lease_expiry_enabled;
             // Work that depends on a fold capability enables it on the same
             // barrier as every other capability.
@@ -1188,7 +1273,7 @@ impl MicroCompactor {
                 || pull.is_some()
                 || feature_changed
                 || requirements_changed
-                || (event_paths.is_empty() && fencing_token.is_some());
+                || (event_paths.is_empty() && (fencing_token.is_some() || replay.is_some()));
             if let Some(update) = pull {
                 manifest.promote_base_schema(super::manifest::MANIFEST_SCHEMA_VERSION_WORKER_PULL);
                 let mut authority = update.state.clone();
@@ -1197,8 +1282,11 @@ impl MicroCompactor {
                 authority.events.clone_from(&update.events);
                 manifest.worker_pull = Some(authority);
                 manifest.publication_witness = None;
+                manifest.replay = None;
                 manifest.watermarks.last_processed_file = None;
             } else if manifest_changed {
+                manifest.replay =
+                    Some(self.publication_replay(mode, from_genesis, should_merge_to_base));
                 let witnessed_events = events
                     .iter()
                     .map(|(_, event)| event.clone())
@@ -1223,7 +1311,19 @@ impl MicroCompactor {
                             Error::configuration("worker-pull compaction requires a fence")
                         })?
                 } else {
-                    next_manifest_id(&manifest.manifest_id).map_err(Error::serialization)?
+                    let mut id =
+                        next_manifest_id(&manifest.manifest_id).map_err(Error::serialization)?;
+                    if retry_attempt > 0 || event_paths.is_empty() {
+                        while self
+                            .storage
+                            .head_raw(&orchestration_manifest_snapshot_path(&id))
+                            .await?
+                            .is_some()
+                        {
+                            id = next_manifest_id(&id).map_err(Error::serialization)?;
+                        }
+                    }
+                    id
                 };
                 manifest.previous_manifest_path = previous_pointer
                     .as_ref()
@@ -3069,6 +3169,7 @@ fn record_compaction_publish_retry(
     clippy::large_futures
 )]
 mod tests {
+    mod selected_history;
     use super::super::manifest::MANIFEST_SCHEMA_VERSION_LEGACY;
     use super::*;
     use crate::orchestration::compactor::fold::{DispatchOutboxRow, TaskState, TimerRow};
@@ -4585,6 +4686,8 @@ mod tests {
             .get("backfill:bf-01:0")
             .expect("backfill run_key_index");
         assert_eq!(bf_index.run_id.as_str(), bf_run_id);
+        let (exact, _) = create_test_compactor().await?;
+        selected_history::assert_restores(&reloaded, &exact).await?;
 
         Ok(())
     }
@@ -6092,7 +6195,7 @@ mod tests {
         event_paths.extend(write_events(&rebuilt_storage, vec![dispatch]).await?);
         event_paths.extend(write_events(&rebuilt_storage, vec![started]).await?);
         rebuilt
-            .rebuild_from_ledger_manifest(LedgerRebuildManifest { event_paths })
+            .salvage_from_ledger_manifest(LedgerRebuildManifest { event_paths })
             .await?;
 
         let (_, rebuilt_state) = rebuilt.load_state().await?;

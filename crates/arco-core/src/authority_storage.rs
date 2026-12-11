@@ -89,6 +89,18 @@ impl ScopedAuthorityStore {
         self.storage.get_range(path, range).await
     }
 
+    /// Reads bounded authority bytes and their matching opaque CAS metadata.
+    ///
+    /// # Errors
+    /// Returns path-validation, not-found, size-bound, or storage errors.
+    pub async fn get_bounded_with_meta(
+        &self,
+        path: &str,
+        max_bytes: usize,
+    ) -> Result<(Bytes, ObjectMeta)> {
+        self.storage.get_bounded_with_meta(path, max_bytes).await
+    }
+
     /// Reads a scoped authority range with the backend's ownership statement.
     ///
     /// # Errors

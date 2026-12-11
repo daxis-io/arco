@@ -1282,6 +1282,30 @@ impl ControlMvpStateStore {
 
     async fn load_pinned_pointer(&self) -> Result<Option<(ControlMvpPointer, String, Bytes)>> {
         let path = self.paths.current_pointer();
+        // Recovery retains its existing pre-I/O byte reservation and retry accounting.
+        if self.bounded_recovery_bytes.is_none() {
+            match self
+                .storage
+                .get_bounded_with_meta(&path, MAX_HEAD_JSON_BYTES)
+                .await
+            {
+                Ok((bytes, meta)) => {
+                    if meta.version.is_empty()
+                        || meta.size != bytes.len() as u64
+                        || bytes.len() > MAX_HEAD_JSON_BYTES
+                    {
+                        return Err(invariant_violation("invalid native HEAD metadata or size"));
+                    }
+                    let pointer = self.decode_pinned_pointer(&bytes)?;
+                    return Ok(Some((pointer, meta.version, bytes)));
+                }
+                Err(arco_core::Error::UnsupportedOperation {
+                    operation: "get_bounded_with_meta",
+                }) => {}
+                Err(arco_core::Error::NotFound(_)) => return Ok(None),
+                Err(error) => return Err(error.into()),
+            }
+        }
         for attempt in 0..3 {
             let Some(before) = self.storage.head(&path).await? else {
                 if attempt == 0 {
@@ -1322,10 +1346,7 @@ impl ControlMvpStateStore {
             if before.size != after.size || after.size != bytes.len() as u64 {
                 return Err(invariant_violation("HEAD size differs from pinned bytes"));
             }
-            validate_version_header(&bytes, self.authority_format, "control MVP HEAD")?;
-            let pointer: ControlMvpPointer =
-                decode_json_limited(&bytes, MAX_HEAD_JSON_BYTES, "control MVP mutable head")?;
-            pointer.validate_versioned(&self.scope, self.authority_format)?;
+            let pointer = self.decode_pinned_pointer(&bytes)?;
             return Ok(Some((pointer, before.version, bytes)));
         }
         if self.authority_format == CONTROL_MVP_FORMAT_VERSION {
@@ -1337,6 +1358,14 @@ impl ControlMvpStateStore {
         Err(CatalogError::AmbiguousAuthorityOutcome {
             message: "HEAD pin retry budget exhausted".into(),
         })
+    }
+
+    fn decode_pinned_pointer(&self, bytes: &[u8]) -> Result<ControlMvpPointer> {
+        validate_version_header(bytes, self.authority_format, "control MVP HEAD")?;
+        let pointer: ControlMvpPointer =
+            decode_json_limited(bytes, MAX_HEAD_JSON_BYTES, "control MVP mutable head")?;
+        pointer.validate_versioned(&self.scope, self.authority_format)?;
+        Ok(pointer)
     }
 
     async fn load_manifest_for_pointer(
@@ -6956,10 +6985,9 @@ impl ArcoStateReader for ControlMvpStateStore {
                 .filter(|value| !value.tombstone)
                 .map(|value| value.bytes));
         }
-        let Some(_pointer_meta) = self.storage.head(&self.paths.current_pointer()).await? else {
+        let Some((pointer, _, _)) = self.load_pinned_pointer().await? else {
             return Ok(None);
         };
-        let pointer = self.load_pointer().await?;
         let manifest = self.load_manifest_for_pointer(&pointer).await?;
         self.get_from_manifest(&manifest, key).await
     }
@@ -6989,11 +7017,9 @@ impl ArcoStateReader for ControlMvpStateStore {
             }
             (manifest, Some(token.clone()))
         } else {
-            let Some(_pointer_meta) = self.storage.head(&self.paths.current_pointer()).await?
-            else {
+            let Some((pointer, _, _)) = self.load_pinned_pointer().await? else {
                 return build_scan_page(&self.scope, request, None, Vec::new());
             };
-            let pointer = self.load_pointer().await?;
             let manifest = self.load_manifest_for_pointer(&pointer).await?;
             (
                 manifest,
@@ -11487,6 +11513,9 @@ mod tests {
 
     struct PauseCheckpointPutBackend {
         inner: MemoryBackend,
+        native_reply: Mutex<Option<arco_core::Result<(Bytes, ObjectMeta)>>>,
+        native_reads: AtomicUsize,
+        pointer_head_reads: AtomicUsize,
         gate: Mutex<Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>>,
         gate_path: Mutex<String>,
         delete_gate: Mutex<Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>>,
@@ -11507,6 +11536,9 @@ mod tests {
         fn new() -> Arc<Self> {
             Arc::new(Self {
                 inner: MemoryBackend::new(),
+                native_reply: Mutex::new(None),
+                native_reads: AtomicUsize::new(0),
+                pointer_head_reads: AtomicUsize::new(0),
                 gate: Mutex::new(None),
                 gate_path: Mutex::new("/checkpoints/".to_string()),
                 delete_gate: Mutex::new(None),
@@ -11537,6 +11569,167 @@ mod tests {
 
         fn arrow_gets(&self) -> usize {
             self.arrow_gets.load(Ordering::SeqCst)
+        }
+    }
+
+    async fn native_head_store() -> (
+        Arc<PauseCheckpointPutBackend>,
+        ControlMvpStateStore,
+        Bytes,
+        ObjectMeta,
+    ) {
+        let backend = PauseCheckpointPutBackend::new();
+        let storage = ScopedStorage::new(backend.clone(), "tenant", "workspace").unwrap();
+        let store =
+            ControlMvpStateStore::new(storage, StateScope::new("tenant", "workspace", "catalog"))
+                .unwrap();
+        let mut txn = store
+            .begin_control_txn(TxnOptions::default())
+            .await
+            .unwrap();
+        txn.put(b"key", Bytes::from_static(b"value")).await.unwrap();
+        txn.commit().await.unwrap();
+        let path = format!(
+            "{}/{}",
+            store.storage.scope().prefix(),
+            store.paths.current_pointer()
+        );
+        let bytes = backend.inner.get(&path).await.unwrap();
+        let meta = backend.inner.head(&path).await.unwrap().unwrap();
+        backend.native_reads.store(0, Ordering::SeqCst);
+        backend.pointer_head_reads.store(0, Ordering::SeqCst);
+        backend.evidence_gets.store(0, Ordering::SeqCst);
+        (backend, store, bytes, meta)
+    }
+
+    #[tokio::test]
+    async fn native_head_pin_uses_one_read_and_preserves_cas_version() {
+        let (backend, store, bytes, meta) = native_head_store().await;
+        *backend.native_reply.lock().unwrap() = Some(Ok((bytes.clone(), meta.clone())));
+        let (pointer, version, pinned) = store.load_pinned_pointer().await.unwrap().unwrap();
+        assert_eq!(pointer.logical_sequence, 1);
+        assert_eq!(pinned, bytes);
+        assert_eq!(version, meta.version);
+        assert_eq!(backend.native_reads.load(Ordering::SeqCst), 1);
+        assert_eq!(backend.pointer_head_reads.load(Ordering::SeqCst), 0);
+        assert_eq!(backend.evidence_gets.load(Ordering::SeqCst), 0);
+
+        let mut txn = store
+            .begin_control_txn(TxnOptions::default())
+            .await
+            .unwrap();
+        txn.put(b"other", Bytes::from_static(b"next"))
+            .await
+            .unwrap();
+        txn.commit().await.unwrap();
+        assert!(matches!(
+            store
+                .storage
+                .put(
+                    &store.paths.current_pointer(),
+                    pinned,
+                    AuthorityWritePrecondition::MatchesVersion(version)
+                )
+                .await
+                .unwrap(),
+            WriteResult::PreconditionFailed { .. }
+        ));
+    }
+
+    #[tokio::test]
+    async fn native_head_point_reads_and_scans_skip_redundant_head_probes() {
+        for scan in [false, true] {
+            let (backend, store, bytes, meta) = native_head_store().await;
+            *backend.native_reply.lock().unwrap() = Some(Ok((bytes, meta)));
+            if scan {
+                let page = store.scan(ScanRequest::new(b"key")).await.unwrap();
+                assert_eq!(page.entries().len(), 1);
+                assert_eq!(
+                    page.entries()[0].value().bytes(),
+                    &Bytes::from_static(b"value")
+                );
+            } else {
+                assert_eq!(
+                    store.get(b"key").await.unwrap(),
+                    Some(Bytes::from_static(b"value"))
+                );
+            }
+            assert_eq!(backend.native_reads.load(Ordering::SeqCst), 1);
+            assert_eq!(backend.pointer_head_reads.load(Ordering::SeqCst), 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn native_head_pin_rejects_invalid_bytes_and_metadata_without_fallback() {
+        for fault in 0..4 {
+            let (backend, store, mut bytes, mut meta) = native_head_store().await;
+            match fault {
+                0 => meta.version.clear(),
+                1 => meta.size += 1,
+                2 => {
+                    bytes = Bytes::from(vec![b' '; MAX_HEAD_JSON_BYTES + 1]);
+                    meta.size = bytes.len() as u64;
+                }
+                _ => {
+                    let mut pointer: ControlMvpPointer = serde_json::from_slice(&bytes).unwrap();
+                    pointer.format_version = 7;
+                    bytes = serde_json::to_vec(&pointer).unwrap().into();
+                    meta.size = bytes.len() as u64;
+                }
+            }
+            *backend.native_reply.lock().unwrap() = Some(Ok((bytes, meta)));
+            assert!(store.load_pinned_pointer().await.is_err());
+            assert_eq!(backend.native_reads.load(Ordering::SeqCst), 1);
+            assert_eq!(backend.pointer_head_reads.load(Ordering::SeqCst), 0);
+            assert_eq!(backend.evidence_gets.load(Ordering::SeqCst), 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn native_head_pin_only_falls_back_for_an_unsupported_operation() {
+        let (backend, store, _, _) = native_head_store().await;
+        assert!(store.load_pinned_pointer().await.unwrap().is_some());
+        assert_eq!(backend.native_reads.load(Ordering::SeqCst), 1);
+        assert_eq!(backend.pointer_head_reads.load(Ordering::SeqCst), 2);
+        assert_eq!(backend.evidence_gets.load(Ordering::SeqCst), 1);
+        for error in [
+            arco_core::Error::storage("injected native failure"),
+            arco_core::Error::UnsupportedOperation {
+                operation: "different_operation",
+            },
+        ] {
+            *backend.native_reply.lock().unwrap() = Some(Err(error));
+            assert!(store.load_pinned_pointer().await.is_err());
+            assert_eq!(backend.pointer_head_reads.load(Ordering::SeqCst), 2);
+            assert_eq!(backend.evidence_gets.load(Ordering::SeqCst), 1);
+        }
+        *backend.native_reply.lock().unwrap() =
+            Some(Err(arco_core::Error::NotFound("head".into())));
+        assert!(store.load_pinned_pointer().await.unwrap().is_none());
+        assert_eq!(backend.pointer_head_reads.load(Ordering::SeqCst), 2);
+        assert_eq!(backend.evidence_gets.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn native_head_pin_keeps_bounded_recovery_reservations() {
+        for budget in [0, MAX_HEAD_JSON_BYTES + 1] {
+            let (backend, mut store, bytes, _) = native_head_store().await;
+            let remaining = Arc::new(Mutex::new(budget));
+            store.bounded_recovery_bytes = Some(remaining.clone());
+            let result = store.load_pinned_pointer().await;
+            assert_eq!(backend.native_reads.load(Ordering::SeqCst), 0);
+            if budget == 0 {
+                assert!(matches!(
+                    result,
+                    Err(CatalogError::AmbiguousAuthorityOutcome { .. })
+                ));
+                assert_eq!(backend.evidence_gets.load(Ordering::SeqCst), 0);
+                assert_eq!(*remaining.lock().unwrap(), 0);
+            } else {
+                assert!(result.unwrap().is_some());
+                assert_eq!(backend.evidence_gets.load(Ordering::SeqCst), 1);
+                assert_eq!(*remaining.lock().unwrap(), budget - bytes.len());
+            }
         }
     }
 
@@ -11733,6 +11926,19 @@ mod tests {
 
     #[async_trait]
     impl StorageBackend for PauseCheckpointPutBackend {
+        async fn get_bounded_with_meta(
+            &self,
+            _path: &str,
+            _max_bytes: usize,
+        ) -> arco_core::Result<(Bytes, ObjectMeta)> {
+            self.native_reads.fetch_add(1, Ordering::SeqCst);
+            self.native_reply.lock().unwrap().take().unwrap_or_else(|| {
+                Err(arco_core::Error::UnsupportedOperation {
+                    operation: "get_bounded_with_meta",
+                })
+            })
+        }
+
         async fn get(&self, path: &str) -> arco_core::Result<Bytes> {
             self.evidence_gets.fetch_add(1, Ordering::SeqCst);
             if path.ends_with("/head/current.json")
@@ -11846,6 +12052,9 @@ mod tests {
         }
 
         async fn head(&self, path: &str) -> arco_core::Result<Option<ObjectMeta>> {
+            if path.ends_with("/head/current.json") {
+                self.pointer_head_reads.fetch_add(1, Ordering::SeqCst);
+            }
             self.inner.head(path).await
         }
 

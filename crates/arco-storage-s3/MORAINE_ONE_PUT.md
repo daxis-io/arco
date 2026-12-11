@@ -235,12 +235,13 @@ writer would require a separate matched experiment.
 ### Combined lost acknowledgement, successor and collection
 
 Use Python 3.11 or newer. Each run uses a new private evidence directory. The
-staging target uses a fresh sibling of the previously admitted prefix and the
-same session policy as the warm runner, with one additional Allow statement.
+versioned staging target uses a fresh sibling of the previously admitted prefix
+and the same session policy as the warm runner, with one additional Allow statement.
 Its only action is `s3:DeleteObject` on the exact object
 `<run-prefix>/tenant=moraine/workspace=inline-proof-retention-combined/control/v1/domains/catalog/indexes/qualification-orphan.idx`.
 The actor creates that object with a create-only PUT. Only the collector may
 send DELETE, and the HTTP observer checks the exact destination before dispatch.
+For both inline writers it also refuses a HEAD PUT without If-Match.
 
 ```sh
 python3 -B scripts/tests/catalog_inline_combined_s3.py --rehearse --evidence "$local_evidence"
@@ -250,11 +251,20 @@ python3 -B scripts/tests/catalog_inline_combined_s3.py --verify --evidence "$hos
 
 The inline writers check the provider format marker before rendering, as in the
 warm benchmark. The first writer exits at the HTTP response boundary after its
-one conditional HEAD PUT succeeds. A separate actor reads the applied ticket. An inline
-successor displaces it. Collection first runs at the successor HEAD's provider
-timestamp, then eight logical days later. Inventory and the original and
-current exact reads are retained alongside the read-only replay. The positive
-DELETE gate concerns the current object namespace. Historical object versions,
-physical byte reclamation, real elapsed retention and projection delivery are
-outside this experiment. Offline verification reads local receipts, hashes the
-retained executable and checks the recorded hosted sources against Git.
+one conditional HEAD PUT succeeds. A separate actor reads the applied ticket.
+An inline successor displaces it. Collection first runs at the successor HEAD's
+provider timestamp, then eight logical days later. The collector compares
+ETag, size and timestamp across LIST and HEAD. Eligible candidates require a
+non-null VersionId and matching direct HEAD observations, one after LIST and
+one immediately before DELETE. This narrows the race window without making the
+unconditioned DELETE atomic with HEAD.
+
+The verifier requires the deleted key to be absent from inventory and return
+404 to a fresh direct HEAD. The original exact read after deletion must match
+its pre-displacement row, receipt and intent. A boolean records whether the
+DELETE 204 and HEAD 404 carried the S3 delete-marker flag. The loopback fixture
+models that marker and retains the hidden payload. This qualifies current-key
+visibility, not historical-version deletion or reclamation, real elapsed
+retention or projection delivery. Verify archived runs with their recorded
+source. Offline verification reads local receipts and checks the retained
+executable and source hashes.

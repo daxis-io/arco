@@ -12,7 +12,7 @@ from datetime import datetime
 from pathlib import Path
 
 from catalog_inline_lost_ack import ack_from_cut, revision
-from catalog_inline_successor import HEAD, check_exact, request
+from catalog_inline_successor import HEAD, check_exact, intent, request
 from catalog_inline_warm_s3 import EXTRA, MARKER, load, marker_heads
 from moraine_one_put_rehearsal import rehearsal
 from moraine_one_put_staging import (
@@ -84,6 +84,7 @@ def exercise(run):
     )
     run.target.env["ARCO_FIXTURE_NOW_SECONDS"] = str(now + OFFSET)
     call("gc", "collect", want="collected")
+    call("orphan-absent", "orphan-absent", want="not-found")
     call("original", "exact", original, want="read")
     call("replay", "replay", *first, want="replayed")
     call("current", "exact", json.dumps(ticket(before["head"])), want="read")
@@ -141,13 +142,14 @@ def reconcile(evidence, mode):
         ("before", "snapshot"),
         ("young", "collect"),
         ("gc", "collect"),
+        ("orphan-absent", "orphan-absent"),
         ("original", "exact"),
         ("replay", "replay"),
         ("current", "exact"),
         ("after", "snapshot"),
     ]
     assert len(list(evidence.glob("*.jsonl"))) == len(actors)
-    records, outcomes = {}, {}
+    records, outcomes, marker_signals = {}, {}, {}
     timeline, identities = [], set()
     for label, command in actors:
         rec = load(evidence / f"{WS}-{label}.json")
@@ -188,13 +190,12 @@ def reconcile(evidence, mode):
             r["method"] for r in http
         )
         puts = [r for r in dispatch if r["dispatch"] == "PUT"]
+        deletes = [r for r in dispatch if r["dispatch"] == "DELETE"]
         n = {"seed": 5, "lost": 1, "successor": 5, "orphan": 1}.get(label, 0)
         assert len(puts) == n and all(
             r["status"] == 200 for r in http if r["method"] == "PUT"
         )
-        assert [r["object"] for r in dispatch if r["dispatch"] == "DELETE"] == (
-            [ORPHAN] if label == "gc" else []
-        )
+        assert [r["object"] for r in deletes] == ([ORPHAN] if label == "gc" else [])
         if label == "lost":
             assert rec["exit"] == 86 and puts == [
                 {"object": HEAD, "dispatch": "PUT", "if_match": True}
@@ -211,14 +212,23 @@ def reconcile(evidence, mode):
         if label == "gc":
             checks = [
                 (row["dispatch"], row["object"], response["status"])
-                for row, response in zip(rows[-9:-1:2], rows[-8:-1:2], strict=True)
+                for row, response in zip(rows[-11:-1:2], rows[-10:-1:2], strict=True)
             ]
             assert checks == [
                 ("GET", "LIST", 200),
                 ("HEAD", ORPHAN, 200),
                 ("HEAD", HEAD, 200),
+                ("HEAD", ORPHAN, 200),
                 ("DELETE", ORPHAN, 204),
             ]
+            marker_signals["delete_204"] = http[-1].get("delete_marker", False)
+        if label == "orphan-absent":
+            assert len(dispatch) == len(http) == 1
+            assert dispatch[0]["dispatch"] == http[0]["method"] == "HEAD"
+            assert dispatch[0]["object"] == ORPHAN and http[0]["status"] == 404
+            assert outcomes[label] == {"status": "not-found"}
+            orphan_head_status = http[0]["status"]
+            marker_signals["head_404"] = http[0].get("delete_marker", False)
         timeline.append(
             {
                 "actor": label,
@@ -226,8 +236,12 @@ def reconcile(evidence, mode):
                 "started": rec["started"],
                 "attempts": len(http),
                 "puts": len(puts),
+                "deletes": len(deletes),
             }
         )
+    assert all(isinstance(value, bool) for value in marker_signals.values())
+    if mode == "rehearsal":
+        assert marker_signals == {"delete_204": True, "head_404": True}
     seed, original, successor = (
         records[l]["command"][1:] for l in ("seed", "lost", "successor")
     )
@@ -294,11 +308,15 @@ def reconcile(evidence, mode):
             if p.suffix in {".json", ".jsonl"} and p.name != "summary.json"
         },
         "attempts": sum(r["attempts"] for r in timeline),
-        "lost_head_puts": 1,
-        "orphan_deletes": 1,
-        "original_matching_intents": 1,
-        "replay_puts": 0,
-        "logical_offset_seconds": OFFSET,
+        "lost_head_puts": next(r["puts"] for r in timeline if r["actor"] == "lost"),
+        "orphan_deletes": sum(r["deletes"] for r in timeline),
+        "orphan_head_after_delete": orphan_head_status,
+        "delete_marker_signals": marker_signals,
+        "original_matching_intents": sum(
+            r["id"] == intent(original[0]) for r in cut["intents"]
+        ),
+        "replay_puts": next(r["puts"] for r in timeline if r["actor"] == "replay"),
+        "logical_offset_seconds": records["gc"]["clock"] - records["young"]["clock"],
         "current_sequence": tickets[2][1],
         "inventory_before_after": [len(before["objects"]), len(after["objects"])],
     }

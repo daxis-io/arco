@@ -65,9 +65,14 @@ fn check_scope(method: &str, host: &str, path: &str, prefix: Option<&str>, if_ma
     }
 }
 
-fn observe_http(method: &str, retry: usize, status: Option<u16>) {
+fn observe_http(method: &str, retry: usize, status: Option<u16>, delete_marker: bool) {
     static HEADS: AtomicU8 = AtomicU8::new(0);
-    if emit(&json!({"method": method, "retry": retry, "status": status})).is_err() {
+    let row = if delete_marker && combined::COMMAND.get().is_some() {
+        json!({"method": method, "retry": retry, "status": status, "delete_marker": true})
+    } else {
+        json!({"method": method, "retry": retry, "status": status})
+    };
+    if emit(&row).is_err() {
         std::process::exit(1);
     }
     match env::var("MORAINE_FAULT").as_deref() {

@@ -17,7 +17,7 @@ def rehearsal(evidence, *, gc_workspace=None):
     if gc_workspace:
         from catalog_inline_retention import DiskFixture
 
-        fixture = DiskFixture(evidence / "fixture.sqlite")
+        fixture = DiskFixture(evidence / "fixture.sqlite", delete_markers=True)
     else:
         fixture = Fixture()
     root = "local/moraine-one-put-" + uuid.uuid4().hex
@@ -73,9 +73,6 @@ def rehearsal(evidence, *, gc_workspace=None):
                     status, headers, data = fixture.list_objects(actor, row, root + "/")
                 else:
                     status, headers, data = fixture.dispatch(actor, row, body)
-                    if gc_workspace and "ETag" in headers:
-                        # Versioned S3 returns an object version on reads and writes, but omits it from ListObjectsV2.
-                        headers["x-amz-version-id"] = "v-" + headers["ETag"].strip('"')
                 with fixture.lock:
                     observed[self.command, status] += 1
                 self.send_response(status)
@@ -114,6 +111,12 @@ def rehearsal(evidence, *, gc_workspace=None):
             server.shutdown()
             thread.join()
     assert not failures, failures
+    if gc_workspace:
+        [(key,)] = fixture.db.execute("SELECT key FROM markers")
+        assert fixture.get(key) is None
+        assert fixture.db.execute(
+            "SELECT body FROM objects WHERE key=?", (key,)
+        ).fetchone() == (b"disposable qualification orphan",)
     rows = [
         json.loads(line)
         for path in evidence.glob("*.jsonl")

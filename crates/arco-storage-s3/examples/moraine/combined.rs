@@ -46,9 +46,13 @@ pub fn admit(
             })
             .ok_or("catalog path")?;
         let allowed = match (method, command) {
-            ("GET" | "HEAD", _) | ("PUT", "seed" | "successor") => true,
+            ("HEAD", "orphan-absent") | ("PUT", "orphan") | ("DELETE", "collect") => {
+                object == ORPHAN
+            }
+            (_, "orphan-absent") => false,
+            ("GET" | "HEAD", _) | ("PUT", "seed") => true,
             ("PUT", "first") => object == HEAD && if_match,
-            ("PUT", "orphan") | ("DELETE", "collect") => object == ORPHAN,
+            ("PUT", "successor") => object != HEAD || if_match,
             _ => false,
         };
         if !allowed {
@@ -98,6 +102,12 @@ pub async fn run(
             }
             Ok(json!({"status":"created"}))
         }
+        ("orphan-absent", []) => {
+            if store.head_raw(ORPHAN).await?.is_some() {
+                return Err("orphan is still visible".into());
+            }
+            Ok(json!({"status":"not-found"}))
+        }
         ("snapshot", []) => {
             let page = store.list_page_meta(CATALOG, None, 64).await?;
             if page.next_start_after.is_some() {
@@ -129,5 +139,22 @@ pub async fn run(
             }
             Box::pin(inline::operation(store, workspace, operation, args, false)).await
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn successor_requires_if_match_for_head_put() -> Result<()> {
+        let root = "/test/tenant%3Dmoraine/workspace%3Dinline-proof-retention-combined/";
+        SCOPE
+            .set(("example.test".into(), root.into()))
+            .map_err(|_| "duplicate scope")?;
+        let path = format!("{root}{HEAD}");
+        assert!(admit("successor", "PUT", "example.test", &path, None, false).is_err());
+        admit("successor", "PUT", "example.test", &path, None, true)?;
+        Ok(())
     }
 }

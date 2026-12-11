@@ -104,6 +104,12 @@ jobs:
           target_dir="$(python -c "import json; print(json.load(open('receipts/metadata.json'))['target_directory'])")"
           python crates/arco-flow/tests/local_dogfood_proof.py \
             "$target_dir/debug" "$RUNNER_TEMP/arco-local-dogfood-proof"
+      - name: Exercise representative DAG emulator host controls
+        run: |
+          target_dir="$(python -c "import json; print(json.load(open('receipts/metadata.json'))['target_directory'])")"
+          python crates/arco-flow/tests/test_representative_callback_proxy.py
+          python crates/arco-flow/tests/representative_dag_emulator.py \
+            "$target_dir/debug" "$RUNNER_TEMP/arco-representative-dag" --expect-commit "$GITHUB_SHA"
       - name: Retain sanitized receipts and process logs
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -111,6 +117,7 @@ jobs:
           name: independent-profile-${{ github.run_id }}-${{ github.run_attempt }}
           path: |
             receipts/
+            ${{ runner.temp }}/arco-representative-dag/receipt.json
             ${{ runner.temp }}/arco-independent-proof/receipt.json
             ${{ runner.temp }}/arco-independent-proof/*.log
             ${{ runner.temp }}/arco-sdk-worker-proof/receipt.json

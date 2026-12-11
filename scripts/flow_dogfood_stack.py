@@ -892,8 +892,8 @@ class Stack:
             msg = f"bucket {self.config.s3_bucket} at {self.s3_url} is not usable: {error}"
             raise StackError(msg) from error
 
-    def start(self) -> None:
-        """Start every component in dependency order and wait for readiness."""
+    def start(self, *, run_driver: bool = True) -> None:
+        """Start the stack, optionally leaving controller activations to the caller."""
         missing = [name for name in BINARIES if not (self.config.bin_dir / name).is_file()]
         if missing:
             msg = f"missing binaries in {self.config.bin_dir}: {', '.join(missing)}"
@@ -997,7 +997,14 @@ class Stack:
             self._start(name, [str(bin_dir / binary)], env)
             self._wait_ready(name, self.controller_url(name) + "/health")
 
-        self._start(
+        self.start_worker()
+        if run_driver:
+            self.start_driver()
+        self._write_coordinates()
+
+    def start_worker(self) -> ManagedProcess:
+        """Start a worker against the existing stack and wait for readiness."""
+        worker = self._start(
             "worker",
             [
                 str(self.executable("arco-flow")),
@@ -1017,8 +1024,7 @@ class Stack:
             cwd=self.project_dir,
         )
         self._wait_ready("worker", f"http://127.0.0.1:{self.ports.worker}/health")
-        self.start_driver()
-        self._write_coordinates()
+        return worker
 
     def driver_argv(self, *extra: str) -> list[str]:
         """The driver command line for this stack's controllers."""

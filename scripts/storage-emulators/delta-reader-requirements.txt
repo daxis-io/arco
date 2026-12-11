@@ -2,5 +2,6 @@
 arro3-core==0.9.1
 deltalake==1.2.1
 deprecated==3.0.1
-pyarrow==22.0.0
+# Reuse the patched PyArrow pin from python/arco/uv.lock (GHSA-rgxp-2hwp-jwgg).
+pyarrow==26.0.1
 wrapt==2.5.2

@@ -40,16 +40,13 @@ pub(super) async fn load_metadata(
         }
         3 => {
             let missing_counter = !metadata.extra.contains_key("next-row-id");
-            if missing_counter {
-                let normalized = append_fields(&bytes, [("next-row-id", "0")])?;
-                serde_json::from_slice::<IcebergMetadata>(&normalized).map_err(invalid_metadata)?;
-            } else {
+            if !missing_counter {
                 serde_json::from_slice::<IcebergMetadata>(&bytes).map_err(invalid_metadata)?;
             }
 
             let unassigned = validate_v3_lineage(&metadata, missing_counter)?;
             if missing_counter || !unassigned.is_empty() {
-                let previous =
+                let (previous, previous_upstream_readable) =
                     published_v2_predecessor(storage, ctx, pointer, effective, &path, &metadata)
                         .await?
                         .ok_or_else(|| {
@@ -57,8 +54,14 @@ pub(super) async fn load_metadata(
                         })?;
                 verify_upgrade_snapshots(&unassigned, &previous.snapshots)?;
                 if missing_counter {
-                    // Only the historical upgrade-only transition establishes a zero counter.
+                    // The old writer carried v2 fields through unchanged, including
+                    // shapes Arco could serve that the upstream parser refuses.
                     verify_legacy_upgrade(&metadata, previous)?;
+                    if previous_upstream_readable {
+                        let normalized = append_fields(&bytes, [("next-row-id", "0")])?;
+                        serde_json::from_slice::<IcebergMetadata>(&normalized)
+                            .map_err(invalid_metadata)?;
+                    }
                     metadata.extra.insert("next-row-id".into(), json!(0));
                 }
             }
@@ -151,7 +154,7 @@ async fn published_v2_predecessor(
     effective: &EffectivePointer,
     path: &str,
     metadata: &TableMetadata,
-) -> IcebergResult<Option<TableMetadata>> {
+) -> IcebergResult<Option<(TableMetadata, bool)>> {
     // For a committed pending pointer, current still names the published base.
     let previous = if effective.is_pending {
         Some(pointer.current_metadata_location.as_str())
@@ -187,7 +190,7 @@ async fn published_v2_predecessor(
             });
         }
     };
-    let (previous, _) = project_metadata(&bytes)?;
+    let (previous, used_defaults) = project_metadata(&bytes)?;
     if previous.format_version != 2
         || previous.table_uuid != metadata.table_uuid
         || previous.location != metadata.location
@@ -196,8 +199,43 @@ async fn published_v2_predecessor(
     {
         return Ok(None);
     }
-    serde_json::from_slice::<IcebergMetadata>(&bytes).map_err(invalid_metadata)?;
-    Ok(Some(previous))
+    if effective.is_pending && !matches_published_base(pointer, &previous, &previous_path) {
+        return Ok(None);
+    }
+    let strict = serde_json::from_slice::<IcebergMetadata>(&bytes);
+    if used_defaults && let Err(err) = &strict {
+        return Err(invalid_metadata(err));
+    }
+    Ok(Some((previous, strict.is_ok())))
+}
+
+fn matches_published_base(
+    pointer: &IcebergTablePointer,
+    previous: &TableMetadata,
+    previous_path: &str,
+) -> bool {
+    // Finalizing a transaction does not refresh the pointer's refs. Its base
+    // hints must still be empty for an initial, snapshot-free metadata file.
+    if previous.last_sequence_number == 0
+        && previous.snapshots.is_empty()
+        && !pointer.refs.is_empty()
+    {
+        return false;
+    }
+    if pointer.last_sequence_number == previous.last_sequence_number
+        && pointer.current_snapshot_id == previous.current_snapshot_id
+    {
+        return true;
+    }
+
+    // Registration creates a pointer with empty snapshot hints even for populated imports.
+    pointer.last_sequence_number == 0
+        && pointer.current_snapshot_id.is_none()
+        && pointer.previous_metadata_location.is_none()
+        && pointer.refs.is_empty()
+        && previous_path.rsplit_once('/').is_some_and(|(_, name)| {
+            name == format!("arco-registered-{}.metadata.json", pointer.table_uuid)
+        })
 }
 
 fn verify_upgrade_snapshots(current: &[&Snapshot], previous: &[Snapshot]) -> IcebergResult<()> {

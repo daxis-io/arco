@@ -38,7 +38,8 @@ the route also accepts upstream-readable files that omit empty `snapshots`,
 `last-sequence-number` reads as zero in that projection. V2 and v3 still
 require a sequence number.
 
-V3 loads use the pinned iceberg-rust decoder and check snapshot row ranges.
+V3 loads check snapshot row ranges and use the pinned iceberg-rust decoder
+for upstream-readable shapes.
 A snapshot with no range needs an identical pre-upgrade snapshot in the
 immediate published v2 predecessor. Both the pointer and the latest
 metadata-log entry must name that predecessor in the same scoped directory.
@@ -47,7 +48,10 @@ the predecessor. The route checks predecessor identity and timestamp and
 requires both numeric range fields for snapshots that carry lineage. A
 legacy upgrade with no counter also needs the exact historical upgrade-only
 transition from the v2 metadata, with empty F7 fields compared after
-projection. The response then uses the spec's initial counter of zero.
+projection. An exact historical upgrade may carry fields from an Arco-readable v2 file
+that the upstream decoder rejects. This case uses the same Arco v2
+representation, including any missing schema or operation. The response
+uses the spec's initial counter of zero.
 [Iceberg row lineage for upgraded tables](https://iceberg.apache.org/spec/#row-lineage-for-upgraded-tables)
 
 | Frozen input | Pre-F7 REST load | Strict upstream parse of original bytes | Current REST load |

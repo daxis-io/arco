@@ -360,3 +360,51 @@ async fn distinguishes_missing_predecessor_from_storage_failure() {
             .all(|op| !matches!(op, StorageOp::Put { .. } | StorageOp::Delete { .. }))
     );
 }
+
+#[tokio::test]
+async fn pending_upgrade_uses_published_registered_v2_despite_default_base_hints() {
+    let (ctx, storage) = context_and_storage();
+    let previous = frozen("register-v2");
+    let uuid: Uuid = serde_json::from_value(previous["table-uuid"].clone()).unwrap();
+    let location = previous["location"].as_str().unwrap();
+    let previous_path = format!("{location}/metadata/arco-registered-{uuid}.metadata.json");
+    let current_path = format!("{location}/metadata/3-upgrade.metadata.json");
+    let upstream: IcebergMetadata = serde_json::from_value(previous.clone()).unwrap();
+    let converted = upstream
+        .into_builder(Some(previous_path.clone()))
+        .upgrade_format_version(iceberg::spec::FormatVersion::V3)
+        .unwrap()
+        .build()
+        .unwrap()
+        .metadata;
+    let current: Value = serde_json::to_value(&converted).unwrap();
+    let pointer = IcebergTablePointer::new(uuid, previous_path.clone());
+    assert!(previous["last-sequence-number"].as_i64().unwrap() > pointer.last_sequence_number);
+    assert!(pointer.current_snapshot_id.is_none());
+
+    let effective = EffectivePointer {
+        metadata_location: current_path.clone(),
+        snapshot_id: current["current-snapshot-id"].as_i64(),
+        last_sequence_number: current["last-sequence-number"].as_i64().unwrap(),
+        is_pending: true,
+    };
+    put(
+        &storage,
+        &ctx,
+        &previous_path,
+        Bytes::from(previous.to_string()),
+    )
+    .await;
+    put(
+        &storage,
+        &ctx,
+        &current_path,
+        Bytes::from(current.to_string()),
+    )
+    .await;
+    let metadata = load_metadata(&storage, &ctx, &pointer, &effective)
+        .await
+        .unwrap();
+    assert_eq!(metadata.snapshots.len(), 2);
+    assert_eq!(metadata.extra.get("next-row-id"), Some(&json!(0)));
+}

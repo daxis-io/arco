@@ -10,6 +10,7 @@ pub mod backend;
 pub mod keys;
 pub mod oracle;
 pub mod projection;
+pub mod writer;
 
 use std::fmt;
 

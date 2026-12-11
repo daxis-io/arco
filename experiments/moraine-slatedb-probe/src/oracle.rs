@@ -415,6 +415,91 @@ impl CatalogFixture {
         Ok(self.register_issuing(name).await?.0)
     }
 
+    /// Registers one table through a newly constructed authority handle.
+    ///
+    /// The fixture still serializes and records the commit, so this can be
+    /// compared with its warm-handle path without changing authority
+    /// semantics. Reusing `request_id` returns the original response without
+    /// advancing the head.
+    ///
+    /// # Errors
+    ///
+    /// Returns authority errors or an invariant error when the head is not the
+    /// one this fixture last published.
+    pub async fn register_fresh_handle(
+        &self,
+        name: &str,
+        request_id: &str,
+    ) -> Result<(Table, StateToken), ProbeError> {
+        let (mut guard, pre) = self.begin_write(None).await?;
+        let authority = ControlCatalogAuthority::new(self.storage.clone(), self.scope.clone())?
+            .with_projection_notifier(Arc::new(NoopNotifier));
+        let table = authority
+            .register_table_in_schema(
+                &self.catalog,
+                &self.schema,
+                RegisterTableInSchemaRequest {
+                    name: name.to_string(),
+                    description: Some(format!("probe table {name}")),
+                    location: Some(format!("memory://probe/{name}")),
+                    format: Some("delta".to_string()),
+                    table_type: Some("EXTERNAL".to_string()),
+                    properties: None,
+                    columns: Vec::new(),
+                },
+                WriteOptions::with_idempotency(request_id),
+            )
+            .await?;
+        let post = self.oracle.current_token().await?;
+        if post != pre {
+            require_single_step(&pre, &post)?;
+            self.commits_since_maintenance
+                .fetch_add(1, Ordering::SeqCst);
+        }
+        *guard = post.clone();
+        Ok((table, post))
+    }
+
+    /// Registers one table through the fixture's already-open authority handle
+    /// with an idempotency key.
+    ///
+    /// # Errors
+    ///
+    /// Returns authority errors or an invariant error when the head is not the
+    /// one this fixture last published.
+    pub async fn register_with_request_id(
+        &self,
+        name: &str,
+        request_id: &str,
+    ) -> Result<(Table, StateToken), ProbeError> {
+        let (mut guard, pre) = self.begin_write(None).await?;
+        let table = self
+            .authority
+            .register_table_in_schema(
+                &self.catalog,
+                &self.schema,
+                RegisterTableInSchemaRequest {
+                    name: name.to_string(),
+                    description: Some(format!("probe table {name}")),
+                    location: Some(format!("memory://probe/{name}")),
+                    format: Some("delta".to_string()),
+                    table_type: Some("EXTERNAL".to_string()),
+                    properties: None,
+                    columns: Vec::new(),
+                },
+                WriteOptions::with_idempotency(request_id),
+            )
+            .await?;
+        let post = self.oracle.current_token().await?;
+        if post != pre {
+            require_single_step(&pre, &post)?;
+            self.commits_since_maintenance
+                .fetch_add(1, Ordering::SeqCst);
+        }
+        *guard = post.clone();
+        Ok((table, post))
+    }
+
     /// Registers one table and issues its advance.
     ///
     /// # Errors

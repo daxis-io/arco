@@ -157,6 +157,25 @@ impl SlateBackend {
         self.db.close().await?;
         Ok(())
     }
+
+    /// Applies a batch and waits until SlateDB reports it durable in the
+    /// object store.
+    ///
+    /// # Errors
+    ///
+    /// Returns SlateDB write or durability errors.
+    pub async fn write_durable(&self, ops: Vec<KvOp>) -> Result<(), ProbeError> {
+        let mut batch = WriteBatch::new();
+        for op in ops {
+            match op {
+                KvOp::Put(key, value) => batch.put(key, value),
+                KvOp::Delete(key) => batch.delete(key),
+            }
+        }
+        let handle = self.db.write(batch).await?;
+        handle.await_durable().await?;
+        Ok(())
+    }
 }
 
 /// SlateDB snapshot.

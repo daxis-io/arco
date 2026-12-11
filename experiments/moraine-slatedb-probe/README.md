@@ -14,6 +14,54 @@ This directory is a separate, nested Cargo workspace with its own
 `Cargo.lock`. It is not a member of the root workspace, nothing depends on
 it, and root CI does not build it. It changes no product code.
 
+## Writer lifecycle comparison
+
+`tests/writer_lifecycle.rs` is a separate opt-in experiment for the remaining
+ADR question: is an on-demand fenced SlateDB writer fast enough for many mostly
+idle metastores with occasional writes?
+
+It compares two local profiles over the same number of roots and mutations:
+
+- Arco's real format-9 `ControlCatalogAuthority`, either through the existing
+  handle or through a newly constructed authority handle for every mutation;
+- a narrow synthetic SlateDB writer that stores a durable revision head,
+  request-id receipt, and table value, either reusing one fenced writer or
+  opening, durably writing, and closing for every mutation.
+
+The SlateDB side is intentionally not called an Arco adapter. Its synthetic
+revision is not an Arco `StateToken`; the test only gives both paths the
+minimum comparable lifecycle, durability, idempotency, and reopen checks.
+
+Run the semantic contract test with:
+
+```sh
+M=experiments/moraine-slatedb-probe/Cargo.toml
+cargo shared test --locked --manifest-path "$M" --test writer_lifecycle
+```
+
+Run a small release lifecycle sample with:
+
+```sh
+M=experiments/moraine-slatedb-probe/Cargo.toml
+WRITER_ROOTS=16 WRITER_MUTATIONS=4 \
+  cargo shared test --locked --release --manifest-path "$M" \
+  --test writer_lifecycle -- --ignored --nocapture --test-threads=1
+```
+
+The benchmark reports separate SlateDB open/fence, durable-acknowledgement, and
+close phases for the on-demand profile. Arco's corresponding cold measurement
+is a fresh `ControlCatalogAuthority` handle plus its real mutation; it does not
+pretend that handle construction is a writer open/fence/close equivalent. Both
+warm measurements stop after durable mutation acknowledgement. `WRITER_ROOTS`
+defaults to 16 and `WRITER_MUTATIONS` to 4; the current bounds are 1--64 roots
+and 1--16 mutations per root.
+
+This first lifecycle slice uses `object_store::memory::InMemory` and
+`arco_core::MemoryBackend`. It makes no S3 latency, request-count, pricing,
+concurrent-process, crash-campaign, or idle-compute claim. Those are required
+before this result can inform the ADR-043 throughput and maintenance gate; the
+in-memory probe cannot reopen that accepted decision by itself.
+
 ## What is projected
 
 One `(state scope, schema id)` pair. The projection copies the authority's

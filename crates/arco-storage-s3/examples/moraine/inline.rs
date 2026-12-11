@@ -1,7 +1,8 @@
-//! Two-create experiment. Only the loopback example can select this HEAD encoding.
+//! Two-create experiment. Opt-in qualification actors select this HEAD encoding.
 
 // serde_json object reads return Null for absent fields; writes below target known objects.
 #![allow(clippy::indexing_slicing, reason = "string keys index JSON objects")]
+#[allow(dead_code, reason = "only the loopback actor uses rolling activation")]
 #[path = "rolling.rs"]
 pub mod rolling;
 
@@ -358,9 +359,65 @@ async fn replay(
         return Ok(json!({"status": "unresolved", "boundary": "receipt-absent"}));
     };
     Ok(json!({
-        "status": "replayed", "value": super::catalog_value(&catalog),
+        "status": "replayed", "value": super::keyed::catalog_value(&catalog),
         "receipt": serde_json::from_slice::<Value>(&receipt)?
     }))
+}
+
+// Shared source is also compiled by the loopback-only example.
+#[cfg(feature = "moraine-staging")]
+#[allow(dead_code, reason = "only the staging actor opens both warm cuts")]
+pub async fn verify_pair(store: &ScopedStorage, workspace: &str, arm: &str) -> Result<Value> {
+    if !matches!(arm, "stock" | "inline" | "canonical") {
+        return Err("invalid verification arm".into());
+    }
+    let stock = arm == "stock";
+    let (value, meta) = pin_image(store).await?;
+    let head = if stock {
+        Head {
+            format_version: VERSION,
+            pointer: value,
+            inline: BTreeMap::new(),
+        }
+    } else {
+        serde_json::from_value(value)?
+    };
+    let format = head.format_version;
+    let debt = head.inline.len();
+    if sequence(&head.pointer)? != 3
+        || format != if stock { VERSION } else { retention::VERSION }
+        || debt != if arm == "inline" { 4 } else { 0 }
+    {
+        return Err("unexpected final layout".into());
+    }
+    let deferred: Vec<_> = head.inline.keys().cloned().collect();
+    for path in &deferred {
+        if store.head_raw(path).await?.is_some() {
+            return Err("selected slot already canonical".into());
+        }
+    }
+    let latest = head.pointer.clone();
+    let cut = open_cut(store, workspace, head).await?;
+    let parent = parent_pointer(&latest, &cut.manifest)?;
+    if !stock && !retention::protected(&meta, retention::now()?)? {
+        return Err("displaced token expired".into());
+    }
+    let prior = open_cut(
+        store,
+        workspace,
+        Head {
+            format_version: format,
+            pointer: parent.clone(),
+            inline: BTreeMap::new(),
+        },
+    )
+    .await?;
+    let seed = parent_pointer(&parent, &prior.manifest)?;
+    let scope = StateScope::new(TENANT, workspace, "catalog");
+    Ok(json!({"status":"verified","deferred":deferred,
+        "revisions":[revision(&seed),revision(&parent),revision(&latest)],
+        "first":exact(prior.memory, scope.clone()).await?,
+        "second":exact(cut.memory, scope).await?}))
 }
 
 pub async fn operation(
@@ -368,6 +425,7 @@ pub async fn operation(
     workspace: &str,
     command: &str,
     args: &[String],
+    report_deferred: bool,
 ) -> Result<Value> {
     if !workspace.starts_with("inline-proof-") {
         return Err("dedicated inline-proof workspace required".into());
@@ -446,7 +504,12 @@ pub async fn operation(
     let condition = WritePrecondition::MatchesVersion(meta.version);
     match store.put_raw(HEAD, bytes.into(), condition).await {
         Ok(WriteResult::Success { .. }) => {
-            Ok(json!({"status":"returned", "value":value, "revision":revision(&head.pointer)}))
+            let mut ack =
+                json!({"status":"returned", "value":value, "revision":revision(&head.pointer)});
+            if report_deferred {
+                ack["deferred"] = json!(head.inline.keys().collect::<Vec<_>>());
+            }
+            Ok(ack)
         }
         Ok(WriteResult::PreconditionFailed { .. }) => Err("HEAD CAS lost".into()),
         Err(error) => Ok(json!({

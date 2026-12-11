@@ -3,7 +3,7 @@
 use super::super::head::Protocol;
 use super::super::{MetastoreLedgerSlotState, slots::ledger_reservation_unresolved};
 use arco_core::BoundScope;
-use arco_core::audit::{DecisionAuditOutcome, DecisionAuditRecord, DecisionAuditScope};
+use arco_core::audit::{DecisionAuditRecord, DecisionAuditScope};
 use bytes::Bytes;
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
@@ -239,6 +239,12 @@ impl MetastoreLedger {
                 "recover-orphaned-slot",
             )
             .await?;
+        let transition_audited = self.audit_was_completed(&transition).await?;
+        if (transition_audited && stored.record.checkpoint != Step::ALL.len())
+            || (stored.record.committed && !transition_audited)
+        {
+            return Err(CatalogError::AuditUnavailable);
+        }
         let filler: MetastoreEvent = decode(stored.record.filler.as_bytes())?;
         self.validate_event_scope(&filler)?;
         self.validate_recovery_marker(&stored.record, &filler)?;
@@ -253,61 +259,103 @@ impl MetastoreLedger {
             bind: false,
         };
 
-        for (index, step) in Step::ALL.into_iter().enumerate() {
-            self.require_same_activation(&activation).await?;
-            self.require_same_recovery_evidence(&stored.record, &run)
-                .await?;
-            self.require_recovery_floor(stored.record.floor.as_ref())
-                .await?;
-            let checkpointed = stored.record.checkpoint > index;
-            let attempt = self
-                .recovery_step_attempt(&mut stored, index, step, checkpointed)
-                .await?;
-            if checkpointed {
-                if self.audit_sink().attempt_outcome(&attempt).await?
-                    != Some(DecisionAuditOutcome::Committed)
-                {
-                    return Err(CatalogError::AuditUnavailable);
-                }
-                match step {
-                    Step::Marker => self.verify_recovery_marker(&stored.record.marker).await?,
-                    Step::Filler => self.verify_filler(&filler, &stored.record.filler).await?,
-                    Step::Bootstrap => {
-                        self.verify_recovery_bootstrap(&stored.record, &run).await?;
-                    }
-                    Step::Binding => self.verify_batch(stored.record.batch(), true).await?,
-                }
-                continue;
-            }
-
-            self.require_same_recovery_evidence(&stored.record, &run)
-                .await?;
-            self.apply_recovery_step(step, &mut stored, &run, &filler)
-                .await?;
-            self.complete_audit(&attempt).await?;
-            stored.record.floor = self
-                .require_recovery_floor(stored.record.floor.as_ref())
-                .await?;
-            stored.record.checkpoint = index + 1;
-            self.save_record(path, &mut stored).await?;
-        }
+        self.resume_recovery_steps(&mut stored, &run, &filler)
+            .await?;
         let watermark = self
             .verify_recovery_exit(&stored.record, &run, &filler)
             .await?;
         if !stored.record.committed {
-            self.complete_audit(&transition).await?;
+            if !transition_audited {
+                self.complete_audit(&transition).await?;
+            }
             stored.record.committed = true;
             self.save_record(path, &mut stored).await?;
-        } else if self.audit_sink().attempt_outcome(&transition).await?
-            != Some(DecisionAuditOutcome::Committed)
-        {
-            return Err(CatalogError::AuditUnavailable);
         }
         Ok(OrphanRecoveryReport {
             receipt_id: stored.record.id,
             recovered_sequence: filler.sequence,
             watermark,
         })
+    }
+
+    async fn resume_recovery_steps(
+        &self,
+        stored: &mut Stored<RecoveryReceipt>,
+        run: &BootstrapRun<'_>,
+        filler: &MetastoreEvent,
+    ) -> Result<()> {
+        for (index, step) in Step::ALL.into_iter().enumerate() {
+            self.require_same_activation(run.activation).await?;
+            self.require_same_recovery_evidence(&stored.record, run)
+                .await?;
+            self.require_recovery_floor(stored.record.floor.as_ref())
+                .await?;
+            let checkpointed = stored.record.checkpoint > index;
+            let attempt = self
+                .recovery_step_attempt(stored, index, step, checkpointed)
+                .await?;
+            if self.audit_was_completed(&attempt).await? {
+                self.verify_audited_recovery_step(
+                    step,
+                    &mut stored.record,
+                    run,
+                    filler,
+                    checkpointed,
+                )
+                .await?;
+                if checkpointed {
+                    continue;
+                }
+            } else {
+                if checkpointed {
+                    return Err(CatalogError::AuditUnavailable);
+                }
+                self.require_same_recovery_evidence(&stored.record, run)
+                    .await?;
+                self.apply_recovery_step(step, stored, run, filler).await?;
+                self.complete_audit(&attempt).await?;
+            }
+            stored.record.floor = self
+                .require_recovery_floor(stored.record.floor.as_ref())
+                .await?;
+            stored.record.checkpoint = index + 1;
+            self.save_record(ORPHAN_RECOVERY_RECEIPT_PATH, stored)
+                .await?;
+        }
+        Ok(())
+    }
+
+    async fn verify_audited_recovery_step(
+        &self,
+        step: Step,
+        receipt: &mut RecoveryReceipt,
+        run: &BootstrapRun<'_>,
+        filler: &MetastoreEvent,
+        checkpointed: bool,
+    ) -> Result<()> {
+        match step {
+            Step::Marker => self.verify_recovery_marker(&receipt.marker).await,
+            Step::Filler => self.verify_filler(filler, &receipt.filler).await,
+            Step::Bootstrap => {
+                if !checkpointed && receipt.bootstrap_id.is_none() {
+                    // The outcome can land before the receipt checkpoints this fixed ID.
+                    receipt.bootstrap_id = Some(receipt.id.clone());
+                }
+                self.verify_recovery_bootstrap(receipt, run).await?;
+                if !checkpointed {
+                    load_published_storage_governance(&self.storage).await?;
+                }
+                Ok(())
+            }
+            Step::Binding => {
+                self.verify_batch(receipt.batch(), true).await?;
+                if !checkpointed {
+                    self.verify_bound_admins(run.spec).await?;
+                    load_published_storage_governance(&self.storage).await?;
+                }
+                Ok(())
+            }
+        }
     }
 
     fn check_recovery_receipt(

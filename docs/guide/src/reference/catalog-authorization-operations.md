@@ -53,8 +53,12 @@ configuration, or no longer has effective metastore `MANAGE`. Supply the
 current `--issuer` and `--principal-claim` or the file's `bootstrap.binding`.
 The command compares those values with the current deployment evidence below.
 It does not accept a different replacement issuer or claim as proof that the
-existing admin is ineligible. Recovery creates a successor receipt and does not
-re-enable the old principal.
+existing admin is ineligible. A pre-marker incumbent is unbound by design.
+An active incumbent with effective metastore `MANAGE` is eligible before
+the marker. After the marker, a binding mismatch requires a recorded
+binding and the independently owned current configuration. A missing binding
+alone does not prove loss, because the binding step may not have run.
+Recovery creates a successor receipt and does not re-enable the old principal.
 
 ## Forward-only orphan exception
 

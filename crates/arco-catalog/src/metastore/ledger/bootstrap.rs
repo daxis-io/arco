@@ -19,6 +19,7 @@ use crate::authz::decision::IdentityBinding;
 use crate::authz::formats::{FormatAccess, load_format_gate};
 use crate::authz::privileges::Privilege;
 use crate::error::{CatalogError, Result};
+use crate::identity::memberships::{GroupMembership, IdentitySnapshot};
 use crate::metastore::events::{
     GrantIdentityCut, GrantRecord, LifecycleState, MetastoreEvent, MetastoreMutation,
     PrincipalKind, PrincipalRecord, deterministic_hash,
@@ -241,6 +242,22 @@ impl Identity {
         }
     }
 
+    fn recorded_lifecycle(&self, state: &MetastoreState, id: &str) -> Option<LifecycleState> {
+        match self {
+            Self::Pilot => state
+                .principals
+                .get(id)
+                .map(|record| record.lifecycle_state),
+            Self::Tenant { current, .. } => current.principals.get(id).map(|record| {
+                if record.active {
+                    LifecycleState::Active
+                } else {
+                    LifecycleState::Disabled
+                }
+            }),
+        }
+    }
+
     fn active_at_cut(&self, id: &str) -> bool {
         match self {
             Self::Pilot => true,
@@ -361,7 +378,13 @@ impl MetastoreLedger {
                 let evidence = self
                     .require_bootstrap_scope_evidence(&activation, spec)
                     .await?;
-                self.ensure_replacement_allowed(&identity, &state, &evidence.binding, previous)?;
+                self.ensure_replacement_allowed(
+                    &identity,
+                    &state,
+                    &evidence.binding,
+                    previous,
+                    gate.is_active(),
+                )?;
                 let mode = Mode::Replace {
                     previous: old.id.clone(),
                     principal: previous.into(),
@@ -409,14 +432,80 @@ impl MetastoreLedger {
         state: &MetastoreState,
         binding: &IdentityBinding,
         previous: &str,
+        post_marker: bool,
     ) -> Result<()> {
-        if identity.active(state, previous)
-            && self.has_admin_grant(state, previous, Privilege::Manage)
-            && state.principal_bindings.get(previous) == Some(binding)
-        {
+        match identity.recorded_lifecycle(state, previous) {
+            Some(LifecycleState::Disabled | LifecycleState::Deleted) => return Ok(()),
+            Some(LifecycleState::Active) if identity.active(state, previous) => {}
+            _ => return Err(refusal("bootstrap_recorded_principal_status_unproven")),
+        }
+        if !self.has_effective_manage(identity, state, previous) {
+            return Ok(());
+        }
+        // An absent binding is normal before cutover and does not prove loss even
+        // after the marker, which can precede the binding step.
+        if !post_marker {
             return Err(refusal("bootstrap_recorded_principal_still_eligible"));
         }
-        Ok(())
+        match state.principal_bindings.get(previous) {
+            Some(recorded) if recorded == binding => {
+                Err(refusal("bootstrap_recorded_principal_still_eligible"))
+            }
+            Some(recorded)
+                if valid_label(&recorded.issuer) && valid_label(&recorded.principal_claim) =>
+            {
+                Ok(())
+            }
+            _ => Err(refusal("bootstrap_recorded_principal_binding_unproven")),
+        }
+    }
+
+    fn has_effective_manage(&self, identity: &Identity, state: &MetastoreState, id: &str) -> bool {
+        if self.has_admin_grant(state, id, Privilege::Manage)
+            || state
+                .catalog_objects
+                .get(self.metastore_id())
+                .is_some_and(|root| {
+                    root.lifecycle_state == LifecycleState::Active
+                        && root.object_type.eq_ignore_ascii_case("metastore")
+                        && root.owner == id
+                })
+        {
+            return true;
+        }
+        let Identity::Tenant { current, .. } = identity else {
+            return false;
+        };
+        let active_group = |id: &str| {
+            current
+                .principals
+                .get(id)
+                .is_some_and(|record| record.active && record.kind == PrincipalKind::Group)
+        };
+        let memberships = current
+            .principals
+            .values()
+            .filter(|record| record.active)
+            .flat_map(|record| {
+                record
+                    .group_ids
+                    .iter()
+                    .filter(|group| active_group(group))
+                    .map(|group| GroupMembership::new(&record.principal_id, group))
+            })
+            .collect();
+        let snapshot = IdentitySnapshot::new("bootstrap-recovery", memberships);
+        current
+            .principals
+            .keys()
+            .filter(|group| active_group(group))
+            .any(|group| {
+                self.has_admin_grant(state, group, Privilege::Manage)
+                    && snapshot
+                        .effective_members(group)
+                        .iter()
+                        .any(|member| member == id)
+            })
     }
 
     async fn bootstrap_tip(&self) -> Result<(String, Option<Stored<Receipt>>)> {
@@ -516,13 +605,32 @@ impl MetastoreLedger {
                 "bootstrap",
             )
             .await?;
+        let audited = self.audit_was_completed(&attempt).await?;
+        if (audited && stored.record.phase == Phase::Prepared)
+            || (!audited && stored.record.phase == Phase::Committed)
+        {
+            return Err(CatalogError::AuditUnavailable);
+        }
         if stored.record.phase == Phase::Prepared {
             self.resume_batch(path, &mut stored, &run).await?;
             stored.record.phase = Phase::EventsCommitted;
             self.save_record(path, &mut stored).await?;
         }
-        if stored.record.phase == Phase::EventsCommitted {
-            self.require_orphan_batch_authority(&run, path).await?;
+        self.finish_bootstrap(path, &mut stored, &run, &attempt, audited)
+            .await?;
+        stored.record.report()
+    }
+
+    async fn finish_bootstrap(
+        &self,
+        path: &str,
+        stored: &mut Stored<Receipt>,
+        run: &BootstrapRun<'_>,
+        attempt: &DecisionAuditRecord,
+        audited: bool,
+    ) -> Result<()> {
+        if stored.record.phase == Phase::EventsCommitted && !audited {
+            self.require_orphan_batch_authority(run, path).await?;
             self.recover_slots().await?;
         } else if self
             .inspect_head()
@@ -533,14 +641,18 @@ impl MetastoreLedger {
         {
             return Err(super::slots::ledger_reservation_unresolved());
         }
-        self.verify_bootstrap(&stored.record, bind).await?;
+        self.verify_bootstrap(&stored.record, run.bind).await?;
         if stored.record.phase == Phase::EventsCommitted {
-            self.publish_bootstrap_projection().await?;
-            self.complete_audit(&attempt).await?;
+            if audited {
+                load_published_storage_governance(&self.storage).await?;
+            } else {
+                self.publish_bootstrap_projection().await?;
+                self.complete_audit(attempt).await?;
+            }
             stored.record.phase = Phase::Committed;
-            self.save_record(path, &mut stored).await?;
+            self.save_record(path, stored).await?;
         }
-        stored.record.report()
+        Ok(())
     }
 
     fn check_receipt(
@@ -795,7 +907,13 @@ impl MetastoreLedger {
             let (state, _) = self.bootstrap_view(false).await?;
             identity.admit(&state, run.spec)?;
             if let (Mode::Replace { principal, .. }, Some(evidence)) = (run.mode, evidence) {
-                self.ensure_replacement_allowed(&identity, &state, &evidence.binding, principal)?;
+                self.ensure_replacement_allowed(
+                    &identity,
+                    &state,
+                    &evidence.binding,
+                    principal,
+                    run.bind,
+                )?;
             }
             if matches!(run.mode, Mode::Orphan { .. }) {
                 let head = self.inspect_head().await?;
@@ -1035,6 +1153,14 @@ impl MetastoreLedger {
             return Err(CatalogError::AuditUnavailable);
         }
         Ok(attempt)
+    }
+
+    async fn audit_was_completed(&self, attempt: &DecisionAuditRecord) -> Result<bool> {
+        match self.audit_sink().attempt_outcome(attempt).await {
+            Ok(None) => Ok(false),
+            Ok(Some(DecisionAuditOutcome::Committed)) => Ok(true),
+            _ => Err(CatalogError::AuditUnavailable),
+        }
     }
 
     async fn complete_audit(&self, attempt: &DecisionAuditRecord) -> Result<()> {

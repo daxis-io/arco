@@ -258,10 +258,10 @@ impl Tier1Writer {
                 .map_err(recovery_required)?;
             WritePrecondition::DoesNotExist
         } else {
-            // shortcut: total prefix loss looks new; detecting replacement needs an external storage identity.
-            if !self.storage.list("manifests/").await?.is_empty() {
+            // shortcut: loss of all known bootstrap keys looks new; replacement detection needs an external identity.
+            if self.has_bootstrap_objects().await? {
                 return Err(CatalogError::InvariantViolation {
-                    message: "catalog recovery required; manifests exist without a root or bootstrap record".into(),
+                    message: "catalog recovery required; known catalog objects exist without a root or bootstrap record".into(),
                 });
             }
             match self
@@ -390,6 +390,34 @@ impl Tier1Writer {
         self.read_json::<ExecutionsManifest>(&root.executions_manifest_path)
             .await?;
         Ok(())
+    }
+
+    async fn has_bootstrap_objects(&self) -> Result<bool> {
+        for path in CatalogPaths::LEGACY_DOMAIN_ENTRIES {
+            if self.storage.head_raw(path).await?.is_some() {
+                return Ok(true);
+            }
+        }
+        for domain in [
+            CatalogDomain::Catalog,
+            CatalogDomain::Lineage,
+            CatalogDomain::Search,
+        ] {
+            for path in [
+                CatalogPaths::domain_manifest_pointer(domain),
+                CatalogPaths::domain_manifest(domain),
+                CatalogPaths::domain_manifest_snapshot(domain, INITIAL_MANIFEST_ID),
+            ] {
+                if self.storage.head_raw(&path).await?.is_some() {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(self
+            .storage
+            .head_raw(&CatalogPaths::domain_manifest(CatalogDomain::Executions))
+            .await?
+            .is_some())
     }
 
     async fn validate_bootstrap_domain<T: serde::de::DeserializeOwned>(
@@ -3800,6 +3828,38 @@ mod tests {
         assert!(matches!(error, CatalogError::InvariantViolation { .. }));
         assert!(storage.head_raw(&pointer_path).await?.is_none());
         assert_eq!(storage.get_raw(&pointer.manifest_path).await?, published);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_initialize_rejects_unrooted_legacy_objects() -> Result<()> {
+        for path in [
+            "manifests/core.manifest.json",
+            "manifests/execution.manifest.json",
+            "manifests/governance.manifest.json",
+            "manifests/core.pointer.json",
+            "manifests/execution.pointer.json",
+            "manifests/governance.pointer.json",
+        ] {
+            let storage = ScopedStorage::new(Arc::new(MemoryBackend::new()), "acme", "production")?;
+            let retained = Bytes::from_static(b"retained legacy state");
+            storage
+                .put_raw(path, retained.clone(), WritePrecondition::DoesNotExist)
+                .await?;
+            let error = Tier1Writer::new(storage.clone())
+                .initialize()
+                .await
+                .expect_err("legacy state requires recovery");
+            assert!(matches!(error, CatalogError::InvariantViolation { .. }));
+            assert!(
+                storage
+                    .head_raw(CatalogPaths::ROOT_MANIFEST)
+                    .await?
+                    .is_none()
+            );
+            assert!(storage.head_raw(CatalogPaths::BOOTSTRAP).await?.is_none());
+            assert_eq!(storage.get_raw(path).await?, retained);
+        }
         Ok(())
     }
 

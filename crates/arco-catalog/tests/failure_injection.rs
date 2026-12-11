@@ -54,6 +54,8 @@ pub struct FailingBackend {
     fail_on_read: Arc<RwLock<HashSet<String>>>,
     /// If true, fail all operations (simulates total backend failure).
     fail_all: AtomicBool,
+    /// Simulates a role without prefix-list permission.
+    deny_list: AtomicBool,
 }
 
 impl FailingBackend {
@@ -66,6 +68,7 @@ impl FailingBackend {
             fail_precondition_on_write: Arc::new(RwLock::new(HashSet::new())),
             fail_on_read: Arc::new(RwLock::new(HashSet::new())),
             fail_all: AtomicBool::new(false),
+            deny_list: AtomicBool::new(false),
         }
     }
 
@@ -194,7 +197,7 @@ impl StorageBackend for FailingBackend {
     }
 
     async fn list(&self, prefix: &str) -> CoreResult<Vec<ObjectMeta>> {
-        if self.fail_all.load(Ordering::SeqCst) {
+        if self.fail_all.load(Ordering::SeqCst) || self.deny_list.load(Ordering::SeqCst) {
             return Err(CoreError::Storage {
                 message: format!("Injected list failure: {prefix}"),
                 source: None,
@@ -510,6 +513,41 @@ async fn tier1_catalog_projection_read_failure_preserves_visible_catalogs() {
         "the committed catalog must remain visible"
     );
     assert_eq!(catalogs[0].name, "default");
+}
+
+/// Known-key storage permissions suffice for provisioning and recovery refusal.
+#[tokio::test]
+async fn tier1_initialize_does_not_require_list_permission() {
+    let backend = Arc::new(FailingBackend::new());
+    backend.deny_list.store(true, Ordering::SeqCst);
+    let storage = ScopedStorage::new(backend, TEST_TENANT, TEST_WORKSPACE).expect("scope");
+    let writer = CatalogWriter::new(storage.clone());
+    writer.initialize().await.expect("provision without LIST");
+    writer.initialize().await.expect("open without LIST");
+    storage
+        .delete(CatalogPaths::BOOTSTRAP)
+        .await
+        .expect("simulate legacy catalog");
+    writer.initialize().await.expect("adopt without LIST");
+    storage
+        .delete(CatalogPaths::BOOTSTRAP)
+        .await
+        .expect("remove marker");
+    storage
+        .delete(CatalogPaths::ROOT_MANIFEST)
+        .await
+        .expect("remove root");
+    assert!(matches!(
+        writer.initialize().await,
+        Err(arco_catalog::CatalogError::InvariantViolation { .. })
+    ));
+    assert!(
+        storage
+            .head_raw(CatalogPaths::ROOT_MANIFEST)
+            .await
+            .expect("head")
+            .is_none()
+    );
 }
 
 /// Every interrupted scaffolding write can be resumed by a new writer.

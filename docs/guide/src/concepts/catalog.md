@@ -58,6 +58,9 @@ the tenant/workspace scope. The record starts as `"provisioning"` before creatin
 catalog manifests and changes conditionally to `"initialized"` only after all
 domain pointers and their referenced manifests can be read. A retry can finish
 interrupted provisioning without resetting existing domain state.
+While the record is still `"provisioning"`, missing scaffolding is treated as an
+interrupted write. Deletion during that phase is indistinguishable from a crash;
+the initialized-state recovery guarantee begins at the completion transition.
 
 Once initialized, a missing or invalid root, domain pointer, or referenced manifest
 causes a recovery error. Ordinary mutation requests do not recreate empty catalog
@@ -67,13 +70,17 @@ their heads. This check does not scan the Parquet data referenced by those manif
 Existing catalogs without a bootstrap record are validated before registration or
 legacy migration. A canonical pointer cannot be replaced with an older compatibility
 manifest when it is missing. Legacy catalogs must have all required domain state;
-incomplete unmarked initialization requires explicit recovery. If manifests remain
-but both the root and bootstrap record are missing, initialization also fails.
-Preserve the record in backups and restores. Do not delete it to bypass a recovery
-error, and stop older writers before upgrading: they do not enforce this record.
+incomplete unmarked initialization requires explicit recovery when known bootstrap
+objects remain. If a known domain pointer, compatibility manifest, initial manifest,
+or executions manifest remains (including the `core`, `execution`, and `governance`
+legacy aliases) but both the root and bootstrap record are missing,
+initialization also fails. These are bounded exact-key checks; initialization does
+not require prefix-list permission.
+Do not delete the record to bypass a recovery error, and stop older writers before
+upgrading: they do not enforce this record.
 
-The record shares the catalog's storage failure boundary. If all manifests,
-including the record, are lost, or the prefix is replaced with an empty store,
+The record shares the catalog's storage failure boundary. If all known bootstrap
+keys, including the record, are lost, or the prefix is replaced with an empty store,
 this mechanism cannot distinguish that loss from a new workspace. Detecting that
 case requires an independently retained expected storage identity; this
 initialization guard does not supply one.

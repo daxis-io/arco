@@ -210,7 +210,8 @@ when the API sets `ARCO_ORCH_COMPACTOR_URL` and every flow controller sets
 | `orchestration-automation-rejections` | `workspace` | `automation_rejections/{request_digest}.json` | if-absent | - | automation reserves a stable event identity for each rejected request or legacy backfill |
 | `orchestration-task-logs` | `workspace` | `logs/{run_id}/{task_key}/attempt-{attempt}.log` | if-absent | - | only the active attempt's task-token callback stores logs, create-only; log reads page through a run's logs by listing |
 | `orchestration-state-artifacts` | `workspace` | `state/orchestration/{l0/{delta_id}\|base/{snapshot_id}}/{table}.parquet, state/orchestration/manifests/{revision}.json` | if-absent | - | the flow compactor writes immutable L0, base and manifest objects create-only and lists them for on-demand checks or opt-in periodic repair checks; any controller or API without a remote compactor URL compacts in-process and writes them itself |
-| `orchestration-manifest-pointer` | `workspace` | `state/orchestration/manifest.pointer.json` | if-absent | if-match | every orchestration compaction publishes the manifest pointer, create-only the first time and by version match after that |
+| `orchestration-manifest-pointer` | `workspace` | `state/orchestration/manifest.pointer.json` | if-absent | if-match | provisioning and exact fenced restore can create a pointer; live publishers must replace an existing pointer by version match |
+| `orchestration-bootstrap-reservation` | `workspace` | `state/orchestration/bootstrap-reservation.v1` | if-absent | - | permanent create-only allocation record for operator provisioning and exact restore |
 | `orchestration-retained-cuts` | `workspace` | `state/orchestration/recovery-cuts/{sealed-cut}.json` | - | - | an operator uploads a previously exported sealed cut in an independent recovery domain; the compactor only reads it after the request pins its trusted digest |
 | `retention-mutation-epoch` | `workspace` | `retention/coordination/mutation-epoch.json` | if-absent | if-match | control-store GC, maintenance root publication and catalog repair claim the workspace retention epoch create-only, then by version match |
 | `maintenance-retention-pins` | `workspace` | `retention/pins/{pin_id}/{latest\|revisions/{revision}}.json` | if-absent | - | maintenance activation publishes a source pin create-only under the retention epoch; GC lists pins to protect their targets and deletes expired ones; catalog repair lists them to build its protection set |
@@ -298,7 +299,7 @@ empty prefix covers the whole root.
 | `orchestration-state-artifacts` | `workspace` | `state/orchestration/` | read | always |
 | `orchestration-state-artifacts` | `workspace` | `state/orchestration/` | create | `api-local-orchestration-compaction` |
 | `orchestration-manifest-pointer` | `workspace` | `state/orchestration/manifest.pointer.json` | read | always |
-| `orchestration-manifest-pointer` | `workspace` | `state/orchestration/manifest.pointer.json` | create, overwrite | `api-local-orchestration-compaction` |
+| `orchestration-manifest-pointer` | `workspace` | `state/orchestration/manifest.pointer.json` | overwrite | `api-local-orchestration-compaction` |
 | `catalog-tier1-snapshots` | `workspace` | `snapshots/` | read | always |
 | `catalog-tier1-snapshots` | `workspace` | `snapshots/` | create | `api-local-tier1-compaction` or `unity-catalog` |
 | `uc-delta-preview-records` | `workspace` | `uc/delta_preview/` | read, create, overwrite | `unity-catalog` |
@@ -375,6 +376,7 @@ empty prefix covers the whole root.
 | `orchestration-state-artifacts` | `workspace` | `state/orchestration/` | read, create, list | always |
 | `orchestration-state-artifacts` | `workspace` | `state/orchestration/` | delete | `orchestration-repair` |
 | `orchestration-manifest-pointer` | `workspace` | `state/orchestration/manifest.pointer.json` | read, create, overwrite | always |
+| `orchestration-bootstrap-reservation` | `workspace` | `state/orchestration/bootstrap-reservation.v1` | create | always |
 | `orchestration-retained-cuts` | `workspace` | `state/orchestration/recovery-cuts/` | read | always |
 
 ### `flow-dispatcher` (`arco_flow_dispatcher`)
@@ -388,7 +390,7 @@ empty prefix covers the whole root.
 | `orchestration-state-artifacts` | `workspace` | `state/orchestration/` | read | always |
 | `orchestration-state-artifacts` | `workspace` | `state/orchestration/` | create | `flow-local-compaction` |
 | `orchestration-manifest-pointer` | `workspace` | `state/orchestration/manifest.pointer.json` | read | always |
-| `orchestration-manifest-pointer` | `workspace` | `state/orchestration/manifest.pointer.json` | create, overwrite | `flow-local-compaction` |
+| `orchestration-manifest-pointer` | `workspace` | `state/orchestration/manifest.pointer.json` | overwrite | `flow-local-compaction` |
 
 ### `flow-sweeper` (`arco_flow_sweeper`)
 
@@ -402,7 +404,7 @@ empty prefix covers the whole root.
 | `orchestration-state-artifacts` | `workspace` | `state/orchestration/` | read | always |
 | `orchestration-state-artifacts` | `workspace` | `state/orchestration/` | create | `flow-local-compaction` |
 | `orchestration-manifest-pointer` | `workspace` | `state/orchestration/manifest.pointer.json` | read | always |
-| `orchestration-manifest-pointer` | `workspace` | `state/orchestration/manifest.pointer.json` | create, overwrite | `flow-local-compaction` |
+| `orchestration-manifest-pointer` | `workspace` | `state/orchestration/manifest.pointer.json` | overwrite | `flow-local-compaction` |
 
 ### `flow-automation-reconciler` (`arco_flow_automation_reconciler`)
 
@@ -418,7 +420,7 @@ empty prefix covers the whole root.
 | `orchestration-state-artifacts` | `workspace` | `state/orchestration/` | read | always |
 | `orchestration-state-artifacts` | `workspace` | `state/orchestration/` | create | `flow-local-compaction` |
 | `orchestration-manifest-pointer` | `workspace` | `state/orchestration/manifest.pointer.json` | read | always |
-| `orchestration-manifest-pointer` | `workspace` | `state/orchestration/manifest.pointer.json` | create, overwrite | `flow-local-compaction` |
+| `orchestration-manifest-pointer` | `workspace` | `state/orchestration/manifest.pointer.json` | overwrite | `flow-local-compaction` |
 
 ### `flow-timer-ingest` (`arco_flow_timer_ingest`)
 
@@ -427,7 +429,7 @@ empty prefix covers the whole root.
 | `orchestration-ledger-events` | `workspace` | `ledger/orchestration/` | read, create | always |
 | `orchestration-compaction-lock` | `bucket` | `locks/orchestration.compaction.lock.json` | read, create, overwrite | always |
 | `orchestration-state-artifacts` | `workspace` | `state/orchestration/` | read, create | `flow-local-compaction` |
-| `orchestration-manifest-pointer` | `workspace` | `state/orchestration/manifest.pointer.json` | read, create, overwrite | `flow-local-compaction` |
+| `orchestration-manifest-pointer` | `workspace` | `state/orchestration/manifest.pointer.json` | read, overwrite | `flow-local-compaction` |
 
 ### `flow-worker` (`arco_flow_worker`)
 

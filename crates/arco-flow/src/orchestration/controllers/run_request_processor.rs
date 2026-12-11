@@ -862,6 +862,7 @@ mod tests {
             delete_on_get: AtomicBool::new(false),
         });
         let storage = ScopedStorage::new(backend.clone(), "tenant-abc", "workspace-prod").unwrap();
+        MicroCompactor::provision_workspace(&storage).await.unwrap();
         let mut state = FoldState::new();
         let run_key = "sched:daily:1";
         let run_id = "run_schedule";
@@ -1023,6 +1024,7 @@ mod tests {
             "workspace-prod",
         )
         .unwrap();
+        MicroCompactor::provision_workspace(&storage).await.unwrap();
         storage
             .put_raw(
                 ApiPaths::manifest_latest_index_path(),
@@ -1192,6 +1194,7 @@ mod tests {
             "workspace-prod",
         )
         .unwrap();
+        MicroCompactor::provision_workspace(&storage).await.unwrap();
         storage
             .put_raw(
                 ApiPaths::manifest_latest_index_path(),
@@ -1257,6 +1260,7 @@ mod tests {
             "workspace-prod",
         )
         .unwrap();
+        MicroCompactor::provision_workspace(&isolated).await.unwrap();
         isolated
             .put_raw(
                 ApiPaths::manifest_latest_index_path(),
@@ -1322,6 +1326,7 @@ mod tests {
             "workspace-prod",
         )
         .unwrap();
+        MicroCompactor::provision_workspace(&redeployed).await.unwrap();
         redeployed
             .put_raw(
                 ApiPaths::manifest_latest_index_path(),
@@ -1458,6 +1463,7 @@ mod tests {
             "workspace-prod",
         )
         .unwrap();
+        MicroCompactor::provision_workspace(&storage).await.unwrap();
         storage
             .put_raw(
                 ApiPaths::manifest_latest_index_path(),

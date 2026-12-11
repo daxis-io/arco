@@ -1002,6 +1002,7 @@ mod tests {
     async fn append_events_and_compact_makes_inline_writes_visible_without_remote_compactor() {
         let backend = Arc::new(MemoryBackend::new());
         let storage = ScopedStorage::new(backend, "tenant", "workspace").expect("storage");
+        MicroCompactor::provision_workspace(&storage).await.unwrap();
         let ledger = LedgerWriter::new(storage.clone());
         let compactor = MicroCompactor::new(storage);
 
@@ -1038,6 +1039,7 @@ mod tests {
     async fn append_events_and_compact_succeeds_when_lock_release_fails_after_visible_compaction() {
         let backend = Arc::new(LockReleaseFailureBackend::new());
         let storage = ScopedStorage::new(backend, "tenant", "workspace").expect("storage");
+        MicroCompactor::provision_workspace(&storage).await.unwrap();
         let ledger = LedgerWriter::new(storage.clone());
         let compactor = MicroCompactor::new(storage);
 
@@ -1090,7 +1092,10 @@ mod tests {
     }
 
     fn memory_storage() -> ScopedStorage {
-        ScopedStorage::new(Arc::new(MemoryBackend::new()), "tenant", "workspace").expect("storage")
+        let storage = ScopedStorage::new(Arc::new(MemoryBackend::new()), "tenant", "workspace")
+            .expect("storage");
+        futures::executor::block_on(MicroCompactor::provision_workspace(&storage)).unwrap();
+        storage
     }
 
     async fn load_manifest(storage: &ScopedStorage) -> OrchestrationManifest {
@@ -1292,6 +1297,11 @@ mod tests {
     async fn ledger_freshness_is_current_after_a_published_append_without_list_permission() {
         let backend = Arc::new(ListDeniedBackend::default());
         let storage = ScopedStorage::new(backend.clone(), "tenant", "workspace").expect("storage");
+        MicroCompactor::provision_workspace(
+            &ScopedStorage::new(backend.full_access(), "tenant", "workspace").unwrap(),
+        )
+        .await
+        .unwrap();
         let manifest = publish(&storage, "run_published").await;
         backend.take_operations();
 
@@ -1385,6 +1395,11 @@ mod tests {
     async fn ledger_freshness_is_stale_when_the_lock_record_is_missing_unreadable_or_malformed() {
         let backend = Arc::new(ListDeniedBackend::default());
         let storage = ScopedStorage::new(backend.clone(), "tenant", "workspace").expect("storage");
+        MicroCompactor::provision_workspace(
+            &ScopedStorage::new(backend.full_access(), "tenant", "workspace").unwrap(),
+        )
+        .await
+        .unwrap();
         let manifest = publish(&storage, "run_published").await;
         let epoch = manifest.epoch;
         let raw = backend.full_access();
@@ -1659,6 +1674,8 @@ mod tests {
         let backend: Arc<dyn StorageBackend> = Arc::new(MemoryBackend::new());
         let this = ScopedStorage::new(backend.clone(), "tenant", "workspace").expect("storage");
         let other = ScopedStorage::new(backend, "tenant", "other-workspace").expect("storage");
+        MicroCompactor::provision_workspace(&this).await.unwrap();
+        MicroCompactor::provision_workspace(&other).await.unwrap();
         let manifest = publish(&this, "run_this").await;
         let other_manifest = publish(&other, "run_other").await;
 

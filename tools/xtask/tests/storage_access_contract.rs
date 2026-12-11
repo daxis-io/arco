@@ -108,6 +108,7 @@ const FLOW_AUTOMATION_RECONCILER: &str =
 const FLOW_COMPACTOR_MAIN: &str = "crates/arco-flow/src/bin/arco_flow_compactor.rs";
 const FLOW_COMPACTOR_REPLAY: &str =
     "crates/arco-flow/src/orchestration/compactor/service/replay.rs";
+const FLOW_BOOTSTRAP: &str = "crates/arco-flow/src/orchestration/compactor/bootstrap.rs";
 const FLOW_COMPACTOR_SERVICE: &str = "crates/arco-flow/src/orchestration/compactor/service.rs";
 const FLOW_DISPATCHER: &str = "crates/arco-flow/src/bin/arco_flow_dispatcher.rs";
 const FLOW_LEDGER: &str = "crates/arco-flow/src/orchestration/ledger.rs";
@@ -278,7 +279,7 @@ impl Component {
             Self::AntiEntropy => (COMPACTOR_MAIN, "main", "Commands::AntiEntropy {"),
             Self::FlowCompactor => (
                 FLOW_COMPACTOR_MAIN,
-                "start",
+                "configured_storage",
                 r#"required_env("ARCO_STORAGE_BUCKET")"#,
             ),
             Self::FlowDispatcher => (
@@ -2892,14 +2893,14 @@ fn orchestration_families() -> Vec<Family> {
             access: vec![
                 always(FlowCompactor, &[Read, Create, Overwrite]),
                 always(Api, &[Read]),
-                gated(Api, &[Create, Overwrite], LOCAL_API),
+                gated(Api, &[Overwrite], LOCAL_API),
                 always(FlowDispatcher, &[Read]),
-                gated(FlowDispatcher, &[Create, Overwrite], LOCAL_FLOW),
+                gated(FlowDispatcher, &[Overwrite], LOCAL_FLOW),
                 always(FlowSweeper, &[Read]),
-                gated(FlowSweeper, &[Create, Overwrite], LOCAL_FLOW),
+                gated(FlowSweeper, &[Overwrite], LOCAL_FLOW),
                 always(FlowAutomationReconciler, &[Read]),
-                gated(FlowAutomationReconciler, &[Create, Overwrite], LOCAL_FLOW),
-                gated(FlowTimerIngest, &[Read, Create, Overwrite], LOCAL_FLOW),
+                gated(FlowAutomationReconciler, &[Overwrite], LOCAL_FLOW),
+                gated(FlowTimerIngest, &[Read, Overwrite], LOCAL_FLOW),
             ],
             create: CREATE_ONLY,
             overwrite: COMPARE_AND_SWAP,
@@ -2918,9 +2919,9 @@ fn orchestration_families() -> Vec<Family> {
                 ),
                 does(
                     Create,
-                    CORE_PUBLISH,
-                    Item::Fn("publish_snapshot_pointer_transaction"),
-                    ".map_or(WritePrecondition::DoesNotExist, |v| {",
+                    FLOW_BOOTSTRAP,
+                    Item::Fn("provision_workspace"),
+                    "WritePrecondition::DoesNotExist",
                 ),
                 does(
                     Overwrite,
@@ -2929,7 +2930,33 @@ fn orchestration_families() -> Vec<Family> {
                     "WritePrecondition::MatchesVersion(v.to_string())",
                 ),
             ],
-            note: "every orchestration compaction publishes the manifest pointer, create-only the first time and by version match after that",
+            note: "provisioning and exact fenced restore can create a pointer; live publishers must replace an existing pointer by version match",
+        },
+        Family {
+            id: "orchestration-bootstrap-reservation",
+            root: Root::Workspace,
+            prefix: "state/orchestration/bootstrap-reservation.v1".into(),
+            key_template: "state/orchestration/bootstrap-reservation.v1",
+            samples: strings(["state/orchestration/bootstrap-reservation.v1"]),
+            access: vec![always(FlowCompactor, &[Create])],
+            create: CREATE_ONLY,
+            overwrite: NONE,
+            unreached: None,
+            shared_prefix_group: None,
+            anchors: vec![
+                key(
+                    FLOW_BOOTSTRAP,
+                    Item::Const("RESERVATION"),
+                    r#""state/orchestration/bootstrap-reservation.v1""#,
+                ),
+                does(
+                    Create,
+                    FLOW_BOOTSTRAP,
+                    Item::Fn("reserve"),
+                    "WritePrecondition::DoesNotExist",
+                ),
+            ],
+            note: "permanent create-only allocation record for operator provisioning and exact restore",
         },
         Family {
             id: "orchestration-retained-cuts",

@@ -1207,6 +1207,7 @@ mod tests {
         for capable in [false, true] {
             let storage =
                 ScopedStorage::new(Arc::new(MemoryBackend::new()), "tenant", "workspace").unwrap();
+            MicroCompactor::provision_workspace(&storage).await.unwrap();
             let mut state = backfill_test_state(&storage, 0);
             let probes = Arc::new(AtomicUsize::new(0));
             let refresh = {
@@ -1298,6 +1299,7 @@ mod tests {
         let _recorder = metrics::set_default_local_recorder(&recorder);
         let storage =
             ScopedStorage::new(Arc::new(MemoryBackend::new()), "tenant", "workspace").unwrap();
+        MicroCompactor::provision_workspace(&storage).await.unwrap();
         let state = backfill_test_state(&storage, 3);
         deploy_test_manifest(
             &storage,
@@ -1358,6 +1360,7 @@ mod tests {
     async fn failed_conditional_publish_is_repaired_by_the_next_activation() {
         let backend = Arc::new(AutomationTestBackend::default());
         let storage = ScopedStorage::new(backend.clone(), "tenant", "workspace").unwrap();
+        MicroCompactor::provision_workspace(&storage).await.unwrap();
         let state = backfill_test_state(&storage, 0);
         deploy_test_manifest(
             &storage,
@@ -1406,6 +1409,7 @@ mod tests {
     async fn due_schedule_publishes_past_an_abandoned_snapshot_and_plans_backfill() {
         let backend = Arc::new(AutomationTestBackend::default());
         let storage = ScopedStorage::new(backend.clone(), "tenant", "workspace").unwrap();
+        MicroCompactor::provision_workspace(&storage).await.unwrap();
         let state = backfill_test_state(&storage, 0);
         deploy_test_manifest(
             &storage,
@@ -1464,6 +1468,7 @@ mod tests {
     async fn backfill_publish_error_still_admits_independent_schedule_request() {
         let backend = Arc::new(AutomationTestBackend::default());
         let storage = ScopedStorage::new(backend.clone(), "tenant", "workspace").unwrap();
+        MicroCompactor::provision_workspace(&storage).await.unwrap();
         let state = backfill_test_state(&storage, 0);
         deploy_test_manifest(
             &storage,
@@ -1506,6 +1511,7 @@ mod tests {
     async fn same_workspace_write_between_cut_and_cas_retries_from_a_fresh_cut() {
         let backend = Arc::new(AutomationTestBackend::default());
         let storage = ScopedStorage::new(backend.clone(), "tenant", "workspace").unwrap();
+        MicroCompactor::provision_workspace(&storage).await.unwrap();
         let mut state = backfill_test_state(&storage, 0);
         seed_two_backfill_requests(&state, &storage, 1).await;
         append_events_and_compact(
@@ -1592,6 +1598,7 @@ mod tests {
         let _recorder = metrics::set_default_local_recorder(&recorder);
         let backend = Arc::new(AutomationTestBackend::default());
         let storage = ScopedStorage::new(backend.clone(), "tenant", "workspace").unwrap();
+        MicroCompactor::provision_workspace(&storage).await.unwrap();
         let state = backfill_test_state(&storage, 0);
         seed_two_backfill_requests(&state, &storage, 1).await;
         let (_, folded) = state.compactor.load_state().await.unwrap();
@@ -1687,6 +1694,7 @@ mod tests {
             ..Default::default()
         });
         let storage = ScopedStorage::new(backend, "tenant", "workspace").unwrap();
+        MicroCompactor::provision_workspace(&storage).await.unwrap();
         let state = backfill_test_state(&storage, 3);
         // Both handlers read the two already-published partition requests before either
         // conditional admission can publish.
@@ -1760,6 +1768,7 @@ mod tests {
         ] {
             let storage =
                 ScopedStorage::new(Arc::new(MemoryBackend::new()), "tenant", "workspace").unwrap();
+            MicroCompactor::provision_workspace(&storage).await.unwrap();
             let ledger = LedgerWriter::new(storage.clone());
             let state = AppState {
                 tenant_id: "tenant".into(),
@@ -1859,6 +1868,7 @@ mod tests {
     async fn static_to_time_redeploy_rejects_invalid_values_per_key() {
         let storage =
             ScopedStorage::new(Arc::new(MemoryBackend::new()), "tenant", "workspace").unwrap();
+        MicroCompactor::provision_workspace(&storage).await.unwrap();
         let ledger = LedgerWriter::new(storage.clone());
         let state = AppState {
             tenant_id: "tenant".into(),
@@ -1926,6 +1936,7 @@ mod tests {
             ..Default::default()
         });
         let storage = ScopedStorage::new(backend.clone(), "tenant", "workspace").unwrap();
+        MicroCompactor::provision_workspace(&storage).await.unwrap();
         storage
             .put_raw(
                 arco_core::ApiPaths::manifest_latest_index_path(),
@@ -2012,6 +2023,7 @@ mod tests {
     async fn corrupt_backfill_pin_is_an_integrity_failure() {
         let storage =
             ScopedStorage::new(Arc::new(MemoryBackend::new()), "tenant", "workspace").unwrap();
+        MicroCompactor::provision_workspace(&storage).await.unwrap();
         storage
             .put_raw(
                 "backfill_planning/bf.json",
@@ -2118,6 +2130,7 @@ mod tests {
         };
         let storage =
             ScopedStorage::new(Arc::new(MemoryBackend::new()), "tenant", "workspace").unwrap();
+        MicroCompactor::provision_workspace(&storage).await.unwrap();
         let event = |data| OrchestrationEvent::new("tenant", "workspace", data);
         let triggered = event(OrchestrationEventData::RunTriggered {
             run_id: "manual".into(),
@@ -2257,6 +2270,7 @@ mod tests {
     async fn legacy_backfill_fails_once_and_cancelled_backfill_stays_cancelled() {
         let storage =
             ScopedStorage::new(Arc::new(MemoryBackend::new()), "tenant", "workspace").unwrap();
+        MicroCompactor::provision_workspace(&storage).await.unwrap();
         deploy_test_manifest(
             &storage,
             "current",
@@ -2465,6 +2479,7 @@ mod tests {
         for cancel in [false, true] {
             let backend = Arc::new(AutomationTestBackend::default());
             let storage = ScopedStorage::new(backend.clone(), "tenant", "workspace").unwrap();
+            MicroCompactor::provision_workspace(&storage).await.unwrap();
             let state = backfill_test_state(&storage, 0);
             seed_two_backfill_requests(&state, &storage, 1).await;
             let (_, fold) = state.compactor.load_state().await.unwrap();
@@ -2568,6 +2583,7 @@ mod tests {
     async fn controls_gate_admission_and_recover_partial_chunk_and_cancel() {
         let storage =
             ScopedStorage::new(Arc::new(MemoryBackend::new()), "tenant", "workspace").unwrap();
+        MicroCompactor::provision_workspace(&storage).await.unwrap();
         deploy_test_manifest(
             &storage,
             "current",
@@ -2695,6 +2711,7 @@ mod tests {
     async fn range_resolver_recovers_its_original_manifest() {
         let storage =
             ScopedStorage::new(Arc::new(MemoryBackend::new()), "tenant", "workspace").unwrap();
+        MicroCompactor::provision_workspace(&storage).await.unwrap();
         storage
             .put_raw(
                 arco_core::ApiPaths::manifest_latest_index_path(),

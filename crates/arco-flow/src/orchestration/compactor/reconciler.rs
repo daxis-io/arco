@@ -252,7 +252,11 @@ impl OrchestrationReconciler {
                 .increment(1);
                 continue;
             }
-            if protected.manifest_paths.contains(manifest_path) {
+            if !manifest_path
+                .strip_prefix(ORCHESTRATION_MANIFEST_PREFIX)
+                .is_some_and(|suffix| suffix.starts_with('/'))
+                || protected.manifest_paths.contains(manifest_path)
+            {
                 result.skipped_paths += 1;
                 counter!(
                     metric_names::ORCH_RECONCILER_SKIPPED_PATHS_TOTAL,
@@ -299,7 +303,11 @@ impl OrchestrationReconciler {
                 .increment(1);
                 continue;
             }
-            if protected.base_dirs.contains(prefix) {
+            if !prefix
+                .strip_prefix(ORCHESTRATION_BASE_PREFIX)
+                .is_some_and(|suffix| suffix.starts_with('/'))
+                || protected.base_dirs.contains(prefix)
+            {
                 result.skipped_paths += 1;
                 counter!(
                     metric_names::ORCH_RECONCILER_SKIPPED_PATHS_TOTAL,
@@ -348,7 +356,11 @@ impl OrchestrationReconciler {
                 .increment(1);
                 continue;
             }
-            if protected.l0_dirs.contains(prefix) {
+            if !prefix
+                .strip_prefix(ORCHESTRATION_L0_PREFIX)
+                .is_some_and(|suffix| suffix.starts_with('/'))
+                || protected.l0_dirs.contains(prefix)
+            {
                 result.skipped_paths += 1;
                 counter!(
                     metric_names::ORCH_RECONCILER_SKIPPED_PATHS_TOTAL,
@@ -456,6 +468,9 @@ impl OrchestrationReconciler {
     async fn read_current_manifest(&self) -> Result<(Option<String>, OrchestrationManifest)> {
         let pointer_path = orchestration_manifest_pointer_path();
         match self.storage.get_raw(pointer_path).await {
+            Ok(pointer_bytes) if pointer_bytes.as_ref() == super::bootstrap::PENDING => {
+                Ok((None, OrchestrationManifest::new(Ulid::new().to_string())))
+            }
             Ok(pointer_bytes) => {
                 let pointer: OrchestrationManifestPointer = serde_json::from_slice(&pointer_bytes)
                     .map_err(|e| Error::Serialization {

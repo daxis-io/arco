@@ -209,10 +209,10 @@ struct ApiError {
 impl From<Error> for ApiError {
     fn from(error: Error) -> Self {
         let status = match &error {
-            Error::StaleFencingToken { .. } | Error::FencingLockUnavailable { .. } => {
-                StatusCode::CONFLICT
-            }
-            Error::Core(arco_core::Error::PreconditionFailed { .. }) => StatusCode::CONFLICT,
+            Error::MissingManifestPointer { .. }
+            | Error::StaleFencingToken { .. }
+            | Error::FencingLockUnavailable { .. }
+            | Error::Core(arco_core::Error::PreconditionFailed { .. }) => StatusCode::CONFLICT,
             Error::Core(
                 arco_core::Error::InvalidInput(_)
                 | arco_core::Error::InvalidId { .. }
@@ -973,26 +973,45 @@ fn build_router(state: AppState, internal_auth: Arc<InternalAuthState>) -> Route
 #[tokio::main]
 async fn main() -> Result<()> {
     init_logging(log_format_from_env());
+    if let Some(action) = std::env::args_os().nth(1) {
+        if action != "provision-workspace" || std::env::args_os().nth(3).is_some() {
+            return Err(Error::configuration(
+                "usage: arco_flow_compactor [provision-workspace [STORAGE_PREFIX]]",
+            ));
+        }
+        let mut storage = configured_storage()?;
+        if let Some(prefix) = std::env::args_os().nth(2) {
+            storage = storage.with_storage_prefix(
+                prefix
+                    .to_str()
+                    .ok_or_else(|| Error::configuration("invalid storage prefix"))?,
+            )?;
+        }
+        return MicroCompactor::provision_workspace(&storage).await;
+    }
     let lifecycle = lifecycle_from_env()?;
     let exit = arm_process_exit(&lifecycle)?;
     exit.finish(serve_after_startup(&lifecycle, async { start(&lifecycle) }).await)
 }
 
+fn configured_storage() -> Result<ScopedStorage> {
+    Ok(ScopedStorage::new(
+        from_bucket(&required_env("ARCO_STORAGE_BUCKET")?)?,
+        required_env("ARCO_TENANT_ID")?,
+        required_env("ARCO_WORKSPACE_ID")?,
+    )?)
+}
+
 /// Builds the service from the environment; `serve_after_startup` abandons
 /// it if a shutdown signal arrives first.
 fn start(lifecycle: &Lifecycle) -> Result<FlowService> {
-    let tenant_id = required_env("ARCO_TENANT_ID")?;
-    let workspace_id = required_env("ARCO_WORKSPACE_ID")?;
-    let bucket = required_env("ARCO_STORAGE_BUCKET")?;
+    let storage = configured_storage()?;
     let port = resolve_port()?;
     let tenant_secret = load_tenant_secret()?;
     let internal_auth = build_internal_auth()?;
     let repair_automation = RepairAutomationConfig::from_env()?;
     let metrics_handle = init_metrics();
     arco_flow::metrics::register_metrics();
-
-    let backend = from_bucket(&bucket)?;
-    let storage = ScopedStorage::new(backend, tenant_id, workspace_id)?;
 
     tracing::info!(
         request_contract = "fenced_only",
@@ -1109,6 +1128,7 @@ mod tests {
     fn test_state() -> AppState {
         let backend = Arc::new(MemoryBackend::new());
         let storage = ScopedStorage::new(backend, "acme", "prod").expect("storage");
+        futures::executor::block_on(MicroCompactor::provision_workspace(&storage)).unwrap();
         AppState {
             compactor: MicroCompactor::new(storage.clone()),
             storage,
@@ -1196,7 +1216,13 @@ mod tests {
             )
             .await
             .expect("write current manifest");
-        state
+        let pending = state
+            .storage
+            .head_raw("state/orchestration/manifest.pointer.json")
+            .await
+            .unwrap()
+            .unwrap();
+        let selected = state
             .storage
             .put_raw(
                 "state/orchestration/manifest.pointer.json",
@@ -1210,10 +1236,11 @@ mod tests {
                     })
                     .expect("serialize pointer"),
                 ),
-                WritePrecondition::DoesNotExist,
+                WritePrecondition::MatchesVersion(pending.version),
             )
             .await
             .expect("write pointer");
+        assert!(matches!(selected, arco_core::WriteResult::Success { .. }));
         state
             .storage
             .put_raw(

@@ -118,6 +118,20 @@ impl Fixture {
         Self { backend, file }
     }
 
+    fn storage(&self) -> arco_core::ScopedStorage {
+        arco_core::ScopedStorage::new(self.backend.clone(), TENANT, WORKSPACE)
+            .unwrap()
+            .with_storage_prefix(PREFIX)
+            .unwrap()
+    }
+
+    fn configure_native_delta(&self, table: &str) {
+        let mut config: Value =
+            serde_json::from_slice(&std::fs::read(self.file.path()).unwrap()).unwrap();
+        config["nativeDeltaTableId"] = json!(table);
+        std::fs::write(self.file.path(), serde_json::to_vec(&config).unwrap()).unwrap();
+    }
+
     fn router(&self, pilot: bool) -> Router {
         let mut config = Config {
             debug: false,
@@ -399,6 +413,256 @@ async fn opted_in_mount_and_scope_enforce_separate_credentials() {
         .0,
         StatusCode::NOT_FOUND
     );
+}
+
+#[tokio::test]
+async fn pilot_submission_cancellation_and_native_control_report_missing_pointer() {
+    let fixture = Fixture::new();
+    let mut config: Value =
+        serde_json::from_slice(&std::fs::read(fixture.file.path()).unwrap()).unwrap();
+    config["nativeDeltaTableId"] = json!("00000000-0000-4000-8000-000000000010");
+    std::fs::write(fixture.file.path(), serde_json::to_vec(&config).unwrap()).unwrap();
+    let router = fixture.router(true);
+    let user = jwt(WORKSPACE);
+    let (status, body) = call(&router, Method::POST, MANIFESTS, &user, None, manifest()).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+
+    fixture
+        .backend
+        .delete(&format!(
+            "{PREFIX}/tenant={TENANT}/workspace={WORKSPACE}/{}",
+            orchestration_manifest_pointer_path()
+        ))
+        .await
+        .unwrap();
+
+    let cancel_path = format!("{RUNS}/missing/cancel");
+    for (path, token, key, payload) in [
+        (
+            RUNS,
+            user.as_str(),
+            Some("missing"),
+            json!({"selection": ["proof/alpha"]}),
+        ),
+        (
+            cancel_path.as_str(),
+            user.as_str(),
+            None,
+            json!({"reason": "test"}),
+        ),
+        ("/worker-pull/run", CONTROL, None, Value::Null),
+    ] {
+        let (status, body) = call(&router, Method::POST, path, token, key, payload).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{path}: {body}");
+        assert_eq!(body["code"], "CONFLICT");
+        assert_eq!(
+            body["message"],
+            "orchestration manifest pointer is missing; bootstrap refused (observed canonical snapshots: [])"
+        );
+    }
+}
+
+const EMPTY_SCOPE_REFUSAL: &str = "orchestration manifest pointer is missing; bootstrap refused (observed canonical snapshots: [])";
+
+fn assert_missing_pointer(status: StatusCode, body: &Value, message: &str) {
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["code"], "CONFLICT");
+    assert_eq!(body["message"], message);
+}
+
+#[tokio::test]
+async fn pilot_rerun_reports_pointer_loss_before_legacy_writer_refusal() {
+    let fixture = Fixture::new();
+    let router = fixture.router(true);
+    let user = jwt(WORKSPACE);
+    let path = format!("{RUNS}/parent/rerun");
+    let request = json!({"mode":"subset", "selection":["proof/alpha"]});
+    let (status, body) = call(&router, Method::POST, &path, &user, None, request.clone()).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(
+        body["message"],
+        "legacy orchestration writes are disabled for the worker-pull pilot"
+    );
+
+    fixture
+        .storage()
+        .delete(orchestration_manifest_pointer_path())
+        .await
+        .unwrap();
+    let (status, body) = call(&router, Method::POST, &path, &user, None, request).await;
+    assert_missing_pointer(status, &body, EMPTY_SCOPE_REFUSAL);
+}
+
+#[tokio::test]
+async fn pilot_callbacks_and_native_delta_routes_report_missing_pointer() {
+    let fixture = Fixture::new();
+    fixture.configure_native_delta("00000000-0000-4000-8000-000000000010");
+    let router = fixture.router(true);
+    let user = jwt(WORKSPACE);
+    let (status, body) = call(&router, Method::POST, MANIFESTS, &user, None, manifest()).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    submit(&router, &user, "callback-pointer-loss", &["proof/alpha"]).await;
+    let reply = claim(&router, "pointer-loss").await;
+    let envelope = &reply["grant"]["envelope"];
+    let task_id = envelope["taskId"].as_str().unwrap();
+    let token = envelope["taskToken"].as_str().unwrap();
+    let storage = fixture.storage();
+    let mut keys: Vec<_> = storage
+        .list("state/orchestration/manifests/")
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|key| key.to_string())
+        .collect();
+    keys.sort_unstable();
+    assert!(!keys.is_empty());
+    storage
+        .delete(orchestration_manifest_pointer_path())
+        .await
+        .unwrap();
+    let message = format!(
+        "orchestration manifest pointer is missing; bootstrap refused (observed canonical snapshots: {keys:?})"
+    );
+
+    for action in ["started", "heartbeat", "completed"] {
+        let (status, body) = callback(&router, &reply, action).await;
+        assert_missing_pointer(status, &body, &message);
+    }
+    for (action, field, value) in [
+        ("stage", "dataBase64", "YQ=="),
+        ("commit", "stagedSha256", "fixture-digest"),
+    ] {
+        let mut request = json!({
+            "attempt": envelope["attempt"],
+            "attemptId": envelope["attemptId"],
+            "workerId": "first",
+        });
+        request[field] = json!(value);
+        let (status, body) = call(
+            &router,
+            Method::POST,
+            &format!("/worker-pull/api/v1/tasks/{task_id}/delta/{action}"),
+            token,
+            None,
+            request,
+        )
+        .await;
+        assert_missing_pointer(status, &body, &message);
+    }
+}
+
+async fn seed_pilot_managed_root(storage: &arco_core::ScopedStorage, table: &str) -> String {
+    use arco_catalog::metastore::events::{
+        CatalogObjectRecord, GrantRecord, LifecycleState, ManagedRootRecord, MetastoreEvent,
+        MetastoreMutation, PrincipalKind, PrincipalRecord,
+    };
+    use arco_catalog::metastore::ledger::MetastoreLedger;
+    use arco_catalog::metastore::projections::ProjectionRegistry;
+    use arco_catalog::metastore::publish::publish_current_metastore_projection;
+    use arco_core::ControlPlaneScope;
+
+    let ledger = MetastoreLedger::new(storage.clone()).unwrap();
+    let scope = ControlPlaneScope::workspace_alias(TENANT, WORKSPACE).unwrap();
+    let root_id = uuid::Uuid::now_v7().to_string();
+    let root = "s3://pilot-analytical/managed/tenant=pilot-tenant/workspace=pilot-workspace/";
+    let principal = "pilot-fixture";
+    for (index, mutation) in [
+        MetastoreMutation::PrincipalUpserted(PrincipalRecord {
+            principal_id: principal.into(),
+            name: principal.into(),
+            principal_kind: PrincipalKind::User,
+            owner: principal.into(),
+            lifecycle_state: LifecycleState::Active,
+            updated_at_ms: 1,
+            properties: std::collections::BTreeMap::new(),
+        }),
+        MetastoreMutation::CatalogObjectUpserted(CatalogObjectRecord {
+            object_id: WORKSPACE.into(),
+            object_type: "METASTORE".into(),
+            qualified_name: WORKSPACE.into(),
+            owner: principal.into(),
+            lifecycle_state: LifecycleState::Active,
+            updated_at_ms: 1,
+            properties: std::collections::BTreeMap::new(),
+        }),
+        MetastoreMutation::GrantUpserted(GrantRecord {
+            grant_id: "pilot-manage".into(),
+            object_id: WORKSPACE.into(),
+            object_type: "METASTORE".into(),
+            principal_id: principal.into(),
+            privilege: "MANAGE".into(),
+            owner: principal.into(),
+            lifecycle_state: LifecycleState::Active,
+            updated_at_ms: 2,
+            properties: std::collections::BTreeMap::new(),
+            identity_cut: None,
+        }),
+        MetastoreMutation::ManagedRootUpserted(ManagedRootRecord {
+            root_id: root_id.clone(),
+            name: "pilot-root".into(),
+            workspace_id: WORKSPACE.into(),
+            url: root.into(),
+            owner: principal.into(),
+            lifecycle_state: LifecycleState::Active,
+            updated_at_ms: 3,
+            properties: std::collections::BTreeMap::new(),
+        }),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let sequence = u64::try_from(index).unwrap() + 1;
+        let event = MetastoreEvent::new_scoped(
+            &scope,
+            format!("pilot_revoke_{sequence}"),
+            sequence,
+            mutation,
+        );
+        ledger.append_event(&event).await.unwrap();
+    }
+    publish_current_metastore_projection(storage, &ProjectionRegistry::default())
+        .await
+        .unwrap();
+    let placement: arco_catalog::managed_delta::ManagedDeltaPlacement = serde_json::from_value(json!({
+        "table_id": table, "location": format!("{root}tables/{table}/"), "schema_digest": "fixture",
+        "allocation": {"operation_id": uuid::Uuid::now_v7(), "owner": principal, "provisioning_fingerprint": "fixture"},
+        "approved_root": root, "tenant": TENANT, "workspace": WORKSPACE, "managed_root_id": root_id,
+    })).unwrap();
+    storage
+        .put_raw(
+            &format!("delta/placements/{table}.json"),
+            Bytes::from(serde_json::to_vec(&placement).unwrap()),
+            WritePrecondition::DoesNotExist,
+        )
+        .await
+        .unwrap();
+
+    root_id
+}
+
+#[tokio::test]
+async fn managed_root_revocation_reports_missing_pilot_pointer() {
+    let fixture = Fixture::new();
+    let table = "00000000-0000-4000-8000-000000000010";
+    fixture.configure_native_delta(table);
+    let storage = fixture.storage();
+    let root_id = seed_pilot_managed_root(&storage, table).await;
+    storage
+        .delete(orchestration_manifest_pointer_path())
+        .await
+        .unwrap();
+    let router = fixture.router(true);
+    let path = format!("/api/v1/workspaces/{WORKSPACE}/storage-governance/managed-roots/{root_id}");
+    let (status, body) = call(
+        &router,
+        Method::DELETE,
+        &path,
+        &jwt(WORKSPACE),
+        None,
+        Value::Null,
+    )
+    .await;
+    assert_missing_pointer(status, &body, EMPTY_SCOPE_REFUSAL);
 }
 
 fn jwt_for_other_workspace() -> String {

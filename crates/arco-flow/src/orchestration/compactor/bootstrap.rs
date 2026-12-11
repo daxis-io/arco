@@ -32,21 +32,20 @@ impl MicroCompactor {
                 "workspace already has an orchestration pointer",
             ));
         }
-        let snapshots = canonical_snapshots(storage).await?;
+        let retained = storage.list("state/orchestration/").await?;
+        let snapshots = canonical_snapshot_keys(&retained);
         if !snapshots.is_empty() {
             return Err(Error::MissingManifestPointer {
                 reason: MissingPointerReason::CanonicalSnapshots(snapshots),
             });
         }
         let legacy = arco_core::FlowPaths::orchestration_manifest_path();
-        if storage.head_raw(legacy).await?.is_some() {
-            return Err(retained_keys(vec![legacy.into()]));
+        let mut keys: Vec<_> = retained.into_iter().map(|path| path.to_string()).collect();
+        if !keys.iter().any(|key| key == legacy) && storage.head_raw(legacy).await?.is_some() {
+            keys.push(legacy.into());
         }
-        let retained = storage.list("state/orchestration/").await?;
-        if !retained.is_empty() {
-            return Err(retained_keys(
-                retained.into_iter().map(|p| p.to_string()).collect(),
-            ));
+        if !keys.is_empty() {
+            return Err(retained_keys(keys));
         }
         if !reserve(storage).await? {
             return Err(retained_keys(vec![RESERVATION.into()]));
@@ -69,7 +68,8 @@ impl MicroCompactor {
 
 fn retained_keys(mut keys: Vec<String>) -> Error {
     let total = keys.len();
-    keys.sort_unstable();
+    let legacy = arco_core::FlowPaths::orchestration_manifest_path();
+    keys.sort_unstable_by(|a, b| (a != legacy, a).cmp(&(b != legacy, b)));
     keys.truncate(8);
     for key in &mut keys {
         if key.len() > 256 {
@@ -95,27 +95,40 @@ pub(super) async fn reserve(storage: &ScopedStorage) -> Result<bool> {
     ))
 }
 
+pub(in crate::orchestration) async fn read_pointer(storage: &ScopedStorage) -> Result<Bytes> {
+    match read_pointer_if_present(storage).await? {
+        Some(bytes) => Ok(bytes),
+        None => Err(missing_pointer(storage).await),
+    }
+}
+
+pub(super) async fn read_pointer_if_present(storage: &ScopedStorage) -> Result<Option<Bytes>> {
+    match storage.get_raw(orchestration_manifest_pointer_path()).await {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(arco_core::Error::NotFound(_) | arco_core::Error::ResourceNotFound { .. }) => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
 pub(super) async fn missing_pointer(storage: &ScopedStorage) -> Error {
-    let reason = match canonical_snapshots(storage).await {
-        Ok(snapshots) => MissingPointerReason::CanonicalSnapshots(snapshots),
+    let reason = match storage.list(MANIFESTS).await {
+        Ok(paths) => MissingPointerReason::CanonicalSnapshots(canonical_snapshot_keys(&paths)),
         Err(error) => MissingPointerReason::SnapshotListingFailed(error),
     };
     Error::MissingManifestPointer { reason }
 }
 
-async fn canonical_snapshots(storage: &ScopedStorage) -> arco_core::Result<Vec<String>> {
-    let mut snapshots: Vec<_> = storage
-        .list(MANIFESTS)
-        .await?
-        .into_iter()
+fn canonical_snapshot_keys(paths: &[arco_core::scoped_storage::ScopedPath]) -> Vec<String> {
+    let mut snapshots: Vec<_> = paths
+        .iter()
         .filter(|path| {
             path.as_str()
                 .strip_prefix(MANIFESTS)
                 .and_then(|name| name.strip_suffix(".json"))
                 .is_some_and(|id| parse_manifest_id(id).is_ok())
         })
-        .map(|path| path.to_string())
+        .map(ToString::to_string)
         .collect();
     snapshots.sort();
-    Ok(snapshots)
+    snapshots
 }

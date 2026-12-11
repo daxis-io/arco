@@ -65,10 +65,7 @@ impl MicroCompactor {
     ///
     /// Fails if selection, genesis, a replay policy or any referenced data is missing.
     pub async fn export_selected_cut(&self) -> Result<Vec<u8>> {
-        let pointer = self
-            .storage
-            .get_raw(orchestration_manifest_pointer_path())
-            .await?;
+        let pointer = super::bootstrap::read_pointer(&self.storage).await?;
         let (chain, objects) = self.cut_inventory(&pointer).await?;
         let head = chain.last().ok_or_else(|| invalid("empty history"))?;
         let projection_sha256 = self.cold_digest(head).await?;
@@ -244,7 +241,7 @@ impl MicroCompactor {
         let destination = self.storage.head_raw(pointer_path).await?;
         let physical_version = destination.as_ref().map(|meta| meta.version.as_str());
         let current = if destination.is_some() {
-            Some(self.storage.get_raw(pointer_path).await?)
+            Some(super::bootstrap::read_pointer(&self.storage).await?)
         } else {
             None
         };

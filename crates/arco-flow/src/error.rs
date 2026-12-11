@@ -70,7 +70,6 @@ pub enum Error {
     #[error("orchestration manifest pointer is missing; bootstrap refused ({reason})")]
     MissingManifestPointer {
         /// Evidence for the refusal.
-        #[source]
         reason: MissingPointerReason,
     },
 
@@ -188,6 +187,22 @@ pub enum Error {
 }
 
 impl Error {
+    /// Returns the pointer-loss refusal after direct or remote compaction.
+    #[must_use]
+    pub fn missing_manifest_pointer_message(&self) -> Option<String> {
+        match self {
+            Self::MissingManifestPointer { .. } => Some(self.to_string()),
+            Self::Core(arco_core::Error::PreconditionFailed { message })
+                if message.starts_with(
+                    "orchestration manifest pointer is missing; bootstrap refused",
+                ) =>
+            {
+                Some(message.clone())
+            }
+            _ => None,
+        }
+    }
+
     /// Creates a new storage error.
     #[must_use]
     pub fn storage(message: impl Into<String>) -> Self {
@@ -294,6 +309,16 @@ mod tests {
             error.to_string(),
             "orchestration manifest pointer is missing; bootstrap refused (snapshot listing failed: storage error: LIST unavailable)"
         );
+    }
+
+    #[test]
+    fn missing_pointer_reason_is_not_an_error_source() {
+        let error = Error::MissingManifestPointer {
+            reason: MissingPointerReason::SnapshotListingFailed(arco_core::Error::storage(
+                "LIST unavailable",
+            )),
+        };
+        assert!(StdError::source(&error).is_none());
     }
 
     #[test]

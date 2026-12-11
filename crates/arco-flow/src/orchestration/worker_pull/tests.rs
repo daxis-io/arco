@@ -699,12 +699,13 @@ impl StorageBackend for FaultBackend {
     }
 
     async fn list(&self, prefix: &str) -> arco_core::Result<Vec<ObjectMeta>> {
-        if prefix.ends_with("/state/orchestration/manifests/")
+        let mut objects = self.inner.list(prefix).await?;
+        if prefix.contains("/state/orchestration/")
             && self.armed.load(Ordering::SeqCst) == Fault::OmitSnapshots as u8
         {
-            return Ok(Vec::new());
+            objects.retain(|object| !object.path.contains("/state/orchestration/manifests/"));
         }
-        self.inner.list(prefix).await
+        Ok(objects)
     }
 
     async fn head(&self, path: &str) -> arco_core::Result<Option<ObjectMeta>> {
@@ -795,9 +796,22 @@ async fn missing_pointer_refuses_push_and_idle_pull_even_when_list_omits_history
             .await
             .unwrap_err();
         if hidden {
+            let expected: Vec<_> = before
+                .keys()
+                .filter(|key| {
+                    key.starts_with("state/orchestration/")
+                        && !key.starts_with("state/orchestration/manifests/")
+                })
+                .cloned()
+                .collect();
+            assert!(
+                expected
+                    .iter()
+                    .any(|key| key == "state/orchestration/bootstrap-reservation.v1")
+            );
             assert!(matches!(refusal, Error::MissingManifestPointer {
-                reason: MissingPointerReason::RetainedKeys { total, .. }
-            } if total > 0));
+                reason: MissingPointerReason::RetainedKeys { keys, total }
+            } if total == expected.len() && keys == expected[..total.min(8)]));
         } else {
             assert_refused(refusal);
         }
@@ -811,7 +825,9 @@ async fn missing_pointer_refuses_push_and_idle_pull_even_when_list_omits_history
     report.checked_at -= chrono::Duration::days(1);
     assert!(matches!(
         reconciler.repair(&report).await,
-        Err(Error::Storage { message, .. }) if message == "refusing destructive repair without a selected orchestration pointer"
+        Err(Error::MissingManifestPointer {
+            reason: MissingPointerReason::CanonicalSnapshots(keys),
+        }) if keys.contains(&high)
     ));
     assert_eq!(inventory().await, before);
 }
@@ -899,12 +915,39 @@ async fn pending_pointer_cas_loser_retries_from_the_winning_publication() {
 
 #[tokio::test]
 async fn uncertain_provisioning_never_reissues_a_pending_pointer() {
-    for (fault, pending_exists) in [(Fault::Before, false), (Fault::After, true)] {
+    for (fault, pending_exists, diagnostic) in [
+        (
+            Fault::Before,
+            false,
+            "fixture: response lost before pointer CAS",
+        ),
+        (
+            Fault::After,
+            true,
+            "fixture: response lost after pointer CAS",
+        ),
+    ] {
         let backend = Arc::new(FaultBackend::unprovisioned(Arc::new(MemoryBackend::new())));
         let storage = backend.scope();
         backend.arm(fault);
-        assert!(MicroCompactor::provision_workspace(&storage).await.is_err());
-        assert!(MicroCompactor::provision_workspace(&storage).await.is_err());
+        let initial = MicroCompactor::provision_workspace(&storage)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(initial, Error::Core(arco_core::Error::Storage { message, .. })
+            if message == diagnostic)
+        );
+        let retry = MicroCompactor::provision_workspace(&storage)
+            .await
+            .unwrap_err();
+        if pending_exists {
+            assert!(matches!(retry, Error::Configuration { message }
+                if message == "workspace already has an orchestration pointer"));
+        } else {
+            assert!(matches!(retry, Error::MissingManifestPointer {
+                reason: MissingPointerReason::RetainedKeys { keys, total: 1 }
+            } if keys == ["state/orchestration/bootstrap-reservation.v1"]));
+        }
         let cold = MicroCompactor::new(storage.clone());
         if pending_exists {
             cold.compact_events(vec![]).await.unwrap();
@@ -914,14 +957,15 @@ async fn uncertain_provisioning_never_reissues_a_pending_pointer() {
                 .unwrap();
             backend.arm(Fault::OmitSnapshots);
         }
-        assert!(matches!(
-            cold.compact_events(vec![]).await,
-            Err(Error::MissingManifestPointer { .. })
-        ));
-        assert!(matches!(
-            MicroCompactor::provision_workspace(&storage).await,
-            Err(Error::MissingManifestPointer { .. })
-        ));
+        assert!(matches!(cold.compact_events(vec![]).await,
+            Err(Error::MissingManifestPointer { reason: MissingPointerReason::CanonicalSnapshots(keys) })
+                if keys.is_empty()));
+        assert!(
+            matches!(MicroCompactor::provision_workspace(&storage).await,
+            Err(Error::MissingManifestPointer {
+                reason: MissingPointerReason::RetainedKeys { keys, total: 1 }
+            }) if keys == ["state/orchestration/bootstrap-reservation.v1"])
+        );
     }
 }
 
@@ -1032,6 +1076,27 @@ async fn due_wake_reloads_when_the_selected_predecessor_changes() {
         .map(|row| row.run_id.as_str())
         .collect();
     assert_eq!(dispatched, BTreeSet::from(["concurrent", "first"]));
+}
+
+#[tokio::test]
+async fn claim_http_returns_typed_conflict_when_pointer_is_missing() {
+    let storage = ScopedStorage::new(Arc::new(MemoryBackend::new()), "tenant", "pull").unwrap();
+    let settings = config();
+    let credential = settings.sessions.get("left").unwrap().clone();
+    let host = WorkerPull::new(storage, settings).unwrap();
+    let (status, body) = post(
+        &host.router(),
+        "/api/v1/tasks/claim",
+        credential.expose_str(),
+        &serde_json::json!({"requestId": "missing"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(body["code"], "CONFLICT");
+    assert_eq!(
+        body["message"],
+        "orchestration manifest pointer is missing; bootstrap refused (observed canonical snapshots: [])"
+    );
 }
 
 fn grant(reply: ClaimReply) -> Box<ClaimGrant> {

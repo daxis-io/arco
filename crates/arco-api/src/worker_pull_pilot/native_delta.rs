@@ -57,7 +57,15 @@ impl ManagedRootRevocationGuard for WorkerPullPilot {
                 .host
                 .close_native_delta_admission()
                 .await
-                .map_err(retry_revocation)?
+                .map_err(|error| {
+                    error.missing_manifest_pointer_message().map_or_else(
+                        || retry_revocation(error),
+                        |message| CatalogError::RequestFailed {
+                            http_status: 409,
+                            message,
+                        },
+                    )
+                })?
         {
             return Err(CatalogError::RequestFailed {
                 http_status: 409,
@@ -450,7 +458,10 @@ fn credential(headers: &HeaderMap) -> ApiResult<String> {
 
 fn flow_error(error: PullError) -> ApiError {
     match error {
-        PullError::Retryable(_) | PullError::Authority(_) => retry_publication(),
+        PullError::Retryable(_) => retry_publication(),
+        PullError::Authority(error) => error
+            .missing_manifest_pointer_message()
+            .map_or_else(retry_publication, ApiError::conflict),
         error => pilot_acceptance_error(&error),
     }
 }

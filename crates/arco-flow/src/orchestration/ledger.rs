@@ -238,17 +238,23 @@ impl LedgerWriter {
     /// Useful for testing and debugging.
     #[must_use]
     pub fn event_path(event: &OrchestrationEvent) -> String {
-        let date = Ulid::from_string(&event.event_id).map_or_else(
-            |_| event.timestamp.format("%Y-%m-%d").to_string(),
+        Self::event_path_for_id(&event.event_id, event.timestamp)
+    }
+
+    /// Returns the canonical ledger path for a persisted event identity.
+    #[must_use]
+    pub fn event_path_for_id(event_id: &str, recorded_at: chrono::DateTime<Utc>) -> String {
+        let date = Ulid::from_string(event_id).map_or_else(
+            |_| recorded_at.format("%Y-%m-%d").to_string(),
             |ulid| {
                 let ms_i64 = i64::try_from(ulid.timestamp_ms()).unwrap_or(i64::MAX);
                 chrono::DateTime::from_timestamp_millis(ms_i64)
-                    .unwrap_or_else(Utc::now)
+                    .unwrap_or(recorded_at)
                     .format("%Y-%m-%d")
                     .to_string()
             },
         );
-        orchestration_event_path(&date, &event.event_id)
+        orchestration_event_path(&date, event_id)
     }
 }
 

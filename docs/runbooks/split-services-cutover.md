@@ -62,6 +62,19 @@ payloads and envelopes that predate these members.
 - Confirm orchestration state progresses (`DISPATCHED -> RUNNING -> terminal`).
 - Confirm `/api/v1/workspaces/{workspace}/runs` and task views reflect updated state.
 
+## Backfill automation rollout
+
+1. Upgrade every remote Flow compactor replica first. The compactor must
+   publish the lock epoch on a fenced empty request (#548) and skip immutable
+   snapshot IDs left behind by failed pointer writes on fenced empty and
+   non-empty requests.
+2. Upgrade the automation reconciler once all replicas support both
+   behaviors. `ARCO_FLOW_BACKFILL_CAS_RETRIES` defaults to 3 retries in each
+   of the chunk-planning and run-admission phases. Zero means one attempt per
+   phase. Monitor `arco_flow_backfill_cas_total` by `outcome`. Repeated
+   `exhausted` warnings indicate that planning could not publish within the
+   retry budget.
+
 ## Lease expiry rollout
 
 1. Upgrade every component that loads state: the API (including callbacks

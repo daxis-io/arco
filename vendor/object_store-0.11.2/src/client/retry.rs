@@ -276,19 +276,35 @@ impl RetryableRequest {
 
             #[cfg(feature = "qualification-http-observer")]
             if let Some(observer) = crate::QUALIFICATION_HTTP_OBSERVER.get() {
+                let mut query = request.url().query_pairs();
+                let prefix = match (query.next(), query.next(), query.next()) {
+                    (Some((k, v)), Some((p, prefix)), None)
+                        if k == "list-type" && v == "2" && p == "prefix" => Some(prefix),
+                    _ => None,
+                };
                 (observer.before)(
                     request.method().as_str(),
                     request.url().host_str().unwrap_or_default(),
                     request.url().path(),
+                    prefix.as_deref(),
+                    request.headers().contains_key(reqwest::header::IF_MATCH),
                 );
             }
             let response = self.client.execute(request).await;
             #[cfg(feature = "qualification-http-observer")]
             if let Some(observer) = crate::QUALIFICATION_HTTP_OBSERVER.get() {
+                let method = self.request.method().as_str();
+                let delete_marker = response.as_ref().is_ok_and(|r| {
+                    matches!((method, r.status().as_u16()), ("DELETE", 204) | ("HEAD", 404))
+                        && r.headers()
+                            .get("x-amz-delete-marker")
+                            .is_some_and(|value| value == "true")
+                });
                 (observer.after)(
-                    self.request.method().as_str(),
+                    method,
                     retries,
                     response.as_ref().ok().map(|r| r.status().as_u16()),
+                    delete_marker,
                 );
             }
             match response {

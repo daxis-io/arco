@@ -285,6 +285,26 @@ impl CatalogReadModel {
         self.tables_by_id.get(table_id).cloned()
     }
 
+    pub(crate) fn explicit_table_catalog_id(
+        &self,
+        table_id: &str,
+        namespace_id: &str,
+    ) -> Option<String> {
+        let table = self.tables_by_id.get(table_id)?;
+        if table.namespace_id != namespace_id {
+            return None;
+        }
+        let schema = self
+            .namespaces
+            .iter()
+            .find(|schema| schema.id == table.namespace_id)?;
+        let id = schema.catalog_id.as_ref()?;
+        self.catalogs
+            .iter()
+            .any(|catalog| &catalog.id == id)
+            .then(|| id.clone())
+    }
+
     /// Lists columns for a table by stable table identifier.
     #[must_use]
     pub fn get_columns(&self, table_id: &str) -> Vec<Column> {

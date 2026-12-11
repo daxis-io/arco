@@ -37,6 +37,14 @@ Representative variables include:
   [request size limits](../operations/deploying.md#request-size-limits) for sizing.
 - Lifecycle: `ARCO_SHUTDOWN_TIMEOUT_SECONDS`, `ARCO_METRICS_ADDR` (see [Service Lifecycle](#service-lifecycle))
 
+`ARCO_JWT_SECRET_FILE` and `ARCO_TASK_TOKEN_SECRET_FILE` name a file that holds
+`ARCO_JWT_SECRET` or `ARCO_TASK_TOKEN_SECRET`, for example a mounted container
+secret, so the value stays out of the environment. A symbolic link is followed
+to the file it names, as Kubernetes secret volumes need. Surrounding whitespace
+is trimmed. Startup fails if both forms of one secret are set, or if the file is
+unreadable or empty. The error names the variable and the path, never the
+contents.
+
 ### Orchestration transactions
 
 `CommitOrchestrationBatch` and the orchestration participant of
@@ -89,7 +97,11 @@ Leaving it unset preserves the legacy normalization behavior.
 The automation reconciler uses `ARCO_FLOW_ORPHAN_REQUEST_GRACE_SECONDS`
 (default 30) to give a request's companion ledger event time to become visible.
 The interval starts at the request event ID's server-minted time, independent
-of the producer timestamp. Set it to 0 to disable the grace period.
+of the producer timestamp. A value of 0 rejects unresolved requests on the next activation.
+
+`ARCO_FLOW_BACKFILL_CAS_RETRIES` sets the number of retries after contention
+on a backfill publication (default 3, allowed 0 through 16). Each retry waits
+with jitter and reads a fresh cut. Zero makes one attempt per batch.
 
 The flow compactor defaults `ARCO_FLOW_COMPACTOR_REPAIR_AUTOMATION_MODE` to
 `disabled`, so it starts no periodic repair loop. Set it explicitly to

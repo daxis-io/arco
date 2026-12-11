@@ -525,15 +525,16 @@ pub mod throttle;
 #[cfg(feature = "cloud")]
 mod client;
 
-/// Qualification-only callbacks at the HTTP attempt boundary. No headers,
-/// credentials, query strings, or bodies are exposed.
+/// Qualification-only callbacks at the HTTP attempt boundary. No raw headers,
+/// credentials, query strings, version IDs, or bodies are exposed.
 #[cfg(feature = "qualification-http-observer")]
 #[derive(Clone, Copy, Debug)]
 pub struct QualificationHttpObserver {
-    /// Validate method, host, and encoded path before dispatch.
-    pub before: fn(&str, &str, &str),
-    /// Observe method, zero-based retry index, and status (None on transport failure).
-    pub after: fn(&str, usize, Option<u16>),
+    /// Validate method, host, encoded path, ListObjectsV2 prefix and If-Match presence.
+    pub before: fn(&str, &str, &str, Option<&str>, bool),
+    /// Observe method, zero-based retry index, status (None on transport failure),
+    /// and whether a DELETE 204 or HEAD 404 carried the S3 delete-marker flag.
+    pub after: fn(&str, usize, Option<u16>, bool),
 }
 
 /// Install before creating clients. Disables redirects and lower-level reqwest retries.

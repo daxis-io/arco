@@ -1,7 +1,7 @@
 //! Fresh process for one staging qualification operation.
 use std::env;
 use std::io::{self, Write};
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -9,7 +9,16 @@ use arco_core::ScopedStorage;
 use arco_storage_s3::S3StorageBackend;
 use serde_json::{Value, json};
 
+#[path = "moraine/combined.rs"]
+mod combined;
+#[path = "moraine/inline.rs"]
+mod inline;
+#[path = "moraine/keyed.rs"]
+mod keyed;
 mod moraine;
+#[path = "moraine/warm.rs"]
+mod warm;
+use keyed::keyed_create;
 use moraine::{Result, TENANT};
 
 fn emit(value: &Value) -> io::Result<()> {
@@ -21,7 +30,16 @@ fn emit(value: &Value) -> io::Result<()> {
 
 static SCOPE: OnceLock<(String, String)> = OnceLock::new();
 
-fn check_scope(method: &str, host: &str, path: &str) {
+static WARM_VERIFY: OnceLock<bool> = OnceLock::new();
+
+fn check_scope(method: &str, host: &str, path: &str, prefix: Option<&str>, if_match: bool) {
+    if let Some(command) = combined::COMMAND.get() {
+        if combined::admit(command, method, host, path, prefix, if_match).is_err() {
+            let _ = emit(&json!({"error":"combined request outside admitted scope"}));
+            std::process::exit(1);
+        }
+        return;
+    }
     if !matches!(method, "GET" | "HEAD" | "PUT")
         || !SCOPE
             .get()
@@ -30,11 +48,31 @@ fn check_scope(method: &str, host: &str, path: &str) {
         let _ = emit(&json!({"error":"request outside admitted scope"}));
         std::process::exit(1);
     }
+    if let Some(verify) = WARM_VERIFY.get() {
+        static ATTEMPTS: AtomicUsize = AtomicUsize::new(0);
+        if (*verify && method == "PUT") || ATTEMPTS.fetch_add(1, Ordering::Relaxed) >= 192 {
+            let _ = emit(&json!({"error":"warm actor request budget or method"}));
+            std::process::exit(1);
+        }
+        if let Some((_, root)) = SCOPE.get()
+            && emit(
+                &json!({"dispatch":method,"object":path.strip_prefix(root).unwrap_or_default()}),
+            )
+            .is_err()
+        {
+            std::process::exit(1);
+        }
+    }
 }
 
-fn observe_http(method: &str, retry: usize, status: Option<u16>) {
+fn observe_http(method: &str, retry: usize, status: Option<u16>, delete_marker: bool) {
     static HEADS: AtomicU8 = AtomicU8::new(0);
-    if emit(&json!({"method": method, "retry": retry, "status": status})).is_err() {
+    let row = if delete_marker && combined::COMMAND.get().is_some() {
+        json!({"method": method, "retry": retry, "status": status, "delete_marker": true})
+    } else {
+        json!({"method": method, "retry": retry, "status": status})
+    };
+    if emit(&row).is_err() {
         std::process::exit(1);
     }
     match env::var("MORAINE_FAULT").as_deref() {
@@ -163,6 +201,28 @@ async fn run() -> Result<()> {
     let storage = ScopedStorage::new(Arc::new(S3StorageBackend::new(&bucket)?), TENANT, workspace)?
         .with_storage_prefix(&prefix)?;
     let start = Instant::now();
+    if command.starts_with("combined-") {
+        let result = Box::pin(combined::run(storage, workspace, command, rest)).await?;
+        return Ok(emit(&json!({"outcome":result}))?);
+    }
+    if matches!(command.as_str(), "warm-pair" | "warm-verify") {
+        if !workspace.starts_with("inline-proof-retention-") {
+            return Err("dedicated warm workspace required".into());
+        }
+        WARM_VERIFY
+            .set(command == "warm-verify")
+            .map_err(|_| "duplicate warm actor")?;
+        let outcome = if command == "warm-pair" {
+            Box::pin(warm::pair(storage, workspace, rest)).await?
+        } else {
+            emit(&json!({"phase":"verify"}))?;
+            let [arm] = rest else {
+                return Err("expected verification arm".into());
+            };
+            Box::pin(inline::verify_pair(&storage, workspace, arm)).await?
+        };
+        return Ok(emit(&json!({"outcome":outcome}))?);
+    }
     if command == "inspect" {
         let image = storage.get_raw(moraine::OBJECT).await?;
         return Ok(emit(
@@ -176,6 +236,18 @@ async fn run() -> Result<()> {
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> std::process::ExitCode {
+    if emit(&json!({"build_id":option_env!("ARCO_QUALIFICATION_BUILD_ID")})).is_err() {
+        return std::process::ExitCode::FAILURE;
+    }
+    if env::args().nth(1).as_deref() == Some("--build-id") {
+        return std::process::ExitCode::SUCCESS;
+    }
+    let _clock = env::args()
+        .nth(3)
+        .is_some_and(|command| {
+            command.starts_with("combined-") || command == "warm-pair" || command == "warm-verify"
+        })
+        .then(arco_core::test_inputs::FixedInputs::scoped);
     if Box::pin(run()).await.is_ok() {
         std::process::ExitCode::SUCCESS
     } else {

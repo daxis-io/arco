@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- ADR-045 P3a ships the slot-ownership ledger APIs and audited offline `arco-api metastore-ledger-repair` for an already active scope. New deployments stay on legacy settlement. P3d owns the offline cutover command for activation and pre-marker retirement. P3b owns bootstrap recovery for a pre-marker orphan. Neither administrative command ships in P3a. The API needs intent read access on every deployment and intent create access for governance writers. Runtime roles cannot write the activation record. See [metastore ledger head recovery](docs/runbooks/metastore-ledger-head.md).
+
 - Flow push workspaces with recorded replay inputs from genesis can export a
   selected cut and restore its original event batches, projection rows and
   manifest receipts. Exact recovery excludes pre-format and salvaged ancestry.
@@ -101,6 +103,39 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 The table-read, event-stream, Usage, activity-event and governed-read surfaces stay off until they are configured through `ARCO_UNITY_CATALOG_TABLE_READS_ENABLED`, `ARCO_EVENT_STREAM_BINDINGS` or `ARCO_ACTIVITY_TABLE_BINDINGS`, `ARCO_USAGE_TABLE_BINDINGS` or `ARCO_GOVERNED_CATALOG_READ`, and event streams and Usage also stay off in debug mode. The managed-delta allocation and storage-probe routes are mounted by default and return 503 without `ARCO_MANAGED_DELTA_ROOT` (the probe checks `CREATE_TABLE` before the root); managed-root approval (`PUT`) also needs that root, while revocation (`DELETE`) does not. These surfaces authorize from metastore principal, catalog-object and grant records. The owner API above writes direct table `SELECT` grants for a caller that already holds table `MANAGE`, but no production API writes principal or catalog-object records or `MODIFY`, `CREATE_TABLE` or `MANAGE` grants yet (UC `PATCH /permissions/{securable_type}/{full_name}` still returns 501), so every one of these checks, including that API's own `MANAGE` check, denies every caller until those records exist. `docs/guide/src/reference/table-read-extension.md` documents the read, event stream, Usage, managed-root and table `SELECT` contracts.
 
 ### Changed
+- **Breaking Rust API:** `BackfillController::reconcile` now takes
+  `LedgerFreshness`, and `BackfillController::with_defaults` no longer accepts
+  a compaction-lag argument. Update callers to supply the ledger-cut witness.
+  Backfill automation admits at most one batch per published cut. A batch
+  appended before compaction can be folded by repair after a newer cut admits
+  another batch, so this is not a contiguous-frontier capacity bound. The
+  compaction lock remains bucket-wide. Another workspace's writes can defer
+  planning, so one workspace per bucket is the supported dogfood topology
+  until the D1 per-workspace lock production gate lands.
+  `ARCO_FLOW_BACKFILL_CAS_RETRIES` sets retries per planning or admission
+  phase (default 3, range 0–16). For remote compaction, upgrade all Flow
+  compactor replicas before the automation reconciler. Repair relies on the
+  fenced-empty epoch stamp from #548 and on fenced writes skipping snapshot
+  IDs left behind by a failed pointer publication. If a same-fence retry skips
+  its twin's snapshot and loses the pointer CAS, it can acknowledge the
+  selected batch as visible. Persisted mode retries a lost pointer CAS after a
+  skip before falling back to a persisted-only acknowledgement. Backfill attempts that remain stale after the
+  repair check increment `arco_flow_backfill_cas_total{outcome="stale_unrepaired"}`.
+  Automation checks the verified-output barrier once before reading its planning cut.
+  A remote compactor without the refresh route keeps new plans on legacy semantics
+  until the marker is visible. Conditional appends carry the frozen events’ fold requirements.
+  If backfill recovery is refused and releasing the compaction lock also fails,
+  the reconciler returns the refusal and logs the release error.
+
+- Lifecycle callbacks now distinguish a superseded or expired worker lease from
+  an invalid task token. Workers can inspect the optional `reason` on 409/410.
+  A completion dropped by expiry returns 409, including when expiry wins during
+  the request. An exact replay of an accepted completion returns 200 even after
+  a retry starts. A heartbeat on a finished attempt in retry wait returns 410.
+  Existing workers should stop on lease loss. The Python push worker also stops
+  publishing after cancellation or its local deadline and retries uncertain
+  completion delivery with the original report. Rust callback error struct literals
+  need `reason: None` for other errors. The protobuf mirror adds optional field 9.
 
 - **Flow compactor migration:** replace `POST /rebuild` with
   `POST /legacy/salvage-rebuild`, rename `rebuild_manifest_path` to
@@ -237,11 +272,13 @@ The table-read, event-stream, Usage, activity-event and governed-read surfaces s
   on only one of them is refused when frozen and fails closed when recovered.
   The task projection gains four nullable columns, and `partition_status`
   gains `last_materialization_version`, so attempts and materializations are
-  ordered independently for facts of bound runs and on rows that already
-  record a materialization version: a later failed attempt does not supersede
-  a materialization, a later materialization at completion still does, and a
-  rejection records the attempt it judges as failed. Rows touched only by
-  unbound runs never record the version and keep the single ordering. `fold_capabilities` carries
+  ordered independently for bound facts and already-versioned rows.
+  `partition_status.materialization_order.v1` extends that ordering to unbound
+  facts in marked publications. Upgrade all manifest readers and compactors
+  before setting `ARCO_FLOW_PARTITION_MATERIALIZATION_ORDER_READY=true`. An
+  existing verified-output workspace can activate on an empty publication.
+  Older unversioned materializations use the row version as an upper bound
+  when a later attempt has already advanced it. `fold_capabilities` carries
   the plan's binding, so a replay that folds task events before their run
   event still holds dependents and materializations until verification.
   `materialization_code_version` and `materialization_event_id` keep the code
@@ -326,6 +363,9 @@ The table-read, event-stream, Usage, activity-event and governed-read surfaces s
 - **Breaking for custom log uploaders:** User-authenticated `POST /api/v1/workspaces/{workspace_id}/runs/{run_id}/logs` returns 410 for all attempts, including terminal attempts. Migrate to `POST /api/v1/tasks/{task_id}/logs` with the active attempt's task token and send logs before completing the task. Python callers of `ArcoFlowApiClient.upload_logs` now get a `DeprecationWarning` and should switch to `upload_task_logs`. The current SDK worker already uses that callback. Existing logs and the GET endpoint are unchanged.
 
 ### Fixed
+- Flow backfill planning checks the published compaction epoch in place of the
+  30-second watermark limit. A time-granularity change fails a pinned backfill
+  before accepting a run under the new partitioning.
 - The Flow sweeper retries verification of a successful attempt’s uploaded output
   after storage recovers, so waiting dependents can run without a worker replay.
 - The Python worker no longer sends its task token to the user-authenticated log endpoint, which returned 401. It uploads before completion, keeps the tail of oversized logs, and makes at most three attempts on busy log uploads with at most 15 seconds of retry waiting. Log upload failures remain non-fatal. Deploy the API before upgrading workers to enable log delivery.
@@ -335,7 +375,9 @@ The table-read, event-stream, Usage, activity-event and governed-read surfaces s
 - Dependency advisories: url 2.5.9 (RUSTSEC-2026-0592) and rustix 1.1.6 (RUSTSEC-2026-0486). The Iceberg REST integration-test client moves to 0.8, which replaces its Arrow and Parquet 55.2.0 dependencies (RUSTSEC-2026-0595) with 57.3.3. New 30-day exceptions cover the Chrono and Chrono TZ maintenance notices (RUSTSEC-2026-0543 and RUSTSEC-2026-0555, tracking #465), and the quick-xml exceptions (RUSTSEC-2026-0194 and RUSTSEC-2026-0195, tracking #327) are renewed after fresh upgrade probes; all four were granted with a 2026-12-24 review-by date and are assessed in `docs/runbooks/advisory-exceptions.md` (#466).
 - The Unity Catalog facade and the native API commit a table to the same registered Delta root, so its `_delta_log` is no longer split between the legacy `tables/{table_id}` root and the registered location (#469).
 - Storage-credential and external-location mutations reserve the ledger sequence that follows the replay they validated, so a mutation validated against an older ledger cut fails with 409 instead of committing (#476).
-- When an Iceberg commit attempt stalls past the 10-minute in-progress timeout and a retry with the same `Idempotency-Key` takes its marker over, the retry now fences the table pointer. If the stalled attempt's commit landed first, the retry records that commit for the key and returns it, so replays return 200 instead of a cached 409. Otherwise the retry caches a 409 only after its own fence has landed, when the stalled attempt can no longer land. Two narrow windows remain: if another commit lands on top of the stalled attempt's before the retry fences, the retry still caches a 409, which the stalled attempt replaces if it goes on to record its commit; and if both attempts fail in that window, a later retry may re-apply the request or cache a 409. The stalled attempt returns 200 instead of 503, and a retry that cannot attribute a landed commit under its key returns 503 without caching a verdict. Each stale takeover adds at least one pointer write that changes no table state, so `loadTable` ETags change without a new commit, and a lost fence counts toward `iceberg_cas_conflict_total` with `operation="takeover_fence"`. A 409 cached for such a key before this change is not repaired and replays until idempotency GC removes the marker (#360).
+- When an Iceberg commit attempt stalls past the 10-minute in-progress timeout and a retry with the same `Idempotency-Key` takes its marker over, the retry now fences the table pointer. If the stalled attempt's commit landed first, the retry records that commit for the key and returns it, so replays return 200 instead of a cached 409. Otherwise the retry caches a 409 only after its own fence has landed, when the stalled attempt can no longer land. One narrow window remains: if the stalled attempt's commit lands after the retry has checked the pointer and before it fences, and both attempts then die or stall before either records the commit, a later retry may re-apply the request or cache a 409. The stalled attempt returns 200 instead of 503, and a retry that cannot attribute a landed commit under its key returns 503 without caching a verdict. Each stale takeover adds at least one pointer write that changes no table state, so `loadTable` ETags change without a new commit, and a lost fence counts toward `iceberg_cas_conflict_total` with `operation="takeover_fence"`. A 409 cached for such a key before this change is not repaired and replays until idempotency GC removes the marker (#360).
+- A retry of an idempotent Iceberg commit no longer applies the request a second time, or caches a 409 because the request's requirements no longer hold, when the original attempt's commit landed, the attempt died before it recorded the `Idempotency-Key`, and another commit then landed on top. Before it checks whether the in-progress marker is stale, the retry also looks for the marker's exact metadata location in the metadata log of the table's current metadata file. When the log lists it and the metadata file there is readable, the retry records that commit for the key and returns it, so the retry and every replay get the original commit. A retry within the 10-minute in-progress timeout therefore now gets 200 and the original commit instead of 503 when newer commits cover that commit, as it already did when the pointer still named it. A takeover whose pointer fence loses checks the reloaded pointer the same way, which closes the window left open by #360 where a commit on top of the stalled attempt's made the retry cache a 409. When a later attempt under the same key committed on top, whether the pointer names that commit or the metadata log lists it after the original one, the takeover answers 503 and leaves the key to that attempt, so the key keeps one answer. A later attempt that holds the key but has not committed shows nowhere in the table, so the takeover records the original commit over its in-progress marker; if that attempt then commits the request a second time, as it does when the original commit left the request's requirements intact, it answers with its own commit while the key answers with the original one. The check reads at most one more metadata file per reconcile, and none when the pointer has not moved since the retry loaded it. If the log lists the location but its metadata file is gone, as after metadata GC with `metadata.delete-after-commit` enabled, the retry fails with 500 and records nothing rather than applying the request again. A retry that finds the in-progress attempt's commit on the pointer now answers 503 instead of 200 if another request has reclaimed the key, unless that request has already committed. If the key's marker is gone by the time an attempt records a commit that landed, as after idempotency GC removed it, the attempt now creates the marker again, create-only, and answers 200, so later replays return the commit instead of applying the request again. No marker, pointer or metadata schema, route or configuration changes, and the storage access contract is unchanged (#526).
+- The committed receipt an Iceberg commit writes now names the metadata location that the commit replaced as its previous location. It named the location before that one, and none for a table's first commit, unlike the receipts that a reconcile of a landed commit writes and the reconciler backfills from the metadata log. Receipts are create-only and filed under the UTC date of their write, so within a UTC day the first one written for a commit stands, and a reconcile on a later day adds a second receipt for the same commit. Either way they now name the same previous location and snapshot, whether the attempt itself or a retry that records its commit writes them.
 - The independent integration profile workflow installs Rust 1.88 with the `rust-toolchain.toml` components into a fresh Rustup home on each run, so a `cargo-clippy` component conflict on the runner no longer stops the packaged recovery job (#467).
 - Governed disclosure rechecks tenant identity. A `CompiledPermissionSource` declares through the new `requires_tenant_identity_cut` method whether its views carry a tenant principal cut (`CompiledPermissionSet::with_tenant_identity_cut`), and a view is refused unless it carries a valid cut for the request tenant when the source requires one, and no cut otherwise. For views with a cut, table and path credential vending, table reads and descriptors, governed table discovery, event-stream appends, reads and pins, and Usage publication and reads recheck the cut together with the metastore watermark before writing or returning data or credentials, and fail closed when either has moved. The server's `MetastorePermissionSource` is not identity-aware, and its workspace compiler now refuses active grants that carry a tenant identity cut, so a workspace holding one denies every Unity Catalog and native Delta privilege check; no production API writes such grants (#495).
 - Compiled permissions match a grant to a securable by object type as well as object ID (ports #481). A grant recorded for one securable type no longer compiles into an allow on a securable of another type that shares its ID, for example a schema and an external location. Parent references resolve over the typed chain, and missing, ambiguous or cyclic parents are rejected. The UC permission source always synthesizes the typed `METASTORE` root, so a catalog object that shares the metastore's ID no longer makes metastore grants inert.

@@ -474,6 +474,9 @@ fn test_dependency_correctness() -> Result<()> {
 async fn test_controller_never_reads_ledger() -> Result<()> {
     let backend = Arc::new(CountingBackend::new());
     let storage = ScopedStorage::new(backend.clone(), "tenant", "workspace")?;
+    MicroCompactor::provision_workspace(&storage)
+        .await
+        .expect("new fixture workspace");
     let ledger = LedgerWriter::new(storage.clone());
     let compactor = MicroCompactor::new(storage);
 
@@ -647,6 +650,9 @@ async fn test_compaction_replay_succeeds_without_legacy_manifest_side_effects() 
         "state/orchestration/manifest.json",
     ));
     let storage = ScopedStorage::new(backend, "tenant", "workspace")?;
+    MicroCompactor::provision_workspace(&storage)
+        .await
+        .expect("new fixture workspace");
     let ledger = LedgerWriter::new(storage.clone());
     let compactor = MicroCompactor::new(storage.clone());
 

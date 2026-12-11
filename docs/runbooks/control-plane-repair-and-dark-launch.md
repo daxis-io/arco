@@ -23,6 +23,118 @@ PI-3 production behavior in the checked-in repo:
 - if temporary compatibility fallback is required, roll back the affected services to the last
   PI-2-compatible build; there is no runtime compatibility switch in PI-3
 
+## Provisioning a Flow workspace
+
+An existing selected pointer needs no migration. For a new workspace, have the
+allocator assign a never-used physical scope (bucket, optional prefix, tenant,
+workspace). Keep push, pull, restore and repair processes stopped until the
+one-time command succeeds. Use the same storage credentials/configuration and
+scope as the deployment.
+
+```bash
+export ARCO_STORAGE_BUCKET=s3://my-bucket ARCO_TENANT_ID=my-tenant ARCO_WORKSPACE_ID=my-new-workspace
+arco_flow_compactor provision-workspace
+# For a worker-pull pilot with storagePrefix, pass the exact configured prefix:
+# arco_flow_compactor provision-workspace my/pilot/prefix
+```
+
+Provisioning creates a permanent create-only
+`state/orchestration/bootstrap-reservation.v1`, then creates a pending
+`state/orchestration/manifest.pointer.json`. Every live first publication
+must replace that pending pointer by version match. Retain both keys outside
+object expiration, deletion and rollback policies. Upgrade all writers,
+including inline API/controllers, before admitting traffic. Old binaries cannot
+read the pending format and can recreate a deleted pointer.
+
+This beta refuses pre-pointer (legacy) scopes and provides no migration path
+for their orchestration history. Keep the old scope offline and retain it for
+inspection. For new work, allocate a never-used physical scope and run
+`arco_flow_compactor provision-workspace` there before starting writers.
+Provisioning refuses any observed object in `state/orchestration/`. An empty
+listing alone cannot establish that a physical scope is unused.
+
+### Missing pointer or uncertain provisioning
+
+Stop writers and destructive repairs. Preserve the ledger, snapshots and
+projections. A snapshot at any ID could have been staged before the pointer
+CAS or previously selected. Even an empty listing can omit that history.
+Live push and pull refuse to bootstrap. Upstream push producers may already
+have appended events before receiving the compaction error.
+
+If provisioning lost its acknowledgement, inspect the exact pointer key. A
+pending pointer in the independently allocated scope allows the first writer
+to proceed. An already selected pointer allows normal operation. If the
+pointer is absent after an uncertain write, quarantine the scope. Reserve a
+different never-used scope for new work. Repeating the command cannot reclaim
+an occupied reservation. Never delete the reservation, restore the pending
+value or hand-select a staged snapshot to unblock a workspace.
+
+For a push workspace with an independently retained, digest-pinned sealed cut,
+follow the [fenced exact restore procedure](disaster-recovery-coordinator-orchestration.md#22-restore-a-verified-cut). Agree on the recovery point and
+quiesce writers first. For worker pull, preserve the evidence and recover the
+actual selected head from an independent authoritative backup before resuming.
+A push cut cannot restore worker ownership. If the selected head cannot be
+established, keep the workspace offline.
+
+### HTTP routes that can return the missing-pointer refusal
+
+A valid user JWT or task token is authoritative for the tenant and workspace
+in its claims. A 409 reports the state of that signed scope. The API checks a
+workspace in a run URL against the user JWT (404 on mismatch) and a task ID
+in a task URL against the task token (401 on mismatch) before loading state.
+Heartbeat and publication then load the token's scope before checking the run
+and attempt against stored state. A valid token for a wrong attempt in an
+unprovisioned scope therefore receives 409. This ordering is intentional.
+
+The following routes can return HTTP 409 when they need the Flow pointer.
+Workspace paths are relative to `/api/v1/workspaces/{workspace_id}`.
+
+| Resource | Methods and paths |
+| --- | --- |
+| Runs | `POST /runs`, `GET /runs`, `GET /runs/{run_id}`, `POST /runs/{run_id}/rerun`, `POST /runs/{run_id}/cancel` |
+| Manifest deployment with schedule definitions | `POST /manifests` |
+| Schedules | `GET /schedules`, `GET /schedules/{schedule_id}`, `PUT /schedules/{schedule_id}`, `POST /schedules/{schedule_id}/enable`, `POST /schedules/{schedule_id}/disable` |
+| Schedule ticks | `GET /schedules/{schedule_id}/ticks`, `GET /schedules/{schedule_id}/ticks/{tick_id}` |
+| Sensors | `GET /sensors`, `GET /sensors/{sensor_id}`, `POST /sensors/{sensor_id}/evaluate`, `GET /sensors/{sensor_id}/evals` |
+| Backfills | `POST /backfills`, `GET /backfills`, `GET /backfills/{backfill_id}`, `POST /backfills/{backfill_id}/pause`, `POST /backfills/{backfill_id}/cancel`, `POST /backfills/{backfill_id}/resume`, `GET /backfills/{backfill_id}/chunks` |
+| Partitions | `GET /partitions`, `GET /assets/{asset_key}/partitions/summary` |
+
+Under `/api/v1/tasks/{task_id}`, the routes are `POST /started`,
+`POST /heartbeat`, `POST /completed`, `POST /logs`, `PUT /output`,
+`GET /inputs/{input_name}`, and `GET /publication`.
+
+Transactions with orchestration mutations can return the refusal from
+`POST /api/v1/transactions/commitOrchestrationBatch` and
+`POST /api/v1/transactions/commitRootTransaction`, including during
+cancellation admission.
+
+On the worker-pull pilot, user JWTs outside the configured tenant or workspace
+receive 404 before any Flow state is loaded. An authorized pilot request can
+receive the missing-pointer conflict on the run submission, rerun, and
+cancellation routes above. The rerun route checks for pointer loss before
+applying the pilot's existing legacy-write restriction. The pilot also serves
+these routes:
+
+| Pilot surface | Methods and paths |
+| --- | --- |
+| Control and claims | `POST /worker-pull/run`, `POST /worker-pull/api/v1/tasks/claim` |
+| Claimed-task callbacks | `POST /worker-pull/api/v1/tasks/{task_id}/started`, `POST /worker-pull/api/v1/tasks/{task_id}/heartbeat`, `POST /worker-pull/api/v1/tasks/{task_id}/completed` |
+| Native Delta publication | `POST /worker-pull/api/v1/tasks/{task_id}/delta/stage`, `POST /worker-pull/api/v1/tasks/{task_id}/delta/commit` |
+| Managed-root revocation when it drains a pilot table | `DELETE /api/v1/workspaces/{workspace_id}/storage-governance/managed-roots/{root_id}` |
+
+Dispatcher, sweeper, and automation reconciler each expose a `POST /run`
+that can return the refusal. Timer ingest can return it from
+`POST /internal/timers/fired`. The reference worker forwards the refusal
+from the API on `POST /dispatch`.
+
+On the Flow compactor, `POST /compact`, `POST /legacy/salvage-rebuild`,
+`POST /export`, and enabled `POST /internal/refresh-fold-capability` can
+return the refusal. `POST /internal/reconcile` returns it when full repair
+finds orphan candidates without a pointer. Read-only checks still report the
+inventory. `POST /restore` supports a missing destination pointer as a
+recovery path. It returns the refusal if an observed pointer disappears
+before its read.
+
 ## Runtime Controls
 
 Writer and repair targeting:

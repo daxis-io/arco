@@ -397,6 +397,8 @@ message WorkerCallbackError {
   // Largest accepted request body in bytes, on a payload_too_large (413)
   // rejection of a task output upload.
   optional uint64 limit_bytes = 8;
+  // Lease loss on 409/410: lease_expired, attempt_superseded, or not_running.
+  optional string reason = 9;
 }
 
 message ManualTrigger {

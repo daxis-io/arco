@@ -97,6 +97,8 @@ Every other access is by exact key.
 | Root | Keys start with | Scope |
 |---|---|---|
 | `workspace` | `tenant={tenant}/workspace={workspace}/` | every workspace-scoped object in the catalog bucket or container named by ARCO_STORAGE_BUCKET; a component that serves one workspace needs access only under that workspace's root |
+| `metastore` | `tenant={tenant}/metastore={metastore}/` | only the named tenant and metastore authority root |
+| `tenant-identity` | `tenant={tenant}/identity/` | the same tenant's identity root, read-only for offline bootstrap |
 | `bucket` | (empty) | the top of the catalog bucket or container, outside every tenant and workspace; objects here are shared by every tenant and workspace in the bucket |
 | `table` | `tenant={tenant}/workspace={workspace}/{table_location}/` | the workspace-relative location a table was registered with; a table registered without a location uses tables/{table_id} |
 | `managed-delta` | `{managed_prefix}/tenant={tenant}/workspace={workspace}/` | the S3-compatible bucket and key prefix named by ARCO_MANAGED_DELTA_ROOT, used only when managed Delta is enabled |
@@ -116,6 +118,7 @@ it serves.
 | Component | Binary | Role |
 |---|---|---|
 | `api` | `arco-api` | HTTP API: catalog, lineage, orchestration, control-plane transaction and native Delta routes, plus the optional Unity Catalog, Iceberg, event-stream and usage surfaces |
+| `metastore-bootstrap` | `arco-api bootstrap-metastore` | offline operator only: bootstrap and forward-only orphan recovery; never grant these permissions to the serving API |
 | `control-store-worker` | `arco_control_store_worker` | scheduled maintenance job for the bound control/v1 root: projection drain and trim, durable maintenance, retention, garbage collection and catalog audit expiry |
 | `compactor` | `arco-compactor serve` | catalog compactor service: Tier-1 and executions compaction, sync compaction for the API, automatic anti-entropy and repair checks |
 | `anti-entropy` | `arco-compactor anti-entropy` | one-shot anti-entropy pass that finds ledger events compaction missed and asks the compactor to reprocess them |
@@ -174,12 +177,14 @@ when the API sets `ARCO_ORCH_COMPACTOR_URL` and every flow controller sets
 | `catalog-ledger-events` | `workspace` | `ledger/{domain}/{event_id}.json` | if-absent | - | legacy catalog DDL appends Tier-1 events and reads a conflicting event back; the compactor's automatic anti-entropy and repair checks and the anti-entropy job list each domain's events |
 | `orchestration-ledger-events` | `workspace` | `ledger/orchestration/{date}/{event_id}.json` | if-absent | - | every orchestration append creates its event and reads it back on a conflict; exact restore can create byte-identical witnessed events before its fenced install; no component lists these events: the sweeper tells an idle workspace from a lagging one by reading the orchestration compaction lock instead |
 | `metastore-ledger-events` | `workspace` | `ledger/metastore/{event_id}.json` | if-absent | - | native Delta writes compile catalog permissions by replaying the metastore ledger, so the API lists and reads it on every deployment; Unity Catalog governance routes and the native managed-root routes append events create-only, and an append whose event never landed is settled with a no-op abort event written create-only at that append's own event key, by the failing writer or, once the slot is idle past its bound, by a later read of the ledger head or by the next writer that collides with its reservation |
-| `metastore-ledger-sequences` | `workspace` | `ledger/metastore-sequences/{sequence:020}.event_id` | if-absent | - | appends reserve a sequence marker create-only and delete it only when the event ID already names another slot, before raising the pending watermark; settlement restores the marker the pending watermark names when an older binary deleted it; without a latest-watermark marker the permission compile lists the markers to find the watermark |
+| `metastore-ledger-sequences` | `workspace` | `ledger/metastore-sequences/{sequence:020}.event_id` | if-absent | - | appends create an immutable sequence marker before raising the pending watermark. Settlement can restore reservations that older binaries deleted. Before a latest-watermark marker exists, permission compilation lists reservations to find the watermark. P3a retains the gated API delete grant solely for compatibility while legacy writers that require it can still run or restart. P3d withdraws it only after verifying the drain and preventing all such writers from restarting. Owned writers never delete reservations |
+| `metastore-ledger-intents` | `workspace` | `ledger/metastore-intents/{sequence:020}.json` | if-absent | - | activated governance writers record exact event bytes before reserving a slot; settlement reads the intent by slot to adopt those bytes |
+| `metastore-ledger-activation` | `workspace` | `ledger/metastore-latest/protocol-activation.json` | - | - | the scope's activation record selects the ledger protocol for this deployment; retirement invalidates its attested drain |
 | `metastore-ledger-watermarks` | `workspace` | `ledger/metastore-latest/{watermark\|pending}.json` | if-absent | if-match | the permission compile reads the latest and pending watermarks; appends advance both by version match, and while the pending watermark is ahead any read of the ledger head settles it, as does a writer that collides with an idle reservation, advancing the latest watermark the same way and raising the pending watermark over a slot before it fences that slot |
 | `catalog-domain-locks` | `workspace` | `locks/{domain}.lock.json` | if-absent | if-match | the legacy writer holds the domain lock; the compactor acquires it for notifications and reads it to validate a sync compaction's fencing token |
 | `retention-gc-lock` | `workspace` | `locks/workspace-retention-gc.lock.json` | if-absent | if-match | control-store GC and maintenance hold the workspace retention lease; catalog repair takes it before it deletes |
 | `control-store-worker-job-records` | `workspace` | `locks/control-store-worker/{domain}/selected-job.json` | unconditional | unconditional | the worker persists the selected maintenance job without a precondition and deletes it when the job finishes |
-| `orchestration-compaction-lock` | `bucket` | `locks/orchestration.compaction.lock.json` | if-absent | if-match | every orchestration append and the API cancel route hold this lock around compaction, and the sweeper reads it by exact key to tell an idle workspace from a lagging one; it is built over the unscoped backend, so one object serves every tenant and workspace in the bucket |
+| `orchestration-compaction-lock` | `bucket` | `locks/orchestration.compaction.lock.json` | if-absent | if-match | every orchestration append and API cancel hold this bucket-wide lock around compaction. The sweeper and backfill planner read it by exact key. The planner conditionally acquires it at the published epoch to admit work and takes a fresh lease for a fenced empty repair after an unpublished acquisition |
 | `control-plane-root-lock` | `workspace` | `locks/root.lock.json` | if-absent | if-match | root control-plane transactions hold this lock; it is built over the request's scoped storage, so each workspace has its own |
 | `orchestration-batch-repair-locks` | `workspace` | `locks/transactions/orchestration/{tx_id}.repair.lock.json` | if-absent | if-match | orchestration batch repair and clean resume hold one lock per prepared transaction; built over the request's scoped storage |
 | `control-plane-commit-receipts` | `workspace` | `commits/{root\|orchestration}/{commit_id}.json` | if-absent | - | commit receipts are created once; a create conflict marks the transaction for repair |
@@ -187,10 +192,11 @@ when the API sets `ARCO_ORCH_COMPACTOR_URL` and every flow controller sets
 | `control-plane-transactions` | `workspace` | `transactions/{idempotency/{domain}/{hash_prefix}/{key_hash}\|{domain}/{tx_id}\|root/{tx_id}.manifest\|handles/{handle_id}/...\|catalog/{intent_id}.intent}.json` | if-absent | if-match | transaction claims, records, root super-manifests, durable handles and legacy catalog intents are created once, then advanced by version match |
 | `workspace-restore-journal` | `workspace` | `transactions/restores/{restore_id}/journal.json` | - | - | control-store GC lists restore journals and refuses to collect while one protects the workspace |
 | `control-state-kernel` | `workspace` | `control/{v1/domains/{domain}/...\|directory/v1/domains/{domain}/...\|v1/projections/...}` | if-absent | if-match | the state kernel publishes immutable objects and advances its head by version match; only the control-store worker deletes (garbage collection, audit expiry) and lists (maintenance inventory, GC planning) |
-| `format-capability-marker` | `workspace` | `manifests/format-capability-marker.json` | - | - | the ADR-045 activation check reads the scope's format-capability marker on every catalog read and write path; a marker it cannot read fails closed with FORMAT_MARKER_UNREADABLE and is never treated as absent; the compactor reads it before it publishes a snapshot with owned rows |
-| `catalog-root-manifest` | `workspace` | `manifests/root.manifest.json` | unconditional | unconditional | every legacy catalog write re-publishes the root manifest without a precondition |
+| `format-capability-marker` | `workspace` | `manifests/format-capability-marker.json` | if-absent | - | the ADR-045 activation check reads the scope's format-capability marker on every catalog read and write path; a marker it cannot read fails closed with FORMAT_MARKER_UNREADABLE and is never treated as absent; the compactor reads it before it publishes a snapshot with owned rows |
+| `catalog-bootstrap-record` | `workspace` | `manifests/bootstrap.json` | if-absent | if-match | the legacy writer conditionally creates a provisioning record, completes it by version match, and validates initialized state without rewriting the record; validated legacy catalogs register completion with create-if-absent |
+| `catalog-root-manifest` | `workspace` | `manifests/root.manifest.json` | unconditional | unconditional | provisioning and validated legacy migration publish the root manifest without a precondition under the domain lock; initialized catalogs validate it without rewriting it |
 | `catalog-domain-pointers` | `workspace` | `manifests/{domain}.pointer.json` | if-absent | if-match | the legacy writer creates missing pointers and repairs the catalog pointer's history; each Tier-1 compaction publishes its pointer by version match |
-| `catalog-executions-manifest` | `workspace` | `manifests/executions.manifest.json` | if-absent | if-match | the legacy writer creates the executions manifest if absent; the executions compactor advances it by version match |
+| `catalog-executions-manifest` | `workspace` | `manifests/executions.manifest.json` | if-absent | if-match | the legacy writer creates the executions manifest during provisioning and validates it when reopening initialized state; the executions compactor advances it by version match |
 | `catalog-manifest-snapshots` | `workspace` | `manifests/{domain}/{manifest_id}.json` | if-absent | - | immutable domain manifests: the legacy writer creates bootstrap snapshots and every Tier-1 compaction creates one |
 | `orchestration-deploy-manifests` | `workspace` | `manifests/{manifest_id}.json` | if-absent | - | deploy_manifest creates each manifest once; the manifests route and the latest-manifest fallback list every key under manifests/; dispatch and sweep read an accepted run's frozen manifest |
 | `orchestration-deploy-idempotency` | `workspace` | `manifests/idempotency/{encoded_key}.json` | if-absent | - | deploy_manifest records the Idempotency-Key create-only |
@@ -210,7 +216,8 @@ when the API sets `ARCO_ORCH_COMPACTOR_URL` and every flow controller sets
 | `orchestration-automation-rejections` | `workspace` | `automation_rejections/{request_digest}.json` | if-absent | - | automation reserves a stable event identity for each rejected request or legacy backfill |
 | `orchestration-task-logs` | `workspace` | `logs/{run_id}/{task_key}/attempt-{attempt}.log` | if-absent | - | only the active attempt's task-token callback stores logs, create-only; log reads page through a run's logs by listing |
 | `orchestration-state-artifacts` | `workspace` | `state/orchestration/{l0/{delta_id}\|base/{snapshot_id}}/{table}.parquet, state/orchestration/manifests/{revision}.json` | if-absent | - | the flow compactor writes immutable L0, base and manifest objects create-only and lists them for on-demand checks or opt-in periodic repair checks; any controller or API without a remote compactor URL compacts in-process and writes them itself |
-| `orchestration-manifest-pointer` | `workspace` | `state/orchestration/manifest.pointer.json` | if-absent | if-match | every orchestration compaction publishes the manifest pointer, create-only the first time and by version match after that |
+| `orchestration-manifest-pointer` | `workspace` | `state/orchestration/manifest.pointer.json` | if-absent | if-match | provisioning and exact fenced restore can create a pointer; live publishers must replace an existing pointer by version match |
+| `orchestration-bootstrap-reservation` | `workspace` | `state/orchestration/bootstrap-reservation.v1` | if-absent | - | permanent create-only allocation record for operator provisioning and exact restore |
 | `orchestration-retained-cuts` | `workspace` | `state/orchestration/recovery-cuts/{sealed-cut}.json` | - | - | an operator uploads a previously exported sealed cut in an independent recovery domain; the compactor only reads it after the request pins its trusted digest |
 | `retention-mutation-epoch` | `workspace` | `retention/coordination/mutation-epoch.json` | if-absent | if-match | control-store GC, maintenance root publication and catalog repair claim the workspace retention epoch create-only, then by version match |
 | `maintenance-retention-pins` | `workspace` | `retention/pins/{pin_id}/{latest\|revisions/{revision}}.json` | if-absent | - | maintenance activation publishes a source pin create-only under the retention epoch; GC lists pins to protect their targets and deletes expired ones; catalog repair lists them to build its protection set |
@@ -241,6 +248,29 @@ when the API sets `ARCO_ORCH_COMPACTOR_URL` and every flow controller sets
 | `identity-reference-records` | `workspace` | `retention/identity-references/{reference}.json` | - | - | identity-probe retention references |
 | `deprecated-core-paths` | `workspace` | `core/{snapshots/v{version}/...\|commits/...}` | - | - | pre-ADR-003 core/ layout |
 | `deprecated-governance-paths` | `workspace` | `governance/{tags\|owners}.parquet` | - | - | pre-ADR-003 governance/ layout, now the search domain |
+| `metastore-ledger-events-offline-metastore` | `metastore` | `ledger/metastore/{event_id}.json` | if-absent | - | native Delta writes compile catalog permissions by replaying the metastore ledger, so the API lists and reads it on every deployment; Unity Catalog governance routes and the native managed-root routes append events create-only, and an append whose event never landed is settled with a no-op abort event written create-only at that append's own event key, by the failing writer or, once the slot is idle past its bound, by a later read of the ledger head or by the next writer that collides with its reservation |
+| `metastore-ledger-sequences-offline-metastore` | `metastore` | `ledger/metastore-sequences/{sequence:020}.event_id` | if-absent | - | appends create an immutable sequence marker before raising the pending watermark. Settlement can restore reservations that older binaries deleted. Before a latest-watermark marker exists, permission compilation lists reservations to find the watermark. P3a retains the gated API delete grant solely for compatibility while legacy writers that require it can still run or restart. P3d withdraws it only after verifying the drain and preventing all such writers from restarting. Owned writers never delete reservations |
+| `metastore-ledger-intents-offline-metastore` | `metastore` | `ledger/metastore-intents/{sequence:020}.json` | if-absent | - | activated governance writers record exact event bytes before reserving a slot; settlement reads the intent by slot to adopt those bytes |
+| `metastore-ledger-activation-offline-metastore` | `metastore` | `ledger/metastore-latest/protocol-activation.json` | - | - | the scope's activation record selects the ledger protocol for this deployment; retirement invalidates its attested drain |
+| `format-capability-marker-offline-metastore` | `metastore` | `manifests/format-capability-marker.json` | if-absent | - | the ADR-045 activation check reads the scope's format-capability marker on every catalog read and write path; a marker it cannot read fails closed with FORMAT_MARKER_UNREADABLE and is never treated as absent; the compactor reads it before it publishes a snapshot with owned rows |
+| `governance-projection-files-offline-metastore` | `metastore` | `snapshots/metastore/v{sequence}/{file}.parquet` | if-absent | - | the API-side storage-governance publisher, which the Unity Catalog governance routes and the native managed-root routes run, writes projection Parquet create-only |
+| `governance-projection-manifests-offline-metastore` | `metastore` | `manifests/metastore_projection/{manifest_id}.json` | if-absent | - | the storage-governance publisher, which the Unity Catalog governance routes and the native managed-root routes run, writes each projection manifest create-only |
+| `governance-projection-pointer-offline-metastore` | `metastore` | `manifests/metastore_projection.pointer.json` | if-absent | if-match | the storage-governance publisher, which the Unity Catalog governance routes and the native managed-root routes run, advances its pointer by version match; managed Delta reads it to resolve governed roots |
+| `bootstrap-watermark` | `workspace` | `ledger/metastore-latest/watermark.json` | if-absent | if-match | bootstrap advances only the monotonic pending and latest watermarks, never the protocol activation record |
+| `bootstrap-pending` | `workspace` | `ledger/metastore-latest/pending.json` | if-absent | if-match | bootstrap advances only the monotonic pending and latest watermarks, never the protocol activation record |
+| `bootstrap-receipts` | `workspace` | `admin/metastore-bootstrap/{initial.json\|orphan-recovery.json\|successors/{previous_id}.json}` | if-absent | if-match | offline operation receipts are created once and advance by version match |
+| `bootstrap-audit-attempts` | `workspace` | `decision-audit/v1/attempts/{id}.json` | if-absent | - | offline class A write-ahead and outcomes are create-only; only the temporary read-back probe is deleted |
+| `bootstrap-audit-outcomes` | `workspace` | `decision-audit/v1/outcomes/{id}.json` | if-absent | - | offline class A write-ahead and outcomes are create-only; only the temporary read-back probe is deleted |
+| `bootstrap-audit-probes` | `workspace` | `decision-audit/v1/probes/{id}.json` | if-absent | - | offline class A write-ahead and outcomes are create-only; only the temporary read-back probe is deleted |
+| `metastore-bootstrap-watermark` | `metastore` | `ledger/metastore-latest/watermark.json` | if-absent | if-match | bootstrap advances only the monotonic pending and latest watermarks, never the protocol activation record |
+| `metastore-bootstrap-pending` | `metastore` | `ledger/metastore-latest/pending.json` | if-absent | if-match | bootstrap advances only the monotonic pending and latest watermarks, never the protocol activation record |
+| `metastore-bootstrap-receipts` | `metastore` | `admin/metastore-bootstrap/{initial.json\|orphan-recovery.json\|successors/{previous_id}.json}` | if-absent | if-match | offline operation receipts are created once and advance by version match |
+| `metastore-bootstrap-audit-attempts` | `metastore` | `decision-audit/v1/attempts/{id}.json` | if-absent | - | offline class A write-ahead and outcomes are create-only; only the temporary read-back probe is deleted |
+| `metastore-bootstrap-audit-outcomes` | `metastore` | `decision-audit/v1/outcomes/{id}.json` | if-absent | - | offline class A write-ahead and outcomes are create-only; only the temporary read-back probe is deleted |
+| `metastore-bootstrap-audit-probes` | `metastore` | `decision-audit/v1/probes/{id}.json` | if-absent | - | offline class A write-ahead and outcomes are create-only; only the temporary read-back probe is deleted |
+| `bootstrap-scope-evidence` | `workspace` | `admin/metastore-bootstrap-scope.json` | - | - | the deployment authority owns the exact current identity and closure evidence; the offline bootstrap role never writes it |
+| `metastore-bootstrap-scope-evidence` | `metastore` | `admin/metastore-bootstrap-scope.json` | - | - | the deployment authority owns the exact current identity and closure evidence; the offline bootstrap role never writes it |
+| `bootstrap-tenant-principals` | `tenant-identity` | `control/v1/domains/principals/{head,manifests,transactions,checkpoints,segments,indexes}/...` | - | - | named cuts are authenticated using the tenant principal authority reader; bootstrap never writes tenant identity |
 
 <!-- generated:storage-access-contract:families:end -->
 
@@ -257,14 +287,17 @@ empty prefix covers the whole root.
 
 | Family | Root | Prefix | Operations | Enabled when |
 |---|---|---|---|---|
-| `catalog-ledger-events` | `workspace` | `ledger/` | read, create | always |
+| `catalog-ledger-events` | `workspace` | `ledger/` | read, create; no write to `ledger/metastore-latest/protocol-activation.json` | always |
 | `orchestration-ledger-events` | `workspace` | `ledger/orchestration/` | read, create | always |
 | `metastore-ledger-events` | `workspace` | `ledger/metastore/` | read, list | always |
 | `metastore-ledger-events` | `workspace` | `ledger/metastore/` | create | `unity-catalog` or `managed-delta` |
 | `metastore-ledger-sequences` | `workspace` | `ledger/metastore-sequences/` | read, list | always |
 | `metastore-ledger-sequences` | `workspace` | `ledger/metastore-sequences/` | create, delete | `unity-catalog` or `managed-delta` |
+| `metastore-ledger-intents` | `workspace` | `ledger/metastore-intents/` | read | always |
+| `metastore-ledger-intents` | `workspace` | `ledger/metastore-intents/` | create | `unity-catalog` or `managed-delta` |
+| `metastore-ledger-activation` | `workspace` | `ledger/metastore-latest/protocol-activation.json` | read | always |
 | `metastore-ledger-watermarks` | `workspace` | `ledger/metastore-latest/` | read | always |
-| `metastore-ledger-watermarks` | `workspace` | `ledger/metastore-latest/` | create, overwrite | `unity-catalog` or `managed-delta` |
+| `metastore-ledger-watermarks` | `workspace` | `ledger/metastore-latest/` | create, overwrite; no write to `ledger/metastore-latest/protocol-activation.json` | `unity-catalog` or `managed-delta` |
 | `catalog-domain-locks` | `workspace` | `locks/` | read, create, overwrite | always |
 | `orchestration-compaction-lock` | `bucket` | `locks/orchestration.compaction.lock.json` | read, create, overwrite | always |
 | `control-plane-root-lock` | `workspace` | `locks/root.lock.json` | read, create, overwrite | always |
@@ -275,9 +308,10 @@ empty prefix covers the whole root.
 | `control-plane-transactions` | `workspace` | `transactions/` | read, create, overwrite | always |
 | `control-state-kernel` | `workspace` | `control/` | read, create, overwrite | `control-v1` or `control-store-operator-endpoints` |
 | `format-capability-marker` | `workspace` | `manifests/format-capability-marker.json` | read | always |
+| `catalog-bootstrap-record` | `workspace` | `manifests/bootstrap.json` | read, create, overwrite | always |
 | `catalog-root-manifest` | `workspace` | `manifests/root.manifest.json` | read, create, overwrite | always |
 | `catalog-domain-pointers` | `workspace` | `manifests/` | read, create, overwrite; no write to `manifests/format-capability-marker.json` | always |
-| `catalog-executions-manifest` | `workspace` | `manifests/executions.manifest.json` | create | always |
+| `catalog-executions-manifest` | `workspace` | `manifests/executions.manifest.json` | read, create | always |
 | `catalog-manifest-snapshots` | `workspace` | `manifests/` | read, create; no write to `manifests/format-capability-marker.json` | always |
 | `orchestration-deploy-manifests` | `workspace` | `manifests/` | read, create, list; no write to `manifests/format-capability-marker.json` | always |
 | `orchestration-deploy-idempotency` | `workspace` | `manifests/idempotency/` | read, create | always |
@@ -298,7 +332,7 @@ empty prefix covers the whole root.
 | `orchestration-state-artifacts` | `workspace` | `state/orchestration/` | read | always |
 | `orchestration-state-artifacts` | `workspace` | `state/orchestration/` | create | `api-local-orchestration-compaction` |
 | `orchestration-manifest-pointer` | `workspace` | `state/orchestration/manifest.pointer.json` | read | always |
-| `orchestration-manifest-pointer` | `workspace` | `state/orchestration/manifest.pointer.json` | create, overwrite | `api-local-orchestration-compaction` |
+| `orchestration-manifest-pointer` | `workspace` | `state/orchestration/manifest.pointer.json` | overwrite | `api-local-orchestration-compaction` |
 | `catalog-tier1-snapshots` | `workspace` | `snapshots/` | read | always |
 | `catalog-tier1-snapshots` | `workspace` | `snapshots/` | create | `api-local-tier1-compaction` or `unity-catalog` |
 | `uc-delta-preview-records` | `workspace` | `uc/delta_preview/` | read, create, overwrite | `unity-catalog` |
@@ -318,6 +352,42 @@ empty prefix covers the whole root.
 | `managed-delta-placements` | `workspace` | `delta/placements/` | create | `managed-delta` |
 | `managed-delta-probes` | `managed-delta` | `managed-delta/probes/` | read, create, delete | `managed-delta` |
 | `managed-delta-table-logs` | `managed-delta` | `tables/` | read, create, list | `managed-delta` |
+
+### `metastore-bootstrap` (`arco-api bootstrap-metastore`)
+
+| Family | Root | Prefix | Operations | Enabled when |
+|---|---|---|---|---|
+| `metastore-ledger-events` | `workspace` | `ledger/metastore/` | read, create, list | always |
+| `metastore-ledger-sequences` | `workspace` | `ledger/metastore-sequences/` | read, create, list | always |
+| `metastore-ledger-intents` | `workspace` | `ledger/metastore-intents/` | read, create | always |
+| `metastore-ledger-activation` | `workspace` | `ledger/metastore-latest/protocol-activation.json` | read | always |
+| `format-capability-marker` | `workspace` | `manifests/format-capability-marker.json` | read, create | always |
+| `governance-projection-files` | `workspace` | `snapshots/metastore/` | read, create | always |
+| `governance-projection-manifests` | `workspace` | `manifests/metastore_projection/` | read, create | always |
+| `governance-projection-pointer` | `workspace` | `manifests/metastore_projection.pointer.json` | read, create, overwrite | always |
+| `metastore-ledger-events-offline-metastore` | `metastore` | `ledger/metastore/` | read, create, list | always |
+| `metastore-ledger-sequences-offline-metastore` | `metastore` | `ledger/metastore-sequences/` | read, create, list | always |
+| `metastore-ledger-intents-offline-metastore` | `metastore` | `ledger/metastore-intents/` | read, create | always |
+| `metastore-ledger-activation-offline-metastore` | `metastore` | `ledger/metastore-latest/protocol-activation.json` | read | always |
+| `format-capability-marker-offline-metastore` | `metastore` | `manifests/format-capability-marker.json` | read, create | always |
+| `governance-projection-files-offline-metastore` | `metastore` | `snapshots/metastore/` | read, create | always |
+| `governance-projection-manifests-offline-metastore` | `metastore` | `manifests/metastore_projection/` | read, create | always |
+| `governance-projection-pointer-offline-metastore` | `metastore` | `manifests/metastore_projection.pointer.json` | read, create, overwrite | always |
+| `bootstrap-watermark` | `workspace` | `ledger/metastore-latest/watermark.json` | read, create, overwrite | always |
+| `bootstrap-pending` | `workspace` | `ledger/metastore-latest/pending.json` | read, create, overwrite | always |
+| `bootstrap-receipts` | `workspace` | `admin/metastore-bootstrap/` | read, create, overwrite | always |
+| `bootstrap-audit-attempts` | `workspace` | `decision-audit/v1/attempts/` | read, create | always |
+| `bootstrap-audit-outcomes` | `workspace` | `decision-audit/v1/outcomes/` | read, create | always |
+| `bootstrap-audit-probes` | `workspace` | `decision-audit/v1/probes/` | read, create, delete | always |
+| `metastore-bootstrap-watermark` | `metastore` | `ledger/metastore-latest/watermark.json` | read, create, overwrite | always |
+| `metastore-bootstrap-pending` | `metastore` | `ledger/metastore-latest/pending.json` | read, create, overwrite | always |
+| `metastore-bootstrap-receipts` | `metastore` | `admin/metastore-bootstrap/` | read, create, overwrite | always |
+| `metastore-bootstrap-audit-attempts` | `metastore` | `decision-audit/v1/attempts/` | read, create | always |
+| `metastore-bootstrap-audit-outcomes` | `metastore` | `decision-audit/v1/outcomes/` | read, create | always |
+| `metastore-bootstrap-audit-probes` | `metastore` | `decision-audit/v1/probes/` | read, create, delete | always |
+| `bootstrap-scope-evidence` | `workspace` | `admin/metastore-bootstrap-scope.json` | read | always |
+| `metastore-bootstrap-scope-evidence` | `metastore` | `admin/metastore-bootstrap-scope.json` | read | always |
+| `bootstrap-tenant-principals` | `tenant-identity` | `control/v1/domains/principals/` | read | always |
 
 ### `control-store-worker` (`arco_control_store_worker`)
 
@@ -375,6 +445,7 @@ empty prefix covers the whole root.
 | `orchestration-state-artifacts` | `workspace` | `state/orchestration/` | read, create, list | always |
 | `orchestration-state-artifacts` | `workspace` | `state/orchestration/` | delete | `orchestration-repair` |
 | `orchestration-manifest-pointer` | `workspace` | `state/orchestration/manifest.pointer.json` | read, create, overwrite | always |
+| `orchestration-bootstrap-reservation` | `workspace` | `state/orchestration/bootstrap-reservation.v1` | create | always |
 | `orchestration-retained-cuts` | `workspace` | `state/orchestration/recovery-cuts/` | read | always |
 
 ### `flow-dispatcher` (`arco_flow_dispatcher`)
@@ -388,7 +459,7 @@ empty prefix covers the whole root.
 | `orchestration-state-artifacts` | `workspace` | `state/orchestration/` | read | always |
 | `orchestration-state-artifacts` | `workspace` | `state/orchestration/` | create | `flow-local-compaction` |
 | `orchestration-manifest-pointer` | `workspace` | `state/orchestration/manifest.pointer.json` | read | always |
-| `orchestration-manifest-pointer` | `workspace` | `state/orchestration/manifest.pointer.json` | create, overwrite | `flow-local-compaction` |
+| `orchestration-manifest-pointer` | `workspace` | `state/orchestration/manifest.pointer.json` | overwrite | `flow-local-compaction` |
 
 ### `flow-sweeper` (`arco_flow_sweeper`)
 
@@ -402,7 +473,7 @@ empty prefix covers the whole root.
 | `orchestration-state-artifacts` | `workspace` | `state/orchestration/` | read | always |
 | `orchestration-state-artifacts` | `workspace` | `state/orchestration/` | create | `flow-local-compaction` |
 | `orchestration-manifest-pointer` | `workspace` | `state/orchestration/manifest.pointer.json` | read | always |
-| `orchestration-manifest-pointer` | `workspace` | `state/orchestration/manifest.pointer.json` | create, overwrite | `flow-local-compaction` |
+| `orchestration-manifest-pointer` | `workspace` | `state/orchestration/manifest.pointer.json` | overwrite | `flow-local-compaction` |
 
 ### `flow-automation-reconciler` (`arco_flow_automation_reconciler`)
 
@@ -418,7 +489,7 @@ empty prefix covers the whole root.
 | `orchestration-state-artifacts` | `workspace` | `state/orchestration/` | read | always |
 | `orchestration-state-artifacts` | `workspace` | `state/orchestration/` | create | `flow-local-compaction` |
 | `orchestration-manifest-pointer` | `workspace` | `state/orchestration/manifest.pointer.json` | read | always |
-| `orchestration-manifest-pointer` | `workspace` | `state/orchestration/manifest.pointer.json` | create, overwrite | `flow-local-compaction` |
+| `orchestration-manifest-pointer` | `workspace` | `state/orchestration/manifest.pointer.json` | overwrite | `flow-local-compaction` |
 
 ### `flow-timer-ingest` (`arco_flow_timer_ingest`)
 
@@ -427,7 +498,7 @@ empty prefix covers the whole root.
 | `orchestration-ledger-events` | `workspace` | `ledger/orchestration/` | read, create | always |
 | `orchestration-compaction-lock` | `bucket` | `locks/orchestration.compaction.lock.json` | read, create, overwrite | always |
 | `orchestration-state-artifacts` | `workspace` | `state/orchestration/` | read, create | `flow-local-compaction` |
-| `orchestration-manifest-pointer` | `workspace` | `state/orchestration/manifest.pointer.json` | read, create, overwrite | `flow-local-compaction` |
+| `orchestration-manifest-pointer` | `workspace` | `state/orchestration/manifest.pointer.json` | read, overwrite | `flow-local-compaction` |
 
 ### `flow-worker` (`arco_flow_worker`)
 
@@ -452,6 +523,10 @@ Listing is needed only by these components, on these families.
 | `api` | `delta-table-logs` | `table` | `_delta_log/` | always |
 | `api` | `orchestration-task-logs` | `workspace` | `logs/` | always |
 | `api` | `managed-delta-table-logs` | `managed-delta` | `tables/` | `managed-delta` |
+| `metastore-bootstrap` | `metastore-ledger-events` | `workspace` | `ledger/metastore/` | always |
+| `metastore-bootstrap` | `metastore-ledger-sequences` | `workspace` | `ledger/metastore-sequences/` | always |
+| `metastore-bootstrap` | `metastore-ledger-events-offline-metastore` | `metastore` | `ledger/metastore/` | always |
+| `metastore-bootstrap` | `metastore-ledger-sequences-offline-metastore` | `metastore` | `ledger/metastore-sequences/` | always |
 | `control-store-worker` | `workspace-restore-journal` | `workspace` | `transactions/restores/` | always |
 | `control-store-worker` | `control-state-kernel` | `workspace` | `control/` | always |
 | `control-store-worker` | `maintenance-retention-pins` | `workspace` | `retention/pins/` | always |
@@ -510,8 +585,8 @@ builders outside the files that own the unreached writer.
 
 | Family | Root | Prefix | Why no deployed component writes it |
 |---|---|---|---|
+| `metastore-ledger-activation` | `workspace` | `ledger/metastore-latest/protocol-activation.json` | only offline cutover tooling activates or retires a drained deployment |
 | `workspace-restore-journal` | `workspace` | `transactions/restores/` | workspace restore has no caller in the deployed binaries |
-| `format-capability-marker` | `workspace` | `manifests/format-capability-marker.json` | only the offline cutover tooling publishes the ADR-045 format-capability marker; no deployed binary writes it |
 | `workspace-snapshot-records` | `workspace` | `retention/snapshots/` | the workspace snapshot service has no caller in the deployed binaries; retention only reads the records a pin targets |
 | `workspace-export-records` | `workspace` | `retention/exports/` | the workspace export service has no caller in the deployed binaries; retention only reads the records a pin targets |
 | `tier2-sequence-counters` | `workspace` | `sequence/` | EventWriter, the only writer, is constructed only by tests |
@@ -537,6 +612,8 @@ a grant that can write under such a prefix does not exclude the key.
 | Key | Root | Denied operations | Excluded from these grants | Only writer | Why |
 |---|---|---|---|---|---|
 | `manifests/format-capability-marker.json` | `workspace` | create, overwrite, delete | `api` (`catalog-domain-pointers`), `compactor` (`catalog-domain-pointers`), `api` (`catalog-manifest-snapshots`), `compactor` (`catalog-manifest-snapshots`), `api` (`orchestration-deploy-manifests`) | the offline bootstrap and cutover tooling | the ADR-045 format-capability marker decides which formats every binary may write in the scope; a runtime component that could replace or delete it could switch formats without the drain attestation |
+| `manifests/format-capability-marker.json` | `metastore` | create, overwrite, delete | `api` (`catalog-domain-pointers`), `compactor` (`catalog-domain-pointers`), `api` (`catalog-manifest-snapshots`), `compactor` (`catalog-manifest-snapshots`), `api` (`orchestration-deploy-manifests`) | the offline bootstrap operator | the dedicated recovery command can create the exact marker once; no runtime component may write it |
+| `ledger/metastore-latest/protocol-activation.json` | `workspace` | create, overwrite, delete | `api` (`catalog-ledger-events`), `api` (`metastore-ledger-watermarks`) | the offline cutover tooling | only a drain attested for this deployment may switch the scope to slot ownership |
 
 <!-- generated:storage-access-contract:write-exclusions:end -->
 

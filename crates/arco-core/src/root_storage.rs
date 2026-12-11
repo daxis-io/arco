@@ -202,6 +202,14 @@ impl From<IdentityStorage> for RootStorage {
 
 #[async_trait]
 impl StorageBackend for RootStorage {
+    async fn get_bounded_with_meta(
+        &self,
+        path: &str,
+        max_bytes: usize,
+    ) -> Result<(Bytes, ObjectMeta)> {
+        self.storage().get_bounded_with_meta(path, max_bytes).await
+    }
+
     async fn get_range_with_ownership(
         &self,
         path: &str,

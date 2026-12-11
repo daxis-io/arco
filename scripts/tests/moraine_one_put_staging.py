@@ -39,19 +39,70 @@ def digest(path):
         return hashlib.file_digest(f, "sha256").hexdigest()
 
 
-def capture(*args):
-    return subprocess.check_output(args, cwd=ROOT, text=True).strip()
+def capture(*args, env=None):
+    return subprocess.check_output(args, cwd=ROOT, text=True, env=env).strip()
 
 
-def build(evidence, hosted):
+def source_build_id(head, sources):
+    payload = json.dumps([head, sources], sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(payload.encode()).hexdigest()
+
+
+def verify_actor_build(rows, manifest):
+    expected = source_build_id(manifest["head"], manifest["sources"])
+    require(
+        manifest.get("build_id") == expected
+        and rows
+        and rows[0] == {"build_id": expected},
+        "actor executable does not match the recorded source build",
+    )
+
+
+def build_sources(extra_sources):
+    return [
+        Path(__file__),
+        ROOT / "Cargo.lock",
+        *(
+            ROOT / path
+            for path in (
+                "crates/arco-core/src/storage.rs",
+                "crates/arco-core/src/error.rs",
+                "crates/arco-core/src/scoped_storage.rs",
+                "crates/arco-core/src/root_storage.rs",
+                "crates/arco-core/src/authority_storage.rs",
+                "crates/arco-storage-object-store/src/lib.rs",
+                "crates/arco-storage-s3/src/lib.rs",
+                "crates/arco-catalog/src/error.rs",
+                "crates/arco-catalog/src/state_store/control_mvp.rs",
+            )
+        ),
+        *extra_sources,
+        STORAGE / "examples/moraine/mod.rs",
+        STORAGE / f"examples/{EXAMPLE}.rs",
+        Path(__file__).with_name("moraine_one_put_loopback.py"),
+        Path(__file__).with_name("moraine_one_put_rehearsal.py"),
+    ]
+
+
+def build(evidence, hosted, extra_sources=()):
+    profile = os.environ.get("ARCO_QUALIFICATION_PROFILE", "dev")
+    require(profile in {"dev", "release"}, "expected dev or release build profile")
     head = capture("git", "rev-parse", "HEAD")
     dirty = bool(capture("git", "status", "--porcelain"))
     require(not hosted or not dirty, "hosted run requires committed source")
+    sources = {
+        str(p.relative_to(ROOT)): digest(p) for p in build_sources(extra_sources)
+    }
+    build_id = source_build_id(head, sources)
     cargo = ["cargo", "shared"] if shutil.which("cargo-shared") else ["cargo"]
     args = [
         *cargo,
         "build",
         "--locked",
+        "--profile",
+        profile,
+        "--target-dir",
+        os.environ.get("CARGO_TARGET_DIR", str(evidence / "target")),
         "-j",
         "2",
         "-p",
@@ -62,33 +113,36 @@ def build(evidence, hosted):
         EXAMPLE,
         "--message-format=json",
     ]
-    records = map(json.loads, capture(*args).splitlines())
+    records = map(
+        json.loads,
+        capture(
+            *args, env={**os.environ, "ARCO_QUALIFICATION_BUILD_ID": build_id}
+        ).splitlines(),
+    )
     (built,) = [
         r["executable"]
         for r in records
         if r.get("executable") and r["target"]["name"] == EXAMPLE
     ]
+    require(
+        capture("git", "rev-parse", "HEAD") == head
+        and sources
+        == {str(p.relative_to(ROOT)): digest(p) for p in build_sources(extra_sources)},
+        "source changed during actor build",
+    )
     actor = evidence / EXAMPLE
     shutil.copy2(built, actor)
-    files = [
-        Path(__file__),
-        ROOT / "Cargo.lock",
-        STORAGE / "examples/moraine/mod.rs",
-        STORAGE / f"examples/{EXAMPLE}.rs",
-        Path(__file__).with_name("moraine_one_put_loopback.py"),
-        Path(__file__).with_name("moraine_one_put_rehearsal.py"),
-    ]
-    save(
-        evidence / "build.json",
-        {
-            "head": head,
-            "dirty": dirty,
-            "command": args,
-            "rustc": capture("rustc", "-Vv"),
-            "executable_sha256": digest(actor),
-            "sources": {str(p.relative_to(ROOT)): digest(p) for p in files},
-        },
-    )
+    manifest = {
+        "head": head,
+        "dirty": dirty,
+        "command": args,
+        "rustc": capture("rustc", "-Vv"),
+        "executable_sha256": digest(actor),
+        "build_id": build_id,
+        "sources": sources,
+    }
+    save(evidence / "build.json", manifest)
+    verify_actor_build([json.loads(capture(str(actor), "--build-id"))], manifest)
     return actor
 
 
@@ -97,6 +151,7 @@ def aws(args, env, profile=None):
     proc = subprocess.run(
         [*cmd, *(["--profile", profile] if profile else []), *args],
         env=env,
+        check=False,
         capture_output=True,
         timeout=60,
     )
@@ -112,7 +167,7 @@ def aws(args, env, profile=None):
 class Staging:
     mode = "staging"
 
-    def __init__(self, path, evidence):
+    def __init__(self, path, evidence, *, disposable_key=None):
         target = json.loads(path.read_text())
         required = {
             "profile",
@@ -175,6 +230,19 @@ class Staging:
                 },
             ],
         }
+        if disposable_key is not None:
+            require(
+                re.fullmatch(r"[a-z0-9=/.-]+", disposable_key)
+                and ".." not in disposable_key,
+                "invalid disposable object key",
+            )
+            self.policy["Statement"].append(
+                {
+                    "Effect": "Allow",
+                    "Action": ["s3:DeleteObject"],
+                    "Resource": f"{base}/{self.prefix}/{disposable_key}",
+                }
+            )
         require(
             json.loads((path.parent / target["session_policy"]).read_text())
             == self.policy,
@@ -233,9 +301,7 @@ class Staging:
             == f"arn:aws:sts::{self.account}:assumed-role/{self.role}/{session}",
             "STS returned the wrong scoped identity",
         )
-        self.expires = datetime.fromisoformat(
-            issued["Expiration"].replace("Z", "+00:00")
-        ).timestamp()
+        self.expires = datetime.fromisoformat(issued["Expiration"]).timestamp()
         self.generation += 1
         save(
             self.evidence / f"session-{self.generation}.json",
@@ -289,6 +355,14 @@ class Run:
             "MORAINE_BUCKET": self.target.bucket,
             "MORAINE_PREFIX": self.target.prefix,
         }
+        if command == "warm-verify":
+            # The rehearsal store has one fixed Last-Modified timestamp.
+            now = (
+                datetime.now(UTC)
+                if self.target.mode == "staging"
+                else datetime(2026, 9, 10, tzinfo=UTC)
+            )
+            env["ARCO_FIXTURE_NOW_SECONDS"] = str(int(now.timestamp()))
         if fault:
             env["MORAINE_FAULT"] = fault
         started = datetime.now(UTC).isoformat()
@@ -324,8 +398,11 @@ class Run:
             "session": self.target.generation,
             "elapsed_ns": result.get("elapsed_ns"),
         }
+        if "ARCO_FIXTURE_NOW_SECONDS" in env and command.startswith("combined-"):
+            record["clock"] = int(env["ARCO_FIXTURE_NOW_SECONDS"])
         self.trials.append(record)
         save(path.with_suffix(".json"), record)
+        verify_actor_build(rows, json.loads((self.evidence / "build.json").read_text()))
         require(http, f"{path.name}: no observed HTTP")
         if fault == "lost":
             require(
@@ -334,6 +411,18 @@ class Run:
             )
         else:
             require(code == 0, f"{path.name}: actor failed ({code})")
+        if command.startswith("combined-"):
+            if fault == "lost":
+                require(
+                    not any("outcome" in r for r in rows), "fault delivered an outcome"
+                )
+                return None
+            require(result["outcome"]["status"] == want, "unexpected combined outcome")
+            return result["outcome"]
+        if command in {"warm-pair", "warm-verify"}:
+            outcome = result["outcome"]
+            require(outcome["status"] == want, "unexpected warm actor result")
+            return outcome
         if command == "inspect":
             require(all(r["method"] != "PUT" for r in http), "inspection sent PUT")
             return result["image"]

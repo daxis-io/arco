@@ -144,6 +144,22 @@ fn worker_callback_endpoints_use_contract_schemas() -> Result<()> {
             .is_some_and(|properties| properties.contains_key("expectedAttemptId")),
         "CallbackErrorResponse should expose contract camelCase fields"
     );
+    ensure!(
+        schemas["CallbackErrorResponse"]["properties"]
+            .as_object()
+            .is_some_and(|properties| properties.contains_key("reason")),
+        "CallbackErrorResponse should expose the lease-loss reason"
+    );
+
+    for path in [
+        "/api/v1/tasks/{task_id}/started",
+        "/api/v1/tasks/{task_id}/completed",
+    ] {
+        ensure!(
+            paths[path]["post"]["responses"].get("410").is_some(),
+            "{path} must document lease-loss Gone responses"
+        );
+    }
 
     Ok(())
 }

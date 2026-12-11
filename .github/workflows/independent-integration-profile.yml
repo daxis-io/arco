@@ -48,7 +48,9 @@ jobs:
       CARGO_INCREMENTAL: 0
       CARGO_TERM_COLOR: always
     steps:
-      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
       - name: Isolate Rustup toolchains
         run: |
           arco_rustup_home="$(mktemp -d "$RUNNER_TEMP/arco-rustup.XXXXXX")"
@@ -57,7 +59,7 @@ jobs:
         with:
           toolchain: 1.95.0
           components: rustfmt, clippy, llvm-tools-preview
-      - uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405 # v6.2.0
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.11'
       - name: Install local emulator dependencies
@@ -74,6 +76,7 @@ jobs:
           df -h .
           {
             echo "source_sha=$(git rev-parse HEAD)"
+            echo "source_tree=$(git rev-parse 'HEAD^{tree}')"
             rustc --version
             cargo --version
             sha256sum Cargo.lock rust-toolchain.toml
@@ -84,11 +87,14 @@ jobs:
       - name: Build the exact packaged profile
         run: |
           set -o pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
           cargo build --locked -p arco-api -p arco-flow \
             --bin arco-api --bin arco_flow_dispatcher --bin arco_flow_sweeper \
             --bin arco_flow_automation_reconciler --bin arco_flow_compactor \
             --example pilot_flow_process_seed 2>&1 | tee receipts/build.log
           cargo metadata --locked --no-deps --format-version 1 > receipts/metadata.json
+          target_dir="$(python -c "import json; print(json.load(open('receipts/metadata.json'))['target_directory'])")"
+          sha256sum "$target_dir"/debug/{arco-api,arco_flow_dispatcher,arco_flow_sweeper,arco_flow_automation_reconciler,arco_flow_compactor} > receipts/packaged-binaries.sha256
       - name: Exercise independent catalog, execution, publication and repair
         run: |
           target_dir="$(python -c "import json; print(json.load(open('receipts/metadata.json'))['target_directory'])")"
@@ -104,13 +110,28 @@ jobs:
           target_dir="$(python -c "import json; print(json.load(open('receipts/metadata.json'))['target_directory'])")"
           python crates/arco-flow/tests/local_dogfood_proof.py \
             "$target_dir/debug" "$RUNNER_TEMP/arco-local-dogfood-proof"
+      - name: Exercise representative DAG emulator host controls
+        env:
+          AWS_PROFILE: representative-proof-profile-must-be-stripped
+          AWS_ENDPOINT_URL_S3: http://127.0.0.1:1
+          HTTP_PROXY: http://127.0.0.1:1
+          HTTPS_PROXY: http://127.0.0.1:1
+          ALL_PROXY: http://127.0.0.1:1
+          NO_PROXY: ''
+        run: |
+          sha256sum --check receipts/packaged-binaries.sha256
+          target_dir="$(python -c "import json; print(json.load(open('receipts/metadata.json'))['target_directory'])")"
+          python crates/arco-flow/tests/test_representative_callback_proxy.py
+          python crates/arco-flow/tests/representative_dag_emulator.py \
+            "$target_dir/debug" "$RUNNER_TEMP/arco-representative-dag" --expect-commit "$GITHUB_SHA"
       - name: Retain sanitized receipts and process logs
         if: always()
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: independent-profile-${{ github.run_id }}-${{ github.run_attempt }}
           path: |
             receipts/
+            ${{ runner.temp }}/arco-representative-dag/receipt.json
             ${{ runner.temp }}/arco-independent-proof/receipt.json
             ${{ runner.temp }}/arco-independent-proof/*.log
             ${{ runner.temp }}/arco-sdk-worker-proof/receipt.json

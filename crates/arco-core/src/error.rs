@@ -44,6 +44,13 @@ pub enum Error {
         source: Option<Box<dyn std::error::Error + Send + Sync>>,
     },
 
+    /// The backend does not implement the requested optional operation.
+    #[error("unsupported storage operation: {operation}")]
+    UnsupportedOperation {
+        /// Name of the unsupported operation.
+        operation: &'static str,
+    },
+
     /// A serialization or deserialization error occurred.
     #[error("serialization error: {message}")]
     Serialization {

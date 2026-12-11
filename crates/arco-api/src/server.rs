@@ -50,7 +50,7 @@ use arco_core::{Redacted, Result};
 
 const PUBLIC_PROTOCOL_RATE_LIMIT_TENANT: &str = "__public__";
 
-fn table_read_storage_root(bucket: Option<&str>) -> Option<String> {
+pub(crate) fn table_read_storage_root(bucket: Option<&str>) -> Option<String> {
     let configured = bucket?.trim();
     let provider = provider_for_bucket(configured).ok()?;
     let without_scheme = match provider {
@@ -153,6 +153,9 @@ pub struct AppState {
     durable_audit: Arc<DurableAuditSink>,
     /// Exact-root catalog authority bindings; unlisted roots remain legacy.
     catalog_authority_bindings: Arc<CatalogAuthorityBindings>,
+    #[cfg(feature = "test-utils")]
+    pub(crate) inline_catalog_fixture:
+        Option<Arc<dyn arco_catalog::catalog_authority::InlineCatalogFixture>>,
     worker_pull_pilot: Option<Arc<crate::worker_pull_pilot::WorkerPullPilot>>,
     /// Permits for concurrent task output uploads and task input reads in
     /// this process, which buffer task data in memory.
@@ -162,7 +165,13 @@ pub struct AppState {
 
 impl std::fmt::Debug for AppState {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("AppState")
+        let mut state = f.debug_struct("AppState");
+        #[cfg(feature = "test-utils")]
+        state.field(
+            "inline_catalog_fixture",
+            &self.inline_catalog_fixture.is_some(),
+        );
+        state
             .field("config", &self.config)
             .field("storage", &"<StorageBackend>")
             .field("catalog_permissions", &"<CompiledPermissionSource>")
@@ -251,6 +260,8 @@ impl AppState {
             audit,
             durable_audit,
             catalog_authority_bindings: Arc::new(CatalogAuthorityBindings::default()),
+            #[cfg(feature = "test-utils")]
+            inline_catalog_fixture: None,
             worker_pull_pilot: None,
             task_transfer_permits,
             task_log_upload_permits,
@@ -578,7 +589,7 @@ fn unity_catalog_public_route(method: &Method, path: &str) -> bool {
     matches!(*method, Method::GET | Method::HEAD) && path == "/openapi.json"
 }
 
-fn unity_catalog_context(ctx: &RequestContext) -> UnityCatalogRequestContext {
+pub(crate) fn unity_catalog_context(ctx: &RequestContext) -> UnityCatalogRequestContext {
     UnityCatalogRequestContext {
         tenant: ctx.tenant.clone(),
         workspace: ctx.workspace.clone(),
@@ -969,7 +980,7 @@ impl Server {
     /// event streams, usage and the governed read profile. The state carries
     /// the service audit emitter, so the decision audits that arco-uc emits are
     /// recorded whichever of these routers serves the request.
-    fn unity_catalog_state(
+    pub(crate) fn unity_catalog_state(
         state: &AppState,
         config: arco_uc::UnityCatalogConfig,
     ) -> UnityCatalogState {
@@ -1631,6 +1642,27 @@ impl Server {
         let state = self
             .create_state()
             .expect("valid server fixture configuration");
+        self.create_router(state, None)
+    }
+
+    /// Creates the shared test router with an inline fixture for native creates
+    /// on the configured exact control root.
+    #[doc(hidden)]
+    #[cfg(feature = "test-utils")]
+    #[allow(
+        clippy::expect_used,
+        reason = "invalid fixture configuration is a test bug"
+    )]
+    pub fn test_router_with_inline_catalog_fixture(
+        &self,
+        fixture: Arc<dyn arco_catalog::catalog_authority::InlineCatalogFixture>,
+    ) -> Router {
+        let mut state = self
+            .create_state()
+            .expect("valid server fixture configuration");
+        Arc::get_mut(&mut state)
+            .expect("new fixture state is uniquely owned")
+            .inline_catalog_fixture = Some(fixture);
         self.create_router(state, None)
     }
 

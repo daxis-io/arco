@@ -207,6 +207,11 @@ const RESTORE_PLAN_VERSION_V3: u32 = 3;
 /// dereferencing paths from the retired layout.
 const RESTORE_PLAN_VERSION_V1: u32 = 1;
 const RESTORE_PLAN_VERSION_V2: u32 = 2;
+const ANCESTRY_COUNT_BUDGET: &str = "authenticated ancestry resolution budget exhausted";
+const ANCESTRY_BYTE_BUDGET: &str = "authenticated ancestry metadata budget exhausted";
+const ANCESTRY_STAMP_REGRESSION: &str =
+    "invalid authenticated ancestry transition: timestamp regressed";
+
 const CONTROL_MVP_FORMAT_VERSION: u32 = 9;
 const SEGMENT_FORMAT_VERSION: u32 = 2;
 const BLOCK_TARGET_BYTES: usize = 64 * 1024;
@@ -627,10 +632,50 @@ impl ControlMvpStateStore {
         Self::new_root(RootStorage::Identity(storage), scope)
     }
 
-    #[cfg(feature = "test-utils")]
     pub(super) fn new_identity_principals(storage: arco_core::IdentityStorage) -> Result<Self> {
         let scope = StateScope::tenant_identity(storage.tenant_id(), "principals");
         Self::new_root(RootStorage::Identity(storage), scope)
+    }
+
+    pub(super) async fn migration_principal_head(&self) -> Result<Option<(StateToken, String)>> {
+        let Some((pointer, version, _)) = self.load_pinned_pointer().await? else {
+            return Ok(None);
+        };
+        self.load_manifest_for_pointer(&pointer).await?;
+        Ok(Some((
+            self.token(pointer.manifest_id, pointer.logical_sequence)
+                .with_manifest_witness(pointer.manifest_checksum_sha256),
+            version,
+        )))
+    }
+
+    /// Select a named identity revision only from checksum-linked current ancestry.
+    pub(super) async fn named_principal_token(
+        &self,
+        current: &StateToken,
+        manifest_id: &str,
+        sequence: u64,
+    ) -> Result<Option<StateToken>> {
+        if sequence == 0 || sequence > current.logical_sequence() {
+            return Ok(None);
+        }
+        if current.authority_manifest_id() == manifest_id && current.logical_sequence() == sequence
+        {
+            return Ok(Some(current.clone()));
+        }
+        self.resolve_ancestor(
+            current.authority_manifest_id(),
+            current.manifest_witness()?,
+            |manifest, digest| {
+                (manifest.manifest_id == manifest_id && manifest.logical_sequence == sequence).then(
+                    || {
+                        self.token(manifest.manifest_id.clone(), sequence)
+                            .with_manifest_witness(digest.into())
+                    },
+                )
+            },
+        )
+        .await
     }
 
     #[cfg(feature = "test-utils")]
@@ -1254,6 +1299,30 @@ impl ControlMvpStateStore {
 
     async fn load_pinned_pointer(&self) -> Result<Option<(ControlMvpPointer, String, Bytes)>> {
         let path = self.paths.current_pointer();
+        // Recovery retains its existing pre-I/O byte reservation and retry accounting.
+        if self.bounded_recovery_bytes.is_none() {
+            match self
+                .storage
+                .get_bounded_with_meta(&path, MAX_HEAD_JSON_BYTES)
+                .await
+            {
+                Ok((bytes, meta)) => {
+                    if meta.version.is_empty()
+                        || meta.size != bytes.len() as u64
+                        || bytes.len() > MAX_HEAD_JSON_BYTES
+                    {
+                        return Err(invariant_violation("invalid native HEAD metadata or size"));
+                    }
+                    let pointer = self.decode_pinned_pointer(&bytes)?;
+                    return Ok(Some((pointer, meta.version, bytes)));
+                }
+                Err(arco_core::Error::UnsupportedOperation {
+                    operation: "get_bounded_with_meta",
+                }) => {}
+                Err(arco_core::Error::NotFound(_)) => return Ok(None),
+                Err(error) => return Err(error.into()),
+            }
+        }
         for attempt in 0..3 {
             let Some(before) = self.storage.head(&path).await? else {
                 if attempt == 0 {
@@ -1294,10 +1363,7 @@ impl ControlMvpStateStore {
             if before.size != after.size || after.size != bytes.len() as u64 {
                 return Err(invariant_violation("HEAD size differs from pinned bytes"));
             }
-            validate_version_header(&bytes, self.authority_format, "control MVP HEAD")?;
-            let pointer: ControlMvpPointer =
-                decode_json_limited(&bytes, MAX_HEAD_JSON_BYTES, "control MVP mutable head")?;
-            pointer.validate_versioned(&self.scope, self.authority_format)?;
+            let pointer = self.decode_pinned_pointer(&bytes)?;
             return Ok(Some((pointer, before.version, bytes)));
         }
         if self.authority_format == CONTROL_MVP_FORMAT_VERSION {
@@ -1309,6 +1375,14 @@ impl ControlMvpStateStore {
         Err(CatalogError::AmbiguousAuthorityOutcome {
             message: "HEAD pin retry budget exhausted".into(),
         })
+    }
+
+    fn decode_pinned_pointer(&self, bytes: &[u8]) -> Result<ControlMvpPointer> {
+        validate_version_header(bytes, self.authority_format, "control MVP HEAD")?;
+        let pointer: ControlMvpPointer =
+            decode_json_limited(bytes, MAX_HEAD_JSON_BYTES, "control MVP mutable head")?;
+        pointer.validate_versioned(&self.scope, self.authority_format)?;
+        Ok(pointer)
     }
 
     async fn load_manifest_for_pointer(
@@ -2996,7 +3070,7 @@ impl ControlMvpStateStore {
             if visited.len() >= max_manifests || metadata_bytes >= max_bytes {
                 return Err(ambiguous_authority_outcome_for(
                     self.scope.domain(),
-                    "authenticated ancestry resolution budget exhausted",
+                    ANCESTRY_COUNT_BUDGET,
                 ));
             }
             if !visited.insert(id.clone()) {
@@ -3022,7 +3096,7 @@ impl ControlMvpStateStore {
             {
                 return Err(ambiguous_authority_outcome_for(
                     self.scope.domain(),
-                    "authenticated ancestry metadata budget exhausted",
+                    ANCESTRY_BYTE_BUDGET,
                 ));
             }
             validate_raw_checksum_for(
@@ -3086,11 +3160,10 @@ impl ControlMvpStateStore {
                             age_anchor: &manifest.age_anchor,
                         }),
                     );
-                if (!mutation && !maintenance && !horizon)
-                    || !history_matches
-                    || !stamp_monotone
-                    || !anchor_matches
-                {
+                if !stamp_monotone {
+                    return Err(invariant_violation(ANCESTRY_STAMP_REGRESSION));
+                }
+                if (!mutation && !maintenance && !horizon) || !history_matches || !anchor_matches {
                     return Err(invariant_violation(
                         "invalid authenticated ancestry transition",
                     ));
@@ -6928,10 +7001,9 @@ impl ArcoStateReader for ControlMvpStateStore {
                 .filter(|value| !value.tombstone)
                 .map(|value| value.bytes));
         }
-        let Some(_pointer_meta) = self.storage.head(&self.paths.current_pointer()).await? else {
+        let Some((pointer, _, _)) = self.load_pinned_pointer().await? else {
             return Ok(None);
         };
-        let pointer = self.load_pointer().await?;
         let manifest = self.load_manifest_for_pointer(&pointer).await?;
         self.get_from_manifest(&manifest, key).await
     }
@@ -6961,11 +7033,9 @@ impl ArcoStateReader for ControlMvpStateStore {
             }
             (manifest, Some(token.clone()))
         } else {
-            let Some(_pointer_meta) = self.storage.head(&self.paths.current_pointer()).await?
-            else {
+            let Some((pointer, _, _)) = self.load_pinned_pointer().await? else {
                 return build_scan_page(&self.scope, request, None, Vec::new());
             };
-            let pointer = self.load_pointer().await?;
             let manifest = self.load_manifest_for_pointer(&pointer).await?;
             (
                 manifest,
@@ -6991,7 +7061,113 @@ impl ArcoStateReader for ControlMvpStateStore {
     }
 }
 
+pub(crate) struct MigrationRevisions {
+    pub(crate) revisions: Vec<(StateToken, i64)>,
+    pub(crate) predecessor: Option<(StateToken, i64)>,
+    pub(crate) genesis: bool,
+    pub(crate) restore: bool,
+    pub(crate) boundary: Option<&'static str>,
+}
+
 impl ControlMvpStateStore {
+    /// Select currently visible, authenticated revisions newest first. A restore
+    /// can switch branches, so its source is not a timeline before that restore.
+    pub(crate) async fn migration_revisions(
+        &self,
+        oldest_needed: Option<i64>,
+        max_revisions: usize,
+    ) -> Result<MigrationRevisions> {
+        let Some((pointer, _, _)) = self.load_pinned_pointer().await? else {
+            return Ok(MigrationRevisions {
+                revisions: Vec::new(),
+                predecessor: None,
+                genesis: false,
+                restore: false,
+                boundary: Some("catalog_authority_pointer_missing"),
+            });
+        };
+        let current = self.load_manifest_for_pointer(&pointer).await?;
+        let mut revisions = Vec::new();
+        let mut predecessor = None;
+        let mut genesis = false;
+        let mut restore = false;
+        let mut boundary = None;
+        let mut reached_window_base = false;
+        let mut consider = |manifest: &ControlMvpManifest, digest: &str| {
+            let sequence = manifest.logical_sequence;
+            let stamp = manifest.committed_at_ms;
+            restore = manifest
+                .manifest_id
+                .starts_with(&restore_manifest_id_prefix(sequence));
+            genesis = manifest.base_manifest_id.is_none() && sequence == 1 && !restore;
+            if restore && oldest_needed.is_some_and(|lower| stamp >= lower) {
+                boundary = Some("control_catalog_restore_boundary");
+            }
+            let revision = (
+                self.token(manifest.manifest_id.clone(), sequence)
+                    .with_manifest_witness(digest.to_string()),
+                stamp,
+            );
+            // Authenticate the base's own predecessor edge, even when the
+            // base is already below the window. Control publishers clamp the
+            // stamp to the parent for every mutation and layout replacement.
+            if reached_window_base {
+                predecessor = Some(revision);
+                return Some(());
+            }
+            revisions.push(revision);
+            reached_window_base = oldest_needed.is_some_and(|lower| stamp < lower);
+            (genesis || restore).then_some(())
+        };
+        if oldest_needed.is_none() {
+            consider(&current, &pointer.manifest_checksum_sha256);
+        } else {
+            let result = self
+                .resolve_ancestor_bounded(
+                    &pointer.manifest_id,
+                    &pointer.manifest_checksum_sha256,
+                    consider,
+                    max_revisions,
+                    64 * 1024 * 1024,
+                )
+                .await;
+            match result {
+                Err(error) => {
+                    if revisions.is_empty() {
+                        return Err(error);
+                    }
+                    // The walker never delivers the rejected parent to
+                    // consider, and an error cannot establish a terminal.
+                    genesis = false;
+                    restore = false;
+                    boundary = Some(match error {
+                        CatalogError::AmbiguousAuthorityOutcome { message }
+                            if message.ends_with(ANCESTRY_COUNT_BUDGET)
+                                || message.ends_with(ANCESTRY_BYTE_BUDGET) =>
+                        {
+                            "chronology_budget_exhausted"
+                        }
+                        CatalogError::InvariantViolation { message }
+                            if message == ANCESTRY_STAMP_REGRESSION =>
+                        {
+                            "catalog_chronology_regressed"
+                        }
+                        _ => "retained_control_history_incomplete",
+                    });
+                }
+                Ok(None) => boundary = Some("retained_control_history_incomplete"),
+                Ok(Some(())) => {}
+            }
+        }
+        Ok(MigrationRevisions {
+            revisions,
+            predecessor,
+            genesis,
+            restore,
+            boundary,
+        })
+    }
+
     /// Selects the authenticated current revision once for a compound read.
     pub(crate) async fn read_current(&self) -> Result<Option<impl ArcoStateReader>> {
         let (token, source) = if self.authority_format == 8 {
@@ -11459,6 +11635,9 @@ mod tests {
 
     struct PauseCheckpointPutBackend {
         inner: MemoryBackend,
+        native_reply: Mutex<Option<arco_core::Result<(Bytes, ObjectMeta)>>>,
+        native_reads: AtomicUsize,
+        pointer_head_reads: AtomicUsize,
         gate: Mutex<Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>>,
         gate_path: Mutex<String>,
         delete_gate: Mutex<Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>>,
@@ -11479,6 +11658,9 @@ mod tests {
         fn new() -> Arc<Self> {
             Arc::new(Self {
                 inner: MemoryBackend::new(),
+                native_reply: Mutex::new(None),
+                native_reads: AtomicUsize::new(0),
+                pointer_head_reads: AtomicUsize::new(0),
                 gate: Mutex::new(None),
                 gate_path: Mutex::new("/checkpoints/".to_string()),
                 delete_gate: Mutex::new(None),
@@ -11509,6 +11691,167 @@ mod tests {
 
         fn arrow_gets(&self) -> usize {
             self.arrow_gets.load(Ordering::SeqCst)
+        }
+    }
+
+    async fn native_head_store() -> (
+        Arc<PauseCheckpointPutBackend>,
+        ControlMvpStateStore,
+        Bytes,
+        ObjectMeta,
+    ) {
+        let backend = PauseCheckpointPutBackend::new();
+        let storage = ScopedStorage::new(backend.clone(), "tenant", "workspace").unwrap();
+        let store =
+            ControlMvpStateStore::new(storage, StateScope::new("tenant", "workspace", "catalog"))
+                .unwrap();
+        let mut txn = store
+            .begin_control_txn(TxnOptions::default())
+            .await
+            .unwrap();
+        txn.put(b"key", Bytes::from_static(b"value")).await.unwrap();
+        txn.commit().await.unwrap();
+        let path = format!(
+            "{}/{}",
+            store.storage.scope().prefix(),
+            store.paths.current_pointer()
+        );
+        let bytes = backend.inner.get(&path).await.unwrap();
+        let meta = backend.inner.head(&path).await.unwrap().unwrap();
+        backend.native_reads.store(0, Ordering::SeqCst);
+        backend.pointer_head_reads.store(0, Ordering::SeqCst);
+        backend.evidence_gets.store(0, Ordering::SeqCst);
+        (backend, store, bytes, meta)
+    }
+
+    #[tokio::test]
+    async fn native_head_pin_uses_one_read_and_preserves_cas_version() {
+        let (backend, store, bytes, meta) = native_head_store().await;
+        *backend.native_reply.lock().unwrap() = Some(Ok((bytes.clone(), meta.clone())));
+        let (pointer, version, pinned) = store.load_pinned_pointer().await.unwrap().unwrap();
+        assert_eq!(pointer.logical_sequence, 1);
+        assert_eq!(pinned, bytes);
+        assert_eq!(version, meta.version);
+        assert_eq!(backend.native_reads.load(Ordering::SeqCst), 1);
+        assert_eq!(backend.pointer_head_reads.load(Ordering::SeqCst), 0);
+        assert_eq!(backend.evidence_gets.load(Ordering::SeqCst), 0);
+
+        let mut txn = store
+            .begin_control_txn(TxnOptions::default())
+            .await
+            .unwrap();
+        txn.put(b"other", Bytes::from_static(b"next"))
+            .await
+            .unwrap();
+        txn.commit().await.unwrap();
+        assert!(matches!(
+            store
+                .storage
+                .put(
+                    &store.paths.current_pointer(),
+                    pinned,
+                    AuthorityWritePrecondition::MatchesVersion(version)
+                )
+                .await
+                .unwrap(),
+            WriteResult::PreconditionFailed { .. }
+        ));
+    }
+
+    #[tokio::test]
+    async fn native_head_point_reads_and_scans_skip_redundant_head_probes() {
+        for scan in [false, true] {
+            let (backend, store, bytes, meta) = native_head_store().await;
+            *backend.native_reply.lock().unwrap() = Some(Ok((bytes, meta)));
+            if scan {
+                let page = store.scan(ScanRequest::new(b"key")).await.unwrap();
+                assert_eq!(page.entries().len(), 1);
+                assert_eq!(
+                    page.entries()[0].value().bytes(),
+                    &Bytes::from_static(b"value")
+                );
+            } else {
+                assert_eq!(
+                    store.get(b"key").await.unwrap(),
+                    Some(Bytes::from_static(b"value"))
+                );
+            }
+            assert_eq!(backend.native_reads.load(Ordering::SeqCst), 1);
+            assert_eq!(backend.pointer_head_reads.load(Ordering::SeqCst), 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn native_head_pin_rejects_invalid_bytes_and_metadata_without_fallback() {
+        for fault in 0..4 {
+            let (backend, store, mut bytes, mut meta) = native_head_store().await;
+            match fault {
+                0 => meta.version.clear(),
+                1 => meta.size += 1,
+                2 => {
+                    bytes = Bytes::from(vec![b' '; MAX_HEAD_JSON_BYTES + 1]);
+                    meta.size = bytes.len() as u64;
+                }
+                _ => {
+                    let mut pointer: ControlMvpPointer = serde_json::from_slice(&bytes).unwrap();
+                    pointer.format_version = 7;
+                    bytes = serde_json::to_vec(&pointer).unwrap().into();
+                    meta.size = bytes.len() as u64;
+                }
+            }
+            *backend.native_reply.lock().unwrap() = Some(Ok((bytes, meta)));
+            assert!(store.load_pinned_pointer().await.is_err());
+            assert_eq!(backend.native_reads.load(Ordering::SeqCst), 1);
+            assert_eq!(backend.pointer_head_reads.load(Ordering::SeqCst), 0);
+            assert_eq!(backend.evidence_gets.load(Ordering::SeqCst), 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn native_head_pin_only_falls_back_for_an_unsupported_operation() {
+        let (backend, store, _, _) = native_head_store().await;
+        assert!(store.load_pinned_pointer().await.unwrap().is_some());
+        assert_eq!(backend.native_reads.load(Ordering::SeqCst), 1);
+        assert_eq!(backend.pointer_head_reads.load(Ordering::SeqCst), 2);
+        assert_eq!(backend.evidence_gets.load(Ordering::SeqCst), 1);
+        for error in [
+            arco_core::Error::storage("injected native failure"),
+            arco_core::Error::UnsupportedOperation {
+                operation: "different_operation",
+            },
+        ] {
+            *backend.native_reply.lock().unwrap() = Some(Err(error));
+            assert!(store.load_pinned_pointer().await.is_err());
+            assert_eq!(backend.pointer_head_reads.load(Ordering::SeqCst), 2);
+            assert_eq!(backend.evidence_gets.load(Ordering::SeqCst), 1);
+        }
+        *backend.native_reply.lock().unwrap() =
+            Some(Err(arco_core::Error::NotFound("head".into())));
+        assert!(store.load_pinned_pointer().await.unwrap().is_none());
+        assert_eq!(backend.pointer_head_reads.load(Ordering::SeqCst), 2);
+        assert_eq!(backend.evidence_gets.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn native_head_pin_keeps_bounded_recovery_reservations() {
+        for budget in [0, MAX_HEAD_JSON_BYTES + 1] {
+            let (backend, mut store, bytes, _) = native_head_store().await;
+            let remaining = Arc::new(Mutex::new(budget));
+            store.bounded_recovery_bytes = Some(remaining.clone());
+            let result = store.load_pinned_pointer().await;
+            assert_eq!(backend.native_reads.load(Ordering::SeqCst), 0);
+            if budget == 0 {
+                assert!(matches!(
+                    result,
+                    Err(CatalogError::AmbiguousAuthorityOutcome { .. })
+                ));
+                assert_eq!(backend.evidence_gets.load(Ordering::SeqCst), 0);
+                assert_eq!(*remaining.lock().unwrap(), 0);
+            } else {
+                assert!(result.unwrap().is_some());
+                assert_eq!(backend.evidence_gets.load(Ordering::SeqCst), 1);
+                assert_eq!(*remaining.lock().unwrap(), budget - bytes.len());
+            }
         }
     }
 
@@ -11705,6 +12048,19 @@ mod tests {
 
     #[async_trait]
     impl StorageBackend for PauseCheckpointPutBackend {
+        async fn get_bounded_with_meta(
+            &self,
+            _path: &str,
+            _max_bytes: usize,
+        ) -> arco_core::Result<(Bytes, ObjectMeta)> {
+            self.native_reads.fetch_add(1, Ordering::SeqCst);
+            self.native_reply.lock().unwrap().take().unwrap_or_else(|| {
+                Err(arco_core::Error::UnsupportedOperation {
+                    operation: "get_bounded_with_meta",
+                })
+            })
+        }
+
         async fn get(&self, path: &str) -> arco_core::Result<Bytes> {
             self.evidence_gets.fetch_add(1, Ordering::SeqCst);
             if path.ends_with("/head/current.json")
@@ -11818,6 +12174,9 @@ mod tests {
         }
 
         async fn head(&self, path: &str) -> arco_core::Result<Option<ObjectMeta>> {
+            if path.ends_with("/head/current.json") {
+                self.pointer_head_reads.fetch_add(1, Ordering::SeqCst);
+            }
             self.inner.head(path).await
         }
 
@@ -11943,6 +12302,141 @@ mod tests {
             roots.push(root.to_string());
         }
         assert_ne!(roots[0], roots[1]);
+    }
+
+    #[tokio::test]
+    async fn migration_control_walk_refuses_a_backdated_authenticated_successor() {
+        let storage =
+            ScopedStorage::new(Arc::new(MemoryBackend::new()), "tenant", "workspace").unwrap();
+        let store = ControlMvpStateStore::new(
+            storage.clone(),
+            StateScope::new("tenant", "workspace", "catalog"),
+        )
+        .unwrap();
+        store
+            .begin_control_txn(TxnOptions::default())
+            .await
+            .unwrap()
+            .commit()
+            .await
+            .unwrap();
+        let parent = store
+            .load_manifest_for_pointer(&store.load_pointer().await.unwrap())
+            .await
+            .unwrap();
+        let mut txn = store
+            .begin_control_txn(TxnOptions::default())
+            .await
+            .unwrap();
+        txn.put(b"new", Bytes::from_static(b"value")).await.unwrap();
+        txn.commit().await.unwrap();
+
+        let good = store.migration_revisions(Some(i64::MAX), 8).await.unwrap();
+        assert!(good.boundary.is_none());
+        assert_eq!(
+            good.predecessor.unwrap().0.authority_manifest_id(),
+            parent.manifest_id
+        );
+
+        let mut pointer = store.load_pointer().await.unwrap();
+        let mut manifest = store.load_manifest_for_pointer(&pointer).await.unwrap();
+        manifest.committed_at_ms = parent.committed_at_ms - 1;
+        let bytes = encode_envelope("control-mvp-manifest", &manifest).unwrap();
+        pointer.manifest_checksum_sha256 = sha256_hex(&bytes);
+        storage
+            .put_raw(
+                &store.paths.manifest_object(&manifest.manifest_id),
+                bytes,
+                WritePrecondition::None,
+            )
+            .await
+            .unwrap();
+        storage
+            .put_raw(
+                &store.paths.current_pointer(),
+                encode_json(&pointer, "pointer").unwrap(),
+                WritePrecondition::None,
+            )
+            .await
+            .unwrap();
+
+        // The selected head is already below the lower bound. Its parent
+        // would fall in the proof window and must still be checked.
+        let selected = store
+            .migration_revisions(Some(parent.committed_at_ms), 8)
+            .await
+            .unwrap();
+        assert_eq!(selected.revisions.len(), 1);
+        assert_eq!(
+            selected.revisions[0].0.authority_manifest_id(),
+            manifest.manifest_id
+        );
+        assert!(selected.predecessor.is_none());
+        assert!(!selected.genesis);
+        assert!(!selected.restore);
+        assert_eq!(selected.boundary, Some("catalog_chronology_regressed"));
+    }
+
+    #[tokio::test]
+    async fn migration_control_walk_does_not_cross_a_restore() {
+        let storage =
+            ScopedStorage::new(Arc::new(MemoryBackend::new()), "tenant", "workspace").unwrap();
+        let store =
+            ControlMvpStateStore::new(storage, StateScope::new("tenant", "workspace", "catalog"))
+                .unwrap();
+        store
+            .begin_control_txn(TxnOptions::default())
+            .await
+            .unwrap()
+            .commit()
+            .await
+            .unwrap();
+        let checkpoint = store
+            .checkpoint(CheckpointOptions::default().with_min_retention_seconds(60 * 24 * 60 * 60))
+            .await
+            .unwrap();
+        let source = store
+            .persist_checkpoint_reference(&checkpoint, Utc::now() + ChronoDuration::days(60))
+            .await
+            .unwrap();
+        let mut txn = store
+            .begin_control_txn(TxnOptions::default())
+            .await
+            .unwrap();
+        txn.put(b"later", Bytes::from_static(b"value"))
+            .await
+            .unwrap();
+        txn.commit().await.unwrap();
+
+        let participant = ControlMvpRestoreParticipant::new(store.clone());
+        let identity =
+            RestoreAttemptIdentity::new("rst_00000000000000000000000001", 1, "catalog").unwrap();
+        let restore = participant
+            .plan_restore(&source, &identity, Utc::now())
+            .await
+            .unwrap();
+        assert!(matches!(
+            participant
+                .apply_restore(&restore, Utc::now())
+                .await
+                .unwrap(),
+            RestoreParticipantInspection::Visible { .. }
+        ));
+
+        let selected = store.migration_revisions(Some(0), 8).await.unwrap();
+        let [(token, stamp)] = selected.revisions.as_slice() else {
+            panic!("the walk must stop at the restored revision");
+        };
+        assert!(
+            token
+                .authority_manifest_id()
+                .starts_with(&restore_manifest_id_prefix(token.logical_sequence()))
+        );
+        assert!(!selected.genesis);
+        assert_eq!(selected.boundary, Some("control_catalog_restore_boundary"));
+        let after = store.migration_revisions(Some(stamp + 1), 8).await.unwrap();
+        assert_eq!(after.revisions.len(), 1);
+        assert_eq!(after.boundary, None);
     }
 
     #[tokio::test]

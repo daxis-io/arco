@@ -1221,10 +1221,47 @@ enum FrozenCommand {
     },
 }
 
+/// Receipt identity and caller binding of a local qualification create.
+#[cfg(feature = "test-utils")]
+pub struct InlineCatalogCreate<'a> {
+    /// The exact key used by the authority to look up the receipt.
+    pub receipt_key: &'a [u8],
+    /// The authority's admitted scope, principal and canonical request digest.
+    pub binding: Option<&'a arco_core::ReplayBinding>,
+}
+
+/// Local qualification seam for opening a pinned catalog cut on the normal create/read path.
+#[cfg(feature = "test-utils")]
+#[async_trait::async_trait]
+pub trait InlineCatalogFixture: Send + Sync {
+    /// Hydrates the selected cut and, for a create, may return a single-use publisher.
+    ///
+    /// # Errors
+    /// Returns an error for an unsupported cut or a failed pin.
+    async fn open(
+        &self,
+        storage: &ScopedStorage,
+        create: Option<InlineCatalogCreate<'_>>,
+    ) -> Result<(ScopedStorage, Option<Box<dyn InlineCatalogPublication>>)>;
+}
+
+/// Single-use publication right for one privately rendered create.
+#[cfg(feature = "test-utils")]
+#[async_trait::async_trait]
+pub trait InlineCatalogPublication: Send + Sync {
+    /// Conditionally publishes the rendered cut before notification or acknowledgement.
+    ///
+    /// # Errors
+    /// Returns a conflict on a definite conditional miss or ambiguity on a lost response.
+    async fn publish(self: Box<Self>) -> Result<()>;
+}
+
 /// `control/v1` implementation of catalog authority for one exact root.
 #[derive(Clone)]
 pub struct ControlCatalogAuthority {
     store: ControlMvpStateStore,
+    #[cfg(feature = "test-utils")]
+    inline_fixture: Option<Arc<dyn InlineCatalogFixture>>,
     authority_scope: arco_core::AuthorityScope,
     /// The authority root's storage, for the format-capability marker.
     storage: ScopedStorage,
@@ -2355,6 +2392,8 @@ impl ControlCatalogAuthority {
             continuation_key,
             projection_notifier,
             projection_notifier_v2: None,
+            #[cfg(feature = "test-utils")]
+            inline_fixture: None,
             class_b_enabled: false,
         })
     }
@@ -2389,8 +2428,30 @@ impl ControlCatalogAuthority {
             continuation_key: ScanContinuationKey::generate()?,
             projection_notifier,
             projection_notifier_v2: Some(projection_notifier_v2),
+            #[cfg(feature = "test-utils")]
+            inline_fixture: None,
             class_b_enabled: false,
         })
+    }
+
+    /// Selects the local rolling-upgrade fixture for keyed creates and point reads.
+    #[cfg(feature = "test-utils")]
+    #[must_use]
+    pub fn with_inline_catalog_fixture(mut self, fixture: Arc<dyn InlineCatalogFixture>) -> Self {
+        self.inline_fixture = Some(fixture);
+        self
+    }
+
+    #[cfg(feature = "test-utils")]
+    fn hydrated_store(&self, memory: ScopedStorage) -> Result<ControlMvpStateStore> {
+        let scope = StateScope::new(
+            self.storage.tenant_id(),
+            self.storage.workspace_id(),
+            "catalog",
+        );
+        let mut store = ControlMvpStateStore::new(memory, scope)?;
+        store.inline_fixture_ids = true;
+        Ok(store)
     }
 
     /// Gives privately rendered qualification candidates disjoint immutable identities.
@@ -2399,6 +2460,40 @@ impl ControlCatalogAuthority {
     pub fn with_inline_fixture_ids(mut self) -> Self {
         self.store.inline_fixture_ids = true;
         self
+    }
+
+    /// Looks up an unbound keyed create on a hydrated inline qualification cut.
+    /// Absence leaves the result of an in-flight publication unresolved.
+    ///
+    /// # Errors
+    ///
+    /// Returns read, decoding or replay admission errors for the selected receipt.
+    #[cfg(feature = "test-utils")]
+    pub async fn replay_inline_fixture_create(
+        &self,
+        key: &str,
+        name: &str,
+        description: &str,
+    ) -> Result<Option<(Catalog, Bytes)>> {
+        let command = FrozenCommand::CreateCatalog {
+            // Generated IDs are excluded from the create request digest.
+            id: String::new(),
+            name: name.to_owned(),
+            description: Some(description.to_owned()),
+            properties: None,
+            storage_root: None,
+        };
+        let request = freeze_mutation(
+            "create_catalog",
+            &command,
+            WriteOptions::with_idempotency(key),
+        )?;
+        let Some(bytes) = self.store.get(&request.receipt_key).await? else {
+            return Ok(None);
+        };
+        let response =
+            StoredReceipt::decode(&bytes)?.replay(request.family, &request.digest, None)?;
+        Ok(Some((response_catalog(response)?, bytes)))
     }
 
     /// Replaces the default process-local wake-up with an injected
@@ -2696,6 +2791,18 @@ impl ControlCatalogAuthority {
     ///
     /// Returns an error for corrupt or unavailable authority state.
     pub async fn get_catalog(&self, name: &str) -> Result<Option<Catalog>> {
+        #[cfg(feature = "test-utils")]
+        if let Some(fixture) = &self.inline_fixture {
+            load_format_gate(&self.storage, FormatAccess::Read).await?;
+            let (memory, _) = fixture.open(&self.storage, None).await?;
+            let mut pinned = self.clone();
+            pinned.store = self.hydrated_store(memory)?;
+            return pinned.get_catalog_at_current_store(name).await;
+        }
+        self.get_catalog_at_current_store(name).await
+    }
+
+    async fn get_catalog_at_current_store(&self, name: &str) -> Result<Option<Catalog>> {
         let Some(id) = self.lookup_name(CATALOG_KIND, None, name).await? else {
             return Ok(None);
         };
@@ -2843,6 +2950,47 @@ impl ControlCatalogAuthority {
         self.load_table(table_id)
             .await
             .map(|value| value.map(Table::from))
+    }
+
+    async fn explicit_table_catalog_id(
+        &self,
+        table_id: &str,
+        namespace_id: &str,
+    ) -> Result<Option<String>> {
+        let Some(reader) = self.store.read_current().await? else {
+            return Ok(None);
+        };
+        let Some(table) = reader.get(&object_key(TABLE_KIND, table_id)).await? else {
+            return Ok(None);
+        };
+        let table = decode_table(&table)?;
+        if table.id != table_id {
+            return Err(CatalogError::InvariantViolation {
+                message: "table ID differs from its key".into(),
+            });
+        }
+        if table.schema_id != namespace_id {
+            return Ok(None);
+        }
+        let Some(schema) = reader
+            .get(&object_key(SCHEMA_KIND, &table.schema_id))
+            .await?
+        else {
+            return Ok(None);
+        };
+        let schema = decode_schema(&schema)?;
+        let Some(catalog) = reader
+            .get(&object_key(CATALOG_KIND, &schema.catalog_id))
+            .await?
+        else {
+            return Ok(None);
+        };
+        if schema.id != table.schema_id || decode_catalog(&catalog)?.id != schema.catalog_id {
+            return Err(CatalogError::InvariantViolation {
+                message: "table catalog ancestry differs from its keys".into(),
+            });
+        }
+        Ok(Some(schema.catalog_id))
     }
 
     /// Lists columns in stable ordinal order for one table ID.
@@ -3187,6 +3335,31 @@ impl CatalogAuthority {
         match self {
             Self::Legacy { reader, .. } => reader.get_table_by_id(table_id).await,
             Self::ControlV1(authority) => authority.get_table_by_id(table_id).await,
+        }
+    }
+
+    /// Resolves a table's explicitly registered UC catalog ID from one authority view.
+    ///
+    /// # Errors
+    ///
+    /// Returns selected-authority read or integrity errors. Legacy implicit
+    /// default catalog aliases do not supply a catalog ID.
+    pub async fn explicit_table_catalog_id(
+        &self,
+        table_id: &str,
+        namespace_id: &str,
+    ) -> Result<Option<String>> {
+        match self {
+            Self::Legacy { reader, .. } => {
+                reader
+                    .explicit_table_catalog_id(table_id, namespace_id)
+                    .await
+            }
+            Self::ControlV1(authority) => {
+                authority
+                    .explicit_table_catalog_id(table_id, namespace_id)
+                    .await
+            }
         }
     }
 
@@ -4953,6 +5126,66 @@ fn normalize_new_table_format(format: Option<&str>) -> Result<String> {
 }
 
 async fn catalog_state_from_reader(reader: &dyn ArcoStateReader) -> Result<CatalogState> {
+    let mut state = catalog_identity_rows(reader).await?;
+    state.columns = scan_reader_values(reader, &object_prefix(COLUMN_KIND))
+        .await?
+        .into_iter()
+        .map(|bytes| decode_column(&bytes).map(|column| ColumnRecord::from(&Column::from(column))))
+        .collect::<Result<Vec<_>>>()?;
+    Ok(state)
+}
+
+// Read identity rows from one pinned revision, never from mutable projections.
+pub(crate) async fn migration_catalog_rows(reader: &dyn ArcoStateReader) -> Result<CatalogState> {
+    let state = catalog_identity_rows(reader).await?;
+    let names = state
+        .catalogs
+        .iter()
+        .map(|row| (CATALOG_KIND, None, &row.name, &row.id))
+        .chain(
+            state
+                .namespaces
+                .iter()
+                .map(|row| (SCHEMA_KIND, row.catalog_id.as_deref(), &row.name, &row.id)),
+        )
+        .chain(state.tables.iter().map(|row| {
+            (
+                TABLE_KIND,
+                Some(row.namespace_id.as_str()),
+                &row.name,
+                &row.id,
+            )
+        }));
+    for (kind, parent, name, id) in names {
+        let stored_id = reader
+            .get(&object_key(kind, id))
+            .await?
+            .map(|bytes| match kind {
+                CATALOG_KIND => decode_catalog(&bytes).map(|row| row.id),
+                SCHEMA_KIND => decode_schema(&bytes).map(|row| row.id),
+                TABLE_KIND => decode_table(&bytes).map(|row| row.id),
+                _ => Err(CatalogError::InvariantViolation {
+                    message: "unexpected migration object kind".into(),
+                }),
+            })
+            .transpose()?;
+        if lookup_name_from_reader(reader, kind, parent, name)
+            .await?
+            .as_ref()
+            != Some(id)
+            || stored_id.as_ref() != Some(id)
+        {
+            return Err(CatalogError::InvariantViolation {
+                message: format!(
+                    "migration catalog revision has a mismatched object or name index: {id}"
+                ),
+            });
+        }
+    }
+    Ok(state)
+}
+
+async fn catalog_identity_rows(reader: &dyn ArcoStateReader) -> Result<CatalogState> {
     let catalogs = scan_reader_values(reader, &object_prefix(CATALOG_KIND))
         .await?
         .into_iter()
@@ -4977,17 +5210,11 @@ async fn catalog_state_from_reader(reader: &dyn ArcoStateReader) -> Result<Catal
             TableRecord::try_from(&table)
         })
         .collect::<Result<Vec<_>>>()?;
-    let columns = scan_reader_values(reader, &object_prefix(COLUMN_KIND))
-        .await?
-        .into_iter()
-        .map(|bytes| decode_column(&bytes).map(|column| ColumnRecord::from(&Column::from(column))))
-        .collect::<Result<Vec<_>>>()?;
     Ok(CatalogState {
         catalogs,
         namespaces,
         tables,
-        columns,
-        commits: Vec::new(),
+        ..CatalogState::empty()
     })
 }
 
@@ -5449,6 +5676,12 @@ impl ControlCatalogAuthority {
         storage_root: Option<&str>,
         opts: WriteOptions,
     ) -> Result<Catalog> {
+        #[cfg(feature = "test-utils")]
+        if self.inline_fixture.is_some() && opts.idempotency_key.is_none() {
+            return Err(CatalogError::Validation {
+                message: "inline create requires an idempotency key".into(),
+            });
+        }
         let command = FrozenCommand::CreateCatalog {
             id: Uuid::now_v7().to_string(),
             name: name.to_string(),
@@ -5692,8 +5925,16 @@ impl ControlCatalogAuthority {
         response_deleted(&response)
     }
 
+    fn execute(&self, frozen: FrozenMutation) -> impl Future<Output = Result<MutationResponseV1>> {
+        let execution = self.execute_mutation(frozen);
+        // Keep qualification state out of every caller's async stack frame.
+        #[cfg(feature = "test-utils")]
+        let execution = Box::pin(execution);
+        execution
+    }
+
     #[allow(clippy::too_many_lines)]
-    async fn execute(&self, frozen: FrozenMutation) -> Result<MutationResponseV1> {
+    async fn execute_mutation(&self, frozen: FrozenMutation) -> Result<MutationResponseV1> {
         match (self.class_b_enabled, frozen.decision_audit.as_ref()) {
             (true, Some(record))
                 if record.kind() == &arco_core::audit::DecisionAuditKind::Allow
@@ -5750,6 +5991,31 @@ impl ControlCatalogAuthority {
         let owner = identity.owner_for_create().filter(|_| is_create);
         let request_binding = identity.request_binding(frozen.family, &frozen.digest)?;
         let record_binding = identity.record_binding(frozen.family, &frozen.digest)?;
+        let store = &self.store;
+        #[cfg(feature = "test-utils")]
+        let mut cut = if let Some(fixture) = &self.inline_fixture {
+            if !owners_allowed || !matches!(frozen.command, FrozenCommand::CreateCatalog { .. }) {
+                return Err(CatalogError::UnsupportedAuthorityFormat {
+                    message: "inline fixture requires an active marker and a catalog create".into(),
+                });
+            }
+            let (memory, publisher) = fixture
+                .open(
+                    &self.storage,
+                    Some(InlineCatalogCreate {
+                        receipt_key: &frozen.receipt_key,
+                        binding: request_binding.as_ref(),
+                    }),
+                )
+                .await?;
+            Some((Box::new(self.hydrated_store(memory)?), publisher))
+        } else {
+            None
+        };
+        #[cfg(feature = "test-utils")]
+        let store = cut
+            .as_ref()
+            .map_or(store, |(hydrated, _)| hydrated.as_ref());
         let started = Instant::now();
         let mut attempt = 0_u32;
         loop {
@@ -5761,7 +6027,7 @@ impl ControlCatalogAuthority {
             }
             // A HEAD pin that loses its retry budget is a conflict like a lost
             // commit CAS; it shares the same wall-clock budget and backoff.
-            let mut txn = match self.store.begin_control_txn(options).await {
+            let mut txn = match store.begin_control_txn(options).await {
                 Ok(txn) => txn,
                 Err(CatalogError::CasFailed { .. }) if started.elapsed() < RETRY_BUDGET => {
                     sleep(conflict_backoff(attempt)).await;
@@ -5780,6 +6046,12 @@ impl ControlCatalogAuthority {
                 return receipt.replay(frozen.family, &frozen.digest, request_binding.as_ref());
             }
 
+            #[cfg(feature = "test-utils")]
+            if matches!(cut, Some((_, None))) {
+                return Err(CatalogError::AmbiguousAuthorityOutcome {
+                    message: "no selected receipt; the activation winner may still publish".into(),
+                });
+            }
             let response = apply_command(
                 &mut txn,
                 &frozen.command,
@@ -5806,6 +6078,10 @@ impl ControlCatalogAuthority {
                         return Err(CatalogError::InvariantViolation {
                             message: "control catalog commit returned a different StateToken than its atomically bound records".to_string(),
                         });
+                    }
+                    #[cfg(feature = "test-utils")]
+                    if let Some((_, Some(publisher))) = cut.take() {
+                        publisher.publish().await?;
                     }
                     for intent in outcome.projection_intents() {
                         if let Err(error) = self.projection_notifier.notify(intent) {

@@ -20,9 +20,14 @@ are retained in the external qualification evidence.
 
 The optional `qualification-http-observer` feature lets an isolated qualification
 actor install process-wide callbacks before dispatch and after reqwest returns.
-The actor sees only method, host, encoded path, retry index and status. Installing
-the observer disables redirects and reqwest retries so object_store owns retries
-at the observed boundary. The workspace pins reqwest 0.12.28 for this API.
+In `src/lib.rs` and `src/client/retry.rs`, the before callback receives method,
+host, encoded path, the decoded prefix of a plain ListObjectsV2 request and
+whether If-Match was present. The after callback receives method, retry index,
+status and a boolean for the S3 delete-marker flag on DELETE 204 or HEAD 404.
+No raw query strings, headers, version IDs, credentials or bodies are passed.
+Installing the observer disables redirects and reqwest retries so object_store
+owns retries at the observed boundary. The workspace pins reqwest 0.12.28 for
+this API.
 
 ## Rust 1.95 lint cleanup
 

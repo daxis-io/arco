@@ -9,6 +9,8 @@ use arco_core::ScopedStorage;
 use arco_storage_s3::S3StorageBackend;
 use serde_json::{Value, json};
 
+#[path = "moraine/combined.rs"]
+mod combined;
 #[path = "moraine/inline.rs"]
 mod inline;
 #[path = "moraine/keyed.rs"]
@@ -30,7 +32,14 @@ static SCOPE: OnceLock<(String, String)> = OnceLock::new();
 
 static WARM_VERIFY: OnceLock<bool> = OnceLock::new();
 
-fn check_scope(method: &str, host: &str, path: &str) {
+fn check_scope(method: &str, host: &str, path: &str, prefix: Option<&str>, if_match: bool) {
+    if let Some(command) = combined::COMMAND.get() {
+        if combined::admit(command, method, host, path, prefix, if_match).is_err() {
+            let _ = emit(&json!({"error":"combined request outside admitted scope"}));
+            std::process::exit(1);
+        }
+        return;
+    }
     if !matches!(method, "GET" | "HEAD" | "PUT")
         || !SCOPE
             .get()
@@ -56,9 +65,14 @@ fn check_scope(method: &str, host: &str, path: &str) {
     }
 }
 
-fn observe_http(method: &str, retry: usize, status: Option<u16>) {
+fn observe_http(method: &str, retry: usize, status: Option<u16>, delete_marker: bool) {
     static HEADS: AtomicU8 = AtomicU8::new(0);
-    if emit(&json!({"method": method, "retry": retry, "status": status})).is_err() {
+    let row = if delete_marker && combined::COMMAND.get().is_some() {
+        json!({"method": method, "retry": retry, "status": status, "delete_marker": true})
+    } else {
+        json!({"method": method, "retry": retry, "status": status})
+    };
+    if emit(&row).is_err() {
         std::process::exit(1);
     }
     match env::var("MORAINE_FAULT").as_deref() {
@@ -187,6 +201,10 @@ async fn run() -> Result<()> {
     let storage = ScopedStorage::new(Arc::new(S3StorageBackend::new(&bucket)?), TENANT, workspace)?
         .with_storage_prefix(&prefix)?;
     let start = Instant::now();
+    if command.starts_with("combined-") {
+        let result = Box::pin(combined::run(storage, workspace, command, rest)).await?;
+        return Ok(emit(&json!({"outcome":result}))?);
+    }
     if matches!(command.as_str(), "warm-pair" | "warm-verify") {
         if !workspace.starts_with("inline-proof-retention-") {
             return Err("dedicated warm workspace required".into());
@@ -220,7 +238,9 @@ async fn run() -> Result<()> {
 async fn main() -> std::process::ExitCode {
     let _clock = env::args()
         .nth(3)
-        .is_some_and(|command| command == "warm-pair" || command == "warm-verify")
+        .is_some_and(|command| {
+            command.starts_with("combined-") || command == "warm-pair" || command == "warm-verify"
+        })
         .then(arco_core::test_inputs::FixedInputs::scoped);
     if Box::pin(run()).await.is_ok() {
         std::process::ExitCode::SUCCESS

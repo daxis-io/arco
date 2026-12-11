@@ -34,12 +34,14 @@ START = 1893456000  # 2030-01-01 UTC
 class DiskFixture(Fixture):
     """One SQLite transaction per applied request, shared by independent HTTP actor processes."""
 
-    def __init__(self, path):
+    def __init__(self, path, *, delete_markers=False):
         super().__init__()
         self.path = path
+        self.delete_markers = delete_markers
         self.db = self.connect()
         self.db.executescript("""
-            CREATE TABLE objects (key TEXT PRIMARY KEY, body BLOB, etag TEXT, modified INTEGER);
+            CREATE TABLE objects (key TEXT PRIMARY KEY, body BLOB, etag TEXT, modified INTEGER, version INTEGER);
+            CREATE TABLE markers (key TEXT PRIMARY KEY);
             CREATE TABLE clock (now INTEGER);
         """)
         self.db.execute("INSERT INTO clock VALUES (?)", (START,))
@@ -59,7 +61,8 @@ class DiskFixture(Fixture):
 
     def get(self, key):
         return self.db.execute(
-            "SELECT body, etag FROM objects WHERE key=?", (key,)
+            "SELECT body, etag FROM objects WHERE key=? AND key NOT IN (SELECT key FROM markers)",
+            (key,),
         ).fetchone()
 
     def __getitem__(self, key):
@@ -70,8 +73,9 @@ class DiskFixture(Fixture):
 
     def __setitem__(self, key, value):
         self.db.execute(
-            "INSERT OR REPLACE INTO objects VALUES (?, ?, ?, (SELECT now FROM clock))",
-            (key, *value),
+            """INSERT OR REPLACE INTO objects VALUES
+            (?, ?, ?, (SELECT now FROM clock), COALESCE((SELECT version FROM objects WHERE key=?), 0) + 1)""",
+            (key, *value, key),
         )
 
     def modified(self, key):
@@ -79,10 +83,8 @@ class DiskFixture(Fixture):
             "SELECT modified FROM objects WHERE key=?", (key,)
         ).fetchone()[0]
 
-    def list_objects(self, actor, row):
-        prefix = (
-            f"tenant={TENANT}/workspace={actor.workspace}/control/v1/domains/catalog/"
-        )
+    def list_objects(self, actor, row, run_prefix=""):
+        prefix = f"{run_prefix}tenant={TENANT}/workspace={actor.workspace}/control/v1/domains/catalog/"
         query = parse_qs(row["query"])
         assert query["list-type"] == ["2"] and query["prefix"] == [prefix], query
         assert "continuation-token" not in query
@@ -90,11 +92,13 @@ class DiskFixture(Fixture):
         ET.SubElement(result, "IsTruncated").text = "false"
         with self.lock:
             for key, size, etag, stamp in self.db.execute(
-                "SELECT key,length(body),etag,modified FROM objects ORDER BY key"
+                "SELECT key,length(body),etag,modified FROM objects WHERE key NOT IN (SELECT key FROM markers) ORDER BY key"
             ):
                 assert key.startswith(prefix)
                 if self.fault == ("omit", key):
                     continue
+                if self.fault == ("etag", key):
+                    etag = '"different-listing-etag"'
                 obj = ET.SubElement(result, "Contents")
                 for tag, value in [
                     ("Key", key),
@@ -111,9 +115,16 @@ class DiskFixture(Fixture):
         if method == "DELETE":
             with self.lock:
                 assert actor.argv[1] == "inline-collect" and self.get(key), row
-                self.db.execute("DELETE FROM objects WHERE key=?", (key,))
+                if self.delete_markers:
+                    self.db.execute("INSERT INTO markers VALUES (?)", (key,))
+                else:
+                    self.db.execute("DELETE FROM objects WHERE key=?", (key,))
                 row["applied"] = True
-            return 204, {}, b""
+            return (
+                204,
+                {"x-amz-delete-marker": "true"} if self.delete_markers else {},
+                b"",
+            )
         hold = (
             actor.label in {"stock-loser", "successor"}
             and method == "PUT"
@@ -132,6 +143,29 @@ class DiskFixture(Fixture):
             actor.process.kill()
             return "dropped", {}, b""
         status, headers, data = super().dispatch(actor, row, body)
+        if (
+            status == 404
+            and self.delete_markers
+            and self.db.execute("SELECT 1 FROM markers WHERE key=?", (key,)).fetchone()
+        ):
+            headers["x-amz-delete-marker"] = "true"
+        if "ETag" in headers:
+            with self.lock:
+                (version,) = self.db.execute(
+                    "SELECT version FROM objects WHERE key=?", (key,)
+                ).fetchone()
+                if method == "HEAD" and self.fault == ("version-change", key):
+                    # Replace the version without changing the fields visible to LIST.
+                    self.db.execute(
+                        "UPDATE objects SET version=version+1 WHERE key=?", (key,)
+                    )
+                    self.fault = None
+                version = (
+                    "null" if self.fault == ("version-null", key) else f"v-{version}"
+                )
+            if self.fault != ("version-missing", key):
+                headers["x-amz-version-id"] = version
+                row["version"] = version
         if "Last-Modified" in headers or row["applied"]:
             stamp = self.modified(key)
             row["modified"] = stamp
@@ -249,6 +283,11 @@ def exercise(fixture, executable, layout, concurrent_gc):
                     ("inline-exact", [json.dumps(ticket)], "NotFound"),
                 ],
             ),
+            (
+                "etag",
+                head,
+                [("inline-collect", [], "collection HEAD changed or missing")],
+            ),
             ("omit", manifest, [("inline-collect", [], "incomplete live inventory")]),
         ]:
             fixture.fault = kind, path
@@ -292,6 +331,30 @@ def exercise(fixture, executable, layout, concurrent_gc):
             "displaced token expired",
         )
     )
+    for fault, reason, observations in (
+        ("version-change", "candidate changed between direct HEADs", 2),
+        ("version-missing", "candidate requires a direct version ID", 1),
+        ("version-null", "candidate requires a direct version ID", 1),
+    ):
+        fixture.fault = fault, orphan_manifest
+        rows = failed(run, fault, root, "inline-collect", [], reason)
+        no_put(rows)
+        heads = [
+            r for r in rows if r["method"] == "HEAD" and r["path"] == orphan_manifest
+        ]
+        assert len(heads) == observations and all(r["response"] == 200 for r in heads)
+        if observations == 2:
+            assert heads[0]["version"] != heads[1]["version"]
+            assert all(
+                heads[0][k] == heads[1][k]
+                for k in ("etag", "content_length", "modified")
+            )
+            assert any(
+                r["method"] == "HEAD" and r["path"] == head
+                for r in rows[rows.index(heads[0]) + 1 : rows.index(heads[1])]
+            )
+        assert fixture.get(orphan_manifest) is not None
+    fixture.fault = None
     collect("gc-expired", {orphan_manifest}, False)
     successor_head = json.loads(fixture[head][0])
     successor_path = f"control/v1/domains/catalog/manifests/{b['revision'][2]}.json"

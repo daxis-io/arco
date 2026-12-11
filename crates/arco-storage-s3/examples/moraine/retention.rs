@@ -132,6 +132,18 @@ async fn live_paths(
     Ok(live)
 }
 
+fn require_candidate_version(meta: &ObjectMeta) -> Result<()> {
+    // The S3 adapter encodes its CAS token as JSON even when VersionId is absent.
+    let token: Value = serde_json::from_str(&meta.version)?;
+    if token["version"]
+        .as_str()
+        .is_none_or(|v| v.trim().is_empty() || v == "null")
+    {
+        return Err("candidate requires a direct version ID".into());
+    }
+    Ok(())
+}
+
 pub(super) async fn collect(
     store: &ScopedStorage,
     workspace: &str,
@@ -163,11 +175,18 @@ pub(super) async fn collect(
         let path = obj.path.as_str();
         required.remove(path);
         let elapsed = age(obj.last_modified, now)?;
-        if obj.etag.as_deref().is_none_or(str::is_empty) || obj.version.is_empty() {
+        if obj.etag.as_deref().is_none_or(str::is_empty) {
             return Err("missing inventory identity".into());
         }
+        // ListObjectsV2 omits VersionId. Compare the metadata shared with HEAD;
+        // the final direct HEAD recheck below still compares the pinned version.
+        let matches_listing = |meta: &ObjectMeta| {
+            meta.etag == obj.etag
+                && meta.size == obj.size
+                && meta.last_modified == obj.last_modified
+        };
         if path == HEAD {
-            listed_head = obj.version == head.version && obj.last_modified == head.last_modified;
+            listed_head = matches_listing(head);
             continue;
         }
         let rel = path.strip_prefix(&base).ok_or("outside catalog")?;
@@ -188,13 +207,11 @@ pub(super) async fn collect(
         };
         if !live.contains(path) && !pending_render && elapsed > floor {
             let meta = store.head_raw(path).await?.ok_or("candidate missing")?;
-            if meta.version != obj.version
-                || meta.last_modified != obj.last_modified
-                || meta.size != obj.size
-            {
-                return Err("candidate changed".into());
+            if !matches_listing(&meta) {
+                return Err("candidate differs from listing".into());
             }
-            candidates.push(path.to_owned());
+            require_candidate_version(&meta)?;
+            candidates.push((path.to_owned(), meta));
         }
     }
     if !required.is_empty() {
@@ -208,10 +225,23 @@ pub(super) async fn collect(
     {
         return Err("collection HEAD changed or missing".into());
     }
-    for path in &candidates {
-        store.delete(path).await?;
+    let mut deleted = Vec::new();
+    for (path, first) in candidates {
+        // This recheck narrows the race window. The following unconditioned
+        // DELETE is still separate and assumes the isolated fixture's writers.
+        let last = store.head_raw(&path).await?.ok_or("candidate missing")?;
+        require_candidate_version(&last)?;
+        if last.version != first.version
+            || last.etag != first.etag
+            || last.size != first.size
+            || last.last_modified != first.last_modified
+        {
+            return Err("candidate changed between direct HEADs".into());
+        }
+        store.delete(&path).await?;
+        deleted.push(path);
     }
     Ok(
-        json!({"status":"collected","deleted": candidates, "head_modified":head.last_modified,"parent_protected":keep_parent}),
+        json!({"status":"collected","deleted": deleted, "head_modified":head.last_modified,"parent_protected":keep_parent}),
     )
 }

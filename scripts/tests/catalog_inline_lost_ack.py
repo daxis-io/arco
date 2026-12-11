@@ -65,6 +65,10 @@ def inspect_applied(run, label, root, image, req):
     ticket = revision(image)
     cut, rows = run(label, root, "inline-exact", json.dumps(ticket))
     no_put(rows)
+    return ack_from_cut(cut, ticket, req)
+
+
+def ack_from_cut(cut, ticket, req):
     (receipt,) = [r for r in cut["receipts"] if r["authorityManifestId"] == ticket[2]]
     row = receipt["response"]["value"]
     payload = {

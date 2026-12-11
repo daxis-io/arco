@@ -6,8 +6,8 @@ request count is not provider performance qualification.
 
 ## Reference and acceptance
 
-Moraine's December 3 measurements published at
-`3e4d8fb67f10c9b1c0cfda9919a6d9c359594417` use an in-region
+Moraine's December 3 measurements identify runner revision
+`3e4d8fb67f10c9b1c0cfda9919a6d9c359594417` and use an in-region
 `c6i.2xlarge`, S3 Standard, and optionally an S3 Express WAL. Twenty serial
 small inserts take 722 ms and 207 ms respectively. The timed connection sweep
 reports 31/207/682 commits/s on Standard at 1/8/64 connections, and
@@ -15,7 +15,8 @@ reports 31/207/682 commits/s on Standard at 1/8/64 connections, and
 a writer; independent writer processes are fenced. The five-catalog fixed-count
 run is a different workload and reports different throughput.
 
-Source: [Moraine benchmark method and results](https://github.com/morainedb/moraine/blob/main/docs/benchmarks.md).
+Source: [Moraine benchmark method and results](https://github.com/morainedb/moraine/blob/492e5776ca863115b9f38b15fdcbd3df32fbe59e/docs/benchmarks.md).
+The documentation revision is distinct from the measured runner revision.
 
 Use these published numbers to screen candidates. A claim that Arco beats
 Moraine requires fresh, pinned, side-by-side runs on the same host and store:

@@ -11642,7 +11642,7 @@ mod tests {
             let (backend, store, bytes, meta) = native_head_store().await;
             *backend.native_reply.lock().unwrap() = Some(Ok((bytes, meta)));
             if scan {
-                let page = store.scan(ScanRequest::new(b"key".to_vec())).await.unwrap();
+                let page = store.scan(ScanRequest::new(b"key")).await.unwrap();
                 assert_eq!(page.entries().len(), 1);
                 assert_eq!(
                     page.entries()[0].value().bytes(),

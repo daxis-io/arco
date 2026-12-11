@@ -29,6 +29,8 @@ decisions, and future conformance-test surfaces.
   non-authority rules.
 - `api-token-exposure-matrix.md` - draft compatibility matrix for token and
   watermark exposure.
+- `moraine-performance-qualification.md` - matched durable-workload method,
+  performance targets, and source-bound qualification requirements.
 
 ## Fixtures
 

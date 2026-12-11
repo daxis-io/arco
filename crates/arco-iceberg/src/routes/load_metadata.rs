@@ -48,29 +48,27 @@ pub(super) async fn load_metadata(
 }
 
 fn project_metadata(bytes: &[u8]) -> IcebergResult<TableMetadata> {
-    let metadata = match serde_json::from_slice::<TableMetadata>(bytes) {
-        Ok(metadata) => metadata,
-        Err(_) => {
-            // F7: upstream omits empty collections and v1 has no sequence number.
-            // Keep the Arco wire model so v1 refs and unmodeled fields survive.
-            let raw: Map<String, Value> =
-                serde_json::from_slice(bytes).map_err(invalid_metadata)?;
-            let defaults = [
-                ("snapshots", "[]"),
-                ("snapshot-log", "[]"),
-                ("metadata-log", "[]"),
-                ("properties", "{}"),
-                ("last-sequence-number", "0"),
-            ]
-            .into_iter()
-            .filter(|(key, _)| {
-                !raw.contains_key(*key)
-                    && (*key != "last-sequence-number"
-                        || raw.get("format-version").and_then(Value::as_i64) == Some(1))
-            });
-            let normalized = append_fields(bytes, defaults)?;
-            serde_json::from_slice(&normalized).map_err(invalid_metadata)?
-        }
+    let metadata = if let Ok(metadata) = serde_json::from_slice::<TableMetadata>(bytes) {
+        metadata
+    } else {
+        // F7: upstream omits empty collections and v1 has no sequence number.
+        // Keep the Arco wire model so v1 refs and unmodeled fields survive.
+        let raw: Map<String, Value> = serde_json::from_slice(bytes).map_err(invalid_metadata)?;
+        let defaults = [
+            ("snapshots", "[]"),
+            ("snapshot-log", "[]"),
+            ("metadata-log", "[]"),
+            ("properties", "{}"),
+            ("last-sequence-number", "0"),
+        ]
+        .into_iter()
+        .filter(|(key, _)| {
+            !raw.contains_key(*key)
+                && (*key != "last-sequence-number"
+                    || raw.get("format-version").and_then(Value::as_i64) == Some(1))
+        });
+        let normalized = append_fields(bytes, defaults)?;
+        serde_json::from_slice(&normalized).map_err(invalid_metadata)?
     };
     if metadata.format_version == 3 {
         validate_v3_lineage(&metadata)?;

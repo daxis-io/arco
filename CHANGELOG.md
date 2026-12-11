@@ -127,6 +127,16 @@ The table-read, event-stream, Usage, activity-event and governed-read surfaces s
   If backfill recovery is refused and releasing the compaction lock also fails,
   the reconciler returns the refusal and logs the release error.
 
+- Lifecycle callbacks now distinguish a superseded or expired worker lease from
+  an invalid task token. Workers can inspect the optional `reason` on 409/410.
+  A completion dropped by expiry returns 409, including when expiry wins during
+  the request. An exact replay of an accepted completion returns 200 even after
+  a retry starts. A heartbeat on a finished attempt in retry wait returns 410.
+  Existing workers should stop on lease loss. The Python push worker also stops
+  publishing after cancellation or its local deadline and retries uncertain
+  completion delivery with the original report. Rust callback error struct literals
+  need `reason: None` for other errors. The protobuf mirror adds optional field 9.
+
 - **Flow compactor migration:** replace `POST /rebuild` with
   `POST /legacy/salvage-rebuild`, rename `rebuild_manifest_path` to
   `salvage_manifest_path`, and update the request metric label from `rebuild`

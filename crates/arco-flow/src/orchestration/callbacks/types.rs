@@ -1,7 +1,7 @@
 //! Request and response types for worker callbacks per ADR-023.
 
 pub use arco_worker_contract::{
-    ErrorCategory, HeartbeatRequest, HeartbeatResponse, PublicationDescriptor,
+    ErrorCategory, HeartbeatRequest, HeartbeatResponse, LeaseLostReason, PublicationDescriptor,
     PublicationOwnerEvidence, TaskCompletedRequest, TaskCompletedResponse, TaskError, TaskMetrics,
     TaskOutput, TaskOutputVisibilityState, TaskStartedRequest, TaskStartedResponse, WorkerOutcome,
 };
@@ -22,6 +22,9 @@ pub struct CallbackError {
     pub error: String,
     /// Human-readable message.
     pub message: String,
+    /// Machine-readable lease loss after the caller proves its attempt identity.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<LeaseLostReason>,
     /// Current task state (for 409 Conflict).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub state: Option<String>,
@@ -54,6 +57,7 @@ impl CallbackError {
             received_attempt: None,
             expected_attempt_id: None,
             received_attempt_id: None,
+            reason: None,
             limit_bytes: None,
         }
     }
@@ -69,6 +73,7 @@ impl CallbackError {
             received_attempt: None,
             expected_attempt_id: None,
             received_attempt_id: None,
+            reason: None,
             limit_bytes: None,
         }
     }
@@ -93,6 +98,7 @@ impl CallbackError {
             received_attempt: Some(attempt),
             expected_attempt_id: None,
             received_attempt_id: None,
+            reason: None,
             limit_bytes: None,
         }
     }
@@ -108,6 +114,7 @@ impl CallbackError {
             received_attempt: Some(received),
             expected_attempt_id: None,
             received_attempt_id: None,
+            reason: None,
             limit_bytes: None,
         }
     }
@@ -123,6 +130,7 @@ impl CallbackError {
             received_attempt: None,
             expected_attempt_id: Some(expected.to_string()),
             received_attempt_id: Some(received.to_string()),
+            reason: None,
             limit_bytes: None,
         }
     }
@@ -138,6 +146,7 @@ impl CallbackError {
             received_attempt: None,
             expected_attempt_id: None,
             received_attempt_id: None,
+            reason: None,
             limit_bytes: None,
         }
     }
@@ -153,6 +162,7 @@ impl CallbackError {
             received_attempt: None,
             expected_attempt_id: None,
             received_attempt_id: None,
+            reason: None,
             limit_bytes: None,
         }
     }
@@ -168,6 +178,7 @@ impl CallbackError {
             received_attempt: None,
             expected_attempt_id: None,
             received_attempt_id: None,
+            reason: None,
             limit_bytes: None,
         }
     }
@@ -186,6 +197,7 @@ impl CallbackError {
             received_attempt: None,
             expected_attempt_id: None,
             received_attempt_id: None,
+            reason: None,
             limit_bytes: None,
         }
     }
@@ -204,6 +216,7 @@ impl CallbackError {
             received_attempt: None,
             expected_attempt_id: None,
             received_attempt_id: None,
+            reason: None,
             limit_bytes: None,
         }
     }
@@ -220,6 +233,7 @@ impl CallbackError {
             received_attempt: None,
             expected_attempt_id: None,
             received_attempt_id: None,
+            reason: None,
             limit_bytes: None,
         }
     }
@@ -239,6 +253,7 @@ impl CallbackError {
             received_attempt: None,
             expected_attempt_id: None,
             received_attempt_id: None,
+            reason: None,
             limit_bytes: None,
         }
     }
@@ -259,6 +274,7 @@ impl CallbackError {
             received_attempt: None,
             expected_attempt_id: None,
             received_attempt_id: None,
+            reason: None,
             limit_bytes: None,
         }
     }
@@ -278,6 +294,7 @@ impl CallbackError {
             received_attempt: None,
             expected_attempt_id: None,
             received_attempt_id: None,
+            reason: None,
             limit_bytes: Some(limit_bytes),
         }
     }
@@ -293,6 +310,7 @@ impl CallbackError {
             received_attempt: None,
             expected_attempt_id: None,
             received_attempt_id: None,
+            reason: None,
             limit_bytes: None,
         }
     }

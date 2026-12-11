@@ -1019,7 +1019,8 @@ async fn input_reads_check_task_identity_and_return_conflict_for_unprovisioned_t
         assert!(!polled.load(Ordering::SeqCst), "{name}: the body was read");
     }
 
-    // Input reads and heartbeats report the same provisioning and attempt errors.
+    // Read and heartbeat each enforce the current attempt and reject an
+    // unprovisioned token scope before accessing task data.
     let current = flow.token(joined);
     let stale_number = DispatchedTask {
         attempt: joined.attempt + 1,
@@ -1029,11 +1030,12 @@ async fn input_reads_check_task_identity_and_return_conflict_for_unprovisioned_t
         attempt_id: "att-superseded".to_string(),
         ..joined.clone()
     };
-    for (name, token, identity, expected) in [
+    for (name, token, identity, read_status, heartbeat_status) in [
         (
             "superseded token",
             &superseded,
             joined,
+            StatusCode::UNAUTHORIZED,
             StatusCode::UNAUTHORIZED,
         ),
         (
@@ -1041,11 +1043,13 @@ async fn input_reads_check_task_identity_and_return_conflict_for_unprovisioned_t
             &current,
             &stale_number,
             StatusCode::CONFLICT,
+            StatusCode::CONFLICT,
         ),
         (
             "stale attempt id",
             &current,
             &stale_id,
+            StatusCode::CONFLICT,
             StatusCode::CONFLICT,
         ),
         (
@@ -1053,11 +1057,13 @@ async fn input_reads_check_task_identity_and_return_conflict_for_unprovisioned_t
             &unprovisioned_tenant,
             joined,
             StatusCode::CONFLICT,
+            StatusCode::CONFLICT,
         ),
         (
             "unprovisioned workspace",
             &unprovisioned_workspace,
             joined,
+            StatusCode::CONFLICT,
             StatusCode::CONFLICT,
         ),
     ] {
@@ -1071,11 +1077,8 @@ async fn input_reads_check_task_identity_and_return_conflict_for_unprovisioned_t
             )
             .await?;
         let heartbeat = flow.heartbeat_status(joined, token, identity).await?;
-        assert_eq!(read.status, expected, "{name}: {:?}", read.json());
-        assert_eq!(
-            read.status, heartbeat,
-            "{name}: read and heartbeat must agree"
-        );
+        assert_eq!(read.status, read_status, "{name}: {:?}", read.json());
+        assert_eq!(heartbeat, heartbeat_status, "{name}: heartbeat");
     }
 
     let missing_query = flow

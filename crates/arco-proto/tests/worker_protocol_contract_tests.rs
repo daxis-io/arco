@@ -218,8 +218,10 @@ fn completed_and_error_messages_roundtrip_wire_format() {
         expected_attempt_id: Some("att-123".to_string()),
         received_attempt_id: Some("att-456".to_string()),
         limit_bytes: None,
+        reason: Some("attempt_superseded".into()),
     };
     let decoded =
         WorkerCallbackError::decode(error.encode_to_vec().as_slice()).expect("callback error");
     assert_eq!(decoded.expected_attempt_id.as_deref(), Some("att-123"));
+    assert_eq!(decoded.reason.as_deref(), Some("attempt_superseded"));
 }

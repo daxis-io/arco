@@ -11,9 +11,9 @@ use chrono::{DateTime, Utc};
 use arco_worker_contract::{PublicationDescriptor, callback_task_id};
 
 use super::types::{
-    CallbackError, CallbackResult, HeartbeatRequest, HeartbeatResponse, TaskCompletedRequest,
-    TaskCompletedResponse, TaskOutputVisibilityState, TaskStartedRequest, TaskStartedResponse,
-    WorkerOutcome,
+    CallbackError, CallbackResult, HeartbeatRequest, HeartbeatResponse, LeaseLostReason,
+    TaskCompletedRequest, TaskCompletedResponse, TaskOutputVisibilityState, TaskStartedRequest,
+    TaskStartedResponse, WorkerOutcome,
 };
 use crate::metrics::{labels as metrics_labels, names as metrics_names};
 use crate::orchestration::OrchestrationLedgerWriter;
@@ -238,6 +238,19 @@ pub trait TaskStateLookup: Send + Sync {
         task_id: &str,
     ) -> impl Future<Output = Result<Option<TaskState>, String>> + Send;
 
+    /// Checks the selected fold's receipt for this callback. After writing,
+    /// `reload` requires the result of a fresh authoritative read. Storage-backed
+    /// implementations must override this method. The default supports
+    /// append-only embedded callers without a selected projection.
+    fn callback_receipt(
+        &self,
+        _task_id: &str,
+        _event: &OrchestrationEvent,
+        _reload: bool,
+    ) -> impl Future<Output = Result<CallbackReceipt, String>> + Send {
+        async { Ok(CallbackReceipt::Untracked) }
+    }
+
     /// Looks up a publication claim already bound to the current attempt.
     ///
     /// Legacy stores may return `None`; a later publication may then establish
@@ -278,6 +291,25 @@ pub trait TaskStateLookup: Send + Sync {
     ) -> impl Future<Output = Result<Option<String>, String>> + Send {
         async { Ok(None) }
     }
+}
+
+/// What the selected orchestration projection can prove about a callback.
+pub enum CallbackReceipt {
+    /// Compatibility for embedded stores without a compactor.
+    Untracked,
+    /// The fold accepted this report.
+    Applied,
+    /// Computation succeeded and this claim still needs publication reconciliation.
+    PublicationOnly,
+    /// The successful attempt already bound a different immutable publication claim.
+    ConflictingPublication,
+    /// No matching receipt. The selected task state explains a lost lease.
+    Unapplied {
+        /// Current task in the same selected projection as the receipt lookup.
+        state: Option<Box<TaskState>>,
+        /// The selected attempt was closed by an applied expiry.
+        expired: bool,
+    },
 }
 
 /// The publication binding that current authoritative state reports.
@@ -339,63 +371,187 @@ pub(super) fn lookup_error<T>(handler: &str, task_id: &str, error: String) -> Ca
     }
 }
 
-pub(super) async fn validate_task_token_for_state<T, V>(
+pub(super) async fn validate_task_token_for_attempt<T, V>(
     handler: &str,
     validator: &V,
     path_task_id: &str,
     state: &TaskState,
-    attempt: u32,
+    (attempt, attempt_id): (u32, &str),
     task_token: &str,
 ) -> Option<CallbackResult<T>>
 where
     V: TaskTokenValidator,
 {
+    validate_callback_token(
+        validator,
+        path_task_id,
+        state,
+        (attempt, attempt_id),
+        task_token,
+    )
+    .await
+    .err()
+    .map(|reason| {
+        finish_callback(
+            handler,
+            CallbackResult::Unauthorized(CallbackError::invalid_token(&reason)),
+        )
+    })
+}
+
+async fn validate_callback_token<V: TaskTokenValidator>(
+    validator: &V,
+    path_task_id: &str,
+    state: &TaskState,
+    (attempt, attempt_id): (u32, &str),
+    task_token: &str,
+) -> Result<(), String> {
     let canonical_task_id = callback_task_id(&state.run_id, &state.task_key);
-    let canonical_result = validator
+    let result = validator
         .validate_task_token(
             &canonical_task_id,
             &state.run_id,
             attempt,
-            &state.attempt_id,
+            attempt_id,
             task_token,
         )
         .await;
-
-    match canonical_result {
-        Ok(()) => None,
+    match result {
         Err(reason) if reason == "task_id_mismatch" && path_task_id != canonical_task_id => {
-            match validator
-                .validate_task_token(
-                    path_task_id,
-                    &state.run_id,
-                    attempt,
-                    &state.attempt_id,
-                    task_token,
-                )
+            validator
+                .validate_task_token(path_task_id, &state.run_id, attempt, attempt_id, task_token)
                 .await
-            {
-                Ok(()) => None,
-                Err(legacy_reason) => {
-                    let reason = if legacy_reason == "task_id_mismatch" {
-                        reason
-                    } else {
-                        legacy_reason
-                    };
-                    Some(finish_callback(
-                        handler,
-                        CallbackResult::Unauthorized(CallbackError::invalid_token(&reason)),
-                    ))
-                }
-            }
         }
-        Err(reason) => Some(finish_callback(
-            handler,
-            CallbackResult::Unauthorized(CallbackError::invalid_token(&reason)),
-        )),
+        result => result,
     }
 }
 
-fn bound_claim_conflict() -> CallbackResult<TaskCompletedResponse> {
+fn lease_rejection<T>(
+    handler: &str,
+    state: Option<&TaskState>,
+    (attempt, attempt_id): (u32, &str),
+    expired: bool,
+) -> Option<CallbackResult<T>> {
+    use LeaseLostReason::{AttemptSuperseded, LeaseExpired, NotRunning};
+
+    let mut gone = false;
+    let state = state.filter(|current| attempt <= current.attempt);
+    let (mut error, reason) = match state {
+        None => {
+            gone = true;
+            let mut error = CallbackError::task_expired();
+            error.error = "attempt_not_found".into();
+            error.message = "No such attempt for this task".into();
+            (error, Some(NotRunning))
+        }
+        Some(state) if attempt != state.attempt => (
+            CallbackError::attempt_mismatch(state.attempt, attempt),
+            Some(AttemptSuperseded),
+        ),
+        Some(state) if attempt_id != state.attempt_id => (
+            CallbackError::attempt_id_mismatch(&state.attempt_id, attempt_id),
+            Some(AttemptSuperseded),
+        ),
+        Some(state) if expired || state.is_terminal() || state.state == "RETRY_WAIT" => {
+            gone = handler == "heartbeat";
+            let mut error = if gone {
+                CallbackError::task_expired()
+            } else if state.is_terminal() {
+                CallbackError::task_already_terminal(&state.state)
+            } else {
+                CallbackError::attempt_already_completed(&state.state, attempt)
+            };
+            error.state = Some(state.state.clone());
+            if expired {
+                if !gone {
+                    error.error = "lease_expired".into();
+                }
+                error.message = "The lease for this attempt expired".into();
+            }
+            (
+                error,
+                if expired {
+                    Some(LeaseExpired)
+                } else if gone {
+                    Some(NotRunning)
+                } else {
+                    None
+                },
+            )
+        }
+        Some(state) if handler == "task_started" && state.cancel_requested => (
+            CallbackError::task_already_terminal("CANCELLED"),
+            Some(NotRunning),
+        ),
+        Some(state) if !matches!(state.state.as_str(), "RUNNING" | "DISPATCHED" | "QUEUED") => {
+            gone = handler == "heartbeat";
+            (
+                CallbackError::attempt_not_active(&state.state),
+                Some(NotRunning),
+            )
+        }
+        Some(_) => return None,
+    };
+    error.reason = reason;
+    Some(if gone {
+        CallbackResult::Gone(error)
+    } else {
+        CallbackResult::Conflict(error)
+    })
+}
+
+async fn inactive_lifecycle_callback<T, L: TaskStateLookup>(
+    handler: &str,
+    lookup: &L,
+    task_id: &str,
+    state: &TaskState,
+    identity: (u32, &str),
+    event: &OrchestrationEvent,
+) -> Option<CallbackResult<T>> {
+    let refusal = lease_rejection(handler, Some(state), identity, false)?;
+    let refusal = match lookup.callback_receipt(task_id, event, false).await {
+        Ok(CallbackReceipt::Unapplied { state, expired }) => {
+            lease_rejection(handler, state.as_deref(), identity, expired).unwrap_or(refusal)
+        }
+        Ok(_) => refusal,
+        Err(error) => CallbackResult::InternalError(error),
+    };
+    Some(finish_callback(handler, refusal))
+}
+
+/// Append only after fencing the request's snapshot, then check what the fold
+/// selected. Expiry can acquire the compaction lock between the two steps.
+async fn write_callback<T, W: OrchestrationLedgerWriter, L: TaskStateLookup>(
+    handler: &str,
+    writer: &W,
+    lookup: &L,
+    task_id: &str,
+    identity: (u32, &str),
+    event: &OrchestrationEvent,
+) -> Option<CallbackResult<T>> {
+    if let Err(error) = writer.write_event(event).await {
+        return Some(finish_callback(
+            handler,
+            CallbackResult::InternalError(format!("Failed to write event: {error}")),
+        ));
+    }
+    let failure = match lookup.callback_receipt(task_id, event, true).await {
+        Ok(CallbackReceipt::Applied | CallbackReceipt::Untracked) => return None,
+        Ok(CallbackReceipt::Unapplied { state, expired }) => {
+            lease_rejection(handler, state.as_deref(), identity, expired).unwrap_or_else(|| {
+                CallbackResult::InternalError("callback acceptance is unconfirmed".into())
+            })
+        }
+        Ok(CallbackReceipt::ConflictingPublication) => return Some(bound_claim_conflict()),
+        Ok(CallbackReceipt::PublicationOnly) => {
+            CallbackResult::InternalError("callback acceptance is unconfirmed".into())
+        }
+        Err(error) => CallbackResult::InternalError(error),
+    };
+    Some(finish_callback(handler, failure))
+}
+
+fn bound_claim_conflict<T>() -> CallbackResult<T> {
     finish_callback(
         "task_completed",
         CallbackResult::Conflict(CallbackError::invalid_argument(
@@ -512,75 +668,17 @@ where
         tracing::Span::current().record("traceparent", tracing::field::display(traceparent));
     }
 
-    if let Some(result) = validate_task_token_for_state(
+    if let Some(result) = validate_task_token_for_attempt(
         "task_started",
         ctx.token_validator.as_ref(),
         task_id,
         &state,
-        state.attempt,
+        (attempt, &attempt_id),
         task_token,
     )
     .await
     {
         return result;
-    }
-
-    // Check if task is already terminal
-    if state.is_terminal() {
-        return finish_callback(
-            "task_started",
-            CallbackResult::Conflict(CallbackError::task_already_terminal(&state.state)),
-        );
-    }
-
-    // Durable terminal dedup for the attempt itself (issue #328 / H5).
-    //
-    // A failed attempt with retries left leaves the task in RETRY_WAIT while
-    // `attempt` still names the attempt that just finished, so a redelivered
-    // dispatch for that attempt used to pass every check below and re-execute
-    // the asset. Worker-local memory cannot close this: the process that
-    // reported the completion may have died before recording anything, and the
-    // replacement worker starts with an empty set. Only control-plane state
-    // knows the attempt is finished, so it answers authoritatively here and
-    // the worker suppresses execution on this response.
-    if state.state == "RETRY_WAIT" && attempt == state.attempt {
-        return finish_callback(
-            "task_started",
-            CallbackResult::Conflict(CallbackError::attempt_already_completed(
-                &state.state,
-                attempt,
-            )),
-        );
-    }
-
-    // An attempt older than the current one is already covered by the
-    // `attempt_mismatch` conflict below, which a worker treats as equally
-    // authoritative: the control plane has moved past that attempt.
-
-    // Validate attempt number
-    if attempt != state.attempt {
-        return finish_callback(
-            "task_started",
-            CallbackResult::Conflict(CallbackError::attempt_mismatch(state.attempt, attempt)),
-        );
-    }
-
-    if attempt_id != state.attempt_id {
-        return finish_callback(
-            "task_started",
-            CallbackResult::Conflict(CallbackError::attempt_id_mismatch(
-                &state.attempt_id,
-                &attempt_id,
-            )),
-        );
-    }
-
-    // If cancellation requested before start, return conflict to stop the worker.
-    if state.cancel_requested {
-        return finish_callback(
-            "task_started",
-            CallbackResult::Conflict(CallbackError::task_already_terminal("CANCELLED")),
-        );
     }
 
     // Emit TaskStarted event
@@ -591,7 +689,7 @@ where
             run_id: state.run_id.clone(),
             task_key: state.task_key.clone(),
             attempt,
-            attempt_id: state.attempt_id.clone(),
+            attempt_id: attempt_id.clone(),
             worker_id,
         },
     );
@@ -599,11 +697,29 @@ where
     // from the server's receipt of the callback (see `server_receipt_time`).
     event.timestamp = server_receipt_time("task_started", started_at);
 
-    if let Err(e) = ctx.ledger.write_event(&event).await {
-        return finish_callback(
-            "task_started",
-            CallbackResult::InternalError(format!("Failed to write event: {e}")),
-        );
+    if let Some(result) = inactive_lifecycle_callback(
+        "task_started",
+        lookup,
+        task_id,
+        &state,
+        (attempt, &attempt_id),
+        &event,
+    )
+    .await
+    {
+        return result;
+    }
+    if let Some(result) = write_callback(
+        "task_started",
+        ctx.ledger.as_ref(),
+        lookup,
+        task_id,
+        (attempt, &attempt_id),
+        &event,
+    )
+    .await
+    {
+        return result;
     }
 
     finish_callback(
@@ -711,41 +827,39 @@ where
         tracing::Span::current().record("traceparent", tracing::field::display(traceparent));
     }
 
-    if let Some(result) = validate_task_token_for_state(
-        "heartbeat",
-        ctx.token_validator.as_ref(),
+    let validator = ctx.token_validator.as_ref();
+    if let Err(reason) = validate_callback_token(
+        validator,
         task_id,
         &state,
-        state.attempt,
+        (attempt, &attempt_id),
         task_token,
     )
     .await
     {
-        return result;
-    }
-
-    // Check if task is no longer active (410 Gone)
-    if state.is_terminal() {
-        let mut error = CallbackError::task_expired();
-        error.state = Some(state.state.clone());
-        return finish_callback("heartbeat", CallbackResult::Gone(error));
-    }
-
-    // Validate attempt number
-    if attempt != state.attempt {
+        // A current token can receive the legacy body conflict. Its expected
+        // identity was already supplied by the caller in the signed token.
+        if matches!(reason.as_str(), "attempt_mismatch" | "attempt_id_mismatch")
+            && validate_callback_token(
+                validator,
+                task_id,
+                &state,
+                (state.attempt, &state.attempt_id),
+                task_token,
+            )
+            .await
+            .is_ok()
+        {
+            let conflict = if attempt == state.attempt {
+                CallbackError::attempt_id_mismatch(&state.attempt_id, &attempt_id)
+            } else {
+                CallbackError::attempt_mismatch(state.attempt, attempt)
+            };
+            return finish_callback("heartbeat", CallbackResult::Conflict(conflict));
+        }
         return finish_callback(
             "heartbeat",
-            CallbackResult::Conflict(CallbackError::attempt_mismatch(state.attempt, attempt)),
-        );
-    }
-
-    if attempt_id != state.attempt_id {
-        return finish_callback(
-            "heartbeat",
-            CallbackResult::Conflict(CallbackError::attempt_id_mismatch(
-                &state.attempt_id,
-                &attempt_id,
-            )),
+            CallbackResult::Unauthorized(CallbackError::invalid_token(&reason)),
         );
     }
 
@@ -757,7 +871,7 @@ where
             run_id: state.run_id.clone(),
             task_key: state.task_key.clone(),
             attempt,
-            attempt_id: state.attempt_id.clone(),
+            attempt_id: attempt_id.clone(),
             worker_id,
             heartbeat_at,
             progress_pct,
@@ -769,11 +883,29 @@ where
         event.server_heartbeat_version = Some(2);
     }
 
-    if let Err(e) = ctx.ledger.write_event(&event).await {
-        return finish_callback(
-            "heartbeat",
-            CallbackResult::InternalError(format!("Failed to write event: {e}")),
-        );
+    if let Some(result) = inactive_lifecycle_callback(
+        "heartbeat",
+        lookup,
+        task_id,
+        &state,
+        (attempt, &attempt_id),
+        &event,
+    )
+    .await
+    {
+        return result;
+    }
+    if let Some(result) = write_callback(
+        "heartbeat",
+        ctx.ledger.as_ref(),
+        lookup,
+        task_id,
+        (attempt, &attempt_id),
+        &event,
+    )
+    .await
+    {
+        return result;
     }
 
     // Check if cancellation was requested
@@ -789,6 +921,101 @@ where
             acknowledged: true,
             should_cancel,
             cancel_reason,
+            server_time: Utc::now(),
+        }),
+    )
+}
+
+async fn reconcile_publication<
+    W: OrchestrationLedgerWriter,
+    V: TaskTokenValidator,
+    L: TaskStateLookup,
+>(
+    ctx: &CallbackContext<W, V>,
+    lookup: &L,
+    task_id: &str,
+    state: &TaskState,
+    publication: &mut PublicationDescriptor,
+) -> CallbackResult<TaskCompletedResponse> {
+    let already_bound = match lookup.get_task_publication(task_id).await {
+        Ok(Some(existing)) if !existing.same_immutable_claim(publication) => {
+            return bound_claim_conflict();
+        }
+        Ok(existing) => existing.is_some(),
+        Err(error) => return lookup_error("task_completed", task_id, error),
+    };
+    // A late publication binds its immutable claim, pending, before
+    // any owner I/O. If the owner is unavailable the claim stays
+    // bound, so a replay must present the same claim (a changed one
+    // conflicts) and the upload route sees it as bound.
+    let floor = match lookup.causal_floor(task_id).await {
+        Ok(floor) => floor,
+        Err(error) => return lookup_error("task_completed", task_id, error),
+    };
+    let mut after = floor.into_iter().collect::<Vec<_>>();
+    if !already_bound {
+        publication.owner_evidence = None;
+        let mut pending = OrchestrationEvent::new(
+            &ctx.tenant_id,
+            &ctx.workspace_id,
+            OrchestrationEventData::TaskOutputVisibilityChanged {
+                run_id: state.run_id.clone(),
+                task_key: state.task_key.clone(),
+                attempt: state.attempt,
+                attempt_id: state.attempt_id.clone(),
+                visibility_state: OutputVisibilityState::Pending,
+                published_at: None,
+                publish_error: None,
+                publication: Some(publication.clone()),
+            },
+        );
+        if let Err(error) = write_minted(ctx.ledger.as_ref(), &mut pending, &after).await {
+            return finish_callback(
+                "task_completed",
+                CallbackResult::InternalError(format!("Failed to write event: {error}")),
+            );
+        }
+        after.push(pending.event_id.clone());
+        // A concurrent late publication may have bound another claim
+        // first; only the bound claim is verified or acknowledged.
+        if let Some(rejection) = confirm_bound_claim(lookup, task_id, publication).await {
+            return rejection;
+        }
+    }
+    let verdict = match super::publication_verdict(
+        ctx.publication_verifier.as_deref(),
+        &state.run_id,
+        &state.task_key,
+        state.attempt,
+        &state.attempt_id,
+        publication.clone(),
+    )
+    .await
+    {
+        Ok(verdict) => verdict,
+        Err(error) => return verification_unavailable(&error),
+    };
+    let mut event = OrchestrationEvent::new(&ctx.tenant_id, &ctx.workspace_id, verdict);
+    if let Err(error) = write_minted(ctx.ledger.as_ref(), &mut event, &after).await {
+        return finish_callback(
+            "task_completed",
+            CallbackResult::InternalError(format!("Failed to write event: {error}")),
+        );
+    }
+    completed_response(WorkerOutcome::Succeeded)
+}
+
+fn completed_response(outcome: WorkerOutcome) -> CallbackResult<TaskCompletedResponse> {
+    let final_state = match outcome {
+        WorkerOutcome::Succeeded => "SUCCEEDED",
+        WorkerOutcome::Failed => "FAILED",
+        WorkerOutcome::Cancelled => "CANCELLED",
+    };
+    finish_callback(
+        "task_completed",
+        CallbackResult::Ok(TaskCompletedResponse {
+            acknowledged: true,
+            final_state: final_state.to_owned(),
             server_time: Utc::now(),
         }),
     )
@@ -874,35 +1101,17 @@ where
         tracing::Span::current().record("traceparent", tracing::field::display(traceparent));
     }
 
-    if let Some(result) = validate_task_token_for_state(
+    if let Some(result) = validate_task_token_for_attempt(
         "task_completed",
         ctx.token_validator.as_ref(),
         task_id,
         &state,
-        state.attempt,
+        (attempt, &attempt_id),
         task_token,
     )
     .await
     {
         return result;
-    }
-
-    // Validate attempt number
-    if attempt != state.attempt {
-        return finish_callback(
-            "task_completed",
-            CallbackResult::Conflict(CallbackError::attempt_mismatch(state.attempt, attempt)),
-        );
-    }
-
-    if attempt_id != state.attempt_id {
-        return finish_callback(
-            "task_completed",
-            CallbackResult::Conflict(CallbackError::attempt_id_mismatch(
-                &state.attempt_id,
-                &attempt_id,
-            )),
-        );
     }
 
     // Only a descriptor path whose object_store-resolved form falls in the
@@ -911,7 +1120,9 @@ where
     // that can no longer publish (issue #532 collects those orphans) is never
     // bound to a different attempt, even through an alias spelling. Every
     // other path keeps the existing behaviour. This runs before verification.
-    if worker_outcome == WorkerOutcome::Succeeded
+    if attempt == state.attempt
+        && attempt_id == state.attempt_id
+        && worker_outcome == WorkerOutcome::Succeeded
         && let Some(refusal) = request_output
             .as_ref()
             .and_then(|output| output.publication.as_ref())
@@ -920,97 +1131,6 @@ where
             })
     {
         return finish_callback("task_completed", refusal);
-    }
-
-    // A lost response after successful computation may replay the exact
-    // completion solely to reconcile publication. Authentication and attempt
-    // fencing above run before any storage I/O.
-    if state.is_terminal() {
-        let publication = request_output
-            .as_mut()
-            .and_then(|output| output.publication.as_mut());
-        if state.state == "SUCCEEDED"
-            && worker_outcome == WorkerOutcome::Succeeded
-            && let Some(publication) = publication
-        {
-            let already_bound = match lookup.get_task_publication(task_id).await {
-                Ok(Some(existing)) if !existing.same_immutable_claim(publication) => {
-                    return bound_claim_conflict();
-                }
-                Ok(existing) => existing.is_some(),
-                Err(error) => return lookup_error("task_completed", task_id, error),
-            };
-            // A late publication binds its immutable claim, pending, before
-            // any owner I/O. If the owner is unavailable the claim stays
-            // bound, so a replay must present the same claim (a changed one
-            // conflicts) and the upload route sees it as bound.
-            let floor = match lookup.causal_floor(task_id).await {
-                Ok(floor) => floor,
-                Err(error) => return lookup_error("task_completed", task_id, error),
-            };
-            let mut after = floor.into_iter().collect::<Vec<_>>();
-            if !already_bound {
-                publication.owner_evidence = None;
-                let mut pending = OrchestrationEvent::new(
-                    &ctx.tenant_id,
-                    &ctx.workspace_id,
-                    OrchestrationEventData::TaskOutputVisibilityChanged {
-                        run_id: state.run_id.clone(),
-                        task_key: state.task_key.clone(),
-                        attempt,
-                        attempt_id: state.attempt_id.clone(),
-                        visibility_state: OutputVisibilityState::Pending,
-                        published_at: None,
-                        publish_error: None,
-                        publication: Some(publication.clone()),
-                    },
-                );
-                if let Err(error) = write_minted(ctx.ledger.as_ref(), &mut pending, &after).await {
-                    return finish_callback(
-                        "task_completed",
-                        CallbackResult::InternalError(format!("Failed to write event: {error}")),
-                    );
-                }
-                after.push(pending.event_id.clone());
-                // A concurrent late publication may have bound another claim
-                // first; only the bound claim is verified or acknowledged.
-                if let Some(rejection) = confirm_bound_claim(lookup, task_id, publication).await {
-                    return rejection;
-                }
-            }
-            let verdict = match super::publication_verdict(
-                ctx.publication_verifier.as_deref(),
-                &state.run_id,
-                &state.task_key,
-                attempt,
-                &state.attempt_id,
-                publication.clone(),
-            )
-            .await
-            {
-                Ok(verdict) => verdict,
-                Err(error) => return verification_unavailable(&error),
-            };
-            let mut event = OrchestrationEvent::new(&ctx.tenant_id, &ctx.workspace_id, verdict);
-            if let Err(error) = write_minted(ctx.ledger.as_ref(), &mut event, &after).await {
-                return finish_callback(
-                    "task_completed",
-                    CallbackResult::InternalError(format!("Failed to write event: {error}")),
-                );
-            }
-            return finish_callback(
-                "task_completed",
-                CallbackResult::Ok(TaskCompletedResponse {
-                    acknowledged: true,
-                    final_state: "SUCCEEDED".to_string(),
-                    server_time: Utc::now(),
-                }),
-            );
-        }
-        return finish_callback(
-            "task_completed",
-            CallbackResult::Conflict(CallbackError::task_already_terminal(&state.state)),
-        );
     }
 
     // Map worker outcome to task outcome
@@ -1089,7 +1209,7 @@ where
             run_id: state.run_id.clone(),
             task_key: state.task_key.clone(),
             attempt,
-            attempt_id: state.attempt_id.clone(),
+            attempt_id: attempt_id.clone(),
             worker_id,
             outcome,
             materialization_id,
@@ -1107,11 +1227,46 @@ where
     );
     event.timestamp = finished_at;
 
-    if let Err(e) = ctx.ledger.write_event(&event).await {
-        return finish_callback(
-            "task_completed",
-            CallbackResult::InternalError(format!("Failed to write event: {e}")),
-        );
+    let identity = (attempt, attempt_id.as_str());
+    if let Some(rejection) = lease_rejection("task_completed", Some(&state), identity, false) {
+        let receipt = match lookup.callback_receipt(task_id, &event, false).await {
+            Ok(receipt) => receipt,
+            Err(error) => return lookup_error("task_completed", task_id, error),
+        };
+        match receipt {
+            CallbackReceipt::Applied => return completed_response(worker_outcome),
+            CallbackReceipt::ConflictingPublication => return bound_claim_conflict(),
+            CallbackReceipt::Untracked | CallbackReceipt::PublicationOnly
+                if state.state == "SUCCEEDED"
+                    && identity == (state.attempt, state.attempt_id.as_str())
+                    && worker_outcome == WorkerOutcome::Succeeded =>
+            {
+                if let Some(mut claim) = publication {
+                    return reconcile_publication(ctx, lookup, task_id, &state, &mut claim).await;
+                }
+            }
+            CallbackReceipt::Unapplied { state, expired } => {
+                return finish_callback(
+                    "task_completed",
+                    lease_rejection("task_completed", state.as_deref(), identity, expired)
+                        .unwrap_or(rejection),
+                );
+            }
+            _ => {}
+        }
+        return finish_callback("task_completed", rejection);
+    }
+    if let Some(result) = write_callback(
+        "task_completed",
+        ctx.ledger.as_ref(),
+        lookup,
+        task_id,
+        identity,
+        &event,
+    )
+    .await
+    {
+        return result;
     }
 
     if outcome == TaskOutcome::Succeeded
@@ -1151,21 +1306,7 @@ where
         }
     }
 
-    // Determine final state string
-    let final_state = match worker_outcome {
-        WorkerOutcome::Succeeded => "SUCCEEDED",
-        WorkerOutcome::Failed => "FAILED",
-        WorkerOutcome::Cancelled => "CANCELLED",
-    };
-
-    finish_callback(
-        "task_completed",
-        CallbackResult::Ok(TaskCompletedResponse {
-            acknowledged: true,
-            final_state: final_state.to_string(),
-            server_time: Utc::now(),
-        }),
-    )
+    completed_response(worker_outcome)
 }
 
 #[cfg(test)]
@@ -1175,6 +1316,67 @@ mod tests {
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use tokio::sync::Notify;
+
+    /// Models the selected projection changing between validation and the locked append.
+    struct DroppedCallback {
+        after_append: &'static str,
+    }
+
+    impl TaskStateLookup for DroppedCallback {
+        async fn get_task_state(&self, _: &str) -> Result<Option<TaskState>, String> {
+            Ok(Some(upload_task_state("RUNNING")))
+        }
+
+        async fn callback_receipt(
+            &self,
+            _: &str,
+            _: &OrchestrationEvent,
+            reload: bool,
+        ) -> Result<CallbackReceipt, String> {
+            assert!(reload, "an active attempt needs its post-write projection");
+            Ok(CallbackReceipt::Unapplied {
+                state: Some(Box::new(upload_task_state(self.after_append))),
+                expired: self.after_append != "RUNNING",
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn dropped_completion_needs_a_fold_receipt_even_after_a_successful_append() {
+        for after_append in ["RETRY_WAIT", "FAILED", "RUNNING"] {
+            let ledger = Arc::new(MockLedger::default());
+            let ctx = CallbackContext::new(
+                ledger.clone(),
+                Arc::new(MockTokenValidator::allow_all()),
+                "tenant",
+                "ws",
+            );
+            let request = serde_json::from_value(serde_json::json!({
+                "attempt": 1, "attemptId": "att-1", "workerId": "worker", "outcome": "SUCCEEDED"
+            }))
+            .expect("completion");
+            let result = handle_task_completed(
+                &ctx,
+                "task",
+                "token",
+                request,
+                &DroppedCallback { after_append },
+            )
+            .await;
+            assert_eq!(ledger.events.lock().unwrap().len(), 1);
+            if after_append == "RUNNING" {
+                assert!(
+                    matches!(result, CallbackResult::InternalError(_)),
+                    "{result:?}"
+                );
+            } else {
+                let CallbackResult::Conflict(error) = result else {
+                    panic!("expected lease loss: {result:?}")
+                };
+                assert_eq!(error.reason, Some(LeaseLostReason::LeaseExpired));
+            }
+        }
+    }
 
     /// Mock ledger writer for testing.
     #[derive(Default)]
@@ -2567,11 +2769,7 @@ mod tests {
         (result.status_code(), verified_and_bound)
     }
 
-    /// Upload authority against the completion callback, state by state: in
-    /// every state the upload rule and completion give the same answer for
-    /// the uploaded descriptor, except the documented subset (`RETRY_WAIT` and
-    /// states with no executing attempt), where completion records the
-    /// completion and the upload rule refuses.
+    /// A fresh output can bind only where the upload route permits it.
     #[tokio::test]
     async fn upload_authority_matches_completion_publication_acceptance() {
         let own_key = super::super::task_output_path("run-1", "analytics.daily", 1, "att-1");
@@ -2583,7 +2781,6 @@ mod tests {
             "ef".repeat(32),
             14,
         );
-        let mut subset = Vec::new();
         for (state_name, bound) in [
             ("DISPATCHED", None),
             ("RUNNING", None),
@@ -2614,14 +2811,12 @@ mod tests {
                     assert_eq!(status, 200, "{label}");
                     assert!(binds, "{label}: completion must verify and bind it");
                 }
-                Err(_) if status == 200 => subset.push(state_name),
                 Err(refusal) => {
                     assert_eq!(status, 409, "{label}: {refusal:?}");
                     assert!(!binds, "{label}: nothing may bind");
                 }
             }
         }
-        assert_eq!(subset, ["RETRY_WAIT", "READY", "PLANNED", "BLOCKED"]);
     }
 
     async fn complete_with_path(state_name: &str, path: &str, bound: bool) -> (u16, usize) {

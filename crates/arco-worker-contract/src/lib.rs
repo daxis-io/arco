@@ -802,6 +802,33 @@ pub struct CallbackErrorResponse {
     /// largest task output upload, or the largest task input read.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub limit_bytes: Option<u64>,
+    /// Why the attempt named by the callback no longer holds the task's
+    /// lease, on a lease-lost 409 or 410: one of [`LeaseLostReason`]'s codes.
+    ///
+    /// A worker that receives a reason must stop the attempt, abandon its
+    /// uncommitted output and not retry the callback. Absent on every other
+    /// rejection, and on responses from servers that predate the field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<LeaseLostReason>,
+}
+
+/// Machine-readable reason a callback's attempt lost the task's lease.
+///
+/// Sent as `reason` on a lease-lost callback rejection. Callbacks report lease
+/// loss with 409 Conflict, except heartbeats, which keep their documented 410
+/// Gone for an attempt that is no longer active, and any callback for an
+/// attempt newer than every attempt the task has recorded, which is 410.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum LeaseLostReason {
+    /// An accepted lease expiry consumed the attempt. Its later reports are
+    /// stale; a retry, if any, runs as a new attempt.
+    LeaseExpired,
+    /// The task moved on to another attempt.
+    AttemptSuperseded,
+    /// The attempt is not running: it already finished, or the control plane
+    /// has no record of it.
+    NotRunning,
 }
 
 fn deserialize_progress_pct<'de, D>(deserializer: D) -> Result<Option<u8>, D::Error>

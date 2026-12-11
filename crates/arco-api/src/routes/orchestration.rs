@@ -4553,7 +4553,7 @@ pub(crate) async fn trigger_run(
             Ok((task.key.clone(), payload))
         })
         .collect::<Result<BTreeMap<_, _>, ApiError>>()?;
-    if let Some((task_key, input)) = snapshot_input {
+    let snapshot_binding = if let Some((task_key, input)) = snapshot_input {
         if !matches!(tasks.as_slice(), [task] if task.depends_on.is_empty())
             || request.run_key.is_none()
         {
@@ -4570,16 +4570,19 @@ pub(crate) async fn trigger_run(
             .pointer_mut("/asset/io")
             .ok_or_else(|| ApiError::internal("missing Delta task declaration"))? =
             serde_json::Value::Null;
-        let binding =
-            serde_json::to_value(binding).map_err(|error| ApiError::internal(error.to_string()))?;
+        let frozen_binding = serde_json::to_value(&binding)
+            .map_err(|error| ApiError::internal(error.to_string()))?;
         payload
             .as_object_mut()
             .ok_or_else(|| ApiError::internal("invalid Delta task payload"))?
             .insert(
                 arco_core::managed_delta_snapshot::MANAGED_DELTA_SNAPSHOT_PAYLOAD.into(),
-                binding,
+                frozen_binding,
             );
-    }
+        Some(binding)
+    } else {
+        None
+    };
     let native_delta = if let Some(table_id) = native_table {
         if tasks
             .iter()
@@ -4679,7 +4682,17 @@ pub(crate) async fn trigger_run(
         let result = reserve_run_key(&storage, &reservation, fingerprint_policy)
             .await
             .map_err(|e| ApiError::internal(format!("failed to reserve run_key: {e}")))?;
-        match normalize_trigger_run_reservation_result(result, &request_fingerprint_variants) {
+        let result =
+            normalize_trigger_run_reservation_result(result, &request_fingerprint_variants);
+        if let Some(binding) = &snapshot_binding
+            && let ReservationResult::AlreadyExists(existing)
+            | ReservationResult::FingerprintMismatch { existing, .. } = &result
+            && existing.plan_id != plan_id
+        {
+            crate::worker_pull_pilot::snapshot::release_unselected(&storage, &plan_id, binding)
+                .await;
+        }
+        match result {
             ReservationResult::Reserved => {}
             ReservationResult::AlreadyExists(existing) => {
                 // The concurrent winner's immutable plan owns this identity.

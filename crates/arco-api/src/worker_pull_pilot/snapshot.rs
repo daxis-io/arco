@@ -5,6 +5,7 @@ use arco_core::managed_delta_snapshot::{
     MANAGED_DELTA_SNAPSHOT_PAYLOAD, MAX_PINNED_DELTA_VERSION, ManagedDeltaSnapshotBinding,
     ManagedDeltaSnapshotKey, is_snapshot_digest,
 };
+use arco_flow::orchestration::worker_pull::PullError;
 use chrono::{DateTime, Utc};
 use serde::Deserialize;
 use serde_json::Value;
@@ -77,8 +78,15 @@ pub async fn bind(
     .await
     .map_err(|error| {
         use axum::response::IntoResponse as _;
-        let message = error.to_string();
-        ApiError::from_status_and_message(error.into_response().status().as_u16(), message)
+        let status = error.into_response().status().as_u16();
+        let message = match status {
+            400 | 413 => "managed_delta_snapshot_input_unsupported",
+            401 | 403 => "managed_delta_snapshot_access_denied",
+            404 => "managed_delta_snapshot_not_found",
+            409 => "managed_delta_snapshot_conflict",
+            _ => "managed_delta_snapshot_unavailable",
+        };
+        ApiError::from_status_and_message(status, message)
     })?;
     Ok(ManagedDeltaSnapshotBinding {
         key: ManagedDeltaSnapshotKey {
@@ -94,17 +102,40 @@ pub async fn bind(
     })
 }
 
+// Only call after a different reservation winner is observed, never on ambiguous writes.
+pub async fn release_unselected(
+    storage: &ScopedStorage,
+    plan_id: &str,
+    binding: &ManagedDeltaSnapshotBinding,
+) {
+    if let Some(reference) = binding.arco_reference(storage)
+        && arco_catalog::managed_delta_snapshot::release_reader_hold(
+            storage,
+            plan_id,
+            &binding.reader_lease_ref,
+            &reference,
+        )
+        .await
+        .is_ok()
+    {
+        return;
+    }
+    tracing::warn!(%plan_id, "unselected managed Delta hold could not be released");
+}
+
 pub(super) fn check_hold<'a>(
     storage: &'a ScopedStorage,
     plan_id: &'a str,
     input: &'a ManagedDeltaSnapshotBinding,
     now: DateTime<Utc>,
-) -> futures::future::BoxFuture<'a, bool> {
+) -> futures::future::BoxFuture<'a, Result<bool, PullError>> {
     Box::pin(async move {
         let Some(reference) = input.arco_reference(storage) else {
-            return false;
+            return Err(PullError::Conflict(
+                "invalid accepted managed Delta reader binding",
+            ));
         };
-        arco_catalog::managed_delta_snapshot::verify_reader_hold(
+        arco_catalog::managed_delta_snapshot::reader_hold_live(
             storage,
             plan_id,
             &input.reader_lease_ref,
@@ -112,6 +143,6 @@ pub(super) fn check_hold<'a>(
             now,
         )
         .await
-        .is_ok()
+        .map_err(|_| PullError::Retryable("managed Delta reader hold could not be verified"))
     })
 }

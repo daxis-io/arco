@@ -42,7 +42,7 @@ use super::{
         DispatchOutboxRow, DispatchStatus, FoldState, MicroCompactor, OrchestrationManifest,
         TaskRow, TaskState, service::DeltaTombstoneMode,
     },
-    events::{OrchestrationEvent, OrchestrationEventData},
+    events::{OrchestrationEvent, OrchestrationEventData, TaskOutcome},
     state::{CancelRunDisposition, CancelRunOutcome, CancelRunRequest, run_detail_from_state},
     worker_contract::{DispatchEnvelopeSpec, dispatch_envelope_for_attempt},
 };
@@ -65,7 +65,7 @@ type CheckSnapshotHold = for<'a> fn(
     &'a str,
     &'a ManagedDeltaSnapshotBinding,
     DateTime<Utc>,
-) -> futures::future::BoxFuture<'a, bool>;
+) -> futures::future::BoxFuture<'a, PullResult<bool>>;
 type PullResult<T> = Result<T, PullError>;
 
 /// Configuration for an explicitly scoped, operator-owned pull host.
@@ -491,7 +491,8 @@ impl WorkerPull {
     }
 
     /// Installs the local owner's hold check for an accepted managed Delta input.
-    /// This never returns data or read credentials to a worker.
+    /// Return `Ok(false)` only for a definitively ended hold. Unavailable or
+    /// uncertain evidence must return an error. This check grants no data access.
     #[must_use]
     pub fn with_snapshot_hold_check(
         mut self,
@@ -708,7 +709,12 @@ impl WorkerPull {
             "worker-pull authority did not become visible",
         ))?;
         if let Some(receipt) = authority.receipts.get(request) {
-            return Self::before(deadline, self.read_grant(authority, receipt, &fold)).await?;
+            if let Some(reply) =
+                Self::before(deadline, self.read_grant(authority, receipt, &fold)).await??
+            {
+                return Ok(reply);
+            }
+            return Box::pin(self.settle_ended_snapshot_claim(deadline, request, receipt)).await;
         }
         Ok(if busy {
             ClaimReply::Busy
@@ -819,30 +825,37 @@ impl WorkerPull {
                 })
     }
 
+    fn settled_claim_reply(receipt: &Receipt) -> PullResult<Option<ClaimReply>> {
+        Ok(Some(match receipt.phase {
+            Phase::Expired => ClaimReply::Expired,
+            Phase::Superseded => ClaimReply::Superseded,
+            Phase::Completed => {
+                let completion = receipt.completion.as_ref().ok_or(PullError::Retryable(
+                    "selected completion receipt is missing",
+                ))?;
+                ClaimReply::Completed {
+                    generation: receipt.generation,
+                    final_state: completion.state.clone(),
+                    accepted_at: completion.accepted_at,
+                }
+            }
+            Phase::Cancelled => ClaimReply::Cancelled,
+            Phase::Active => return Ok(None),
+        }))
+    }
+
+    // None identifies an ended reader hold that needs a selected Flow transition.
     async fn read_grant(
         &self,
         state: &PullState,
         receipt: &Receipt,
         fold: &FoldState,
-    ) -> PullResult<ClaimReply> {
-        match receipt.phase {
-            Phase::Expired => return Ok(ClaimReply::Expired),
-            Phase::Superseded => return Ok(ClaimReply::Superseded),
-            Phase::Completed => {
-                let completion = receipt.completion.as_ref().ok_or(PullError::Retryable(
-                    "selected completion receipt is missing",
-                ))?;
-                return Ok(ClaimReply::Completed {
-                    generation: receipt.generation,
-                    final_state: completion.state.clone(),
-                    accepted_at: completion.accepted_at,
-                });
-            }
-            Phase::Cancelled => return Ok(ClaimReply::Cancelled),
-            Phase::Active => {}
+    ) -> PullResult<Option<ClaimReply>> {
+        if let Some(reply) = Self::settled_claim_reply(receipt)? {
+            return Ok(Some(reply));
         }
         if receipt.deadline <= (self.clock)() {
-            return Ok(ClaimReply::Expired);
+            return Ok(Some(ClaimReply::Expired));
         }
         if state.permits.get(receipt.permit) != Some(&Some(receipt.generation)) {
             return Err(PullError::Retryable(
@@ -861,7 +874,7 @@ impl WorkerPull {
             .get(&row.run_id)
             .ok_or(PullError::Retryable("selected run is missing"))?;
         if run.cancel_requested {
-            return Ok(ClaimReply::Cancelled);
+            return Ok(Some(ClaimReply::Cancelled));
         }
         let token_expires_at = receipt.granted_at + CALLBACK_TOKEN_TTL;
         let mut envelope = dispatch_envelope_for_attempt(
@@ -885,18 +898,19 @@ impl WorkerPull {
             let (scope, check) = self.snapshot_hold.as_ref().ok_or(PullError::Retryable(
                 "managed Delta reader hold owner unavailable",
             ))?;
-            if scope != &snapshot.key.workspace
-                || !check(&self.storage, &run.plan_id, &snapshot, (self.clock)()).await
-            {
+            if scope != &snapshot.key.workspace {
                 return Err(PullError::Conflict(
-                    "accepted managed Delta reader hold is unavailable",
+                    "managed Delta reader hold workspace mapping changed",
                 ));
+            }
+            if !check(&self.storage, &run.plan_id, &snapshot, (self.clock)()).await? {
+                return Ok(None);
             }
         }
         if receipt.deadline <= (self.clock)() {
-            return Ok(ClaimReply::Expired);
+            return Ok(Some(ClaimReply::Expired));
         }
-        Ok(ClaimReply::Granted {
+        Ok(Some(ClaimReply::Granted {
             grant: Box::new(ClaimGrant {
                 generation: receipt.generation,
                 permit: receipt.permit,
@@ -904,7 +918,63 @@ impl WorkerPull {
                 lease_expires_at: receipt.deadline,
                 envelope,
             }),
+        }))
+    }
+
+    async fn settle_ended_snapshot_claim(
+        &self,
+        deadline: TokioInstant,
+        request: &str,
+        observed: &Receipt,
+    ) -> PullResult<ClaimReply> {
+        const REASON: &str = "managed Delta reader hold ended";
+        self.transact(deadline, true, None, |fold, state, now, _| {
+            let receipt = state
+                .receipts
+                .get(request)
+                .ok_or(PullError::Retryable("selected claim disappeared"))?;
+            if receipt.session != observed.session || receipt.generation != observed.generation {
+                return Err(PullError::Conflict("selected claim ownership changed"));
+            }
+            if let Some(reply) = Self::settled_claim_reply(receipt)? {
+                return Ok(Decision::unchanged(reply));
+            }
+            let run_id = &receipt.dispatch.run_id;
+            let run = fold.runs.get(run_id).ok_or(PullError::RunNotFound)?;
+            let mut events = Vec::new();
+            if !run.cancel_requested && !run.state.is_terminal() {
+                events.push(self.event(
+                    OrchestrationEventData::RunCancelRequested {
+                        run_id: run_id.clone(),
+                        reason: Some(REASON.into()),
+                        requested_by: "flow/managed-delta-reader-hold".into(),
+                    },
+                    now,
+                ));
+            }
+            if receipt.started_at.is_some() {
+                let task = receipt
+                    .task(fold)
+                    .ok_or(PullError::Retryable("selected attempt is missing"))?;
+                let mut finish =
+                    Self::finish_fact(fold, task, receipt, TaskOutcome::Cancelled, None)?;
+                if let OrchestrationEventData::TaskCompletionRecorded { error_message, .. } =
+                    &mut finish
+                {
+                    *error_message = Some(REASON.into());
+                }
+                events.push(self.event(finish, now));
+            }
+            let (phase, reply) = if run.cancel_requested {
+                (Phase::Cancelled, ClaimReply::Cancelled)
+            } else {
+                (Phase::Expired, ClaimReply::Expired)
+            };
+            state.release(request, phase, now)?;
+            Ok(Decision::changed(reply, events, None).with_callback_receipt(request.into()))
         })
+        .await
+        .map(|selected| selected.value)
     }
 
     fn capability_mac(&self, receipt: &Receipt) -> Hmac<Sha256> {

@@ -689,6 +689,16 @@ async fn production_owner_path_describes_a_committed_managed_delta_version() {
     exercise_delta_owner_reads(backend, STORAGE_ROOT, None).await;
 }
 
+async fn retention_versions(storage: &ScopedStorage) -> BTreeMap<String, (String, u64)> {
+    storage
+        .list_meta("retention/")
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|record| (record.path.to_string(), (record.version, record.size)))
+        .collect()
+}
+
 #[tokio::test]
 #[allow(
     clippy::too_many_lines,
@@ -800,8 +810,57 @@ async fn worker_pull_freezes_the_exact_managed_delta_snapshot() {
     let (status, body) = post_json(&flow, &runs, &denied, request("forbidden")).await;
     assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
 
-    let (status, run) = post_json(&flow, &runs, &token, request("pinned-reader")).await;
-    assert_eq!(status, StatusCode::CREATED, "{run}");
+    let before_first_admission = retention_versions(&fixture.storage).await;
+    let (left, right) = tokio::join!(
+        post_json(&flow, &runs, &token, request("pinned-reader")),
+        post_json(&flow, &runs, &token, request("pinned-reader"))
+    );
+    let ((created, run), (reused, concurrent_replay)) = if left.0 == StatusCode::CREATED {
+        (left, right)
+    } else {
+        (right, left)
+    };
+    assert_eq!(created, StatusCode::CREATED, "{run}");
+    assert_eq!(reused, StatusCode::OK, "{concurrent_replay}");
+    assert_eq!(run.get("runId"), concurrent_replay.get("runId"));
+    assert_eq!(run.get("planId"), concurrent_replay.get("planId"));
+    let after_first_admission = retention_versions(&fixture.storage).await;
+    assert_ne!(before_first_admission, after_first_admission);
+    assert_eq!(
+        after_first_admission
+            .keys()
+            .filter(|path| path.starts_with("retention/managed-delta/"))
+            .count(),
+        1
+    );
+    assert!((1..=2).contains(&after_first_admission.keys().filter(|path| path.starts_with("retention/pins/") && path.ends_with("/latest.json")).count()));
+    let mut live_selectors = 0;
+    for path in after_first_admission
+        .keys()
+        .filter(|path| path.starts_with("retention/pins/") && path.ends_with("/latest.json"))
+    {
+        use arco_catalog::workspace_snapshot::{
+            decode_retention_pin_latest, decode_retention_pin_revision,
+        };
+        let selector =
+            decode_retention_pin_latest(&fixture.storage.get_raw(path).await.unwrap()).unwrap();
+        let revision_bytes = fixture
+            .storage
+            .get_raw(selector.revision_path())
+            .await
+            .unwrap();
+        if decode_retention_pin_revision(&revision_bytes)
+            .unwrap()
+            .released_at()
+            .is_none()
+        {
+            live_selectors += 1;
+        }
+    }
+    assert_eq!(
+        live_selectors, 1,
+        "a definitive reservation loser must release its own hold"
+    );
     let txn = delta_orders_commit(&fixture, &paths, 1, &[300], None).await;
     commit_delta(&uc, &fixture.table_id, &token, 1, &txn).await;
     let (status, s2) = post_json(&uc, &descriptor_path, &token, json!({"delta_version": 1})).await;
@@ -821,6 +880,10 @@ async fn worker_pull_freezes_the_exact_managed_delta_snapshot() {
     assert_eq!(status, StatusCode::OK, "{replay}");
     assert_eq!(replay.get("runId"), run.get("runId"));
     assert_eq!(replay.get("planId"), run.get("planId"));
+    assert_eq!(
+        retention_versions(&fixture.storage).await,
+        after_first_admission
+    );
 
     let claim = json!({"requestId": "pinned-claim"});
     let (status, granted) = post_json(&flow, CLAIM, SESSION, claim.clone()).await;
@@ -909,6 +972,17 @@ async fn worker_pull_freezes_the_exact_managed_delta_snapshot() {
     let callback_token = envelope.get("taskToken").and_then(Value::as_str).unwrap();
     assert_eq!(
         post_json(
+            &uc,
+            &descriptor_path,
+            callback_token,
+            json!({"delta_version": 0})
+        )
+        .await
+        .0,
+        StatusCode::UNAUTHORIZED,
+    );
+    assert_eq!(
+        post_json(
             &flow,
             &started,
             callback_token,
@@ -933,7 +1007,7 @@ async fn worker_pull_freezes_the_exact_managed_delta_snapshot() {
         .await
         .unwrap();
     let (status, claim_denied) = post_json(&flow, CLAIM, SESSION, claim.clone()).await;
-    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
     assert!(claim_denied.get("grant").is_none());
     fixture
         .storage
@@ -948,10 +1022,14 @@ async fn worker_pull_freezes_the_exact_managed_delta_snapshot() {
     )
     .await
     .unwrap();
-    assert_eq!(
-        post_json(&flow, CLAIM, SESSION, claim).await.0,
-        StatusCode::CONFLICT
-    );
+    for _ in 0..2 {
+        let (status, ended) = post_json(&flow, CLAIM, SESSION, claim.clone()).await;
+        assert_eq!(status, StatusCode::OK, "{ended}");
+        assert_eq!(ended, json!({"status": "expired"}));
+    }
+    let (status, replay) = post_json(&flow, &runs, &token, request("pinned-reader")).await;
+    assert_eq!(status, StatusCode::OK, "{replay}");
+    assert_eq!(replay.get("state"), Some(&json!("CANCELLED")));
 }
 
 #[tokio::test]

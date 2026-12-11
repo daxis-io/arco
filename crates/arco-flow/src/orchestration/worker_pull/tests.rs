@@ -2558,3 +2558,237 @@ async fn metadata_only_projection_still_requires_selected_readback() {
         selected.revision_ulid
     );
 }
+
+fn snapshot_hold_fixture<'a>(
+    storage: &'a ScopedStorage,
+    _plan: &'a str,
+    _binding: &'a ManagedDeltaSnapshotBinding,
+    now: DateTime<Utc>,
+) -> futures::future::BoxFuture<'a, PullResult<bool>> {
+    Box::pin(async move {
+        let bytes = storage.get_raw("fixture/snapshot-hold").await?;
+        let until: DateTime<Utc> = serde_json::from_slice(&bytes)
+            .map_err(|_| PullError::Retryable("unavailable snapshot hold"))?;
+        Ok(now < until)
+    })
+}
+
+fn snapshot_host(storage: ScopedStorage, clock: &ManualClock) -> (WorkerPull, AcceptedRunPlan) {
+    use arco_core::managed_delta_snapshot::{
+        MANAGED_DELTA_SNAPSHOT_PAYLOAD, ManagedDeltaSnapshotKey,
+    };
+    let workspace = SnapshotWorkspaceScope {
+        organization_id: "org".into(),
+        application_id: "app".into(),
+        environment_id: "env".into(),
+        workspace_id: "workspace".into(),
+    };
+    let host = clock.attach(
+        WorkerPull::new(storage, config())
+            .unwrap()
+            .with_snapshot_hold_check(workspace.clone(), snapshot_hold_fixture),
+    );
+    let mut plan = plan("snapshot", 1).with_rivers_retry_policy().unwrap();
+    let task = plan.task_payloads.get_mut("task-000").unwrap();
+    task.as_object_mut().unwrap().insert(
+        MANAGED_DELTA_SNAPSHOT_PAYLOAD.into(),
+        serde_json::to_value(ManagedDeltaSnapshotBinding {
+            key: ManagedDeltaSnapshotKey {
+                workspace,
+                catalog_id: "00000000-0000-4000-8000-000000000011".into(),
+                table_id: "00000000-0000-4000-8000-000000000012".into(),
+                snapshot_id: "1".repeat(64),
+                delta_version: 0,
+            },
+            reader_lease_ref: "pin_01ARZ3NDEKTSV4RRFFQ69G5FAV".into(),
+            descriptor_sha256: "2".repeat(64),
+        })
+        .unwrap(),
+    );
+    (host, plan)
+}
+
+async fn snapshot_set_until(host: &WorkerPull, until: DateTime<Utc>) {
+    host.storage
+        .put_raw(
+            "fixture/snapshot-hold",
+            serde_json::to_vec(&until).unwrap().into(),
+            WritePrecondition::None,
+        )
+        .await
+        .unwrap();
+}
+
+async fn assert_snapshot_cancelled(host: &WorkerPull, request: &str, attempt: u32) {
+    let (selected, fold) = host.compactor.load_state().await.unwrap();
+    let revision = selected.revision_ulid;
+    let authority = selected.worker_pull.unwrap();
+    assert_eq!(authority.permits, [None]);
+    assert_eq!(authority.receipts[request].phase, Phase::Expired);
+    assert_eq!(authority.receipts[request].dispatch.attempt, attempt);
+    let run = &fold.runs["snapshot"];
+    assert_eq!(
+        run.state,
+        crate::orchestration::compactor::RunState::Cancelled
+    );
+    assert!(run.cancel_requested);
+    assert!(matches!(
+        host.claim("left", request).await.unwrap(),
+        ClaimReply::Expired
+    ));
+    assert_eq!(
+        host.compactor.load_state().await.unwrap().0.revision_ulid,
+        revision
+    );
+    assert!(matches!(
+        host.claim("right", "fresh").await.unwrap(),
+        ClaimReply::Empty
+    ));
+}
+
+#[tokio::test]
+async fn snapshot_initial_pickup_after_reader_ttl_cancels_and_releases() {
+    let clock = ManualClock::new();
+    let (host, plan) = snapshot_host(storage(), &clock);
+    host.accept_plan(&plan).await.unwrap();
+    snapshot_set_until(&host, (host.clock)() + TimeDelta::minutes(5)).await;
+    clock.jump(300);
+    assert!(matches!(
+        host.claim("left", "initial").await.unwrap(),
+        ClaimReply::Expired
+    ));
+    assert_snapshot_cancelled(&host, "initial", 1).await;
+}
+
+#[tokio::test]
+async fn snapshot_retry_after_reader_ttl_cancels_the_replacement_attempt() {
+    let clock = ManualClock::new();
+    let (host, plan) = snapshot_host(storage(), &clock);
+    host.accept_plan(&plan).await.unwrap();
+    snapshot_set_until(&host, (host.clock)() + TimeDelta::minutes(5)).await;
+    let first = grant(host.claim("left", "first-attempt").await.unwrap());
+    host.started(
+        &first.envelope.task_id,
+        &first.envelope.task_token,
+        &started_request(&first, "left"),
+    )
+    .await
+    .unwrap();
+    let mut failed = completed_request(&first, "left");
+    failed.outcome = WorkerOutcome::Failed;
+    failed.error = Some(TaskError {
+        category: ErrorCategory::Infrastructure,
+        message: "transient fixture failure".into(),
+        stack_trace: None,
+        retryable: Some(true),
+    });
+    host.completed(&first.envelope.task_id, &first.envelope.task_token, &failed)
+        .await
+        .unwrap();
+    let (_, fold) = host.compactor.load_state().await.unwrap();
+    assert_eq!(
+        fold.tasks[&("snapshot".into(), "task-000".into())].state,
+        TaskState::RetryWait
+    );
+    clock.jump(601);
+    assert!(matches!(
+        host.claim("left", "retry-attempt").await.unwrap(),
+        ClaimReply::Expired
+    ));
+    assert_snapshot_cancelled(&host, "retry-attempt", 2).await;
+}
+
+#[tokio::test]
+async fn snapshot_lost_claim_reply_after_reader_ttl_is_durably_expired() {
+    let backend = Arc::new(FaultBackend::new(Arc::new(MemoryBackend::new())));
+    let clock = ManualClock::new();
+    let (host, plan) = snapshot_host(backend.scope(), &clock);
+    host.accept_plan(&plan).await.unwrap();
+    snapshot_set_until(&host, (host.clock)() + TimeDelta::minutes(5)).await;
+    host.advance().await.unwrap();
+    clock.jump(297);
+    backend.arm(Fault::After);
+    assert!(host.claim("left", "lost").await.is_err());
+    let (selected, _) = host.compactor.load_state().await.unwrap();
+    let receipt = selected.worker_pull.unwrap().receipts["lost"].clone();
+    assert_eq!(receipt.phase, Phase::Active);
+    let capability = host.capability(&receipt);
+    clock.jump(4);
+    let (reopened, _) = snapshot_host(backend.scope(), &clock);
+    assert!(matches!(
+        reopened.claim("right", "lost").await,
+        Err(PullError::Conflict(_))
+    ));
+    assert!(matches!(
+        reopened.claim("left", "lost").await.unwrap(),
+        ClaimReply::Expired
+    ));
+    assert_snapshot_cancelled(&reopened, "lost", 1).await;
+    let callback = TaskStartedRequest {
+        attempt: receipt.dispatch.attempt,
+        attempt_id: receipt.dispatch.attempt_id,
+        worker_id: "left".into(),
+        traceparent: None,
+        started_at: None,
+    };
+    let task_id = arco_worker_contract::callback_task_id("snapshot", "task-000");
+    assert!(matches!(
+        reopened.started(&task_id, &capability, &callback).await,
+        Err(PullError::Conflict(_))
+    ));
+}
+
+#[tokio::test]
+async fn snapshot_corrupt_hold_does_not_grant_or_cancel_a_new_claim() {
+    let clock = ManualClock::new();
+    let (host, plan) = snapshot_host(storage(), &clock);
+    host.accept_plan(&plan).await.unwrap();
+    host.storage
+        .put_raw(
+            "fixture/snapshot-hold",
+            Bytes::from_static(b"corrupt"),
+            WritePrecondition::None,
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        host.claim("left", "new").await,
+        Err(PullError::Retryable(_))
+    ));
+    let (_, fold) = host.compactor.load_state().await.unwrap();
+    assert!(!fold.runs["snapshot"].cancel_requested);
+    snapshot_set_until(&host, (host.clock)() + TimeDelta::minutes(5)).await;
+    let recovered = grant(host.claim("left", "new").await.unwrap());
+    assert_eq!(recovered.envelope.attempt, 1);
+}
+
+#[tokio::test]
+async fn snapshot_running_claim_replay_after_reader_ttl_fences_callbacks() {
+    let clock = ManualClock::new();
+    let (host, plan) = snapshot_host(storage(), &clock);
+    host.accept_plan(&plan).await.unwrap();
+    snapshot_set_until(&host, (host.clock)() + TimeDelta::seconds(1)).await;
+    let first = grant(host.claim("left", "running").await.unwrap());
+    host.started(
+        &first.envelope.task_id,
+        &first.envelope.task_token,
+        &started_request(&first, "left"),
+    )
+    .await
+    .unwrap();
+    clock.jump(1);
+    assert!(matches!(
+        host.claim("left", "running").await.unwrap(),
+        ClaimReply::Expired
+    ));
+    assert_snapshot_cancelled(&host, "running", 1).await;
+    assert!(matches!(
+        host.heartbeat(
+            &first.envelope.task_id,
+            &first.envelope.task_token,
+            &heartbeat_request(&first, "left")
+        )
+        .await,
+        Err(PullError::Conflict(_))
+    ));
+}

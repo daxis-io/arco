@@ -33,12 +33,29 @@ UUIDs. Turntable derives the DO name itself. The Arco `descriptorSha256` and
 opaque `readerLeaseRef` are separate fields outside the key. Neither
 one is a credential. A claim requires its normal Flow session, current
 attempt and permit generation, and a live hold for that exact plan and
-descriptor. Missing, changed, expired or released evidence prevents a claim
-from returning the binding. The keyed run can still replay its original plan.
-There is no snapshot read, renewal or release
-endpoint for workers. The existing UC read routes require independent current
-authorization and do not accept Flow callback credentials or reader lease
-references as authorization.
+descriptor. A pull that observes an authenticated expiry or release, or the
+definite absence of the selected pin on the local store, uses Flow cancellation
+and settles the claim's permit. The same request ID then replays the selected
+`expired` disposition without credentials. This also applies at first pickup
+or retry. A lost response can still replay the original claim while both
+leases are live at verification. The lifecycle envelope never authorizes
+reads, including if a release happens after that verification. Corrupt, changed
+or unavailable evidence denies the envelope
+without treating an uncertain read as expiry. Existing claim expiry and cancel
+recovery remain in force. No scheduler or lease renewal is added.
+
+A keyed replay returns its original accepted plan before resolving a new
+snapshot and never touches retention metadata. Concurrent first submissions
+can prepare more than one hold before the run-key CAS selects a winner. Only
+the winner is accepted. A definitive loser releases its own hold. If reservation
+or release is uncertain, the unused hold still expires within five minutes and
+counts against the same persisted admission budget.
+
+There is no snapshot read, renewal or release endpoint for workers. Existing
+UC reads require independent current authorization. The hold records
+protection for a snapshot authorized at admission. It does not carry the
+submitter's SELECT right forward or grant one to the worker. Flow callback
+credentials authorize only the existing attempt's lifecycle callbacks.
 
 ## What the hold retains
 
@@ -52,11 +69,25 @@ references as authorization.
 - Both catalog protection readers see the descriptor and exact object paths
   through the selected pin. Catalog GC and repair coordinate through the same
   workspace retention epoch. This hold is not a historical catalog-root pin
-  and does not fence normal Delta appends or Flow publication. Canceled or
-  failed admissions can leave a finite unused hold. This slice does not add
-  reclamation of expired hold metadata. The selected-pin target and retention
-  epoch kind are new enum values, so the local profile does not support
-  handing its storage to older collectors.
+  and does not fence normal Delta appends or Flow publication. The durable
+  maintenance reclaimer can collect its own job pins. It does not reclaim
+  these reader records or shared descriptors.
+- Before writing a descriptor or pin, admission inventories at most 128
+  descriptor records and 384 workspace pin records under the retention epoch.
+  It counts orphan records and reserves a possible release revision for every
+  selected pin. This is a conservative storage ceiling, not a rolling quota.
+  New snapshot opt-ins fail closed when it fills. Ordinary Flow plans do not
+  take this path. The slice adds no deletion and never makes an expired hold
+  a protection root. A descriptor shared by another live reader remains
+  protected. If settlement is ambiguous after selection, admission returns no
+  binding and the epoch still requires existing operator recovery. Any selected
+  hold still expires, and its artifacts still count against the ceiling.
+- UC's existing initial bundle limit remains 8 MiB. Activation repeats that
+  bounded exact read under the shared workspace I/O budget, which also charges
+  the metadata inventory, pin/epoch operations, and source reads. The hold
+  check uses the same workspace budget and the existing Flow invocation
+  deadline. The selected-pin target and epoch kind are new enum values, so
+  the local profile does not hand its storage to older collectors.
 
 ## Unsupported profiles
 

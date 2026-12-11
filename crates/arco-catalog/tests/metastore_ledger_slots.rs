@@ -30,7 +30,6 @@ use arco_catalog::metastore::ledger::{
 };
 use arco_catalog::metastore::replay::MetastoreState;
 use arco_catalog::metastore::slot_intent::{MetastoreSlotIntentV1, metastore_slot_intent_path};
-use arco_core::audit::{DecisionAuditOutcome, DecisionAuditRecord, DurableAuditSink};
 use arco_core::storage::{
     MemoryBackend, ObjectMeta, StorageBackend, WritePrecondition, WriteResult,
 };
@@ -1162,19 +1161,24 @@ async fn owned_append_and_audited_repair_share_the_slot_decision() {
     let [path] = attempts.as_slice() else {
         panic!("expected one attempt")
     };
-    let bytes = fixture
-        .storage
-        .get_raw(path.as_str())
+    assert_committed_repair_audit(&fixture.storage, path.as_str()).await;
+}
+
+async fn assert_committed_repair_audit(storage: &ScopedStorage, attempt_path: &str) {
+    let bytes = storage.get_raw(attempt_path).await.expect("attempt");
+    let attempt: serde_json::Value = serde_json::from_slice(&bytes).expect("attempt JSON");
+    let id = attempt
+        .pointer("/0/id")
+        .and_then(serde_json::Value::as_str)
+        .expect("attempt ID");
+    let bytes = storage
+        .get_raw(&format!("decision-audit/v1/outcomes/{id}.json"))
         .await
-        .expect("attempt");
-    let [attempt]: [DecisionAuditRecord; 1] = serde_json::from_slice(&bytes).expect("attempt JSON");
-    let audit = DurableAuditSink::new(fixture.storage.backend().clone());
+        .expect("linked outcome");
+    let outcome: serde_json::Value = serde_json::from_slice(&bytes).expect("outcome JSON");
     assert_eq!(
-        audit
-            .attempt_outcome(&attempt)
-            .await
-            .expect("linked outcome"),
-        Some(DecisionAuditOutcome::Committed)
+        outcome.pointer("/kind/outcome"),
+        Some(&serde_json::json!({"attempt_id": id, "result": "committed"}))
     );
 }
 

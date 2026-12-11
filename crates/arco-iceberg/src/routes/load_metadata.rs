@@ -5,13 +5,15 @@ use std::fmt::Display;
 
 use arco_core::ScopedStorage;
 use iceberg::spec::TableMetadata as IcebergMetadata;
+use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
 use crate::context::IcebergRequestContext;
 use crate::error::{IcebergError, IcebergResult};
+use crate::gc::DEFAULT_PREVIOUS_VERSIONS_MAX;
 use crate::paths::resolve_metadata_path;
 use crate::pointer::{EffectivePointer, IcebergTablePointer};
-use crate::types::{Snapshot, TableMetadata};
+use crate::types::{MetadataLogEntry, Snapshot, TableMetadata};
 
 pub(super) async fn load_metadata(
     storage: &ScopedStorage,
@@ -31,45 +33,33 @@ pub(super) async fn load_metadata(
         return Err(invalid_metadata("table UUID does not match its pointer"));
     }
 
-    match metadata.format_version {
-        // Existing v1/v2 REST reads use Arco's model. Upstream validation is
-        // required for newly readable F7 inputs, whose bytes the old model refused.
-        1 | 2 if !used_defaults => {}
-        1 | 2 => {
-            serde_json::from_slice::<IcebergMetadata>(&bytes).map_err(invalid_metadata)?;
-        }
-        3 => {
-            let missing_counter = !metadata.extra.contains_key("next-row-id");
-            if !missing_counter {
-                serde_json::from_slice::<IcebergMetadata>(&bytes).map_err(invalid_metadata)?;
-            }
+    if !matches!(metadata.format_version, 1..=3) {
+        return Err(invalid_metadata(format!(
+            "unsupported format version {}",
+            metadata.format_version
+        )));
+    }
 
-            let unassigned = validate_v3_lineage(&metadata, missing_counter)?;
-            if missing_counter || !unassigned.is_empty() {
-                let (previous, previous_upstream_readable) =
-                    published_v2_predecessor(storage, ctx, pointer, effective, &path, &metadata)
-                        .await?
-                        .ok_or_else(|| {
-                            invalid_metadata("v3 lineage requires a published v2 predecessor")
-                        })?;
-                verify_upgrade_snapshots(&unassigned, &previous.snapshots)?;
-                if missing_counter {
-                    // The old writer carried v2 fields through unchanged, including
-                    // shapes Arco could serve that the upstream parser refuses.
-                    verify_legacy_upgrade(&metadata, previous)?;
-                    if previous_upstream_readable {
-                        let normalized = append_fields(&bytes, [("next-row-id", "0")])?;
-                        serde_json::from_slice::<IcebergMetadata>(&normalized)
-                            .map_err(invalid_metadata)?;
-                    }
-                    metadata.extra.insert("next-row-id".into(), json!(0));
-                }
-            }
+    let mut recovered_counter = false;
+    if metadata.format_version == 3 {
+        let lineage = validate_v3_lineage(&metadata, &bytes)?;
+        if lineage.counter.is_none() || !lineage.unassigned.is_empty() {
+            prove_v3_history(storage, ctx, pointer, effective, &metadata, &lineage).await?;
         }
-        version => {
-            return Err(invalid_metadata(format!(
-                "unsupported format version {version}"
-            )));
+        if lineage.counter.is_none() {
+            metadata.extra.insert("next-row-id".into(), json!(0));
+            recovered_counter = true;
+        }
+    }
+
+    // The existing Arco wire model can carry fields that the strict writer
+    // cannot use. Require upstream validation for newly readable F7 inputs.
+    if used_defaults {
+        if recovered_counter {
+            let normalized = append_fields(&bytes, [("next-row-id", "0")])?;
+            serde_json::from_slice::<IcebergMetadata>(&normalized).map_err(invalid_metadata)?;
+        } else {
+            serde_json::from_slice::<IcebergMetadata>(&bytes).map_err(invalid_metadata)?;
         }
     }
     Ok(metadata)
@@ -107,35 +97,62 @@ fn row_range(snapshot: &Snapshot) -> (Option<&Value>, Option<&Value>) {
     )
 }
 
-fn validate_v3_lineage(
-    metadata: &TableMetadata,
-    missing_counter: bool,
-) -> IcebergResult<Vec<&Snapshot>> {
-    let row_id = |value: &Value| value.as_i64().filter(|&id| id >= 0);
-    let next = if missing_counter {
-        0
-    } else {
-        metadata
-            .extra
-            .get("next-row-id")
-            .and_then(row_id)
-            .ok_or_else(|| invalid_metadata("v3 next-row-id must be a nonnegative long"))?
-    };
+// Arco flattens unmodeled fields into a map. Decode lineage separately so
+// Serde rejects duplicate keys before they can be collapsed by that map.
+#[derive(Deserialize)]
+#[serde(rename_all = "kebab-case")]
+struct V3LineageFields {
+    next_row_id: Option<i64>,
+    #[serde(default)]
+    snapshots: Vec<V3RowRange>,
+}
 
+#[derive(Deserialize)]
+#[serde(rename_all = "kebab-case")]
+struct V3RowRange {
+    first_row_id: Option<i64>,
+    added_rows: Option<i64>,
+}
+
+struct V3Lineage<'a> {
+    counter: Option<i64>,
+    unassigned: Vec<&'a Snapshot>,
+}
+
+fn validate_v3_lineage<'a>(
+    metadata: &'a TableMetadata,
+    bytes: &[u8],
+) -> IcebergResult<V3Lineage<'a>> {
+    let fields: V3LineageFields = serde_json::from_slice(bytes).map_err(invalid_metadata)?;
+    if match fields.next_row_id {
+        Some(value) => value < 0,
+        None => metadata.extra.contains_key("next-row-id"),
+    } {
+        return Err(invalid_metadata(
+            "v3 next-row-id must be a nonnegative long",
+        ));
+    }
+
+    if fields.snapshots.len() != metadata.snapshots.len() {
+        return Err(invalid_metadata(
+            "v3 lineage and snapshot projection disagree",
+        ));
+    }
     let mut unassigned = Vec::new();
     let mut ids = HashSet::with_capacity(metadata.snapshots.len());
-    for snapshot in &metadata.snapshots {
+    for (snapshot, range) in metadata.snapshots.iter().zip(fields.snapshots) {
         if !ids.insert(snapshot.snapshot_id) {
             return Err(invalid_metadata("v3 metadata repeats a snapshot ID"));
         }
-        match row_range(snapshot) {
+        match (range.first_row_id, range.added_rows) {
             (None, None) => unassigned.push(snapshot),
             (Some(first), Some(added))
-                if !missing_counter
-                    && row_id(first)
-                        .zip(row_id(added))
-                        .and_then(|(first, added)| first.checked_add(added))
-                        .is_some_and(|end| end <= next) => {}
+                if first >= 0
+                    && added >= 0
+                    && first
+                        .checked_add(added)
+                        .zip(fields.next_row_id)
+                        .is_some_and(|(end, next)| end <= next) => {}
             _ => {
                 return Err(invalid_metadata(format!(
                     "v3 snapshot {} has an invalid row range",
@@ -144,75 +161,151 @@ fn validate_v3_lineage(
             }
         }
     }
-    Ok(unassigned)
+    Ok(V3Lineage {
+        counter: fields.next_row_id,
+        unassigned,
+    })
 }
 
-async fn published_v2_predecessor(
+async fn prove_v3_history(
     storage: &ScopedStorage,
     ctx: &IcebergRequestContext,
     pointer: &IcebergTablePointer,
     effective: &EffectivePointer,
-    path: &str,
-    metadata: &TableMetadata,
-) -> IcebergResult<Option<(TableMetadata, bool)>> {
+    head: &TableMetadata,
+    lineage: &V3Lineage<'_>,
+) -> IcebergResult<()> {
     // For a committed pending pointer, current still names the published base.
-    let previous = if effective.is_pending {
+    let anchor = if effective.is_pending {
         Some(pointer.current_metadata_location.as_str())
     } else {
         pointer.previous_metadata_location.as_deref()
     };
-    let (Some(previous), Some(log)) = (previous, metadata.metadata_log.last()) else {
-        return Ok(None);
+    let (Some(anchor), Some(last)) = (anchor, head.metadata_log.last()) else {
+        return Err(missing_v2_predecessor());
     };
-    if log.metadata_file != previous
-        || effective.last_sequence_number != metadata.last_sequence_number
-        || effective.snapshot_id != metadata.current_snapshot_id
+    if last.metadata_file != anchor
+        || effective.last_sequence_number != head.last_sequence_number
+        || effective.snapshot_id != head.current_snapshot_id
     {
-        return Ok(None);
+        return Err(missing_v2_predecessor());
     }
 
-    // The log must corroborate the pointer and cannot select a storage object.
-    let previous_path = resolve_metadata_path(previous, &ctx.tenant, &ctx.workspace)?;
-    let Some((directory, _)) = path.rsplit_once('/') else {
-        return Ok(None);
+    let Some((directory, head_name)) = effective.metadata_location.rsplit_once('/') else {
+        return Err(missing_v2_predecessor());
     };
-    if previous_path == path
-        || previous_path.rsplit_once('/').map(|(dir, _)| dir) != Some(directory)
+    let mut seen = HashSet::from([effective.metadata_location.as_str()]);
+    if head
+        .metadata_log
+        .iter()
+        .any(|entry| !seen.insert(&entry.metadata_file))
     {
-        return Ok(None);
+        return Err(invalid_metadata(
+            "v3 metadata history has a cycle or repeated location",
+        ));
     }
-    let bytes = match storage.get_raw(&previous_path).await {
-        Ok(bytes) => bytes,
-        Err(arco_core::error::Error::NotFound(_)) => return Ok(None),
-        Err(err) => {
-            return Err(IcebergError::Internal {
-                message: format!("Failed to read the published Iceberg predecessor: {err}"),
-            });
+
+    // Each hop is the next retained entry from the published head, corroborated
+    // by the preceding file. Imported log entries lose authority at registration.
+    let registered = format!("arco-registered-{}.metadata.json", pointer.table_uuid);
+    if head_name == registered {
+        return Err(missing_v2_predecessor());
+    }
+    let mut newer = None;
+    let mut child_counter = lineage.counter;
+    for (depth, entry) in head.metadata_log.iter().rev().enumerate() {
+        if depth == DEFAULT_PREVIOUS_VERSIONS_MAX {
+            return Err(invalid_metadata(
+                "v3 metadata history exceeds the read limit",
+            ));
         }
-    };
-    let (previous, used_defaults) = project_metadata(&bytes)?;
-    if previous.format_version != 2
-        || previous.table_uuid != metadata.table_uuid
-        || previous.location != metadata.location
-        || previous.last_updated_ms != log.timestamp_ms
-        || previous.extra.contains_key("next-row-id")
-    {
-        return Ok(None);
+        let child = newer.as_ref().unwrap_or(head);
+        if !child
+            .metadata_log
+            .last()
+            .is_some_and(|last| same_log_entry(last, entry))
+        {
+            return Err(invalid_metadata(
+                "v3 metadata history disagrees with the published log",
+            ));
+        }
+
+        let Some((parent, name)) = entry.metadata_file.rsplit_once('/') else {
+            return Err(missing_v2_predecessor());
+        };
+        if parent != directory || !name.ends_with(".metadata.json") {
+            return Err(invalid_metadata(
+                "v3 metadata predecessor is outside its published directory",
+            ));
+        }
+
+        let bytes = read_published_predecessor(storage, ctx, &entry.metadata_file).await?;
+        let (previous, used_defaults) = project_metadata(&bytes)?;
+        if previous.table_uuid != head.table_uuid
+            || previous.location != head.location
+            || previous.last_updated_ms != entry.timestamp_ms
+            || previous.last_sequence_number > child.last_sequence_number
+            || (depth == 0
+                && effective.is_pending
+                && !matches_published_base(pointer, &previous, name == registered))
+        {
+            return Err(missing_v2_predecessor());
+        }
+        verify_upgrade_snapshots(&lineage.unassigned, &previous.snapshots)?;
+
+        match previous.format_version {
+            2 if !previous.extra.contains_key("next-row-id") => {
+                if used_defaults {
+                    serde_json::from_slice::<IcebergMetadata>(&bytes).map_err(invalid_metadata)?;
+                }
+                if child_counter.is_none() {
+                    verify_legacy_upgrade(child, previous)?;
+                }
+                return Ok(());
+            }
+            3 if name != registered && child_counter.is_some() => {
+                let predecessor_lineage = validate_v3_lineage(&previous, &bytes)?;
+                if predecessor_lineage.counter > child_counter {
+                    return Err(invalid_metadata(
+                        "v3 metadata history has a decreasing row counter",
+                    ));
+                }
+                child_counter = predecessor_lineage.counter;
+                newer = Some(previous);
+            }
+            _ => return Err(missing_v2_predecessor()),
+        }
     }
-    if effective.is_pending && !matches_published_base(pointer, &previous, &previous_path) {
-        return Ok(None);
+    Err(missing_v2_predecessor())
+}
+
+async fn read_published_predecessor(
+    storage: &ScopedStorage,
+    ctx: &IcebergRequestContext,
+    location: &str,
+) -> IcebergResult<bytes::Bytes> {
+    let path = resolve_metadata_path(location, &ctx.tenant, &ctx.workspace)?;
+    match storage.get_raw(&path).await {
+        Ok(bytes) => Ok(bytes),
+        Err(arco_core::error::Error::NotFound(_)) => Err(missing_v2_predecessor()),
+        Err(err) => Err(IcebergError::Internal {
+            message: format!("Failed to read the published Iceberg predecessor: {err}"),
+        }),
     }
-    let strict = serde_json::from_slice::<IcebergMetadata>(&bytes);
-    if used_defaults && let Err(err) = &strict {
-        return Err(invalid_metadata(err));
-    }
-    Ok(Some((previous, strict.is_ok())))
+}
+
+fn missing_v2_predecessor() -> IcebergError {
+    invalid_metadata("v3 lineage requires a published v2 predecessor")
+}
+
+fn same_log_entry(left: &MetadataLogEntry, right: &MetadataLogEntry) -> bool {
+    left.metadata_file == right.metadata_file && left.timestamp_ms == right.timestamp_ms
 }
 
 fn matches_published_base(
     pointer: &IcebergTablePointer,
     previous: &TableMetadata,
-    previous_path: &str,
+    is_registered: bool,
 ) -> bool {
     // Finalizing a transaction does not refresh the pointer's refs. Its base
     // hints must still be empty for an initial, snapshot-free metadata file.
@@ -233,9 +326,7 @@ fn matches_published_base(
         && pointer.current_snapshot_id.is_none()
         && pointer.previous_metadata_location.is_none()
         && pointer.refs.is_empty()
-        && previous_path.rsplit_once('/').is_some_and(|(_, name)| {
-            name == format!("arco-registered-{}.metadata.json", pointer.table_uuid)
-        })
+        && is_registered
 }
 
 fn verify_upgrade_snapshots(current: &[&Snapshot], previous: &[Snapshot]) -> IcebergResult<()> {

@@ -29,49 +29,63 @@ an `idempotency-key-lifetime` of `PT1H` (one hour).
 
 ## Published metadata reads
 
-The REST load route checks the metadata UUID against the published pointer
-and the catalog table. Published v1 and v2 metadata that decodes with Arco's
-existing model retains its REST representation, including v1 refs and the
-`-1` empty-snapshot sentinel. For F7 ([#568](https://github.com/daxis-io/arco/pull/568)),
-the route also accepts upstream-readable files that omit empty `snapshots`,
-`snapshot-log`, `metadata-log`, or `properties`. An omitted v1
-`last-sequence-number` reads as zero in that projection. V2 and v3 still
-require a sequence number.
+The REST load route binds metadata to the catalog table and published pointer.
+It serves v1 and v2 metadata through Arco's existing wire model, with the
+recorded schema list, snapshot summary, v1 refs, and empty-snapshot sentinel.
+An absent schema or operation can be carried through as recorded. Recovering
+either would require independent evidence, and this reader supplies neither.
+Strict upstream parsing and writer-switch eligibility are separate from this
+REST contract.
 
-V3 loads check snapshot row ranges and use the pinned iceberg-rust decoder
-for upstream-readable shapes.
-A snapshot with no range needs an identical pre-upgrade snapshot in the
-immediate published v2 predecessor. Both the pointer and the latest
-metadata-log entry must name that predecessor in the same scoped directory.
-For a committed pending transaction the pointer's still-current object is
-the predecessor. The route checks predecessor identity and timestamp and
-requires both numeric range fields for snapshots that carry lineage. A
-legacy upgrade with no counter also needs the exact historical upgrade-only
-transition from the v2 metadata, with empty F7 fields compared after
-projection. An exact historical upgrade may carry fields from an Arco-readable v2 file
-that the upstream decoder rejects. This case uses the same Arco v2
-representation, including any missing schema or operation. The response
-uses the spec's initial counter of zero.
-[Iceberg row lineage for upgraded tables](https://iceberg.apache.org/spec/#row-lineage-for-upgraded-tables)
+For F7 ([#568](https://github.com/daxis-io/arco/pull/568)), files newly readable
+through the response projection must pass the upstream decoder. The projection
+can fill omitted empty `snapshots`, `snapshot-log`, `metadata-log`, and
+`properties`, plus an omitted v1 `last-sequence-number`. V2 and v3 require
+a sequence number.
 
-| Frozen input | Pre-F7 REST load | Strict upstream parse of original bytes | Current REST load |
-| --- | --- | --- | --- |
-| `commit-upgrade-to-v3` | Served with the counter absent | Refused, missing `next-row-id` | Serves with `next-row-id: 0` when the published v2 predecessor proves the upgrade |
-| `register-v3` | Served with the counter and row range absent | Refused, missing `next-row-id` | Refused. Registration lost the counter, row range and field defaults |
-| `register-schemaless` (v2) | Served with no schemas | Refused, current schema ID has no match | Serves the recorded empty schema list |
-| `commit-empty-summary` (v2) | Served with an empty snapshot summary | Refused, snapshot 5 has no operation | Serves the recorded empty summary |
-| `create-unpartitioned` (v2) | Served with empty spec and sort-order lists | Accepted | Serves the original payload |
-| Other 16 frozen inputs (v1/v2) | Served | Accepted | Serve the original payload |
+For v3, an existing counter must be a nonnegative long. A snapshot with a row
+range must carry both numeric bounds, and the end of the range must fit under
+the counter. A counter-present v3 document that already decodes with Arco's
+wire model can still be served if the upstream library refuses its schema or
+summary and the lineage checks pass. The response carries the recorded
+fields. [Iceberg row lineage for upgraded tables](https://iceberg.apache.org/spec/#row-lineage-for-upgraded-tables)
 
-Absent predecessor evidence fails the load when it is needed to prove a
-v3 range or counter. A transient predecessor read failure propagates as a
-storage error on the load. This proof uses one published predecessor, so a
-v3 file whose only v2 evidence is farther back in the history, or carried
-only in an import's metadata log, cannot establish lineage here.
+A retained snapshot with no range must match a snapshot in published v2
+metadata. Starting from the pointer's previous location, or its still-current
+location for a committed pending update, the reader follows the current
+metadata log backwards. At each hop, the newer file's last log entry must
+match the next entry from the head's log. The referenced object must be in
+the same published metadata directory and match the table UUID, table
+location, and log timestamp. Every retained snapshot used in the proof must
+match at every hop. The walk stops at v2, a v3 registration boundary, or 100
+predecessor reads. A registered v2 object can establish a pre-upgrade
+snapshot. A v3 import's log cannot establish publication history before
+registration. Cycles, repeated locations, inconsistent history, and missing
+evidence fail the load. Storage errors propagate separately from missing
+evidence.
 
-The schemaless and empty-operation v2 shapes remain incompatible with a
-writer that requires the strict upstream model. That writer migration and
-rollback qualification are separate from the REST compatibility checks.
+A missing v3 counter can be recovered only for the exact historical
+upgrade-only transition from the immediate v2 predecessor. The response
+then uses the spec's initial counter of zero, with empty F7 fields compared
+after projection.
+
+| Input | Pre-F7 REST load | Current REST load |
+| --- | --- | --- |
+| Frozen `commit-upgrade-to-v3` | Served with the counter absent | Serves `next-row-id: 0` when the published v2 predecessor proves the historical upgrade |
+| Frozen `register-v3` | Served with the counter and row range absent | Refused because registration lost the original counter, row range, and field defaults |
+| Frozen `register-schemaless` (v2) | Served with no schemas | Serves the recorded empty schema list |
+| Frozen `commit-empty-summary` (v2) | Served with an empty snapshot summary | Serves the recorded empty summary |
+| Frozen `create-unpartitioned` and the other 16 frozen v1/v2 files | Served | Serve their original payloads |
+| Counter-present v3 with proven lineage and an absent matching schema or operation | Served | Serves the recorded payload when it already decodes with Arco's wire model |
+| V2 → v3 upgrade → later v3 commit retaining a v2 snapshot | Served | Serves the retained snapshot when the linked v2 evidence survives |
+| V3 with partial or invalid range, or with unknown lineage | Could serve the JSON | Refused because a valid lineage representation cannot be established |
+
+Retention can prune the v2 file or its log entry while retaining a snapshot.
+In that case the REST reader cannot prove when the snapshot was written,
+even if its v3 metadata has an explicit counter. Extending support to pruned
+or imported history would require a trusted lineage record at upgrade or
+registration. The strict writer also needs separate qualification for
+schemaless and empty-operation metadata.
 
 ## Compatibility Matrix
 

@@ -5,8 +5,8 @@ use arco_core::storage::ObjectMeta;
 use chrono::{DateTime, Utc};
 
 use super::{
-    ControlMvpPaths, Cut, HEAD, Head, Result, ScopedStorage, Value, id, json, open_cut,
-    parent_pointer, revision, sequence,
+    ControlMvpPaths, Cut, HEAD, Head, Result, ScopedStorage, Value, field, id, json, object,
+    open_cut, parent_pointer, revision, sequence,
 };
 
 pub(super) const VERSION: u32 = 9002;
@@ -120,6 +120,14 @@ async fn live_paths(
         for path in prior.memory.list(&base).await? {
             live.insert(path.to_string());
         }
+    } else {
+        // The selected manifest still links to these bytes after the token expires.
+        let path = paths.manifest_object(id(&parent, "manifest_id")?);
+        let digest = field(&parent, "manifest_checksum_sha256")?;
+        let bytes = object(store, &mut BTreeMap::new(), &path, digest, false).await?;
+        let envelope: Value = serde_json::from_slice(&bytes)?;
+        check_manifest(&envelope["payload"])?;
+        live.insert(path);
     }
     Ok(live)
 }
@@ -141,8 +149,8 @@ pub(super) async fn collect(
     let paths = ControlMvpPaths::new("catalog");
     let base = format!("{}/", paths.base_prefix());
     let live = live_paths(store, workspace, pointer, cut, keep_parent).await?;
-    // No continuation is allowed in this three-revision fixture. Validate the full
-    // plan, including every candidate's identity and age, before the first DELETE.
+    // Even an exactly full page has a cursor. Refuse it rather than sweep a partial
+    // inventory. Validate the full plan before the first DELETE.
     let mut required = live.clone();
     required.retain(|p| !cut.spill.contains_key(p));
     let page = store.list_page_meta(&base, None, 64).await?;

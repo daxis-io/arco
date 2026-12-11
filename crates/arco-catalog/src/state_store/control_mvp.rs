@@ -632,6 +632,18 @@ impl ControlMvpStateStore {
         Self::new_root(RootStorage::Identity(storage), scope)
     }
 
+    pub(super) async fn migration_principal_head(&self) -> Result<Option<(StateToken, String)>> {
+        let Some((pointer, version, _)) = self.load_pinned_pointer().await? else {
+            return Ok(None);
+        };
+        self.load_manifest_for_pointer(&pointer).await?;
+        Ok(Some((
+            self.token(pointer.manifest_id, pointer.logical_sequence)
+                .with_manifest_witness(pointer.manifest_checksum_sha256),
+            version,
+        )))
+    }
+
     /// Select a named identity revision only from checksum-linked current ancestry.
     pub(super) async fn named_principal_token(
         &self,
@@ -7019,6 +7031,12 @@ impl ArcoStateReader for ControlMvpStateStore {
     }
 }
 
+pub(crate) struct MigrationRevisions {
+    pub(crate) revisions: Vec<(StateToken, i64)>,
+    pub(crate) genesis: bool,
+    pub(crate) boundary: Option<&'static str>,
+}
+
 impl ControlMvpStateStore {
     /// Select currently visible, authenticated revisions newest first. A restore
     /// can switch branches, so its source is not a timeline before that restore.
@@ -7026,13 +7044,18 @@ impl ControlMvpStateStore {
         &self,
         oldest_needed: Option<i64>,
         max_revisions: usize,
-    ) -> Result<(Vec<(StateToken, i64)>, bool)> {
+    ) -> Result<MigrationRevisions> {
         let Some((pointer, _, _)) = self.load_pinned_pointer().await? else {
-            return Ok((Vec::new(), true));
+            return Ok(MigrationRevisions {
+                revisions: Vec::new(),
+                genesis: false,
+                boundary: Some("catalog_authority_pointer_missing"),
+            });
         };
         let current = self.load_manifest_for_pointer(&pointer).await?;
         let mut revisions = Vec::new();
         let mut genesis = false;
+        let mut boundary = None;
         let mut consider = |manifest: &ControlMvpManifest, digest: &str| {
             let sequence = manifest.logical_sequence;
             let stamp = manifest.committed_at_ms;
@@ -7040,6 +7063,9 @@ impl ControlMvpStateStore {
                 .manifest_id
                 .starts_with(&restore_manifest_id_prefix(sequence));
             genesis = manifest.base_manifest_id.is_none() && sequence == 1 && !restore;
+            if restore && oldest_needed.is_some_and(|lower| stamp >= lower) {
+                boundary = Some("control_catalog_restore_boundary");
+            }
             revisions.push((
                 self.token(manifest.manifest_id.clone(), sequence)
                     .with_manifest_witness(digest.to_string()),
@@ -7059,16 +7085,25 @@ impl ControlMvpStateStore {
                     64 * 1024 * 1024,
                 )
                 .await;
-            if let Err(error) = result {
-                if revisions.is_empty() {
-                    return Err(error);
+            match result {
+                Err(error) => {
+                    if revisions.is_empty() {
+                        return Err(error);
+                    }
+                    // A retained ancestor can have expired. A prefix that already
+                    // authenticated still proves intervals fully within that prefix.
+                    genesis = false;
+                    boundary = Some("retained_control_history_incomplete");
                 }
-                // A retained ancestor can have expired. A prefix that already
-                // authenticated still proves intervals fully within that prefix.
-                genesis = false;
+                Ok(None) => boundary = Some("retained_control_history_incomplete"),
+                Ok(Some(())) => {}
             }
         }
-        Ok((revisions, genesis))
+        Ok(MigrationRevisions {
+            revisions,
+            genesis,
+            boundary,
+        })
     }
 
     /// Selects the authenticated current revision once for a compound read.
@@ -12022,6 +12057,126 @@ mod tests {
             roots.push(root.to_string());
         }
         assert_ne!(roots[0], roots[1]);
+    }
+
+    #[tokio::test]
+    async fn migration_control_walk_refuses_a_backdated_authenticated_successor() {
+        let storage =
+            ScopedStorage::new(Arc::new(MemoryBackend::new()), "tenant", "workspace").unwrap();
+        let store = ControlMvpStateStore::new(
+            storage.clone(),
+            StateScope::new("tenant", "workspace", "catalog"),
+        )
+        .unwrap();
+        store
+            .begin_control_txn(TxnOptions::default())
+            .await
+            .unwrap()
+            .commit()
+            .await
+            .unwrap();
+        let parent = store
+            .load_manifest_for_pointer(&store.load_pointer().await.unwrap())
+            .await
+            .unwrap();
+        let mut txn = store
+            .begin_control_txn(TxnOptions::default())
+            .await
+            .unwrap();
+        txn.put(b"new", Bytes::from_static(b"value")).await.unwrap();
+        txn.commit().await.unwrap();
+
+        let mut pointer = store.load_pointer().await.unwrap();
+        let mut manifest = store.load_manifest_for_pointer(&pointer).await.unwrap();
+        manifest.committed_at_ms = parent.committed_at_ms - 1;
+        let bytes = encode_envelope("control-mvp-manifest", &manifest).unwrap();
+        pointer.manifest_checksum_sha256 = sha256_hex(&bytes);
+        storage
+            .put_raw(
+                &store.paths.manifest_object(&manifest.manifest_id),
+                bytes,
+                WritePrecondition::None,
+            )
+            .await
+            .unwrap();
+        storage
+            .put_raw(
+                &store.paths.current_pointer(),
+                encode_json(&pointer, "pointer").unwrap(),
+                WritePrecondition::None,
+            )
+            .await
+            .unwrap();
+
+        let selected = store.migration_revisions(Some(0), 8).await.unwrap();
+        assert_eq!(selected.revisions.len(), 1);
+        assert!(!selected.genesis);
+        assert_eq!(
+            selected.boundary,
+            Some("retained_control_history_incomplete")
+        );
+    }
+
+    #[tokio::test]
+    async fn migration_control_walk_does_not_cross_a_restore() {
+        let storage =
+            ScopedStorage::new(Arc::new(MemoryBackend::new()), "tenant", "workspace").unwrap();
+        let store =
+            ControlMvpStateStore::new(storage, StateScope::new("tenant", "workspace", "catalog"))
+                .unwrap();
+        store
+            .begin_control_txn(TxnOptions::default())
+            .await
+            .unwrap()
+            .commit()
+            .await
+            .unwrap();
+        let checkpoint = store
+            .checkpoint(CheckpointOptions::default().with_min_retention_seconds(60 * 24 * 60 * 60))
+            .await
+            .unwrap();
+        let source = store
+            .persist_checkpoint_reference(&checkpoint, Utc::now() + ChronoDuration::days(60))
+            .await
+            .unwrap();
+        let mut txn = store
+            .begin_control_txn(TxnOptions::default())
+            .await
+            .unwrap();
+        txn.put(b"later", Bytes::from_static(b"value"))
+            .await
+            .unwrap();
+        txn.commit().await.unwrap();
+
+        let participant = ControlMvpRestoreParticipant::new(store.clone());
+        let identity =
+            RestoreAttemptIdentity::new("rst_00000000000000000000000001", 1, "catalog").unwrap();
+        let restore = participant
+            .plan_restore(&source, &identity, Utc::now())
+            .await
+            .unwrap();
+        assert!(matches!(
+            participant
+                .apply_restore(&restore, Utc::now())
+                .await
+                .unwrap(),
+            RestoreParticipantInspection::Visible { .. }
+        ));
+
+        let selected = store.migration_revisions(Some(0), 8).await.unwrap();
+        let [(token, stamp)] = selected.revisions.as_slice() else {
+            panic!("the walk must stop at the restored revision");
+        };
+        assert!(
+            token
+                .authority_manifest_id()
+                .starts_with(&restore_manifest_id_prefix(token.logical_sequence()))
+        );
+        assert!(!selected.genesis);
+        assert_eq!(selected.boundary, Some("control_catalog_restore_boundary"));
+        let after = store.migration_revisions(Some(stamp + 1), 8).await.unwrap();
+        assert_eq!(after.revisions.len(), 1);
+        assert_eq!(after.boundary, None);
     }
 
     #[tokio::test]

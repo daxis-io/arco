@@ -106,8 +106,14 @@ pub async fn run(args: impl Iterator<Item = String>) -> Result<ExitCode> {
         ScopedStorage::new(backend, &args.tenant, &args.workspace)?
     };
     let report = plan(storage, options).await?;
-    let mut output = io::stdout().lock();
-    serde_json::to_writer_pretty(&mut output, &report)?;
+    write_report(&report, io::stdout().lock())
+}
+
+fn write_report(
+    report: &arco_catalog::authz::migration::MigrationPlan,
+    mut output: impl Write,
+) -> Result<ExitCode> {
+    serde_json::to_writer_pretty(&mut output, report)?;
     writeln!(output)?;
     Ok(if report.has_blockers() {
         ExitCode::from(2)
@@ -159,6 +165,50 @@ mod tests {
         ] {
             assert!(parse(invalid).is_err(), "{invalid}");
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn plan_output_distinguishes_missing_authority_from_authenticated_genesis() -> Result<()>
+    {
+        use std::sync::Arc;
+
+        use arco_catalog::manifest::{CatalogDomainManifest, DomainManifestPointer};
+        use arco_core::storage::{MemoryBackend, WritePrecondition};
+        use arco_core::{CatalogDomain, CatalogPaths};
+
+        let storage = ScopedStorage::new(Arc::new(MemoryBackend::new()), "acme", "ws")?;
+        let opts = || PlanOptions {
+            authority: CatalogAuthorityKind::Legacy,
+            clock_skew_ms: None,
+            approvals: None,
+            identity_binding: None,
+        };
+        let mut output = Vec::new();
+        let missing = write_report(&plan(storage.clone(), opts()).await?, &mut output)?;
+        let report: serde_json::Value = serde_json::from_slice(&output)?;
+        assert_eq!(report["plan"]["impact"]["status"], "incomplete");
+        assert_eq!(missing, ExitCode::from(2));
+        let pointer = DomainManifestPointer::new(CatalogDomain::Catalog);
+        for (path, payload) in [
+            (
+                pointer.manifest_path.clone(),
+                serde_json::to_vec(&CatalogDomainManifest::new())?,
+            ),
+            (
+                CatalogPaths::domain_manifest_pointer(CatalogDomain::Catalog),
+                serde_json::to_vec(&pointer)?,
+            ),
+        ] {
+            storage
+                .put_raw(&path, payload.into(), WritePrecondition::DoesNotExist)
+                .await?;
+        }
+        output.clear();
+        let complete = write_report(&plan(storage, opts()).await?, &mut output)?;
+        let report: serde_json::Value = serde_json::from_slice(&output)?;
+        assert_eq!(report["plan"]["impact"]["status"], "complete");
+        assert_eq!(complete, ExitCode::SUCCESS);
         Ok(())
     }
 

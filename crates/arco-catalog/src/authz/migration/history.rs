@@ -1,7 +1,7 @@
 //! Catalog authority inputs. The legacy projection is authoritative only for
 //! a legacy scope. A control/v1 scope is read from authenticated revisions.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use arco_core::{CatalogDomain, CatalogPaths, ScopedStorage};
 use bytes::Bytes;
@@ -11,8 +11,8 @@ use super::{CatalogAuthorityKind, Object, ObjectRef, Type, invalid};
 use crate::catalog_authority::migration_catalog_rows;
 use crate::error::Result;
 use crate::manifest::{
-    CatalogDomainManifest, DomainManifestPointer, INITIAL_MANIFEST_ID, compute_manifest_hash,
-    parse_manifest_id,
+    CatalogDomainManifest, DomainManifestPointer, INITIAL_MANIFEST_ID, SnapshotInfo,
+    compute_manifest_hash, parse_manifest_id,
 };
 use crate::metastore::events::deterministic_hash;
 use crate::parquet_util::{read_catalogs, read_namespaces, read_tables};
@@ -35,6 +35,7 @@ pub(super) struct History {
     pub(super) head: Option<Revision>,
     revisions: Vec<(Revision, Objects)>,
     genesis: bool,
+    pub(super) boundary: Option<&'static str>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -68,14 +69,14 @@ pub(super) async fn read(
 async fn control(storage: &ScopedStorage, oldest_needed: Option<i64>) -> Result<History> {
     let scope = StateScope::from_authority_scope(storage.scope(), "catalog")?;
     let store = ControlMvpStateStore::new(storage.clone(), scope)?;
-    let (tokens, mut genesis) = store
+    let mut selected = store
         .migration_revisions(oldest_needed, MAX_REVISIONS)
         .await?;
-    if tokens.is_empty() {
-        return Ok(empty());
+    if selected.revisions.is_empty() {
+        return Ok(missing_head());
     }
     let mut revisions = Vec::new();
-    for (token, at_ms) in tokens {
+    for (token, at_ms) in selected.revisions {
         let revision = Revision {
             id: token.authority_manifest_id().into(),
             sha256: format!("sha256:{}", token.manifest_witness()?),
@@ -89,7 +90,8 @@ async fn control(storage: &ScopedStorage, oldest_needed: Option<i64>) -> Result<
             Ok(objects) => revisions.push((revision, objects)),
             Err(error) if revisions.is_empty() => return Err(error),
             Err(_) => {
-                genesis = false;
+                selected.genesis = false;
+                selected.boundary = Some("retained_catalog_rows_unavailable");
                 break;
             }
         }
@@ -103,30 +105,25 @@ async fn control(storage: &ScopedStorage, oldest_needed: Option<i64>) -> Result<
         current: current.clone(),
         head: Some(head.clone()),
         revisions,
-        genesis,
+        genesis: selected.genesis,
+        boundary: selected.boundary,
     })
 }
 
-fn empty() -> History {
+fn missing_head() -> History {
     History {
         current: Objects::new(),
         head: None,
         revisions: Vec::new(),
-        genesis: true,
+        genesis: false,
+        boundary: Some("catalog_authority_pointer_missing"),
     }
 }
 
 async fn legacy(storage: &ScopedStorage, oldest_needed: Option<i64>) -> Result<History> {
     let path = pointer_path(CatalogAuthorityKind::Legacy);
     let Some(pointer) = read_optional(storage, &path).await? else {
-        if storage
-            .head_raw(CatalogPaths::ROOT_MANIFEST)
-            .await?
-            .is_some()
-        {
-            return Err(invalid("legacy root exists without a catalog pointer"));
-        }
-        return Ok(empty());
+        return Ok(missing_head());
     };
     let pointer: DomainManifestPointer = decode(&pointer)?;
     let (head, mut selected) =
@@ -134,26 +131,28 @@ async fn legacy(storage: &ScopedStorage, oldest_needed: Option<i64>) -> Result<H
     if pointer.epoch != selected.epoch {
         return Err(invalid("legacy pointer and manifest epochs disagree"));
     }
-    let (current, authenticated) = legacy_objects(storage, &selected).await?;
+    if selected.snapshot_version == 0 && pointer.parent_pointer_hash.is_some() {
+        return Err(invalid("legacy genesis pointer claims a predecessor"));
+    }
+    let current = legacy_objects(storage, &selected).await?;
     let mut history = History {
         current,
         head: Some(head.clone()),
         revisions: Vec::new(),
         genesis: false,
+        boundary: None,
     };
-    if !authenticated || oldest_needed.is_none() {
+    if oldest_needed.is_none() {
         return Ok(history);
     }
     let mut at_ms = head.at_ms;
     history.revisions.push((head, history.current.clone()));
     while oldest_needed.is_some_and(|lower| at_ms >= lower) {
-        if selected.manifest_id == INITIAL_MANIFEST_ID
-            && selected.snapshot_version == 0
-            && selected.previous_manifest_path.is_none()
-        {
+        if selected.snapshot_version == 0 {
             history.genesis = true;
             break;
         }
+        history.boundary = Some("retained_legacy_history_incomplete");
         let (Some(path), Some(expected)) =
             (&selected.previous_manifest_path, &selected.parent_hash)
         else {
@@ -179,12 +178,13 @@ async fn legacy(storage: &ScopedStorage, oldest_needed: Option<i64>) -> Result<H
         {
             break;
         }
-        let Ok((objects, true)) = legacy_objects(storage, &parent).await else {
+        let Ok(objects) = legacy_objects(storage, &parent).await else {
             break;
         };
         at_ms = revision.at_ms;
         history.revisions.push((revision, objects));
         selected = parent;
+        history.boundary = None;
     }
     Ok(history)
 }
@@ -215,54 +215,117 @@ async fn legacy_manifest(
 async fn legacy_objects(
     storage: &ScopedStorage,
     manifest: &CatalogDomainManifest,
-) -> Result<(Objects, bool)> {
-    if manifest.snapshot_version == 0 {
-        return Ok((Objects::new(), manifest.manifest_id == INITIAL_MANIFEST_ID));
-    }
+) -> Result<Objects> {
+    let canonical = CatalogPaths::snapshot_dir(CatalogDomain::Catalog, manifest.snapshot_version);
     let dir = manifest.snapshot_path.trim_end_matches('/');
-    if !dir.starts_with("state/catalog/") {
+    if manifest.snapshot_version == 0 {
+        if manifest.manifest_id != INITIAL_MANIFEST_ID
+            || manifest.epoch != 0
+            || manifest.snapshot_path != canonical
+            || manifest.snapshot.is_some()
+            || manifest.previous_manifest_path.is_some()
+            || manifest.parent_hash.is_some()
+            || manifest.watermark_event_id.is_some()
+            || manifest.last_commit_id.is_some()
+            || manifest.commit_ulid.is_some()
+            || manifest.fencing_token.is_some()
+            || manifest.writer_session_id.is_some()
+        {
+            return Err(invalid(
+                "legacy catalog zero state is not the initial manifest",
+            ));
+        }
+        return Ok(Objects::new());
+    }
+    let attempt = dir.strip_prefix(&format!("{canonical}attempts/"));
+    if dir != canonical.trim_end_matches('/')
+        && !attempt.is_some_and(|id| !id.is_empty() && !id.contains('/'))
+    {
         return Err(invalid(
-            "legacy snapshot is outside the catalog state prefix",
+            "legacy snapshot path is not a catalog version or attempt directory",
+        ));
+    }
+    // SnapshotInfo is optional for normal backward-readable catalog readers.
+    // Authorization planning must not inventory bytes the manifest cannot authenticate.
+    let info = manifest
+        .snapshot
+        .as_ref()
+        .ok_or_else(|| invalid("legacy catalog snapshot has no checksum manifest"))?;
+    let mut paths = BTreeSet::new();
+    let mut totals = Some((0_u64, 0_u64));
+    for file in &info.files {
+        if !paths.insert(file.path.as_str())
+            || file.checksum_sha256.len() != 64
+            || !file
+                .checksum_sha256
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        {
+            return Err(invalid(
+                "legacy snapshot has a duplicate file or missing checksum",
+            ));
+        }
+        totals = totals.and_then(|(rows, bytes)| {
+            Some((
+                rows.checked_add(file.row_count)?,
+                bytes.checked_add(file.byte_size)?,
+            ))
+        });
+    }
+    if info.path.trim_end_matches('/') != dir
+        || info.version != manifest.snapshot_version
+        || totals != Some((info.total_rows, info.total_bytes))
+    {
+        return Err(invalid(
+            "legacy snapshot metadata disagrees with its manifest",
         ));
     }
     let (catalogs, namespaces, tables) = tokio::try_join!(
-        legacy_file(storage, manifest, dir, "catalogs.parquet"),
-        legacy_file(storage, manifest, dir, "namespaces.parquet"),
-        legacy_file(storage, manifest, dir, "tables.parquet"),
+        legacy_file(storage, info, dir, "catalogs.parquet"),
+        legacy_file(storage, info, dir, "namespaces.parquet"),
+        legacy_file(storage, info, dir, "tables.parquet"),
     )?;
     let state = CatalogState {
-        catalogs: read_catalogs(&catalogs)?,
-        namespaces: read_namespaces(&namespaces)?,
-        tables: read_tables(&tables)?,
+        catalogs: checked_rows(catalogs, read_catalogs)?,
+        namespaces: checked_rows(namespaces, read_namespaces)?,
+        tables: checked_rows(tables, read_tables)?,
         ..CatalogState::empty()
     };
-    Ok((objects(state)?, manifest.snapshot.is_some()))
+    objects(state)
 }
 
 async fn legacy_file(
     storage: &ScopedStorage,
-    manifest: &CatalogDomainManifest,
+    info: &SnapshotInfo,
     dir: &str,
     name: &str,
-) -> Result<Bytes> {
+) -> Result<(Bytes, u64)> {
+    let file = info
+        .files
+        .iter()
+        .find(|file| file.path == name)
+        .ok_or_else(|| {
+            invalid(format!(
+                "legacy snapshot lacks an identity-file witness: {name}"
+            ))
+        })?;
     let bytes = storage.get_raw(&format!("{dir}/{name}")).await?;
-    if let Some(info) = &manifest.snapshot {
-        let mut files = info.files.iter().filter(|file| file.path == name);
-        let witness = files.next();
-        if info.path.trim_end_matches('/') != dir
-            || info.version != manifest.snapshot_version
-            || files.next().is_some()
-            || !witness.is_some_and(|file| {
-                file.byte_size == bytes.len() as u64
-                    && compute_manifest_hash(&bytes) == format!("sha256:{}", file.checksum_sha256)
-            })
-        {
-            return Err(invalid(format!(
-                "legacy snapshot checksum or reference mismatch: {name}"
-            )));
-        }
+    if file.byte_size != bytes.len() as u64
+        || compute_manifest_hash(&bytes) != format!("sha256:{}", file.checksum_sha256)
+    {
+        return Err(invalid(format!(
+            "legacy snapshot checksum or size mismatch: {name}"
+        )));
     }
-    Ok(bytes)
+    Ok((bytes, file.row_count))
+}
+
+fn checked_rows<T>(file: (Bytes, u64), read: fn(&Bytes) -> Result<Vec<T>>) -> Result<Vec<T>> {
+    let rows = read(&file.0)?;
+    if rows.len() as u64 != file.1 {
+        return Err(invalid("legacy snapshot identity row count mismatch"));
+    }
+    Ok(rows)
 }
 
 fn objects(state: CatalogState) -> Result<Objects> {
@@ -353,8 +416,11 @@ impl History {
         }
     }
 
-    pub(super) fn digest(&self) -> Result<String> {
-        deterministic_hash(&self.current.iter().collect::<Vec<_>>())
+    pub(super) fn digest(&self) -> Result<Option<String>> {
+        self.head
+            .as_ref()
+            .map(|_| deterministic_hash(&self.current.iter().collect::<Vec<_>>()))
+            .transpose()
     }
 }
 

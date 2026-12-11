@@ -1,6 +1,7 @@
 //! Offline, read-only ADR-045 migration planning. This module owns no writer,
 //! grant-service permit, checkpoint, or cutover operation.
 
+mod canonical;
 mod history;
 mod impact;
 #[cfg(test)]
@@ -28,7 +29,7 @@ use crate::metastore::ledger::protocol::LEDGER_PROTOCOL_ACTIVATION_PATH;
 use crate::metastore::ledger::{MetastoreLedger, MetastoreLedgerWatermark};
 use crate::metastore::replay::{MetastoreState, replay_events};
 use crate::state_store::StateToken;
-use crate::state_store::principal_authority::PrincipalIdentityStore;
+use crate::state_store::principal_authority::{IdentityState, PrincipalIdentityStore};
 
 use history::{Failure, History, Objects, Revision, matching_names};
 
@@ -74,10 +75,11 @@ pub struct MigrationPlan {
 }
 
 impl MigrationPlan {
-    /// Whether the plan contains unresolved items. A false result is not readiness.
+    /// Whether there are unresolved items or the modeled comparison is incomplete.
+    /// A false result is not readiness.
     #[must_use]
     pub fn has_blockers(&self) -> bool {
-        !self.plan.blockers.is_empty()
+        !self.plan.blockers.is_empty() || !self.plan.impact.complete()
     }
 }
 
@@ -89,13 +91,14 @@ struct Plan {
     clock_skew_ms: Option<i64>,
     identity_binding: Option<IdentityBinding>,
     pre_state: PreState,
+    direct_immutable_id_grants: Vec<DirectGrant>,
     history_derived_mappings: Vec<Mapping>,
     operator_approved_mappings: Vec<Mapping>,
     inert_grants: BTreeSet<Finding>,
     group_grants: BTreeSet<Finding>,
     blockers: BTreeSet<Finding>,
     unresolved_grants: Vec<GrantPreState>,
-    impact: Option<impact::Report>,
+    impact: impact::Report,
 }
 
 #[derive(Debug, Serialize)]
@@ -105,7 +108,8 @@ struct PreState {
     metastore_replay_sha256: String,
     metastore_history_complete: bool,
     catalog_head: Option<Revision>,
-    catalog_objects_sha256: String,
+    catalog_objects_sha256: Option<String>,
+    catalog_history_boundary: Option<&'static str>,
     tenant_identity_head: Option<IdentityHead>,
     protocol_activation_id: Option<String>,
     format_marker_id: Option<String>,
@@ -117,6 +121,7 @@ struct IdentityHead {
     manifest_id: String,
     sequence: u64,
     manifest_sha256: String,
+    pointer_version: String,
 }
 
 #[derive(Debug, Serialize)]
@@ -128,10 +133,15 @@ struct GrantPreState {
     admission_event_sha256: Option<String>,
     admission_event_last_modified_ms: Option<i64>,
     admission_intent_sha256: Option<String>,
+    identity_admission_manifest_sha256: Option<String>,
 }
 
 impl GrantPreState {
-    fn new(row: &GrantRecord, admission: Option<Admission<'_>>) -> Result<Self> {
+    fn new(
+        row: &GrantRecord,
+        admission: Option<Admission<'_>>,
+        identity_digest: Option<String>,
+    ) -> Result<Self> {
         Ok(Self {
             legacy_grant: row.clone(),
             legacy_row_sha256: deterministic_hash(row)?,
@@ -142,11 +152,37 @@ impl GrantPreState {
                 .and_then(|(_, witness)| witness.last_modified_ms),
             admission_intent_sha256: admission
                 .and_then(|(_, witness)| witness.intent_sha256.clone()),
+            identity_admission_manifest_sha256: identity_digest,
         })
     }
 }
 
 type Admission<'a> = (&'a MetastoreEvent, &'a MigrationEventWitness);
+
+#[derive(Debug, Serialize)]
+struct DirectGrant {
+    #[serde(flatten)]
+    pre_state: GrantPreState,
+    target: ObjectRef,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(tag = "kind", content = "target", rename_all = "snake_case")]
+enum LegacyTarget {
+    ImmutableId(ObjectRef),
+    CurrentNameModel(ObjectRef),
+    Missing,
+    Ambiguous,
+}
+
+impl LegacyTarget {
+    fn target(&self) -> Option<&ObjectRef> {
+        match self {
+            Self::ImmutableId(target) | Self::CurrentNameModel(target) => Some(target),
+            Self::Missing | Self::Ambiguous => None,
+        }
+    }
+}
 
 #[derive(Debug, Serialize)]
 struct Mapping {
@@ -273,22 +309,24 @@ pub async fn plan(storage: ScopedStorage, mut options: PlanOptions) -> Result<Mi
         state,
         pre_state,
         history,
+        identity_evidence,
     } = read_cut(&storage, &options, &approvals).await?;
     let admission = admissions(&retained.events, &retained.witnesses);
     let mut body = Plan {
-        version: 1,
+        version: 2,
         scope,
         authority,
         clock_skew_ms: options.clock_skew_ms,
         identity_binding: options.identity_binding,
         pre_state,
+        direct_immutable_id_grants: Vec::new(),
         history_derived_mappings: Vec::new(),
         operator_approved_mappings: Vec::new(),
         inert_grants: BTreeSet::new(),
         group_grants: BTreeSet::new(),
         blockers: BTreeSet::new(),
         unresolved_grants: Vec::new(),
-        impact: None,
+        impact: impact::Report::default(),
     };
     if !retained.complete {
         body.blockers
@@ -303,18 +341,45 @@ pub async fn plan(storage: ScopedStorage, mut options: PlanOptions) -> Result<Mi
         body.blockers
             .insert(Finding::new("tenant_identity_head_missing"));
     }
+    if let Some(reason) = history.boundary {
+        body.blockers.insert(Finding::new(reason));
+    }
     let objects = all_objects(&history.current, metastore_id, &state);
     body.inventory(&state, &objects);
     let mut baseline = BTreeMap::new();
     let mut release2 = BTreeMap::new();
     for row in state.grants.values() {
         let approval = approvals.remove(&row.grant_id);
-        if body.grant_identity_in_scope(row, metastores_use_tenant_identity)
-            && let Some(target) = current_target(row, &objects)
-        {
+        let identity_digest = match identity_evidence.get(&row.grant_id) {
+            Some(Err(reason)) => {
+                body.blockers.insert(Finding::grant(reason, row));
+                if approval.is_some() {
+                    return Err(invalid(format!(
+                        "approval cannot substitute for grant identity evidence: {}",
+                        row.grant_id
+                    )));
+                }
+                continue;
+            }
+            Some(Ok(digest)) => Some(digest.clone()),
+            None => None,
+        };
+        if row.lifecycle_state == LifecycleState::Active && history.head.is_some() {
+            let target = legacy_baseline_target(row, &objects);
+            let issue = match &target {
+                LegacyTarget::Missing => Some("legacy_baseline_target_missing"),
+                LegacyTarget::Ambiguous => Some("legacy_baseline_target_ambiguous"),
+                _ => None,
+            };
+            if let Some(reason) = issue {
+                body.blockers.insert(Finding::grant(reason, row));
+            }
             baseline.insert(row.grant_id.clone(), target);
         }
-        let effective = admission.get(row.grant_id.as_str()).copied();
+        let effective = retained
+            .complete
+            .then(|| admission.get(row.grant_id.as_str()).copied())
+            .flatten();
         if let Some(target) = body.classify(
             row,
             approval,
@@ -322,7 +387,7 @@ pub async fn plan(storage: ScopedStorage, mut options: PlanOptions) -> Result<Mi
             &state,
             &objects,
             &history,
-            metastores_use_tenant_identity,
+            identity_digest,
         )? {
             release2.insert(row.grant_id.clone(), target);
         }
@@ -343,21 +408,37 @@ pub async fn plan(storage: ScopedStorage, mut options: PlanOptions) -> Result<Mi
                 .complete
                 .then(|| admission.get(id).copied())
                 .flatten();
+            let digest = identity_evidence
+                .get(id)
+                .and_then(|result| result.as_ref().ok())
+                .cloned();
             body.unresolved_grants
-                .push(GrantPreState::new(row, effective)?);
+                .push(GrantPreState::new(row, effective, digest)?);
         }
     }
-    if retained.complete {
-        body.impact = Some(impact::compare(
+    let gaps = body
+        .blockers
+        .iter()
+        .filter(|finding| {
+            !matches!(
+                finding.reason,
+                "unbound_principal" | "identity_binding_mismatch"
+            )
+        })
+        .chain(&body.group_grants)
+        .cloned()
+        .collect();
+    body.impact = impact::Report::new(gaps, baseline);
+    if retained.complete && history.head.is_some() {
+        body.impact.compare(
             &state,
             &objects,
             metastore_id,
-            &baseline,
             &release2,
             body.identity_binding.as_ref(),
-        ));
+        );
     }
-    let plan_id = deterministic_hash(&body)?;
+    let plan_id = canonical::plan_hash(&body)?;
     Ok(MigrationPlan {
         plan_id,
         plan: body,
@@ -369,8 +450,10 @@ struct Cut {
     retained: MigrationLedgerHistory,
     pre_state: PreState,
     history: History,
+    identity_evidence: IdentityEvidence,
 }
 
+#[allow(clippy::too_many_lines)] // Keep the read-only fencing and evidence collection together.
 async fn read_cut(
     storage: &ScopedStorage,
     options: &PlanOptions,
@@ -388,17 +471,6 @@ async fn read_cut(
         MIGRATION_WATERMARK_PATHS[1],
     ];
     let anchors = anchor_versions(storage, &paths).await?;
-    let (selected, other) = match options.authority {
-        CatalogAuthorityKind::Legacy => (&legacy_path, &control_path),
-        CatalogAuthorityKind::ControlV1 => (&control_path, &legacy_path),
-    };
-    if anchors.get(selected).and_then(Option::as_ref).is_none()
-        && anchors.get(other).and_then(Option::as_ref).is_some()
-    {
-        return Err(invalid(
-            "selected catalog authority has no head, but another authority has one",
-        ));
-    }
     let before = ledger.migration_head().await?;
     let format_marker_id = match load_format_gate(storage, FormatAccess::Read).await? {
         FormatGate::PreMarker => None,
@@ -412,13 +484,43 @@ async fn read_cut(
     } else {
         None
     };
-    let identity_cut = current_identity(identity_reader.as_ref()).await?;
+    let identity_cut = identity_head(identity_reader.as_ref()).await?;
     let retained = ledger.migration_history(&before).await?;
     let mut state = replay_events(retained.events.iter())?;
     let ledger_digest = state.try_deterministic_digest()?;
-    let identity_head =
-        materialize_identity(&mut state, identity_reader.as_ref(), identity_cut.as_ref()).await?;
+    let current = match (&identity_reader, &identity_cut) {
+        (Some(reader), Some((token, _))) => Some(replay_identity(reader, token).await?),
+        _ => None,
+    };
     let admission = admissions(&retained.events, &retained.witnesses);
+    let identity_evidence = match &identity_reader {
+        Some(reader) => {
+            verify_identity_grants(
+                reader,
+                &state,
+                &admission,
+                identity_cut.as_ref().map(|(token, _)| token),
+                current.as_ref(),
+            )
+            .await
+        }
+        None => state
+            .grants
+            .values()
+            .filter(|row| {
+                row.lifecycle_state == LifecycleState::Active && row.identity_cut.is_some()
+            })
+            .map(|row| {
+                (
+                    row.grant_id.clone(),
+                    Err("grant_identity_cut_scope_mismatch"),
+                )
+            })
+            .collect(),
+    };
+    if identity_reader.is_some() {
+        materialize_identity(&mut state, current);
+    }
     let oldest_needed = options.clock_skew_ms.and_then(|margin| {
         admission
             .values()
@@ -441,7 +543,7 @@ async fn read_cut(
     if before != after
         || !same_identity_cut(
             identity_cut.as_ref(),
-            current_identity(identity_reader.as_ref()).await?.as_ref(),
+            identity_head(identity_reader.as_ref()).await?.as_ref(),
         )?
         || anchors != anchor_versions(storage, &paths).await?
     {
@@ -457,7 +559,17 @@ async fn read_cut(
         metastore_history_complete: retained.complete,
         catalog_head: history.head.clone(),
         catalog_objects_sha256: history.digest()?,
-        tenant_identity_head: identity_head,
+        catalog_history_boundary: history.boundary,
+        tenant_identity_head: identity_cut
+            .map(|(token, pointer_version)| {
+                Ok::<_, CatalogError>(IdentityHead {
+                    manifest_id: token.authority_manifest_id().into(),
+                    sequence: token.logical_sequence(),
+                    manifest_sha256: token.manifest_witness()?.into(),
+                    pointer_version,
+                })
+            })
+            .transpose()?,
         protocol_activation_id: before.activation.map(|record| record.activation_id),
         format_marker_id,
         anchor_versions: anchors,
@@ -467,62 +579,144 @@ async fn read_cut(
         retained,
         pre_state,
         history,
+        identity_evidence,
     })
 }
 
-async fn materialize_identity(
-    state: &mut MetastoreState,
-    reader: Option<&PrincipalIdentityStore>,
-    token: Option<&StateToken>,
-) -> Result<Option<IdentityHead>> {
-    if let (Some(reader), Some(token)) = (reader, token) {
-        let principals = reader.replay_at(token.clone()).await?.principals;
-        state.principals = principals
-            .into_iter()
-            .map(|(id, r)| {
-                let principal = PrincipalRecord {
-                    principal_id: id.clone(),
-                    name: r.name,
-                    principal_kind: r.kind,
-                    owner: String::new(),
-                    lifecycle_state: if r.active {
-                        LifecycleState::Active
-                    } else {
-                        LifecycleState::Disabled
-                    },
-                    updated_at_ms: 0,
-                    properties: BTreeMap::new(),
-                };
-                (id, principal)
-            })
-            .collect();
-        Ok(Some(IdentityHead {
-            manifest_id: token.authority_manifest_id().into(),
-            sequence: token.logical_sequence(),
-            manifest_sha256: token.manifest_witness()?.into(),
-        }))
-    } else {
-        if reader.is_some() {
-            state.principals.clear();
+type IdentityEvidence = BTreeMap<String, std::result::Result<String, &'static str>>;
+
+async fn verify_identity_grants(
+    reader: &PrincipalIdentityStore,
+    state: &MetastoreState,
+    admissions: &BTreeMap<&str, Admission<'_>>,
+    head: Option<&StateToken>,
+    current: Option<&IdentityState>,
+) -> IdentityEvidence {
+    let mut cache = BTreeMap::new();
+    let mut evidence = IdentityEvidence::new();
+    for row in state
+        .grants
+        .values()
+        .filter(|row| row.lifecycle_state == LifecycleState::Active)
+    {
+        let result = async {
+            let cut = row
+                .identity_cut
+                .as_ref()
+                .ok_or("grant_identity_cut_missing")?;
+            let head = head.ok_or("grant_identity_head_unavailable")?;
+            if cut.tenant_id != head.scope().tenant_id() {
+                return Err("grant_identity_cut_scope_mismatch");
+            }
+            if cut.identity_manifest_id.is_empty()
+                || cut.identity_sequence == 0
+                || cut.identity_sequence > head.logical_sequence()
+            {
+                return Err("grant_identity_cut_invalid");
+            }
+            if !admissions
+                .get(row.grant_id.as_str())
+                .is_some_and(|(event, _)| {
+                    matches!(&event.mutation, MetastoreMutation::GrantUpserted(admitted)
+                    if admitted.identity_cut.as_ref() == Some(cut))
+                })
+            {
+                return Err("grant_identity_cut_not_at_admission");
+            }
+            let key = (&cut.identity_manifest_id, cut.identity_sequence);
+            let (token, historical) = match cache.entry(key) {
+                std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+                std::collections::btree_map::Entry::Vacant(entry) => {
+                    let value = match reader.named_token(head, key.0, key.1).await {
+                        Ok(Some(token)) if &token == head => current
+                            .cloned()
+                            .map(|current| (token, current))
+                            .ok_or("grant_identity_head_unavailable"),
+                        Ok(Some(token)) => replay_identity(reader, &token)
+                            .await
+                            .map(|state| (token, state))
+                            .map_err(|_| "grant_identity_history_unavailable"),
+                        Ok(None) => Err("grant_identity_cut_not_in_ancestry"),
+                        Err(_) => Err("grant_identity_history_unavailable"),
+                    };
+                    entry.insert(value)
+                }
+            }
+            .as_ref()
+            .map_err(|reason| *reason)?;
+            let principal = historical
+                .principals
+                .get(&row.principal_id)
+                .filter(|r| r.active && r.kind != PrincipalKind::ExternalSubject)
+                .ok_or("grant_principal_not_eligible_at_identity_cut")?;
+            if principal.membership_revision != cut.membership_revision {
+                return Err("grant_identity_membership_revision_mismatch");
+            }
+            token
+                .manifest_witness()
+                .map(str::to_owned)
+                .map_err(|_| "grant_identity_history_unavailable")
         }
-        Ok(None)
+        .await;
+        evidence.insert(row.grant_id.clone(), result);
     }
+    evidence
 }
 
-async fn current_identity(reader: Option<&PrincipalIdentityStore>) -> Result<Option<StateToken>> {
+async fn replay_identity(
+    reader: &PrincipalIdentityStore,
+    token: &StateToken,
+) -> Result<IdentityState> {
+    let state = reader.replay_at(token.clone()).await?;
+    // The principal authority writes exactly one identity event per logical commit.
+    if u64::try_from(state.events.len()) != Ok(token.logical_sequence()) {
+        return Err(invalid(
+            "identity event replay does not cover the authenticated sequence",
+        ));
+    }
+    Ok(state)
+}
+
+fn materialize_identity(state: &mut MetastoreState, current: Option<IdentityState>) {
+    state.principals = current
+        .into_iter()
+        .flat_map(|identity| identity.principals)
+        .map(|(id, r)| {
+            let principal = PrincipalRecord {
+                principal_id: id.clone(),
+                name: r.name,
+                principal_kind: r.kind,
+                owner: String::new(),
+                lifecycle_state: if r.active {
+                    LifecycleState::Active
+                } else {
+                    LifecycleState::Disabled
+                },
+                updated_at_ms: 0,
+                properties: BTreeMap::new(),
+            };
+            (id, principal)
+        })
+        .collect();
+}
+
+async fn identity_head(
+    reader: Option<&PrincipalIdentityStore>,
+) -> Result<Option<(StateToken, String)>> {
     let Some(reader) = reader else {
         return Ok(None);
     };
-    match reader.current_token().await {
-        Ok(token) => Ok(Some(token)),
-        Err(CatalogError::NotFound { .. }) => Ok(None),
-        Err(error) => Err(error),
-    }
+    reader.migration_head().await
 }
 
-fn same_identity_cut(a: Option<&StateToken>, b: Option<&StateToken>) -> Result<bool> {
+fn same_identity_cut(
+    a: Option<&(StateToken, String)>,
+    b: Option<&(StateToken, String)>,
+) -> Result<bool> {
     match (a, b) {
-        (Some(a), Some(b)) => Ok(a == b && a.manifest_witness()? == b.manifest_witness()?),
+        (Some((a, version_a)), Some((b, version_b))) => Ok(version_a == version_b
+            && a == b
+            && a.manifest_witness()? == b.manifest_witness()?),
         (None, None) => Ok(true),
         _ => Ok(false),
     }
@@ -629,15 +823,20 @@ fn is_catalog_name_candidate(kind: Type, id: &str) -> bool {
         && !uuid::Uuid::parse_str(id).is_ok_and(|uuid| uuid.to_string() == id)
 }
 
-fn current_target(row: &GrantRecord, objects: &Objects) -> Option<ObjectRef> {
-    let kind = Type::parse(&row.object_type)?;
+// This current-name lookup models legacy behavior for comparison only. It
+// cannot supply the destination of a migration step.
+fn legacy_baseline_target(row: &GrantRecord, objects: &Objects) -> LegacyTarget {
+    let Some(kind) = Type::parse(&row.object_type) else {
+        return LegacyTarget::Missing;
+    };
     let direct = ObjectRef::new(kind, &row.object_id);
     let names = matching_names(objects, kind, &row.object_id);
     match (objects.contains_key(&direct), names.as_slice()) {
-        (true, []) => Some(direct),
-        (false, [(key, _)]) => Some(key.clone()),
-        (true, [(key, _)]) if *key == direct => Some(direct),
-        _ => None,
+        (true, []) => LegacyTarget::ImmutableId(direct),
+        (false, [(key, _)]) => LegacyTarget::CurrentNameModel(key.clone()),
+        (true, [(key, _)]) if *key == direct => LegacyTarget::ImmutableId(direct),
+        (false, []) => LegacyTarget::Missing,
+        _ => LegacyTarget::Ambiguous,
     }
 }
 
@@ -706,12 +905,6 @@ fn all_objects(current: &Objects, metastore_id: &str, state: &MetastoreState) ->
 }
 
 impl Plan {
-    fn grant_identity_in_scope(&self, row: &GrantRecord, tenant_identity: bool) -> bool {
-        row.identity_cut
-            .as_ref()
-            .is_none_or(|cut| tenant_identity && cut.tenant_id == self.scope.tenant_id)
-    }
-
     fn inventory(&mut self, state: &MetastoreState, objects: &Objects) {
         for principal in state
             .principals
@@ -767,7 +960,7 @@ impl Plan {
         state: &MetastoreState,
         objects: &Objects,
         history: &History,
-        metastores_use_tenant_identity: bool,
+        identity_digest: Option<String>,
     ) -> Result<Option<ObjectRef>> {
         let ordinary = || {
             invalid(format!(
@@ -801,27 +994,39 @@ impl Plan {
                 row,
             ));
         }
-        let inert = if !self.grant_identity_in_scope(row, metastores_use_tenant_identity) {
-            self.blockers
-                .insert(Finding::grant("grant_identity_cut_scope_mismatch", row));
-            Some("tenant_identity_not_in_impact")
-        } else if group {
-            Some("group_grant")
-        } else if principal.is_none_or(|r| {
-            r.lifecycle_state != LifecycleState::Active
-                || r.principal_kind == PrincipalKind::ExternalSubject
-        }) {
-            Some("principal_inactive_missing_or_ineligible")
-        } else if !kind
-            .is_some_and(|kind| kind.is_catalog_hierarchy() || kind.is_storage_governance())
-            || privilege.is_none_or(|p| p.class().is_none())
-        {
-            Some("unmodeled_grant")
-        } else {
-            None
+        let (inert, incomplete) = match principal {
+            None => (Some("principal_missing_from_current_inventory"), true),
+            Some(r) if r.lifecycle_state != LifecycleState::Active => {
+                (Some("principal_inactive"), false)
+            }
+            Some(_) if group => (Some("group_grant"), false),
+            Some(r) if r.principal_kind == PrincipalKind::ExternalSubject => {
+                (Some("principal_kind_not_modeled"), true)
+            }
+            Some(_)
+                if !kind.is_some_and(|kind| {
+                    kind.is_catalog_hierarchy() || kind.is_storage_governance()
+                }) || privilege.is_none_or(|p| p.class().is_none()) =>
+            {
+                (Some("unmodeled_grant"), true)
+            }
+            _ => (None, false),
         };
         if let Some(reason) = inert {
             self.inert_grants.insert(Finding::grant(reason, row));
+            if incomplete {
+                self.blockers.insert(Finding::grant(reason, row));
+            }
+        }
+        if history.head.is_none()
+            && kind.is_some_and(|kind| matches!(kind, Type::Catalog | Type::Schema | Type::Table))
+        {
+            self.blockers
+                .insert(Finding::grant("catalog_target_unavailable", row));
+            if approval.is_some() {
+                return Err(ordinary());
+            }
+            return Ok(None);
         }
 
         let Some((kind, privilege)) = kind.zip(privilege) else {
@@ -841,11 +1046,20 @@ impl Plan {
             }
             if let Some(target) = direct.filter(|target| objects.contains_key(target)) {
                 if inert.is_none() && privilege.grantable_on(kind) {
-                    return Ok(Some(target));
+                    if let Some(effective) = effective {
+                        self.direct_immutable_id_grants.push(DirectGrant {
+                            pre_state: GrantPreState::new(row, Some(effective), identity_digest)?,
+                            target: target.clone(),
+                        });
+                        return Ok(Some(target));
+                    }
+                    self.blockers
+                        .insert(Finding::grant("effective_admission_unproven", row));
                 }
                 if !browse && !privilege.grantable_on(kind) {
-                    self.inert_grants
-                        .insert(Finding::grant("privilege_not_applicable", row));
+                    let reason = "privilege_not_applicable";
+                    self.inert_grants.insert(Finding::grant(reason, row));
+                    self.blockers.insert(Finding::grant(reason, row));
                 }
             } else if kind.is_catalog_hierarchy() || kind.is_storage_governance() {
                 self.blockers
@@ -874,7 +1088,7 @@ impl Plan {
                 .insert(Finding::grant("effective_admission_unproven", row));
             return Ok(None);
         };
-        let pre_state = GrantPreState::new(row, effective)?;
+        let pre_state = GrantPreState::new(row, effective, identity_digest)?;
         let (target, proof) = if let Some(approval) = approval {
             let expected_admission = event.event_id.as_str();
             if approval.legacy_row_sha256 != pre_state.legacy_row_sha256

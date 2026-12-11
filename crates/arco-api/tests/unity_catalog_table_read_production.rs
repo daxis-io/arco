@@ -699,7 +699,7 @@ async fn retention_versions(storage: &ScopedStorage) -> BTreeMap<String, (String
         .collect()
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[allow(
     clippy::too_many_lines,
     reason = "exercises real admission, replay and claim"
@@ -737,6 +737,7 @@ async fn worker_pull_freezes_the_exact_managed_delta_snapshot() {
         "environment_id": "product-env",
         "workspace_id": "product-workspace",
     });
+    let interrupt_read = Arc::new(InterruptSnapshotRead::default());
     let pilot = tempfile::NamedTempFile::new().unwrap();
     let flow_router = |mapping: Option<&Value>| {
         let mut pilot_config = json!({
@@ -759,6 +760,10 @@ async fn worker_pull_freezes_the_exact_managed_delta_snapshot() {
         ServerBuilder::new()
             .config(config)
             .storage_backend(backend.clone())
+            .audit_emitter(Arc::new(arco_core::audit::AuditEmitter::new(
+                interrupt_read.clone(),
+                arco_core::audit::AuditSinkConfig::default(),
+            )))
             .build()
             .test_router()
     };
@@ -1020,6 +1025,15 @@ async fn worker_pull_freezes_the_exact_managed_delta_snapshot() {
         "attemptId": envelope.get("attemptId").unwrap(),
         "workerId": "worker",
     });
+    let (read_path, read_token, read_request) = snapshot_read_request(envelope);
+    assert_snapshot_read_denied(
+        &flow,
+        &read_path,
+        read_token,
+        &read_request,
+        StatusCode::CONFLICT,
+    )
+    .await;
     let heartbeat = format!("/worker-pull/api/v1/tasks/{task_id}/heartbeat");
     assert_eq!(
         post_json(&flow, &started, callback_token, attempt.clone())
@@ -1033,14 +1047,44 @@ async fn worker_pull_freezes_the_exact_managed_delta_snapshot() {
             .0,
         StatusCode::OK
     );
-    release_reader_hold(
-        &fixture.storage,
-        &reservation.plan_id,
-        &binding.reader_lease_ref,
-        &binding.arco_reference(&fixture.storage).unwrap(),
+    exercise_worker_snapshot_read(
+        &flow,
+        &wrong_mapping,
+        &fixture,
+        &paths,
+        envelope,
+        s1.get("input_identity").unwrap(),
     )
-    .await
-    .unwrap();
+    .await;
+    let storage = fixture.storage.clone();
+    let plan_id = reservation.plan_id.clone();
+    let reference = binding.arco_reference(&storage).unwrap();
+    let lease = binding.reader_lease_ref.clone();
+    *interrupt_read.0.lock().unwrap() = Some(Box::new(move || {
+        tokio::task::block_in_place(|| {
+            tokio::runtime::Handle::current()
+                .block_on(release_reader_hold(&storage, &plan_id, &lease, &reference))
+                .unwrap();
+        });
+    }));
+    // Release from the real UC read audit after it has verified S1's bytes.
+    assert_snapshot_read_denied(
+        &flow,
+        &read_path,
+        read_token,
+        &read_request,
+        StatusCode::CONFLICT,
+    )
+    .await;
+    assert!(interrupt_read.0.lock().unwrap().is_none());
+    assert_snapshot_read_denied(
+        &flow,
+        &read_path,
+        read_token,
+        &read_request,
+        StatusCode::CONFLICT,
+    )
+    .await;
     let mut complete = attempt.clone();
     complete
         .as_object_mut()
@@ -1068,6 +1112,242 @@ async fn worker_pull_freezes_the_exact_managed_delta_snapshot() {
     let (status, replay) = post_json(&flow, &runs, &token, request("pinned-reader")).await;
     assert_eq!(status, StatusCode::OK, "{replay}");
     assert_eq!(replay.get("state"), Some(&json!("CANCELLED")));
+
+    let (status, cancelled) = post_json(&flow, &runs, &token, request("cancelled-reader")).await;
+    assert_eq!(status, StatusCode::CREATED, "{cancelled}");
+    let cancelled_worker = claim_and_start_snapshot(&flow, SESSION, "cancelled-claim").await;
+    let (path, capability, body) = snapshot_read_request(&cancelled_worker);
+    assert_eq!(
+        post_json(&flow, &path, capability, body.clone()).await.0,
+        StatusCode::OK
+    );
+    let cancel_path = format!(
+        "{runs}/{}/cancel",
+        cancelled.get("runId").and_then(Value::as_str).unwrap()
+    );
+    assert_eq!(
+        post_json(&flow, &cancel_path, &token, json!({})).await.0,
+        StatusCode::OK
+    );
+    assert_snapshot_read_denied(&flow, &path, capability, &body, StatusCode::CONFLICT).await;
+
+    let mut short_lease = manifest(1, s2_id);
+    *short_lease.get_mut("codeVersionId").unwrap() = json!("snapshot-fixture-short-lease");
+    short_lease
+        .pointer_mut("/assets/0")
+        .and_then(Value::as_object_mut)
+        .unwrap()
+        .insert("execution".into(), json!({"heartbeatTimeoutSec": 2}));
+    assert_eq!(
+        post_json(&flow, &manifests, &token, short_lease).await.0,
+        StatusCode::CREATED
+    );
+    assert_eq!(
+        post_json(&flow, &runs, &token, request("expiring-reader"))
+            .await
+            .0,
+        StatusCode::CREATED
+    );
+    let expiring_worker = claim_and_start_snapshot(&flow, SESSION, "expiring-claim").await;
+    let (path, capability, body) = snapshot_read_request(&expiring_worker);
+    *interrupt_read.0.lock().unwrap() = Some(Box::new(|| {
+        std::thread::sleep(Duration::from_millis(2_100));
+    }));
+    let (status, response) = post_json(&flow, &path, capability, body.clone()).await;
+    assert!(
+        matches!(
+            status,
+            StatusCode::CONFLICT | StatusCode::SERVICE_UNAVAILABLE
+        ),
+        "{response}"
+    );
+    assert!(response.get("input_identity").is_none() && response.get("objects").is_none());
+    assert!(interrupt_read.0.lock().unwrap().is_none());
+    assert_snapshot_read_denied(&flow, &path, capability, &body, StatusCode::CONFLICT).await;
+
+    assert_eq!(
+        post_json(&flow, &runs, &token, request("completed-reader"))
+            .await
+            .0,
+        StatusCode::CREATED
+    );
+    let completed_worker = claim_and_start_snapshot(&flow, SESSION, "completed-claim").await;
+    let (path, capability, body) = snapshot_read_request(&completed_worker);
+    revoke_fixture_select(&fixture, READER).await;
+    assert_snapshot_read_denied(&flow, &path, capability, &body, StatusCode::FORBIDDEN).await;
+    let completion_path = task_callback_path(&completed_worker, "completed");
+    let mut complete = snapshot_callback_body(&completed_worker);
+    complete
+        .as_object_mut()
+        .unwrap()
+        .insert("outcome".into(), json!("SUCCEEDED"));
+    let (status, completion) =
+        post_json(&flow, &completion_path, capability, complete.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{completion}");
+    assert_snapshot_read_denied(&flow, &path, capability, &body, StatusCode::CONFLICT).await;
+    assert_eq!(
+        post_json(&flow, &completion_path, capability, complete).await,
+        (StatusCode::OK, completion)
+    );
+}
+
+#[derive(Default)]
+struct InterruptSnapshotRead(std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>);
+
+impl arco_core::audit::AuditSink for InterruptSnapshotRead {
+    fn emit(&self, event: arco_core::audit::AuditEvent) {
+        if event.resource.starts_with("uc_table_read:") {
+            let interrupt = self.0.lock().unwrap().take();
+            if let Some(interrupt) = interrupt {
+                interrupt();
+            }
+        }
+    }
+}
+
+fn task_callback_path(envelope: &Value, operation: &str) -> String {
+    let task_id = envelope.get("taskId").and_then(Value::as_str).unwrap();
+    format!("/worker-pull/api/v1/tasks/{task_id}/{operation}")
+}
+
+fn snapshot_callback_body(envelope: &Value) -> Value {
+    json!({
+        "attempt": envelope.get("attempt").unwrap(),
+        "attemptId": envelope.get("attemptId").unwrap(),
+        "workerId": "worker",
+    })
+}
+
+fn snapshot_read_request(envelope: &Value) -> (String, &str, Value) {
+    let path = task_callback_path(envelope, "managed-snapshot/read");
+    let capability = envelope.get("taskToken").and_then(Value::as_str).unwrap();
+    let mut request = snapshot_callback_body(envelope);
+    let key = envelope
+        .pointer("/payload/managedDeltaSnapshot/key")
+        .unwrap();
+    request
+        .as_object_mut()
+        .unwrap()
+        .insert("snapshotKey".into(), key.clone());
+    (path, capability, request)
+}
+
+async fn claim_and_start_snapshot(flow: &Router, session: &str, request_id: &str) -> Value {
+    let (status, claim) = post_json(
+        flow,
+        "/worker-pull/api/v1/tasks/claim",
+        session,
+        json!({"requestId": request_id}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{claim}");
+    let envelope = claim.pointer("/grant/envelope").unwrap();
+    let (status, started) = post_json(
+        flow,
+        &task_callback_path(envelope, "started"),
+        envelope.get("taskToken").and_then(Value::as_str).unwrap(),
+        snapshot_callback_body(envelope),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{started}");
+    envelope.clone()
+}
+
+async fn assert_snapshot_read_denied(
+    flow: &Router,
+    path: &str,
+    token: &str,
+    body: &Value,
+    expected: StatusCode,
+) {
+    let (status, response) = post_json(flow, path, token, body.clone()).await;
+    assert_eq!(status, expected, "{response}");
+    assert!(response.get("input_identity").is_none() && response.get("objects").is_none());
+}
+
+async fn exercise_worker_snapshot_read(
+    flow: &Router,
+    wrong_mapping: &Router,
+    fixture: &TableReadFixture,
+    paths: &DeltaPaths,
+    envelope: &Value,
+    s1: &Value,
+) {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+
+    let (path, capability, body) = snapshot_read_request(envelope);
+    let select_jwt = table_read_rs256_jwt(TENANT, WORKSPACE, READER);
+    assert_snapshot_read_denied(flow, &path, &select_jwt, &body, StatusCode::UNAUTHORIZED).await;
+    assert_snapshot_read_denied(
+        wrong_mapping,
+        &path,
+        capability,
+        &body,
+        StatusCode::CONFLICT,
+    )
+    .await;
+    for (field, value, expected) in [
+        (
+            "attemptId",
+            json!("wrong-attempt"),
+            StatusCode::UNAUTHORIZED,
+        ),
+        ("workerId", json!("other"), StatusCode::UNAUTHORIZED),
+        ("snapshotKey/delta_version", json!(1), StatusCode::CONFLICT),
+        (
+            "snapshotKey/workspace/workspace_id",
+            json!("foreign-workspace"),
+            StatusCode::CONFLICT,
+        ),
+    ] {
+        let mut mismatch = body.clone();
+        *mismatch.pointer_mut(&format!("/{field}")).unwrap() = value;
+        assert_snapshot_read_denied(flow, &path, capability, &mismatch, expected).await;
+    }
+
+    let (status, bundle) = post_json(flow, &path, capability, body.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{bundle}");
+    assert_eq!(bundle.get("input_identity"), Some(s1));
+    let objects = bundle.get("objects").and_then(Value::as_array).unwrap();
+    assert_eq!(objects.len(), 2);
+    for (object, relative) in objects
+        .iter()
+        .zip(["_delta_log/00000000000000000000.json", "orders-0.parquet"])
+    {
+        assert_eq!(object.get("path").and_then(Value::as_str), Some(relative));
+        let source = format!("{}/{relative}", paths.table_root());
+        let original = fixture.storage.get_raw(&source).await.unwrap();
+        assert_eq!(
+            STANDARD
+                .decode(object.get("data_base64").and_then(Value::as_str).unwrap())
+                .unwrap(),
+            original.as_ref()
+        );
+        fixture
+            .storage
+            .put_raw(
+                &source,
+                Bytes::from(vec![0; original.len()]),
+                WritePrecondition::None,
+            )
+            .await
+            .unwrap();
+        assert_snapshot_read_denied(flow, &path, capability, &body, StatusCode::CONFLICT).await;
+        fixture.storage.delete(&source).await.unwrap();
+        assert_snapshot_read_denied(flow, &path, capability, &body, StatusCode::NOT_FOUND).await;
+        fixture
+            .storage
+            .put_raw(&source, original, WritePrecondition::DoesNotExist)
+            .await
+            .unwrap();
+    }
+    set_fixture_storage_binding(fixture, LifecycleState::Deleted).await;
+    assert_snapshot_read_denied(flow, &path, capability, &body, StatusCode::FORBIDDEN).await;
+    set_fixture_storage_binding(fixture, LifecycleState::Active).await;
+    assert_eq!(
+        post_json(flow, &path, capability, body).await.0,
+        StatusCode::OK
+    );
 }
 
 #[tokio::test]
@@ -2501,6 +2781,7 @@ async fn post_json(router: &Router, path: &str, token: &str, body: Value) -> (St
     let response = router.clone().oneshot(request).await.unwrap();
     let status = response.status();
     if (path.contains("/extensions/")
+        || path.ends_with("/managed-snapshot/read")
         || path.starts_with("/api/v1/event-streams/")
         || path == "/api/v1/managed-delta/ensure")
         && status.is_success()

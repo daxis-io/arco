@@ -1,19 +1,116 @@
-//! Local worker-pull admission for one pre-pinned managed Delta read.
+//! Admission and worker reads for one pre-pinned managed Delta snapshot.
 
+use std::sync::Arc;
+
+use arco_catalog::managed_delta_snapshot::reader_hold_for_disclosure;
 use arco_core::ScopedStorage;
 use arco_core::managed_delta_snapshot::{
     MANAGED_DELTA_SNAPSHOT_PAYLOAD, MAX_PINNED_DELTA_VERSION, ManagedDeltaSnapshotBinding,
     ManagedDeltaSnapshotKey, is_snapshot_digest,
 };
-use arco_flow::orchestration::worker_pull::PullError;
+use arco_flow::orchestration::worker_pull::{ManagedSnapshotRead, PullError, SnapshotReadRequest};
+use arco_uc::{UnityCatalogConfig, UnityCatalogState, context::UnityCatalogRequestContext};
+use axum::extract::{DefaultBodyLimit, Path, State};
+use axum::http::HeaderMap;
+use axum::response::{Response, Result as HttpResult};
+use axum::{Json, Router, routing::post};
 use chrono::{DateTime, Utc};
 use serde::Deserialize;
 use serde_json::Value;
 use uuid::Uuid;
 
-use crate::context::RequestContext;
+use crate::context::{RequestContext, bearer_token};
 use crate::error::{ApiError, ApiResult};
 use crate::server::{AppState, Server, table_read_storage_root, unity_catalog_context};
+
+pub fn routes(state: Arc<AppState>) -> Router {
+    Router::new()
+        .route("/api/v1/tasks/:task_id/managed-snapshot/read", post(read))
+        .layer(DefaultBodyLimit::max(8 * 1024))
+        .with_state(state)
+}
+
+async fn read(
+    State(state): State<Arc<AppState>>,
+    Path(task_id): Path<String>,
+    headers: HeaderMap,
+    Json(request): Json<SnapshotReadRequest>,
+) -> HttpResult<Response> {
+    let pilot = state.worker_pull_pilot().ok_or(PullError::Unauthorized)?;
+    let token = bearer_token(&headers)
+        .filter(|token| !token.is_empty() && token.len() <= 128)
+        .ok_or(PullError::Unauthorized)?;
+    let backend = state.storage_backend().map_err(ApiError::from)?;
+    let storage =
+        ScopedStorage::new(backend, &pilot.tenant, &pilot.workspace).map_err(ApiError::from)?;
+    pilot
+        .host
+        .read_managed_snapshot(&task_id, &token, &request, async |input| {
+            read_held_bundle(&state, &storage, input).await
+        })
+        .await
+}
+
+async fn read_held_bundle(
+    state: &AppState,
+    storage: &ScopedStorage,
+    input: ManagedSnapshotRead,
+) -> HttpResult<(Response, DateTime<Utc>)> {
+    let reference = input
+        .binding
+        .arco_reference(storage)
+        .ok_or(PullError::Conflict(
+            "invalid accepted managed Delta reader binding",
+        ))?;
+    let observe_hold = async || {
+        reader_hold_for_disclosure(
+            storage,
+            &input.plan_id,
+            &input.binding.reader_lease_ref,
+            &reference,
+        )
+        .await
+        .map_err(|_| PullError::Retryable("managed Delta reader hold could not be verified"))?
+        .ok_or_else(ended_hold)
+    };
+    let (until, epoch) = observe_hold().await?;
+    let remaining = (until - Utc::now()).to_std().map_err(|_| ended_hold())?;
+    let uc = table_read_state(state);
+    let ctx = UnityCatalogRequestContext {
+        tenant: reference.tenant.clone(),
+        workspace: reference.workspace.clone(),
+        request_id: ulid::Ulid::new().to_string(),
+        user_id: Some(input.principal),
+        idempotency_key: None,
+    };
+    let response = tokio::time::timeout(
+        remaining,
+        arco_uc::routes::table_reads::read_managed_delta_input(&uc, &ctx, &reference),
+    )
+    .await
+    .map_err(|_| ended_hold())??;
+    if observe_hold().await? != (until, epoch) {
+        return Err(PullError::Retryable("managed Delta retention authority changed").into());
+    }
+    Ok((response, until))
+}
+
+fn ended_hold() -> PullError {
+    PullError::Conflict("managed Delta reader hold ended")
+}
+
+fn table_read_state(state: &AppState) -> UnityCatalogState {
+    Server::unity_catalog_state(
+        state,
+        UnityCatalogConfig {
+            table_reads_enabled: state.config.unity_catalog.table_reads_enabled,
+            table_read_storage_root: table_read_storage_root(
+                state.config.storage.bucket.as_deref(),
+            ),
+            ..Default::default()
+        },
+    )
+}
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -57,16 +154,7 @@ pub async fn bind(
                 "managed_delta_snapshot_workspace_mapping_unavailable",
             )
         })?;
-    let uc = Server::unity_catalog_state(
-        state,
-        arco_uc::UnityCatalogConfig {
-            table_reads_enabled: state.config.unity_catalog.table_reads_enabled,
-            table_read_storage_root: table_read_storage_root(
-                state.config.storage.bucket.as_deref(),
-            ),
-            ..Default::default()
-        },
-    );
+    let uc = table_read_state(state);
     let (snapshot, reader_lease_ref) = arco_uc::routes::table_reads::retain_managed_delta_input(
         &uc,
         &unity_catalog_context(ctx),

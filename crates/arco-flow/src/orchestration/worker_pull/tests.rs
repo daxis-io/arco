@@ -3051,9 +3051,7 @@ async fn snapshot_completion_prepared_before_ttl_cannot_publish_after_ttl() {
 async fn snapshot_fence_lazily_classifies_pre_upgrade_ordinary_callbacks_once() {
     let clock = ManualClock::new();
     let host = clock.attach(WorkerPull::new(storage(), config()).unwrap());
-    let plan = plan("legacy-ordinary", 1)
-        .with_rivers_retry_policy()
-        .unwrap();
+    let plan = plan("legacy-ordinary", 1);
     host.accept_plan(&plan).await.unwrap();
     host.transact(
         WorkerPull::invocation_deadline(),
@@ -3129,5 +3127,167 @@ async fn snapshot_fence_lazily_classifies_pre_upgrade_ordinary_callbacks_once() 
         .await
         .unwrap()
         .acknowledged
+    );
+}
+
+#[tokio::test]
+async fn snapshot_admission_rejects_plans_without_the_required_retry_profile() {
+    let clock = ManualClock::new();
+    let (host, mut accepted) = snapshot_host(storage(), &clock);
+    run_labels(&mut accepted).remove(RETRY_POLICY_LABEL);
+    assert!(matches!(
+        host.accept_plan(&accepted).await,
+        Err(PullError::Invalid("unsupported worker-pull retry policy"))
+    ));
+    // The legacy plan version permits no retry label, but cannot carry a snapshot input.
+    accepted.version = 1;
+    assert!(matches!(
+        host.accept_plan(&accepted).await,
+        Err(PullError::Authority(Error::Configuration { .. }))
+    ));
+    assert!(host.compactor.load_state().await.unwrap().1.runs.is_empty());
+}
+
+#[tokio::test]
+async fn snapshot_callbacks_classify_without_retry_metadata_and_refuse_missing_identity() {
+    for missing_identity in [false, true] {
+        for kind in ["started", "heartbeat", "completed"] {
+            let clock = ManualClock::new();
+            let (host, plan) = snapshot_host(storage(), &clock);
+            host.accept_plan(&plan).await.unwrap();
+            snapshot_set_until(&host, (host.clock)() + TimeDelta::minutes(5)).await;
+            let active = grant(host.claim("left", "worker").await.unwrap());
+            if kind != "started" {
+                host.started(
+                    &active.envelope.task_id,
+                    &active.envelope.task_token,
+                    &started_request(&active, "left"),
+                )
+                .await
+                .unwrap();
+            }
+            host.transact(
+                WorkerPull::invocation_deadline(),
+                true,
+                None,
+                |_, state, _, _| {
+                    if missing_identity {
+                        state.accepted_runs.remove("snapshot").unwrap();
+                    } else {
+                        // Leave the original accepted bytes and selected run checksum intact.
+                        let identity = state.accepted_runs.get_mut("snapshot").unwrap();
+                        identity.retry_policy = None;
+                        identity.snapshot_bound = None;
+                    }
+                    Ok(Decision::changed((), Vec::new(), None))
+                },
+            )
+            .await
+            .unwrap();
+            let prior = host.compactor.load_state().await.unwrap().0.revision_ulid;
+            clock.jump(1);
+            // Definitive early release, while the original execution permit is still live.
+            snapshot_set_until(&host, (host.clock)()).await;
+            let (code, body) = match kind {
+                "started" => {
+                    callback(&host, &active, kind, &started_request(&active, "left")).await
+                }
+                "heartbeat" => {
+                    callback(&host, &active, kind, &heartbeat_request(&active, "left")).await
+                }
+                _ => callback(&host, &active, kind, &completed_request(&active, "left")).await,
+            };
+            let (manifest, fold) = host.compactor.load_state().await.unwrap();
+            let authority = manifest.worker_pull.unwrap();
+            assert!(authority.receipts["worker"].completion.is_none());
+            if missing_identity {
+                assert_eq!(code, StatusCode::SERVICE_UNAVAILABLE, "{kind}: {body}");
+                assert_eq!(manifest.revision_ulid, prior, "{kind}");
+                assert_eq!(authority.permits, [Some(active.generation)]);
+            } else {
+                assert_eq!(code, StatusCode::CONFLICT, "{kind}: {body}");
+                assert_eq!(authority.permits, [None]);
+                assert_eq!(authority.receipts["worker"].phase, Phase::Expired);
+                assert_eq!(
+                    fold.runs["snapshot"].state,
+                    crate::orchestration::compactor::RunState::Cancelled
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn snapshot_cancel_requested_after_hold_ended_only_allows_cancellation() {
+    let clock = ManualClock::new();
+    let (host, plan) = snapshot_host(storage(), &clock);
+    host.accept_plan(&plan).await.unwrap();
+    snapshot_set_until(&host, (host.clock)() + TimeDelta::minutes(5)).await;
+    let active = grant(host.claim("left", "running").await.unwrap());
+    let task = &active.envelope.task_id;
+    let token = &active.envelope.task_token;
+    host.started(task, token, &started_request(&active, "left"))
+        .await
+        .unwrap();
+    host.cancel_run(CancelRunRequest {
+        run_id: active.envelope.run_id.clone(),
+        reason: None,
+        requested_by: "operator".into(),
+    })
+    .await
+    .unwrap();
+    let (before, fold) = host.compactor.load_state().await.unwrap();
+    assert!(fold.runs["snapshot"].cancel_requested);
+    assert_eq!(
+        fold.tasks[&("snapshot".into(), "task-000".into())].state,
+        TaskState::Running
+    );
+    let receipt = &before.worker_pull.as_ref().unwrap().receipts["running"];
+    clock.jump(1);
+    assert!(receipt.deadline > (host.clock)());
+    snapshot_set_until(&host, (host.clock)()).await;
+
+    assert!(matches!(
+        host.heartbeat(task, token, &heartbeat_request(&active, "right"))
+            .await,
+        Err(PullError::Unauthorized)
+    ));
+    assert!(matches!(
+        host.completed(task, token, &completed_request(&active, "right"))
+            .await,
+        Err(PullError::Unauthorized)
+    ));
+    let heartbeat = host
+        .heartbeat(task, token, &heartbeat_request(&active, "left"))
+        .await
+        .unwrap();
+    assert!(heartbeat.acknowledged && heartbeat.should_cancel);
+    assert_eq!(
+        heartbeat.cancel_reason.as_deref(),
+        Some("run cancellation requested")
+    );
+    let (after, _) = host.compactor.load_state().await.unwrap();
+    assert_eq!(after.revision_ulid, before.revision_ulid);
+    assert_eq!(
+        after.worker_pull.unwrap().receipts["running"].deadline,
+        receipt.deadline
+    );
+
+    let completion = completed_request(&active, "left");
+    let accepted = host.completed(task, token, &completion).await.unwrap();
+    assert_eq!(accepted.final_state, "CANCELLED");
+    let (selected, fold) = host.compactor.load_state().await.unwrap();
+    assert_eq!(selected.worker_pull.unwrap().permits, [None]);
+    assert_eq!(
+        fold.runs["snapshot"].state,
+        crate::orchestration::compactor::RunState::Cancelled
+    );
+    assert_eq!(fold.runs["snapshot"].tasks_succeeded, 0);
+    let replay = host.completed(task, token, &completion).await.unwrap();
+    assert_eq!(replay.final_state, accepted.final_state);
+    assert_eq!(replay.server_time, accepted.server_time);
+    assert_eq!(
+        host.compactor.load_state().await.unwrap().0.revision_ulid,
+        selected.revision_ulid
     );
 }

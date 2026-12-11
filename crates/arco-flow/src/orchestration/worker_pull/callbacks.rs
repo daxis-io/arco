@@ -63,22 +63,23 @@ impl WorkerPull {
             Option<DateTime<Utc>>,
         ) -> PullResult<Decision<T>>,
     ) -> PullResult<T> {
-        let can_skip_hold = |fold: &FoldState, receipt: &Receipt| {
-            (kind == CallbackKind::Completed && receipt.completion.is_some())
-                || fold
-                    .runs
-                    .get(&receipt.dispatch.run_id)
-                    .is_some_and(|run| run.cancel_requested)
-        };
+        let completion_replay =
+            |receipt: &Receipt| kind == CallbackKind::Completed && receipt.completion.is_some();
         let step = self
             .transact(deadline, true, None, |fold, state, now, _| {
                 let (id, receipt) = self.authenticate(state, callback, now)?;
-                if !can_skip_hold(fold, receipt)
-                    && let Some(plan) = state.accepted_runs.get(&receipt.dispatch.run_id)
-                    && plan.retry_policy.is_some()
-                    && plan.native_delta.is_none()
-                    && plan.snapshot_bound != Some(false)
-                {
+                if completion_replay(receipt) {
+                    return decide(fold, state, now, id, None)
+                        .map(|decision| decision.map_value(CallbackStep::Reply));
+                }
+                let run = fold
+                    .runs
+                    .get(&receipt.dispatch.run_id)
+                    .ok_or(PullError::RunNotFound)?;
+                let plan = state.accepted_identity(run)?;
+                // Under this same fence the handlers reject start, return a
+                // no-write cancellation heartbeat, or record only cancellation.
+                if !run.cancel_requested && plan.snapshot_bound != Some(false) {
                     Self::current_task(fold, state, receipt, now)?;
                     if kind != CallbackKind::Started && receipt.started_at.is_none() {
                         return Err(PullError::Conflict("task has not started"));
@@ -112,15 +113,22 @@ impl WorkerPull {
                 let (id, receipt) = self.authenticate(state, callback, now)?;
                 // A concurrent terminal completion wins, even if retention ended
                 // while we were reading evidence for a previously live attempt.
-                if can_skip_hold(fold, receipt) {
+                if completion_replay(receipt) {
                     return decide(fold, state, now, id, None)
                         .map(|decision| decision.map_value(CallbackStep::Reply));
                 }
                 Self::current_task(fold, state, receipt, now)?;
-                if !state.accepted_runs.get(&probe.run_id).is_some_and(|plan| {
-                    plan.plan_id == probe.plan_id && plan.sha256 == probe.sha256
-                }) {
+                let run = fold
+                    .runs
+                    .get(&receipt.dispatch.run_id)
+                    .ok_or(PullError::RunNotFound)?;
+                let plan = state.accepted_identity(run)?;
+                if plan.plan_id != probe.plan_id || plan.sha256 != probe.sha256 {
                     return Err(PullError::Retryable("accepted callback plan changed"));
+                }
+                if run.cancel_requested {
+                    return decide(fold, state, now, id, None)
+                        .map(|decision| decision.map_value(CallbackStep::Reply));
                 }
                 let cap = match &hold {
                     Ok(HoldFence::Unbound) => None,

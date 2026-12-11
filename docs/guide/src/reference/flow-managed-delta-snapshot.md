@@ -47,23 +47,33 @@ recovery remain in force. No scheduler or lease renewal is added.
 For a snapshot-bound attempt, Flow also checks the same hold on start,
 heartbeat, and new completion. It authenticates the callback against the
 selected attempt and rechecks that attempt before committing. The verified
-absolute reader deadline caps the execution lease and the final pre-publication
-check. A heartbeat cannot extend the lease beyond that deadline, even if hold
-verification took time. An ended hold cancels a still-current attempt or,
+absolute reader deadline caps the claim reply. Before start, the stored
+provisional permit still has Flow's normal start lease. After verified start,
+the stored execution deadline is capped by the hold, as are heartbeat renewal
+and the final pre-publication check for new callbacks. Verification time does
+not extend that deadline. An ended hold cancels a still-current attempt or,
 once its capped permit has expired, refuses the callback and lets existing
 Flow advance settle the permit. Unavailable or corrupt evidence refuses new
 callbacks without recording expiry. A previously selected exact completion
-still replays without checking the hold. A pre-upgrade keyed plan with no
-snapshot marker is classified from its original accepted bytes and records
-that classification with its next selected callback mutation. If the original
-bytes cannot be verified before classification, it fails closed rather than
-assuming an ordinary task. Classified ordinary tasks need no hold or plan read.
+still replays without checking the hold. If cancellation was already
+selected, start is refused, heartbeat returns a cancellation instruction
+without renewal, and a new completion can record only cancellation.
 
-This is cooperative endpoint fencing. A release can race an observation
-across the two authorities, and Flow cannot stop a worker process or revoke
-direct provider access. The lifecycle envelope and callback token never grant
-such access. A hosted data path would need independent attempt-bound read
-authorization and release/reclamation coordination.
+Active claim grants and new callbacks require the selected run's accepted
+identity and matching plan digest. Classification comes from the immutable
+task payload, not retry policy. Flow classifies a pre-upgrade plan with no
+snapshot marker from its original accepted bytes and records that classification
+with the next selected callback mutation. Missing or inconsistent identity or
+classification evidence fails closed. Known ordinary tasks need no hold or
+plan read.
+
+This is cooperative endpoint fencing. An owner release can race the interval
+between Flow's hold observation and its commit; the absolute TTL still fences
+that commit. The next callback that verifies the hold observes the release.
+Flow cannot stop a worker process or revoke direct provider access. Neither
+the lifecycle envelope nor the callback token grants such access. A hosted
+data path would need independent attempt-bound read authorization and
+release/reclamation coordination.
 
 A keyed replay returns its original accepted plan before resolving a new
 snapshot and never touches retention metadata. Concurrent first submissions

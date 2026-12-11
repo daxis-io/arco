@@ -269,6 +269,21 @@ impl PullState {
             .is_some_and(|plan| plan.retry_policy.as_deref() == Some(RIVERS_RETRY_PROFILE))
     }
 
+    fn accepted_identity(
+        &self,
+        run: &crate::orchestration::compactor::fold::RunRow,
+    ) -> PullResult<&AcceptedIdentity> {
+        self.accepted_runs
+            .get(&run.run_id)
+            .filter(|plan| {
+                plan.plan_id == run.plan_id
+                    && run.labels.get(ACCEPTED_PLAN_SHA256_LABEL) == Some(&plan.sha256)
+            })
+            .ok_or(PullError::Retryable(
+                "selected worker-pull accepted identity is missing or changed",
+            ))
+    }
+
     fn validate(&self, fold: &FoldState) -> PullResult<()> {
         let mut assigned = BTreeSet::new();
         for receipt in self
@@ -605,7 +620,7 @@ impl WorkerPull {
                         key: key.to_owned(),
                         tasks: task_count,
                         retry_policy: retry_policy.map(str::to_owned),
-                        snapshot_bound: retry_policy.map(|_| snapshot_bound),
+                        snapshot_bound: Some(snapshot_bound),
                         native_delta: plan.native_delta.clone(),
                     },
                 );
@@ -889,6 +904,7 @@ impl WorkerPull {
         if run.cancel_requested {
             return Ok(Some(ClaimReply::Cancelled));
         }
+        state.accepted_identity(run)?;
         let token_expires_at = receipt.granted_at + CALLBACK_TOKEN_TTL;
         let mut envelope = dispatch_envelope_for_attempt(
             DispatchEnvelopeSpec {

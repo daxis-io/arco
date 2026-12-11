@@ -69,7 +69,7 @@ def rehearsal(evidence, *, gc_workspace=None):
                 if (
                     retry_once
                     and self.command == "GET"
-                    and (url.query or key in fixture.objects)
+                    and (url.query or fixture.objects.get(key) is not None)
                 ):
                     retry_once = False
                     status, headers, data = error(503, "ServiceUnavailable")

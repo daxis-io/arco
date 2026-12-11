@@ -12,13 +12,18 @@ from moraine_one_put_rehearsal import rehearsal
 
 class RetryProbeTests(unittest.TestCase):
     def test_missing_get_does_not_consume_the_present_object_retry(self):
+        for workspace in (None, "retry"):
+            with self.subTest(workspace=workspace):
+                self.check_retry(workspace)
+
+    def check_retry(self, workspace):
         with TemporaryDirectory() as directory:
             evidence = Path(directory)
             rows = []
-            with rehearsal(evidence) as target:
+            with rehearsal(evidence, gc_workspace=workspace) as target:
                 url = (
                     f"{target.env['AWS_ENDPOINT']}/{target.bucket}/{target.prefix}"
-                    "/tenant=moraine/workspace=retry/head"
+                    "/tenant=moraine/workspace=retry/control/v1/domains/catalog/indexes/qualification-orphan.idx"
                 )
                 opener = build_opener(ProxyHandler({}))
 
@@ -39,10 +44,16 @@ class RetryProbeTests(unittest.TestCase):
 
                 statuses = [
                     call("GET"),
-                    call("PUT", b"snapshot", {"If-None-Match": "*"}),
+                    call(
+                        "PUT",
+                        b"disposable qualification orphan",
+                        {"If-None-Match": "*"},
+                    ),
                     call("GET"),
                     call("GET", retry=1),
                 ]
+                if workspace:
+                    self.assertEqual(call("DELETE"), 204)
                 (evidence / "requests.jsonl").write_text(
                     "".join(json.dumps(row) + "\n" for row in rows)
                 )

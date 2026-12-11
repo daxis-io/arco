@@ -15,6 +15,7 @@ pub mod enforce;
 pub mod explain;
 pub mod formats;
 pub mod grants;
+pub mod migration;
 pub mod ownership;
 pub mod privileges;
 pub mod securable;

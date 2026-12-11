@@ -331,6 +331,10 @@ impl PrincipalIdentityStore {
         self.kernel.current_state_token().await
     }
 
+    pub(crate) async fn migration_head(&self) -> Result<Option<(StateToken, String)>> {
+        self.kernel.migration_principal_head().await
+    }
+
     pub(crate) async fn named_token(
         &self,
         current: &StateToken,

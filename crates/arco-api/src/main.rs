@@ -11,6 +11,7 @@
 #![forbid(unsafe_code)]
 #![deny(rust_2018_idioms)]
 
+mod authz_migrate;
 mod bootstrap;
 mod ledger_repair;
 
@@ -65,6 +66,7 @@ async fn main() -> Result<ExitCode> {
     match args.next().as_deref() {
         Some("healthcheck") => return Ok(healthcheck(args).await),
         Some("metastore-ledger-repair") => return ledger_repair::run(args).await,
+        Some("authz-migrate") => return authz_migrate::run(args).await,
         Some("authz-cutover") => anyhow::bail!(
             "authz-cutover is unavailable in P3a; activation and retirement belong to P3d cutover"
         ),

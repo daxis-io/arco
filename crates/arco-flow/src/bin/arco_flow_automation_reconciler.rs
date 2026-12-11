@@ -41,6 +41,8 @@ use arco_flow::orchestration::interim_manifest_planning::{
     legacy_backfill_shape, load_backfill_manifest, load_deployed_manifest,
     record_published_rejections,
 };
+#[cfg(feature = "http-client")]
+use arco_flow::orchestration::usage_completion::{UsageCompletion, UsageCompletionConfig};
 use arco_flow::service::{FlowService, arm_process_exit, lifecycle_from_env, serve_after_startup};
 use arco_storage::from_bucket;
 
@@ -57,6 +59,8 @@ struct AppState {
     backfill_cas_retries: u8,
     partition_time_string_cutoff: Option<DateTime<Utc>>,
     orphan_request_grace: TimeDelta,
+    #[cfg(feature = "http-client")]
+    usage_completion: Option<UsageCompletion>,
 }
 
 #[derive(Debug, Serialize)]
@@ -108,6 +112,9 @@ struct RunSummary {
     timer_events: usize,
     run_request_events: usize,
     total_events: usize,
+    #[cfg(feature = "http-client")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    usage_publications: Option<usize>,
 }
 
 #[derive(Debug)]
@@ -491,6 +498,16 @@ async fn run_handler(
     if let Some(error) = global_error {
         return Err(error.into());
     }
+    #[cfg(feature = "http-client")]
+    if let Some(completion) = &state.usage_completion {
+        let (usage_manifest, usage_fold) = state.compactor.load_state().await?;
+        summary.usage_publications = Some(
+            completion
+                .reconcile(&usage_manifest.watermarks, &usage_fold)
+                .await?,
+        );
+    }
+
     Ok(Json(summary))
 }
 
@@ -851,6 +868,22 @@ fn start() -> Result<FlowService> {
     let backend = from_bucket(&bucket)?;
     let storage = ScopedStorage::new(backend, tenant_id.clone(), workspace_id.clone())?;
 
+    // Opt-in only: unset means no Usage publication or checkpointing runs.
+    #[cfg(feature = "http-client")]
+    let usage_completion = optional_env("ARCO_FLOW_USAGE_COMPLETION")
+        .map(|value| {
+            let config: UsageCompletionConfig = serde_json::from_str(&value)
+                .map_err(|_| Error::configuration("invalid ARCO_FLOW_USAGE_COMPLETION"))?;
+            UsageCompletion::new(storage.clone(), config)
+        })
+        .transpose()?;
+    #[cfg(not(feature = "http-client"))]
+    if optional_env("ARCO_FLOW_USAGE_COMPLETION").is_some() {
+        return Err(Error::configuration(
+            "Usage completion requires the http-client feature",
+        ));
+    }
+
     let state = AppState {
         tenant_id,
         workspace_id,
@@ -875,6 +908,8 @@ fn start() -> Result<FlowService> {
         },
         partition_time_string_cutoff,
         orphan_request_grace: orphan_request_grace_from_env(std::env::var(ORPHAN_GRACE_ENV))?,
+        #[cfg(feature = "http-client")]
+        usage_completion,
     };
 
     Ok(FlowService {
@@ -928,6 +963,8 @@ mod tests {
             backfill_cas_retries: 3,
             partition_time_string_cutoff: None,
             orphan_request_grace: RunRequestProcessor::DEFAULT_ORPHAN_REQUEST_GRACE,
+            #[cfg(feature = "http-client")]
+            usage_completion: None,
         });
         let response = app
             .oneshot(Request::post("/run").body(Body::empty()).unwrap())
@@ -1109,6 +1146,8 @@ mod tests {
             backfill_cas_retries,
             partition_time_string_cutoff: None,
             orphan_request_grace: TimeDelta::zero(),
+            #[cfg(feature = "http-client")]
+            usage_completion: None,
         }
     }
 
@@ -1825,6 +1864,8 @@ mod tests {
                 backfill_cas_retries: 3,
                 partition_time_string_cutoff: None,
                 orphan_request_grace: RunRequestProcessor::DEFAULT_ORPHAN_REQUEST_GRACE,
+                #[cfg(feature = "http-client")]
+                usage_completion: None,
             };
             deploy_test_manifest(&storage, "original", &serde_json::json!([
                 {"key":{"namespace":"a","name":"x"},"id":"x",
@@ -1925,6 +1966,8 @@ mod tests {
             backfill_cas_retries: 3,
             partition_time_string_cutoff: None,
             orphan_request_grace: RunRequestProcessor::DEFAULT_ORPHAN_REQUEST_GRACE,
+            #[cfg(feature = "http-client")]
+            usage_completion: None,
         };
         deploy_test_manifest(&storage, "original", &serde_json::json!([{"key":{"namespace":"a","name":"x"},"id":"x",
             "partitioning":{"dimensions":[{"name":"date","kind":"static","values":["east","west"]}]}}])).await;
@@ -2004,6 +2047,8 @@ mod tests {
             backfill_cas_retries: 3,
             partition_time_string_cutoff: None,
             orphan_request_grace: RunRequestProcessor::DEFAULT_ORPHAN_REQUEST_GRACE,
+            #[cfg(feature = "http-client")]
+            usage_completion: None,
         };
         let make = |id: &str| {
             OrchestrationEvent::new(
@@ -2088,6 +2133,8 @@ mod tests {
             backfill_cas_retries: 3,
             partition_time_string_cutoff: None,
             orphan_request_grace: TimeDelta::zero(),
+            #[cfg(feature = "http-client")]
+            usage_completion: None,
         };
         append_events_and_compact(
             &ledger,
@@ -2293,6 +2340,8 @@ mod tests {
             backfill_cas_retries: 3,
             partition_time_string_cutoff: None,
             orphan_request_grace: RunRequestProcessor::DEFAULT_ORPHAN_REQUEST_GRACE,
+            #[cfg(feature = "http-client")]
+            usage_completion: None,
         };
         assert!(Box::pin(run_handler(State(state.clone()))).await.is_err());
         let (_, folded) = state.compactor.load_state().await.unwrap();
@@ -2336,6 +2385,8 @@ mod tests {
             backfill_cas_retries: 3,
             partition_time_string_cutoff: None,
             orphan_request_grace: RunRequestProcessor::DEFAULT_ORPHAN_REQUEST_GRACE,
+            #[cfg(feature = "http-client")]
+            usage_completion: None,
         };
         let make = |id: &str| {
             OrchestrationEvent::new(
@@ -2778,6 +2829,8 @@ mod tests {
             backfill_cas_retries: 3,
             partition_time_string_cutoff: None,
             orphan_request_grace: RunRequestProcessor::DEFAULT_ORPHAN_REQUEST_GRACE,
+            #[cfg(feature = "http-client")]
+            usage_completion: None,
         };
         let row = BackfillRow {
             tenant_id: "tenant".into(),

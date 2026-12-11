@@ -204,6 +204,8 @@ struct JoinedRun {
 
 impl Flow {
     async fn new(backend: Arc<dyn StorageBackend>, config: Config) -> Result<Self> {
+        let storage = ScopedStorage::new(Arc::clone(&backend), TENANT, WORKSPACE)?;
+        MicroCompactor::provision_workspace(&storage).await?;
         let router = ServerBuilder::new()
             .config(config)
             .storage_backend(Arc::clone(&backend))
@@ -218,7 +220,7 @@ impl Flow {
         )
         .await?;
         anyhow::ensure!(status == StatusCode::CREATED, "deploy: {status} {body}");
-        let storage = ScopedStorage::new(Arc::clone(&backend), TENANT, WORKSPACE)?;
+
         Ok(Self {
             router,
             backend,
@@ -990,12 +992,12 @@ async fn reads_are_authenticated_only_by_the_current_attempts_task_token() -> Re
         (
             "foreign tenant",
             Some(foreign_tenant.clone()),
-            StatusCode::NOT_FOUND,
+            StatusCode::CONFLICT,
         ),
         (
             "foreign workspace",
             Some(foreign_workspace.clone()),
-            StatusCode::NOT_FOUND,
+            StatusCode::CONFLICT,
         ),
     ] {
         let (body, polled) = watched_body();
@@ -1003,6 +1005,14 @@ async fn reads_are_authenticated_only_by_the_current_attempts_task_token() -> Re
             .read_with(joined, token.as_deref(), ORDERS, &query, body)
             .await?;
         assert_eq!(read.status, expected, "{name}: {:?}", read.json());
+        if name == "foreign tenant" || name == "foreign workspace" {
+            // These signed tokens select their own empty scope, even though the task ID exists elsewhere.
+            assert_eq!(read.json()["code"], "CONFLICT");
+            assert_eq!(
+                read.json()["message"],
+                "orchestration manifest pointer is missing; bootstrap refused (observed canonical snapshots: [])"
+            );
+        }
         assert!(!read.bytes.starts_with(b"PAR1"), "{name}: bytes served");
         assert!(!polled.load(Ordering::SeqCst), "{name}: the body was read");
     }
@@ -1044,15 +1054,15 @@ async fn reads_are_authenticated_only_by_the_current_attempts_task_token() -> Re
             "foreign tenant",
             &foreign_tenant,
             joined,
-            StatusCode::NOT_FOUND,
-            StatusCode::NOT_FOUND,
+            StatusCode::CONFLICT,
+            StatusCode::CONFLICT,
         ),
         (
             "foreign workspace",
             &foreign_workspace,
             joined,
-            StatusCode::NOT_FOUND,
-            StatusCode::NOT_FOUND,
+            StatusCode::CONFLICT,
+            StatusCode::CONFLICT,
         ),
     ] {
         let read = flow

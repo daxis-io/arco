@@ -3237,7 +3237,7 @@
             }
           },
           "409": {
-            "description": "Publication remains unverified",
+            "description": "Publication remains unverified or orchestration manifest pointer is missing",
             "content": {
               "application/json": {
                 "schema": {
@@ -4776,6 +4776,16 @@
           },
           "404": {
             "description": "Run not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Orchestration manifest pointer is missing",
             "content": {
               "application/json": {
                 "schema": {

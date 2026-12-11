@@ -4,6 +4,7 @@ pub async fn seed_runs(storage: &arco_core::ScopedStorage, run_ids: &[&str]) -> 
     };
     use arco_flow::orchestration::{flow_service::append_events_and_compact, ledger::LedgerWriter};
 
+    arco_flow::orchestration::compactor::MicroCompactor::provision_workspace(storage).await?;
     // Allow tests to submit IDs earlier than wall time without preceding the run.
     let timestamp = chrono::Utc::now() - chrono::Duration::minutes(1);
     let timestamp_ms = u64::try_from(timestamp.timestamp_millis())?;

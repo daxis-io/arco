@@ -820,7 +820,9 @@ mod tests {
 
     fn memory_storage() -> ScopedStorage {
         let backend: Arc<dyn StorageBackend> = Arc::new(MemoryBackend::new());
-        ScopedStorage::new(backend, TENANT, WORKSPACE).expect("scoped storage")
+        let storage = ScopedStorage::new(backend, TENANT, WORKSPACE).expect("scoped storage");
+        futures::executor::block_on(MicroCompactor::provision_workspace(&storage)).unwrap();
+        storage
     }
 
     /// Appends events through the real ledger and folds them with the real
@@ -1426,6 +1428,7 @@ mod tests {
             ScopedStorage::new(backend.clone(), TENANT, WORKSPACE).expect("scoped storage");
         let inspection =
             ScopedStorage::new(backend.full_access(), TENANT, WORKSPACE).expect("scoped storage");
+        futures::executor::block_on(MicroCompactor::provision_workspace(&inspection)).unwrap();
         (backend, storage, inspection)
     }
 

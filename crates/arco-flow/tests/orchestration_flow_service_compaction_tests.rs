@@ -90,6 +90,9 @@ async fn start_compactor_server(
 async fn dispatcher_compacts_emitted_events_to_prevent_ledger_spam() -> Result<()> {
     let backend = Arc::new(MemoryBackend::new());
     let storage = ScopedStorage::new(backend, "tenant", "workspace")?;
+    MicroCompactor::provision_workspace(&storage)
+        .await
+        .expect("new fixture workspace");
 
     let ledger = LedgerWriter::new(storage.clone());
     let compactor = MicroCompactor::new(storage.clone());
@@ -234,6 +237,9 @@ async fn dispatcher_compacts_emitted_events_to_prevent_ledger_spam() -> Result<(
 async fn compactor_skips_unknown_event_data_tags() -> Result<()> {
     let backend = Arc::new(MemoryBackend::new());
     let storage = ScopedStorage::new(backend, "tenant", "workspace")?;
+    MicroCompactor::provision_workspace(&storage)
+        .await
+        .expect("new fixture workspace");
     let compactor = MicroCompactor::new(storage.clone());
     let event_path = "ledger/orchestration/2026-06-20/01K0FUTUREEVENT0000000000.json";
 

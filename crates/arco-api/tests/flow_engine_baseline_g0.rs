@@ -412,6 +412,7 @@ impl Harness {
             .build()
             .test_router();
         let storage = ScopedStorage::new(backend, TENANT, WORKSPACE).expect("workspace scope");
+        futures::executor::block_on(MicroCompactor::provision_workspace(&storage)).unwrap();
         Self {
             api,
             storage,

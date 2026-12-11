@@ -448,9 +448,9 @@ class LocalIngress:
                 {"at": datetime.now(UTC).isoformat(), "status": status, "detail": detail}
             )
             if status is not None and HTTP_OK <= status < HTTP_MULTIPLE_CHOICES:
-                self.stats.delivered += 1
                 self._move(digest, record, "delivered")
                 LOG.info("ingress: delivered task %s (attempt %d)", task_id, attempt)
+                self.stats.delivered += 1
                 return
             retryable = status is None or status in (
                 HTTP_TOO_MANY_REQUESTS,
@@ -472,7 +472,6 @@ class LocalIngress:
             if self._stop.wait(wait):
                 LOG.warning("ingress: task %s stays pending for shutdown", task_id)
                 return
-        self.stats.dead += 1
         self._move(digest, record, "dead")
         LOG.error(
             "ingress: task %s dead-lettered after %d attempts: %s",
@@ -480,6 +479,7 @@ class LocalIngress:
             len(record["attempts"]),
             record["attempts"][-1]["detail"],
         )
+        self.stats.dead += 1
 
     def _post(self, record: Mapping[str, Any]) -> tuple[int | None, str]:
         headers = {"Content-Type": "application/json"}
@@ -926,6 +926,13 @@ class Stack:
             )
             self._wait_ready("s3", self.s3_url)
         self._ensure_bucket()
+        if self.config.s3_endpoint is None:
+            # This invocation allocated the private, empty Moto process.
+            subprocess.run(  # noqa: S603 - fixed binary and subcommand
+                [str(bin_dir / "arco_flow_compactor"), "provision-workspace"],
+                env={**self._scope_env(), **self._storage_env()},
+                check=True,
+            )
 
         compactor_url = self._compactor_client_url(self._internal_token())
         self._start(

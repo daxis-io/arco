@@ -37,6 +37,14 @@ Representative variables include:
   [request size limits](../operations/deploying.md#request-size-limits) for sizing.
 - Lifecycle: `ARCO_SHUTDOWN_TIMEOUT_SECONDS`, `ARCO_METRICS_ADDR` (see [Service Lifecycle](#service-lifecycle))
 
+`ARCO_JWT_SECRET_FILE` and `ARCO_TASK_TOKEN_SECRET_FILE` name a file that holds
+`ARCO_JWT_SECRET` or `ARCO_TASK_TOKEN_SECRET`, for example a mounted container
+secret, so the value stays out of the environment. A symbolic link is followed
+to the file it names, as Kubernetes secret volumes need. Surrounding whitespace
+is trimmed. Startup fails if both forms of one secret are set, or if the file is
+unreadable or empty. The error names the variable and the path, never the
+contents.
+
 ### Orchestration transactions
 
 `CommitOrchestrationBatch` and the orchestration participant of

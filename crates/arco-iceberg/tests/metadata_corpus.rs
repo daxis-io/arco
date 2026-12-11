@@ -141,8 +141,8 @@ const V1_EMPTY_TABLE_OMITS: &[&str] = &[
     "snapshots",
 ];
 
-/// Arco's create writes `"partition-specs": []` and `"sort-orders": []` when
-/// the request has none. iceberg-rust reads them as the unpartitioned spec 0
+/// Older Arco versions wrote `"partition-specs": []` and `"sort-orders": []` when
+/// the create request omitted them. iceberg-rust reads them as the unpartitioned spec 0
 /// and the unsorted order 0, which the spec says they mean.
 const DEFAULT_SPEC_AND_ORDER: &[&str] = &[
     "partition-specs/0",
@@ -203,12 +203,18 @@ const EXPECTATIONS: &[Expectation] = &[
         ..expect("fixture-schemaless")
     },
     // Create.
-    empty_spec_and_order("create-unpartitioned", EMPTY_TABLE_OMITS),
+    Expectation {
+        iceberg_output_omits: EMPTY_TABLE_OMITS,
+        ..expect("create-unpartitioned")
+    },
     Expectation {
         iceberg_output_omits: EMPTY_LOGS_OMITS,
         ..expect("create-partitioned-sorted")
     },
-    empty_spec_and_order("create-for-upgrade", EMPTY_TABLE_OMITS),
+    Expectation {
+        iceberg_output_omits: EMPTY_TABLE_OMITS,
+        ..expect("create-for-upgrade")
+    },
     // Single-table commits on a partitioned, sorted table.
     expect("commit-append"),
     expect("commit-branch-and-tag"),
@@ -296,15 +302,30 @@ const EXPECTATIONS: &[Expectation] = &[
     },
     // The multi-table coordinator and the one-table transaction route, on
     // tables created without a spec or order.
-    empty_spec_and_order("transaction-two-tables-a", EMPTY_PROPERTIES_OMITS),
-    empty_spec_and_order("transaction-two-tables-b", EMPTY_PROPERTIES_OMITS),
-    empty_spec_and_order("transaction-one-table", EMPTY_PROPERTIES_OMITS),
+    Expectation {
+        iceberg_output_omits: EMPTY_PROPERTIES_OMITS,
+        ..expect("transaction-two-tables-a")
+    },
+    Expectation {
+        iceberg_output_omits: EMPTY_PROPERTIES_OMITS,
+        ..expect("transaction-two-tables-b")
+    },
+    Expectation {
+        iceberg_output_omits: EMPTY_PROPERTIES_OMITS,
+        ..expect("transaction-one-table")
+    },
 ];
 
 /// Frozen files whose findings differ from what Arco writes now. Before the
 /// interim stopgap (#566), Arco's commit and register paths kept only modeled
 /// fields and accepted an upgrade to v3. These files are still in storage.
 const PRE_STOPGAP_EXPECTATIONS: &[Expectation] = &[
+    // These tables predate explicit unpartitioned and unsorted defaults on create.
+    empty_spec_and_order("create-unpartitioned", EMPTY_TABLE_OMITS),
+    empty_spec_and_order("create-for-upgrade", EMPTY_TABLE_OMITS),
+    empty_spec_and_order("transaction-two-tables-a", EMPTY_PROPERTIES_OMITS),
+    empty_spec_and_order("transaction-two-tables-b", EMPTY_PROPERTIES_OMITS),
+    empty_spec_and_order("transaction-one-table", EMPTY_PROPERTIES_OMITS),
     // Arco accepted `upgrade-format-version` to 3 and kept only its modeled
     // fields, so it wrote v3 without the required `next-row-id`.
     Expectation {
@@ -1650,7 +1671,7 @@ async fn live_corpus() -> LiveCorpus {
 /// Create, then single-table commits, including the shapes iceberg-rust
 /// rejects.
 async fn create_and_commit_scenarios(h: &mut Harness) {
-    // Create: no spec or order (empty lists), then partitioned and sorted with
+    // Create: no spec or order (explicit defaults), then partitioned and sorted with
     // nested types (last-partition-id 0, last-column-id from top level only).
     h.create(
         "create-unpartitioned",

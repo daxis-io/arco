@@ -87,9 +87,14 @@ impl ApiError {
 
 impl From<Error> for ApiError {
     fn from(error: Error) -> Self {
+        let message = error.missing_manifest_pointer_message();
         Self {
-            status: StatusCode::INTERNAL_SERVER_ERROR,
-            message: error.to_string(),
+            status: if message.is_some() {
+                StatusCode::CONFLICT
+            } else {
+                StatusCode::INTERNAL_SERVER_ERROR
+            },
+            message: message.unwrap_or_else(|| error.to_string()),
         }
     }
 }
@@ -367,6 +372,30 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn timer_ingest_maps_missing_pointer_to_conflict() {
+        let response = ApiError::from(Error::MissingManifestPointer {
+            reason: arco_flow::error::MissingPointerReason::CanonicalSnapshots(Vec::new()),
+        })
+        .into_response();
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+    }
+
+    #[test]
+    fn timer_ingest_preserves_only_remote_missing_pointer_conflicts() {
+        let message = "orchestration manifest pointer is missing; bootstrap refused (observed canonical snapshots: [])";
+        let missing = ApiError::from(Error::Core(arco_core::Error::PreconditionFailed {
+            message: message.into(),
+        }));
+        assert_eq!(missing.status, StatusCode::CONFLICT);
+        assert_eq!(missing.message, message);
+
+        let other = ApiError::from(Error::Core(arco_core::Error::PreconditionFailed {
+            message: "destination head changed".into(),
+        }));
+        assert_eq!(other.status, StatusCode::INTERNAL_SERVER_ERROR);
     }
 
     #[tokio::test]

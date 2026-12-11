@@ -33,10 +33,10 @@ pub async fn validate_cancellable_runs(
     let (_, state) = MicroCompactor::new(storage)
         .load_state()
         .await
-        .map_err(|error| {
+        .map_err(|error| map_flow_state_load_error(error, |error| {
             tracing::warn!(%error, "failed to load orchestration state for transaction admission");
             ApiError::internal("could not load orchestration state")
-        })?;
+        }))?;
     for envelope in events {
         let Some(ProtoEvent::RunCancelRequested(cancel)) = &envelope.event else {
             return Err(ApiError::internal(
@@ -447,9 +447,11 @@ fn require_visible_compaction(
 
 #[allow(clippy::needless_pass_by_value)]
 fn map_flow_compaction_error(error: FlowError) -> ApiError {
+    if let Some(message) = error.missing_manifest_pointer_message() {
+        return ApiError::conflict(message);
+    }
     match error {
-        FlowError::MissingManifestPointer { .. }
-        | FlowError::StaleFencingToken { .. }
+        FlowError::StaleFencingToken { .. }
         | FlowError::FencingLockUnavailable { .. }
         | FlowError::Core(arco_core::Error::PreconditionFailed { .. }) => {
             ApiError::conflict(error.to_string())
@@ -460,6 +462,18 @@ fn map_flow_compaction_error(error: FlowError) -> ApiError {
             | arco_core::Error::Validation { .. },
         ) => ApiError::bad_request(error.to_string()),
         _ => ApiError::internal(format!("orchestration compaction failed: {error}")),
+    }
+}
+
+/// Preserve the bootstrap refusal and let the caller map its other load failures.
+pub fn map_flow_state_load_error(
+    error: FlowError,
+    fallback: impl FnOnce(FlowError) -> ApiError,
+) -> ApiError {
+    if matches!(error, FlowError::MissingManifestPointer { .. }) {
+        ApiError::conflict(error.to_string())
+    } else {
+        fallback(error)
     }
 }
 

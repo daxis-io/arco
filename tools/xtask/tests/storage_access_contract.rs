@@ -551,8 +551,8 @@ impl Gate {
             ),
             Self::FlowLocalCompaction => (
                 FLOW_SERVICE,
-                Item::Fn("append_checked_events_and_compact"),
-                "let compactor = MicroCompactor::new(storage.clone());",
+                Item::Fn("append_with_guard"),
+                "local_compactor.compact_events_fenced(",
             ),
             Self::UnityCatalog => (
                 API_CONFIG,
@@ -683,7 +683,7 @@ fn lock_protocol() -> [Anchor; 2] {
         does(
             Op::Overwrite,
             LOCK,
-            Item::Fn("try_acquire"),
+            Item::Fn("take_over_expired"),
             "WritePrecondition::MatchesVersion(meta.version),",
         ),
     ]
@@ -1366,6 +1366,11 @@ fn lock_families() -> Vec<Family> {
                 ),
                 caller(
                     FLOW_SERVICE,
+                    Item::Fn("establish_fold_capability_barrier"),
+                    "let guard = orchestration_compaction_lock(storage)",
+                ),
+                caller(
+                    FLOW_SERVICE,
                     Item::Fn("append_checked_events_and_compact"),
                     "let guard = orchestration_compaction_lock(&storage)",
                 ),
@@ -1374,6 +1379,21 @@ fn lock_families() -> Vec<Family> {
                     FLOW_SERVICE,
                     Item::Fn("ledger_freshness_witness"),
                     "let record = match lock.read_lock_info().await {",
+                ),
+                caller(
+                    FLOW_AUTOMATION_RECONCILER,
+                    Item::Fn("publish_at_fresh_cut"),
+                    "load_backfill_cut(&state.ledger, &state.compactor, url)",
+                ),
+                caller(
+                    FLOW_SERVICE,
+                    Item::Fn("load_backfill_cut"),
+                    "let guard = orchestration_compaction_lock(&storage)",
+                ),
+                caller(
+                    FLOW_SERVICE,
+                    Item::Fn("append_events_at_epoch"),
+                    ".try_acquire_after(DEFAULT_LOCK_TTL, epoch)",
                 ),
                 caller(
                     FLOW_SWEEPER_SERVICE,
@@ -1397,7 +1417,7 @@ fn lock_families() -> Vec<Family> {
                     "let lock = DistributedLock::new(self.storage.backend().clone(), lock_path);",
                 ),
             ]),
-            note: "every orchestration append and the API cancel route hold this lock around compaction, and the sweeper reads it by exact key to tell an idle workspace from a lagging one; it is built over the unscoped backend, so one object serves every tenant and workspace in the bucket",
+            note: "every orchestration append and API cancel hold this bucket-wide lock around compaction. The sweeper and backfill planner read it by exact key. The planner conditionally acquires it at the published epoch to admit work and takes a fresh lease for a fenced empty repair after an unpublished acquisition",
         },
         Family {
             id: "control-plane-root-lock",
@@ -2083,7 +2103,7 @@ fn manifest_families() -> Vec<Family> {
                 does(
                     Read,
                     ACCEPTED_PLAN,
-                    Item::Fn("load_accepted_run_plan"),
+                    Item::Fn("decode_accepted_run_plan"),
                     "ApiPaths::manifest_path(&manifest.manifest_id)",
                 ),
                 does(
@@ -2702,7 +2722,7 @@ fn orchestration_families() -> Vec<Family> {
                     Read,
                     FLOW_INTERIM_PLANNING,
                     Item::Fn("load_backfill_manifest"),
-                    "read_metadata(storage, &path)",
+                    "read_metadata_if_present(storage, &path)",
                 ),
             ],
             note: "backfill admission pins the manifest defining range partitions; the reconciler reads the reference",
@@ -2721,19 +2741,19 @@ fn orchestration_families() -> Vec<Family> {
             anchors: vec![
                 key(
                     FLOW_INTERIM_PLANNING,
-                    Item::Fn("freeze_rejection_with_kind"),
+                    Item::Fn("freeze_rejection"),
                     r#""automation_rejections/{digest}.json""#,
                 ),
                 does(
                     Create,
                     FLOW_INTERIM_PLANNING,
-                    Item::Fn("freeze_rejection_with_kind"),
+                    Item::Fn("freeze_rejection"),
                     "WritePrecondition::DoesNotExist",
                 ),
                 does(
                     Read,
                     FLOW_INTERIM_PLANNING,
-                    Item::Fn("freeze_rejection_with_kind"),
+                    Item::Fn("freeze_rejection"),
                     "read_metadata(storage, &path)",
                 ),
             ],
@@ -2819,6 +2839,12 @@ fn orchestration_families() -> Vec<Family> {
                     FLOW_CRATE_PATHS,
                     Item::Const("ORCHESTRATION_MANIFEST_SNAPSHOT_PREFIX"),
                     r#""state/orchestration/manifests""#,
+                ),
+                does(
+                    Read,
+                    FLOW_COMPACTOR_SERVICE,
+                    Item::Fn("compact_events_internal"),
+                    ".head_raw(&orchestration_manifest_snapshot_path(&id))",
                 ),
                 does(
                     Create,

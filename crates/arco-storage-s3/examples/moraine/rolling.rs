@@ -67,7 +67,7 @@ impl InlineCatalogFixture for Rolling {
         if storage.tenant_id() != TENANT || !workspace.starts_with("inline-proof-rolling-") {
             return Err(invalid("dedicated rolling fixture required"));
         }
-        let (value, version) = inline::pin_image(storage).await.map_err(invalid)?;
+        let (value, meta) = inline::pin_image(storage).await.map_err(invalid)?;
         let stock = value
             .get("format_version")
             .and_then(serde_json::Value::as_u64)
@@ -95,7 +95,7 @@ impl InlineCatalogFixture for Rolling {
             Some(Box::new(Publication {
                 provider: storage.clone(),
                 memory: memory.clone(),
-                stock_version: version,
+                stock_version: meta.version,
                 activation: head,
                 before,
             }))

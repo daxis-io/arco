@@ -13,12 +13,17 @@ use arco_catalog::{
     ControlMvpStateStore, ScanRequest, StateScope,
 };
 use arco_core::ScopedStorage;
-use arco_core::storage::{MemoryBackend, StorageBackend, WritePrecondition, WriteResult};
+use arco_core::storage::{
+    MemoryBackend, ObjectMeta, StorageBackend, WritePrecondition, WriteResult,
+};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+
+#[path = "retention.rs"]
+mod retention;
 
 use super::{Result, TENANT, keyed_create, moraine::NoDelivery};
 
@@ -106,7 +111,7 @@ struct Cut {
 async fn open_cut(store: &ScopedStorage, workspace: &str, mut head: Head) -> Result<Cut> {
     let scope = StateScope::new(TENANT, workspace, "catalog");
     let seq = sequence(&head.pointer)?;
-    if head.format_version != VERSION
+    if !matches!(head.format_version, VERSION | retention::VERSION)
         || head.pointer["format_version"] != 9
         || head.pointer["scope"] != serde_json::to_value(&scope)?
         || !(1..=3).contains(&seq)
@@ -126,6 +131,9 @@ async fn open_cut(store: &ScopedStorage, workspace: &str, mut head: Head) -> Res
     put_private(&memory, &path, data.clone()).await?;
     if has_slot {
         spill.insert(path, data);
+    }
+    if head.format_version == retention::VERSION {
+        retention::check_manifest(&manifest)?;
     }
     let refs = manifest["tx_refs"].as_array().ok_or("missing tx_refs")?;
     if refs.len() as u64 != seq
@@ -177,7 +185,7 @@ async fn open_cut(store: &ScopedStorage, workspace: &str, mut head: Head) -> Res
     })
 }
 
-async fn pin_image(store: &ScopedStorage) -> Result<(Value, String)> {
+async fn pin_image(store: &ScopedStorage) -> Result<(Value, ObjectMeta)> {
     let before = store
         .head_raw(HEAD)
         .await?
@@ -187,28 +195,33 @@ async fn pin_image(store: &ScopedStorage) -> Result<(Value, String)> {
     }
     let bytes = store.get_range(HEAD, 0..before.size).await?;
     let after = store.head_raw(HEAD).await?.ok_or("HEAD disappeared")?;
-    if before.version.is_empty()
+    if before.etag.as_deref().is_none_or(str::is_empty)
+        || before.version.is_empty()
+        || before.last_modified != after.last_modified
         || before.version != after.version
         || after.size != bytes.len() as u64
         || before.size != after.size
     {
         return Err("HEAD changed while pinning".into());
     }
-    Ok((serde_json::from_slice(&bytes)?, before.version))
+    Ok((serde_json::from_slice(&bytes)?, before))
 }
 
-async fn pin(store: &ScopedStorage, allow_stock_seed: bool) -> Result<(Head, String)> {
-    let (value, version) = pin_image(store).await?;
-    let head = if allow_stock_seed && value["format_version"] == 9 && sequence(&value)? == 1 {
+async fn pin(store: &ScopedStorage, seed_format: Option<u32>) -> Result<(Head, ObjectMeta)> {
+    let (value, meta) = pin_image(store).await?;
+    let head = if let Some(format) = seed_format
+        && value["format_version"] == 9
+        && sequence(&value)? == 1
+    {
         Head {
-            format_version: VERSION,
+            format_version: format,
             pointer: value,
             inline: BTreeMap::new(),
         }
     } else {
         serde_json::from_value(value)?
     };
-    Ok((head, version))
+    Ok((head, meta))
 }
 
 async fn materialize(store: &ScopedStorage, objects: Objects) -> Result<()> {
@@ -266,6 +279,52 @@ async fn exact(memory: ScopedStorage, scope: StateScope) -> Result<Value> {
     Ok(result)
 }
 
+fn parent_pointer(pointer: &Value, manifest: &Value) -> Result<Value> {
+    id(manifest, "base_manifest_id")?;
+    let digest = field(manifest, "parent_manifest_sha256")?;
+    if digest.len() != 64 || !digest.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("invalid parent digest".into());
+    }
+    let mut parent = pointer.clone();
+    parent["logical_sequence"] = json!(sequence(pointer)? - 1);
+    parent["manifest_id"] = manifest["base_manifest_id"].clone();
+    parent["manifest_checksum_sha256"] = manifest["parent_manifest_sha256"].clone();
+    Ok(parent)
+}
+
+async fn read_ticket(
+    store: &ScopedStorage,
+    workspace: &str,
+    mut cut: Cut,
+    previous: &Value,
+    ticket: &str,
+    format: u32,
+    meta: &ObjectMeta,
+) -> Result<Value> {
+    let requested: Value = serde_json::from_str(ticket)?;
+    if requested != revision(previous) {
+        // Only the immediate, authenticated parent is in this experiment's contract.
+        let parent = parent_pointer(previous, &cut.manifest)?;
+        if requested != revision(&parent) {
+            return Err("revision outside selected lineage".into());
+        }
+        if format == retention::VERSION && !retention::protected(meta, retention::now()?)? {
+            return Err("displaced token expired".into());
+        }
+        cut = open_cut(
+            store,
+            workspace,
+            Head {
+                format_version: format,
+                pointer: parent,
+                inline: BTreeMap::new(),
+            },
+        )
+        .await?;
+    }
+    exact(cut.memory, StateScope::new(TENANT, workspace, "catalog")).await
+}
+
 async fn candidate_objects(
     memory: &ScopedStorage,
     before: &[arco_core::scoped_storage::ScopedPath],
@@ -286,6 +345,24 @@ async fn candidate_objects(
     Ok(objects)
 }
 
+async fn replay(
+    authority: &ControlCatalogAuthority,
+    key: &str,
+    name: &str,
+    description: &str,
+) -> Result<Value> {
+    let Some((catalog, receipt)) = authority
+        .replay_inline_fixture_create(key, name, description)
+        .await?
+    else {
+        return Ok(json!({"status": "unresolved", "boundary": "receipt-absent"}));
+    };
+    Ok(json!({
+        "status": "replayed", "value": super::catalog_value(&catalog),
+        "receipt": serde_json::from_slice::<Value>(&receipt)?
+    }))
+}
+
 pub async fn operation(
     store: ScopedStorage,
     workspace: &str,
@@ -296,58 +373,58 @@ pub async fn operation(
         return Err("dedicated inline-proof workspace required".into());
     }
     let scope = StateScope::new(TENANT, workspace, "catalog");
-    let (head, version) = pin(&store, command == "inline-first").await?;
+    let seed_format = match command {
+        "inline-first" | "inline-replay" => Some(VERSION),
+        "inline-retention-first" => Some(retention::VERSION),
+        _ => None,
+    };
+    if command == "inline-retention-first" && !workspace.starts_with("inline-proof-retention-") {
+        return Err("dedicated retention workspace required".into());
+    }
+    let (head, meta) = pin(&store, seed_format).await?;
+    let format = head.format_version;
+    if command == "inline-collect" && (format != retention::VERSION || !args.is_empty()) {
+        return Err("collection requires retention format and no arguments".into());
+    }
     let previous = head.pointer.clone();
-    let mut cut = open_cut(&store, workspace, head).await?;
+    let cut = open_cut(&store, workspace, head).await?;
+    if command == "inline-collect" {
+        return retention::collect(&store, workspace, &previous, &cut, &meta).await;
+    }
     if let ("inline-exact", [ticket]) = (command, args) {
-        let requested: Value = serde_json::from_str(ticket)?;
-        if requested != revision(&previous) {
-            // Only the immediate, authenticated parent is in this experiment's contract.
-            let mut parent = previous.clone();
-            parent["logical_sequence"] = json!(sequence(&previous)? - 1);
-            parent["manifest_id"] = cut.manifest["base_manifest_id"].clone();
-            parent["manifest_checksum_sha256"] = cut.manifest["parent_manifest_sha256"].clone();
-            if requested != revision(&parent) {
-                return Err("revision outside selected lineage".into());
-            }
-            cut = open_cut(
-                &store,
-                workspace,
-                Head {
-                    format_version: VERSION,
-                    pointer: parent,
-                    inline: BTreeMap::new(),
-                },
-            )
-            .await?;
-        }
-        return exact(cut.memory, scope).await;
+        return read_ticket(&store, workspace, cut, &previous, ticket, format, &meta).await;
     }
     let Cut { memory, spill, .. } = cut;
     let [key, name, description] = args else {
         return Err("expected keyed create".into());
     };
-    let inline = match (command, previous["logical_sequence"].as_u64(), spill.len()) {
-        ("inline-canonical", Some(2), 4) | ("inline-replay", Some(_), _) => false,
-        ("inline-first", Some(1), 0) | ("inline-successor", Some(2), 4) => true,
+    let authority = ControlCatalogAuthority::new(memory.clone(), scope)?
+        .with_inline_fixture_ids()
+        .with_projection_notifier(Arc::new(NoDelivery));
+    let seq = sequence(&previous)?;
+    let inline = match (command, seq, spill.len()) {
+        ("inline-replay", _, _)
+        | ("inline-first", 2..=3, _)
+        | ("inline-successor" | "inline-canonical", 3, _) => {
+            return replay(&authority, key, name, description).await;
+        }
+        ("inline-canonical", 2, 4) => false,
+        ("inline-first" | "inline-retention-first", 1, 0) | ("inline-successor", 2, 4) => true,
         _ => return Err("unsupported writer or cut".into()),
     };
     let paths = ControlMvpPaths::new("catalog");
     let before = memory.list(&paths.base_prefix()).await?;
-    let authority = ControlCatalogAuthority::new(memory.clone(), scope)?
-        .with_inline_fixture_ids()
-        .with_projection_notifier(Arc::new(NoDelivery));
     let value = keyed_create(&authority, key, name, description).await?;
     let pointer = serde_json::from_slice::<Value>(&memory.get_raw(HEAD).await?)?;
     if pointer == previous {
         return Ok(json!({"status": "replayed", "value": value}));
     }
-    if command == "inline-replay" {
-        return Err("missing committed receipt".into());
-    }
     let objects = candidate_objects(&memory, &before).await?;
+    if format == retention::VERSION {
+        retention::check_successor(&objects, &pointer, &previous)?;
+    }
     let head = Head {
-        format_version: VERSION,
+        format_version: format,
         pointer,
         inline: if inline {
             objects
@@ -366,17 +443,14 @@ pub async fn operation(
     if !inline {
         materialize(&store, objects).await?;
     }
-    match store
-        .put_raw(
-            HEAD,
-            bytes.into(),
-            WritePrecondition::MatchesVersion(version),
-        )
-        .await?
-    {
-        WriteResult::Success { .. } => {
+    let condition = WritePrecondition::MatchesVersion(meta.version);
+    match store.put_raw(HEAD, bytes.into(), condition).await {
+        Ok(WriteResult::Success { .. }) => {
             Ok(json!({"status":"returned", "value":value, "revision":revision(&head.pointer)}))
         }
-        WriteResult::PreconditionFailed { .. } => Err("HEAD CAS lost".into()),
+        Ok(WriteResult::PreconditionFailed { .. }) => Err("HEAD CAS lost".into()),
+        Err(error) => Ok(json!({
+            "status": "unresolved", "boundary": "final-head-put", "error": error.to_string()
+        })),
     }
 }

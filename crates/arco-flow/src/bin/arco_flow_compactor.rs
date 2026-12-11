@@ -232,6 +232,9 @@ impl From<Error> for ApiError {
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
+        if self.status == StatusCode::CONFLICT {
+            return arco_flow::service::flow_conflict_response(&self.message);
+        }
         (
             self.status,
             Json(ErrorResponse {
@@ -389,6 +392,31 @@ async fn refresh_fold_capability_handler(
     }
     if !manifest_supports(&manifest, LEASE_EXPIRY_V1) {
         publish_lease_expiry_marker(&state.storage, &state.compactor).await?;
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn refresh_verified_output_handler(
+    State(state): State<AppState>,
+) -> std::result::Result<StatusCode, ApiError> {
+    use arco_flow::orchestration::fold_capabilities::{
+        DEPENDENCY_RELEASE_VERIFIED_OUTPUT_V1 as CAPABILITY, manifest_supports,
+    };
+    let manifest = state.compactor.load_current_manifest_only().await?;
+    if manifest.uses_worker_pull() {
+        return Err(ApiError {
+            status: StatusCode::CONFLICT,
+            message: "fold capability refresh is not supported for worker-pull workspaces".into(),
+        });
+    }
+    if !manifest_supports(&manifest, CAPABILITY) {
+        arco_flow::orchestration::flow_service::establish_fold_capability_barrier(
+            &state.storage,
+            &state.compactor,
+            None,
+            &[CAPABILITY.to_owned()].into(),
+        )
+        .await?;
     }
     Ok(StatusCode::NO_CONTENT)
 }
@@ -924,6 +952,10 @@ fn build_router(state: AppState, internal_auth: Arc<InternalAuthState>) -> Route
         .route(
             "/internal/refresh-fold-capability",
             post(refresh_fold_capability_handler),
+        )
+        .route(
+            "/internal/refresh-verified-output",
+            post(refresh_verified_output_handler),
         )
         .route("/legacy/salvage-rebuild", post(salvage_rebuild_handler))
         .route("/restore", post(restore_handler))
@@ -1647,6 +1679,32 @@ mod tests {
         assert!(manifest.epoch > 0);
     }
 
+    #[tokio::test]
+    async fn verified_output_refresh_publishes_once_under_the_compactors_fence() {
+        use arco_flow::orchestration::fold_capabilities::{
+            DEPENDENCY_RELEASE_VERIFIED_OUTPUT_V1, manifest_supports,
+        };
+        let state = test_state();
+        let router = build_router(state.clone(), test_internal_auth_state());
+        for authenticated in [false, true, true] {
+            let mut request = refresh_request(authenticated);
+            *request.uri_mut() = "/internal/refresh-verified-output".parse().unwrap();
+            let status = router.clone().oneshot(request).await.unwrap().status();
+            if !authenticated {
+                assert_eq!(status, StatusCode::UNAUTHORIZED);
+                assert_refresh_lock_absent(&state).await;
+                continue;
+            }
+            assert_eq!(status, StatusCode::NO_CONTENT);
+            let manifest = state.compactor.visible_manifest().await.unwrap().unwrap();
+            assert!(manifest_supports(
+                &manifest,
+                DEPENDENCY_RELEASE_VERIFIED_OUTPUT_V1
+            ));
+            assert_eq!(manifest.epoch, 1);
+        }
+    }
+
     /// B2 (review r4): the generic fenced `/compact` route cannot first enable
     /// `lease_expiry.v1` while `ARCO_FLOW_LEASE_EXPIRY_FOLD_READY` is off, and
     /// it keeps a marker that a ready compactor already published.
@@ -1759,6 +1817,64 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn export_and_destructive_reconcile_expose_the_missing_pointer() {
+        let state = test_state();
+        let snapshot = "state/orchestration/manifests/00000000000000000001.json";
+        state
+            .storage
+            .put_raw(
+                snapshot,
+                Bytes::from_static(b"{}"),
+                WritePrecondition::DoesNotExist,
+            )
+            .await
+            .unwrap();
+        state
+            .storage
+            .delete(arco_flow::orchestration_manifest_pointer_path())
+            .await
+            .unwrap();
+        let router = build_router(state, test_report_only_internal_auth_state());
+        for (path, body, status) in [
+            ("/export", "", StatusCode::CONFLICT),
+            (
+                "/internal/reconcile",
+                r#"{"repair":true}"#,
+                StatusCode::CONFLICT,
+            ),
+            ("/internal/reconcile", r#"{"repair":false}"#, StatusCode::OK),
+        ] {
+            let response = router
+                .clone()
+                .oneshot(
+                    Request::post(path)
+                        .header("content-type", "application/json")
+                        .body(Body::from(body))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), status, "{path}: {body}");
+            let bytes = to_bytes(response.into_body(), 8192).await.unwrap();
+            let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            if status == StatusCode::CONFLICT {
+                assert_eq!(body["code"], "CONFLICT");
+                assert_eq!(
+                    body["message"],
+                    format!(
+                        "orchestration manifest pointer is missing; bootstrap refused (observed canonical snapshots: [{snapshot:?}])"
+                    ),
+                );
+            } else {
+                assert_eq!(
+                    body["report"]["orphan_manifest_snapshots"],
+                    serde_json::json!([snapshot])
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn compact_endpoint_requires_auth_when_internal_auth_enforced() {
         let router = build_router(test_state(), test_internal_auth_state());
         let response = router
@@ -1862,6 +1978,167 @@ mod tests {
             .await
             .expect("request failed");
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[derive(Default)]
+    struct DeletePointerAfterHead(MemoryBackend);
+
+    #[async_trait::async_trait]
+    impl arco_core::storage::StorageBackend for DeletePointerAfterHead {
+        async fn get(&self, path: &str) -> arco_core::Result<Bytes> {
+            self.0.get(path).await
+        }
+
+        async fn get_range(
+            &self,
+            path: &str,
+            range: std::ops::Range<u64>,
+        ) -> arco_core::Result<Bytes> {
+            self.0.get_range(path, range).await
+        }
+
+        async fn put(
+            &self,
+            path: &str,
+            data: Bytes,
+            condition: WritePrecondition,
+        ) -> arco_core::Result<arco_core::WriteResult> {
+            self.0.put(path, data, condition).await
+        }
+
+        async fn delete(&self, path: &str) -> arco_core::Result<()> {
+            self.0.delete(path).await
+        }
+
+        async fn list(
+            &self,
+            prefix: &str,
+        ) -> arco_core::Result<Vec<arco_core::storage::ObjectMeta>> {
+            self.0.list(prefix).await
+        }
+
+        async fn head(
+            &self,
+            path: &str,
+        ) -> arco_core::Result<Option<arco_core::storage::ObjectMeta>> {
+            let observed = self.0.head(path).await?;
+            if observed.is_some()
+                && path.ends_with(arco_flow::orchestration_manifest_pointer_path())
+            {
+                self.0.delete(path).await?;
+            }
+            Ok(observed)
+        }
+
+        async fn signed_url(
+            &self,
+            path: &str,
+            expiry: std::time::Duration,
+        ) -> arco_core::Result<String> {
+            self.0.signed_url(path, expiry).await
+        }
+    }
+
+    async fn post_restore_cut(storage: &ScopedStorage) -> (StatusCode, serde_json::Value) {
+        use arco_core::lock::{DEFAULT_LOCK_TTL, DistributedLock};
+        use arco_flow::orchestration::events::{
+            OrchestrationEvent, OrchestrationEventData, TriggerInfo,
+        };
+        use arco_flow::orchestration::ledger::LedgerWriter;
+        use arco_flow::orchestration_compaction_lock_path;
+
+        let source = test_state();
+        let event = OrchestrationEvent::new(
+            "acme",
+            "prod",
+            OrchestrationEventData::RunTriggered {
+                run_id: "restored-run".into(),
+                plan_id: "restored-plan".into(),
+                trigger: TriggerInfo::Manual {
+                    user_id: "restore-test".into(),
+                },
+                root_assets: vec![],
+                run_key: None,
+                labels: std::collections::HashMap::new(),
+                code_version: None,
+            },
+        );
+        let ledger = LedgerWriter::new(source.storage);
+        let event_path = LedgerWriter::event_path(&event);
+        ledger.append(event).await.unwrap();
+        source
+            .compactor
+            .compact_events(vec![event_path])
+            .await
+            .unwrap();
+        let cut = Bytes::from(source.compactor.export_selected_cut().await.unwrap());
+        let digest = format!("sha256:{}", hex::encode(Sha256::digest(&cut)));
+        let cut_path = "state/orchestration/recovery-cuts/fixture.json";
+        storage
+            .put_raw(cut_path, cut, WritePrecondition::DoesNotExist)
+            .await
+            .unwrap();
+        let lock_path = orchestration_compaction_lock_path();
+        let lock = DistributedLock::new(storage.backend().clone(), lock_path);
+        let guard = lock.acquire(DEFAULT_LOCK_TTL, 1).await.unwrap();
+        let destination = AppState {
+            compactor: MicroCompactor::new(storage.clone()),
+            storage: storage.clone(),
+            repair_automation: RepairAutomationConfig::default(),
+            repair_backlog: Arc::new(tokio::sync::Mutex::new(RepairBacklogState::default())),
+        };
+        let response = build_router(destination, test_report_only_internal_auth_state())
+            .oneshot(
+                Request::post("/restore")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "retained_cut_path": cut_path,
+                            "retained_cut_sha256": digest,
+                            "fencing_token": guard.fencing_token().sequence(),
+                            "lock_path": lock_path,
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        guard.release().await.unwrap();
+        let status = response.status();
+        let bytes = to_bytes(response.into_body(), 8192).await.unwrap();
+        (status, serde_json::from_slice(&bytes).unwrap())
+    }
+
+    #[tokio::test]
+    async fn restore_reports_pointer_loss_between_head_and_read() {
+        let storage =
+            ScopedStorage::new(Arc::new(DeletePointerAfterHead::default()), "acme", "prod")
+                .unwrap();
+        MicroCompactor::provision_workspace(&storage).await.unwrap();
+        let (status, body) = post_restore_cut(&storage).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert_eq!(body["code"], "CONFLICT");
+        assert_eq!(
+            body["message"],
+            "orchestration manifest pointer is missing; bootstrap refused (observed canonical snapshots: [])"
+        );
+        assert!(matches!(
+            storage
+                .get_raw(arco_flow::orchestration_manifest_pointer_path())
+                .await,
+            Err(CoreError::NotFound(_) | CoreError::ResourceNotFound { .. })
+        ));
+    }
+
+    #[tokio::test]
+    async fn restore_installs_sealed_cut_when_destination_pointer_is_absent() {
+        let storage = ScopedStorage::new(Arc::new(MemoryBackend::new()), "acme", "prod").unwrap();
+        let (status, body) = post_restore_cut(&storage).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let (manifest, fold) = MicroCompactor::new(storage).load_state().await.unwrap();
+        assert_eq!(body["manifest_id"], manifest.manifest_id);
+        assert!(fold.runs.contains_key("restored-run"));
     }
 
     #[tokio::test]

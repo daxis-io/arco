@@ -18,9 +18,8 @@ use chrono::{Duration, TimeZone, Utc};
 
 use arco_flow::orchestration::compactor::FoldState;
 use arco_flow::orchestration::compactor::fold::{
-    BackfillChunkRow, BackfillRow, RunRow, ScheduleDefinitionRow, ScheduleStateRow, SensorStateRow,
+    BackfillChunkRow, BackfillRow, ScheduleDefinitionRow, ScheduleStateRow, SensorStateRow,
 };
-use arco_flow::orchestration::compactor::manifest::Watermarks;
 use arco_flow::orchestration::controllers::backfill::{
     BackfillController, PartitionResolver, PlanBackfillChunkRequest,
 };
@@ -320,64 +319,82 @@ fn parity_m2_backfill_plan_chunk_emits_chunk_and_run_requested_with_partition_se
     ));
 }
 
-#[test]
-fn parity_m2_backfill_reconcile_returns_empty_when_compaction_watermarks_are_stale() {
-    let resolver = Arc::new(StaticPartitionResolver::new(vec![
-        "2025-01-01".into(),
-        "2025-01-02".into(),
-        "2025-01-03".into(),
-    ]));
-
-    let controller = BackfillController::with_defaults(
-        resolver,
-        2,                    // default_chunk_size
-        1,                    // default_max_concurrent
-        Duration::seconds(1), // max_compaction_lag (tight to force stale)
-    );
-
-    let watermarks = Watermarks {
-        last_committed_event_id: None,
-        last_visible_event_id: None,
-        events_processed_through: None,
-        last_processed_file: None,
-        last_processed_at: Utc::now() - Duration::seconds(120),
+#[tokio::test]
+async fn idle_backfill_plans_only_at_a_published_ledger_cut() {
+    use arco_core::{ScopedStorage, lock::DistributedLock, storage::MemoryBackend};
+    use arco_flow::orchestration::controllers::LedgerFreshness;
+    use arco_flow::orchestration::flow_service::{
+        append_events_and_compact, orchestration_ledger_freshness,
     };
+    use arco_flow::orchestration::{LedgerWriter, compactor::MicroCompactor};
 
-    let mut backfills = HashMap::new();
-    backfills.insert(
-        "bf_01HQ123".to_string(),
-        BackfillRow {
-            tenant_id: "tenant-abc".into(),
-            workspace_id: "workspace-prod".into(),
-            backfill_id: "bf_01HQ123".into(),
-            asset_selection: vec!["analytics.daily".into()],
+    let storage =
+        ScopedStorage::new(Arc::new(MemoryBackend::new()), "tenant", "workspace").unwrap();
+    MicroCompactor::provision_workspace(&storage).await.unwrap();
+    let resolver = Arc::new(StaticPartitionResolver::new(vec!["a".into(), "b".into()]));
+    let controller = BackfillController::new(resolver);
+    let event = OrchestrationEvent::new(
+        "tenant",
+        "workspace",
+        OrchestrationEventData::BackfillCreated {
+            backfill_id: "bf".into(),
+            client_request_id: "request".into(),
+            asset_selection: vec!["a.x".into()],
             code_version: None,
             partition_selector: arco_flow::orchestration::events::PartitionSelector::Range {
-                start: "2025-01-01".into(),
-                end: "2025-01-03".into(),
+                start: "a".into(),
+                end: "b".into(),
             },
-            chunk_size: 2,
+            total_partitions: 2,
+            chunk_size: 1,
             max_concurrent_runs: 1,
-            state: BackfillState::Running,
-            state_version: 1,
-            total_partitions: 3,
-            planned_chunks: 0,
-            completed_chunks: 0,
-            failed_chunks: 0,
             parent_backfill_id: None,
-            created_at: Utc::now(),
-            row_version: "01HQBF".into(),
         },
     );
-
+    append_events_and_compact(&LedgerWriter::new(storage.clone()), None, vec![event])
+        .await
+        .unwrap();
+    let (mut manifest, fold) = MicroCompactor::new(storage.clone())
+        .load_state()
+        .await
+        .unwrap();
+    manifest.watermarks.last_processed_at = Utc::now() - Duration::hours(1);
+    let freshness = orchestration_ledger_freshness(&storage, &manifest).await;
+    assert_eq!(freshness, LedgerFreshness::Current);
     let events = controller.reconcile(
-        &watermarks,
-        &backfills,
-        &HashMap::<String, BackfillChunkRow>::new(),
-        &HashMap::<String, RunRow>::new(),
+        freshness,
+        &fold.backfills,
+        &fold.backfill_chunks,
+        &fold.runs,
     );
+    assert!(events.iter().any(|event| matches!(
+        event.data,
+        OrchestrationEventData::BackfillChunkPlanned { .. }
+    )));
 
-    assert!(events.is_empty());
+    DistributedLock::new(
+        storage.backend().clone(),
+        arco_flow::orchestration_compaction_lock_path(),
+    )
+    .acquire(std::time::Duration::from_secs(30), 1)
+    .await
+    .unwrap()
+    .release()
+    .await
+    .unwrap();
+    manifest.watermarks.last_processed_at = Utc::now();
+    let freshness = orchestration_ledger_freshness(&storage, &manifest).await;
+    assert_eq!(freshness, LedgerFreshness::Stale);
+    assert!(
+        controller
+            .reconcile(
+                freshness,
+                &fold.backfills,
+                &fold.backfill_chunks,
+                &fold.runs
+            )
+            .is_empty()
+    );
 }
 
 fn poll_sensor_evaluated_event(

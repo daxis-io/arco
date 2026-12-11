@@ -101,6 +101,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 The table-read, event-stream, Usage, activity-event and governed-read surfaces stay off until they are configured through `ARCO_UNITY_CATALOG_TABLE_READS_ENABLED`, `ARCO_EVENT_STREAM_BINDINGS` or `ARCO_ACTIVITY_TABLE_BINDINGS`, `ARCO_USAGE_TABLE_BINDINGS` or `ARCO_GOVERNED_CATALOG_READ`, and event streams and Usage also stay off in debug mode. The managed-delta allocation and storage-probe routes are mounted by default and return 503 without `ARCO_MANAGED_DELTA_ROOT` (the probe checks `CREATE_TABLE` before the root); managed-root approval (`PUT`) also needs that root, while revocation (`DELETE`) does not. These surfaces authorize from metastore principal, catalog-object and grant records. The owner API above writes direct table `SELECT` grants for a caller that already holds table `MANAGE`, but no production API writes principal or catalog-object records or `MODIFY`, `CREATE_TABLE` or `MANAGE` grants yet (UC `PATCH /permissions/{securable_type}/{full_name}` still returns 501), so every one of these checks, including that API's own `MANAGE` check, denies every caller until those records exist. `docs/guide/src/reference/table-read-extension.md` documents the read, event stream, Usage, managed-root and table `SELECT` contracts.
 
 ### Changed
+- **Breaking Rust API:** `BackfillController::reconcile` now takes
+  `LedgerFreshness`, and `BackfillController::with_defaults` no longer accepts
+  a compaction-lag argument. Update callers to supply the ledger-cut witness.
+  Backfill automation admits at most one batch per published cut. A batch
+  appended before compaction can be folded by repair after a newer cut admits
+  another batch, so this is not a contiguous-frontier capacity bound. The
+  compaction lock remains bucket-wide. Another workspace's writes can defer
+  planning, so one workspace per bucket is the supported dogfood topology
+  until the D1 per-workspace lock production gate lands.
+  `ARCO_FLOW_BACKFILL_CAS_RETRIES` sets retries per planning or admission
+  phase (default 3, range 0–16). For remote compaction, upgrade all Flow
+  compactor replicas before the automation reconciler. Repair relies on the
+  fenced-empty epoch stamp from #548 and on fenced writes skipping snapshot
+  IDs left behind by a failed pointer publication. If a same-fence retry skips
+  its twin's snapshot and loses the pointer CAS, it can acknowledge the
+  selected batch as visible. Persisted mode retries a lost pointer CAS after a
+  skip before falling back to a persisted-only acknowledgement. Backfill attempts that remain stale after the
+  repair check increment `arco_flow_backfill_cas_total{outcome="stale_unrepaired"}`.
+  Automation checks the verified-output barrier once before reading its planning cut.
+  A remote compactor without the refresh route keeps new plans on legacy semantics
+  until the marker is visible. Conditional appends carry the frozen events’ fold requirements.
+  If backfill recovery is refused and releasing the compaction lock also fails,
+  the reconciler returns the refusal and logs the release error.
 
 - Lifecycle callbacks now distinguish a superseded or expired worker lease from
   an invalid task token. Workers can inspect the optional `reason` on 409/410.
@@ -247,11 +270,13 @@ The table-read, event-stream, Usage, activity-event and governed-read surfaces s
   on only one of them is refused when frozen and fails closed when recovered.
   The task projection gains four nullable columns, and `partition_status`
   gains `last_materialization_version`, so attempts and materializations are
-  ordered independently for facts of bound runs and on rows that already
-  record a materialization version: a later failed attempt does not supersede
-  a materialization, a later materialization at completion still does, and a
-  rejection records the attempt it judges as failed. Rows touched only by
-  unbound runs never record the version and keep the single ordering. `fold_capabilities` carries
+  ordered independently for bound facts and already-versioned rows.
+  `partition_status.materialization_order.v1` extends that ordering to unbound
+  facts in marked publications. Upgrade all manifest readers and compactors
+  before setting `ARCO_FLOW_PARTITION_MATERIALIZATION_ORDER_READY=true`. An
+  existing verified-output workspace can activate on an empty publication.
+  Older unversioned materializations use the row version as an upper bound
+  when a later attempt has already advanced it. `fold_capabilities` carries
   the plan's binding, so a replay that folds task events before their run
   event still holds dependents and materializations until verification.
   `materialization_code_version` and `materialization_event_id` keep the code
@@ -336,6 +361,9 @@ The table-read, event-stream, Usage, activity-event and governed-read surfaces s
 - **Breaking for custom log uploaders:** User-authenticated `POST /api/v1/workspaces/{workspace_id}/runs/{run_id}/logs` returns 410 for all attempts, including terminal attempts. Migrate to `POST /api/v1/tasks/{task_id}/logs` with the active attempt's task token and send logs before completing the task. Python callers of `ArcoFlowApiClient.upload_logs` now get a `DeprecationWarning` and should switch to `upload_task_logs`. The current SDK worker already uses that callback. Existing logs and the GET endpoint are unchanged.
 
 ### Fixed
+- Flow backfill planning checks the published compaction epoch in place of the
+  30-second watermark limit. A time-granularity change fails a pinned backfill
+  before accepting a run under the new partitioning.
 - The Flow sweeper retries verification of a successful attempt’s uploaded output
   after storage recovers, so waiting dependents can run without a worker replay.
 - The Python worker no longer sends its task token to the user-authenticated log endpoint, which returned 401. It uploads before completion, keeps the tail of oversized logs, and makes at most three attempts on busy log uploads with at most 15 seconds of retry waiting. Log upload failures remain non-fatal. Deploy the API before upgrading workers to enable log delivery.

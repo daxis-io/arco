@@ -1729,7 +1729,7 @@ async fn workspace_url_and_task_id_mismatches_are_rejected_before_state_access()
 
     let backend = Arc::new(TracingMemoryBackend::new());
     let h = Harness::new(backend.clone(), DEFAULT_CAP).await?;
-    let foreign = ScopedStorage::new(backend.clone(), TENANT, "other-workspace")?;
+    let other_workspace = ScopedStorage::new(backend.clone(), TENANT, "other-workspace")?;
     let user = user_jwt();
     let task = h.scoped_token_for(
         TENANT,
@@ -1740,8 +1740,8 @@ async fn workspace_url_and_task_id_mismatches_are_rejected_before_state_access()
     );
     for provisioned in [false, true] {
         if provisioned {
-            MicroCompactor::provision_workspace(&foreign).await?;
-            MicroCompactor::new(foreign.clone())
+            MicroCompactor::provision_workspace(&other_workspace).await?;
+            MicroCompactor::new(other_workspace.clone())
                 .compact_events(vec![])
                 .await?;
         }
@@ -1799,7 +1799,8 @@ async fn workspace_url_and_task_id_mismatches_are_rejected_before_state_access()
 }
 
 #[tokio::test]
-async fn upload_and_heartbeat_observe_only_the_task_tokens_own_scope() -> Result<()> {
+async fn valid_task_tokens_for_unprovisioned_scopes_receive_409_on_upload_and_heartbeat()
+-> Result<()> {
     let harness = Harness::new(Arc::new(MemoryBackend::new()), DEFAULT_CAP).await?;
     let query = format!(
         "?attempt={}&attemptId={}",
@@ -1823,8 +1824,20 @@ async fn upload_and_heartbeat_observe_only_the_task_tokens_own_scope() -> Result
             let upload = harness
                 .upload_with(Some(&token), &query, Body::from(parquet_bytes(&[1])))
                 .await?;
+            let stale_token = harness.scoped_token_for(
+                tenant,
+                workspace,
+                &harness.task_id,
+                harness.attempt + 1,
+                "stale-attempt",
+            );
             let heartbeat = harness
-                .callback("heartbeat", &token, harness.attempt, &harness.attempt_id)
+                .callback(
+                    "heartbeat",
+                    &stale_token,
+                    harness.attempt + 1,
+                    "stale-attempt",
+                )
                 .await?;
             for (status, body) in [upload, heartbeat] {
                 assert_eq!(status, StatusCode::CONFLICT);
@@ -1861,14 +1874,14 @@ async fn rejected_uploads_never_read_the_body() -> Result<()> {
         harness.attempt, harness.attempt_id
     );
     let superseded = harness.token_for(&harness.task_id, harness.attempt, "att-superseded");
-    let foreign_tenant = harness.scoped_token_for(
+    let unprovisioned_tenant = harness.scoped_token_for(
         "tenant-b",
         WORKSPACE,
         &harness.task_id,
         harness.attempt,
         &harness.attempt_id,
     );
-    let foreign_workspace = harness.scoped_token_for(
+    let unprovisioned_workspace = harness.scoped_token_for(
         TENANT,
         "workspace-b",
         &harness.task_id,
@@ -1887,10 +1900,14 @@ async fn rejected_uploads_never_read_the_body() -> Result<()> {
             StatusCode::UNAUTHORIZED,
         ),
         ("missing token", None, StatusCode::UNAUTHORIZED),
-        ("foreign tenant", Some(foreign_tenant), StatusCode::CONFLICT),
         (
-            "foreign workspace",
-            Some(foreign_workspace),
+            "unprovisioned tenant",
+            Some(unprovisioned_tenant),
+            StatusCode::CONFLICT,
+        ),
+        (
+            "unprovisioned workspace",
+            Some(unprovisioned_workspace),
             StatusCode::CONFLICT,
         ),
     ] {
@@ -2239,17 +2256,18 @@ async fn retired_user_log_upload_checks_scope_without_polling_the_body() -> Resu
 }
 
 #[tokio::test]
-async fn task_logs_reject_out_of_scope_or_inactive_attempts_before_polling() -> Result<()> {
+async fn task_logs_refuse_unprovisioned_scopes_and_inactive_attempts_before_polling() -> Result<()>
+{
     let harness = Harness::new(Arc::new(MemoryBackend::new()), DEFAULT_CAP).await?;
     let token = harness.token();
-    let foreign_workspace = harness.scoped_token_for(
+    let unprovisioned_workspace = harness.scoped_token_for(
         TENANT,
         "foreign",
         &harness.task_id,
         harness.attempt,
         &harness.attempt_id,
     );
-    let foreign_tenant = harness.scoped_token_for(
+    let unprovisioned_tenant = harness.scoped_token_for(
         "foreign",
         WORKSPACE,
         &harness.task_id,
@@ -2259,12 +2277,12 @@ async fn task_logs_reject_out_of_scope_or_inactive_attempts_before_polling() -> 
     for (bearer, attempt, expected) in [
         (None, harness.attempt, StatusCode::UNAUTHORIZED),
         (
-            Some(foreign_workspace.as_str()),
+            Some(unprovisioned_workspace.as_str()),
             harness.attempt,
             StatusCode::CONFLICT,
         ),
         (
-            Some(foreign_tenant.as_str()),
+            Some(unprovisioned_tenant.as_str()),
             harness.attempt,
             StatusCode::CONFLICT,
         ),

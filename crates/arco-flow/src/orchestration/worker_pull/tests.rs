@@ -500,6 +500,8 @@ enum Fault {
     ChangeReceiptAfter,
     ReadChangedReceipt,
     OmitSnapshots,
+    PauseSnapshotHold,
+    PausePreparedSnapshot,
 }
 
 struct FaultBackend {
@@ -599,6 +601,12 @@ impl StorageBackend for FaultBackend {
             self.move_fault(Fault::ArmPauseHead, Fault::PauseHead);
         }
         let bytes = self.inner.get(path).await?;
+        if path.ends_with("/fixture/snapshot-hold")
+            && self.move_fault(Fault::PauseSnapshotHold, Fault::None)
+        {
+            self.arrived.notify_one();
+            self.resume.notified().await;
+        }
         if path.contains("/state/orchestration/manifests/")
             && self.move_fault(Fault::ReadChangedReceipt, Fault::None)
         {
@@ -626,6 +634,12 @@ impl StorageBackend for FaultBackend {
         data: Bytes,
         precondition: WritePrecondition,
     ) -> arco_core::Result<WriteResult> {
+        if path.contains("/state/orchestration/manifests/")
+            && self.move_fault(Fault::PausePreparedSnapshot, Fault::None)
+        {
+            self.arrived.notify_one();
+            self.resume.notified().await;
+        }
         let lock = (path == orchestration_compaction_lock_path())
             .then(|| serde_json::from_slice::<LockInfo>(&data).unwrap());
         if lock.as_ref().is_some_and(LockInfo::is_expired)
@@ -699,12 +713,13 @@ impl StorageBackend for FaultBackend {
     }
 
     async fn list(&self, prefix: &str) -> arco_core::Result<Vec<ObjectMeta>> {
-        if prefix.ends_with("/state/orchestration/manifests/")
+        let mut objects = self.inner.list(prefix).await?;
+        if prefix.contains("/state/orchestration/")
             && self.armed.load(Ordering::SeqCst) == Fault::OmitSnapshots as u8
         {
-            return Ok(Vec::new());
+            objects.retain(|object| !object.path.contains("/state/orchestration/manifests/"));
         }
-        self.inner.list(prefix).await
+        Ok(objects)
     }
 
     async fn head(&self, path: &str) -> arco_core::Result<Option<ObjectMeta>> {
@@ -795,9 +810,22 @@ async fn missing_pointer_refuses_push_and_idle_pull_even_when_list_omits_history
             .await
             .unwrap_err();
         if hidden {
+            let expected: Vec<_> = before
+                .keys()
+                .filter(|key| {
+                    key.starts_with("state/orchestration/")
+                        && !key.starts_with("state/orchestration/manifests/")
+                })
+                .cloned()
+                .collect();
+            assert!(
+                expected
+                    .iter()
+                    .any(|key| key == "state/orchestration/bootstrap-reservation.v1")
+            );
             assert!(matches!(refusal, Error::MissingManifestPointer {
-                reason: MissingPointerReason::RetainedKeys { total, .. }
-            } if total > 0));
+                reason: MissingPointerReason::RetainedKeys { keys, total }
+            } if total == expected.len() && keys == expected[..total.min(8)]));
         } else {
             assert_refused(refusal);
         }
@@ -811,7 +839,9 @@ async fn missing_pointer_refuses_push_and_idle_pull_even_when_list_omits_history
     report.checked_at -= chrono::Duration::days(1);
     assert!(matches!(
         reconciler.repair(&report).await,
-        Err(Error::Storage { message, .. }) if message == "refusing destructive repair without a selected orchestration pointer"
+        Err(Error::MissingManifestPointer {
+            reason: MissingPointerReason::CanonicalSnapshots(keys),
+        }) if keys.contains(&high)
     ));
     assert_eq!(inventory().await, before);
 }
@@ -899,12 +929,39 @@ async fn pending_pointer_cas_loser_retries_from_the_winning_publication() {
 
 #[tokio::test]
 async fn uncertain_provisioning_never_reissues_a_pending_pointer() {
-    for (fault, pending_exists) in [(Fault::Before, false), (Fault::After, true)] {
+    for (fault, pending_exists, diagnostic) in [
+        (
+            Fault::Before,
+            false,
+            "fixture: response lost before pointer CAS",
+        ),
+        (
+            Fault::After,
+            true,
+            "fixture: response lost after pointer CAS",
+        ),
+    ] {
         let backend = Arc::new(FaultBackend::unprovisioned(Arc::new(MemoryBackend::new())));
         let storage = backend.scope();
         backend.arm(fault);
-        assert!(MicroCompactor::provision_workspace(&storage).await.is_err());
-        assert!(MicroCompactor::provision_workspace(&storage).await.is_err());
+        let initial = MicroCompactor::provision_workspace(&storage)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(initial, Error::Core(arco_core::Error::Storage { message, .. })
+            if message == diagnostic)
+        );
+        let retry = MicroCompactor::provision_workspace(&storage)
+            .await
+            .unwrap_err();
+        if pending_exists {
+            assert!(matches!(retry, Error::Configuration { message }
+                if message == "workspace already has an orchestration pointer"));
+        } else {
+            assert!(matches!(retry, Error::MissingManifestPointer {
+                reason: MissingPointerReason::RetainedKeys { keys, total: 1 }
+            } if keys == ["state/orchestration/bootstrap-reservation.v1"]));
+        }
         let cold = MicroCompactor::new(storage.clone());
         if pending_exists {
             cold.compact_events(vec![]).await.unwrap();
@@ -914,14 +971,15 @@ async fn uncertain_provisioning_never_reissues_a_pending_pointer() {
                 .unwrap();
             backend.arm(Fault::OmitSnapshots);
         }
-        assert!(matches!(
-            cold.compact_events(vec![]).await,
-            Err(Error::MissingManifestPointer { .. })
-        ));
-        assert!(matches!(
-            MicroCompactor::provision_workspace(&storage).await,
-            Err(Error::MissingManifestPointer { .. })
-        ));
+        assert!(matches!(cold.compact_events(vec![]).await,
+            Err(Error::MissingManifestPointer { reason: MissingPointerReason::CanonicalSnapshots(keys) })
+                if keys.is_empty()));
+        assert!(
+            matches!(MicroCompactor::provision_workspace(&storage).await,
+            Err(Error::MissingManifestPointer {
+                reason: MissingPointerReason::RetainedKeys { keys, total: 1 }
+            }) if keys == ["state/orchestration/bootstrap-reservation.v1"])
+        );
     }
 }
 
@@ -1032,6 +1090,27 @@ async fn due_wake_reloads_when_the_selected_predecessor_changes() {
         .map(|row| row.run_id.as_str())
         .collect();
     assert_eq!(dispatched, BTreeSet::from(["concurrent", "first"]));
+}
+
+#[tokio::test]
+async fn claim_http_returns_typed_conflict_when_pointer_is_missing() {
+    let storage = ScopedStorage::new(Arc::new(MemoryBackend::new()), "tenant", "pull").unwrap();
+    let settings = config();
+    let credential = settings.sessions.get("left").unwrap().clone();
+    let host = WorkerPull::new(storage, settings).unwrap();
+    let (status, body) = post(
+        &host.router(),
+        "/api/v1/tasks/claim",
+        credential.expose_str(),
+        &serde_json::json!({"requestId": "missing"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(body["code"], "CONFLICT");
+    assert_eq!(
+        body["message"],
+        "orchestration manifest pointer is missing; bootstrap refused (observed canonical snapshots: [])"
+    );
 }
 
 fn grant(reply: ClaimReply) -> Box<ClaimGrant> {
@@ -2339,12 +2418,15 @@ async fn callback_reads_only_predecessor_while_a_cold_load_reads_rolled_output()
 
 #[tokio::test]
 async fn callback_replays_selected_completion_after_readback_failure() {
-    assert_selected_completion_replays(Fault::ReadBack).await;
+    Box::pin(assert_selected_completion_replays(Fault::ReadBack)).await;
 }
 
 #[tokio::test]
 async fn callback_rejects_a_changed_selected_receipt_and_replays_the_exact_completion() {
-    assert_selected_completion_replays(Fault::ChangeReceiptAfter).await;
+    Box::pin(assert_selected_completion_replays(
+        Fault::ChangeReceiptAfter,
+    ))
+    .await;
 }
 
 async fn assert_selected_completion_replays(fault: Fault) {
@@ -2553,6 +2635,725 @@ async fn metadata_only_projection_still_requires_selected_readback() {
     let generation = selected.worker_pull.unwrap().receipts["first"].generation;
     let replay = grant(host.claim("left", "first").await.unwrap());
     assert_eq!(replay.generation, generation);
+    assert_eq!(
+        host.compactor.load_state().await.unwrap().0.revision_ulid,
+        selected.revision_ulid
+    );
+}
+
+fn snapshot_hold_fixture<'a>(
+    storage: &'a ScopedStorage,
+    _plan: &'a str,
+    _binding: &'a ManagedDeltaSnapshotBinding,
+    now: DateTime<Utc>,
+) -> futures::future::BoxFuture<'a, PullResult<Option<DateTime<Utc>>>> {
+    Box::pin(async move {
+        let bytes = storage.get_raw("fixture/snapshot-hold").await?;
+        let until: DateTime<Utc> = serde_json::from_slice(&bytes)
+            .map_err(|_| PullError::Retryable("unavailable snapshot hold"))?;
+        Ok((now < until).then_some(until))
+    })
+}
+
+fn snapshot_host(storage: ScopedStorage, clock: &ManualClock) -> (WorkerPull, AcceptedRunPlan) {
+    use arco_core::managed_delta_snapshot::{
+        MANAGED_DELTA_SNAPSHOT_PAYLOAD, ManagedDeltaSnapshotKey,
+    };
+    let workspace = SnapshotWorkspaceScope {
+        organization_id: "org".into(),
+        application_id: "app".into(),
+        environment_id: "env".into(),
+        workspace_id: "workspace".into(),
+    };
+    let host = clock.attach(
+        WorkerPull::new(storage, config())
+            .unwrap()
+            .with_snapshot_hold_check(workspace.clone(), snapshot_hold_fixture),
+    );
+    let mut plan = plan("snapshot", 1).with_rivers_retry_policy().unwrap();
+    let task = plan.task_payloads.get_mut("task-000").unwrap();
+    task.as_object_mut().unwrap().insert(
+        MANAGED_DELTA_SNAPSHOT_PAYLOAD.into(),
+        serde_json::to_value(ManagedDeltaSnapshotBinding {
+            key: ManagedDeltaSnapshotKey {
+                workspace,
+                catalog_id: "00000000-0000-4000-8000-000000000011".into(),
+                table_id: "00000000-0000-4000-8000-000000000012".into(),
+                snapshot_id: "1".repeat(64),
+                delta_version: 0,
+            },
+            reader_lease_ref: "pin_01ARZ3NDEKTSV4RRFFQ69G5FAV".into(),
+            descriptor_sha256: "2".repeat(64),
+        })
+        .unwrap(),
+    );
+    (host, plan)
+}
+
+async fn snapshot_set_until(host: &WorkerPull, until: DateTime<Utc>) {
+    host.storage
+        .put_raw(
+            "fixture/snapshot-hold",
+            serde_json::to_vec(&until).unwrap().into(),
+            WritePrecondition::None,
+        )
+        .await
+        .unwrap();
+}
+
+async fn assert_snapshot_cancelled(host: &WorkerPull, request: &str, attempt: u32) {
+    let (selected, fold) = host.compactor.load_state().await.unwrap();
+    let revision = selected.revision_ulid;
+    let authority = selected.worker_pull.unwrap();
+    assert_eq!(authority.permits, [None]);
+    assert_eq!(authority.receipts[request].phase, Phase::Expired);
+    assert_eq!(authority.receipts[request].dispatch.attempt, attempt);
+    let run = &fold.runs["snapshot"];
+    assert_eq!(
+        run.state,
+        crate::orchestration::compactor::RunState::Cancelled
+    );
+    assert!(run.cancel_requested);
+    assert!(matches!(
+        host.claim("left", request).await.unwrap(),
+        ClaimReply::Expired
+    ));
+    assert_eq!(
+        host.compactor.load_state().await.unwrap().0.revision_ulid,
+        revision
+    );
+    assert!(matches!(
+        host.claim("right", "fresh").await.unwrap(),
+        ClaimReply::Empty
+    ));
+}
+
+#[tokio::test]
+async fn snapshot_initial_pickup_after_reader_ttl_cancels_and_releases() {
+    let clock = ManualClock::new();
+    let (host, plan) = snapshot_host(storage(), &clock);
+    host.accept_plan(&plan).await.unwrap();
+    snapshot_set_until(&host, (host.clock)() + TimeDelta::minutes(5)).await;
+    clock.jump(300);
+    assert!(matches!(
+        host.claim("left", "initial").await.unwrap(),
+        ClaimReply::Expired
+    ));
+    assert_snapshot_cancelled(&host, "initial", 1).await;
+}
+
+#[tokio::test]
+async fn snapshot_retry_after_reader_ttl_cancels_the_replacement_attempt() {
+    let clock = ManualClock::new();
+    let (host, plan) = snapshot_host(storage(), &clock);
+    host.accept_plan(&plan).await.unwrap();
+    snapshot_set_until(&host, (host.clock)() + TimeDelta::minutes(5)).await;
+    let first = grant(host.claim("left", "first-attempt").await.unwrap());
+    host.started(
+        &first.envelope.task_id,
+        &first.envelope.task_token,
+        &started_request(&first, "left"),
+    )
+    .await
+    .unwrap();
+    let mut failed = completed_request(&first, "left");
+    failed.outcome = WorkerOutcome::Failed;
+    failed.error = Some(TaskError {
+        category: ErrorCategory::Infrastructure,
+        message: "transient fixture failure".into(),
+        stack_trace: None,
+        retryable: Some(true),
+    });
+    host.completed(&first.envelope.task_id, &first.envelope.task_token, &failed)
+        .await
+        .unwrap();
+    let (_, fold) = host.compactor.load_state().await.unwrap();
+    assert_eq!(
+        fold.tasks[&("snapshot".into(), "task-000".into())].state,
+        TaskState::RetryWait
+    );
+    clock.jump(601);
+    assert!(matches!(
+        host.claim("left", "retry-attempt").await.unwrap(),
+        ClaimReply::Expired
+    ));
+    assert_snapshot_cancelled(&host, "retry-attempt", 2).await;
+}
+
+#[tokio::test]
+async fn snapshot_lost_claim_reply_after_reader_ttl_is_durably_expired() {
+    let backend = Arc::new(FaultBackend::new(Arc::new(MemoryBackend::new())));
+    let clock = ManualClock::new();
+    let (host, plan) = snapshot_host(backend.scope(), &clock);
+    host.accept_plan(&plan).await.unwrap();
+    snapshot_set_until(&host, (host.clock)() + TimeDelta::minutes(5)).await;
+    host.advance().await.unwrap();
+    clock.jump(297);
+    backend.arm(Fault::After);
+    assert!(host.claim("left", "lost").await.is_err());
+    let (selected, _) = host.compactor.load_state().await.unwrap();
+    let receipt = selected.worker_pull.unwrap().receipts["lost"].clone();
+    assert_eq!(receipt.phase, Phase::Active);
+    let capability = host.capability(&receipt);
+    clock.jump(4);
+    let (reopened, _) = snapshot_host(backend.scope(), &clock);
+    assert!(matches!(
+        reopened.claim("right", "lost").await,
+        Err(PullError::Conflict(_))
+    ));
+    assert!(matches!(
+        reopened.claim("left", "lost").await.unwrap(),
+        ClaimReply::Expired
+    ));
+    assert_snapshot_cancelled(&reopened, "lost", 1).await;
+    let callback = TaskStartedRequest {
+        attempt: receipt.dispatch.attempt,
+        attempt_id: receipt.dispatch.attempt_id,
+        worker_id: "left".into(),
+        traceparent: None,
+        started_at: None,
+    };
+    let task_id = arco_worker_contract::callback_task_id("snapshot", "task-000");
+    assert!(matches!(
+        reopened.started(&task_id, &capability, &callback).await,
+        Err(PullError::Conflict(_))
+    ));
+}
+
+#[tokio::test]
+async fn snapshot_corrupt_hold_does_not_grant_or_cancel_a_new_claim() {
+    let clock = ManualClock::new();
+    let (host, plan) = snapshot_host(storage(), &clock);
+    host.accept_plan(&plan).await.unwrap();
+    host.storage
+        .put_raw(
+            "fixture/snapshot-hold",
+            Bytes::from_static(b"corrupt"),
+            WritePrecondition::None,
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        host.claim("left", "new").await,
+        Err(PullError::Retryable(_))
+    ));
+    let (_, fold) = host.compactor.load_state().await.unwrap();
+    assert!(!fold.runs["snapshot"].cancel_requested);
+    snapshot_set_until(&host, (host.clock)() + TimeDelta::minutes(5)).await;
+    let recovered = grant(host.claim("left", "new").await.unwrap());
+    assert_eq!(recovered.envelope.attempt, 1);
+}
+
+#[tokio::test]
+async fn snapshot_running_claim_replay_after_reader_ttl_fences_callbacks() {
+    let clock = ManualClock::new();
+    let (host, plan) = snapshot_host(storage(), &clock);
+    host.accept_plan(&plan).await.unwrap();
+    snapshot_set_until(&host, (host.clock)() + TimeDelta::seconds(1)).await;
+    let first = grant(host.claim("left", "running").await.unwrap());
+    host.started(
+        &first.envelope.task_id,
+        &first.envelope.task_token,
+        &started_request(&first, "left"),
+    )
+    .await
+    .unwrap();
+    clock.jump(1);
+    assert!(matches!(
+        host.claim("left", "running").await.unwrap(),
+        ClaimReply::Expired
+    ));
+    assert_snapshot_cancelled(&host, "running", 1).await;
+    assert!(matches!(
+        host.heartbeat(
+            &first.envelope.task_id,
+            &first.envelope.task_token,
+            &heartbeat_request(&first, "left")
+        )
+        .await,
+        Err(PullError::Conflict(_))
+    ));
+}
+
+#[tokio::test]
+async fn snapshot_callbacks_cannot_renew_or_succeed_after_ttl_without_claim_replay() {
+    let clock = ManualClock::new();
+    let (host, plan) = snapshot_host(storage(), &clock);
+    host.accept_plan(&plan).await.unwrap();
+    let expires = (host.clock)() + TimeDelta::seconds(8);
+    snapshot_set_until(&host, expires).await;
+    let active = grant(host.claim("left", "running").await.unwrap());
+    assert_eq!(active.start_before, expires);
+    assert_eq!(active.lease_expires_at, expires);
+    let token = &active.envelope.task_token;
+    let task = &active.envelope.task_id;
+    host.started(task, token, &started_request(&active, "left"))
+        .await
+        .unwrap();
+    clock.jump(1);
+    host.heartbeat(task, token, &heartbeat_request(&active, "left"))
+        .await
+        .unwrap();
+    let (manifest, _) = host.compactor.load_state().await.unwrap();
+    let receipt = &manifest.worker_pull.as_ref().unwrap().receipts["running"];
+    assert_eq!(receipt.snapshot_deadline, Some(expires));
+    assert_eq!(receipt.deadline, expires);
+
+    clock.jump(7);
+    assert!(matches!(
+        host.heartbeat(task, token, &heartbeat_request(&active, "left"))
+            .await,
+        Err(PullError::Conflict(_))
+    ));
+    assert!(matches!(
+        host.completed(task, token, &completed_request(&active, "left"))
+            .await,
+        Err(PullError::Conflict(_))
+    ));
+    assert_eq!(
+        host.compactor.load_state().await.unwrap().0.revision_ulid,
+        manifest.revision_ulid
+    );
+
+    host.advance().await.unwrap();
+    let (manifest, fold) = host.compactor.load_state().await.unwrap();
+    assert_eq!(manifest.worker_pull.unwrap().permits, [None]);
+    assert_eq!(
+        fold.runs["snapshot"].state,
+        crate::orchestration::compactor::RunState::Cancelled
+    );
+}
+
+#[tokio::test]
+async fn snapshot_callbacks_refuse_uncertain_hold_and_settle_release_only_for_current_worker() {
+    let clock = ManualClock::new();
+    let (host, plan) = snapshot_host(storage(), &clock);
+    host.accept_plan(&plan).await.unwrap();
+    snapshot_set_until(&host, (host.clock)() + TimeDelta::minutes(5)).await;
+    let active = grant(host.claim("left", "running").await.unwrap());
+    let token = &active.envelope.task_token;
+    let task = &active.envelope.task_id;
+    host.started(task, token, &started_request(&active, "left"))
+        .await
+        .unwrap();
+    let before = host.compactor.load_state().await.unwrap().0.revision_ulid;
+    host.storage
+        .put_raw(
+            "fixture/snapshot-hold",
+            Bytes::from_static(b"corrupt"),
+            WritePrecondition::None,
+        )
+        .await
+        .unwrap();
+    clock.jump(1);
+    assert!(matches!(
+        host.heartbeat(task, token, &heartbeat_request(&active, "left"))
+            .await,
+        Err(PullError::Retryable(_))
+    ));
+    assert!(matches!(
+        host.completed(task, token, &completed_request(&active, "left"))
+            .await,
+        Err(PullError::Retryable(_))
+    ));
+    assert_eq!(
+        host.compactor.load_state().await.unwrap().0.revision_ulid,
+        before
+    );
+
+    snapshot_set_until(&host, (host.clock)()).await;
+    assert!(matches!(
+        host.heartbeat(task, token, &heartbeat_request(&active, "right"))
+            .await,
+        Err(PullError::Unauthorized)
+    ));
+    assert_eq!(
+        host.compactor.load_state().await.unwrap().0.revision_ulid,
+        before
+    );
+    assert!(matches!(
+        host.heartbeat(task, token, &heartbeat_request(&active, "left"))
+            .await,
+        Err(PullError::Conflict(_))
+    ));
+    assert!(matches!(
+        host.completed(task, token, &completed_request(&active, "left"))
+            .await,
+        Err(PullError::Conflict(_))
+    ));
+    let (manifest, fold) = host.compactor.load_state().await.unwrap();
+    assert_eq!(manifest.worker_pull.unwrap().permits, [None]);
+    assert_eq!(
+        fold.runs["snapshot"].state,
+        crate::orchestration::compactor::RunState::Cancelled
+    );
+}
+
+#[tokio::test]
+async fn snapshot_started_refuses_ttl_crossed_during_hold_verification() {
+    let backend = Arc::new(FaultBackend::new(Arc::new(MemoryBackend::new())));
+    let clock = ManualClock::new();
+    let (host, plan) = snapshot_host(backend.scope(), &clock);
+    host.accept_plan(&plan).await.unwrap();
+    snapshot_set_until(&host, (host.clock)() + TimeDelta::seconds(2)).await;
+    let active = grant(host.claim("left", "running").await.unwrap());
+    backend.arm(Fault::PauseSnapshotHold);
+    let start = started_request(&active, "left");
+    let result = tokio::join!(
+        host.started(
+            &active.envelope.task_id,
+            &active.envelope.task_token,
+            &start
+        ),
+        async {
+            tokio::time::timeout(Duration::from_secs(3), backend.arrived.notified())
+                .await
+                .unwrap();
+            clock.jump(2);
+            backend.resume.notify_one();
+        }
+    )
+    .0;
+    assert!(matches!(result, Err(PullError::Conflict(_))));
+    let (manifest, fold) = host.compactor.load_state().await.unwrap();
+    let authority = manifest.worker_pull.unwrap();
+    assert_eq!(authority.permits, [None]);
+    assert!(authority.receipts["running"].started_at.is_none());
+    assert_eq!(
+        fold.runs["snapshot"].state,
+        crate::orchestration::compactor::RunState::Cancelled
+    );
+}
+
+#[tokio::test]
+async fn snapshot_completion_replay_does_not_need_current_hold() {
+    let backend = Arc::new(FaultBackend::new(Arc::new(MemoryBackend::new())));
+    let clock = ManualClock::new();
+    let (host, plan) = snapshot_host(backend.scope(), &clock);
+    host.accept_plan(&plan).await.unwrap();
+    snapshot_set_until(&host, (host.clock)() + TimeDelta::seconds(3)).await;
+    let active = grant(host.claim("left", "running").await.unwrap());
+    let token = &active.envelope.task_token;
+    let task = &active.envelope.task_id;
+    host.started(task, token, &started_request(&active, "left"))
+        .await
+        .unwrap();
+    let complete = completed_request(&active, "left");
+    backend.arm(Fault::After);
+    assert!(host.completed(task, token, &complete).await.is_err());
+    let (selected, fold) = host.compactor.load_state().await.unwrap();
+    assert_eq!(
+        fold.runs["snapshot"].state,
+        crate::orchestration::compactor::RunState::Succeeded
+    );
+    let revision = selected.revision_ulid;
+    let completion = selected.worker_pull.unwrap().receipts["running"]
+        .completion
+        .clone()
+        .unwrap();
+    clock.jump(4);
+    host.storage
+        .put_raw(
+            "fixture/snapshot-hold",
+            Bytes::from_static(b"corrupt"),
+            WritePrecondition::None,
+        )
+        .await
+        .unwrap();
+    let (host, _) = snapshot_host(backend.scope(), &clock);
+    let replay = host.completed(task, token, &complete).await.unwrap();
+    assert_eq!(replay.server_time, completion.accepted_at);
+    assert_eq!(replay.final_state, "SUCCEEDED");
+    assert_eq!(
+        host.compactor.load_state().await.unwrap().0.revision_ulid,
+        revision
+    );
+}
+
+#[tokio::test]
+async fn snapshot_completion_prepared_before_ttl_cannot_publish_after_ttl() {
+    let backend = Arc::new(FaultBackend::new(Arc::new(MemoryBackend::new())));
+    let clock = ManualClock::new();
+    let (host, plan) = snapshot_host(backend.scope(), &clock);
+    host.accept_plan(&plan).await.unwrap();
+    snapshot_set_until(&host, (host.clock)() + TimeDelta::seconds(3)).await;
+    let active = grant(host.claim("left", "running").await.unwrap());
+    let token = &active.envelope.task_token;
+    let task = &active.envelope.task_id;
+    host.started(task, token, &started_request(&active, "left"))
+        .await
+        .unwrap();
+    let prior = host.compactor.load_state().await.unwrap().0.revision_ulid;
+    backend.arm(Fault::PausePreparedSnapshot);
+    let complete = completed_request(&active, "left");
+    let result = tokio::join!(host.completed(task, token, &complete), async {
+        tokio::time::timeout(Duration::from_secs(3), backend.arrived.notified())
+            .await
+            .unwrap();
+        clock.jump(3);
+        backend.resume.notify_one();
+    })
+    .0;
+    assert!(matches!(result, Err(PullError::Conflict(_))));
+    let (selected, fold) = host.compactor.load_state().await.unwrap();
+    assert_eq!(selected.revision_ulid, prior);
+    assert!(
+        selected.worker_pull.unwrap().receipts["running"]
+            .completion
+            .is_none()
+    );
+    assert_eq!(
+        fold.runs["snapshot"].state,
+        crate::orchestration::compactor::RunState::Running
+    );
+    host.advance().await.unwrap();
+    let (selected, fold) = host.compactor.load_state().await.unwrap();
+    assert_eq!(selected.worker_pull.unwrap().permits, [None]);
+    assert_eq!(
+        fold.runs["snapshot"].state,
+        crate::orchestration::compactor::RunState::Cancelled
+    );
+}
+
+#[tokio::test]
+async fn snapshot_fence_lazily_classifies_pre_upgrade_ordinary_callbacks_once() {
+    let clock = ManualClock::new();
+    let host = clock.attach(WorkerPull::new(storage(), config()).unwrap());
+    let plan = plan("legacy-ordinary", 1);
+    host.accept_plan(&plan).await.unwrap();
+    host.transact(
+        WorkerPull::invocation_deadline(),
+        true,
+        None,
+        |_, state, _, _| {
+            state
+                .accepted_runs
+                .get_mut("legacy-ordinary")
+                .unwrap()
+                .snapshot_bound = None;
+            Ok(Decision::changed((), Vec::new(), None))
+        },
+    )
+    .await
+    .unwrap();
+    let active = grant(host.claim("left", "legacy").await.unwrap());
+    let path = crate::orchestration::accepted_plan::plan_path("plan-legacy-ordinary").unwrap();
+    let original = host.storage.get_raw(&path).await.unwrap();
+    let prior = host.compactor.load_state().await.unwrap().0.revision_ulid;
+    host.storage
+        .put_raw(
+            &path,
+            Bytes::from_static(b"corrupt"),
+            WritePrecondition::None,
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        host.started(
+            &active.envelope.task_id,
+            &active.envelope.task_token,
+            &started_request(&active, "left")
+        )
+        .await,
+        Err(PullError::Retryable(_))
+    ));
+    assert_eq!(
+        host.compactor.load_state().await.unwrap().0.revision_ulid,
+        prior
+    );
+    host.storage
+        .put_raw(&path, original, WritePrecondition::None)
+        .await
+        .unwrap();
+    host.started(
+        &active.envelope.task_id,
+        &active.envelope.task_token,
+        &started_request(&active, "left"),
+    )
+    .await
+    .unwrap();
+    let (selected, _) = host.compactor.load_state().await.unwrap();
+    assert_eq!(
+        selected.worker_pull.unwrap().accepted_runs["legacy-ordinary"].snapshot_bound,
+        Some(false)
+    );
+    host.storage
+        .put_raw(
+            &path,
+            Bytes::from_static(b"corrupt"),
+            WritePrecondition::None,
+        )
+        .await
+        .unwrap();
+    clock.jump(1);
+    assert!(
+        host.heartbeat(
+            &active.envelope.task_id,
+            &active.envelope.task_token,
+            &heartbeat_request(&active, "left")
+        )
+        .await
+        .unwrap()
+        .acknowledged
+    );
+}
+
+#[tokio::test]
+async fn snapshot_admission_rejects_plans_without_the_required_retry_profile() {
+    let clock = ManualClock::new();
+    let (host, mut accepted) = snapshot_host(storage(), &clock);
+    run_labels(&mut accepted).remove(RETRY_POLICY_LABEL);
+    assert!(matches!(
+        host.accept_plan(&accepted).await,
+        Err(PullError::Invalid("unsupported worker-pull retry policy"))
+    ));
+    // The legacy plan version permits no retry label, but cannot carry a snapshot input.
+    accepted.version = 1;
+    assert!(matches!(
+        host.accept_plan(&accepted).await,
+        Err(PullError::Authority(Error::Configuration { .. }))
+    ));
+    assert!(host.compactor.load_state().await.unwrap().1.runs.is_empty());
+}
+
+#[tokio::test]
+async fn snapshot_callbacks_classify_without_retry_metadata_and_refuse_missing_identity() {
+    for missing_identity in [false, true] {
+        for kind in ["started", "heartbeat", "completed"] {
+            let clock = ManualClock::new();
+            let (host, plan) = snapshot_host(storage(), &clock);
+            host.accept_plan(&plan).await.unwrap();
+            snapshot_set_until(&host, (host.clock)() + TimeDelta::minutes(5)).await;
+            let active = grant(host.claim("left", "worker").await.unwrap());
+            if kind != "started" {
+                host.started(
+                    &active.envelope.task_id,
+                    &active.envelope.task_token,
+                    &started_request(&active, "left"),
+                )
+                .await
+                .unwrap();
+            }
+            host.transact(
+                WorkerPull::invocation_deadline(),
+                true,
+                None,
+                |_, state, _, _| {
+                    if missing_identity {
+                        state.accepted_runs.remove("snapshot").unwrap();
+                    } else {
+                        // Leave the original accepted bytes and selected run checksum intact.
+                        let identity = state.accepted_runs.get_mut("snapshot").unwrap();
+                        identity.retry_policy = None;
+                        identity.snapshot_bound = None;
+                    }
+                    Ok(Decision::changed((), Vec::new(), None))
+                },
+            )
+            .await
+            .unwrap();
+            let prior = host.compactor.load_state().await.unwrap().0.revision_ulid;
+            clock.jump(1);
+            // Definitive early release, while the original execution permit is still live.
+            snapshot_set_until(&host, (host.clock)()).await;
+            let (code, body) = match kind {
+                "started" => {
+                    callback(&host, &active, kind, &started_request(&active, "left")).await
+                }
+                "heartbeat" => {
+                    callback(&host, &active, kind, &heartbeat_request(&active, "left")).await
+                }
+                _ => callback(&host, &active, kind, &completed_request(&active, "left")).await,
+            };
+            let (manifest, fold) = host.compactor.load_state().await.unwrap();
+            let authority = manifest.worker_pull.unwrap();
+            assert!(authority.receipts["worker"].completion.is_none());
+            if missing_identity {
+                assert_eq!(code, StatusCode::SERVICE_UNAVAILABLE, "{kind}: {body}");
+                assert_eq!(manifest.revision_ulid, prior, "{kind}");
+                assert_eq!(authority.permits, [Some(active.generation)]);
+            } else {
+                assert_eq!(code, StatusCode::CONFLICT, "{kind}: {body}");
+                assert_eq!(authority.permits, [None]);
+                assert_eq!(authority.receipts["worker"].phase, Phase::Expired);
+                assert_eq!(
+                    fold.runs["snapshot"].state,
+                    crate::orchestration::compactor::RunState::Cancelled
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn snapshot_cancel_requested_after_hold_ended_only_allows_cancellation() {
+    let clock = ManualClock::new();
+    let (host, plan) = snapshot_host(storage(), &clock);
+    host.accept_plan(&plan).await.unwrap();
+    snapshot_set_until(&host, (host.clock)() + TimeDelta::minutes(5)).await;
+    let active = grant(host.claim("left", "running").await.unwrap());
+    let task = &active.envelope.task_id;
+    let token = &active.envelope.task_token;
+    host.started(task, token, &started_request(&active, "left"))
+        .await
+        .unwrap();
+    host.cancel_run(CancelRunRequest {
+        run_id: active.envelope.run_id.clone(),
+        reason: None,
+        requested_by: "operator".into(),
+    })
+    .await
+    .unwrap();
+    let (before, fold) = host.compactor.load_state().await.unwrap();
+    assert!(fold.runs["snapshot"].cancel_requested);
+    assert_eq!(
+        fold.tasks[&("snapshot".into(), "task-000".into())].state,
+        TaskState::Running
+    );
+    let receipt = &before.worker_pull.as_ref().unwrap().receipts["running"];
+    clock.jump(1);
+    assert!(receipt.deadline > (host.clock)());
+    snapshot_set_until(&host, (host.clock)()).await;
+
+    assert!(matches!(
+        host.heartbeat(task, token, &heartbeat_request(&active, "right"))
+            .await,
+        Err(PullError::Unauthorized)
+    ));
+    assert!(matches!(
+        host.completed(task, token, &completed_request(&active, "right"))
+            .await,
+        Err(PullError::Unauthorized)
+    ));
+    let heartbeat = host
+        .heartbeat(task, token, &heartbeat_request(&active, "left"))
+        .await
+        .unwrap();
+    assert!(heartbeat.acknowledged && heartbeat.should_cancel);
+    assert_eq!(
+        heartbeat.cancel_reason.as_deref(),
+        Some("run cancellation requested")
+    );
+    let (after, _) = host.compactor.load_state().await.unwrap();
+    assert_eq!(after.revision_ulid, before.revision_ulid);
+    assert_eq!(
+        after.worker_pull.unwrap().receipts["running"].deadline,
+        receipt.deadline
+    );
+
+    let completion = completed_request(&active, "left");
+    let accepted = host.completed(task, token, &completion).await.unwrap();
+    assert_eq!(accepted.final_state, "CANCELLED");
+    let (selected, fold) = host.compactor.load_state().await.unwrap();
+    assert_eq!(selected.worker_pull.unwrap().permits, [None]);
+    assert_eq!(
+        fold.runs["snapshot"].state,
+        crate::orchestration::compactor::RunState::Cancelled
+    );
+    assert_eq!(fold.runs["snapshot"].tasks_succeeded, 0);
+    let replay = host.completed(task, token, &completion).await.unwrap();
+    assert_eq!(replay.final_state, accepted.final_state);
+    assert_eq!(replay.server_time, accepted.server_time);
     assert_eq!(
         host.compactor.load_state().await.unwrap().0.revision_ulid,
         selected.revision_ulid

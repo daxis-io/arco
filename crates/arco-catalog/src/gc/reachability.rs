@@ -245,6 +245,8 @@ pub enum RetainedRootKind {
     Export,
     /// A durable-maintenance job's own source protection.
     Maintenance,
+    /// A managed Delta descriptor and its exact table objects.
+    ManagedDeltaSnapshot,
 }
 
 /// One active retained root, including provider objects outside its authority closure.
@@ -338,6 +340,32 @@ impl<'a> RetainedAuthorityRoots<'a> {
                 if latest.status_at(self.now)? != RetentionStatus::Active {
                     continue;
                 }
+                if let RetentionTarget::ManagedDeltaSnapshot {
+                    descriptor_sha256: id,
+                    ..
+                } = latest.target()
+                {
+                    let storage = self.storage.as_legacy_scoped().ok_or_else(|| {
+                        validation("managed Delta protection requires a workspace")
+                    })?;
+                    let mut local_budget = crate::workspace_io_budget::WorkspaceIoBudget::new();
+                    let bounded = budget.is_some();
+                    let io = budget.as_deref_mut().unwrap_or(&mut local_budget);
+                    let (paths, record) =
+                        crate::managed_delta_snapshot::protection(storage, &initial, &latest, io)
+                            .await?;
+                    if bounded {
+                        io.reserve_bytes(record.0.len() + record.1.len() + 128)?;
+                        self.record_versions.push(record);
+                    }
+                    return Ok(Some(RetainedAuthorityRoot {
+                        kind: RetainedRootKind::ManagedDeltaSnapshot,
+                        id: id.clone(),
+                        authorities: Vec::new(),
+                        required_paths: paths.into_iter().collect(),
+                        protected_prefixes: Vec::new(),
+                    }));
+                }
                 let (kind, id, scope, domains, required_paths) = match latest.target() {
                     RetentionTarget::Snapshot(id) => {
                         let path = snapshot_record_path(id)?;
@@ -414,8 +442,9 @@ impl<'a> RetainedAuthorityRoots<'a> {
                                 .collect(),
                         )
                     }
-                    RetentionTarget::Maintenance(_) => {
-                        return Err(validation("maintenance target dispatch mismatch"));
+                    RetentionTarget::Maintenance(_)
+                    | RetentionTarget::ManagedDeltaSnapshot { .. } => {
+                        return Err(validation("internal retention target dispatch mismatch"));
                     }
                 };
                 // Retained snapshot/export cuts are workspace-owned records. They
@@ -501,7 +530,7 @@ impl ProtectionSet {
                 .any(|protected| protected.starts_with(&canonical))
     }
 
-    fn protect_exact(&mut self, path: impl Into<String>) {
+    pub(super) fn protect_exact(&mut self, path: impl Into<String>) {
         self.exact_objects.insert(path.into());
     }
 
@@ -580,7 +609,7 @@ pub(super) fn build_protection_set(
             }
             // The inventory loader has authenticated and discarded the closure.
             // These objects are outside generic GC and Full repair namespaces.
-            RetentionTarget::Maintenance(_) => {}
+            RetentionTarget::Maintenance(_) | RetentionTarget::ManagedDeltaSnapshot { .. } => {}
         }
     }
     Ok(protection)

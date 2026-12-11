@@ -6,6 +6,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
+use arco_core::managed_delta_snapshot::SnapshotWorkspaceScope;
 use arco_core::storage::{ClassifiedBytes, ListPage, ObjectMeta, StorageBackend};
 use arco_core::{Error, Result, ScopedStorage, WritePrecondition, WriteResult};
 use arco_flow::orchestration::events::TaskDef;
@@ -22,6 +23,7 @@ const MAX_CONFIG_BYTES: u64 = 64 * 1024;
 pub const MOUNT: &str = "/worker-pull";
 
 pub mod native_delta;
+pub mod snapshot;
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -31,6 +33,7 @@ struct PilotFile {
     storage_prefix: Option<String>,
     host: WorkerPullConfig,
     native_delta_table_id: Option<Uuid>,
+    snapshot_workspace: Option<SnapshotWorkspaceScope>,
 }
 
 pub struct WorkerPullPilot {
@@ -38,6 +41,7 @@ pub struct WorkerPullPilot {
     workspace: String,
     pub(crate) host: WorkerPull,
     pub(crate) native_delta_table_id: Option<Uuid>,
+    pub(crate) snapshot_workspace: Option<SnapshotWorkspaceScope>,
 }
 
 impl WorkerPullPilot {
@@ -61,6 +65,7 @@ impl WorkerPullPilot {
             storage_prefix,
             host,
             native_delta_table_id,
+            snapshot_workspace,
         } = serde_json::from_slice(&bytes).map_err(|_| invalid())?;
         let callback: axum::http::Uri = host
             .callback_base_url
@@ -69,6 +74,9 @@ impl WorkerPullPilot {
             .map_err(|_| invalid())?;
         if !valid_segment(&tenant)
             || !valid_segment(&workspace)
+            || snapshot_workspace
+                .as_ref()
+                .is_some_and(|scope| !scope.is_valid())
             || callback.path() != MOUNT
             || callback
                 .authority()
@@ -82,6 +90,9 @@ impl WorkerPullPilot {
         };
         let storage = ScopedStorage::new(Arc::clone(&backend), &tenant, &workspace)?;
         let mut host = WorkerPull::new(storage, host).map_err(|_| invalid())?;
+        if let Some(scope) = &snapshot_workspace {
+            host = host.with_snapshot_hold_check(scope.clone(), snapshot::check_hold);
+        }
         if let Some(table_id) = native_delta_table_id {
             host = host.with_native_delta_table(table_id.to_string());
         }
@@ -92,6 +103,7 @@ impl WorkerPullPilot {
                 workspace,
                 host,
                 native_delta_table_id,
+                snapshot_workspace,
             },
         ))
     }

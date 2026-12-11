@@ -273,3 +273,12 @@ fn dispatcher_rejects_attempt_cap_below_burst_cap() {
         .unwrap();
     assert!(error.to_string().contains("ARCO_FLOW_DISPATCH_ATTEMPT_CAP"));
 }
+
+#[test]
+fn dispatcher_maps_missing_pointer_to_conflict() {
+    let response = ApiError::from(Error::MissingManifestPointer {
+        reason: crate::error::MissingPointerReason::CanonicalSnapshots(Vec::new()),
+    })
+    .into_response();
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+}

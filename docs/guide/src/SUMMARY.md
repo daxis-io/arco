@@ -27,6 +27,7 @@
 - [Catalog Authority Hard Cut](./reference/catalog-authority-hard-cut.md)
 - [Published Projections](./reference/system-catalog.md)
 - [Orchestration Product Contract](./reference/orchestration-product-contract.md)
+- [Flow Managed Delta Snapshot Inputs](./reference/flow-managed-delta-snapshot.md)
 - [Frozen Flow Intent](./reference/frozen-flow-intent.md)
 - [Publication Contract](./reference/publication-contract-030.md)
 - [Catalog Read Handoff](./reference/catalog-read-handoff-030.md)

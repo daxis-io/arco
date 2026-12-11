@@ -952,15 +952,17 @@ async fn storage_read_errors_are_retryable_and_do_not_expose_backend_diagnostics
 }
 
 #[tokio::test]
-async fn reads_are_authenticated_only_by_the_current_attempts_task_token() -> Result<()> {
+async fn input_reads_check_task_identity_and_return_conflict_for_unprovisioned_token_scopes()
+-> Result<()> {
     let run = JoinedRun::published(Arc::new(MemoryBackend::new()), config(DEFAULT_CAP, 8)).await?;
     let flow = &run.flow;
     let joined = &run.joined;
     let query = joined.query();
 
     let superseded = flow.scoped_token(TENANT, WORKSPACE, joined, "att-superseded");
-    let foreign_tenant = flow.scoped_token("tenant-b", WORKSPACE, joined, &joined.attempt_id);
-    let foreign_workspace = flow.scoped_token(TENANT, "workspace-b", joined, &joined.attempt_id);
+    let unprovisioned_tenant = flow.scoped_token("tenant-b", WORKSPACE, joined, &joined.attempt_id);
+    let unprovisioned_workspace =
+        flow.scoped_token(TENANT, "workspace-b", joined, &joined.attempt_id);
     let upstream_token = flow.scoped_token(
         TENANT,
         WORKSPACE,
@@ -990,13 +992,13 @@ async fn reads_are_authenticated_only_by_the_current_attempts_task_token() -> Re
             StatusCode::UNAUTHORIZED,
         ),
         (
-            "foreign tenant",
-            Some(foreign_tenant.clone()),
+            "unprovisioned tenant",
+            Some(unprovisioned_tenant.clone()),
             StatusCode::CONFLICT,
         ),
         (
-            "foreign workspace",
-            Some(foreign_workspace.clone()),
+            "unprovisioned workspace",
+            Some(unprovisioned_workspace.clone()),
             StatusCode::CONFLICT,
         ),
     ] {
@@ -1005,7 +1007,7 @@ async fn reads_are_authenticated_only_by_the_current_attempts_task_token() -> Re
             .read_with(joined, token.as_deref(), ORDERS, &query, body)
             .await?;
         assert_eq!(read.status, expected, "{name}: {:?}", read.json());
-        if name == "foreign tenant" || name == "foreign workspace" {
+        if expected == StatusCode::CONFLICT {
             // These signed tokens select their own empty scope, even though the task ID exists elsewhere.
             assert_eq!(read.json()["code"], "CONFLICT");
             assert_eq!(
@@ -1017,8 +1019,8 @@ async fn reads_are_authenticated_only_by_the_current_attempts_task_token() -> Re
         assert!(!polled.load(Ordering::SeqCst), "{name}: the body was read");
     }
 
-    // A current token with a conflicting query or heartbeat body is refused.
-    // Foreign scopes have no access to this workspace projection.
+    // Read and heartbeat each enforce the current attempt and reject an
+    // unprovisioned token scope before accessing task data.
     let current = flow.token(joined);
     let stale_number = DispatchedTask {
         attempt: joined.attempt + 1,
@@ -1051,15 +1053,15 @@ async fn reads_are_authenticated_only_by_the_current_attempts_task_token() -> Re
             StatusCode::CONFLICT,
         ),
         (
-            "foreign tenant",
-            &foreign_tenant,
+            "unprovisioned tenant",
+            &unprovisioned_tenant,
             joined,
             StatusCode::CONFLICT,
             StatusCode::CONFLICT,
         ),
         (
-            "foreign workspace",
-            &foreign_workspace,
+            "unprovisioned workspace",
+            &unprovisioned_workspace,
             joined,
             StatusCode::CONFLICT,
             StatusCode::CONFLICT,

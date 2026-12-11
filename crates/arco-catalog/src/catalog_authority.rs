@@ -2453,6 +2453,40 @@ impl ControlCatalogAuthority {
         self
     }
 
+    /// Looks up an unbound keyed create on a hydrated inline qualification cut.
+    /// Absence leaves the result of an in-flight publication unresolved.
+    ///
+    /// # Errors
+    ///
+    /// Returns read, decoding or replay admission errors for the selected receipt.
+    #[cfg(feature = "test-utils")]
+    pub async fn replay_inline_fixture_create(
+        &self,
+        key: &str,
+        name: &str,
+        description: &str,
+    ) -> Result<Option<(Catalog, Bytes)>> {
+        let command = FrozenCommand::CreateCatalog {
+            // Generated IDs are excluded from the create request digest.
+            id: String::new(),
+            name: name.to_owned(),
+            description: Some(description.to_owned()),
+            properties: None,
+            storage_root: None,
+        };
+        let request = freeze_mutation(
+            "create_catalog",
+            &command,
+            WriteOptions::with_idempotency(key),
+        )?;
+        let Some(bytes) = self.store.get(&request.receipt_key).await? else {
+            return Ok(None);
+        };
+        let response =
+            StoredReceipt::decode(&bytes)?.replay(request.family, &request.digest, None)?;
+        Ok(Some((response_catalog(response)?, bytes)))
+    }
+
     /// Replaces the default process-local wake-up with an injected
     /// cloud-neutral notifier. The notifier remains best effort after commit.
     #[must_use]
@@ -2909,6 +2943,47 @@ impl ControlCatalogAuthority {
             .map(|value| value.map(Table::from))
     }
 
+    async fn explicit_table_catalog_id(
+        &self,
+        table_id: &str,
+        namespace_id: &str,
+    ) -> Result<Option<String>> {
+        let Some(reader) = self.store.read_current().await? else {
+            return Ok(None);
+        };
+        let Some(table) = reader.get(&object_key(TABLE_KIND, table_id)).await? else {
+            return Ok(None);
+        };
+        let table = decode_table(&table)?;
+        if table.id != table_id {
+            return Err(CatalogError::InvariantViolation {
+                message: "table ID differs from its key".into(),
+            });
+        }
+        if table.schema_id != namespace_id {
+            return Ok(None);
+        }
+        let Some(schema) = reader
+            .get(&object_key(SCHEMA_KIND, &table.schema_id))
+            .await?
+        else {
+            return Ok(None);
+        };
+        let schema = decode_schema(&schema)?;
+        let Some(catalog) = reader
+            .get(&object_key(CATALOG_KIND, &schema.catalog_id))
+            .await?
+        else {
+            return Ok(None);
+        };
+        if schema.id != table.schema_id || decode_catalog(&catalog)?.id != schema.catalog_id {
+            return Err(CatalogError::InvariantViolation {
+                message: "table catalog ancestry differs from its keys".into(),
+            });
+        }
+        Ok(Some(schema.catalog_id))
+    }
+
     /// Lists columns in stable ordinal order for one table ID.
     ///
     /// # Errors
@@ -3251,6 +3326,31 @@ impl CatalogAuthority {
         match self {
             Self::Legacy { reader, .. } => reader.get_table_by_id(table_id).await,
             Self::ControlV1(authority) => authority.get_table_by_id(table_id).await,
+        }
+    }
+
+    /// Resolves a table's explicitly registered UC catalog ID from one authority view.
+    ///
+    /// # Errors
+    ///
+    /// Returns selected-authority read or integrity errors. Legacy implicit
+    /// default catalog aliases do not supply a catalog ID.
+    pub async fn explicit_table_catalog_id(
+        &self,
+        table_id: &str,
+        namespace_id: &str,
+    ) -> Result<Option<String>> {
+        match self {
+            Self::Legacy { reader, .. } => {
+                reader
+                    .explicit_table_catalog_id(table_id, namespace_id)
+                    .await
+            }
+            Self::ControlV1(authority) => {
+                authority
+                    .explicit_table_catalog_id(table_id, namespace_id)
+                    .await
+            }
         }
     }
 

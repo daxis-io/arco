@@ -11,7 +11,8 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use super::accepted_plan::{
-    AcceptedManifestRef, AcceptedRunPlan, load_accepted_run_plan, plan_path, read_metadata,
+    AcceptedManifestRef, AcceptedRunPlan, decode_accepted_run_plan, plan_path, read_metadata,
+    read_metadata_if_present,
 };
 use super::compactor::fold::BackfillRow;
 use super::compactor::{FoldState, MicroCompactor};
@@ -295,6 +296,64 @@ fn partitioning_signature(spec: &PartitioningSpec) -> BTreeMap<String, Dimension
         .collect()
 }
 
+/// The selected asset and dimension from a range or filter backfill's immutable manifest.
+pub struct BackfillPartitionPin {
+    asset: String,
+    name: String,
+    kind: String,
+    granularity: Option<String>,
+}
+
+// A range has exactly one dimension. Static value membership is checked for each key.
+fn range_dimension(declaration: &Value) -> Option<(&str, &str, Option<&str>)> {
+    let [dimension] = declaration.get("dimensions")?.as_array()?.as_slice() else {
+        return None;
+    };
+    Some((
+        dimension.get("name")?.as_str()?,
+        dimension.get("kind")?.as_str()?,
+        dimension.get("granularity").and_then(Value::as_str),
+    ))
+}
+
+impl BackfillPartitionPin {
+    /// Checks structural incompatibilities before planning a key. Static values are checked per key.
+    ///
+    /// # Errors
+    /// Returns the manifest rejection reason for the backfill.
+    pub fn check(&self, deployed: &ManifestSnapshot) -> std::result::Result<(), PartitionKeyError> {
+        let declaration = deployed.partitioning.get(&self.asset).ok_or_else(|| {
+            PartitionKeyError::new(
+                "AssetNotInManifest",
+                format!("asset {} is absent from the deployed manifest", self.asset),
+            )
+        })?;
+        let reason = match range_dimension(declaration) {
+            Some((name, kind, granularity)) if name == self.name => {
+                match (self.kind.as_str(), kind) {
+                    ("time", "time")
+                        if self.granularity.as_deref().unwrap_or("day")
+                            != granularity.unwrap_or("day") =>
+                    {
+                        "GranularityMismatch"
+                    }
+                    ("static", "time") => return Ok(()),
+                    (before, after) if before == after => return Ok(()),
+                    _ => "PartitionValueTypeMismatch",
+                }
+            }
+            _ => "DimensionMismatch",
+        };
+        Err(PartitionKeyError::new(
+            reason,
+            format!(
+                "deployed partitioning for {} differs from the pinned backfill",
+                self.asset
+            ),
+        ))
+    }
+}
+
 /// A partition validation failure shared by API and automation acceptance.
 #[derive(Debug, Clone, thiserror::Error)]
 #[error("{message}")]
@@ -312,6 +371,26 @@ impl PartitionKeyError {
             message: message.into(),
         }
     }
+    /// Reserves the single structural manifest rejection for a pinned backfill.
+    ///
+    /// # Errors
+    /// Returns a storage or integrity error if the rejection cannot be reserved.
+    pub async fn freeze_backfill_rejection(
+        &self,
+        storage: &ScopedStorage,
+        backfill: &BackfillRow,
+    ) -> Result<OrchestrationEvent> {
+        let event = OrchestrationEvent::new(
+            &backfill.tenant_id,
+            &backfill.workspace_id,
+            OrchestrationEventData::BackfillPlanningFailed {
+                backfill_id: backfill.backfill_id.clone(),
+                reason: format!("manifest_rejected/{}: {}", self.reason, self.message),
+            },
+        );
+        freeze_rejection(storage, &event).await
+    }
+
     fn invalid(message: impl Into<String>) -> Self {
         Self::new("InvalidPartitionKey", message)
     }
@@ -827,10 +906,9 @@ pub async fn load_accepted_manifest(
         return Err(Error::configuration("invalid accepted manifest identifier"));
     }
     let path = ApiPaths::manifest_path(&manifest.manifest_id);
-    if storage.head_raw(&path).await?.is_none() {
+    let Some(bytes) = read_metadata_if_present(storage, &path).await? else {
         return Ok(None);
-    }
-    let bytes = read_metadata(storage, &path).await?;
+    };
     if hex::encode(Sha256::digest(&bytes)) != manifest.sha256 {
         return Err(Error::configuration("accepted manifest checksum mismatch"));
     }
@@ -1037,6 +1115,40 @@ impl ManifestSnapshot {
             code_version_id: document.code_version_id,
             task_payloads,
             partitioning,
+        })
+    }
+
+    /// Reads the single dimension whose values were used to expand the pinned selector.
+    ///
+    /// # Errors
+    /// Rejects a missing asset or a selector without exactly one dimension.
+    pub fn backfill_partition_pin(
+        &self,
+        backfill: &BackfillRow,
+    ) -> std::result::Result<BackfillPartitionPin, PartitionKeyError> {
+        let [asset] = backfill.asset_selection.as_slice() else {
+            return Err(PartitionKeyError::new(
+                "InvalidSelection",
+                "a pinned range requires one asset",
+            ));
+        };
+        let asset = canonicalize_asset_key(asset)
+            .map_err(|message| PartitionKeyError::new("InvalidAssetKey", message))?;
+        let (name, kind, granularity) = self
+            .partitioning
+            .get(&asset)
+            .and_then(range_dimension)
+            .ok_or_else(|| {
+                PartitionKeyError::new(
+                    "DimensionMismatch",
+                    format!("pinned asset {asset} must have one partition dimension"),
+                )
+            })?;
+        Ok(BackfillPartitionPin {
+            asset,
+            name: name.into(),
+            kind: kind.into(),
+            granularity: granularity.map(str::to_owned),
         })
     }
 
@@ -1296,14 +1408,6 @@ pub async fn freeze_rejection(
     storage: &ScopedStorage,
     event: &OrchestrationEvent,
 ) -> Result<OrchestrationEvent> {
-    freeze_rejection_with_kind(storage, event, None).await
-}
-
-pub(super) async fn freeze_rejection_with_kind(
-    storage: &ScopedStorage,
-    event: &OrchestrationEvent,
-    run_request_kind: Option<&'static str>,
-) -> Result<OrchestrationEvent> {
     let digest = hex::encode(Sha256::digest(event.idempotency_key.as_bytes()));
     let path = format!("automation_rejections/{digest}.json");
     let bytes =
@@ -1312,50 +1416,7 @@ pub(super) async fn freeze_rejection_with_kind(
         .put_raw(&path, Bytes::from(bytes), WritePrecondition::DoesNotExist)
         .await?
     {
-        WriteResult::Success { .. } => {
-            if let (
-                Some(kind),
-                OrchestrationEventData::RunRequestRejected {
-                    run_key, reason, ..
-                },
-            ) = (run_request_kind, &event.data)
-            {
-                let controller = if run_key.starts_with("sched:") {
-                    "schedule"
-                } else if run_key.starts_with("backfill:") {
-                    "backfill"
-                } else {
-                    "sensor_or_other"
-                };
-                let reason_code = match reason.as_str() {
-                    "AssetNotInManifest" => "AssetNotInManifest",
-                    "InvalidAssetKey" => "InvalidAssetKey",
-                    "MultiplePartitions" => "MultiplePartitions",
-                    "InvalidSelection" => "InvalidSelection",
-                    "OrphanedRunRequested" => "OrphanedRunRequested",
-                    "FrozenPlanCorrupt" => "FrozenPlanCorrupt",
-                    "FrozenPlanMismatch" => "FrozenPlanMismatch",
-                    "FrozenPlanMissing" => "FrozenPlanMissing",
-                    "InvalidPartitionKey" => "InvalidPartitionKey",
-                    "NonCanonicalPartitionKey" => "NonCanonicalPartitionKey",
-                    "DimensionMismatch" => "DimensionMismatch",
-                    "TimeStringAfterCutoff" => "TimeStringAfterCutoff",
-                    "ValueNotAllowed" => "ValueNotAllowed",
-                    "MissingTaskDeclaration" => "MissingTaskDeclaration",
-                    "PartitionedAssetChanged" => "PartitionedAssetChanged",
-                    "PartitionValueTypeMismatch" => "PartitionValueTypeMismatch",
-                    "RootsPartitioningDiffer" => "RootsPartitioningDiffer",
-                    "GranularityMismatch" => "GranularityMismatch",
-                    "UnsupportedKind" => "UnsupportedKind",
-                    "legacy_shape_unsupported" => "legacy_shape_unsupported",
-                    _ => "Other",
-                };
-                metrics::counter!(crate::metrics::names::RUN_REQUESTS_REJECTED_TOTAL,
-                    "reason" => reason_code, "controller" => controller, "kind" => kind)
-                .increment(1);
-            }
-            Ok(event.clone())
-        }
+        WriteResult::Success { .. } => Ok(event.clone()),
         WriteResult::PreconditionFailed { .. } => {
             let bytes = read_metadata(storage, &path).await?;
             let winner: OrchestrationEvent = serde_json::from_slice(&bytes)
@@ -1376,6 +1437,66 @@ pub(super) async fn freeze_rejection_with_kind(
             }
             Ok(winner)
         }
+    }
+}
+
+/// Records rejection metrics after the associated events are durably published.
+///
+/// A rejection reservation can win while a fenced admission loses its append. The
+/// counter therefore represents published decisions, using the first reserved
+/// reason if competing activations chose different stale reasons.
+pub fn record_published_rejections(events: &[OrchestrationEvent]) {
+    for event in events {
+        let OrchestrationEventData::RunRequestRejected {
+            run_key, reason, ..
+        } = &event.data
+        else {
+            continue;
+        };
+        let controller = if run_key.starts_with("sched:") {
+            "schedule"
+        } else if run_key.starts_with("backfill:") {
+            "backfill"
+        } else {
+            "sensor_or_other"
+        };
+        let reason_code = match reason.as_str() {
+            "AssetNotInManifest" => "AssetNotInManifest",
+            "InvalidAssetKey" => "InvalidAssetKey",
+            "MultiplePartitions" => "MultiplePartitions",
+            "InvalidSelection" => "InvalidSelection",
+            "OrphanedRunRequested" => "OrphanedRunRequested",
+            "FrozenPlanCorrupt" => "FrozenPlanCorrupt",
+            "FrozenPlanMismatch" => "FrozenPlanMismatch",
+            "FrozenPlanMissing" => "FrozenPlanMissing",
+            "InvalidPartitionKey" => "InvalidPartitionKey",
+            "NonCanonicalPartitionKey" => "NonCanonicalPartitionKey",
+            "DimensionMismatch" => "DimensionMismatch",
+            "TimeStringAfterCutoff" => "TimeStringAfterCutoff",
+            "ValueNotAllowed" => "ValueNotAllowed",
+            "MissingTaskDeclaration" => "MissingTaskDeclaration",
+            "PartitionedAssetChanged" => "PartitionedAssetChanged",
+            "PartitionValueTypeMismatch" => "PartitionValueTypeMismatch",
+            "RootsPartitioningDiffer" => "RootsPartitioningDiffer",
+            "GranularityMismatch" => "GranularityMismatch",
+            "UnsupportedKind" => "UnsupportedKind",
+            "legacy_shape_unsupported" => "legacy_shape_unsupported",
+            _ => "Other",
+        };
+        let kind = if matches!(
+            reason.as_str(),
+            "FrozenPlanCorrupt"
+                | "FrozenPlanMismatch"
+                | "FrozenPlanMissing"
+                | "MissingTaskDeclaration"
+        ) {
+            "integrity"
+        } else {
+            "rejected"
+        };
+        metrics::counter!(crate::metrics::names::RUN_REQUESTS_REJECTED_TOTAL,
+            "reason" => reason_code, "controller" => controller, "kind" => kind)
+        .increment(1);
     }
 }
 
@@ -1554,7 +1675,7 @@ pub async fn partition_resolver<S: std::hash::BuildHasher + Sync>(
 /// # Errors
 /// Returns an error if the index or manifest is absent, unreadable, invalid, or cross-scope.
 pub async fn load_deployed_manifest(storage: &ScopedStorage) -> Result<ManifestSnapshot> {
-    let index = read_metadata(storage, ApiPaths::manifest_latest_index_path()).await?;
+    let index = read_deployed_metadata(storage, ApiPaths::manifest_latest_index_path()).await?;
     let index: ManifestIndex = serde_json::from_slice(&index).map_err(|error| {
         Error::serialization(format!("invalid deployed manifest index: {error}"))
     })?;
@@ -1566,8 +1687,14 @@ pub async fn load_deployed_manifest(storage: &ScopedStorage) -> Result<ManifestS
     {
         return Err(Error::configuration("invalid deployed manifest identifier"));
     }
-    let bytes = read_metadata(storage, &ApiPaths::manifest_path(id)).await?;
+    let bytes = read_deployed_metadata(storage, &ApiPaths::manifest_path(id)).await?;
     ManifestSnapshot::from_bytes(storage.tenant_id(), storage.workspace_id(), id, &bytes)
+}
+
+async fn read_deployed_metadata(storage: &ScopedStorage, path: &str) -> Result<Bytes> {
+    read_metadata_if_present(storage, path)
+        .await?
+        .ok_or_else(|| Error::storage("deployed manifest metadata is temporarily unavailable"))
 }
 
 fn backfill_manifest_path(backfill_id: &str) -> Result<String> {
@@ -1618,10 +1745,9 @@ pub async fn load_backfill_manifest(
     backfill_id: &str,
 ) -> Result<Option<ManifestSnapshot>> {
     let path = backfill_manifest_path(backfill_id)?;
-    if storage.head_raw(&path).await?.is_none() {
+    let Some(bytes) = read_metadata_if_present(storage, &path).await? else {
         return Ok(None);
-    }
-    let bytes = read_metadata(storage, &path).await?;
+    };
     let manifest: AcceptedManifestRef = serde_json::from_slice(&bytes).map_err(|error| {
         Error::serialization(format!("invalid backfill manifest reference: {error}"))
     })?;
@@ -1655,12 +1781,11 @@ pub async fn load_frozen_plan(
     plan_id: &str,
 ) -> Result<Option<(AcceptedRunPlan, String)>> {
     let path = plan_path(plan_id)?;
-    if storage.head_raw(&path).await?.is_none() {
+    let Some(bytes) = read_metadata_if_present(storage, &path).await? else {
         return Ok(None);
-    }
-    let bytes = read_metadata(storage, &path).await?;
+    };
     let sha256 = hex::encode(Sha256::digest(&bytes));
-    let plan = load_accepted_run_plan(storage, run_id, plan_id, &sha256).await?;
+    let plan = decode_accepted_run_plan(storage, run_id, plan_id, &bytes).await?;
     Ok(Some((plan, sha256)))
 }
 
@@ -1682,9 +1807,82 @@ pub enum DependencyRelease<'a> {
         /// Remote compactor that owns this workspace's compaction, if any.
         orch_compactor_url: Option<&'a str>,
     },
+    /// Use the shared activation preflight result without another barrier request.
+    Preflight(bool),
     /// Bind unconditionally: accepting the plan publishes the capability
     /// together with the plan's events (the worker-pull pilot).
     Atomic,
+}
+
+impl DependencyRelease<'static> {
+    /// Checks the selected barrier once before an automation activation reads its planning cut.
+    /// A remote compactor owns the refresh lock so an older server can refuse without opening a fence.
+    pub async fn preflight(
+        storage: &ScopedStorage,
+        compactor: &MicroCompactor,
+        orch_compactor_url: Option<&str>,
+    ) -> Self {
+        let ready = verified_output_ready(compactor, async {
+            if let Some(url) = orch_compactor_url {
+                crate::compaction_client::refresh_remote_capability(url, "refresh-verified-output")
+                    .await
+            } else {
+                establish_verified_output(storage, compactor, None).await
+            }
+        })
+        .await;
+        Self::Preflight(ready)
+    }
+}
+
+async fn establish_verified_output(
+    storage: &ScopedStorage,
+    compactor: &MicroCompactor,
+    orch_compactor_url: Option<&str>,
+) -> Result<()> {
+    let capabilities = BTreeSet::from([
+        super::fold_capabilities::DEPENDENCY_RELEASE_VERIFIED_OUTPUT_V1.to_owned(),
+    ]);
+    Box::pin(super::flow_service::establish_fold_capability_barrier(
+        storage,
+        compactor,
+        orch_compactor_url,
+        &capabilities,
+    ))
+    .await
+}
+
+async fn verified_output_ready(
+    compactor: &MicroCompactor,
+    establish: impl Future<Output = Result<()>>,
+) -> bool {
+    use super::fold_capabilities::{
+        DEPENDENCY_RELEASE_VERIFIED_OUTPUT_V1 as CAPABILITY, manifest_supports,
+    };
+    let check = async {
+        if let Some(manifest) = compactor.visible_manifest().await? {
+            if manifest_supports(&manifest, CAPABILITY) {
+                return Ok(true);
+            }
+            if manifest.uses_worker_pull() {
+                return Ok(false);
+            }
+        }
+        establish.await?;
+        Ok::<_, Error>(
+            compactor
+                .visible_manifest()
+                .await?
+                .is_some_and(|manifest| manifest_supports(&manifest, CAPABILITY)),
+        )
+    };
+    match check.await {
+        Ok(ready) => ready,
+        Err(error) => {
+            tracing::warn!(%error, capability = CAPABILITY, "fold-capability barrier unavailable; the run keeps the legacy rule");
+            false
+        }
+    }
 }
 
 /// Binds the verified-output dependency-release rule to a plan about to be
@@ -1694,55 +1892,21 @@ async fn bind_dependency_release(
     plan: &mut AcceptedRunPlan,
     release: DependencyRelease<'_>,
 ) -> Result<()> {
-    use super::fold_capabilities::{
-        DEPENDENCY_RELEASE_VERIFIED_OUTPUT_V1 as CAPABILITY, manifest_supports, visible_manifest,
-    };
     if plan.binds_verified_output_release() {
         return Ok(());
     }
     let bind = match release {
         DependencyRelease::Atomic => true,
+        DependencyRelease::Preflight(ready) => ready,
         DependencyRelease::Barrier {
             compactor,
             orch_compactor_url,
         } => {
-            let supported = |manifest: Option<super::compactor::OrchestrationManifest>| {
-                manifest.is_some_and(|manifest| manifest_supports(&manifest, CAPABILITY))
-            };
-            if supported(visible_manifest(storage).await) {
-                true
-            } else {
-                let capabilities = BTreeSet::from([CAPABILITY.to_string()]);
-                // Boxed: a barrier is a full compaction, rare, and would
-                // otherwise inflate every plan-freeze future.
-                match Box::pin(super::flow_service::establish_fold_capability_barrier(
-                    storage,
-                    compactor,
-                    orch_compactor_url,
-                    &capabilities,
-                ))
-                .await
-                {
-                    Ok(()) => {
-                        let established = supported(visible_manifest(storage).await);
-                        if !established {
-                            tracing::warn!(
-                                capability = CAPABILITY,
-                                "fold-capability barrier is not visible; the run keeps the legacy rule"
-                            );
-                        }
-                        established
-                    }
-                    Err(error) => {
-                        tracing::warn!(
-                            %error,
-                            capability = CAPABILITY,
-                            "fold-capability barrier was not established; the run keeps the legacy rule"
-                        );
-                        false
-                    }
-                }
-            }
+            verified_output_ready(
+                compactor,
+                establish_verified_output(storage, compactor, orch_compactor_url),
+            )
+            .await
         }
     };
     if bind {
@@ -1842,6 +2006,7 @@ mod tests {
     use arco_core::WritePrecondition;
     use arco_core::storage::MemoryBackend;
     use bytes::Bytes;
+    use metrics_exporter_prometheus::PrometheusBuilder;
 
     #[test]
     fn legacy_ledger_shapes_are_classified_without_adoption() {
@@ -1888,6 +2053,69 @@ mod tests {
             ) {
                 assert_eq!(legacy_backfill_shape(row, &state, true), None);
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn rejection_metric_counts_the_published_reservation_winner() {
+        let recorder = PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        let _recorder = metrics::set_default_local_recorder(&recorder);
+        let storage =
+            ScopedStorage::new(Arc::new(MemoryBackend::new()), "tenant", "workspace").unwrap();
+        let rejected = |reason: &str| {
+            OrchestrationEvent::new_with_idempotency_key(
+                "tenant",
+                "workspace",
+                OrchestrationEventData::RunRequestRejected {
+                    run_key: "backfill:bf:chunk:0:partition:k".into(),
+                    reason: reason.into(),
+                    message: "rejected".into(),
+                    manifest_sha256: None,
+                    planner_version: 1,
+                },
+                "run_request_rejected:backfill:bf:chunk:0:partition:k",
+            )
+        };
+        let winner = freeze_rejection(&storage, &rejected("InvalidAssetKey"))
+            .await
+            .unwrap();
+        let stale_loser = freeze_rejection(&storage, &rejected("InvalidSelection"))
+            .await
+            .unwrap();
+        assert!(matches!(
+            (&winner.data, &stale_loser.data),
+            (
+                OrchestrationEventData::RunRequestRejected { reason: winner, .. },
+                OrchestrationEventData::RunRequestRejected { reason: loser, .. },
+            ) if winner == "InvalidAssetKey" && winner == loser
+        ));
+        assert!(
+            !handle
+                .render()
+                .contains("arco_flow_run_requests_rejected_total")
+        );
+
+        let mut integrity = winner.clone();
+        if let OrchestrationEventData::RunRequestRejected { reason, .. } = &mut integrity.data {
+            *reason = "FrozenPlanCorrupt".into();
+        }
+        record_published_rejections(&[stale_loser, integrity]);
+        let rendered = handle.render();
+        for (kind, reason) in [
+            ("rejected", "InvalidAssetKey"),
+            ("integrity", "FrozenPlanCorrupt"),
+        ] {
+            assert!(
+                rendered.lines().any(|line| {
+                    line.starts_with("arco_flow_run_requests_rejected_total{")
+                        && line.contains(r#"controller="backfill""#)
+                        && line.contains(&format!(r#"kind="{kind}""#))
+                        && line.contains(&format!(r#"reason="{reason}""#))
+                        && line.ends_with("} 1")
+                }),
+                "{rendered}"
+            );
         }
     }
 
@@ -1972,6 +2200,14 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(pinned.manifest.sha256, snapshot.manifest.sha256);
+        storage
+            .delete(&ApiPaths::manifest_path("m1"))
+            .await
+            .unwrap();
+        assert!(matches!(
+            load_backfill_manifest(&storage, "bf").await,
+            Err(Error::Configuration { .. })
+        ));
         storage
             .put_raw(
                 &ApiPaths::manifest_path("m1"),

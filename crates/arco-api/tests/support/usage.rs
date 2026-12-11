@@ -12,6 +12,7 @@ use arco_flow::orchestration::accepted_plan::{ACCEPTED_PLAN_SHA256_LABEL, load_a
 use arco_flow::orchestration::compactor::MicroCompactor;
 use arco_flow::orchestration::events::{OrchestrationEvent, OrchestrationEventData};
 use arco_flow::orchestration::flow_service::append_events_and_compact;
+use arco_flow::orchestration::usage_completion::{UsageCompletion, UsageCompletionConfig};
 use arco_worker_contract::callback_task_id;
 
 const HOUR: i64 = 1_800_000_000_000;
@@ -556,6 +557,17 @@ async fn verify_usage_run(
     pin: Value,
     data: Option<Vec<u8>>,
 ) -> Value {
+    verify_usage_run_keyed(router, source, config, pin, data, None).await
+}
+
+async fn verify_usage_run_keyed(
+    router: &Router,
+    source: &TableReadFixture,
+    config: &Config,
+    pin: Value,
+    data: Option<Vec<u8>>,
+    run_key: Option<String>,
+) -> Value {
     let publisher = table_read_rs256_jwt(TENANT, WORKSPACE, PUBLISHER);
     let workspace = format!("/api/v1/workspaces/{WORKSPACE}");
     let code_version = Uuid::now_v7().to_string();
@@ -569,7 +581,7 @@ async fn verify_usage_run(
         router,
         &format!("{workspace}/runs"),
         &publisher,
-        json!({"selection":[TASK],"runKey":format!("usage:{code_version}")}),
+        json!({"selection":[TASK],"runKey":run_key.unwrap_or_else(|| format!("usage:{code_version}"))}),
     )
     .await;
     assert_eq!(status, StatusCode::CREATED, "{run}");
@@ -693,4 +705,193 @@ async fn read_json(router: &Router, path: &str, token: &str) -> (StatusCode, Val
         status,
         serde_json::from_slice(&to_bytes(response.into_body(), 65_536).await.unwrap()).unwrap(),
     )
+}
+
+#[tokio::test]
+async fn production_usage_completion_recovers_after_dropped_response() {
+    exercise_usage_completion(Arc::new(MemoryBackend::new()), STORAGE_ROOT).await;
+}
+
+#[cfg(feature = "aws")]
+#[tokio::test]
+#[ignore = "requires fresh MinIO"]
+async fn production_usage_completion_owner_minio() {
+    let root = std::env::var("ARCO_DELTA_PROOF_BUCKET").expect("a fresh MinIO bucket");
+    exercise_usage_completion(arco_storage::from_bucket(&root).unwrap(), &root).await;
+}
+
+/// Flow checkpoint over the owner: the first successful Usage response is lost after commit,
+/// a denied SELECT never checkpoints, and concurrent recovery commits exactly one checkpoint.
+#[allow(
+    clippy::too_many_lines,
+    reason = "One ordered recovery scenario shares its fixture"
+)]
+async fn exercise_usage_completion(backend: Arc<dyn StorageBackend>, root: &str) {
+    let activity =
+        event_streams::seed_activity_table(backend.clone(), root, WORKSPACE, RECORDER).await;
+    MicroCompactor::provision_workspace(&activity.storage)
+        .await
+        .expect("provision usage completion fixture");
+    let table_id = seed_usage_table(&activity.storage).await;
+    let mut config = production_rs256_config(root);
+    config.unity_catalog.activity_tables = serde_json::from_value(json!({
+        (format!("{TENANT}/{WORKSPACE}")): activity.table_id,
+    }))
+    .unwrap();
+    config.usage_bindings = serde_json::from_value(json!([{"tenant":TENANT,"workspace":WORKSPACE,
+        "table_id":table_id,"transform_sha256":TRANSFORM}]))
+    .unwrap();
+    config.task_token = TaskTokenConfig {
+        hs256_secret: "usage-local-fixture-token-signing-key-000000".into(),
+        issuer: Some("flow".into()),
+        audience: Some("worker".into()),
+        ttl_seconds: 900,
+    };
+    let router = ServerBuilder::new()
+        .config(config.clone())
+        .storage_backend(backend.clone())
+        .build()
+        .test_router();
+    let recorder = table_read_rs256_jwt(TENANT, WORKSPACE, RECORDER);
+    let activity_reader = table_read_rs256_jwt(TENANT, WORKSPACE, READER);
+    let publisher = table_read_rs256_jwt(TENANT, WORKSPACE, PUBLISHER);
+    let reader = table_read_rs256_jwt(TENANT, WORKSPACE, USAGE_READER);
+    for slot in 1..=2 {
+        let (status, receipt) = post_json(&router, STREAM, &recorder, json!({
+            "schema_version":1,"source_event_id":Uuid::now_v7(),"occurred_at_ms":HOUR+slot,
+            "stage":"execution","outcome":"succeeded","surface_id":"revenue","release_id":"rel_revenue",
+            "operation_id":format!("req_{slot}"),
+        })).await;
+        assert_eq!(status, StatusCode::OK, "{receipt}");
+        assert_eq!(receipt["commit_version"], slot);
+    }
+    // The sealed pin names source version 2. Its ID is a digest over the stream binding and version.
+    let (status, pin) = post_json(&router, PINS, &activity_reader, json!({"publishedVersion":2})).await;
+    assert_eq!(status, StatusCode::OK, "{pin}");
+    assert_eq!(pin["publishedVersion"], 2);
+    let pin_id = pin["pinId"].as_str().unwrap().to_string();
+    let run_key = format!("logfood:{HOUR}:{pin_id}");
+    let request = verify_usage_run_keyed(
+        &router,
+        &activity,
+        &config,
+        json!({"streamPinId":pin_id,"hourStartMs":HOUR,"transformSha256":TRANSFORM}),
+        Some(usage_parquet_fixture(HOUR, 2, "revenue", 2)),
+        Some(run_key),
+    )
+    .await;
+    let storage = activity.storage.clone();
+    recover_usage_completion(&router, &storage, &request, 2, &publisher, &reader, &activity_reader)
+        .await;
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Each credential and identity is a separate denial dimension"
+)]
+async fn recover_usage_completion(
+    router: &Router,
+    storage: &ScopedStorage,
+    request: &Value,
+    source_version: i64,
+    publisher: &str,
+    reader: &str,
+    source_reader: &str,
+) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let drop_publish_response = Arc::new(AtomicBool::new(true));
+    let proxy = router.clone().layer(axum::middleware::from_fn(
+        move |request: axum::extract::Request, next: axum::middleware::Next| {
+            let drop_publish_response = drop_publish_response.clone();
+            async move {
+                let publish =
+                    request.method() == axum::http::Method::POST && request.uri().path() == USAGE;
+                let response = next.run(request).await;
+                if publish
+                    && response.status().is_success()
+                    && drop_publish_response.swap(false, Ordering::SeqCst)
+                {
+                    return Response::new(Body::from_stream(futures::stream::once(async {
+                        Err::<Bytes, _>(std::io::Error::other("lost committed Usage response"))
+                    })));
+                }
+                response
+            }
+        },
+    ));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let owner_url = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, proxy).await.unwrap() });
+    let credentials = tempfile::tempdir().unwrap();
+    let publisher_token_file = credentials.path().join("publisher");
+    let reader_token_file = credentials.path().join("reader");
+    let source_reader_token_file = credentials.path().join("source");
+    std::fs::write(&publisher_token_file, publisher).unwrap();
+    std::fs::write(&reader_token_file, reader).unwrap();
+    std::fs::write(&source_reader_token_file, source_reader).unwrap();
+    let config = UsageCompletionConfig {
+        owner_url,
+        publisher_token_file,
+        reader_token_file: reader_token_file.clone(),
+        source_reader_token_file: source_reader_token_file.clone(),
+        hour_start_ms: HOUR,
+        transform_sha256: TRANSFORM.to_string(),
+    };
+    let (manifest, fold) = MicroCompactor::new(storage.clone())
+        .load_state()
+        .await
+        .unwrap();
+    let run_id = request["run_id"].as_str().unwrap();
+    let checkpoint = format!("flow/usage-completions/{run_id}.json");
+    let pending = UsageCompletion::new(storage.clone(), config.clone()).unwrap();
+    // The first successful Usage response is lost after the owner commits.
+    assert!(pending.reconcile(&manifest.watermarks, &fold).await.is_err());
+    assert!(storage.head_raw(&checkpoint).await.unwrap().is_none());
+    let receipt_path =
+        format!("{USAGE}/receipt?hour_start_ms={HOUR}&source_delta_version={source_version}");
+    let (status, first) = read_json(router, &receipt_path, reader).await;
+    assert_eq!(status, StatusCode::OK, "{first}");
+    assert_eq!(first["attempt_id"], request["attempt_id"]);
+
+    drop(pending);
+    let recovered = UsageCompletion::new(storage.clone(), config.clone()).unwrap();
+    // A denied SELECT on the receipt never checkpoints.
+    std::fs::write(&reader_token_file, publisher).unwrap();
+    assert!(recovered.reconcile(&manifest.watermarks, &fold).await.is_err());
+    assert!(storage.head_raw(&checkpoint).await.unwrap().is_none());
+    // A denied source SELECT for the pin lookup never checkpoints either.
+    std::fs::write(&reader_token_file, reader).unwrap();
+    std::fs::write(&source_reader_token_file, publisher).unwrap();
+    assert!(recovered.reconcile(&manifest.watermarks, &fold).await.is_err());
+    assert!(storage.head_raw(&checkpoint).await.unwrap().is_none());
+    // An approved-transform mismatch fails closed before any owner call.
+    std::fs::write(&source_reader_token_file, source_reader).unwrap();
+    let wrong_transform = UsageCompletion::new(
+        storage.clone(),
+        UsageCompletionConfig {
+            transform_sha256: "b".repeat(64),
+            ..config.clone()
+        },
+    )
+    .unwrap();
+    assert!(wrong_transform.reconcile(&manifest.watermarks, &fold).await.is_err());
+    assert!(storage.head_raw(&checkpoint).await.unwrap().is_none());
+    // Concurrent recovery commits exactly one checkpoint.
+    let (first_tick, second_tick) = tokio::join!(
+        recovered.reconcile(&manifest.watermarks, &fold),
+        recovered.reconcile(&manifest.watermarks, &fold),
+    );
+    assert_eq!(first_tick.unwrap() + second_tick.unwrap(), 1);
+    assert_eq!(
+        recovered.reconcile(&manifest.watermarks, &fold).await.unwrap(),
+        0
+    );
+    let saved: Value = serde_json::from_slice(&storage.get_raw(&checkpoint).await.unwrap()).unwrap();
+    assert_eq!(saved, first);
+    assert_eq!(
+        read_json(router, &receipt_path, reader).await,
+        (StatusCode::OK, first.clone())
+    );
+    server.abort();
 }

@@ -25,6 +25,8 @@ use crate::error::{Error, Result};
 const ASSET: &str = "analytics.surface_usage_hourly";
 const HOURLY: &str = "/api/v1/usage/hourly";
 const RECEIPT: &str = "/api/v1/usage/hourly/receipt";
+/// Approved Logfood source stream. Must match `arco_uc::event_streams::LOGFOOD_STREAM`.
+const SOURCE_STREAM: &str = "query-activity";
 const HOUR_MS: i64 = 3_600_000;
 const MAX_HOUR_START_MS: i64 = 281_474_976_710_655;
 
@@ -38,6 +40,9 @@ pub struct UsageCompletionConfig {
     pub publisher_token_file: PathBuf,
     /// File holding the scoped Usage SELECT token.
     pub reader_token_file: PathBuf,
+    /// File holding a SELECT token for the approved Activity source stream.
+    /// Used only to look up the sealed pin that the accepted input names.
+    pub source_reader_token_file: PathBuf,
     /// Approved UTC hour in milliseconds since the epoch.
     pub hour_start_ms: i64,
     /// Approved transform digest (lowercase SHA-256 hex) that the accepted input must name.
@@ -52,7 +57,16 @@ pub struct UsageCompletion {
     client: Client,
     publish_url: Url,
     receipt_url: Url,
+    pins_url: Url,
     run_key_prefix: String,
+}
+
+/// Sealed pin identity returned by the owner's SELECT-gated pin lookup.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct SourcePin {
+    pin_id: String,
+    published_version: i64,
 }
 
 /// Owner receipt. Mirrors `UsageReceipt` in the Usage owner and rejects any extra field.
@@ -83,6 +97,8 @@ impl UsageCompletion {
         publish_url.set_path(HOURLY);
         let mut receipt_url = publish_url.clone();
         receipt_url.set_path(RECEIPT);
+        let mut pins_url = publish_url.clone();
+        pins_url.set_path(&format!("/api/v1/event-streams/{SOURCE_STREAM}/pins"));
         let client = Client::builder()
             .redirect(Policy::none())
             .timeout(Duration::from_secs(30))
@@ -95,6 +111,7 @@ impl UsageCompletion {
             client,
             publish_url,
             receipt_url,
+            pins_url,
             run_key_prefix,
         })
     }
@@ -172,10 +189,10 @@ impl UsageCompletion {
             .get(ASSET)
             .and_then(|asset| asset.pointer("/asset/execution/payload"))
             .ok_or_else(|| Error::dispatch("Usage completion has no accepted input"))?;
-        self.validate_input(run, input)?;
+        let pin = self.validate_input(run, input)?;
 
         let publisher = read_token(&self.config.publisher_token_file).await?;
-        let receipt = owner_receipt(
+        let receipt: Receipt = owner_json(
             self.client
                 .post(self.publish_url.clone())
                 .bearer_auth(publisher.trim())
@@ -187,12 +204,14 @@ impl UsageCompletion {
                 "Usage receipt does not match the completed attempt",
             ));
         }
-        // Source-version check: when the accepted input pins its Activity source identity,
-        // the owner receipt must name that exact table and version.
-        validate_source_identity(input, &receipt)?;
+        // The receipt's source version must be the version of the sealed pin the accepted input
+        // names. The owner's pin lookup returns the pin ID for that version, so a match proves
+        // the version. A missing or unauthorized lookup fails closed.
+        self.verify_source_pin(&pin, receipt.source_delta_version)
+            .await?;
 
         let reader = read_token(&self.config.reader_token_file).await?;
-        let confirmed = owner_receipt(
+        let confirmed: Receipt = owner_json(
             self.client
                 .get(self.receipt_url.clone())
                 .bearer_auth(reader.trim())
@@ -228,8 +247,27 @@ impl UsageCompletion {
         }
     }
 
+    /// Confirms the owner's sealed pin for `version` is exactly `pin`.
+    async fn verify_source_pin(&self, pin: &str, version: i64) -> Result<()> {
+        let token = read_token(&self.config.source_reader_token_file).await?;
+        let sealed: SourcePin = owner_json(
+            self.client
+                .post(self.pins_url.clone())
+                .bearer_auth(token.trim())
+                .json(&serde_json::json!({"publishedVersion": version})),
+        )
+        .await?;
+        if sealed.pin_id != pin || sealed.published_version != version {
+            return Err(Error::dispatch(
+                "Usage source version does not match the sealed Event Stream pin",
+            ));
+        }
+        Ok(())
+    }
+
     /// Verifies the accepted input names the enrolled pin, hour, and approved transform.
-    fn validate_input(&self, run: &RunRow, input: &serde_json::Value) -> Result<()> {
+    /// Returns the pin ID.
+    fn validate_input(&self, run: &RunRow, input: &serde_json::Value) -> Result<String> {
         let pin = input
             .get("streamPinId")
             .and_then(serde_json::Value::as_str)
@@ -249,7 +287,7 @@ impl UsageCompletion {
                 "Usage completion does not match the enrolled hour, pin, and transform",
             ));
         }
-        Ok(())
+        Ok(pin.to_string())
     }
 }
 
@@ -286,7 +324,10 @@ fn validate_config(config: &UsageCompletionConfig) -> Result<()> {
         || config.hour_start_ms % HOUR_MS != 0
         || config.publisher_token_file.as_os_str().is_empty()
         || config.reader_token_file.as_os_str().is_empty()
+        || config.source_reader_token_file.as_os_str().is_empty()
         || config.publisher_token_file == config.reader_token_file
+        || config.publisher_token_file == config.source_reader_token_file
+        || config.reader_token_file == config.source_reader_token_file
         || !is_sha256_hex(&config.transform_sha256)
     {
         return Err(Error::configuration("invalid Flow Usage publication scope"));
@@ -311,31 +352,13 @@ fn validate_owner_origin(owner_url: &str) -> Result<Url> {
     Ok(url)
 }
 
-/// Checks the source identity pinned by the accepted input, when one is present.
-fn validate_source_identity(input: &serde_json::Value, receipt: &Receipt) -> Result<()> {
-    let Some(identity) = input.get("inputIdentity") else {
-        return Ok(());
-    };
-    let table_matches = identity.get("table_id").and_then(serde_json::Value::as_str)
-        == Some(receipt.source_table_id.as_str());
-    let version_matches = identity.get("delta_version").and_then(serde_json::Value::as_i64)
-        == Some(receipt.source_delta_version);
-    if table_matches && version_matches {
-        Ok(())
-    } else {
-        Err(Error::dispatch(
-            "Usage receipt source version does not match the accepted input",
-        ))
-    }
-}
-
 async fn read_token(path: &Path) -> Result<String> {
     tokio::fs::read_to_string(path)
         .await
         .map_err(|_| Error::configuration("could not read Usage publication credential"))
 }
 
-async fn owner_receipt(request: RequestBuilder) -> Result<Receipt> {
+async fn owner_json<T: serde::de::DeserializeOwned>(request: RequestBuilder) -> Result<T> {
     let response = request
         .send()
         .await
@@ -349,7 +372,7 @@ async fn owner_receipt(request: RequestBuilder) -> Result<Receipt> {
     response
         .json()
         .await
-        .map_err(|_| Error::dispatch("Usage owner receipt unavailable"))
+        .map_err(|_| Error::dispatch("Usage owner response unavailable"))
 }
 
 #[cfg(test)]
@@ -365,6 +388,7 @@ mod tests {
             owner_url: "http://127.0.0.1:8080".to_string(),
             publisher_token_file: PathBuf::from("/run/secrets/publisher"),
             reader_token_file: PathBuf::from("/run/secrets/reader"),
+            source_reader_token_file: PathBuf::from("/run/secrets/source"),
             hour_start_ms: HOUR,
             transform_sha256: DIGEST.to_string(),
         }
@@ -391,6 +415,9 @@ mod tests {
         let mut shared = config();
         shared.reader_token_file = shared.publisher_token_file.clone();
         assert!(validate_config(&shared).is_err());
+        let mut source_shared = config();
+        source_shared.source_reader_token_file = source_shared.reader_token_file.clone();
+        assert!(validate_config(&source_shared).is_err());
         let mut transform = config();
         transform.transform_sha256 = "A".repeat(64);
         assert!(validate_config(&transform).is_err());
@@ -429,19 +456,5 @@ mod tests {
             "run_id": "r", "attempt_id": "a", "extra": true
         });
         assert!(serde_json::from_value::<Receipt>(body).is_err());
-    }
-
-    #[test]
-    fn source_identity_is_checked_when_pinned() {
-        let r = receipt();
-        assert!(validate_source_identity(&serde_json::json!({}), &r).is_ok());
-        let pinned = serde_json::json!({"inputIdentity": {
-            "table_id": r.source_table_id, "delta_version": r.source_delta_version
-        }});
-        assert!(validate_source_identity(&pinned, &r).is_ok());
-        let stale = serde_json::json!({"inputIdentity": {
-            "table_id": r.source_table_id, "delta_version": r.source_delta_version - 1
-        }});
-        assert!(validate_source_identity(&stale, &r).is_err());
     }
 }

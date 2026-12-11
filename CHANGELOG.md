@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- ADR-045 P3a ships the slot-ownership ledger APIs and audited offline `arco-api metastore-ledger-repair` for an already active scope. New deployments stay on legacy settlement. P3d owns the offline cutover command for activation and pre-marker retirement. P3b owns bootstrap recovery for a pre-marker orphan. Neither administrative command ships in P3a. The API needs intent read access on every deployment and intent create access for governance writers. Runtime roles cannot write the activation record. See [metastore ledger head recovery](docs/runbooks/metastore-ledger-head.md).
+
 - Flow push workspaces with recorded replay inputs from genesis can export a
   selected cut and restore its original event batches, projection rows and
   manifest receipts. Exact recovery excludes pre-format and salvaged ancestry.

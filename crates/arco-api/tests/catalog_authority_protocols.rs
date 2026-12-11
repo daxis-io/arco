@@ -2,9 +2,11 @@
 
 #![allow(clippy::expect_used)]
 
+use std::collections::BTreeMap;
 use std::io::{self, Write};
 use std::sync::Arc;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use anyhow::{Context, Result};
 use arco_api::config::{Config, ControlV1CatalogRootConfig, ControlV1CursorKeyConfig};
@@ -29,6 +31,9 @@ use arco_proto::arco::controlplane::v1::ApplyCatalogDdlRequest;
 const TENANT: &str = "pilot-tenant";
 const WORKSPACE: &str = "pilot-workspace";
 const LEGACY_WORKSPACE: &str = "legacy-workspace";
+
+#[path = "support/catalog_table_pages.rs"]
+mod catalog_table_pages;
 
 #[derive(Clone, Default)]
 struct StructuredLogCapture {
@@ -981,13 +986,186 @@ async fn internal_state_token_is_absent_from_structured_protocol_logs() -> Resul
     Ok(())
 }
 
+#[tokio::test]
+#[allow(
+    clippy::print_stderr,
+    clippy::too_many_lines,
+    reason = "Retain the matched adapter call counts for the normal HTTP route"
+)]
+async fn uc_qualified_table_schema_reads_one_catalog_cut() -> Result<()> {
+    use arco_catalog::{
+        CatalogAuthority, ColumnDefinition, ControlMvpPaths, RegisterTableInSchemaRequest,
+        StateScope, Tier1Compactor, WriteOptions,
+    };
+    use arco_core::{CatalogDomain, CatalogPaths};
+    use arco_test_utils::storage::{StorageOp, TracingMemoryBackend};
+
+    let mut pointer_reads = Vec::new();
+    for use_control in [true, false] {
+        let backend = Arc::new(TracingMemoryBackend::new());
+        let storage = ScopedStorage::new(backend.clone(), TENANT, WORKSPACE)?;
+        let (authority, bindings, pointer, profile) = if use_control {
+            let bindings = protocol_bindings(&pilot_config());
+            let scope = StateScope::new(TENANT, WORKSPACE, "catalog");
+            let pointer = ControlMvpPaths::new("catalog").current_pointer();
+            let authority = CatalogAuthority::control_v1_bound(storage, scope, &bindings)?;
+            (authority, bindings, pointer, "control/v1")
+        } else {
+            let compactor = Arc::new(Tier1Compactor::new(storage.clone()));
+            let authority = CatalogAuthority::legacy(storage, compactor).await?;
+            let pointer = CatalogPaths::domain_manifest_pointer(CatalogDomain::Catalog);
+            (authority, Arc::default(), pointer, "legacy")
+        };
+        let uc = unity_catalog_router(
+            UnityCatalogState::new(backend.clone()).with_catalog_authority_bindings(bindings),
+        );
+        let (status, _) =
+            call(uc.clone(), Method::GET, "/tables/acme.records.orders", None).await?;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{profile} missing table");
+
+        let fixtures = [("acme", "order_id"), ("other", "account_id")];
+        for (catalog, column) in fixtures {
+            authority
+                .create_catalog_with_metadata(catalog, None, None, None, WriteOptions::default())
+                .await?;
+            authority
+                .create_schema_with_metadata(
+                    catalog,
+                    "records",
+                    None,
+                    None,
+                    None,
+                    WriteOptions::default(),
+                )
+                .await?;
+            authority
+                .register_table(
+                    catalog,
+                    "records",
+                    RegisterTableInSchemaRequest {
+                        name: "orders".into(),
+                        description: None,
+                        location: Some(format!("warehouse/{catalog}/orders")),
+                        format: Some("parquet".into()),
+                        table_type: Some("EXTERNAL".into()),
+                        properties: None,
+                        columns: vec![
+                            ColumnDefinition {
+                                name: column.into(),
+                                data_type: "STRING".into(),
+                                is_nullable: false,
+                                ordinal: 0,
+                                description: None,
+                            },
+                            ColumnDefinition {
+                                name: "amount".into(),
+                                data_type: "BIGINT".into(),
+                                is_nullable: true,
+                                ordinal: 1,
+                                description: None,
+                            },
+                        ],
+                    },
+                    WriteOptions::default(),
+                )
+                .await?;
+        }
+        for (catalog, column) in fixtures {
+            backend.clear_operations();
+            let name = format!("{catalog}.records.orders");
+            let (status, body) =
+                call(uc.clone(), Method::GET, &format!("/tables/{name}"), None).await?;
+            assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+            let info: Value = serde_json::from_slice(&body)?;
+            assert_eq!(info["full_name"], name);
+            assert_eq!(
+                info["storage_location"],
+                format!("warehouse/{catalog}/orders")
+            );
+            assert_eq!(info["columns"][0]["name"], column);
+            assert_eq!(info["columns"][1]["name"], "amount");
+
+            let ops = backend.operations();
+            let reads = ops
+                .iter()
+                .filter(|op| {
+                    matches!(
+                        op,
+                        StorageOp::Get { .. } | StorageOp::GetRange { .. } | StorageOp::Head { .. }
+                    )
+                })
+                .count();
+            let observations = ops
+                .iter()
+                .filter(|op| match op {
+                    StorageOp::Get { path } | StorageOp::GetRange { path, .. } => {
+                        path.ends_with(&format!("/{pointer}"))
+                    }
+                    _ => false,
+                })
+                .count();
+            assert!(ops.iter().all(|op| matches!(
+                op,
+                StorageOp::Get { .. } | StorageOp::GetRange { .. } | StorageOp::Head { .. }
+            )));
+            eprintln!(
+                "{profile} {name}: {observations} catalog pointer reads, {reads} total adapter reads"
+            );
+            pointer_reads.push((profile, observations));
+        }
+    }
+    for (profile, reads) in pointer_reads {
+        assert_eq!(
+            reads, 1,
+            "{profile} must select one catalog cut per describe"
+        );
+    }
+    Ok(())
+}
+
+type ReadTrace = BTreeMap<(&'static str, String), usize>;
+
 #[derive(Default)]
 struct CacheReadBackend {
     inner: MemoryBackend,
-    payloads: std::sync::atomic::AtomicUsize,
-    heads: std::sync::atomic::AtomicUsize,
+    payloads: AtomicUsize,
+    heads: AtomicUsize,
+    reads: AtomicUsize,
+    read_bytes: AtomicUsize,
+    pointers: AtomicUsize,
+    trace: Mutex<Option<ReadTrace>>,
+    after_head: Mutex<Option<(String, Option<Bytes>)>>,
 }
 impl CacheReadBackend {
+    fn start_trace(&self) {
+        *self.trace.lock().expect("read trace lock") = Some(BTreeMap::new());
+    }
+
+    fn finish_trace(&self) -> ReadTrace {
+        self.trace
+            .lock()
+            .expect("read trace lock")
+            .take()
+            .expect("active read trace")
+    }
+
+    fn record(&self, method: &'static str, path: &str) {
+        if let Some(trace) = self.trace.lock().expect("read trace lock").as_mut() {
+            *trace.entry((method, path.into())).or_default() += 1;
+        }
+    }
+
+    fn read_payload(&self, path: &str, bytes: &arco_core::Result<Bytes>) {
+        self.reads.fetch_add(1, Ordering::Relaxed);
+        if let Ok(bytes) = bytes {
+            self.read_bytes.fetch_add(bytes.len(), Ordering::Relaxed);
+        }
+        if path.ends_with("/head/current.json") || path.ends_with("/manifests/catalog.pointer.json")
+        {
+            self.pointers.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
     #[allow(clippy::case_sensitive_file_extension_comparisons)] // Canonical immutable object paths.
     fn payload(&self, path: &str) {
         if path.contains("/transactions/")
@@ -995,24 +1173,48 @@ impl CacheReadBackend {
             || path.ends_with(".arrow")
             || path.ends_with(".index.json")
         {
-            self.payloads
-                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.payloads.fetch_add(1, Ordering::SeqCst);
         }
     }
 }
 #[async_trait::async_trait]
 impl StorageBackend for CacheReadBackend {
     async fn get(&self, path: &str) -> arco_core::Result<Bytes> {
+        self.record("get", path);
         self.payload(path);
-        self.inner.get(path).await
+        let result = self.inner.get(path).await;
+        self.read_payload(path, &result);
+        result
     }
     async fn get_range(&self, path: &str, range: std::ops::Range<u64>) -> arco_core::Result<Bytes> {
+        self.record("range", path);
         self.payload(path);
-        self.inner.get_range(path, range).await
+        let result = self.inner.get_range(path, range).await;
+        self.read_payload(path, &result);
+        result
     }
     async fn head(&self, path: &str) -> arco_core::Result<Option<arco_core::storage::ObjectMeta>> {
-        self.heads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        self.inner.head(path).await
+        self.record("head", path);
+        self.heads.fetch_add(1, Ordering::SeqCst);
+        let result = self.inner.head(path).await;
+        let mutation = {
+            let mut hook = self.after_head.lock().expect("head mutation lock");
+            if hook.as_ref().is_some_and(|(target, _)| target == path) {
+                hook.take()
+            } else {
+                None
+            }
+        };
+        match mutation {
+            Some((_, Some(bytes))) => {
+                self.inner
+                    .put(path, bytes, arco_core::storage::WritePrecondition::None)
+                    .await?;
+            }
+            Some((_, None)) => self.inner.delete(path).await?,
+            None => {}
+        }
+        result
     }
     async fn put(
         &self,
@@ -1053,7 +1255,6 @@ async fn native_warmth_is_reused_by_first_uc_and_iceberg_requests() -> Result<()
         CatalogProjectionNotifier, ControlCatalogAuthority, ProjectionIntentV1, StateScope,
         WriteOptions,
     };
-    use std::sync::atomic::Ordering;
     struct Quiet;
     impl CatalogProjectionNotifier for Quiet {
         fn notify(&self, _: &ProjectionIntentV1) -> arco_catalog::Result<()> {

@@ -560,6 +560,21 @@ impl CatalogReader {
         read_model.get_table_in_schema(catalog, schema, table)
     }
 
+    pub(crate) async fn get_table_in_schema_with_columns(
+        &self,
+        catalog: &str,
+        schema: &str,
+        table: &str,
+    ) -> Result<Option<(Table, Vec<Column>)>> {
+        let read_model = self.read_catalog_snapshot().await?;
+        Ok(read_model
+            .get_table_in_schema(catalog, schema, table)?
+            .map(|table| {
+                let columns = read_model.get_columns(&table.id);
+                (table, columns)
+            }))
+    }
+
     // ========================================================================
     // Namespace Operations (Tier 1 - snapshot reads)
     // ========================================================================
@@ -626,9 +641,16 @@ impl CatalogReader {
     ///
     /// Returns an error if the namespace doesn't exist or the snapshot cannot be read.
     pub async fn list_tables(&self, namespace: &str) -> Result<Vec<Table>> {
+        self.read_catalog_snapshot().await?.list_tables(namespace)
+    }
+
+    /// Selects one immutable catalog read model for compound metadata reads.
+    ///
+    /// # Errors
+    /// Returns an error if the selected snapshot cannot be read.
+    pub async fn read_catalog_snapshot(&self) -> Result<Arc<CatalogReadModel>> {
         let manifest = self.read_catalog_domain_manifest().await?;
-        let read_model = self.catalog_read_model(&manifest).await?;
-        read_model.list_tables(namespace)
+        self.catalog_read_model(&manifest).await
     }
 
     /// Gets a table by namespace and name.

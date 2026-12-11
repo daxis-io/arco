@@ -98,6 +98,7 @@ pub mod metrics;
 pub mod objects;
 pub mod parquet_util;
 mod read_model;
+pub use read_model::CatalogReadModel;
 pub mod reader;
 pub mod reconciler;
 pub mod retention_coordination;

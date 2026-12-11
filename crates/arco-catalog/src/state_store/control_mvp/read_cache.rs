@@ -29,6 +29,17 @@ const ALLOCATION: usize = 64;
 const MAX_ENTRY: usize = 8 * MIB;
 const MAX_RESERVATIONS: usize = 64 * MIB;
 const MAX_LOADS: usize = 8;
+const MAX_PAGE_VERSION_ENTRIES: usize = 1024;
+const MAX_PAGE_VERSION_ENTRY_BYTES: usize = 1024;
+
+#[derive(Default)]
+pub(super) struct PageObjectVersions(Mutex<BTreeMap<String, ObservedVersion>>);
+
+struct ObservedVersion {
+    size: u64,
+    version: String,
+    reused: bool,
+}
 
 /// Byte capacities include reservations and evicted entries with live leases.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -829,7 +840,34 @@ impl ControlMvpStateStore {
     #[must_use]
     pub fn without_read_cache(mut self) -> Self {
         self.read_cache = None;
+        self.page_versions = None;
         self
+    }
+
+    #[must_use]
+    pub(crate) fn with_page_versions(mut self) -> Self {
+        if self.read_cache.is_some() {
+            self.page_versions = Some(Arc::default());
+        }
+        self
+    }
+
+    pub(crate) async fn verify_page_versions(&self) -> Result<()> {
+        if let Some(page) = &self.page_versions {
+            let versions = std::mem::take(&mut *lock(&page.0));
+            for (path, observed) in versions {
+                if observed.reused
+                    && !self
+                        .cache_version_matches(&path, observed.size, &observed.version)
+                        .await
+                {
+                    return Err(invariant_violation(
+                        "catalog page object changed during read",
+                    ));
+                }
+            }
+        }
+        Ok(())
     }
 
     async fn cache_version(
@@ -838,17 +876,40 @@ impl ControlMvpStateStore {
         path: &str,
         size: u64,
     ) -> Option<String> {
-        match self.storage.head(path).await {
+        // The page validates reused versions before returning hydrated rows.
+        if let Some(page) = &self.page_versions
+            && let Some(observed) = lock(&page.0).get_mut(path)
+            && observed.size == size
+        {
+            observed.reused = true;
+            return Some(observed.version.clone());
+        }
+        let version: String = match self.storage.head(path).await {
             Ok(Some(meta)) if meta.size == size && !meta.version.is_empty() => {
                 // Backend strings may have arbitrary spare capacity. Only the
                 // normalized ownership can be retained by a cache-owned loader.
-                Some(meta.version.into_boxed_str().into())
+                meta.version.into_boxed_str().into()
             }
             _ => {
                 cache.fallback();
-                None
+                return None;
+            }
+        };
+        if let Some(page) = &self.page_versions
+            && path.len().saturating_add(version.len()) <= MAX_PAGE_VERSION_ENTRY_BYTES
+        {
+            let mut versions = lock(&page.0);
+            if versions.len() < MAX_PAGE_VERSION_ENTRIES {
+                versions
+                    .entry(path.to_owned())
+                    .or_insert_with(|| ObservedVersion {
+                        size,
+                        version: version.clone(),
+                        reused: false,
+                    });
             }
         }
+        Some(version)
     }
     async fn cache_version_matches(&self, path: &str, size: u64, version: &str) -> bool {
         matches!(self.storage.head(path).await, Ok(Some(meta)) if meta.size == size && meta.version == version && !meta.version.is_empty())

@@ -259,6 +259,7 @@ pub struct ControlMvpStateStore {
     segment_limits: SegmentLimits,
     l1_test_rows: Option<usize>,
     read_cache: Option<ControlMvpReadCache>,
+    page_versions: Option<Arc<read_cache::PageObjectVersions>>,
     cache_namespace: Option<DurableAuthorityBinding>,
     durable_authority_binding: Option<Arc<DurableAuthorityBinding>>,
     absent_restore_fence: Option<Arc<ControlMvpRestoreFenceWitness>>,
@@ -691,6 +692,7 @@ impl ControlMvpStateStore {
             segment_limits: PRODUCTION_SEGMENT_LIMITS,
             l1_test_rows: None,
             read_cache: None,
+            page_versions: None,
             cache_namespace: None,
             durable_authority_binding: None,
             absent_restore_fence: None,
@@ -7020,35 +7022,32 @@ impl ArcoStateReader for ControlMvpStateStore {
 }
 
 impl ControlMvpStateStore {
-    /// Selects the authenticated current revision once for a compound read.
+    /// Selects one authenticated catalog cut for a compound read.
     pub(crate) async fn read_current(&self) -> Result<Option<impl ArcoStateReader>> {
         let (token, source) = if self.authority_format == 8 {
             let base = self.pin_bounded_base().await?;
             let Some(token) = base.token(self) else {
                 return Ok(None);
             };
-            (
-                token,
-                ControlMvpRetainedSource::Bounded {
-                    store: Box::new(self.clone()),
-                    base: Box::new(base),
-                },
-            )
+            let source = ControlMvpRetainedSource::Bounded {
+                store: Box::new(self.clone()),
+                base: Box::new(base),
+            };
+            (token, source)
         } else {
             let Some((pointer, _, _)) = self.load_pinned_pointer().await? else {
                 return Ok(None);
             };
             let manifest = self.load_manifest_for_pointer(&pointer).await?;
+            self.validate_manifest_read_metadata(&manifest)?;
             let token = self
                 .token(pointer.manifest_id, pointer.logical_sequence)
                 .with_manifest_witness(pointer.manifest_checksum_sha256);
-            (
-                token,
-                ControlMvpRetainedSource::Manifest {
-                    store: Box::new(self.clone()),
-                    manifest: Box::new(manifest),
-                },
-            )
+            let source = ControlMvpRetainedSource::Manifest {
+                store: Box::new(self.clone()),
+                manifest: Box::new(manifest),
+            };
+            (token, source)
         };
         Ok(Some(ControlMvpRetainedReader {
             scope: self.scope.clone(),

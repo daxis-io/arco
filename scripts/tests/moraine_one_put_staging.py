@@ -43,7 +43,19 @@ def capture(*args):
     return subprocess.check_output(args, cwd=ROOT, text=True).strip()
 
 
-def build(evidence, hosted):
+def build_sources(extra_sources):
+    return [
+        Path(__file__),
+        ROOT / "Cargo.lock",
+        *extra_sources,
+        STORAGE / "examples/moraine/mod.rs",
+        STORAGE / f"examples/{EXAMPLE}.rs",
+        Path(__file__).with_name("moraine_one_put_loopback.py"),
+        Path(__file__).with_name("moraine_one_put_rehearsal.py"),
+    ]
+
+
+def build(evidence, hosted, extra_sources=()):
     head = capture("git", "rev-parse", "HEAD")
     dirty = bool(capture("git", "status", "--porcelain"))
     require(not hosted or not dirty, "hosted run requires committed source")
@@ -70,14 +82,6 @@ def build(evidence, hosted):
     ]
     actor = evidence / EXAMPLE
     shutil.copy2(built, actor)
-    files = [
-        Path(__file__),
-        ROOT / "Cargo.lock",
-        STORAGE / "examples/moraine/mod.rs",
-        STORAGE / f"examples/{EXAMPLE}.rs",
-        Path(__file__).with_name("moraine_one_put_loopback.py"),
-        Path(__file__).with_name("moraine_one_put_rehearsal.py"),
-    ]
     save(
         evidence / "build.json",
         {
@@ -86,7 +90,10 @@ def build(evidence, hosted):
             "command": args,
             "rustc": capture("rustc", "-Vv"),
             "executable_sha256": digest(actor),
-            "sources": {str(p.relative_to(ROOT)): digest(p) for p in files},
+            "sources": {
+                str(p.relative_to(ROOT)): digest(p)
+                for p in build_sources(extra_sources)
+            },
         },
     )
     return actor
@@ -97,6 +104,7 @@ def aws(args, env, profile=None):
     proc = subprocess.run(
         [*cmd, *(["--profile", profile] if profile else []), *args],
         env=env,
+        check=False,
         capture_output=True,
         timeout=60,
     )
@@ -233,9 +241,7 @@ class Staging:
             == f"arn:aws:sts::{self.account}:assumed-role/{self.role}/{session}",
             "STS returned the wrong scoped identity",
         )
-        self.expires = datetime.fromisoformat(
-            issued["Expiration"].replace("Z", "+00:00")
-        ).timestamp()
+        self.expires = datetime.fromisoformat(issued["Expiration"]).timestamp()
         self.generation += 1
         save(
             self.evidence / f"session-{self.generation}.json",
@@ -289,6 +295,14 @@ class Run:
             "MORAINE_BUCKET": self.target.bucket,
             "MORAINE_PREFIX": self.target.prefix,
         }
+        if command == "warm-verify":
+            # The rehearsal store has one fixed Last-Modified timestamp.
+            now = (
+                datetime.now(UTC)
+                if self.target.mode == "staging"
+                else datetime(2026, 9, 10, tzinfo=UTC)
+            )
+            env["ARCO_FIXTURE_NOW_SECONDS"] = str(int(now.timestamp()))
         if fault:
             env["MORAINE_FAULT"] = fault
         started = datetime.now(UTC).isoformat()
@@ -334,6 +348,10 @@ class Run:
             )
         else:
             require(code == 0, f"{path.name}: actor failed ({code})")
+        if command in {"warm-pair", "warm-verify"}:
+            outcome = result["outcome"]
+            require(outcome["status"] == want, "unexpected warm actor result")
+            return outcome
         if command == "inspect":
             require(all(r["method"] != "PUT" for r in http), "inspection sent PUT")
             return result["image"]

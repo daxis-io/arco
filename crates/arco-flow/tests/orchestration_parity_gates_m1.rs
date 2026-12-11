@@ -287,6 +287,9 @@ async fn parity_m1_compactor_persists_out_of_order_dispatch_fields() -> Result<(
 
     let backend = Arc::new(MemoryBackend::new());
     let storage = ScopedStorage::new(backend, "tenant", "workspace")?;
+    MicroCompactor::provision_workspace(&storage)
+        .await
+        .expect("new fixture workspace");
     let compactor = MicroCompactor::new(storage.clone());
 
     let dispatch_id = DispatchOutboxRow::dispatch_id("run_01", "extract", 1);
@@ -354,6 +357,9 @@ async fn parity_m1_compactor_rejects_stale_task_finished_after_retry_started() -
 
     let backend = Arc::new(MemoryBackend::new());
     let storage = ScopedStorage::new(backend, "tenant", "workspace")?;
+    MicroCompactor::provision_workspace(&storage)
+        .await
+        .expect("new fixture workspace");
     let compactor = MicroCompactor::new(storage.clone());
 
     let base_time = Utc.with_ymd_and_hms(2025, 1, 15, 10, 0, 0).unwrap();

@@ -2,6 +2,9 @@
 
 use std::collections::BTreeMap;
 
+use arco_core::managed_delta_snapshot::{
+    MANAGED_DELTA_SNAPSHOT_PAYLOAD, ManagedDeltaSnapshotBinding,
+};
 use arco_core::storage::StorageBackend;
 use arco_core::{ApiPaths, Redacted, ScopedStorage, WritePrecondition, WriteResult};
 use bytes::Bytes;
@@ -254,6 +257,7 @@ impl AcceptedRunPlan {
             run_id: run,
             plan_id: plan,
             labels,
+            run_key,
             ..
         } = &run_event.data
         else {
@@ -294,6 +298,24 @@ impl AcceptedRunPlan {
             return Err(Error::configuration(
                 "accepted plan integrity: the run and plan events bind different fold capabilities",
             ));
+        }
+        for payload in self.task_payloads.values() {
+            if let Some(input) = accepted_delta_snapshot(payload)? {
+                if self.version != 2
+                    || self.native_delta.is_some()
+                    || run_key.as_deref().is_none_or(str::is_empty)
+                    || !matches!(tasks.as_slice(), [task] if !task.requires_visible_output && task.depends_on.is_empty())
+                    || input.arco_reference(storage).is_none()
+                {
+                    return Err(Error::configuration(
+                        "invalid accepted managed Delta reader binding",
+                    ));
+                }
+            } else if payload.pointer("/asset/io/managedDeltaSnapshot").is_some() {
+                return Err(Error::configuration(
+                    "missing accepted managed Delta reader binding",
+                ));
+            }
         }
         if run != run_id
             || plan != plan_id
@@ -349,8 +371,17 @@ pub async fn load_accepted_run_plan(
     if hex::encode(Sha256::digest(&bytes)) != sha256 {
         return Err(Error::configuration("accepted plan checksum mismatch"));
     }
+    decode_accepted_run_plan(storage, run_id, plan_id, &bytes).await
+}
+
+pub(super) async fn decode_accepted_run_plan(
+    storage: &ScopedStorage,
+    run_id: &str,
+    plan_id: &str,
+    bytes: &[u8],
+) -> Result<AcceptedRunPlan> {
     let plan: AcceptedRunPlan =
-        serde_json::from_slice(&bytes).map_err(|e| Error::serialization(e.to_string()))?;
+        serde_json::from_slice(bytes).map_err(|e| Error::serialization(e.to_string()))?;
     plan.validate(storage, run_id, plan_id)?;
     if let Some(manifest) = &plan.manifest {
         let bytes = read_metadata(storage, &ApiPaths::manifest_path(&manifest.manifest_id)).await?;
@@ -361,21 +392,51 @@ pub async fn load_accepted_run_plan(
     Ok(plan)
 }
 
+pub(super) fn accepted_delta_snapshot(
+    payload: &Value,
+) -> Result<Option<ManagedDeltaSnapshotBinding>> {
+    payload
+        .get(MANAGED_DELTA_SNAPSHOT_PAYLOAD)
+        .map(|value| {
+            serde_json::from_value(value.clone())
+                .map_err(|error| Error::serialization(error.to_string()))
+        })
+        .transpose()
+}
+
 pub(super) async fn read_metadata(storage: &ScopedStorage, path: &str) -> Result<Bytes> {
-    let meta = storage
-        .head_raw(path)
+    read_metadata_if_present(storage, path)
         .await?
-        .ok_or_else(|| Error::configuration("accepted metadata is missing"))?;
+        .ok_or_else(|| Error::configuration("accepted metadata reference is missing"))
+}
+
+pub(super) async fn read_metadata_if_present(
+    storage: &ScopedStorage,
+    path: &str,
+) -> Result<Option<Bytes>> {
+    let Some(meta) = storage.head_raw(path).await? else {
+        return Ok(None);
+    };
     if meta.size == 0 || meta.size > MAX_ACCEPTED_METADATA_BYTES {
         return Err(Error::configuration(
             "accepted metadata exceeds its size limit",
         ));
     }
-    let bytes = storage.get_range(path, 0..meta.size).await?;
+    // One extra byte detects growth between HEAD and GET without reading an unbounded object.
+    let read_limit = meta.size + 1;
+    let bytes = storage
+        .get_range(path, 0..read_limit)
+        .await
+        .map_err(|error| match error {
+            arco_core::Error::NotFound(_) => {
+                Error::storage("accepted metadata changed during read")
+            }
+            other => other.into(),
+        })?;
     if bytes.len() as u64 != meta.size {
-        return Err(Error::configuration("accepted metadata size mismatch"));
+        return Err(Error::storage("accepted metadata changed during read"));
     }
-    Ok(bytes)
+    Ok(Some(bytes))
 }
 
 /// Adds the frozen payload and input bindings to a dispatch or repair envelope.

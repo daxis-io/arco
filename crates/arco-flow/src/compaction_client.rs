@@ -24,12 +24,12 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(6);
 const METADATA_TIMEOUT: Duration = Duration::from_secs(2);
 
 #[cfg(any(feature = "gcp", feature = "test-utils", feature = "http-client"))]
-pub(crate) async fn refresh_remote_capability(url: &str) -> Result<()> {
+pub(crate) async fn refresh_remote_capability(url: &str, route: &str) -> Result<()> {
     let client = shared_http_client()?;
     let (compact_endpoint, bearer_token) = build_compactor_endpoint(url)?;
     let auth = build_auth_header(client, &compact_endpoint, bearer_token, METADATA_TIMEOUT).await?;
     let endpoint = format!(
-        "{}/internal/refresh-fold-capability",
+        "{}/internal/{route}",
         compact_endpoint
             .strip_suffix("/compact")
             .unwrap_or(&compact_endpoint)
@@ -52,7 +52,7 @@ pub(crate) async fn refresh_remote_capability(url: &str) -> Result<()> {
 }
 
 #[cfg(not(any(feature = "gcp", feature = "test-utils", feature = "http-client")))]
-pub(crate) async fn refresh_remote_capability(_url: &str) -> Result<()> {
+pub(crate) async fn refresh_remote_capability(_url: &str, _route: &str) -> Result<()> {
     Err(Error::configuration(
         "orchestration compaction requires an HTTP client feature",
     ))
@@ -256,6 +256,57 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    async fn fenced_empty_compaction_reaches_remote_compactor() {
+        use axum::Json;
+
+        let lock_path = crate::orchestration_compaction_lock_path();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let app = axum::Router::new().route(
+            "/compact",
+            axum::routing::post(
+                |Json(request): Json<OrchestrationCompactRequest>| async move {
+                    assert!(request.event_paths.is_empty());
+                    assert_eq!(request.fencing_token, 7);
+                    assert_eq!(
+                        request.lock_path,
+                        crate::orchestration_compaction_lock_path()
+                    );
+                    Json(OrchestrationCompactionResponse {
+                        events_processed: 0,
+                        delta_id: None,
+                        manifest_id: "manifest".into(),
+                        manifest_revision: "revision".into(),
+                        pointer_version: "version".into(),
+                        visibility_status: arco_core::VisibilityStatus::Visible,
+                        repair_pending: false,
+                    })
+                },
+            ),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let response = publish_fenced_compaction(
+            &format!("http://{address}"),
+            &[],
+            7,
+            lock_path,
+            None,
+            &std::collections::BTreeSet::new(),
+        )
+        .await
+        .expect("empty fenced compaction reaches remote service");
+
+        assert_eq!(
+            response.visibility_status,
+            arco_core::VisibilityStatus::Visible
+        );
+        assert_eq!(response.manifest_id, "manifest");
+        assert_eq!(response.manifest_revision, "revision");
+        server.abort();
+    }
+
+    #[tokio::test]
     async fn refresh_uses_compactor_base_path_and_bearer_auth() {
         use axum::http::{HeaderMap, StatusCode, header::AUTHORIZATION};
 
@@ -269,9 +320,12 @@ mod tests {
             }),
         );
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        refresh_remote_capability(&format!("http://bearer:token@{address}/compactor/compact/"))
-            .await
-            .expect("refresh preserves the base path and removes only the appended /compact");
+        refresh_remote_capability(
+            &format!("http://bearer:token@{address}/compactor/compact/"),
+            "refresh-fold-capability",
+        )
+        .await
+        .expect("refresh preserves the base path and removes only the appended /compact");
         server.abort();
     }
 

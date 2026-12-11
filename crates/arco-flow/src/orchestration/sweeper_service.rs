@@ -173,6 +173,7 @@ struct ErrorResponse {
 
 #[derive(Debug)]
 struct ApiError {
+    status: StatusCode,
     message: String,
     summary: Option<RunSummary>,
 }
@@ -180,6 +181,7 @@ struct ApiError {
 impl ApiError {
     fn from_summary(summary: RunSummary) -> Self {
         Self {
+            status: StatusCode::INTERNAL_SERVER_ERROR,
             message: "sweeper run completed with errors".to_string(),
             summary: Some(summary),
         }
@@ -188,8 +190,14 @@ impl ApiError {
 
 impl From<Error> for ApiError {
     fn from(error: Error) -> Self {
+        let message = error.missing_manifest_pointer_message();
         Self {
-            message: error.to_string(),
+            status: if message.is_some() {
+                StatusCode::CONFLICT
+            } else {
+                StatusCode::INTERNAL_SERVER_ERROR
+            },
+            message: message.unwrap_or_else(|| error.to_string()),
             summary: None,
         }
     }
@@ -197,7 +205,10 @@ impl From<Error> for ApiError {
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
-        let status = StatusCode::INTERNAL_SERVER_ERROR;
+        if self.status == StatusCode::CONFLICT {
+            return crate::service::flow_conflict_response(&self.message);
+        }
+        let status = self.status;
         if let Some(summary) = self.summary {
             return (status, Json(summary)).into_response();
         }
@@ -820,7 +831,9 @@ mod tests {
 
     fn memory_storage() -> ScopedStorage {
         let backend: Arc<dyn StorageBackend> = Arc::new(MemoryBackend::new());
-        ScopedStorage::new(backend, TENANT, WORKSPACE).expect("scoped storage")
+        let storage = ScopedStorage::new(backend, TENANT, WORKSPACE).expect("scoped storage");
+        futures::executor::block_on(MicroCompactor::provision_workspace(&storage)).unwrap();
+        storage
     }
 
     /// Appends events through the real ledger and folds them with the real
@@ -1426,6 +1439,7 @@ mod tests {
             ScopedStorage::new(backend.clone(), TENANT, WORKSPACE).expect("scoped storage");
         let inspection =
             ScopedStorage::new(backend.full_access(), TENANT, WORKSPACE).expect("scoped storage");
+        futures::executor::block_on(MicroCompactor::provision_workspace(&inspection)).unwrap();
         (backend, storage, inspection)
     }
 
@@ -1677,9 +1691,12 @@ mod tests {
                 axum::serve(listener, Router::new()).await.unwrap();
             });
             assert!(
-                crate::compaction_client::refresh_remote_capability(&format!("http://{address}"))
-                    .await
-                    .is_err()
+                crate::compaction_client::refresh_remote_capability(
+                    &format!("http://{address}"),
+                    "refresh-fold-capability"
+                )
+                .await
+                .is_err()
             );
             assert!(matches!(
                 orchestration_ledger_freshness(&state.storage, &manifest).await,
@@ -1887,5 +1904,14 @@ mod tests {
         assert_eq!(retry_repair_cloud_id, repair_cloud_id);
         assert_ne!(later_repair_cloud_id, original_cloud_id);
         assert_ne!(later_repair_cloud_id, repair_cloud_id);
+    }
+
+    #[test]
+    fn sweeper_maps_missing_pointer_to_conflict() {
+        let response = ApiError::from(Error::MissingManifestPointer {
+            reason: crate::error::MissingPointerReason::CanonicalSnapshots(Vec::new()),
+        })
+        .into_response();
+        assert_eq!(response.status(), StatusCode::CONFLICT);
     }
 }

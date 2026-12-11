@@ -97,7 +97,11 @@ Leaving it unset preserves the legacy normalization behavior.
 The automation reconciler uses `ARCO_FLOW_ORPHAN_REQUEST_GRACE_SECONDS`
 (default 30) to give a request's companion ledger event time to become visible.
 The interval starts at the request event ID's server-minted time, independent
-of the producer timestamp. Set it to 0 to disable the grace period.
+of the producer timestamp. A value of 0 rejects unresolved requests on the next activation.
+
+`ARCO_FLOW_BACKFILL_CAS_RETRIES` sets the number of retries after contention
+on a backfill publication (default 3, allowed 0 through 16). Each retry waits
+with jitter and reads a fresh cut. Zero makes one attempt per batch.
 
 The flow compactor defaults `ARCO_FLOW_COMPACTOR_REPAIR_AUTOMATION_MODE` to
 `disabled`, so it starts no periodic repair loop. Set it explicitly to

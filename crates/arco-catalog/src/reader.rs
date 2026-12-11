@@ -666,6 +666,16 @@ impl CatalogReader {
         Ok(read_model.get_table_by_id(table_id))
     }
 
+    pub(crate) async fn explicit_table_catalog_id(
+        &self,
+        table_id: &str,
+        namespace_id: &str,
+    ) -> Result<Option<String>> {
+        let manifest = self.read_catalog_domain_manifest().await?;
+        let read_model = self.catalog_read_model(&manifest).await?;
+        Ok(read_model.explicit_table_catalog_id(table_id, namespace_id))
+    }
+
     /// Gets a table and its columns from one catalog snapshot.
     ///
     /// # Errors

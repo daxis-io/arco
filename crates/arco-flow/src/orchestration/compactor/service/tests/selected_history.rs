@@ -237,8 +237,17 @@ async fn restore_replays_pruning_and_a_nondefault_base_merge_after_aged_repair()
     genesis.publication_witness = Some(OrchestrationPublicationWitness { events: vec![] });
     genesis.replay =
         Some(live.publication_replay(PublicationMode::Live(&BTreeSet::new()), true, false));
-    live.publish_manifest(&genesis, None, None, None, None, None, None, None)
-        .await?;
+    live.publish_manifest(
+        &genesis,
+        None,
+        &live.read_manifest_with_version().await?.1,
+        None,
+        None,
+        None,
+        None,
+        None,
+    )
+    .await?;
     live.compact_events(
         write_events(&storage, make_completed_run_events("expired", at(0), 10)).await?,
     )
@@ -412,12 +421,7 @@ async fn restore_resolves_rotated_key_for_each_selected_batch() -> Result<()> {
         error.to_string().contains("unavailable tenant key version"),
         "{error}"
     );
-    assert!(
-        target
-            .head_raw(orchestration_manifest_pointer_path())
-            .await?
-            .is_none()
-    );
+    assert!(missing.visible_manifest().await?.is_none());
     guard.release().await?;
     let exact = missing.with_historical_replay_key(vec![1; 32]);
     assert_restores(&new, &exact).await
@@ -455,11 +459,6 @@ async fn rejects_ambiguous_event_id_in_one_batch() -> Result<()> {
         .await
         .expect_err("ambiguous batch");
     assert!(error.to_string().contains("duplicate event ID"));
-    assert!(
-        storage
-            .head_raw(orchestration_manifest_pointer_path())
-            .await?
-            .is_none()
-    );
+    assert!(live.visible_manifest().await?.is_none());
     Ok(())
 }

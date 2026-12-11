@@ -1,0 +1,919 @@
+//! Selected, finite reader holds for the co-located managed Delta read profile.
+
+use arco_core::canonical_json::to_canonical_bytes;
+use arco_core::lock::LockGuard;
+use arco_core::managed_delta_snapshot::{
+    ManagedDeltaSnapshotObject, ManagedDeltaSnapshotRef, is_snapshot_digest,
+};
+use arco_core::storage::MemoryBackend;
+use arco_core::{DeltaPaths, ScopedStorage, WritePrecondition, WriteResult};
+use bytes::Bytes;
+use chrono::{DateTime, TimeDelta, Utc};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use sha2::{Digest as _, Sha256};
+use ulid::Ulid;
+
+use crate::error::{CatalogError, Result};
+use crate::retention_coordination::{RetentionMutationEpoch, RetentionMutationKind};
+use crate::workspace_io_budget::{SELECTOR_BYTES, WorkspaceIoBudget};
+use crate::workspace_snapshot::{
+    RetentionPinLatest, RetentionPinRevision, RetentionStatus, RetentionTarget,
+    encode_retention_pin_latest, encode_retention_pin_revision, retention_pin_latest_path,
+    retention_pin_revision_path,
+};
+
+const MAX_DESCRIPTOR_BYTES: usize = 16 * 1024;
+const MAX_SOURCE_BYTES: usize = 8 * 1024 * 1024;
+const DESCRIPTOR_PREFIX: &str = "retention/managed-delta/";
+const MAX_DESCRIPTOR_RECORDS: usize = 128;
+const MAX_PIN_RECORDS: usize = 384;
+const HOLD_TTL: TimeDelta = TimeDelta::minutes(5);
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Descriptor {
+    catalog_id: uuid::Uuid,
+    input_identity: Value,
+    objects: Vec<ManagedDeltaSnapshotObject>,
+}
+
+fn invalid() -> CatalogError {
+    CatalogError::Validation {
+        message: "invalid managed Delta snapshot descriptor or reader hold".into(),
+    }
+}
+
+fn digest(bytes: &[u8]) -> String {
+    hex::encode(Sha256::digest(bytes))
+}
+
+fn record_path(id: &str) -> String {
+    format!("{DESCRIPTOR_PREFIX}{id}.json")
+}
+
+/// Returns whether this exact workspace store has no external deletion authority.
+#[must_use]
+pub fn supports_local_reader_holds(storage: &ScopedStorage) -> bool {
+    let backend: &dyn std::any::Any = storage.backend().as_ref();
+    storage.scope().workspace_id().is_some() && backend.is::<MemoryBackend>()
+}
+
+fn delta_target(id: &str, plan_id: &str) -> RetentionTarget {
+    RetentionTarget::ManagedDeltaSnapshot {
+        descriptor_sha256: id.into(),
+        plan_id: plan_id.into(),
+    }
+}
+
+impl Descriptor {
+    fn reference(
+        &self,
+        storage: &ScopedStorage,
+        descriptor_sha256: String,
+    ) -> Result<ManagedDeltaSnapshotRef> {
+        let mut identity = self
+            .input_identity
+            .as_object()
+            .cloned()
+            .ok_or_else(invalid)?;
+        let snapshot_id = identity
+            .remove("snapshot_id")
+            .and_then(|value| value.as_str().map(str::to_owned))
+            .ok_or_else(invalid)?;
+        let reference = ManagedDeltaSnapshotRef {
+            catalog_id: self.catalog_id,
+            tenant: identity
+                .get("tenant")
+                .and_then(Value::as_str)
+                .ok_or_else(invalid)?
+                .into(),
+            workspace: identity
+                .get("workspace")
+                .and_then(Value::as_str)
+                .ok_or_else(invalid)?
+                .into(),
+            table_id: serde_json::from_value(
+                identity.get("table_id").cloned().ok_or_else(invalid)?,
+            )
+            .map_err(CatalogError::storage)?,
+            delta_version: identity
+                .get("delta_version")
+                .and_then(Value::as_i64)
+                .ok_or_else(invalid)?,
+            snapshot_id,
+            descriptor_sha256,
+        };
+        let manifest = to_canonical_bytes(&self.objects).map_err(CatalogError::storage)?;
+        let identity_bytes = to_canonical_bytes(&identity).map_err(CatalogError::storage)?;
+        if !reference.matches_scope(storage)
+            || identity.get("format").and_then(Value::as_str) != Some("delta")
+            || identity.get("bundle_version").and_then(Value::as_u64) != Some(1)
+            || identity.get("manifest_sha256").and_then(Value::as_str) != Some(&digest(&manifest))
+            || reference.snapshot_id != digest(&identity_bytes)
+        {
+            return Err(invalid());
+        }
+        let total = self.objects.iter().try_fold(0_u64, |sum, object| {
+            sum.checked_add(object.byte_size).ok_or_else(invalid)
+        })?;
+        if total == 0
+            || total > MAX_SOURCE_BYTES as u64
+            || identity.get("byte_size").and_then(Value::as_u64) != Some(total)
+        {
+            return Err(invalid());
+        }
+        Ok(reference)
+    }
+
+    fn source_paths(&self, reference: &ManagedDeltaSnapshotRef) -> Result<Vec<String>> {
+        let paths = DeltaPaths::legacy(reference.table_id);
+        let root = paths.table_root();
+        let logs = usize::try_from(reference.delta_version + 1).map_err(CatalogError::storage)?;
+        if self.objects.len() < logs || self.objects.len() > logs + 32 {
+            return Err(invalid());
+        }
+        let mut previous_data = None;
+        self.objects
+            .iter()
+            .enumerate()
+            .map(|(index, object)| {
+                let path = format!("{root}/{}", object.path);
+                if index < logs {
+                    if path
+                        != paths
+                            .delta_log_json(i64::try_from(index).map_err(CatalogError::storage)?)?
+                    {
+                        return Err(invalid());
+                    }
+                } else {
+                    if object.path.contains('/')
+                        || !object.path.ends_with(".parquet")
+                        || previous_data.is_some_and(|prior| prior >= object.path.as_str())
+                    {
+                        return Err(invalid());
+                    }
+                    previous_data = Some(object.path.as_str());
+                }
+                ScopedStorage::validate_path(&path)?;
+                if !is_snapshot_digest(&object.sha256) || object.byte_size == 0 {
+                    return Err(invalid());
+                }
+                Ok(path)
+            })
+            .collect()
+    }
+
+    async fn verify_source(
+        &self,
+        storage: &ScopedStorage,
+        reference: &ManagedDeltaSnapshotRef,
+        budget: &mut WorkspaceIoBudget,
+    ) -> Result<()> {
+        for (path, object) in self.source_paths(reference)?.iter().zip(&self.objects) {
+            let size = usize::try_from(object.byte_size).map_err(CatalogError::storage)?;
+            budget
+                .read_immutable(storage, path, Some(size), &object.sha256, MAX_SOURCE_BYTES)
+                .await?;
+        }
+        Ok(())
+    }
+}
+
+async fn read_descriptor(
+    storage: &ScopedStorage,
+    id: &str,
+    budget: &mut WorkspaceIoBudget,
+) -> Result<(Descriptor, ManagedDeltaSnapshotRef, String, u64)> {
+    if !is_snapshot_digest(id) {
+        return Err(invalid());
+    }
+    let (bytes, version) = budget
+        .read_exact_stable_record(storage, &record_path(id), MAX_DESCRIPTOR_BYTES)
+        .await?;
+    let descriptor: Descriptor = serde_json::from_slice(&bytes).map_err(CatalogError::storage)?;
+    if digest(&bytes) != id
+        || to_canonical_bytes(&descriptor).map_err(CatalogError::storage)? != bytes.as_ref()
+    {
+        return Err(invalid());
+    }
+    let reference = descriptor.reference(storage, id.to_owned())?;
+    Ok((descriptor, reference, version, bytes.len() as u64))
+}
+
+fn validate_pin(
+    initial: &RetentionPinRevision,
+    latest: &RetentionPinRevision,
+    target: &RetentionTarget,
+) -> Result<()> {
+    if initial.target() != target
+        || initial.retained_until() - initial.created_at() != HOLD_TTL
+        || latest.retained_until() != initial.retained_until()
+        || (latest.revision() != 1 && (latest.revision() != 2 || latest.released_at().is_none()))
+    {
+        return Err(invalid());
+    }
+    Ok(())
+}
+
+pub(crate) async fn protection(
+    storage: &ScopedStorage,
+    initial: &RetentionPinRevision,
+    latest: &RetentionPinRevision,
+    budget: &mut WorkspaceIoBudget,
+) -> Result<(Vec<String>, (String, String, u64))> {
+    let target @ RetentionTarget::ManagedDeltaSnapshot {
+        descriptor_sha256: id,
+        ..
+    } = latest.target()
+    else {
+        return Err(invalid());
+    };
+    validate_pin(initial, latest, target)?;
+    let (descriptor, reference, version, size) = read_descriptor(storage, id, budget).await?;
+    let record = record_path(id);
+    let mut paths = descriptor.source_paths(&reference)?;
+    paths.push(record.clone());
+    Ok((paths, (record, version, size)))
+}
+
+async fn coordinate(
+    storage: &ScopedStorage,
+    pin: &str,
+    budget: &mut WorkspaceIoBudget,
+) -> Result<(LockGuard<ScopedStorage>, RetentionMutationEpoch)> {
+    if !supports_local_reader_holds(storage) {
+        return Err(CatalogError::UnsupportedOperation {
+            message: "managed Delta reader holds require a co-located process-local store".into(),
+        });
+    }
+    let mut guard = budget
+        .acquire_retention_lock(storage.clone(), "managed-delta-reader-hold")
+        .await?;
+    match RetentionMutationEpoch::claim_bounded(
+        storage.clone(),
+        &mut guard,
+        RetentionMutationKind::ManagedDeltaReaderHold,
+        pin,
+        budget,
+    )
+    .await
+    {
+        Ok(epoch) => Ok((guard, epoch)),
+        Err(error) => {
+            let _ = budget.release_retention_lock(guard).await;
+            Err(error)
+        }
+    }
+}
+
+async fn finish<T>(
+    mut guard: LockGuard<ScopedStorage>,
+    epoch: RetentionMutationEpoch,
+    budget: &mut WorkspaceIoBudget,
+    result: Result<T>,
+) -> Result<T> {
+    let settled = epoch.settle_bounded(&mut guard, budget).await;
+    let released = budget.release_retention_lock(guard).await;
+    settled?;
+    released?;
+    result
+}
+
+async fn write_revision(
+    epoch: &mut RetentionMutationEpoch,
+    pin: &RetentionPinRevision,
+    budget: &mut WorkspaceIoBudget,
+) -> Result<Bytes> {
+    let revision_path = retention_pin_revision_path(pin.pin_id(), pin.revision())?;
+    let bytes = encode_retention_pin_revision(pin)?;
+    let selector = RetentionPinLatest::new(
+        pin.pin_id(),
+        pin.revision(),
+        &revision_path,
+        format!("sha256:{}", digest(&bytes)),
+    )?;
+    epoch
+        .put_immutable_bounded(&revision_path, bytes.into(), budget)
+        .await?;
+    Ok(encode_retention_pin_latest(&selector)?.into())
+}
+
+async fn admit_hold_metadata(
+    storage: &ScopedStorage,
+    budget: &mut WorkspaceIoBudget,
+) -> Result<()> {
+    let full = || CatalogError::MaintenanceBackpressure {
+        message: "local managed Delta reader hold metadata budget exhausted".into(),
+    };
+    let descriptors = budget
+        .list_page(storage, DESCRIPTOR_PREFIX, None, MAX_DESCRIPTOR_RECORDS)
+        .await?;
+    if descriptors.objects.len() >= MAX_DESCRIPTOR_RECORDS || descriptors.next_start_after.is_some()
+    {
+        return Err(full());
+    }
+    let pins = budget
+        .list_page(storage, "retention/pins/", None, MAX_PIN_RECORDS)
+        .await?;
+    // Reserve one possible release per selector and all three records for this hold.
+    let release_slots = pins
+        .objects
+        .iter()
+        .filter(|object| object.path.ends_with("/latest.json"))
+        .count();
+    if pins.next_start_after.is_some() || pins.objects.len() + release_slots + 3 > MAX_PIN_RECORDS {
+        return Err(full());
+    }
+    Ok(())
+}
+
+/// Selects a reader hold after UC has authorized and verified the exact input.
+///
+/// Callers must supply the reader's original verified identity and complete object
+/// list, never a request-provided descriptor. This does not grant read access.
+///
+/// # Errors
+///
+/// Rejects unavailable source objects and unsupported storage.
+pub async fn retain_verified_snapshot(
+    storage: &ScopedStorage,
+    plan_id: &str,
+    catalog_id: uuid::Uuid,
+    input_identity: Value,
+    objects: Vec<ManagedDeltaSnapshotObject>,
+) -> Result<(ManagedDeltaSnapshotRef, String)> {
+    let descriptor = Descriptor {
+        catalog_id,
+        input_identity,
+        objects,
+    };
+    let bytes = to_canonical_bytes(&descriptor).map_err(CatalogError::storage)?;
+    let reference = descriptor.reference(storage, digest(&bytes))?;
+    let pin = format!("pin_{}", Ulid::new());
+    let target = delta_target(&reference.descriptor_sha256, plan_id);
+    target.validate()?;
+    let mut budget = WorkspaceIoBudget::new();
+    let (mut guard, mut epoch) = coordinate(storage, &pin, &mut budget).await?;
+    let result = async {
+        admit_hold_metadata(storage, &mut budget).await?;
+        descriptor
+            .verify_source(storage, &reference, &mut budget)
+            .await?;
+        let now = Utc::now();
+        let revision = RetentionPinRevision::new(&pin, 1, target, now, now + HOLD_TTL, None)?;
+        epoch.refence_bounded(&mut guard, &mut budget).await?;
+        epoch
+            .put_immutable_bounded_with_limit(
+                &record_path(&reference.descriptor_sha256),
+                bytes.into(),
+                MAX_DESCRIPTOR_BYTES,
+                &mut budget,
+            )
+            .await?;
+        let selector = write_revision(&mut epoch, &revision, &mut budget).await?;
+        epoch
+            .put_immutable_bounded(&retention_pin_latest_path(&pin)?, selector, &mut budget)
+            .await?;
+        Ok((reference, pin))
+    }
+    .await;
+    finish(guard, epoch, &mut budget, result).await
+}
+
+/// Checks the live, selected hold for an already accepted plan. Does not grant access.
+///
+/// Returns no deadline only for a definitively absent selector, expired hold or verified
+/// release. A hold cannot be reselected under the same reference in this profile.
+///
+/// # Errors
+///
+/// Changed, corrupt, unstable or unavailable evidence is an error, not expiry.
+pub async fn reader_hold_deadline(
+    storage: &ScopedStorage,
+    plan_id: &str,
+    reader_lease_ref: &str,
+    reference: &ManagedDeltaSnapshotRef,
+    now: DateTime<Utc>,
+) -> Result<Option<DateTime<Utc>>> {
+    if !supports_local_reader_holds(storage) || !reference.matches_scope(storage) {
+        return Err(invalid());
+    }
+    let mut budget = WorkspaceIoBudget::new();
+    let path = retention_pin_latest_path(reader_lease_ref)?;
+    let Some(selector) = budget.head(storage, &path).await? else {
+        return Ok(None);
+    };
+    let (initial, latest) = budget.read_pin(storage, reader_lease_ref).await?;
+    validate_pin(
+        &initial,
+        &latest,
+        &delta_target(&reference.descriptor_sha256, plan_id),
+    )?;
+    if latest.status_at(now.max(Utc::now()))? != RetentionStatus::Active {
+        return Ok(None);
+    }
+    let (descriptor, bound, _, _) =
+        read_descriptor(storage, &reference.descriptor_sha256, &mut budget).await?;
+    if &bound != reference {
+        return Err(invalid());
+    }
+    descriptor
+        .verify_source(storage, reference, &mut budget)
+        .await?;
+    if budget
+        .head(storage, &path)
+        .await?
+        .is_none_or(|current| current.version != selector.version)
+    {
+        return Err(invalid());
+    }
+    Ok(
+        (latest.status_at(now.max(Utc::now()))? == RetentionStatus::Active)
+            .then(|| latest.retained_until()),
+    )
+}
+
+/// Releases a specific selected hold for the trusted Arco owner. No worker route
+/// calls this operation. A subsequent lease must use a different plan identity.
+///
+/// # Errors
+///
+/// Rejects an unknown or foreign hold and lost selector CAS.
+pub async fn release_reader_hold(
+    storage: &ScopedStorage,
+    plan_id: &str,
+    reader_lease_ref: &str,
+    reference: &ManagedDeltaSnapshotRef,
+) -> Result<()> {
+    if !reference.matches_scope(storage) {
+        return Err(invalid());
+    }
+    let path = retention_pin_latest_path(reader_lease_ref)?;
+    let mut budget = WorkspaceIoBudget::new();
+    let (mut guard, mut epoch) = coordinate(storage, reader_lease_ref, &mut budget).await?;
+    let result = async {
+        let (_, bound, _, _) =
+            read_descriptor(storage, &reference.descriptor_sha256, &mut budget).await?;
+        if &bound != reference {
+            return Err(invalid());
+        }
+        let (_, version) = budget
+            .read_exact_stable_record(storage, &path, SELECTOR_BYTES)
+            .await?;
+        let (initial, latest) = budget.read_pin(storage, reader_lease_ref).await?;
+        validate_pin(
+            &initial,
+            &latest,
+            &delta_target(&reference.descriptor_sha256, plan_id),
+        )?;
+        let now = Utc::now();
+        if latest.status_at(now)? != RetentionStatus::Active {
+            return Ok(());
+        }
+        let release = latest.release(2, now)?;
+        epoch.refence_bounded(&mut guard, &mut budget).await?;
+        let selector = write_revision(&mut epoch, &release, &mut budget).await?;
+        let result = epoch
+            .run_bounded_mutation(async {
+                Ok(storage
+                    .put_raw(&path, selector, WritePrecondition::MatchesVersion(version))
+                    .await?)
+            })
+            .await?;
+        if !matches!(result, WriteResult::Success { .. }) {
+            return Err(CatalogError::CasFailed {
+                message: "managed Delta hold selection changed".into(),
+            });
+        }
+        Ok(())
+    }
+    .await;
+    finish(guard, epoch, &mut budget, result).await
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, reason = "fixture setup and exact assertions")]
+mod tests {
+    use std::sync::Arc;
+
+    use arco_core::RootStorage;
+    use serde_json::json;
+
+    use super::*;
+    use crate::gc::reachability::RetainedAuthorityRoots;
+
+    const PLAN: &str = "01ARZ3NDEKTSV4RRFFQ69G5FAV";
+    const OTHER_PLAN: &str = "01ARZ3NDEKTSV4RRFFQ69G5FAW";
+
+    async fn fixture() -> (ScopedStorage, Descriptor, Vec<String>) {
+        let storage =
+            ScopedStorage::new(Arc::new(MemoryBackend::new()), "tenant", "workspace").unwrap();
+        crate::CatalogWriter::new(storage.clone())
+            .initialize()
+            .await
+            .unwrap();
+        let table = uuid::Uuid::from_u128(1);
+        let catalog = uuid::Uuid::from_u128(2);
+        let root = DeltaPaths::legacy(table);
+        let mut objects = Vec::new();
+        let mut paths = Vec::new();
+        for (path, bytes) in [
+            ("_delta_log/00000000000000000000.json", b"log".as_slice()),
+            ("part-000.parquet", b"data".as_slice()),
+        ] {
+            let key = format!("{}/{path}", root.table_root());
+            storage
+                .put_raw(
+                    &key,
+                    Bytes::copy_from_slice(bytes),
+                    WritePrecondition::DoesNotExist,
+                )
+                .await
+                .unwrap();
+            objects.push(ManagedDeltaSnapshotObject {
+                path: path.into(),
+                byte_size: bytes.len() as u64,
+                sha256: digest(bytes),
+            });
+            paths.push(key);
+        }
+        let manifest_digest = digest(&to_canonical_bytes(&objects).unwrap());
+        let mut identity = json!({
+            "tenant": "tenant", "workspace": "workspace", "table_id": table, "format": "delta",
+            "bundle_version": 1, "delta_version": 0, "byte_size": 7, "manifest_sha256": manifest_digest,
+        });
+        let snapshot_id = digest(&to_canonical_bytes(&identity).unwrap());
+        identity
+            .as_object_mut()
+            .unwrap()
+            .insert("snapshot_id".into(), json!(snapshot_id));
+        (
+            storage,
+            Descriptor {
+                catalog_id: catalog,
+                input_identity: identity,
+                objects,
+            },
+            paths,
+        )
+    }
+
+    async fn assert_hold_identity_fences(
+        storage: &ScopedStorage,
+        reference: &ManagedDeltaSnapshotRef,
+        hold: &str,
+        now: DateTime<Utc>,
+    ) {
+        let absent_hold = format!("pin_{}", Ulid::new());
+        assert!(
+            reader_hold_deadline(storage, PLAN, &absent_hold, reference, now)
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        let mut wrong_catalog = reference.clone();
+        wrong_catalog.catalog_id = uuid::Uuid::from_u128(3);
+        assert!(
+            reader_hold_deadline(storage, PLAN, hold, &wrong_catalog, now)
+                .await
+                .is_err()
+        );
+        let foreign =
+            ScopedStorage::new(storage.backend().clone(), "foreign", "workspace").unwrap();
+        assert!(
+            reader_hold_deadline(&foreign, PLAN, hold, reference, now)
+                .await
+                .is_err()
+        );
+        assert!(
+            reader_hold_deadline(storage, OTHER_PLAN, hold, reference, now)
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn selected_hold_protects_exact_paths_until_expiry_or_release() {
+        let (storage, descriptor, paths) = fixture().await;
+        let root = RootStorage::from(storage.clone());
+        let (reference, hold) = retain_verified_snapshot(
+            &storage,
+            PLAN,
+            descriptor.catalog_id,
+            descriptor.input_identity.clone(),
+            descriptor.objects.clone(),
+        )
+        .await
+        .unwrap();
+        let now = Utc::now();
+        assert!(
+            reader_hold_deadline(&storage, PLAN, &hold, &reference, now)
+                .await
+                .unwrap()
+                .is_some()
+        );
+
+        let mut roots = RetainedAuthorityRoots::new(&root, now);
+        let selected = roots.next().await.unwrap().unwrap();
+        assert!(selected.authorities.is_empty());
+        assert!(selected.protected_prefixes.is_empty());
+        assert_eq!(
+            selected.required_paths,
+            paths
+                .iter()
+                .cloned()
+                .chain([record_path(&reference.descriptor_sha256)])
+                .collect()
+        );
+        let mut bounded = RetainedAuthorityRoots::new(&root, now);
+        assert_eq!(
+            bounded
+                .next_bounded(&mut WorkspaceIoBudget::new())
+                .await
+                .unwrap()
+                .unwrap()
+                .required_paths,
+            selected.required_paths
+        );
+        assert!(
+            crate::gc::load_protection_set(&storage, now)
+                .await
+                .unwrap()
+                .protects_object(&paths[0])
+        );
+        let future = now + HOLD_TTL + TimeDelta::seconds(1);
+        assert!(
+            RetainedAuthorityRoots::new(&root, future)
+                .next()
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            reader_hold_deadline(&storage, PLAN, &hold, &reference, future)
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        assert_hold_identity_fences(&storage, &reference, &hold, now).await;
+
+        release_reader_hold(&storage, PLAN, &hold, &reference)
+            .await
+            .unwrap();
+        assert!(
+            RetainedAuthorityRoots::new(&root, Utc::now())
+                .next()
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            reader_hold_deadline(&storage, PLAN, &hold, &reference, Utc::now())
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let (same_snapshot, new_hold) = retain_verified_snapshot(
+            &storage,
+            OTHER_PLAN,
+            descriptor.catalog_id,
+            descriptor.input_identity,
+            descriptor.objects,
+        )
+        .await
+        .unwrap();
+        assert_eq!(same_snapshot, reference);
+        assert_ne!(new_hold, hold);
+        let mut remaining = RetainedAuthorityRoots::new(&root, Utc::now());
+        assert_eq!(
+            remaining.next().await.unwrap().unwrap().required_paths,
+            selected.required_paths
+        );
+        assert!(remaining.next().await.unwrap().is_none());
+        assert!(
+            reader_hold_deadline(&storage, PLAN, &new_hold, &reference, Utc::now())
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn selected_hold_after_failed_epoch_settlement_never_outlives_deadline() {
+        use crate::retention_coordination::RETENTION_MUTATION_EPOCH_PATH;
+
+        let (storage, descriptor, _) = fixture().await;
+        let root = RootStorage::from(storage.clone());
+        let bytes = to_canonical_bytes(&descriptor).unwrap();
+        let id = digest(&bytes);
+        let pin = format!("pin_{}", Ulid::new());
+        let now = Utc::now();
+        let mut budget = WorkspaceIoBudget::new();
+        let (mut guard, mut epoch) = coordinate(&storage, &pin, &mut budget).await.unwrap();
+        admit_hold_metadata(&storage, &mut budget).await.unwrap();
+        epoch
+            .refence_bounded(&mut guard, &mut budget)
+            .await
+            .unwrap();
+        epoch
+            .put_immutable_bounded(&record_path(&id), bytes.into(), &mut budget)
+            .await
+            .unwrap();
+        let revision =
+            RetentionPinRevision::new(&pin, 1, delta_target(&id, PLAN), now, now + HOLD_TTL, None)
+                .unwrap();
+        let selector = write_revision(&mut epoch, &revision, &mut budget)
+            .await
+            .unwrap();
+        epoch
+            .put_immutable_bounded(
+                &retention_pin_latest_path(&pin).unwrap(),
+                selector,
+                &mut budget,
+            )
+            .await
+            .unwrap();
+
+        // A competing epoch version makes settlement unprovable after selection.
+        let old_epoch = storage
+            .get_raw(RETENTION_MUTATION_EPOCH_PATH)
+            .await
+            .unwrap();
+        storage
+            .put_raw(
+                RETENTION_MUTATION_EPOCH_PATH,
+                old_epoch,
+                WritePrecondition::None,
+            )
+            .await
+            .unwrap();
+        assert!(finish(guard, epoch, &mut budget, Ok(())).await.is_err());
+        assert!(
+            RetainedAuthorityRoots::new(&root, now)
+                .next()
+                .await
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            RetainedAuthorityRoots::new(&root, now + HOLD_TTL)
+                .next()
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            coordinate(&storage, &pin, &mut WorkspaceIoBudget::new())
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn persisted_hold_limits_include_partial_publications_and_reserve_release() {
+        for prefix in [DESCRIPTOR_PREFIX, "retention/pins/"] {
+            let (storage, descriptor, _) = fixture().await;
+            let cap = if prefix == DESCRIPTOR_PREFIX {
+                MAX_DESCRIPTOR_RECORDS
+            } else {
+                MAX_PIN_RECORDS
+            };
+            // Interrupted publications may have no selector at all.
+            for index in 0..cap {
+                storage
+                    .put_raw(
+                        &format!("{prefix}orphan-{index:04}.json"),
+                        Bytes::from_static(b"orphan"),
+                        WritePrecondition::DoesNotExist,
+                    )
+                    .await
+                    .unwrap();
+            }
+            for _ in 0..2 {
+                assert!(matches!(
+                    retain_verified_snapshot(
+                        &storage,
+                        PLAN,
+                        descriptor.catalog_id,
+                        descriptor.input_identity.clone(),
+                        descriptor.objects.clone(),
+                    )
+                    .await,
+                    Err(CatalogError::MaintenanceBackpressure { .. })
+                ));
+                assert_eq!(storage.list_meta(prefix).await.unwrap().len(), cap);
+            }
+        }
+        let (storage, descriptor, _) = fixture().await;
+        for index in 0..MAX_PIN_RECORDS - 3 {
+            storage
+                .put_raw(
+                    &format!("retention/pins/orphan-{index:04}.json"),
+                    Bytes::from_static(b"orphan"),
+                    WritePrecondition::DoesNotExist,
+                )
+                .await
+                .unwrap();
+        }
+        let (reference, hold) = retain_verified_snapshot(
+            &storage,
+            PLAN,
+            descriptor.catalog_id,
+            descriptor.input_identity.clone(),
+            descriptor.objects.clone(),
+        )
+        .await
+        .unwrap();
+        let result = retain_verified_snapshot(
+            &storage,
+            OTHER_PLAN,
+            descriptor.catalog_id,
+            descriptor.input_identity,
+            descriptor.objects,
+        )
+        .await;
+        assert!(matches!(
+            result,
+            Err(CatalogError::MaintenanceBackpressure { .. })
+        ));
+        release_reader_hold(&storage, PLAN, &hold, &reference)
+            .await
+            .unwrap();
+        assert_eq!(
+            storage.list_meta("retention/pins/").await.unwrap().len(),
+            MAX_PIN_RECORDS
+        );
+    }
+
+    #[tokio::test]
+    async fn source_is_checked_inside_the_retention_epoch_before_selection() {
+        let (storage, descriptor, _) = fixture().await;
+        let root = RootStorage::from(storage.clone());
+        let mut budget = WorkspaceIoBudget::new();
+        let mut guard = budget
+            .acquire_retention_lock(storage.clone(), "gc-negative-control")
+            .await
+            .unwrap();
+        let epoch = RetentionMutationEpoch::claim_bounded(
+            storage.clone(),
+            &mut guard,
+            RetentionMutationKind::ControlGc,
+            "gc-negative-control",
+            &mut budget,
+        )
+        .await
+        .unwrap();
+        // A lease may expire independently of an unresolved mutation epoch.
+        // Release the lock without settling and prove publication still refuses it.
+        budget.release_retention_lock(guard).await.unwrap();
+        assert!(
+            retain_verified_snapshot(
+                &storage,
+                PLAN,
+                descriptor.catalog_id,
+                descriptor.input_identity.clone(),
+                descriptor.objects.clone(),
+            )
+            .await
+            .is_err()
+        );
+        assert!(
+            RetainedAuthorityRoots::new(&root, Utc::now())
+                .next()
+                .await
+                .unwrap()
+                .is_none()
+        );
+        drop(epoch);
+        // A fresh fixture isolates a corrupt source from the intentionally in-flight epoch.
+        let (storage, descriptor, paths) = fixture().await;
+        storage
+            .put_raw(
+                &paths[0],
+                Bytes::from_static(b"bad"),
+                WritePrecondition::None,
+            )
+            .await
+            .unwrap();
+        assert!(
+            retain_verified_snapshot(
+                &storage,
+                PLAN,
+                descriptor.catalog_id,
+                descriptor.input_identity,
+                descriptor.objects,
+            )
+            .await
+            .is_err()
+        );
+        assert!(
+            storage
+                .list_meta("retention/pins/")
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+}

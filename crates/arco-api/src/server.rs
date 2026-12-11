@@ -50,7 +50,7 @@ use arco_core::{Redacted, Result};
 
 const PUBLIC_PROTOCOL_RATE_LIMIT_TENANT: &str = "__public__";
 
-fn table_read_storage_root(bucket: Option<&str>) -> Option<String> {
+pub(crate) fn table_read_storage_root(bucket: Option<&str>) -> Option<String> {
     let configured = bucket?.trim();
     let provider = provider_for_bucket(configured).ok()?;
     let without_scheme = match provider {
@@ -578,7 +578,7 @@ fn unity_catalog_public_route(method: &Method, path: &str) -> bool {
     matches!(*method, Method::GET | Method::HEAD) && path == "/openapi.json"
 }
 
-fn unity_catalog_context(ctx: &RequestContext) -> UnityCatalogRequestContext {
+pub(crate) fn unity_catalog_context(ctx: &RequestContext) -> UnityCatalogRequestContext {
     UnityCatalogRequestContext {
         tenant: ctx.tenant.clone(),
         workspace: ctx.workspace.clone(),
@@ -969,7 +969,7 @@ impl Server {
     /// event streams, usage and the governed read profile. The state carries
     /// the service audit emitter, so the decision audits that arco-uc emits are
     /// recorded whichever of these routers serves the request.
-    fn unity_catalog_state(
+    pub(crate) fn unity_catalog_state(
         state: &AppState,
         config: arco_uc::UnityCatalogConfig,
     ) -> UnityCatalogState {

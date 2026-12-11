@@ -24,6 +24,36 @@ fn contract_openapi_matches_implementation() -> Result<()> {
 }
 
 #[test]
+fn backfill_preview_settings_and_counts_span_u32() -> Result<()> {
+    let spec = serde_json::to_value(arco_api::openapi::openapi())?;
+    let schemas = &spec["components"]["schemas"];
+    for (schema, property, nullable) in [
+        ("PreviewBackfillRequest", "chunkSize", true),
+        ("PreviewBackfillRequest", "maxConcurrentRuns", true),
+        ("PreviewBackfillResponse", "chunkSize", false),
+        ("PreviewBackfillResponse", "maxConcurrentRuns", false),
+        ("PreviewBackfillResponse", "totalPartitions", false),
+        ("PreviewBackfillResponse", "totalChunks", false),
+        ("PreviewBackfillResponse", "totalRuns", false),
+    ] {
+        let field = &schemas[schema]["properties"][property];
+        let expected_type = if nullable {
+            serde_json::json!(["integer", "null"])
+        } else {
+            serde_json::json!("integer")
+        };
+        anyhow::ensure!(
+            field["type"] == expected_type
+                && field["format"] == "int64"
+                && field["minimum"] == 0
+                && field["maximum"] == u64::from(u32::MAX),
+            "{schema}.{property} must span 0..=u32::MAX: {field}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn event_stream_contract_uses_native_camel_case() -> Result<()> {
     let spec = serde_json::to_value(arco_api::openapi::openapi())?;
     let path = "/paths/~1api~1v1~1event-streams~1{streamId}~1events";

@@ -3779,6 +3779,107 @@
         ]
       }
     },
+    "/api/v1/workspaces/{workspace_id}/backfills/preview": {
+      "post": {
+        "tags": [
+          "Orchestration"
+        ],
+        "summary": "Preview a backfill.",
+        "description": "Plans a fresh backfill against the currently deployed manifest with the\nsame validation as create, without creating it. The preview neither reads\nnor reserves an idempotency key and writes nothing.",
+        "operationId": "preview_backfill",
+        "parameters": [
+          {
+            "name": "workspace_id",
+            "in": "path",
+            "description": "Workspace ID",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PreviewBackfillRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Backfill preview",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PreviewBackfillResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid selection, unresolvable partitions, missing or invalid deployed manifest, or Idempotency-Key",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Authentication required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Workspace not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Legacy orchestration writes are disabled",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Unknown top-level field, including clientRequestId, or a malformed body"
+          },
+          "503": {
+            "description": "Deployed manifest temporarily unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ]
+      }
+    },
     "/api/v1/workspaces/{workspace_id}/backfills/{backfill_id}": {
       "get": {
         "tags": [
@@ -8532,6 +8633,128 @@
           "value": {
             "type": "string",
             "description": "Partition value."
+          }
+        }
+      },
+      "PreviewBackfillRequest": {
+        "type": "object",
+        "description": "Planning inputs of a backfill create request, without its idempotency key.",
+        "required": [
+          "partitionSelector"
+        ],
+        "properties": {
+          "assetSelection": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Assets to backfill."
+          },
+          "chunkSize": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Number of partitions per chunk (0 uses default).",
+            "maximum": 4294967295,
+            "minimum": 0
+          },
+          "maxConcurrentRuns": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Maximum concurrent partition runs (0 uses default).",
+            "maximum": 4294967295,
+            "minimum": 0
+          },
+          "partitionSelector": {
+            "$ref": "#/components/schemas/PartitionSelectorRequest",
+            "description": "Partition selector."
+          }
+        },
+        "additionalProperties": false
+      },
+      "PreviewBackfillResponse": {
+        "type": "object",
+        "description": "Bounded plan of a fresh backfill against the currently deployed manifest.",
+        "required": [
+          "manifestId",
+          "manifestSha256",
+          "codeVersionId",
+          "chunkSize",
+          "maxConcurrentRuns",
+          "totalPartitions",
+          "totalChunks",
+          "totalRuns",
+          "partitionKeys",
+          "truncated",
+          "lastPartitionKey"
+        ],
+        "properties": {
+          "chunkSize": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Number of partitions per chunk, after defaults.",
+            "maximum": 4294967295,
+            "minimum": 0
+          },
+          "codeVersionId": {
+            "type": "string",
+            "description": "Code version of the deployed manifest."
+          },
+          "lastPartitionKey": {
+            "type": "string",
+            "description": "Final partition key in planning order."
+          },
+          "manifestId": {
+            "type": "string",
+            "description": "Deployed manifest identifier."
+          },
+          "manifestSha256": {
+            "type": "string",
+            "description": "SHA-256 of the exact stored manifest bytes."
+          },
+          "maxConcurrentRuns": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Maximum concurrent partition runs, after defaults.",
+            "maximum": 4294967295,
+            "minimum": 0
+          },
+          "partitionKeys": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Leading partition keys in planning order, at most 100."
+          },
+          "totalChunks": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Chunks the backfill plans: `totalPartitions` divided by `chunkSize`, rounded up.",
+            "maximum": 4294967295,
+            "minimum": 0
+          },
+          "totalPartitions": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Partitions the backfill selects.",
+            "maximum": 4294967295,
+            "minimum": 0
+          },
+          "totalRuns": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Partition runs the backfill requests, one per partition.",
+            "maximum": 4294967295,
+            "minimum": 0
+          },
+          "truncated": {
+            "type": "boolean",
+            "description": "Whether `partitionKeys` omits later keys."
           }
         }
       },

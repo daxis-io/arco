@@ -228,6 +228,21 @@ async fn pilot_rejects_schedule_and_backfill_creation() {
     )
     .await;
     assert_eq!(backfill_status, StatusCode::CONFLICT);
+    let preview = json!({"assetSelection":["proof.alpha"], "partitionSelector":{"type":"explicit", "partitions":["region=s:YQ"]}});
+    let (preview_status, preview_body) = call(
+        &router,
+        Method::POST,
+        "/api/v1/workspaces/pilot-workspace/backfills/preview",
+        &user,
+        None,
+        preview,
+    )
+    .await;
+    assert_eq!(preview_status, StatusCode::CONFLICT, "{preview_body}");
+    assert_eq!(
+        preview_body["message"],
+        "legacy orchestration writes are disabled for the worker-pull pilot"
+    );
 }
 
 #[tokio::test]

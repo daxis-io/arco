@@ -148,7 +148,7 @@ pub struct ClassifiedBytes {
 /// All storage backends (GCS, S3, memory) implement this trait.
 /// The contract is designed for cloud object storage semantics.
 #[async_trait]
-pub trait StorageBackend: Send + Sync + 'static {
+pub trait StorageBackend: Send + Sync + std::any::Any {
     /// Reads entire object.
     ///
     /// Returns `Error::NotFound` if object doesn't exist.

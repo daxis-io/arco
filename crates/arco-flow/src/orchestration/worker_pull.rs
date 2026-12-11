@@ -22,6 +22,7 @@ use std::{
     time::Duration,
 };
 
+use arco_core::managed_delta_snapshot::{ManagedDeltaSnapshotBinding, SnapshotWorkspaceScope};
 use arco_core::{DistributedLock, Redacted, ScopedStorage, lock::DEFAULT_LOCK_TTL};
 use arco_worker_contract::WorkerDispatchEnvelope;
 use chrono::{DateTime, TimeDelta, Utc};
@@ -34,7 +35,8 @@ use ulid::Ulid;
 use super::{
     accepted_plan::{
         ACCEPTED_PLAN_SHA256_LABEL, AcceptedRunPlan, NativeDeltaTarget, RETRY_POLICY_LABEL,
-        RIVERS_RETRY_PROFILE, load_accepted_run_plan, populate_accepted_payload,
+        RIVERS_RETRY_PROFILE, accepted_delta_snapshot, load_accepted_run_plan,
+        populate_accepted_payload,
     },
     compactor::{
         DispatchOutboxRow, DispatchStatus, FoldState, MicroCompactor, OrchestrationManifest,
@@ -58,6 +60,12 @@ const LOCK_RELEASE_RESERVE: Duration = Duration::from_millis(500);
 pub(crate) const PULL_RECHECK: &str = "worker-pull proposal must be re-evaluated";
 
 type Clock = Arc<dyn Fn() -> DateTime<Utc> + Send + Sync>;
+type CheckSnapshotHold = for<'a> fn(
+    &'a ScopedStorage,
+    &'a str,
+    &'a ManagedDeltaSnapshotBinding,
+    DateTime<Utc>,
+) -> futures::future::BoxFuture<'a, bool>;
 type PullResult<T> = Result<T, PullError>;
 
 /// Configuration for an explicitly scoped, operator-owned pull host.
@@ -417,6 +425,7 @@ pub struct WorkerPull {
     config_id: String,
     clock: Clock,
     native_delta_table: Option<String>,
+    snapshot_hold: Option<(SnapshotWorkspaceScope, CheckSnapshotHold)>,
 }
 
 impl WorkerPull {
@@ -465,6 +474,7 @@ impl WorkerPull {
             config_id: hex::encode(mac.finalize().into_bytes()),
             clock: Arc::new(Utc::now),
             native_delta_table: None,
+            snapshot_hold: None,
         })
     }
 
@@ -477,6 +487,18 @@ impl WorkerPull {
         mac.update(table_id.as_bytes());
         self.config_id = hex::encode(mac.finalize().into_bytes());
         self.native_delta_table = Some(table_id);
+        self
+    }
+
+    /// Installs the local owner's hold check for an accepted managed Delta input.
+    /// This never returns data or read credentials to a worker.
+    #[must_use]
+    pub fn with_snapshot_hold_check(
+        mut self,
+        workspace: SnapshotWorkspaceScope,
+        check: CheckSnapshotHold,
+    ) -> Self {
+        self.snapshot_hold = Some((workspace, check));
         self
     }
 
@@ -521,6 +543,18 @@ impl WorkerPull {
             return Err(PullError::Invalid(
                 "native Delta table is outside this pilot",
             ));
+        }
+        for payload in plan.task_payloads.values() {
+            if let Some(input) = accepted_delta_snapshot(payload)?
+                && !self
+                    .snapshot_hold
+                    .as_ref()
+                    .is_some_and(|(scope, _)| scope == &input.key.workspace)
+            {
+                return Err(PullError::Invalid(
+                    "managed Delta reader hold workspace mapping unavailable",
+                ));
+            }
         }
         let hash = Self::before(deadline, plan.persist(&self.storage, run_id, plan_id)).await??;
         Self::before(
@@ -847,6 +881,18 @@ impl WorkerPull {
             Some(task),
         );
         populate_accepted_payload(&self.storage, run, &mut envelope).await?;
+        if let Some(snapshot) = accepted_delta_snapshot(&envelope.payload)? {
+            let (scope, check) = self.snapshot_hold.as_ref().ok_or(PullError::Retryable(
+                "managed Delta reader hold owner unavailable",
+            ))?;
+            if scope != &snapshot.key.workspace
+                || !check(&self.storage, &run.plan_id, &snapshot, (self.clock)()).await
+            {
+                return Err(PullError::Conflict(
+                    "accepted managed Delta reader hold is unavailable",
+                ));
+            }
+        }
         if receipt.deadline <= (self.clock)() {
             return Ok(ClaimReply::Expired);
         }

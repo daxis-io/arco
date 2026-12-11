@@ -2,6 +2,9 @@
 
 use std::collections::BTreeMap;
 
+use arco_core::managed_delta_snapshot::{
+    MANAGED_DELTA_SNAPSHOT_PAYLOAD, ManagedDeltaSnapshotBinding,
+};
 use arco_core::storage::StorageBackend;
 use arco_core::{ApiPaths, Redacted, ScopedStorage, WritePrecondition, WriteResult};
 use bytes::Bytes;
@@ -254,6 +257,7 @@ impl AcceptedRunPlan {
             run_id: run,
             plan_id: plan,
             labels,
+            run_key,
             ..
         } = &run_event.data
         else {
@@ -294,6 +298,24 @@ impl AcceptedRunPlan {
             return Err(Error::configuration(
                 "accepted plan integrity: the run and plan events bind different fold capabilities",
             ));
+        }
+        for payload in self.task_payloads.values() {
+            if let Some(input) = accepted_delta_snapshot(payload)? {
+                if self.version != 2
+                    || self.native_delta.is_some()
+                    || run_key.as_deref().is_none_or(str::is_empty)
+                    || !matches!(tasks.as_slice(), [task] if !task.requires_visible_output && task.depends_on.is_empty())
+                    || input.arco_reference(storage).is_none()
+                {
+                    return Err(Error::configuration(
+                        "invalid accepted managed Delta reader binding",
+                    ));
+                }
+            } else if payload.pointer("/asset/io/managedDeltaSnapshot").is_some() {
+                return Err(Error::configuration(
+                    "missing accepted managed Delta reader binding",
+                ));
+            }
         }
         if run != run_id
             || plan != plan_id
@@ -359,6 +381,18 @@ pub async fn load_accepted_run_plan(
         }
     }
     Ok(plan)
+}
+
+pub(super) fn accepted_delta_snapshot(
+    payload: &Value,
+) -> Result<Option<ManagedDeltaSnapshotBinding>> {
+    payload
+        .get(MANAGED_DELTA_SNAPSHOT_PAYLOAD)
+        .map(|value| {
+            serde_json::from_value(value.clone())
+                .map_err(|error| Error::serialization(error.to_string()))
+        })
+        .transpose()
 }
 
 pub(super) async fn read_metadata(storage: &ScopedStorage, path: &str) -> Result<Bytes> {

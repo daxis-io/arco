@@ -4511,7 +4511,8 @@ pub(crate) async fn trigger_run(
         state.config.partition_time_string_cutoff,
     )?;
     let mut native_table = None;
-    let task_payloads = tasks
+    let mut snapshot_input = None;
+    let mut task_payloads = tasks
         .iter_mut()
         .map(|task| {
             let payload = context
@@ -4523,12 +4524,27 @@ pub(crate) async fn trigger_run(
                 let asset = payload
                     .get("asset")
                     .ok_or_else(|| ApiError::internal("accepted task lacks asset declaration"))?;
-                let output = crate::worker_pull_pilot::validate_pilot_output(
-                    asset.get("io").unwrap_or(&serde_json::Value::Null),
-                    pull.native_delta_table_id,
-                    task.requires_visible_output,
-                )?;
-                native_table = output.or(native_table);
+                let io = asset.get("io").unwrap_or(&serde_json::Value::Null);
+                if let Some(snapshot) = crate::worker_pull_pilot::snapshot::declaration(
+                    io,
+                    !task.requires_visible_output,
+                )? {
+                    if snapshot_input
+                        .replace((task.key.clone(), snapshot))
+                        .is_some()
+                    {
+                        return Err(ApiError::bad_request(
+                            "accept exactly one managed Delta read task",
+                        ));
+                    }
+                } else {
+                    let output = crate::worker_pull_pilot::validate_pilot_output(
+                        io,
+                        pull.native_delta_table_id,
+                        task.requires_visible_output,
+                    )?;
+                    native_table = output.or(native_table);
+                }
                 crate::worker_pull_pilot::ExecutionLimits::parse(
                     asset.get("execution").unwrap_or(&serde_json::Value::Null),
                 )?
@@ -4537,6 +4553,33 @@ pub(crate) async fn trigger_run(
             Ok((task.key.clone(), payload))
         })
         .collect::<Result<BTreeMap<_, _>, ApiError>>()?;
+    if let Some((task_key, input)) = snapshot_input {
+        if !matches!(tasks.as_slice(), [task] if task.depends_on.is_empty())
+            || request.run_key.is_none()
+        {
+            return Err(ApiError::bad_request(
+                "managed Delta input requires a keyed run with one dependency-free task",
+            ));
+        }
+        let binding =
+            crate::worker_pull_pilot::snapshot::bind(&state, &ctx, &plan_id, input).await?;
+        let payload = task_payloads
+            .get_mut(&task_key)
+            .ok_or_else(|| ApiError::internal("missing Delta task payload"))?;
+        *payload
+            .pointer_mut("/asset/io")
+            .ok_or_else(|| ApiError::internal("missing Delta task declaration"))? =
+            serde_json::Value::Null;
+        let binding =
+            serde_json::to_value(binding).map_err(|error| ApiError::internal(error.to_string()))?;
+        payload
+            .as_object_mut()
+            .ok_or_else(|| ApiError::internal("invalid Delta task payload"))?
+            .insert(
+                arco_core::managed_delta_snapshot::MANAGED_DELTA_SNAPSHOT_PAYLOAD.into(),
+                binding,
+            );
+    }
     let native_delta = if let Some(table_id) = native_table {
         if tasks
             .iter()

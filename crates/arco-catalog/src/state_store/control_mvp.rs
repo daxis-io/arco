@@ -627,10 +627,38 @@ impl ControlMvpStateStore {
         Self::new_root(RootStorage::Identity(storage), scope)
     }
 
-    #[cfg(feature = "test-utils")]
     pub(super) fn new_identity_principals(storage: arco_core::IdentityStorage) -> Result<Self> {
         let scope = StateScope::tenant_identity(storage.tenant_id(), "principals");
         Self::new_root(RootStorage::Identity(storage), scope)
+    }
+
+    /// Select a named identity revision only from checksum-linked current ancestry.
+    pub(super) async fn named_principal_token(
+        &self,
+        current: &StateToken,
+        manifest_id: &str,
+        sequence: u64,
+    ) -> Result<Option<StateToken>> {
+        if sequence == 0 || sequence > current.logical_sequence() {
+            return Ok(None);
+        }
+        if current.authority_manifest_id() == manifest_id && current.logical_sequence() == sequence
+        {
+            return Ok(Some(current.clone()));
+        }
+        self.resolve_ancestor(
+            current.authority_manifest_id(),
+            current.manifest_witness()?,
+            |manifest, digest| {
+                (manifest.manifest_id == manifest_id && manifest.logical_sequence == sequence).then(
+                    || {
+                        self.token(manifest.manifest_id.clone(), sequence)
+                            .with_manifest_witness(digest.into())
+                    },
+                )
+            },
+        )
+        .await
     }
 
     #[cfg(feature = "test-utils")]

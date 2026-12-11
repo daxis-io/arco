@@ -11,6 +11,9 @@
 #![forbid(unsafe_code)]
 #![deny(rust_2018_idioms)]
 
+mod bootstrap;
+mod ledger_repair;
+
 use std::process::ExitCode;
 use std::sync::Arc;
 
@@ -59,8 +62,14 @@ async fn healthcheck(args: impl Iterator<Item = String>) -> ExitCode {
 #[tokio::main]
 async fn main() -> Result<ExitCode> {
     let mut args = std::env::args().skip(1);
-    if args.next().as_deref() == Some("healthcheck") {
-        return Ok(healthcheck(args).await);
+    match args.next().as_deref() {
+        Some("healthcheck") => return Ok(healthcheck(args).await),
+        Some("metastore-ledger-repair") => return ledger_repair::run(args).await,
+        Some("authz-cutover") => anyhow::bail!(
+            "authz-cutover is unavailable in P3a; activation and retirement belong to P3d cutover"
+        ),
+        Some("bootstrap-metastore") => return bootstrap::run(args).await,
+        _ => {}
     }
 
     let config = Config::from_env()?;

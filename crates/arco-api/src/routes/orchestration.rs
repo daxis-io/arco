@@ -4205,6 +4205,9 @@ pub(crate) fn pilot_acceptance_error(
     error: &arco_flow::orchestration::worker_pull::PullError,
 ) -> ApiError {
     use arco_flow::orchestration::worker_pull::PullError;
+    if let Some(message) = error.missing_manifest_pointer_message() {
+        return ApiError::conflict(message);
+    }
     match error {
         PullError::Invalid(message) => ApiError::bad_request(*message),
         PullError::RunNotFound => ApiError::not_found("run not found"),
@@ -5463,6 +5466,9 @@ pub(crate) async fn cancel_run(
                 PullError::RunNotFound => ApiError::not_found("run not found"),
                 PullError::Conflict(message) => ApiError::conflict(message),
                 error => {
+                    if let Some(message) = error.missing_manifest_pointer_message() {
+                        return ApiError::conflict(message);
+                    }
                     tracing::warn!(%error, "worker-pull cancellation needs a retry");
                     ApiError::from_status_and_message(
                         StatusCode::SERVICE_UNAVAILABLE.as_u16(),

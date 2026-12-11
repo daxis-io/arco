@@ -232,6 +232,9 @@ impl From<Error> for ApiError {
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
+        if self.status == StatusCode::CONFLICT {
+            return arco_flow::service::flow_conflict_response(&self.message);
+        }
         (
             self.status,
             Json(ErrorResponse {
@@ -1756,6 +1759,64 @@ mod tests {
         let response = router.oneshot(refresh_request(true)).await.unwrap();
         assert_eq!(response.status(), StatusCode::CONFLICT);
         assert_refresh_lock_absent(&state).await;
+    }
+
+    #[tokio::test]
+    async fn export_and_destructive_reconcile_expose_the_missing_pointer() {
+        let state = test_state();
+        let snapshot = "state/orchestration/manifests/00000000000000000001.json";
+        state
+            .storage
+            .put_raw(
+                snapshot,
+                Bytes::from_static(b"{}"),
+                WritePrecondition::DoesNotExist,
+            )
+            .await
+            .unwrap();
+        state
+            .storage
+            .delete(arco_flow::orchestration_manifest_pointer_path())
+            .await
+            .unwrap();
+        let router = build_router(state, test_report_only_internal_auth_state());
+        for (path, body, status) in [
+            ("/export", "", StatusCode::CONFLICT),
+            (
+                "/internal/reconcile",
+                r#"{"repair":true}"#,
+                StatusCode::CONFLICT,
+            ),
+            ("/internal/reconcile", r#"{"repair":false}"#, StatusCode::OK),
+        ] {
+            let response = router
+                .clone()
+                .oneshot(
+                    Request::post(path)
+                        .header("content-type", "application/json")
+                        .body(Body::from(body))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), status, "{path}: {body}");
+            let bytes = to_bytes(response.into_body(), 8192).await.unwrap();
+            let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            if status == StatusCode::CONFLICT {
+                assert_eq!(body["code"], "CONFLICT");
+                assert_eq!(
+                    body["message"],
+                    format!(
+                        "orchestration manifest pointer is missing; bootstrap refused (observed canonical snapshots: [{snapshot:?}])"
+                    ),
+                );
+            } else {
+                assert_eq!(
+                    body["report"]["orphan_manifest_snapshots"],
+                    serde_json::json!([snapshot])
+                );
+            }
+        }
     }
 
     #[tokio::test]

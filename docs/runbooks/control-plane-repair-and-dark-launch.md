@@ -108,10 +108,30 @@ Transactions with orchestration mutations can return the refusal from
 `POST /api/v1/transactions/commitRootTransaction`, including during
 cancellation admission.
 
-The dispatcher and sweeper each expose `POST /run`. Timer ingest exposes
-`POST /internal/timers/fired`. On the Flow compactor the routes are
-`POST /compact`, `POST /legacy/salvage-rebuild`, and
-`POST /internal/refresh-fold-capability` when capability refresh is enabled.
+On the worker-pull pilot, user JWTs outside the configured tenant or workspace
+receive 404 before any Flow state is loaded. An authorized pilot request can
+receive the missing-pointer conflict on the run submission, rerun, and
+cancellation routes above. The pilot also serves these routes:
+
+| Pilot surface | Methods and paths |
+| --- | --- |
+| Control and claims | `POST /worker-pull/run`, `POST /worker-pull/api/v1/tasks/claim` |
+| Claimed-task callbacks | `POST /worker-pull/api/v1/tasks/{task_id}/started`, `POST /worker-pull/api/v1/tasks/{task_id}/heartbeat`, `POST /worker-pull/api/v1/tasks/{task_id}/completed` |
+| Native Delta publication | `POST /worker-pull/api/v1/tasks/{task_id}/delta/stage`, `POST /worker-pull/api/v1/tasks/{task_id}/delta/commit` |
+| Managed-root revocation when it drains a pilot table | `DELETE /api/v1/workspaces/{workspace_id}/storage-governance/managed-roots/{root_id}` |
+
+Dispatcher, sweeper, and automation reconciler each expose a `POST /run`
+that can return the refusal. Timer ingest can return it from
+`POST /internal/timers/fired`. The reference worker forwards the refusal
+from the API on `POST /dispatch`.
+
+On the Flow compactor, `POST /compact`, `POST /legacy/salvage-rebuild`,
+`POST /export`, and enabled `POST /internal/refresh-fold-capability` can
+return the refusal. `POST /internal/reconcile` returns it when full repair
+finds orphan candidates without a pointer. Read-only checks still report the
+inventory. `POST /restore` supports a missing destination pointer as a
+recovery path. It returns the refusal if an observed pointer disappears
+before its read.
 
 ## Runtime Controls
 

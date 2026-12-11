@@ -213,6 +213,9 @@ impl From<Error> for ApiError {
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
+        if self.status == StatusCode::CONFLICT {
+            return crate::service::flow_conflict_response(&self.message);
+        }
         let status = self.status;
         if let Some(summary) = self.summary {
             return (status, Json(summary)).into_response();

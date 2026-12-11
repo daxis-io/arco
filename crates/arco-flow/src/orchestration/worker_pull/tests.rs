@@ -825,7 +825,9 @@ async fn missing_pointer_refuses_push_and_idle_pull_even_when_list_omits_history
     report.checked_at -= chrono::Duration::days(1);
     assert!(matches!(
         reconciler.repair(&report).await,
-        Err(Error::Storage { message, .. }) if message == "refusing destructive repair without a selected orchestration pointer"
+        Err(Error::MissingManifestPointer {
+            reason: MissingPointerReason::CanonicalSnapshots(keys),
+        }) if keys.contains(&high)
     ));
     assert_eq!(inventory().await, before);
 }
@@ -1074,6 +1076,27 @@ async fn due_wake_reloads_when_the_selected_predecessor_changes() {
         .map(|row| row.run_id.as_str())
         .collect();
     assert_eq!(dispatched, BTreeSet::from(["concurrent", "first"]));
+}
+
+#[tokio::test]
+async fn claim_http_returns_typed_conflict_when_pointer_is_missing() {
+    let storage = ScopedStorage::new(Arc::new(MemoryBackend::new()), "tenant", "pull").unwrap();
+    let settings = config();
+    let credential = settings.sessions.get("left").unwrap().clone();
+    let host = WorkerPull::new(storage, settings).unwrap();
+    let (status, body) = post(
+        &host.router(),
+        "/api/v1/tasks/claim",
+        credential.expose_str(),
+        &serde_json::json!({"requestId": "missing"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(body["code"], "CONFLICT");
+    assert_eq!(
+        body["message"],
+        "orchestration manifest pointer is missing; bootstrap refused (observed canonical snapshots: [])"
+    );
 }
 
 fn grant(reply: ClaimReply) -> Box<ClaimGrant> {

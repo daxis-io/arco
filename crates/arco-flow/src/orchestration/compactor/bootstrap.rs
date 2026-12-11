@@ -40,15 +40,12 @@ impl MicroCompactor {
             });
         }
         let legacy = arco_core::FlowPaths::orchestration_manifest_path();
-        if retained.iter().any(|path| path.as_str() == legacy)
-            || storage.head_raw(legacy).await?.is_some()
-        {
-            return Err(retained_keys(vec![legacy.into()]));
+        let mut keys: Vec<_> = retained.into_iter().map(|path| path.to_string()).collect();
+        if !keys.iter().any(|key| key == legacy) && storage.head_raw(legacy).await?.is_some() {
+            keys.push(legacy.into());
         }
-        if !retained.is_empty() {
-            return Err(retained_keys(
-                retained.into_iter().map(|p| p.to_string()).collect(),
-            ));
+        if !keys.is_empty() {
+            return Err(retained_keys(keys));
         }
         if !reserve(storage).await? {
             return Err(retained_keys(vec![RESERVATION.into()]));
@@ -71,7 +68,8 @@ impl MicroCompactor {
 
 fn retained_keys(mut keys: Vec<String>) -> Error {
     let total = keys.len();
-    keys.sort_unstable();
+    let legacy = arco_core::FlowPaths::orchestration_manifest_path();
+    keys.sort_unstable_by(|a, b| (a != legacy, a).cmp(&(b != legacy, b)));
     keys.truncate(8);
     for key in &mut keys {
         if key.len() > 256 {
@@ -95,6 +93,16 @@ pub(super) async fn reserve(storage: &ScopedStorage) -> Result<bool> {
             .await?,
         WriteResult::Success { .. }
     ))
+}
+
+pub(super) async fn read_pointer(storage: &ScopedStorage) -> Result<Bytes> {
+    match storage.get_raw(orchestration_manifest_pointer_path()).await {
+        Ok(bytes) => Ok(bytes),
+        Err(arco_core::Error::NotFound(_) | arco_core::Error::ResourceNotFound { .. }) => {
+            Err(missing_pointer(storage).await)
+        }
+        Err(error) => Err(error.into()),
+    }
 }
 
 pub(super) async fn missing_pointer(storage: &ScopedStorage) -> Error {

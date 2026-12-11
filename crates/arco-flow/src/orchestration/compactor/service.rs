@@ -1489,13 +1489,7 @@ impl MicroCompactor {
     )> {
         let pointer_path = orchestration_manifest_pointer_path();
         if let Some(meta) = self.storage.head_raw(pointer_path).await? {
-            let pointer_data = match self.storage.get_raw(pointer_path).await {
-                Ok(bytes) => bytes,
-                Err(arco_core::Error::NotFound(_) | arco_core::Error::ResourceNotFound { .. }) => {
-                    return Err(bootstrap::missing_pointer(&self.storage).await);
-                }
-                Err(error) => return Err(error.into()),
-            };
+            let pointer_data = bootstrap::read_pointer(&self.storage).await?;
             if pointer_data.as_ref() == bootstrap::PENDING {
                 let legacy_path = arco_core::FlowPaths::orchestration_manifest_path();
                 let manifest = if self.storage.head_raw(legacy_path).await?.is_some() {
@@ -5291,16 +5285,24 @@ mod tests {
                 WritePrecondition::DoesNotExist,
             )
             .await?;
+        let retained = "state/orchestration/l0/delta-1/tasks.parquet";
+        storage
+            .put_raw(
+                retained,
+                Bytes::from_static(b"retained"),
+                WritePrecondition::DoesNotExist,
+            )
+            .await?;
         let err = MicroCompactor::provision_workspace(&storage)
             .await
             .unwrap_err();
         assert_eq!(
             err.to_string(),
             format!(
-                "orchestration manifest pointer is missing; bootstrap refused (observed retained orchestration keys (1 total): [{legacy:?}])"
+                "orchestration manifest pointer is missing; bootstrap refused (observed retained orchestration keys (2 total): [{legacy:?}, {retained:?}])"
             )
         );
-        assert_eq!(storage.list("").await?.len(), 1);
+        assert_eq!(storage.list("").await?.len(), 2);
         assert_eq!(
             storage.get_raw(legacy).await?,
             Bytes::from_static(b"retained")

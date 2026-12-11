@@ -101,6 +101,9 @@ impl From<Error> for ApiError {
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
+        if self.status == StatusCode::CONFLICT {
+            return arco_flow::service::flow_conflict_response(&self.message);
+        }
         (
             self.status,
             Json(ErrorResponse {

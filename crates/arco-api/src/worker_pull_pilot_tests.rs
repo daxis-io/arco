@@ -401,6 +401,53 @@ async fn opted_in_mount_and_scope_enforce_separate_credentials() {
     );
 }
 
+#[tokio::test]
+async fn pilot_submission_cancellation_and_native_control_report_missing_pointer() {
+    let fixture = Fixture::new();
+    let mut config: Value =
+        serde_json::from_slice(&std::fs::read(fixture.file.path()).unwrap()).unwrap();
+    config["nativeDeltaTableId"] = json!("00000000-0000-4000-8000-000000000010");
+    std::fs::write(fixture.file.path(), serde_json::to_vec(&config).unwrap()).unwrap();
+    let router = fixture.router(true);
+    let user = jwt(WORKSPACE);
+    let (status, body) = call(&router, Method::POST, MANIFESTS, &user, None, manifest()).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+
+    fixture
+        .backend
+        .delete(&format!(
+            "{PREFIX}/tenant={TENANT}/workspace={WORKSPACE}/{}",
+            orchestration_manifest_pointer_path()
+        ))
+        .await
+        .unwrap();
+
+    let cancel_path = format!("{RUNS}/missing/cancel");
+    for (path, token, key, payload) in [
+        (
+            RUNS,
+            user.as_str(),
+            Some("missing"),
+            json!({"selection": ["proof/alpha"]}),
+        ),
+        (
+            cancel_path.as_str(),
+            user.as_str(),
+            None,
+            json!({"reason": "test"}),
+        ),
+        ("/worker-pull/run", CONTROL, None, Value::Null),
+    ] {
+        let (status, body) = call(&router, Method::POST, path, token, key, payload).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{path}: {body}");
+        assert_eq!(body["code"], "CONFLICT");
+        assert_eq!(
+            body["message"],
+            "orchestration manifest pointer is missing; bootstrap refused (observed canonical snapshots: [])"
+        );
+    }
+}
+
 fn jwt_for_other_workspace() -> String {
     jwt("other")
 }

@@ -1,6 +1,6 @@
 use super::{
     CALLBACK_TOKEN_TTL, Completion, Decision, FoldState, Phase, PullError, PullResult, PullState,
-    Receipt, TaskRow, TaskState, WorkerPull,
+    Receipt, TaskRow, TaskState, WorkerPull, accepted_delta_snapshot, load_accepted_run_plan,
 };
 use crate::orchestration::events::{OrchestrationEventData, TaskOutcome};
 use arco_core::Redacted;
@@ -11,6 +11,7 @@ use arco_worker_contract::{
 use chrono::{DateTime, TimeDelta, Utc};
 use hmac::Mac;
 use sha2::{Digest, Sha256};
+use tokio::time::Instant;
 
 #[derive(Debug)]
 pub(super) struct Callback<'a> {
@@ -21,7 +22,168 @@ pub(super) struct Callback<'a> {
     pub(super) token: Redacted<&'a str>,
 }
 
+struct SnapshotProbe {
+    run_id: String,
+    plan_id: String,
+    sha256: String,
+    task_key: String,
+    bound: Option<bool>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CallbackKind {
+    Started,
+    Heartbeat,
+    Completed,
+}
+
+enum HoldFence {
+    Unbound,
+    LiveUntil(DateTime<Utc>),
+    Ended,
+}
+
+enum CallbackStep<T> {
+    Reply(T),
+    Check(SnapshotProbe),
+    HoldEnded,
+}
+
 impl WorkerPull {
+    async fn transact_callback<T>(
+        &self,
+        deadline: Instant,
+        callback: &Callback<'_>,
+        kind: CallbackKind,
+        mut decide: impl FnMut(
+            &FoldState,
+            &mut PullState,
+            DateTime<Utc>,
+            String,
+            Option<DateTime<Utc>>,
+        ) -> PullResult<Decision<T>>,
+    ) -> PullResult<T> {
+        let can_skip_hold = |fold: &FoldState, receipt: &Receipt| {
+            (kind == CallbackKind::Completed && receipt.completion.is_some())
+                || fold
+                    .runs
+                    .get(&receipt.dispatch.run_id)
+                    .is_some_and(|run| run.cancel_requested)
+        };
+        let step = self
+            .transact(deadline, true, None, |fold, state, now, _| {
+                let (id, receipt) = self.authenticate(state, callback, now)?;
+                if !can_skip_hold(fold, receipt)
+                    && let Some(plan) = state.accepted_runs.get(&receipt.dispatch.run_id)
+                    && plan.retry_policy.is_some()
+                    && plan.native_delta.is_none()
+                    && plan.snapshot_bound != Some(false)
+                {
+                    Self::current_task(fold, state, receipt, now)?;
+                    if kind != CallbackKind::Started && receipt.started_at.is_none() {
+                        return Err(PullError::Conflict("task has not started"));
+                    }
+                    return Ok(Decision::unchanged(CallbackStep::Check(SnapshotProbe {
+                        run_id: receipt.dispatch.run_id.clone(),
+                        plan_id: plan.plan_id.clone(),
+                        sha256: plan.sha256.clone(),
+                        task_key: receipt.dispatch.task_key.clone(),
+                        bound: plan.snapshot_bound,
+                    })));
+                }
+                decide(fold, state, now, id, None)
+                    .map(|decision| decision.map_value(CallbackStep::Reply))
+            })
+            .await?
+            .value;
+
+        let probe = match step {
+            CallbackStep::Reply(reply) => return Ok(reply),
+            CallbackStep::Check(probe) => probe,
+            CallbackStep::HoldEnded => return Err(ended_hold()),
+        };
+        // Read immutable evidence without holding Flow's mutation lock. The second
+        // decision reauthenticates the same current attempt before using it.
+        let hold = Self::before(deadline, self.verify_callback_hold(&probe))
+            .await
+            .and_then(std::convert::identity);
+        let step = self
+            .transact(deadline, true, None, |fold, state, now, _| {
+                let (id, receipt) = self.authenticate(state, callback, now)?;
+                // A concurrent terminal completion wins, even if retention ended
+                // while we were reading evidence for a previously live attempt.
+                if can_skip_hold(fold, receipt) {
+                    return decide(fold, state, now, id, None)
+                        .map(|decision| decision.map_value(CallbackStep::Reply));
+                }
+                Self::current_task(fold, state, receipt, now)?;
+                if !state.accepted_runs.get(&probe.run_id).is_some_and(|plan| {
+                    plan.plan_id == probe.plan_id && plan.sha256 == probe.sha256
+                }) {
+                    return Err(PullError::Retryable("accepted callback plan changed"));
+                }
+                let cap = match &hold {
+                    Ok(HoldFence::Unbound) => None,
+                    Ok(HoldFence::LiveUntil(until)) if *until > now => Some(
+                        receipt
+                            .snapshot_deadline
+                            .map_or(*until, |prior| prior.min(*until)),
+                    ),
+                    Err(_) => {
+                        return Err(PullError::Retryable(
+                            "snapshot hold verification unavailable",
+                        ));
+                    }
+                    Ok(HoldFence::Ended | HoldFence::LiveUntil(_)) => {
+                        let (phase, facts) = self.ended_snapshot_facts(fold, receipt, now)?;
+                        state.release(&id, phase, now)?;
+                        return Ok(Decision::changed(CallbackStep::HoldEnded, facts, None)
+                            .with_callback_receipt(id));
+                    }
+                };
+                let decision = decide(fold, state, now, id, cap)?;
+                if decision.changed
+                    && probe.bound.is_none()
+                    && let Some(plan) = state.accepted_runs.get_mut(&probe.run_id)
+                {
+                    // Backfill only with a selected callback and exact accepted bytes.
+                    plan.snapshot_bound = Some(cap.is_some());
+                }
+                Ok(decision.map_value(CallbackStep::Reply))
+            })
+            .await?
+            .value;
+        match step {
+            CallbackStep::Reply(reply) => Ok(reply),
+            CallbackStep::HoldEnded => Err(ended_hold()),
+            CallbackStep::Check(_) => {
+                Err(PullError::Retryable("callback hold check did not settle"))
+            }
+        }
+    }
+
+    async fn verify_callback_hold(&self, probe: &SnapshotProbe) -> PullResult<HoldFence> {
+        let plan =
+            load_accepted_run_plan(&self.storage, &probe.run_id, &probe.plan_id, &probe.sha256)
+                .await?;
+        let payload = plan
+            .task_payloads
+            .get(&probe.task_key)
+            .ok_or(PullError::Retryable(
+                "accepted callback task payload is missing",
+            ))?;
+        match accepted_delta_snapshot(payload)? {
+            Some(snapshot) => self
+                .snapshot_hold_deadline(&probe.plan_id, &snapshot)
+                .await
+                .map(|until| until.map_or(HoldFence::Ended, HoldFence::LiveUntil)),
+            None if probe.bound != Some(true) => Ok(HoldFence::Unbound),
+            None => Err(PullError::Retryable(
+                "accepted managed Delta reader binding is missing",
+            )),
+        }
+    }
+
     pub(super) async fn started(
         &self,
         task_id: &str,
@@ -36,9 +198,12 @@ impl WorkerPull {
             attempt: request.attempt,
             attempt_id: &request.attempt_id,
         };
+        let kind = CallbackKind::Started;
         let server_time = self
-            .transact(deadline, true, None, |fold, state, now, _| {
-                let (id, receipt) = self.authenticate(state, &callback, now)?;
+            .transact_callback(deadline, &callback, kind, |fold, state, now, id, cap| {
+                let receipt = state.receipts.get(&id).ok_or(PullError::Retryable(
+                    "authenticated claim receipt is missing",
+                ))?;
                 let task = Self::current_task(fold, state, receipt, now)?;
                 if fold
                     .runs
@@ -52,6 +217,8 @@ impl WorkerPull {
                 }
                 let deadline = receipt.deadline;
                 let running_deadline = Self::renewed_deadline(receipt, task, now);
+                let running_deadline =
+                    cap.map_or(running_deadline, |until| running_deadline.min(until));
                 let event = self.event(
                     OrchestrationEventData::TaskStarted {
                         run_id: task.run_id.clone(),
@@ -67,13 +234,13 @@ impl WorkerPull {
                 ))?;
                 receipt.started_at = Some(now);
                 receipt.deadline = running_deadline;
+                receipt.snapshot_deadline = cap;
                 Ok(
                     Decision::changed(now, vec![event], Some(deadline.min(running_deadline)))
                         .with_callback_receipt(id),
                 )
             })
-            .await?
-            .value;
+            .await?;
         Ok(TaskStartedResponse {
             acknowledged: true,
             server_time,
@@ -97,9 +264,12 @@ impl WorkerPull {
             attempt: request.attempt,
             attempt_id: &request.attempt_id,
         };
+        let kind = CallbackKind::Heartbeat;
         let reply = self
-            .transact(deadline, true, None, |fold, state, now, _| {
-                let (id, receipt) = self.authenticate(state, &callback, now)?;
+            .transact_callback(deadline, &callback, kind, |fold, state, now, id, cap| {
+                let receipt = state.receipts.get(&id).ok_or(PullError::Retryable(
+                    "authenticated claim receipt is missing",
+                ))?;
                 let task = Self::current_task(fold, state, receipt, now)?;
                 if receipt.started_at.is_none() {
                     return Err(PullError::Conflict("task has not started"));
@@ -119,6 +289,7 @@ impl WorkerPull {
                 }
                 let old_deadline = receipt.deadline;
                 let renewed = old_deadline.max(Self::renewed_deadline(receipt, task, now));
+                let renewed = cap.map_or(renewed, |until| renewed.min(until));
                 let event = self.event(
                     OrchestrationEventData::TaskHeartbeat {
                         run_id: task.run_id.clone(),
@@ -138,18 +309,16 @@ impl WorkerPull {
                 {
                     return Ok(Decision::unchanged(reply));
                 }
-                state
-                    .receipts
-                    .get_mut(&id)
-                    .ok_or(PullError::Retryable(
-                        "authenticated claim receipt is missing",
-                    ))?
-                    .deadline = renewed;
-                Ok(Decision::changed(reply, vec![event], Some(old_deadline))
+                let receipt = state.receipts.get_mut(&id).ok_or(PullError::Retryable(
+                    "authenticated claim receipt is missing",
+                ))?;
+                receipt.deadline = renewed;
+                receipt.snapshot_deadline = cap;
+                let valid_before = cap.map_or(old_deadline, |until| old_deadline.min(until));
+                Ok(Decision::changed(reply, vec![event], Some(valid_before))
                     .with_callback_receipt(id))
             })
-            .await?
-            .value;
+            .await?;
         Ok(reply)
     }
 
@@ -179,9 +348,12 @@ impl WorkerPull {
             attempt: request.attempt,
             attempt_id: &request.attempt_id,
         };
+        let kind = CallbackKind::Completed;
         let completion = self
-            .transact(deadline, true, None, |fold, state, now, _| {
-                let (id, receipt) = self.authenticate(state, &callback, now)?;
+            .transact_callback(deadline, &callback, kind, |fold, state, now, id, cap| {
+                let receipt = state.receipts.get(&id).ok_or(PullError::Retryable(
+                    "authenticated claim receipt is missing",
+                ))?;
                 if let Some(completion) = &receipt.completion {
                     let native_replay = receipt.native_publication.is_some()
                         && request.outcome == WorkerOutcome::Succeeded
@@ -216,7 +388,7 @@ impl WorkerPull {
                 if task.requires_visible_output && outcome == TaskOutcome::Succeeded {
                     return Err(PullError::Conflict("task requires an owner Delta receipt"));
                 }
-                let deadline = receipt.deadline;
+                let deadline = cap.map_or(receipt.deadline, |until| receipt.deadline.min(until));
                 let event = self.event(
                     Self::finish_fact(fold, task, receipt, outcome, Some(request))?,
                     now,
@@ -243,8 +415,7 @@ impl WorkerPull {
                 Ok(Decision::changed(completion, vec![event], Some(deadline))
                     .with_callback_receipt(id))
             })
-            .await?
-            .value;
+            .await?;
         Ok(TaskCompletedResponse {
             acknowledged: true,
             final_state: completion.state,
@@ -377,4 +548,8 @@ impl WorkerPull {
             output_visibility: None,
         })
     }
+}
+
+fn ended_hold() -> PullError {
+    PullError::Conflict("managed Delta reader hold ended")
 }

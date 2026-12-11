@@ -44,6 +44,27 @@ or unavailable evidence denies the envelope
 without treating an uncertain read as expiry. Existing claim expiry and cancel
 recovery remain in force. No scheduler or lease renewal is added.
 
+For a snapshot-bound attempt, Flow also checks the same hold on start,
+heartbeat, and new completion. It authenticates the callback against the
+selected attempt and rechecks that attempt before committing. The verified
+absolute reader deadline caps the execution lease and the final pre-publication
+check. A heartbeat cannot extend the lease beyond that deadline, even if hold
+verification took time. An ended hold cancels a still-current attempt or,
+once its capped permit has expired, refuses the callback and lets existing
+Flow advance settle the permit. Unavailable or corrupt evidence refuses new
+callbacks without recording expiry. A previously selected exact completion
+still replays without checking the hold. A pre-upgrade keyed plan with no
+snapshot marker is classified from its original accepted bytes and records
+that classification with its next selected callback mutation. If the original
+bytes cannot be verified before classification, it fails closed rather than
+assuming an ordinary task. Classified ordinary tasks need no hold or plan read.
+
+This is cooperative endpoint fencing. A release can race an observation
+across the two authorities, and Flow cannot stop a worker process or revoke
+direct provider access. The lifecycle envelope and callback token never grant
+such access. A hosted data path would need independent attempt-bound read
+authorization and release/reclamation coordination.
+
 A keyed replay returns its original accepted plan before resolving a new
 snapshot and never touches retention metadata. Concurrent first submissions
 can prepare more than one hold before the run-key CAS selects a winner. Only
@@ -80,8 +101,10 @@ credentials authorize only the existing attempt's lifecycle callbacks.
   take this path. The slice adds no deletion and never makes an expired hold
   a protection root. A descriptor shared by another live reader remains
   protected. If settlement is ambiguous after selection, admission returns no
-  binding and the epoch still requires existing operator recovery. Any selected
-  hold still expires, and its artifacts still count against the ceiling.
+  binding. The in-flight epoch can stall coordinated retention mutations and
+  GC workspace-wide until existing operator recovery resolves it. Any selected
+  hold still expires, but its metadata still counts against the lifetime
+  ceiling. There is no automatic reclamation or quota reset.
 - UC's existing initial bundle limit remains 8 MiB. Activation repeats that
   bounded exact read under the shared workspace I/O budget, which also charges
   the metadata inventory, pin/epoch operations, and source reads. The hold

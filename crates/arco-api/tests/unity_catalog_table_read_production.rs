@@ -1014,6 +1014,25 @@ async fn worker_pull_freezes_the_exact_managed_delta_snapshot() {
         .put_raw(&descriptor, original, WritePrecondition::None)
         .await
         .unwrap();
+    let task_id = envelope.get("taskId").and_then(Value::as_str).unwrap();
+    let attempt = json!({
+        "attempt": envelope.get("attempt").unwrap(),
+        "attemptId": envelope.get("attemptId").unwrap(),
+        "workerId": "worker",
+    });
+    let heartbeat = format!("/worker-pull/api/v1/tasks/{task_id}/heartbeat");
+    assert_eq!(
+        post_json(&flow, &started, callback_token, attempt.clone())
+            .await
+            .0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        post_json(&flow, &heartbeat, callback_token, attempt.clone())
+            .await
+            .0,
+        StatusCode::OK
+    );
     release_reader_hold(
         &fixture.storage,
         &reservation.plan_id,
@@ -1022,6 +1041,25 @@ async fn worker_pull_freezes_the_exact_managed_delta_snapshot() {
     )
     .await
     .unwrap();
+    let mut complete = attempt.clone();
+    complete
+        .as_object_mut()
+        .unwrap()
+        .insert("outcome".into(), json!("SUCCEEDED"));
+    let completed = format!("/worker-pull/api/v1/tasks/{task_id}/completed");
+    // Neither callback requires a claim replay to discover the selected release.
+    assert_eq!(
+        post_json(&flow, &completed, callback_token, complete)
+            .await
+            .0,
+        StatusCode::CONFLICT
+    );
+    assert_eq!(
+        post_json(&flow, &heartbeat, callback_token, attempt)
+            .await
+            .0,
+        StatusCode::CONFLICT
+    );
     for _ in 0..2 {
         let (status, ended) = post_json(&flow, CLAIM, SESSION, claim.clone()).await;
         assert_eq!(status, StatusCode::OK, "{ended}");

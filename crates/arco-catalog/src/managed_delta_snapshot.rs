@@ -383,26 +383,26 @@ pub async fn retain_verified_snapshot(
 
 /// Checks the live, selected hold for an already accepted plan. Does not grant access.
 ///
-/// Returns false only for a definitively absent selector, expired hold or verified
+/// Returns no deadline only for a definitively absent selector, expired hold or verified
 /// release. A hold cannot be reselected under the same reference in this profile.
 ///
 /// # Errors
 ///
 /// Changed, corrupt, unstable or unavailable evidence is an error, not expiry.
-pub async fn reader_hold_live(
+pub async fn reader_hold_deadline(
     storage: &ScopedStorage,
     plan_id: &str,
     reader_lease_ref: &str,
     reference: &ManagedDeltaSnapshotRef,
     now: DateTime<Utc>,
-) -> Result<bool> {
+) -> Result<Option<DateTime<Utc>>> {
     if !supports_local_reader_holds(storage) || !reference.matches_scope(storage) {
         return Err(invalid());
     }
     let mut budget = WorkspaceIoBudget::new();
     let path = retention_pin_latest_path(reader_lease_ref)?;
     let Some(selector) = budget.head(storage, &path).await? else {
-        return Ok(false);
+        return Ok(None);
     };
     let (initial, latest) = budget.read_pin(storage, reader_lease_ref).await?;
     validate_pin(
@@ -411,7 +411,7 @@ pub async fn reader_hold_live(
         &delta_target(&reference.descriptor_sha256, plan_id),
     )?;
     if latest.status_at(now.max(Utc::now()))? != RetentionStatus::Active {
-        return Ok(false);
+        return Ok(None);
     }
     let (descriptor, bound, _, _) =
         read_descriptor(storage, &reference.descriptor_sha256, &mut budget).await?;
@@ -428,7 +428,10 @@ pub async fn reader_hold_live(
     {
         return Err(invalid());
     }
-    Ok(latest.status_at(now.max(Utc::now()))? == RetentionStatus::Active)
+    Ok(
+        (latest.status_at(now.max(Utc::now()))? == RetentionStatus::Active)
+            .then(|| latest.retained_until()),
+    )
 }
 
 /// Releases a specific selected hold for the trusted Arco owner. No worker route
@@ -571,9 +574,10 @@ mod tests {
         .unwrap();
         let now = Utc::now();
         assert!(
-            reader_hold_live(&storage, PLAN, &hold, &reference, now)
+            reader_hold_deadline(&storage, PLAN, &hold, &reference, now)
                 .await
                 .unwrap()
+                .is_some()
         );
 
         let mut roots = RetainedAuthorityRoots::new(&root, now);
@@ -613,34 +617,36 @@ mod tests {
                 .is_none()
         );
         assert!(
-            !reader_hold_live(&storage, PLAN, &hold, &reference, future)
+            reader_hold_deadline(&storage, PLAN, &hold, &reference, future)
                 .await
                 .unwrap()
+                .is_none()
         );
 
         let absent_hold = format!("pin_{}", Ulid::new());
         assert!(
-            !reader_hold_live(&storage, PLAN, &absent_hold, &reference, now)
+            reader_hold_deadline(&storage, PLAN, &absent_hold, &reference, now)
                 .await
                 .unwrap()
+                .is_none()
         );
 
         let mut wrong_table = reference.clone();
         wrong_table.catalog_id = uuid::Uuid::from_u128(3);
         assert!(
-            reader_hold_live(&storage, PLAN, &hold, &wrong_table, now)
+            reader_hold_deadline(&storage, PLAN, &hold, &wrong_table, now)
                 .await
                 .is_err()
         );
         let foreign =
             ScopedStorage::new(storage.backend().clone(), "foreign", "workspace").unwrap();
         assert!(
-            reader_hold_live(&foreign, PLAN, &hold, &reference, now)
+            reader_hold_deadline(&foreign, PLAN, &hold, &reference, now)
                 .await
                 .is_err()
         );
         assert!(
-            reader_hold_live(&storage, OTHER_PLAN, &hold, &reference, now)
+            reader_hold_deadline(&storage, OTHER_PLAN, &hold, &reference, now)
                 .await
                 .is_err()
         );
@@ -656,9 +662,10 @@ mod tests {
                 .is_none()
         );
         assert!(
-            !reader_hold_live(&storage, PLAN, &hold, &reference, Utc::now())
+            reader_hold_deadline(&storage, PLAN, &hold, &reference, Utc::now())
                 .await
                 .unwrap()
+                .is_none()
         );
         let (same_snapshot, new_hold) = retain_verified_snapshot(
             &storage,
@@ -678,7 +685,7 @@ mod tests {
         );
         assert!(remaining.next().await.unwrap().is_none());
         assert!(
-            reader_hold_live(&storage, PLAN, &new_hold, &reference, Utc::now())
+            reader_hold_deadline(&storage, PLAN, &new_hold, &reference, Utc::now())
                 .await
                 .is_err()
         );

@@ -128,14 +128,14 @@ pub(super) fn check_hold<'a>(
     plan_id: &'a str,
     input: &'a ManagedDeltaSnapshotBinding,
     now: DateTime<Utc>,
-) -> futures::future::BoxFuture<'a, Result<bool, PullError>> {
+) -> futures::future::BoxFuture<'a, Result<Option<DateTime<Utc>>, PullError>> {
     Box::pin(async move {
         let Some(reference) = input.arco_reference(storage) else {
             return Err(PullError::Conflict(
                 "invalid accepted managed Delta reader binding",
             ));
         };
-        arco_catalog::managed_delta_snapshot::reader_hold_live(
+        arco_catalog::managed_delta_snapshot::reader_hold_deadline(
             storage,
             plan_id,
             &input.reader_lease_ref,

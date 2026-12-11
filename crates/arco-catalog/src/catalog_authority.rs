@@ -1221,18 +1221,27 @@ enum FrozenCommand {
     },
 }
 
+/// Receipt identity and caller binding of a local qualification create.
+#[cfg(feature = "test-utils")]
+pub struct InlineCatalogCreate<'a> {
+    /// The exact key used by the authority to look up the receipt.
+    pub receipt_key: &'a [u8],
+    /// The authority's admitted scope, principal and canonical request digest.
+    pub binding: Option<&'a arco_core::ReplayBinding>,
+}
+
 /// Local qualification seam for opening a pinned catalog cut on the normal create/read path.
 #[cfg(feature = "test-utils")]
 #[async_trait::async_trait]
 pub trait InlineCatalogFixture: Send + Sync {
-    /// Hydrates the selected cut. A publisher may attempt activation only from its pinned stock HEAD.
+    /// Hydrates the selected cut and, for a create, may return a single-use publisher.
     ///
     /// # Errors
     /// Returns an error for an unsupported cut or a failed pin.
     async fn open(
         &self,
         storage: &ScopedStorage,
-        activate: bool,
+        create: Option<InlineCatalogCreate<'_>>,
     ) -> Result<(ScopedStorage, Option<Box<dyn InlineCatalogPublication>>)>;
 }
 
@@ -2785,7 +2794,7 @@ impl ControlCatalogAuthority {
         #[cfg(feature = "test-utils")]
         if let Some(fixture) = &self.inline_fixture {
             load_format_gate(&self.storage, FormatAccess::Read).await?;
-            let (memory, _) = fixture.open(&self.storage, false).await?;
+            let (memory, _) = fixture.open(&self.storage, None).await?;
             let mut pinned = self.clone();
             pinned.store = self.hydrated_store(memory)?;
             return pinned.get_catalog_at_current_store(name).await;
@@ -5936,7 +5945,15 @@ impl ControlCatalogAuthority {
                     message: "inline fixture requires an active marker and a catalog create".into(),
                 });
             }
-            let (memory, publisher) = fixture.open(&self.storage, true).await?;
+            let (memory, publisher) = fixture
+                .open(
+                    &self.storage,
+                    Some(InlineCatalogCreate {
+                        receipt_key: &frozen.receipt_key,
+                        binding: request_binding.as_ref(),
+                    }),
+                )
+                .await?;
             Some((Box::new(self.hydrated_store(memory)?), publisher))
         } else {
             None

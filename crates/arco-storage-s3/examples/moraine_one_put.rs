@@ -10,23 +10,23 @@ use arco_storage_s3::S3StorageBackend;
 use serde_json::{Value, json};
 
 #[path = "moraine/inline.rs"]
-mod inline;
+pub(crate) mod inline;
 #[path = "moraine/keyed.rs"]
 mod keyed;
 use keyed::{catalog_value, keyed_create};
 mod moraine;
-use moraine::{Result, TENANT};
+pub(crate) use moraine::{Result, TENANT};
 
-const BUCKET: &str = "moraine-loopback";
+pub(crate) const BUCKET: &str = "moraine-loopback";
 
 fn catalog_authority(storage: ScopedStorage, scope: StateScope) -> Result<ControlCatalogAuthority> {
     let authority = ControlCatalogAuthority::new(storage, scope)?
         .with_projection_notifier(Arc::new(moraine::NoDelivery));
     match std::env::var_os("ARCO_QUALIFY_ROLLING_CREATE") {
         None => Ok(authority),
-        Some(value) if value == "1" => {
-            Ok(authority.with_inline_catalog_fixture(Arc::new(inline::rolling::Rolling)))
-        }
+        Some(value) if value == "1" => Ok(
+            authority.with_inline_catalog_fixture(Arc::new(inline::rolling::Rolling::default()))
+        ),
         _ => Err("expected ARCO_QUALIFY_ROLLING_CREATE=1".into()),
     }
 }
@@ -80,7 +80,7 @@ async fn loopback_operation(
     }
 }
 
-fn require_loopback() -> Result<()> {
+pub(crate) fn require_loopback() -> Result<()> {
     const ENV: [(&str, &str); 5] = [
         ("AWS_ACCESS_KEY_ID", "moraine-test"),
         ("AWS_SECRET_ACCESS_KEY", "moraine-test"),

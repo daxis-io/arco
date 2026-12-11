@@ -1,22 +1,62 @@
 //! One activation winner can publish one create. Receipt lookup stays in the catalog authority.
 
-use crate::TENANT;
-use crate::inline::{self, Head};
-use arco_catalog::catalog_authority::{InlineCatalogFixture, InlineCatalogPublication};
+use std::sync::{Arc, Mutex};
+
+use super::{self as inline, Head, TENANT};
+use arco_catalog::catalog_authority::{
+    InlineCatalogCreate, InlineCatalogFixture, InlineCatalogPublication,
+};
 use arco_catalog::{CatalogError, ControlMvpPaths};
-use arco_core::ScopedStorage;
 use arco_core::scoped_storage::ScopedPath;
 use arco_core::storage::{WritePrecondition, WriteResult};
+use arco_core::{ReplayBinding, ScopedStorage};
 use base64::{Engine, engine::general_purpose::STANDARD};
 
-pub struct Rolling;
+#[derive(Default)]
+pub struct Rolling {
+    native_retry: Option<Arc<NativeRetry>>,
+}
+
+struct NativeRetry {
+    workspace: String,
+    // This exact root has one activation winner. Restarting loses its rejection evidence.
+    rejected: Mutex<Option<RejectedCreate>>,
+}
+
+struct RejectedCreate {
+    version: String,
+    request: CreateBinding,
+}
+
+#[derive(PartialEq, Eq)]
+struct CreateBinding {
+    receipt_key: Vec<u8>,
+    caller: ReplayBinding,
+}
+
+enum PublicationSource {
+    Stock(Option<(Arc<NativeRetry>, CreateBinding)>),
+    RejectedCreate,
+}
 
 struct Publication {
     provider: ScopedStorage,
     memory: ScopedStorage,
-    stock_version: String,
+    selected_version: String,
     activation: Head,
+    source: PublicationSource,
     before: Vec<ScopedPath>,
+}
+
+impl Rolling {
+    pub fn native_retry(workspace: String) -> Self {
+        Self {
+            native_retry: Some(Arc::new(NativeRetry {
+                workspace,
+                rejected: Mutex::new(None),
+            })),
+        }
+    }
 }
 
 fn invalid(error: impl std::fmt::Display) -> CatalogError {
@@ -33,19 +73,8 @@ fn encode(head: &Head) -> arco_catalog::Result<bytes::Bytes> {
     Ok(bytes.into())
 }
 
-async fn replace(
-    storage: &ScopedStorage,
-    bytes: bytes::Bytes,
-    version: String,
-) -> arco_catalog::Result<String> {
-    match storage
-        .put_raw(
-            inline::HEAD,
-            bytes,
-            WritePrecondition::MatchesVersion(version),
-        )
-        .await
-    {
+fn acknowledged(result: arco_core::Result<WriteResult>) -> arco_catalog::Result<String> {
+    match result {
         Ok(WriteResult::Success { version }) if !version.is_empty() => Ok(version),
         Ok(WriteResult::PreconditionFailed { .. }) => Err(CatalogError::CasFailed {
             message: "conditional inline HEAD lost".into(),
@@ -61,10 +90,16 @@ impl InlineCatalogFixture for Rolling {
     async fn open(
         &self,
         storage: &ScopedStorage,
-        activate: bool,
+        create: Option<InlineCatalogCreate<'_>>,
     ) -> arco_catalog::Result<(ScopedStorage, Option<Box<dyn InlineCatalogPublication>>)> {
         let workspace = storage.workspace_id();
-        if storage.tenant_id() != TENANT || !workspace.starts_with("inline-proof-rolling-") {
+        if storage.tenant_id() != TENANT
+            || !workspace.starts_with("inline-proof-rolling-")
+            || self
+                .native_retry
+                .as_ref()
+                .is_some_and(|retry| workspace != retry.workspace)
+        {
             return Err(invalid("dedicated rolling fixture required"));
         }
         let (value, meta) = inline::pin_image(storage).await.map_err(invalid)?;
@@ -81,22 +116,54 @@ impl InlineCatalogFixture for Rolling {
         } else {
             serde_json::from_value(value).map_err(invalid)?
         };
-        let cut = inline::open_cut(storage, workspace, head.clone())
+        if self.native_retry.is_some() && head.format_version != inline::VERSION {
+            return Err(invalid("native retry requires format 9001"));
+        }
+        let memory = inline::open_cut(storage, workspace, head.clone())
             .await
-            .map_err(invalid)?;
-        let memory = cut.memory;
-        let publisher: Option<Box<dyn InlineCatalogPublication>> = if stock && activate {
+            .map_err(invalid)?
+            .memory;
+        let retry = self
+            .native_retry
+            .as_ref()
+            .zip(create.as_ref())
+            .and_then(|(state, request)| {
+                Some((
+                    Arc::clone(state),
+                    CreateBinding {
+                        receipt_key: request.receipt_key.to_vec(),
+                        caller: request.binding?.clone(),
+                    },
+                ))
+            });
+        let source = if stock && create.is_some() {
             if inline::sequence(&head.pointer).map_err(invalid)? >= 3 {
                 return Err(invalid("create would exceed the three-revision fixture"));
             }
+            Some(PublicationSource::Stock(retry))
+        } else if head.inline.is_empty()
+            && let Some((state, request)) = retry
+            && state
+                .rejected
+                .lock()
+                .map_err(invalid)?
+                .take_if(|rejected| rejected.version == meta.version && rejected.request == request)
+                .is_some()
+        {
+            Some(PublicationSource::RejectedCreate)
+        } else {
+            None
+        };
+        let publisher: Option<Box<dyn InlineCatalogPublication>> = if let Some(source) = source {
             let before = memory
                 .list(&ControlMvpPaths::new("catalog").base_prefix())
                 .await?;
             Some(Box::new(Publication {
                 provider: storage.clone(),
                 memory: memory.clone(),
-                stock_version: meta.version,
+                selected_version: meta.version,
                 activation: head,
+                source,
                 before,
             }))
         } else {
@@ -122,15 +189,44 @@ impl InlineCatalogPublication for Publication {
                 .map(|(p, b)| (p, STANDARD.encode(b)))
                 .collect(),
         };
-        // Validate both images before retiring format 9. Only this call receives the activation ETag.
+        // Validate both images before retiring format 9.
         let create = encode(&head)?;
-        let activated = replace(
-            &self.provider,
-            encode(&self.activation)?,
-            self.stock_version,
-        )
-        .await?;
-        replace(&self.provider, create, activated).await?;
+        let (activated, retry) = match self.source {
+            PublicationSource::Stock(retry) => {
+                let result = self
+                    .provider
+                    .put_raw(
+                        inline::HEAD,
+                        encode(&self.activation)?,
+                        WritePrecondition::MatchesVersion(self.selected_version),
+                    )
+                    .await;
+                (acknowledged(result)?, retry)
+            }
+            PublicationSource::RejectedCreate => (self.selected_version, None),
+        };
+        let result = self
+            .provider
+            .put_raw(
+                inline::HEAD,
+                create,
+                WritePrecondition::MatchesVersion(activated.clone()),
+            )
+            .await;
+        // Only a typed conditional rejection plus an exact pin can grant the one retry.
+        if let Some((state, request)) = retry
+            && let Ok(WriteResult::PreconditionFailed { current_version }) = &result
+            && current_version == &activated
+            && let Ok((selected, meta)) = inline::pin_image(&self.provider).await
+            && meta.version == activated
+            && serde_json::from_value::<Head>(selected).is_ok_and(|head| head == self.activation)
+        {
+            *state.rejected.lock().map_err(invalid)? = Some(RejectedCreate {
+                version: activated,
+                request,
+            });
+        }
+        acknowledged(result)?;
         Ok(())
     }
 }

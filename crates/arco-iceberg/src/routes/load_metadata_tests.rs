@@ -158,10 +158,9 @@ async fn empty_v3_without_authoritative_upgrade_evidence_fails_closed() {
         Bytes::from_static(PREDECESSOR),
     )
     .await;
-    let mut committed_pending = effective(&pointer);
-    committed_pending.is_pending = true;
+    pointer.table_uuid = Uuid::new_v4();
     assert!(
-        load_metadata(&storage, &ctx, &pointer, &committed_pending)
+        load_metadata(&storage, &ctx, &pointer, &effective(&pointer))
             .await
             .is_err()
     );
@@ -214,8 +213,9 @@ async fn reads_upstream_output_with_f7_omissions_without_changing_writer_decode(
 async fn rejects_malformed_and_out_of_contract_metadata() {
     let (ctx, storage) = context_and_storage();
     let location = "warehouse/bad/metadata/00001.metadata.json";
-    let pointer = IcebergTablePointer::new(Uuid::new_v4(), location.to_string());
     let upgrade: Value = serde_json::from_slice(UPGRADE).expect("upgrade");
+    let uuid: Uuid = serde_json::from_value(upgrade["table-uuid"].clone()).unwrap();
+    let pointer = IcebergTablePointer::new(uuid, location.to_string());
     let invalid_fields = [
         ("format-version", json!(4)),
         ("schemas", json!([])),
@@ -239,6 +239,7 @@ async fn rejects_malformed_and_out_of_contract_metadata() {
         );
     }
     let mut invalid = frozen("register-v3");
+    invalid["table-uuid"] = json!(uuid);
     invalid["next-row-id"] = json!(1);
     invalid["snapshots"][0]["first-row-id"] = json!(0);
     for added_rows in [Value::Null, json!(2)] {
@@ -252,9 +253,9 @@ async fn rejects_malformed_and_out_of_contract_metadata() {
     }
 
     // Omitting an F7 collection cannot hide a duplicate modeled field.
-    let duplicate = frozen("register-v1")
-        .to_string()
-        .replace("\"properties\":{},", "\"refs\":{},");
+    let mut v1 = frozen("register-v1");
+    v1["table-uuid"] = json!(uuid);
+    let duplicate = v1.to_string().replace("\"properties\":{},", "\"refs\":{},");
     for invalid in [
         Bytes::from(duplicate),
         Bytes::from_static(b"{\"format-version\":3,"),

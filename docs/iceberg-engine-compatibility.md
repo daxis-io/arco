@@ -30,7 +30,7 @@ an `idempotency-key-lifetime` of `PT1H` (one hour).
 ## Published metadata reads
 
 The REST load route validates published Iceberg metadata with the pinned
-iceberg-rust reader before building the response. It retains the Arco REST
+iceberg-rust reader and checks its table UUID against the catalog pointer. It retains the Arco REST
 representation, including v1 refs and fields Arco does not model. For F7
 ([#568](https://github.com/daxis-io/arco/pull/568)), absent optional
 `snapshots`, `snapshot-log`, `metadata-log` and `properties` are empty in the
@@ -41,7 +41,7 @@ The frozen pre-adoption corpus distinguishes omissions from lost semantics:
 
 | Frozen input | REST load |
 | --- | --- |
-| `commit-upgrade-to-v3` | Returns `next-row-id: 0` in memory only if the effective published pointer and its same-directory predecessor prove the first commit was an upgrade from an empty v2 table. The predecessor must match the table and metadata log, and the only differences can be the version, sequence, timestamp, and new metadata log entry. Iceberg initializes the counter to zero on a v3 upgrade. An empty v3 snapshot list alone is not evidence. |
+| `commit-upgrade-to-v3` | Returns `next-row-id: 0` in memory only if the effective published pointer and its same-directory predecessor prove the first commit was an upgrade from an empty v2 table. The predecessor must match the table and metadata log, and the only differences can be the version, sequence, timestamp, and new metadata log entry. If a committed transaction is still pending on the pointer, its base metadata is the predecessor. Iceberg initializes the counter to zero on a v3 upgrade. An empty v3 snapshot list alone is not evidence. |
 | `register-v3` | Rejected. The registration lost its counter, snapshot row range and field defaults. The reader cannot reconstruct them. |
 | `register-schemaless` | Rejected. No schema matches the current schema ID. |
 | `commit-empty-summary` | Rejected. Snapshot 5 has no recorded operation. |

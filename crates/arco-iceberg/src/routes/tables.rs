@@ -550,6 +550,11 @@ async fn load_table(
         serde_json::from_slice(&pointer_bytes).map_err(|err| IcebergError::Internal {
             message: format!("Failed to parse pointer: {err}"),
         })?;
+    if pointer.table_uuid != table_uuid {
+        return Err(IcebergError::Internal {
+            message: "Iceberg pointer does not match catalog table UUID".into(),
+        });
+    }
     pointer
         .validate_version()
         .map_err(|err| IcebergError::Internal {
@@ -1789,6 +1794,10 @@ mod tests {
 
     #[tokio::test]
     async fn load_table_serves_verified_v3_upgrade_without_republishing() {
+        use crate::pointer::PendingPointerUpdate;
+        use crate::transactions::{TransactionRecord, TransactionTableEntry};
+        use serde_json::json;
+
         let state = build_state();
         let uuid = uuid::Uuid::parse_str(&seed_table(&state, "sales", "orders").await).unwrap();
         let storage =
@@ -1798,65 +1807,159 @@ mod tests {
         let mut previous: serde_json::Value = serde_json::from_slice(include_bytes!(
             "../../tests/fixtures/metadata-corpus/create-for-upgrade.metadata.json"
         ))
-        .expect("historical predecessor");
-        previous["table-uuid"] = serde_json::json!(uuid);
-        previous["location"] = serde_json::json!("warehouse/table");
+        .unwrap();
+        previous["table-uuid"] = json!(uuid);
+        previous["location"] = json!("warehouse/table");
         let mut current = previous.clone();
-        current["format-version"] = serde_json::json!(3);
-        current["last-sequence-number"] = serde_json::json!(1);
-        current["metadata-log"] = serde_json::json!([{
+        current["format-version"] = json!(3);
+        current["last-sequence-number"] = json!(1);
+        current["metadata-log"] = json!([{
             "metadata-file": previous_path,
             "timestamp-ms": previous["last-updated-ms"],
         }]);
 
-        let mut pointer = IcebergTablePointer::new(uuid, path.to_string());
-        pointer.previous_metadata_location = Some(previous_path.clone());
-        pointer.last_sequence_number = 1;
+        let tx_id = uuid::Uuid::now_v7().to_string();
+        let pending = IcebergTablePointer::new(uuid, previous_path.clone()).with_pending(
+            PendingPointerUpdate {
+                tx_id: tx_id.clone(),
+                metadata_location: path.to_string(),
+                snapshot_id: None,
+                last_sequence_number: 1,
+                prepared_at: chrono::Utc::now(),
+            },
+        );
         let pointer_path = IcebergTablePointer::storage_path(&uuid);
-        let originals = [
-            (previous_path.as_str(), Bytes::from(previous.to_string())),
-            (path, Bytes::from(current.to_string())),
+        let record_path = TransactionRecord::storage_path(&tx_id);
+        let preparing = TransactionRecord::new_preparing(tx_id, "test-request-hash".into())
+            .with_table(TransactionTableEntry {
+                table_uuid: uuid,
+                namespace: "sales".into(),
+                table_name: "orders".into(),
+                base_pointer_version: "1".into(),
+                new_metadata_location: path.into(),
+                new_snapshot_id: None,
+                new_last_sequence_number: 1,
+            });
+        let committed = preparing.clone().commit();
+        let original_current = Bytes::from(current.to_string());
+        current["next-row-id"] = json!(0);
+
+        for (pointer, record, location, metadata) in [
             (
-                pointer_path.as_str(),
-                Bytes::from(serde_json::to_vec(&pointer).unwrap()),
+                pending.clone(),
+                preparing,
+                previous_path.as_str(),
+                &previous,
             ),
-        ];
-        let mut versions = Vec::new();
-        for (key, bytes) in &originals {
-            storage
-                .put_raw(key, bytes.clone(), WritePrecondition::None)
+            (pending.clone(), committed.clone(), path, &current),
+            (pending.finalize_pending(), committed, path, &current),
+        ] {
+            let originals = [
+                (previous_path.as_str(), Bytes::from(previous.to_string())),
+                (path, original_current.clone()),
+                (
+                    pointer_path.as_str(),
+                    Bytes::from(serde_json::to_vec(&pointer).unwrap()),
+                ),
+                (
+                    record_path.as_str(),
+                    Bytes::from(serde_json::to_vec(&record).unwrap()),
+                ),
+            ];
+            let mut versions = Vec::new();
+            for (key, bytes) in &originals {
+                storage
+                    .put_raw(key, bytes.clone(), WritePrecondition::None)
+                    .await
+                    .unwrap();
+                versions.push(storage.head_raw(key).await.unwrap().unwrap().version);
+            }
+
+            let response = app(state.clone())
+                .oneshot(
+                    Request::builder()
+                        .uri("/v1/arco/namespaces/sales/tables/orders")
+                        .header("X-Tenant-Id", "acme")
+                        .header("X-Workspace-Id", "analytics")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
                 .await
-                .expect("seed storage");
-            versions.push(storage.head_raw(key).await.unwrap().unwrap().version);
+                .unwrap();
+            let status = response.status();
+            let body = axum::body::to_bytes(response.into_body(), 65_536)
+                .await
+                .unwrap();
+            assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+            let payload: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(payload["metadata-location"], location);
+            assert_eq!(&payload["metadata"], metadata);
+
+            for ((key, bytes), version) in originals.into_iter().zip(versions) {
+                assert_eq!(storage.get_raw(key).await.unwrap(), bytes);
+                assert_eq!(
+                    storage.head_raw(key).await.unwrap().unwrap().version,
+                    version
+                );
+            }
         }
+    }
 
-        let response = app(state)
-            .oneshot(
-                Request::builder()
-                    .uri("/v1/arco/namespaces/sales/tables/orders")
-                    .header("X-Tenant-Id", "acme")
-                    .header("X-Workspace-Id", "analytics")
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        let status = response.status();
-        let body = axum::body::to_bytes(response.into_body(), 65_536)
-            .await
-            .unwrap();
-        assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
-        let payload: serde_json::Value = serde_json::from_slice(&body).unwrap();
-        assert_eq!(payload["metadata-location"], path);
-        current["next-row-id"] = serde_json::json!(0);
-        assert_eq!(payload["metadata"], current);
+    #[tokio::test]
+    async fn load_table_validates_modern_v3_at_the_route() {
+        use serde_json::{Value, json};
 
-        for ((key, bytes), version) in originals.into_iter().zip(versions) {
-            assert_eq!(storage.get_raw(key).await.unwrap(), bytes);
-            assert_eq!(
-                storage.head_raw(key).await.unwrap().unwrap().version,
-                version
-            );
+        let state = build_state();
+        seed_table(&state, "sales", "orders").await;
+        let storage = ScopedStorage::new(Arc::clone(&state.storage), "acme", "analytics").unwrap();
+        let path = "warehouse/table/metadata/00000.metadata.json";
+        let mut valid: Value =
+            serde_json::from_slice(&storage.get_raw(path).await.unwrap()).unwrap();
+        valid["format-version"] = json!(3);
+        valid["next-row-id"] = json!(0);
+        valid.as_object_mut().unwrap().remove("snapshots");
+        let mut malformed = valid.clone();
+        malformed["next-row-id"] = Value::Null;
+        let mut wrong_table = valid.clone();
+        wrong_table["table-uuid"] = json!(uuid::Uuid::new_v4());
+
+        for (metadata, expected) in [
+            (valid, StatusCode::OK),
+            (malformed, StatusCode::INTERNAL_SERVER_ERROR),
+            (wrong_table, StatusCode::INTERNAL_SERVER_ERROR),
+        ] {
+            storage
+                .put_raw(
+                    path,
+                    Bytes::from(metadata.to_string()),
+                    WritePrecondition::None,
+                )
+                .await
+                .unwrap();
+            let response = app(state.clone())
+                .oneshot(
+                    Request::builder()
+                        .uri("/v1/arco/namespaces/sales/tables/orders")
+                        .header("X-Tenant-Id", "acme")
+                        .header("X-Workspace-Id", "analytics")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let status = response.status();
+            let body = axum::body::to_bytes(response.into_body(), 65_536)
+                .await
+                .unwrap();
+            assert_eq!(status, expected, "{}", String::from_utf8_lossy(&body));
+            let payload: Value = serde_json::from_slice(&body).unwrap();
+            if expected == StatusCode::OK {
+                assert_eq!(payload["metadata"]["next-row-id"], 0);
+                assert_eq!(payload["metadata"]["snapshots"], json!([]));
+            } else {
+                assert!(payload.get("metadata").is_none());
+                assert!(payload.get("storage-credentials").is_none());
+            }
         }
     }
 

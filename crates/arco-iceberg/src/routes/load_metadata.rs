@@ -25,24 +25,26 @@ pub(super) async fn load_metadata(
         .map_err(|err| IcebergError::Internal {
             message: err.to_string(),
         })?;
-    match serde_json::from_slice::<IcebergMetadata>(&bytes) {
-        Ok(_) => project_metadata(&bytes),
-        Err(err) => {
-            let mut metadata: TableMetadata =
-                serde_json::from_slice(&bytes).map_err(invalid_metadata)?;
-            if !legacy_empty_upgrade(storage, ctx, pointer, effective, &path, &metadata, &bytes)
-                .await
-            {
-                return Err(invalid_metadata(err));
-            }
-
-            // Iceberg initializes next-row-id to zero on the upgrade to v3.
-            let normalized = append_fields(&bytes, [("next-row-id", "0")])?;
-            serde_json::from_slice::<IcebergMetadata>(&normalized).map_err(invalid_metadata)?;
-            metadata.extra.insert("next-row-id".into(), json!(0));
-            Ok(metadata)
-        }
+    let strict_error = serde_json::from_slice::<IcebergMetadata>(&bytes).err();
+    let mut metadata: TableMetadata = if strict_error.is_none() {
+        project_metadata(&bytes)?
+    } else {
+        serde_json::from_slice(&bytes).map_err(invalid_metadata)?
+    };
+    if metadata.table_uuid.as_uuid() != &pointer.table_uuid {
+        return Err(invalid_metadata("table UUID does not match its pointer"));
     }
+    if let Some(err) = strict_error {
+        if !legacy_empty_upgrade(storage, ctx, pointer, effective, &path, &metadata, &bytes).await {
+            return Err(invalid_metadata(err));
+        }
+
+        // Iceberg initializes next-row-id to zero on the upgrade to v3.
+        let normalized = append_fields(&bytes, [("next-row-id", "0")])?;
+        serde_json::from_slice::<IcebergMetadata>(&normalized).map_err(invalid_metadata)?;
+        metadata.extra.insert("next-row-id".into(), json!(0));
+    }
+    Ok(metadata)
 }
 
 fn project_metadata(bytes: &[u8]) -> IcebergResult<TableMetadata> {
@@ -114,16 +116,23 @@ async fn legacy_empty_upgrade(
     metadata: &TableMetadata,
     bytes: &[u8],
 ) -> bool {
-    let (Some(previous), [log]) = (
-        &pointer.previous_metadata_location,
-        metadata.metadata_log.as_slice(),
-    ) else {
+    let previous = if effective.is_pending {
+        // The committed record made pending visible but the pointer is not finalized.
+        if pointer.last_sequence_number != 0 || pointer.current_snapshot_id.is_some() {
+            return false;
+        }
+        &pointer.current_metadata_location
+    } else {
+        let Some(previous) = &pointer.previous_metadata_location else {
+            return false;
+        };
+        previous
+    };
+    let [log] = metadata.metadata_log.as_slice() else {
         return false;
     };
     if metadata.format_version != 3
         || metadata.extra.contains_key("next-row-id")
-        || metadata.table_uuid.as_uuid() != &pointer.table_uuid
-        || effective.is_pending
         || effective.last_sequence_number != 1
         || effective.snapshot_id.is_some()
         || !pointer.refs.is_empty()

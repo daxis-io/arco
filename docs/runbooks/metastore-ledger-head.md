@@ -23,9 +23,9 @@ the pending watermark once the pending watermark may cover a slot.
 
 P3a ships the ledger protocol APIs and the offline repair command below. A
 fresh deployment stays on legacy settlement. Repair on an inactive scope
-returns `ledger_protocol_not_active`. There is no released administrative
-command to activate, retire, or recover a pre-marker orphan in P3a. Keep
-that orphaned scope closed and preserve the ledger and audit evidence.
+returns `ledger_protocol_not_active`. This repair command does not activate
+or retire the protocol and cannot cross the pre-marker orphan boundary.
+Keep that scope closed and preserve the ledger and audit evidence.
 
 The subsequent **P3d cutover** command owns activation and pre-marker
 retirement (ADR-045 §14.3). **P3b bootstrap** owns the audited, forward-only
@@ -61,7 +61,8 @@ durable.
 The JSON report contains the head before and after repair, actions, and an
 outcome. Exit zero means the head was resolved. For `blocked`, inspect the
 reported sequence and reason. For `orphaned`, keep the scope closed until
-the P3b recovery-only transition in ADR-045 §5.5 is available.
+the [offline recovery-only transition](../guide/src/reference/catalog-authorization-operations.md)
+in ADR-045 §5.5 passes its exit check.
 Republish the projection after advancing the watermark as described below.
 
 Before the format marker, a filler reasserts an existing production record

@@ -11,6 +11,7 @@
 #![forbid(unsafe_code)]
 #![deny(rust_2018_idioms)]
 
+mod bootstrap;
 mod ledger_repair;
 
 use std::process::ExitCode;
@@ -67,9 +68,7 @@ async fn main() -> Result<ExitCode> {
         Some("authz-cutover") => anyhow::bail!(
             "authz-cutover is unavailable in P3a; activation and retirement belong to P3d cutover"
         ),
-        Some("bootstrap-metastore") => anyhow::bail!(
-            "bootstrap-metastore is unavailable in P3a; orphan recovery belongs to P3b bootstrap"
-        ),
+        Some("bootstrap-metastore") => return bootstrap::run(args).await,
         _ => {}
     }
 

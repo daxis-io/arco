@@ -15,6 +15,7 @@
 //! in-flight intents with their exact bytes; and filler repair only offline
 //! ([`MetastoreLedger::repair_slots`]).
 
+pub mod bootstrap;
 mod filler;
 mod head;
 pub mod protocol;
@@ -193,6 +194,12 @@ impl MetastoreLedger {
             return Box::pin(self.owned_append(event))
                 .await
                 .map_err(slots::OwnedFailure::into_error);
+        }
+        if matches!(
+            event.mutation,
+            super::events::MetastoreMutation::PrincipalIdentityBound { .. }
+        ) {
+            return Err(protocol::ledger_protocol_not_active());
         }
         let path = event_path(&event.event_id);
         let sequence_path = sequence_path(event.sequence);

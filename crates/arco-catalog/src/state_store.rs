@@ -31,6 +31,7 @@ pub(crate) mod external_location_metadata;
 pub mod identity_probe;
 pub mod model;
 pub(crate) mod path_governance_metadata;
+pub(crate) mod principal_authority;
 pub mod projection_outbox_acks;
 pub mod promotion_gate;
 pub mod shadow_replay;

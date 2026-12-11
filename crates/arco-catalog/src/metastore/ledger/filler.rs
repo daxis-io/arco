@@ -47,7 +47,7 @@ use super::head::{
     MetastoreLedgerRepairKind, Trigger,
 };
 use super::protocol::require_ledger_protocol;
-use super::slots::ExactPut;
+use super::slots::{ExactPut, ledger_reservation_unresolved};
 use super::{
     MAX_AUTOMATIC_SETTLE_SLOTS, METASTORE_LEDGER_PENDING_WATERMARK, MetastoreLedger,
     MetastoreLedgerWatermark, event_path,
@@ -121,6 +121,13 @@ impl MetastoreLedger {
             return Err(CatalogError::Validation {
                 message: "an operator identity is required".into(),
             });
+        }
+        if matches!(
+            crate::authz::formats::load_format_marker(&self.storage).await?,
+            Some(marker) if matches!(marker.mode, crate::authz::formats::MarkerMode::Recovery { .. })
+        ) && self.orphan_recovery_pending().await?
+        {
+            return Err(ledger_reservation_unresolved());
         }
         let before = self.inspect_head().await?;
         let attempt = DecisionAuditRecord::new(
@@ -295,7 +302,7 @@ impl MetastoreLedger {
     /// The pre-marker filler for slot `sequence` reserved by `owner`, or
     /// `None` when no earlier event re-asserts a record that replayed state
     /// still holds exactly.
-    async fn compatible_filler(
+    pub(super) async fn compatible_filler(
         &self,
         owner: &str,
         sequence: u64,
@@ -395,7 +402,10 @@ impl MetastoreLedger {
 /// Whether `mutation` re-asserts a governance record, so a copy of it can
 /// fill a slot before the marker.
 fn reasserts_a_record(mutation: &MetastoreMutation) -> bool {
-    !matches!(mutation, MetastoreMutation::AppendAborted) && !is_test_noop(mutation)
+    !matches!(
+        mutation,
+        MetastoreMutation::AppendAborted | MetastoreMutation::PrincipalIdentityBound { .. }
+    ) && !is_test_noop(mutation)
 }
 
 #[cfg(feature = "test-utils")]

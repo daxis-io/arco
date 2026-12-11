@@ -282,7 +282,10 @@ impl MetastoreLedger {
         &self,
         event: &MetastoreEvent,
     ) -> std::result::Result<(), OwnedFailure> {
-        if matches!(event.mutation, MetastoreMutation::AppendAborted) {
+        if matches!(
+            event.mutation,
+            MetastoreMutation::AppendAborted | MetastoreMutation::PrincipalIdentityBound { .. }
+        ) {
             crate::authz::formats::require_new_format_writes(&self.storage).await?;
         }
         let head = Box::pin(self.recover_slots()).await?;

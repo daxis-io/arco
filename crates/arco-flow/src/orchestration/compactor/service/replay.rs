@@ -20,6 +20,7 @@ use super::{
 use crate::error::{Error, Result};
 use crate::orchestration::compactor::{LEASE_EXPIRY_V1, manifest_supports};
 use crate::orchestration::events::OrchestrationEvent;
+use crate::orchestration::fold_capabilities::PARTITION_MATERIALIZATION_ORDER_V1;
 use crate::orchestration::ledger::LedgerWriter;
 use crate::orchestration::state::{OrchestrationPublicationWitness, SelectedAncestry};
 use crate::paths::{
@@ -327,6 +328,8 @@ impl MicroCompactor {
                 terminal_run_days: inputs.terminal_run_days,
             };
             replay.lease_expiry_fold_supported = manifest_supports(selected, LEASE_EXPIRY_V1);
+            replay.partition_materialization_order_ready =
+                manifest_supports(selected, PARTITION_MATERIALIZATION_ORDER_V1);
             replay.durability_mode = if inputs.visible_durability {
                 DurabilityMode::Visible
             } else {

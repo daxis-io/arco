@@ -512,17 +512,10 @@ pub struct DepSatisfactionRow {
 /// Whether a partition-row update orders attempts and materializations
 /// independently.
 ///
-/// It does for every fact of a run bound to the verified-output rule, and for
-/// any fact on a row that already records a materialization version. Rows
-/// touched only by facts of runs without the binding keep the single ordering
-/// by `row_version` and never record a materialization version, so they
-/// serialize exactly as before. Under independent ordering every
-/// materialization, at completion or deferred, is ordered only against the
-/// latest materialization and records its own version, and an attempt that
-/// moves the row's version past a materialization first records that
-/// materialization's version.
-fn orders_independently(row: &PartitionStatusRow, bound: bool) -> bool {
-    bound || row.last_materialization_version.is_some()
+/// Verified-output v1 orders bound facts and already-versioned rows independently.
+/// The partition ordering marker extends that rule to every fact in a publication.
+fn orders_independently(row: &PartitionStatusRow, independent: bool) -> bool {
+    independent || row.last_materialization_version.is_some()
 }
 
 /// Most visibility facts a task row holds: a late claim and a verdict for the
@@ -1006,15 +999,10 @@ pub struct PartitionStatusRow {
     /// Code version used (success only).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_materialization_code_version: Option<String>,
-    /// Version of the latest materialization when it differs from the row's:
-    /// the event ID of the completion whose output was verified after it.
-    ///
-    /// Attempts and materializations are ordered independently. A
-    /// materialization recorded at its completion shares the row's version
-    /// and leaves this `None`, so rows written without deferred
-    /// materializations serialize as before. A deferred materialization keeps
-    /// its completion's ID here, so a later attempt on the partition, even a
-    /// failed one, does not supersede it; only a later materialization does.
+    /// Completion event ID used to order materializations independently.
+    /// Older publications, including verified-output v1 alone, can leave this
+    /// absent after a newer attempt. In that case the row version bounds the
+    /// unknown completion ID. An attempt advancing the row preserves that bound.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_materialization_version: Option<String>,
     /// Most recent attempt run (any outcome).
@@ -1361,6 +1349,9 @@ pub struct FoldState {
     // ========================================================================
     // Configuration
     // ========================================================================
+    /// Transient fold mode selected by the publication's partition ordering marker.
+    pub(crate) partition_materialization_order: bool,
+
     /// Tenant secret for HMAC-based `run_id` generation.
     /// Default is empty (for testing); should be set in production.
     pub tenant_secret: Redacted<Vec<u8>>,
@@ -4483,6 +4474,7 @@ impl FoldState {
         version: &str,
         bound: bool,
     ) {
+        let independent = bound || self.partition_materialization_order;
         let key = (asset_key.to_string(), partition_key.to_string());
 
         let row = self.partition_status.entry(key).or_insert_with(|| {
@@ -4510,10 +4502,8 @@ impl FoldState {
             }
         });
 
-        if orders_independently(row, bound) {
-            // Only a later materialization supersedes this one. A
-            // materialization recorded without its own version is as new as
-            // the row, as the single ordering recorded it.
+        if orders_independently(row, independent) {
+            // The row version bounds a historical materialization whose ID is missing.
             let latest_materialization = row.last_materialization_run_id.is_some().then(|| {
                 row.last_materialization_version
                     .as_deref()
@@ -4563,6 +4553,7 @@ impl FoldState {
         event_id: &str,
         bound: bool,
     ) {
+        let independent = bound || self.partition_materialization_order;
         let key = (asset_key.to_string(), partition_key.to_string());
 
         let row = self.partition_status.entry(key).or_insert_with(|| {
@@ -4595,9 +4586,8 @@ impl FoldState {
         if event_id < row.row_version.as_str() {
             return;
         }
-        // Before attempt ordering moves past a materialization that shares the
-        // row's version, record that version as the materialization's own.
-        if orders_independently(row, bound)
+        // Preserve the prior completion ID or its historical upper bound before advancing.
+        if orders_independently(row, independent)
             && row.last_materialization_version.is_none()
             && row.last_materialization_run_id.is_some()
             && event_id > row.row_version.as_str()

@@ -403,23 +403,39 @@ async fn restore_replays_selected_capability_barriers_across_readiness_changes()
         .expect("recorded capabilities")
         .push("future.fold.v9".into());
     replace_head_manifest(&mut unknown, &head, &path);
-    let (destination, storage) = empty_destination()?;
-    let error = restore_fenced(
-        &destination.with_lease_expiry_fold_support(true),
-        &storage,
-        &serde_json::to_vec(&unknown).expect("cut serializes"),
-        None,
-    )
-    .await
-    .expect_err("unimplemented recorded capability must reject the cut");
-    assert!(
-        error
-            .to_string()
-            .contains("unsupported fold capability 'future.fold.v9'"),
-        "{error}"
-    );
-    assert!(storage.head_raw(POINTER_PATH).await?.is_none());
+    let unknown = serde_json::to_vec(&unknown).expect("cut serializes");
+    for install_prefix in [false, true] {
+        let (destination, storage) = empty_destination()?;
+        if install_prefix {
+            restore_fenced(&destination, &storage, &prefix, None).await?;
+        }
+        let before = scoped_object_versions(&storage).await?;
+        let error = restore_fenced(
+            &destination.with_partition_materialization_order_ready(true),
+            &storage,
+            &unknown,
+            before.get(POINTER_PATH).map(String::as_str),
+        )
+        .await
+        .expect_err("unimplemented recorded capability must reject the cut");
+        assert!(
+            error
+                .to_string()
+                .contains("unsupported fold capability 'future.fold.v9'"),
+            "{error}"
+        );
+        assert_eq!(scoped_object_versions(&storage).await?, before);
+    }
     Ok(())
+}
+
+async fn scoped_object_versions(storage: &ScopedStorage) -> Result<BTreeMap<String, String>> {
+    Ok(storage
+        .list_meta("")
+        .await?
+        .into_iter()
+        .map(|object| (object.path.to_string(), object.version))
+        .collect())
 }
 
 #[tokio::test]

@@ -766,7 +766,13 @@ async fn exercise_usage_completion(backend: Arc<dyn StorageBackend>, root: &str)
         assert_eq!(receipt["commit_version"], slot);
     }
     // The sealed pin names source version 2. Its ID is a digest over the stream binding and version.
-    let (status, pin) = post_json(&router, PINS, &activity_reader, json!({"publishedVersion":2})).await;
+    let (status, pin) = post_json(
+        &router,
+        PINS,
+        &activity_reader,
+        json!({"publishedVersion":2}),
+    )
+    .await;
     assert_eq!(status, StatusCode::OK, "{pin}");
     assert_eq!(pin["publishedVersion"], 2);
     let pin_id = pin["pinId"].as_str().unwrap().to_string();
@@ -781,8 +787,16 @@ async fn exercise_usage_completion(backend: Arc<dyn StorageBackend>, root: &str)
     )
     .await;
     let storage = activity.storage.clone();
-    recover_usage_completion(&router, &storage, &request, 2, &publisher, &reader, &activity_reader)
-        .await;
+    recover_usage_completion(
+        &router,
+        &storage,
+        &request,
+        2,
+        &publisher,
+        &reader,
+        &activity_reader,
+    )
+    .await;
 }
 
 #[allow(
@@ -846,7 +860,12 @@ async fn recover_usage_completion(
     let checkpoint = format!("flow/usage-completions/{run_id}.json");
     let pending = UsageCompletion::new(storage.clone(), config.clone()).unwrap();
     // The first successful Usage response is lost after the owner commits.
-    assert!(pending.reconcile(&manifest.watermarks, &fold).await.is_err());
+    assert!(
+        pending
+            .reconcile(&manifest.watermarks, &fold)
+            .await
+            .is_err()
+    );
     assert!(storage.head_raw(&checkpoint).await.unwrap().is_none());
     let receipt_path =
         format!("{USAGE}/receipt?hour_start_ms={HOUR}&source_delta_version={source_version}");
@@ -858,12 +877,22 @@ async fn recover_usage_completion(
     let recovered = UsageCompletion::new(storage.clone(), config.clone()).unwrap();
     // A denied SELECT on the receipt never checkpoints.
     std::fs::write(&reader_token_file, publisher).unwrap();
-    assert!(recovered.reconcile(&manifest.watermarks, &fold).await.is_err());
+    assert!(
+        recovered
+            .reconcile(&manifest.watermarks, &fold)
+            .await
+            .is_err()
+    );
     assert!(storage.head_raw(&checkpoint).await.unwrap().is_none());
     // A denied source SELECT for the pin lookup never checkpoints either.
     std::fs::write(&reader_token_file, reader).unwrap();
     std::fs::write(&source_reader_token_file, publisher).unwrap();
-    assert!(recovered.reconcile(&manifest.watermarks, &fold).await.is_err());
+    assert!(
+        recovered
+            .reconcile(&manifest.watermarks, &fold)
+            .await
+            .is_err()
+    );
     assert!(storage.head_raw(&checkpoint).await.unwrap().is_none());
     // An approved-transform mismatch fails closed before any owner call.
     std::fs::write(&source_reader_token_file, source_reader).unwrap();
@@ -875,7 +904,12 @@ async fn recover_usage_completion(
         },
     )
     .unwrap();
-    assert!(wrong_transform.reconcile(&manifest.watermarks, &fold).await.is_err());
+    assert!(
+        wrong_transform
+            .reconcile(&manifest.watermarks, &fold)
+            .await
+            .is_err()
+    );
     assert!(storage.head_raw(&checkpoint).await.unwrap().is_none());
     // Concurrent recovery commits exactly one checkpoint.
     let (first_tick, second_tick) = tokio::join!(
@@ -884,10 +918,14 @@ async fn recover_usage_completion(
     );
     assert_eq!(first_tick.unwrap() + second_tick.unwrap(), 1);
     assert_eq!(
-        recovered.reconcile(&manifest.watermarks, &fold).await.unwrap(),
+        recovered
+            .reconcile(&manifest.watermarks, &fold)
+            .await
+            .unwrap(),
         0
     );
-    let saved: Value = serde_json::from_slice(&storage.get_raw(&checkpoint).await.unwrap()).unwrap();
+    let saved: Value =
+        serde_json::from_slice(&storage.get_raw(&checkpoint).await.unwrap()).unwrap();
     assert_eq!(saved, first);
     assert_eq!(
         read_json(router, &receipt_path, reader).await,

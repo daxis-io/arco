@@ -275,7 +275,9 @@ impl UsageCompletion {
         if !is_sha256_hex(pin)
             || input.get("hourStartMs").and_then(serde_json::Value::as_i64)
                 != Some(self.config.hour_start_ms)
-            || input.get("transformSha256").and_then(serde_json::Value::as_str)
+            || input
+                .get("transformSha256")
+                .and_then(serde_json::Value::as_str)
                 != Some(self.config.transform_sha256.as_str())
             || run
                 .run_key
@@ -439,13 +441,28 @@ mod tests {
         assert!(receipt_binds_attempt(&good, HOUR, "run-1", "attempt-1"));
         assert!(!receipt_binds_attempt(&good, HOUR, "run-1", "attempt-2"));
         assert!(!receipt_binds_attempt(&good, HOUR, "run-2", "attempt-1"));
-        assert!(!receipt_binds_attempt(&good, HOUR + HOUR_MS, "run-1", "attempt-1"));
+        assert!(!receipt_binds_attempt(
+            &good,
+            HOUR + HOUR_MS,
+            "run-1",
+            "attempt-1"
+        ));
         let mut zero_version = good.clone();
         zero_version.table_version = 0;
-        assert!(!receipt_binds_attempt(&zero_version, HOUR, "run-1", "attempt-1"));
+        assert!(!receipt_binds_attempt(
+            &zero_version,
+            HOUR,
+            "run-1",
+            "attempt-1"
+        ));
         let mut negative_source = good;
         negative_source.source_delta_version = -1;
-        assert!(!receipt_binds_attempt(&negative_source, HOUR, "run-1", "attempt-1"));
+        assert!(!receipt_binds_attempt(
+            &negative_source,
+            HOUR,
+            "run-1",
+            "attempt-1"
+        ));
     }
 
     #[test]

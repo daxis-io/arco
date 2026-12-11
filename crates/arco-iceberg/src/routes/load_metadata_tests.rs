@@ -364,20 +364,19 @@ async fn distinguishes_missing_predecessor_from_storage_failure() {
 #[tokio::test]
 async fn pending_upgrade_uses_published_registered_v2_despite_default_base_hints() {
     let (ctx, storage) = context_and_storage();
-    let previous = frozen("register-v2");
+    let mut previous = frozen("register-v2");
     let uuid: Uuid = serde_json::from_value(previous["table-uuid"].clone()).unwrap();
-    let location = previous["location"].as_str().unwrap();
+    let location = format!("{}/", previous["location"].as_str().unwrap());
+    previous["location"] = json!(location);
     let previous_path = format!("{location}/metadata/arco-registered-{uuid}.metadata.json");
-    let current_path = format!("{location}/metadata/3-upgrade.metadata.json");
-    let upstream: IcebergMetadata = serde_json::from_value(previous.clone()).unwrap();
-    let converted = upstream
-        .into_builder(Some(previous_path.clone()))
-        .upgrade_format_version(iceberg::spec::FormatVersion::V3)
-        .unwrap()
-        .build()
-        .unwrap()
-        .metadata;
-    let current: Value = serde_json::to_value(&converted).unwrap();
+    let current_path = format!("{location}metadata/3-upgrade.metadata.json");
+    let mut current = previous.clone();
+    current["format-version"] = json!(3);
+    current["last-sequence-number"] = json!(previous["last-sequence-number"].as_i64().unwrap() + 1);
+    current["metadata-log"].as_array_mut().unwrap().push(json!({
+        "metadata-file": previous_path,
+        "timestamp-ms": previous["last-updated-ms"],
+    }));
     let pointer = IcebergTablePointer::new(uuid, previous_path.clone());
     assert!(previous["last-sequence-number"].as_i64().unwrap() > pointer.last_sequence_number);
     assert!(pointer.current_snapshot_id.is_none());
@@ -423,6 +422,7 @@ fn v3_passthrough_rejects_ambiguous_lineage_keys() {
 
     for key in ["next-row-id", "first-row-id", "added-rows"] {
         let prefix = format!("\"{key}\":");
+        assert_eq!(valid.matches(&prefix).count(), 1);
         let ambiguous = valid.replacen(&prefix, &format!("{prefix}0,{prefix}"), 1);
         let metadata =
             serde_json::from_str(&ambiguous).expect("wire model collapses flattened keys");
@@ -434,86 +434,4 @@ fn v3_passthrough_rejects_ambiguous_lineage_keys() {
             "{key}: {error}"
         );
     }
-}
-
-#[tokio::test]
-async fn v3_history_stops_at_registration_and_at_the_read_limit() {
-    use arco_test_utils::storage::{StorageOp, TracingMemoryBackend};
-
-    let (ctx, _) = context_and_storage();
-    let backend = Arc::new(TracingMemoryBackend::new());
-    let storage = ctx.scoped_storage(backend.clone()).unwrap();
-    let mut original = frozen("register-v3");
-    let uuid: Uuid = serde_json::from_value(original["table-uuid"].clone()).unwrap();
-    let root = format!("{}/metadata", original["location"].as_str().unwrap());
-    let v2_location = format!("{root}/v2.metadata.json");
-    let registered = format!("{root}/arco-registered-{uuid}.metadata.json");
-    let timestamp = original["last-updated-ms"].clone();
-    let mut v2 = original.clone();
-    v2["format-version"] = json!(2);
-    v2["schemas"][0]["fields"][1]["type"] = json!("timestamp");
-    put(&storage, &ctx, &v2_location, Bytes::from(v2.to_string())).await;
-
-    original["next-row-id"] = json!(0);
-    let mut history = vec![json!({"metadata-file": v2_location, "timestamp-ms": timestamp})];
-    let mut current = original.clone();
-    current["metadata-log"] = json!(history);
-    put(
-        &storage,
-        &ctx,
-        &registered,
-        Bytes::from(current.to_string()),
-    )
-    .await;
-
-    let head = format!("{root}/current.metadata.json");
-    let mut pointer = IcebergTablePointer::new(uuid, head.clone());
-    pointer.current_snapshot_id = Some(1);
-    pointer.last_sequence_number = 1;
-    pointer.previous_metadata_location = Some(registered.clone());
-    current["metadata-log"].as_array_mut().unwrap().push(json!({
-        "metadata-file": registered, "timestamp-ms": timestamp,
-    }));
-    put(&storage, &ctx, &head, Bytes::from(current.to_string())).await;
-    backend.clear_operations();
-    let err = load_metadata(&storage, &ctx, &pointer, &effective(&pointer))
-        .await
-        .unwrap_err();
-    assert!(err.message().contains("published v2 predecessor"));
-    let operations = backend.operations();
-    assert!(operations.iter().any(|op| matches!(op, StorageOp::Get { path } if path.ends_with(&format!("arco-registered-{uuid}.metadata.json")))));
-    assert!(
-        !operations
-            .iter()
-            .any(|op| matches!(op, StorageOp::Get { path } if path.ends_with("/v2.metadata.json")))
-    );
-
-    for index in 0..DEFAULT_PREVIOUS_VERSIONS_MAX {
-        let path = format!("{root}/revision-{index}.metadata.json");
-        original["metadata-log"] = json!(history);
-        put(&storage, &ctx, &path, Bytes::from(original.to_string())).await;
-        history.push(json!({"metadata-file": path, "timestamp-ms": timestamp}));
-        pointer.previous_metadata_location = Some(path);
-    }
-    original["metadata-log"] = json!(history);
-    put(&storage, &ctx, &head, Bytes::from(original.to_string())).await;
-    backend.clear_operations();
-    let err = load_metadata(&storage, &ctx, &pointer, &effective(&pointer))
-        .await
-        .unwrap_err();
-    assert!(
-        err.message().contains("history exceeds the read limit"),
-        "{err}"
-    );
-    let operations = backend.operations();
-    let reads = operations
-        .iter()
-        .filter(|op| matches!(op, StorageOp::Get { .. }))
-        .count();
-    assert_eq!(reads, DEFAULT_PREVIOUS_VERSIONS_MAX + 1); // Head plus bounded history.
-    assert!(
-        operations
-            .iter()
-            .all(|op| matches!(op, StorageOp::Get { .. }))
-    );
 }

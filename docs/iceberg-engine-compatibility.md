@@ -43,53 +43,50 @@ can fill omitted empty `snapshots`, `snapshot-log`, `metadata-log`, and
 `properties`, plus an omitted v1 `last-sequence-number`. V2 and v3 require
 a sequence number.
 
-For v3, an existing counter must be a nonnegative long. A snapshot with a row
-range must carry both numeric bounds, fit under the counter, and be disjoint
-from the other nonempty ranges. A verified history hop also checks that
-carried ranges agree and newly seen snapshots start at or above the older
-counter. A counter-present v3 document that already decodes with Arco's
-wire model can still be served if the upstream library refuses its schema or
-summary and the lineage checks pass. The response carries the recorded
-fields. [Iceberg row lineage for upgraded tables](https://iceberg.apache.org/spec/#row-lineage-for-upgraded-tables)
+For v3, the published head's explicit `next-row-id` must be a nonnegative
+signed 64-bit integer. Each snapshot either has both numeric range fields
+or has neither (omitted or null). Present ranges must be nonnegative, fit
+under the counter without overflow, and be disjoint from other nonempty
+ranges. Duplicate snapshot IDs and duplicate lineage keys are refused.
+The response preserves both omission and explicit null as recorded. With
+an explicit counter, a load uses the current document and does not open
+predecessors. This applies to registered tables and to tables whose metadata
+history has been pruned. An absent range does not establish when a snapshot
+was written.
 
-A retained snapshot with no range must match a snapshot in published v2
-metadata. Starting from the pointer's previous location, or its still-current
-location for a committed pending update, the reader follows the current
-metadata log backwards. At each hop, the newer file's last log entry must
-match the next entry from the head's log. The referenced object must be in
-the same published metadata directory and match the table UUID, table
-location, and log timestamp. Create and register can preserve a trailing
-slash that commit paths trim, so the reader recognizes both exact spellings
-for the table's initial metadata file. Every retained snapshot used in the proof must
-match at every hop. The walk stops at v2, a v3 registration boundary, or 100
-predecessor reads. A registered v2 object can establish a pre-upgrade
-snapshot. A v3 import's log cannot establish publication history before
-registration. Cycles, repeated locations, inconsistent history, and missing
-evidence fail the load. Storage errors propagate separately from missing
-evidence.
+Iceberg preserves snapshots as written during a v2-to-v3 upgrade, and
+the metadata log is optional and may be pruned. The Iceberg 1.12.0 Java
+parser decodes both range fields as nullable and reads the required v3
+counter from the current document. It parses the metadata log as entries
+without opening the listed files. Strict writer-switch eligibility and
+claims of verified snapshot lineage require separate evidence.
+[Iceberg 1.12.0 row lineage](https://github.com/apache/iceberg/blob/apache-iceberg-1.12.0/format/spec.md#L431-L438) ·
+[Table metadata fields](https://github.com/apache/iceberg/blob/apache-iceberg-1.12.0/format/spec.md#L940-L949) ·
+[SnapshotParser](https://github.com/apache/iceberg/blob/apache-iceberg-1.12.0/core/src/main/java/org/apache/iceberg/SnapshotParser.java#L159-L179) ·
+[TableMetadataParser counter and snapshots](https://github.com/apache/iceberg/blob/apache-iceberg-1.12.0/core/src/main/java/org/apache/iceberg/TableMetadataParser.java#L441-L478) ·
+[TableMetadataParser metadata log](https://github.com/apache/iceberg/blob/apache-iceberg-1.12.0/core/src/main/java/org/apache/iceberg/TableMetadataParser.java#L503-L541)
 
-A missing v3 counter can be recovered only for the exact historical
-upgrade-only transition from the immediate v2 predecessor. The response
-then uses the spec's initial counter of zero, with empty F7 fields compared
-after projection.
+The historical counter omission is a separate recovery case. To return
+`next-row-id: 0`, the reader requires the exact old upgrade-only transition
+from the immediate published v2 object. The head's last log entry must
+match the pointer's prior location, or its still-current location for a
+committed pending update. The reader checks the scoped metadata directory,
+table identity, timestamps, and the prior metadata against the historical
+writer output. It recognizes the create and register paths that retain a
+trailing slash. Missing or pruned evidence prevents recovery, and storage
+errors reading the predecessor are reported separately. The recovery and
+F7 projection affect the response only.
 
 | Input | Pre-F7 REST load | Current REST load |
 | --- | --- | --- |
 | Frozen `commit-upgrade-to-v3` | Served with the counter absent | Serves `next-row-id: 0` when the published v2 predecessor proves the historical upgrade |
-| Frozen `register-v3` | Served with the counter and row range absent | Refused because registration lost the original counter, row range, and field defaults |
+| Frozen `register-v3` | Served with the counter and range absent | Refused because the import has no counter or evidence to recover it |
 | Frozen `register-schemaless` (v2) | Served with no schemas | Serves the recorded empty schema list |
 | Frozen `commit-empty-summary` (v2) | Served with an empty snapshot summary | Serves the recorded empty summary |
 | Frozen `create-unpartitioned` and the other 16 frozen v1/v2 files | Served | Serve their original payloads |
-| Counter-present v3 with proven lineage and an absent matching schema or operation | Served | Serves the recorded payload when it already decodes with Arco's wire model |
-| V2 → v3 upgrade → later v3 commit retaining a v2 snapshot | Served | Serves the retained snapshot when the linked v2 evidence survives |
-| V3 with partial or invalid range, or with unknown lineage | Could serve the JSON | Refused because a valid lineage representation cannot be established |
-
-Retention can prune the v2 file or its log entry while retaining a snapshot.
-In that case the REST reader cannot prove when the snapshot was written,
-even if its v3 metadata has an explicit counter. Extending support to pruned
-or imported history would require a trusted lineage record at upgrade or
-registration. The strict writer also needs separate qualification for
-schemaless and empty-operation metadata.
+| Counter-present v3 with no matching schema or operation, already decodable by Arco | Served as recorded | Serves the recorded schema list and summary if current-document lineage checks pass |
+| Counter-present v3 with both range fields absent or null, including registrations and later commits with pruned history | Served as recorded | Serves the explicit counter and recorded snapshot fields without verifying their provenance |
+| V3 with a partial or invalid range, duplicate snapshot IDs or lineage keys, or an omitted counter without proof | Could serve the JSON | Refused |
 
 ## Compatibility Matrix
 

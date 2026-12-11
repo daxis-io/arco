@@ -559,6 +559,41 @@ mod tests {
         )
     }
 
+    async fn assert_hold_identity_fences(
+        storage: &ScopedStorage,
+        reference: &ManagedDeltaSnapshotRef,
+        hold: &str,
+        now: DateTime<Utc>,
+    ) {
+        let absent_hold = format!("pin_{}", Ulid::new());
+        assert!(
+            reader_hold_deadline(storage, PLAN, &absent_hold, reference, now)
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        let mut wrong_catalog = reference.clone();
+        wrong_catalog.catalog_id = uuid::Uuid::from_u128(3);
+        assert!(
+            reader_hold_deadline(storage, PLAN, hold, &wrong_catalog, now)
+                .await
+                .is_err()
+        );
+        let foreign =
+            ScopedStorage::new(storage.backend().clone(), "foreign", "workspace").unwrap();
+        assert!(
+            reader_hold_deadline(&foreign, PLAN, hold, reference, now)
+                .await
+                .is_err()
+        );
+        assert!(
+            reader_hold_deadline(storage, OTHER_PLAN, hold, reference, now)
+                .await
+                .is_err()
+        );
+    }
+
     #[tokio::test]
     async fn selected_hold_protects_exact_paths_until_expiry_or_release() {
         let (storage, descriptor, paths) = fixture().await;
@@ -623,33 +658,7 @@ mod tests {
                 .is_none()
         );
 
-        let absent_hold = format!("pin_{}", Ulid::new());
-        assert!(
-            reader_hold_deadline(&storage, PLAN, &absent_hold, &reference, now)
-                .await
-                .unwrap()
-                .is_none()
-        );
-
-        let mut wrong_table = reference.clone();
-        wrong_table.catalog_id = uuid::Uuid::from_u128(3);
-        assert!(
-            reader_hold_deadline(&storage, PLAN, &hold, &wrong_table, now)
-                .await
-                .is_err()
-        );
-        let foreign =
-            ScopedStorage::new(storage.backend().clone(), "foreign", "workspace").unwrap();
-        assert!(
-            reader_hold_deadline(&foreign, PLAN, &hold, &reference, now)
-                .await
-                .is_err()
-        );
-        assert!(
-            reader_hold_deadline(&storage, OTHER_PLAN, &hold, &reference, now)
-                .await
-                .is_err()
-        );
+        assert_hold_identity_fences(&storage, &reference, &hold, now).await;
 
         release_reader_hold(&storage, PLAN, &hold, &reference)
             .await

@@ -2353,12 +2353,15 @@ async fn callback_reads_only_predecessor_while_a_cold_load_reads_rolled_output()
 
 #[tokio::test]
 async fn callback_replays_selected_completion_after_readback_failure() {
-    assert_selected_completion_replays(Fault::ReadBack).await;
+    Box::pin(assert_selected_completion_replays(Fault::ReadBack)).await;
 }
 
 #[tokio::test]
 async fn callback_rejects_a_changed_selected_receipt_and_replays_the_exact_completion() {
-    assert_selected_completion_replays(Fault::ChangeReceiptAfter).await;
+    Box::pin(assert_selected_completion_replays(
+        Fault::ChangeReceiptAfter,
+    ))
+    .await;
 }
 
 async fn assert_selected_completion_replays(fault: Fault) {

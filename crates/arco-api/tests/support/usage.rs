@@ -799,19 +799,35 @@ async fn exercise_usage_completion(backend: Arc<dyn StorageBackend>, root: &str)
     .await;
 }
 
-#[allow(
-    clippy::too_many_arguments,
-    reason = "Each credential and identity is a separate denial dimension"
-)]
-async fn recover_usage_completion(
-    router: &Router,
-    storage: &ScopedStorage,
-    request: &Value,
-    source_version: i64,
+/// Writes the three scoped token files to a private directory and returns the Flow config that
+/// reads them. The directory guard must outlive the config.
+fn write_usage_completion_config(
+    owner_url: String,
     publisher: &str,
     reader: &str,
     source_reader: &str,
-) {
+) -> (tempfile::TempDir, UsageCompletionConfig) {
+    let credentials = tempfile::tempdir().unwrap();
+    let publisher_token_file = credentials.path().join("publisher");
+    let reader_token_file = credentials.path().join("reader");
+    let source_reader_token_file = credentials.path().join("source");
+    std::fs::write(&publisher_token_file, publisher).unwrap();
+    std::fs::write(&reader_token_file, reader).unwrap();
+    std::fs::write(&source_reader_token_file, source_reader).unwrap();
+    let config = UsageCompletionConfig {
+        owner_url,
+        publisher_token_file,
+        reader_token_file,
+        source_reader_token_file,
+        hour_start_ms: HOUR,
+        transform_sha256: TRANSFORM.to_string(),
+    };
+    (credentials, config)
+}
+
+/// Serves `router` on loopback. The first successful Usage publish response is replaced by a
+/// dropped body after the owner commits, so the caller must recover through the receipt.
+async fn spawn_lost_publish_owner(router: &Router) -> (String, tokio::task::JoinHandle<()>) {
     use std::sync::atomic::{AtomicBool, Ordering};
 
     let drop_publish_response = Arc::new(AtomicBool::new(true));
@@ -837,21 +853,25 @@ async fn recover_usage_completion(
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let owner_url = format!("http://{}", listener.local_addr().unwrap());
     let server = tokio::spawn(async move { axum::serve(listener, proxy).await.unwrap() });
-    let credentials = tempfile::tempdir().unwrap();
-    let publisher_token_file = credentials.path().join("publisher");
-    let reader_token_file = credentials.path().join("reader");
-    let source_reader_token_file = credentials.path().join("source");
-    std::fs::write(&publisher_token_file, publisher).unwrap();
-    std::fs::write(&reader_token_file, reader).unwrap();
-    std::fs::write(&source_reader_token_file, source_reader).unwrap();
-    let config = UsageCompletionConfig {
-        owner_url,
-        publisher_token_file,
-        reader_token_file: reader_token_file.clone(),
-        source_reader_token_file: source_reader_token_file.clone(),
-        hour_start_ms: HOUR,
-        transform_sha256: TRANSFORM.to_string(),
-    };
+    (owner_url, server)
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Each credential and identity is a separate denial dimension"
+)]
+async fn recover_usage_completion(
+    router: &Router,
+    storage: &ScopedStorage,
+    request: &Value,
+    source_version: i64,
+    publisher: &str,
+    reader: &str,
+    source_reader: &str,
+) {
+    let (owner_url, server) = spawn_lost_publish_owner(router).await;
+    let (_credentials, config) =
+        write_usage_completion_config(owner_url, publisher, reader, source_reader);
     let (manifest, fold) = MicroCompactor::new(storage.clone())
         .load_state()
         .await
@@ -876,7 +896,7 @@ async fn recover_usage_completion(
     drop(pending);
     let recovered = UsageCompletion::new(storage.clone(), config.clone()).unwrap();
     // A denied SELECT on the receipt never checkpoints.
-    std::fs::write(&reader_token_file, publisher).unwrap();
+    std::fs::write(&config.reader_token_file, publisher).unwrap();
     assert!(
         recovered
             .reconcile(&manifest.watermarks, &fold)
@@ -885,8 +905,8 @@ async fn recover_usage_completion(
     );
     assert!(storage.head_raw(&checkpoint).await.unwrap().is_none());
     // A denied source SELECT for the pin lookup never checkpoints either.
-    std::fs::write(&reader_token_file, reader).unwrap();
-    std::fs::write(&source_reader_token_file, publisher).unwrap();
+    std::fs::write(&config.reader_token_file, reader).unwrap();
+    std::fs::write(&config.source_reader_token_file, publisher).unwrap();
     assert!(
         recovered
             .reconcile(&manifest.watermarks, &fold)
@@ -895,7 +915,7 @@ async fn recover_usage_completion(
     );
     assert!(storage.head_raw(&checkpoint).await.unwrap().is_none());
     // An approved-transform mismatch fails closed before any owner call.
-    std::fs::write(&source_reader_token_file, source_reader).unwrap();
+    std::fs::write(&config.source_reader_token_file, source_reader).unwrap();
     let wrong_transform = UsageCompletion::new(
         storage.clone(),
         UsageCompletionConfig {

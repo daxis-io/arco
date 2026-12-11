@@ -314,6 +314,32 @@ fn replace_head_manifest(cut: &mut serde_json::Value, manifest: &serde_json::Val
 }
 
 #[tokio::test]
+async fn selected_publication_witness_refuses_a_missing_pointer() -> Result<()> {
+    use arco_flow::error::{Error, MissingPointerReason};
+
+    let (compactor, storage, _) = populated_source().await?;
+    let manifest = compactor.load_current_manifest_only().await?;
+    storage.delete(POINTER_PATH).await?;
+    let error = validate_selected_orchestration_publication(
+        &storage,
+        &manifest.manifest_id,
+        &manifest.revision_ulid,
+        manifest.epoch,
+        None,
+        manifest
+            .publication_witness
+            .as_ref()
+            .expect("selected witness"),
+    )
+    .await
+    .expect_err("missing selected authority");
+    assert!(matches!(error, Error::MissingManifestPointer {
+        reason: MissingPointerReason::CanonicalSnapshots(keys)
+    } if keys == [format!("state/orchestration/manifests/{}.json", manifest.manifest_id)]));
+    Ok(())
+}
+
+#[tokio::test]
 async fn restore_replays_selected_capability_barriers_across_readiness_changes() -> Result<()> {
     use arco_flow::orchestration::fold_capabilities::{
         DEPENDENCY_RELEASE_VERIFIED_OUTPUT_V1, LEASE_EXPIRY_V1,

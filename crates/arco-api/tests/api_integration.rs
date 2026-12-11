@@ -1951,6 +1951,50 @@ mod manifests {
 
         Ok(())
     }
+
+    #[tokio::test]
+    async fn manifest_deploy_reports_a_missing_manifest_pointer_as_conflict() -> Result<()> {
+        let backend = std::sync::Arc::new(arco_core::MemoryBackend::new());
+        flow_workspace::provision(backend.clone());
+        let storage =
+            arco_core::ScopedStorage::new(backend.clone(), "test-tenant", "test-workspace")?;
+        storage
+            .delete(arco_flow::orchestration_manifest_pointer_path())
+            .await?;
+        let router = ServerBuilder::new()
+            .debug(true)
+            .storage_backend(backend)
+            .build()
+            .test_router();
+
+        let request = serde_json::json!({
+            "manifestVersion": "1.0",
+            "codeVersionId": "abc123",
+            "assets": [{
+                "key": {"namespace": "analytics", "name": "users"},
+                "id": "01HQXYZ123"
+            }],
+            "schedules": [{
+                "id": "daily-users",
+                "cron": "0 0 * * *",
+                "assets": ["analytics/users"],
+                "timezone": "UTC"
+            }]
+        });
+        let (status, body): (_, serde_json::Value) = helpers::post_json(
+            router,
+            "/api/v1/workspaces/test-workspace/manifests",
+            request,
+        )
+        .await?;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert_eq!(body["code"], "CONFLICT");
+        assert_eq!(
+            body["message"],
+            "orchestration manifest pointer is missing; bootstrap refused (observed canonical snapshots: [])"
+        );
+        Ok(())
+    }
 }
 
 // ============================================================================

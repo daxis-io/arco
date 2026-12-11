@@ -488,10 +488,11 @@ async fn upsert_schedule_definitions(
     };
 
     let compactor = MicroCompactor::new(storage.clone());
-    let (_, fold_state) = compactor
-        .load_state()
-        .await
-        .map_err(|e| ApiError::internal(format!("failed to load orchestration state: {e}")))?;
+    let (_, fold_state) = compactor.load_state().await.map_err(|error| {
+        crate::orchestration_compaction::map_flow_state_load_error(error, |error| {
+            ApiError::internal(format!("failed to load orchestration state: {error}"))
+        })
+    })?;
 
     let mut events: Vec<OrchestrationEvent> = Vec::new();
     for schedule in schedules {

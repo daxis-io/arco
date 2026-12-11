@@ -1557,13 +1557,7 @@ impl MicroCompactor {
     )> {
         let pointer_path = orchestration_manifest_pointer_path();
         if let Some(meta) = self.storage.head_raw(pointer_path).await? {
-            let pointer_data = match self.storage.get_raw(pointer_path).await {
-                Ok(bytes) => bytes,
-                Err(arco_core::Error::NotFound(_) | arco_core::Error::ResourceNotFound { .. }) => {
-                    return Err(bootstrap::missing_pointer(&self.storage).await);
-                }
-                Err(error) => return Err(error.into()),
-            };
+            let pointer_data = bootstrap::read_pointer(&self.storage).await?;
             if pointer_data.as_ref() == bootstrap::PENDING {
                 let legacy_path = arco_core::FlowPaths::orchestration_manifest_path();
                 let manifest = if self.storage.head_raw(legacy_path).await?.is_some() {
@@ -3896,7 +3890,7 @@ mod tests {
     #[derive(Debug)]
     struct SnapshotRaceBackend {
         inner: MemoryBackend,
-        manifest_suffix: String,
+        write_suffix: String,
         race_barrier: Barrier,
         race_hits: AtomicUsize,
         order_pointer_writes: bool,
@@ -3905,10 +3899,10 @@ mod tests {
     }
 
     impl SnapshotRaceBackend {
-        fn new(manifest_suffix: impl Into<String>) -> Self {
+        fn new(write_suffix: impl Into<String>) -> Self {
             Self {
                 inner: MemoryBackend::new(),
-                manifest_suffix: manifest_suffix.into(),
+                write_suffix: write_suffix.into(),
                 race_barrier: Barrier::new(2),
                 race_hits: AtomicUsize::new(0),
                 order_pointer_writes: false,
@@ -3918,7 +3912,7 @@ mod tests {
         }
 
         fn should_race(&self, path: &str, precondition: &WritePrecondition) -> bool {
-            path.ends_with(self.manifest_suffix.as_str())
+            path.ends_with(self.write_suffix.as_str())
                 && matches!(precondition, WritePrecondition::DoesNotExist)
         }
     }
@@ -3958,7 +3952,7 @@ mod tests {
                 if self.pointer_writes.fetch_add(1, Ordering::SeqCst) < 2 {
                     // Both candidates now exist. Publish the unskipped ID before its twin can CAS.
                     self.race_barrier.wait().await;
-                    if pointer.manifest_path == self.manifest_suffix {
+                    if pointer.manifest_path == self.write_suffix {
                         let result = self.inner.put(path, data, precondition).await;
                         self.twin_published.notify_one();
                         return result;
@@ -4099,6 +4093,25 @@ mod tests {
         assert_eq!(manifest.l0_count, 1);
         assert_eq!(manifest.l0_deltas.len(), 1);
 
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn provision_reservation_race_names_the_occupied_reservation() -> Result<()> {
+        let backend = Arc::new(SnapshotRaceBackend::new(
+            "state/orchestration/bootstrap-reservation.v1",
+        ));
+        let storage = ScopedStorage::new(backend, "tenant", "workspace")?;
+        let (left, right) = tokio::join!(
+            MicroCompactor::provision_workspace(&storage),
+            MicroCompactor::provision_workspace(&storage)
+        );
+        let ((Ok(()), Err(refusal)) | (Err(refusal), Ok(()))) = (left, right) else {
+            panic!("exactly one provisioner must win");
+        };
+        assert!(matches!(refusal, Error::MissingManifestPointer {
+            reason: crate::error::MissingPointerReason::RetainedKeys { keys, total: 1 }
+        } if keys == vec!["state/orchestration/bootstrap-reservation.v1"]));
         Ok(())
     }
 
@@ -5473,16 +5486,24 @@ mod tests {
                 WritePrecondition::DoesNotExist,
             )
             .await?;
+        let retained = "state/orchestration/l0/delta-1/tasks.parquet";
+        storage
+            .put_raw(
+                retained,
+                Bytes::from_static(b"retained"),
+                WritePrecondition::DoesNotExist,
+            )
+            .await?;
         let err = MicroCompactor::provision_workspace(&storage)
             .await
             .unwrap_err();
         assert_eq!(
             err.to_string(),
             format!(
-                "orchestration manifest pointer is missing; bootstrap refused (observed retained orchestration keys (1 total): [{legacy:?}])"
+                "orchestration manifest pointer is missing; bootstrap refused (observed retained orchestration keys (2 total): [{legacy:?}, {retained:?}])"
             )
         );
-        assert_eq!(storage.list("").await?.len(), 1);
+        assert_eq!(storage.list("").await?.len(), 2);
         assert_eq!(
             storage.get_raw(legacy).await?,
             Bytes::from_static(b"retained")

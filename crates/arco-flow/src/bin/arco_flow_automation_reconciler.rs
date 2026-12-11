@@ -66,21 +66,31 @@ struct ErrorResponse {
 
 #[derive(Debug)]
 struct ApiError {
+    status: StatusCode,
     message: String,
 }
 
 impl From<Error> for ApiError {
     fn from(error: Error) -> Self {
+        let message = error.missing_manifest_pointer_message();
         Self {
-            message: error.to_string(),
+            status: if message.is_some() {
+                StatusCode::CONFLICT
+            } else {
+                StatusCode::SERVICE_UNAVAILABLE
+            },
+            message: message.unwrap_or_else(|| error.to_string()),
         }
     }
 }
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
+        if self.status == StatusCode::CONFLICT {
+            return arco_flow::service::flow_conflict_response(&self.message);
+        }
         (
-            StatusCode::SERVICE_UNAVAILABLE,
+            self.status,
             Json(ErrorResponse {
                 error: self.message,
             }),
@@ -867,17 +877,19 @@ fn start() -> Result<FlowService> {
         orphan_request_grace: orphan_request_grace_from_env(std::env::var(ORPHAN_GRACE_ENV))?,
     };
 
-    let app = Router::new()
-        .route("/health", get(health_handler))
-        .route("/run", post(run_handler))
-        .with_state(state);
-
     Ok(FlowService {
         name: "arco-flow-automation-reconciler",
         port,
-        app,
+        app: router(state),
         metrics: None,
     })
+}
+
+fn router(state: AppState) -> Router {
+    Router::new()
+        .route("/health", get(health_handler))
+        .route("/run", post(run_handler))
+        .with_state(state)
 }
 
 #[cfg(test)]
@@ -897,6 +909,39 @@ mod tests {
         partition_resolver, pin_backfill_manifest,
     };
     use bytes::Bytes;
+
+    #[tokio::test]
+    async fn run_returns_typed_conflict_when_pointer_is_missing() {
+        use axum::body::{Body, to_bytes};
+        use axum::http::Request;
+        use tower::ServiceExt as _;
+
+        let storage =
+            ScopedStorage::new(Arc::new(MemoryBackend::new()), "tenant", "workspace").unwrap();
+        let app = router(AppState {
+            tenant_id: "tenant".into(),
+            workspace_id: "workspace".into(),
+            compactor: MicroCompactor::new(storage.clone()),
+            ledger: LedgerWriter::new(storage),
+            orch_compactor_url: None,
+            max_reaps: 100,
+            backfill_cas_retries: 3,
+            partition_time_string_cutoff: None,
+            orphan_request_grace: RunRequestProcessor::DEFAULT_ORPHAN_REQUEST_GRACE,
+        });
+        let response = app
+            .oneshot(Request::post("/run").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        let bytes = to_bytes(response.into_body(), 4096).await.unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["code"], "CONFLICT");
+        assert_eq!(
+            body["message"],
+            "orchestration manifest pointer is missing; bootstrap refused (observed canonical snapshots: [])"
+        );
+    }
 
     #[test]
     fn orphan_request_grace_defaults_and_rejects_invalid_values() {

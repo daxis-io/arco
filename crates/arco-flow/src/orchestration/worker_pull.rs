@@ -99,6 +99,17 @@ pub enum PullError {
     Authority(#[from] Error),
 }
 
+impl PullError {
+    /// Returns the pointer-loss diagnostic when selected authority is missing.
+    #[must_use]
+    pub fn missing_manifest_pointer_message(&self) -> Option<String> {
+        match self {
+            Self::Authority(error) => error.missing_manifest_pointer_message(),
+            _ => None,
+        }
+    }
+}
+
 impl From<arco_core::Error> for PullError {
     fn from(error: arco_core::Error) -> Self {
         Self::Authority(error.into())

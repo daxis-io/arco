@@ -11,9 +11,7 @@ use arco_core::ScopedStorage;
 
 use crate::error::{Error, Result};
 use crate::metrics::{labels as metric_labels, names as metric_names};
-use crate::paths::{
-    orchestration_base_snapshot_dir, orchestration_l0_dir, orchestration_manifest_pointer_path,
-};
+use crate::paths::{orchestration_base_snapshot_dir, orchestration_l0_dir};
 
 use super::manifest::{OrchestrationManifest, OrchestrationManifestPointer};
 
@@ -115,6 +113,7 @@ impl Default for OrchestrationReconciliationPolicy {
 #[derive(Debug, Clone, Default)]
 struct ProtectedReferences {
     current_manifest_path: Option<String>,
+    pointer_missing: bool,
     manifest_paths: BTreeSet<String>,
     base_dirs: BTreeSet<String>,
     l0_dirs: BTreeSet<String>,
@@ -229,15 +228,19 @@ impl OrchestrationReconciler {
         let protected = self.current_references().await?;
         let report_ready_for_delete = self.report_ready_for_delete(report);
         if scope.allows_generic_cleanup()
-            && report_ready_for_delete
             && protected.current_manifest_path.is_none()
             && !(report.orphan_manifest_snapshots.is_empty()
                 && report.orphan_base_dirs.is_empty()
                 && report.orphan_l0_dirs.is_empty())
         {
-            return Err(Error::storage(
-                "refusing destructive repair without a selected orchestration pointer",
-            ));
+            if protected.pointer_missing {
+                return Err(super::bootstrap::missing_pointer(&self.storage).await);
+            }
+            if report_ready_for_delete {
+                return Err(Error::storage(
+                    "refusing destructive repair without a selected orchestration pointer",
+                ));
+            }
         }
         let mut result = OrchestrationRepairResult::default();
 
@@ -407,7 +410,12 @@ impl OrchestrationReconciler {
     }
 
     async fn current_references(&self) -> Result<ProtectedReferences> {
-        let (current_manifest_path, manifest) = self.read_current_manifest().await?;
+        let Some((current_manifest_path, manifest)) = self.read_current_manifest().await? else {
+            return Ok(ProtectedReferences {
+                pointer_missing: true,
+                ..ProtectedReferences::default()
+            });
+        };
         let mut protected = ProtectedReferences {
             current_manifest_path: current_manifest_path.clone(),
             ..ProtectedReferences::default()
@@ -465,13 +473,14 @@ impl OrchestrationReconciler {
         })
     }
 
-    async fn read_current_manifest(&self) -> Result<(Option<String>, OrchestrationManifest)> {
-        let pointer_path = orchestration_manifest_pointer_path();
-        match self.storage.get_raw(pointer_path).await {
-            Ok(pointer_bytes) if pointer_bytes.as_ref() == super::bootstrap::PENDING => {
-                Ok((None, OrchestrationManifest::new(Ulid::new().to_string())))
-            }
-            Ok(pointer_bytes) => {
+    async fn read_current_manifest(
+        &self,
+    ) -> Result<Option<(Option<String>, OrchestrationManifest)>> {
+        match super::bootstrap::read_pointer_if_present(&self.storage).await? {
+            Some(pointer_bytes) if pointer_bytes.as_ref() == super::bootstrap::PENDING => Ok(Some(
+                (None, OrchestrationManifest::new(Ulid::new().to_string())),
+            )),
+            Some(pointer_bytes) => {
                 let pointer: OrchestrationManifestPointer = serde_json::from_slice(&pointer_bytes)
                     .map_err(|e| Error::Serialization {
                         message: format!("failed to parse manifest pointer: {e}"),
@@ -487,15 +496,12 @@ impl OrchestrationReconciler {
                             })?;
                         manifest.manifest_id.clone_from(&pointer.manifest_id);
                         manifest.epoch = manifest.epoch.max(pointer.epoch);
-                        Ok((Some(pointer.manifest_path), manifest))
+                        Ok(Some((Some(pointer.manifest_path), manifest)))
                     }
                     Err(error) => Err(error.into()),
                 }
             }
-            Err(arco_core::Error::NotFound(_) | arco_core::Error::ResourceNotFound { .. }) => {
-                Ok((None, OrchestrationManifest::new(Ulid::new().to_string())))
-            }
-            Err(error) => Err(error.into()),
+            None => Ok(None),
         }
     }
 
@@ -552,6 +558,7 @@ impl OrchestrationReconciler {
 #[allow(clippy::default_trait_access)]
 mod tests {
     use super::*;
+    use crate::paths::orchestration_manifest_pointer_path;
 
     use std::sync::Arc;
     use std::sync::OnceLock;

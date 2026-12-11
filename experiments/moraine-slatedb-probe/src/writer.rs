@@ -9,6 +9,7 @@
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
+use slatedb::config::Settings;
 use slatedb::object_store::ObjectStore;
 use tokio::sync::Mutex;
 
@@ -47,7 +48,20 @@ impl SlateWriter {
     ///
     /// Returns SlateDB open or fencing errors.
     pub async fn open(path: &str, object_store: Arc<dyn ObjectStore>) -> Result<Self, ProbeError> {
-        let backend = SlateBackend::open(path, object_store).await?;
+        Self::open_with_settings(path, object_store, Settings::default()).await
+    }
+
+    /// Opens a fenced SlateDB writer with explicit settings.
+    ///
+    /// # Errors
+    ///
+    /// Returns SlateDB open or fencing errors.
+    pub async fn open_with_settings(
+        path: &str,
+        object_store: Arc<dyn ObjectStore>,
+        settings: Settings,
+    ) -> Result<Self, ProbeError> {
+        let backend = SlateBackend::open_with_settings(path, object_store, settings).await?;
         Ok(Self {
             backend: Arc::new(Mutex::new(backend)),
         })
@@ -103,52 +117,90 @@ impl SlateWriter {
         table_name: &str,
     ) -> Result<CommitReceipt, ProbeError> {
         let backend = self.backend.lock().await;
-        let snapshot = backend.snapshot().await?;
-        let request_key = request_key(request_id);
-        if let Some(record) = snapshot.get(&request_key).await? {
-            let record: RequestRecord = serde_json::from_slice(&record).map_err(|error| {
-                ProbeError::Invariant(format!("invalid request record: {error}"))
-            })?;
-            if record.table_name != table_name {
-                return Err(ProbeError::Invariant(format!(
-                    "request {request_id} was reused for {} and {table_name}",
-                    record.table_name
-                )));
-            }
-            return Ok(CommitReceipt {
-                revision: record.revision,
-                duplicate: true,
-            });
+        let (receipt, handle) = submit_mutation(&backend, request_id, table_name).await?;
+        if let Some(handle) = handle {
+            handle.await_durable().await?;
         }
-
-        if snapshot.get(&table_key(table_name)).await?.is_some() {
-            return Err(ProbeError::Invariant(format!(
-                "table {table_name} already exists"
-            )));
-        }
-
-        let revision = decode_revision(snapshot.get(HEAD_KEY).await?.as_deref())?;
-        let revision = revision
-            .checked_add(1)
-            .ok_or_else(|| ProbeError::Invariant("synthetic revision overflow".to_string()))?;
-        let record = serde_json::to_vec(&RequestRecord {
-            revision,
-            table_name: table_name.to_string(),
-        })
-        .map_err(|error| ProbeError::Invariant(format!("encode request record: {error}")))?;
-        backend
-            .write_durable(vec![
-                KvOp::Put(request_key, record.into()),
-                KvOp::Put(table_key(table_name), request_id.as_bytes().to_vec().into()),
-                KvOp::Put(HEAD_KEY.to_vec(), encode_revision(revision)),
-            ])
-            .await?;
-        Ok(CommitReceipt {
-            revision,
-            duplicate: false,
-        })
+        Ok(receipt)
     }
 
+    /// Applies one mutation to SlateDB's in-memory WAL and memtable without
+    /// waiting for object-store durability. The handle is `None` when the
+    /// request is an idempotent replay and no new write was submitted.
+    ///
+    /// The caller must await the returned handle before treating the receipt as
+    /// durable.
+    ///
+    /// # Errors
+    ///
+    /// Returns SlateDB errors or a request-reuse invariant failure.
+    pub async fn mutate_submitted(
+        &self,
+        request_id: &str,
+        table_name: &str,
+    ) -> Result<(CommitReceipt, Option<slatedb::WriteHandle>), ProbeError> {
+        let backend = self.backend.lock().await;
+        submit_mutation(&backend, request_id, table_name).await
+    }
+}
+
+async fn submit_mutation(
+    backend: &SlateBackend,
+    request_id: &str,
+    table_name: &str,
+) -> Result<(CommitReceipt, Option<slatedb::WriteHandle>), ProbeError> {
+    let snapshot = backend.snapshot().await?;
+    let request_key = request_key(request_id);
+    if let Some(record) = snapshot.get(&request_key).await? {
+        let record: RequestRecord = serde_json::from_slice(&record)
+            .map_err(|error| ProbeError::Invariant(format!("invalid request record: {error}")))?;
+        if record.table_name != table_name {
+            return Err(ProbeError::Invariant(format!(
+                "request {request_id} was reused for {} and {table_name}",
+                record.table_name
+            )));
+        }
+        return Ok((
+            CommitReceipt {
+                revision: record.revision,
+                duplicate: true,
+            },
+            None,
+        ));
+    }
+
+    if snapshot.get(&table_key(table_name)).await?.is_some() {
+        return Err(ProbeError::Invariant(format!(
+            "table {table_name} already exists"
+        )));
+    }
+
+    let revision = decode_revision(snapshot.get(HEAD_KEY).await?.as_deref())?;
+    let revision = revision
+        .checked_add(1)
+        .ok_or_else(|| ProbeError::Invariant("synthetic revision overflow".to_string()))?;
+    let record = serde_json::to_vec(&RequestRecord {
+        revision,
+        table_name: table_name.to_string(),
+    })
+    .map_err(|error| ProbeError::Invariant(format!("encode request record: {error}")))?;
+    let handle = backend
+        .write_submitted(vec![
+            KvOp::Put(request_key, record.into()),
+            KvOp::Put(table_key(table_name), request_id.as_bytes().to_vec().into()),
+            KvOp::Put(HEAD_KEY.to_vec(), encode_revision(revision)),
+        ])
+        .await?;
+    Ok((
+        CommitReceipt {
+            revision,
+            duplicate: false,
+        },
+        Some(handle),
+    ))
+}
+
+impl SlateWriter {
     /// Closes the writer after its durable writes have completed.
     ///
     /// # Errors
@@ -173,7 +225,30 @@ impl SlateWriter {
         request_id: &str,
         table_name: &str,
     ) -> Result<CommitReceipt, ProbeError> {
-        let writer = Self::open(path, object_store).await?;
+        Self::mutate_cold_with_settings(
+            path,
+            object_store,
+            request_id,
+            table_name,
+            Settings::default(),
+        )
+        .await
+    }
+
+    /// Opens a writer with explicit settings, performs one durable mutation,
+    /// and closes it.
+    ///
+    /// # Errors
+    ///
+    /// Returns open, mutation, or close errors.
+    pub async fn mutate_cold_with_settings(
+        path: &str,
+        object_store: Arc<dyn ObjectStore>,
+        request_id: &str,
+        table_name: &str,
+        settings: Settings,
+    ) -> Result<CommitReceipt, ProbeError> {
+        let writer = Self::open_with_settings(path, object_store, settings).await?;
         let result = writer.mutate(request_id, table_name).await;
         let close_result = writer.close().await;
         match (result, close_result) {

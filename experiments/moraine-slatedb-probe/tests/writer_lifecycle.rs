@@ -17,6 +17,7 @@ use std::time::{Duration, Instant};
 use arco_catalog::StateToken;
 use moraine_slatedb_probe::oracle::CatalogFixture;
 use moraine_slatedb_probe::writer::SlateWriter;
+use slatedb::config::Settings;
 use slatedb::object_store::ObjectStore;
 use slatedb::object_store::memory::InMemory;
 
@@ -31,6 +32,32 @@ fn env_usize(name: &str, default: usize) -> usize {
         .ok()
         .and_then(|value| value.parse().ok())
         .unwrap_or(default)
+}
+
+fn slatedb_settings() -> Settings {
+    Settings {
+        flush_interval: Some(slatedb_flush_interval()),
+        ..Settings::default()
+    }
+}
+
+fn slatedb_flush_interval() -> Duration {
+    let default = Settings::default()
+        .flush_interval
+        .expect("SlateDB Settings::default must define flush_interval");
+    let Some(value) = std::env::var_os("SLATEDB_FLUSH_INTERVAL_MS") else {
+        return default;
+    };
+    let milliseconds = value
+        .to_str()
+        .expect("SLATEDB_FLUSH_INTERVAL_MS must be valid UTF-8")
+        .parse::<u64>()
+        .expect("SLATEDB_FLUSH_INTERVAL_MS must be a positive integer");
+    assert!(
+        milliseconds > 0,
+        "SLATEDB_FLUSH_INTERVAL_MS must be a positive integer"
+    );
+    Duration::from_millis(milliseconds)
 }
 
 #[derive(Default)]
@@ -103,7 +130,7 @@ async fn cold_root(index: usize) -> ColdRoot {
     let initial_token = fixture.token().await.expect("initial token");
     let store = memory_store();
     let path = format!("writer-lifecycle/cold-{index:04}");
-    let writer = SlateWriter::open(&path, Arc::clone(&store))
+    let writer = SlateWriter::open_with_settings(&path, Arc::clone(&store), slatedb_settings())
         .await
         .expect("slatedb genesis open");
     writer.ensure_genesis().await.expect("slatedb genesis");
@@ -121,9 +148,13 @@ async fn warm_root(index: usize) -> WarmRoot {
         .await
         .expect("fixture");
     let initial_token = fixture.token().await.expect("initial token");
-    let writer = SlateWriter::open(&format!("writer-lifecycle/warm-{index:04}"), memory_store())
-        .await
-        .expect("slatedb warm open");
+    let writer = SlateWriter::open_with_settings(
+        &format!("writer-lifecycle/warm-{index:04}"),
+        memory_store(),
+        slatedb_settings(),
+    )
+    .await
+    .expect("slatedb warm open");
     writer.ensure_genesis().await.expect("slatedb warm genesis");
     WarmRoot {
         fixture,
@@ -173,6 +204,30 @@ async fn slatedb_writer_is_idempotent_after_durable_reopen() {
     assert_eq!(after_reopen, duplicate);
     assert!(reopened.mutate("req-2", "orders").await.is_err());
     reopened.close().await.expect("reopened close");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn slatedb_submitted_handle_can_be_awaited_for_durability() {
+    let store = memory_store();
+    let writer = SlateWriter::open("writer-lifecycle/submitted", Arc::clone(&store))
+        .await
+        .expect("open");
+    writer.ensure_genesis().await.expect("genesis");
+    let (receipt, handle) = writer
+        .mutate_submitted("req-1", "orders")
+        .await
+        .expect("submit");
+    assert_eq!(receipt.revision, 1);
+    handle
+        .expect("new write handle")
+        .await_durable()
+        .await
+        .expect("durability");
+    assert_eq!(
+        writer.table_value("orders").await.expect("table"),
+        Some(bytes::Bytes::from_static(b"req-1"))
+    );
+    writer.close().await.expect("close");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -243,9 +298,13 @@ async fn writer_lifecycle_report() {
             let request_id = format!("cold-slate-{index:04}-{round:04}");
             let table_name = format!("cold_slate_{index:04}_{round:04}");
             let started = Instant::now();
-            let writer = SlateWriter::open(&root.path, Arc::clone(&root.store))
-                .await
-                .expect("cold SlateDB open");
+            let writer = SlateWriter::open_with_settings(
+                &root.path,
+                Arc::clone(&root.store),
+                slatedb_settings(),
+            )
+            .await
+            .expect("cold SlateDB open");
             cold_slatedb_open.push(started.elapsed());
             let started = Instant::now();
             let receipt = writer
@@ -281,17 +340,28 @@ async fn writer_lifecycle_report() {
     }
 
     let mut warm_slatedb = Samples::default();
+    let mut warm_slatedb_submission = Samples::default();
+    let mut warm_slatedb_durability = Samples::default();
     for round in 0..mutations {
         for (index, root) in warm.iter().enumerate() {
             let request_id = format!("warm-slate-{index:04}-{round:04}");
             let table_name = format!("warm_slate_{index:04}_{round:04}");
-            let started = Instant::now();
-            let receipt = root
+            let total_started = Instant::now();
+            let submission_started = Instant::now();
+            let (receipt, handle) = root
                 .writer
-                .mutate(&request_id, &table_name)
+                .mutate_submitted(&request_id, &table_name)
                 .await
-                .expect("warm SlateDB mutation");
-            warm_slatedb.push(started.elapsed());
+                .expect("warm SlateDB submission");
+            warm_slatedb_submission.push(submission_started.elapsed());
+            let durability_started = Instant::now();
+            handle
+                .expect("new warm SlateDB write handle")
+                .await_durable()
+                .await
+                .expect("warm SlateDB durability");
+            warm_slatedb_durability.push(durability_started.elapsed());
+            warm_slatedb.push(total_started.elapsed());
             assert_eq!(receipt.revision, round as u64 + 1);
             assert!(!receipt.duplicate);
         }
@@ -311,11 +381,12 @@ async fn writer_lifecycle_report() {
         cold[0].fixture.token().await.expect("cold after retry"),
         before
     );
-    let duplicate = SlateWriter::mutate_cold(
+    let duplicate = SlateWriter::mutate_cold_with_settings(
         &cold[0].path,
         Arc::clone(&cold[0].store),
         "cold-slate-0000-0000",
         "cold_slate_0000_0000",
+        slatedb_settings(),
     )
     .await
     .expect("cold SlateDB retry");
@@ -349,9 +420,13 @@ async fn writer_lifecycle_report() {
         );
     }
     for root in &cold {
-        let writer = SlateWriter::open(&root.path, Arc::clone(&root.store))
-            .await
-            .expect("cold reopen");
+        let writer = SlateWriter::open_with_settings(
+            &root.path,
+            Arc::clone(&root.store),
+            slatedb_settings(),
+        )
+        .await
+        .expect("cold reopen");
         assert_eq!(writer.head().await.expect("cold head"), mutations as u64);
         writer.close().await.expect("cold close");
     }
@@ -370,6 +445,7 @@ async fn writer_lifecycle_report() {
         "backends": {
             "arco": "ControlCatalogAuthority format 9 on arco_core::MemoryBackend; fresh-handle path constructs a new authority per mutation; warm path reuses the authority",
             "slatedb": "slatedb 0.16.0 on object_store::memory::InMemory; cold path opens, fences, durably writes, and closes per mutation; warm path reuses one fenced writer",
+            "slatedb_flush_interval_ms": slatedb_flush_interval().as_millis(),
         },
         "semantic_checks": [
             "durable revision head survives writer close and reopen",
@@ -389,11 +465,15 @@ async fn writer_lifecycle_report() {
         "warm_reused_writer": {
             "arco": warm_arco.summary(),
             "slatedb": warm_slatedb.summary(),
+            "slatedb_request_to_durable_acknowledgement": warm_slatedb.summary(),
+            "slatedb_submission": warm_slatedb_submission.summary(),
+            "slatedb_durability_wait": warm_slatedb_durability.summary(),
         },
         "limitations": [
             "in-memory object store only; no network, S3 request, or provider pricing claim",
             "SlateDB side uses a synthetic revision contract, not Arco StateToken",
             "mutation bodies differ: Arco performs full format-9 registration while SlateDB writes three synthetic keys",
+            "the default SlateDB flush interval is 100 ms; the diagnostic override is reported above and no broader settings or compaction sweep is included",
             "no concurrent independent-process race or crash-at-every-commit fault campaign",
             "idle writer memory and scheduler cost are not measured",
             "one fixed execution order; repeat with interleaved trials before treating latency differences as stable",

@@ -44,17 +44,37 @@ Run a small release lifecycle sample with:
 ```sh
 M=experiments/moraine-slatedb-probe/Cargo.toml
 WRITER_ROOTS=16 WRITER_MUTATIONS=4 \
-  cargo shared test --locked --release --manifest-path "$M" \
+  CARGO_TARGET_DIR=experiments/moraine-slatedb-probe/target-writer-lifecycle-release \
+  cargo test --locked --release --manifest-path "$M" \
   --test writer_lifecycle -- --ignored --nocapture --test-threads=1
 ```
 
+For the local durability diagnosis, rerun the same workload with a shorter
+SlateDB WAL flush interval:
+
+```sh
+M=experiments/moraine-slatedb-probe/Cargo.toml
+SLATEDB_FLUSH_INTERVAL_MS=1 WRITER_ROOTS=16 WRITER_MUTATIONS=4 \
+  CARGO_TARGET_DIR=experiments/moraine-slatedb-probe/target-writer-lifecycle-release \
+  cargo test --locked --release --manifest-path "$M" \
+  --test writer_lifecycle -- --ignored --nocapture --test-threads=1
+```
+
+`SLATEDB_FLUSH_INTERVAL_MS` is a diagnostic control only; unset means
+`Settings::default()` (100 ms in SlateDB 0.16.0).
+
+The existing `warm_reused_writer.slatedb` report field remains the combined
+request-to-durable-acknowledgement measurement. The additional fields split
+submission and durability waiting for diagnosis.
+
 The benchmark reports separate SlateDB open/fence, durable-acknowledgement, and
-close phases for the on-demand profile. Arco's corresponding cold measurement
-is a fresh `ControlCatalogAuthority` handle plus its real mutation; it does not
-pretend that handle construction is a writer open/fence/close equivalent. Both
-warm measurements stop after durable mutation acknowledgement. `WRITER_ROOTS`
-defaults to 16 and `WRITER_MUTATIONS` to 4; the current bounds are 1--64 roots
-and 1--16 mutations per root.
+close phases for the on-demand profile. The reused-writer SlateDB profile also
+splits request submission from the `WriteHandle::await_durable` wait. Arco's
+corresponding cold measurement is a fresh `ControlCatalogAuthority` handle plus
+its real mutation; it does not pretend that handle construction is a writer
+open/fence/close equivalent. Both warm measurements stop after durable mutation
+acknowledgement. `WRITER_ROOTS` defaults to 16 and `WRITER_MUTATIONS` to 4; the
+current bounds are 1--64 roots and 1--16 mutations per root.
 
 This first lifecycle slice uses `object_store::memory::InMemory` and
 `arco_core::MemoryBackend`. It makes no S3 latency, request-count, pricing,
@@ -257,7 +277,8 @@ cargo shared test   --locked --manifest-path $M
 cargo shared clippy --locked --all-targets --manifest-path $M -- -D warnings
 cargo shared fmt    --manifest-path $M -- --check
 # Opt-in benchmark (release profile, prints a JSON report):
-cargo shared test --locked --release --manifest-path $M --test rename_read \
+CARGO_TARGET_DIR=experiments/moraine-slatedb-probe/target-read-probe-release \
+cargo test --locked --release --manifest-path $M --test rename_read \
   -- --ignored --nocapture --test-threads=1
 ```
 

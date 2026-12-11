@@ -129,8 +129,21 @@ impl SlateBackend {
     ///
     /// Returns SlateDB open errors.
     pub async fn open(path: &str, object_store: Arc<dyn ObjectStore>) -> Result<Self, ProbeError> {
+        Self::open_with_settings(path, object_store, Settings::default()).await
+    }
+
+    /// Opens (or creates) the database with explicit SlateDB settings.
+    ///
+    /// # Errors
+    ///
+    /// Returns SlateDB open errors.
+    pub async fn open_with_settings(
+        path: &str,
+        object_store: Arc<dyn ObjectStore>,
+        settings: Settings,
+    ) -> Result<Self, ProbeError> {
         let db = Db::builder(path, object_store)
-            .with_settings(Settings::default())
+            .with_settings(settings)
             .build()
             .await?;
         Ok(Self { db: Arc::new(db) })
@@ -165,6 +178,24 @@ impl SlateBackend {
     ///
     /// Returns SlateDB write or durability errors.
     pub async fn write_durable(&self, ops: Vec<KvOp>) -> Result<(), ProbeError> {
+        let handle = self.write_submitted(ops).await?;
+        handle.await_durable().await?;
+        Ok(())
+    }
+
+    /// Applies a batch to SlateDB's in-memory WAL and memtable without waiting
+    /// for object-store durability.
+    ///
+    /// The caller must await the returned handle before treating the write as
+    /// durable.
+    ///
+    /// # Errors
+    ///
+    /// Returns SlateDB write errors.
+    pub async fn write_submitted(
+        &self,
+        ops: Vec<KvOp>,
+    ) -> Result<slatedb::WriteHandle, ProbeError> {
         let mut batch = WriteBatch::new();
         for op in ops {
             match op {
@@ -172,9 +203,7 @@ impl SlateBackend {
                 KvOp::Delete(key) => batch.delete(key),
             }
         }
-        let handle = self.db.write(batch).await?;
-        handle.await_durable().await?;
-        Ok(())
+        Ok(self.db.write(batch).await?)
     }
 }
 

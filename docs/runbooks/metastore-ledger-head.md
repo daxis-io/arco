@@ -256,6 +256,13 @@ match on the watermark and pending keys in `ledger/metastore-latest/`
 `ledger/metastore-latest/`, neither appends nor settlement can advance the
 watermarks. Exclude `ledger/metastore-latest/protocol-activation.json` from runtime write grants, including broader `ledger/` grants. The offline P3d cutover role owns creation and replacement.
 
+Wherever Unity Catalog or managed Delta is enabled, keep the existing API
+`delete` grant on `ledger/metastore-sequences/` for compatibility while legacy
+writers that need it can still run or restart. P3a retains this grant. Owned
+writers never delete reservations. Withdrawal belongs to P3d, only after
+verifying the drain and preventing all writers that require the grant from
+restarting. See [Ordering for the future P3d cutover](#ordering-for-the-future-p3d-cutover).
+
 Publishing the storage-governance projection, including the republish after
 settlement, creates objects under `snapshots/metastore/` and
 `manifests/metastore_projection/` and advances

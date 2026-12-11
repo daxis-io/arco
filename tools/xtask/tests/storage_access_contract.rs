@@ -876,7 +876,7 @@ fn ledger_families() -> Vec<Family> {
         AntiEntropy, Api, Compactor, FlowAutomationReconciler, FlowCompactor, FlowDispatcher,
         FlowSweeper, FlowTimerIngest,
     };
-    use Op::{Create, List, Overwrite, Read};
+    use Op::{Create, Delete, List, Overwrite, Read};
     // The Unity Catalog governance routes and the native managed-root routes
     // append to the metastore ledger. The native routes are always mounted,
     // but creating a managed root needs ARCO_MANAGED_DELTA_ROOT, so without
@@ -1078,7 +1078,7 @@ fn ledger_families() -> Vec<Family> {
             samples: strings(["ledger/metastore-sequences/00000000000000000001.event_id"]),
             access: vec![
                 always(Api, &[Read, List]),
-                gated(Api, &[Create], METASTORE_WRITERS),
+                gated(Api, &[Create, Delete], METASTORE_WRITERS),
             ],
             create: CREATE_ONLY,
             overwrite: NONE,
@@ -1125,7 +1125,7 @@ fn ledger_families() -> Vec<Family> {
                     "let latest = ledger.latest_watermark().await?;",
                 ),
             ],
-            note: "appends reserve an immutable sequence marker create-only before raising the pending watermark; settlement restores the marker the pending watermark names when an older binary deleted it; without a latest-watermark marker the permission compile lists the markers to find the watermark",
+            note: "appends create an immutable sequence marker before raising the pending watermark. Settlement can restore reservations that older binaries deleted. Before a latest-watermark marker exists, permission compilation lists reservations to find the watermark. P3a retains the gated API delete grant solely for compatibility while legacy writers that require it can still run or restart. P3d withdraws it only after verifying the drain and preventing all such writers from restarting. Owned writers never delete reservations",
         },
         Family {
             id: "metastore-ledger-intents",
@@ -5246,7 +5246,10 @@ fn registry_is_well_formed() {
             problems.push(format!("{id}: anchor the code that builds its keys"));
         }
         for op in Op::ALL.into_iter().filter(|op| op.normative()) {
-            if family.uses(op) && !shows.contains(&Shows::Op(op)) {
+            // Legacy binaries can still need this grant during rollout.
+            // There is no reservation-delete call site in the current ledger.
+            let legacy_reservation_delete = id == "metastore-ledger-sequences" && op == Op::Delete;
+            if family.uses(op) && !shows.contains(&Shows::Op(op)) && !legacy_reservation_delete {
                 problems.push(format!("{id}: anchor the code that performs {}", op.id()));
             }
         }
@@ -5288,6 +5291,32 @@ fn registry_is_well_formed() {
         "registry problems:\n{}",
         problems.join("\n")
     );
+}
+
+#[test]
+fn reservation_delete_stays_gated_for_legacy_api_writers() {
+    let families = registry();
+    let reservations = families
+        .iter()
+        .find(|family| family.id == "metastore-ledger-sequences")
+        .expect("metastore ledger reservation family");
+    assert!(matches!(
+        reservations.access.as_slice(),
+        [
+            Access {
+                component: Component::Api,
+                ops: [Op::Read, Op::List],
+                when: [],
+                except: [],
+            },
+            Access {
+                component: Component::Api,
+                ops: [Op::Create, Op::Delete],
+                when: [Gate::UnityCatalog, Gate::ManagedDelta],
+                except: [],
+            },
+        ]
+    ));
 }
 
 #[test]

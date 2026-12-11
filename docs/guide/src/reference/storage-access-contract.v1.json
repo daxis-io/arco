@@ -477,7 +477,7 @@
       "root": "workspace",
       "prefix": "ledger/metastore-sequences/",
       "key_template": "ledger/metastore-sequences/{sequence:020}.event_id",
-      "description": "appends reserve an immutable sequence marker create-only before raising the pending watermark; settlement restores the marker the pending watermark names when an older binary deleted it; without a latest-watermark marker the permission compile lists the markers to find the watermark",
+      "description": "appends create an immutable sequence marker before raising the pending watermark. Settlement can restore reservations that older binaries deleted. Before a latest-watermark marker exists, permission compilation lists reservations to find the watermark. P3a retains the gated API delete grant solely for compatibility while legacy writers that require it can still run or restart. P3d withdraws it only after verifying the drain and preventing all such writers from restarting. Owned writers never delete reservations",
       "conditions": {
         "create": [
           "if-absent"
@@ -496,7 +496,8 @@
         {
           "component": "api",
           "operations": [
-            "create"
+            "create",
+            "delete"
           ],
           "when": [
             "unity-catalog",

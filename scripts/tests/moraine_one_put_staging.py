@@ -43,6 +43,18 @@ def capture(*args):
     return subprocess.check_output(args, cwd=ROOT, text=True).strip()
 
 
+def build_sources(extra_sources):
+    return [
+        Path(__file__),
+        ROOT / "Cargo.lock",
+        *extra_sources,
+        STORAGE / "examples/moraine/mod.rs",
+        STORAGE / f"examples/{EXAMPLE}.rs",
+        Path(__file__).with_name("moraine_one_put_loopback.py"),
+        Path(__file__).with_name("moraine_one_put_rehearsal.py"),
+    ]
+
+
 def build(evidence, hosted, extra_sources=()):
     head = capture("git", "rev-parse", "HEAD")
     dirty = bool(capture("git", "status", "--porcelain"))
@@ -70,15 +82,6 @@ def build(evidence, hosted, extra_sources=()):
     ]
     actor = evidence / EXAMPLE
     shutil.copy2(built, actor)
-    files = [
-        Path(__file__),
-        ROOT / "Cargo.lock",
-        *extra_sources,
-        STORAGE / "examples/moraine/mod.rs",
-        STORAGE / f"examples/{EXAMPLE}.rs",
-        Path(__file__).with_name("moraine_one_put_loopback.py"),
-        Path(__file__).with_name("moraine_one_put_rehearsal.py"),
-    ]
     save(
         evidence / "build.json",
         {
@@ -87,7 +90,10 @@ def build(evidence, hosted, extra_sources=()):
             "command": args,
             "rustc": capture("rustc", "-Vv"),
             "executable_sha256": digest(actor),
-            "sources": {str(p.relative_to(ROOT)): digest(p) for p in files},
+            "sources": {
+                str(p.relative_to(ROOT)): digest(p)
+                for p in build_sources(extra_sources)
+            },
         },
     )
     return actor

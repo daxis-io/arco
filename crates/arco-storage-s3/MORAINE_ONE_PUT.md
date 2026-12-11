@@ -183,11 +183,19 @@ and versions remain in staging for inspection.
 Each block gives all three arms the same three fresh keyed creates in separate
 equal-length workspaces. One current-thread actor constructs one S3 backend,
 then seeds the stock catalog. The seed exercises the ordinary read client and
-the conditional write client. Each timer surrounds one subsequent create,
-including inline rendering, response handling and synchronous HTTP observation.
+the conditional write client. Each timer surrounds one subsequent create with
+a new catalog authority, including construction, inline rendering where
+applicable, response handling and synchronous HTTP observation. Stock and both
+inline layouts begin their provider work with the same scoped write-format gate.
+The fixture requires one logical HEAD of an absent format marker per create
+and counts any HTTP retries separately. The inline renderer still performs
+its internal marker check in memory. The marker check is matched at the
+provider boundary, while payload and validation/immutable-chain reads differ
+by design. Measured actors do not dispatch LIST requests.
 The pair sample sums its two timers. Process startup, seed and readback are
 outside both timers. Report nearest-rank p50 and p95 over samples per arm.
-The hosted run executes all six orders six times.
+The matched delta is the median of stock pair minus experimental pair within
+each block, in milliseconds. A full hosted run executes all six orders six times.
 
 The experimental arm validates and renders a small authenticated format-9 cut
 in memory, then publishes format 9002. Both successors spill the four
@@ -195,11 +203,15 @@ displaced objects. The canonical successor also writes its four new objects.
 Retention validates the parent at publication and uses the successful HEAD's
 provider modification time. The writer needs no separate retention read or
 write. A fresh read-only actor checks both cuts against the returned catalogs,
-keyed receipts and outbox intents, and checks any final slot's four canonical
-addresses for absence. This exercises two commits at a fixed render time, with
+keyed receipts and outbox intents, and checks the final slot's canonical
+addresses for absence. Replay derives the outstanding PUT count from the
+ACK slot addresses checked against the successor writes and final readback.
+This exercises two commits at a fixed render time, with
 projection delivery disabled.
 
-Use a fresh private evidence directory for each invocation. For hosted runs,
+Run from a clean commit and use a fresh private evidence directory. Offline
+verification checks the retained executable hash and the recorded source
+inventory against the pinned Git commit. For hosted runs,
 supply the operator target and exact session policy for a new empty sibling
 prefix inside the previously qualified staging scope. Raw traces, identities,
 object addresses, session receipts and the retained executable stay private.
@@ -207,8 +219,14 @@ object addresses, session receipts and the retained executable stay private.
 ```sh
 python3 -B scripts/tests/catalog_inline_warm_s3.py --rehearse --blocks 6 --evidence "$local_evidence"
 python3 -B scripts/tests/catalog_inline_warm_s3.py --target "$private_target" --blocks 36 --evidence "$hosted_evidence"
-python3 -B scripts/tests/catalog_inline_warm_s3.py --verify --evidence "$hosted_evidence"
+python3 -B scripts/tests/catalog_inline_warm_s3.py --verify --expect-head "$run_head" --evidence "$hosted_evidence"
 ```
+
+The staging results from `c3a64b2c2775065b483f31a23b15597d63fa2a59` are
+historical. Stock alone paid an S3 marker HEAD and reused an authority built
+outside the timers. Those numbers do not measure the corrected comparison or
+matched production APIs. Verify that evidence using the original runner.
+New hosted measurements are deferred until the stack is integrated.
 
 The older fresh-client study measured a single create against its original
 one-object experiment. A cold versus warm comparison on the same format-9002

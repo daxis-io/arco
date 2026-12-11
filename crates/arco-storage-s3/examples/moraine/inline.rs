@@ -348,7 +348,8 @@ pub async fn verify_pair(store: &ScopedStorage, workspace: &str, arm: &str) -> R
     {
         return Err("unexpected final layout".into());
     }
-    for path in head.inline.keys() {
+    let deferred: Vec<_> = head.inline.keys().cloned().collect();
+    for path in &deferred {
         if store.head_raw(path).await?.is_some() {
             return Err("selected slot already canonical".into());
         }
@@ -371,7 +372,7 @@ pub async fn verify_pair(store: &ScopedStorage, workspace: &str, arm: &str) -> R
     .await?;
     let seed = parent_pointer(&parent, &prior.manifest)?;
     let scope = StateScope::new(TENANT, workspace, "catalog");
-    Ok(json!({"status":"verified","debt":debt,
+    Ok(json!({"status":"verified","deferred":deferred,
         "revisions":[revision(&seed),revision(&parent),revision(&latest)],
         "first":exact(prior.memory, scope.clone()).await?,
         "second":exact(cut.memory, scope).await?}))
@@ -474,9 +475,10 @@ pub async fn operation(
         )
         .await?
     {
-        WriteResult::Success { .. } => {
-            Ok(json!({"status":"returned", "value":value, "revision":revision(&head.pointer)}))
-        }
+        WriteResult::Success { .. } => Ok(
+            json!({"status":"returned", "value":value, "revision":revision(&head.pointer),
+                "deferred":head.inline.keys().collect::<Vec<_>>()}),
+        ),
         WriteResult::PreconditionFailed { .. } => Err("HEAD CAS lost".into()),
     }
 }

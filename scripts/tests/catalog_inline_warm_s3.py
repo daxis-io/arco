@@ -2,13 +2,17 @@
 """Warm-client, matched stock and inline two-create experiment on scoped S3."""
 
 import argparse
+import hashlib
 import json
 import math
 import os
+import re
+import subprocess
 from collections import Counter, defaultdict
 from contextlib import nullcontext
 from itertools import permutations
 from pathlib import Path
+from statistics import median
 
 from catalog_inline_successor import HEAD, MODES, check_exact, request
 from moraine_one_put_rehearsal import rehearsal
@@ -18,6 +22,8 @@ from moraine_one_put_staging import (
     Run,
     Staging,
     build,
+    build_sources,
+    capture,
     digest,
     require,
     save,
@@ -25,10 +31,24 @@ from moraine_one_put_staging import (
 
 ORDERS = tuple(permutations(MODES))
 PHASES = ("seed", "first", "second")
-FAMILIES = ["indexes", "segments", "transactions", "manifests"]
+MARKER = "manifests/format-capability-marker.json"
+FAMILIES = ["indexes", "manifests", "segments", "transactions"]
 EXTRA = [
     Path(__file__).resolve(),
     Path(__file__).with_name("catalog_inline_successor.py"),
+    *(
+        ROOT / name
+        for name in (
+            ".cargo/config.toml",
+            "Cargo.toml",
+            "rust-toolchain.toml",
+            "crates/arco-catalog/src/authz/formats.rs",
+            "crates/arco-catalog/src/catalog_authority.rs",
+            "vendor/object_store-0.11.2/src/client/retry.rs",
+            "vendor/object_store-0.11.2/src/lib.rs",
+        )
+    ),
+    STORAGE / "Cargo.toml",
     *(
         STORAGE / "examples/moraine" / name
         for name in ("keyed.rs", "warm.rs", "inline.rs", "retention.rs")
@@ -38,6 +58,80 @@ EXTRA = [
 
 def load(path):
     return json.loads(path.read_text())
+
+
+def verify_build(evidence, expected_head=None):
+    manifest = load(evidence / "build.json")
+    head = manifest["head"]
+    require(
+        manifest["dirty"] is False
+        and re.fullmatch(r"[0-9a-f]{40}", head)
+        and capture("git", "rev-parse", "--verify", f"{head}^{{commit}}") == head
+        and (expected_head is None or expected_head == head),
+        "expected a clean, pinned build commit",
+    )
+    sources = manifest["sources"]
+    require(
+        sources.keys() == {str(p.relative_to(ROOT)) for p in build_sources(EXTRA)},
+        "incomplete source inventory",
+    )
+    for path, expected in sources.items():
+        blob = subprocess.check_output(
+            ["git", "cat-file", "blob", f"{head}:{path}"], cwd=ROOT
+        )
+        require(
+            hashlib.sha256(blob).hexdigest() == expected,
+            f"source differs at {head}:{path}",
+        )
+    require(
+        digest(evidence / "moraine_one_put_staging") == manifest["executable_sha256"],
+        "retained executable digest differs",
+    )
+    return manifest
+
+
+def marker_heads(events, create):
+    count = sum(row.get("object") == MARKER for row in events)
+    if not create:
+        assert count == 0, "verification must not access the format marker"
+        return 0
+    assert count, "timed create or seed is missing its scoped marker HEAD"
+    # The gate is awaited before any other provider request, so its dispatches
+    # pair directly with these responses, even when later requests overlap.
+    for retry in range(count):
+        before, after = events[retry * 2 : retry * 2 + 2]
+        assert before == {"dispatch": "HEAD", "object": MARKER}
+        assert after["method"] == "HEAD" and after["retry"] == retry
+        if retry + 1 == count:
+            assert after["status"] == 404, "qualification requires an absent marker"
+        else:
+            assert after["status"] != 404
+    return count
+
+
+def families(paths):
+    prefix = "control/v1/domains/catalog/"
+    assert all(p.startswith(prefix) for p in paths)
+    return sorted(p.removeprefix(prefix).split("/")[0] for p in paths)
+
+
+def canonical_debt(arm, immutables, acks, verified, absent):
+    first, second = [ack.get("deferred", []) for ack in acks]
+    assert len(first) == len(set(first)) and len(second) == len(set(second))
+    assert families(first) == ([] if arm == "stock" else FAMILIES)
+    assert families(second) == (FAMILIES if arm == "inline" else [])
+    assert second == verified and set(second) == absent
+    assert not (set(immutables["seed"]) | set(immutables["first"])) & set(first)
+    assert all(set(second).isdisjoint(writes) for writes in immutables.values())
+    assert set(immutables["second"][: len(first)]) == set(first)
+    assert families(immutables["second"][len(first) :]) == (
+        [] if arm == "inline" else FAMILIES
+    )
+    return [len(first), len(second)]
+
+
+def median_pair_delta_ms(stock, experiment):
+    return median(s[2] - e[2] for s, e in zip(stock, experiment, strict=True)) / 1e6
 
 
 def actors(run, blocks):
@@ -57,7 +151,7 @@ def actors(run, blocks):
 
 
 def inspect(evidence, workspace, arm, keys):
-    attempts, dispatch = defaultdict(list), defaultdict(list)
+    events = defaultdict(list)
     outcomes = []
     for label, expected in (("pair", PHASES), ("verify", ("verify",))):
         stem = f"{workspace}-{label}"
@@ -80,10 +174,8 @@ def inspect(evidence, workspace, arm, keys):
         for row in rows[:-1]:
             if "phase" in row:
                 seen.append(row["phase"])
-            elif "dispatch" in row:
-                dispatch[seen[-1]].append(row)
             else:
-                attempts[seen[-1]].append(row)
+                events[seen[-1]].append(row)
         assert tuple(seen) == expected
         outcomes.append(rows[-1]["outcome"])
     pair, verified = outcomes
@@ -114,14 +206,16 @@ def inspect(evidence, workspace, arm, keys):
         )
     check_exact(verified["first"], expected[:2])
     check_exact(verified["second"], expected)
-    assert verified["debt"] == (4 if arm == "inline" else 0)
-
+    attempts, marker_attempts, immutables = {}, {}, {}
     for phase in (*PHASES, "verify"):
-        rows = attempts[phase]
-        assert rows and Counter(r["dispatch"] for r in dispatch[phase]) == Counter(
+        rows = attempts[phase] = [r for r in events[phase] if "method" in r]
+        dispatches = [r for r in events[phase] if "dispatch" in r]
+        assert rows and Counter(r["dispatch"] for r in dispatches) == Counter(
             r["method"] for r in rows
         )
-        written = [r["object"] for r in dispatch[phase] if r["dispatch"] == "PUT"]
+        assert all(r["method"] in {"HEAD", "GET", "PUT"} for r in rows)
+        marker_attempts[phase] = marker_heads(events[phase], phase != "verify")
+        written = [r["object"] for r in dispatches if r["dispatch"] == "PUT"]
         if phase == "verify":
             assert not written
             continue
@@ -129,24 +223,28 @@ def inspect(evidence, workspace, arm, keys):
             r["status"] == 200 and r["retry"] == 0 for r in rows if r["method"] == "PUT"
         )
         assert written[-1] == HEAD and len(written) == len(set(written))
-        groups = {"stock": (1, 1, 1), "inline": (1, 0, 1), "canonical": (1, 0, 2)}[arm][
-            PHASES.index(phase)
-        ]
-        families = [
-            p.removeprefix("control/v1/domains/catalog/").split("/")[0]
-            for p in written[:-1]
-        ]
-        # Stock can prewrite its immutables concurrently.
-        assert sorted(families) == sorted(FAMILIES * groups), (phase, arm, families)
-        if phase == "second" and arm != "stock":
-            assert sorted(families[:4]) == sorted(FAMILIES)
-        assert any(r["method"] in {"GET", "HEAD"} for r in rows)
+        immutables[phase] = written[:-1]
+        if phase != "second":
+            assert families(immutables[phase]) == (
+                FAMILIES if phase == "seed" or arm == "stock" else []
+            )
+    deferred = verified["deferred"]
+    checked_paths = {
+        r["object"]
+        for r in events["verify"]
+        if r.get("dispatch") == "HEAD" and r["object"] != HEAD
+    }
+    debt = canonical_debt(
+        arm, immutables, [ack for _, ack in expected[1:]], deferred, checked_paths
+    )
     elapsed = [m["elapsed_ns"] for m in pair["value"][1:]]
-    return [*elapsed, sum(elapsed)], attempts
+    return [*elapsed, sum(elapsed)], attempts, marker_attempts, debt
 
 
-def summarize(evidence, blocks, mode):
+def summarize(evidence, blocks, mode, expected_head=None):
+    manifest = verify_build(evidence, expected_head)
     counts, retries, latencies = defaultdict(Counter), Counter(), defaultdict(list)
+    marker_counts, debt_by_arm = Counter(), {}
     all_keys = set()
     for i in range(blocks):
         keys = None
@@ -165,7 +263,10 @@ def summarize(evidence, blocks, mode):
                 assert len(set(keys)) == 3 and all_keys.isdisjoint(keys)
                 all_keys.update(keys)
             assert keys == matched
-            times, attempts = inspect(evidence, ws, arm, keys)
+            times, attempts, marker_attempts, debt = inspect(evidence, ws, arm, keys)
+            assert debt_by_arm.setdefault(arm, debt) == debt, (
+                "debt varies within an arm"
+            )
             latencies[arm].append(times)
             for phase, rows in attempts.items():
                 group = f"{arm}/{phase}"
@@ -173,9 +274,8 @@ def summarize(evidence, blocks, mode):
                     f"{r['method']} {r['status'] or 'transport-error'}" for r in rows
                 )
                 retries[group] += sum(r["retry"] > 0 for r in rows)
+                marker_counts[group] += marker_attempts[phase]
     assert len(list(evidence.glob("*.jsonl"))) == 6 * blocks
-    manifest = load(evidence / "build.json")
-    assert digest(evidence / "moraine_one_put_staging") == manifest["executable_sha256"]
     return {
         "mode": mode,
         "blocks": blocks,
@@ -185,10 +285,12 @@ def summarize(evidence, blocks, mode):
         "http": counts,
         "attempts": sum(c.total() for c in counts.values()),
         "retry_attempts": retries,
-        "canonical_puts_outstanding_at_first_second_ack": {
-            "stock": [0, 0],
-            "inline": [4, 4],
-            "canonical": [4, 0],
+        "format_marker_head_attempts": marker_counts,
+        "canonical_puts_outstanding_at_first_second_ack": debt_by_arm,
+        "median_within_block_pair_delta_ms_stock_minus_arm": {
+            arm: median_pair_delta_ms(latencies["stock"], latencies[arm])
+            for arm in MODES
+            if arm != "stock"
         },
         "latency_ms": {
             arm: {
@@ -212,6 +314,7 @@ def main():
         "--verify", action="store_true", help="recompute the saved summary offline"
     )
     parser.add_argument("--evidence", type=Path, required=True)
+    parser.add_argument("--expect-head", help="require this full commit when verifying")
     parser.add_argument("--blocks", type=int, default=36)
     args = parser.parse_args()
     require(__debug__, "qualification requires assertions")
@@ -219,20 +322,34 @@ def main():
     if args.verify:
         saved = load(evidence / "summary.json")
         require(
-            saved == summarize(evidence, saved["blocks"], saved["mode"]),
+            saved
+            == summarize(evidence, saved["blocks"], saved["mode"], args.expect_head),
             "summary differs from actor evidence",
         )
-        print("Reconciled all actors, phases, exact results and quantiles.")
+        print(
+            "Reconciled pinned source, actors, phases, exact results, debt and timings."
+        )
         return
+    require(args.expect_head is None, "--expect-head requires --verify")
     require(
         args.blocks in (6, 12, 18, 24, 30, 36) and (args.rehearse or args.blocks == 36),
         "expected balanced bounded blocks",
     )
     os.umask(0o077)
     require(not evidence.is_relative_to(ROOT), "use private evidence outside checkout")
+    head = capture("git", "rev-parse", "HEAD")
+    require(
+        not capture("git", "status", "--porcelain"), "run requires committed source"
+    )
     evidence.mkdir(mode=0o700)
     try:
         actor = build(evidence, bool(args.target), EXTRA)
+        require(
+            capture("git", "rev-parse", "HEAD") == head
+            and not capture("git", "status", "--porcelain"),
+            "checkout changed during build",
+        )
+        verify_build(evidence, head)
         provider = (
             nullcontext(Staging(args.target, evidence))
             if args.target
@@ -241,7 +358,7 @@ def main():
         with provider as target:
             target.admit()
             actors(Run(target, actor, evidence), args.blocks)
-        summary = summarize(evidence, args.blocks, target.mode)
+        summary = summarize(evidence, args.blocks, target.mode, head)
         save(evidence / "summary.json", summary)
         print(json.dumps(summary, indent=2))
     except Exception as exc:

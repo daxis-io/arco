@@ -52,7 +52,7 @@ fn effective(pointer: &IcebergTablePointer) -> EffectivePointer {
 }
 
 #[tokio::test]
-async fn frozen_corpus_loads_only_recoverable_metadata() {
+async fn frozen_corpus_preserves_legacy_wire_output_and_checks_v3_lineage() {
     let (ctx, storage) = context_and_storage();
     let mut count = 0;
     for entry in std::fs::read_dir(FROZEN).expect("corpus directory") {
@@ -81,9 +81,21 @@ async fn frozen_corpus_loads_only_recoverable_metadata() {
         }
         put(&storage, &ctx, &location, bytes.clone()).await;
 
+        let prior: TableMetadata = serde_json::from_slice(&bytes).expect("pre-F7 REST reader");
+        assert_eq!(serde_json::to_value(prior).unwrap(), raw, "{name}");
+        let upstream_rejects = matches!(
+            name,
+            "register-v3" | "register-schemaless" | "commit-empty-summary" | "commit-upgrade-to-v3"
+        );
+        assert_eq!(
+            serde_json::from_slice::<IcebergMetadata>(&bytes).is_err(),
+            upstream_rejects,
+            "{name}"
+        );
+
         let result = load_metadata(&storage, &ctx, &pointer, &effective(&pointer)).await;
         match name {
-            "register-v3" | "register-schemaless" | "commit-empty-summary" => {
+            "register-v3" => {
                 assert!(
                     matches!(result, Err(IcebergError::Internal { .. })),
                     "{name}"
@@ -92,7 +104,6 @@ async fn frozen_corpus_loads_only_recoverable_metadata() {
             "commit-upgrade-to-v3" => {
                 let normalized = result.expect("verified empty v2-to-v3 upgrade");
                 assert_eq!(normalized.extra.get("next-row-id"), Some(&json!(0)));
-                assert!(serde_json::from_slice::<IcebergMetadata>(&bytes).is_err());
             }
             _ => assert_eq!(
                 serde_json::to_value(result.unwrap_or_else(|err| panic!("{name}: {err}")))
@@ -252,19 +263,100 @@ async fn rejects_malformed_and_out_of_contract_metadata() {
         );
     }
 
-    // Omitting an F7 collection cannot hide a duplicate modeled field.
-    let mut v1 = frozen("register-v1");
-    v1["table-uuid"] = json!(uuid);
-    let duplicate = v1.to_string().replace("\"properties\":{},", "\"refs\":{},");
-    for invalid in [
-        Bytes::from(duplicate),
+    put(
+        &storage,
+        &ctx,
+        location,
         Bytes::from_static(b"{\"format-version\":3,"),
-    ] {
-        put(&storage, &ctx, location, invalid).await;
-        assert!(
-            load_metadata(&storage, &ctx, &pointer, &effective(&pointer))
-                .await
-                .is_err()
-        );
-    }
+    )
+    .await;
+    assert!(
+        load_metadata(&storage, &ctx, &pointer, &effective(&pointer))
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn f7_projection_preserves_duplicate_key_rejection() {
+    let (ctx, storage) = context_and_storage();
+    let location = "warehouse/duplicate/metadata/00001.metadata.json";
+    let mut v1 = frozen("register-v1");
+    v1.as_object_mut().unwrap().remove("properties");
+    let uuid = serde_json::from_value(v1["table-uuid"].clone()).unwrap();
+    let pointer = IcebergTablePointer::new(uuid, location.to_string());
+    let valid = v1.to_string();
+    assert!(serde_json::from_str::<TableMetadata>(&valid).is_err());
+    assert!(serde_json::from_str::<IcebergMetadata>(&valid).is_ok());
+    put(&storage, &ctx, location, Bytes::from(valid.clone())).await;
+    assert!(
+        load_metadata(&storage, &ctx, &pointer, &effective(&pointer))
+            .await
+            .is_ok()
+    );
+
+    // v1 iceberg-rust ignores refs, but the Arco wire reader must detect both keys.
+    assert!(v1.get("refs").is_some());
+    let duplicate = append_fields(valid.as_bytes(), [("refs", "{}")]).unwrap();
+    assert!(serde_json::from_slice::<IcebergMetadata>(&duplicate).is_ok());
+    let err = serde_json::from_slice::<TableMetadata>(&duplicate).unwrap_err();
+    assert!(err.to_string().contains("duplicate field `refs`"));
+    put(&storage, &ctx, location, Bytes::from(duplicate)).await;
+    let err = load_metadata(&storage, &ctx, &pointer, &effective(&pointer))
+        .await
+        .unwrap_err();
+    assert!(err.message().contains("duplicate field `refs`"));
+}
+
+#[tokio::test]
+async fn distinguishes_missing_predecessor_from_storage_failure() {
+    use arco_test_utils::storage::{StorageOp, TracingMemoryBackend};
+
+    let (ctx, _) = context_and_storage();
+    let backend = Arc::new(TracingMemoryBackend::new());
+    let storage = ctx.scoped_storage(backend.clone()).unwrap();
+    let upgrade: TableMetadata = serde_json::from_slice(UPGRADE).unwrap();
+    let location = format!("{}/metadata/1-upgrade.metadata.json", upgrade.location);
+    let [log] = upgrade.metadata_log.as_slice() else {
+        panic!("fixture requires a predecessor");
+    };
+    let mut pointer = IcebergTablePointer::new(*upgrade.table_uuid.as_uuid(), location.clone());
+    pointer.previous_metadata_location = Some(log.metadata_file.clone());
+    pointer.last_sequence_number = upgrade.last_sequence_number;
+    put(&storage, &ctx, &location, Bytes::from_static(UPGRADE)).await;
+    let err = load_metadata(&storage, &ctx, &pointer, &effective(&pointer))
+        .await
+        .unwrap_err();
+    assert!(
+        err.message()
+            .contains("requires a published v2 predecessor")
+    );
+
+    let previous_path =
+        resolve_metadata_path(&log.metadata_file, &ctx.tenant, &ctx.workspace).unwrap();
+    // Match the provider-facing key recorded by scoped storage.
+    let failed_key = backend
+        .operations()
+        .into_iter()
+        .find_map(|op| match op {
+            StorageOp::Get { path } if path.ends_with(&previous_path) => Some(path),
+            _ => None,
+        })
+        .expect("predecessor was read");
+    backend.inject_failure(failed_key);
+    backend.clear_operations();
+    let err = load_metadata(&storage, &ctx, &pointer, &effective(&pointer))
+        .await
+        .unwrap_err();
+    assert!(
+        err.message()
+            .contains("Failed to read the published Iceberg predecessor")
+    );
+    assert!(err.message().contains("Injected failure"));
+    assert!(
+        backend
+            .operations()
+            .iter()
+            .all(|op| !matches!(op, StorageOp::Put { .. } | StorageOp::Delete { .. }))
+    );
 }

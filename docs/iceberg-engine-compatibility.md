@@ -29,29 +29,45 @@ an `idempotency-key-lifetime` of `PT1H` (one hour).
 
 ## Published metadata reads
 
-The REST load route validates published Iceberg metadata with the pinned
-iceberg-rust reader and checks its table UUID against the catalog pointer. It retains the Arco REST
-representation, including v1 refs and fields Arco does not model. For F7
-([#568](https://github.com/daxis-io/arco/pull/568)), absent optional
-`snapshots`, `snapshot-log`, `metadata-log` and `properties` are empty in the
-response. An omitted v1 `last-sequence-number` reads as zero. The same field
-is still required in v2 and v3. Explicit malformed values are not omissions.
+The REST load route checks the metadata UUID against the published pointer
+and the catalog table. Published v1 and v2 metadata that decodes with Arco's
+existing model retains its REST representation, including v1 refs and the
+`-1` empty-snapshot sentinel. For F7 ([#568](https://github.com/daxis-io/arco/pull/568)),
+the route also accepts upstream-readable files that omit empty `snapshots`,
+`snapshot-log`, `metadata-log`, or `properties`. An omitted v1
+`last-sequence-number` reads as zero in that projection. V2 and v3 still
+require a sequence number.
 
-The frozen pre-adoption corpus distinguishes omissions from lost semantics:
+V3 loads use the pinned iceberg-rust decoder and check snapshot row ranges.
+A snapshot with no range needs an identical pre-upgrade snapshot in the
+immediate published v2 predecessor. Both the pointer and the latest
+metadata-log entry must name that predecessor in the same scoped directory.
+For a committed pending transaction the pointer's still-current object is
+the predecessor. The route checks predecessor identity and timestamp and
+requires both numeric range fields for snapshots that carry lineage. A
+legacy upgrade with no counter also needs the exact historical upgrade-only
+transition from the v2 metadata, with empty F7 fields compared after
+projection. The response then uses the spec's initial counter of zero.
+[Iceberg row lineage for upgraded tables](https://iceberg.apache.org/spec/#row-lineage-for-upgraded-tables)
 
-| Frozen input | REST load |
-| --- | --- |
-| `commit-upgrade-to-v3` | Returns `next-row-id: 0` in memory only if the effective published pointer and its same-directory predecessor prove the first commit was an upgrade from an empty v2 table. The predecessor must match the table and metadata log, and the only differences can be the version, sequence, timestamp, and new metadata log entry. If a committed transaction is still pending on the pointer, its base metadata is the predecessor. Iceberg initializes the counter to zero on a v3 upgrade. An empty v3 snapshot list alone is not evidence. |
-| `register-v3` | Rejected. The registration lost its counter, snapshot row range and field defaults. The reader cannot reconstruct them. |
-| `register-schemaless` | Rejected. No schema matches the current schema ID. |
-| `commit-empty-summary` | Rejected. Snapshot 5 has no recorded operation. |
-| `create-unpartitioned` | Accepted unchanged. Its empty spec and sort-order lists use the upstream defaults for validation. |
+| Frozen input | Pre-F7 REST load | Strict upstream parse of original bytes | Current REST load |
+| --- | --- | --- | --- |
+| `commit-upgrade-to-v3` | Served with the counter absent | Refused, missing `next-row-id` | Serves with `next-row-id: 0` when the published v2 predecessor proves the upgrade |
+| `register-v3` | Served with the counter and row range absent | Refused, missing `next-row-id` | Refused. Registration lost the counter, row range and field defaults |
+| `register-schemaless` (v2) | Served with no schemas | Refused, current schema ID has no match | Serves the recorded empty schema list |
+| `commit-empty-summary` (v2) | Served with an empty snapshot summary | Refused, snapshot 5 has no operation | Serves the recorded empty summary |
+| `create-unpartitioned` (v2) | Served with empty spec and sort-order lists | Accepted | Serves the original payload |
+| Other 16 frozen inputs (v1/v2) | Served | Accepted | Serve the original payload |
 
-A rejection is a load error, not a rewrite or a fallback to an earlier
-pointer. This read slice changes neither persisted bytes nor write admission.
-Register, commit, reconciliation and GC retain their existing decoding.
-Passing this check does not qualify a future writer switch or rollback of
-those paths to upstream-written files.
+Absent predecessor evidence fails the load when it is needed to prove a
+v3 range or counter. A transient predecessor read failure propagates as a
+storage error on the load. This proof uses one published predecessor, so a
+v3 file whose only v2 evidence is farther back in the history, or carried
+only in an import's metadata log, cannot establish lineage here.
+
+The schemaless and empty-operation v2 shapes remain incompatible with a
+writer that requires the strict upstream model. That writer migration and
+rollback qualification are separate from the REST compatibility checks.
 
 ## Compatibility Matrix
 

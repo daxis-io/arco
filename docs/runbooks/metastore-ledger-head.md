@@ -48,11 +48,15 @@ arco-api metastore-ledger-repair TENANT WORKSPACE OPERATOR --metastore METASTORE
 
 The first form targets the workspace root. The second targets the named
 metastore root and uses the workspace for execution context. The operator
-identity is recorded in the audit trail. The command needs read access to the
-activation record, format marker, watermarks, reservations, intents and events,
-list on reservations, create on reservations and events, conditional write
-on watermarks, and read/create on the scope's decision-audit attempts and
-outcomes. It acknowledges the class A attempt before any repair write.
+label is self-declared and recorded in the audit trail. The scoped storage
+credentials authorize the operation. The command needs read access to the
+activation record, format marker, watermarks, reservations, intents and
+events, list on reservations, create on intents, reservations and events,
+conditional write on watermarks, and read/create on the scope's decision-audit
+attempts and outcomes. It acknowledges the class A attempt before any repair
+write. An unconfirmed outcome write is reported on stderr. If the outcome did
+not land, the audit result remains unknown and the ledger decision stays
+durable.
 
 The JSON report contains the head before and after repair, actions, and an
 outcome. Exit zero means the head was resolved. For `blocked`, inspect the
@@ -62,16 +66,21 @@ Republish the projection after advancing the watermark as described below.
 
 Before the format marker, a filler reasserts an existing production record
 and its name indexes without changing either. After the marker, the filler
-uses the dedicated no-op with a scope-bound format permit.
+uses the dedicated no-op with a scope-bound format permit. Repair claims the
+same create-only intent key that an owned append uses. The winner fixes the
+exact bytes settlement can publish at the reserved event key.
 
-### Required handoff for P3d cutover
+## Ordering for the future P3d cutover
 
-Before activation, stop admission and drain every process that can write the
-scope, including outstanding storage requests, offline repair, and API
-readers that settle on `latest_watermark` (native Delta authorization,
-Unity Catalog permissions, and storage-governance projection checks).
-Include P3a processes already serving in legacy mode. Keep admission closed
-through activation. The record cannot fence an old binary or an issued PUT.
+Before activation, stop admission and verify that every process that can
+write the scope has drained, including outstanding storage requests, offline
+repair, and API readers that settle on `latest_watermark` (native Delta
+authorization, Unity Catalog permissions, and storage-governance projection
+checks). Include P3a processes already serving in legacy mode and legacy
+append failure paths. Prevent all writers that need reservation-delete
+permission from restarting. Withdraw that permission only after verifying
+the drain and preventing restart. Keep admission closed through activation.
+The activation record cannot fence an old binary or an issued PUT.
 
 Activation requires quiescence. An unresolved head can survive it, including
 the orphan described by §5.5. The normal format-marker step later requires a
@@ -84,10 +93,11 @@ and pending writes before retirement. Intent keys are per sequence and
 survive deployment generations. A new activation cannot discard an old
 intent at the next slot. After retirement, restore scoped reservation-delete
 access **only to the old writer role** if its release uses delete-on-error,
-before restarting it. Re-upgrade requires another full drain, removal of that
-legacy delete grant, and a fresh activation for the new deployment. Real
-release-0 rollback qualification remains pending. After the format marker
-the supported direction is forward.
+before restarting it. On re-upgrade, verify another full drain and prevent
+restart before withdrawing the legacy delete grant. Then activate the new
+deployment with a fresh attestation. D12 still requires the owner's decision
+on release 0. The format marker remains the forward-only boundary unless the
+owner selects a qualifying rollback floor.
 
 ## Legacy settlement
 
@@ -218,11 +228,11 @@ governed table-location checks keep denying with
 | `integrity_error` | A ledger marker does not parse, or the latest watermark conflicts with the settled ledger | Escalate. Do not edit the markers. |
 | `in_flight`, sustained past the bound | The bound has not elapsed by the API host's clock | Check host clock synchronization. |
 
-`MetastoreLedger::inspect_head` reports every reserved slot above the latest
-watermark and how settlement treats it, and `MetastoreLedger::repair_head`
-settles them. A ledger built with `MetastoreLedger::with_abandon_after` can
-fence an append inside the default bounds. No operator endpoint exposes these
-yet.
+`MetastoreLedger::inspect_head` reports reserved slots above the latest
+watermark and how settlement treats them. `MetastoreLedger::repair_head`
+performs ordinary settlement. Shorter abandonment bounds can fence a legacy
+append sooner. With slot ownership active, ordinary settlement can adopt an
+intent and only audited offline repair can create a filler.
 
 ## Do not edit ledger objects by hand
 
@@ -234,11 +244,11 @@ sequence. Neither reads nor appends can detect that afterwards.
 
 ## Storage access
 
-A read of the ledger head can write while settling: it creates abort events
-in `ledger/metastore/`, restores reservations in
-`ledger/metastore-sequences/`, and advances both watermarks in
-`ledger/metastore-latest/` by compare-and-swap. These are the operations
-appends already use. Wherever Unity Catalog or managed Delta is enabled, the
+A read of the ledger head can write while settling. Legacy reads can create
+abort events and active reads can publish exact intent bytes in
+`ledger/metastore/`. Both can restore reservations in
+`ledger/metastore-sequences/` and advance watermarks in
+`ledger/metastore-latest/` by compare-and-swap. Wherever Unity Catalog or managed Delta is enabled, the
 API needs create on `ledger/metastore/` and `ledger/metastore-sequences/`,
 create on `ledger/metastore-intents/`, and create and overwrite by version
 match on the watermark and pending keys in `ledger/metastore-latest/`
@@ -262,10 +272,9 @@ heads have settled.
 
 ## Rollout and rollback
 
-The `append_aborted` ledger event kind is new. A binary older than the change
-that introduced it cannot replay a ledger that contains one, and fails closed
-for that workspace. Recover by rolling forward, not back. During a rolling
-deployment, older replicas deny for affected workspaces until they are
-replaced. The delete-on-error path of older replicas can leave a pending
+Legacy settlement can write `append_aborted` even without the format marker.
+A binary older than support for that event fails closed on replay. Roll
+forward for affected workspaces. During a rolling deployment, older replicas
+deny for those workspaces until they are replaced. The delete-on-error path of older replicas can leave a pending
 watermark without its reservation; newer replicas restore the reservation and
 settle the slot.

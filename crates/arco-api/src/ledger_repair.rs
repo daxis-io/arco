@@ -15,7 +15,7 @@ pub async fn run(args: impl Iterator<Item = String>) -> Result<ExitCode> {
     if args.as_slice() == ["--help"] {
         writeln!(
             io::stdout().lock(),
-            "{USAGE}\n\nOffline repair requires an active protocol record. P3a cannot activate or retire a scope (P3d cutover), or recover a pre-marker orphan (P3b bootstrap)."
+            "{USAGE}\n\nOffline repair requires an active protocol record. P3a cannot activate or retire a scope (P3d cutover), or recover a pre-marker orphan (P3b bootstrap). OPERATOR is a self-declared audit label. Storage credentials authorize repair."
         )?;
         return Ok(ExitCode::SUCCESS);
     }
@@ -155,6 +155,12 @@ mod tests {
                 .and_then(serde_json::Value::as_str),
             Some("committed")
         );
+        backend.inject_failure("tenant=acme/workspace=ws/decision-audit/v1/outcomes/");
+        let retry = ledger.repair_slots("operator").await?;
+        assert_eq!(retry.outcome, MetastoreLedgerSlotRepairOutcome::Resolved);
+        assert!(retry.actions.is_empty());
+        assert_eq!(storage.list("decision-audit/v1/attempts/").await?.len(), 2);
+        assert_eq!(storage.list("decision-audit/v1/outcomes/").await?.len(), 1);
         Ok(())
     }
 }

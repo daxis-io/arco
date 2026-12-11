@@ -30,6 +30,7 @@ use arco_catalog::metastore::ledger::{
 };
 use arco_catalog::metastore::replay::MetastoreState;
 use arco_catalog::metastore::slot_intent::{MetastoreSlotIntentV1, metastore_slot_intent_path};
+use arco_core::audit::{DecisionAuditOutcome, DecisionAuditRecord, DurableAuditSink};
 use arco_core::storage::{
     MemoryBackend, ObjectMeta, StorageBackend, WritePrecondition, WriteResult,
 };
@@ -1049,60 +1050,204 @@ async fn post_marker_filler_repair_writes_the_dedicated_no_op() {
     assert_one_event_per_slot(&fixture).await;
 }
 
-/// Repair racing a reserved writer: whichever create lands first decides
-/// the slot, and the other party finds it.
+/// Stage a valid owned append that has planned but has not yet claimed its
+/// intent. Install the test's stranded legacy reservation at that boundary.
+async fn compete_for_stranded_slot(
+    fixture: &Fixture,
+    event: &MetastoreEvent,
+) -> (Paused, tokio::task::JoinHandle<Result<(), CatalogError>>) {
+    let mut append_paused = fixture
+        .backend
+        .pause_put(&metastore_slot_intent_path(event.sequence));
+    let ledger = fixture.ledger.clone();
+    let candidate = event.clone();
+    let append = tokio::spawn(async move { ledger.append_owned(&candidate).await });
+    tokio::time::timeout(Duration::from_secs(10), append_paused.arrived())
+        .await
+        .expect("append reaches the intent key");
+    fixture
+        .storage
+        .put_raw(
+            &reservation_key(event.sequence),
+            event.event_id.clone().into(),
+            WritePrecondition::DoesNotExist,
+        )
+        .await
+        .expect("fixture reservation");
+    (append_paused, append)
+}
+
 #[tokio::test]
-async fn repair_racing_a_reserved_writer_has_one_winner() {
-    for writer_first in [true, false] {
-        let fixture = fixture();
+async fn owned_append_and_audited_repair_share_the_slot_decision() {
+    let fixture = fixture();
+    let first = principal("evt-1", 1, "alice");
+    fixture.ledger.append_event(&first).await.expect("first");
+    activate(&fixture.storage).await;
+    let (append_paused, append) =
+        compete_for_stranded_slot(&fixture, &principal("evt-late", 2, "bob")).await;
+    let intent_path = metastore_slot_intent_path(2);
+    let mut repair_paused = fixture.backend.pause_put(&event_key("evt-late"));
+    let ledger = fixture.ledger.clone();
+    let repair = tokio::spawn(async move { ledger.repair_slots("operator").await });
+    tokio::time::timeout(Duration::from_secs(10), repair_paused.arrived())
+        .await
+        .expect("repair reaches the event key");
+    let fence = read(&fixture.storage, &intent_path).await;
+    let attempts = fixture
+        .storage
+        .list("decision-audit/v1/attempts/")
+        .await
+        .expect("audit attempt");
+    assert_eq!(attempts.len(), 1);
+    assert_eq!(
+        read(&fixture.storage, LATEST)
+            .await
+            .map(
+                |bytes| serde_json::from_slice::<MetastoreLedgerWatermark>(&bytes)
+                    .expect("watermark")
+            ),
+        Some(watermark("evt-1", 1))
+    );
+
+    append_paused.release();
+    let append_result = append.await.expect("append task");
+    assert_eq!(
         fixture
             .ledger
-            .append_event(&principal("evt-1", 1, "alice"))
+            .recover_slots()
             .await
-            .expect("first");
-        let late = principal("evt-late", 2, "mallory");
-        let mut paused = fixture.backend.pause_put(&event_key("evt-late"));
-        let writer = {
-            let ledger = fixture.ledger.clone();
-            let late = late.clone();
-            tokio::spawn(async move { ledger.append_event(&late).await })
-        };
-        paused.arrived().await;
-        activate(&fixture.storage).await;
-        if writer_first {
-            // The writer's event lands while the repair is filling.
-            let mut repair_paused = fixture.backend.pause_put(&event_key("evt-late"));
-            let repair = {
-                let ledger = fixture.ledger.clone();
-                tokio::spawn(async move { ledger.repair_slots("operator").await })
-            };
-            repair_paused.arrived().await;
-            paused.release();
-            writer.await.expect("join").expect("the writer wins");
-            repair_paused.release();
-            let repair = repair.await.expect("join").expect("repair");
-            assert_eq!(repair.outcome, MetastoreLedgerSlotRepairOutcome::Resolved);
-            assert!(
-                !repair
-                    .actions
-                    .iter()
-                    .any(|action| action.action == MetastoreLedgerRepairKind::Filled)
-            );
-            let state = assert_one_event_per_slot(&fixture).await;
-            assert!(state.principals.contains_key("mallory"));
-        } else {
-            let repair = fixture
-                .ledger
-                .repair_slots("operator")
-                .await
-                .expect("repair");
-            assert_eq!(repair.outcome, MetastoreLedgerSlotRepairOutcome::Resolved);
-            paused.release();
-            writer.await.expect("join").expect_err("the repair wins");
-            let state = assert_one_event_per_slot(&fixture).await;
-            assert!(!state.principals.contains_key("mallory"));
-        }
-    }
+            .expect("settle the durable choice"),
+        Some(watermark("evt-late", 2))
+    );
+    repair_paused.release();
+    let repair = repair.await.expect("repair task").expect("repair");
+    assert!(
+        append_result.is_err(),
+        "append must lose to the acknowledged repair intent"
+    );
+    assert_eq!(repair.outcome, MetastoreLedgerSlotRepairOutcome::Resolved);
+    let intent = MetastoreSlotIntentV1::decode(
+        &fence.expect("durable repair intent"),
+        fixture.storage.scope(),
+        2,
+    )
+    .expect("valid intent");
+    assert_eq!(intent.event_id, "evt-late");
+    let filler = intent.event().expect("filler");
+    assert_eq!(filler.mutation, first.mutation);
+    assert_eq!(
+        read(&fixture.storage, &event_key("evt-late")).await,
+        Some(Bytes::from(intent.event_json))
+    );
+    assert_eq!(fixture.backend.creates_of(&event_key("evt-late")), 1);
+
+    let state = assert_one_event_per_slot(&fixture).await;
+    assert!(state.principals.contains_key("alice"));
+    assert!(!state.principals.contains_key("bob"));
+    assert_eq!(
+        fixture.ledger.latest_watermark().await.expect("head"),
+        Some(watermark("evt-late", 2))
+    );
+    let next = principal("evt-next", 3, "carol");
+    fixture
+        .ledger
+        .append_owned(&next)
+        .await
+        .expect("next event");
+    assert_eq!(
+        fixture.ledger.latest_watermark().await.expect("head"),
+        Some(watermark("evt-next", 3))
+    );
+
+    let [path] = attempts.as_slice() else {
+        panic!("expected one attempt")
+    };
+    let bytes = fixture
+        .storage
+        .get_raw(path.as_str())
+        .await
+        .expect("attempt");
+    let [attempt]: [DecisionAuditRecord; 1] = serde_json::from_slice(&bytes).expect("attempt JSON");
+    let audit = DurableAuditSink::new(fixture.storage.backend().clone());
+    assert_eq!(
+        audit
+            .attempt_outcome(&attempt)
+            .await
+            .expect("linked outcome"),
+        Some(DecisionAuditOutcome::Committed)
+    );
+}
+
+#[tokio::test]
+async fn repair_rolls_forward_the_winning_owned_intent() {
+    let fixture = fixture();
+    fixture
+        .ledger
+        .append_event(&principal("evt-1", 1, "alice"))
+        .await
+        .expect("first");
+    activate(&fixture.storage).await;
+    let event = principal("evt-late", 2, "bob");
+    let (append_paused, append) = compete_for_stranded_slot(&fixture, &event).await;
+    let mut repair_paused = fixture.backend.pause_put(&metastore_slot_intent_path(2));
+    let ledger = fixture.ledger.clone();
+    let repair = tokio::spawn(async move { ledger.repair_slots("operator").await });
+    tokio::time::timeout(Duration::from_secs(10), repair_paused.arrived())
+        .await
+        .expect("repair claims the shared intent key");
+    append_paused.release();
+    append.await.expect("append task").expect("writer wins");
+    repair_paused.release();
+    let repair = repair.await.expect("repair task").expect("repair");
+    assert_eq!(repair.outcome, MetastoreLedgerSlotRepairOutcome::Resolved);
+    assert!(
+        repair
+            .actions
+            .iter()
+            .all(|action| action.action != MetastoreLedgerRepairKind::Filled)
+    );
+    assert_eq!(
+        read(&fixture.storage, &event_key("evt-late")).await,
+        Some(event_bytes(&event))
+    );
+    assert_eq!(fixture.backend.creates_of(&event_key("evt-late")), 1);
+    let state = assert_one_event_per_slot(&fixture).await;
+    assert!(state.principals.contains_key("bob"));
+}
+
+#[tokio::test]
+async fn repair_refuses_filler_from_an_inconsistent_prefix() {
+    let fixture = fixture_with_unresolved_slot().await;
+    // Model historical data whose predecessor is stored under the right key
+    // but belongs to a different tenant.
+    let mut predecessor = principal("evt-1", 1, "alice");
+    predecessor.scope.as_mut().expect("scope").tenant_id = "other".into();
+    fixture
+        .storage
+        .put_raw(
+            &event_key("evt-1"),
+            event_bytes(&predecessor),
+            WritePrecondition::None,
+        )
+        .await
+        .expect("fixture predecessor");
+    let before = read(&fixture.storage, LATEST).await;
+    fixture
+        .ledger
+        .repair_slots("operator")
+        .await
+        .expect_err("foreign predecessor");
+    assert!(
+        read(&fixture.storage, &metastore_slot_intent_path(2))
+            .await
+            .is_none()
+    );
+    assert!(
+        read(&fixture.storage, &event_key("evt-legacy"))
+            .await
+            .is_none()
+    );
+    assert_eq!(read(&fixture.storage, LATEST).await, before);
 }
 
 /// The empty-ledger orphan: the first slot is reserved but has no intent

@@ -4,12 +4,11 @@
 //! A slot whose reservation has neither a matching intent nor an event stops
 //! every in-band path with
 //! [`LEDGER_RESERVATION_UNRESOLVED`](super::slots::LEDGER_RESERVATION_UNRESOLVED).
-//! Only the offline repair command resolves it, and only in a scope whose
-//! protocol is active: it raises the pending watermark over the slot, then
-//! writes a **filler event** create-if-absent at the reserved event's key,
-//! under the reserved event ID. A paused writer that resumes afterwards
-//! fails its exact-bytes check and can never publish; if its event lands
-//! first, the repair finds it and rolls it forward instead.
+//! Only offline repair in an active scope can claim a filler for the slot.
+//! After the audit attempt, repair competes for the
+//! same create-only intent key as an owned append. The winning intent fixes
+//! the bytes that either actor or settlement may publish create-if-absent
+//! under the existing reservation's event ID.
 //!
 //! **Filler encoding.**
 //!
@@ -41,6 +40,7 @@ use crate::authz::formats::{FormatAccess, load_format_gate, new_format_permit};
 use crate::error::{CatalogError, Result};
 use crate::metastore::events::{MetastoreEvent, MetastoreMutation};
 use crate::metastore::replay::{MetastoreState, replay_events};
+use crate::metastore::slot_intent::MetastoreSlotIntentV1;
 
 use super::head::{
     MetastoreLedgerBlockReason, MetastoreLedgerHead, MetastoreLedgerRepairAction,
@@ -106,7 +106,8 @@ impl MetastoreLedger {
     /// each unresolved slot with a filler, until slot `head + 1` is free or
     /// a slot cannot be repaired.
     ///
-    /// The offline `metastore-ledger-repair` command supplies the operator identity.
+    /// The offline `metastore-ledger-repair` command supplies a self-declared
+    /// operator label. Scoped storage credentials authorize the operation.
     /// A durable class A attempt in this scope must succeed before any repair
     /// write. A filler prevents a paused writer from publishing different bytes.
     ///
@@ -233,22 +234,37 @@ impl MetastoreLedger {
             return Ok(Fill::Changed);
         };
         let gate = load_format_gate(&self.storage, FormatAccess::Write).await?;
-        let filler = if let Some(permit) = new_format_permit(&gate, self.storage.scope()) {
-            // After the marker: the dedicated no-op, a new-format write.
+        let intent = if let Some(permit) = new_format_permit(&gate, self.storage.scope()) {
             permit.require_covers(self.storage.scope())?;
-            Bytes::from(
-                serde_json::to_vec_pretty(&self.abort_event(&owner, sequence)).map_err(|err| {
-                    CatalogError::Serialization {
-                        message: format!("failed to serialize metastore filler: {err}"),
-                    }
-                })?,
-            )
+            let filler = self.abort_event(&owner, sequence);
+            let json = serde_json::to_string_pretty(&filler).map_err(|err| {
+                CatalogError::Serialization {
+                    message: format!("failed to serialize metastore filler: {err}"),
+                }
+            })?;
+            Some(MetastoreSlotIntentV1::new(
+                self.storage.scope(),
+                &filler,
+                json,
+            )?)
         } else {
-            match self.compatible_filler(&owner, sequence).await? {
-                Some(filler) => filler,
-                None => return Ok(Fill::Orphaned(owner)),
-            }
+            self.compatible_filler(&owner, sequence).await?
         };
+        let path = event_path(&owner);
+        if self.read_own_event_key(&path).await?.is_some() {
+            return Ok(Fill::Changed);
+        }
+        let Some(intent) = intent else {
+            return if matches!(self.read_intent(sequence).await?, Ok(None)) {
+                Ok(Fill::Orphaned(owner))
+            } else {
+                Ok(Fill::Changed)
+            };
+        };
+        // A competing owned writer must claim these same bytes or lose.
+        if !self.write_intent(&intent).await? {
+            return Ok(Fill::Changed);
+        }
         self.update_watermark_marker_allowing_stale_pending_replacement(
             METASTORE_LEDGER_PENDING_WATERMARK,
             MetastoreLedgerWatermark {
@@ -257,7 +273,10 @@ impl MetastoreLedger {
             },
         )
         .await?;
-        match self.put_exact(&event_path(&owner), &filler).await? {
+        match self
+            .put_exact(&path, &Bytes::from(intent.event_json))
+            .await?
+        {
             ExactPut::Created => {
                 self.record_action(
                     Trigger::Operator,
@@ -268,8 +287,7 @@ impl MetastoreLedger {
                 );
                 Ok(Fill::Filled)
             }
-            // The reserved writer's event landed first; recovery rolls it
-            // forward.
+            // Re-read the occupant against the intent before settling it.
             ExactPut::Occupied(_) => Ok(Fill::Changed),
         }
     }
@@ -277,7 +295,11 @@ impl MetastoreLedger {
     /// The pre-marker filler for slot `sequence` reserved by `owner`, or
     /// `None` when no earlier event re-asserts a record that replayed state
     /// still holds exactly.
-    async fn compatible_filler(&self, owner: &str, sequence: u64) -> Result<Option<Bytes>> {
+    async fn compatible_filler(
+        &self,
+        owner: &str,
+        sequence: u64,
+    ) -> Result<Option<MetastoreSlotIntentV1>> {
         let mut predecessors = Vec::new();
         // An omitted LIST entry could hide a later revoke or rename.
         for slot in 1..sequence {
@@ -287,9 +309,20 @@ impl MetastoreLedger {
                     serde_json::from_slice(&raw).map_err(|err| CatalogError::Serialization {
                         message: format!("invalid predecessor at slot {slot}: {err}"),
                     })?;
-                if event.sequence != slot || event.event_id != id {
+                if event.sequence != slot
+                    || event.event_id != id
+                    || self.validate_event_scope(&event).is_err()
+                {
                     return Err(CatalogError::InvariantViolation {
                         message: format!("mismatched predecessor at slot {slot}"),
+                    });
+                }
+                if !matches!(
+                    self.read_intent(slot).await?,
+                    Ok(found) if found.as_ref().is_none_or(|intent| intent.event_json.as_bytes() == raw.as_ref())
+                ) {
+                    return Err(CatalogError::InvariantViolation {
+                        message: format!("predecessor at slot {slot} does not match its intent"),
                     });
                 }
                 predecessors.push((event, raw));
@@ -326,7 +359,7 @@ impl MetastoreLedger {
         bytes: &Bytes,
         owner: &str,
         sequence: u64,
-    ) -> Result<Option<Bytes>> {
+    ) -> Result<Option<MetastoreSlotIntentV1>> {
         let Ok(mut value) = serde_json::from_slice::<serde_json::Value>(bytes) else {
             return Ok(None);
         };
@@ -336,10 +369,10 @@ impl MetastoreLedger {
         object.insert("event_id".into(), owner.into());
         object.insert("sequence".into(), sequence.into());
         let filler_bytes =
-            serde_json::to_vec_pretty(&value).map_err(|err| CatalogError::Serialization {
+            serde_json::to_string_pretty(&value).map_err(|err| CatalogError::Serialization {
                 message: format!("failed to serialize metastore filler: {err}"),
             })?;
-        let Ok(filler) = serde_json::from_slice::<MetastoreEvent>(&filler_bytes) else {
+        let Ok(filler) = serde_json::from_str::<MetastoreEvent>(&filler_bytes) else {
             return Ok(None);
         };
         if filler.event_id != owner
@@ -352,7 +385,10 @@ impl MetastoreLedger {
         }
         let mut replayed = state.clone();
         replayed.apply_event(&filler);
-        Ok(replay_neutral(state, &replayed).then(|| Bytes::from(filler_bytes)))
+        if !replay_neutral(state, &replayed) {
+            return Ok(None);
+        }
+        MetastoreSlotIntentV1::new(self.storage.scope(), &filler, filler_bytes).map(Some)
     }
 }
 

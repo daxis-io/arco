@@ -1,23 +1,12 @@
 //! Native metastore ledger persistence.
 //!
-//! An append reserves its sequence with a create-if-absent marker, raises the
-//! pending watermark, writes its event create-if-absent at the event key and
-//! then advances the latest watermark. Each step is one conditional write, so
-//! a storage error or a dropped request can stop an append between any two of
-//! them.
-//!
-//! The event key decides each reserved slot. The writer's event and the
-//! [`AppendAborted`](super::events::MetastoreMutation::AppendAborted) no-op
-//! that settlement writes race for the same create-if-absent key, so exactly
-//! one object ever occupies a slot, whatever the timing. Once the pending
-//! watermark may cover a slot, nothing is deleted or rewound: settlement
-//! observes the event, or fences an append whose event stayed absent past its
-//! bound, and then moves the latest watermark forward over the settled
-//! prefix. The bounds decide only when an absent event is presumed abandoned;
-//! safety does not depend on them.
-//!
-//! No path deletes a reservation. An append checks its event key before it
-//! reserves, so it never reserves a slot whose event could not land.
+//! A legacy append reserves its sequence, raises the pending watermark,
+//! publishes its event create-if-absent, then advances the latest watermark.
+//! If it stops early, legacy settlement can occupy that reserved event key
+//! with an [`AppendAborted`](super::events::MetastoreMutation::AppendAborted)
+//! no-op. The writer and fence compete on the same create-if-absent key.
+//! Settlement never deletes a reservation or rewinds a watermark once
+//! pending may cover the slot.
 //!
 //! In a scope whose protocol-activation record is active ([`protocol`]),
 //! every governance write follows the slot-ownership protocol of ADR-045
@@ -156,10 +145,10 @@ impl MetastoreLedger {
     /// `after`, overriding both [`PENDING_APPEND_ABANDON_AFTER`] and
     /// [`RESERVED_APPEND_ABANDON_AFTER`].
     ///
-    /// A zero bound presumes every absent event abandoned at once, whatever
-    /// the clocks say. Settlement stays safe at any bound, because a fenced
-    /// writer's own create-if-absent event write then fails, but a bound
-    /// shorter than a live append fails that append.
+    /// A zero bound removes the idle wait. Legacy settlement may fence an
+    /// absent event even while its writer is in flight. Active settlement
+    /// can adopt exact intent bytes after the wait, and leaves a reservation
+    /// without an intent or event for offline repair.
     #[must_use]
     pub fn with_abandon_after(mut self, after: Duration) -> Self {
         self.abandon = AbandonBounds {
@@ -176,11 +165,10 @@ impl MetastoreLedger {
     ///
     /// In a scope whose protocol-activation record is active, the append
     /// follows the slot-ownership protocol ([`Self::append_owned`]).
-    /// Otherwise it follows today's protocol: a failed append does not leave
-    /// the ledger head unsettled. When a storage error hides the outcome of
-    /// its own writes, the append decides its slot: it commits if its event
-    /// landed, and otherwise fences the slot with a no-op that consumes the
-    /// sequence. Retry a failed append with a new event at the next sequence.
+    /// A legacy append tries to settle its slot when a storage error hides
+    /// the outcome. It commits if its exact event landed, or tries to fence
+    /// the slot with a no-op. If fencing succeeds, a retry appends a new
+    /// event at the next sequence.
     ///
     /// # Errors
     ///

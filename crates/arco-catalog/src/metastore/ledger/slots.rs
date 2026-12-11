@@ -30,14 +30,15 @@
 //! | an intent, no reservation | reserve for the intent's event ID, then append the intent's exact bytes |
 //! | a reservation and its intent, no event | append the intent's exact bytes |
 //! | a reservation and its event | advance the latest watermark |
-//! | a reservation with neither | in-band: stop with [`LEDGER_RESERVATION_UNRESOLVED`]; offline: a filler ([`MetastoreLedger::repair_slots`]) |
+//! | a reservation with neither | in-band: stop with [`LEDGER_RESERVATION_UNRESOLVED`]; offline: claim a filler intent and publish those bytes ([`MetastoreLedger::repair_slots`]) |
 //! | a pending watermark, no reservation | a stale marker: the slot is free, and the next append replaces the marker |
 //!
 //! An in-flight owner that reaches its slot after an adoption finds its own
 //! reservation and its own bytes at its event key, and proceeds: both
 //! parties write identical bytes. Readers of the ledger head take the same
 //! steps for the slots the pending watermark covers, but adopt only once a
-//! slot has been idle past its abandonment bound, and never write a filler.
+//! slot has been idle past its abandonment bound. Only offline repair
+//! can choose and claim a filler. Readers can complete its durable intent.
 
 use arco_core::Error;
 use arco_core::storage::{WritePrecondition, WriteResult};
@@ -328,7 +329,11 @@ impl MetastoreLedger {
                 message: format!("metastore event bytes are not UTF-8: {err}"),
             })?;
         let intent = MetastoreSlotIntentV1::new(self.storage.scope(), event, event_json)?;
-        self.write_intent(&intent).await?;
+        if !self.write_intent(&intent).await? {
+            return Err(OwnedFailure::Collision {
+                sequence: event.sequence,
+            });
+        }
         self.reserve_owned_slot(event).await?;
         retry_watermark(|| self.update_pending_watermark(event)).await?;
         self.publish_owned_event(event, &path, &candidate).await?;
@@ -336,13 +341,10 @@ impl MetastoreLedger {
         Ok(())
     }
 
-    /// Writes the slot's intent. An intent already there for the same event
-    /// is this writer's own, from an earlier attempt; any other is a
-    /// collision.
-    async fn write_intent(
-        &self,
-        intent: &MetastoreSlotIntentV1,
-    ) -> std::result::Result<(), OwnedFailure> {
+    /// Claims the exact bytes at the slot's create-only intent key. Appends
+    /// and offline repair share this key. Returns `false` for an occupant
+    /// that does not attest to the same event and bytes.
+    pub(super) async fn write_intent(&self, intent: &MetastoreSlotIntentV1) -> Result<bool> {
         let path = metastore_slot_intent_path(intent.sequence);
         let bytes = Bytes::from(serde_json::to_vec_pretty(intent).map_err(|err| {
             CatalogError::Serialization {
@@ -350,24 +352,15 @@ impl MetastoreLedger {
             }
         })?);
         match self.put_exact(&path, &bytes).await? {
-            ExactPut::Created => Ok(()),
-            ExactPut::Occupied(existing) => {
-                match MetastoreSlotIntentV1::decode(
-                    &existing,
-                    self.storage.scope(),
-                    intent.sequence,
-                ) {
-                    Ok(stored)
-                        if stored.event_id == intent.event_id
-                            && stored.event_json == intent.event_json =>
-                    {
-                        Ok(())
-                    }
-                    _ => Err(OwnedFailure::Collision {
-                        sequence: intent.sequence,
-                    }),
-                }
-            }
+            ExactPut::Created => Ok(true),
+            ExactPut::Occupied(existing) => Ok(MetastoreSlotIntentV1::decode(
+                &existing,
+                self.storage.scope(),
+                intent.sequence,
+            )
+            .is_ok_and(|stored| {
+                stored.event_id == intent.event_id && stored.event_json == intent.event_json
+            })),
         }
     }
 
@@ -606,7 +599,6 @@ impl MetastoreLedger {
             return Ok(SlotStep::Gap);
         };
 
-        let intent = intent.filter(|intent| intent.event_id == owner);
         let state = self
             .owned_slot_state(&owner, sequence, intent.as_ref())
             .await?;
@@ -680,12 +672,14 @@ impl MetastoreLedger {
             Err(_) => State::Mismatch,
             Ok(found) => {
                 let Some(owner) = owner else { return Ok(None) };
-                let matching = found.as_ref().filter(|item| item.event_id == owner);
-                match self.owned_slot_state(owner, sequence, matching).await? {
+                match self
+                    .owned_slot_state(owner, sequence, found.as_ref())
+                    .await?
+                {
                     SlotEvent::Mismatch => State::Mismatch,
                     SlotEvent::Committed => State::Committed,
                     SlotEvent::Aborted => State::Aborted,
-                    SlotEvent::Absent => match (reserved.is_some(), matching.is_some()) {
+                    SlotEvent::Absent => match (reserved.is_some(), found.is_some()) {
                         (true, true) => State::Adoptable,
                         (true, false) => State::Unresolved,
                         (false, true) => State::IntentOnly,
@@ -708,12 +702,27 @@ impl MetastoreLedger {
         sequence: u64,
         intent: Option<&MetastoreSlotIntentV1>,
     ) -> Result<SlotEvent> {
+        if intent.is_some_and(|found| found.event_id != owner) {
+            return Ok(SlotEvent::Mismatch);
+        }
         let bytes = match self.storage.get_raw(&event_path(owner)).await {
             Ok(bytes) => bytes,
             Err(Error::NotFound(_)) => return Ok(SlotEvent::Absent),
             Err(error) => return Err(error.into()),
         };
-        if intent.is_some_and(|found| found.event_json.as_bytes() != bytes.as_ref()) {
+        // The event may have landed after the first intent read. Observe its
+        // claim before treating the event as a legacy commit without an intent.
+        let recent = if intent.is_none() {
+            match self.read_intent(sequence).await? {
+                Ok(found) => found,
+                Err(_) => return Ok(SlotEvent::Mismatch),
+            }
+        } else {
+            None
+        };
+        if intent.or(recent.as_ref()).is_some_and(|found| {
+            found.event_id != owner || found.event_json.as_bytes() != bytes.as_ref()
+        }) {
             return Ok(SlotEvent::Mismatch);
         }
         let Ok(event) = serde_json::from_slice::<MetastoreEvent>(&bytes) else {

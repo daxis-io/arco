@@ -14,6 +14,7 @@ fn repair_help_and_unavailable_admin_commands_identify_their_phase() -> std::io:
         "requires an active protocol record",
         "P3d cutover",
         "P3b bootstrap",
+        "self-declared audit label",
     ] {
         assert!(help.contains(expected), "{help}");
     }

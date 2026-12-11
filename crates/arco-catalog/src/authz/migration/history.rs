@@ -221,10 +221,8 @@ async fn legacy(storage: &ScopedStorage, timing: Option<(i64, i64)>) -> Result<H
                 history.terminal = true;
                 history.genesis = history.rows_unavailable_at.is_none();
             } else {
-                history.chronology_boundary = Some(ChronologyBoundary::at(
-                    "retained_legacy_genesis_invalid",
-                    &child_revision,
-                ));
+                history.chronology_boundary =
+                    Some(history.invalid_genesis_boundary(&child_revision));
             }
             break;
         }
@@ -526,6 +524,21 @@ impl Revision {
 }
 
 impl History {
+    fn invalid_genesis_boundary(&self, genesis: &Revision) -> ChronologyBoundary {
+        ChronologyBoundary {
+            reason: "retained_legacy_genesis_invalid",
+            // Its checked bytes may witness a predecessor timestamp, but a
+            // malformed zero-state declaration cannot anchor row history.
+            last_authenticated_manifest: self
+                .chronology_suffix
+                .iter()
+                .rev()
+                .chain(self.revisions.iter().rev().map(|(revision, _)| revision))
+                .find(|revision| revision.id != genesis.id)
+                .cloned(),
+        }
+    }
+
     fn chronology_reason(&self) -> Option<&'static str> {
         self.chronology_boundary
             .as_ref()
@@ -602,7 +615,7 @@ impl History {
             within = Some(resolution);
         }
         if !self.genesis || regressed {
-            if self.rows_unavailable_at.is_some() {
+            if self.window_needs_unavailable_rows(upper) {
                 Err(Failure::Incomplete(ROWS_UNAVAILABLE))
             } else {
                 Err(incomplete)
@@ -612,6 +625,23 @@ impl History {
         } else {
             Err(Failure::NameNotFound)
         }
+    }
+
+    fn window_needs_unavailable_rows(&self, upper: i64) -> bool {
+        // With no base in the loaded rows, comparison next needs the first
+        // revision at or before the upper bound, either inside the window
+        // or as its base. A metadata-only predecessor of an already loaded
+        // base never reaches this search.
+        self.rows_unavailable_at.is_some()
+            && self
+                .chronology_boundary
+                .as_ref()
+                .and_then(|boundary| boundary.last_authenticated_manifest.as_ref())
+                .is_none_or(|last| last.at_ms <= upper)
+            && self
+                .chronology_suffix
+                .iter()
+                .any(|revision| revision.at_ms <= upper)
     }
 
     pub(super) fn digest(&self) -> Result<Option<String>> {

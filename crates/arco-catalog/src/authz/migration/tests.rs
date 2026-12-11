@@ -1747,7 +1747,7 @@ async fn legacy_regression_stops_only_proofs_that_need_the_bad_edge() {
 async fn legacy_reports_missing_rows_and_the_older_chronology_failure() {
     for (regression, expected_reason, last) in [
         (true, "catalog_chronology_regressed", 2),
-        (false, "retained_legacy_genesis_invalid", 0),
+        (false, "retained_legacy_genesis_invalid", 1),
     ] {
         let mut fixture = Fixture::default();
         let first = fixture
@@ -1807,7 +1807,9 @@ async fn legacy_reports_missing_rows_and_the_older_chronology_failure() {
             ("recent", REUSE + 4_000),
             ("needs_chronology", REUSE + 2_000),
             ("needs_rows", RENAME + 4_000),
-            ("older", OLD - 5_000),
+            // The upper bound reaches the malformed genesis stamp, but
+            // remains older than the last valid child in either case.
+            ("older", OLD - 1_002),
         ] {
             fixture
                 .grant(
@@ -1820,13 +1822,12 @@ async fn legacy_reports_missing_rows_and_the_older_chronology_failure() {
 
         let report = fixture.report(options()).await;
         assert!(finding(&report, expected_reason, Some("needs_chronology")));
-        for id in ["needs_rows", "older"] {
-            assert!(finding(
-                &report,
-                "retained_catalog_rows_unavailable",
-                Some(id)
-            ));
-        }
+        assert!(finding(&report, expected_reason, Some("older")));
+        assert!(finding(
+            &report,
+            "retained_catalog_rows_unavailable",
+            Some("needs_rows")
+        ));
         let [recent] = report.plan.history_derived_mappings.as_slice() else {
             panic!("only the row with independent landing and complete snapshot evidence can map");
         };
@@ -2023,7 +2024,7 @@ async fn control_reports_unavailable_rows_before_ancestry_budget_exhaustion() {
     let unreadable: Value = serde_json::from_slice(
         &fixture
             .writer()
-            .get_raw(&path.manifest_object(&manifest_ids[127]))
+            .get_raw(&path.manifest_object(&manifest_ids[128]))
             .await
             .unwrap(),
     )
@@ -2036,7 +2037,8 @@ async fn control_reports_unavailable_rows_before_ancestry_budget_exhaustion() {
     fixture.principal("p", PrincipalKind::User, true).await;
     for (id, stamp) in [
         ("old", OLD + 3_000),
-        ("needs_rows", OLD + 257_500),
+        ("needs_rows", OLD + 259_500),
+        ("older_base", OLD + 253_000),
         ("recent", OLD + 263_000),
     ] {
         fixture
@@ -2050,12 +2052,12 @@ async fn control_reports_unavailable_rows_before_ancestry_budget_exhaustion() {
             ..options()
         })
         .await;
-    for id in ["needs_rows", "old"] {
-        assert!(finding(
-            &report,
-            "retained_catalog_rows_unavailable",
-            Some(id)
-        ));
+    assert!(finding(&report, "chronology_budget_exhausted", Some("old")));
+    for id in ["needs_rows", "older_base"] {
+        assert!(
+            finding(&report, "retained_catalog_rows_unavailable", Some(id)),
+            "{id}"
+        );
     }
     let [recent] = report.plan.history_derived_mappings.as_slice() else {
         panic!("only the proof above the missing snapshot may map");
@@ -2085,7 +2087,7 @@ async fn control_reports_unavailable_rows_before_ancestry_budget_exhaustion() {
     );
     assert_eq!(
         pre["catalog_history_rows_unavailable_at"]["id"],
-        manifest_ids[127]
+        manifest_ids[128]
     );
 }
 

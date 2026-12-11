@@ -231,16 +231,21 @@ The walk reads at most 128 manifests, with a 64 MiB metadata budget for
 `catalog_history_chronology_boundary` gives the chronology reason and the
 last authenticated manifest at that stop, when known. This can be a budget,
 a missing predecessor, a rejected timestamp edge, a restore, or an invalid
-legacy genesis declaration. `catalog_history_rows_unavailable_at` identifies
+legacy genesis declaration. For an invalid legacy genesis the witness names
+its last valid child. `catalog_history_rows_unavailable_at` identifies
 the first authenticated revision whose snapshot rows could not be loaded.
 The summary `catalog_history_boundary` prefers the chronology reason if both
 are present.
 
-A row that lacks snapshot data for its admission window reports
-`retained_catalog_rows_unavailable`. If its snapshot data is available but
-the window cannot be closed, it reports the chronology reason. Control/v1
-timestamp regression takes precedence for every time-based mapping. An older
-gap can leave a recent mapping provable. Exact approvals and direct dispositions use their own pre-state.
+A window wholly before the chronology boundary reports that chronology
+reason even if a newer snapshot could not load. For a window the walk
+reaches, `retained_catalog_rows_unavailable` identifies snapshot data needed
+for the comparison or its base. A predecessor used only to authenticate a
+timestamp edge requires no snapshot rows. If the required rows are available
+and chronology cannot close the window, the row reports the chronology
+reason. Control/v1 timestamp regression takes precedence for every
+time-based mapping. An older gap can leave a recent mapping provable.
+Exact approvals and direct dispositions use their own pre-state.
 Missing or unverifiable metastore events suppress mapping proposals and the
 comparison.
 No schema or parent is invented. Opaque names indistinguishable from stable

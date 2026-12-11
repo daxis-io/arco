@@ -194,6 +194,9 @@ impl From<arco_core::Error> for CatalogError {
                 }
             }
             arco_core::Error::Serialization { message } => Self::Serialization { message },
+            arco_core::Error::UnsupportedOperation { operation } => Self::UnsupportedOperation {
+                message: operation.to_owned(),
+            },
             arco_core::Error::ResourceNotFound { resource_type, id } => Self::NotFound {
                 entity: resource_type.to_string(),
                 name: id,

@@ -66,11 +66,14 @@ def build_sources(extra_sources):
             ROOT / path
             for path in (
                 "crates/arco-core/src/storage.rs",
+                "crates/arco-core/src/error.rs",
                 "crates/arco-core/src/scoped_storage.rs",
                 "crates/arco-core/src/root_storage.rs",
                 "crates/arco-core/src/authority_storage.rs",
                 "crates/arco-storage-object-store/src/lib.rs",
                 "crates/arco-storage-s3/src/lib.rs",
+                "crates/arco-catalog/src/error.rs",
+                "crates/arco-catalog/src/state_store/control_mvp.rs",
             )
         ),
         *extra_sources,

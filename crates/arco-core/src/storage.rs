@@ -169,9 +169,9 @@ pub trait StorageBackend: Send + Sync + std::any::Any {
         max_bytes: usize,
     ) -> Result<(Bytes, ObjectMeta)> {
         let _ = (path, max_bytes);
-        Err(Error::storage(
-            "bounded reads with response metadata are unsupported by this backend",
-        ))
+        Err(Error::UnsupportedOperation {
+            operation: "get_bounded_with_meta",
+        })
     }
 
     /// Reads a byte range from an object.
@@ -592,7 +592,12 @@ mod tests {
         backend
             .put("head", Bytes::from_static(b"old"), WritePrecondition::None)
             .await?;
-        assert!(backend.get_bounded_with_meta("head", 3).await.is_err());
+        assert!(matches!(
+            backend.get_bounded_with_meta("head", 3).await,
+            Err(Error::UnsupportedOperation {
+                operation: "get_bounded_with_meta"
+            })
+        ));
         assert_eq!(backend.range_calls.load(Ordering::Relaxed), 0);
         Ok(())
     }

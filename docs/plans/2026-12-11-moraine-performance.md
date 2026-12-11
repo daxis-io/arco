@@ -56,8 +56,17 @@ after the GET.
 The inline qualification writer uses this operation to pin its current HEAD.
 This removes two HEAD requests from each pin without changing its final CAS,
 rendered-artifact validation, displaced canonical writes or retained cuts.
-The stock control authority and the original two-receipt one-object experiment
-retain their existing paths. Historical reports and traces are unchanged.
+The original two-receipt one-object experiment retains its existing path.
+Historical reports and traces are unchanged.
+
+The shared control-store pointer loader also uses the native bounded read on
+capable adapters. It validates the same format, scope, size and opaque version
+before opening a manifest or publishing anything. Only the typed unsupported
+operation selects the existing HEAD/range-GET/HEAD fallback; read failures and
+invalid responses fail closed. Bounded recovery retains its original reads,
+pre-I/O byte reservations and retry accounting. The final publication still
+requires the observed CAS version. This changes neither the authority format
+nor which scopes use the control authority.
 
 The staging build manifest now includes the shared adapter and core storage
 sources as well as the qualification actors. Builds default to a dedicated

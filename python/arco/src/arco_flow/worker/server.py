@@ -175,7 +175,7 @@ RECENT_DISPATCH_LIMIT = 1024
 # with an empty set and would re-execute the asset on redelivery. Only the
 # control plane knows the attempt already reported a terminal result, and it
 # says so on `task_started`.
-TERMINAL_ATTEMPT_CONFLICT_STATUS = 409
+LEASE_LOSS_REASONS = frozenset({"lease_expired", "attempt_superseded", "not_running"})
 TERMINAL_ATTEMPT_ERROR_CODES = frozenset(
     {
         "task_already_terminal",
@@ -338,23 +338,30 @@ def _error_code(error: ApiError) -> str | None:
 
 def _is_lease_lost(error: ApiError) -> bool:
     """Whether an authenticated callback has been fenced by the control plane."""
-    if error.status_code == HTTPStatus.GONE:
-        return True
-    if error.status_code == HTTPStatus.NOT_FOUND and _error_code(error) == "task_not_found":
-        return True
-    if error.status_code != TERMINAL_ATTEMPT_CONFLICT_STATUS:
+    code = _error_code(error)
+    if error.status_code == HTTPStatus.NOT_FOUND:
+        return code == "task_not_found"
+    if error.status_code not in (HTTPStatus.CONFLICT, HTTPStatus.GONE):
         return False
-    body = error.body or {}
-    return (
-        isinstance(body.get("reason"), str)
-        or _error_code(error) in TERMINAL_ATTEMPT_ERROR_CODES
-        or any(code in str(error) for code in TERMINAL_ATTEMPT_ERROR_CODES)
-    )
+    reason = (error.body or {}).get("reason")
+    if reason is not None:
+        return isinstance(reason, str) and reason in LEASE_LOSS_REASONS
+    return error.status_code == HTTPStatus.GONE and code in {
+        "task_expired",
+        "attempt_not_found",
+        "attempt_not_active",
+    }
 
 
 def _is_terminal_attempt_conflict(error: ApiError) -> bool:
     """Whether task_started says the dispatched attempt must not execute."""
-    return _is_lease_lost(error)
+    if _is_lease_lost(error):
+        return True
+    if error.status_code != HTTPStatus.CONFLICT:
+        return False
+    if error.body is None:
+        return str(error).removeprefix("409: ") in TERMINAL_ATTEMPT_ERROR_CODES
+    return error.body.get("reason") is None and _error_code(error) in TERMINAL_ATTEMPT_ERROR_CODES
 
 
 def _get_field(payload: dict[str, Any], snake: str, camel: str) -> Any:

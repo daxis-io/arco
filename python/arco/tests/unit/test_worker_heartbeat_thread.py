@@ -286,6 +286,12 @@ def test_lease_loss_uses_structured_callback_error() -> None:
     assert _is_lease_lost(ApiError(410, "gone", {"error": "task_expired"}))
     assert _is_lease_lost(ApiError(404, "gone", {"error": "task_not_found"}))
     assert not _is_lease_lost(ApiError(401, "unauthorized", {"error": "invalid_token"}))
+    assert not _is_lease_lost(ApiError(410, "gone"))
+    assert not _is_lease_lost(ApiError(409, "conflict", {"reason": "unrelated"}))
+    assert not _is_lease_lost(ApiError(409, "conflict", {"reason": ["lease_expired"]}))
+    assert not _is_lease_lost(ApiError(409, "conflict", {"error": "attempt_mismatch"}))
+    assert not _is_lease_lost(ApiError(409, "contains task_already_terminal in the message"))
+    assert _is_lease_lost(ApiError(409, "conflict", {"reason": "not_running"}))
 
 
 def test_completion_retries_the_same_payload_after_uncertain_delivery(monkeypatch: Any) -> None:
@@ -322,14 +328,23 @@ def test_completion_retries_the_same_payload_after_uncertain_delivery(monkeypatc
     assert worker._client.calls[0] == worker._client.calls[1] == worker._client.calls[2]
 
 
-def test_completion_does_not_retry_lease_loss() -> None:
+@pytest.mark.parametrize(
+    "body",
+    [
+        {"reason": "lease_expired"},
+        {"error": "task_already_terminal"},
+        {"error": "attempt_already_completed"},
+        {"error": "invalid_argument", "reason": "unrelated"},
+    ],
+)
+def test_completion_does_not_retry_definitive_refusals(body: dict[str, str]) -> None:
     class Client:
         def __init__(self) -> None:
             self.calls = 0
 
         def task_completed(self, **_kwargs: Any) -> None:
             self.calls += 1
-            raise ApiError(409, "fenced", {"reason": "lease_expired"})
+            raise ApiError(409, "completion refused", body)
 
     class Lease:
         lost = False
@@ -338,15 +353,23 @@ def test_completion_does_not_retry_lease_loss() -> None:
     worker.worker_id = "worker-1"
     worker._client = Client()
     envelope = WorkerDispatchEnvelope.from_dict(_sample_envelope_dict())
-    assert not worker._complete_task(
-        payload=envelope,
-        task_token=str(envelope.task_token),
-        outcome="SUCCEEDED",
-        completed_at="2026-01-01T00:00:00Z",
-        output=None,
-        error=None,
-        heartbeat=Lease(),
-    )
+    def complete() -> bool:
+        return worker._complete_task(
+            payload=envelope,
+            task_token=str(envelope.task_token),
+            outcome="SUCCEEDED",
+            completed_at="2026-01-01T00:00:00Z",
+            output=None,
+            error=None,
+            heartbeat=Lease(),
+        )
+
+    if body.get("reason") == "lease_expired":
+        assert not complete()
+    else:
+        with pytest.raises(ApiError) as refused:
+            complete()
+        assert refused.value.body == body
     assert worker._client.calls == 1
 
 

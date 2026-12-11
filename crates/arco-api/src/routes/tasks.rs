@@ -286,7 +286,7 @@ impl TaskStateLookup for ParquetTaskStateLookup {
         reload: bool,
     ) -> Result<CallbackReceipt, String> {
         let Some(storage) = self.storage.as_ref() else {
-            return Ok(CallbackReceipt::Untracked);
+            return Err("callback projection storage is unavailable".into());
         };
         let current;
         let selected = if reload {
@@ -1924,6 +1924,23 @@ mod tests {
             storage: None,
             manifest: None,
         }
+    }
+
+    #[tokio::test]
+    async fn callback_receipt_requires_authoritative_projection_storage() {
+        let lookup = lookup_with_rows(vec![]);
+        let event = OrchestrationEvent::new(
+            "tenant",
+            "workspace",
+            OrchestrationEventData::TaskStarted {
+                run_id: "run".into(),
+                task_key: "task".into(),
+                attempt: 1,
+                attempt_id: "attempt".into(),
+                worker_id: "worker".into(),
+            },
+        );
+        assert!(lookup.callback_receipt("task", &event, true).await.is_err());
     }
 
     #[test]

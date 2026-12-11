@@ -366,13 +366,19 @@ Workers MUST categorize errors to enable correct retry behavior:
 
 The started, heartbeat and completed routes authenticate the task, run, attempt
 number and attempt ID submitted by the caller. Invalid credentials receive 401.
-An authenticated worker can distinguish the following outcomes.
+Heartbeat preserves the 409 body conflict when the signed token matches the
+current attempt and the body disagrees. That response includes the identity
+already in the token and omits the lease-loss reason. A token for an earlier
+attempt cannot authenticate a callback submitted for a different attempt.
+
+An authenticated worker can distinguish the following outcomes. A dash means
+the error omits `reason`.
 
 | Attempt in selected state | Started or completed | Heartbeat | `reason` |
 | --- | --- | --- | --- |
 | Closed by an applied expiry | 409 | 410 | `lease_expired` |
 | Superseded by another attempt | 409 | 409 | `attempt_superseded` |
-| Finished, including retry wait | 409 | 410 | `not_running` |
+| Finished, including retry wait | 409 | 410 | Started/completed — · heartbeat `not_running` |
 | Attempt number newer than the task has recorded | 410 | 410 | `not_running` |
 
 Once another attempt is selected, a fresh callback for the earlier attempt

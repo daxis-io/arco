@@ -409,6 +409,20 @@ async fn completion_receipt_replays_after_advance_and_lease_loss_is_structured()
         .callback_with("completed", &token, completed.clone())
         .await?;
     assert_eq!(status, StatusCode::OK, "{response}");
+    let mut changed = completed.clone();
+    changed["metrics"]["cpuTimeMs"] = json!(2);
+    let before = harness.storage.list("ledger/orchestration/").await?.len();
+    let (status, response) = harness
+        .callback_with("completed", &token, changed.clone())
+        .await?;
+    assert_eq!(status, StatusCode::CONFLICT, "{response}");
+    assert_eq!(response["error"], "attempt_already_completed");
+    assert!(response.get("reason").is_none(), "{response}");
+    assert_eq!(
+        harness.storage.list("ledger/orchestration/").await?.len(),
+        before
+    );
+
     harness.dispatch_next_attempt("att-superseding").await?;
 
     // A response lost after acceptance must replay the exact durable receipt,
@@ -426,8 +440,6 @@ async fn completion_receipt_replays_after_advance_and_lease_loss_is_structured()
 
     // cpuTimeMs is kept in the completion event, so changing it turns the
     // replay into a distinct report even though every identity field matches.
-    let mut changed = completed;
-    changed["metrics"]["cpuTimeMs"] = json!(2);
     let (status, response) = harness.callback_with("completed", &token, changed).await?;
     assert_eq!(status, StatusCode::CONFLICT, "{response}");
     assert_eq!(response["reason"], "attempt_superseded");
@@ -465,6 +477,47 @@ async fn completion_receipt_replays_after_advance_and_lease_loss_is_structured()
     assert_eq!(status, StatusCode::UNAUTHORIZED, "{response}");
     assert!(response.get("reason").is_none());
 
+    assert!(response.get("state").is_none(), "{response}");
+    assert_eq!(
+        harness.storage.list("ledger/orchestration/").await?.len(),
+        before
+    );
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn heartbeat_rejects_conflicting_body_for_current_token_without_writing() -> Result<()> {
+    let harness = Harness::new(Arc::new(MemoryBackend::new()), DEFAULT_CAP).await?;
+    let token = harness.token();
+    let before = harness.storage.list("ledger/orchestration/").await?.len();
+    for (attempt, attempt_id, code) in [
+        (harness.attempt, "other-attempt", "attempt_id_mismatch"),
+        (
+            harness.attempt + 1,
+            &*harness.attempt_id,
+            "attempt_mismatch",
+        ),
+        (harness.attempt + 1, "future", "attempt_mismatch"),
+    ] {
+        let (status, response) = harness
+            .callback("heartbeat", &token, attempt, attempt_id)
+            .await?;
+        assert_eq!(status, StatusCode::CONFLICT, "{response}");
+        assert_eq!(response["error"], code);
+        assert!(response.get("reason").is_none(), "{response}");
+        assert!(response.get("state").is_none(), "{response}");
+    }
+    assert_eq!(
+        harness.storage.list("ledger/orchestration/").await?.len(),
+        before
+    );
+
+    let (status, response) = harness
+        .callback("heartbeat", &token, harness.attempt, &harness.attempt_id)
+        .await?;
+    assert_eq!(status, StatusCode::OK, "{response}");
+    assert_eq!(response["acknowledged"], true);
     Ok(())
 }
 
@@ -504,25 +557,23 @@ async fn expiry_winning_the_completion_compaction_race_has_no_finished_receipt()
     let harness = Harness::new(backend.clone(), DEFAULT_CAP).await?;
     let token = harness.token();
     let (paused, release) = backend.arm(Pause::CompactionLock);
+    let report = json!({
+        "attempt": harness.attempt,
+        "attemptId": harness.attempt_id,
+        "workerId": "worker-1",
+        "outcome": "SUCCEEDED",
+    });
     let task_id = harness.task_id.clone();
-    let attempt = harness.attempt;
-    let attempt_id = harness.attempt_id.clone();
     let router = harness.router.clone();
+    let first_report = report.clone();
+    let first_token = token.clone();
     let callback = tokio::spawn(async move {
         send(
             &router,
             Method::POST,
             &format!("/api/v1/tasks/{task_id}/completed"),
-            Some(&token),
-            Body::from(
-                json!({
-                    "attempt": attempt,
-                    "attemptId": attempt_id,
-                    "workerId": "worker-1",
-                    "outcome": "SUCCEEDED",
-                })
-                .to_string(),
-            ),
+            Some(&first_token),
+            Body::from(first_report.to_string()),
             Some("application/json"),
         )
         .await
@@ -540,6 +591,15 @@ async fn expiry_winning_the_completion_compaction_race_has_no_finished_receipt()
     let (status, response) = callback.await??;
     assert_eq!(status, StatusCode::CONFLICT, "{response}");
     assert_eq!(response["reason"], "lease_expired");
+
+    let before = harness.storage.list("ledger/orchestration/").await?.len();
+    let (status, retry) = harness.callback_with("completed", &token, report).await?;
+    assert_eq!(status, StatusCode::CONFLICT, "{retry}");
+    assert_eq!(retry["reason"], "lease_expired");
+    assert_eq!(
+        harness.storage.list("ledger/orchestration/").await?.len(),
+        before
+    );
 
     let (_, state) = MicroCompactor::new(harness.storage.clone())
         .load_state()
@@ -633,6 +693,7 @@ async fn uploaded_output_completes_the_run_through_the_unchanged_verifier() -> R
     let (status, changed) = harness.callback_with("completed", &token, report).await?;
     assert_eq!(status, StatusCode::CONFLICT, "{changed}");
     assert_eq!(changed["error"], "task_already_terminal", "{changed}");
+    assert!(changed.get("reason").is_none(), "{changed}");
     assert_eq!(
         harness.storage.list("ledger/orchestration/").await?.len(),
         before

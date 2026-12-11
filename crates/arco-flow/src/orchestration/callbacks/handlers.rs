@@ -239,7 +239,9 @@ pub trait TaskStateLookup: Send + Sync {
     ) -> impl Future<Output = Result<Option<TaskState>, String>> + Send;
 
     /// Checks the selected fold's receipt for this callback. After writing,
-    /// `reload` requires the result of a fresh authoritative read.
+    /// `reload` requires the result of a fresh authoritative read. Storage-backed
+    /// implementations must override this method. The default supports
+    /// append-only embedded callers without a selected projection.
     fn callback_receipt(
         &self,
         _task_id: &str,
@@ -380,8 +382,32 @@ pub(super) async fn validate_task_token_for_attempt<T, V>(
 where
     V: TaskTokenValidator,
 {
+    validate_callback_token(
+        validator,
+        path_task_id,
+        state,
+        (attempt, attempt_id),
+        task_token,
+    )
+    .await
+    .err()
+    .map(|reason| {
+        finish_callback(
+            handler,
+            CallbackResult::Unauthorized(CallbackError::invalid_token(&reason)),
+        )
+    })
+}
+
+async fn validate_callback_token<V: TaskTokenValidator>(
+    validator: &V,
+    path_task_id: &str,
+    state: &TaskState,
+    (attempt, attempt_id): (u32, &str),
+    task_token: &str,
+) -> Result<(), String> {
     let canonical_task_id = callback_task_id(&state.run_id, &state.task_key);
-    let canonical_result = validator
+    let result = validator
         .validate_task_token(
             &canonical_task_id,
             &state.run_id,
@@ -390,32 +416,13 @@ where
             task_token,
         )
         .await;
-
-    match canonical_result {
-        Ok(()) => None,
+    match result {
         Err(reason) if reason == "task_id_mismatch" && path_task_id != canonical_task_id => {
-            match validator
+            validator
                 .validate_task_token(path_task_id, &state.run_id, attempt, attempt_id, task_token)
                 .await
-            {
-                Ok(()) => None,
-                Err(legacy_reason) => {
-                    let reason = if legacy_reason == "task_id_mismatch" {
-                        reason
-                    } else {
-                        legacy_reason
-                    };
-                    Some(finish_callback(
-                        handler,
-                        CallbackResult::Unauthorized(CallbackError::invalid_token(&reason)),
-                    ))
-                }
-            }
         }
-        Err(reason) => Some(finish_callback(
-            handler,
-            CallbackResult::Unauthorized(CallbackError::invalid_token(&reason)),
-        )),
+        result => result,
     }
 }
 
@@ -435,15 +442,15 @@ fn lease_rejection<T>(
             let mut error = CallbackError::task_expired();
             error.error = "attempt_not_found".into();
             error.message = "No such attempt for this task".into();
-            (error, NotRunning)
+            (error, Some(NotRunning))
         }
         Some(state) if attempt != state.attempt => (
             CallbackError::attempt_mismatch(state.attempt, attempt),
-            AttemptSuperseded,
+            Some(AttemptSuperseded),
         ),
         Some(state) if attempt_id != state.attempt_id => (
             CallbackError::attempt_id_mismatch(&state.attempt_id, attempt_id),
-            AttemptSuperseded,
+            Some(AttemptSuperseded),
         ),
         Some(state) if expired || state.is_terminal() || state.state == "RETRY_WAIT" => {
             gone = handler == "heartbeat";
@@ -461,19 +468,31 @@ fn lease_rejection<T>(
                 }
                 error.message = "The lease for this attempt expired".into();
             }
-            (error, if expired { LeaseExpired } else { NotRunning })
+            (
+                error,
+                if expired {
+                    Some(LeaseExpired)
+                } else if gone {
+                    Some(NotRunning)
+                } else {
+                    None
+                },
+            )
         }
         Some(state) if handler == "task_started" && state.cancel_requested => (
             CallbackError::task_already_terminal("CANCELLED"),
-            NotRunning,
+            Some(NotRunning),
         ),
         Some(state) if !matches!(state.state.as_str(), "RUNNING" | "DISPATCHED" | "QUEUED") => {
             gone = handler == "heartbeat";
-            (CallbackError::attempt_not_active(&state.state), NotRunning)
+            (
+                CallbackError::attempt_not_active(&state.state),
+                Some(NotRunning),
+            )
         }
         Some(_) => return None,
     };
-    error.reason = Some(reason);
+    error.reason = reason;
     Some(if gone {
         CallbackResult::Gone(error)
     } else {
@@ -808,9 +827,9 @@ where
         tracing::Span::current().record("traceparent", tracing::field::display(traceparent));
     }
 
-    if let Some(result) = validate_task_token_for_attempt(
-        "heartbeat",
-        ctx.token_validator.as_ref(),
+    let validator = ctx.token_validator.as_ref();
+    if let Err(reason) = validate_callback_token(
+        validator,
         task_id,
         &state,
         (attempt, &attempt_id),
@@ -818,7 +837,30 @@ where
     )
     .await
     {
-        return result;
+        // A current token can receive the legacy body conflict. Its expected
+        // identity was already supplied by the caller in the signed token.
+        if matches!(reason.as_str(), "attempt_mismatch" | "attempt_id_mismatch")
+            && validate_callback_token(
+                validator,
+                task_id,
+                &state,
+                (state.attempt, &state.attempt_id),
+                task_token,
+            )
+            .await
+            .is_ok()
+        {
+            let conflict = if attempt != state.attempt {
+                CallbackError::attempt_mismatch(state.attempt, attempt)
+            } else {
+                CallbackError::attempt_id_mismatch(&state.attempt_id, &attempt_id)
+            };
+            return finish_callback("heartbeat", CallbackResult::Conflict(conflict));
+        }
+        return finish_callback(
+            "heartbeat",
+            CallbackResult::Unauthorized(CallbackError::invalid_token(&reason)),
+        );
     }
 
     // Emit TaskHeartbeat event

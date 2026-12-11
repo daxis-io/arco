@@ -1007,8 +1007,8 @@ async fn reads_are_authenticated_only_by_the_current_attempts_task_token() -> Re
         assert!(!polled.load(Ordering::SeqCst), "{name}: the body was read");
     }
 
-    // Reads fence the query against the current attempt. Heartbeats authenticate
-    // the token against the identity named in the callback first.
+    // A current token with a conflicting query or heartbeat body is refused.
+    // Foreign scopes have no access to this workspace projection.
     let current = flow.token(joined);
     let stale_number = DispatchedTask {
         attempt: joined.attempt + 1,
@@ -1031,14 +1031,14 @@ async fn reads_are_authenticated_only_by_the_current_attempts_task_token() -> Re
             &current,
             &stale_number,
             StatusCode::CONFLICT,
-            StatusCode::UNAUTHORIZED,
+            StatusCode::CONFLICT,
         ),
         (
             "stale attempt id",
             &current,
             &stale_id,
             StatusCode::CONFLICT,
-            StatusCode::UNAUTHORIZED,
+            StatusCode::CONFLICT,
         ),
         (
             "foreign tenant",

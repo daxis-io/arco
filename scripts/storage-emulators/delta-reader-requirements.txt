@@ -1,0 +1,6 @@
+# Python 3.12 reader environment used by the original pinned native Delta proof (#464).
+arro3-core==0.9.1
+deltalake==1.2.1
+deprecated==3.0.1
+pyarrow==22.0.0
+wrapt==2.5.2

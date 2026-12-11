@@ -7020,6 +7020,57 @@ impl ArcoStateReader for ControlMvpStateStore {
 }
 
 impl ControlMvpStateStore {
+    /// Select currently visible, authenticated revisions newest first. A restore
+    /// can switch branches, so its source is not a timeline before that restore.
+    pub(crate) async fn migration_revisions(
+        &self,
+        oldest_needed: Option<i64>,
+        max_revisions: usize,
+    ) -> Result<(Vec<(StateToken, i64)>, bool)> {
+        let Some((pointer, _, _)) = self.load_pinned_pointer().await? else {
+            return Ok((Vec::new(), true));
+        };
+        let current = self.load_manifest_for_pointer(&pointer).await?;
+        let mut revisions = Vec::new();
+        let mut genesis = false;
+        let mut consider = |manifest: &ControlMvpManifest, digest: &str| {
+            let sequence = manifest.logical_sequence;
+            let stamp = manifest.committed_at_ms;
+            let restore = manifest
+                .manifest_id
+                .starts_with(&restore_manifest_id_prefix(sequence));
+            genesis = manifest.base_manifest_id.is_none() && sequence == 1 && !restore;
+            revisions.push((
+                self.token(manifest.manifest_id.clone(), sequence)
+                    .with_manifest_witness(digest.to_string()),
+                stamp,
+            ));
+            (oldest_needed.is_none_or(|lower| stamp < lower) || genesis || restore).then_some(())
+        };
+        if oldest_needed.is_none() {
+            consider(&current, &pointer.manifest_checksum_sha256);
+        } else {
+            let result = self
+                .resolve_ancestor_bounded(
+                    &pointer.manifest_id,
+                    &pointer.manifest_checksum_sha256,
+                    consider,
+                    max_revisions,
+                    64 * 1024 * 1024,
+                )
+                .await;
+            if let Err(error) = result {
+                if revisions.is_empty() {
+                    return Err(error);
+                }
+                // A retained ancestor can have expired. A prefix that already
+                // authenticated still proves intervals fully within that prefix.
+                genesis = false;
+            }
+        }
+        Ok((revisions, genesis))
+    }
+
     /// Selects the authenticated current revision once for a compound read.
     pub(crate) async fn read_current(&self) -> Result<Option<impl ArcoStateReader>> {
         let (token, source) = if self.authority_format == 8 {

@@ -132,3 +132,105 @@ below release 1 is unsupported. The command reports success only after checking
 the exact effects, the resolved watermark, current admin binding, and
 projection. Success does not open the scope, reparent namespaces or perform
 migration or release-2 verification.
+
+## Offline migration plan
+
+`arco-api authz-migrate --plan` is the read-only portion of ADR-045 §12.
+Run it against an offline copy or a quiescent scope with read-only storage
+credentials. Choose the authority configured for the exact root, not whichever
+projection happens to exist. A workspace root uses its workspace ID as the
+metastore alias. For a metastore root, specify `--metastore METASTORE_ID`.
+That form also reads the same tenant's authenticated principal head. It does
+not take a lock, settle a ledger slot, acquire write credentials, publish a
+marker, or change permissions before or after the format marker.
+
+```sh
+arco-api authz-migrate --plan TENANT WORKSPACE --authority legacy \
+  --clock-skew-ms 60000 --identity-binding binding.json > plan.json
+
+arco-api authz-migrate --plan TENANT WORKSPACE --authority control-v1 \
+  --metastore METASTORE_ID --approved-mappings approvals.json > plan.json
+```
+
+The output is JSON. Exit 0 means a report without unresolved findings, exit 2
+means a report with blockers, and exit 1 means no plan was produced. Neither
+success nor the presence of a plan ID is a readiness decision. A moving cut,
+foreign or inconsistent evidence, or an unsettled next slot refuses planning.
+Repair or reconcile separately, then rerun planning. The command never repairs
+as a side effect. Treat the report as sensitive authorization inventory.
+
+### Evidence and approvals
+
+`plan_id` is the SHA-256 of the RFC 8785 canonical JSON of the inner `plan`.
+For the same cut and inputs its bytes are deterministic. Pre-state includes
+the metastore watermark and replay and event digests, the selected catalog
+manifest and object digest, and marker and protocol witnesses. Each mapping
+contains the exact legacy row, effective admission event and destination tuple
+pre-state, including any existing destination rows. The report is not an
+apply artifact for this binary. There is no apply, verify, receipt, binding,
+reparenting or cutover command in this feature.
+
+Set `--clock-skew-ms` only when you can bound cross-authority timestamp
+uncertainty for the source history, including timestamp precision, clock
+offset and the delay between a catalog revision's stamp and publication. The
+value in the example is illustrative, not a deployment default. Without an
+adequate bound, omit the option and supply exact approvals for name-keyed
+rows. The proof window includes both the effective grant event's timestamp
+and the storage-reported timestamp when its bytes landed. A reactivation or
+tuple change starts a new window. A metadata-only update does not. The
+planner uses the legacy selected manifest chain and checksummed identity
+files, or authenticated `control/v1` manifests and object/name-index rows.
+It does not use audit projections, wall-clock time of the plan, or a name's
+current owner to infer an ID. It reads at most 128 catalog revisions. Missing
+or untrusted history, inaccessible ancestry, a crossed restore, or a name or
+parent change in the proof window can leave a row unresolved. Missing or
+unverifiable metastore events suppress mapping proposals and the comparison.
+No schema or parent is invented. Opaque names indistinguishable from stable
+IDs are not inferred.
+
+Review the exact legacy row, its effective admission, and the destination
+before supplying an approval. Copy `legacy_row_sha256` and `admission_event_id`
+from `unresolved_grants`, not from a later metadata event. For a metastore scope use `{"kind":"metastore","metastoreId":"ID"}`.
+A file for another tenant or root, duplicated entry, changed row/admission, or
+wrong-type or missing destination refuses the run. `approved_by` is an
+operator assertion carried into the report, not an authenticated actor or a
+credential. Example approval file:
+
+```json
+{
+  "version": 1,
+  "scope": {
+    "tenantId": "fixture-tenant",
+    "root": {"kind": "workspace", "workspaceId": "fixture-workspace"}
+  },
+  "mappings": [{
+    "grant_id": "fixture-legacy-grant",
+    "legacy_row_sha256": "sha256:<canonical-row-digest>",
+    "effective_admission_event_id": "fixture-effective-event",
+    "target_type": "TABLE",
+    "target_id": "01952b8d-0000-7000-8000-000000000012",
+    "approved_by": "fixture-operator"
+  }]
+}
+```
+
+### Reading the impact
+
+The report compares legacy grant behavior with a release-2 candidate over
+current objects. Additions and removals are separate and conditional on the
+reported candidate. Only proven mappings enter it; unresolved rows are not
+silently accepted as retirements. It compares the policy modeled by the
+privilege, usage and visibility rules, not live traffic, placement, group
+expansion, profile allowlists, custom storage roots, or request-specific
+admission. Provide the target identity configuration as
+`{"issuer":"https://fixture.invalid","principal_claim":"sub"}` in the
+`--identity-binding` file. The comparison denies new admission when the
+binding is missing or does not match the supplied configuration. It does not
+consult an identity provider.
+
+The report separates approved mappings, historical mappings, inert grants,
+group grants and blockers. Unbound principals and missing or null parents
+are explicit. A chain with a missing or null parent is omitted from the
+comparison rather than filled with a guessed catalog. Active schema/table
+`BROWSE` rows need a separate disposition. The planner does not convert them
+to catalog `BROWSE` because that would also expose siblings.

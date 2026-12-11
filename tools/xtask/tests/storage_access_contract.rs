@@ -2843,7 +2843,7 @@ fn orchestration_families() -> Vec<Family> {
                     Read,
                     FLOW_COMPACTOR_SERVICE,
                     Item::Fn("compact_events_internal"),
-                    ".head_raw(&orchestration_manifest_snapshot_path(&next))",
+                    ".head_raw(&orchestration_manifest_snapshot_path(&id))",
                 ),
                 does(
                     Create,

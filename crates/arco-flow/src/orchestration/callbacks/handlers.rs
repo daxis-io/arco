@@ -850,10 +850,10 @@ where
             .await
             .is_ok()
         {
-            let conflict = if attempt != state.attempt {
-                CallbackError::attempt_mismatch(state.attempt, attempt)
-            } else {
+            let conflict = if attempt == state.attempt {
                 CallbackError::attempt_id_mismatch(&state.attempt_id, &attempt_id)
+            } else {
+                CallbackError::attempt_mismatch(state.attempt, attempt)
             };
             return finish_callback("heartbeat", CallbackResult::Conflict(conflict));
         }

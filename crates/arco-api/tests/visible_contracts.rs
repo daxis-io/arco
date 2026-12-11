@@ -27,7 +27,7 @@ use support::{
     FailPrefixOnNoneBackend, FailReadsAfterTriggerPutBackend, TENANT, WORKSPACE,
     catalog_create_default_schema_request, load_catalog_tx_record, load_idempotency_record,
     load_orchestration_tx_record, orchestration_request, post_error_json, post_protobuf,
-    scoped_storage, test_router_with_backend,
+    root_request, scoped_storage, test_router_with_backend,
 };
 
 fn scoped_path(path: &str) -> String {
@@ -294,6 +294,54 @@ async fn apply_catalog_ddl_repairs_missing_visible_idempotency_from_catalog_tx_r
         spy.ops()
     );
 
+    Ok(())
+}
+
+#[tokio::test]
+async fn orchestration_and_root_commit_return_canonical_missing_pointer_conflict() -> Result<()> {
+    let backend = Arc::new(MemoryBackend::new());
+    let router = test_router_with_backend(backend.clone());
+    scoped_storage(backend)
+        .delete(orchestration_manifest_pointer_path())
+        .await?;
+
+    let batch = orchestration_request("missing-batch", "req-missing-batch", "missing-run");
+    let (status, batch_body) = post_error_json(
+        router.clone(),
+        "/api/v1/transactions/commitOrchestrationBatch",
+        &batch,
+        "missing-batch",
+        "req-missing-batch",
+    )
+    .await?;
+    let root = root_request(
+        "missing-root",
+        "req-missing-root",
+        "fixture-schema",
+        "missing-run",
+    );
+    let (root_status, root_body) = post_error_json(
+        router,
+        "/api/v1/transactions/commitRootTransaction",
+        &root,
+        "missing-root",
+        "req-missing-root",
+    )
+    .await?;
+
+    for (status, body) in [(status, batch_body), (root_status, root_body)] {
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert_eq!(
+            body.get("code").and_then(serde_json::Value::as_str),
+            Some("CONFLICT")
+        );
+        assert_eq!(
+            body.get("message").and_then(serde_json::Value::as_str),
+            Some(
+                "orchestration manifest pointer is missing; bootstrap refused (observed canonical snapshots: [])"
+            )
+        );
+    }
     Ok(())
 }
 

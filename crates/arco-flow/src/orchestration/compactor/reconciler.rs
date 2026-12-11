@@ -11,9 +11,7 @@ use arco_core::ScopedStorage;
 
 use crate::error::{Error, Result};
 use crate::metrics::{labels as metric_labels, names as metric_names};
-use crate::paths::{
-    orchestration_base_snapshot_dir, orchestration_l0_dir, orchestration_manifest_pointer_path,
-};
+use crate::paths::{orchestration_base_snapshot_dir, orchestration_l0_dir};
 
 use super::manifest::{OrchestrationManifest, OrchestrationManifestPointer};
 
@@ -478,13 +476,11 @@ impl OrchestrationReconciler {
     async fn read_current_manifest(
         &self,
     ) -> Result<Option<(Option<String>, OrchestrationManifest)>> {
-        let pointer_path = orchestration_manifest_pointer_path();
-        match self.storage.get_raw(pointer_path).await {
-            Ok(pointer_bytes) if pointer_bytes.as_ref() == super::bootstrap::PENDING => Ok(Some((
-                None,
-                OrchestrationManifest::new(Ulid::new().to_string()),
-            ))),
-            Ok(pointer_bytes) => {
+        match super::bootstrap::read_pointer_if_present(&self.storage).await? {
+            Some(pointer_bytes) if pointer_bytes.as_ref() == super::bootstrap::PENDING => Ok(Some(
+                (None, OrchestrationManifest::new(Ulid::new().to_string())),
+            )),
+            Some(pointer_bytes) => {
                 let pointer: OrchestrationManifestPointer = serde_json::from_slice(&pointer_bytes)
                     .map_err(|e| Error::Serialization {
                         message: format!("failed to parse manifest pointer: {e}"),
@@ -505,10 +501,7 @@ impl OrchestrationReconciler {
                     Err(error) => Err(error.into()),
                 }
             }
-            Err(arco_core::Error::NotFound(_) | arco_core::Error::ResourceNotFound { .. }) => {
-                Ok(None)
-            }
-            Err(error) => Err(error.into()),
+            None => Ok(None),
         }
     }
 
@@ -565,6 +558,7 @@ impl OrchestrationReconciler {
 #[allow(clippy::default_trait_access)]
 mod tests {
     use super::*;
+    use crate::paths::orchestration_manifest_pointer_path;
 
     use std::sync::Arc;
     use std::sync::OnceLock;

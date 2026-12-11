@@ -95,12 +95,17 @@ pub(super) async fn reserve(storage: &ScopedStorage) -> Result<bool> {
     ))
 }
 
-pub(super) async fn read_pointer(storage: &ScopedStorage) -> Result<Bytes> {
+pub(in crate::orchestration) async fn read_pointer(storage: &ScopedStorage) -> Result<Bytes> {
+    match read_pointer_if_present(storage).await? {
+        Some(bytes) => Ok(bytes),
+        None => Err(missing_pointer(storage).await),
+    }
+}
+
+pub(super) async fn read_pointer_if_present(storage: &ScopedStorage) -> Result<Option<Bytes>> {
     match storage.get_raw(orchestration_manifest_pointer_path()).await {
-        Ok(bytes) => Ok(bytes),
-        Err(arco_core::Error::NotFound(_) | arco_core::Error::ResourceNotFound { .. }) => {
-            Err(missing_pointer(storage).await)
-        }
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(arco_core::Error::NotFound(_) | arco_core::Error::ResourceNotFound { .. }) => Ok(None),
         Err(error) => Err(error.into()),
     }
 }

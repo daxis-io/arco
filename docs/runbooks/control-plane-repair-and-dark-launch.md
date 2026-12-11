@@ -111,7 +111,9 @@ cancellation admission.
 On the worker-pull pilot, user JWTs outside the configured tenant or workspace
 receive 404 before any Flow state is loaded. An authorized pilot request can
 receive the missing-pointer conflict on the run submission, rerun, and
-cancellation routes above. The pilot also serves these routes:
+cancellation routes above. The rerun route checks for pointer loss before
+applying the pilot's existing legacy-write restriction. The pilot also serves
+these routes:
 
 | Pilot surface | Methods and paths |
 | --- | --- |

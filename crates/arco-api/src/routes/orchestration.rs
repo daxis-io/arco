@@ -4715,6 +4715,17 @@ pub(crate) async fn rerun_run(
     Json(request): Json<RerunRunRequest>,
 ) -> Result<impl IntoResponse, ApiError> {
     ensure_workspace(&ctx, &workspace_id)?;
+    if state.worker_pull_pilot().is_some() {
+        // Pilot reruns still require the legacy writer, but report pointer loss first.
+        let storage = ctx.scoped_storage(state.storage_backend()?)?;
+        if let Err(error) = MicroCompactor::new(storage)
+            .load_current_manifest_only()
+            .await
+            && let Some(message) = error.missing_manifest_pointer_message()
+        {
+            return Err(ApiError::conflict(message));
+        }
+    }
     require_legacy_flow_writes(&state.config)?;
 
     validate_labels_limits(&request.labels)?;

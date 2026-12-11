@@ -9,13 +9,13 @@ use serde::Deserialize;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct Enrollment {
+pub struct Enrollment {
     registry_bucket: String,
     allocation: CatalogAllocation,
 }
 
 impl Enrollment {
-    pub(crate) fn load(path: &Path) -> Result<Self> {
+    pub fn load(path: &Path) -> Result<Self> {
         let file = std::fs::File::open(path).context("open catalog allocation configuration")?;
         let enrollment: Self =
             serde_json::from_reader(file).context("decode catalog allocation configuration")?;
@@ -24,7 +24,7 @@ impl Enrollment {
             value
                 .trim()
                 .split_once("://")
-                .map_or(value.trim(), |(_, name)| name)
+                .map_or_else(|| value.trim(), |(_, name)| name)
                 .trim_end_matches('/')
                 .to_string()
         };
@@ -44,14 +44,14 @@ impl Enrollment {
         )?)
     }
 
-    pub(crate) async fn provision(&self) -> Result<()> {
+    pub async fn provision(&self) -> Result<()> {
         self.owner(arco_storage::from_bucket(&self.allocation.storage_bucket)?)?
             .provision()
             .await?;
         Ok(())
     }
 
-    pub(crate) async fn open(
+    pub async fn open(
         &self,
         config: &arco_api::config::Config,
         data: Arc<dyn StorageBackend>,

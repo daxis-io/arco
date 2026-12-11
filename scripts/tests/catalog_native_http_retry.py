@@ -16,26 +16,43 @@ from http.client import HTTPConnection, RemoteDisconnected
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
-from catalog_inline_successor import HEAD, intent, no_put
+from catalog_inline_successor import HEAD, check_exact, intent, no_put
 from catalog_mixed_version_create import CREATE, OTHER, SEED, Trial, ticket, write_json
 from moraine_one_put_loopback import TENANT, Actor, Fixture, error
 
 PATH = "/api/v1/catalogs"
 CALLER = "catalog-owner"
 UNKNOWN = "CATALOG_AUTHORITY_UNKNOWN_OUTCOME"
+SUCCESSOR = ("01941234-5678-7def-8abc-123456789a13", "next", "next description")
 
 
 class Wire(Fixture):
     def dispatch(self, actor, row, body):
         fault = getattr(actor, "fault", None)
-        if row["method"] != "PUT" or not row["path"].endswith("/" + HEAD):
+        if not row["path"].endswith("/" + HEAD):
+            return super().dispatch(actor, row, body)
+        if (
+            row["method"] == "HEAD"
+            and fault == "after-readback"
+            and actor.rejected_create
+        ):
+            # First HEAD supplies the adapter's current_version. Hold the publisher's HEAD.
+            actor.readbacks += 1
+            if actor.readbacks == 2:
+                actor.held.set()
+                assert actor.release.wait(15), actor.label
+        if row["method"] != "PUT":
             return super().dispatch(actor, row, body)
         image = json.loads(body)
         row["head"] = image
-        if image.get("inline") and fault == "reject":
+        if image.get("inline") and fault in {"reject", "after-readback"}:
             assert self.objects[row["path"]][1] == row["if_match"]
             assert not row["applied"] and not actor.held.is_set()
-            actor.held.set()
+            if fault == "reject":
+                actor.held.set()
+            else:
+                assert not actor.rejected_create
+                actor.rejected_create = True
             row["error_code"] = "ConditionalRequestConflict"
             return error(409, row["error_code"])
         if image.get("inline") and fault == "park":
@@ -382,6 +399,104 @@ def definitive(t):
     t.committed(create, version, body)
 
 
+def publish_competitor(t, command, request, previous_version, put_count):
+    ack, rows = t.call(command, command, *request)
+    attempts = puts(rows)
+    assert len(attempts) == put_count
+    winner = attempts[-1]
+    assert winner["path"] == t.head and winner["if_match"] == previous_version
+    assert winner["response"] == 200 and winner["applied"]
+    assert winner["head"]["format_version"] == 9001
+    assert ack["revision"] == ticket(winner["head"]["pointer"])
+    return ack, winner
+
+
+def verify_competitor(t, selected, expected):
+    assert t.wire.objects[t.head][1] == selected["written_etag"]
+    assert json.loads(t.wire.objects[t.head][0]) == selected["head"]
+    check_exact(
+        t.selected("verify-competitor", selected["head"]), [*t.previous, *expected]
+    )
+
+
+def changed_before_retry(t):
+    with t.server("writer") as writer:
+        writer.fault = "reject"
+        _, (activation, rejected) = t.phase(
+            writer, "rejected", status=409, put_count=2, code="CONFLICT"
+        )
+        version = t.activated(activation)
+        assert rejected["response"] == 409 and not rejected["applied"]
+        assert rejected["if_match"] == version
+        # The adapter HEAD and a successful fresh pin admit the permit.
+        assert rejection_reads(writer, rejected) == [
+            ("HEAD", version),
+            ("HEAD", version),
+            ("GET", version),
+            ("HEAD", version),
+        ]
+        t.empty_activation(activation)
+
+        first, inline = publish_competitor(t, "inline-first", OTHER, version, 1)
+        second, winner = publish_competitor(
+            t, "inline-canonical", SUCCESSOR, inline["written_etag"], 9
+        )
+        # Keep the slot empty so only the version guard fences the original permit.
+        assert winner["head"]["inline"] == {} and winner["written_etag"] != version
+        writer.fault = None
+        t.phase(writer, "retry-changed-version", status=503, code=UNKNOWN)
+    verify_competitor(t, winner, [(OTHER, first), (SUCCESSOR, second)])
+
+
+def rejection_reads(writer, rejected):
+    return [
+        (row["method"], row["etag"])
+        for row in writer.rows[writer.rows.index(rejected) + 1 :]
+        if row["path"] == rejected["path"]
+    ]
+
+
+def rejection_race(t, after_readback):
+    with t.server("writer") as writer, ThreadPoolExecutor(1) as pool:
+        writer.fault = "after-readback" if after_readback else "hold"
+        writer.rejected_create = False
+        writer.readbacks = 0
+        original = pool.submit(t.send, writer)
+        try:
+            assert writer.held.wait(5), (
+                "writer never reached the competing publication boundary"
+            )
+            activation, rejected = puts(writer.rows)
+            version = t.activated(activation)
+            assert rejected["if_match"] == version
+            ack, winner = publish_competitor(t, "inline-first", OTHER, version, 1)
+        finally:
+            writer.release.set()
+        t.record(
+            "rejected",
+            original.result(timeout=15),
+            writer.rows,
+            status=409,
+            put_count=2,
+            code="CONFLICT",
+        )
+        assert rejected["response"] == (409 if after_readback else 412)
+        assert not rejected["applied"]
+        current = winner["written_etag"]
+        if after_readback:
+            assert rejection_reads(writer, rejected) == [
+                ("HEAD", version),
+                ("HEAD", current),
+                ("GET", current),
+                ("HEAD", current),
+            ]
+        else:
+            assert rejection_reads(writer, rejected) == [("HEAD", current)]
+        writer.fault = None
+        t.phase(writer, "retry-after-competitor", status=503, code=UNKNOWN)
+    verify_competitor(t, winner, [(OTHER, ack)])
+
+
 def exhausted(t):
     with t.server("writer") as writer:
         writer.fault = "reject"
@@ -453,22 +568,26 @@ def main():
     parser.add_argument("stock", type=lambda p: Path(p).resolve(strict=True))
     parser.add_argument("native", type=lambda p: Path(p).resolve(strict=True))
     parser.add_argument("output", type=Path)
-    parser.add_argument(
-        "--case", choices=("definitive", "exhausted", "parked", "activation", "http")
-    )
+    scenarios = {
+        "parked": parked,
+        "activation": unacknowledged_activation,
+        "http": http_loss,
+        "definitive": definitive,
+        "exhausted": exhausted,
+        "changed-before-retry": changed_before_retry,
+        "stale-if-match": lambda trial: rejection_race(trial, after_readback=False),
+        "changed-after-readback": lambda trial: rejection_race(
+            trial, after_readback=True
+        ),
+    }
+    parser.add_argument("--case", choices=scenarios)
     args = parser.parse_args()
     os.umask(0o077)
     args.output.mkdir()
     wire = Wire()
     phases = {}
     try:
-        for name, scenario in [
-            ("parked", parked),
-            ("activation", unacknowledged_activation),
-            ("http", http_loss),
-            ("definitive", definitive),
-            ("exhausted", exhausted),
-        ]:
+        for name, scenario in scenarios.items():
             if args.case is None or args.case == name:
                 scenario(NativeTrial(wire, args.stock, args.native, name, phases))
     finally:

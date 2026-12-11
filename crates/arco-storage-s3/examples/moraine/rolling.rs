@@ -136,6 +136,7 @@ impl InlineCatalogFixture for Rolling {
                     },
                 ))
             });
+        // Spending before rendering keeps the activation closed if the retry fails or is canceled.
         let source = if stock && create.is_some() {
             if inline::sequence(&head.pointer).map_err(invalid)? >= 3 {
                 return Err(invalid("create would exceed the three-revision fixture"));
@@ -227,6 +228,101 @@ impl InlineCatalogPublication for Publication {
             });
         }
         acknowledged(result)?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use arco_catalog::{ControlCatalogAuthority, StateScope, WriteOptions};
+    use arco_core::storage::MemoryBackend;
+
+    async fn activate(workspace: &str) -> inline::Result<(ScopedStorage, String)> {
+        let storage = ScopedStorage::new(Arc::new(MemoryBackend::new()), TENANT, workspace)?;
+        let authority = ControlCatalogAuthority::new(
+            storage.clone(),
+            StateScope::new(TENANT, workspace, "catalog"),
+        )?
+        .with_projection_notifier(Arc::new(inline::NoDelivery));
+        authority
+            .create_catalog("seed", None, WriteOptions::default())
+            .await?;
+        let (pointer, meta) = inline::pin_image(&storage).await?;
+        let head = Head {
+            format_version: inline::VERSION,
+            pointer,
+            inline: std::collections::BTreeMap::new(),
+        };
+        let version = acknowledged(
+            storage
+                .put_raw(
+                    inline::HEAD,
+                    encode(&head)?,
+                    WritePrecondition::MatchesVersion(meta.version),
+                )
+                .await,
+        )?;
+        Ok((storage, version))
+    }
+
+    #[tokio::test]
+    async fn another_workspace_cannot_use_or_spend_a_shared_publisher_permit() -> inline::Result<()>
+    {
+        let workspace = "inline-proof-rolling-native-owner";
+        let (owner, version) = activate(workspace).await?;
+        let (foreign, foreign_version) = activate("inline-proof-rolling-native-foreign").await?;
+        // Independent stores can return identical opaque version tokens in different roots.
+        assert_eq!(version, foreign_version);
+        let binding = |storage: &ScopedStorage| {
+            ReplayBinding::new(storage.scope(), "caller", "create_catalog", "a".repeat(64))
+        };
+        let owner_binding = binding(&owner)?;
+        let foreign_binding = binding(&foreign)?;
+        let receipt_key = b"same-receipt-key";
+        let publisher = Rolling::native_retry(workspace.to_owned());
+        let state = publisher
+            .native_retry
+            .as_ref()
+            .ok_or("missing fixture state")?;
+        *state.rejected.lock().map_err(invalid)? = Some(RejectedCreate {
+            version: version.clone(),
+            request: CreateBinding {
+                receipt_key: receipt_key.to_vec(),
+                caller: owner_binding.clone(),
+            },
+        });
+
+        let refused = publisher
+            .open(
+                &foreign,
+                Some(InlineCatalogCreate {
+                    receipt_key,
+                    binding: Some(&foreign_binding),
+                }),
+            )
+            .await;
+        assert!(matches!(
+            refused,
+            Err(CatalogError::InvariantViolation { message })
+                if message == "dedicated rolling fixture required"
+        ));
+        let open_owner = || {
+            publisher.open(
+                &owner,
+                Some(InlineCatalogCreate {
+                    receipt_key,
+                    binding: Some(&owner_binding),
+                }),
+            )
+        };
+        assert!(open_owner().await?.1.is_some());
+        assert!(open_owner().await?.1.is_none());
+        assert_eq!(inline::pin_image(&owner).await?.1.version, version);
+        assert_eq!(
+            inline::pin_image(&foreign).await?.1.version,
+            foreign_version
+        );
         Ok(())
     }
 }

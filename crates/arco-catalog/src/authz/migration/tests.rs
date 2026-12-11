@@ -421,12 +421,15 @@ fn approval(row: &GrantRecord, event: &str, target: &str, scope: &str) -> Approv
 #[tokio::test]
 async fn legacy_name_reuse_reports_x_additions_and_y_removals_with_identical_bytes() {
     let mut fixture = Fixture::default();
-    fixture.legacy(1, OLD, vec![table(X, "name")], false).await;
     fixture
-        .legacy(2, RENAME, vec![table(X, "renamed")], false)
+        .legacy(1, OLD - 1, vec![table(X, "before")], false)
+        .await;
+    fixture.legacy(2, OLD, vec![table(X, "name")], false).await;
+    fixture
+        .legacy(3, RENAME, vec![table(X, "renamed")], false)
         .await;
     fixture
-        .legacy(3, REUSE, vec![table(X, "renamed"), table(Y, "name")], false)
+        .legacy(4, REUSE, vec![table(X, "renamed"), table(Y, "name")], false)
         .await;
     fixture.principal("p", PrincipalKind::User, true).await;
     fixture
@@ -466,6 +469,16 @@ async fn legacy_name_reuse_reports_x_additions_and_y_removals_with_identical_byt
         (X, "grant-x")
     );
     assert!(only.destination_rows.is_empty());
+    let Proof::RetainedCatalogHistory { revisions, .. } = &only.proof else {
+        panic!("expected authenticated chronology");
+    };
+    assert_eq!(
+        revisions
+            .iter()
+            .map(|revision| revision.id.clone())
+            .collect::<Vec<_>>(),
+        (1..=4).rev().map(format_manifest_id).collect::<Vec<_>>()
+    );
     let doc: Value = serde_json::from_slice(&bytes).unwrap();
     for (direction, target) in [("additions", X), ("removals", Y)] {
         let rows = doc["plan"]["impact"][direction].as_array().unwrap();
@@ -1360,6 +1373,22 @@ async fn missing_legacy_baseline_yields_only_conditional_changes_with_row_proven
         impact["legacy_baseline_by_grant_id"]["legacy-g"]["kind"],
         "missing"
     );
+    assert_eq!(impact["potential_removals"], json!([]));
+    assert!(
+        impact["unquantifiable_legacy_rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["grant_id"] == "legacy-g"
+                && row["reason"] == "legacy_baseline_target_missing")
+    );
+    assert!(
+        impact["unquantifiable_legacy_rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["grant_id"] == "unmodeled" && row["reason"] == "unmodeled_grant")
+    );
     assert_eq!(impact["additions"], json!([]));
     assert!(
         impact["conditional_additions"]
@@ -1419,6 +1448,152 @@ async fn overlapping_direct_grant_prevents_false_loss_when_a_name_maps_elsewhere
             && row["object"]["object_id"] == X
             && row["release2_chain_grant_ids"] == json!(["admit", "gate-c", "gate-s"])
     }));
+}
+
+#[tokio::test]
+async fn ambiguous_legacy_rows_expose_only_possible_losses_in_stable_order() {
+    let mut impacts = Vec::new();
+    for reverse in [false, true] {
+        let mut fixture = Fixture::default();
+        let mut tables = vec![table(X, "name"), table(Y, "name")];
+        if reverse {
+            tables.reverse();
+        }
+        fixture.legacy(1, OLD, tables, false).await;
+        fixture.principal("p", PrincipalKind::User, true).await;
+        let mut grants = [
+            ("z-possible", "c.s.name", Type::Table, "MODIFY"),
+            ("a-possible", "c.s.name", Type::Table, "SELECT"),
+            ("gate-c", CAT, Type::Catalog, "USE_CATALOG"),
+            ("gate-s", SCHEMA, Type::Schema, "USE_SCHEMA"),
+            ("verified-y", Y, Type::Table, "SELECT"),
+        ];
+        if reverse {
+            grants.reverse();
+        }
+        for (id, target, kind, privilege) in grants {
+            fixture
+                .grant(id, grant(id, target, kind, privilege, ADMISSION), ADMISSION)
+                .await;
+        }
+        let report = fixture.report(options()).await;
+        assert!(report.has_blockers());
+        assert!(report.plan.history_derived_mappings.is_empty());
+        for id in ["a-possible", "z-possible"] {
+            assert!(finding(&report, "ambiguous_historical_name", Some(id)));
+        }
+        let output = serde_json::to_value(report).unwrap();
+        let impact = &output["plan"]["impact"];
+        assert_eq!(impact["status"], "incomplete");
+        let select_losses = impact["potential_removals"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|row| row["capability"] == "SELECT")
+            .collect::<Vec<_>>();
+        let [only] = select_losses.as_slice() else {
+            panic!("expected a possible SELECT removal on X only: {impact}");
+        };
+        assert_eq!(only["object"]["object_id"], X);
+        assert_eq!(
+            only["possible_legacy_rows"],
+            json!([
+                {"grant_id": "a-possible", "principal_id": "p", "reason": "legacy_baseline_target_ambiguous"}
+            ])
+        );
+        for direction in ["removals", "conditional_removals"] {
+            assert!(
+                !impact[direction]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|row| row["capability"] == "SELECT")
+            );
+        }
+        impacts.push((
+            impact.clone(),
+            output["plan"]["pre_state"]["catalog_objects_sha256"].clone(),
+        ));
+    }
+    assert_eq!(impacts[0], impacts[1]);
+}
+
+#[tokio::test]
+async fn distinct_proven_and_approved_rows_expose_duplicate_destination_evidence() {
+    let mut fixture = Fixture::default();
+    fixture.legacy(1, OLD, vec![table(X, "name")], false).await;
+    fixture.principal("p", PrincipalKind::User, true).await;
+    let approved = grant("a-approved", "c.s.name", Type::Table, "SELECT", ADMISSION);
+    for row in [
+        grant("z-historical", "c.s.name", Type::Table, "SELECT", ADMISSION),
+        approved.clone(),
+        grant("gate-c", CAT, Type::Catalog, "USE_CATALOG", ADMISSION),
+        grant("gate-s", SCHEMA, Type::Schema, "USE_SCHEMA", ADMISSION),
+    ] {
+        fixture.grant(&row.grant_id.clone(), row, ADMISSION).await;
+    }
+    let report = fixture
+        .report(PlanOptions {
+            approvals: Some(approval(&approved, "a-approved", X, "ws")),
+            ..options()
+        })
+        .await;
+    assert!(report.has_blockers());
+    assert!(
+        report.plan.blockers.is_empty(),
+        "{:?}",
+        report.plan.blockers
+    );
+    assert_eq!(report.plan.history_derived_mappings.len(), 1);
+    assert_eq!(report.plan.operator_approved_mappings.len(), 1);
+    let output = serde_json::to_value(report).unwrap();
+    assert_eq!(
+        output["plan"]["duplicate_destination_evidence"],
+        json!([{
+            "target": {"object_type": "TABLE", "object_id": X},
+            "principal_id": "p",
+            "privilege": "SELECT",
+            "grant_ids": ["a-approved", "z-historical"]
+        }])
+    );
+    let impact = &output["plan"]["impact"];
+    assert_eq!(impact["status"], "complete");
+    for direction in ["additions", "removals", "potential_removals"] {
+        assert!(
+            !impact[direction]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|row| row["capability"] == "SELECT")
+        );
+    }
+}
+
+#[tokio::test]
+async fn backdated_legacy_ancestor_cannot_hide_behind_the_window_base() {
+    let mut fixture = Fixture::default();
+    fixture
+        .legacy(1, ADMISSION, vec![table(Y, "name")], false)
+        .await;
+    fixture.legacy(2, OLD, vec![table(X, "name")], false).await;
+    fixture
+        .legacy(3, REUSE, vec![table(X, "name"), table(Y, "other")], false)
+        .await;
+    fixture.principal("p", PrincipalKind::User, true).await;
+    fixture
+        .grant(
+            "admit",
+            grant("g", "c.s.name", Type::Table, "SELECT", ADMISSION),
+            ADMISSION,
+        )
+        .await;
+    let report = fixture.report(options()).await;
+    assert!(report.plan.history_derived_mappings.is_empty());
+    assert!(finding(&report, "incomplete_catalog_history", Some("g")));
+    assert_eq!(
+        report.plan.pre_state.catalog_history_boundary,
+        Some("retained_legacy_history_incomplete")
+    );
 }
 
 #[cfg(feature = "test-utils")]
@@ -1540,7 +1715,17 @@ async fn tenant_identity_grants_require_exact_retained_admission_but_use_current
                 principal.principal_id.clone()
             },
             identity_cut: pin.clone(),
-            ..grant(id, "metastore", Type::Metastore, "MANAGE", ADMISSION)
+            ..grant(
+                id,
+                "metastore",
+                Type::Metastore,
+                if matches!(*id, "older" | "current") {
+                    "BROWSE"
+                } else {
+                    "MANAGE"
+                },
+                ADMISSION,
+            )
         };
         ledger
             .append_event(&MetastoreEvent::new_scoped(
@@ -1574,6 +1759,30 @@ async fn tenant_identity_grants_require_exact_retained_admission_but_use_current
             assert!(finding(&first, reason, Some(id)), "{id}: {reason}");
         }
     }
+    let impact = serde_json::to_value(&first.plan.impact).unwrap();
+    assert!(
+        impact["potential_removals"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| {
+                r["capability"] == "SELECT"
+                    && r["object"]["object_id"] == "metastore"
+                    && r["possible_legacy_rows"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|input| {
+                            input["grant_id"] == "foreign"
+                                && input["reason"] == "grant_identity_cut_scope_mismatch"
+                        })
+            })
+    );
+    assert!(
+        impact["legacy_baseline_by_grant_id"]
+            .get("foreign")
+            .is_none()
+    );
     assert_eq!(first.plan.direct_immutable_id_grants.len(), 2);
     for row in first.plan.direct_immutable_id_grants {
         let expected = if row.pre_state.legacy_grant.grant_id == "older" {
@@ -1685,4 +1894,150 @@ async fn legacy_ledger_owner_is_not_used_as_typed_catalog_owner() {
             && row["release2_owned_chain_elements"] == json!([])
             && row["legacy_matching_grant_ids"] == json!([])
     }));
+}
+
+#[tokio::test]
+async fn synthetic_typed_metastore_is_unowned_even_with_a_legacy_root_owner() {
+    use crate::metastore::events::CatalogObjectRecord;
+    let mut fixture = Fixture::default();
+    fixture.legacy(1, OLD, vec![table(X, "name")], false).await;
+    fixture.principal("p", PrincipalKind::User, true).await;
+    fixture
+        .event(
+            "legacy-root-owner",
+            MetastoreMutation::CatalogObjectUpserted(CatalogObjectRecord {
+                object_id: "ws".into(),
+                qualified_name: "ws".into(),
+                object_type: "metastore".into(),
+                owner: "p".into(),
+                lifecycle_state: LifecycleState::Active,
+                updated_at_ms: ADMISSION,
+                properties: BTreeMap::new(),
+            }),
+            ADMISSION,
+        )
+        .await;
+    let output = serde_json::to_value(fixture.report(options()).await).unwrap();
+    let impact = &output["plan"]["impact"];
+    assert!(impact["removals"].as_array().unwrap().iter().any(|row| {
+        row["object"]["object_id"] == "ws"
+            && row["capability"] == "MANAGE"
+            && row["legacy_owner_of_record"] == true
+            && row["release2_owned_chain_elements"] == json!([])
+            && row["legacy_matching_grant_ids"] == json!([])
+    }));
+    assert_eq!(impact["additions"], json!([]));
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)] // Exercise all three owned ledger records on one cut.
+async fn populated_storage_owners_hold_typed_manage_but_need_explicit_storage_privileges() {
+    use crate::metastore::events::{
+        ExternalLocationRecord, ManagedRootRecord, StorageCredentialRecord,
+    };
+    let mut fixture = Fixture::default();
+    fixture.legacy(1, OLD, vec![table(X, "name")], false).await;
+    fixture.principal("p", PrincipalKind::User, true).await;
+    for (id, mutation) in [
+        (
+            "credential",
+            MetastoreMutation::StorageCredentialUpserted(StorageCredentialRecord {
+                credential_id: "credential".into(),
+                name: "credential".into(),
+                cloud: "aws".into(),
+                owner: "p".into(),
+                lifecycle_state: LifecycleState::Active,
+                updated_at_ms: ADMISSION,
+                properties: BTreeMap::new(),
+                secret_material_ref: None,
+                encrypted_payload: None,
+            }),
+        ),
+        (
+            "location",
+            MetastoreMutation::ExternalLocationUpserted(ExternalLocationRecord {
+                location_id: "location".into(),
+                name: "location".into(),
+                url: "s3://bucket/location".into(),
+                credential_id: "credential".into(),
+                owner: "p".into(),
+                lifecycle_state: LifecycleState::Active,
+                updated_at_ms: ADMISSION,
+                properties: BTreeMap::new(),
+            }),
+        ),
+        (
+            "root",
+            MetastoreMutation::ManagedRootUpserted(ManagedRootRecord {
+                root_id: "root".into(),
+                name: "root".into(),
+                workspace_id: "ws".into(),
+                url: "s3://bucket/root".into(),
+                owner: "p".into(),
+                lifecycle_state: LifecycleState::Active,
+                updated_at_ms: ADMISSION,
+                properties: BTreeMap::new(),
+            }),
+        ),
+    ] {
+        fixture.event(id, mutation, ADMISSION).await;
+    }
+    fixture
+        .grant(
+            "explicit",
+            grant(
+                "explicit",
+                "location",
+                Type::ExternalLocation,
+                "READ_FILES",
+                ADMISSION,
+            ),
+            ADMISSION,
+        )
+        .await;
+    let output = serde_json::to_value(fixture.report(options()).await).unwrap();
+    let impact = &output["plan"]["impact"];
+    assert_eq!(impact["status"], "complete");
+    let removed = impact["removals"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| {
+            assert_eq!(r["legacy_owner_of_record"], true);
+            assert_eq!(
+                r["release2_owned_chain_elements"],
+                json!([r["object"].clone()])
+            );
+            (
+                r["object"]["object_id"].as_str().unwrap(),
+                r["capability"].as_str().unwrap(),
+            )
+        })
+        .collect::<BTreeSet<_>>();
+    assert_eq!(
+        removed,
+        BTreeSet::from([
+            ("location", "WRITE_FILES"),
+            ("location", "CREDENTIAL_MINT"),
+            ("root", "READ_FILES"),
+            ("root", "WRITE_FILES"),
+            ("root", "CREDENTIAL_MINT"),
+        ])
+    );
+    let additions = impact["additions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|row| row["object"]["object_type"] != "METASTORE")
+        .collect::<Vec<_>>();
+    let [only] = additions.as_slice() else {
+        panic!("unexpected additions: {additions:?}")
+    };
+    assert_eq!(only["object"]["object_id"], "credential");
+    assert_eq!(only["capability"], "MANAGE");
+    assert_eq!(only["legacy_owner_of_record"], false);
+    assert_eq!(
+        only["release2_owned_chain_elements"],
+        json!([only["object"].clone()])
+    );
 }

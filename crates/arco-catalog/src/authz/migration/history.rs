@@ -17,7 +17,9 @@ use crate::manifest::{
 use crate::metastore::events::deterministic_hash;
 use crate::parquet_util::{read_catalogs, read_namespaces, read_tables};
 use crate::state::CatalogState;
-use crate::state_store::{ArcoStateReader, ControlMvpPaths, ControlMvpStateStore, StateScope};
+use crate::state_store::{
+    ArcoStateReader, ControlMvpPaths, ControlMvpStateStore, StateScope, StateToken,
+};
 
 const MAX_REVISIONS: usize = 128;
 
@@ -34,7 +36,9 @@ pub(super) struct History {
     pub(super) current: Objects,
     pub(super) head: Option<Revision>,
     revisions: Vec<(Revision, Objects)>,
+    chronology_suffix: Vec<Revision>,
     genesis: bool,
+    timeline_complete: bool,
     pub(super) boundary: Option<&'static str>,
 }
 
@@ -75,13 +79,15 @@ async fn control(storage: &ScopedStorage, oldest_needed: Option<i64>) -> Result<
     if selected.revisions.is_empty() {
         return Ok(missing_head());
     }
+    let timeline_complete = selected.boundary != Some("retained_control_history_incomplete");
     let mut revisions = Vec::new();
+    let mut chronology_suffix = Vec::new();
     for (token, at_ms) in selected.revisions {
-        let revision = Revision {
-            id: token.authority_manifest_id().into(),
-            sha256: format!("sha256:{}", token.manifest_witness()?),
-            at_ms,
-        };
+        let revision = control_revision(&token, at_ms)?;
+        if !chronology_suffix.is_empty() {
+            chronology_suffix.push(revision);
+            continue;
+        }
         let read = async {
             let reader = store.read_at(token).await?;
             objects(migration_catalog_rows(reader.as_ref()).await?)
@@ -92,9 +98,12 @@ async fn control(storage: &ScopedStorage, oldest_needed: Option<i64>) -> Result<
             Err(_) => {
                 selected.genesis = false;
                 selected.boundary = Some("retained_catalog_rows_unavailable");
-                break;
+                chronology_suffix.push(revision);
             }
         }
+    }
+    for (token, stamp) in &selected.chronology_suffix {
+        chronology_suffix.push(control_revision(token, *stamp)?);
     }
     let Some((head, current)) = revisions.first() else {
         return Err(invalid(
@@ -105,8 +114,18 @@ async fn control(storage: &ScopedStorage, oldest_needed: Option<i64>) -> Result<
         current: current.clone(),
         head: Some(head.clone()),
         revisions,
+        chronology_suffix,
         genesis: selected.genesis,
+        timeline_complete,
         boundary: selected.boundary,
+    })
+}
+
+fn control_revision(token: &StateToken, at_ms: i64) -> Result<Revision> {
+    Ok(Revision {
+        id: token.authority_manifest_id().into(),
+        sha256: format!("sha256:{}", token.manifest_witness()?),
+        at_ms,
     })
 }
 
@@ -115,7 +134,9 @@ fn missing_head() -> History {
         current: Objects::new(),
         head: None,
         revisions: Vec::new(),
+        chronology_suffix: Vec::new(),
         genesis: false,
+        timeline_complete: false,
         boundary: Some("catalog_authority_pointer_missing"),
     }
 }
@@ -139,7 +160,9 @@ async fn legacy(storage: &ScopedStorage, oldest_needed: Option<i64>) -> Result<H
         current,
         head: Some(head.clone()),
         revisions: Vec::new(),
+        chronology_suffix: Vec::new(),
         genesis: false,
+        timeline_complete: false,
         boundary: None,
     };
     if oldest_needed.is_none() {
@@ -147,17 +170,25 @@ async fn legacy(storage: &ScopedStorage, oldest_needed: Option<i64>) -> Result<H
     }
     let mut at_ms = head.at_ms;
     history.revisions.push((head, history.current.clone()));
-    while oldest_needed.is_some_and(|lower| at_ms >= lower) {
+    for seen in 1..=MAX_REVISIONS {
         if selected.snapshot_version == 0 {
-            history.genesis = true;
+            history.timeline_complete = legacy_objects(storage, &selected).await.is_ok();
+            history.genesis = history.timeline_complete;
             break;
         }
-        history.boundary = Some("retained_legacy_history_incomplete");
         let (Some(path), Some(expected)) =
             (&selected.previous_manifest_path, &selected.parent_hash)
         else {
+            // An initial nonzero snapshot can anchor a later window. It does
+            // not establish an empty catalog before that snapshot.
+            history.timeline_complete = selected.snapshot_version == 1
+                && selected.previous_manifest_path.is_none()
+                && selected.parent_hash.is_none();
             break;
         };
+        if seen == MAX_REVISIONS {
+            break;
+        }
         let Some(id) = path
             .rsplit('/')
             .next()
@@ -165,9 +196,6 @@ async fn legacy(storage: &ScopedStorage, oldest_needed: Option<i64>) -> Result<H
         else {
             break;
         };
-        if history.revisions.len() == MAX_REVISIONS {
-            break;
-        }
         let Ok((revision, parent)) = legacy_manifest(storage, id, path).await else {
             break;
         };
@@ -178,13 +206,25 @@ async fn legacy(storage: &ScopedStorage, oldest_needed: Option<i64>) -> Result<H
         {
             break;
         }
-        let Ok(objects) = legacy_objects(storage, &parent).await else {
-            break;
-        };
+        let needs_rows = oldest_needed.is_some_and(|lower| at_ms >= lower);
         at_ms = revision.at_ms;
-        history.revisions.push((revision, objects));
+        if needs_rows && history.boundary.is_none() {
+            if let Ok(objects) = legacy_objects(storage, &parent).await {
+                history.revisions.push((revision, objects));
+            } else {
+                history.boundary = Some("retained_catalog_rows_unavailable");
+                history.chronology_suffix.push(revision);
+            }
+        } else {
+            history.chronology_suffix.push(revision);
+        }
         selected = parent;
-        history.boundary = None;
+    }
+    if !history.timeline_complete {
+        history.boundary = Some("retained_legacy_history_incomplete");
+    }
+    if history.boundary.is_some() {
+        history.genesis = false;
     }
     Ok(history)
 }
@@ -383,9 +423,12 @@ impl History {
         lower: i64,
         upper: i64,
     ) -> std::result::Result<(ObjectRef, Vec<Revision>), Failure> {
+        if !self.timeline_complete {
+            return Err(Failure::Incomplete);
+        }
         let mut evidence = Vec::new();
         let mut within = None;
-        for (revision, objects) in &self.revisions {
+        for (index, (revision, objects)) in self.revisions.iter().enumerate() {
             // Include all newer witnesses up to the selected base in the plan.
             evidence.push(revision.clone());
             if revision.at_ms > upper {
@@ -400,7 +443,17 @@ impl History {
             }
             if revision.at_ms < lower {
                 return match resolution.as_slice() {
-                    [(object, _)] => Ok((object.clone(), evidence)),
+                    [(object, _)] => {
+                        evidence.extend(
+                            self.revisions
+                                .iter()
+                                .skip(index + 1)
+                                .map(|(revision, _)| revision)
+                                .chain(&self.chronology_suffix)
+                                .cloned(),
+                        );
+                        Ok((object.clone(), evidence))
+                    }
                     [] => Err(Failure::NameNotFound),
                     _ => Err(Failure::AmbiguousName),
                 };

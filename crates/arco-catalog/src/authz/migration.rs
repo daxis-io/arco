@@ -75,11 +75,13 @@ pub struct MigrationPlan {
 }
 
 impl MigrationPlan {
-    /// Whether there are unresolved items or the modeled comparison is incomplete.
+    /// Whether unresolved items, duplicate destinations, or incomplete impact block a clean plan.
     /// A false result is not readiness.
     #[must_use]
     pub fn has_blockers(&self) -> bool {
-        !self.plan.blockers.is_empty() || !self.plan.impact.complete()
+        !self.plan.blockers.is_empty()
+            || !self.plan.duplicate_destination_evidence.is_empty()
+            || !self.plan.impact.complete()
     }
 }
 
@@ -94,6 +96,7 @@ struct Plan {
     direct_immutable_id_grants: Vec<DirectGrant>,
     history_derived_mappings: Vec<Mapping>,
     operator_approved_mappings: Vec<Mapping>,
+    duplicate_destination_evidence: Vec<DuplicateDestination>,
     inert_grants: BTreeSet<Finding>,
     group_grants: BTreeSet<Finding>,
     blockers: BTreeSet<Finding>,
@@ -191,6 +194,14 @@ struct Mapping {
     target: ObjectRef,
     destination_rows: Vec<GrantRecord>,
     proof: Proof,
+}
+
+#[derive(Debug, Serialize)]
+struct DuplicateDestination {
+    target: ObjectRef,
+    principal_id: String,
+    privilege: &'static str,
+    grant_ids: Vec<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -322,6 +333,7 @@ pub async fn plan(storage: ScopedStorage, mut options: PlanOptions) -> Result<Mi
         direct_immutable_id_grants: Vec::new(),
         history_derived_mappings: Vec::new(),
         operator_approved_mappings: Vec::new(),
+        duplicate_destination_evidence: Vec::new(),
         inert_grants: BTreeSet::new(),
         group_grants: BTreeSet::new(),
         blockers: BTreeSet::new(),
@@ -348,9 +360,45 @@ pub async fn plan(storage: ScopedStorage, mut options: PlanOptions) -> Result<Mi
     body.inventory(&state, &objects);
     let mut baseline = BTreeMap::new();
     let mut release2 = BTreeMap::new();
+    let mut possible_legacy = Vec::new();
     for row in state.grants.values() {
         let approval = approvals.remove(&row.grant_id);
-        let identity_digest = match identity_evidence.get(&row.grant_id) {
+        let identity = identity_evidence.get(&row.grant_id);
+        if row.lifecycle_state == LifecycleState::Active {
+            if history.head.is_none() || !retained.complete {
+                let reason = if retained.complete {
+                    "catalog_authority_pointer_missing"
+                } else {
+                    "incomplete_metastore_history"
+                };
+                possible_legacy.push((Finding::grant(reason, row), Vec::new()));
+            } else {
+                let (target, mut candidates) = legacy_baseline_target(row, &objects);
+                let issue = match &target {
+                    LegacyTarget::Missing => Some("legacy_baseline_target_missing"),
+                    LegacyTarget::Ambiguous => Some("legacy_baseline_target_ambiguous"),
+                    _ => None,
+                };
+                if let Some(reason) = issue {
+                    body.blockers.insert(Finding::grant(reason, row));
+                }
+                if let Some(Err(reason)) = identity {
+                    candidates.extend(target.target().cloned());
+                    let reason = if candidates.is_empty() {
+                        "legacy_baseline_target_missing"
+                    } else {
+                        reason
+                    };
+                    possible_legacy.push((Finding::grant(reason, row), candidates));
+                } else {
+                    if let Some(reason) = issue {
+                        possible_legacy.push((Finding::grant(reason, row), candidates));
+                    }
+                    baseline.insert(row.grant_id.clone(), target);
+                }
+            }
+        }
+        let identity_digest = match identity {
             Some(Err(reason)) => {
                 body.blockers.insert(Finding::grant(reason, row));
                 if approval.is_some() {
@@ -364,18 +412,6 @@ pub async fn plan(storage: ScopedStorage, mut options: PlanOptions) -> Result<Mi
             Some(Ok(digest)) => Some(digest.clone()),
             None => None,
         };
-        if row.lifecycle_state == LifecycleState::Active && history.head.is_some() {
-            let target = legacy_baseline_target(row, &objects);
-            let issue = match &target {
-                LegacyTarget::Missing => Some("legacy_baseline_target_missing"),
-                LegacyTarget::Ambiguous => Some("legacy_baseline_target_ambiguous"),
-                _ => None,
-            };
-            if let Some(reason) = issue {
-                body.blockers.insert(Finding::grant(reason, row));
-            }
-            baseline.insert(row.grant_id.clone(), target);
-        }
         let effective = retained
             .complete
             .then(|| admission.get(row.grant_id.as_str()).copied())
@@ -397,6 +433,7 @@ pub async fn plan(storage: ScopedStorage, mut options: PlanOptions) -> Result<Mi
             "approval names a grant absent from the selected cut",
         ));
     }
+    body.record_duplicate_destinations();
     let unresolved = body
         .blockers
         .iter()
@@ -428,13 +465,14 @@ pub async fn plan(storage: ScopedStorage, mut options: PlanOptions) -> Result<Mi
         .chain(&body.group_grants)
         .cloned()
         .collect();
-    body.impact = impact::Report::new(gaps, baseline);
+    body.impact = impact::Report::new(gaps, baseline, &possible_legacy);
     if retained.complete && history.head.is_some() {
         body.impact.compare(
             &state,
             &objects,
             metastore_id,
             &release2,
+            &possible_legacy,
             body.identity_binding.as_ref(),
         );
     }
@@ -825,38 +863,38 @@ fn is_catalog_name_candidate(kind: Type, id: &str) -> bool {
 
 // This current-name lookup models legacy behavior for comparison only. It
 // cannot supply the destination of a migration step.
-fn legacy_baseline_target(row: &GrantRecord, objects: &Objects) -> LegacyTarget {
+fn legacy_baseline_target(row: &GrantRecord, objects: &Objects) -> (LegacyTarget, Vec<ObjectRef>) {
     let Some(kind) = Type::parse(&row.object_type) else {
-        return LegacyTarget::Missing;
+        return (LegacyTarget::Missing, Vec::new());
     };
     let direct = ObjectRef::new(kind, &row.object_id);
     let names = matching_names(objects, kind, &row.object_id);
-    match (objects.contains_key(&direct), names.as_slice()) {
+    let target = match (objects.contains_key(&direct), names.as_slice()) {
         (true, []) => LegacyTarget::ImmutableId(direct),
         (false, [(key, _)]) => LegacyTarget::CurrentNameModel(key.clone()),
         (true, [(key, _)]) if *key == direct => LegacyTarget::ImmutableId(direct),
         (false, []) => LegacyTarget::Missing,
-        _ => LegacyTarget::Ambiguous,
-    }
+        (has_id, _) => {
+            let candidates = names
+                .into_iter()
+                .map(|(key, _)| key)
+                .chain(has_id.then_some(direct))
+                .collect::<BTreeSet<_>>();
+            return (LegacyTarget::Ambiguous, candidates.into_iter().collect());
+        }
+    };
+    (target, Vec::new())
 }
 
 fn all_objects(current: &Objects, metastore_id: &str, state: &MetastoreState) -> Objects {
     let mut objects = current.clone();
-    let root_owner = state
-        .catalog_objects
-        .get(metastore_id)
-        .filter(|row| {
-            row.lifecycle_state == LifecycleState::Active
-                && Type::parse(&row.object_type) == Some(Type::Metastore)
-        })
-        .map(|row| row.owner.clone())
-        .filter(|owner| !owner.is_empty());
+    // The synthetic typed root has no catalog owner record in either format.
     objects.insert(
         ObjectRef::new(Type::Metastore, metastore_id),
         Object {
             name: metastore_id.into(),
             parent: None,
-            owner: root_owner,
+            owner: None,
         },
     );
     for (kind, id, name, owner, lifecycle) in state
@@ -905,6 +943,35 @@ fn all_objects(current: &Objects, metastore_id: &str, state: &MetastoreState) ->
 }
 
 impl Plan {
+    fn record_duplicate_destinations(&mut self) {
+        let mut by_destination = BTreeMap::<_, BTreeSet<_>>::new();
+        for mapping in self
+            .history_derived_mappings
+            .iter()
+            .chain(&self.operator_approved_mappings)
+        {
+            let row = &mapping.pre_state.legacy_grant;
+            if let Ok(privilege) = row.privilege.parse::<Privilege>() {
+                by_destination
+                    .entry((&mapping.target, &row.principal_id, privilege.as_str()))
+                    .or_default()
+                    .insert(&row.grant_id);
+            }
+        }
+        self.duplicate_destination_evidence = by_destination
+            .into_iter()
+            .filter(|(_, ids)| ids.len() > 1)
+            .map(
+                |((target, principal_id, privilege), ids)| DuplicateDestination {
+                    target: target.clone(),
+                    principal_id: principal_id.clone(),
+                    privilege,
+                    grant_ids: ids.into_iter().cloned().collect(),
+                },
+            )
+            .collect();
+    }
+
     fn inventory(&mut self, state: &MetastoreState, objects: &Objects) {
         for principal in state
             .principals

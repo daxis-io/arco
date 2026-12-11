@@ -156,8 +156,9 @@ arco-api authz-migrate --plan TENANT WORKSPACE --authority control-v1 \
 ```
 
 The output is JSON. Exit 0 means the modeled comparison is complete and the
-report has no blockers. Exit 2 means JSON was produced with blockers or an
-incomplete comparison. Exit 1 means no plan was produced. Neither
+report has no blockers or duplicate destination evidence. Exit 2 means JSON
+was produced with blockers, duplicate destination evidence, or an incomplete
+comparison. Exit 1 means no plan was produced. Neither
 success nor the presence of a plan ID is a readiness decision. A moving cut,
 an invalid selected snapshot, or an unsettled next slot refuses planning.
 Individual invalid identity pins appear as unresolved rows.
@@ -197,9 +198,12 @@ Checksum-free legacy snapshots may be readable by normal clients, but they
 cannot provide authorization inventory here. Unauthenticated older material
 truncates the proof. A missing or inconsistent selected file refuses the
 report. The planner does not use audit projections, wall-clock time of the
-plan, or a name's current resolution to infer a destination ID. It reads at most 128 catalog revisions. Missing
-or untrusted history, inaccessible ancestry, a crossed restore, or a name or
-parent change in the proof window can leave a row unresolved. Missing or
+plan, or a name's current resolution to infer a destination ID. For historical
+proofs, it authenticates chronology within a budget of 128 catalog revisions.
+It checks predecessor timestamps beyond the first snapshot below the proof
+window, without loading older object snapshots there. Timestamp regression,
+missing or untrusted history, inaccessible ancestry, a crossed restore, or a
+name or parent change in the proof window can leave a row unresolved. Missing or
 unverifiable metastore events suppress mapping proposals and the comparison.
 No schema or parent is invented. Opaque names indistinguishable from stable
 IDs are not inferred.
@@ -239,23 +243,51 @@ Example approval file:
 The report compares two policy models over the selected current objects.
 `legacy_baseline_by_grant_id` distinguishes direct immutable IDs from an
 explicit current-name model of effective legacy behavior, and records missing
-and ambiguous targets. That model can show a loss on the object a name refers
-to today. It is never migration identity evidence. Legacy ownership comes
-from the settled ledger where the legacy permission compiler sees it. Typed
-catalog ownership comes from the authenticated catalog records. A legacy
-ledger owner is not automatically an owner of the typed catalog object.
+and ambiguous targets. A current name can model a legacy effect in this report
+only. Migration identity requires its own evidence.
 
-`impact.status` is incomplete when required comparison evidence is missing or
-unmodeled. `incomplete` identifies affected grant IDs, principals or objects
-when known. Deltas affected by those gaps appear only in
-`conditional_additions` or `conditional_removals`. An unavailable current
-catalog or incomplete ledger can omit the comparison entirely. The ordinary
-addition and removal lists contain only deltas proven within the two stated
-models for the affected principal and object. They are not live access
-decisions. Change entries list all matching legacy grant inputs and the typed
-chain's grant inputs, including possible usage gates, plus owner evidence.
-Those lists do not assign causal credit to one row. An overlapping grant can
-preserve access after another grant moves.
+Legacy owner rows come from the active records in the settled ledger. An
+active `METASTORE` record for the scope ID supplies the legacy root owner.
+The release-2 model gives the synthetic metastore root no owner because the
+selected catalog authority has no typed root owner record. It reads catalog,
+schema and table owners from the authenticated records' `owner_principal_id`.
+For external locations, managed roots and storage credentials the typed
+chain uses the active ledger record's `owner` field. The legacy owner model
+includes external locations and managed roots. It has no storage-credential
+owner row. The shared typed chain rule allows a storage securable's owner to
+hold `MANAGE`, and requires an explicit applicable grant for `READ_FILES`,
+`WRITE_FILES` and `CREDENTIAL_MINT`.
+
+`impact.status` is incomplete when a comparison input is missing or unmodeled.
+`incomplete` identifies the affected grant IDs, principals or objects where
+known. The ordinary `additions` and `removals` each reflect a modeled allow
+on one side and a modeled deny on the other for the affected principal and
+object. `conditional_additions`
+and `conditional_removals` compare known inputs where a gap makes the delta
+conditional. In these four lists, `legacy_matching_grant_ids` are known
+baseline rows that match the capability, and `release2_chain_grant_ids` are
+typed inputs considered on the chain, including possible usage gates. Owner
+fields record ownership on each side. These lists show evidence, without
+assigning sole causal credit to any row.
+
+`potential_removals` lists candidate-only legacy effects when a plausible
+current object matches an ambiguous baseline or a grant has unresolved
+identity evidence. Each entry lists its `possible_legacy_rows` with source
+IDs and reasons. Those rows could have supplied the capability under the
+legacy model. They carry neither an established legacy allow nor a migration
+destination. A capability already supplied by a known legacy or release-2
+path is excluded from this list. `unquantifiable_legacy_rows` identifies rows
+that lack a credible object or a modeled legacy effect, with the reason.
+An unavailable current catalog or incomplete ledger can prevent all delta
+evaluation. An empty delta list in an incomplete report establishes no
+absence of impact.
+
+`duplicate_destination_evidence` lists sorted distinct source row IDs for
+each scoped target, principal and canonical privilege reached by multiple
+historical or approved mappings. It blocks an exit-0 result and needs
+reconciliation before any future apply or verification. Both mappings stay
+in the report, and the evidence leaves the modeled privilege and impact
+status as evaluated.
 
 The comparison covers modeled privileges, usage and visibility. It does not
 simulate group expansion, placement, profile allowlists, request-specific

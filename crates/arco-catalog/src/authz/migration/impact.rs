@@ -23,6 +23,8 @@ pub(super) struct Report {
     removals: Vec<Change>,
     conditional_additions: Vec<Change>,
     conditional_removals: Vec<Change>,
+    potential_removals: Vec<PotentialRemoval>,
+    unquantifiable_legacy_rows: BTreeSet<Finding>,
     objects_without_complete_chains: Vec<ObjectRef>,
 }
 
@@ -48,20 +50,45 @@ struct Change {
     release2_owned_chain_elements: Vec<ObjectRef>,
 }
 
+#[derive(Debug, Serialize)]
+struct PotentialRemoval {
+    principal_id: String,
+    object: ObjectRef,
+    capability: &'static str,
+    possible_legacy_rows: Vec<Finding>,
+}
+
 impl Report {
     pub(super) fn new(
         incomplete: BTreeSet<Finding>,
         legacy_baseline_by_grant_id: BTreeMap<String, LegacyTarget>,
+        possible_legacy: &[(Finding, Vec<ObjectRef>)],
     ) -> Self {
         let status = if incomplete.is_empty() {
             ComparisonStatus::Complete
         } else {
             ComparisonStatus::Incomplete
         };
+        let unquantifiable_legacy_rows = possible_legacy
+            .iter()
+            .filter(|(_, candidates)| candidates.is_empty())
+            .map(|(finding, _)| finding)
+            .chain(incomplete.iter().filter(|gap| {
+                matches!(
+                    gap.reason,
+                    "principal_missing_from_current_inventory"
+                        | "principal_kind_not_modeled"
+                        | "group_grant_not_expanded"
+                        | "unmodeled_grant"
+                )
+            }))
+            .cloned()
+            .collect();
         Self {
             status,
             incomplete,
             legacy_baseline_by_grant_id,
+            unquantifiable_legacy_rows,
             ..Self::default()
         }
     }
@@ -77,6 +104,7 @@ impl Report {
         objects: &Objects,
         metastore_id: &str,
         release2: &BTreeMap<String, ObjectRef>,
+        possible_legacy: &[(Finding, Vec<ObjectRef>)],
         binding: Option<&IdentityBinding>,
     ) {
         let mut candidate = state.clone();
@@ -96,6 +124,8 @@ impl Report {
             TypedIndexInput::new(&candidate, watermark).with_identity_binding(&binding_for),
         );
         let legacy = legacy_privileges(state, &self.legacy_baseline_by_grant_id);
+        let possible =
+            self.possible_legacy_privileges(state, objects, metastore_id, possible_legacy);
         let incomplete_scope = self.incomplete.iter().any(|gap| {
             (gap.principal_id.is_none() && gap.object.is_none())
                 || matches!(
@@ -134,15 +164,32 @@ impl Report {
                         gap.principal_id.as_deref() == Some(id)
                             || gap.object.as_ref() == Some(object)
                     });
-                let old = legacy.get(&(id, object.clone()));
+                let key = (id, object.clone());
+                let old = legacy.get(&key);
+                let maybe_old = possible.get(&key);
+                let possible_loss = |capability, privilege, table_discover| {
+                    let possible_legacy_rows = maybe_old
+                        .into_iter()
+                        .flatten()
+                        .filter(|(_, held)| {
+                            legacy_matches_privilege(*held, privilege, table_discover)
+                        })
+                        .map(|(input, _)| (*input).clone())
+                        .collect::<Vec<_>>();
+                    (!possible_legacy_rows.is_empty()).then(|| PotentialRemoval {
+                        principal_id: id.into(),
+                        object: object.clone(),
+                        capability,
+                        possible_legacy_rows,
+                    })
+                };
                 let legacy_owner_of_record = legacy_owner(state, object, id);
                 let legacy_matches = |privilege, table_discover| {
                     old.into_iter()
                         .flatten()
                         .filter_map(|(grant_id, held)| {
-                            (held.legacy_implies(privilege)
-                                || (table_discover && held.legacy_implies(Privilege::Select)))
-                            .then_some((*grant_id).to_owned())
+                            legacy_matches_privilege(*held, privilege, table_discover)
+                                .then_some((*grant_id).to_owned())
                         })
                         .collect::<Vec<_>>()
                 };
@@ -175,8 +222,8 @@ impl Report {
                 };
                 let has_usage = visibility.as_ref().is_some_and(|v| v.gates(&chain));
                 for privilege in Privilege::ALL {
-                    let legacy_allows =
-                        legacy_capability(object.kind, privilege) && old_holds(privilege);
+                    let legacy_applies = legacy_capability(object.kind, privilege);
+                    let legacy_allows = legacy_applies && old_holds(privilege);
                     let needs_usage = usage_required(object.kind, privilege);
                     let usage_passes = has_usage
                         && (privilege != Privilege::CreateTable || new_holds(Privilege::UseSchema));
@@ -207,6 +254,13 @@ impl Report {
                     } else {
                         "legacy_allow_not_reproduced"
                     };
+                    if !legacy_allows && !release2_allows && legacy_applies {
+                        self.potential_removals.extend(possible_loss(
+                            privilege.as_str(),
+                            privilege,
+                            false,
+                        ));
+                    }
                     if legacy_allows != release2_allows {
                         push_change(
                             self,
@@ -217,7 +271,11 @@ impl Report {
                                 object: object.clone(),
                                 capability: privilege.as_str(),
                                 reason,
-                                legacy_matching_grant_ids: legacy_matches(privilege, false),
+                                legacy_matching_grant_ids: if legacy_applies {
+                                    legacy_matches(privilege, false)
+                                } else {
+                                    Vec::new()
+                                },
                                 release2_chain_grant_ids: release2_chain_grant_ids.clone(),
                                 legacy_owner_of_record,
                                 release2_owned_chain_elements: release2_owned_chain_elements
@@ -230,6 +288,13 @@ impl Report {
                     let old_discover = old_holds(Privilege::Browse)
                         || (object.kind == Type::Table && old_holds(Privilege::Select));
                     let new_discover = visibility.as_ref().is_some_and(|v| v.visible(&chain));
+                    if !old_discover && !new_discover {
+                        self.potential_removals.extend(possible_loss(
+                            "DISCOVER",
+                            Privilege::Browse,
+                            object.kind == Type::Table,
+                        ));
+                    }
                     if old_discover != new_discover {
                         push_change(
                             self,
@@ -253,6 +318,73 @@ impl Report {
                 }
             }
         }
+    }
+
+    fn possible_legacy_privileges<'a>(
+        &mut self,
+        state: &'a MetastoreState,
+        objects: &Objects,
+        metastore_id: &str,
+        possible_legacy: &'a [(Finding, Vec<ObjectRef>)],
+    ) -> BTreeMap<(&'a str, ObjectRef), Vec<(&'a Finding, Privilege)>> {
+        let mut possible = BTreeMap::<_, Vec<_>>::new();
+        for (finding, candidates) in possible_legacy.iter().filter(|(_, c)| !c.is_empty()) {
+            let Some(row) = finding
+                .grant_id
+                .as_ref()
+                .and_then(|id| state.grants.get(id))
+            else {
+                continue;
+            };
+            let principal_issue = match state.principals.get(&row.principal_id) {
+                None => Some("principal_missing_from_current_inventory"),
+                Some(r) if r.lifecycle_state != LifecycleState::Active => {
+                    Some("principal_inactive")
+                }
+                Some(r) if r.principal_kind == PrincipalKind::Group => {
+                    Some("group_grant_not_expanded")
+                }
+                Some(r) if r.principal_kind == PrincipalKind::ExternalSubject => {
+                    Some("principal_kind_not_modeled")
+                }
+                _ => None,
+            };
+            let privilege = row.privilege.parse::<Privilege>().ok();
+            for object in candidates {
+                let issue = principal_issue.or_else(|| {
+                    let effect = privilege.is_some_and(|held| {
+                        held.is_legacy()
+                            && (Privilege::ALL.iter().any(|p| {
+                                legacy_capability(object.kind, *p) && held.legacy_implies(*p)
+                            }) || (object.kind.is_catalog_hierarchy()
+                                && legacy_matches_privilege(
+                                    held,
+                                    Privilege::Browse,
+                                    object.kind == Type::Table,
+                                )))
+                    });
+                    if !effect {
+                        Some("no_modeled_legacy_privilege_effect")
+                    } else if chain(objects, metastore_id, object).is_none() {
+                        Some("incomplete_securable_chain")
+                    } else {
+                        None
+                    }
+                });
+                if let Some(reason) = issue {
+                    self.unquantifiable_legacy_rows.insert(Finding {
+                        object: Some(object.clone()),
+                        ..Finding::grant(reason, row)
+                    });
+                } else if let Some(privilege) = privilege {
+                    possible
+                        .entry((row.principal_id.as_str(), object.clone()))
+                        .or_default()
+                        .push((finding, privilege));
+                }
+            }
+        }
+        possible
     }
 }
 
@@ -307,6 +439,10 @@ fn legacy_owner(state: &MetastoreState, object: &ObjectRef, principal: &str) -> 
             .is_some_and(|row| row.owner == principal),
         _ => false,
     }
+}
+
+fn legacy_matches_privilege(held: Privilege, requested: Privilege, table_discover: bool) -> bool {
+    held.legacy_implies(requested) || (table_discover && held.legacy_implies(Privilege::Select))
 }
 
 fn legacy_capability(kind: Type, privilege: Privilege) -> bool {

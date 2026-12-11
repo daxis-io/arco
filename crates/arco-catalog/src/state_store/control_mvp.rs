@@ -7033,6 +7033,7 @@ impl ArcoStateReader for ControlMvpStateStore {
 
 pub(crate) struct MigrationRevisions {
     pub(crate) revisions: Vec<(StateToken, i64)>,
+    pub(crate) chronology_suffix: Vec<(StateToken, i64)>,
     pub(crate) genesis: bool,
     pub(crate) boundary: Option<&'static str>,
 }
@@ -7048,14 +7049,17 @@ impl ControlMvpStateStore {
         let Some((pointer, _, _)) = self.load_pinned_pointer().await? else {
             return Ok(MigrationRevisions {
                 revisions: Vec::new(),
+                chronology_suffix: Vec::new(),
                 genesis: false,
                 boundary: Some("catalog_authority_pointer_missing"),
             });
         };
         let current = self.load_manifest_for_pointer(&pointer).await?;
         let mut revisions = Vec::new();
+        let mut chronology_suffix = Vec::new();
         let mut genesis = false;
         let mut boundary = None;
+        let mut reached_window_base = false;
         let mut consider = |manifest: &ControlMvpManifest, digest: &str| {
             let sequence = manifest.logical_sequence;
             let stamp = manifest.committed_at_ms;
@@ -7066,12 +7070,20 @@ impl ControlMvpStateStore {
             if restore && oldest_needed.is_some_and(|lower| stamp >= lower) {
                 boundary = Some("control_catalog_restore_boundary");
             }
-            revisions.push((
+            let revision = (
                 self.token(manifest.manifest_id.clone(), sequence)
                     .with_manifest_witness(digest.to_string()),
                 stamp,
-            ));
-            (oldest_needed.is_none_or(|lower| stamp < lower) || genesis || restore).then_some(())
+            );
+            if reached_window_base {
+                chronology_suffix.push(revision);
+            } else {
+                revisions.push(revision);
+            }
+            // Keep authenticating ancestry after the last snapshot we need. A
+            // backdated descendant can otherwise conceal updates inside the window.
+            reached_window_base |= oldest_needed.is_some_and(|lower| stamp < lower);
+            (genesis || restore).then_some(())
         };
         if oldest_needed.is_none() {
             consider(&current, &pointer.manifest_checksum_sha256);
@@ -7090,8 +7102,8 @@ impl ControlMvpStateStore {
                     if revisions.is_empty() {
                         return Err(error);
                     }
-                    // A retained ancestor can have expired. A prefix that already
-                    // authenticated still proves intervals fully within that prefix.
+                    // Keep the selected head for inventory. Incomplete chronology
+                    // cannot authenticate an admission window.
                     genesis = false;
                     boundary = Some("retained_control_history_incomplete");
                 }
@@ -7101,6 +7113,7 @@ impl ControlMvpStateStore {
         }
         Ok(MigrationRevisions {
             revisions,
+            chronology_suffix,
             genesis,
             boundary,
         })
@@ -12108,7 +12121,12 @@ mod tests {
             .await
             .unwrap();
 
-        let selected = store.migration_revisions(Some(0), 8).await.unwrap();
+        // The selected head is already below the lower bound. Its parent
+        // would fall in the proof window and must still be checked.
+        let selected = store
+            .migration_revisions(Some(parent.committed_at_ms), 8)
+            .await
+            .unwrap();
         assert_eq!(selected.revisions.len(), 1);
         assert!(!selected.genesis);
         assert_eq!(

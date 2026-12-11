@@ -27,6 +27,32 @@ uppercase or unhyphenated UUIDv7 strings, return HTTP 400. Use the same key
 and payload on retries to deduplicate them. Catalog configuration advertises
 an `idempotency-key-lifetime` of `PT1H` (one hour).
 
+## Published metadata reads
+
+The REST load route validates published Iceberg metadata with the pinned
+iceberg-rust reader before building the response. It retains the Arco REST
+representation, including v1 refs and fields Arco does not model. For F7
+([#568](https://github.com/daxis-io/arco/pull/568)), absent optional
+`snapshots`, `snapshot-log`, `metadata-log` and `properties` are empty in the
+response. An omitted v1 `last-sequence-number` reads as zero. The same field
+is still required in v2 and v3. Explicit malformed values are not omissions.
+
+The frozen pre-adoption corpus distinguishes omissions from lost semantics:
+
+| Frozen input | REST load |
+| --- | --- |
+| `commit-upgrade-to-v3` | Returns `next-row-id: 0` in memory only if the effective published pointer and its same-directory predecessor prove the first commit was an upgrade from an empty v2 table. The predecessor must match the table and metadata log, and the only differences can be the version, sequence, timestamp, and new metadata log entry. Iceberg initializes the counter to zero on a v3 upgrade. An empty v3 snapshot list alone is not evidence. |
+| `register-v3` | Rejected. The registration lost its counter, snapshot row range and field defaults. The reader cannot reconstruct them. |
+| `register-schemaless` | Rejected. No schema matches the current schema ID. |
+| `commit-empty-summary` | Rejected. Snapshot 5 has no recorded operation. |
+| `create-unpartitioned` | Accepted unchanged. Its empty spec and sort-order lists use the upstream defaults for validation. |
+
+A rejection is a load error, not a rewrite or a fallback to an earlier
+pointer. This read slice changes neither persisted bytes nor write admission.
+Register, commit, reconciliation and GC retain their existing decoding.
+Passing this check does not qualify a future writer switch or rollback of
+those paths to upstream-written files.
+
 ## Compatibility Matrix
 
 | Engine | Version coverage | Status |

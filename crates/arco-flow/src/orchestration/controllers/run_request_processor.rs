@@ -839,6 +839,7 @@ mod tests {
             "workspace-prod",
         )
         .unwrap();
+        MicroCompactor::provision_workspace(&storage).await.unwrap();
         storage
             .put_raw(
                 ApiPaths::manifest_latest_index_path(),
@@ -1008,6 +1009,7 @@ mod tests {
             "workspace-prod",
         )
         .unwrap();
+        MicroCompactor::provision_workspace(&storage).await.unwrap();
         storage
             .put_raw(
                 ApiPaths::manifest_latest_index_path(),
@@ -1278,6 +1280,7 @@ mod tests {
             "workspace-prod",
         )
         .unwrap();
+        MicroCompactor::provision_workspace(&storage).await.unwrap();
         storage
             .put_raw(
                 ApiPaths::manifest_latest_index_path(),

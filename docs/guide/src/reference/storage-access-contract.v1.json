@@ -271,7 +271,7 @@
       "root": "workspace",
       "prefix": "ledger/orchestration/",
       "key_template": "ledger/orchestration/{date}/{event_id}.json",
-      "description": "every orchestration append creates its event and reads it back on a conflict; no component lists these events: the sweeper tells an idle workspace from a lagging one by reading the orchestration compaction lock instead",
+      "description": "every orchestration append creates its event and reads it back on a conflict; exact restore can create byte-identical witnessed events before its fenced install; no component lists these events: the sweeper tells an idle workspace from a lagging one by reading the orchestration compaction lock instead",
       "conditions": {
         "create": [
           "if-absent"
@@ -322,7 +322,8 @@
         {
           "component": "flow-compactor",
           "operations": [
-            "read"
+            "read",
+            "create"
           ],
           "when": []
         }
@@ -342,6 +343,13 @@
           "item": "fn append",
           "shows": [
             "read",
+            "create"
+          ]
+        },
+        {
+          "file": "crates/arco-flow/src/orchestration/compactor/service/replay.rs",
+          "item": "fn put_immutable",
+          "shows": [
             "create"
           ]
         }
@@ -950,7 +958,7 @@
         },
         {
           "file": "crates/arco-flow/src/orchestration/flow_service.rs",
-          "item": "fn append_events_and_compact_from_snapshot",
+          "item": "fn append_checked_events_and_compact",
           "shows": [
             "caller"
           ]
@@ -2510,7 +2518,7 @@
       "root": "workspace",
       "prefix": "outputs/",
       "key_template": "outputs/{run_id}/{task_key}/attempt-{attempt}-{attempt_id}/part-00000.parquet",
-      "description": "the task output upload route writes one attempt's Parquet output create-only at a key it derives from the task token's attempt scope, and reads an existing object back to answer an identical re-upload; the task input read route reads a verified output back, checked against its descriptor, for a downstream task in the same run",
+      "description": "the task output upload route writes one attempt's Parquet output create-only at a key it derives from the task token's attempt scope, and reads an existing object back to answer an identical re-upload; the task input read route reads a verified output back, checked against its descriptor, for a downstream task in the same run. The sweeper reads the winning attempt's output to retry a pending verification",
       "conditions": {
         "create": [
           "if-absent"
@@ -2523,6 +2531,13 @@
           "operations": [
             "read",
             "create"
+          ],
+          "when": []
+        },
+        {
+          "component": "flow-sweeper",
+          "operations": [
+            "read"
           ],
           "when": []
         }
@@ -2556,6 +2571,13 @@
           "item": "fn read",
           "shows": [
             "read"
+          ]
+        },
+        {
+          "file": "crates/arco-flow/src/orchestration/sweeper_service.rs",
+          "item": "fn retry_pending_publications",
+          "shows": [
+            "caller"
           ]
         }
       ]
@@ -3067,7 +3089,7 @@
       "root": "workspace",
       "prefix": "state/orchestration/manifest.pointer.json",
       "key_template": "state/orchestration/manifest.pointer.json",
-      "description": "every orchestration compaction publishes the manifest pointer, create-only the first time and by version match after that",
+      "description": "provisioning and exact fenced restore can create a pointer; live publishers must replace an existing pointer by version match",
       "conditions": {
         "create": [
           "if-absent"
@@ -3096,7 +3118,6 @@
         {
           "component": "api",
           "operations": [
-            "create",
             "overwrite"
           ],
           "when": [
@@ -3113,7 +3134,6 @@
         {
           "component": "flow-dispatcher",
           "operations": [
-            "create",
             "overwrite"
           ],
           "when": [
@@ -3130,7 +3150,6 @@
         {
           "component": "flow-sweeper",
           "operations": [
-            "create",
             "overwrite"
           ],
           "when": [
@@ -3147,7 +3166,6 @@
         {
           "component": "flow-automation-reconciler",
           "operations": [
-            "create",
             "overwrite"
           ],
           "when": [
@@ -3158,7 +3176,6 @@
           "component": "flow-timer-ingest",
           "operations": [
             "read",
-            "create",
             "overwrite"
           ],
           "when": [
@@ -3184,11 +3201,95 @@
           ]
         },
         {
+          "file": "crates/arco-flow/src/orchestration/compactor/bootstrap.rs",
+          "item": "fn provision_workspace",
+          "shows": [
+            "create"
+          ]
+        },
+        {
           "file": "crates/arco-core/src/publish.rs",
           "item": "fn publish_snapshot_pointer_transaction",
           "shows": [
-            "create",
             "overwrite"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "orchestration-bootstrap-reservation",
+      "root": "workspace",
+      "prefix": "state/orchestration/bootstrap-reservation.v1",
+      "key_template": "state/orchestration/bootstrap-reservation.v1",
+      "description": "permanent create-only allocation record for operator provisioning and exact restore",
+      "conditions": {
+        "create": [
+          "if-absent"
+        ],
+        "overwrite": []
+      },
+      "access": [
+        {
+          "component": "flow-compactor",
+          "operations": [
+            "create"
+          ],
+          "when": []
+        }
+      ],
+      "unreached_writer": null,
+      "shared_prefix_group": null,
+      "code": [
+        {
+          "file": "crates/arco-flow/src/orchestration/compactor/bootstrap.rs",
+          "item": "const RESERVATION",
+          "shows": [
+            "key"
+          ]
+        },
+        {
+          "file": "crates/arco-flow/src/orchestration/compactor/bootstrap.rs",
+          "item": "fn reserve",
+          "shows": [
+            "create"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "orchestration-retained-cuts",
+      "root": "workspace",
+      "prefix": "state/orchestration/recovery-cuts/",
+      "key_template": "state/orchestration/recovery-cuts/{sealed-cut}.json",
+      "description": "an operator uploads a previously exported sealed cut in an independent recovery domain; the compactor only reads it after the request pins its trusted digest",
+      "conditions": {
+        "create": [],
+        "overwrite": []
+      },
+      "access": [
+        {
+          "component": "flow-compactor",
+          "operations": [
+            "read"
+          ],
+          "when": []
+        }
+      ],
+      "unreached_writer": null,
+      "shared_prefix_group": null,
+      "code": [
+        {
+          "file": "crates/arco-flow/src/bin/arco_flow_compactor.rs",
+          "item": "const RETAINED_CUT_PREFIX",
+          "shows": [
+            "key"
+          ]
+        },
+        {
+          "file": "crates/arco-flow/src/bin/arco_flow_compactor.rs",
+          "item": "fn restore_handler",
+          "shows": [
+            "read"
           ]
         }
       ]

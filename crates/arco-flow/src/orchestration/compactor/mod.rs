@@ -9,6 +9,7 @@
 //!
 //! Controllers read base + L0 deltas from the manifest (never the ledger).
 
+mod bootstrap;
 pub mod fold;
 pub mod manifest;
 pub mod parquet_util;

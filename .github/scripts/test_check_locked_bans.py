@@ -8,9 +8,9 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+import check_locked_bans  # noqa: E402
 from check_locked_bans import (  # noqa: E402
     REPO_ROOT,
-    TEST_ONLY,
     LockGraph,
     confinement_problems,
     parse_spec,
@@ -36,9 +36,10 @@ def lock(*packages: tuple[str, str, str | None, list[str]]) -> LockGraph:
     return LockGraph.parse("\n".join(blocks))
 
 
-# The locked shape the [bans] chain confines. reqsign reaches quick-xml 0.37.5
-# only through opendal's weak `reqsign?/services-aws` feature, the edge that
-# cargo-deny 0.18.9 leaves out of its graph.
+# A locked shape the [bans] chain confined until the iceberg 0.8 REST client was
+# replaced (#327). reqsign reaches quick-xml 0.37.5 only through opendal's weak
+# `reqsign?/services-aws` feature, the edge that cargo-deny 0.18.9 leaves out
+# of its graph.
 ICEBERG_CLIENT = (
     ("arco-integration-tests", "0.3.0", None, ["iceberg", "iceberg-catalog-rest"]),
     ("iceberg-catalog-rest", "0.8.0", REGISTRY, ["iceberg"]),
@@ -54,6 +55,7 @@ PRODUCTION_STORAGE = (
     ("quick-xml", "0.41.0", REGISTRY, []),
 )
 MEMBERS = {"arco-integration-tests", "arco-storage-s3"}
+TEST_ONLY = {"quick-xml:<0.41": ("arco-integration-tests",)}
 
 CHAIN = """
 [bans]
@@ -197,7 +199,9 @@ class CommittedRepositoryTest(unittest.TestCase):
         members = workspace_members(REPO_ROOT)
         self.assertIn("arco-integration-tests", members)
         self.assertEqual(wrapper_problems(deny_toml, graph), [])
-        self.assertEqual(confinement_problems(graph, members, TEST_ONLY), [])
+        self.assertEqual(
+            confinement_problems(graph, members, check_locked_bans.TEST_ONLY), []
+        )
 
 
 if __name__ == "__main__":

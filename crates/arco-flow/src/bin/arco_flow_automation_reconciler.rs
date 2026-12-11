@@ -840,6 +840,7 @@ mod tests {
         ] {
             let storage =
                 ScopedStorage::new(Arc::new(MemoryBackend::new()), "tenant", "workspace").unwrap();
+            MicroCompactor::provision_workspace(&storage).await.unwrap();
             let ledger = LedgerWriter::new(storage.clone());
             let state = AppState {
                 tenant_id: "tenant".into(),
@@ -935,6 +936,7 @@ mod tests {
             fail: std::sync::atomic::AtomicBool::new(true),
         });
         let storage = ScopedStorage::new(backend.clone(), "tenant", "workspace").unwrap();
+        MicroCompactor::provision_workspace(&storage).await.unwrap();
         storage
             .put_raw(
                 arco_core::ApiPaths::manifest_latest_index_path(),
@@ -1051,6 +1053,7 @@ mod tests {
     async fn corrupt_backfill_pin_is_an_integrity_failure() {
         let storage =
             ScopedStorage::new(Arc::new(MemoryBackend::new()), "tenant", "workspace").unwrap();
+        MicroCompactor::provision_workspace(&storage).await.unwrap();
         storage
             .put_raw(
                 "backfill_planning/bf.json",
@@ -1117,6 +1120,7 @@ mod tests {
         };
         let storage =
             ScopedStorage::new(Arc::new(MemoryBackend::new()), "tenant", "workspace").unwrap();
+        MicroCompactor::provision_workspace(&storage).await.unwrap();
         let event = |data| OrchestrationEvent::new("tenant", "workspace", data);
         let triggered = event(OrchestrationEventData::RunTriggered {
             run_id: "manual".into(),
@@ -1255,6 +1259,7 @@ mod tests {
     async fn legacy_backfill_fails_once_and_cancelled_backfill_stays_cancelled() {
         let storage =
             ScopedStorage::new(Arc::new(MemoryBackend::new()), "tenant", "workspace").unwrap();
+        MicroCompactor::provision_workspace(&storage).await.unwrap();
         deploy_test_manifest(
             &storage,
             "current",
@@ -1459,6 +1464,7 @@ mod tests {
     async fn controls_gate_admission_and_recover_partial_chunk_and_cancel() {
         let storage =
             ScopedStorage::new(Arc::new(MemoryBackend::new()), "tenant", "workspace").unwrap();
+        MicroCompactor::provision_workspace(&storage).await.unwrap();
         deploy_test_manifest(
             &storage,
             "current",
@@ -1590,6 +1596,7 @@ mod tests {
     async fn range_resolver_recovers_its_original_manifest() {
         let storage =
             ScopedStorage::new(Arc::new(MemoryBackend::new()), "tenant", "workspace").unwrap();
+        MicroCompactor::provision_workspace(&storage).await.unwrap();
         storage
             .put_raw(
                 arco_core::ApiPaths::manifest_latest_index_path(),

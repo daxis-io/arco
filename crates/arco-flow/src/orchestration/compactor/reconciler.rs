@@ -228,6 +228,17 @@ impl OrchestrationReconciler {
     ) -> Result<OrchestrationRepairResult> {
         let protected = self.current_references().await?;
         let report_ready_for_delete = self.report_ready_for_delete(report);
+        if scope.allows_generic_cleanup()
+            && report_ready_for_delete
+            && protected.current_manifest_path.is_none()
+            && !(report.orphan_manifest_snapshots.is_empty()
+                && report.orphan_base_dirs.is_empty()
+                && report.orphan_l0_dirs.is_empty())
+        {
+            return Err(Error::storage(
+                "refusing destructive repair without a selected orchestration pointer",
+            ));
+        }
         let mut result = OrchestrationRepairResult::default();
 
         for manifest_path in &report.orphan_manifest_snapshots {
@@ -241,7 +252,11 @@ impl OrchestrationReconciler {
                 .increment(1);
                 continue;
             }
-            if protected.manifest_paths.contains(manifest_path) {
+            if !manifest_path
+                .strip_prefix(ORCHESTRATION_MANIFEST_PREFIX)
+                .is_some_and(|suffix| suffix.starts_with('/'))
+                || protected.manifest_paths.contains(manifest_path)
+            {
                 result.skipped_paths += 1;
                 counter!(
                     metric_names::ORCH_RECONCILER_SKIPPED_PATHS_TOTAL,
@@ -288,7 +303,11 @@ impl OrchestrationReconciler {
                 .increment(1);
                 continue;
             }
-            if protected.base_dirs.contains(prefix) {
+            if !prefix
+                .strip_prefix(ORCHESTRATION_BASE_PREFIX)
+                .is_some_and(|suffix| suffix.starts_with('/'))
+                || protected.base_dirs.contains(prefix)
+            {
                 result.skipped_paths += 1;
                 counter!(
                     metric_names::ORCH_RECONCILER_SKIPPED_PATHS_TOTAL,
@@ -337,7 +356,11 @@ impl OrchestrationReconciler {
                 .increment(1);
                 continue;
             }
-            if protected.l0_dirs.contains(prefix) {
+            if !prefix
+                .strip_prefix(ORCHESTRATION_L0_PREFIX)
+                .is_some_and(|suffix| suffix.starts_with('/'))
+                || protected.l0_dirs.contains(prefix)
+            {
                 result.skipped_paths += 1;
                 counter!(
                     metric_names::ORCH_RECONCILER_SKIPPED_PATHS_TOTAL,
@@ -445,6 +468,9 @@ impl OrchestrationReconciler {
     async fn read_current_manifest(&self) -> Result<(Option<String>, OrchestrationManifest)> {
         let pointer_path = orchestration_manifest_pointer_path();
         match self.storage.get_raw(pointer_path).await {
+            Ok(pointer_bytes) if pointer_bytes.as_ref() == super::bootstrap::PENDING => {
+                Ok((None, OrchestrationManifest::new(Ulid::new().to_string())))
+            }
             Ok(pointer_bytes) => {
                 let pointer: OrchestrationManifestPointer = serde_json::from_slice(&pointer_bytes)
                     .map_err(|e| Error::Serialization {
@@ -626,6 +652,7 @@ mod tests {
             l0_count: 1,
             l0_limits: Default::default(),
             publication_witness: None,
+            replay: None,
             worker_pull: None,
         };
 
@@ -802,6 +829,22 @@ mod tests {
             "repair must not delete sibling-prefix data"
         );
 
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn destructive_repair_refuses_missing_selection() -> Result<()> {
+        let storage = create_storage().await?;
+        let (manifest, _, _) = seed_current_manifest(&storage).await?;
+        storage
+            .delete(orchestration_manifest_pointer_path())
+            .await?;
+        let reconciler = OrchestrationReconciler::new(storage.clone());
+        let mut report = reconciler.check().await?;
+        report.checked_at -= Duration::hours(2);
+        assert!(report.orphan_manifest_snapshots.contains(&manifest));
+        assert!(reconciler.repair(&report).await.is_err());
+        assert!(storage.head_raw(&manifest).await?.is_some());
         Ok(())
     }
 

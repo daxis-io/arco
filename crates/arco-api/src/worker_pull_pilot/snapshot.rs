@@ -144,6 +144,11 @@ pub async fn bind(
     plan_id: &str,
     input: SnapshotInput,
 ) -> ApiResult<ManagedDeltaSnapshotBinding> {
+    if ctx.user_id.as_deref().is_none_or(|id| id.trim().is_empty()) {
+        return Err(ApiError::unauthorized(
+            "managed Delta snapshot admission requires an authenticated submitter",
+        ));
+    }
     let workspace = state
         .worker_pull_pilot()
         .filter(|pilot| pilot.matches(&ctx.tenant, &ctx.workspace))

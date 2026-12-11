@@ -44,17 +44,26 @@ under the worker-pull callback base URL. Authenticate with the envelope's
 `attemptId` from the envelope. Set `snapshotKey` to
 `payload.managedDeltaSnapshot.key`. Arco resolves the version, table incarnation,
 and reader hold from the selected plan. The supplied key must match in full.
+The accepted key's workspace must match the pilot's configured mapping.
 
-The original authenticated submitter needs current table `SELECT` and governed
-read access to the exact objects. The worker needs the live claim for this
-started, nonpublishing attempt. The response is the UC exact-version JSON bundle
+Admission requires an authenticated submitter and freezes that subject on the
+server-authored trigger event. Older plans can use a nonempty manual subject
+whose identity is unambiguous. A legacy event with the audit fallback `api`
+cannot authorize a read. A verified subject whose actual identifier is `api`
+can read through a new plan with the server-authored subject.
+
+The submitter needs current table `SELECT` and governed read access to the
+exact objects. The worker needs the live claim for this started, nonpublishing
+attempt. The response is the UC exact-version JSON bundle
 with `Cache-Control: no-store`. The request body is limited to 8 KiB. The bundle
 contains at most 8 MiB of source bytes before base64 encoding, up to 16 Delta
 log entries and 32 data files. The claim deadline observed when the read starts,
 the hold expiry, and the five-second invocation limit bound the read.
 
 Arco checks the attempt before fetching, buffers and verifies the complete
-bundle, and revalidates the submitter's UC disclosure authority. That UC
+bundle, and revalidates the submitter's UC disclosure authority. UC records
+its catalog allow decision when it verifies the snapshot. This audit precedes
+the final UC revalidation and the final hold and Flow checks. The final UC
 revalidation is the authorization point. The same live hold and settled
 retention epoch must bracket that point. The final Flow fence must still see
 the same active generation and accepted plan. A generation cannot become live

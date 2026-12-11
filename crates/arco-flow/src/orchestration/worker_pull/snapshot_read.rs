@@ -8,7 +8,9 @@ use super::{
     Decision, FoldState, OrchestrationEventData, PullError, PullResult, PullState, WorkerPull,
     accepted_delta_snapshot, load_accepted_run_plan,
 };
-use crate::orchestration::events::TriggerInfo;
+use crate::orchestration::events::{
+    MANUAL_TRIGGER_FALLBACK_USER_ID, OrchestrationEvent, TriggerInfo,
+};
 
 /// One request for the exact managed input of a started worker-pull attempt.
 #[derive(Debug, Deserialize)]
@@ -28,7 +30,7 @@ pub struct SnapshotReadRequest {
 pub struct ManagedSnapshotRead {
     /// Plan bound by the selected Flow run and authenticated reader hold.
     pub plan_id: String,
-    /// Principal from the immutable, server-authored manual trigger event.
+    /// Accepted submitter authorized for a current UC disclosure check.
     pub principal: String,
     /// Exact accepted snapshot and opaque retention reference.
     pub binding: ManagedDeltaSnapshotBinding,
@@ -148,14 +150,32 @@ impl WorkerPull {
             &accepted.sha256,
         )
         .await?;
-        let Some(OrchestrationEventData::RunTriggered {
-            trigger: TriggerInfo::Manual { user_id },
+        let Some(OrchestrationEvent {
+            data:
+                OrchestrationEventData::RunTriggered {
+                    trigger: TriggerInfo::Manual { user_id },
+                    ..
+                },
+            server_managed_snapshot_submitter,
             ..
-        }) = plan.events.first().map(|event| &event.data)
+        }) = plan.events.first()
         else {
             return Err(PullError::Conflict(
                 "managed snapshot submitter is unavailable",
             ));
+        };
+        let principal = match server_managed_snapshot_submitter {
+            Some(principal) if principal == user_id && !principal.trim().is_empty() => principal,
+            // Older API admissions required SELECT as the request subject and only used the
+            // audit fallback for an absent identity. That spelling alone carries no provenance.
+            None if user_id != MANUAL_TRIGGER_FALLBACK_USER_ID && !user_id.trim().is_empty() => {
+                user_id
+            }
+            _ => {
+                return Err(PullError::Conflict(
+                    "managed snapshot submitter is unavailable",
+                ));
+            }
         };
         let payload = plan
             .task_payloads
@@ -178,7 +198,7 @@ impl WorkerPull {
         }
         Ok(ManagedSnapshotRead {
             plan_id: accepted.plan_id.clone(),
-            principal: user_id.clone(),
+            principal: principal.clone(),
             binding,
         })
     }

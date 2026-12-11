@@ -39,8 +39,23 @@ def digest(path):
         return hashlib.file_digest(f, "sha256").hexdigest()
 
 
-def capture(*args):
-    return subprocess.check_output(args, cwd=ROOT, text=True).strip()
+def capture(*args, env=None):
+    return subprocess.check_output(args, cwd=ROOT, text=True, env=env).strip()
+
+
+def source_build_id(head, sources):
+    payload = json.dumps([head, sources], sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(payload.encode()).hexdigest()
+
+
+def verify_actor_build(rows, manifest):
+    expected = source_build_id(manifest["head"], manifest["sources"])
+    require(
+        manifest.get("build_id") == expected
+        and rows
+        and rows[0] == {"build_id": expected},
+        "actor executable does not match the recorded source build",
+    )
 
 
 def build_sources(extra_sources):
@@ -70,11 +85,17 @@ def build(evidence, hosted, extra_sources=()):
     head = capture("git", "rev-parse", "HEAD")
     dirty = bool(capture("git", "status", "--porcelain"))
     require(not hosted or not dirty, "hosted run requires committed source")
+    sources = {
+        str(p.relative_to(ROOT)): digest(p) for p in build_sources(extra_sources)
+    }
+    build_id = source_build_id(head, sources)
     cargo = ["cargo", "shared"] if shutil.which("cargo-shared") else ["cargo"]
     args = [
         *cargo,
         "build",
         "--locked",
+        "--target-dir",
+        os.environ.get("CARGO_TARGET_DIR", str(evidence / "target")),
         "-j",
         "2",
         "-p",
@@ -85,12 +106,21 @@ def build(evidence, hosted, extra_sources=()):
         EXAMPLE,
         "--message-format=json",
     ]
-    records = map(json.loads, capture(*args).splitlines())
+    records = map(
+        json.loads,
+        capture(*args, env={**os.environ, "ARCO_QUALIFICATION_BUILD_ID": build_id}).splitlines(),
+    )
     (built,) = [
         r["executable"]
         for r in records
         if r.get("executable") and r["target"]["name"] == EXAMPLE
     ]
+    require(
+        capture("git", "rev-parse", "HEAD") == head
+        and sources
+        == {str(p.relative_to(ROOT)): digest(p) for p in build_sources(extra_sources)},
+        "source changed during actor build",
+    )
     actor = evidence / EXAMPLE
     shutil.copy2(built, actor)
     save(
@@ -101,10 +131,8 @@ def build(evidence, hosted, extra_sources=()):
             "command": args,
             "rustc": capture("rustc", "-Vv"),
             "executable_sha256": digest(actor),
-            "sources": {
-                str(p.relative_to(ROOT)): digest(p)
-                for p in build_sources(extra_sources)
-            },
+            "build_id": build_id,
+            "sources": sources,
         },
     )
     return actor
@@ -366,6 +394,7 @@ class Run:
             record["clock"] = int(env["ARCO_FIXTURE_NOW_SECONDS"])
         self.trials.append(record)
         save(path.with_suffix(".json"), record)
+        verify_actor_build(rows, json.loads((self.evidence / "build.json").read_text()))
         require(http, f"{path.name}: no observed HTTP")
         if fault == "lost":
             require(

@@ -27,6 +27,7 @@ from moraine_one_put_staging import (
     digest,
     require,
     save,
+    verify_actor_build,
 )
 
 ORDERS = tuple(permutations(MODES))
@@ -170,8 +171,9 @@ def inspect(evidence, workspace, arm, keys):
             json.loads(line)
             for line in (evidence / actor["trace"]).read_text().splitlines()
         ]
+        verify_actor_build(rows, load(evidence / "build.json"))
         seen = []
-        for row in rows[:-1]:
+        for row in rows[1:-1]:
             if "phase" in row:
                 seen.append(row["phase"])
             else:

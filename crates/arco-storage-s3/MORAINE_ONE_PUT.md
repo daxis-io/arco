@@ -119,6 +119,10 @@ automatic resolution when the original never lands.
 
 Run from the checkout to test, with Python 3.11+, Cargo and AWS CLI v2.
 The staging example and loopback example call the same mutation functions.
+The runner builds into an isolated target under its evidence directory unless
+`CARGO_TARGET_DIR` is explicit. Actors emit their compiled source-build identity
+before provider work; the runner and replay require it to match the manifest.
+Historical traces without this marker require their original verifier.
 Rehearse with synthetic credentials on a numeric loopback listener first:
 
 ```sh

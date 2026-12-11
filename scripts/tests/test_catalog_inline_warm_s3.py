@@ -2,6 +2,8 @@
 
 import unittest
 
+from moraine_one_put_staging import source_build_id, verify_actor_build
+
 from catalog_inline_warm_s3 import (
     FAMILIES,
     MARKER,
@@ -19,6 +21,18 @@ def marker_response(status, retry=0):
 
 
 class EvidenceTests(unittest.TestCase):
+    def test_actor_must_report_the_source_identity_compiled_into_its_executable(self):
+        manifest = {"head": "pinned-head", "sources": {"actor.rs": "source-digest"}}
+        expected = source_build_id(manifest["head"], manifest["sources"])
+        manifest["build_id"] = expected
+        verify_actor_build([{"build_id": expected}], manifest)
+        for rows in ([], [{}], [{"build_id": "old-build"}], [{"build_id": None}]):
+            with self.subTest(rows=rows), self.assertRaises(ValueError):
+                verify_actor_build(rows, manifest)
+        manifest["sources"]["actor.rs"] = "changed-source"
+        with self.assertRaises(ValueError):
+            verify_actor_build([{"build_id": expected}], manifest)
+
     def test_marker_is_one_absent_check_with_retries_accounted(self):
         absent = marker_response(404)
         self.assertEqual(marker_heads(absent, True), 1)

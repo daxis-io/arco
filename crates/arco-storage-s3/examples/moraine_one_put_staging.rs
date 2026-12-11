@@ -236,6 +236,9 @@ async fn run() -> Result<()> {
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> std::process::ExitCode {
+    if emit(&json!({"build_id":option_env!("ARCO_QUALIFICATION_BUILD_ID")})).is_err() {
+        return std::process::ExitCode::FAILURE;
+    }
     let _clock = env::args()
         .nth(3)
         .is_some_and(|command| {

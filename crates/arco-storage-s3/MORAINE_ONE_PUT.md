@@ -179,6 +179,13 @@ and versions remain in staging for inspection.
 
 ### Warm first and successor on the bounded inline layout
 
+The current inline reader pins its HEAD with one bounded GET whose response
+binds the bytes and CAS metadata, replacing HEAD/range-GET/HEAD. The shared
+adapter still validates the body length and cap, and the writer still publishes
+with If-Match. Historical request tables and staging timings below retain their
+original source identity. Re-run the corrected runner before assigning provider
+timings to this change. See the [Moraine performance qualification plan](../../docs/plans/2026-12-11-moraine-performance.md).
+
 `catalog_inline_warm_s3.py` uses the staging admission and HTTP observer above.
 Each block gives all three arms the same three fresh keyed creates in separate
 equal-length workspaces. One current-thread actor constructs one S3 backend,

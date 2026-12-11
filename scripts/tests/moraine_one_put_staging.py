@@ -47,6 +47,17 @@ def build_sources(extra_sources):
     return [
         Path(__file__),
         ROOT / "Cargo.lock",
+        *(
+            ROOT / path
+            for path in (
+                "crates/arco-core/src/storage.rs",
+                "crates/arco-core/src/scoped_storage.rs",
+                "crates/arco-core/src/root_storage.rs",
+                "crates/arco-core/src/authority_storage.rs",
+                "crates/arco-storage-object-store/src/lib.rs",
+                "crates/arco-storage-s3/src/lib.rs",
+            )
+        ),
         *extra_sources,
         STORAGE / "examples/moraine/mod.rs",
         STORAGE / f"examples/{EXAMPLE}.rs",

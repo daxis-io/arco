@@ -217,6 +217,14 @@ fn supports_ordered_listing(bucket: &str) -> bool {
 
 #[async_trait]
 impl StorageBackend for S3StorageBackend {
+    async fn get_bounded_with_meta(
+        &self,
+        path: &str,
+        max_bytes: usize,
+    ) -> Result<(Bytes, ObjectMeta)> {
+        self.inner.get_bounded_with_meta(path, max_bytes).await
+    }
+
     async fn get(&self, path: &str) -> Result<Bytes> {
         self.inner.get(path).await
     }
@@ -569,6 +577,10 @@ mod tests {
                     "HEAD",
                     "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nETag: \"r2-v1\"\r\nLast-Modified: Wed, 21 Oct 2015 07:28:00 GMT\r\nConnection: close\r\n\r\n",
                 ),
+                (
+                    "GET",
+                    "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nETag: \"r2-v1\"\r\nx-amz-version-id: r2-internal-id\r\nLast-Modified: Wed, 21 Oct 2015 07:28:00 GMT\r\nConnection: close\r\n\r\nv1",
+                ),
             ] {
                 let (mut socket, _) = listener.accept().await.unwrap();
                 let request = read_request(&mut socket).await.unwrap();
@@ -612,6 +624,12 @@ mod tests {
         assert!(
             matches!(&duplicate, WriteResult::PreconditionFailed { current_version } if current_version == &version),
             "PUT version {version:?}, duplicate {duplicate:?}"
+        );
+        let (bytes, meta) = backend.get_bounded_with_meta("head.json", 2).await.unwrap();
+        assert_eq!(bytes, Bytes::from_static(b"v1"));
+        assert_eq!(
+            meta.version, version,
+            "GET must use the same CAS token policy as HEAD and PUT"
         );
         server.await.unwrap();
     }

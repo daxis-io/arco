@@ -473,11 +473,13 @@ class Scenario:
             "id": [1, 2, 3, 4, 5],
             "amount": [4, 5, 12, 7, 13],
             "region": ["east", "north", "west", "east", "west"],
-        }
+        }, joined.to_pydict()
         table = pq.read_table(io.BytesIO(outputs[TOTALS][1]))
         schema = [(field.name, str(field.type)) for field in table.schema]
         assert schema == [("region", "string"), ("total", "int64")], schema
-        assert table.to_pylist() == [{"region": region, "total": REGION_TOTALS[region]}]
+        assert table.to_pylist() == [
+            {"region": region, "total": REGION_TOTALS[region]}
+        ], table
         self.receipt["output"] = {
             "partitionKey": keys[region],
             "schema": schema,
@@ -486,7 +488,7 @@ class Scenario:
             "inputSha256": input_hashes,
         }
 
-    def exercise(self, region):
+    def trigger_manual_selection(self, region):
         run = self.api(
             self.runs,
             {
@@ -499,7 +501,10 @@ class Scenario:
             },
             expected=201,
         )
-        self.run_id = self.receipt["runId"] = run["runId"]
+        return run["runId"]
+
+    def exercise(self, region, run_id):
+        self.run_id = self.receipt["runId"] = run_id
         self.proxy.target_prefix = (
             f"outputs/{self.run_id}/{SRC_A}/attempt-1-" if self.proxy.fault else None
         )
@@ -597,7 +602,8 @@ def run_region(bin_dir, region, port, receipt):
                 receipt["stage"] = "deploy"
                 stack.deploy()
                 receipt["stage"] = "exercise"
-                Scenario(stack, proxy, receipt).exercise(region)
+                scenario = Scenario(stack, proxy, receipt)
+                scenario.exercise(region, scenario.trigger_manual_selection(region))
                 receipt["stage"] = "done"
             finally:
                 proxy.release.set()
@@ -655,6 +661,7 @@ def main():
                 SOURCE / "scripts/flow_dogfood_stack.py",
             )
         }
+        git("ls-files", "--error-unmatch", *receipt["fixtures"])
         receipt["packages"] = {
             name: importlib.metadata.version(name)
             for name in ("moto", "boto3", "pyarrow", "httpx")

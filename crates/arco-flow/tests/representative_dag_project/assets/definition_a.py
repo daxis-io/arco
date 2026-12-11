@@ -31,7 +31,7 @@ def src_b_v1(ctx: AssetContext) -> pa.Table:
 def joined_v1(
     ctx: AssetContext, src_a: AssetIn[SRC_A], src_b: AssetIn[SRC_B]
 ) -> pa.Table:
-    return src_a.read().join(src_b.read(), keys="id").sort_by("id")
+    return src_a.read().join(src_b.read(), keys="id", join_type="inner").sort_by("id")
 
 
 @asset(

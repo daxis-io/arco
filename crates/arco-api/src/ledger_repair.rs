@@ -159,6 +159,7 @@ mod tests {
         let retry = ledger.repair_slots("operator").await?;
         assert_eq!(retry.outcome, MetastoreLedgerSlotRepairOutcome::Resolved);
         assert!(retry.actions.is_empty());
+        backend.clear_failures();
         assert_eq!(storage.list("decision-audit/v1/attempts/").await?.len(), 2);
         assert_eq!(storage.list("decision-audit/v1/outcomes/").await?.len(), 1);
         Ok(())

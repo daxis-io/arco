@@ -148,14 +148,27 @@ impl Fixture {
         let manifest_id = format_manifest_id(seq);
         let path = CatalogPaths::domain_manifest_snapshot(CatalogDomain::Catalog, &manifest_id);
         let pointer_path = history::pointer_path(CatalogAuthorityKind::Legacy);
-        let parent = if seq > 1 {
-            let id = format_manifest_id(seq - 1);
-            let path = CatalogPaths::domain_manifest_snapshot(CatalogDomain::Catalog, &id);
-            let bytes = storage.get_raw(&path).await.unwrap();
-            Some((path, compute_manifest_hash(&bytes)))
-        } else {
-            None
-        };
+        if seq == 1 {
+            let genesis = CatalogDomainManifest {
+                updated_at: DateTime::from_timestamp_millis(at_ms - 1).unwrap(),
+                ..CatalogDomainManifest::new()
+            };
+            let path = CatalogPaths::domain_manifest_snapshot(
+                CatalogDomain::Catalog,
+                &genesis.manifest_id,
+            );
+            storage
+                .put_raw(
+                    &path,
+                    serde_json::to_vec(&genesis).unwrap().into(),
+                    WritePrecondition::DoesNotExist,
+                )
+                .await
+                .unwrap();
+        }
+        let id = format_manifest_id(seq - 1);
+        let parent_path = CatalogPaths::domain_manifest_snapshot(CatalogDomain::Catalog, &id);
+        let parent_bytes = storage.get_raw(&parent_path).await.unwrap();
         let state = CatalogState {
             catalogs: vec![CatalogRecord {
                 id: CAT.into(),
@@ -196,8 +209,8 @@ impl Fixture {
             snapshot_version: seq,
             snapshot_path,
             snapshot: Some(snapshot),
-            previous_manifest_path: parent.clone().map(|(path, _)| path),
-            parent_hash: parent.map(|(_, hash)| hash),
+            previous_manifest_path: Some(parent_path),
+            parent_hash: Some(compute_manifest_hash(&parent_bytes)),
             updated_at: at,
             ..CatalogDomainManifest::new()
         };
@@ -477,7 +490,7 @@ async fn legacy_name_reuse_reports_x_additions_and_y_removals_with_identical_byt
             .iter()
             .map(|revision| revision.id.clone())
             .collect::<Vec<_>>(),
-        (1..=4).rev().map(format_manifest_id).collect::<Vec<_>>()
+        (0..=4).rev().map(format_manifest_id).collect::<Vec<_>>()
     );
     let doc: Value = serde_json::from_slice(&bytes).unwrap();
     for (direction, target) in [("additions", X), ("removals", Y)] {
@@ -608,7 +621,11 @@ async fn incomplete_catalog_history_needs_exact_approval_and_wrong_scope_is_refu
     let row = grant("g", "c.s.name", Type::Table, "SELECT", ADMISSION);
     fixture.grant("admit", row.clone(), ADMISSION).await;
     let report = fixture.report(options()).await;
-    assert!(finding(&report, "incomplete_catalog_history", Some("g")));
+    assert!(finding(
+        &report,
+        "retained_legacy_history_incomplete",
+        Some("g")
+    ));
     assert!(report.plan.history_derived_mappings.is_empty());
     for (event, scope) in [("admit", "wrong-workspace"), ("wrong-event", "ws")] {
         let (storage, backend) = fixture.reader(None);
@@ -844,7 +861,7 @@ async fn control_v1_reads_selected_authority_without_legacy_projection() {
         target["plan"]["impact"]["legacy_baseline_by_grant_id"]["g"]["target"]["object_id"],
         current.id
     );
-    let state = history::read(&storage, CatalogAuthorityKind::ControlV1, None)
+    let state = history::read(&storage, CatalogAuthorityKind::ControlV1, None, None)
         .await
         .unwrap();
     assert_eq!(
@@ -1014,7 +1031,11 @@ async fn control_v1_renamed_identity_is_proven_from_retained_ancestry() {
         .await;
     let report = fixture.report(control()).await;
     assert!(report.plan.history_derived_mappings.is_empty());
-    assert!(finding(&report, "incomplete_catalog_history", Some("g")));
+    assert!(finding(
+        &report,
+        "retained_control_history_incomplete",
+        Some("g")
+    ));
 }
 
 #[tokio::test]
@@ -1460,28 +1481,42 @@ async fn ambiguous_legacy_rows_expose_only_possible_losses_in_stable_order() {
             tables.reverse();
         }
         fixture.legacy(1, OLD, tables, false).await;
-        fixture.principal("p", PrincipalKind::User, true).await;
+        let mut principals = ["other", "p"];
+        if reverse {
+            principals.reverse();
+        }
+        for id in principals {
+            fixture.principal(id, PrincipalKind::User, true).await;
+        }
         let mut grants = [
-            ("z-possible", "c.s.name", Type::Table, "MODIFY"),
-            ("a-possible", "c.s.name", Type::Table, "SELECT"),
-            ("gate-c", CAT, Type::Catalog, "USE_CATALOG"),
-            ("gate-s", SCHEMA, Type::Schema, "USE_SCHEMA"),
-            ("verified-y", Y, Type::Table, "SELECT"),
+            ("z-possible", "p", "c.s.name", Type::Table, "MODIFY"),
+            ("a-possible", "p", "c.s.name", Type::Table, "SELECT"),
+            ("other-z", "other", "c.s.name", Type::Table, "SELECT"),
+            ("other-a", "other", "c.s.name", Type::Table, "SELECT"),
+            ("gate-c", "p", CAT, Type::Catalog, "USE_CATALOG"),
+            ("gate-s", "p", SCHEMA, Type::Schema, "USE_SCHEMA"),
+            ("verified-y", "p", Y, Type::Table, "SELECT"),
         ];
         if reverse {
             grants.reverse();
         }
-        for (id, target, kind, privilege) in grants {
-            fixture
-                .grant(id, grant(id, target, kind, privilege, ADMISSION), ADMISSION)
-                .await;
+        for (id, principal, target, kind, privilege) in grants {
+            let row = GrantRecord {
+                principal_id: principal.into(),
+                ..grant(id, target, kind, privilege, ADMISSION)
+            };
+            fixture.grant(id, row, ADMISSION).await;
         }
         let report = fixture.report(options()).await;
         assert!(report.has_blockers());
         assert!(report.plan.history_derived_mappings.is_empty());
-        for id in ["a-possible", "z-possible"] {
+        for id in ["a-possible", "z-possible", "other-a", "other-z"] {
             assert!(finding(&report, "ambiguous_historical_name", Some(id)));
         }
+        assert_eq!(
+            serde_json::to_vec(&report).unwrap(),
+            serde_json::to_vec(&fixture.report(options()).await).unwrap()
+        );
         let output = serde_json::to_value(report).unwrap();
         let impact = &output["plan"]["impact"];
         assert_eq!(impact["status"], "incomplete");
@@ -1491,9 +1526,21 @@ async fn ambiguous_legacy_rows_expose_only_possible_losses_in_stable_order() {
             .iter()
             .filter(|row| row["capability"] == "SELECT")
             .collect::<Vec<_>>();
-        let [only] = select_losses.as_slice() else {
-            panic!("expected a possible SELECT removal on X only: {impact}");
+        let [other_x, only, other_y] = select_losses.as_slice() else {
+            panic!("expected one possible SELECT loss for p and two for other: {impact}");
         };
+        for (row, id) in [(other_x, X), (other_y, Y)] {
+            assert_eq!(row["principal_id"], "other");
+            assert_eq!(row["object"]["object_id"], id);
+            assert_eq!(
+                row["possible_legacy_rows"],
+                json!([
+                    {"grant_id": "other-a", "principal_id": "other", "reason": "legacy_baseline_target_ambiguous"},
+                    {"grant_id": "other-z", "principal_id": "other", "reason": "legacy_baseline_target_ambiguous"}
+                ])
+            );
+        }
+        assert_eq!(only["principal_id"], "p");
         assert_eq!(only["object"]["object_id"], X);
         assert_eq!(
             only["possible_legacy_rows"],
@@ -1519,12 +1566,19 @@ async fn ambiguous_legacy_rows_expose_only_possible_losses_in_stable_order() {
 }
 
 #[tokio::test]
-async fn distinct_proven_and_approved_rows_expose_duplicate_destination_evidence() {
+async fn direct_proven_and_approved_rows_expose_one_duplicate_destination() {
     let mut fixture = Fixture::default();
     fixture.legacy(1, OLD, vec![table(X, "name")], false).await;
     fixture.principal("p", PrincipalKind::User, true).await;
     let approved = grant("a-approved", "c.s.name", Type::Table, "SELECT", ADMISSION);
+    let direct = grant("m-direct", X, Type::Table, "select", ADMISSION);
+    let inert = GrantRecord {
+        lifecycle_state: LifecycleState::Deleted,
+        ..grant("deleted", X, Type::Table, "SELECT", ADMISSION)
+    };
     for row in [
+        direct.clone(),
+        inert,
         grant("z-historical", "c.s.name", Type::Table, "SELECT", ADMISSION),
         approved.clone(),
         grant("gate-c", CAT, Type::Catalog, "USE_CATALOG", ADMISSION),
@@ -1532,6 +1586,7 @@ async fn distinct_proven_and_approved_rows_expose_duplicate_destination_evidence
     ] {
         fixture.grant(&row.grant_id.clone(), row, ADMISSION).await;
     }
+    fixture.grant("repeat-direct", direct, REUSE).await;
     let report = fixture
         .report(PlanOptions {
             approvals: Some(approval(&approved, "a-approved", X, "ws")),
@@ -1546,6 +1601,19 @@ async fn distinct_proven_and_approved_rows_expose_duplicate_destination_evidence
     );
     assert_eq!(report.plan.history_derived_mappings.len(), 1);
     assert_eq!(report.plan.operator_approved_mappings.len(), 1);
+    for mapping in report
+        .plan
+        .history_derived_mappings
+        .iter()
+        .chain(&report.plan.operator_approved_mappings)
+    {
+        assert!(
+            mapping
+                .destination_rows
+                .iter()
+                .any(|row| row.grant_id == "m-direct")
+        );
+    }
     let output = serde_json::to_value(report).unwrap();
     assert_eq!(
         output["plan"]["duplicate_destination_evidence"],
@@ -1553,7 +1621,7 @@ async fn distinct_proven_and_approved_rows_expose_duplicate_destination_evidence
             "target": {"object_type": "TABLE", "object_id": X},
             "principal_id": "p",
             "privilege": "SELECT",
-            "grant_ids": ["a-approved", "z-historical"]
+            "grant_ids": ["a-approved", "m-direct", "z-historical"]
         }])
     );
     let impact = &output["plan"]["impact"];
@@ -1575,7 +1643,11 @@ async fn backdated_legacy_ancestor_cannot_hide_behind_the_window_base() {
     fixture
         .legacy(1, ADMISSION, vec![table(Y, "name")], false)
         .await;
-    fixture.legacy(2, OLD, vec![table(X, "name")], false).await;
+    let base = fixture.legacy(2, OLD, vec![table(X, "name")], false).await;
+    fixture.stamps.insert(
+        format!("{}/{base}", fixture.writer().scope().prefix()),
+        OLD + 10,
+    );
     fixture
         .legacy(3, REUSE, vec![table(X, "name"), table(Y, "other")], false)
         .await;
@@ -1589,11 +1661,167 @@ async fn backdated_legacy_ancestor_cannot_hide_behind_the_window_base() {
         .await;
     let report = fixture.report(options()).await;
     assert!(report.plan.history_derived_mappings.is_empty());
-    assert!(finding(&report, "incomplete_catalog_history", Some("g")));
+    assert!(finding(&report, "catalog_chronology_regressed", Some("g")));
     assert_eq!(
         report.plan.pre_state.catalog_history_boundary,
-        Some("retained_legacy_history_incomplete")
+        Some("catalog_chronology_regressed")
     );
+}
+
+#[tokio::test]
+async fn legacy_landing_witness_preserves_recent_proofs_across_budget_and_truncation() {
+    let mut fixture = Fixture::default();
+    let mut paths = Vec::new();
+    for sequence in 1..=130 {
+        let stamp = OLD + i64::try_from(sequence).unwrap() * 2_000;
+        let path = fixture
+            .legacy(sequence, stamp, vec![table(X, "name")], false)
+            .await;
+        fixture.stamps.insert(
+            format!("{}/{path}", fixture.writer().scope().prefix()),
+            stamp + 10,
+        );
+        paths.push(path);
+    }
+    fixture.principal("p", PrincipalKind::User, true).await;
+    let recent = OLD + 263_000;
+    let approved = grant("approved", "c.s.name", Type::Table, "MODIFY", recent);
+    for row in [
+        grant("old", "c.s.name", Type::Table, "SELECT", OLD + 3_000),
+        grant("recent", "c.s.name", Type::Table, "SELECT", recent),
+        grant("direct", CAT, Type::Catalog, "USE_CATALOG", recent),
+        approved.clone(),
+    ] {
+        let stamp = row.updated_at_ms;
+        fixture.grant(&row.grant_id.clone(), row, stamp).await;
+    }
+    let options = || PlanOptions {
+        approvals: Some(approval(&approved, "approved", X, "ws")),
+        ..options()
+    };
+    for boundary in [
+        "chronology_budget_exhausted",
+        "retained_legacy_history_incomplete",
+    ] {
+        let report = fixture.report(options()).await;
+        let [recent] = report.plan.history_derived_mappings.as_slice() else {
+            panic!("recent proof should survive {boundary}");
+        };
+        assert_eq!(recent.pre_state.legacy_grant.grant_id, "recent");
+        assert_eq!(recent.target.id, X);
+        let Proof::RetainedCatalogHistory { revisions, .. } = &recent.proof else {
+            panic!("expected a scoped chronology proof");
+        };
+        assert_eq!(
+            revisions.iter().map(|rev| &rev.id).collect::<Vec<_>>(),
+            [&format_manifest_id(130), &format_manifest_id(129)]
+        );
+        assert!(finding(&report, boundary, Some("old")));
+        assert!(!finding(&report, boundary, None));
+        assert_eq!(
+            report.plan.pre_state.catalog_history_boundary,
+            Some(boundary)
+        );
+        assert_eq!(report.plan.direct_immutable_id_grants.len(), 1);
+        assert_eq!(report.plan.operator_approved_mappings.len(), 1);
+        if boundary == "chronology_budget_exhausted" {
+            fixture.delete(&paths[119]).await;
+        }
+    }
+
+    fixture
+        .stamps
+        .retain(|path, _| path.contains("/ledger/metastore/"));
+    let report = fixture.report(options()).await;
+    assert!(report.plan.history_derived_mappings.is_empty());
+    assert!(finding(
+        &report,
+        "retained_legacy_history_incomplete",
+        Some("recent")
+    ));
+    assert_eq!(report.plan.operator_approved_mappings.len(), 1);
+}
+
+#[cfg(feature = "test-utils")]
+#[tokio::test]
+#[allow(clippy::await_holding_invalid_type)] // The fixture clock is current-thread only.
+async fn control_writer_chronology_preserves_recent_proof_across_budget_and_truncation() {
+    use std::num::NonZeroU64;
+
+    use arco_core::test_inputs::FixedInputs;
+
+    use crate::state_store::{ControlMvpPaths, ControlMvpStateStore, TxnOptions};
+
+    let mut fixture = Fixture::default();
+    let storage = fixture.writer();
+    let scope = StateScope::new("acme", "ws", "catalog");
+    let authority = ControlCatalogAuthority::new(storage.clone(), scope.clone())
+        .unwrap()
+        .with_projection_notifier(Arc::new(NoNotify));
+    let catalog = {
+        let _clock = FixedInputs::at(DateTime::from_timestamp_millis(OLD).unwrap());
+        authority
+            .create_catalog("name", None, WriteOptions::default())
+            .await
+            .unwrap()
+    };
+    let store = ControlMvpStateStore::new(storage, scope)
+        .unwrap()
+        .with_checkpoint_interval(NonZeroU64::new(1).unwrap());
+    let mut manifest_ids = Vec::new();
+    for sequence in 1..=130 {
+        let stamp = OLD + sequence * 2_000;
+        let _clock = FixedInputs::at(DateTime::from_timestamp_millis(stamp).unwrap());
+        let outcome = store
+            .begin_control_txn(TxnOptions::default())
+            .await
+            .unwrap()
+            .commit()
+            .await
+            .unwrap();
+        manifest_ids.push(outcome.state_token().authority_manifest_id().to_owned());
+    }
+
+    fixture.principal("p", PrincipalKind::User, true).await;
+    for (id, stamp) in [("old", OLD + 3_000), ("recent", OLD + 263_000)] {
+        fixture
+            .grant(id, grant(id, "name", Type::Catalog, "SELECT", stamp), stamp)
+            .await;
+    }
+    for boundary in [
+        "chronology_budget_exhausted",
+        "retained_control_history_incomplete",
+    ] {
+        let report = fixture
+            .report(PlanOptions {
+                authority: CatalogAuthorityKind::ControlV1,
+                ..options()
+            })
+            .await;
+        let [recent] = report.plan.history_derived_mappings.as_slice() else {
+            panic!("recent proof should survive {boundary}");
+        };
+        assert_eq!(recent.pre_state.legacy_grant.grant_id, "recent");
+        assert_eq!(recent.target.id, catalog.id);
+        let Proof::RetainedCatalogHistory { revisions, .. } = &recent.proof else {
+            panic!("expected a scoped chronology proof");
+        };
+        assert_eq!(
+            revisions.iter().map(|rev| &rev.id).collect::<Vec<_>>(),
+            [&manifest_ids[129], &manifest_ids[128]]
+        );
+        assert!(finding(&report, boundary, Some("old")));
+        assert!(!finding(&report, boundary, None));
+        assert_eq!(
+            report.plan.pre_state.catalog_history_boundary,
+            Some(boundary)
+        );
+        if boundary == "chronology_budget_exhausted" {
+            fixture
+                .delete(&ControlMvpPaths::new("catalog").manifest_object(&manifest_ids[119]))
+                .await;
+        }
+    }
 }
 
 #[cfg(feature = "test-utils")]

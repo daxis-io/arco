@@ -9,7 +9,7 @@ use serde::Serialize;
 
 use super::{CatalogAuthorityKind, Object, ObjectRef, Type, invalid};
 use crate::catalog_authority::migration_catalog_rows;
-use crate::error::Result;
+use crate::error::{CatalogError, Result};
 use crate::manifest::{
     CatalogDomainManifest, DomainManifestPointer, INITIAL_MANIFEST_ID, SnapshotInfo,
     compute_manifest_hash, parse_manifest_id,
@@ -28,6 +28,8 @@ pub(super) struct Revision {
     pub(super) id: String,
     pub(super) sha256: String,
     pub(super) at_ms: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    manifest_last_modified_ms: Option<i64>,
 }
 
 pub(super) type Objects = BTreeMap<ObjectRef, Object>;
@@ -38,13 +40,14 @@ pub(super) struct History {
     revisions: Vec<(Revision, Objects)>,
     chronology_suffix: Vec<Revision>,
     genesis: bool,
-    timeline_complete: bool,
+    terminal: bool,
+    legacy_clock_skew_ms: Option<i64>,
     pub(super) boundary: Option<&'static str>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum Failure {
-    Incomplete,
+    Incomplete(&'static str),
     SkewAmbiguous,
     AmbiguousName,
     NameNotFound,
@@ -63,9 +66,10 @@ pub(super) async fn read(
     storage: &ScopedStorage,
     kind: CatalogAuthorityKind,
     oldest_needed: Option<i64>,
+    clock_skew_ms: Option<i64>,
 ) -> Result<History> {
     match kind {
-        CatalogAuthorityKind::Legacy => legacy(storage, oldest_needed).await,
+        CatalogAuthorityKind::Legacy => legacy(storage, oldest_needed.zip(clock_skew_ms)).await,
         CatalogAuthorityKind::ControlV1 => control(storage, oldest_needed).await,
     }
 }
@@ -79,7 +83,6 @@ async fn control(storage: &ScopedStorage, oldest_needed: Option<i64>) -> Result<
     if selected.revisions.is_empty() {
         return Ok(missing_head());
     }
-    let timeline_complete = selected.boundary != Some("retained_control_history_incomplete");
     let mut revisions = Vec::new();
     let mut chronology_suffix = Vec::new();
     for (token, at_ms) in selected.revisions {
@@ -97,13 +100,15 @@ async fn control(storage: &ScopedStorage, oldest_needed: Option<i64>) -> Result<
             Err(error) if revisions.is_empty() => return Err(error),
             Err(_) => {
                 selected.genesis = false;
-                selected.boundary = Some("retained_catalog_rows_unavailable");
+                if selected.boundary != Some("catalog_chronology_regressed") {
+                    selected.boundary = Some("retained_catalog_rows_unavailable");
+                }
                 chronology_suffix.push(revision);
             }
         }
     }
-    for (token, stamp) in &selected.chronology_suffix {
-        chronology_suffix.push(control_revision(token, *stamp)?);
+    if let Some((token, stamp)) = selected.predecessor {
+        chronology_suffix.push(control_revision(&token, stamp)?);
     }
     let Some((head, current)) = revisions.first() else {
         return Err(invalid(
@@ -116,7 +121,8 @@ async fn control(storage: &ScopedStorage, oldest_needed: Option<i64>) -> Result<
         revisions,
         chronology_suffix,
         genesis: selected.genesis,
-        timeline_complete,
+        terminal: selected.genesis || selected.restore,
+        legacy_clock_skew_ms: None,
         boundary: selected.boundary,
     })
 }
@@ -126,6 +132,7 @@ fn control_revision(token: &StateToken, at_ms: i64) -> Result<Revision> {
         id: token.authority_manifest_id().into(),
         sha256: format!("sha256:{}", token.manifest_witness()?),
         at_ms,
+        manifest_last_modified_ms: None,
     })
 }
 
@@ -136,19 +143,25 @@ fn missing_head() -> History {
         revisions: Vec::new(),
         chronology_suffix: Vec::new(),
         genesis: false,
-        timeline_complete: false,
+        terminal: false,
+        legacy_clock_skew_ms: None,
         boundary: Some("catalog_authority_pointer_missing"),
     }
 }
 
-async fn legacy(storage: &ScopedStorage, oldest_needed: Option<i64>) -> Result<History> {
+async fn legacy(storage: &ScopedStorage, timing: Option<(i64, i64)>) -> Result<History> {
     let path = pointer_path(CatalogAuthorityKind::Legacy);
     let Some(pointer) = read_optional(storage, &path).await? else {
         return Ok(missing_head());
     };
     let pointer: DomainManifestPointer = decode(&pointer)?;
-    let (head, mut selected) =
-        legacy_manifest(storage, &pointer.manifest_id, &pointer.manifest_path).await?;
+    let (head, mut selected) = legacy_manifest(
+        storage,
+        &pointer.manifest_id,
+        &pointer.manifest_path,
+        timing.is_some(),
+    )
+    .await?;
     if pointer.epoch != selected.epoch {
         return Err(invalid("legacy pointer and manifest epochs disagree"));
     }
@@ -162,52 +175,56 @@ async fn legacy(storage: &ScopedStorage, oldest_needed: Option<i64>) -> Result<H
         revisions: Vec::new(),
         chronology_suffix: Vec::new(),
         genesis: false,
-        timeline_complete: false,
+        terminal: false,
+        legacy_clock_skew_ms: timing.map(|(_, margin)| margin),
         boundary: None,
     };
-    if oldest_needed.is_none() {
+    let Some((lower, margin)) = timing else {
         return Ok(history);
-    }
-    let mut at_ms = head.at_ms;
+    };
+    let mut child_revision = head.clone();
     history.revisions.push((head, history.current.clone()));
     for seen in 1..=MAX_REVISIONS {
         if selected.snapshot_version == 0 {
-            history.timeline_complete = legacy_objects(storage, &selected).await.is_ok();
-            history.genesis = history.timeline_complete;
+            if legacy_objects(storage, &selected).await.is_ok() {
+                history.terminal = true;
+                history.genesis = history.boundary.is_none();
+            } else {
+                history.boundary = Some("retained_legacy_history_incomplete");
+            }
             break;
         }
         let (Some(path), Some(expected)) =
             (&selected.previous_manifest_path, &selected.parent_hash)
         else {
-            // An initial nonzero snapshot can anchor a later window. It does
-            // not establish an empty catalog before that snapshot.
-            history.timeline_complete = selected.snapshot_version == 1
-                && selected.previous_manifest_path.is_none()
-                && selected.parent_hash.is_none();
+            history
+                .boundary
+                .get_or_insert("retained_legacy_history_incomplete");
             break;
         };
         if seen == MAX_REVISIONS {
+            history
+                .boundary
+                .get_or_insert("chronology_budget_exhausted");
             break;
         }
-        let Some(id) = path
-            .rsplit('/')
-            .next()
-            .and_then(|v| v.strip_suffix(".json"))
+        let Ok((revision, parent)) = legacy_predecessor(storage, &selected, path, expected).await
         else {
+            history
+                .boundary
+                .get_or_insert("retained_legacy_history_incomplete");
             break;
         };
-        let Ok((revision, parent)) = legacy_manifest(storage, id, path).await else {
-            break;
-        };
-        if revision.sha256 != *expected
-            || parent.manifest_id >= selected.manifest_id
-            || revision.at_ms > at_ms
-            || selected.validate_succession(&parent, expected).is_err()
-        {
+        if revision.at_ms > child_revision.at_ms {
+            history.boundary = Some("catalog_chronology_regressed");
             break;
         }
-        let needs_rows = oldest_needed.is_some_and(|lower| at_ms >= lower);
-        at_ms = revision.at_ms;
+        if child_revision.landed_before(lower, margin) {
+            history.chronology_suffix.push(revision);
+            break;
+        }
+        let needs_rows = child_revision.at_ms >= lower;
+        child_revision = revision.clone();
         if needs_rows && history.boundary.is_none() {
             if let Ok(objects) = legacy_objects(storage, &parent).await {
                 history.revisions.push((revision, objects));
@@ -220,26 +237,65 @@ async fn legacy(storage: &ScopedStorage, oldest_needed: Option<i64>) -> Result<H
         }
         selected = parent;
     }
-    if !history.timeline_complete {
-        history.boundary = Some("retained_legacy_history_incomplete");
-    }
-    if history.boundary.is_some() {
-        history.genesis = false;
-    }
     Ok(history)
+}
+
+async fn legacy_predecessor(
+    storage: &ScopedStorage,
+    child: &CatalogDomainManifest,
+    path: &str,
+    expected: &str,
+) -> Result<(Revision, CatalogDomainManifest)> {
+    let id = path
+        .rsplit('/')
+        .next()
+        .and_then(|v| v.strip_suffix(".json"))
+        .ok_or_else(|| invalid("legacy predecessor path is invalid"))?;
+    let (revision, parent) = legacy_manifest(storage, id, path, true).await?;
+    if revision.sha256 != expected
+        || parent.manifest_id >= child.manifest_id
+        || child.validate_succession(&parent, expected).is_err()
+    {
+        return Err(invalid("legacy predecessor disagrees with its child"));
+    }
+    Ok((revision, parent))
 }
 
 async fn legacy_manifest(
     storage: &ScopedStorage,
     id: &str,
     path: &str,
+    witness_landing: bool,
 ) -> Result<(Revision, CatalogDomainManifest)> {
     if parse_manifest_id(id).is_err()
         || path != CatalogPaths::domain_manifest_snapshot(CatalogDomain::Catalog, id)
     {
         return Err(invalid("legacy manifest reference is not canonical"));
     }
+    let before = if witness_landing {
+        storage.head_raw(path).await?
+    } else {
+        None
+    };
     let bytes = storage.get_raw(path).await?;
+    let manifest_last_modified_ms = if let Some(meta) = before
+        && !meta.version.is_empty()
+        && let Some(landed) = meta.last_modified
+    {
+        if !storage.head_raw(path).await?.is_some_and(|after| {
+            after.version == meta.version
+                && after.last_modified == Some(landed)
+                && after.size == meta.size
+                && after.size == bytes.len() as u64
+        }) {
+            return Err(CatalogError::CasFailed {
+                message: format!("legacy catalog manifest changed while reading: {path}"),
+            });
+        }
+        Some(landed.timestamp_millis())
+    } else {
+        None
+    };
     let manifest: CatalogDomainManifest = decode(&bytes)?;
     if manifest.manifest_id != id {
         return Err(invalid("legacy manifest ID does not match its reference"));
@@ -248,6 +304,7 @@ async fn legacy_manifest(
         id: id.into(),
         sha256: compute_manifest_hash(&bytes),
         at_ms: manifest.updated_at.timestamp_millis(),
+        manifest_last_modified_ms,
     };
     Ok((revision, manifest))
 }
@@ -415,6 +472,17 @@ fn objects(state: CatalogState) -> Result<Objects> {
     Ok(objects)
 }
 
+impl Revision {
+    fn landed_before(&self, lower: i64, margin: i64) -> bool {
+        self.manifest_last_modified_ms.is_some_and(|landed| {
+            // A legacy publisher reads its visible parent before staging
+            // this manifest, so that parent's publication precedes this put.
+            let latest = landed.saturating_add(margin);
+            landed > 0 && self.at_ms <= latest && latest < lower
+        })
+    }
+}
+
 impl History {
     pub(super) fn prove(
         &self,
@@ -423,8 +491,9 @@ impl History {
         lower: i64,
         upper: i64,
     ) -> std::result::Result<(ObjectRef, Vec<Revision>), Failure> {
-        if !self.timeline_complete {
-            return Err(Failure::Incomplete);
+        let incomplete = Failure::Incomplete(self.boundary.unwrap_or("incomplete_catalog_history"));
+        if self.boundary == Some("catalog_chronology_regressed") {
+            return Err(incomplete);
         }
         let mut evidence = Vec::new();
         let mut within = None;
@@ -442,18 +511,29 @@ impl History {
                 return Err(Failure::SkewAmbiguous);
             }
             if revision.at_ms < lower {
-                return match resolution.as_slice() {
-                    [(object, _)] => {
-                        evidence.extend(
-                            self.revisions
-                                .iter()
-                                .skip(index + 1)
-                                .map(|(revision, _)| revision)
-                                .chain(&self.chronology_suffix)
-                                .cloned(),
-                        );
-                        Ok((object.clone(), evidence))
+                let mut older = self
+                    .revisions
+                    .iter()
+                    .skip(index + 1)
+                    .map(|(revision, _)| revision)
+                    .chain(&self.chronology_suffix);
+                if let Some(margin) = self.legacy_clock_skew_ms {
+                    if revision.landed_before(lower, margin)
+                        && let Some(predecessor) = older.next()
+                    {
+                        evidence.push(predecessor.clone());
+                    } else if self.terminal {
+                        evidence.extend(older.cloned());
+                    } else {
+                        return Err(incomplete);
                     }
+                } else if let Some(predecessor) = older.next() {
+                    evidence.push(predecessor.clone());
+                } else if !self.terminal {
+                    return Err(incomplete);
+                }
+                return match resolution.as_slice() {
+                    [(object, _)] => Ok((object.clone(), evidence)),
                     [] => Err(Failure::NameNotFound),
                     _ => Err(Failure::AmbiguousName),
                 };
@@ -461,7 +541,7 @@ impl History {
             within = Some(resolution);
         }
         if !self.genesis {
-            Err(Failure::Incomplete)
+            Err(incomplete)
         } else if within.as_ref().is_some_and(|matches| !matches.is_empty()) {
             Err(Failure::SkewAmbiguous)
         } else {

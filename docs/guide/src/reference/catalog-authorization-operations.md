@@ -198,13 +198,32 @@ Checksum-free legacy snapshots may be readable by normal clients, but they
 cannot provide authorization inventory here. Unauthenticated older material
 truncates the proof. A missing or inconsistent selected file refuses the
 report. The planner does not use audit projections, wall-clock time of the
-plan, or a name's current resolution to infer a destination ID. For historical
-proofs, it authenticates chronology within a budget of 128 catalog revisions.
-It checks predecessor timestamps beyond the first snapshot below the proof
-window, without loading older object snapshots there. Timestamp regression,
-missing or untrusted history, inaccessible ancestry, a crossed restore, or a
-name or parent change in the proof window can leave a row unresolved. Missing or
-unverifiable metastore events suppress mapping proposals and the comparison.
+plan, or a name's current resolution to infer a destination ID. Each historical
+mapping needs a continuous selected lineage through its own admission window.
+For `control/v1` manifest format 9, the writer clamps child stamps to their
+parent across commits and layout changes. The planner authenticates the base below the
+window and its predecessor edge before relying on that ordering. Authenticated
+genesis and restore boundaries end the walk. A window that crosses a restore
+cannot be proved on that branch.
+
+Legacy writers record wall-clock stamps. A legacy base can bound earlier
+history when its immutable manifest landing time, plus the supplied skew
+bound, is strictly before the window and the predecessor edge checks out.
+Both legacy publishers select the visible parent before writing the successor
+manifest, so earlier publications precede that manifest's landing. Use this
+bound only with preserved original storage timestamps and a margin that covers
+writer and storage clock offsets and timestamp precision. Without that
+witness, the legacy proof needs authenticated ancestry through positive
+genesis. A timestamp regression observed on either walk invalidates historical
+inference from that history.
+
+The walk reads at most 128 manifests, with a 64 MiB metadata budget for
+`control/v1`. `chronology_budget_exhausted`, truncated
+history, an unavailable snapshot, and a crossed restore are reported on rows
+whose windows lack that evidence. An older gap can leave a recent mapping
+provable. Exact approvals and direct dispositions use their own pre-state.
+Missing or unverifiable metastore events suppress mapping proposals and the
+comparison.
 No schema or parent is invented. Opaque names indistinguishable from stable
 IDs are not inferred.
 
@@ -256,7 +275,9 @@ chain uses the active ledger record's `owner` field. The legacy owner model
 includes external locations and managed roots. It has no storage-credential
 owner row. The shared typed chain rule allows a storage securable's owner to
 hold `MANAGE`, and requires an explicit applicable grant for `READ_FILES`,
-`WRITE_FILES` and `CREDENTIAL_MINT`.
+`WRITE_FILES` and `CREDENTIAL_MINT`. Ownership differences in this preview
+are modeled effects for operator reconciliation. The planner makes zero
+authorization or policy changes.
 
 `impact.status` is incomplete when a comparison input is missing or unmodeled.
 `incomplete` identifies the affected grant IDs, principals or objects where
@@ -284,10 +305,11 @@ absence of impact.
 
 `duplicate_destination_evidence` lists sorted distinct source row IDs for
 each scoped target, principal and canonical privilege reached by multiple
-historical or approved mappings. It blocks an exit-0 result and needs
-reconciliation before any future apply or verification. Both mappings stay
-in the report, and the evidence leaves the modeled privilege and impact
-status as evaluated.
+active dispositions, including direct immutable-ID grants alongside historical
+and approved mappings. A row that also appears in destination pre-state is
+counted once. It blocks an exit-0 result and records evidence for operator
+reconciliation under ADR-045 §12.5. Every disposition stays in the report,
+and impact is evaluated against the same privileges.
 
 The comparison covers modeled privileges, usage and visibility. It does not
 simulate group expansion, placement, profile allowlists, request-specific

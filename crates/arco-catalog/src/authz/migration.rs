@@ -353,8 +353,9 @@ pub async fn plan(storage: ScopedStorage, mut options: PlanOptions) -> Result<Mi
         body.blockers
             .insert(Finding::new("tenant_identity_head_missing"));
     }
-    if let Some(reason) = history.boundary {
-        body.blockers.insert(Finding::new(reason));
+    if history.head.is_none() {
+        body.blockers
+            .insert(Finding::new("catalog_authority_pointer_missing"));
     }
     let objects = all_objects(&history.current, metastore_id, &state);
     body.inventory(&state, &objects);
@@ -576,7 +577,13 @@ async fn read_cut(
             })
             .min()
     });
-    let history = history::read(storage, options.authority, oldest_needed).await?;
+    let history = history::read(
+        storage,
+        options.authority,
+        oldest_needed,
+        options.clock_skew_ms,
+    )
+    .await?;
     let after = ledger.migration_head().await?;
     if before != after
         || !same_identity_cut(
@@ -945,15 +952,19 @@ fn all_objects(current: &Objects, metastore_id: &str, state: &MetastoreState) ->
 impl Plan {
     fn record_duplicate_destinations(&mut self) {
         let mut by_destination = BTreeMap::<_, BTreeSet<_>>::new();
-        for mapping in self
+        let mappings = self
             .history_derived_mappings
             .iter()
             .chain(&self.operator_approved_mappings)
-        {
-            let row = &mapping.pre_state.legacy_grant;
+            .map(|mapping| (&mapping.target, &mapping.pre_state.legacy_grant));
+        let direct = self
+            .direct_immutable_id_grants
+            .iter()
+            .map(|grant| (&grant.target, &grant.pre_state.legacy_grant));
+        for (target, row) in mappings.chain(direct) {
             if let Ok(privilege) = row.privilege.parse::<Privilege>() {
                 by_destination
-                    .entry((&mapping.target, &row.principal_id, privilege.as_str()))
+                    .entry((target, &row.principal_id, privilege.as_str()))
                     .or_default()
                     .insert(&row.grant_id);
             }
@@ -1200,7 +1211,7 @@ impl Plan {
                 }
                 Err(reason) => {
                     let reason = match reason {
-                        Failure::Incomplete => "incomplete_catalog_history",
+                        Failure::Incomplete(reason) => reason,
                         Failure::SkewAmbiguous => "clock_skew_ambiguous_history",
                         Failure::AmbiguousName => "ambiguous_historical_name",
                         Failure::NameNotFound => "name_unresolved_at_admission",

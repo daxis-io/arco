@@ -207,6 +207,10 @@ const RESTORE_PLAN_VERSION_V3: u32 = 3;
 /// dereferencing paths from the retired layout.
 const RESTORE_PLAN_VERSION_V1: u32 = 1;
 const RESTORE_PLAN_VERSION_V2: u32 = 2;
+const ANCESTRY_COUNT_BUDGET: &str = "authenticated ancestry resolution budget exhausted";
+const ANCESTRY_BYTE_BUDGET: &str = "authenticated ancestry metadata budget exhausted";
+const ANCESTRY_STAMP_REGRESSION: &str = "authenticated ancestry timestamp regressed";
+
 const CONTROL_MVP_FORMAT_VERSION: u32 = 9;
 const SEGMENT_FORMAT_VERSION: u32 = 2;
 const BLOCK_TARGET_BYTES: usize = 64 * 1024;
@@ -3036,7 +3040,7 @@ impl ControlMvpStateStore {
             if visited.len() >= max_manifests || metadata_bytes >= max_bytes {
                 return Err(ambiguous_authority_outcome_for(
                     self.scope.domain(),
-                    "authenticated ancestry resolution budget exhausted",
+                    ANCESTRY_COUNT_BUDGET,
                 ));
             }
             if !visited.insert(id.clone()) {
@@ -3062,7 +3066,7 @@ impl ControlMvpStateStore {
             {
                 return Err(ambiguous_authority_outcome_for(
                     self.scope.domain(),
-                    "authenticated ancestry metadata budget exhausted",
+                    ANCESTRY_BYTE_BUDGET,
                 ));
             }
             validate_raw_checksum_for(
@@ -3126,11 +3130,10 @@ impl ControlMvpStateStore {
                             age_anchor: &manifest.age_anchor,
                         }),
                     );
-                if (!mutation && !maintenance && !horizon)
-                    || !history_matches
-                    || !stamp_monotone
-                    || !anchor_matches
-                {
+                if !stamp_monotone {
+                    return Err(invariant_violation(ANCESTRY_STAMP_REGRESSION));
+                }
+                if (!mutation && !maintenance && !horizon) || !history_matches || !anchor_matches {
                     return Err(invariant_violation(
                         "invalid authenticated ancestry transition",
                     ));
@@ -7033,8 +7036,9 @@ impl ArcoStateReader for ControlMvpStateStore {
 
 pub(crate) struct MigrationRevisions {
     pub(crate) revisions: Vec<(StateToken, i64)>,
-    pub(crate) chronology_suffix: Vec<(StateToken, i64)>,
+    pub(crate) predecessor: Option<(StateToken, i64)>,
     pub(crate) genesis: bool,
+    pub(crate) restore: bool,
     pub(crate) boundary: Option<&'static str>,
 }
 
@@ -7049,21 +7053,23 @@ impl ControlMvpStateStore {
         let Some((pointer, _, _)) = self.load_pinned_pointer().await? else {
             return Ok(MigrationRevisions {
                 revisions: Vec::new(),
-                chronology_suffix: Vec::new(),
+                predecessor: None,
                 genesis: false,
+                restore: false,
                 boundary: Some("catalog_authority_pointer_missing"),
             });
         };
         let current = self.load_manifest_for_pointer(&pointer).await?;
         let mut revisions = Vec::new();
-        let mut chronology_suffix = Vec::new();
+        let mut predecessor = None;
         let mut genesis = false;
+        let mut restore = false;
         let mut boundary = None;
         let mut reached_window_base = false;
         let mut consider = |manifest: &ControlMvpManifest, digest: &str| {
             let sequence = manifest.logical_sequence;
             let stamp = manifest.committed_at_ms;
-            let restore = manifest
+            restore = manifest
                 .manifest_id
                 .starts_with(&restore_manifest_id_prefix(sequence));
             genesis = manifest.base_manifest_id.is_none() && sequence == 1 && !restore;
@@ -7075,14 +7081,15 @@ impl ControlMvpStateStore {
                     .with_manifest_witness(digest.to_string()),
                 stamp,
             );
+            // Authenticate the base's own predecessor edge, even when the
+            // base is already below the window. Control publishers clamp the
+            // stamp to the parent for every mutation and layout replacement.
             if reached_window_base {
-                chronology_suffix.push(revision);
-            } else {
-                revisions.push(revision);
+                predecessor = Some(revision);
+                return Some(());
             }
-            // Keep authenticating ancestry after the last snapshot we need. A
-            // backdated descendant can otherwise conceal updates inside the window.
-            reached_window_base |= oldest_needed.is_some_and(|lower| stamp < lower);
+            revisions.push(revision);
+            reached_window_base = oldest_needed.is_some_and(|lower| stamp < lower);
             (genesis || restore).then_some(())
         };
         if oldest_needed.is_none() {
@@ -7102,10 +7109,20 @@ impl ControlMvpStateStore {
                     if revisions.is_empty() {
                         return Err(error);
                     }
-                    // Keep the selected head for inventory. Incomplete chronology
-                    // cannot authenticate an admission window.
-                    genesis = false;
-                    boundary = Some("retained_control_history_incomplete");
+                    boundary = Some(match error {
+                        CatalogError::AmbiguousAuthorityOutcome { message }
+                            if message.ends_with(ANCESTRY_COUNT_BUDGET)
+                                || message.ends_with(ANCESTRY_BYTE_BUDGET) =>
+                        {
+                            "chronology_budget_exhausted"
+                        }
+                        CatalogError::InvariantViolation { message }
+                            if message == ANCESTRY_STAMP_REGRESSION =>
+                        {
+                            "catalog_chronology_regressed"
+                        }
+                        _ => "retained_control_history_incomplete",
+                    });
                 }
                 Ok(None) => boundary = Some("retained_control_history_incomplete"),
                 Ok(Some(())) => {}
@@ -7113,8 +7130,9 @@ impl ControlMvpStateStore {
         }
         Ok(MigrationRevisions {
             revisions,
-            chronology_suffix,
+            predecessor,
             genesis,
+            restore,
             boundary,
         })
     }
@@ -12099,6 +12117,13 @@ mod tests {
         txn.put(b"new", Bytes::from_static(b"value")).await.unwrap();
         txn.commit().await.unwrap();
 
+        let good = store.migration_revisions(Some(i64::MAX), 8).await.unwrap();
+        assert!(good.boundary.is_none());
+        assert_eq!(
+            good.predecessor.unwrap().0.authority_manifest_id(),
+            parent.manifest_id
+        );
+
         let mut pointer = store.load_pointer().await.unwrap();
         let mut manifest = store.load_manifest_for_pointer(&pointer).await.unwrap();
         manifest.committed_at_ms = parent.committed_at_ms - 1;
@@ -12129,10 +12154,7 @@ mod tests {
             .unwrap();
         assert_eq!(selected.revisions.len(), 1);
         assert!(!selected.genesis);
-        assert_eq!(
-            selected.boundary,
-            Some("retained_control_history_incomplete")
-        );
+        assert_eq!(selected.boundary, Some("catalog_chronology_regressed"));
     }
 
     #[tokio::test]

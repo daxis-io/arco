@@ -479,7 +479,7 @@ async fn covered_commit_retry_loses_direct_proof_when_history_is_trimmed() {
     clippy::too_many_lines,
     reason = "keep the paired setup and durable replay assertions together"
 )]
-async fn stale_covered_commit_retry_after_metadata_log_trim() {
+async fn stale_covered_commit_retry_characterizes_writer_switch_defect_after_trim() {
     let first = metadata(1, &[], Some("1"), false);
     let second = build_next(
         serde_json::from_value(first.clone()).expect("decode base"),
@@ -497,7 +497,8 @@ async fn stale_covered_commit_retry_after_metadata_log_trim() {
     assert_log(fourth.metadata.metadata_log(), &history([3]));
     assert_log(&fourth.expired_metadata_logs, &history([2]));
     let untrimmed = with_untrimmed_log(&fourth.metadata, &history([2, 3]));
-    let trimmed = serde_json::to_value(&fourth.metadata).expect("serialize trimmed metadata");
+    let trimmed_writer_switch_defect =
+        serde_json::to_value(&fourth.metadata).expect("serialize trimmed metadata");
 
     let request = json!({
         "requirements": [{"type": "assert-table-uuid", "uuid": TABLE}],
@@ -515,6 +516,7 @@ async fn stale_covered_commit_retry_after_metadata_log_trim() {
         path(1),
         path(2),
     );
+    // Backdate both claims to the original commit's fixed fixture timestamp.
     claimed.started_at = DateTime::from_timestamp_millis(timestamp(2)).expect("fixture timestamp");
     claimed.event_id = ulid::Ulid::from_parts(timestamp(2).cast_unsigned(), 0);
     let pending = PendingReceipt {
@@ -547,7 +549,7 @@ async fn stale_covered_commit_retry_after_metadata_log_trim() {
         },
     );
 
-    for (current, retained) in [(untrimmed, true), (trimmed, false)] {
+    for (current, retained) in [(untrimmed, true), (trimmed_writer_switch_defect, false)] {
         let catalog = Catalog::new();
         catalog.put(1, &first).await;
         catalog.put(2, &original).await;
@@ -556,7 +558,7 @@ async fn stale_covered_commit_retry_after_metadata_log_trim() {
         catalog.point(&pointer).await;
         catalog.assert_walk(4, &[4, 3, 2, 1], 0).await;
 
-        // The original pointer CAS landed, leaving only its pending receipt and claim.
+        // Later commits superseded the original pointer publication, leaving its pending receipt and claim.
         let result = catalog
             .storage
             .put(
@@ -593,6 +595,7 @@ async fn stale_covered_commit_retry_after_metadata_log_trim() {
             .expect("pointer exists");
         assert_eq!(before_pointer.0, pointer);
         assert_eq!(current["current-snapshot-id"], 4);
+        assert_eq!(current["refs"]["main"]["snapshot-id"], 4);
         let current_snapshots = current["snapshots"].as_array().expect("current snapshots");
         assert!(current_snapshots.contains(original_snapshot));
         assert_eq!(
@@ -688,7 +691,8 @@ async fn stale_covered_commit_retry_after_metadata_log_trim() {
             assert_eq!(marker.started_at, claimed.started_at);
             assert_eq!(after_pointer, before_pointer);
         } else {
-            // With this request's UUID requirement still satisfied, takeover reapplies the append.
+            // Negative writer-switch qualification: the UUID still matches, so takeover
+            // reapplies the append. Replace these defect assertions when replay is fixed.
             assert_ne!(response.metadata_location, claimed.metadata_location);
             assert_ne!(marker.event_id, claimed.event_id);
             assert_ne!(commit_key, pending.commit_key);
@@ -704,11 +708,30 @@ async fn stale_covered_commit_retry_after_metadata_log_trim() {
             assert_eq!(published.current_snapshot_id, Some(2));
             assert_eq!(published.refs.get("main").expect("main ref").snapshot_id, 2);
 
-            assert_eq!(response.metadata["last-sequence-number"], 5);
-            assert_eq!(response.metadata["current-snapshot-id"], 2);
-            let mut snapshots = current_snapshots.clone();
-            snapshots.push(original_snapshot.clone());
-            assert_eq!(response.metadata["snapshots"], json!(snapshots));
+            let stored: Value = serde_json::from_slice(
+                &catalog
+                    .storage
+                    .get(&published.current_metadata_location)
+                    .await
+                    .expect("read published takeover metadata"),
+            )
+            .expect("decode published JSON");
+            assert_eq!(stored, response.metadata);
+            assert_eq!(stored["last-sequence-number"], 5);
+            assert_eq!(stored["current-snapshot-id"], 2);
+            assert_eq!(stored["refs"]["main"]["snapshot-id"], 2);
+            let published_snapshots = stored["snapshots"].as_array().expect("published snapshots");
+            assert_eq!(
+                published_snapshots
+                    .iter()
+                    .filter(|snapshot| snapshot["snapshot-id"] == 2)
+                    .count(),
+                2,
+                "writer-switch defect: the published metadata repeats the original snapshot ID"
+            );
+            assert_eq!(published_snapshots.len(), current_snapshots.len() + 1);
+            assert!(published_snapshots.starts_with(current_snapshots));
+            assert_eq!(published_snapshots.last(), Some(original_snapshot));
 
             let takeover_pending_path = receipt_path("pending");
             let takeover_pending: PendingReceipt = serde_json::from_slice(

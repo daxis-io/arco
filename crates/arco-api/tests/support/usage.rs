@@ -57,7 +57,7 @@ async fn exercise_usage(backend: Arc<dyn StorageBackend>, root: &str) -> Value {
     MicroCompactor::provision_workspace(&activity.storage)
         .await
         .expect("provision usage fixture");
-    let table_id = seed_usage_table(&activity.storage).await;
+    let table_id = seed_usage_table(&activity.storage, WORKSPACE).await;
     let mut config = production_rs256_config(root);
     config.unity_catalog.activity_tables = serde_json::from_value(json!({
         (format!("{TENANT}/{WORKSPACE}")): activity.table_id,
@@ -433,7 +433,7 @@ const COLUMNS: [(&str, DataType, bool); 11] = [
     ("delivery_denied", DataType::Int64, false),
 ];
 
-async fn seed_usage_table(storage: &ScopedStorage) -> String {
+async fn seed_usage_table(storage: &ScopedStorage, workspace: &str) -> String {
     let writer = CatalogWriter::new(storage.clone())
         .with_sync_compactor(Arc::new(Tier1Compactor::new(storage.clone())));
     let columns = COLUMNS
@@ -468,7 +468,7 @@ async fn seed_usage_table(storage: &ScopedStorage) -> String {
         )
         .await
         .unwrap();
-    let scope = ControlPlaneScope::workspace_alias(TENANT, WORKSPACE).unwrap();
+    let scope = ControlPlaneScope::workspace_alias(TENANT, workspace).unwrap();
     let ledger = MetastoreLedger::new(storage.clone()).unwrap();
     let seq = next_fixture_sequence(&ledger).await;
     let at = 1_800_000_010_000;
@@ -732,7 +732,7 @@ async fn exercise_usage_completion(backend: Arc<dyn StorageBackend>, root: &str)
     MicroCompactor::provision_workspace(&activity.storage)
         .await
         .expect("provision usage completion fixture");
-    let table_id = seed_usage_table(&activity.storage).await;
+    let table_id = seed_usage_table(&activity.storage, WORKSPACE).await;
     let mut config = production_rs256_config(root);
     config.unity_catalog.activity_tables = serde_json::from_value(json!({
         (format!("{TENANT}/{WORKSPACE}")): activity.table_id,
@@ -992,4 +992,121 @@ async fn recover_usage_completion(
         (StatusCode::OK, first.clone())
     );
     server.abort();
+}
+
+const OTHER_WORKSPACE: &str = "workspace2";
+
+#[tokio::test]
+async fn production_usage_pin_from_another_source_table_never_publishes() {
+    exercise_cross_source_pin(Arc::new(MemoryBackend::new()), STORAGE_ROOT).await;
+}
+
+/// Two authorized Activity tables sit at Delta version 2 in different Workspaces. A plan that
+/// carries the other table's pin must not publish into this Workspace's Usage table or leave a
+/// receipt, because pins are stored and digested per Workspace binding. This Workspace's own pin
+/// still publishes, and its receipt names this Workspace's Activity table as the source.
+#[allow(
+    clippy::too_many_lines,
+    reason = "One ordered cross-source negative control shares its fixture"
+)]
+async fn exercise_cross_source_pin(backend: Arc<dyn StorageBackend>, root: &str) {
+    let first =
+        event_streams::seed_activity_table(backend.clone(), root, WORKSPACE, RECORDER).await;
+    MicroCompactor::provision_workspace(&first.storage)
+        .await
+        .expect("provision first activity");
+    let second =
+        event_streams::seed_activity_table(backend.clone(), root, OTHER_WORKSPACE, RECORDER).await;
+    MicroCompactor::provision_workspace(&second.storage)
+        .await
+        .expect("provision second activity");
+    assert_ne!(first.table_id, second.table_id);
+    let table_id = seed_usage_table(&first.storage, WORKSPACE).await;
+    let mut config = production_rs256_config(root);
+    config.unity_catalog.activity_tables = serde_json::from_value(json!({
+        (format!("{TENANT}/{WORKSPACE}")): first.table_id,
+        (format!("{TENANT}/{OTHER_WORKSPACE}")): second.table_id,
+    }))
+    .unwrap();
+    config.usage_bindings = serde_json::from_value(json!([{"tenant":TENANT,"workspace":WORKSPACE,
+        "table_id":table_id,"transform_sha256":TRANSFORM}]))
+    .unwrap();
+    config.task_token = TaskTokenConfig {
+        hs256_secret: "usage-local-fixture-token-signing-key-000000".into(),
+        issuer: Some("flow".into()),
+        audience: Some("worker".into()),
+        ttl_seconds: 900,
+    };
+    let router = ServerBuilder::new()
+        .config(config.clone())
+        .storage_backend(backend.clone())
+        .build()
+        .test_router();
+    // Each Activity table gets two executions in the same hour, so both sit at Delta version 2.
+    for workspace in [WORKSPACE, OTHER_WORKSPACE] {
+        let recorder = table_read_rs256_jwt(TENANT, workspace, RECORDER);
+        for slot in 1..=2 {
+            let (status, receipt) = post_json(
+                &router,
+                STREAM,
+                &recorder,
+                json!({
+                    "schema_version":1,"source_event_id":Uuid::now_v7(),"occurred_at_ms":HOUR+slot,
+                    "stage":"execution","outcome":"succeeded","surface_id":"revenue",
+                    "release_id":"rel_revenue","operation_id":format!("req_{slot}"),
+                }),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{receipt}");
+            assert_eq!(receipt["commit_version"], slot);
+        }
+    }
+    let mut pins = Vec::new();
+    for workspace in [WORKSPACE, OTHER_WORKSPACE] {
+        let reader = table_read_rs256_jwt(TENANT, workspace, READER);
+        let (status, pin) = post_json(&router, PINS, &reader, json!({"publishedVersion":2})).await;
+        assert_eq!(status, StatusCode::OK, "{pin}");
+        assert_eq!(pin["publishedVersion"], 2);
+        pins.push(pin["pinId"].as_str().unwrap().to_string());
+    }
+    assert_ne!(pins[0], pins[1]);
+    let (own_pin, other_pin) = (pins[0].clone(), pins[1].clone());
+
+    let publisher = table_read_rs256_jwt(TENANT, WORKSPACE, PUBLISHER);
+    let reader = table_read_rs256_jwt(TENANT, WORKSPACE, USAGE_READER);
+    let receipt_path =
+        format!("/api/v1/usage/hourly/receipt?hour_start_ms={HOUR}&source_delta_version=2");
+    // The other Workspace's pin at the same version is not resolvable here, so nothing publishes.
+    let foreign = verify_usage_run_keyed(
+        &router,
+        &first,
+        &config,
+        json!({"streamPinId":other_pin,"hourStartMs":HOUR,"transformSha256":TRANSFORM}),
+        Some(usage_parquet_fixture(HOUR, 2, "revenue", 2)),
+        Some(format!("logfood:{HOUR}:{other_pin}")),
+    )
+    .await;
+    let (status, body) = post_json(&router, USAGE, &publisher, foreign).await;
+    assert_ne!(status, StatusCode::OK, "{body}");
+    assert_ne!(
+        read_json(&router, &receipt_path, &reader).await.0,
+        StatusCode::OK
+    );
+
+    // This Workspace's own pin at the same version publishes and names this Activity table.
+    let own = verify_usage_run_keyed(
+        &router,
+        &first,
+        &config,
+        json!({"streamPinId":own_pin,"hourStartMs":HOUR,"transformSha256":TRANSFORM}),
+        Some(usage_parquet_fixture(HOUR, 2, "revenue", 2)),
+        Some(format!("logfood:{HOUR}:{own_pin}")),
+    )
+    .await;
+    let (status, body) = post_json(&router, USAGE, &publisher, own).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, receipt) = read_json(&router, &receipt_path, &reader).await;
+    assert_eq!(status, StatusCode::OK, "{receipt}");
+    assert_eq!(receipt["table_id"], table_id);
+    assert_eq!(receipt["source_table_id"], first.table_id);
 }

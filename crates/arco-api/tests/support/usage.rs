@@ -787,6 +787,8 @@ async fn exercise_usage_completion(backend: Arc<dyn StorageBackend>, root: &str)
     )
     .await;
     let storage = activity.storage.clone();
+    // A distinct principal with no grants is the denial probe for both SELECT paths.
+    let stranger = table_read_rs256_jwt(TENANT, WORKSPACE, "usage_stranger");
     recover_usage_completion(
         &router,
         &storage,
@@ -795,6 +797,9 @@ async fn exercise_usage_completion(backend: Arc<dyn StorageBackend>, root: &str)
         &publisher,
         &reader,
         &activity_reader,
+        &stranger,
+        &table_id,
+        &activity.table_id,
     )
     .await;
 }
@@ -806,6 +811,8 @@ fn write_usage_completion_config(
     publisher: &str,
     reader: &str,
     source_reader: &str,
+    usage_table: &str,
+    source_table: &str,
 ) -> (tempfile::TempDir, UsageCompletionConfig) {
     let credentials = tempfile::tempdir().unwrap();
     let publisher_token_file = credentials.path().join("publisher");
@@ -819,6 +826,8 @@ fn write_usage_completion_config(
         publisher_token_file,
         reader_token_file,
         source_reader_token_file,
+        usage_table_id: usage_table.to_string(),
+        source_table_id: source_table.to_string(),
         hour_start_ms: HOUR,
         transform_sha256: TRANSFORM.to_string(),
     };
@@ -856,9 +865,20 @@ async fn spawn_lost_publish_owner(router: &Router) -> (String, tokio::task::Join
     (owner_url, server)
 }
 
+/// Opens a reconciler whose configuration differs from the owner's binding in one field.
+fn reconciler_with(
+    storage: &ScopedStorage,
+    config: &UsageCompletionConfig,
+    edit: impl FnOnce(&mut UsageCompletionConfig),
+) -> UsageCompletion {
+    let mut altered = config.clone();
+    edit(&mut altered);
+    UsageCompletion::new(storage.clone(), altered).unwrap()
+}
+
 #[allow(
     clippy::too_many_arguments,
-    reason = "Each credential and identity is a separate denial dimension"
+    reason = "Each credential, identity, and table is a separate denial dimension"
 )]
 async fn recover_usage_completion(
     router: &Router,
@@ -868,10 +888,20 @@ async fn recover_usage_completion(
     publisher: &str,
     reader: &str,
     source_reader: &str,
+    stranger: &str,
+    usage_table: &str,
+    source_table: &str,
 ) {
+    const OTHER_TABLE: &str = "00000000-0000-7000-8000-00000000000f";
     let (owner_url, server) = spawn_lost_publish_owner(router).await;
-    let (_credentials, config) =
-        write_usage_completion_config(owner_url, publisher, reader, source_reader);
+    let (_credentials, config) = write_usage_completion_config(
+        owner_url,
+        publisher,
+        reader,
+        source_reader,
+        usage_table,
+        source_table,
+    );
     let (manifest, fold) = MicroCompactor::new(storage.clone())
         .load_state()
         .await
@@ -879,74 +909,84 @@ async fn recover_usage_completion(
     let run_id = request["run_id"].as_str().unwrap();
     let checkpoint = format!("flow/usage-completions/{run_id}.json");
     let pending = UsageCompletion::new(storage.clone(), config.clone()).unwrap();
-    // The first successful Usage response is lost after the owner commits.
-    assert!(
-        pending
-            .reconcile(&manifest.watermarks, &fold)
-            .await
-            .is_err()
-    );
+    // The first successful Usage response is lost after the owner commits. The body failure
+    // halts the tick, so nothing is checkpointed and the owner receipt is the recovery path.
+    let lost = pending.reconcile(&manifest.watermarks, &fold).await;
+    assert!(lost.halt.is_some());
+    assert_eq!(lost.newly_checkpointed, 0);
     assert!(storage.head_raw(&checkpoint).await.unwrap().is_none());
     let receipt_path =
         format!("{USAGE}/receipt?hour_start_ms={HOUR}&source_delta_version={source_version}");
     let (status, first) = read_json(router, &receipt_path, reader).await;
     assert_eq!(status, StatusCode::OK, "{first}");
     assert_eq!(first["attempt_id"], request["attempt_id"]);
+    assert_eq!(first["table_id"], usage_table);
+    assert_eq!(first["source_table_id"], source_table);
 
     drop(pending);
     let recovered = UsageCompletion::new(storage.clone(), config.clone()).unwrap();
-    // A denied SELECT on the receipt never checkpoints.
-    std::fs::write(&config.reader_token_file, publisher).unwrap();
-    assert!(
-        recovered
-            .reconcile(&manifest.watermarks, &fold)
-            .await
-            .is_err()
-    );
+    // A distinct principal without SELECT is denied on the receipt. The denial halts the tick.
+    std::fs::write(&config.reader_token_file, stranger).unwrap();
+    let denied_receipt = recovered.reconcile(&manifest.watermarks, &fold).await;
+    assert!(denied_receipt.halt.is_some());
+    assert_eq!(denied_receipt.newly_checkpointed, 0);
     assert!(storage.head_raw(&checkpoint).await.unwrap().is_none());
-    // A denied source SELECT for the pin lookup never checkpoints either.
+    // A denied source SELECT for the pin lookup halts the tick and never checkpoints.
     std::fs::write(&config.reader_token_file, reader).unwrap();
-    std::fs::write(&config.source_reader_token_file, publisher).unwrap();
-    assert!(
-        recovered
-            .reconcile(&manifest.watermarks, &fold)
-            .await
-            .is_err()
-    );
+    std::fs::write(&config.source_reader_token_file, stranger).unwrap();
+    let denied_source = recovered.reconcile(&manifest.watermarks, &fold).await;
+    assert!(denied_source.halt.is_some());
     assert!(storage.head_raw(&checkpoint).await.unwrap().is_none());
-    // An approved-transform mismatch fails closed before any owner call.
+    // A trailing newline is the same credential. Duplicates halt before any owner request.
     std::fs::write(&config.source_reader_token_file, source_reader).unwrap();
-    let wrong_transform = UsageCompletion::new(
-        storage.clone(),
-        UsageCompletionConfig {
-            transform_sha256: "b".repeat(64),
-            ..config.clone()
-        },
-    )
-    .unwrap();
-    assert!(
-        wrong_transform
-            .reconcile(&manifest.watermarks, &fold)
-            .await
-            .is_err()
-    );
+    std::fs::write(&config.reader_token_file, format!("{publisher}\n")).unwrap();
+    let duplicated = recovered.reconcile(&manifest.watermarks, &fold).await;
+    assert!(duplicated.halt.is_some());
+    assert!(storage.head_raw(&checkpoint).await.unwrap().is_none());
+    // Distinct credentials again. An approved-transform mismatch rejects only this candidate.
+    std::fs::write(&config.reader_token_file, reader).unwrap();
+    let wrong_transform = reconciler_with(storage, &config, |altered| {
+        altered.transform_sha256 = "b".repeat(64);
+    });
+    let mismatch = wrong_transform.reconcile(&manifest.watermarks, &fold).await;
+    assert!(mismatch.halt.is_none());
+    assert_eq!(mismatch.rejected.len(), 1);
+    assert!(storage.head_raw(&checkpoint).await.unwrap().is_none());
+    // Reviewer counterexample: the owner's receipt names the Usage and Activity tables it bound,
+    // while this configuration names another Activity table. The receipt is rejected for this
+    // run and nothing is checkpointed.
+    let other_source = reconciler_with(storage, &config, |altered| {
+        altered.source_table_id = OTHER_TABLE.to_string();
+    });
+    let other = other_source.reconcile(&manifest.watermarks, &fold).await;
+    assert!(other.halt.is_none());
+    assert_eq!(other.rejected.len(), 1);
+    assert!(other.rejected[0].reason.contains("does not match"));
     assert!(storage.head_raw(&checkpoint).await.unwrap().is_none());
     // Concurrent recovery commits exactly one checkpoint.
     let (first_tick, second_tick) = tokio::join!(
         recovered.reconcile(&manifest.watermarks, &fold),
         recovered.reconcile(&manifest.watermarks, &fold),
     );
-    assert_eq!(first_tick.unwrap() + second_tick.unwrap(), 1);
+    assert!(first_tick.halt.is_none() && second_tick.halt.is_none());
     assert_eq!(
-        recovered
-            .reconcile(&manifest.watermarks, &fold)
-            .await
-            .unwrap(),
-        0
+        first_tick.newly_checkpointed + second_tick.newly_checkpointed,
+        1
     );
+    let settled = recovered.reconcile(&manifest.watermarks, &fold).await;
+    assert_eq!(settled.newly_checkpointed, 0);
+    assert!(settled.rejected.is_empty() && settled.halt.is_none());
     let saved: Value =
         serde_json::from_slice(&storage.get_raw(&checkpoint).await.unwrap()).unwrap();
     assert_eq!(saved, first);
+    // A restart that names another Activity table rejects the existing checkpoint from local
+    // state alone. The valid restart above needed no owner request.
+    let restarted = reconciler_with(storage, &config, |altered| {
+        altered.source_table_id = OTHER_TABLE.to_string();
+    });
+    let restart = restarted.reconcile(&manifest.watermarks, &fold).await;
+    assert!(restart.halt.is_none());
+    assert_eq!(restart.rejected.len(), 1);
     assert_eq!(
         read_json(router, &receipt_path, reader).await,
         (StatusCode::OK, first.clone())

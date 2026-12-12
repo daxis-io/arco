@@ -115,6 +115,9 @@ struct RunSummary {
     #[cfg(feature = "http-client")]
     #[serde(skip_serializing_if = "Option::is_none")]
     usage_publications: Option<usize>,
+    #[cfg(feature = "http-client")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    usage_rejections: Option<usize>,
 }
 
 #[derive(Debug)]
@@ -501,11 +504,27 @@ async fn run_handler(
     #[cfg(feature = "http-client")]
     if let Some(completion) = &state.usage_completion {
         let (usage_manifest, usage_fold) = state.compactor.load_state().await?;
-        summary.usage_publications = Some(
-            completion
-                .reconcile(&usage_manifest.watermarks, &usage_fold)
-                .await?,
-        );
+        let report = completion
+            .reconcile(&usage_manifest.watermarks, &usage_fold)
+            .await;
+        for rejection in &report.rejected {
+            tracing::warn!(
+                run_id = %rejection.run_id,
+                reason = %rejection.reason,
+                "Usage completion candidate rejected; later candidates still reconciled"
+            );
+        }
+        summary.usage_publications = Some(report.newly_checkpointed);
+        summary.usage_rejections = Some(report.rejected.len());
+        if let Some(error) = report.halt {
+            tracing::error!(
+                newly_checkpointed = report.newly_checkpointed,
+                rejected = report.rejected.len(),
+                error = %error,
+                "Usage completion tick halted; committed progress is preserved"
+            );
+            return Err(error.into());
+        }
     }
 
     Ok(Json(summary))

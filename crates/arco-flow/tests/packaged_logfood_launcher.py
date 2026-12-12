@@ -35,6 +35,11 @@ S3_PORT = 9000
 INGRESS_PORT = 5198
 DISPATCH_TARGET_PORT = 5199
 CONTROL_PORT = 5200
+COMPACTOR_PORT = 5191
+INTERNAL_ISSUER = "https://issuer.logfood-internal.test"  # lab-local HS256 issuer for the orchestration compactor
+INTERNAL_AUDIENCE = "arco-orch-compactor"
+INTERNAL_SUBJECT = "logfood-proof-operator"
+INTERNAL_SECRET = "logfood-internal-hs256-secret-0123456789abcdef"  # local development only; never logged
 
 TENANT = "tenant1"
 WORKSPACE = "workspace1"
@@ -596,6 +601,13 @@ def run_scenario(config: Config) -> dict[str, Any]:
     worker, proxy_mod = load_modules(config)
     write_rs256_public_key(config, scratch)
     base = base_env(config, scratch)
+    internal_token = hs256(INTERNAL_SECRET, {
+        "iss": INTERNAL_ISSUER, "aud": INTERNAL_AUDIENCE, "sub": INTERNAL_SUBJECT,
+        "iat": int(time.time()), "exp": int(time.time()) + 3600,
+    })
+    compactor_url = f"http://bearer:{internal_token}@{LOOPBACK_HOST}:{COMPACTOR_PORT}"
+    base["ARCO_FLOW_COMPACTOR_URL"] = compactor_url
+    base["ARCO_ORCH_COMPACTOR_URL"] = compactor_url
     procs = Procs(config.out_dir)
     evidence: dict[str, Any] = {"cases": {}, "config": {"bucket": config.bucket}}
     try:
@@ -646,6 +658,18 @@ def run_scenario(config: Config) -> dict[str, Any]:
         _ = control_servers, dispatch  # kept alive by their threads
 
         api_url = f"http://{LOOPBACK_HOST}:{API_PORT}"
+        compactor_env = {
+            **base,
+            "ARCO_FLOW_PORT": str(COMPACTOR_PORT),
+            "ARCO_INTERNAL_AUTH_ISSUER": INTERNAL_ISSUER,
+            "ARCO_INTERNAL_AUTH_AUDIENCE": INTERNAL_AUDIENCE,
+            "ARCO_INTERNAL_AUTH_ALLOWED_SUBS": INTERNAL_SUBJECT,
+            "ARCO_INTERNAL_AUTH_HS256_SECRET": INTERNAL_SECRET,
+            "ARCO_INTERNAL_AUTH_ALLOW_HS256": "true",
+        }
+        procs.start("compactor", [str(config.bin_dir / "arco_flow_compactor")], compactor_env)
+        ready(f"http://{LOOPBACK_HOST}:{COMPACTOR_PORT}/health")
+        evidence["cases"]["orchestrationCompactorReady"] = True
         api = procs.start("arco-api", [str(config.bin_dir / "arco-api")], base)
         ready(api_url + "/health")
         dispatcher = procs.start(
@@ -667,14 +691,27 @@ def post_events(events: list[dict[str, Any]], recorder: str) -> None:
     _, body = http("POST", api + ACTIVITY_BATCH, recorder, {"events": events})
     results = body.get("results") if isinstance(body, dict) else None
     assert isinstance(results, list) and len(results) == len(events), body
+    # Each Activity event must be committed, not merely accepted, before a pin is issued.
+    uncommitted = [r for r in results if not isinstance(r, dict) or r.get("commitVersion") is None]
+    assert not uncommitted, f"Activity batch has uncommitted results: {uncommitted!r}"
+
+
+def uuid7() -> str:
+    """Return a UUIDv7 (the Activity source-event ID form the API accepts)."""
+    import uuid
+
+    raw = bytearray(os.urandom(16))
+    millis = int(time.time() * 1000)
+    raw[0:6] = millis.to_bytes(6, "big")
+    raw[6] = 0x70 | (raw[6] & 0x0F)
+    raw[8] = 0x80 | (raw[8] & 0x3F)
+    return str(uuid.UUID(bytes=bytes(raw)))
 
 
 def activity_event(hour: int, offset: int, operation: str) -> dict[str, Any]:
-    import uuid
-
     return {
         "schemaVersion": 1,
-        "sourceEventId": str(uuid.uuid4()),
+        "sourceEventId": uuid7(),
         "occurredAtMs": hour + offset,
         "fields": {
             "stage": "execution",
@@ -686,11 +723,22 @@ def activity_event(hour: int, offset: int, operation: str) -> dict[str, Any]:
     }
 
 
-def pin_stream(reader_token: str) -> dict[str, Any]:
+def pin_stream(reader_token: str, min_version: int = 0, deadline_s: float = 90.0) -> dict[str, Any]:
+    """Issue a pin once the Activity stream has published at least ``min_version`` events.
+
+    The pin is taken from the published head, so a pin issued before the commits are finalized
+    reports version 0. Poll until the finalized head reaches the expected count, or fail.
+    """
     api = f"http://{LOOPBACK_HOST}:{API_PORT}"
-    _, pin = http("POST", api + PINS, reader_token, {})
-    assert isinstance(pin.get("pinId"), str) and pin["pinId"], pin
-    return pin
+    end = time.monotonic() + deadline_s
+    while True:
+        _, pin = http("POST", api + PINS, reader_token, {})
+        assert isinstance(pin.get("pinId"), str) and pin["pinId"], pin
+        if pin.get("publishedVersion", 0) >= min_version:
+            return pin
+        if time.monotonic() >= end:
+            raise AssertionError(f"Activity stream published {pin.get('publishedVersion')} < {min_version}: {pin}")
+        time.sleep(1.0)
 
 
 def dispatch_and_drain(queue: Queue, run_id: str, dispatcher_url: str, control_url: str) -> dict[str, Any]:
@@ -728,7 +776,8 @@ def run_steps(
 
     # Activity: two executions in the approved hour, then a pinned rollup run.
     post_events([activity_event(hour, 1000 + i, f"req_{i}") for i in range(2)], recorder)
-    pin1 = pin_stream(reader)
+    # The published version counts commits: the two-event batch is one commit.
+    pin1 = pin_stream(reader, min_version=1)
     manifest_body = {
         "manifestVersion": "1.0",
         "codeVersionId": "logfood-" + pin1["pinId"][:8],
@@ -743,7 +792,7 @@ def run_steps(
     }
     http("POST", api + ws + "/manifests", publisher, manifest_body, expected=201)
     _, run1 = http("POST", api + ws + "/runs", publisher,
-                   {"selection": [TASK], "runKey": "logfood-run-1"}, expected=201)
+                   {"selection": [TASK], "runKey": f"logfood:{hour}:{pin1['pinId']}"}, expected=201)
     envelope1 = dispatch_and_drain(queue, run1["runId"], dispatcher_url, control_url)
     evidence["cases"]["run1Dispatched"] = envelope1["runId"] == run1["runId"]
 
@@ -753,8 +802,9 @@ def run_steps(
         completion_env = reconciler_env(base, config, scratch, proxy.url, seed)
         rec1 = procs.start("reconciler-1", [str(config.bin_dir / "arco_flow_automation_reconciler")], completion_env)
         ready(reconciler_url + "/health")
-        status1, _ = http("POST", reconciler_url + "/run", None, {}, expected=(200, 500, 502, 503))
-        assert proxy.dropped.wait(timeout=120), "owner publish response was never dropped"
+        status1, body1 = http("POST", reconciler_url + "/run", None, {}, expected=(200, 500, 502, 503))
+        evidence["cases"]["tick1Response"] = {"status": status1, "body": body1}
+        assert proxy.dropped.wait(timeout=120), f"owner publish response was never dropped; tick1 status={status1} body={body1!r}"
         evidence["cases"]["tick1FailedAfterDrop"] = status1 != 200
         assert not s3_head(config, key1), "checkpoint must be absent before independent receipt recovery"
         evidence["cases"]["checkpointAbsentBeforeRecovery"] = True
@@ -763,7 +813,8 @@ def run_steps(
         rec2 = procs.start("reconciler-2", [str(config.bin_dir / "arco_flow_automation_reconciler")], completion_env)
         ready(reconciler_url + "/health")
         _, recovered = http("POST", reconciler_url + "/run", None, {})
-        assert recovered.get("newlyCheckpointed") == 1, recovered
+        # The reconciler summary reports the owner-confirmed checkpoints as usage_publications.
+        assert recovered.get("usage_publications") == 1 and recovered.get("usage_rejections") == 0, recovered
         assert s3_head(config, key1), "checkpoint missing after authorized receipt recovery"
         evidence["cases"]["checkpointAfterReceiptRecovery"] = recovered
         evidence["proxy"] = proxy.evidence()
@@ -771,13 +822,13 @@ def run_steps(
 
     # Phase 2: late Activity changes the same hour and creates a new pin that replaces it.
     post_events([activity_event(hour, 2000, "req_late")], recorder)
-    pin2 = pin_stream(reader)
-    assert pin2["pinId"] != pin1["pinId"], "late Activity must create a new pin"
+    pin2 = pin_stream(reader, min_version=pin1["publishedVersion"] + 1)
+    assert pin2["pinId"] != pin1["pinId"], f"late Activity must create a new pin: pin1={pin1} pin2={pin2}"
     manifest_body["codeVersionId"] = "logfood-" + pin2["pinId"][:8]
     manifest_body["assets"][0]["execution"]["payload"]["streamPinId"] = pin2["pinId"]
     http("POST", api + ws + "/manifests", publisher, manifest_body, expected=201)
     _, run2 = http("POST", api + ws + "/runs", publisher,
-                   {"selection": [TASK], "runKey": "logfood-run-2"}, expected=201)
+                   {"selection": [TASK], "runKey": f"logfood:{hour}:{pin2['pinId']}"}, expected=201)
     dispatch_and_drain(queue, run2["runId"], dispatcher_url, control_url)
     with proxy_mod.UsageProxy(API_PORT, drop_once=False) as proxy2:
         env2 = reconciler_env(base, config, scratch, proxy2.url, seed)

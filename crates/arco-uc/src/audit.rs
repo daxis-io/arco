@@ -103,12 +103,19 @@ pub fn emit_permissions_deny(
 pub(crate) fn emit_credentials_decision(
     state: &UnityCatalogState,
     ctx: &UnityCatalogRequestContext,
-    resource: &str,
+    path: &str,
+    authority_type: &str,
     decision: &CredentialVendingDecision,
 ) {
     let (action, resource) = match decision.decision {
-        CredentialDecision::Allow => (AuditAction::CredVendAllow, resource.to_string()),
-        CredentialDecision::Deny => (AuditAction::CredVendDeny, denied_resource(resource)),
+        CredentialDecision::Allow => (
+            AuditAction::CredVendAllow,
+            format!("{authority_type}:{path}"),
+        ),
+        CredentialDecision::Deny => (
+            AuditAction::CredVendDeny,
+            format!("{authority_type}:{}", denied_resource(path)),
+        ),
     };
     emit_event(
         state,
@@ -136,6 +143,24 @@ pub fn emit_credentials_deny(
         ctx,
         AuditAction::CredVendDeny,
         denied_resource(resource),
+        reason,
+        None,
+    );
+}
+
+/// Records a denial after the path authority was selected but before vending.
+pub(crate) fn emit_path_credentials_deny(
+    state: &UnityCatalogState,
+    ctx: &UnityCatalogRequestContext,
+    path: &str,
+    authority_type: &str,
+    reason: &str,
+) {
+    emit_event(
+        state,
+        ctx,
+        AuditAction::CredVendDeny,
+        format!("{authority_type}:{}", denied_resource(path)),
         reason,
         None,
     );

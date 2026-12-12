@@ -84,7 +84,7 @@ async fn full_facade_records_credential_decisions_under_their_advertised_ids() {
     let allow = recorded(&sink, audit_id);
     assert_eq!(allow.action, AuditAction::CredVendAllow);
     assert_eq!(allow.decision_reason, "allowed");
-    assert_eq!(allow.resource, location);
+    assert_eq!(allow.resource, format!("EXTERNAL_LOCATION:{location}"));
 
     set_fixture_storage_credential(&fixture, LifecycleState::Disabled).await;
     let (status, denied) = post_json(&router, TABLE_CREDENTIALS, &token, request).await;
@@ -103,10 +103,13 @@ async fn full_facade_records_credential_decisions_under_their_advertised_ids() {
     let deny = recorded(&sink, audit_id);
     assert_eq!(deny.action, AuditAction::CredVendDeny);
     assert_eq!(deny.decision_reason, "storage_credential_not_active");
-    // A denied storage URL is recorded only as its hash.
+    // The selected authority type accompanies the denied URL's hash.
     assert_eq!(
         deny.resource,
-        format!("path:{}", hex::encode(Sha256::digest(&location)))
+        format!(
+            "EXTERNAL_LOCATION:path:{}",
+            hex::encode(Sha256::digest(&location))
+        )
     );
 }
 

@@ -129,14 +129,20 @@ The hosted profile defaults off. The existing process-local `MemoryBackend`
 profile still uses its local configuration. Before opting in, obtain explicit
 owner approval for **one fresh synthetic Arco tenant/workspace**, the exact
 four-field consumer mapping, and a **dedicated private R2 bucket** in the named
-account. Use a dedicated worker-pull deployment with authenticated ingress and
-the existing UC table-read gate and table SELECT and path grants.
+account. Use a dedicated worker-pull deployment with authenticated ingress.
+Set `ARCO_FLOW_WORKER_PULL_PILOT_PATH` to the operator's pilot JSON and set
+`ARCO_UNITY_CATALOG_ENABLED=true` and `ARCO_UNITY_CATALOG_TABLE_READS_ENABLED=true`.
+Use JWT authentication with debug mode disabled and grant the submitter
+table SELECT and governed path access.
 
 - Set `ARCO_STORAGE_BUCKET=s3://<approved-bucket>` and
-  `AWS_ENDPOINT=https://<approved-account-id>.r2.cloudflarestorage.com`.
-  Use the existing path-style, signed R2 S3 adapter with `AWS_REGION=auto` and
-  bucket-scoped Arco credentials. Keep the same endpoint, bucket and scope
-  for the API and every collector or repair process. The physical root is
+  `AWS_ENDPOINT=https://<approved-account-id>.r2.cloudflarestorage.com` exactly
+  as shown, with the approved values and without a trailing slash.
+  The adapter requires signed path-style access with `AWS_REGION=auto`
+  and bounded ordered listing. Leave `AWS_VIRTUAL_HOSTED_STYLE_REQUEST`,
+  `AWS_S3_EXPRESS`, and `AWS_SKIP_SIGNATURE` disabled. Use bucket-scoped Arco
+  credentials. Keep the same endpoint, bucket and scope for the API and
+  every collector or repair process. The physical root is
   `s3://<bucket>/tenant=<tenant>/workspace=<workspace>/`. Leave
   `ARCO_MANAGED_DELTA_ROOT` and pilot `storagePrefix` unset.
 - The bucket owner must record the exact account, bucket, workspace, mapping,
@@ -146,34 +152,39 @@ the existing UC table-read gate and table SELECT and path grants.
   objects. Exclude applicable completed-object lifecycle expiration,
   independent Delta vacuum, and checkpoint-driven log cleanup. Keep those
   controls in effect for the lifetime of the pilot and every extant hold.
-- Run only matching Arco builds for every GC and repair writer that can reach
-  the root. They must recognize the managed Delta pin target and epoch kind,
-  and use the existing workspace retention lock and epoch. Before live use,
-  the operator must verify the exact build and provider configuration can
-  perform conditional PUT, stable reads and bounded ordered listing on the
-  assigned bucket. The owner must also be able to freeze writers and verify
-  terminal provider mutations before using stale epoch recovery.
+- Upgrade every GC and repair writer that can reach the root before opting
+  in. Each build must recognize the managed Delta pin target and mutation
+  epoch kind and coordinate through the same workspace retention lock and
+  epoch. Keep older builds away from the root while pilot records exist.
+  Before live use, the operator must verify the exact build and provider
+  configuration can perform conditional PUT, stable reads and bounded ordered
+  listing on the assigned bucket. The owner must also be able to freeze
+  writers and verify terminal provider mutations before using stale epoch
+  recovery.
 
-Add `snapshotRetentionR2` to the existing worker-pull pilot JSON. The
-`tenant`, `workspace` and complete `snapshotWorkspace` inside this object must
-match their existing top-level counterparts exactly.
+Opt in by adding `snapshotRetentionR2` to the existing worker-pull pilot JSON.
+Use a 32-character lowercase hexadecimal `accountId` and a 3–63 character
+`bucket` containing only lowercase letters, digits and interior hyphens.
+The `tenant`, `workspace` and complete `snapshotWorkspace` inside this object
+must match their existing top-level counterparts exactly. Replace the
+placeholders in this fragment with the approved values.
 
 ```json
 {
   "snapshotRetentionR2": {
-    "accountId": "0123456789abcdef0123456789abcdef",
-    "bucket": "example-private-synthetic-bucket",
-    "tenant": "synthetic-tenant",
-    "workspace": "synthetic-workspace",
+    "accountId": "<account-id>",
+    "bucket": "<bucket>",
+    "tenant": "<tenant>",
+    "workspace": "<workspace>",
     "snapshotWorkspace": {
-      "organization_id": "synthetic-org",
-      "application_id": "synthetic-app",
-      "environment_id": "pilot",
-      "workspace_id": "synthetic-consumer-workspace"
+      "organization_id": "<organization-id>",
+      "application_id": "<application-id>",
+      "environment_id": "<environment-id>",
+      "workspace_id": "<consumer-workspace-id>"
     },
     "deletionBoundaryAttestation": {
       "privateIsolatedBucket": true,
-      "evidenceRef": "operator-evidence-id"
+      "evidenceRef": "<evidence-reference>"
     }
   }
 }
@@ -181,38 +192,68 @@ match their existing top-level counterparts exactly.
 
 `privateIsolatedBucket: true` affirms the owner controls above, including
 exclusion of external deletion, completed-object expiry, vacuum and log
-cleanup. `evidenceRef` is a non-secret reference to the owner's evidence.
-At startup Arco requires both fields and compares the actual S3 adapter's
-account endpoint and bucket with the approved identity. Remote policy and
-principal verification are operator responsibilities. A mismatched profile
-prevents startup. Omitting the profile disables hosted hold admission and
-verification. Preserve the configuration and the underlying records until
+cleanup. `evidenceRef` is a non-secret, nonblank reference to the owner's
+evidence, at most 256 bytes with no control characters. At startup Arco
+requires both fields and compares the actual S3 adapter's account endpoint
+and bucket with the approved identity. The operator verifies remote policies
+and principals independently. A mismatched profile prevents startup.
+Omitting the profile disables hosted hold admission and verification. Preserve the configuration and the underlying records until
 draining or expiry is complete.
 
 Flow owns the attempt lifecycle. Arco remains the authority for the hold,
 table authorization and disclosed data. The pilot requires neither new
 SnapshotCell permissions nor Axon storage credentials. Separately allocated
 analytical storage and physical Delta reclamation remain outside this
-profile. UC table drop removes catalog metadata, and Delta commit cleanup
-removes only staged payloads. Live R2 qualification requires the approved
-bucket, evidence, and matching deployment identified above.
+profile. For a Delta table, UC table drop removes only catalog metadata, and
+current Delta commit cleanup removes only staged payloads. Neither operation
+deletes finalized Delta logs or Parquet files.
+
+Live R2 qualification requires the approved bucket, owner evidence, and
+matching deployment above. The separate
+[Cloudflare R2 provider suites](../operations/live-provider-suites.md#cloudflare-r2)
+specify the live-test configuration and storage checks. Those suites take
+`ARCO_TEST_R2_ACCOUNT_ID` and `ARCO_TEST_R2_BUCKET` from the test environment.
+The loopback test below supplies its own synthetic configuration.
 
 ### Loopback verification
 
-Build the focused integration test and pass the executable path printed by
-Cargo to the loopback runner. The runner requires MinIO, AWS CLI, OpenSSL,
-and Python 3.
+Run from the repository root on a clean runner with the repository Rust
+toolchain, `protoc`, MinIO, AWS CLI, OpenSSL, Python 3, and `jq`. Use a
+temporary filesystem with enough space for MinIO writes. Set `TMPDIR` to
+an isolated scratch volume if the default filesystem cannot meet MinIO's
+free-space requirement.
 
-```sh
-cargo shared test --locked -p arco-api --test unity_catalog_table_read_production --no-run
-python3 crates/arco-api/tests/hosted_delta_reader_retention_minio.py <test-executable>
+Run this in Bash. It selects the named integration test executable from the
+Cargo build output, including when Cargo uses a configured target directory.
+
+```bash
+set -euo pipefail
+test_executable="$(
+  cargo test --locked -p arco-api --test unity_catalog_table_read_production \
+    --no-run --message-format=json-render-diagnostics |
+  jq -ser '
+    [ .[]
+      | select(.reason == "compiler-artifact"
+          and .target.name == "unity_catalog_table_read_production"
+          and (.target.kind | index("test"))
+          and .executable != null)
+      | .executable ]
+    | if length == 1 then .[0] else error("expected one test executable") end
+  '
+)"
+test -x "$test_executable"
+python3 crates/arco-api/tests/hosted_delta_reader_retention_minio.py "$test_executable"
 ```
 
-The runner starts a private local MinIO process and a loopback-only TLS
-tunnel for a synthetic R2 hostname. It uses local fixture credentials and
-the production S3 adapter. The test finalizes S1 and S2, rebuilds the API
-router and S3 client in the same test process against the same MinIO
-process, and reopens the exact S1 hold. It exercises GC pin recognition and
-the existing buffered endpoint. This is an emulator and fresh-service-state
-check. A real provider and a separate Arco process restart require their own
-qualification.
+The opt-in runner starts a fresh local MinIO process and a loopback-only TLS
+tunnel for a synthetic R2 hostname. It supplies test credentials, the
+synthetic bucket and endpoint, region `auto`, and the loopback proxy and
+its CA. The test builds the pilot JSON with the exact synthetic
+`snapshotRetentionR2` profile and runs through the production S3 adapter.
+The runner checks that the executable contains the ignored test before
+running that one case.
+
+The test finalizes S1 and S2, then rebuilds the API router and S3 client twice
+in one test process against the same MinIO process. It reopens the exact S1
+hold and exercises GC pin recognition and the buffered endpoint. Live R2 and
+a standalone Arco process restart require separate qualification.

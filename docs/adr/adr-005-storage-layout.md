@@ -20,6 +20,7 @@ Hardcoded paths scattered across codebase lead to divergence and bugs.
 tenant={tenant}/workspace={workspace}/
 ├── manifests/
 │   ├── root.manifest.json           # Bootstrap object - points to domain entry paths
+│   ├── bootstrap.json               # Catalog provisioning/completion record
 │   ├── catalog.pointer.json         # Tier-1 visibility pointer
 │   ├── lineage.pointer.json         # Tier-1 visibility pointer
 │   ├── executions.manifest.json     # Tier-2: run/task execution state

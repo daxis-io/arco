@@ -18,6 +18,7 @@
 pub mod bootstrap;
 mod filler;
 mod head;
+pub(crate) mod migration;
 pub mod protocol;
 pub mod slots;
 

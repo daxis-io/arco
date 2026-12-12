@@ -10,6 +10,40 @@ mod support;
 use support::{helpers, test_router_with_backend};
 
 #[tokio::test]
+async fn catalog_mutation_refuses_to_reinitialize_missing_state() -> Result<()> {
+    use arco_core::{CatalogDomain, CatalogPaths, ScopedStorage};
+
+    for path in [
+        CatalogPaths::ROOT_MANIFEST.to_string(),
+        CatalogPaths::domain_manifest_pointer(CatalogDomain::Catalog),
+    ] {
+        let (router, backend) = test_router_with_backend();
+        post_json_in_workspace(
+            router.clone(),
+            "test-workspace",
+            "/api/v1/namespaces",
+            serde_json::json!({"name": "existing"}),
+        )
+        .await?;
+        let storage = ScopedStorage::new(backend, "test-tenant", "test-workspace")?;
+        storage.delete(&path).await?;
+
+        let request = helpers::make_request(
+            Method::POST,
+            "/api/v1/namespaces",
+            Some(serde_json::json!({"name": "after_loss"})),
+        )?;
+        let response = router.oneshot(request).await.map_err(|err| match err {})?;
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let body = axum::body::to_bytes(response.into_body(), 64 * 1024).await?;
+        let payload: serde_json::Value = serde_json::from_slice(&body)?;
+        assert_eq!(payload["code"], "CATALOG_AUTHORITY_CORRUPT");
+        assert!(storage.head_raw(&path).await?.is_none());
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn catalog_inventory_reports_manifest_identity_and_safe_counts() -> Result<()> {
     let (router, _backend) = test_router_with_backend();
     seed_workspace(

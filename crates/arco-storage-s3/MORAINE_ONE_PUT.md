@@ -119,6 +119,13 @@ automatic resolution when the original never lands.
 
 Run from the checkout to test, with Python 3.11+, Cargo and AWS CLI v2.
 The staging example and loopback example call the same mutation functions.
+The runner builds into an isolated target under its evidence directory unless
+`CARGO_TARGET_DIR` is explicit. Actors emit their compiled source-build identity
+before provider work; the runner and replay require it to match the manifest.
+Set `ARCO_QUALIFICATION_PROFILE=release` for performance runs on the benchmark
+host. The default is `dev`; the retained build command records the selected
+profile. Reuse an explicitly owned `CARGO_TARGET_DIR` for repeated builds.
+Historical traces without this marker require their original verifier.
 Rehearse with synthetic credentials on a numeric loopback listener first:
 
 ```sh
@@ -178,6 +185,13 @@ a newly admitted prefix and evidence directory for the next attempt. S3 objects
 and versions remain in staging for inspection.
 
 ### Warm first and successor on the bounded inline layout
+
+The current inline reader pins its HEAD with one bounded GET whose response
+binds the bytes and CAS metadata, replacing HEAD/range-GET/HEAD. The shared
+adapter still validates the body length and cap, and the writer still publishes
+with If-Match. Historical request tables and staging timings below retain their
+original source identity. Re-run the corrected runner before assigning provider
+timings to this change. See the [Moraine performance qualification contract](../../docs/spec/moraine-performance-qualification.md).
 
 `catalog_inline_warm_s3.py` uses the staging admission and HTTP observer above.
 Each block gives all three arms the same three fresh keyed creates in separate

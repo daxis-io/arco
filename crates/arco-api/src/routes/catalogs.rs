@@ -366,8 +366,17 @@ pub(crate) async fn create_catalog(
     catalog_authority::require_format_writes(&state, &ctx).await?;
 
     if uses_control_v1(&state, &ctx) {
-        let catalog = catalog_authority::resolve(&state, &ctx)
-            .await?
+        let authority = catalog_authority::resolve(&state, &ctx).await?;
+        #[cfg(feature = "test-utils")]
+        let authority = match (authority, &state.inline_catalog_fixture) {
+            (arco_catalog::CatalogAuthority::ControlV1(control), Some(fixture)) => {
+                arco_catalog::CatalogAuthority::ControlV1(Box::new(
+                    control.with_inline_catalog_fixture(Arc::clone(fixture)),
+                ))
+            }
+            (authority, _) => authority,
+        };
+        let catalog = authority
             .create_catalog_with_metadata(
                 &req.name,
                 req.description.as_deref(),

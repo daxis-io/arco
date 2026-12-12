@@ -378,6 +378,27 @@ async fn collect_range(result: GetResult, requested: Range<usize>) -> Result<Byt
 
 #[async_trait]
 impl StorageBackend for ObjectStoreBackend {
+    async fn get_bounded_with_meta(
+        &self,
+        path: &str,
+        max_bytes: usize,
+    ) -> Result<(Bytes, ObjectMeta)> {
+        let result = self
+            .store
+            .get(&ObjectStorePath::from(path))
+            .await
+            .map_err(map_object_store_error)?;
+        if result.meta.size > max_bytes {
+            return Err(Error::storage("object exceeds bounded read limit"));
+        }
+        let meta = object_store_meta_to_meta(result.meta.clone(), self.etag_version_tokens);
+        if meta.etag.as_deref().is_none_or(str::is_empty) {
+            return Err(Error::storage("bounded object read has no ETag"));
+        }
+        let bytes = collect_range(result, 0..max_bytes).await?;
+        Ok((bytes, meta))
+    }
+
     async fn get(&self, path: &str) -> Result<Bytes> {
         let location = ObjectStorePath::from(path);
         let result = self

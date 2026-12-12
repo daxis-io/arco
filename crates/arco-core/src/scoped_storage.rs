@@ -570,6 +570,21 @@ impl ScopedStorage {
         self.backend.get(&self.scoped_path(path)).await
     }
 
+    /// Reads a bounded scope-relative object with metadata bound to its bytes.
+    ///
+    /// # Errors
+    /// Returns path-validation, not-found, size-bound, or storage errors.
+    pub async fn get_bounded_with_meta(
+        &self,
+        path: &str,
+        max_bytes: usize,
+    ) -> Result<(Bytes, ObjectMeta)> {
+        Self::validate_path(path)?;
+        self.backend
+            .get_bounded_with_meta(&self.scoped_path(path), max_bytes)
+            .await
+    }
+
     /// Writes data at a scope-relative path.
     ///
     /// # Errors
@@ -789,6 +804,14 @@ impl std::fmt::Display for ScopedPath {
 // Allow scoped storage to satisfy StorageBackend for components that expect it.
 #[async_trait]
 impl StorageBackend for ScopedStorage {
+    async fn get_bounded_with_meta(
+        &self,
+        path: &str,
+        max_bytes: usize,
+    ) -> Result<(Bytes, ObjectMeta)> {
+        Self::get_bounded_with_meta(self, path, max_bytes).await
+    }
+
     async fn get_range_with_ownership(
         &self,
         path: &str,

@@ -39,9 +39,8 @@ tower = { workspace = true }
 tower-http = { workspace = true }
 http = { workspace = true }
 
-# Iceberg table metadata (ADR-047). iceberg 0.11 has no optional features
-# (`default = []`). Until the commit, create and register paths move onto it,
-# only the metadata corpus test (tests/metadata_corpus.rs) uses it.
+# Iceberg table metadata validation on REST loads (ADR-047).
+# Commit, create and register still use Arco's metadata model.
 iceberg = { workspace = true }
 
 # Serialization

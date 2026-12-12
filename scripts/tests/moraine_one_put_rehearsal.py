@@ -65,7 +65,12 @@ def rehearsal(evidence, *, gc_workspace=None):
                     "if_none_match": self.headers.get("If-None-Match"),
                     "range": self.headers.get("Range"),
                 }
-                if retry_once and self.command == "GET":
+                # Keep retry injection on a present-object read when cold probes use GET.
+                if (
+                    retry_once
+                    and self.command == "GET"
+                    and (url.query or fixture.objects.get(key) is not None)
+                ):
                     retry_once = False
                     status, headers, data = error(503, "ServiceUnavailable")
                 elif url.query:

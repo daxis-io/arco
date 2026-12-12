@@ -27,6 +27,67 @@ uppercase or unhyphenated UUIDv7 strings, return HTTP 400. Use the same key
 and payload on retries to deduplicate them. Catalog configuration advertises
 an `idempotency-key-lifetime` of `PT1H` (one hour).
 
+## Published metadata reads
+
+The REST load route binds metadata to the catalog table and published pointer.
+It serves v1 and v2 metadata through Arco's existing wire model, with the
+recorded schema list, snapshot summary, v1 refs, and empty-snapshot sentinel.
+An absent schema or operation can be carried through as recorded. Recovering
+either would require independent evidence, and this reader supplies neither.
+Strict upstream parsing and writer-switch eligibility are separate from this
+REST contract.
+
+For F7 ([#568](https://github.com/daxis-io/arco/pull/568)), files newly readable
+through the response projection must pass the upstream decoder. The projection
+can fill omitted empty `snapshots`, `snapshot-log`, `metadata-log`, and
+`properties`, plus an omitted v1 `last-sequence-number`. V2 and v3 require
+a sequence number.
+
+For v3, the published head's explicit `next-row-id` must be a nonnegative
+signed 64-bit integer. Each snapshot either has both numeric range fields
+or has neither (omitted or null). Present ranges must be nonnegative, fit
+under the counter without overflow, and be disjoint from other nonempty
+ranges. Duplicate snapshot IDs and duplicate lineage keys are refused.
+The response preserves both omission and explicit null as recorded. With
+an explicit counter, a load uses the current document and does not open
+predecessors. This applies to registered tables and to tables whose metadata
+history has been pruned. An absent range does not establish when a snapshot
+was written.
+
+Iceberg preserves snapshots as written during a v2-to-v3 upgrade, and
+the metadata log is optional and may be pruned. The Iceberg 1.12.0 Java
+parser decodes both range fields as nullable and reads the required v3
+counter from the current document. It parses the metadata log as entries
+without opening the listed files. Strict writer-switch eligibility and
+claims of verified snapshot lineage require separate evidence.
+[Iceberg 1.12.0 row lineage](https://github.com/apache/iceberg/blob/apache-iceberg-1.12.0/format/spec.md#L431-L438) ·
+[Table metadata fields](https://github.com/apache/iceberg/blob/apache-iceberg-1.12.0/format/spec.md#L940-L949) ·
+[SnapshotParser](https://github.com/apache/iceberg/blob/apache-iceberg-1.12.0/core/src/main/java/org/apache/iceberg/SnapshotParser.java#L159-L179) ·
+[TableMetadataParser counter and snapshots](https://github.com/apache/iceberg/blob/apache-iceberg-1.12.0/core/src/main/java/org/apache/iceberg/TableMetadataParser.java#L441-L478) ·
+[TableMetadataParser metadata log](https://github.com/apache/iceberg/blob/apache-iceberg-1.12.0/core/src/main/java/org/apache/iceberg/TableMetadataParser.java#L503-L541)
+
+The historical counter omission is a separate recovery case. To return
+`next-row-id: 0`, the reader requires the exact old upgrade-only transition
+from the immediate published v2 object. The head's last log entry must
+match the pointer's prior location, or its still-current location for a
+committed pending update. The reader checks the scoped metadata directory,
+table identity, timestamps, and the prior metadata against the historical
+writer output. It recognizes the create and register paths that retain a
+trailing slash. Missing or pruned evidence prevents recovery, and storage
+errors reading the predecessor are reported separately. The recovery and
+F7 projection affect the response only.
+
+| Input | Pre-F7 REST load | Current REST load |
+| --- | --- | --- |
+| Frozen `commit-upgrade-to-v3` | Served with the counter absent | Serves `next-row-id: 0` when the published v2 predecessor proves the historical upgrade |
+| Frozen `register-v3` | Served with the counter and range absent | Refused because the import has no counter or evidence to recover it |
+| Frozen `register-schemaless` (v2) | Served with no schemas | Serves the recorded empty schema list |
+| Frozen `commit-empty-summary` (v2) | Served with an empty snapshot summary | Serves the recorded empty summary |
+| Frozen `create-unpartitioned` and the other 16 frozen v1/v2 files | Served | Serve their original payloads |
+| Counter-present v3 with no matching schema or operation, already decodable by Arco | Served as recorded | Serves the recorded schema list and summary if current-document lineage checks pass |
+| Counter-present v3 with both range fields absent or null, including registrations and later commits with pruned history | Served as recorded | Serves the explicit counter and recorded snapshot fields without verifying their provenance |
+| V3 with a partial or invalid range, duplicate snapshot IDs or lineage keys, or an omitted counter without proof | Could serve the JSON | Refused |
+
 ## Compatibility Matrix
 
 | Engine | Version coverage | Status |

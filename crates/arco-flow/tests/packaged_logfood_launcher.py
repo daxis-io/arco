@@ -996,6 +996,8 @@ def task_callbacks(api_log: Path, task_id: str) -> dict[str, int]:
 
 
 def load_helpers(config: Config) -> tuple[Any, Any]:
+    # Isolated interpreter (-I): the wheel directory and helper directory are added explicitly.
+    sys.path.insert(0, str(config.pylib))
     sys.path.insert(0, str(config.module_dir))
     import packaged_logfood_proxy  # type: ignore[import-not-found]
     import packaged_logfood_worker  # type: ignore[import-not-found]

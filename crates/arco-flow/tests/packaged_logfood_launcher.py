@@ -1160,6 +1160,10 @@ def run_scenario(config: Config, scratch: Path) -> dict[str, Any]:
             require(len(tick1_posts) == 1 and tick1_posts[0]["dropped"] is True and tick1_posts[0]["status"] == 200,
                     "exactly one committed owner POST must be dropped in the first tick")
             require(not s3_head(config, scratch, key1), "checkpoint must be absent before receipt recovery")
+            evidence["cases"]["tick1"] = {
+                "status": status1, "error": body1["error"], "ownerPostsCommittedAndDropped": 1,
+                "checkpointAbsentBeforeRecovery": True,
+            }
             procs.stop("reconciler-1")
             require(hasattr(proxy, "arm_receipt_hold") and hasattr(proxy, "release_receipt")
                     and hasattr(proxy, "receipt_held"),
@@ -1230,10 +1234,6 @@ def run_scenario(config: Config, scratch: Path) -> dict[str, Any]:
         require(receipt_actors.isdisjoint(publisher_actors), "receipt GET was authorized as the publisher")
         require(receipt_actors.isdisjoint(reader_actors), "receipt GET was authorized as the pin reader")
 
-        evidence["cases"]["tick1"] = {
-            "status": status1, "error": body1["error"], "ownerPostsCommittedAndDropped": 1,
-            "bytesToReconciler": 0, "checkpointAbsentBeforeRecovery": True,
-        }
         evidence["cases"]["recovery"] = {
             "usage_publications": recovered["usage_publications"],
             "replayBodySha256Matches": True, "receiptAfterReplay": True,

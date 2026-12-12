@@ -1,0 +1,56 @@
+# Bounded HEAD journal local contract
+
+Date: 2026-12-11
+
+Branch: `codex/slatedb-writer-benchmark`
+
+Parent: `bc93596b Diagnose SlateDB durability flush tails`
+
+This is a deterministic in-memory contract slice for the proposed bounded HEAD
+journal and immutable packs. It does not qualify S3, implement format-9 rows,
+deliver projection outbox entries, or establish retention and GC behavior.
+
+Implemented in `src/journal.rs`:
+
+- conditional publication against an explicit HEAD storage version and witness;
+- bounded inline journal tail with typed count and encoded-byte backpressure
+  before publication;
+- hash-chained exact revision witnesses;
+- idempotent request receipts and changed-payload rejection;
+- contiguous immutable packs selected only by a matching HEAD update;
+- orphan pack visibility and scoped orphan deletion;
+- pack integrity verification before reads and subsequent commits;
+- cross-root prepared-plan rejection and selected-history validation before
+  successor publication;
+- pack consolidation so repeated pack/checkpoint cycles restore write progress;
+- exact replay through packed and inline entries, including tombstones;
+- opening a second authority handle over the same object-store-shaped state.
+
+Focused command:
+
+```sh
+cargo shared test --locked \
+  --manifest-path experiments/moraine-slatedb-probe/Cargo.toml \
+  --test journal_pack
+```
+
+The focused suite passed 8/8 tests:
+
+- exact revisions survive packing and reopen;
+- bounded-tail backpressure has no partial commit;
+- lost acknowledgment replays the original result;
+- only one prepared writer publishes from one HEAD;
+- stale packs remain unselected and can be explicitly cleaned up;
+- cross-root plans and publication over corrupted history fail closed;
+- oversized HEAD candidates are rejected without a partial commit;
+- consolidation restores progress after the selected-pack bound.
+
+The full nested suite also passed after this change: 8 unit tests, 8 journal
+tests, 16 projection tests, 3 writer lifecycle tests, 1 doc test, and 3
+compile-fail doctests. Existing opt-in benchmarks remained ignored.
+
+This is still not a durability or provider result. The second authority handle
+shares the deterministic object-store-shaped state; it is not a serialized
+fresh-process reload. Pack upload-before-selection is represented logically,
+but crash timing, S3 conditional requests, retention/GC and drained request or
+byte cost remain unqualified.

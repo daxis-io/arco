@@ -1570,8 +1570,10 @@ dependencies = [
  "async-trait",
  "bytes",
  "chrono",
+ "hex",
  "serde",
  "serde_json",
+ "sha2",
  "slatedb",
  "tokio",
 ]

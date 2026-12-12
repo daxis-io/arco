@@ -7,6 +7,7 @@
 //! does and does not show.
 
 pub mod backend;
+pub mod journal;
 pub mod keys;
 pub mod oracle;
 pub mod projection;
@@ -30,6 +31,10 @@ pub enum ProbeError {
     NeedsRebuild,
     /// A validation or consistency failure.
     Invariant(String),
+    /// A conditional HEAD publication lost to another writer.
+    CasConflict(String),
+    /// The bounded journal or selected read path needs maintenance.
+    Backpressure(String),
 }
 
 impl fmt::Display for ProbeError {
@@ -41,6 +46,8 @@ impl fmt::Display for ProbeError {
             Self::Gap(message) => write!(f, "revision gap: {message}"),
             Self::NeedsRebuild => f.write_str("projection needs an atomic rebuild"),
             Self::Invariant(message) => write!(f, "invariant: {message}"),
+            Self::CasConflict(message) => write!(f, "CAS conflict: {message}"),
+            Self::Backpressure(message) => write!(f, "backpressure: {message}"),
         }
     }
 }

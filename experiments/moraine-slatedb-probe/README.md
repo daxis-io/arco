@@ -14,6 +14,39 @@ This directory is a separate, nested Cargo workspace with its own
 `Cargo.lock`. It is not a member of the root workspace, nothing depends on
 it, and root CI does not build it. It changes no product code.
 
+## Bounded HEAD journal and immutable packs
+
+`src/journal.rs` and `tests/journal_pack.rs` are the first local slice of the
+bounded-journal proposal. They keep the Arco authority shape: a prepared
+mutation publishes only through a conditional HEAD version check. The selected
+HEAD contains a bounded inline tail and authenticated references to contiguous
+immutable packs. Admission enforces both the inline-entry count and a 64 KiB
+encoded HEAD limit. An uploaded pack that loses the HEAD check remains
+unselected and cannot affect the selected logical state.
+
+The deterministic tests cover exact revision reads through tombstones and
+renames, receipt replay after a simulated lost acknowledgment, changed-payload
+rejection, same-HEAD writer races, cross-root plan rejection, bounded-tail and
+encoded-byte backpressure, stale pack selection and cleanup, pack integrity
+failure, consolidation after repeated pack cycles, and opening a second handle
+to the same object-store-shaped state. This is a logical contract harness, not
+an S3 implementation and not a product format. It intentionally does not model
+Arco's full format-9 rows, projection outbox, retention pins, or provider
+request/byte costs yet. The read path is deliberately a simple full-history
+reference implementation; no read-amplification claim is made here.
+
+Run it with:
+
+```sh
+M=experiments/moraine-slatedb-probe/Cargo.toml
+cargo shared test --locked --manifest-path "$M" --test journal_pack
+```
+
+The next qualification slice must add randomized histories and fault points,
+then compare the journal and pack's fully drained work with stock `control/v1`
+on real S3. The key measurements are HEAD bytes, pack bytes, GET/PUT/LIST/
+DELETE counts, exact-read p99, orphan bytes, and maintenance/backpressure lag.
+
 ## Writer lifecycle comparison
 
 `tests/writer_lifecycle.rs` is a separate opt-in experiment for the remaining

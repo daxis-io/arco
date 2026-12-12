@@ -1,0 +1,791 @@
+//! Deterministic bounded-HEAD journal and immutable-pack prototype.
+//!
+//! This models the Arco authority boundary, not a replacement storage engine:
+//! a conditional HEAD publication selects a revision, while packs are inert
+//! until the matching HEAD update selects them.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Arc, Mutex, MutexGuard};
+
+use bytes::Bytes;
+use serde::Serialize;
+use sha2::{Digest, Sha256};
+
+use crate::ProbeError;
+
+const ZERO_WITNESS: [u8; 32] = [0; 32];
+const MAX_SELECTED_PACKS: usize = 4;
+const MAX_HEAD_BYTES: usize = 64 * 1024;
+const MAX_PACK_BYTES: usize = 4 * 1024 * 1024;
+
+/// One logical catalog mutation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub enum Change {
+    /// Set a canonical key to a value.
+    Put {
+        /// Canonical key.
+        key: String,
+        /// Value selected by the revision.
+        value: Bytes,
+    },
+    /// Remove a canonical key.
+    Delete {
+        /// Canonical key.
+        key: String,
+    },
+}
+
+impl Change {
+    fn key(&self) -> &str {
+        match self {
+            Self::Put { key, .. } | Self::Delete { key } => key,
+        }
+    }
+}
+
+/// Exact logical identity of one committed revision.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RevisionToken {
+    /// Root whose authority selected this revision.
+    pub root: String,
+    /// Logical revision number.
+    pub revision: u64,
+    /// Hash-chain witness for the exact revision.
+    pub witness: [u8; 32],
+}
+
+/// Result returned by a new commit or an idempotent replay.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommitResult {
+    /// Exact selected revision.
+    pub token: RevisionToken,
+    /// True when no new logical revision was published.
+    pub duplicate: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+struct JournalEntry {
+    revision: u64,
+    request_id: String,
+    parent_witness: [u8; 32],
+    changes: Vec<Change>,
+    witness: [u8; 32],
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+struct Pack {
+    first_revision: u64,
+    last_revision: u64,
+    entries: Vec<JournalEntry>,
+    digest: [u8; 32],
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+struct PackRef {
+    first_revision: u64,
+    last_revision: u64,
+    object_id: String,
+    digest: [u8; 32],
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+struct Head {
+    root: String,
+    max_inline_entries: usize,
+    latest_revision: u64,
+    latest_witness: [u8; 32],
+    packs: Vec<PackRef>,
+    tail: Vec<JournalEntry>,
+}
+
+#[derive(Debug, Clone)]
+struct StoreState {
+    head_version: u64,
+    head: Head,
+    packs: BTreeMap<String, Pack>,
+}
+
+/// Shared object-store-shaped state for one journal root.
+#[derive(Clone)]
+pub struct JournalStore {
+    inner: Arc<Mutex<StoreState>>,
+}
+
+impl JournalStore {
+    /// Creates a new empty root at logical revision zero.
+    fn new(root: impl Into<String>, max_inline_entries: usize) -> Self {
+        let root = root.into();
+        Self {
+            inner: Arc::new(Mutex::new(StoreState {
+                head_version: 0,
+                head: Head {
+                    root,
+                    max_inline_entries,
+                    latest_revision: 0,
+                    latest_witness: ZERO_WITNESS,
+                    packs: Vec::new(),
+                    tail: Vec::new(),
+                },
+                packs: BTreeMap::new(),
+            })),
+        }
+    }
+
+    fn lock(&self) -> Result<MutexGuard<'_, StoreState>, ProbeError> {
+        self.inner
+            .lock()
+            .map_err(|_| ProbeError::Invariant("journal store mutex poisoned".to_string()))
+    }
+}
+
+/// Read-only summary of the selected HEAD.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HeadView {
+    /// Storage version used by the conditional publication.
+    pub storage_version: u64,
+    /// Latest selected logical revision.
+    pub latest_revision: u64,
+    /// Number of selected immutable packs.
+    pub selected_pack_count: usize,
+    /// Number of inline entries remaining in HEAD.
+    pub inline_tail_count: usize,
+    /// Number of uploaded but unselected pack objects.
+    pub orphan_pack_count: usize,
+    /// IDs of uploaded but unselected pack objects.
+    pub orphan_pack_ids: Vec<String>,
+}
+
+/// A new commit plan prepared against one exact HEAD version.
+pub struct PreparedCommit {
+    store_identity: usize,
+    root: String,
+    expected_head_version: u64,
+    expected_witness: [u8; 32],
+    new_head: Head,
+    result: CommitResult,
+}
+
+/// A commit can either publish a new revision or replay an existing receipt.
+pub enum CommitPlan {
+    /// New logical revision awaiting conditional publication.
+    New(PreparedCommit),
+    /// Existing receipt; no publication is required.
+    Replay(CommitResult),
+}
+
+/// An immutable pack upload prepared against an exact selected HEAD.
+pub struct PreparedPack {
+    store_identity: usize,
+    root: String,
+    expected_head_version: u64,
+    expected_witness: [u8; 32],
+    prefix_len: usize,
+    pack: Pack,
+}
+
+/// A consolidation plan that replaces selected pack references with one pack.
+pub struct PreparedConsolidation {
+    store_identity: usize,
+    root: String,
+    expected_head_version: u64,
+    expected_witness: [u8; 32],
+    expected_packs: Vec<PackRef>,
+    pack: Pack,
+}
+
+/// One Arco-shaped bounded journal authority.
+#[derive(Clone)]
+pub struct JournalAuthority {
+    store: JournalStore,
+    root: String,
+}
+
+impl JournalAuthority {
+    /// Creates a new authority and its empty object-store-shaped root.
+    pub fn new(root: impl Into<String>, max_inline_entries: usize) -> Result<Self, ProbeError> {
+        let root = root.into();
+        if max_inline_entries == 0 {
+            return Err(ProbeError::Invariant(
+                "max_inline_entries must be positive".to_string(),
+            ));
+        }
+        Self::open(
+            JournalStore::new(root.clone(), max_inline_entries),
+            root,
+            max_inline_entries,
+        )
+    }
+
+    /// Opens another authority handle over the existing object-store-shaped state.
+    pub fn open(
+        store: JournalStore,
+        root: impl Into<String>,
+        max_inline_entries: usize,
+    ) -> Result<Self, ProbeError> {
+        if max_inline_entries == 0 {
+            return Err(ProbeError::Invariant(
+                "max_inline_entries must be positive".to_string(),
+            ));
+        }
+        let root = root.into();
+        {
+            let state = store.lock()?;
+            if state.head.root != root {
+                return Err(ProbeError::Invariant("journal root mismatch".to_string()));
+            }
+            if state.head.max_inline_entries != max_inline_entries {
+                return Err(ProbeError::Invariant(
+                    "journal inline limit does not match selected HEAD".to_string(),
+                ));
+            }
+            validate_head_size(&state.head)?;
+        }
+        Ok(Self { store, root })
+    }
+
+    /// Returns the shared store handle for another deterministic authority handle.
+    pub fn store(&self) -> JournalStore {
+        self.store.clone()
+    }
+
+    /// Returns the selected HEAD summary.
+    pub fn head(&self) -> Result<HeadView, ProbeError> {
+        let state = self.store.lock()?;
+        let selected: BTreeSet<&str> = state
+            .head
+            .packs
+            .iter()
+            .map(|pack| pack.object_id.as_str())
+            .collect();
+        let orphan_pack_ids: Vec<String> = state
+            .packs
+            .keys()
+            .filter(|id| !selected.contains(id.as_str()))
+            .cloned()
+            .collect();
+        Ok(HeadView {
+            storage_version: state.head_version,
+            latest_revision: state.head.latest_revision,
+            selected_pack_count: state.head.packs.len(),
+            inline_tail_count: state.head.tail.len(),
+            orphan_pack_count: orphan_pack_ids.len(),
+            orphan_pack_ids,
+        })
+    }
+
+    /// Returns the latest exact token selected by HEAD.
+    pub fn latest_token(&self) -> Result<RevisionToken, ProbeError> {
+        let state = self.store.lock()?;
+        Ok(RevisionToken {
+            root: self.root.clone(),
+            revision: state.head.latest_revision,
+            witness: state.head.latest_witness,
+        })
+    }
+
+    /// Prepares a mutation against the currently observed HEAD.
+    pub fn prepare_commit(
+        &self,
+        request_id: &str,
+        changes: Vec<Change>,
+    ) -> Result<CommitPlan, ProbeError> {
+        validate_mutation(request_id, &changes)?;
+        let state = self.store.lock()?;
+        validate_selected_history(&state)?;
+        if let Some(existing) = find_request(&state, request_id)? {
+            if existing.changes != changes {
+                return Err(ProbeError::Invariant(format!(
+                    "request {request_id} replay changed its payload"
+                )));
+            }
+            return Ok(CommitPlan::Replay(commit_result(
+                &self.root, existing, true,
+            )));
+        }
+        if state.head.tail.len() >= state.head.max_inline_entries {
+            return Err(ProbeError::Backpressure(format!(
+                "HEAD inline tail reached {} entries",
+                state.head.max_inline_entries
+            )));
+        }
+        let revision = state
+            .head
+            .latest_revision
+            .checked_add(1)
+            .ok_or_else(|| ProbeError::Invariant("revision overflow".to_string()))?;
+        let entry = make_entry(revision, request_id, state.head.latest_witness, changes)?;
+        let mut new_head = state.head.clone();
+        new_head.latest_revision = revision;
+        new_head.latest_witness = entry.witness;
+        new_head.tail.push(entry);
+        validate_head_size(&new_head)?;
+        let latest_witness = new_head.latest_witness;
+        Ok(CommitPlan::New(PreparedCommit {
+            store_identity: self.store.identity(),
+            root: self.root.clone(),
+            expected_head_version: state.head_version,
+            expected_witness: state.head.latest_witness,
+            new_head,
+            result: CommitResult {
+                token: RevisionToken {
+                    root: self.root.clone(),
+                    revision,
+                    witness: latest_witness,
+                },
+                duplicate: false,
+            },
+        }))
+    }
+
+    /// Prepares and conditionally publishes one mutation.
+    pub fn commit(
+        &self,
+        request_id: &str,
+        changes: Vec<Change>,
+    ) -> Result<CommitResult, ProbeError> {
+        match self.prepare_commit(request_id, changes)? {
+            CommitPlan::New(plan) => self.publish_commit(plan),
+            CommitPlan::Replay(result) => Ok(result),
+        }
+    }
+
+    /// Publishes a prepared mutation only if the observed HEAD is unchanged.
+    pub fn publish_commit(&self, plan: PreparedCommit) -> Result<CommitResult, ProbeError> {
+        let mut state = self.store.lock()?;
+        validate_plan_identity(plan.store_identity, &plan.root, &self.store, &self.root)?;
+        validate_selected_history(&state)?;
+        if state.head_version != plan.expected_head_version
+            || state.head.latest_witness != plan.expected_witness
+        {
+            return Err(ProbeError::CasConflict(
+                "HEAD changed after mutation preparation".to_string(),
+            ));
+        }
+        state.head = plan.new_head;
+        state.head_version += 1;
+        Ok(plan.result)
+    }
+
+    /// Prepares a pack for the oldest inline entries, without selecting it.
+    pub fn prepare_pack(&self, count: usize) -> Result<PreparedPack, ProbeError> {
+        if count == 0 {
+            return Err(ProbeError::Invariant(
+                "pack must contain at least one entry".to_string(),
+            ));
+        }
+        let state = self.store.lock()?;
+        if state.head.packs.len() >= MAX_SELECTED_PACKS {
+            return Err(ProbeError::Backpressure(
+                "selected pack read path reached its bound".to_string(),
+            ));
+        }
+        if state.head.tail.len() < count {
+            return Err(ProbeError::Invariant(format!(
+                "cannot pack {count} entries from a {}-entry tail",
+                state.head.tail.len()
+            )));
+        }
+        let entries = state.head.tail[..count].to_vec();
+        let digest = digest(&entries)?;
+        let pack = Pack {
+            first_revision: entries[0].revision,
+            last_revision: entries[count - 1].revision,
+            entries,
+            digest,
+        };
+        validate_pack_size(&pack)?;
+        Ok(PreparedPack {
+            store_identity: self.store.identity(),
+            root: self.root.clone(),
+            expected_head_version: state.head_version,
+            expected_witness: state.head.latest_witness,
+            prefix_len: count,
+            pack,
+        })
+    }
+
+    /// Publishes a pack object and selects it with one conditional HEAD update.
+    pub fn publish_pack(&self, plan: PreparedPack) -> Result<(), ProbeError> {
+        let mut state = self.store.lock()?;
+        validate_plan_identity(plan.store_identity, &plan.root, &self.store, &self.root)?;
+        validate_selected_history(&state)?;
+        if state.head_version != plan.expected_head_version
+            || state.head.latest_witness != plan.expected_witness
+        {
+            let id = pack_id(&plan.pack.digest);
+            state.packs.entry(id).or_insert(plan.pack);
+            return Err(ProbeError::CasConflict(
+                "HEAD changed before pack selection".to_string(),
+            ));
+        }
+        let id = pack_id(&plan.pack.digest);
+        state.packs.entry(id.clone()).or_insert(plan.pack.clone());
+        let mut new_head = state.head.clone();
+        new_head.tail.drain(..plan.prefix_len);
+        new_head.packs.push(PackRef {
+            first_revision: plan.pack.first_revision,
+            last_revision: plan.pack.last_revision,
+            object_id: id,
+            digest: plan.pack.digest,
+        });
+        state.head = new_head;
+        state.head_version += 1;
+        Ok(())
+    }
+
+    /// Prepares one immutable pack containing all currently selected entries.
+    pub fn prepare_consolidation(&self) -> Result<PreparedConsolidation, ProbeError> {
+        let state = self.store.lock()?;
+        validate_selected_history(&state)?;
+        if state.head.packs.len() < 2 {
+            return Err(ProbeError::Invariant(
+                "consolidation requires at least two selected packs".to_string(),
+            ));
+        }
+        let entries = selected_pack_entries(&state)?;
+        if entries.is_empty() {
+            return Err(ProbeError::Invariant(
+                "selected packs are empty".to_string(),
+            ));
+        }
+        let first_revision = entries[0].revision;
+        let last_revision = entries[entries.len() - 1].revision;
+        let pack = Pack {
+            first_revision,
+            last_revision,
+            digest: digest(&entries)?,
+            entries,
+        };
+        validate_pack_size(&pack)?;
+        Ok(PreparedConsolidation {
+            store_identity: self.store.identity(),
+            root: self.root.clone(),
+            expected_head_version: state.head_version,
+            expected_witness: state.head.latest_witness,
+            expected_packs: state.head.packs.clone(),
+            pack,
+        })
+    }
+
+    /// Publishes a consolidation with the same conditional HEAD authority as a normal pack.
+    pub fn publish_consolidation(&self, plan: PreparedConsolidation) -> Result<(), ProbeError> {
+        let mut state = self.store.lock()?;
+        validate_plan_identity(plan.store_identity, &plan.root, &self.store, &self.root)?;
+        validate_selected_history(&state)?;
+        let id = pack_id(&plan.pack.digest);
+        if state.head_version != plan.expected_head_version
+            || state.head.latest_witness != plan.expected_witness
+            || state.head.packs != plan.expected_packs
+        {
+            state.packs.entry(id).or_insert(plan.pack);
+            return Err(ProbeError::CasConflict(
+                "HEAD changed before pack consolidation".to_string(),
+            ));
+        }
+        state.packs.entry(id.clone()).or_insert(plan.pack.clone());
+        state.head.packs = vec![PackRef {
+            first_revision: plan.pack.first_revision,
+            last_revision: plan.pack.last_revision,
+            object_id: id,
+            digest: plan.pack.digest,
+        }];
+        state.head_version += 1;
+        Ok(())
+    }
+
+    /// Deletes one unselected pack object, modeling scoped orphan cleanup.
+    pub fn delete_orphan_pack(&self, object_id: &str) -> Result<(), ProbeError> {
+        let mut state = self.store.lock()?;
+        if state
+            .head
+            .packs
+            .iter()
+            .any(|pack| pack.object_id == object_id)
+        {
+            return Err(ProbeError::Invariant(
+                "refused to delete a selected pack".to_string(),
+            ));
+        }
+        state.packs.remove(object_id);
+        Ok(())
+    }
+
+    /// Corrupts a selected pack for an integrity-failure test.
+    pub fn corrupt_selected_pack(&self) -> Result<(), ProbeError> {
+        let mut state = self.store.lock()?;
+        let id = state
+            .head
+            .packs
+            .first()
+            .ok_or_else(|| ProbeError::Invariant("no selected pack".to_string()))?
+            .object_id
+            .clone();
+        state
+            .packs
+            .get_mut(&id)
+            .ok_or_else(|| ProbeError::Invariant("selected pack is missing".to_string()))?
+            .digest = [1; 32];
+        Ok(())
+    }
+
+    /// Reads the exact key/value state at a retained token.
+    pub fn read_at(&self, token: &RevisionToken) -> Result<BTreeMap<String, Bytes>, ProbeError> {
+        if token.root != self.root {
+            return Err(ProbeError::Invariant("revision root mismatch".to_string()));
+        }
+        let state = self.store.lock()?;
+        if token.revision > state.head.latest_revision {
+            return Err(ProbeError::Invariant(
+                "revision is newer than selected HEAD".to_string(),
+            ));
+        }
+        let entries = selected_entries(&state)?;
+        validate_history(
+            &entries,
+            state.head.latest_revision,
+            state.head.latest_witness,
+        )?;
+        let mut selected_witness = ZERO_WITNESS;
+        let mut values = BTreeMap::new();
+        let mut reached = token.revision == 0;
+        for entry in entries {
+            if entry.revision <= token.revision {
+                apply_changes(&mut values, &entry.changes);
+                selected_witness = entry.witness;
+                if entry.revision == token.revision {
+                    reached = true;
+                }
+            }
+        }
+        if !reached || selected_witness != token.witness {
+            return Err(ProbeError::Invariant(
+                "revision witness is not selected by HEAD".to_string(),
+            ));
+        }
+        Ok(values)
+    }
+
+    /// Reads one exact key at a retained token.
+    pub fn read_key(&self, token: &RevisionToken, key: &str) -> Result<Option<Bytes>, ProbeError> {
+        Ok(self.read_at(token)?.remove(key))
+    }
+}
+
+fn selected_entries(state: &StoreState) -> Result<Vec<JournalEntry>, ProbeError> {
+    let mut entries = selected_pack_entries(state)?;
+    entries.extend(state.head.tail.iter().cloned());
+    Ok(entries)
+}
+
+fn selected_pack_entries(state: &StoreState) -> Result<Vec<JournalEntry>, ProbeError> {
+    let mut entries = Vec::new();
+    for reference in &state.head.packs {
+        let pack = state.packs.get(&reference.object_id).ok_or_else(|| {
+            ProbeError::Invariant(format!("selected pack {} is missing", reference.object_id))
+        })?;
+        if pack.digest != reference.digest
+            || digest(&pack.entries)? != pack.digest
+            || pack.first_revision != reference.first_revision
+            || pack.last_revision != reference.last_revision
+        {
+            return Err(ProbeError::Invariant(format!(
+                "selected pack {} failed integrity validation",
+                reference.object_id
+            )));
+        }
+        entries.extend(pack.entries.iter().cloned());
+    }
+    Ok(entries)
+}
+
+impl JournalStore {
+    fn identity(&self) -> usize {
+        Arc::as_ptr(&self.inner) as usize
+    }
+}
+
+fn validate_plan_identity(
+    plan_store_identity: usize,
+    plan_root: &str,
+    store: &JournalStore,
+    root: &str,
+) -> Result<(), ProbeError> {
+    if plan_store_identity != store.identity() || plan_root != root {
+        return Err(ProbeError::Invariant(
+            "prepared plan belongs to another journal root".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_head_size(head: &Head) -> Result<(), ProbeError> {
+    let bytes = serde_json::to_vec(head)
+        .map_err(|error| ProbeError::Invariant(format!("journal encoding failed: {error}")))?;
+    if bytes.len() > MAX_HEAD_BYTES {
+        return Err(ProbeError::Backpressure(format!(
+            "encoded HEAD is {} bytes, over the {}-byte bound",
+            bytes.len(),
+            MAX_HEAD_BYTES
+        )));
+    }
+    Ok(())
+}
+
+fn validate_pack_size(pack: &Pack) -> Result<(), ProbeError> {
+    let bytes = serde_json::to_vec(pack)
+        .map_err(|error| ProbeError::Invariant(format!("journal encoding failed: {error}")))?;
+    if bytes.len() > MAX_PACK_BYTES {
+        return Err(ProbeError::Backpressure(format!(
+            "encoded pack is {} bytes, over the {}-byte bound",
+            bytes.len(),
+            MAX_PACK_BYTES
+        )));
+    }
+    Ok(())
+}
+
+fn validate_selected_history(state: &StoreState) -> Result<(), ProbeError> {
+    let entries = selected_entries(state)?;
+    validate_history(
+        &entries,
+        state.head.latest_revision,
+        state.head.latest_witness,
+    )
+}
+
+fn validate_history(
+    entries: &[JournalEntry],
+    latest_revision: u64,
+    latest_witness: [u8; 32],
+) -> Result<(), ProbeError> {
+    let mut witness = ZERO_WITNESS;
+    for (expected_revision, entry) in (1..).zip(entries) {
+        if entry.revision != expected_revision || entry.parent_witness != witness {
+            return Err(ProbeError::Invariant(
+                "selected journal history is not contiguous".to_string(),
+            ));
+        }
+        if entry.witness != entry_witness(entry)? {
+            return Err(ProbeError::Invariant(
+                "journal entry witness mismatch".to_string(),
+            ));
+        }
+        witness = entry.witness;
+    }
+    if entries.len() as u64 != latest_revision || witness != latest_witness {
+        return Err(ProbeError::Invariant(
+            "selected journal history does not match HEAD".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_mutation(request_id: &str, changes: &[Change]) -> Result<(), ProbeError> {
+    if request_id.is_empty() || changes.is_empty() {
+        return Err(ProbeError::Invariant(
+            "request id and changes must be non-empty".to_string(),
+        ));
+    }
+    let mut keys = BTreeSet::new();
+    for change in changes {
+        if change.key().is_empty() || !keys.insert(change.key()) {
+            return Err(ProbeError::Invariant(
+                "mutation keys must be non-empty and unique".to_string(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn apply_changes(values: &mut BTreeMap<String, Bytes>, changes: &[Change]) {
+    for change in changes {
+        match change {
+            Change::Put { key, value } => {
+                values.insert(key.clone(), value.clone());
+            }
+            Change::Delete { key } => {
+                values.remove(key);
+            }
+        }
+    }
+}
+
+fn find_request<'a>(
+    state: &'a StoreState,
+    request_id: &str,
+) -> Result<Option<&'a JournalEntry>, ProbeError> {
+    for reference in &state.head.packs {
+        let pack = state.packs.get(&reference.object_id).ok_or_else(|| {
+            ProbeError::Invariant(format!("selected pack {} is missing", reference.object_id))
+        })?;
+        if let Some(entry) = pack
+            .entries
+            .iter()
+            .find(|entry| entry.request_id == request_id)
+        {
+            return Ok(Some(entry));
+        }
+    }
+    Ok(state
+        .head
+        .tail
+        .iter()
+        .find(|entry| entry.request_id == request_id))
+}
+
+fn make_entry(
+    revision: u64,
+    request_id: &str,
+    parent_witness: [u8; 32],
+    changes: Vec<Change>,
+) -> Result<JournalEntry, ProbeError> {
+    let mut entry = JournalEntry {
+        revision,
+        request_id: request_id.to_string(),
+        parent_witness,
+        changes,
+        witness: ZERO_WITNESS,
+    };
+    entry.witness = entry_witness(&entry)?;
+    Ok(entry)
+}
+
+fn entry_witness(entry: &JournalEntry) -> Result<[u8; 32], ProbeError> {
+    #[derive(Serialize)]
+    struct EntryBody<'a> {
+        revision: u64,
+        request_id: &'a str,
+        parent_witness: [u8; 32],
+        changes: &'a [Change],
+    }
+    digest(&EntryBody {
+        revision: entry.revision,
+        request_id: &entry.request_id,
+        parent_witness: entry.parent_witness,
+        changes: &entry.changes,
+    })
+}
+
+fn digest<T: Serialize>(value: &T) -> Result<[u8; 32], ProbeError> {
+    let encoded = serde_json::to_vec(value)
+        .map_err(|error| ProbeError::Invariant(format!("journal encoding failed: {error}")))?;
+    let digest = Sha256::digest(encoded);
+    let mut output = [0; 32];
+    output.copy_from_slice(&digest);
+    Ok(output)
+}
+
+fn pack_id(digest: &[u8; 32]) -> String {
+    format!("pack-{}", hex::encode(digest))
+}
+
+fn commit_result(root: &str, entry: &JournalEntry, duplicate: bool) -> CommitResult {
+    CommitResult {
+        token: RevisionToken {
+            root: root.to_string(),
+            revision: entry.revision,
+            witness: entry.witness,
+        },
+        duplicate,
+    }
+}

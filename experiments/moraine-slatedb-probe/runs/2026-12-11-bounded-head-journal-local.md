@@ -29,8 +29,21 @@ Implemented in `src/journal.rs`:
 - seeded reference-model histories with randomized packing and consolidation;
 - stale pack upload, pending publication, and lost-ack recovery boundaries;
 - selected-pack and consolidated-pack exact reads after serialized reopen;
-- the real format-9 catalog semantic contract for rename, idempotency,
-  name-collision no-ops, exact negative reads, and intent provenance.
+
+The separate `tests/catalog_semantics.rs` contract runs the same table
+register/replay/collision/rename sequence through the journal and the real
+`ControlCatalogAuthority`, comparing name-to-stable-ID state at equivalent
+cuts. It also checks format-9 token and projection-intent provenance.
+
+Focused semantic command:
+
+```sh
+cargo shared test --locked \
+  --manifest-path experiments/moraine-slatedb-probe/Cargo.toml \
+  --test catalog_semantics
+```
+
+That semantic test passed 1/1. The journal-focused command above passed 11/11.
 
 Focused command:
 

@@ -7,6 +7,7 @@
     reason = "small deterministic catalog contract test"
 )]
 
+use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
 use arco_catalog::{
@@ -15,6 +16,9 @@ use arco_catalog::{
     RegisterTableInSchemaRequest, StateScope, StateToken, WriteOptions,
 };
 use arco_core::{MemoryBackend, ScopedStorage};
+use bytes::Bytes;
+use moraine_slatedb_probe::ProbeError;
+use moraine_slatedb_probe::journal::{Change, JournalAuthority, RevisionToken};
 use moraine_slatedb_probe::oracle::ArcoOracle;
 
 const TENANT: &str = "journal-contract-tenant";
@@ -84,6 +88,72 @@ fn assert_intent(intent: &ProjectionIntentV1, scope: &StateScope, token: &StateT
     assert!(!intent.payload().is_empty());
 }
 
+fn journal_put(key: &str, value: &str) -> Change {
+    Change::Put {
+        key: key.to_string(),
+        value: Bytes::copy_from_slice(value.as_bytes()),
+    }
+}
+
+fn journal_state(journal: &JournalAuthority, token: &RevisionToken) -> BTreeMap<String, String> {
+    journal
+        .read_at(token)
+        .expect("journal exact state")
+        .into_iter()
+        .map(|(key, value)| {
+            (
+                key,
+                String::from_utf8(value.to_vec()).expect("journal table id"),
+            )
+        })
+        .collect()
+}
+
+async fn authority_state(
+    oracle: &ArcoOracle,
+    token: &StateToken,
+    schema_id: &str,
+) -> BTreeMap<String, String> {
+    oracle
+        .scan_tables_at(token, schema_id)
+        .await
+        .expect("authority exact state")
+        .into_iter()
+        .map(|entry| (entry.name, entry.row.id))
+        .collect()
+}
+
+fn journal_rename(
+    journal: &JournalAuthority,
+    request_id: &str,
+    old: &str,
+    new: &str,
+) -> Result<moraine_slatedb_probe::journal::CommitResult, ProbeError> {
+    let token = journal.latest_token()?;
+    let state = journal.read_at(&token)?;
+    let value = state
+        .get(old)
+        .cloned()
+        .ok_or_else(|| ProbeError::Invariant(format!("journal table {old} is missing")))?;
+    if state.contains_key(new) {
+        return Err(ProbeError::Invariant(format!(
+            "journal table name {new} is already occupied"
+        )));
+    }
+    journal.commit(
+        request_id,
+        vec![
+            Change::Delete {
+                key: old.to_string(),
+            },
+            Change::Put {
+                key: new.to_string(),
+                value,
+            },
+        ],
+    )
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn format9_rename_replay_conflict_and_intent_contract_are_aligned() {
     let storage = ScopedStorage::new(Arc::new(MemoryBackend::new()), TENANT, WORKSPACE)
@@ -96,6 +166,7 @@ async fn format9_rename_replay_conflict_and_intent_contract_are_aligned() {
     let state_store =
         ControlMvpStateStore::new(storage.clone(), scope.clone()).expect("state store");
     let oracle = ArcoOracle::open(&storage, &scope).expect("oracle");
+    let journal = JournalAuthority::new("format-9-semantic-journal", 8).expect("journal");
 
     authority
         .create_catalog("probe", None, WriteOptions::default())
@@ -124,6 +195,19 @@ async fn format9_rename_replay_conflict_and_intent_contract_are_aligned() {
         .await
         .expect("customers");
     let before_rename = current_token(&state_store).await;
+    let journal_orders = journal
+        .commit("orders-create", vec![journal_put("orders", &orders.id)])
+        .expect("journal orders");
+    let journal_customers = journal
+        .commit(
+            "customers-create",
+            vec![journal_put("customers", &customers.id)],
+        )
+        .expect("journal customers");
+    assert_eq!(
+        journal_state(&journal, &journal_customers.token),
+        authority_state(&oracle, &before_rename, &schema.id).await
+    );
     let intents_before_rename = notifier.len();
     assert_eq!(intents_before_rename, 4);
     assert_intent(&notifier.last(), &scope, &before_rename);
@@ -141,6 +225,11 @@ async fn format9_rename_replay_conflict_and_intent_contract_are_aligned() {
     assert_eq!(replay.id, orders.id);
     assert_eq!(current_token(&state_store).await, before_rename);
     assert_eq!(notifier.len(), intents_before_rename);
+    let journal_replay = journal
+        .commit("orders-create", vec![journal_put("orders", &orders.id)])
+        .expect("journal idempotent replay");
+    assert!(journal_replay.duplicate);
+    assert_eq!(journal_replay.token, journal_orders.token);
 
     // Reusing the key for a different mutation fails closed without a commit.
     let changed_replay = authority
@@ -154,6 +243,15 @@ async fn format9_rename_replay_conflict_and_intent_contract_are_aligned() {
     assert!(changed_replay.is_err());
     assert_eq!(current_token(&state_store).await, before_rename);
     assert_eq!(notifier.len(), intents_before_rename);
+    assert!(
+        journal
+            .commit("orders-create", vec![journal_put("orders", "different")])
+            .is_err()
+    );
+    assert_eq!(
+        journal_state(&journal, &journal_customers.token),
+        authority_state(&oracle, &before_rename, &schema.id).await
+    );
 
     // A rename onto an occupied name fails without changing the exact state.
     let collision = authority
@@ -168,6 +266,12 @@ async fn format9_rename_replay_conflict_and_intent_contract_are_aligned() {
     assert!(collision.is_err());
     assert_eq!(current_token(&state_store).await, before_rename);
     assert_eq!(notifier.len(), intents_before_rename);
+    let journal_collision = journal_rename(&journal, "orders-collision", "orders", "customers");
+    assert!(journal_collision.is_err());
+    assert_eq!(
+        journal.latest_token().expect("journal token"),
+        journal_customers.token
+    );
 
     let renamed = authority
         .rename_table(
@@ -187,6 +291,16 @@ async fn format9_rename_replay_conflict_and_intent_contract_are_aligned() {
     );
     assert_intent(&notifier.last(), &scope, &after_rename);
     assert_eq!(notifier.len(), intents_before_rename + 1);
+    let journal_renamed =
+        journal_rename(&journal, "orders-rename", "orders", "orders_v2").expect("journal rename");
+    assert_eq!(
+        journal_state(&journal, &journal_customers.token),
+        authority_state(&oracle, &before_rename, &schema.id).await
+    );
+    assert_eq!(
+        journal_state(&journal, &journal_renamed.token),
+        authority_state(&oracle, &after_rename, &schema.id).await
+    );
 
     // Exact reads preserve the pre-rename name, while the new cut has only the
     // stable-id-preserving destination name.

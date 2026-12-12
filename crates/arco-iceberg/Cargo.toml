@@ -15,6 +15,10 @@ authors.workspace = true
 [lints]
 workspace = true
 
+[[example]]
+name = "scan_metadata"
+test = true
+
 [features]
 default = ["jwt-aws-lc"]
 full = ["gcp", "aws", "azure"]

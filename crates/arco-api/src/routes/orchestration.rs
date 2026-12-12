@@ -2592,7 +2592,9 @@ async fn append_backfill_created_event(
 }
 
 fn user_id_for_events(ctx: &RequestContext) -> String {
-    ctx.user_id.clone().unwrap_or_else(|| "api".to_string())
+    ctx.user_id.clone().unwrap_or_else(|| {
+        arco_flow::orchestration::events::MANUAL_TRIGGER_FALLBACK_USER_ID.to_string()
+    })
 }
 
 async fn load_orchestration_state(
@@ -4637,7 +4639,7 @@ pub(crate) async fn trigger_run(
     };
     let run_event_id = Ulid::new().to_string();
     let plan_event_id = Ulid::new().to_string();
-    let accepted = arco_flow::orchestration::accepted_plan::AcceptedRunPlan {
+    let mut accepted = arco_flow::orchestration::accepted_plan::AcceptedRunPlan {
         version: 1,
         manifest: Some(context.accepted_manifest.clone()),
         native_delta,
@@ -4660,6 +4662,13 @@ pub(crate) async fn trigger_run(
             }),
         ),
     };
+    if snapshot_binding.is_some()
+        && let Some(event) = accepted.events.first_mut()
+    {
+        event
+            .server_managed_snapshot_submitter
+            .clone_from(&ctx.user_id);
+    }
     let mut accepted = if pilot {
         let plan = accepted
             .with_rivers_retry_policy()

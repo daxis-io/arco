@@ -236,10 +236,17 @@ impl InlineCatalogPublication for Publication {
 mod tests {
     use super::*;
     use arco_catalog::{ControlCatalogAuthority, StateScope, WriteOptions};
-    use arco_core::storage::MemoryBackend;
+    use arco_storage_object_store::ObjectStoreBackend;
+    use object_store::memory::InMemory;
 
     async fn activate(workspace: &str) -> inline::Result<(ScopedStorage, String)> {
-        let storage = ScopedStorage::new(Arc::new(MemoryBackend::new()), TENANT, workspace)?;
+        let memory = Arc::new(InMemory::new());
+        let backend = ObjectStoreBackend::new_with_ordered_listing_and_conditional_write_store(
+            memory.clone(),
+            memory,
+            None,
+        );
+        let storage = ScopedStorage::new(Arc::new(backend), TENANT, workspace)?;
         let authority = ControlCatalogAuthority::new(
             storage.clone(),
             StateScope::new(TENANT, workspace, "catalog"),

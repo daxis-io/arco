@@ -60,35 +60,61 @@ mod tests {
     use super::*;
 
     #[test]
-    fn mixed_scan_reports_every_file_and_fails() -> Result<(), Box<dyn std::error::Error>> {
+    #[allow(
+        clippy::unnecessary_debug_formatting,
+        reason = "expect the CLI's escaped paths"
+    )]
+    fn frozen_corpus_reports_are_reproducible() -> Result<(), Box<dyn std::error::Error>> {
         let corpus =
             PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/metadata-corpus");
-        let cases = [
-            ("register-v3", "v3 metadata has no next-row-id"),
-            (
-                "register-schemaless",
-                "No schema exists with the current schema id 0",
-            ),
-            (
-                "commit-empty-summary",
-                "snapshot 5 summary: missing field `operation`",
-            ),
-            ("create-unpartitioned", "ACCEPTED"),
-        ];
-        let paths = cases.map(|(name, _)| corpus.join(format!("{name}.metadata.json")));
+        let mut paths: Vec<_> = std::fs::read_dir(&corpus)?
+            .map(|entry| entry.map(|entry| entry.path()))
+            .collect::<io::Result<_>>()?;
+        paths.retain(|path| {
+            path.extension()
+                .is_some_and(|extension| extension == "json")
+        });
+        paths.sort();
+        assert_eq!(paths.len(), 21);
+
+        let mut expected = Vec::new();
+        let mut refused = 0;
+        for path in &paths {
+            let digest = Sha256::digest(std::fs::read(path)?);
+            let reason = match path.file_name().and_then(std::ffi::OsStr::to_str) {
+                Some("commit-upgrade-to-v3.metadata.json" | "register-v3.metadata.json") => {
+                    Some("v3 metadata has no next-row-id; it parses once one is added")
+                }
+                Some("register-schemaless.metadata.json") => {
+                    Some("DataInvalid => No schema exists with the current schema id 0.")
+                }
+                Some("commit-empty-summary.metadata.json") => {
+                    Some("snapshot 5 summary: missing field `operation`")
+                }
+                _ => None,
+            };
+            if let Some(reason) = reason {
+                refused += 1;
+                writeln!(expected, "{path:?} sha256={digest:x} REFUSED {reason:?}")?;
+            } else {
+                writeln!(expected, "{path:?} sha256={digest:x} ACCEPTED")?;
+            }
+        }
+        assert_eq!(refused, 4);
+
+        for _ in 0..2 {
+            let mut output = Vec::new();
+            assert_eq!(scan(paths.iter().cloned(), &mut output)?, ExitCode::FAILURE);
+            assert_eq!(String::from_utf8(output)?, std::str::from_utf8(&expected)?);
+        }
+
         let control = corpus.join("create-unpartitioned.metadata.json");
+        let mut output = Vec::new();
         assert_eq!(
-            scan(std::iter::once(control), &mut io::sink())?,
+            scan(std::iter::once(control), &mut output)?,
             ExitCode::SUCCESS
         );
-        let mut output = Vec::new();
-        assert_eq!(scan(paths.into_iter(), &mut output)?, ExitCode::FAILURE);
-        let report = String::from_utf8(output)?;
-        assert_eq!(report.lines().count(), cases.len());
-        for (line, (name, expected)) in report.lines().zip(cases) {
-            assert!(line.contains(name) && line.contains(expected), "{line}");
-        }
-        assert!(report.ends_with(
+        assert!(String::from_utf8(output)?.ends_with(
             "sha256=0fbf5ebf9202d249916aa9da7bc57cb15672a90a10ab2165609482216153e1aa ACCEPTED\n"
         ));
         Ok(())

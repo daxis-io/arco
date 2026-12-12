@@ -751,6 +751,37 @@ mod tests {
         }
     }
 
+    async fn assert_hold_expires(
+        storage: &ScopedStorage,
+        root: &RootStorage,
+        reference: &ManagedDeltaSnapshotRef,
+        hold: &str,
+        path: &str,
+        now: DateTime<Utc>,
+    ) {
+        let future = now + HOLD_TTL + TimeDelta::seconds(1);
+        assert!(
+            RetainedAuthorityRoots::new(root, future)
+                .next()
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            reader_hold_deadline(storage, PLAN, hold, reference, future, None)
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        assert!(
+            !crate::gc::load_protection_set(storage, future)
+                .await
+                .unwrap()
+                .protects_object(path)
+        );
+    }
+
     #[tokio::test]
     async fn selected_hold_protects_exact_paths_until_expiry_or_release() {
         let (storage, descriptor, paths) = fixture().await;
@@ -801,27 +832,7 @@ mod tests {
                 .unwrap()
                 .protects_object(&paths[0])
         );
-        let future = now + HOLD_TTL + TimeDelta::seconds(1);
-        assert!(
-            RetainedAuthorityRoots::new(&root, future)
-                .next()
-                .await
-                .unwrap()
-                .is_none()
-        );
-        assert!(
-            reader_hold_deadline(&storage, PLAN, &hold, &reference, future, None)
-                .await
-                .unwrap()
-                .is_none()
-        );
-
-        assert!(
-            !crate::gc::load_protection_set(&storage, future)
-                .await
-                .unwrap()
-                .protects_object(&paths[0])
-        );
+        assert_hold_expires(&storage, &root, &reference, &hold, &paths[0], now).await;
         assert_hold_identity_fences(&storage, &reference, &hold, now).await;
 
         release_reader_hold(&storage, PLAN, &hold, &reference, None)

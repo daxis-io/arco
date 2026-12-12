@@ -20,6 +20,7 @@ use arco_core::{
 };
 
 use crate::error::{CatalogError, Result};
+use crate::workspace_io_budget::WorkspaceIoBudget;
 use crate::workspace_snapshot::{
     RETENTION_GC_LOCK_MAX_RETRIES, RETENTION_GC_LOCK_PATH, RETENTION_GC_LOCK_TTL,
 };
@@ -1018,6 +1019,19 @@ fn validate_override_reason(reason: &str) -> Result<()> {
         ));
     }
     Ok(())
+}
+
+pub(crate) async fn settled_epoch_version(
+    storage: &ScopedStorage,
+    budget: &mut WorkspaceIoBudget,
+) -> Result<String> {
+    let (bytes, version) = budget
+        .read_exact_stable_record(storage, RETENTION_MUTATION_EPOCH_PATH, ARMED_EPOCH_LIMIT)
+        .await?;
+    if decode_record(&bytes)?.state != RetentionMutationState::Idle {
+        return Err(validation("retention mutation epoch is unsettled"));
+    }
+    Ok(version)
 }
 
 fn encode_record(record: &RetentionMutationEpochRecord) -> Result<Vec<u8>> {

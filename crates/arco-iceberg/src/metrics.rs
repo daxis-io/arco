@@ -49,6 +49,9 @@ pub const GC_MARKERS_SKIPPED: &str = "iceberg_gc_markers_skipped_total";
 /// GC markers failed counter.
 pub const GC_MARKERS_FAILED: &str = "iceberg_gc_markers_failed_total";
 
+/// Expired in-progress observations without a GC finalization or terminal recheck.
+pub const GC_MARKERS_RETAINED_IN_PROGRESS: &str = "iceberg_gc_markers_retained_in_progress_total";
+
 /// GC orphans deleted counter.
 pub const GC_ORPHANS_DELETED: &str = "iceberg_gc_orphans_deleted_total";
 
@@ -117,11 +120,15 @@ pub fn register_metrics() {
         );
         describe_counter!(
             GC_MARKERS_SKIPPED,
-            "Total number of idempotency markers skipped by GC (not yet eligible)"
+            "Total number of idempotency marker candidates processed without deletion or error"
         );
         describe_counter!(
             GC_MARKERS_FAILED,
-            "Total number of idempotency markers that failed to delete"
+            "Total number of idempotency marker candidates with a GC check, finalization, or deletion error"
+        );
+        describe_counter!(
+            GC_MARKERS_RETAINED_IN_PROGRESS,
+            "Total observations of expired in-progress candidates without confirmed GC finalization or a terminal recheck"
         );
         describe_counter!(
             GC_ORPHANS_DELETED,
@@ -271,10 +278,16 @@ pub fn record_gc_markers_skipped(count: u64) {
     counter!(GC_MARKERS_SKIPPED).increment(count);
 }
 
-/// Records failed marker deletions.
+/// Records marker checks, finalizations, and deletions that returned an error.
 pub fn record_gc_markers_failed(count: u64) {
     register_metrics();
     counter!(GC_MARKERS_FAILED).increment(count);
+}
+
+/// Records expired in-progress observations without a GC finalization or terminal recheck.
+pub fn record_gc_markers_retained_in_progress(count: u64) {
+    register_metrics();
+    counter!(GC_MARKERS_RETAINED_IN_PROGRESS).increment(count);
 }
 
 /// Records deleted orphan metadata files.

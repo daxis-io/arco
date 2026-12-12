@@ -6,7 +6,9 @@
 pub(super) mod delta;
 mod discovery;
 
-pub use delta::{retain_managed_delta_input, validate_native_delta_append};
+pub use delta::{
+    read_managed_delta_input, retain_managed_delta_input, validate_native_delta_append,
+};
 
 use std::collections::BTreeMap;
 use std::sync::Arc;

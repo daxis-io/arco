@@ -2,7 +2,9 @@
 
 ## Status
 
-Proposed. Initial allocation and explicit enrollment are implemented by the
+Proposed
+
+Initial allocation and explicit enrollment are implemented by the
 on-demand `arco-api provision-catalog` command. `serve-enrolled` consumes that
 allocation for one legacy catalog root. Replacement and generation transitions
 below remain requirements for a later fenced recovery implementation, not

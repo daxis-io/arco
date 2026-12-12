@@ -43,7 +43,7 @@ HOUR_MS = 1_800_000_000_000
 TRANSFORM = "95b6a9fab555dc8e0d535249da21f2083a5b746a3c16aab58b4db4540dece521"
 INGRESS_TOKEN = "ingress-secret"
 DISPATCH_SECRET = "local-secret"
-TASK_SECRET = "logfood-task-secret"
+TASK_SECRET = "logfood-task-secret-0123456789abcdef-proof"
 JWT_SECRET = "logfood-jwt-secret"
 ACTIVITY_EVENTS = "/api/v1/event-streams/query-activity/events"
 ACTIVITY_BATCH = ACTIVITY_EVENTS + "/batch"
@@ -51,6 +51,8 @@ PINS = "/api/v1/event-streams/query-activity/pins"
 USAGE = "/api/v1/usage/hourly"
 RECEIPT = USAGE + "/receipt"
 NETWORK_TIMEOUT = 60
+JWT_ISSUER = "https://issuer.table-read.test"  # the overlay test JWT_ISSUER (RS256 verification)
+JWT_AUDIENCE = "arco-table-read"  # the overlay test JWT_AUDIENCE (RS256 verification)
 LOOPBACK_HOST = "127.0.0.1"
 
 
@@ -106,7 +108,6 @@ def base_env(config: Config, scratch: Path) -> dict[str, str]:
     }
     if config.pylib:
         env["PYTHONPATH"] = str(config.pylib)
-    token_file = scratch / "jwt.secret"
     env.update(
         {
             "AWS_ACCESS_KEY_ID": config.s3_ak,
@@ -127,9 +128,8 @@ def base_env(config: Config, scratch: Path) -> dict[str, str]:
             "ARCO_API_PUBLIC": "false",
             "ARCO_DEBUG": "false",
             "ARCO_HTTP_PORT": str(API_PORT),
-            "ARCO_JWT_SECRET": JWT_SECRET,
-            "ARCO_JWT_ISSUER": "reference",
-            "ARCO_JWT_AUDIENCE": "arco-api",
+            "ARCO_JWT_ISSUER": JWT_ISSUER,
+            "ARCO_JWT_AUDIENCE": JWT_AUDIENCE,
             "ARCO_TASK_TOKEN_SECRET": TASK_SECRET,
             "ARCO_TASK_TOKEN_ISSUER": "reference",
             "ARCO_TASK_TOKEN_AUDIENCE": "arco-worker",
@@ -149,7 +149,6 @@ def base_env(config: Config, scratch: Path) -> dict[str, str]:
             "ARCO_UNITY_CATALOG_ENABLED": "true",
             "ARCO_UNITY_CATALOG_TABLE_READS_ENABLED": "true",
             "ARCO_JWT_PUBLIC_KEY_PATH": str(scratch / "rs256-public.pem"),
-            "ARCO_TASK_TOKEN_SECRET_FILE": str(token_file),
         }
     )
     env.update(config.extra)
@@ -191,7 +190,8 @@ class Queue:
         self.lock = Lock()
 
     def accept(self, headers: dict[str, str], body: bytes) -> int:
-        if headers.get("Authorization") != f"Bearer {INGRESS_TOKEN}":
+        lowered = {k.lower(): v for k, v in headers.items()}
+        if lowered.get("authorization") != f"Bearer {INGRESS_TOKEN}":
             return 403
         task = json.loads(body)
         name = hashlib.sha256(task["taskId"].encode()).hexdigest() + ".json"
@@ -239,9 +239,10 @@ class StageOutput:
 
     REQUIRED = ("readBackSha256", "readBackByteSize", "objectVersion")
 
-    def __init__(self, config: Config, scratch: Path) -> None:
+    def __init__(self, config: Config, scratch: Path, base_env: dict[str, str]) -> None:
         self.config = config
         self.scratch = scratch
+        self.base_env = base_env
         self.count = 0
         self.staged: list[dict[str, Any]] = []
 
@@ -252,7 +253,7 @@ class StageOutput:
         local.write_bytes(parquet)
         out_json = self.scratch / f"output-{self.count}.json"
         env = {
-            **os.environ,
+            **self.base_env,
             "ARCO_DELTA_PROOF_BUCKET": self.config.root,
             "ARCO_LOGFOOD_RUN_ID": run_id,
             "ARCO_LOGFOOD_PARQUET_FILE": str(local),
@@ -297,8 +298,10 @@ def run_test(config: Config, name: str, env: dict[str, str]) -> None:
     )
 
 
-def make_dispatch_target(queue: Queue, worker: Any, config: Config, scratch: Path) -> ThreadingHTTPServer:
-    stage_structured = StageOutput(config, scratch)
+def make_dispatch_target(
+    queue: Queue, worker: Any, config: Config, scratch: Path, base_env: dict[str, str]
+) -> ThreadingHTTPServer:
+    stage_structured = StageOutput(config, scratch, base_env)
     if config.stage_contract == "structured":
         stage = stage_structured
     elif config.stage_contract == "version-string":
@@ -626,6 +629,9 @@ def run_scenario(config: Config) -> dict[str, Any]:
         seed_env = {**base, "ARCO_DELTA_PROOF_BUCKET": config.root, "ARCO_LOGFOOD_SEED_DIR": str(seed_dir)}
         run_test(config, "packaged_logfood::packaged_logfood_seed", seed_env)
         seed = json.loads((seed_dir / "seed-manifest.json").read_text())
+        # Bind the seeded Activity and Usage tables into the packaged API from the seed manifest.
+        base["ARCO_ACTIVITY_TABLE_BINDINGS"] = json.dumps(seed["activityTableBindings"])
+        base["ARCO_USAGE_TABLE_BINDINGS"] = json.dumps(seed["usageBindings"])
         write_secret(scratch / "reader.token", seed["tokens"]["reader"])
         write_secret(scratch / "publisher.token", seed["tokens"]["publisher"])
         write_secret(scratch / "usage-reader.token", seed["tokens"]["usageReader"])
@@ -635,7 +641,7 @@ def run_scenario(config: Config) -> dict[str, Any]:
         queue_root = scratch / "queue"
         queue = Queue(queue_root)
         control_servers = make_control_and_ingress(queue)
-        dispatch = make_dispatch_target(queue, worker, config, scratch)
+        dispatch = make_dispatch_target(queue, worker, config, scratch, base)
         evidence["cases"]["dispatchTargetLoopback"] = True
         _ = control_servers, dispatch  # kept alive by their threads
 

@@ -168,7 +168,7 @@ async fn temporary_path_credentials_use_selected_type_with_colliding_storage_aut
                     }])
                 );
                 assert_eq!(event.action, AuditAction::CredVendAllow);
-                assert_eq!(event.resource, format!("{authority_type}:{requested_path}"));
+                assert_eq!(event.resource, requested_path);
                 assert_eq!(payload["audit_event_id"], event.event_id);
             } else {
                 assert_eq!(
@@ -189,10 +189,7 @@ async fn temporary_path_credentials_use_selected_type_with_colliding_storage_aut
                 assert_eq!(event.decision_reason, "authz_absence_of_allow");
                 assert_eq!(
                     event.resource,
-                    format!(
-                        "{authority_type}:path:{}",
-                        hex::encode(Sha256::digest(&requested_path))
-                    )
+                    format!("path:{}", hex::encode(Sha256::digest(&requested_path)))
                 );
             }
         }
@@ -347,6 +344,7 @@ async fn temporary_path_credentials_emit_redacted_allow_and_deny_audit_events() 
     )
     .with_audit_emitter(AuditEmitter::with_test_sink(sink.clone()));
     let app = unity_catalog_router(state);
+    let requested_path = "gs://bucket/warehouse/orders/day=1/";
 
     let response = app
         .clone()
@@ -354,7 +352,7 @@ async fn temporary_path_credentials_emit_redacted_allow_and_deny_audit_events() 
             "POST",
             "/temporary-path-credentials",
             serde_json::json!({
-                "url": "gs://bucket/warehouse/orders/day=1/",
+                "url": requested_path,
                 "operation": "READ",
                 "requested_ttl_seconds": 7200
             }),
@@ -369,7 +367,7 @@ async fn temporary_path_credentials_emit_redacted_allow_and_deny_audit_events() 
             "POST",
             "/temporary-path-credentials",
             serde_json::json!({
-                "url": "gs://bucket/warehouse/orders/day=1/",
+                "url": requested_path,
                 "operation": "DELETE",
                 "requested_ttl_seconds": 300
             }),
@@ -383,7 +381,12 @@ async fn temporary_path_credentials_emit_redacted_allow_and_deny_audit_events() 
     assert_eq!(allow_events.len(), 1);
     assert_eq!(deny_events.len(), 1);
     assert_eq!(allow_events[0].decision_reason, "allowed");
+    assert_eq!(allow_events[0].resource, requested_path);
     assert_eq!(deny_events[0].decision_reason, "unsupported_operation");
+    assert_eq!(
+        deny_events[0].resource,
+        format!("path:{}", hex::encode(Sha256::digest(requested_path)))
+    );
     assert_eq!(
         allow_payload["audit_event_id"].as_str(),
         Some(allow_events[0].event_id.as_str()),
@@ -763,15 +766,12 @@ async fn temporary_table_credentials_use_table_select_and_resolved_managed_root_
     let event = sink.last().expect("credential audit event");
     assert_eq!(event.action, AuditAction::CredVendAllow);
     assert_eq!(event.decision_reason, "allowed");
-    assert_eq!(
-        event.resource,
-        format!("MANAGED_ROOT:{MANAGED_ORDERS_PATH}")
-    );
+    assert_eq!(event.resource, MANAGED_ORDERS_PATH);
     assert_eq!(payload["audit_event_id"], event.event_id);
 }
 
 #[tokio::test]
-async fn temporary_table_credentials_deny_same_id_storage_grants_before_resolving_path() {
+async fn temporary_table_credentials_deny_same_id_storage_grants_without_table_select() {
     let backend = Arc::new(MemoryBackend::new());
     let table_id = seed_catalog_table(backend.clone(), MANAGED_ORDERS_PATH).await;
     seed_colliding_storage_governance(backend.clone(), &table_id).await;

@@ -79,7 +79,6 @@ pub(super) struct TableAccessSnapshot {
 pub(crate) struct AuthorizedCredentialPath {
     pub(crate) observed: ObservedStorageGovernance,
     pub(crate) decision: CredentialVendingDecision,
-    path_authority_object_type: &'static str,
     tenant_identity_cut: Option<StateToken>,
 }
 
@@ -322,13 +321,7 @@ async fn vend_path_credentials(
     // that window cannot be answered with an allow from pre-revocation state.
     authorization.revalidate(state, ctx).await?;
 
-    audit::emit_credentials_decision(
-        state,
-        ctx,
-        &requested_path,
-        authorization.path_authority_object_type,
-        &authorization.decision,
-    );
+    audit::emit_credentials_decision(state, ctx, &requested_path, &authorization.decision);
 
     let decision = authorization.decision;
 
@@ -498,7 +491,7 @@ pub(crate) async fn authorize_path_access(
             .await
             .map_err(|err| credential_projection_error(&err))?
     };
-    let (decision, path_authority_object_type) = authorize_observed_path_access(
+    let decision = authorize_observed_path_access(
         state,
         ctx,
         requested_path,
@@ -515,7 +508,6 @@ pub(crate) async fn authorize_path_access(
     Ok(AuthorizedCredentialPath {
         observed,
         decision,
-        path_authority_object_type,
         tenant_identity_cut,
     })
 }
@@ -530,7 +522,7 @@ fn authorize_observed_path_access(
     observed: &ObservedStorageGovernance,
     requested_ttl: std::time::Duration,
     permissions: Option<&CompiledPermissionSet>,
-) -> UnityCatalogResult<(CredentialVendingDecision, &'static str)> {
+) -> UnityCatalogResult<CredentialVendingDecision> {
     let published = &observed.published;
     let catalog_snapshot_version = published.ledger_watermark.clone();
     if let Some(reason_code) =
@@ -562,13 +554,7 @@ fn authorize_observed_path_access(
         &authz_target,
         Some(&catalog_snapshot_version),
     ) {
-        audit::emit_path_credentials_deny(
-            state,
-            ctx,
-            requested_path,
-            path_authority_object_type,
-            &reason_code,
-        );
+        audit::emit_credentials_deny(state, ctx, requested_path, &reason_code);
         return Err(credential_scope_denied("access_denied", None));
     }
     let permission_ledger_watermark = catalog_snapshot_version.clone();
@@ -601,20 +587,14 @@ fn authorize_observed_path_access(
         .map_err(map_catalog_error)?;
 
     if decision.decision == CredentialDecision::Deny {
-        audit::emit_credentials_decision(
-            state,
-            ctx,
-            requested_path,
-            path_authority_object_type,
-            &decision,
-        );
+        audit::emit_credentials_decision(state, ctx, requested_path, &decision);
         return Err(credential_scope_denied(
             &decision.reason_code,
             Some(&decision.audit_event_id),
         ));
     }
 
-    Ok((decision, path_authority_object_type))
+    Ok(decision)
 }
 
 /// Revalidates the authority observed when the path was authorized.

@@ -10,7 +10,7 @@ import json
 import os
 from pathlib import Path
 import signal
-import stat
+import subprocess
 import sys
 import tempfile
 import threading
@@ -21,7 +21,8 @@ import unittest
 sys.dont_write_bytecode = True
 from wake_hosted_pull import (
     ATTEMPT_SECONDS, ENV_NAME, REPLY_KEYS, TRANSFER_SECONDS, ReceiptError,
-    bearer_from_env, build_parser, curl_version_ok, curl_wake, main, origin_url, run,
+    bearer_from_env, build_parser, curl_problem, curl_version_ok, curl_wake, main,
+    origin_url, run,
     verify_receipt,
 )
 
@@ -412,26 +413,53 @@ class WakeDriverTests(unittest.TestCase):
         self.assertFalse(curl_version_ok("curl 7.88.1 (x86_64)"))
         self.assertFalse(curl_version_ok("not curl"))
 
-    def test_old_curl_is_refused_before_any_receipt_or_request(self):
-        with tempfile.TemporaryDirectory() as bindir, tempfile.TemporaryDirectory() as root:
-            log = Path(root) / "invocations.log"
-            script = Path(bindir) / "curl"
-            script.write_text(
-                "#!/bin/sh\n"
-                'if [ "$1" = "-q" ] && [ "$2" = "--version" ]; then\n'
-                "  echo 'curl 8.3.9 (fake)'; exit 0\n"
-                "fi\n"
-                f'echo "$@" >> "{log}"; exit 0\n')
-            script.chmod(script.stat().st_mode | stat.S_IXUSR)
+    def _probe_refusal(self, probe_result):
+        """Run main with the version probe replaced. Any other subprocess call is a failure."""
+        calls = []
+
+        def fake_run(args, **_kwargs):
+            calls.append(list(args))
+            if list(args) != ["curl", "-q", "--version"]:
+                raise AssertionError("transport attempted after a refused preflight: %r" % args)
+            if isinstance(probe_result, BaseException):
+                raise probe_result
+            return subprocess.CompletedProcess(args, probe_result[0], probe_result[1], b"")
+
+        with tempfile.TemporaryDirectory() as root:
             receipt = Path(root) / "receipt.jsonl"
-            with mock.patch.dict(os.environ, {"PATH": bindir}):
-                with contextlib.redirect_stderr(io.StringIO()) as err:
-                    code = main(["--endpoint", "http://127.0.0.1:9", "--receipt", str(receipt),
-                                 "--duration-seconds", "5"], environ={ENV_NAME: TOKEN})
-            self.assertEqual(code, 2)
-            self.assertIn("8.4.0", err.getvalue())
-            self.assertFalse(receipt.exists())
-            self.assertFalse(log.exists())
+            err = io.StringIO()
+            with mock.patch("wake_hosted_pull.shutil.which", return_value="/usr/bin/curl"), \
+                    mock.patch("wake_hosted_pull.subprocess.run", side_effect=fake_run), \
+                    contextlib.redirect_stderr(err):
+                code = main(["--endpoint", "http://127.0.0.1:9", "--receipt", str(receipt),
+                             "--duration-seconds", "5"], environ={ENV_NAME: TOKEN})
+            receipt_exists = receipt.exists()
+        self.assertEqual(calls, [["curl", "-q", "--version"]])  # exactly one probe, no POST
+        self.assertEqual(code, 2)
+        self.assertFalse(receipt_exists)
+        return err.getvalue()
+
+    def test_parsed_old_curl_version_is_refused_before_any_receipt_or_request(self):
+        message = self._probe_refusal((0, b"curl 8.3.9 (x86_64-apple-darwin25.0)\n"))
+        self.assertIn("curl 8.4.0 or newer is required", message)
+
+    def test_probe_timeout_and_start_failure_are_refused_with_their_own_messages(self):
+        for probe, expected in (
+                (subprocess.TimeoutExpired(["curl"], 5), "curl version probe timed out"),
+                (OSError("exec failed"), "curl version probe could not start")):
+            with self.subTest(expected=expected):
+                self.assertIn(expected, self._probe_refusal(probe))
+
+    def test_probe_nonzero_exit_and_unrecognized_output_are_refused(self):
+        self.assertIn("exited nonzero", self._probe_refusal((2, b"curl 8.7.1\n")))
+        self.assertIn("8.4.0 or newer is required", self._probe_refusal((0, b"not curl\n")))
+
+    def test_a_supported_probe_result_passes_the_gate(self):
+        def probe(args, **_kwargs):
+            return subprocess.CompletedProcess(args, 0, b"curl 8.7.1 (x86_64)\n", b"")
+        with mock.patch("wake_hosted_pull.shutil.which", return_value="/usr/bin/curl"), \
+                mock.patch("wake_hosted_pull.subprocess.run", side_effect=probe):
+            self.assertIsNone(curl_problem())
 
     def test_boundaries_reject_ambiguous_hosts_and_out_of_range_runtime(self):
         parser = build_parser()

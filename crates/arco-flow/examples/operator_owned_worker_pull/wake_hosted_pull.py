@@ -147,15 +147,25 @@ def curl_version_ok(version_text):
     return bool(match) and tuple(int(part) for part in match.groups()) >= CURL_MINIMUM
 
 
-def curl_problem(runner=subprocess.run):
-    """Return None when curl 8.4.0 or newer is usable, else a reason to refuse before any I/O."""
+def curl_problem(runner=None):
+    """Return None when curl 8.4.0 or newer is usable, else a reason to refuse before any I/O.
+
+    The probe is one bounded `curl -q --version`. Each failure mode has its own message, so
+    a log shows whether the probe could not start, timed out, exited nonzero, or printed an
+    unrecognized version. runner is resolved at call time so tests can inject the probe.
+    """
     if shutil.which("curl") is None:
         return "curl 8.4.0 or newer must be on PATH"
+    runner = runner or subprocess.run
     try:
         result = runner(["curl", "-q", "--version"], capture_output=True, timeout=5,
                         check=False)
-    except (OSError, subprocess.TimeoutExpired):
-        return "curl version could not be read"
+    except subprocess.TimeoutExpired:
+        return "curl version probe timed out"
+    except OSError:
+        return "curl version probe could not start"
+    if result.returncode != 0:
+        return "curl version probe exited nonzero"
     first_line = result.stdout.decode("ascii", "replace").splitlines()[:1]
     if not first_line or not curl_version_ok(first_line[0]):
         return "curl 8.4.0 or newer is required"

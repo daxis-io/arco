@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import json
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
+from functools import partial
 from hashlib import sha256
-from http.client import RemoteDisconnected
+from http.client import HTTPConnection, RemoteDisconnected
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -137,7 +138,12 @@ class WorkerTest(TestCase):
 
         def stage(path, data):
             stored[path] = data
-            return "owner-storage-version"
+            read_back = stored[path]
+            return {
+                "readBackSha256": sha256(read_back).hexdigest(),
+                "readBackByteSize": len(read_back),
+                "objectVersion": "owner-storage-version",
+            }
 
         with serve(respond) as port, TemporaryDirectory() as directory:
             token_file = Path(directory, "source-token")
@@ -230,6 +236,7 @@ class WorkerTest(TestCase):
         )
         self.assertEqual(evidence["pageCount"], 2)
         self.assertEqual(evidence["sourceDeltaVersion"], 3)
+        self.assertEqual(evidence["configuredTransformSha256"], "b" * 64)
         self.assertEqual(evidence["publication"], descriptor)
         self.assertNotIn(SOURCE_TOKEN, json.dumps(evidence))
         self.assertNotIn(ATTEMPT_TOKEN, json.dumps(evidence))
@@ -277,9 +284,44 @@ class WorkerTest(TestCase):
                     dispatch(port),
                     api_port=port,
                     source_token_file=token_file,
-                    stage_output=lambda _path, _data: "",
+                    stage_output=lambda _path, _data: json.loads("{}"),
                 )
         self.assertEqual(calls, [f"{CALLBACK}/started", f"{ACTIVITY_EVENTS}?pinId={PIN}&limit=8"])
+
+    def test_staged_byte_drift_and_wrong_length_never_send_completion(self):
+        calls = []
+
+        def respond(_method, path, _headers, _body):
+            calls.append(path)
+            if path == f"{CALLBACK}/started":
+                return 200, {"acknowledged": True}
+            return 200, {"publishedVersion": 0, "nextBeforeVersion": None, "events": []}
+
+        def stage(_path, data, *, drift):
+            read_back = bytes([data[0] ^ 1]) + data[1:] if drift == "bytes" else data
+            return {
+                "readBackSha256": sha256(read_back).hexdigest(),
+                "readBackByteSize": len(read_back) + (drift == "length"),
+                "objectVersion": "owner-storage-version",
+            }
+
+        with serve(respond) as port, TemporaryDirectory() as directory:
+            token_file = Path(directory, "source-token")
+            token_file.write_text(SOURCE_TOKEN)
+            for drift in ("bytes", "length"):
+                with self.subTest(drift=drift):
+                    calls.clear()
+                    with self.assertRaisesRegex(RuntimeError, "read-back does not match"):
+                        run_dispatch(
+                            dispatch(port),
+                            api_port=port,
+                            source_token_file=token_file,
+                            stage_output=partial(stage, drift=drift),
+                        )
+                    self.assertEqual(
+                        calls,
+                        [f"{CALLBACK}/started", f"{ACTIVITY_EVENTS}?pinId={PIN}&limit=8"],
+                    )
 
 
 class ProxyTest(TestCase):
@@ -360,7 +402,13 @@ class ProxyTest(TestCase):
             UsageProxy(port, drop_once=False) as proxy,
         ):
             proxy_port = urlsplit(proxy.url).port
-            status, _, body = exchange(proxy_port, "POST", USAGE, body=b"{}")
-            self.assertEqual((status, json.loads(body)), (200, {"committed": True}))
+            with closing(HTTPConnection("127.0.0.1", proxy_port, timeout=30)) as connection:
+                connection.request("POST", USAGE, body=b"{}")
+                with connection.getresponse() as response:
+                    body = response.read()
+                    self.assertEqual(
+                        (response.status, json.loads(body)), (200, {"committed": True})
+                    )
+                    self.assertEqual(response.headers.get_all("Content-Length"), [str(len(body))])
             self.assertFalse(proxy.dropped.is_set())
             self.assertIs(proxy.evidence()[0]["dropped"], False)

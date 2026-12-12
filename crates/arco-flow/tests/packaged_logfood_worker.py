@@ -8,7 +8,7 @@ from collections import defaultdict
 from hashlib import sha256
 from http import HTTPStatus
 from http.client import HTTPException
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, TypedDict
 from urllib.parse import quote, urlencode
 
 import pyarrow as pa
@@ -42,6 +42,14 @@ USAGE_SCHEMA = pa.schema(
         *(pa.field(name, pa.int64(), nullable=False) for name in COUNTERS.values()),
     ]
 )
+
+
+class StagedOutput(TypedDict):
+    """Storage adapter version and digest and length from the staged object read-back."""
+
+    readBackSha256: str
+    readBackByteSize: int
+    objectVersion: str
 
 
 def _json_request(
@@ -148,15 +156,16 @@ def run_dispatch(
     *,
     api_port: int,
     source_token_file: Path,
-    stage_output: Callable[[str, bytes], str],
+    stage_output: Callable[[str, bytes], StagedOutput],
     page_limit: int = 8,
 ) -> dict[str, object]:
     """Run one actual dispatch and return credential-free evidence.
 
     The launcher supplies the loopback API port and an Activity SELECT token file.
     The fixture writer stages the supplied Parquet under the given Workspace-relative
-    path and returns the storage adapter's opaque object version. Flow verifies the
-    descriptor through its normal completion callback.
+    path and returns its read-back SHA-256, byte length, and opaque adapter version.
+    The worker checks the read-back before submitting the descriptor for Flow verification.
+    The accepted transform digest is configuration metadata for the fixture.
     """
     if envelope["callbackBaseUrl"] != f"http://127.0.0.1:{api_port}":
         msg = "Logfood dispatch callback must match the configured loopback API"
@@ -166,7 +175,7 @@ def run_dispatch(
         msg = "Logfood dispatch does not identify the Usage task and a safe run ID"
         raise ValueError(msg)
     accepted = envelope["payload"]["asset"]["execution"]["payload"]
-    pin, hour, transform = (
+    pin, hour, configured_transform = (
         accepted["streamPinId"],
         accepted["hourStartMs"],
         accepted["transformSha256"],
@@ -176,7 +185,7 @@ def run_dispatch(
         or type(hour) is not int
         or not 0 <= hour <= MAX_HOUR_START_MS
         or hour % HOUR_MS
-        or not re.fullmatch(r"[0-9a-f]{64}", transform)
+        or not re.fullmatch(r"[0-9a-f]{64}", configured_transform)
         or not 1 <= page_limit <= MAX_PAGE_LIMIT
     ):
         msg = "Logfood dispatch pin, hour, transform, or page limit is invalid"
@@ -217,10 +226,23 @@ def run_dispatch(
     pq.write_table(pa.Table.from_pylist(rows, schema=USAGE_SCHEMA), sink)
     parquet: bytes = sink.getvalue().to_pybytes()
     checksum = sha256(parquet).hexdigest()
+    byte_size = len(parquet)
     object_path = f"outputs/usage/{run_id}.parquet"
-    object_version = stage_output(object_path, parquet)
-    if not isinstance(object_version, str) or not object_version:
+    staged: object = stage_output(object_path, parquet)
+    if not isinstance(staged, dict):
+        msg = "Logfood fixture writer returned no read-back metadata"
+        raise RuntimeError(msg)
+    object_version = staged.get("objectVersion")
+    if not isinstance(object_version, str) or not object_version.strip():
         msg = "Logfood fixture writer returned no storage object version"
+        raise RuntimeError(msg)
+    read_back_size = staged.get("readBackByteSize")
+    if (
+        staged.get("readBackSha256") != checksum
+        or type(read_back_size) is not int
+        or read_back_size != byte_size
+    ):
+        msg = "Logfood fixture writer read-back does not match the materialized Parquet"
         raise RuntimeError(msg)
     publication = {
         "version": 1,
@@ -228,7 +250,7 @@ def run_dispatch(
         "objectPath": object_path,
         "objectVersion": object_version,
         "checksumSha256": checksum,
-        "byteSize": len(parquet),
+        "byteSize": byte_size,
         "format": "parquet",
         "schemaRef": f"sha256:{checksum}#parquet-schema",
     }
@@ -241,7 +263,7 @@ def run_dispatch(
         {
             **identity,
             "outcome": "SUCCEEDED",
-            "output": {"rowCount": len(rows), "byteSize": len(parquet), "publication": publication},
+            "output": {"rowCount": len(rows), "byteSize": byte_size, "publication": publication},
         },
     )
     if reply.get("acknowledged") is not True or reply.get("finalState") != "SUCCEEDED":
@@ -254,7 +276,7 @@ def run_dispatch(
         **identity,
         "streamPinId": pin,
         "hourStartMs": hour,
-        "transformSha256": transform,
+        "configuredTransformSha256": configured_transform,
         "sourceDeltaVersion": version,
         "pageCount": pages,
         "rowCount": len(rows),

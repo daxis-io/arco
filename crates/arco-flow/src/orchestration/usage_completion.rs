@@ -580,9 +580,10 @@ mod tests {
     // 500_000 whole UTC hours.
     const HOUR: i64 = 1_800_000_000_000;
     const DIGEST: &str = "0000000000000000000000000000000000000000000000000000000000000000";
-    const USAGE_TABLE: &str = "00000000-0000-7000-8000-000000000001";
-    const SOURCE_TABLE: &str = "00000000-0000-7000-8000-000000000002";
-    const OTHER_TABLE: &str = "00000000-0000-7000-8000-000000000003";
+    // Hex letters are required so the uppercase rejection case is a real change of value.
+    const USAGE_TABLE: &str = "0000000a-0000-7000-8000-00000000000b";
+    const SOURCE_TABLE: &str = "0000000c-0000-7000-8000-00000000000d";
+    const OTHER_TABLE: &str = "0000000e-0000-7000-8000-00000000000f";
 
     fn config() -> UsageCompletionConfig {
         UsageCompletionConfig {

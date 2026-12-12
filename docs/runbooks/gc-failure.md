@@ -17,6 +17,24 @@ This runbook covers troubleshooting and recovery for garbage collection (GC) fai
 | `arco_gc_objects_deleted_total` | Objects deleted | - |
 | `arco_gc_bytes_reclaimed_total` | Bytes reclaimed | - |
 
+### Iceberg idempotency marker collector
+
+The Iceberg marker collector retains unresolved `InProgress` claims. An old
+claim whose pointer is missing or names different metadata may still be needed
+for replay, including when newer commits cover the attempted commit. Normal
+commit retries can reconcile or take over the claim. On an idle table, an
+unresolved marker can remain indefinitely.
+
+When the effective pointer names the claim's exact metadata location, the
+collector can finalize that same claim as committed using a version-checked
+write. This requires a backend that returns the marker bytes and their version
+together and a marker that fits the collector's 64 KiB recheck. The counter
+`iceberg_gc_markers_retained_in_progress_total` counts expired candidates without
+confirmed GC finalization, including those whose checks failed. It counts
+observations across runs. Committed and failed markers still use their terminal
+retention window. Terminal deletion is unconditional, so a concurrent rewrite
+or recreation at the same key can be deleted after GC reads the expired marker.
+
 ## Symptoms
 
 ### 1. Storage costs increasing unexpectedly

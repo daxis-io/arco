@@ -21,6 +21,7 @@ use arco_core::error::{Error as CoreError, Result as CoreResult};
 use arco_core::storage::{ObjectMeta, StorageBackend, WritePrecondition, WriteResult};
 use arco_iceberg::commit::{CommitError, CommitService};
 use arco_iceberg::events::CommittedReceipt;
+use arco_iceberg::gc::{IdempotencyGarbageCollector, IdempotencyGcConfig};
 use arco_iceberg::idempotency::{
     ClaimResult, FinalizeResult, IdempotencyMarker, IdempotencyStatus, IdempotencyStore,
     IdempotencyStoreImpl, canonical_request_hash,
@@ -1027,7 +1028,7 @@ async fn test_stale_marker_takeover_uses_fresh_metadata_location_when_orphan_exi
         fixture.metadata_location.clone(),
         stale_metadata_location.clone(),
     );
-    stale_marker.started_at = chrono::Utc::now() - chrono::Duration::minutes(20);
+    stale_marker.started_at = chrono::Utc::now() - chrono::Duration::hours(48);
     let marker_path =
         IdempotencyMarker::storage_path(&fixture.table_uuid, &stale_marker.idempotency_key_hash);
     fixture
@@ -1053,6 +1054,19 @@ async fn test_stale_marker_takeover_uses_fresh_metadata_location_when_orphan_exi
         )
         .await
         .expect("put orphan metadata");
+
+    let gc = IdempotencyGarbageCollector::new(
+        Arc::clone(&fixture.storage),
+        Arc::new(PointerStoreImpl::new(Arc::clone(&fixture.storage))),
+    );
+    assert_eq!(
+        gc.clean_table(&fixture.table_uuid).await.unwrap().deleted,
+        0
+    );
+    let retained: IdempotencyMarker =
+        serde_json::from_slice(&fixture.storage.get(&marker_path).await.unwrap()).unwrap();
+    assert_eq!(retained.status, IdempotencyStatus::InProgress);
+    assert_eq!(retained.event_id, stale_marker.event_id);
 
     let response = service
         .commit_table(
@@ -1088,6 +1102,7 @@ async fn test_stale_marker_takeover_uses_fresh_metadata_location_when_orphan_exi
         .expect("load marker")
         .expect("marker exists");
     assert_eq!(marker.status, IdempotencyStatus::Committed);
+    assert_ne!(marker.event_id, stale_marker.event_id);
     assert_eq!(
         marker.response_metadata_location.as_deref(),
         Some(response.metadata_location.as_str())
@@ -3689,8 +3704,25 @@ async fn test_retry_records_original_commit_covered_by_a_later_commit() {
     let fixture = TakeoverRaceFixture::new(RaceMode::OriginalCoveredBeforeRetry).await;
     let request = commit_request(TAKEOVER_RACE_SNAPSHOT_ID);
     let (original, unrelated) = fixture.cover_original_commit(&request).await;
-    let claimed = fixture.marker().await;
+    let (claimed, claim_version) = fixture.marker_with_version().await;
     assert_eq!(claimed.status, IdempotencyStatus::InProgress);
+    let gc = IdempotencyGarbageCollector::with_config(
+        Arc::clone(&fixture.storage),
+        Arc::new(PointerStoreImpl::new(Arc::clone(&fixture.storage))),
+        IdempotencyGcConfig {
+            grace_period: chrono::Duration::zero(),
+            ..IdempotencyGcConfig::default()
+        },
+    );
+    assert!(gc.is_eligible_for_gc(&claimed, chrono::Utc::now()));
+    assert_eq!(
+        gc.clean_table(&fixture.table_uuid).await.unwrap().deleted,
+        0
+    );
+    let (retained, version_after_gc) = fixture.marker_with_version().await;
+    assert_eq!(version_after_gc, claim_version);
+    assert_eq!(retained.status, IdempotencyStatus::InProgress);
+    assert_eq!(retained.event_id, claimed.event_id);
     let reads_before = fixture.metadata_reads(&unrelated.metadata_location);
 
     let response = join(

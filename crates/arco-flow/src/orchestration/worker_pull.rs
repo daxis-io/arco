@@ -9,12 +9,15 @@ mod advance;
 mod callbacks;
 mod http;
 mod native_delta;
+mod snapshot_read;
 #[cfg(test)]
 mod tests;
 
 pub use native_delta::{
     DeltaLogIdentity, NativeDeltaClaim, NativeDeltaIntent, NativeDeltaReceipt, NativeDeltaStage,
 };
+
+pub use snapshot_read::{ManagedSnapshotRead, SnapshotReadRequest};
 
 use std::{
     collections::{BTreeMap, BTreeSet},

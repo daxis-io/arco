@@ -15,7 +15,9 @@ use sha2::{Digest as _, Sha256};
 use ulid::Ulid;
 
 use crate::error::{CatalogError, Result};
-use crate::retention_coordination::{RetentionMutationEpoch, RetentionMutationKind};
+use crate::retention_coordination::{
+    RetentionMutationEpoch, RetentionMutationKind, settled_epoch_version,
+};
 use crate::workspace_io_budget::{SELECTOR_BYTES, WorkspaceIoBudget};
 use crate::workspace_snapshot::{
     RetentionPinLatest, RetentionPinRevision, RetentionStatus, RetentionTarget,
@@ -396,10 +398,64 @@ pub async fn reader_hold_deadline(
     reference: &ManagedDeltaSnapshotRef,
     now: DateTime<Utc>,
 ) -> Result<Option<DateTime<Utc>>> {
+    let mut budget = WorkspaceIoBudget::new();
+    check_reader_hold(
+        storage,
+        plan_id,
+        reader_lease_ref,
+        reference,
+        now,
+        true,
+        &mut budget,
+    )
+    .await
+}
+
+/// Observes the live hold and settled retention epoch for an exact reader.
+///
+/// The reader independently verifies every byte against the accepted snapshot digest.
+/// The reader must see the same epoch on both sides of the buffered read.
+///
+/// # Errors
+/// Rejects unstable, missing or unsettled retention authority and invalid hold evidence.
+pub async fn reader_hold_for_disclosure(
+    storage: &ScopedStorage,
+    plan_id: &str,
+    reader_lease_ref: &str,
+    reference: &ManagedDeltaSnapshotRef,
+) -> Result<Option<(DateTime<Utc>, String)>> {
+    let mut budget = WorkspaceIoBudget::new();
+    let epoch = settled_epoch_version(storage, &mut budget).await?;
+    let until = check_reader_hold(
+        storage,
+        plan_id,
+        reader_lease_ref,
+        reference,
+        Utc::now(),
+        false,
+        &mut budget,
+    )
+    .await?;
+    if settled_epoch_version(storage, &mut budget).await? != epoch {
+        return Err(invalid());
+    }
+    Ok(until
+        .filter(|until| *until > Utc::now())
+        .map(|until| (until, epoch)))
+}
+
+async fn check_reader_hold(
+    storage: &ScopedStorage,
+    plan_id: &str,
+    reader_lease_ref: &str,
+    reference: &ManagedDeltaSnapshotRef,
+    now: DateTime<Utc>,
+    verify_source: bool,
+    budget: &mut WorkspaceIoBudget,
+) -> Result<Option<DateTime<Utc>>> {
     if !supports_local_reader_holds(storage) || !reference.matches_scope(storage) {
         return Err(invalid());
     }
-    let mut budget = WorkspaceIoBudget::new();
     let path = retention_pin_latest_path(reader_lease_ref)?;
     let Some(selector) = budget.head(storage, &path).await? else {
         return Ok(None);
@@ -414,13 +470,13 @@ pub async fn reader_hold_deadline(
         return Ok(None);
     }
     let (descriptor, bound, _, _) =
-        read_descriptor(storage, &reference.descriptor_sha256, &mut budget).await?;
+        read_descriptor(storage, &reference.descriptor_sha256, budget).await?;
     if &bound != reference {
         return Err(invalid());
     }
-    descriptor
-        .verify_source(storage, reference, &mut budget)
-        .await?;
+    if verify_source {
+        descriptor.verify_source(storage, reference, budget).await?;
+    }
     if budget
         .head(storage, &path)
         .await?

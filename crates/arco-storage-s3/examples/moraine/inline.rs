@@ -33,7 +33,7 @@ const CAP: usize = 64 * 1024;
 const HEAD: &str = "control/v1/domains/catalog/head/current.json";
 type Objects = BTreeMap<String, Bytes>;
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Head {
     format_version: u32,

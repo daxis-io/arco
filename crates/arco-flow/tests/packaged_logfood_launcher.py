@@ -91,6 +91,7 @@ OVERLAY_FILES = {
     "crates/arco-api/tests/support/packaged_logfood.rs": "7395c7d685773c298641b3dbf752e3000bc364f53a269345e8f5c2735b8d49f0",
     "crates/arco-api/tests/unity_catalog_table_read_production.rs": "1ec25853c9d12a12e20cf3cda66802d7fcdb8d6853c49a6996ea6153ea783507",
 }
+BUILD_RECEIPT_SHA256 = "c03aa366854203646bbe9ff270ee4a969404933b9df96cb27bb5d08035898c53"  # pinned scoped build receipt (see BUILD-RECEIPT.json)
 PRODUCT_BINARIES = {
     "arco-api": "82099a52f9faf8febab210127ee20517a209d33d5224e71a0cf312ec4a780854",
     "arco_flow_automation_reconciler": "22743fd21213f17ab8fe753c28c16b2f87c049f42283a05464d20765ab2acb75",
@@ -278,6 +279,15 @@ def http(
     return status, (json.loads(body) if body else None)
 
 
+def http_raw(method: str, url: str, token: str) -> bytes:
+    """A direct owner read that returns the exact response bytes. Used only outside the hold."""
+    loopback_url(url)
+    req = Request(url, headers={"Authorization": "Bearer " + token}, method=method)
+    with OPENER.open(req, timeout=NETWORK_TIMEOUT) as r:
+        require(r.status == 200, f"direct owner read returned {r.status}")
+        return r.read()
+
+
 def status_only(url: str) -> int:
     """Return the status a loopback GET receives without following redirects."""
     loopback_url(url)
@@ -373,7 +383,8 @@ def check_listeners(expected: dict[int, int], watch: tuple[int, ...] = STACK_POR
 
 class Procs:
     def __init__(self, out_dir: Path) -> None:
-        self.raw_dir = out_dir / "raw"
+        # Raw subprocess logs are private from the first byte: a protected sibling, never the output dir.
+        self.raw_dir = out_dir.parent / f"{out_dir.name}-raw-private"
         self.raw_dir.mkdir(mode=0o700)
         self.items: dict[str, subprocess.Popen[bytes]] = {}
         self.started: list[str] = []
@@ -674,6 +685,7 @@ import hashlib, json, os, sys
 from deltalake import DeltaTable
 from datafusion import SessionContext
 
+sys.path.insert(0, sys.argv[4])  # explicit wheel directory; the child runs isolated (-I)
 root, table_id, selection = sys.argv[1], sys.argv[2], json.loads(sys.argv[3])
 opts = {
     "AWS_ENDPOINT_URL": os.environ["AWS_ENDPOINT_URL"],
@@ -686,7 +698,11 @@ opts = {
 location = f"{root}/tenant=tenant1/workspace=workspace1/tables/{table_id}"
 latest = DeltaTable(location, storage_options=opts).version()
 versions = list(range(latest + 1)) if selection == "all" else selection
-result = {"latest": latest, "versions": {}}
+import deltalake, datafusion
+result = {"latest": latest, "versions": {}, "modules": {
+    "deltalake": os.path.relpath(deltalake.__file__, sys.argv[4]),
+    "datafusion": os.path.relpath(datafusion.__file__, sys.argv[4]),
+}}
 for v in versions:
     dt = DeltaTable(location, version=v, storage_options=opts)
     ctx = SessionContext()
@@ -705,11 +721,13 @@ def delta_read(config: Config, scratch: Path, table_id: str, selection: Any) -> 
     script = scratch / "delta_read.py"  # transient scratch only; never retained
     script.write_text(_DELTA_READ_SCRIPT)
     out = subprocess.check_output(
-        [sys.executable, str(script), config.root, table_id, json.dumps(selection)],
-        env=aws_env(config, scratch) | {"PYTHONPATH": str(config.pylib)}, text=True, timeout=300,
-        cwd=str(scratch),
+        [sys.executable, "-I", str(script), config.root, table_id, json.dumps(selection), str(config.pylib)],
+        env=aws_env(config, scratch), text=True, timeout=300, cwd=str(scratch),
     )
-    return json.loads(out)
+    result = json.loads(out)
+    for name, module_path in result["modules"].items():
+        require(not module_path.startswith(".."), f"{name} was loaded from outside the wheel directory")
+    return result
 
 
 def reconciler_env(base: dict[str, str], scratch: Path, owner_url: str, seed: dict[str, Any]) -> dict[str, str]:
@@ -740,9 +758,45 @@ def rs256_public_key_pem(config: Config) -> str:
 # --- trust anchors and source manifest ----------------------------------------------------------
 
 
+def verify_wheel_records(pylib: Path) -> dict[str, int]:
+    """Check every installed file against the RECORD of its wheel, so loaded code is the wheel's code."""
+    counts: dict[str, int] = {}
+    for name in WHEELS:
+        dist = pylib / ("-".join(name.split("-")[:2]) + ".dist-info")
+        require(dist.is_dir(), f"installed dist-info missing for {name.split('-')[0]}")
+        checked = 0
+        for line in (dist / "RECORD").read_text().splitlines():
+            rel, hash_field, _size = (line.split(",") + ["", "", ""])[:3]
+            if not hash_field or rel.endswith("RECORD"):
+                continue
+            algo, _, expected = hash_field.partition("=")
+            require(algo == "sha256", "RECORD uses an unexpected hash algorithm")
+            target = pylib / rel
+            require(target.is_file(), f"RECORD names a missing file in {name.split('-')[0]}")
+            actual = base64.urlsafe_b64encode(hashlib.sha256(target.read_bytes()).digest()).rstrip(b"=").decode()
+            require(actual == expected, f"installed file differs from its wheel RECORD in {name.split('-')[0]}")
+            checked += 1
+        counts[name.split("-")[0]] = checked
+    return counts
+
+
+def verify_build_receipt(config: Config) -> dict[str, Any]:
+    """Bind the product binaries to the reviewed, pinned build receipt for the claimed source."""
+    receipt_path = config.bin_dir.parent / "BUILD-RECEIPT.json"
+    verify_digest("build receipt", receipt_path, BUILD_RECEIPT_SHA256)
+    receipt = json.loads(receipt_path.read_text())
+    require(receipt.get("sourceCommit") == PRISTINE_HEAD and receipt.get("sourceTree") == PRISTINE_TREE,
+            "build receipt names a different source")
+    for name, expected in PRODUCT_BINARIES.items():
+        require(receipt["productBinaries"].get(name) == expected, f"build receipt disagrees for {name}")
+    return receipt
+
+
 def verify_trust_anchors(config: Config) -> dict[str, Any]:
     """Verify every executed or imported artifact against its pinned digest. Fails closed."""
     verified: dict[str, Any] = {"helperModules": {}, "productBinaries": {}, "wheels": {}, "overlay": {}}
+    verified["buildReceipt"] = verify_build_receipt(config)
+    verified["wheelRecordFiles"] = verify_wheel_records(config.pylib)
     for name, expected in HELPER_MODULES.items():
         verified["helperModules"][name] = verify_digest(f"helper module {name}", config.module_dir / name, expected)
     for name, expected in PRODUCT_BINARIES.items():
@@ -767,6 +821,9 @@ def source_manifest(verified: dict[str, Any]) -> dict[str, Any]:
         "testBinarySha256": verified["testBinary"],
         "minioSha256": verified["minio"],
         "wheels": verified["wheels"],
+        "wheelRecordFiles": verified["wheelRecordFiles"],
+        "buildReceiptSha256": BUILD_RECEIPT_SHA256,
+        "buildReceipt": verified["buildReceipt"],
     }
 
 
@@ -777,13 +834,16 @@ def run_controls(config: Config, scratch: Path) -> dict[str, Any]:
     """Each control must be refused. A control that passes means the check itself has failed."""
     outcomes: dict[str, Any] = {}
 
-    def expect_refused(name: str, fn: Any) -> None:
+    def expect_refused(name: str, fn: Any, reason_prefix: str) -> None:
+        """Each control must be refused with its exact reason. Any other outcome aborts the run."""
         try:
             fn()
         except ProofRefusal as error:
-            outcomes[name] = {"refused": True, "reason": str(error)}
+            require(str(error).startswith(reason_prefix),
+                    f"control {name} refused for the wrong reason: {error}")
+            outcomes[name] = {"refused": True, "reason": reason_prefix}
             return
-        outcomes[name] = {"refused": False}
+        raise ProofRefusal(f"control {name} was not refused")
 
     corrupt = scratch / "corrupt-helper"
     corrupt.mkdir(mode=0o700)
@@ -791,23 +851,35 @@ def run_controls(config: Config, scratch: Path) -> dict[str, Any]:
     with (corrupt / "packaged_logfood_worker.py").open("ab") as handle:
         handle.write(b"\n# tampered\n")
     expect_refused("helperDigestMismatch", lambda: verify_digest(
-        "helper module", corrupt / "packaged_logfood_worker.py", HELPER_MODULES["packaged_logfood_worker.py"]))
+        "helper module", corrupt / "packaged_logfood_worker.py", HELPER_MODULES["packaged_logfood_worker.py"]),
+        "helper module digest mismatch")
 
+    # Every control carries a valid object path and valid fields; only the named field is wrong.
     parquet = b"PAR1-control-bytes-PAR1"
-    good = {"readBackSha256": sha256_bytes(parquet), "readBackByteSize": len(parquet), "objectVersion": "v1"}
     path = "outputs/usage/control.parquet"
-    expect_refused("legacyVersionStringContract", lambda: validate_staged({"objectVersion": "v1"}, path, parquet))
-    expect_refused("wrongByteCount", lambda: validate_staged({**good, "readBackByteSize": len(parquet) + 1}, path, parquet))
+    good = {"objectPath": path, "readBackSha256": sha256_bytes(parquet),
+            "readBackByteSize": len(parquet), "objectVersion": "v1"}
+    expect_refused("legacyVersionStringContract", lambda: validate_staged(
+        {"objectPath": path, "objectVersion": "v1"}, path, parquet),
+        "staged output evidence is missing readBackSha256")
+    expect_refused("wrongByteCount", lambda: validate_staged(
+        {**good, "readBackByteSize": len(parquet) + 1}, path, parquet),
+        "read-back byte size differs from the staged Parquet")
     expect_refused("sameLengthDifferentBytes", lambda: validate_staged(
-        {**good, "readBackSha256": sha256_bytes(b"X" * len(parquet))}, path, parquet))
-    expect_refused("blankObjectVersion", lambda: validate_staged({**good, "objectVersion": "  "}, path, parquet))
+        {**good, "readBackSha256": sha256_bytes(b"X" * len(parquet))}, path, parquet),
+        "read-back SHA-256 differs from the staged Parquet")
+    expect_refused("blankObjectVersion", lambda: validate_staged(
+        {**good, "objectVersion": "  "}, path, parquet), "staged object version is blank")
     expect_refused("wrongObjectPath", lambda: validate_staged(
-        {**good, "objectPath": "outputs/usage/other.parquet"}, path, parquet))
-    accepted = validate_staged({**good, "objectPath": path}, path, parquet)
+        {**good, "objectPath": "outputs/usage/other.parquet"}, path, parquet),
+        "scoped writer reported a different object path")
+    accepted = validate_staged(good, path, parquet)
     outcomes["structuredContractAccepted"] = {"accepted": accepted["objectVersion"] == "v1"}
+    require(outcomes["structuredContractAccepted"]["accepted"], "valid structured evidence was not accepted")
 
     expect_refused("binaryDigestMismatch", lambda: verify_digest(
-        "product binary control", config.bin_dir / "arco-api", "0" * 64))
+        "product binary control", config.bin_dir / "arco-api", "0" * 64),
+        "product binary control digest mismatch")
 
     class Redirect(BaseHTTPRequestHandler):
         def log_message(self, *_args: object) -> None:
@@ -825,7 +897,8 @@ def run_controls(config: Config, scratch: Path) -> dict[str, Any]:
     finally:
         redirect_server.shutdown()
         redirect_server.server_close()
-    outcomes["redirectNotFollowed"] = {"status": status, "refused": status == 302}
+    require(status == 302, "a loopback redirect was followed")
+    outcomes["redirectNotFollowed"] = {"status": status, "refused": True}
 
     wide = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     wide.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -834,7 +907,7 @@ def run_controls(config: Config, scratch: Path) -> dict[str, Any]:
     wide_port = wide.getsockname()[1]
     try:
         expect_refused("nonLoopbackListener", lambda: check_listeners(
-            {wide_port: os.getpid()}, watch=(wide_port,)))
+            {wide_port: os.getpid()}, watch=(wide_port,)), "listener on port")
     finally:
         wide.close()
     return outcomes
@@ -910,16 +983,26 @@ def audit_actors(api_log: Path) -> dict[str, set[str]]:
     return groups
 
 
-def count_marker(api_log: Path, marker: str) -> int:
-    return sum(1 for line in api_log.read_text(errors="replace").splitlines() if marker in line)
+def task_callbacks(api_log: Path, task_id: str) -> dict[str, int]:
+    """Count owner-authorized started and completed callbacks for one task, from structured audit."""
+    resources = []
+    for line in api_log.read_text(errors="replace").splitlines():
+        if "security_decision" not in line or '"action":"AUTH_ALLOW"' not in line:
+            continue
+        match = re.search(r'"resource":"([^"]*)"', line)
+        if match:
+            resources.append(match.group(1))
+    return {leaf: sum(1 for r in resources if r == f"/tasks/{task_id}/{leaf}") for leaf in ("started", "completed")}
 
 
 def load_helpers(config: Config) -> tuple[Any, Any]:
-    sys.path.insert(0, str(config.pylib))
     sys.path.insert(0, str(config.module_dir))
     import packaged_logfood_proxy  # type: ignore[import-not-found]
     import packaged_logfood_worker  # type: ignore[import-not-found]
 
+    for module in (packaged_logfood_proxy, packaged_logfood_worker):
+        require(Path(module.__file__).resolve().parent == config.module_dir.resolve(),
+                "a helper module was loaded from outside the pinned directory")
     return packaged_logfood_worker, packaged_logfood_proxy
 
 
@@ -963,6 +1046,8 @@ def run_scenario(config: Config, scratch: Path) -> dict[str, Any]:
             "--address", f"{LOOPBACK}:{S3_PORT}", "--console-address", f"{LOOPBACK}:{MINIO_CONSOLE_PORT}",
         ], minio_env)
         ready(config.s3_endpoint + "/minio/health/ready")
+        evidence["cases"]["minioListenersBeforeBucketMutation"] = check_listeners(
+            {S3_PORT: minio.pid, MINIO_CONSOLE_PORT: minio.pid}, watch=(S3_PORT, MINIO_CONSOLE_PORT))
         env_aws = aws_env(config, scratch)
         for args in (["create-bucket", "--bucket", config.bucket],
                      ["put-bucket-versioning", "--bucket", config.bucket,
@@ -1048,6 +1133,10 @@ def run_scenario(config: Config, scratch: Path) -> dict[str, Any]:
             rec_env = reconciler_env(base, scratch, proxy.url, seed)
             procs.start("reconciler-1", [str(config.bin_dir / "arco_flow_automation_reconciler")], rec_env)
             ready(reconciler_url + "/health")
+            proxy_port = urlparse(proxy.url).port
+            evidence["cases"]["reconcilerAndProxyListeners"] = check_listeners(
+                {RECONCILER_PORT: procs.items["reconciler-1"].pid, proxy_port: os.getpid()},
+                watch=(RECONCILER_PORT, proxy_port))
             status1, body1 = http("POST", reconciler_url + "/run", None, {}, expected=(200, 500, 502, 503))
             require(proxy.dropped.wait(timeout=120), "owner Usage response was not dropped")
             tick1_entries = proxy.evidence()
@@ -1058,9 +1147,37 @@ def run_scenario(config: Config, scratch: Path) -> dict[str, Any]:
                     "exactly one committed owner POST must be dropped in the first tick")
             require(not s3_head(config, scratch, key1), "checkpoint must be absent before receipt recovery")
             procs.stop("reconciler-1")
+            require(hasattr(proxy, "arm_receipt_hold") and hasattr(proxy, "release_receipt")
+                    and hasattr(proxy, "receipt_held"),
+                    "pinned helper lacks the one-shot receipt hold; recovery cannot be claimed")
             procs.start("reconciler-2", [str(config.bin_dir / "arco_flow_automation_reconciler")], rec_env)
             ready(reconciler_url + "/health")
-            _, recovered = http("POST", reconciler_url + "/run", None, {})
+            check_listeners({RECONCILER_PORT: procs.items["reconciler-2"].pid}, watch=(RECONCILER_PORT,))
+            # Hold the next successful receipt GET after the owner answers and before any byte is
+            # forwarded. The tick must block with no checkpoint, then forward the exact held response.
+            proxy.arm_receipt_hold()
+            tick2: dict[str, Any] = {}
+
+            def recovery_tick() -> None:
+                try:
+                    tick2["body"] = http("POST", reconciler_url + "/run", None, {})[1]
+                except (ProofRefusal, OSError) as error:  # surfaced below; never treated as success
+                    tick2["error"] = str(error)
+
+            tick_thread = Thread(target=recovery_tick, daemon=True)
+            tick_thread.start()
+            require(proxy.receipt_held.wait(timeout=20), "the receipt GET was not held within 20 seconds")
+            held_entries = [e for e in proxy.evidence() if e.get("receiptHeld") is True]
+            require(len(held_entries) == 1 and held_entries[0]["method"] == "GET"
+                    and held_entries[0]["path"] == RECEIPT and held_entries[0]["status"] == 200,
+                    "the held entry is not one successful owner receipt GET")
+            held = held_entries[0]
+            require(not s3_head(config, scratch, key1), "checkpoint present while the receipt is held")
+            require(tick_thread.is_alive() and "body" not in tick2, "the tick completed before the receipt was released")
+            proxy.release_receipt()
+            tick_thread.join(timeout=60)
+            require(not tick_thread.is_alive() and "error" not in tick2, "recovery tick failed after release")
+            recovered = tick2["body"]
             require(recovered.get("usage_publications") == 1 and recovered.get("usage_rejections") == 0,
                     "recovery did not checkpoint exactly one candidate")
             proxy_all = proxy.evidence()
@@ -1077,7 +1194,11 @@ def run_scenario(config: Config, scratch: Path) -> dict[str, Any]:
 
         dispatch1_publication = dispatch1["publication"]
         receipt_query = f"hour_start_ms={hour}&source_delta_version={pin1['publishedVersion']}"
-        receipt = http("GET", f"{api_url}{RECEIPT}?{receipt_query}", usage_reader)[1]
+        direct_bytes = http_raw("GET", f"{api_url}{RECEIPT}?{receipt_query}", usage_reader)
+        require(sha256_bytes(direct_bytes) == held["responseSha256"]
+                and len(direct_bytes) == held["responseByteSize"],
+                "the held receipt bytes do not match the owner's receipt read after release")
+        receipt = json.loads(direct_bytes)
         checkpoint = s3_read_json(config, scratch, key1)
         require(all(checkpoint.get(k) == v for k, v in receipt.items()), "checkpoint does not match the owner receipt")
         require(receipt.get("run_id") == run1["runId"] and receipt.get("attempt_id") == dispatch1["attemptId"],
@@ -1152,7 +1273,6 @@ def run_scenario(config: Config, scratch: Path) -> dict[str, Any]:
         latest_before = before_adverse["latest"]
         require(latest_before == 2, f"usage Delta latest must be 2 before the adverse phase, got {latest_before}")
         v2_before = before_adverse["versions"]["2"]["rowDigestSha256"]
-        completions_before = count_marker(api_log, "Task completed callback")
         results_before = len(dispatch_results)
 
         # Adverse: a third run whose staged read-back length differs from the staged Parquet.
@@ -1173,6 +1293,7 @@ def run_scenario(config: Config, scratch: Path) -> dict[str, Any]:
         refusals = dispatch_server.stage.refusals  # type: ignore[attr-defined]
         require(refusals and "read-back byte size" in refusals[-1], "adverse refusal reason is not the mismatch")
         require(len(dispatch_results) == results_before, "refused dispatch produced a result")
+        task3 = queue.envelope_for(run3["runId"])["taskId"]  # the refused envelope stays pending
         staged_object_present = s3_head(
             config, scratch, f"tenant={TENANT}/workspace={WORKSPACE}/outputs/usage/{run3['runId']}.parquet")
         with proxy_mod.UsageProxy(API_PORT, drop_once=False) as proxy3:
@@ -1185,8 +1306,9 @@ def run_scenario(config: Config, scratch: Path) -> dict[str, Any]:
         require(adverse_tick.get("usage_publications") == 0, "reconciler checkpointed the refused run")
         require(not adverse_posts, "owner received a Usage publish for the refused run")
         require(not s3_head(config, scratch, checkpoint_key(run3["runId"])), "refused run has a checkpoint")
-        completions_after = count_marker(api_log, "Task completed callback")
-        require(completions_after == completions_before, "a completion callback was sent after the refusal")
+        adverse_callbacks = task_callbacks(api_log, task3)
+        require(adverse_callbacks == {"started": 1, "completed": 0},
+                "refused run must show one started callback and no completed callback")
         after_adverse = delta_read(config, scratch, usage_table, "all")
         require(after_adverse["latest"] == latest_before, "Usage Delta latest advanced after the refusal")
         require(after_adverse["versions"]["2"]["rowDigestSha256"] == v2_before,
@@ -1194,8 +1316,7 @@ def run_scenario(config: Config, scratch: Path) -> dict[str, Any]:
         evidence["cases"]["adverseStagedMismatch"] = {
             "refusal": refusals[-1],
             "resultsProduced": 0,
-            "completionCallbacksBefore": completions_before,
-            "completionCallbacksAfter": completions_after,
+            "callbacksForRefusedTask": adverse_callbacks,
             "ownerUsagePostsForRun": 0,
             "reconcilerUsagePublications": adverse_tick["usage_publications"],
             "checkpointPresent": False,
@@ -1232,8 +1353,13 @@ def run_scenario(config: Config, scratch: Path) -> dict[str, Any]:
             "latest": final["latest"],
             "v2DigestUnchangedAfterAdverse": True,
         }
+        for label, task in (("run1", dispatch1["taskId"]), ("run2", dispatch2["taskId"])):
+            require(task_callbacks(api_log, task) == {"started": 1, "completed": 1},
+                    f"{label} must show one started and one completed callback")
+            evidence["cases"][f"{label}Callbacks"] = task_callbacks(api_log, task)
         evidence["cases"]["proxyEvidence"] = [
-            {k: e[k] for k in ("method", "path", "status", "dropped", "requestBodySha256", "responseSha256")}
+            {k: e[k] for k in ("method", "path", "status", "dropped", "receiptHeld", "requestTargetSha256",
+                                "requestBodySha256", "responseSha256", "responseByteSize") if k in e}
             for e in proxy_all
         ]
         evidence["cases"]["dispatchEvidence"] = [
@@ -1283,8 +1409,6 @@ def main() -> int:
         result = run_scenario(config, scratch)
     finally:
         shutil.rmtree(scratch, ignore_errors=True)  # credentials and seed material never persist
-    # Raw process logs are private diagnostics. They move out of the retained directory.
-    shutil.move(str(config.out_dir / "raw"), str(config.out_dir.parent / f"{config.out_dir.name}-raw-private"))
     text = json.dumps(result, sort_keys=True, indent=2, default=str)
     write_private(config.out_dir / "evidence.json", text)
     digest = sha256_bytes(text.encode())
@@ -1297,5 +1421,11 @@ if __name__ == "__main__":
     try:
         raise SystemExit(main())
     except ProofRefusal as error:
-        print(json.dumps({"ok": False, "refused": str(error)}, sort_keys=True))
+        receipt = {"ok": False, "refused": str(error), "schema": "packaged-logfood-proof/v2"}
+        try:
+            write_private(Path(os.environ["LOGFOOD_OUT_DIR"]) / "refusal.json",
+                          json.dumps(receipt, sort_keys=True, indent=2))
+        except OSError:
+            pass
+        print(json.dumps(receipt, sort_keys=True))
         raise SystemExit(2)

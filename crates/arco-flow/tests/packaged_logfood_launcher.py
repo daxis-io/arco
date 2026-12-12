@@ -156,6 +156,7 @@ class Config:
     s3_ak: str = "logfood-local"
     s3_sk: str = "logfood-local-secret"
     bucket: str = "arco-logfood-local"
+    site: Path = Path(".")  # fresh extraction of the verified wheels; set per run
     extra: dict[str, str] = field(default_factory=dict)
 
     @property
@@ -733,7 +734,7 @@ def delta_read(config: Config, scratch: Path, table_id: str, selection: Any) -> 
     script = scratch / "delta_read.py"  # transient scratch only; never retained
     script.write_text(_DELTA_READ_SCRIPT)
     out = subprocess.check_output(
-        [sys.executable, "-I", str(script), config.root, table_id, json.dumps(selection), str(config.pylib)],
+        [sys.executable, "-I", str(script), config.root, table_id, json.dumps(selection), str(config.site)],
         env=aws_env(config, scratch), text=True, timeout=300, cwd=str(scratch),
     )
     result = json.loads(out)
@@ -770,10 +771,46 @@ def rs256_public_key_pem(config: Config) -> str:
 # --- trust anchors and source manifest ----------------------------------------------------------
 
 
-def verify_wheel_records(pylib: Path) -> dict[str, int]:
-    """Check every installed file against the RECORD of its wheel, so loaded code is the wheel's code."""
+def extract_wheel_members(wheels: list[tuple[str, bytes]], dest: Path) -> dict[str, str]:
+    """Extract already-verified wheel bytes into a fresh directory. Refuses unsafe or ambiguous members."""
+    import io
+    import zipfile
+
+    dest.mkdir(mode=0o700)
+    owners: dict[str, str] = {}
+    for name, data in wheels:
+        with zipfile.ZipFile(io.BytesIO(data)) as archive:
+            for info in archive.infolist():
+                member = info.filename
+                parts = member.split("/")
+                require(not member.startswith("/") and "\\" not in member
+                        and all(part not in ("", ".", "..") for part in parts[:-1] if part) and ".." not in parts,
+                        "wheel member path escapes the install root")
+                require(((info.external_attr >> 16) & 0o170000) != 0o120000, "wheel member is a symlink")
+                if info.is_dir():
+                    continue
+                require(member not in owners, "two wheels provide the same file")
+                owners[member] = name
+                target = dest / member
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_bytes(archive.read(info))  # zipfile checks the member CRC
+    return owners
+
+
+def extract_pinned_wheels(wheel_dir: Path, dest: Path) -> dict[str, str]:
+    """Verify each pinned wheel's bytes, then extract them fresh. The installed tree is never trusted."""
+    pairs = []
+    for name, expected in WHEELS.items():
+        data = (wheel_dir / name).read_bytes()
+        require(sha256_bytes(data) == expected, f"wheel {name.split('-')[0]} bytes differ from the pin")
+        pairs.append((name, data))
+    return extract_wheel_members(pairs, dest)
+
+
+def verify_wheel_records(pylib: Path, wheel_names: Any = None) -> dict[str, int]:
+    """Check every extracted file against the RECORD of its wheel, so loaded code is the wheel's code."""
     counts: dict[str, int] = {}
-    for name in WHEELS:
+    for name in (WHEELS if wheel_names is None else wheel_names):
         dist = pylib / ("-".join(name.split("-")[:2]) + ".dist-info")
         require(dist.is_dir(), f"installed dist-info missing for {name.split('-')[0]}")
         checked = 0
@@ -808,7 +845,6 @@ def verify_trust_anchors(config: Config) -> dict[str, Any]:
     """Verify every executed or imported artifact against its pinned digest. Fails closed."""
     verified: dict[str, Any] = {"helperModules": {}, "productBinaries": {}, "wheels": {}, "overlay": {}}
     verified["buildReceipt"] = verify_build_receipt(config)
-    verified["wheelRecordFiles"] = verify_wheel_records(config.pylib)
     for name, expected in HELPER_MODULES.items():
         verified["helperModules"][name] = verify_digest(f"helper module {name}", config.module_dir / name, expected)
     for name, expected in PRODUCT_BINARIES.items():
@@ -834,6 +870,7 @@ def source_manifest(verified: dict[str, Any]) -> dict[str, Any]:
         "minioSha256": verified["minio"],
         "wheels": verified["wheels"],
         "wheelRecordFiles": verified["wheelRecordFiles"],
+        "wheelMembers": verified["wheelMembers"],
         "buildReceiptSha256": BUILD_RECEIPT_SHA256,
         "buildReceipt": verified["buildReceipt"],
     }
@@ -856,6 +893,59 @@ def run_controls(config: Config, scratch: Path) -> dict[str, Any]:
             outcomes[name] = {"refused": True, "reason": reason_prefix}
             return
         raise ProofRefusal(f"control {name} was not refused")
+
+    import io
+    import zipfile
+
+    def synthetic_wheel(members: dict[str, bytes], symlink: str | None = None) -> bytes:
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w") as archive:
+            for member, data in members.items():
+                archive.writestr(member, data)
+            if symlink is not None:
+                info = zipfile.ZipInfo(symlink)
+                info.external_attr = (0o120777 << 16)
+                archive.writestr(info, "target")
+        return buf.getvalue()
+
+    ctl = scratch / "loader-controls"
+    ctl.mkdir(mode=0o700)
+    expect_refused("wheelTraversalMember", lambda: extract_wheel_members(
+        [("bad-1.0-py3-none-any.whl", synthetic_wheel({"../escape.py": b"x"}))], ctl / "traversal"),
+        "wheel member path escapes the install root")
+    expect_refused("wheelSymlinkMember", lambda: extract_wheel_members(
+        [("bad-1.0-py3-none-any.whl", synthetic_wheel({"ok.py": b"x"}, symlink="link.py"))], ctl / "symlink"),
+        "wheel member is a symlink")
+    expect_refused("wheelAmbiguousOverwrite", lambda: extract_wheel_members([
+        ("a-1.0-py3-none-any.whl", synthetic_wheel({"pkg/mod.py": b"one"})),
+        ("b-1.0-py3-none-any.whl", synthetic_wheel({"pkg/mod.py": b"two"}))], ctl / "overwrite"),
+        "two wheels provide the same file")
+
+    record_bytes = b"syn/mod.py\n"
+    record_hash = base64.urlsafe_b64encode(hashlib.sha256(b"print(1)\n").digest()).rstrip(b"=").decode()
+    record = f"syn/mod.py,sha256={record_hash},10\nsyn-1.0.dist-info/RECORD,,\n".encode()
+    synthetic = synthetic_wheel({"syn/mod.py": b"print(1)\n", "syn-1.0.dist-info/RECORD": record})
+    tree = ctl / "tamper-tree"
+    extract_wheel_members([("syn-1.0-py3-none-any.whl", synthetic)], tree)
+    verify_wheel_records(tree, ["syn-1.0-py3-none-any.whl"])  # the honest extraction satisfies its RECORD
+    (tree / "syn" / "mod.py").write_bytes(b"print(2)\n")
+    expect_refused("tamperedInstalledBytes", lambda: verify_wheel_records(tree, ["syn-1.0-py3-none-any.whl"]),
+                   "installed file differs from its wheel RECORD")
+    _ = record_bytes
+
+    # An alternative helper import on the search path cannot satisfy the pinned gate.
+    shadow = ctl / "shadow"
+    shadow.mkdir(mode=0o700)
+    (shadow / "packaged_logfood_worker.py").write_text("raise SystemExit('shadow helper imported')\n")
+    saved_path = list(sys.path)
+    sys.path.insert(0, str(shadow))
+    try:
+        loaded = load_pinned_module("packaged_logfood_worker", config.module_dir / "packaged_logfood_worker.py")
+        identity_ok = Path(loaded.__file__).resolve() == (config.module_dir / "packaged_logfood_worker.py").resolve()
+    finally:
+        sys.path[:] = saved_path
+    outcomes["shadowedHelperIgnored"] = {"refused": identity_ok, "reason": "explicit pinned file was loaded"}
+    require(identity_ok, "a shadowed helper was loaded instead of the pinned file")
 
     corrupt = scratch / "corrupt-helper"
     corrupt.mkdir(mode=0o700)
@@ -1007,17 +1097,26 @@ def task_callbacks(api_log: Path, task_id: str) -> dict[str, int]:
     return {leaf: sum(1 for r in resources if r == f"/tasks/{task_id}/{leaf}") for leaf in ("started", "completed")}
 
 
-def load_helpers(config: Config) -> tuple[Any, Any]:
-    # Isolated interpreter (-I): the wheel directory and helper directory are added explicitly.
-    sys.path.insert(0, str(config.pylib))
-    sys.path.insert(0, str(config.module_dir))
-    import packaged_logfood_proxy  # type: ignore[import-not-found]
-    import packaged_logfood_worker  # type: ignore[import-not-found]
+def load_pinned_module(name: str, path: Path) -> Any:
+    """Load one verified helper file by its path, under a stable module name."""
+    import importlib.util
 
-    for module in (packaged_logfood_proxy, packaged_logfood_worker):
-        require(Path(module.__file__).resolve().parent == config.module_dir.resolve(),
-                "a helper module was loaded from outside the pinned directory")
-    return packaged_logfood_worker, packaged_logfood_proxy
+    spec = importlib.util.spec_from_file_location(name, path)
+    require(spec is not None and spec.loader is not None, f"cannot load {name} from its pinned file")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[name] = module
+    spec.loader.exec_module(module)
+    require(Path(module.__file__).resolve() == path.resolve(), f"{name} was not loaded from its pinned file")
+    return module
+
+
+def load_helpers(config: Config, site: Path) -> tuple[Any, Any]:
+    """Isolated import path: only the fresh site, then the pinned helper files, by explicit path."""
+    sys.path[:] = [str(site)] + [p for p in sys.path if p.startswith("/usr/lib/python3")]
+    load_pinned_module("representative_callback_proxy", config.module_dir / "representative_callback_proxy.py")
+    proxy = load_pinned_module("packaged_logfood_proxy", config.module_dir / "packaged_logfood_proxy.py")
+    worker = load_pinned_module("packaged_logfood_worker", config.module_dir / "packaged_logfood_worker.py")
+    return worker, proxy
 
 
 def stack_listeners(procs: Procs, minio_pid: int) -> dict[int, int]:
@@ -1036,7 +1135,12 @@ def stack_listeners(procs: Procs, minio_pid: int) -> dict[int, int]:
 
 def run_scenario(config: Config, scratch: Path) -> dict[str, Any]:
     verified = verify_trust_anchors(config)
-    worker, proxy_mod = load_helpers(config)
+    site = scratch / "site"
+    owners = extract_pinned_wheels(config.pylib, site)
+    config.site = site
+    verified["wheelRecordFiles"] = verify_wheel_records(site)
+    verified["wheelMembers"] = len(owners)
+    worker, proxy_mod = load_helpers(config, site)
     evidence: dict[str, Any] = {"schema": "packaged-logfood-proof/v2", "cases": {}}
     evidence["sourceManifest"] = source_manifest(verified)
     evidence["controls"] = run_controls(config, scratch)
@@ -1280,6 +1384,10 @@ def run_scenario(config: Config, scratch: Path) -> dict[str, Any]:
             procs.start("reconciler-3", [str(config.bin_dir / "arco_flow_automation_reconciler")],
                         reconciler_env(base, scratch, proxy2.url, seed))
             ready(reconciler_url + "/health")
+            port2 = urlparse(proxy2.url).port
+            evidence["cases"]["replacementListeners"] = check_listeners(
+                {RECONCILER_PORT: procs.items["reconciler-3"].pid, port2: os.getpid()},
+                watch=(RECONCILER_PORT, port2))
             _, replaced = http("POST", reconciler_url + "/run", None, {})
             procs.stop("reconciler-3")
         require(replaced.get("usage_publications") == 1, "late pin did not checkpoint exactly one replacement")
@@ -1322,6 +1430,10 @@ def run_scenario(config: Config, scratch: Path) -> dict[str, Any]:
             procs.start("reconciler-4", [str(config.bin_dir / "arco_flow_automation_reconciler")],
                         reconciler_env(base, scratch, proxy3.url, seed))
             ready(reconciler_url + "/health")
+            port3 = urlparse(proxy3.url).port
+            evidence["cases"]["adverseListeners"] = check_listeners(
+                {RECONCILER_PORT: procs.items["reconciler-4"].pid, port3: os.getpid()},
+                watch=(RECONCILER_PORT, port3))
             _, adverse_tick = http("POST", reconciler_url + "/run", None, {})
             procs.stop("reconciler-4")
             adverse_posts = [e for e in proxy3.evidence() if e["path"] == USAGE]

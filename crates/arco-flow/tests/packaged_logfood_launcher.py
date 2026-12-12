@@ -940,7 +940,8 @@ def run_controls(config: Config, scratch: Path) -> dict[str, Any]:
     saved_path = list(sys.path)
     sys.path.insert(0, str(shadow))
     try:
-        loaded = load_pinned_module("packaged_logfood_worker", config.module_dir / "packaged_logfood_worker.py")
+        loaded = load_pinned_module("packaged_logfood_worker", config.module_dir / "packaged_logfood_worker.py",
+                                    HELPER_MODULES["packaged_logfood_worker.py"])
         identity_ok = Path(loaded.__file__).resolve() == (config.module_dir / "packaged_logfood_worker.py").resolve()
     finally:
         sys.path[:] = saved_path
@@ -1097,15 +1098,21 @@ def task_callbacks(api_log: Path, task_id: str) -> dict[str, int]:
     return {leaf: sum(1 for r in resources if r == f"/tasks/{task_id}/{leaf}") for leaf in ("started", "completed")}
 
 
-def load_pinned_module(name: str, path: Path) -> Any:
-    """Load one verified helper file by its path, under a stable module name."""
+def load_pinned_module(name: str, path: Path, expected_sha256: str) -> Any:
+    """Load one helper from the exact bytes whose digest is checked.
+
+    The file is read once. Those bytes are hashed, compiled and executed directly, so no
+    adjacent __pycache__ entry (or any other bytecode cache) can supply different code.
+    """
     import importlib.util
 
+    data = path.read_bytes()
+    require(sha256_bytes(data) == expected_sha256, f"{name} source digest mismatch")
     spec = importlib.util.spec_from_file_location(name, path)
-    require(spec is not None and spec.loader is not None, f"cannot load {name} from its pinned file")
-    module = importlib.util.module_from_spec(spec)
+    require(spec is not None, f"cannot identify {name} from its pinned file")
+    module = importlib.util.module_from_spec(spec)  # stable __name__, __file__, __spec__
     sys.modules[name] = module
-    spec.loader.exec_module(module)
+    exec(compile(data, str(path), "exec", dont_inherit=True), module.__dict__)  # never reads a .pyc
     require(Path(module.__file__).resolve() == path.resolve(), f"{name} was not loaded from its pinned file")
     return module
 
@@ -1113,9 +1120,13 @@ def load_pinned_module(name: str, path: Path) -> Any:
 def load_helpers(config: Config, site: Path) -> tuple[Any, Any]:
     """Isolated import path: only the fresh site, then the pinned helper files, by explicit path."""
     sys.path[:] = [str(site)] + [p for p in sys.path if p.startswith("/usr/lib/python3")]
-    load_pinned_module("representative_callback_proxy", config.module_dir / "representative_callback_proxy.py")
-    proxy = load_pinned_module("packaged_logfood_proxy", config.module_dir / "packaged_logfood_proxy.py")
-    worker = load_pinned_module("packaged_logfood_worker", config.module_dir / "packaged_logfood_worker.py")
+    pinned = {n: config.module_dir / n for n in HELPER_MODULES}
+    load_pinned_module("representative_callback_proxy", pinned["representative_callback_proxy.py"],
+                       HELPER_MODULES["representative_callback_proxy.py"])
+    proxy = load_pinned_module("packaged_logfood_proxy", pinned["packaged_logfood_proxy.py"],
+                               HELPER_MODULES["packaged_logfood_proxy.py"])
+    worker = load_pinned_module("packaged_logfood_worker", pinned["packaged_logfood_worker.py"],
+                                HELPER_MODULES["packaged_logfood_worker.py"])
     return worker, proxy
 
 

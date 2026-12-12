@@ -367,7 +367,7 @@ def await_listeners(expected: dict[int, int], watch: tuple[int, ...], deadline_s
         try:
             return check_listeners(expected, watch)
         except ProofRefusal as error:
-            if absent not in str(error) or time.monotonic() >= end:
+            if "absent" not in str(error) or time.monotonic() >= end:
                 raise
             time.sleep(0.2)
 

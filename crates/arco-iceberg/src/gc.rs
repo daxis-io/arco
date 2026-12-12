@@ -131,7 +131,8 @@ pub struct GcTableResult {
     pub failed: usize,
     /// Legacy counter. GC no longer marks in-progress markers as Failed.
     pub marked_failed: usize,
-    /// Expired in-progress candidates without confirmed GC finalization, included in skipped or failed.
+    /// Observations of expired in-progress candidates without confirmed GC finalization
+    /// or a terminal recheck. Included in skipped or failed.
     #[serde(default)]
     pub retained_in_progress: usize,
     /// In-progress markers finalized as committed by GC, included in skipped.
@@ -152,7 +153,7 @@ pub struct GcReport {
     pub total_failed: usize,
     /// Legacy counter. GC no longer marks in-progress markers as Failed.
     pub total_marked_failed: usize,
-    /// Total expired in-progress candidates without confirmed GC finalization.
+    /// Sum of the per-table retained in-progress observations.
     #[serde(default)]
     pub total_retained_in_progress: usize,
     /// Total in-progress markers finalized as committed by GC, included in skipped.
@@ -582,7 +583,9 @@ impl<S: StorageBackend, P: PointerStore> IdempotencyGarbageCollector<S, P> {
         {
             Ok(object) => object,
             Err(
-                StorageError::UnsupportedOperation { .. }
+                StorageError::UnsupportedOperation {
+                    operation: "get_bounded_with_meta",
+                }
                 | StorageError::NotFound(_)
                 | StorageError::ResourceNotFound { .. },
             ) => return CleanupOutcome::skipped().retain_in_progress(),
@@ -602,8 +605,10 @@ impl<S: StorageBackend, P: PointerStore> IdempotencyGarbageCollector<S, P> {
                 return CleanupOutcome::failed().retain_in_progress();
             }
         };
-        if marker.status != IdempotencyStatus::InProgress
-            || marker.event_id != entry.marker.event_id
+        if marker.status != IdempotencyStatus::InProgress {
+            return CleanupOutcome::skipped();
+        }
+        if marker.event_id != entry.marker.event_id
             || marker.metadata_location != entry.marker.metadata_location
             || marker.idempotency_key_hash != IdempotencyMarker::hash_key(&marker.idempotency_key)
             || IdempotencyMarker::storage_path(&marker.table_uuid, &marker.idempotency_key_hash)
@@ -2308,6 +2313,7 @@ mod tests {
     struct MarkerRecheckBackend {
         inner: MemoryBackend,
         takeover: Option<IdempotencyMarker>,
+        unsupported_operation: Option<&'static str>,
     }
 
     #[async_trait]
@@ -2321,6 +2327,9 @@ mod tests {
             path: &str,
             max_bytes: usize,
         ) -> arco_core::Result<(Bytes, ObjectMeta)> {
+            if let Some(operation) = self.unsupported_operation {
+                return Err(StorageError::UnsupportedOperation { operation });
+            }
             // MemoryBackend's head and get do not suspend, and these tests have one task.
             let meta = self.inner.head(path).await?.expect("existing marker");
             let bytes = self.inner.get(path).await?;
@@ -2386,6 +2395,7 @@ mod tests {
             let storage = Arc::new(MarkerRecheckBackend {
                 inner: MemoryBackend::new(),
                 takeover: replacement.clone(),
+                unsupported_operation: None,
             });
             let path = put_marker(storage.as_ref(), &marker).await;
             let pointer_store = Arc::new(MockPointerStoreWithPointer {
@@ -2417,6 +2427,48 @@ mod tests {
                     Some(marker.metadata_location.as_str())
                 );
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn test_clean_in_progress_marker_reports_terminal_recheck_and_unrelated_unsupported() {
+        let table_uuid = Uuid::new_v4();
+        let marker = expired_in_progress_marker(table_uuid, "same_metadata.json");
+        let terminal = marker
+            .clone()
+            .finalize_committed(marker.metadata_location.clone());
+        for (unsupported_operation, expected) in [
+            (None, CleanupOutcome::skipped()),
+            (
+                Some("get_range"),
+                CleanupOutcome::failed().retain_in_progress(),
+            ),
+        ] {
+            let storage = Arc::new(MarkerRecheckBackend {
+                inner: MemoryBackend::new(),
+                takeover: None,
+                unsupported_operation,
+            });
+            let path = put_marker(storage.as_ref(), &terminal).await;
+            let before = storage.inner.head(&path).await.unwrap().unwrap();
+            let observed = MarkerListEntry {
+                path: path.clone(),
+                version: ObjectVersion::new("before-finalization"),
+                marker: marker.clone(),
+            };
+            let pointer_store = Arc::new(MockPointerStoreWithPointer {
+                table_uuid,
+                metadata_location: marker.metadata_location.clone(),
+            });
+            let gc = IdempotencyGarbageCollector::new(Arc::clone(&storage), pointer_store);
+
+            assert_eq!(
+                gc.clean_marker(&observed, Utc::now()).await,
+                expected,
+                "bounded read error: {unsupported_operation:?}"
+            );
+            let after = storage.inner.head(&path).await.unwrap().unwrap();
+            assert_eq!(after.version, before.version);
         }
     }
 

@@ -27,13 +27,20 @@ unresolved marker can remain indefinitely.
 
 When the effective pointer names the claim's exact metadata location, the
 collector can finalize that same claim as committed using a version-checked
-write. This requires a backend that returns the marker bytes and their version
-together and a marker that fits the collector's 64 KiB recheck. The counter
-`iceberg_gc_markers_retained_in_progress_total` counts expired candidates without
-confirmed GC finalization, including those whose checks failed. It counts
-observations across runs. Committed and failed markers still use their terminal
-retention window. Terminal deletion is unconditional, so a concurrent rewrite
-or recreation at the same key can be deleted after GC reads the expired marker.
+write. This requires `get_bounded_with_meta` to return the marker bytes and
+their version together within the collector's 64 KiB recheck limit. The Google
+Cloud Storage (GCS) and Azure Blob Storage adapters currently lack this
+capability. Their exact-match claims are left for normal commit retry and
+can remain indefinitely on an idle table.
+
+The `retained_in_progress` report field and
+`iceberg_gc_markers_retained_in_progress_total` metric count expired claim
+observations without confirmed GC finalization, including failed checks. The
+same claim can contribute on multiple runs, so the metric cannot be used as an
+inventory. If the recheck sees a terminal marker, GC counts only a skip.
+Committed and failed markers still use their terminal retention window.
+Terminal deletion is unconditional, so a concurrent rewrite or recreation
+at the same key can be deleted after GC reads the expired marker.
 
 ## Symptoms
 

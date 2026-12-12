@@ -49,7 +49,7 @@ pub const GC_MARKERS_SKIPPED: &str = "iceberg_gc_markers_skipped_total";
 /// GC markers failed counter.
 pub const GC_MARKERS_FAILED: &str = "iceberg_gc_markers_failed_total";
 
-/// Expired in-progress candidates GC did not confirm as finalized.
+/// Expired in-progress observations without a GC finalization or terminal recheck.
 pub const GC_MARKERS_RETAINED_IN_PROGRESS: &str = "iceberg_gc_markers_retained_in_progress_total";
 
 /// GC orphans deleted counter.
@@ -128,7 +128,7 @@ pub fn register_metrics() {
         );
         describe_counter!(
             GC_MARKERS_RETAINED_IN_PROGRESS,
-            "Total number of expired in-progress candidates without confirmed GC finalization, also counted as skipped or failed"
+            "Total observations of expired in-progress candidates without confirmed GC finalization or a terminal recheck"
         );
         describe_counter!(
             GC_ORPHANS_DELETED,
@@ -284,7 +284,7 @@ pub fn record_gc_markers_failed(count: u64) {
     counter!(GC_MARKERS_FAILED).increment(count);
 }
 
-/// Records expired in-progress candidates without confirmed GC finalization.
+/// Records expired in-progress observations without a GC finalization or terminal recheck.
 pub fn record_gc_markers_retained_in_progress(count: u64) {
     register_metrics();
     counter!(GC_MARKERS_RETAINED_IN_PROGRESS).increment(count);

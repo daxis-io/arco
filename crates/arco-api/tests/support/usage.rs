@@ -1087,11 +1087,13 @@ async fn exercise_cross_source_pin(backend: Arc<dyn StorageBackend>, root: &str)
     )
     .await;
     let (status, body) = post_json(&router, USAGE, &publisher, foreign).await;
-    assert_ne!(status, StatusCode::OK, "{body}");
-    assert_ne!(
-        read_json(&router, &receipt_path, &reader).await.0,
-        StatusCode::OK
-    );
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    assert_eq!(body["error"]["error_code"], "NOT_FOUND");
+    assert_eq!(body["error"]["message"], "event_pin_not_found");
+    let (status, body) = read_json(&router, &receipt_path, &reader).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    assert_eq!(body["error"]["error_code"], "NOT_FOUND");
+    assert_eq!(body["error"]["message"], "usage_receipt_not_found");
 
     // This Workspace's own pin at the same version publishes and names this Activity table.
     let own = verify_usage_run_keyed(
@@ -1109,4 +1111,6 @@ async fn exercise_cross_source_pin(backend: Arc<dyn StorageBackend>, root: &str)
     assert_eq!(status, StatusCode::OK, "{receipt}");
     assert_eq!(receipt["table_id"], table_id);
     assert_eq!(receipt["source_table_id"], first.table_id);
+    assert_eq!(receipt["source_delta_version"], 2);
+    assert_eq!(receipt["hour_start_ms"], HOUR);
 }

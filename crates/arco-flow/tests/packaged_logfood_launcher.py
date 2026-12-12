@@ -81,10 +81,10 @@ PATH_ENV = "/usr/local/bin:/usr/bin:/bin"
 
 PRISTINE_HEAD = "dccace5232f2e13d6809ad081ebea6d4e9b0021c"
 PRISTINE_TREE = "b01eb72502198cb3849ac953b1479bc8684f2c70"
-HELPER_COMMIT = "ea4ff1d453e9757b0efe1a39d74377d3938e16d9"
+HELPER_COMMIT = "c553b1ecdfc78c10f8616e0ec1b782ecc69be163"
 HELPER_MODULES = {
     "packaged_logfood_worker.py": "7a660d60cdc016639f911388de88626ba9d094a28fef664c13a81cd0063444a5",
-    "packaged_logfood_proxy.py": "444b60f7d6f66fd5e97eb2588870b898e2375d61d76496ded5fd21ce0ed42bee",
+    "packaged_logfood_proxy.py": "8b71643fb5d0a570a634507f1fd5fe37daf58af8f9b35c99e9eab0643d8c77a4",
     "representative_callback_proxy.py": "e4603b73e0ef354bf2205cb4ae33dbfcbc8dd8df6d3d5a404fe7840df3d6fd1a",
 }
 OVERLAY_FILES = {
@@ -1185,6 +1185,7 @@ def run_scenario(config: Config, scratch: Path) -> dict[str, Any]:
             tick_thread = Thread(target=recovery_tick, daemon=True)
             tick_thread.start()
             require(proxy.receipt_held.wait(timeout=20), "the receipt GET was not held within 20 seconds")
+            hold_started = time.monotonic()
             held_entries = [e for e in proxy.evidence() if e.get("receiptHeld") is True]
             require(len(held_entries) == 1 and held_entries[0]["method"] == "GET"
                     and held_entries[0]["path"] == RECEIPT and held_entries[0]["status"] == 200,
@@ -1192,6 +1193,8 @@ def run_scenario(config: Config, scratch: Path) -> dict[str, Any]:
             held = held_entries[0]
             require(not s3_head(config, scratch, key1), "checkpoint present while the receipt is held")
             require(tick_thread.is_alive() and "body" not in tick2, "the tick completed before the receipt was released")
+            # The owner's hold ends after 20 seconds with a 504; the in-hold checks must finish sooner.
+            require(time.monotonic() - hold_started < 15, "in-hold checks exceeded the release budget")
             proxy.release_receipt()
             tick_thread.join(timeout=60)
             require(not tick_thread.is_alive() and "error" not in tick2, "recovery tick failed after release")
@@ -1234,6 +1237,11 @@ def run_scenario(config: Config, scratch: Path) -> dict[str, Any]:
         require(receipt_actors.isdisjoint(publisher_actors), "receipt GET was authorized as the publisher")
         require(receipt_actors.isdisjoint(reader_actors), "receipt GET was authorized as the pin reader")
 
+        evidence["cases"]["receiptHold"] = {
+            "heldStatus": held["status"], "heldResponseByteSize": held["responseByteSize"],
+            "heldResponseSha256": held["responseSha256"], "checkpointAbsentWhileHeld": True,
+            "exactReleaseMatchesOwnerReadAfterRelease": True,
+        }
         evidence["cases"]["recovery"] = {
             "usage_publications": recovered["usage_publications"],
             "replayBodySha256Matches": True, "receiptAfterReplay": True,

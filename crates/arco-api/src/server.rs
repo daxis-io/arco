@@ -1064,6 +1064,11 @@ impl Server {
                 } else {
                     pilot.host.router()
                 };
+            let pull = if pilot.snapshot_workspace.is_some() {
+                pull.merge(crate::worker_pull_pilot::snapshot::routes(state.clone()))
+            } else {
+                pull
+            };
             router = router.nest_service(crate::worker_pull_pilot::MOUNT, pull);
         }
 

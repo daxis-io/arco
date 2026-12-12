@@ -167,34 +167,37 @@ async fn disclose_snapshot(
     expected_snapshot_id: Option<&str>,
     disclosure: Disclosure,
 ) -> UnityCatalogResult<Response> {
-    let VerifiedSnapshot {
-        table,
-        columns,
-        identity,
-        snapshot,
-        authorization,
-    } = verify_snapshot(state, ctx, table_id, version, expected_snapshot_id, false).await?;
+    let verified =
+        verify_snapshot(state, ctx, table_id, version, expected_snapshot_id, false).await?;
     match disclosure {
         Disclosure::Descriptor => dataset_descriptor_response(
-            &table,
-            &descriptor_schema(snapshot.fields, &columns),
-            &identity,
+            &verified.table,
+            &descriptor_schema(verified.snapshot.fields, &verified.columns),
+            &verified.identity,
             &json!({
                 "object": "bounded_delta_snapshot_v1", "snapshot": "explicit_committed_delta_version",
                 "row_filter": "unsupported", "column_mask": "unsupported",
             }),
         ),
-        Disclosure::Bundle => json_response(&json!({
-            "input_identity": identity,
-            "objects": snapshot.objects.into_iter().map(SnapshotObject::into_wire).collect::<Vec<_>>(),
-            "authorization": {
-                "permission_watermark": authorization.observed.published.ledger_watermark,
-                "audit_event_id": authorization.decision.audit_event_id,
-                "principal_sha256": sha256_hex(ctx.user_id.as_deref().unwrap_or_default().as_bytes()),
-            },
-        })),
+        Disclosure::Bundle => bundle_response(ctx, &verified),
     }
 }
+
+fn bundle_response(
+    ctx: &UnityCatalogRequestContext,
+    verified: &VerifiedSnapshot,
+) -> UnityCatalogResult<Response> {
+    json_response(&json!({
+        "input_identity": verified.identity,
+        "objects": verified.snapshot.objects.iter().map(SnapshotObject::wire).collect::<Vec<_>>(),
+        "authorization": {
+            "permission_watermark": verified.authorization.observed.published.ledger_watermark,
+            "audit_event_id": verified.authorization.decision.audit_event_id,
+            "principal_sha256": sha256_hex(ctx.user_id.as_deref().unwrap_or_default().as_bytes()),
+        },
+    }))
+}
+
 struct VerifiedSnapshot {
     table: Table,
     columns: Vec<Column>,
@@ -240,15 +243,7 @@ pub async fn retain_managed_delta_input(
     )
     .await
     .map_err(|_| unsupported_hold())??;
-    let authority = authoritative_catalog_reader(state, ctx)
-        .await?
-        .ok_or_else(unsupported_hold)?;
-    let catalog = authority
-        .explicit_table_catalog_id(&table_id, &verified.table.namespace_id)
-        .await
-        .map_err(map_catalog_error)?
-        .and_then(|id| Uuid::parse_str(&id).ok())
-        .ok_or_else(unsupported_hold)?;
+    let catalog = explicit_catalog_id(state, ctx, &verified.table).await?;
     let (table, columns) = load_table(state, ctx, &table_id).await?;
     if table_fingerprint(&table, &columns)?
         != table_fingerprint(&verified.table, &verified.columns)?
@@ -270,6 +265,59 @@ pub async fn retain_managed_delta_input(
     )
     .await
     .map_err(map_catalog_error)
+}
+
+/// Buffers the exact co-located bundle under the submitter's current UC authority.
+///
+/// The Flow host must independently authorize
+/// the attempt and live reader hold before releasing the response.
+///
+/// # Errors
+/// Rejects changes in scope, catalog incarnation, permissions or exact snapshot bytes.
+pub async fn read_managed_delta_input(
+    state: &UnityCatalogState,
+    ctx: &UnityCatalogRequestContext,
+    reference: &ManagedDeltaSnapshotRef,
+) -> UnityCatalogResult<Response> {
+    let storage = scoped_storage(state, ctx)?;
+    if !state.config.table_reads_enabled
+        || !supports_local_reader_holds(&storage)
+        || !reference.matches_scope(&storage)
+    {
+        return Err(unsupported_hold());
+    }
+
+    let table_id = reference.table_id.to_string();
+    let verified = verify_snapshot(
+        state,
+        ctx,
+        &table_id,
+        reference.delta_version,
+        Some(&reference.snapshot_id),
+        true,
+    )
+    .await?;
+    if explicit_catalog_id(state, ctx, &verified.table).await? != reference.catalog_id {
+        return Err(table_read_conflict());
+    }
+    let response = bundle_response(ctx, &verified)?;
+    verified.authorization.revalidate(state, ctx).await?;
+    Ok(response)
+}
+
+async fn explicit_catalog_id(
+    state: &UnityCatalogState,
+    ctx: &UnityCatalogRequestContext,
+    table: &Table,
+) -> UnityCatalogResult<Uuid> {
+    authoritative_catalog_reader(state, ctx)
+        .await?
+        .ok_or_else(unsupported_hold)?
+        .explicit_table_catalog_id(&table.id, &table.namespace_id)
+        .await
+        .map_err(map_catalog_error)?
+        .and_then(|id| Uuid::parse_str(&id).ok())
+        .ok_or_else(unsupported_hold)
 }
 
 fn unsupported_hold() -> UnityCatalogError {
@@ -597,11 +645,11 @@ struct SnapshotObject {
 }
 
 impl SnapshotObject {
-    fn into_wire(self) -> Value {
+    fn wire(&self) -> Value {
         json!({
             "path": self.identity.path, "byte_size": self.identity.byte_size,
             "sha256": self.identity.sha256,
-            "data_base64": base64::engine::general_purpose::STANDARD.encode(self.bytes),
+            "data_base64": base64::engine::general_purpose::STANDARD.encode(&self.bytes),
         })
     }
 }

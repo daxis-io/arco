@@ -1221,18 +1221,27 @@ enum FrozenCommand {
     },
 }
 
+/// Receipt identity and caller binding of a local qualification create.
+#[cfg(feature = "test-utils")]
+pub struct InlineCatalogCreate<'a> {
+    /// The exact key used by the authority to look up the receipt.
+    pub receipt_key: &'a [u8],
+    /// The authority's admitted scope, principal and canonical request digest.
+    pub binding: Option<&'a arco_core::ReplayBinding>,
+}
+
 /// Local qualification seam for opening a pinned catalog cut on the normal create/read path.
 #[cfg(feature = "test-utils")]
 #[async_trait::async_trait]
 pub trait InlineCatalogFixture: Send + Sync {
-    /// Hydrates the selected cut. A publisher may attempt activation only from its pinned stock HEAD.
+    /// Hydrates the selected cut and, for a create, may return a single-use publisher.
     ///
     /// # Errors
     /// Returns an error for an unsupported cut or a failed pin.
     async fn open(
         &self,
         storage: &ScopedStorage,
-        activate: bool,
+        create: Option<InlineCatalogCreate<'_>>,
     ) -> Result<(ScopedStorage, Option<Box<dyn InlineCatalogPublication>>)>;
 }
 
@@ -2785,7 +2794,7 @@ impl ControlCatalogAuthority {
         #[cfg(feature = "test-utils")]
         if let Some(fixture) = &self.inline_fixture {
             load_format_gate(&self.storage, FormatAccess::Read).await?;
-            let (memory, _) = fixture.open(&self.storage, false).await?;
+            let (memory, _) = fixture.open(&self.storage, None).await?;
             let mut pinned = self.clone();
             pinned.store = self.hydrated_store(memory)?;
             return pinned.get_catalog_at_current_store(name).await;
@@ -5117,6 +5126,66 @@ fn normalize_new_table_format(format: Option<&str>) -> Result<String> {
 }
 
 async fn catalog_state_from_reader(reader: &dyn ArcoStateReader) -> Result<CatalogState> {
+    let mut state = catalog_identity_rows(reader).await?;
+    state.columns = scan_reader_values(reader, &object_prefix(COLUMN_KIND))
+        .await?
+        .into_iter()
+        .map(|bytes| decode_column(&bytes).map(|column| ColumnRecord::from(&Column::from(column))))
+        .collect::<Result<Vec<_>>>()?;
+    Ok(state)
+}
+
+// Read identity rows from one pinned revision, never from mutable projections.
+pub(crate) async fn migration_catalog_rows(reader: &dyn ArcoStateReader) -> Result<CatalogState> {
+    let state = catalog_identity_rows(reader).await?;
+    let names = state
+        .catalogs
+        .iter()
+        .map(|row| (CATALOG_KIND, None, &row.name, &row.id))
+        .chain(
+            state
+                .namespaces
+                .iter()
+                .map(|row| (SCHEMA_KIND, row.catalog_id.as_deref(), &row.name, &row.id)),
+        )
+        .chain(state.tables.iter().map(|row| {
+            (
+                TABLE_KIND,
+                Some(row.namespace_id.as_str()),
+                &row.name,
+                &row.id,
+            )
+        }));
+    for (kind, parent, name, id) in names {
+        let stored_id = reader
+            .get(&object_key(kind, id))
+            .await?
+            .map(|bytes| match kind {
+                CATALOG_KIND => decode_catalog(&bytes).map(|row| row.id),
+                SCHEMA_KIND => decode_schema(&bytes).map(|row| row.id),
+                TABLE_KIND => decode_table(&bytes).map(|row| row.id),
+                _ => Err(CatalogError::InvariantViolation {
+                    message: "unexpected migration object kind".into(),
+                }),
+            })
+            .transpose()?;
+        if lookup_name_from_reader(reader, kind, parent, name)
+            .await?
+            .as_ref()
+            != Some(id)
+            || stored_id.as_ref() != Some(id)
+        {
+            return Err(CatalogError::InvariantViolation {
+                message: format!(
+                    "migration catalog revision has a mismatched object or name index: {id}"
+                ),
+            });
+        }
+    }
+    Ok(state)
+}
+
+async fn catalog_identity_rows(reader: &dyn ArcoStateReader) -> Result<CatalogState> {
     let catalogs = scan_reader_values(reader, &object_prefix(CATALOG_KIND))
         .await?
         .into_iter()
@@ -5141,17 +5210,11 @@ async fn catalog_state_from_reader(reader: &dyn ArcoStateReader) -> Result<Catal
             TableRecord::try_from(&table)
         })
         .collect::<Result<Vec<_>>>()?;
-    let columns = scan_reader_values(reader, &object_prefix(COLUMN_KIND))
-        .await?
-        .into_iter()
-        .map(|bytes| decode_column(&bytes).map(|column| ColumnRecord::from(&Column::from(column))))
-        .collect::<Result<Vec<_>>>()?;
     Ok(CatalogState {
         catalogs,
         namespaces,
         tables,
-        columns,
-        commits: Vec::new(),
+        ..CatalogState::empty()
     })
 }
 
@@ -5936,7 +5999,15 @@ impl ControlCatalogAuthority {
                     message: "inline fixture requires an active marker and a catalog create".into(),
                 });
             }
-            let (memory, publisher) = fixture.open(&self.storage, true).await?;
+            let (memory, publisher) = fixture
+                .open(
+                    &self.storage,
+                    Some(InlineCatalogCreate {
+                        receipt_key: &frozen.receipt_key,
+                        binding: request_binding.as_ref(),
+                    }),
+                )
+                .await?;
             Some((Box::new(self.hydrated_store(memory)?), publisher))
         } else {
             None

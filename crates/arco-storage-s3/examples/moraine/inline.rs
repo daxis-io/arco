@@ -33,7 +33,7 @@ const CAP: usize = 64 * 1024;
 const HEAD: &str = "control/v1/domains/catalog/head/current.json";
 type Objects = BTreeMap<String, Bytes>;
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Head {
     format_version: u32,
@@ -187,25 +187,17 @@ async fn open_cut(store: &ScopedStorage, workspace: &str, mut head: Head) -> Res
 }
 
 async fn pin_image(store: &ScopedStorage) -> Result<(Value, ObjectMeta)> {
-    let before = store
-        .head_raw(HEAD)
-        .await?
-        .ok_or("missing experiment HEAD")?;
-    if before.size == 0 || before.size > CAP as u64 {
+    let (bytes, meta) = store.get_bounded_with_meta(HEAD, CAP).await?;
+    if meta.size == 0 || meta.size > CAP as u64 {
         return Err("HEAD byte cap".into());
     }
-    let bytes = store.get_range(HEAD, 0..before.size).await?;
-    let after = store.head_raw(HEAD).await?.ok_or("HEAD disappeared")?;
-    if before.etag.as_deref().is_none_or(str::is_empty)
-        || before.version.is_empty()
-        || before.last_modified != after.last_modified
-        || before.version != after.version
-        || after.size != bytes.len() as u64
-        || before.size != after.size
+    if meta.etag.as_deref().is_none_or(str::is_empty)
+        || meta.version.is_empty()
+        || meta.size != bytes.len() as u64
     {
-        return Err("HEAD changed while pinning".into());
+        return Err("invalid pinned HEAD metadata".into());
     }
-    Ok((serde_json::from_slice(&bytes)?, before))
+    Ok((serde_json::from_slice(&bytes)?, meta))
 }
 
 async fn pin(store: &ScopedStorage, seed_format: Option<u32>) -> Result<(Head, ObjectMeta)> {

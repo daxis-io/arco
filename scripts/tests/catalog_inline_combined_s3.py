@@ -24,6 +24,7 @@ from moraine_one_put_staging import (
     digest,
     require,
     save,
+    verify_actor_build,
 )
 
 WS = "inline-proof-retention-combined"
@@ -175,12 +176,13 @@ def reconcile(evidence, mode):
             json.loads(line)
             for line in (evidence / rec["trace"]).read_text().splitlines()
         ]
+        verify_actor_build(rows, manifest)
         marker_heads(
             [
                 {"dispatch": r["dispatch"], "object": MARKER}
                 if r.get("object") == MARKER
                 else r
-                for r in rows
+                for r in rows[1:]
             ],
             command in {"seed", "first", "successor"},
         )

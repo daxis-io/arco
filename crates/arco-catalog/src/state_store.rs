@@ -155,7 +155,7 @@ impl StateToken {
         self
     }
 
-    fn manifest_witness(&self) -> Result<&str> {
+    pub(crate) fn manifest_witness(&self) -> Result<&str> {
         self.expected_manifest_sha256
             .as_deref()
             .ok_or_else(|| CatalogError::InvariantViolation {

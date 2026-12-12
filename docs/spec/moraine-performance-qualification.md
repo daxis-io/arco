@@ -1,0 +1,97 @@
+# Moraine performance qualification
+
+The goal is to beat Moraine on matched durable catalog workloads, including
+successor writes and maintenance. An experimental acknowledgement or a local
+request count is not provider performance qualification.
+
+## Reference and acceptance
+
+Moraine's December 3 measurements identify runner revision
+`3e4d8fb67f10c9b1c0cfda9919a6d9c359594417` and use an in-region
+`c6i.2xlarge`, S3 Standard, and optionally an S3 Express WAL. Twenty serial
+small inserts take 722 ms and 207 ms respectively. The timed connection sweep
+reports 31/207/682 commits/s on Standard at 1/8/64 connections, and
+90/415/736 with the Express WAL. These are same-process connections sharing
+a writer; independent writer processes are fenced. The five-catalog fixed-count
+run is a different workload and reports different throughput.
+
+Source: [Moraine benchmark method and results](https://github.com/morainedb/moraine/blob/492e5776ca863115b9f38b15fdcbd3df32fbe59e/docs/benchmarks.md).
+The documentation revision is distinct from the measured runner revision.
+
+Use these published numbers to screen candidates. A claim that Arco beats
+Moraine requires fresh, pinned, side-by-side runs on the same host and store:
+
+- Match the metadata operation, initial cardinality, useful work, durability,
+  cache state, client lifetime and storage class. Arco catalog creation and
+  DuckLake inline row insertion are not equivalent operations.
+- Separate attach, warm durable commit, exact independent readback, and derived
+  Parquet visibility. Record process startup outside the warm commit timer.
+- Run balanced base/candidate orders and retain all observations, failed
+  attempts, executable/source hashes and transport counts.
+- Sweep 1/2/4/8/16/32/64 same-process callers using timed windows, then measure
+  independent processes separately. Count committed and verified useful work,
+  not attempted work or a batch's number of logical members alone.
+- Continue through layout and receipt-retention maintenance. Report canonical
+  objects still owed at each ACK, maintenance requests/bytes and backlog growth.
+- Target at least 20% lower median commit latency and 25% more successful
+  throughput than the matched Moraine baseline, with
+  no hidden failure-rate, tail-latency, visibility or maintenance regression.
+  Report both systems' p50/p95/p99; do not compare Arco p99 with a Moraine median.
+
+The existing 25-mutation/s independent-writer pilot gate remains a separate
+minimum qualification. Passing it alone does not meet the Moraine target.
+
+## First change: bind bytes and version in one GET
+
+`StorageBackend::get_bounded_with_meta` returns a bounded complete object and
+the opaque version identifying those bytes. `ObjectStoreBackend` consumes one
+GET response, rejects oversized metadata before collecting the body, and uses
+the existing bounded collector to reject short, oversized or mismatched bodies.
+S3 and the scoped/root authority wrappers preserve that native operation.
+Backends without a native binding reject this new operation: bracketing a GET
+with HEADs cannot prove atomic identity on a store that reuses content ETags.
+Their existing read methods are unchanged. A caller
+must still CAS against the returned version; a concurrent successor can win
+after the GET.
+
+The inline qualification writer uses this operation to pin its current HEAD.
+This removes two HEAD requests from each pin without changing its final CAS,
+rendered-artifact validation, displaced canonical writes or retained cuts.
+The original two-receipt one-object experiment retains its existing path.
+Historical reports and traces are unchanged.
+
+The shared control-store pointer loader also uses the native bounded read on
+capable adapters. It validates the same format, scope, size and opaque version
+before opening a manifest or publishing anything. Only the typed unsupported
+operation selects the existing HEAD/range-GET/HEAD fallback; read failures and
+invalid responses fail closed. Bounded recovery retains its original reads,
+pre-I/O byte reservations and retry accounting. The final publication still
+requires the observed CAS version. This changes neither the authority format
+nor which scopes use the control authority. Current point reads and scans use
+the pinned result directly instead of issuing a preliminary HEAD probe.
+
+The staging build manifest now includes the shared adapter and core storage
+sources as well as the qualification actors. Builds default to a dedicated
+target under the evidence directory and honor an explicit `CARGO_TARGET_DIR`.
+Each actor reports a compile-time digest of the pinned revision and source
+inventory before any HTTP operation; execution and offline replay reject a
+different or missing digest. The build queries this identity before provider
+admission. A recorded source inventory alone cannot prove
+that a shared target supplied the matching executable. Rehearse the warm-pair and combined
+recovery/collection runners from committed source before a provider run:
+
+```sh
+python3 -B scripts/tests/catalog_inline_warm_s3.py --rehearse --blocks 6 --evidence "$warm_evidence"
+python3 -B scripts/tests/catalog_inline_combined_s3.py --rehearse --evidence "$recovery_evidence"
+```
+
+Evidence directories must be new private paths outside the checkout. Existing
+runner admission rules continue to apply. A provider run must use the corrected
+source and account for warm successors; earlier staging timings cannot be
+restamped as results for this change.
+
+Reducing a pin to one GET is only the first step. The inline path still reads
+canonical history and spills displaced objects. Approaching a one-PUT warm
+commit requires a separately verified way to reuse an authenticated cut and
+keep successor/maintenance work bounded. This change does not add that cache
+or change the production authority format.

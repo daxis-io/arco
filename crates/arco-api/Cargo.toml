@@ -116,7 +116,12 @@ metrics-exporter-prometheus = { workspace = true }
 # enable the marker writer.
 arco-catalog = { path = "../arco-catalog", default-features = false, features = ["format-marker-admin"] }
 arco-storage-object-store = { path = "../arco-storage-object-store" }
+arco-storage-s3 = { path = "../arco-storage-s3" }
 arco-test-utils = { path = "../arco-test-utils", default-features = false }
 object_store = { workspace = true }
 tempfile = { workspace = true }
 tokio-test = { workspace = true }
+
+[[example]]
+name = "native_inline_catalog_retry"
+required-features = ["test-utils", "jwt-aws-lc"]

@@ -35,6 +35,45 @@ The worker builds a small sample Parquet file in the managed fixture's `id` and 
 
 The proof admits up to 128 tasks over the workspace lifetime and retains up to 1,024 claim receipts. One advance processes at most eight changes and selects at most one revision. Conflict retries reload the visible head and re-evaluate. Invocations have a five-second timeout. The work scan follows the scoped selected projection. Capacity checks first recover due current permits from the already selected callback facts.
 
+### Exact managed Delta input
+
+For the co-located managed reader with an explicit pilot workspace mapping, start
+the claimed attempt, then send `POST /api/v1/tasks/{task_id}/managed-snapshot/read`
+under the worker-pull callback base URL. Authenticate with the envelope's
+`taskToken`. Send the claiming session as `workerId` and copy `attempt` and
+`attemptId` from the envelope. Set `snapshotKey` to
+`payload.managedDeltaSnapshot.key`. Arco resolves the version, table incarnation,
+and reader hold from the selected plan. The supplied key must match in full.
+The accepted key's workspace must match the pilot's configured mapping.
+
+Admission requires an authenticated submitter and freezes that subject on the
+server-authored trigger event. Older plans can use a nonempty manual subject
+whose identity is unambiguous. A legacy event with the audit fallback `api`
+cannot authorize a read. A verified subject whose actual identifier is `api`
+can read through a new plan with the server-authored subject.
+
+The submitter needs current table `SELECT` and governed read access to the
+exact objects. The worker needs the live claim for this started, nonpublishing
+attempt. The response is the UC exact-version JSON bundle
+with `Cache-Control: no-store`. The request body is limited to 8 KiB. The bundle
+contains at most 8 MiB of source bytes before base64 encoding, up to 16 Delta
+log entries and 32 data files. The claim deadline observed when the read starts,
+the hold expiry, and the five-second invocation limit bound the read.
+
+Arco checks the attempt before fetching, buffers and verifies the complete
+bundle, and revalidates the submitter's UC disclosure authority. UC records
+its catalog allow decision when it verifies the snapshot. This audit precedes
+the final UC revalidation and the final hold and Flow checks. The final UC
+revalidation is the authorization point. The same live hold and settled
+retention epoch must bracket that point. The final Flow fence must still see
+the same active generation and accepted plan. A generation cannot become live
+again after it has ended. These checks jointly establish read authority at the
+UC revalidation. A release or catalog revocation after that point can race the
+authorized response. A cancellation, replacement, or completion observed at
+the final Flow fence discards the response. The server also discards the
+response if a deadline has passed before returning it. Every request goes
+through the same checks.
+
 ## Managed Delta root lifecycle
 
 Use `PUT /api/v1/workspaces/{workspace}/storage-governance/managed-roots/{root_id}` with metastore `MANAGE` permission to register the workspace location derived from `ARCO_MANAGED_DELTA_ROOT`. Use a canonical UUIDv7 for the root ID. A new root returns `201`, and repeating the same request returns the existing active record with `200`. The UC-compatible PUT invokes the same Arco Catalog operation.

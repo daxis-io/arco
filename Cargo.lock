@@ -198,6 +198,7 @@ dependencies = [
  "arco-proto",
  "arco-storage",
  "arco-storage-object-store",
+ "arco-storage-s3",
  "arco-test-utils",
  "arco-uc",
  "arco-worker-contract",

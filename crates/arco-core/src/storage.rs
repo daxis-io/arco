@@ -154,6 +154,28 @@ pub trait StorageBackend: Send + Sync + std::any::Any {
     /// Returns `Error::NotFound` if object doesn't exist.
     async fn get(&self, path: &str) -> Result<Bytes>;
 
+    /// Reads a complete bounded object and the metadata identifying those bytes.
+    ///
+    /// Adapters must bind content and metadata from one response or snapshot.
+    /// The default fails closed: separate HEAD and GET calls cannot establish
+    /// this on stores that reuse opaque version tokens, such as content `ETags`.
+    /// Adapters declining this operation must return [`Error::UnsupportedOperation`]
+    /// with operation `get_bounded_with_meta`; other read errors are not fallbacks.
+    /// A later CAS must still match the returned opaque version; this read does
+    /// not promise that the object remains current after it returns.
+    ///
+    /// Returns unsupported-backend, not-found, size-bound, or storage errors.
+    async fn get_bounded_with_meta(
+        &self,
+        path: &str,
+        max_bytes: usize,
+    ) -> Result<(Bytes, ObjectMeta)> {
+        let _ = (path, max_bytes);
+        Err(Error::UnsupportedOperation {
+            operation: "get_bounded_with_meta",
+        })
+    }
+
     /// Reads a byte range from an object.
     ///
     /// Returns `Error::InvalidInput` if start > object length.
@@ -561,6 +583,25 @@ mod tests {
         async fn signed_url(&self, path: &str, expiry: Duration) -> Result<String> {
             self.inner.signed_url(path, expiry).await
         }
+    }
+
+    #[tokio::test]
+    async fn bounded_read_default_does_not_invent_atomic_metadata() -> Result<()> {
+        let backend = UnclassifiedBackend {
+            inner: MemoryBackend::new(),
+            range_calls: std::sync::atomic::AtomicUsize::new(0),
+        };
+        backend
+            .put("head", Bytes::from_static(b"old"), WritePrecondition::None)
+            .await?;
+        assert!(matches!(
+            backend.get_bounded_with_meta("head", 3).await,
+            Err(Error::UnsupportedOperation {
+                operation: "get_bounded_with_meta"
+            })
+        ));
+        assert_eq!(backend.range_calls.load(Ordering::Relaxed), 0);
+        Ok(())
     }
 
     #[tokio::test]

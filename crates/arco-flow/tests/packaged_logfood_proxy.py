@@ -11,7 +11,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from threading import Event, Lock, Thread
 from urllib.parse import urlsplit
 
-from representative_callback_proxy import HOP_HEADERS, exchange
+from representative_callback_proxy import BARRIER_TIMEOUT, HOP_HEADERS, exchange
 
 USAGE = "/api/v1/usage/hourly"
 RECEIPT = f"{USAGE}/receipt"
@@ -42,7 +42,7 @@ def _forward_headers(headers: list[tuple[str, str]]) -> dict[str, str]:
 
 
 class UsageProxy:
-    """Forward owner requests and disconnect after the first successful Usage POST."""
+    """Forward owner requests with one-shot Usage response faults."""
 
     def __init__(self, api_port: int, *, drop_once: bool = True) -> None:
         self._api_port = api_port
@@ -50,6 +50,10 @@ class UsageProxy:
         self._lock = Lock()
         self._evidence: list[dict[str, object]] = []
         self.dropped = Event()
+        self.receipt_held = Event()
+        self._receipt_hold_armed = False
+        self._receipt_release = Event()
+        self._closing = False
 
     def __enter__(self) -> UsageProxy:
         proxy = self
@@ -69,6 +73,9 @@ class UsageProxy:
         return self
 
     def __exit__(self, *_args: object) -> None:
+        with self._lock:
+            self._closing = True
+            self._receipt_release.set()
         self._server.shutdown()
         self._server.server_close()
         self._thread.join()
@@ -77,6 +84,21 @@ class UsageProxy:
     def url(self) -> str:
         """Return the loopback base URL to configure as the reconciler's owner."""
         return f"http://127.0.0.1:{self._server.server_port}"
+
+    def arm_receipt_hold(self) -> None:
+        """Hold the next successful Usage receipt GET until release or timeout."""
+        with self._lock:
+            if self._receipt_hold_armed or self._closing:
+                msg = "Usage receipt hold can only be armed once on an open proxy"
+                raise RuntimeError(msg)
+            self._receipt_hold_armed = True
+
+    def release_receipt(self) -> None:
+        """Permit the held owner response to reach the caller."""
+        if not self.receipt_held.is_set():
+            msg = "Usage receipt hold has not been reached"
+            raise RuntimeError(msg)
+        self._receipt_release.set()
 
     def evidence(self) -> list[dict[str, object]]:
         """Snapshot request and response digests, owner statuses, and fault outcomes."""
@@ -103,25 +125,32 @@ class UsageProxy:
             request.send_error(HTTPStatus.BAD_GATEWAY)
             return
 
+        success = HTTPStatus.OK <= status < HTTPStatus.MULTIPLE_CHOICES
         with self._lock:
-            drop = (
-                route == ("POST", USAGE)
-                and HTTPStatus.OK <= status < HTTPStatus.MULTIPLE_CHOICES
-                and self._drop_pending
-            )
+            drop = route == ("POST", USAGE) and success and self._drop_pending
             if drop:
                 self._drop_pending = False
-            self._evidence.append(
-                {
-                    "method": route[0],
-                    "path": route[1],
-                    "status": status,
-                    "requestTargetSha256": sha256(request.path.encode()).hexdigest(),
-                    "requestBodySha256": sha256(body or b"").hexdigest(),
-                    "dropped": drop,
-                    "responseSha256": sha256(data).hexdigest(),
-                }
+            hold = (
+                route == ("GET", RECEIPT)
+                and success
+                and self._receipt_hold_armed
+                and not self.receipt_held.is_set()
+                and not self._closing
             )
+            evidence: dict[str, object] = {
+                "method": route[0],
+                "path": route[1],
+                "status": status,
+                "requestTargetSha256": sha256(request.path.encode()).hexdigest(),
+                "requestBodySha256": sha256(body or b"").hexdigest(),
+                "dropped": drop,
+                "responseSha256": sha256(data).hexdigest(),
+            }
+            if hold:
+                evidence.update(receiptHeld=True, responseByteSize=len(data))
+            self._evidence.append(evidence)
+            if hold:
+                self.receipt_held.set()
 
         if drop:
             # The owner returned its full response after committing. Send zero response bytes.
@@ -130,6 +159,14 @@ class UsageProxy:
                 request.connection.shutdown(socket.SHUT_RDWR)
             self.dropped.set()
             return
+
+        if hold:
+            if not self._receipt_release.wait(BARRIER_TIMEOUT):
+                request.send_error(HTTPStatus.GATEWAY_TIMEOUT, "Usage receipt hold timed out")
+                return
+            if self._closing:
+                request.close_connection = True
+                return
 
         with suppress(OSError):
             request.send_response(status)

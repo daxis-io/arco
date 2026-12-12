@@ -3,15 +3,18 @@
 from __future__ import annotations
 
 import json
-from contextlib import closing, contextmanager
+import os
+from contextlib import ExitStack, closing, contextmanager
 from functools import partial
 from hashlib import sha256
 from http.client import HTTPConnection, RemoteDisconnected
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from select import select
 from tempfile import TemporaryDirectory
 from threading import Thread
 from unittest import TestCase
+from unittest.mock import patch
 from urllib.parse import parse_qs, urlsplit
 
 import pyarrow as pa
@@ -30,7 +33,7 @@ CALLBACK = "/api/v1/tasks/task%2Fkey"
 
 
 @contextmanager
-def serve(respond):
+def serve(respond, *, location=None):
     """Give the helper a real socket with a deterministic downstream."""
 
     class Handler(BaseHTTPRequestHandler):
@@ -45,6 +48,8 @@ def serve(respond):
             self.send_response(status)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(body)))
+            if location is not None:
+                self.send_header("Location", location)
             self.end_headers()
             self.wfile.write(body)
 
@@ -412,3 +417,154 @@ class ProxyTest(TestCase):
                     self.assertEqual(response.headers.get_all("Content-Length"), [str(len(body))])
             self.assertFalse(proxy.dropped.is_set())
             self.assertIs(proxy.evidence()[0]["dropped"], False)
+
+    def test_one_successful_receipt_is_held_before_any_bytes_until_release(self):
+        receipt_path = f"{RECEIPT}?hour_start_ms={HOUR}&source_delta_version=3"
+        receipt = {"run_id": "run-1", "attempt_id": "attempt-2", "source_delta_version": 3}
+        receipt_bytes = json.dumps(receipt).encode()
+        read_headers = {"Authorization": f"Bearer {READER_TOKEN}"}
+
+        def respond(_method, _path, headers, _body):
+            return (
+                (200, receipt)
+                if headers["Authorization"] == read_headers["Authorization"]
+                else (
+                    403,
+                    {},
+                )
+            )
+
+        with serve(respond) as port, UsageProxy(port) as proxy:
+            proxy_port = urlsplit(proxy.url).port
+            self.assertEqual(
+                exchange(proxy_port, "GET", receipt_path, read_headers)[2], receipt_bytes
+            )
+            self.assertFalse(proxy.receipt_held.is_set())
+
+            proxy.arm_receipt_hold()
+            self.assertEqual(exchange(proxy_port, "GET", receipt_path)[0], 403)
+            self.assertFalse(proxy.receipt_held.is_set())
+
+            with closing(HTTPConnection("127.0.0.1", proxy_port, timeout=2)) as client:
+                client.request("GET", receipt_path, headers=read_headers)
+                self.assertTrue(proxy.receipt_held.wait(2))
+                self.assertEqual(
+                    proxy.evidence()[-1],
+                    {
+                        "method": "GET",
+                        "path": RECEIPT,
+                        "status": 200,
+                        "dropped": False,
+                        "requestTargetSha256": sha256(receipt_path.encode()).hexdigest(),
+                        "requestBodySha256": sha256(b"").hexdigest(),
+                        "responseSha256": sha256(receipt_bytes).hexdigest(),
+                        "receiptHeld": True,
+                        "responseByteSize": len(receipt_bytes),
+                    },
+                )
+                assert client.sock is not None
+                self.assertFalse(select([client.sock], [], [], 0.1)[0])
+                self.assertEqual(
+                    exchange(proxy_port, "GET", receipt_path, read_headers)[2], receipt_bytes
+                )
+
+                proxy.release_receipt()
+                with client.getresponse() as response:
+                    self.assertEqual(
+                        (response.status, response.getheader("Content-Type"), response.read()),
+                        (200, "application/json", receipt_bytes),
+                    )
+
+            evidence = proxy.evidence()
+            self.assertEqual(sum(item.get("receiptHeld") is True for item in evidence), 1)
+            self.assertNotIn(READER_TOKEN, json.dumps(evidence))
+            self.assertNotIn(sha256(READER_TOKEN.encode()).hexdigest(), json.dumps(evidence))
+
+    def test_teardown_unblocks_held_receipt_without_sending_success(self):
+        with serve(lambda *_args: (200, {})) as port, ExitStack() as cleanup:
+            with UsageProxy(port) as proxy:
+                proxy.arm_receipt_hold()
+                proxy_port = urlsplit(proxy.url).port
+                client = cleanup.enter_context(
+                    closing(HTTPConnection("127.0.0.1", proxy_port, timeout=2))
+                )
+                client.request("GET", RECEIPT)
+                self.assertTrue(proxy.receipt_held.wait(2))
+            with self.assertRaises(RemoteDisconnected):
+                client.getresponse()
+
+    def test_unreleased_receipt_times_out(self):
+        with (
+            patch("packaged_logfood_proxy.BARRIER_TIMEOUT", 0.05),
+            serve(lambda *_args: (200, {})) as port,
+            UsageProxy(port) as proxy,
+        ):
+            proxy.arm_receipt_hold()
+            self.assertEqual(exchange(urlsplit(proxy.url).port, "GET", RECEIPT)[0], 504)
+            self.assertTrue(proxy.receipt_held.is_set())
+
+    def test_worker_and_proxy_keep_credentials_at_configured_loopback_owner(self):
+        trap_calls = []
+        owner_calls = []
+
+        def trap(_method, path, _headers, _body):
+            trap_calls.append(path)
+            return 200, {}
+
+        def redirect(_method, path, headers, _body):
+            owner_calls.append((path, headers["Authorization"], headers["Host"]))
+            if path == f"{CALLBACK}/started":
+                return 200, {"acknowledged": True}
+            return 307, {}
+
+        with serve(trap) as trap_port, TemporaryDirectory() as directory:
+            trap_url = f"http://127.0.0.1:{trap_port}"
+            location = trap_url + "/redirect-target"
+            proxies = dict.fromkeys(
+                (
+                    "HTTP_PROXY",
+                    "http_proxy",
+                    "HTTPS_PROXY",
+                    "https_proxy",
+                    "ALL_PROXY",
+                    "all_proxy",
+                ),
+                trap_url,
+            )
+            proxies.update(NO_PROXY="", no_proxy="")
+            with (
+                patch.dict(os.environ, proxies),
+                serve(redirect, location=location) as port,
+                UsageProxy(port) as proxy,
+            ):
+                token_file = Path(directory, "source-token")
+                token_file.write_text(SOURCE_TOKEN)
+                worker_args = {
+                    "api_port": port,
+                    "source_token_file": token_file,
+                    "stage_output": lambda *_args: self.fail("unexpected storage write"),
+                }
+                with self.assertRaisesRegex(ValueError, "configured loopback API"):
+                    run_dispatch({**dispatch(port), "callbackBaseUrl": trap_url}, **worker_args)
+                with self.assertRaisesRegex(RuntimeError, "Activity page returned HTTP 307"):
+                    run_dispatch(dispatch(port), **worker_args)
+
+                proxy_port = urlsplit(proxy.url).port
+                auth = {
+                    "Authorization": f"Bearer {READER_TOKEN}",
+                    "Host": f"127.0.0.1:{trap_port}",
+                }
+                self.assertEqual(exchange(proxy_port, "GET", trap_url + RECEIPT, auth)[0], 404)
+                status, headers, _ = exchange(proxy_port, "GET", RECEIPT, auth)
+                self.assertEqual((status, headers["Location"]), (307, location))
+
+        owner_host = f"127.0.0.1:{port}"
+        self.assertEqual(
+            owner_calls,
+            [
+                (f"{CALLBACK}/started", f"Bearer {ATTEMPT_TOKEN}", owner_host),
+                (f"{ACTIVITY_EVENTS}?pinId={PIN}&limit=8", f"Bearer {SOURCE_TOKEN}", owner_host),
+                (RECEIPT, f"Bearer {READER_TOKEN}", owner_host),
+            ],
+        )
+        self.assertEqual(trap_calls, [])

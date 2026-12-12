@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use arco_catalog::managed_delta_snapshot::reader_hold_for_disclosure;
+use arco_catalog::managed_delta_snapshot::{R2ReaderHoldProfile, reader_hold_for_disclosure};
 use arco_core::ScopedStorage;
 use arco_core::managed_delta_snapshot::{
     MANAGED_DELTA_SNAPSHOT_PAYLOAD, MAX_PINNED_DELTA_VERSION, ManagedDeltaSnapshotBinding,
@@ -46,7 +46,13 @@ async fn read(
     pilot
         .host
         .read_managed_snapshot(&task_id, &token, &request, async |input| {
-            read_held_bundle(&state, &storage, input).await
+            read_held_bundle(
+                &state,
+                &storage,
+                input,
+                pilot.snapshot_retention_r2.as_deref(),
+            )
+            .await
         })
         .await
 }
@@ -55,6 +61,7 @@ async fn read_held_bundle(
     state: &AppState,
     storage: &ScopedStorage,
     input: ManagedSnapshotRead,
+    retention: Option<&R2ReaderHoldProfile>,
 ) -> HttpResult<(Response, DateTime<Utc>)> {
     let reference = input
         .binding
@@ -68,6 +75,7 @@ async fn read_held_bundle(
             &input.plan_id,
             &input.binding.reader_lease_ref,
             &reference,
+            retention,
         )
         .await
         .map_err(|_| PullError::Retryable("managed Delta reader hold could not be verified"))?
@@ -85,7 +93,7 @@ async fn read_held_bundle(
     };
     let response = tokio::time::timeout(
         remaining,
-        arco_uc::routes::table_reads::read_managed_delta_input(&uc, &ctx, &reference),
+        arco_uc::routes::table_reads::read_managed_delta_input(&uc, &ctx, &reference, retention),
     )
     .await
     .map_err(|_| ended_hold())??;
@@ -149,10 +157,10 @@ pub async fn bind(
             "managed Delta snapshot admission requires an authenticated submitter",
         ));
     }
-    let workspace = state
+    let (pilot, workspace) = state
         .worker_pull_pilot()
         .filter(|pilot| pilot.matches(&ctx.tenant, &ctx.workspace))
-        .and_then(|pilot| pilot.snapshot_workspace.clone())
+        .and_then(|pilot| Some((pilot, pilot.snapshot_workspace.clone()?)))
         .ok_or_else(|| {
             ApiError::from_status_and_message(
                 503,
@@ -167,6 +175,7 @@ pub async fn bind(
         input.delta_version,
         &input.expected_snapshot_id,
         plan_id,
+        pilot.snapshot_retention_r2.as_deref(),
     )
     .await
     .map_err(|error| {
@@ -200,6 +209,7 @@ pub async fn release_unselected(
     storage: &ScopedStorage,
     plan_id: &str,
     binding: &ManagedDeltaSnapshotBinding,
+    retention: Option<&R2ReaderHoldProfile>,
 ) {
     if let Some(reference) = binding.arco_reference(storage)
         && arco_catalog::managed_delta_snapshot::release_reader_hold(
@@ -207,6 +217,7 @@ pub async fn release_unselected(
             plan_id,
             &binding.reader_lease_ref,
             &reference,
+            retention,
         )
         .await
         .is_ok()
@@ -221,6 +232,7 @@ pub(super) fn check_hold<'a>(
     plan_id: &'a str,
     input: &'a ManagedDeltaSnapshotBinding,
     now: DateTime<Utc>,
+    retention: Option<Arc<R2ReaderHoldProfile>>,
 ) -> futures::future::BoxFuture<'a, Result<Option<DateTime<Utc>>, PullError>> {
     Box::pin(async move {
         let Some(reference) = input.arco_reference(storage) else {
@@ -234,6 +246,7 @@ pub(super) fn check_hold<'a>(
             &input.reader_lease_ref,
             &reference,
             now,
+            retention.as_deref(),
         )
         .await
         .map_err(|_| PullError::Retryable("managed Delta reader hold could not be verified"))

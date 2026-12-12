@@ -20,6 +20,7 @@ use object_store::signer::Signer as ObjectStoreSigner;
 #[derive(Debug, Clone)]
 pub struct S3StorageBackend {
     inner: ObjectStoreBackend,
+    r2_authority: Option<(String, String)>,
     #[cfg(feature = "qualification")]
     qualification_listing: Option<ObjectStoreBackend>,
 }
@@ -42,13 +43,11 @@ impl S3StorageBackend {
         let bucket = normalize_bucket(bucket)?;
         let builder = configured_s3_builder(&bucket);
         let etag_version_tokens = uses_r2_version_tokens(&builder);
+        let r2_authority = r2_account_endpoint(&builder).map(|endpoint| (endpoint, bucket.clone()));
         let (s3, conditional_s3) = build_s3_clients(builder.clone(), builder, &bucket)?;
-        Ok(Self::from_clients(
-            &bucket,
-            s3,
-            conditional_s3,
-            etag_version_tokens,
-        ))
+        let mut backend = Self::from_clients(&bucket, s3, conditional_s3, etag_version_tokens);
+        backend.r2_authority = r2_authority;
+        Ok(backend)
     }
 
     /// Creates a qualification adapter with bounded request time and ordinary retries.
@@ -139,6 +138,7 @@ impl S3StorageBackend {
         }
         Self {
             inner,
+            r2_authority: None,
             #[cfg(feature = "qualification")]
             qualification_listing: None,
         }
@@ -163,6 +163,27 @@ fn uses_r2_version_tokens(builder: &AmazonS3Builder) -> bool {
                     account.len() == 32 && account.bytes().all(|byte| byte.is_ascii_hexdigit())
                 })
         })
+}
+
+fn r2_account_endpoint(builder: &AmazonS3Builder) -> Option<String> {
+    // In virtual-host mode the configured endpoint is the entire bucket URL,
+    // so matching the account host would not identify the requested bucket.
+    for key in [
+        AmazonS3ConfigKey::VirtualHostedStyleRequest,
+        AmazonS3ConfigKey::S3Express,
+        AmazonS3ConfigKey::SkipSignature,
+    ] {
+        if builder.get_config_value(&key).as_deref() != Some("false") {
+            return None;
+        }
+    }
+    let endpoint = builder.get_config_value(&AmazonS3ConfigKey::Endpoint)?;
+    (builder
+        .get_config_value(&AmazonS3ConfigKey::Region)
+        .as_deref()
+        == Some("auto")
+        && uses_r2_version_tokens(builder))
+    .then_some(endpoint)
 }
 
 fn configured_s3_builder(bucket: &str) -> AmazonS3Builder {
@@ -274,6 +295,16 @@ impl StorageBackend for S3StorageBackend {
     async fn signed_url(&self, path: &str, expiry: Duration) -> Result<String> {
         self.inner.signed_url(path, expiry).await
     }
+
+    fn matches_r2_authority(&self, endpoint: &str, bucket: &str) -> bool {
+        self.ordered_listing_enabled()
+            && self
+                .r2_authority
+                .as_ref()
+                .is_some_and(|(configured_endpoint, configured_bucket)| {
+                    configured_endpoint == endpoint && configured_bucket == bucket
+                })
+    }
 }
 
 #[cfg(test)]
@@ -293,8 +324,9 @@ mod tests {
     use tokio::time::timeout;
 
     use super::{
-        S3StorageBackend, build_s3_clients, configured_s3_builder, normalize_bucket,
-        supports_ordered_listing, uses_r2_version_tokens,
+        AmazonS3Builder, AmazonS3ConfigKey, S3StorageBackend, build_s3_clients,
+        configured_s3_builder, normalize_bucket, r2_account_endpoint, supports_ordered_listing,
+        uses_r2_version_tokens,
     };
 
     #[derive(Debug, Default)]
@@ -556,6 +588,27 @@ mod tests {
             assert!(!uses_r2_version_tokens(
                 &configured_s3_builder("probe").with_endpoint(endpoint)
             ));
+        }
+    }
+
+    #[test]
+    fn r2_reader_profile_requires_signed_path_style_and_auto_region() {
+        let endpoint = "https://0123456789abcdef0123456789abcdef.r2.cloudflarestorage.com";
+        let builder = AmazonS3Builder::new()
+            .with_endpoint(endpoint)
+            .with_region("auto");
+        assert_eq!(r2_account_endpoint(&builder).as_deref(), Some(endpoint));
+        for (key, value) in [
+            (AmazonS3ConfigKey::VirtualHostedStyleRequest, "true"),
+            (AmazonS3ConfigKey::S3Express, "true"),
+            (AmazonS3ConfigKey::SkipSignature, "true"),
+            (AmazonS3ConfigKey::Region, "us-east-1"),
+            (
+                AmazonS3ConfigKey::Endpoint,
+                "https://s3.us-east-1.amazonaws.com",
+            ),
+        ] {
+            assert!(r2_account_endpoint(&builder.clone().with_config(key, value)).is_none());
         }
     }
 

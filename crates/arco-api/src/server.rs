@@ -911,7 +911,13 @@ impl Server {
                 let (storage, pilot) = crate::worker_pull_pilot::WorkerPullPilot::load(
                     path,
                     Arc::clone(&self.storage),
+                    &self.config,
                 )?;
+                if pilot.snapshot_retention_r2.is_some() && self.managed_delta_storage.is_some() {
+                    return Err(arco_core::Error::InvalidInput(
+                        "R2 snapshot reader retention requires co-located Delta storage".into(),
+                    ));
+                }
                 (storage, Some(Arc::new(pilot)))
             }
             None => (Arc::clone(&self.storage), None),

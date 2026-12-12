@@ -6,7 +6,9 @@ use std::time::Duration;
 use arco_catalog::authz::privileges::Privilege;
 use arco_catalog::credential_vending::{CredentialOperation, DEFAULT_CREDENTIAL_TTL};
 use arco_catalog::managed_delta::{PLACEMENT_PROPERTY, TABLE_COLUMNS, resolve_analytical_storage};
-use arco_catalog::managed_delta_snapshot::{retain_verified_snapshot, supports_local_reader_holds};
+use arco_catalog::managed_delta_snapshot::{
+    R2ReaderHoldProfile, retain_verified_snapshot, supports_reader_holds,
+};
 use arco_catalog::storage_governance::{PathDecision, path_normalization::GovernedPath};
 use arco_catalog::{Column, Table};
 use arco_core::canonical_json::to_canonical_bytes;
@@ -206,12 +208,12 @@ struct VerifiedSnapshot {
     authorization: AuthorizedCredentialPath,
 }
 
-/// Authorizes and selects a finite hold for Flow's local read-only task.
+/// Authorizes and selects a finite hold for Flow's read-only task.
 ///
 /// # Errors
 ///
 /// Refuses unbound catalog identity, wrong pins, unauthorized reads, and
-/// profiles whose analytical objects are outside the local retention authority.
+/// profiles whose analytical objects are outside the co-located retention authority.
 pub async fn retain_managed_delta_input(
     state: &UnityCatalogState,
     ctx: &UnityCatalogRequestContext,
@@ -219,9 +221,10 @@ pub async fn retain_managed_delta_input(
     version: i64,
     expected_snapshot_id: &str,
     plan_id: &str,
+    retention: Option<&R2ReaderHoldProfile>,
 ) -> UnityCatalogResult<(ManagedDeltaSnapshotRef, String)> {
     let storage = scoped_storage(state, ctx)?;
-    if !state.config.table_reads_enabled || !supports_local_reader_holds(&storage) {
+    if !state.config.table_reads_enabled || !supports_reader_holds(&storage, retention) {
         return Err(unsupported_hold());
     }
     if !(0..=MAX_PINNED_DELTA_VERSION).contains(&version)
@@ -262,6 +265,7 @@ pub async fn retain_managed_delta_input(
             .into_iter()
             .map(|object| object.identity)
             .collect(),
+        retention,
     )
     .await
     .map_err(map_catalog_error)
@@ -278,10 +282,11 @@ pub async fn read_managed_delta_input(
     state: &UnityCatalogState,
     ctx: &UnityCatalogRequestContext,
     reference: &ManagedDeltaSnapshotRef,
+    retention: Option<&R2ReaderHoldProfile>,
 ) -> UnityCatalogResult<Response> {
     let storage = scoped_storage(state, ctx)?;
     if !state.config.table_reads_enabled
-        || !supports_local_reader_holds(&storage)
+        || !supports_reader_holds(&storage, retention)
         || !reference.matches_scope(&storage)
     {
         return Err(unsupported_hold());

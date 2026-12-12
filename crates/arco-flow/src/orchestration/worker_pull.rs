@@ -63,13 +63,16 @@ const LOCK_RELEASE_RESERVE: Duration = Duration::from_millis(500);
 pub(crate) const PULL_RECHECK: &str = "worker-pull proposal must be re-evaluated";
 
 type Clock = Arc<dyn Fn() -> DateTime<Utc> + Send + Sync>;
-type CheckSnapshotHold =
-    for<'a> fn(
-        &'a ScopedStorage,
-        &'a str,
-        &'a ManagedDeltaSnapshotBinding,
-        DateTime<Utc>,
-    ) -> futures::future::BoxFuture<'a, PullResult<Option<DateTime<Utc>>>>;
+type CheckSnapshotHold = Arc<
+    dyn for<'a> Fn(
+            &'a ScopedStorage,
+            &'a str,
+            &'a ManagedDeltaSnapshotBinding,
+            DateTime<Utc>,
+        ) -> futures::future::BoxFuture<'a, PullResult<Option<DateTime<Utc>>>>
+        + Send
+        + Sync,
+>;
 type PullResult<T> = Result<T, PullError>;
 
 /// Configuration for an explicitly scoped, operator-owned pull host.
@@ -527,16 +530,25 @@ impl WorkerPull {
         self
     }
 
-    /// Installs the local owner's hold check for an accepted managed Delta input.
+    /// Installs the data owner's hold check for an accepted managed Delta input.
     /// Return `Ok(None)` only for a definitively ended hold. Unavailable or
     /// uncertain evidence must return an error. This check grants no data access.
     #[must_use]
     pub fn with_snapshot_hold_check(
         mut self,
         workspace: SnapshotWorkspaceScope,
-        check: CheckSnapshotHold,
+        check: impl for<'a> Fn(
+            &'a ScopedStorage,
+            &'a str,
+            &'a ManagedDeltaSnapshotBinding,
+            DateTime<Utc>,
+        )
+            -> futures::future::BoxFuture<'a, PullResult<Option<DateTime<Utc>>>>
+        + Send
+        + Sync
+        + 'static,
     ) -> Self {
-        self.snapshot_hold = Some((workspace, check));
+        self.snapshot_hold = Some((workspace, Arc::new(check)));
         self
     }
 

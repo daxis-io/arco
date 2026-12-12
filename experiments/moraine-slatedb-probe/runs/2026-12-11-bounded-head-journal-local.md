@@ -35,6 +35,14 @@ register/replay/collision/rename sequence through the journal and the real
 `ControlCatalogAuthority`, comparing name-to-stable-ID state at equivalent
 cuts. It also checks format-9 token and projection-intent provenance.
 
+The new `ObjectJournalAuthority` persists the bounded HEAD and immutable packs
+through `ScopedAuthorityStore`. Its focused `tests/object_journal.rs` contract
+passed 2/2 on `MemoryBackend`: one conditional HEAD publication per eligible
+commit, create-only pack upload followed by conditional pack selection, exact
+reads before and after packing, reopen, and changed-payload replay rejection.
+This is the storage seam required before a provider campaign; it is not yet a
+format-9 catalog adapter or real-S3 result.
+
 Focused semantic command:
 
 ```sh

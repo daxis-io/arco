@@ -52,6 +52,23 @@ IDs, name-collision no-ops, idempotent replay, changed-payload rejection, and
 projection-intent provenance. These tests use `MemoryBackend` only; they are
 not S3 qualification.
 
+`ObjectJournalAuthority` is the next storage seam. It persists the same
+bounded HEAD and immutable-pack model through `ScopedAuthorityStore`: an
+eligible commit is one conditional HEAD PUT after its read/validation phase,
+and packing is one create-only pack PUT followed by one conditional HEAD PUT.
+`tests/object_journal.rs` verifies initialization, exact reads across packing,
+reopen, and changed-payload replay rejection on `MemoryBackend`. This is an
+object-store contract test, not yet the matched provider campaign and not a
+format-9 catalog adapter.
+
+Run that focused contract with:
+
+```sh
+cargo shared test --locked \
+  --manifest-path experiments/moraine-slatedb-probe/Cargo.toml \
+  --test object_journal
+```
+
 The next separately bounded experiment is a matched stock `control/v1` versus
 journal-and-pack campaign on real S3. Fix roots, mutations, payload mix,
 concurrency, warmup, repetitions, retry policy, drain definition, and request,

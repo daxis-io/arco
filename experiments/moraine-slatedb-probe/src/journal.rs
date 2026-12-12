@@ -7,6 +7,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, MutexGuard};
 
+use arco_core::ScopedStorage;
+use arco_core::authority_storage::{AuthorityWritePrecondition, ScopedAuthorityStore};
+use arco_core::storage::WriteResult;
 use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -223,6 +226,305 @@ pub struct PreparedConsolidation {
 pub struct JournalAuthority {
     store: JournalStore,
     root: String,
+}
+
+/// An object-store-backed bounded journal authority.
+///
+/// This is the first storage-backed experiment arm. It deliberately keeps the
+/// local journal's wire model and authority semantics: an eligible mutation is
+/// stored in the bounded HEAD tail and selected by one conditional HEAD PUT;
+/// packing uploads an immutable object before selecting it with another
+/// conditional HEAD PUT. It is not the format-9 catalog adapter.
+pub struct ObjectJournalAuthority {
+    store: ScopedAuthorityStore,
+    root: String,
+    max_inline_entries: usize,
+}
+
+impl ObjectJournalAuthority {
+    const HEAD_PATH: &'static str = "journal/head.json";
+    const PACK_PREFIX: &'static str = "journal/packs/";
+
+    /// Creates an object-store-backed authority handle.
+    pub fn new(
+        storage: ScopedStorage,
+        root: impl Into<String>,
+        max_inline_entries: usize,
+    ) -> Result<Self, ProbeError> {
+        if max_inline_entries == 0 {
+            return Err(ProbeError::Invariant(
+                "max_inline_entries must be positive".to_string(),
+            ));
+        }
+        Ok(Self {
+            store: ScopedAuthorityStore::new(storage.into()),
+            root: root.into(),
+            max_inline_entries,
+        })
+    }
+
+    /// Creates the empty HEAD if it does not exist.
+    pub async fn initialize(&self) -> Result<(), ProbeError> {
+        let head = Head {
+            root: self.root.clone(),
+            max_inline_entries: self.max_inline_entries,
+            latest_revision: 0,
+            latest_witness: ZERO_WITNESS,
+            packs: Vec::new(),
+            tail: Vec::new(),
+        };
+        validate_head_size(&head)?;
+        validate_head_shape(&head)?;
+        match self
+            .store
+            .put(
+                Self::HEAD_PATH,
+                encode(&head)?,
+                AuthorityWritePrecondition::DoesNotExist,
+            )
+            .await?
+        {
+            WriteResult::Success { .. } => Ok(()),
+            WriteResult::PreconditionFailed { .. } => {
+                let (existing, _) = self.load_head().await?;
+                if existing.root == self.root
+                    && existing.max_inline_entries == self.max_inline_entries
+                {
+                    Ok(())
+                } else {
+                    Err(ProbeError::Invariant(
+                        "object journal HEAD belongs to another root or bound".to_string(),
+                    ))
+                }
+            }
+        }
+    }
+
+    /// Commits one mutation through a conditional object-store HEAD update.
+    pub async fn commit(
+        &self,
+        request_id: &str,
+        changes: Vec<Change>,
+    ) -> Result<CommitResult, ProbeError> {
+        validate_mutation(request_id, &changes)?;
+        let (head, version) = self.load_head().await?;
+        let entries = self.selected_entries(&head).await?;
+        validate_history(&entries, head.latest_revision, head.latest_witness)?;
+        if let Some(existing) = entries.iter().find(|entry| entry.request_id == request_id) {
+            if existing.changes != changes {
+                return Err(ProbeError::Invariant(format!(
+                    "request {request_id} replay changed its payload"
+                )));
+            }
+            return Ok(commit_result(&self.root, existing, true));
+        }
+        if head.tail.len() >= head.max_inline_entries {
+            return Err(ProbeError::Backpressure(format!(
+                "HEAD inline tail reached {} entries",
+                head.max_inline_entries
+            )));
+        }
+        let revision = head
+            .latest_revision
+            .checked_add(1)
+            .ok_or_else(|| ProbeError::Invariant("revision overflow".to_string()))?;
+        let entry = make_entry(revision, request_id, head.latest_witness, changes)?;
+        let mut next = head;
+        next.latest_revision = revision;
+        next.latest_witness = entry.witness;
+        next.tail.push(entry.clone());
+        validate_head_size(&next)?;
+        match self
+            .store
+            .put(
+                Self::HEAD_PATH,
+                encode(&next)?,
+                AuthorityWritePrecondition::MatchesVersion(version),
+            )
+            .await?
+        {
+            WriteResult::Success { .. } => Ok(commit_result(&self.root, &entry, false)),
+            WriteResult::PreconditionFailed { .. } => Err(ProbeError::CasConflict(
+                "object journal HEAD changed during commit".to_string(),
+            )),
+        }
+    }
+
+    /// Packs the oldest inline entries and selects the pack through HEAD CAS.
+    pub async fn pack(&self, count: usize) -> Result<(), ProbeError> {
+        if count == 0 {
+            return Err(ProbeError::Invariant(
+                "pack must contain at least one entry".to_string(),
+            ));
+        }
+        let (head, version) = self.load_head().await?;
+        if head.packs.len() >= MAX_SELECTED_PACKS {
+            return Err(ProbeError::Backpressure(
+                "selected pack read path reached its bound".to_string(),
+            ));
+        }
+        let selected = self.selected_entries(&head).await?;
+        validate_history(&selected, head.latest_revision, head.latest_witness)?;
+        if head.tail.len() < count {
+            return Err(ProbeError::Invariant(format!(
+                "cannot pack {count} entries from a {}-entry tail",
+                head.tail.len()
+            )));
+        }
+        let entries = head.tail[..count].to_vec();
+        let pack = Pack {
+            first_revision: entries[0].revision,
+            last_revision: entries[count - 1].revision,
+            digest: digest(&entries)?,
+            entries,
+        };
+        validate_pack_size(&pack)?;
+        let path = Self::pack_path(&pack.digest);
+        let bytes = encode(&pack)?;
+        match self
+            .store
+            .put(
+                &path,
+                bytes.clone(),
+                AuthorityWritePrecondition::DoesNotExist,
+            )
+            .await?
+        {
+            WriteResult::Success { .. } => {}
+            WriteResult::PreconditionFailed { .. } => {
+                if self.store.get(&path).await? != bytes {
+                    return Err(ProbeError::Invariant(
+                        "existing object journal pack differs".to_string(),
+                    ));
+                }
+            }
+        }
+        let mut next = head;
+        next.tail.drain(..count);
+        next.packs.push(PackRef {
+            first_revision: pack.first_revision,
+            last_revision: pack.last_revision,
+            object_id: Self::pack_path(&pack.digest),
+            digest: pack.digest,
+        });
+        validate_head_size(&next)?;
+        validate_head_shape(&next)?;
+        match self
+            .store
+            .put(
+                Self::HEAD_PATH,
+                encode(&next)?,
+                AuthorityWritePrecondition::MatchesVersion(version),
+            )
+            .await?
+        {
+            WriteResult::Success { .. } => Ok(()),
+            WriteResult::PreconditionFailed { .. } => Err(ProbeError::CasConflict(
+                "object journal HEAD changed during pack selection".to_string(),
+            )),
+        }
+    }
+
+    /// Reads the exact key/value state at a retained journal token.
+    pub async fn read_at(
+        &self,
+        token: &RevisionToken,
+    ) -> Result<BTreeMap<String, Bytes>, ProbeError> {
+        if token.root != self.root {
+            return Err(ProbeError::Invariant("revision root mismatch".to_string()));
+        }
+        let (head, _) = self.load_head().await?;
+        if token.revision > head.latest_revision {
+            return Err(ProbeError::Invariant(
+                "revision is newer than selected HEAD".to_string(),
+            ));
+        }
+        let entries = self.selected_entries(&head).await?;
+        validate_history(&entries, head.latest_revision, head.latest_witness)?;
+        let mut values = BTreeMap::new();
+        let mut witness = ZERO_WITNESS;
+        let mut reached = token.revision == 0;
+        for entry in entries {
+            if entry.revision <= token.revision {
+                apply_changes(&mut values, &entry.changes);
+                witness = entry.witness;
+                reached |= entry.revision == token.revision;
+            }
+        }
+        if !reached || witness != token.witness {
+            return Err(ProbeError::Invariant(
+                "revision witness is not selected by HEAD".to_string(),
+            ));
+        }
+        Ok(values)
+    }
+
+    async fn load_head(&self) -> Result<(Head, String), ProbeError> {
+        let before =
+            self.store.head(Self::HEAD_PATH).await?.ok_or_else(|| {
+                ProbeError::Invariant("object journal HEAD is missing".to_string())
+            })?;
+        let bytes = self.store.get(Self::HEAD_PATH).await?;
+        let after =
+            self.store.head(Self::HEAD_PATH).await?.ok_or_else(|| {
+                ProbeError::Invariant("object journal HEAD disappeared".to_string())
+            })?;
+        if before.version != after.version
+            || before.size != after.size
+            || bytes.len() as u64 != after.size
+        {
+            return Err(ProbeError::Invariant(
+                "object journal HEAD changed while reading".to_string(),
+            ));
+        }
+        let head: Head = serde_json::from_slice(&bytes).map_err(|error| {
+            ProbeError::Invariant(format!("journal HEAD decoding failed: {error}"))
+        })?;
+        if head.root != self.root || head.max_inline_entries != self.max_inline_entries {
+            return Err(ProbeError::Invariant(
+                "object journal HEAD belongs to another root or bound".to_string(),
+            ));
+        }
+        validate_head_size(&head)?;
+        validate_head_shape(&head)?;
+        Ok((head, after.version))
+    }
+
+    async fn selected_entries(&self, head: &Head) -> Result<Vec<JournalEntry>, ProbeError> {
+        let mut entries = Vec::new();
+        for reference in &head.packs {
+            let pack: Pack = serde_json::from_slice(&self.store.get(&reference.object_id).await?)
+                .map_err(|error| {
+                ProbeError::Invariant(format!("journal pack decoding failed: {error}"))
+            })?;
+            validate_pack(&pack)?;
+            if pack.digest != reference.digest
+                || pack.first_revision != reference.first_revision
+                || pack.last_revision != reference.last_revision
+            {
+                return Err(ProbeError::Invariant(
+                    "object journal pack reference failed integrity validation".to_string(),
+                ));
+            }
+            entries.extend(pack.entries);
+        }
+        entries.extend(head.tail.iter().cloned());
+        Ok(entries)
+    }
+
+    fn pack_id(digest: &[u8; 32]) -> String {
+        format!("pack-{}", hex::encode(digest))
+    }
+
+    fn pack_path(digest: &[u8; 32]) -> String {
+        format!("{}{}.json", Self::PACK_PREFIX, Self::pack_id(digest))
+    }
+}
+
+fn encode<T: Serialize>(value: &T) -> Result<Bytes, ProbeError> {
+    serde_json::to_vec(value)
+        .map(Bytes::from)
+        .map_err(|error| ProbeError::Invariant(format!("journal encoding failed: {error}")))
 }
 
 impl JournalAuthority {
@@ -710,6 +1012,20 @@ fn validate_head_size(head: &Head) -> Result<(), ProbeError> {
             bytes.len(),
             MAX_HEAD_BYTES
         )));
+    }
+    Ok(())
+}
+
+fn validate_head_shape(head: &Head) -> Result<(), ProbeError> {
+    if head.max_inline_entries == 0 || head.tail.len() > head.max_inline_entries {
+        return Err(ProbeError::Backpressure(
+            "HEAD inline tail exceeds its persisted bound".to_string(),
+        ));
+    }
+    if head.packs.len() > MAX_SELECTED_PACKS {
+        return Err(ProbeError::Backpressure(
+            "selected pack read path exceeds its bound".to_string(),
+        ));
     }
     Ok(())
 }

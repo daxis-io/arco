@@ -724,7 +724,7 @@ mod tests {
         let same = normalize_token("shared-token\n").unwrap();
         assert_eq!(normalize_token("shared-token").unwrap(), same);
         assert!(
-            Credentials::distinct(same.clone(), same.clone(), "other".to_string()).is_err(),
+            Credentials::distinct(same.clone(), same, "other".to_string()).is_err(),
             "publisher and reader duplicates must fail closed"
         );
         assert!(Credentials::distinct("a".into(), "b".into(), "a".into()).is_err());

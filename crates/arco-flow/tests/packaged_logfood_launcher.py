@@ -250,6 +250,8 @@ class StageOutput:
         self.base_env = base_env
         self.count = 0
         self.staged: list[dict[str, Any]] = []
+        self.refusals: list[str] = []
+        self.tamper_next = False
 
     def __call__(self, object_path: str, parquet: bytes) -> dict[str, Any]:
         run_id = Path(object_path).stem
@@ -266,7 +268,15 @@ class StageOutput:
         }
         run_test(self.config, "packaged_logfood::packaged_logfood_put_output", env)
         evidence = json.loads(out_json.read_text())
-        staged = validate_staged(evidence, object_path, parquet)
+        if self.tamper_next:
+            # Adverse case: report a read-back length that differs from the staged Parquet.
+            self.tamper_next = False
+            evidence = {**evidence, "readBackByteSize": evidence["readBackByteSize"] + 1}
+        try:
+            staged = validate_staged(evidence, object_path, parquet)
+        except AssertionError as error:
+            self.refusals.append(str(error))
+            raise
         self.staged.append({"objectPath": object_path, **staged})
         return staged
 
@@ -344,6 +354,7 @@ def make_dispatch_target(
 
     server = ThreadingHTTPServer((LOOPBACK_HOST, DISPATCH_TARGET_PORT), Handler)
     server.evidence = results  # type: ignore[attr-defined]
+    server.stage_output = stage_structured  # type: ignore[attr-defined]
     server.source_token_file = source_token_file  # type: ignore[attr-defined]
     Thread(target=server.serve_forever, daemon=True).start()
     return server
@@ -838,6 +849,39 @@ def run_steps(
         assert s3_head(config, checkpoint_key(run2["runId"])), "replacement checkpoint missing"
         evidence["cases"]["lateActivityReplacement"] = replaced
         procs.stop(rec3)
+
+    # Adverse: a third run whose staged read-back length differs from the Parquet it staged.
+    # The launcher must refuse before completion, so no owner publication or checkpoint follows.
+    post_events([activity_event(hour, 3000, "req_adverse")], recorder)
+    pin3 = pin_stream(reader, min_version=pin2["publishedVersion"] + 1)
+    manifest_body["codeVersionId"] = "logfood-" + pin3["pinId"][:8]
+    manifest_body["assets"][0]["execution"]["payload"]["streamPinId"] = pin3["pinId"]
+    http("POST", api + ws + "/manifests", publisher, manifest_body, expected=201)
+    _, run3 = http("POST", api + ws + "/runs", publisher,
+                   {"selection": [TASK], "runKey": f"logfood:{hour}:{pin3['pinId']}"}, expected=201)
+    dispatch.stage_output.tamper_next = True  # type: ignore[attr-defined]
+    refused = None
+    try:
+        dispatch_and_drain(queue, run3["runId"], dispatcher_url, control_url)
+    except Exception as error:  # the dispatch target answers with an error; completion is never sent
+        refused = type(error).__name__
+    refusals = dispatch.stage_output.refusals  # type: ignore[attr-defined]
+    assert refusals and "read-back byte size" in refusals[-1], refusals
+    evidence["cases"]["adverseStagedMismatchRefused"] = {
+        "refusal": refusals[-1], "drainError": refused, "runId": run3["runId"],
+    }
+    with proxy_mod.UsageProxy(API_PORT, drop_once=False) as proxy3:
+        env3 = reconciler_env(base, config, scratch, proxy3.url, seed)
+        rec4 = procs.start("reconciler-4", [str(config.bin_dir / "arco_flow_automation_reconciler")], env3)
+        ready(reconciler_url + "/health")
+        _, adverse_tick = http("POST", reconciler_url + "/run", None, {})
+        procs.stop(rec4)
+    assert adverse_tick.get("usage_publications") == 0, adverse_tick
+    assert not s3_head(config, checkpoint_key(run3["runId"])), "refused run must have no checkpoint"
+    evidence["cases"]["adverseOwnerState"] = {
+        "checkpointAbsent": True, "reconcilerTick": adverse_tick,
+        "ownerPublishForRun": [e for e in proxy3.evidence() if e["method"] == "POST" and e["path"] == USAGE],
+    }
 
     # Explicit Delta selections: old version (two executions) and latest (three executions).
     evidence["cases"]["delta"] = delta_versions(config, seed["usageTableId"], "all", base)

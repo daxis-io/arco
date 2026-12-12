@@ -1384,6 +1384,9 @@ def run_scenario(config: Config, scratch: Path) -> dict[str, Any]:
             for d in dispatch_results
         ]
         evidence["cases"]["listenersAfterRun"] = check_listeners(stack_listeners(procs, minio.pid))
+    except ProofRefusal as error:
+        error.partial = evidence  # allowlisted observations up to the refusal; never raw logs
+        raise
     finally:
         servers.close()
         procs.stop_all()
@@ -1435,7 +1438,9 @@ if __name__ == "__main__":
     try:
         raise SystemExit(main())
     except ProofRefusal as error:
-        receipt = {"ok": False, "refused": str(error), "schema": "packaged-logfood-proof/v2"}
+        partial = getattr(error, "partial", {})
+        receipt = {"ok": False, "refused": str(error), "schema": "packaged-logfood-proof/v2",
+                   "partialCases": partial.get("cases", {}), "controls": partial.get("controls", {})}
         try:
             write_private(Path(os.environ["LOGFOOD_OUT_DIR"]) / "refusal.json",
                           json.dumps(receipt, sort_keys=True, indent=2))

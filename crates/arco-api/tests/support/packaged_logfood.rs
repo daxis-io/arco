@@ -231,7 +231,6 @@ async fn packaged_logfood_put_output() {
     let backend = arco_storage::from_bucket(&root).unwrap();
     let storage = ScopedStorage::new(backend, TENANT, WORKSPACE).unwrap();
     let path = format!("outputs/usage/{run_id}.parquet");
-    let checksum = hex::encode(Sha256::digest(&data));
     storage
         .put_raw(
             &path,
@@ -240,16 +239,20 @@ async fn packaged_logfood_put_output() {
         )
         .await
         .expect("scoped put_raw DoesNotExist");
+    // Report only what the store returns: read the staged object back through the scoped
+    // storage and take SHA-256, length, and the adapter's opaque version from that read.
     let meta = storage
         .head_raw(&path)
         .await
         .expect("head_raw")
         .expect("object exists after put");
+    assert!(!meta.version.trim().is_empty(), "store returned a blank object version");
+    let readback = storage.get_raw(&path).await.expect("scoped read-back");
     let evidence = json!({
         "objectPath": path,
+        "readBackSha256": hex::encode(Sha256::digest(&readback)),
+        "readBackByteSize": readback.len(),
         "objectVersion": meta.version,
-        "checksumSha256": checksum,
-        "byteSize": data.len(),
     });
     std::fs::write(&out, serde_json::to_vec_pretty(&evidence).unwrap()).unwrap();
 }

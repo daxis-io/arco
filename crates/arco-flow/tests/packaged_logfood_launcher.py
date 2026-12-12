@@ -64,6 +64,8 @@ class Config:
     module_dir: Path  # holds packaged_logfood_worker.py, packaged_logfood_proxy.py, representative_callback_proxy.py
     out_dir: Path  # retained evidence root; created fresh
     pylib: Path | None = None  # Linux Python wheels (deltalake, pyarrow, datafusion, arro3)
+    test_source: Path | None = None  # overlay unity_catalog_table_read_production.rs (RS256 public key)
+    stage_contract: str = "structured"  # "structured" (#620 contract) or "version-string" (prototype 003595a7)
     s3_ak: str = "logfood-local"
     s3_sk: str = "logfood-local-secret"
     bucket: str = "arco-logfood-local"
@@ -80,6 +82,8 @@ class Config:
 
 def load_modules(config: Config) -> tuple[Any, Any]:
     """Import the worker and proxy modules from the configured directory."""
+    if config.pylib:
+        sys.path.insert(0, str(config.pylib))
     sys.path.insert(0, str(config.module_dir))
     import packaged_logfood_proxy  # type: ignore[import-not-found]
     import packaged_logfood_worker  # type: ignore[import-not-found]
@@ -152,6 +156,20 @@ def base_env(config: Config, scratch: Path) -> dict[str, str]:
     return env
 
 
+def write_rs256_public_key(config: Config, scratch: Path) -> Path:
+    """Write the test RS256 public key that the seed's table-read tokens are signed to match."""
+    if config.test_source is None:
+        raise SystemExit("LOGFOOD_TEST_SOURCE is required to configure RS256 table-read verification")
+    text = config.test_source.read_text()
+    match = re.search(r'const TEST_RSA_PUBLIC_KEY_PEM: &str = r"(-----BEGIN RSA PUBLIC KEY-----.*?-----END RSA PUBLIC KEY-----)";', text, re.S)
+    if not match:
+        raise AssertionError("TEST_RSA_PUBLIC_KEY_PEM not found in the overlay test source")
+    path = scratch / "rs256-public.pem"
+    path.write_text(match.group(1) + "\n")
+    path.chmod(0o600)
+    return path
+
+
 def write_secret(path: Path, value: str) -> Path:
     path.write_text(value)
     path.chmod(0o600)
@@ -211,14 +229,23 @@ class Queue:
 
 
 class StageOutput:
-    """Scoped object writer: invokes the test-only put helper and returns the S3 object version."""
+    """Scoped object writer for the structured #620 contract.
+
+    Calls the test-only put helper, which reads the staged object back through scoped storage.
+    Returns ``{"readBackSha256", "readBackByteSize", "objectVersion"}`` and rejects a missing
+    field, a blank version, or read-back bytes whose length or SHA-256 differ from the intended
+    Parquet bytes, before the completion callback can be sent.
+    """
+
+    REQUIRED = ("readBackSha256", "readBackByteSize", "objectVersion")
 
     def __init__(self, config: Config, scratch: Path) -> None:
         self.config = config
         self.scratch = scratch
         self.count = 0
+        self.staged: list[dict[str, Any]] = []
 
-    def __call__(self, object_path: str, parquet: bytes) -> str:
+    def __call__(self, object_path: str, parquet: bytes) -> dict[str, Any]:
         run_id = Path(object_path).stem
         self.count += 1
         local = self.scratch / f"output-{self.count}.parquet"
@@ -233,11 +260,30 @@ class StageOutput:
         }
         run_test(self.config, "packaged_logfood::packaged_logfood_put_output", env)
         evidence = json.loads(out_json.read_text())
-        if evidence["objectPath"] != object_path:
-            raise AssertionError("scoped writer returned a different object path")
-        if evidence["byteSize"] != len(parquet):
-            raise AssertionError("scoped writer byte size mismatch")
-        return evidence["objectVersion"]
+        staged = validate_staged(evidence, object_path, parquet)
+        self.staged.append({"objectPath": object_path, **staged})
+        return staged
+
+
+def validate_staged(evidence: dict[str, Any], object_path: str, parquet: bytes) -> dict[str, Any]:
+    """Reject any read-back evidence that is absent, blank, or differs from the intended bytes."""
+    for field in StageOutput.REQUIRED:
+        if field not in evidence:
+            raise AssertionError(f"staged output evidence is missing {field}")
+    if evidence.get("objectPath") != object_path:
+        raise AssertionError("scoped writer reported a different object path")
+    version = evidence["objectVersion"]
+    if not isinstance(version, str) or not version.strip():
+        raise AssertionError("staged object version is blank")
+    if type(evidence["readBackByteSize"]) is not int or evidence["readBackByteSize"] != len(parquet):
+        raise AssertionError("read-back byte size differs from the staged Parquet")
+    if evidence["readBackSha256"] != hashlib.sha256(parquet).hexdigest():
+        raise AssertionError("read-back SHA-256 differs from the staged Parquet")
+    return {
+        "readBackSha256": evidence["readBackSha256"],
+        "readBackByteSize": evidence["readBackByteSize"],
+        "objectVersion": version,
+    }
 
 
 def run_test(config: Config, name: str, env: dict[str, str]) -> None:
@@ -252,7 +298,15 @@ def run_test(config: Config, name: str, env: dict[str, str]) -> None:
 
 
 def make_dispatch_target(queue: Queue, worker: Any, config: Config, scratch: Path) -> ThreadingHTTPServer:
-    stage = StageOutput(config, scratch)
+    stage_structured = StageOutput(config, scratch)
+    if config.stage_contract == "structured":
+        stage = stage_structured
+    elif config.stage_contract == "version-string":
+        # Prototype only: the pinned 003595a7 worker takes a version string. Validation still runs
+        # in full before the string is returned, so a mismatch is refused before completion.
+        stage = lambda path, data: stage_structured(path, data)["objectVersion"]  # noqa: E731
+    else:
+        raise SystemExit(f"unknown stage contract {config.stage_contract!r}")
     source_token_file = scratch / "reader.token"
     results: list[dict[str, Any]] = []
 
@@ -537,6 +591,7 @@ def run_scenario(config: Config) -> dict[str, Any]:
     scratch = Path(tempfile.mkdtemp(prefix="logfood-scratch-", dir=config.out_dir.parent))
     scratch.chmod(0o700)
     worker, proxy_mod = load_modules(config)
+    write_rs256_public_key(config, scratch)
     base = base_env(config, scratch)
     procs = Procs(config.out_dir)
     evidence: dict[str, Any] = {"cases": {}, "config": {"bucket": config.bucket}}
@@ -741,7 +796,10 @@ def _config_from_env() -> Config:
         return value
 
     pylib = os.environ.get("LOGFOOD_PYLIB")
+    test_source = os.environ.get("LOGFOOD_TEST_SOURCE")
     return Config(
+        test_source=Path(test_source) if test_source else None,
+        stage_contract=os.environ.get("LOGFOOD_STAGE_CONTRACT", "structured"),
         bin_dir=Path(need("LOGFOOD_BIN_DIR")),
         test_bin=Path(need("LOGFOOD_TEST_BIN")),
         minio_bin=Path(need("LOGFOOD_MINIO_BIN")),

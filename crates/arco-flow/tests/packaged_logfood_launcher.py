@@ -694,10 +694,10 @@ def s3_read_json(config: Config, scratch: Path, key: str) -> dict[str, Any]:
 
 _DELTA_READ_SCRIPT = r'''
 import hashlib, json, os, sys
+sys.path.insert(0, sys.argv[4])  # explicit wheel directory; the child runs isolated (-I)
 from deltalake import DeltaTable
 from datafusion import SessionContext
 
-sys.path.insert(0, sys.argv[4])  # explicit wheel directory; the child runs isolated (-I)
 root, table_id, selection = sys.argv[1], sys.argv[2], json.loads(sys.argv[3])
 opts = {
     "AWS_ENDPOINT_URL": os.environ["AWS_ENDPOINT_URL"],

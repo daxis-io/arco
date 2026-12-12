@@ -46,7 +46,13 @@ cargo shared test --locked --manifest-path "$M" --test journal_pack
 ```
 
 The local randomized and serialized-fault slice is covered by this test. The
-next separately bounded experiment is a matched stock `control/v1` versus
+`catalog_semantics.rs` test then binds those expectations to the real Arco
+format-9 `ControlCatalogAuthority`: exact pre/post rename reads, stable table
+IDs, name-collision no-ops, idempotent replay, changed-payload rejection, and
+projection-intent provenance. These tests use `MemoryBackend` only; they are
+not S3 qualification.
+
+The next separately bounded experiment is a matched stock `control/v1` versus
 journal-and-pack campaign on real S3. Fix roots, mutations, payload mix,
 concurrency, warmup, repetitions, retry policy, drain definition, and request,
 byte, time, and spend ceilings before running it. Report HEAD bytes, pack

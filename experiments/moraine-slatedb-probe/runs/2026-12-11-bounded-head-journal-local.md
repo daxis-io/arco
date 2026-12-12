@@ -27,8 +27,10 @@ Implemented in `src/journal.rs`:
 - serialized store snapshots and validation before a fresh authority handle
   opens them;
 - seeded reference-model histories with randomized packing and consolidation;
-- stale pack upload, pending publication, and lost-ack recovery boundaries.
+- stale pack upload, pending publication, and lost-ack recovery boundaries;
 - selected-pack and consolidated-pack exact reads after serialized reopen;
+- the real format-9 catalog semantic contract for rename, idempotency,
+  name-collision no-ops, exact negative reads, and intent provenance.
 
 Focused command:
 
@@ -53,8 +55,9 @@ The focused suite passed 11/11 tests:
 - 12 seeded histories of 40 mutations each match the reference model.
 
 The full nested suite also passed after this change: 8 unit tests, 11 journal
-tests, 16 projection tests, 3 writer lifecycle tests, 1 doc test, and 3
-compile-fail doctests. Existing opt-in benchmarks remained ignored.
+tests, 1 catalog-semantics test, 16 projection tests, 3 writer lifecycle tests,
+1 doc test, and 3 compile-fail doctests. Existing opt-in benchmarks remained
+ignored.
 
 This is still not a durability or provider result. The second authority handle
 is restored from serialized state, but this is still not a provider or process

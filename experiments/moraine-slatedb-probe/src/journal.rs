@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use bytes::Bytes;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::ProbeError;
@@ -17,9 +17,10 @@ const ZERO_WITNESS: [u8; 32] = [0; 32];
 const MAX_SELECTED_PACKS: usize = 4;
 const MAX_HEAD_BYTES: usize = 64 * 1024;
 const MAX_PACK_BYTES: usize = 4 * 1024 * 1024;
+const MAX_SNAPSHOT_BYTES: usize = 32 * 1024 * 1024;
 
 /// One logical catalog mutation.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Change {
     /// Set a canonical key to a value.
     Put {
@@ -63,7 +64,7 @@ pub struct CommitResult {
     pub duplicate: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct JournalEntry {
     revision: u64,
     request_id: String,
@@ -72,7 +73,7 @@ struct JournalEntry {
     witness: [u8; 32],
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct Pack {
     first_revision: u64,
     last_revision: u64,
@@ -80,7 +81,7 @@ struct Pack {
     digest: [u8; 32],
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct PackRef {
     first_revision: u64,
     last_revision: u64,
@@ -88,7 +89,7 @@ struct PackRef {
     digest: [u8; 32],
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct Head {
     root: String,
     max_inline_entries: usize,
@@ -98,7 +99,7 @@ struct Head {
     tail: Vec<JournalEntry>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 struct StoreState {
     head_version: u64,
     head: Head,
@@ -106,7 +107,7 @@ struct StoreState {
 }
 
 /// Shared object-store-shaped state for one journal root.
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct JournalStore {
     inner: Arc<Mutex<StoreState>>,
 }
@@ -135,6 +136,30 @@ impl JournalStore {
         self.inner
             .lock()
             .map_err(|_| ProbeError::Invariant("journal store mutex poisoned".to_string()))
+    }
+
+    /// Serializes the object-store-shaped state for a fresh-process reopen test.
+    pub fn to_bytes(&self) -> Result<Vec<u8>, ProbeError> {
+        let state = self.lock()?;
+        serde_json::to_vec(&*state)
+            .map_err(|error| ProbeError::Invariant(format!("journal encoding failed: {error}")))
+    }
+
+    /// Restores a store from one serialized object-store-shaped state.
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, ProbeError> {
+        if bytes.len() > MAX_SNAPSHOT_BYTES {
+            return Err(ProbeError::Backpressure(format!(
+                "serialized journal is {} bytes, over the {}-byte bound",
+                bytes.len(),
+                MAX_SNAPSHOT_BYTES
+            )));
+        }
+        let state: StoreState = serde_json::from_slice(bytes)
+            .map_err(|error| ProbeError::Invariant(format!("journal decoding failed: {error}")))?;
+        validate_store_state(&state)?;
+        Ok(Self {
+            inner: Arc::new(Mutex::new(state)),
+        })
     }
 }
 
@@ -238,7 +263,7 @@ impl JournalAuthority {
                     "journal inline limit does not match selected HEAD".to_string(),
                 ));
             }
-            validate_head_size(&state.head)?;
+            validate_store_state(&state)?;
         }
         Ok(Self { store, root })
     }
@@ -361,8 +386,12 @@ impl JournalAuthority {
                 "HEAD changed after mutation preparation".to_string(),
             ));
         }
+        let next_head_version = state
+            .head_version
+            .checked_add(1)
+            .ok_or_else(|| ProbeError::Invariant("HEAD storage version exhausted".to_string()))?;
         state.head = plan.new_head;
-        state.head_version += 1;
+        state.head_version = next_head_version;
         Ok(plan.result)
     }
 
@@ -419,6 +448,10 @@ impl JournalAuthority {
             ));
         }
         let id = pack_id(&plan.pack.digest);
+        let next_head_version = state
+            .head_version
+            .checked_add(1)
+            .ok_or_else(|| ProbeError::Invariant("HEAD storage version exhausted".to_string()))?;
         state.packs.entry(id.clone()).or_insert(plan.pack.clone());
         let mut new_head = state.head.clone();
         new_head.tail.drain(..plan.prefix_len);
@@ -429,7 +462,7 @@ impl JournalAuthority {
             digest: plan.pack.digest,
         });
         state.head = new_head;
-        state.head_version += 1;
+        state.head_version = next_head_version;
         Ok(())
     }
 
@@ -482,6 +515,10 @@ impl JournalAuthority {
                 "HEAD changed before pack consolidation".to_string(),
             ));
         }
+        let next_head_version = state
+            .head_version
+            .checked_add(1)
+            .ok_or_else(|| ProbeError::Invariant("HEAD storage version exhausted".to_string()))?;
         state.packs.entry(id.clone()).or_insert(plan.pack.clone());
         state.head.packs = vec![PackRef {
             first_revision: plan.pack.first_revision,
@@ -489,7 +526,7 @@ impl JournalAuthority {
             object_id: id,
             digest: plan.pack.digest,
         }];
-        state.head_version += 1;
+        state.head_version = next_head_version;
         Ok(())
     }
 
@@ -583,8 +620,8 @@ fn selected_pack_entries(state: &StoreState) -> Result<Vec<JournalEntry>, ProbeE
         let pack = state.packs.get(&reference.object_id).ok_or_else(|| {
             ProbeError::Invariant(format!("selected pack {} is missing", reference.object_id))
         })?;
+        validate_pack(pack)?;
         if pack.digest != reference.digest
-            || digest(&pack.entries)? != pack.digest
             || pack.first_revision != reference.first_revision
             || pack.last_revision != reference.last_revision
         {
@@ -596,6 +633,52 @@ fn selected_pack_entries(state: &StoreState) -> Result<Vec<JournalEntry>, ProbeE
         entries.extend(pack.entries.iter().cloned());
     }
     Ok(entries)
+}
+
+fn validate_store_state(state: &StoreState) -> Result<(), ProbeError> {
+    if state.head_version == u64::MAX {
+        return Err(ProbeError::Invariant(
+            "HEAD storage version exhausted".to_string(),
+        ));
+    }
+    if state.head.max_inline_entries == 0 || state.head.tail.len() > state.head.max_inline_entries {
+        return Err(ProbeError::Invariant(
+            "HEAD inline tail exceeds its persisted bound".to_string(),
+        ));
+    }
+    if state.head.packs.len() > MAX_SELECTED_PACKS {
+        return Err(ProbeError::Invariant(
+            "selected pack read path exceeds its bound".to_string(),
+        ));
+    }
+    for pack in state.packs.values() {
+        validate_pack(pack)?;
+    }
+    validate_head_size(&state.head)?;
+    validate_selected_history(state)
+}
+
+fn validate_pack(pack: &Pack) -> Result<(), ProbeError> {
+    let first = pack
+        .entries
+        .first()
+        .ok_or_else(|| ProbeError::Invariant("pack must contain an entry".to_string()))?;
+    let last = pack
+        .entries
+        .last()
+        .ok_or_else(|| ProbeError::Invariant("pack must contain an entry".to_string()))?;
+    if pack.first_revision != first.revision || pack.last_revision != last.revision {
+        return Err(ProbeError::Invariant(
+            "pack boundaries do not match its entries".to_string(),
+        ));
+    }
+    validate_pack_size(pack)?;
+    if digest(&pack.entries)? != pack.digest {
+        return Err(ProbeError::Invariant(
+            "pack integrity validation failed: digest mismatch".to_string(),
+        ));
+    }
+    Ok(())
 }
 
 impl JournalStore {

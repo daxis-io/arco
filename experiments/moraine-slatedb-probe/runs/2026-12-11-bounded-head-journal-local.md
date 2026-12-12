@@ -1,6 +1,6 @@
 # Bounded HEAD journal local contract
 
-Date: 2026-12-11
+Date: 2026-12-12
 
 Branch: `codex/slatedb-writer-benchmark`
 
@@ -24,7 +24,11 @@ Implemented in `src/journal.rs`:
   successor publication;
 - pack consolidation so repeated pack/checkpoint cycles restore write progress;
 - exact replay through packed and inline entries, including tombstones;
-- opening a second authority handle over the same object-store-shaped state.
+- serialized store snapshots and validation before a fresh authority handle
+  opens them;
+- seeded reference-model histories with randomized packing and consolidation;
+- stale pack upload, pending publication, and lost-ack recovery boundaries.
+- selected-pack and consolidated-pack exact reads after serialized reopen;
 
 Focused command:
 
@@ -34,7 +38,7 @@ cargo shared test --locked \
   --test journal_pack
 ```
 
-The focused suite passed 8/8 tests:
+The focused suite passed 11/11 tests:
 
 - exact revisions survive packing and reopen;
 - bounded-tail backpressure has no partial commit;
@@ -43,14 +47,17 @@ The focused suite passed 8/8 tests:
 - stale packs remain unselected and can be explicitly cleaned up;
 - cross-root plans and publication over corrupted history fail closed;
 - oversized HEAD candidates are rejected without a partial commit;
-- consolidation restores progress after the selected-pack bound.
+- consolidation restores progress after the selected-pack bound;
+- serialized reopen preserves selected state and lost-ack replay;
+- selected and consolidated packs remain readable after serialized reopen;
+- 12 seeded histories of 40 mutations each match the reference model.
 
-The full nested suite also passed after this change: 8 unit tests, 8 journal
+The full nested suite also passed after this change: 8 unit tests, 11 journal
 tests, 16 projection tests, 3 writer lifecycle tests, 1 doc test, and 3
 compile-fail doctests. Existing opt-in benchmarks remained ignored.
 
 This is still not a durability or provider result. The second authority handle
-shares the deterministic object-store-shaped state; it is not a serialized
-fresh-process reload. Pack upload-before-selection is represented logically,
-but crash timing, S3 conditional requests, retention/GC and drained request or
-byte cost remain unqualified.
+is restored from serialized state, but this is still not a provider or process
+crash result. Pack upload-before-selection is represented logically, but crash
+timing, S3 conditional requests, retention/GC and drained request or byte cost
+remain unqualified.

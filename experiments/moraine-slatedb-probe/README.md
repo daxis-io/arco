@@ -28,9 +28,12 @@ The deterministic tests cover exact revision reads through tombstones and
 renames, receipt replay after a simulated lost acknowledgment, changed-payload
 rejection, same-HEAD writer races, cross-root plan rejection, bounded-tail and
 encoded-byte backpressure, stale pack selection and cleanup, pack integrity
-failure, consolidation after repeated pack cycles, and opening a second handle
-to the same object-store-shaped state. This is a logical contract harness, not
-an S3 implementation and not a product format. It intentionally does not model
+failure, consolidation after repeated pack cycles, and serialized reopening of
+the same object-store-shaped state. The seeded history test runs 12 seeds
+and 40 mutations per seed against a reference model, including random packing
+and consolidation. Serialized snapshots validate the selected history before
+another authority handle opens them. This is a logical contract harness, not an
+S3 implementation and not a product format. It intentionally does not model
 Arco's full format-9 rows, projection outbox, retention pins, or provider
 request/byte costs yet. The read path is deliberately a simple full-history
 reference implementation; no read-amplification claim is made here.
@@ -42,10 +45,13 @@ M=experiments/moraine-slatedb-probe/Cargo.toml
 cargo shared test --locked --manifest-path "$M" --test journal_pack
 ```
 
-The next qualification slice must add randomized histories and fault points,
-then compare the journal and pack's fully drained work with stock `control/v1`
-on real S3. The key measurements are HEAD bytes, pack bytes, GET/PUT/LIST/
-DELETE counts, exact-read p99, orphan bytes, and maintenance/backpressure lag.
+The local randomized and serialized-fault slice is covered by this test. The
+next separately bounded experiment is a matched stock `control/v1` versus
+journal-and-pack campaign on real S3. Fix roots, mutations, payload mix,
+concurrency, warmup, repetitions, retry policy, drain definition, and request,
+byte, time, and spend ceilings before running it. Report HEAD bytes, pack
+bytes, GET/PUT/LIST/DELETE counts, exact-read p99, orphan bytes, and
+maintenance/backpressure lag with source, fixture, and result identities.
 
 ## Writer lifecycle comparison
 

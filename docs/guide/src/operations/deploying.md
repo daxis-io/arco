@@ -58,7 +58,16 @@ docker build --build-arg ARCO_BINARIES="arco-api arco_control_store_worker" -t a
 
 ## Required configuration
 
-Every service is configured through environment variables:
+Services read their runtime settings from environment variables. Enrolled catalog
+serving additionally requires a retained allocation file: run the offline
+`arco-api provision-catalog CONFIG` command under the provisioner role, then pin
+`arco-api serve-enrolled CONFIG` and that file for every serving replica. Follow
+[Catalog Storage Enrollment](../reference/catalog-storage-enrollment.md) for
+independent registry storage, role separation, and the exclusive deployment fence.
+Dropping that command selects legacy serving and must be prevented for enrolled
+scopes. This first mode supports one legacy root with in-process compaction.
+
+Shared environment settings include:
 
 - Storage and scope: every service reads `ARCO_STORAGE_BUCKET`. Give it an
   explicit scheme (`s3://`, `gs://` or `az://`); a bare bucket name is treated

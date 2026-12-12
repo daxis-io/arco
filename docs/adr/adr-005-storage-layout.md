@@ -21,6 +21,7 @@ tenant={tenant}/workspace={workspace}/
 ├── manifests/
 │   ├── root.manifest.json           # Bootstrap object - points to domain entry paths
 │   ├── bootstrap.json               # Catalog provisioning/completion record
+│   ├── storage-identity.json        # Optional create-only enrollment claim (ADR-048)
 │   ├── catalog.pointer.json         # Tier-1 visibility pointer
 │   ├── lineage.pointer.json         # Tier-1 visibility pointer
 │   ├── executions.manifest.json     # Tier-2: run/task execution state
@@ -60,6 +61,12 @@ tenant={tenant}/workspace={workspace}/
     └── {domain}/
         └── snapshot_v{version}_{ulid}.parquet  # Tier-2 compacted state
 ```
+
+Enrolled legacy roots also retain
+`tenant={tenant}/workspace={workspace}/admin/catalog-storage-allocation.json`
+in an **independent registry bucket**, never under the catalog bucket's failure
+boundary. The on-demand provisioner owns that record and the local identity claim;
+runtime only reads them. See [ADR-048](adr-048-independent-catalog-storage-identity.md).
 
 ### Path Conventions
 

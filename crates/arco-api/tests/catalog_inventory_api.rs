@@ -10,6 +10,50 @@ mod support;
 use support::{helpers, test_router_with_backend};
 
 #[tokio::test]
+async fn enrolled_catalog_refuses_total_prefix_loss() -> Result<()> {
+    use arco_catalog::storage_allocation::{CatalogAllocation, CatalogStorageProvisioner};
+    use arco_core::storage::{MemoryBackend, StorageBackend};
+    use std::sync::Arc;
+    let registry = Arc::new(MemoryBackend::new());
+    let data = Arc::new(MemoryBackend::new());
+    let allocation = CatalogAllocation {
+        tenant: "test-tenant".into(),
+        workspace: "test-workspace".into(),
+        storage_bucket: "s3://catalog".into(),
+        operation_id: uuid::Uuid::new_v4(),
+        adopt_existing: false,
+    };
+    let owner =
+        || CatalogStorageProvisioner::new(registry.clone(), data.clone(), allocation.clone());
+    owner()?.provision().await?;
+    let router = arco_api::server::ServerBuilder::new()
+        .debug(true)
+        .storage_backend(owner()?.open().await?)
+        .build()
+        .test_router();
+    post_json_in_workspace(
+        router.clone(),
+        "test-workspace",
+        "/api/v1/namespaces",
+        serde_json::json!({"name":"before_loss"}),
+    )
+    .await?;
+    for object in data.list("").await? {
+        data.delete(&object.path).await?;
+    }
+    let request = helpers::make_request(
+        Method::POST,
+        "/api/v1/namespaces",
+        Some(serde_json::json!({"name":"after_loss"})),
+    )?;
+    let response = router.oneshot(request).await.map_err(|err| match err {})?;
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert!(data.list("").await?.is_empty());
+    assert!(owner()?.open().await.is_err());
+    Ok(())
+}
+
+#[tokio::test]
 async fn catalog_mutation_refuses_to_reinitialize_missing_state() -> Result<()> {
     use arco_core::{CatalogDomain, CatalogPaths, ScopedStorage};
 

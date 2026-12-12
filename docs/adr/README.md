@@ -60,3 +60,4 @@ Each ADR follows this structure:
 | [045](adr-045-catalog-authorization-enforcement.md) | Catalog Authorization Enforcement | Proposed |
 | [046](adr-046-flow-acceptance-frontier.md) | Flow Acceptance Frontier | Accepted |
 | [047](adr-047-table-format-protocol-libraries.md) | Upstream Libraries for Table-Format Protocols | Proposed |
+| [048](adr-048-independent-catalog-storage-identity.md) | Independent Catalog Storage Identity | Proposed |

@@ -29,10 +29,260 @@ use arco_core::{Error as CoreError, Result as CoreResult, ScopedStorage};
 
 use arco_catalog::manifest::{CatalogDomainManifest, DomainManifestPointer, RootManifest};
 use arco_catalog::parquet_util::NamespaceRecord;
+use arco_catalog::storage_allocation::{
+    ALLOCATION_RECORD, CatalogAllocation, CatalogStorageProvisioner, IDENTITY_CLAIM,
+};
 use arco_catalog::tier1_events::CatalogDdlEvent;
 use arco_catalog::write_options::WriteOptions;
 use arco_catalog::{CatalogWriter, Tier1Compactor, Tier1Writer};
 use arco_core::{CatalogDomain, CatalogPaths};
+
+fn allocation() -> CatalogAllocation {
+    CatalogAllocation {
+        tenant: "acme".into(),
+        workspace: "production".into(),
+        storage_bucket: "s3://catalog".into(),
+        operation_id: uuid::Uuid::new_v4(),
+        adopt_existing: false,
+    }
+}
+
+#[tokio::test]
+async fn allocation_survives_complete_catalog_loss() {
+    let registry = Arc::new(MemoryBackend::new());
+    let data = Arc::new(MemoryBackend::new());
+    let allocation = allocation();
+    let owner = || {
+        CatalogStorageProvisioner::new(registry.clone(), data.clone(), allocation.clone()).unwrap()
+    };
+    assert!(owner().open().await.is_err());
+    owner().provision().await.unwrap();
+    let checked = owner().open().await.unwrap();
+    let scoped = ScopedStorage::new(checked.clone(), "acme", "production").unwrap();
+    assert!(Tier1Writer::new(scoped.clone()).initialize().await.is_ok());
+    assert!(scoped.delete(IDENTITY_CLAIM).await.is_err());
+    assert!(
+        checked
+            .head("tenant=other/workspace=production/manifests/root.manifest.json")
+            .await
+            .is_err()
+    );
+    for object in data.list("").await.unwrap() {
+        data.delete(&object.path).await.unwrap();
+    }
+    assert!(Tier1Writer::new(scoped).initialize().await.is_err());
+    assert!(owner().open().await.is_err());
+    assert!(owner().provision().await.is_err());
+    assert!(data.list("").await.unwrap().is_empty());
+    assert_eq!(registry.list("").await.unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn allocation_refuses_conflicting_operation_and_wrong_backend() {
+    let registry = Arc::new(MemoryBackend::new());
+    let data = Arc::new(MemoryBackend::new());
+    let allocation = allocation();
+    CatalogStorageProvisioner::new(registry.clone(), data.clone(), allocation.clone())
+        .unwrap()
+        .provision()
+        .await
+        .unwrap();
+    let mut other = allocation.clone();
+    other.operation_id = uuid::Uuid::new_v4();
+    assert!(
+        CatalogStorageProvisioner::new(registry.clone(), data, other)
+            .unwrap()
+            .provision()
+            .await
+            .is_err()
+    );
+    let empty = Arc::new(MemoryBackend::new());
+    assert!(
+        CatalogStorageProvisioner::new(registry, empty.clone(), allocation)
+            .unwrap()
+            .open()
+            .await
+            .is_err()
+    );
+    assert!(empty.list("").await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn allocation_reconciles_lost_reserve_claim_and_completion_responses() {
+    for phase in ["reserve", "claim", "complete"] {
+        let registry = Arc::new(FailingBackend::new());
+        let data = Arc::new(FailingBackend::new());
+        let allocation = allocation();
+        let owner = || {
+            CatalogStorageProvisioner::new(registry.clone(), data.clone(), allocation.clone())
+                .unwrap()
+        };
+        let record = format!("tenant=acme/workspace=production/{ALLOCATION_RECORD}");
+        let claim = format!("tenant=acme/workspace=production/{IDENTITY_CLAIM}");
+        if phase == "complete" {
+            data.fail_on_write.write().unwrap().insert(claim.clone());
+            assert!(owner().provision().await.is_err());
+        }
+        if phase == "claim" {
+            data.fail_after_write.write().unwrap().insert(claim);
+        } else {
+            registry.fail_after_write.write().unwrap().insert(record);
+        }
+        assert!(owner().provision().await.is_err(), "{phase}");
+        owner().provision().await.unwrap();
+        assert!(owner().open().await.is_ok(), "{phase}");
+    }
+}
+
+#[tokio::test]
+async fn allocation_pending_or_missing_external_record_never_serves() {
+    let registry = Arc::new(FailingBackend::new());
+    let data = Arc::new(FailingBackend::new());
+    let allocation = allocation();
+    let owner = || {
+        CatalogStorageProvisioner::new(registry.clone(), data.clone(), allocation.clone()).unwrap()
+    };
+    data.fail_on_write
+        .write()
+        .unwrap()
+        .insert(format!("tenant=acme/workspace=production/{IDENTITY_CLAIM}"));
+    assert!(owner().provision().await.is_err());
+    assert!(owner().open().await.is_err());
+    owner().provision().await.unwrap();
+    let checked = owner().open().await.unwrap();
+    registry
+        .delete(&format!(
+            "tenant=acme/workspace=production/{ALLOCATION_RECORD}"
+        ))
+        .await
+        .unwrap();
+    assert!(
+        checked
+            .get("tenant=acme/workspace=production/manifests/root.manifest.json")
+            .await
+            .is_err()
+    );
+    assert!(owner().provision().await.is_err());
+}
+
+#[tokio::test]
+async fn allocation_enrollment_preserves_existing_heads() {
+    let registry = Arc::new(MemoryBackend::new());
+    let data = Arc::new(MemoryBackend::new());
+    let storage = ScopedStorage::new(data.clone(), "acme", "production").unwrap();
+    Tier1Writer::new(storage.clone())
+        .initialize()
+        .await
+        .unwrap();
+    let before = storage.get_raw(CatalogPaths::ROOT_MANIFEST).await.unwrap();
+    let mut allocation = allocation();
+    assert!(
+        CatalogStorageProvisioner::new(registry.clone(), data.clone(), allocation.clone())
+            .unwrap()
+            .provision()
+            .await
+            .is_err()
+    );
+    allocation.adopt_existing = true;
+    CatalogStorageProvisioner::new(registry.clone(), data.clone(), allocation.clone())
+        .unwrap()
+        .provision()
+        .await
+        .unwrap();
+    assert_eq!(
+        storage.get_raw(CatalogPaths::ROOT_MANIFEST).await.unwrap(),
+        before
+    );
+    assert!(
+        CatalogStorageProvisioner::new(registry, data, allocation)
+            .unwrap()
+            .open()
+            .await
+            .is_ok()
+    );
+}
+
+#[tokio::test]
+async fn allocation_pending_adoption_refuses_lost_original_state() {
+    let registry = Arc::new(FailingBackend::new());
+    let data = Arc::new(MemoryBackend::new());
+    let scoped = ScopedStorage::new(data.clone(), "acme", "production").unwrap();
+    Tier1Writer::new(scoped).initialize().await.unwrap();
+    let mut allocation = allocation();
+    allocation.adopt_existing = true;
+    let owner = || {
+        CatalogStorageProvisioner::new(registry.clone(), data.clone(), allocation.clone()).unwrap()
+    };
+    registry.fail_after_write.write().unwrap().insert(format!(
+        "tenant=acme/workspace=production/{ALLOCATION_RECORD}"
+    ));
+    assert!(owner().provision().await.is_err());
+    for object in data.list("").await.unwrap() {
+        data.delete(&object.path).await.unwrap();
+    }
+    assert!(owner().provision().await.is_err());
+    assert!(owner().open().await.is_err());
+    assert!(data.list("").await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn allocation_rejects_corrupt_claim_and_unavailable_registry() {
+    for bytes in [
+        Bytes::from_static(b"invalid"),
+        Bytes::from(vec![b' '; 4097]),
+    ] {
+        let registry = Arc::new(FailingBackend::new());
+        let data = Arc::new(MemoryBackend::new());
+        let allocation = allocation();
+        let owner = || {
+            CatalogStorageProvisioner::new(registry.clone(), data.clone(), allocation.clone())
+                .unwrap()
+        };
+        owner().provision().await.unwrap();
+        let checked = owner().open().await.unwrap();
+        let root = "tenant=acme/workspace=production/manifests/root.manifest.json";
+        assert!(checked.head(root).await.is_ok());
+        registry.fail_on_read(&format!(
+            "tenant=acme/workspace=production/{ALLOCATION_RECORD}"
+        ));
+        let uncommitted = "tenant=acme/workspace=production/ledger/catalog/uncommitted.json";
+        assert!(
+            checked
+                .put(uncommitted, Bytes::new(), WritePrecondition::DoesNotExist)
+                .await
+                .is_err()
+        );
+        assert!(data.head(uncommitted).await.unwrap().is_none());
+        assert!(
+            checked
+                .head("tenant=acme/workspace=production-other/x")
+                .await
+                .is_err()
+        );
+        assert!(
+            checked
+                .head("tenant=acme/workspace=production/../x")
+                .await
+                .is_err()
+        );
+        let claim = format!("tenant=acme/workspace=production/{IDENTITY_CLAIM}");
+        assert!(
+            checked
+                .put(&claim, bytes.clone(), WritePrecondition::None)
+                .await
+                .is_err()
+        );
+        data.put(&claim, bytes, WritePrecondition::None)
+            .await
+            .unwrap();
+        assert!(checked.head(root).await.is_err());
+        assert!(owner().open().await.is_err());
+        assert!(owner().provision().await.is_err());
+        registry.fail_all();
+        assert!(checked.head(root).await.is_err());
+        assert!(owner().open().await.is_err());
+    }
+}
 
 // ============================================================================
 // FailingBackend - Configurable failure injection

@@ -360,6 +360,18 @@ def process_name(pid: int) -> str:
         return "?"
 
 
+def await_listeners(expected: dict[int, int], watch: tuple[int, ...], deadline_s: float = 20.0) -> list[dict[str, Any]]:
+    """Wait for the expected listeners to bind; wrong owners or non-loopback binds still refuse at once."""
+    end = time.monotonic() + deadline_s
+    while True:
+        try:
+            return check_listeners(expected, watch)
+        except ProofRefusal as error:
+            if absent not in str(error) or time.monotonic() >= end:
+                raise
+            time.sleep(0.2)
+
+
 def check_listeners(expected: dict[int, int], watch: tuple[int, ...] = STACK_PORTS) -> list[dict[str, Any]]:
     """Fail closed on a watched port with a non-loopback listener, a foreign owner, or a gap."""
     seen: list[dict[str, Any]] = []
@@ -1048,7 +1060,7 @@ def run_scenario(config: Config, scratch: Path) -> dict[str, Any]:
             "--address", f"{LOOPBACK}:{S3_PORT}", "--console-address", f"{LOOPBACK}:{MINIO_CONSOLE_PORT}",
         ], minio_env)
         ready(config.s3_endpoint + "/minio/health/ready")
-        evidence["cases"]["minioListenersBeforeBucketMutation"] = check_listeners(
+        evidence["cases"]["minioListenersBeforeBucketMutation"] = await_listeners(
             {S3_PORT: minio.pid, MINIO_CONSOLE_PORT: minio.pid}, watch=(S3_PORT, MINIO_CONSOLE_PORT))
         env_aws = aws_env(config, scratch)
         for args in (["create-bucket", "--bucket", config.bucket],

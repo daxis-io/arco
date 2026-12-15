@@ -743,6 +743,9 @@ impl ControlMvpTxn {
         if let Some(value) = self.reads.values.get(key) {
             return Ok(value.clone());
         }
+        self.store
+            .refresh_transaction_versions(self.base.pointer_version())
+            .await;
         if let TransactionBase::Bounded(base) = &self.base {
             let value = self.memoized_read(base.get(&self.store, key)).await?;
             return self.reads.point(key, value);
@@ -761,6 +764,9 @@ impl ControlMvpTxn {
         &self,
         id: &str,
     ) -> Result<Option<ControlMvpProjectionOutboxRecord>> {
+        self.store
+            .refresh_transaction_versions(self.base.pointer_version())
+            .await;
         #[cfg(any(test, feature = "test-utils"))]
         if let Some(base) = &self.eager_base {
             return Ok(base
@@ -860,6 +866,9 @@ impl ControlMvpTxn {
         if let Some(result) = self.reads.ranges.get(&cache_key) {
             return Ok(*result);
         }
+        self.store
+            .refresh_transaction_versions(self.base.pointer_version())
+            .await;
         if let TransactionBase::Bounded(base) = &self.base {
             let rows = self
                 .memoized_read(base.range(&self.store, range.start(), Some(range.end())))
@@ -970,6 +979,9 @@ impl ControlMvpTxn {
     )]
     async fn scan_lazy(&mut self, request: ScanRequest) -> Result<ScanPage> {
         request.validate_for_origin(&self.store.scope, Some(self.nonce))?;
+        self.store
+            .refresh_transaction_versions(self.base.pointer_version())
+            .await;
         let token = self.base.token(&self.store);
         if let Some(cursor) = &request.token {
             let ScanContinuationOrigin::Transaction { base, .. } = &cursor.origin else {

@@ -70,6 +70,45 @@ requires the observed CAS version. This changes neither the authority format
 nor which scopes use the control authority. Current point reads and scans use
 the pinned result directly instead of issuing a preliminary HEAD probe.
 
+## Transaction preparation observations
+
+Format-9 transactions with an enabled read cache reuse successful immutable
+version observations while preparing the mutation. Observations belong to the
+transaction's private store clone, so backend, root, scope and pinned revision
+cannot be mixed with another transaction. A separately charged 128 KiB budget
+counts normalized path/version lengths plus 128 bytes per entry; this is bounded
+logical ownership accounting, not an RSS measurement. Once full, uncached version
+lookups continue normally. Failed, empty-version and wrong-size observations
+are not retained. Cold cache fills still check storage after fetching payloads;
+a failed post-read check invalidates the corresponding observation.
+
+This extends transaction snapshot reuse across keys. A later preparation read
+can reuse already authenticated cached bytes after an immutable object changes.
+Before a new point, range, scan or outbox lookup reuses observations, one HEAD checks that the
+authority version still matches the transaction's pinned version. A changed,
+missing or uncheckable authority permanently clears and disables these
+observations, restoring individual object probes. This preserves reclamation
+fences without renewing retention. Already memoized point and range results
+keep their existing behavior. Count this additional authority HEAD when
+measuring request savings.
+Commit drops all preparation observations before complete replay and retains
+the existing publication-time availability, integrity, epoch and CAS checks.
+Exact readers, maintenance, bounded recovery and authority-8 keep their existing
+read behavior. This does not eliminate full-state replay or change the storage
+format. Request savings require matched runs with identical initial cache state;
+they do not establish a provider latency or throughput improvement.
+
+The warm keyed-catalog-create rehearsal now constructs stock authorities through
+the exact-root bindings, reusing the production read-cache ownership across
+requests in one actor. Direct authority construction installs a default cache
+but does not share it across separately constructed authorities. Apply the identical fixture change to
+both revisions for a matched comparison; this workload is not a schema-create
+or maintained steady-state qualification.
+
+Use a separate Cargo target for each matched source revision. An actor's build
+identity does not independently identify reused dependency artifacts; compiling
+only the example can leave a library from another worktree in a shared target.
+
 The staging build manifest now includes the shared adapter and core storage
 sources as well as the qualification actors. Builds default to a dedicated
 target under the evidence directory and honor an explicit `CARGO_TARGET_DIR`.
@@ -109,6 +148,10 @@ catalog, then creates `first` at sequence 2 and `second` at sequence 3 in one
 process with the same S3 backend and clients. `first` is the first eligible
 post-seed create. The stock arm uses `ControlCatalogAuthority::create_catalog`
 with an idempotency key and the ordinary write gate under `control/v1` format 9.
+The current actor shares one exact-root binding registry across the seed and
+timed creates, preserving the read-cache ownership introduced in #628. The
+fresh stock replay actor creates its own registry and uses the same bound
+create path.
 The scope's ADR-045 format-capability marker is absent and every timed create
 pays that probe. The native HTTP route also performs its own format gates and
 exact-root authority resolution. Deployments default to the legacy authority
@@ -173,14 +216,17 @@ for its hosted lost-response and collection results. Those ran different
 source refs and qualification phases. This request baseline adds local
 transport evidence for the keyed Catalog authority and its replay.
 
-### Observed loopback counts
+### Historical direct-constructor loopback counts
 
-Six balanced `dev` blocks ran 54 actor processes and observed 1,345 HTTP
-attempts. The [PR run receipts](https://github.com/daxis-io/arco/pull/629)
-identify the original measurement, the initial PR-head reproduction, and
-the review-fix reproduction separately. Use each run's `build.json` for its
-source commit and executable digest, and its verified `summary.json` for the
-per-arm counts below.
+The pre-integration runs used direct stock authority construction. The latest
+of those runs pinned source `540aec50deabf19399b8c01f873ec292728fa014`. Six
+balanced `dev` blocks ran 54 actor processes and observed 1,345 HTTP attempts.
+The [PR run receipts](https://github.com/daxis-io/arco/pull/629) identify each
+measured source commit and executable. The per-arm counts below describe that
+historical fixture. The current bound route requires a fresh rehearsal with
+its own isolated target and receipt. [#628's matched bound-route
+measurements](https://github.com/daxis-io/arco/pull/628) cover its separate
+transaction-observation experiment.
 
 The mutable HEAD GET column is included in total GETs. Stock first had one
 injected 503 on that GET across six blocks. Its retry accounts for the range in
@@ -224,20 +270,11 @@ selected manifest and all three triples in addition to the mutable HEAD GET.
 | Segments | 2 / 1 | 4 / 2 |
 | Manifests | 0 / 2 | 0 / 2 |
 
-The next candidate is transaction-local reuse of authenticated L0 directory
-indexes. A stock create gets each selected directory once but probes its
-metadata repeatedly across keyed point reads, the outbox check and commit
-replay. Test carrying one exact version per directory through those reads in
-the same pinned format-9 Catalog transaction, using the existing
-[`cached_directory_with` version-bound path](../../crates/arco-catalog/src/state_store/control_mvp/read_cache.rs#L915).
-Bound the candidate to that attempt, with the exact root, manifest digest,
-directory reference identity, declared size, raw checksum and opaque version.
-Require an exact post-use version check before publication and discard the
-attempt's entries on retry. Keep the fresh commit-time manifest check,
-complete replay and final HEAD CAS. On the same six-block fixture, require at
-most six directory HEADs on every stock first create and twelve on every stock
-successor, down from seven and fourteen. The immutable GET and PUT counts
-must not grow. Exercise missing objects, version changes and scope isolation
-before considering reuse beyond that attempt.
+The historical directory-reuse screen targeted at most six directory HEADs on
+each stock first create and twelve on each stock successor, down from seven
+and fourteen with the direct constructor. For follow-up measurements, pin a
+new bound-route baseline, count the authority HEADs added by the observation
+fence, and compare immutable GET and PUT counts on the same six-block fixture.
+Keep the commit-time manifest check, complete replay, and final HEAD CAS.
 
 [warm-receipt-reader]: ../../crates/arco-storage-s3/examples/moraine/inline.rs

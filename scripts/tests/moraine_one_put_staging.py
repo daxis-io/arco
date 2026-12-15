@@ -74,6 +74,8 @@ def build_sources(extra_sources):
                 "crates/arco-storage-s3/src/lib.rs",
                 "crates/arco-catalog/src/error.rs",
                 "crates/arco-catalog/src/state_store/control_mvp.rs",
+                "crates/arco-catalog/src/state_store/control_mvp/read_cache.rs",
+                "crates/arco-catalog/src/state_store/control_mvp/lazy.rs",
             )
         ),
         *extra_sources,

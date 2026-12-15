@@ -98,6 +98,10 @@ identity contains the latest acknowledged history. Already-issued signed URLs re
 their normal expiration.
 
 Allocation checks add metadata reads to each storage operation and require the
-registry to be available. Memory-backend tests are not provider, latency, or
+registry to be available. Snapshot-capable adapters, including S3, read each
+allocation/claim record with one bounded response carrying its version metadata.
+Other adapters retain the HEAD/GET/HEAD validation path. Permission and transport
+errors do not trigger that fallback, and neither path caches allocation evidence.
+Memory-backend tests are not provider, latency, or
 deployment qualification; qualify both independently configured stores and their
 role separation before production use.

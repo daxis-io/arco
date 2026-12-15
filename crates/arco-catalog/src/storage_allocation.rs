@@ -19,7 +19,7 @@ use crate::Tier1Writer;
 pub const ALLOCATION_RECORD: &str = "admin/catalog-storage-allocation.json";
 /// Scope-relative claim in the catalog backend, owned by the provisioner.
 pub const IDENTITY_CLAIM: &str = "manifests/storage-identity.json";
-const MAX_RECORD_BYTES: u64 = 4096;
+const MAX_RECORD_BYTES: usize = 4096;
 
 /// One explicit operation, retained unchanged across retries.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -51,20 +51,38 @@ fn refusal() -> Error {
 
 fn encode(record: &Record) -> Result<Bytes> {
     let bytes = serde_json::to_vec(record).map_err(|_| refusal())?;
-    if bytes.len() as u64 > MAX_RECORD_BYTES {
+    if bytes.len() > MAX_RECORD_BYTES {
         return Err(refusal());
     }
     Ok(Bytes::from(bytes))
 }
 
 async fn read(storage: &ScopedStorage, path: &str) -> Result<(Record, String)> {
-    let meta = storage.head_raw(path).await?.ok_or_else(refusal)?;
-    if meta.size == 0 || meta.size > MAX_RECORD_BYTES {
-        return Err(refusal());
-    }
-    let bytes = storage.get_range(path, 0..meta.size).await?;
-    let after = storage.head_raw(path).await?.ok_or_else(refusal)?;
-    if after.version != meta.version || bytes.len() as u64 != meta.size {
+    // Snapshot-capable adapters (including S3) bind bytes and version in one
+    // response. Keep every check fresh without three serial requests per record.
+    let (bytes, meta) = match storage.get_bounded_with_meta(path, MAX_RECORD_BYTES).await {
+        Ok(snapshot) => snapshot,
+        Err(Error::UnsupportedOperation {
+            operation: "get_bounded_with_meta",
+        }) => {
+            // Preserve compatibility for adapters without snapshot reads. A
+            // permission, transport, or size error must never select this path.
+            let meta = storage.head_raw(path).await?.ok_or_else(refusal)?;
+            if meta.size == 0 || meta.size > MAX_RECORD_BYTES as u64 {
+                return Err(refusal());
+            }
+            let bytes = storage.get_range(path, 0..meta.size).await?;
+            let after = storage.head_raw(path).await?.ok_or_else(refusal)?;
+            if after.version != meta.version {
+                return Err(refusal());
+            }
+            (bytes, meta)
+        }
+        // Missing authority evidence is not absence of the caller's data object.
+        Err(Error::NotFound(_)) => return Err(refusal()),
+        Err(error) => return Err(error),
+    };
+    if meta.size == 0 || meta.size > MAX_RECORD_BYTES as u64 || bytes.len() as u64 != meta.size {
         return Err(refusal());
     }
     let record: Record = serde_json::from_slice(&bytes).map_err(|_| refusal())?;

@@ -407,6 +407,14 @@ fn refused(reason: &str) -> Value {
     json!({"status": "refused", "reason": reason})
 }
 
+// The adapter's version token encodes the object ETag; the harness names the ETag.
+fn observed_etag(version: &str) -> String {
+    serde_json::from_str::<Value>(version)
+        .ok()
+        .and_then(|token| token["e_tag"].as_str().map(str::to_owned))
+        .unwrap_or_else(|| version.to_owned())
+}
+
 // Receipt-first: a committed cut replays only a receipt whose request binding matches exactly.
 fn selected_receipt(read: &Value, req: &OperatorRequest, workspace: &str) -> Value {
     let found = read["receipts"]
@@ -558,8 +566,7 @@ pub(super) async fn operator(
         return Ok(refused("key mismatch"));
     }
     let (selected, meta) = inline::pin_image(store).await?;
-    // The adapter and the harness may spell the same ETag with or without quotes.
-    if meta.version.trim_matches('"') != req.if_match.trim_matches('"') {
+    if observed_etag(&meta.version).trim_matches('"') != req.if_match.trim_matches('"') {
         return Ok(refused("pinned token does not match if_match"));
     }
     let head: Head = serde_json::from_value(selected)?;

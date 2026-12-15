@@ -85,6 +85,11 @@ this mechanism cannot distinguish that loss from a new workspace. Detecting that
 case requires an independently retained expected storage identity; this
 initialization guard does not supply one.
 
+[ADR-048](../../../adr/adr-048-independent-catalog-storage-identity.md) proposes
+the independent provisioning and restore contract for detecting complete prefix
+loss. The [catalog enrollment commands](../reference/catalog-storage-enrollment.md)
+provide initial allocation for one legacy catalog root; replacement remains unavailable.
+
 ## Query Model
 
 - Clients bring their own query engine for published Parquet files.

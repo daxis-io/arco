@@ -700,13 +700,63 @@ async fn retention_versions(storage: &ScopedStorage) -> BTreeMap<String, (String
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn worker_pull_freezes_the_exact_managed_delta_snapshot() {
+    let backend: Arc<dyn StorageBackend> = Arc::new(MemoryBackend::new());
+    Box::pin(exercise_worker_snapshot_retention(
+        STORAGE_ROOT,
+        || backend.clone(),
+        None,
+    ))
+    .await;
+}
+
+const SYNTHETIC_R2_ACCOUNT: &str = "0123456789abcdef0123456789abcdef";
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires the loopback TLS MinIO fixture"]
+async fn worker_pull_freezes_the_exact_managed_delta_snapshot_on_r2_profile_minio() {
+    let root = std::env::var("ARCO_SNAPSHOT_RETENTION_MINIO_BUCKET").unwrap();
+    let expected_endpoint = format!("https://{SYNTHETIC_R2_ACCOUNT}.r2.cloudflarestorage.com");
+    let proxy: axum::http::Uri = std::env::var("AWS_PROXY_URL").unwrap().parse().unwrap();
+    assert_eq!(std::env::var("AWS_ENDPOINT").unwrap(), expected_endpoint);
+    assert_eq!(proxy.scheme_str(), Some("http"));
+    assert_eq!(proxy.host(), Some("127.0.0.1"));
+    assert!(proxy.port().is_some());
+    assert!(std::env::var_os("AWS_PROXY_EXCLUDES").is_none());
+    assert!(
+        !std::env::var("AWS_PROXY_CA_CERTIFICATE")
+            .unwrap()
+            .is_empty()
+    );
+    assert!(root.starts_with("s3://arco-snapshot-retention-"));
+    let open = || arco_storage::from_bucket(&root).unwrap();
+    assert!(arco_storage::matches_r2_authority(
+        open().as_ref(),
+        &expected_endpoint,
+        root.strip_prefix("s3://").unwrap(),
+    ));
+    Box::pin(exercise_worker_snapshot_retention(
+        &root,
+        open,
+        Some(SYNTHETIC_R2_ACCOUNT),
+    ))
+    .await;
+}
+
 #[allow(
     clippy::too_many_lines,
     reason = "exercises real admission, replay and claim"
 )]
-async fn worker_pull_freezes_the_exact_managed_delta_snapshot() {
+async fn exercise_worker_snapshot_retention(
+    storage_root: &str,
+    open: impl Fn() -> Arc<dyn StorageBackend> + Send + Sync,
+    r2_account: Option<&str>,
+) {
     use arco_api::context::RequestContext;
-    use arco_catalog::managed_delta_snapshot::release_reader_hold;
+    use arco_catalog::gc::{GarbageCollector, RetentionPolicy};
+    use arco_catalog::managed_delta_snapshot::{
+        R2DeletionBoundaryAttestation, R2ReaderHoldProfile, release_reader_hold,
+    };
     use arco_core::managed_delta_snapshot::ManagedDeltaSnapshotBinding;
     use arco_flow::orchestration::accepted_plan::load_accepted_run_plan;
     use arco_flow::orchestration::compactor::MicroCompactor;
@@ -716,9 +766,7 @@ async fn worker_pull_freezes_the_exact_managed_delta_snapshot() {
     const SESSION: &str = "synthetic-snapshot-worker-session-32";
     const OTHER_SESSION: &str = "synthetic-snapshot-other-session-32";
     const CLAIM: &str = "/worker-pull/api/v1/tasks/claim";
-    let backend: Arc<dyn StorageBackend> = Arc::new(MemoryBackend::new());
-    let (fixture, uc, paths) =
-        managed_delta_fixture(backend.clone(), STORAGE_ROOT, WORKSPACE).await;
+    let (fixture, uc, paths) = managed_delta_fixture(open(), storage_root, WORKSPACE).await;
     let token = table_read_rs256_jwt(TENANT, WORKSPACE, READER);
     let txn = delta_orders_commit(&fixture, &paths, 0, &[1_000], None).await;
     commit_delta(&uc, &fixture.table_id, &token, 0, &txn).await;
@@ -746,7 +794,7 @@ async fn worker_pull_freezes_the_exact_managed_delta_snapshot() {
         "claimKey": vec![7_u8; 32], "controlToken": "synthetic-snapshot-controller-key",
         "sessions": {"worker": SESSION, "other": OTHER_SESSION},
     });
-    let flow_router = |mapping: Option<&Value>| {
+    let pilot_json = |mapping: Option<&Value>, r2_account: Option<&str>| {
         let mut pilot_config = json!({
             "tenant": TENANT, "workspace": WORKSPACE,
             "host": host_config,
@@ -757,12 +805,29 @@ async fn worker_pull_freezes_the_exact_managed_delta_snapshot() {
                 .unwrap()
                 .insert("snapshotWorkspace".into(), mapping.clone());
         }
+        if let Some(account) = r2_account {
+            pilot_config.as_object_mut().unwrap().insert(
+                "snapshotRetentionR2".into(),
+                json!({
+                    "accountId": account,
+                    "bucket": storage_root.strip_prefix("s3://").unwrap(),
+                    "tenant": TENANT, "workspace": WORKSPACE, "snapshotWorkspace": product_scope,
+                    "deletionBoundaryAttestation": {
+                        "privateIsolatedBucket": true, "evidenceRef": "loopback-minio-fixture",
+                    },
+                }),
+            );
+        }
+        pilot_config
+    };
+    let flow_router = |mapping: Option<&Value>, r2_account: Option<&str>| {
+        let pilot_config = pilot_json(mapping, r2_account);
         std::fs::write(pilot.path(), serde_json::to_vec(&pilot_config).unwrap()).unwrap();
-        let mut config = production_rs256_config(STORAGE_ROOT);
+        let mut config = production_rs256_config(storage_root);
         config.worker_pull_pilot_path = Some(pilot.path().into());
         ServerBuilder::new()
             .config(config)
-            .storage_backend(backend.clone())
+            .storage_backend(open())
             .audit_emitter(Arc::new(arco_core::audit::AuditEmitter::new(
                 interrupt_read.clone(),
                 arco_core::audit::AuditSinkConfig::default(),
@@ -770,7 +835,15 @@ async fn worker_pull_freezes_the_exact_managed_delta_snapshot() {
             .build()
             .test_router()
     };
-    let flow = flow_router(Some(&product_scope));
+    if r2_account.is_some() {
+        assert_invalid_r2_reader_profiles(
+            &fixture.storage,
+            storage_root,
+            pilot_json(Some(&product_scope), r2_account),
+        )
+        .await;
+    }
+    let flow = flow_router(Some(&product_scope), r2_account);
     let runs = format!("/api/v1/workspaces/{WORKSPACE}/runs");
     let manifests = format!("/api/v1/workspaces/{WORKSPACE}/manifests");
     let manifest = |version, snapshot_id: &str| {
@@ -832,6 +905,15 @@ async fn worker_pull_freezes_the_exact_managed_delta_snapshot() {
         .body(Body::from(request("missing-submitter").to_string()))
         .unwrap();
     let before_first_admission = retention_versions(&fixture.storage).await;
+    if r2_account.is_some() {
+        let disabled = flow_router(Some(&product_scope), None);
+        let before = workspace_versions(&fixture.storage).await;
+        let (status, denied) =
+            post_json(&disabled, &runs, &token, request("retention-opt-out")).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{denied}");
+        assert_eq!(workspace_versions(&fixture.storage).await, before);
+    }
+
     let response = flow.clone().oneshot(missing_subject).await.unwrap();
     assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
     let error = to_bytes(response.into_body(), 8 * 1024).await.unwrap();
@@ -915,6 +997,9 @@ async fn worker_pull_freezes_the_exact_managed_delta_snapshot() {
             .0,
         StatusCode::CREATED
     );
+    // Drop the original service. The hosted fixture also opens a fresh S3 client.
+    drop(flow);
+    let flow = flow_router(Some(&product_scope), r2_account);
     let (status, replay) = post_json(&flow, &runs, &token, request("pinned-reader")).await;
     assert_eq!(status, StatusCode::OK, "{replay}");
     assert_eq!(replay.get("runId"), run.get("runId"));
@@ -973,16 +1058,16 @@ async fn worker_pull_freezes_the_exact_managed_delta_snapshot() {
         claim_replay.pointer("/grant/envelope/payload/managedDeltaSnapshot"),
         Some(payload)
     );
-    let mut wrong_scope = product_scope;
+    let mut wrong_scope = product_scope.clone();
     wrong_scope
         .as_object_mut()
         .unwrap()
         .insert("application_id".into(), json!("another-app"));
-    let wrong_mapping = flow_router(Some(&wrong_scope));
+    let wrong_mapping = flow_router(Some(&wrong_scope), None);
     let (status, denied) = post_json(&wrong_mapping, CLAIM, SESSION, claim.clone()).await;
     assert_eq!(status, StatusCode::CONFLICT);
     assert!(denied.get("grant").is_none());
-    let missing_mapping = flow_router(None);
+    let missing_mapping = flow_router(None, None);
     let (status, denied) =
         post_json(&missing_mapping, &runs, &token, request("missing-mapping")).await;
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
@@ -1036,6 +1121,8 @@ async fn worker_pull_freezes_the_exact_managed_delta_snapshot() {
 
     let descriptor = format!("retention/managed-delta/{}.json", binding.descriptor_sha256);
     let original = fixture.storage.get_raw(&descriptor).await.unwrap();
+    let gc = GarbageCollector::new(fixture.storage.clone(), RetentionPolicy::default());
+    gc.collect_dry_run().await.unwrap();
     fixture
         .storage
         .put_raw(
@@ -1045,12 +1132,25 @@ async fn worker_pull_freezes_the_exact_managed_delta_snapshot() {
         )
         .await
         .unwrap();
+    assert!(
+        gc.collect_dry_run().await.is_err(),
+        "GC must follow the live pin"
+    );
     let (status, claim_denied) = post_json(&flow, CLAIM, SESSION, claim.clone()).await;
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
     assert!(claim_denied.get("grant").is_none());
+    let (status, latest) =
+        post_json(&uc, &descriptor_path, &token, json!({"delta_version": 1})).await;
+    assert_eq!(status, StatusCode::OK, "{latest}");
+    assert_eq!(
+        latest
+            .pointer("/input_identity/snapshot_id")
+            .and_then(Value::as_str),
+        Some(s2_id)
+    );
     fixture
         .storage
-        .put_raw(&descriptor, original, WritePrecondition::None)
+        .put_raw(&descriptor, original.clone(), WritePrecondition::None)
         .await
         .unwrap();
     let task_id = envelope.get("taskId").and_then(Value::as_str).unwrap();
@@ -1081,6 +1181,8 @@ async fn worker_pull_freezes_the_exact_managed_delta_snapshot() {
             .0,
         StatusCode::OK
     );
+    drop(flow);
+    let flow = flow_router(Some(&product_scope), r2_account);
     exercise_worker_snapshot_read(
         &flow,
         &wrong_mapping,
@@ -1094,10 +1196,30 @@ async fn worker_pull_freezes_the_exact_managed_delta_snapshot() {
     let plan_id = reservation.plan_id.clone();
     let reference = binding.arco_reference(&storage).unwrap();
     let lease = binding.reader_lease_ref.clone();
+    let retention = r2_account.map(|account| {
+        R2ReaderHoldProfile::from_operator_attestation(
+            storage.backend().clone(),
+            &format!("https://{account}.r2.cloudflarestorage.com"),
+            storage_root.strip_prefix("s3://").unwrap(),
+            TENANT,
+            WORKSPACE,
+            &R2DeletionBoundaryAttestation {
+                private_isolated_bucket: true,
+                evidence_ref: "loopback-minio-fixture".into(),
+            },
+        )
+        .unwrap()
+    });
     *interrupt_read.0.lock().unwrap() = Some(Box::new(move || {
         tokio::task::block_in_place(|| {
             tokio::runtime::Handle::current()
-                .block_on(release_reader_hold(&storage, &plan_id, &lease, &reference))
+                .block_on(release_reader_hold(
+                    &storage,
+                    &plan_id,
+                    &lease,
+                    &reference,
+                    retention.as_ref(),
+                ))
                 .unwrap();
         });
     }));
@@ -1111,6 +1233,22 @@ async fn worker_pull_freezes_the_exact_managed_delta_snapshot() {
     )
     .await;
     assert!(interrupt_read.0.lock().unwrap().is_none());
+    fixture
+        .storage
+        .put_raw(
+            &descriptor,
+            Bytes::from_static(b"{}"),
+            WritePrecondition::None,
+        )
+        .await
+        .unwrap();
+    gc.collect_dry_run().await.unwrap();
+    fixture
+        .storage
+        .put_raw(&descriptor, original, WritePrecondition::None)
+        .await
+        .unwrap();
+
     assert_snapshot_read_denied(
         &flow,
         &read_path,
@@ -1147,8 +1285,10 @@ async fn worker_pull_freezes_the_exact_managed_delta_snapshot() {
     assert_eq!(status, StatusCode::OK, "{replay}");
     assert_eq!(replay.get("state"), Some(&json!("CANCELLED")));
 
-    check_legacy_snapshot_submitters(&flow, &fixture, host_config, &plan, binding.key, SESSION)
-        .await;
+    if r2_account.is_none() {
+        check_legacy_snapshot_submitters(&flow, &fixture, host_config, &plan, binding.key, SESSION)
+            .await;
+    }
 
     let api_token = table_read_rs256_jwt(TENANT, WORKSPACE, MANUAL_TRIGGER_FALLBACK_USER_ID);
     let (status, cancelled) =
@@ -1241,6 +1381,112 @@ async fn worker_pull_freezes_the_exact_managed_delta_snapshot() {
     );
 }
 
+async fn workspace_versions(storage: &ScopedStorage) -> BTreeMap<String, String> {
+    storage
+        .list_meta("")
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|record| (record.path.to_string(), record.version))
+        .collect()
+}
+
+async fn assert_invalid_r2_reader_profiles(
+    storage: &ScopedStorage,
+    storage_root: &str,
+    valid: Value,
+) {
+    use arco_core::lifecycle::{Lifecycle, LifecycleConfig};
+
+    let before = workspace_versions(storage).await;
+    let path = tempfile::NamedTempFile::new().unwrap();
+    let mut config = production_rs256_config(storage_root);
+    config.task_token.hs256_secret = "synthetic-snapshot-task-secret-32".to_string().into();
+    config.task_token.issuer = Some(JWT_ISSUER.into());
+    config.task_token.audience = Some(JWT_AUDIENCE.into());
+    config.worker_pull_pilot_path = Some(path.path().into());
+    for (field, value) in [
+        (
+            "/snapshotRetentionR2/accountId",
+            json!("00000000000000000000000000000000"),
+        ),
+        ("/snapshotRetentionR2/bucket", json!("wrong-bucket")),
+        ("/snapshotRetentionR2/tenant", json!("wrong-tenant")),
+        ("/snapshotRetentionR2/workspace", json!("wrong-workspace")),
+        (
+            "/snapshotRetentionR2/snapshotWorkspace/application_id",
+            json!("wrong-app"),
+        ),
+        (
+            "/snapshotRetentionR2/deletionBoundaryAttestation/privateIsolatedBucket",
+            json!(false),
+        ),
+        (
+            "/snapshotRetentionR2/deletionBoundaryAttestation/evidenceRef",
+            json!(""),
+        ),
+        ("/snapshotWorkspace", Value::Null),
+    ] {
+        let mut wrong = valid.clone();
+        *wrong.pointer_mut(field).unwrap() = value;
+        std::fs::write(path.path(), serde_json::to_vec(&wrong).unwrap()).unwrap();
+        let server = ServerBuilder::new()
+            .config(config.clone())
+            .storage_backend(storage.backend().clone())
+            .build();
+        let error = server
+            .bind(Lifecycle::new(LifecycleConfig::default()))
+            .await
+            .err()
+            .unwrap();
+        assert!(
+            error
+                .to_string()
+                .contains("invalid R2 snapshot reader retention profile"),
+            "{field}: {error}"
+        );
+    }
+    let mut extra_prefix = valid.clone();
+    extra_prefix
+        .as_object_mut()
+        .unwrap()
+        .insert("storagePrefix".into(), json!("extra"));
+    let mut separate = config.clone();
+    separate.storage.managed_delta_root = Some(format!("{storage_root}/separate"));
+    let mut different_root = config.clone();
+    different_root.storage.bucket = Some("s3://wrong-bucket".into());
+    let memory: Arc<dyn StorageBackend> = Arc::new(MemoryBackend::new());
+    for (pilot, config, backend) in [
+        (&valid, &config, memory),
+        (
+            &valid,
+            &config,
+            arco_storage::from_bucket("s3://wrong-bucket").unwrap(),
+        ),
+        (&extra_prefix, &config, storage.backend().clone()),
+        (&valid, &separate, storage.backend().clone()),
+        (&valid, &different_root, storage.backend().clone()),
+    ] {
+        std::fs::write(path.path(), serde_json::to_vec(pilot).unwrap()).unwrap();
+        let server = ServerBuilder::new()
+            .config(config.clone())
+            .storage_backend(backend)
+            .build();
+        let error = server
+            .bind(Lifecycle::new(LifecycleConfig::default()))
+            .await
+            .err()
+            .unwrap();
+        assert!(
+            error
+                .to_string()
+                .contains("invalid R2 snapshot reader retention profile"),
+            "{error}"
+        );
+    }
+    assert_eq!(workspace_versions(storage).await, before);
+}
+
 async fn check_legacy_snapshot_submitters(
     flow: &Router,
     fixture: &TableReadFixture,
@@ -1286,6 +1532,7 @@ async fn check_legacy_snapshot_submitters(
                 &binding.reader_lease_ref,
                 &reference,
                 now,
+                None,
             )
             .await
             .map_err(|_| PullError::Retryable("fixture reader hold could not be verified"))
@@ -1352,6 +1599,7 @@ async fn legacy_snapshot_plan(
         key.delta_version.try_into().unwrap(),
         &key.snapshot_id,
         &plan_id,
+        None,
     )
     .await
     .unwrap();

@@ -251,6 +251,14 @@ impl ScopedStorage {
         &self.backend
     }
 
+    /// Checks whether two wrappers use the same backend instance and physical authority root.
+    #[must_use]
+    pub fn same_root(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.backend, &other.backend)
+            && self.scope == other.scope
+            && self.storage_prefix == other.storage_prefix
+    }
+
     // === Path Construction ===
 
     fn scope_prefix(&self) -> String {

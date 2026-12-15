@@ -7,7 +7,9 @@
 //!
 //! GC rules:
 //! - `Committed`/`Failed` markers: delete after `lifetime + 24h` grace
-//! - `InProgress` markers older than `timeout + 24h`: verify pointer, then delete or mark Failed
+//! - `InProgress` markers older than `timeout + 24h`: finalize by CAS only on an exact
+//!   effective pointer match and a version-bound marker read. Otherwise retain for retry.
+//!   On idle tables, unresolved claims can remain indefinitely.
 //! - Pending receipts: delete after 24h
 //! - Committed receipts: retain 90 days or until compaction
 
@@ -18,7 +20,7 @@ use std::sync::Arc;
 use std::time::Instant;
 use uuid::Uuid;
 
-use arco_core::storage::StorageBackend;
+use arco_core::{error::Error as StorageError, storage::StorageBackend};
 
 use crate::error::{IcebergError, IcebergResult};
 use crate::idempotency::{
@@ -39,6 +41,9 @@ pub const DEFAULT_GRACE_PERIOD_HOURS: i64 = 24;
 /// Default in-progress timeout (10 minutes).
 pub const DEFAULT_IN_PROGRESS_TIMEOUT_MINS: i64 = 10;
 
+/// Read limit for GC's optional, version-bound recheck before marker finalization.
+const MAX_GC_MARKER_RECHECK_BYTES: usize = 64 * 1024;
+
 /// Default event receipt retention (90 days).
 pub const DEFAULT_RECEIPT_RETENTION_DAYS: i64 = 90;
 
@@ -50,7 +55,7 @@ pub const DEFAULT_PENDING_RECEIPT_EXPIRY_HOURS: i64 = 24;
 pub struct IdempotencyGcConfig {
     /// Grace period added to marker lifetime before deletion.
     pub grace_period: Duration,
-    /// Timeout for in-progress markers.
+    /// Age, before grace is added, at which GC starts checking in-progress markers.
     pub in_progress_timeout: Duration,
     /// Total lifetime for committed/failed markers.
     pub marker_lifetime: Duration,
@@ -92,7 +97,7 @@ impl IdempotencyGcConfig {
 pub struct MarkerListEntry {
     /// Path to the marker in storage.
     pub path: String,
-    /// Object version for CAS operations.
+    /// Version returned by listing, which may differ from the version of the marker body.
     pub version: ObjectVersion,
     /// The marker itself.
     pub marker: IdempotencyMarker,
@@ -120,12 +125,19 @@ pub struct GcTableResult {
     pub table_uuid: Uuid,
     /// Number of markers deleted.
     pub deleted: usize,
-    /// Number of markers skipped (not eligible for GC).
+    /// Number of candidates processed without deletion or error, including finalizations.
     pub skipped: usize,
-    /// Number of markers that failed to delete.
+    /// Number of candidates whose check, finalization, or deletion returned an error.
     pub failed: usize,
-    /// Number of in-progress markers that were marked as Failed.
+    /// Legacy counter. GC no longer marks in-progress markers as Failed.
     pub marked_failed: usize,
+    /// Observations of expired in-progress candidates without confirmed GC finalization
+    /// or a terminal recheck. Included in skipped or failed.
+    #[serde(default)]
+    pub retained_in_progress: usize,
+    /// In-progress markers finalized as committed by GC, included in skipped.
+    #[serde(default)]
+    pub finalized_committed: usize,
 }
 
 /// Result of garbage collection across all tables.
@@ -137,10 +149,16 @@ pub struct GcReport {
     pub total_deleted: usize,
     /// Total markers skipped.
     pub total_skipped: usize,
-    /// Total markers that failed to delete.
+    /// Total candidates whose check, finalization, or deletion returned an error.
     pub total_failed: usize,
-    /// Total markers that were marked as Failed.
+    /// Legacy counter. GC no longer marks in-progress markers as Failed.
     pub total_marked_failed: usize,
+    /// Sum of the per-table retained in-progress observations.
+    #[serde(default)]
+    pub total_retained_in_progress: usize,
+    /// Total in-progress markers finalized as committed by GC, included in skipped.
+    #[serde(default)]
+    pub total_finalized_committed: usize,
     /// Duration of the GC run in milliseconds.
     pub duration_ms: u64,
 }
@@ -158,6 +176,8 @@ impl GcReport {
         self.total_skipped += result.skipped;
         self.total_failed += result.failed;
         self.total_marked_failed += result.marked_failed;
+        self.total_retained_in_progress += result.retained_in_progress;
+        self.total_finalized_committed += result.finalized_committed;
         self.tables.push(result);
     }
 }
@@ -437,18 +457,18 @@ fn parse_iso8601_duration(value: &str) -> Option<Duration> {
 /// Action to take for an in-progress marker after pointer check.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InProgressAction {
-    /// Safe to delete - pointer moved past this marker.
-    SafeToDelete,
+    /// The pointer names a different location. The outcome of this attempt is uncertain.
+    RetainUncertain,
     /// Pointer references this marker's metadata - finalize as committed.
     FinalizeCommitted,
-    /// Pointer still references this marker's metadata - mark as failed first.
-    MarkFailedThenDelete,
-    /// Pointer not found - treat as orphan and delete.
+    /// The pointer is absent. Retain the marker.
     PointerNotFound,
 }
 
 impl<S: StorageBackend, P: PointerStore> IdempotencyGarbageCollector<S, P> {
-    /// Checks if a marker is eligible for garbage collection.
+    /// Checks whether a marker is old enough for GC to consider it.
+    ///
+    /// In-progress markers qualify only for proof checks, never for deletion.
     #[must_use]
     pub fn is_eligible_for_gc(&self, marker: &IdempotencyMarker, now: DateTime<Utc>) -> bool {
         match marker.status {
@@ -469,9 +489,9 @@ impl<S: StorageBackend, P: PointerStore> IdempotencyGarbageCollector<S, P> {
 
     /// Determines the action to take for an in-progress marker.
     ///
-    /// Per design doc Section 9.2:
-    /// - If effective metadata location == `marker.metadata_location`, finalize as committed
-    /// - Otherwise, safe to delete
+    /// An exact effective pointer match permits a committed finalization if the
+    /// same claim can be updated by CAS. Missing or different pointers require
+    /// retention. A different pointer may cover an earlier landed commit.
     ///
     /// # Errors
     ///
@@ -497,7 +517,7 @@ impl<S: StorageBackend, P: PointerStore> IdempotencyGarbageCollector<S, P> {
                 if effective.metadata_location == marker.metadata_location {
                     Ok(InProgressAction::FinalizeCommitted)
                 } else {
-                    Ok(InProgressAction::SafeToDelete)
+                    Ok(InProgressAction::RetainUncertain)
                 }
             }
         }
@@ -505,7 +525,7 @@ impl<S: StorageBackend, P: PointerStore> IdempotencyGarbageCollector<S, P> {
 
     /// Cleans up a single marker.
     ///
-    /// Returns the action taken (deleted, skipped, or failed).
+    /// Returns the outcome for reporting.
     async fn clean_marker(&self, entry: &MarkerListEntry, now: DateTime<Utc>) -> CleanupOutcome {
         if !self.is_eligible_for_gc(&entry.marker, now) {
             return CleanupOutcome::skipped();
@@ -513,20 +533,15 @@ impl<S: StorageBackend, P: PointerStore> IdempotencyGarbageCollector<S, P> {
 
         match entry.marker.status {
             IdempotencyStatus::Committed | IdempotencyStatus::Failed => {
-                // Simply delete
                 self.delete_marker(&entry.path).await
             }
             IdempotencyStatus::InProgress => {
-                // Check pointer before deleting
                 match self.check_in_progress_action(&entry.marker).await {
-                    Ok(InProgressAction::SafeToDelete | InProgressAction::PointerNotFound) => {
-                        self.delete_marker(&entry.path).await
-                    }
                     Ok(InProgressAction::FinalizeCommitted) => {
-                        self.finalize_committed_marker(entry).await
+                        self.finalize_committed_marker(entry, now).await
                     }
-                    Ok(InProgressAction::MarkFailedThenDelete) => {
-                        self.mark_failed_then_delete(entry).await
+                    Ok(InProgressAction::RetainUncertain | InProgressAction::PointerNotFound) => {
+                        CleanupOutcome::skipped().retain_in_progress()
                     }
                     Err(e) => {
                         tracing::warn!(
@@ -534,7 +549,7 @@ impl<S: StorageBackend, P: PointerStore> IdempotencyGarbageCollector<S, P> {
                             error = %e,
                             "Failed to check pointer for in-progress marker"
                         );
-                        CleanupOutcome::failed()
+                        CleanupOutcome::failed().retain_in_progress()
                     }
                 }
             }
@@ -555,70 +570,72 @@ impl<S: StorageBackend, P: PointerStore> IdempotencyGarbageCollector<S, P> {
         }
     }
 
-    async fn finalize_committed_marker(&self, entry: &MarkerListEntry) -> CleanupOutcome {
-        let committed_marker = entry
-            .marker
-            .clone()
-            .finalize_committed(entry.marker.metadata_location.clone());
-
-        match self
-            .idempotency_store
-            .finalize(&committed_marker, &entry.version)
+    async fn finalize_committed_marker(
+        &self,
+        entry: &MarkerListEntry,
+        now: DateTime<Utc>,
+    ) -> CleanupOutcome {
+        // The listing version and marker bytes can describe different claims.
+        let (bytes, meta) = match self
+            .storage
+            .get_bounded_with_meta(&entry.path, MAX_GC_MARKER_RECHECK_BYTES)
             .await
         {
-            Ok(FinalizeResult::Success { .. } | FinalizeResult::Conflict { .. }) => {
-                CleanupOutcome::skipped()
+            Ok(object) => object,
+            Err(
+                StorageError::UnsupportedOperation {
+                    operation: "get_bounded_with_meta",
+                }
+                | StorageError::NotFound(_)
+                | StorageError::ResourceNotFound { .. },
+            ) => return CleanupOutcome::skipped().retain_in_progress(),
+            Err(e) => {
+                tracing::warn!(
+                    path = %entry.path,
+                    error = %e,
+                    "Failed to read in-progress marker and version together"
+                );
+                return CleanupOutcome::failed().retain_in_progress();
             }
+        };
+        let marker: IdempotencyMarker = match serde_json::from_slice(&bytes) {
+            Ok(marker) => marker,
+            Err(e) => {
+                tracing::warn!(path = %entry.path, error = %e, "Failed to decode marker for GC finalization");
+                return CleanupOutcome::failed().retain_in_progress();
+            }
+        };
+        if marker.status != IdempotencyStatus::InProgress {
+            return CleanupOutcome::skipped();
+        }
+        if marker.event_id != entry.marker.event_id
+            || marker.metadata_location != entry.marker.metadata_location
+            || marker.idempotency_key_hash != IdempotencyMarker::hash_key(&marker.idempotency_key)
+            || IdempotencyMarker::storage_path(&marker.table_uuid, &marker.idempotency_key_hash)
+                != entry.path
+            || !self.is_eligible_for_gc(&marker, now)
+        {
+            return CleanupOutcome::skipped().retain_in_progress();
+        }
+
+        let committed_marker = marker.finalize_committed(entry.marker.metadata_location.clone());
+        match self
+            .idempotency_store
+            .finalize(&committed_marker, &ObjectVersion::new(meta.version))
+            .await
+        {
+            Ok(FinalizeResult::Success { .. }) => CleanupOutcome {
+                finalized_committed: 1,
+                ..CleanupOutcome::skipped()
+            },
+            Ok(FinalizeResult::Conflict { .. }) => CleanupOutcome::skipped().retain_in_progress(),
             Err(e) => {
                 tracing::warn!(
                     path = %entry.path,
                     error = %e,
                     "Failed to finalize in-progress marker as committed"
                 );
-                CleanupOutcome::failed()
-            }
-        }
-    }
-
-    async fn mark_failed_then_delete(&self, entry: &MarkerListEntry) -> CleanupOutcome {
-        let error = IcebergError::commit_conflict(
-            "Stale in-progress marker reclaimed by GC (pointer still matched)",
-        );
-        let error_response = crate::error::IcebergErrorResponse::from(&error);
-        let failed_marker = entry
-            .marker
-            .clone()
-            .finalize_failed(error.status_code().as_u16(), error_response);
-
-        match self
-            .idempotency_store
-            .finalize(&failed_marker, &entry.version)
-            .await
-        {
-            Ok(FinalizeResult::Success { .. }) => {
-                let delete_outcome = self.delete_marker(&entry.path).await;
-                CleanupOutcome {
-                    deleted: delete_outcome.deleted,
-                    failed: delete_outcome.failed,
-                    skipped: 0,
-                    marked_failed: 1,
-                }
-            }
-            Ok(FinalizeResult::Conflict { .. }) => {
-                tracing::warn!(
-                    path = %entry.path,
-                    table_uuid = %entry.marker.table_uuid,
-                    "Marker changed during GC; skipping deletion"
-                );
-                CleanupOutcome::skipped()
-            }
-            Err(e) => {
-                tracing::warn!(
-                    path = %entry.path,
-                    error = %e,
-                    "Failed to finalize in-progress marker as failed"
-                );
-                CleanupOutcome::failed()
+                CleanupOutcome::failed().retain_in_progress()
             }
         }
     }
@@ -644,7 +661,8 @@ impl<S: StorageBackend, P: PointerStore> IdempotencyGarbageCollector<S, P> {
             result.deleted += outcome.deleted;
             result.skipped += outcome.skipped;
             result.failed += outcome.failed;
-            result.marked_failed += outcome.marked_failed;
+            result.retained_in_progress += outcome.retained_in_progress;
+            result.finalized_committed += outcome.finalized_committed;
         }
 
         tracing::info!(
@@ -652,13 +670,15 @@ impl<S: StorageBackend, P: PointerStore> IdempotencyGarbageCollector<S, P> {
             deleted = result.deleted,
             skipped = result.skipped,
             failed = result.failed,
-            marked_failed = result.marked_failed,
+            retained_in_progress = result.retained_in_progress,
+            finalized_committed = result.finalized_committed,
             "Cleaned table markers"
         );
 
         metrics::record_gc_markers_deleted("total", result.deleted as u64);
         metrics::record_gc_markers_skipped(result.skipped as u64);
         metrics::record_gc_markers_failed(result.failed as u64);
+        metrics::record_gc_markers_retained_in_progress(result.retained_in_progress as u64);
         metrics::record_gc_duration("markers", start.elapsed().as_secs_f64());
 
         Ok(result)
@@ -689,7 +709,8 @@ impl<S: StorageBackend, P: PointerStore> IdempotencyGarbageCollector<S, P> {
                 table_result.deleted += outcome.deleted;
                 table_result.skipped += outcome.skipped;
                 table_result.failed += outcome.failed;
-                table_result.marked_failed += outcome.marked_failed;
+                table_result.retained_in_progress += outcome.retained_in_progress;
+                table_result.finalized_committed += outcome.finalized_committed;
             }
 
             report.add_table_result(table_result);
@@ -702,7 +723,8 @@ impl<S: StorageBackend, P: PointerStore> IdempotencyGarbageCollector<S, P> {
             deleted = report.total_deleted,
             skipped = report.total_skipped,
             failed = report.total_failed,
-            marked_failed = report.total_marked_failed,
+            retained_in_progress = report.total_retained_in_progress,
+            finalized_committed = report.total_finalized_committed,
             duration_ms = report.duration_ms,
             "Completed marker GC"
         );
@@ -710,6 +732,7 @@ impl<S: StorageBackend, P: PointerStore> IdempotencyGarbageCollector<S, P> {
         metrics::record_gc_markers_deleted("total", report.total_deleted as u64);
         metrics::record_gc_markers_skipped(report.total_skipped as u64);
         metrics::record_gc_markers_failed(report.total_failed as u64);
+        metrics::record_gc_markers_retained_in_progress(report.total_retained_in_progress as u64);
         #[allow(clippy::cast_precision_loss)]
         metrics::record_gc_duration("markers", (report.duration_ms as f64) / 1000.0);
 
@@ -723,7 +746,8 @@ struct CleanupOutcome {
     deleted: usize,
     skipped: usize,
     failed: usize,
-    marked_failed: usize,
+    retained_in_progress: usize,
+    finalized_committed: usize,
 }
 
 impl CleanupOutcome {
@@ -746,6 +770,11 @@ impl CleanupOutcome {
             failed: 1,
             ..Default::default()
         }
+    }
+
+    fn retain_in_progress(mut self) -> Self {
+        self.retained_in_progress = 1;
+        self
     }
 }
 
@@ -1532,7 +1561,7 @@ pub struct ReceiptCleanupResult {
 #[allow(clippy::unimplemented)]
 mod tests {
     use super::*;
-    use arco_core::storage::MemoryBackend;
+    use arco_core::storage::{MemoryBackend, ObjectMeta, WriteResult};
     use async_trait::async_trait;
     use bytes::Bytes;
 
@@ -2014,9 +2043,12 @@ mod tests {
         let storage = Arc::new(MemoryBackend::new());
         let table_uuid = Uuid::new_v4();
 
-        // Create 2 expired markers
         let path1 = create_expired_committed_marker(&storage, table_uuid, "expired_1").await;
-        let path2 = create_expired_committed_marker(&storage, table_uuid, "expired_2").await;
+        let error = IcebergError::commit_conflict("terminal conflict");
+        let mut failed = expired_in_progress_marker(table_uuid, "new.json")
+            .finalize_failed(409, crate::error::IcebergErrorResponse::from(&error));
+        failed.failed_at = Some(Utc::now() - Duration::hours(72));
+        let path2 = put_marker(storage.as_ref(), &failed).await;
 
         // Verify they exist
         assert!(storage.head(&path1).await.expect("head").is_some());
@@ -2084,46 +2116,54 @@ mod tests {
         assert_eq!(report.total_failed, 0);
     }
 
-    #[tokio::test]
-    async fn test_clean_in_progress_marker_with_pointer_not_found() {
-        let storage = Arc::new(MemoryBackend::new());
-        let table_uuid = Uuid::new_v4();
-
-        // Create an expired in-progress marker
-        let key = "in_progress_expired";
-        let key_hash = IdempotencyMarker::hash_key(key);
-        let path = IdempotencyMarker::storage_path(&table_uuid, &key_hash);
-
+    fn expired_in_progress_marker(table_uuid: Uuid, location: &str) -> IdempotencyMarker {
         let mut marker = IdempotencyMarker::new_in_progress(
-            key.to_string(),
+            "expired_claim".into(),
             table_uuid,
-            "hash".to_string(),
-            "base.json".to_string(),
-            "new.json".to_string(),
+            "hash".into(),
+            "base.json".into(),
+            location.into(),
         );
-        // Set started_at to 2 days ago (past timeout + grace)
         marker.started_at = Utc::now() - Duration::hours(48);
+        marker
+    }
 
-        let bytes = serde_json::to_vec(&marker).expect("serialize");
+    async fn put_marker(storage: &impl StorageBackend, marker: &IdempotencyMarker) -> String {
+        let path =
+            IdempotencyMarker::storage_path(&marker.table_uuid, &marker.idempotency_key_hash);
         storage
             .put(
                 &path,
-                Bytes::from(bytes),
+                Bytes::from(serde_json::to_vec(marker).expect("serialize marker")),
                 arco_core::storage::WritePrecondition::None,
             )
             .await
-            .expect("put");
+            .expect("put marker");
+        path
+    }
 
-        // MockPointerStore returns None (pointer not found)
-        let pointer_store = Arc::new(MockPointerStore);
-        let gc = IdempotencyGarbageCollector::new(Arc::clone(&storage), pointer_store);
+    #[tokio::test]
+    async fn test_clean_in_progress_marker_retained_when_pointer_is_missing() {
+        let storage = Arc::new(MemoryBackend::new());
+        let table_uuid = Uuid::new_v4();
+        let marker = expired_in_progress_marker(table_uuid, "new.json");
+        let path = put_marker(storage.as_ref(), &marker).await;
+        let before = storage.get(&path).await.expect("marker before GC");
 
-        let result = gc.clean_table(&table_uuid).await.expect("clean_table");
+        let gc = IdempotencyGarbageCollector::new(Arc::clone(&storage), Arc::new(MockPointerStore));
+        assert_eq!(
+            gc.check_in_progress_action(&marker).await.expect("check"),
+            InProgressAction::PointerNotFound
+        );
+        let report = gc.clean_all().await.expect("clean_all");
 
-        // Should delete the marker since pointer is not found
-        assert_eq!(result.deleted, 1);
-        assert_eq!(result.skipped, 0);
-        assert!(storage.head(&path).await.expect("head").is_none());
+        assert_eq!(report.total_deleted, 0);
+        assert_eq!(report.total_skipped, 1);
+        assert_eq!(report.total_failed, 0);
+        assert_eq!(report.total_retained_in_progress, 1);
+        assert_eq!(report.total_finalized_committed, 0);
+        assert_eq!(report.tables[0].retained_in_progress, 1);
+        assert_eq!(storage.get(&path).await.expect("marker retained"), before);
     }
 
     /// Mock `PointerStore` that returns a specific pointer.
@@ -2180,7 +2220,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_check_in_progress_action_safe_to_delete() {
+    async fn test_check_in_progress_action_retains_uncertain() {
         let storage = Arc::new(MemoryBackend::new());
         let table_uuid = Uuid::new_v4();
 
@@ -2201,7 +2241,7 @@ mod tests {
         let gc = IdempotencyGarbageCollector::new(storage, pointer_store);
         let action = gc.check_in_progress_action(&marker).await.expect("check");
 
-        assert_eq!(action, InProgressAction::SafeToDelete);
+        assert_eq!(action, InProgressAction::RetainUncertain);
     }
 
     #[tokio::test]
@@ -2230,94 +2270,230 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_clean_in_progress_with_pointer_moved() {
-        let storage = Arc::new(MemoryBackend::new());
+    async fn test_clean_in_progress_marker_retained_when_transaction_lookup_fails() {
+        use crate::pointer::{IcebergTablePointer, PendingPointerUpdate, PointerStoreImpl};
+        use crate::transactions::TransactionRecord;
+        use arco_test_utils::storage::TracingMemoryBackend;
+
+        let storage = Arc::new(TracingMemoryBackend::new());
         let table_uuid = Uuid::new_v4();
+        let marker = expired_in_progress_marker(table_uuid, "current.json");
+        let path = put_marker(storage.as_ref(), &marker).await;
+        let before = storage.get(&path).await.expect("marker before GC");
 
-        // Create an expired in-progress marker
-        let key = "in_progress_expired";
-        let key_hash = IdempotencyMarker::hash_key(key);
-        let path = IdempotencyMarker::storage_path(&table_uuid, &key_hash);
-
-        let mut marker = IdempotencyMarker::new_in_progress(
-            key.to_string(),
-            table_uuid,
-            "hash".to_string(),
-            "base.json".to_string(),
-            "old_metadata.json".to_string(),
+        let pointer_store = Arc::new(PointerStoreImpl::new(Arc::clone(&storage)));
+        let tx_id = "pending-tx".to_string();
+        let pointer = IcebergTablePointer::new(table_uuid, marker.metadata_location).with_pending(
+            PendingPointerUpdate {
+                tx_id: tx_id.clone(),
+                metadata_location: "pending.json".into(),
+                snapshot_id: None,
+                last_sequence_number: 1,
+                prepared_at: Utc::now(),
+            },
         );
-        marker.started_at = Utc::now() - Duration::hours(48);
-
-        let bytes = serde_json::to_vec(&marker).expect("serialize");
-        storage
-            .put(
-                &path,
-                Bytes::from(bytes),
-                arco_core::storage::WritePrecondition::None,
-            )
+        pointer_store
+            .create(&table_uuid, &pointer)
             .await
-            .expect("put");
-
-        // Pointer has moved to different metadata
-        let pointer_store = Arc::new(MockPointerStoreWithPointer {
-            table_uuid,
-            metadata_location: "new_metadata.json".to_string(),
-        });
-
-        let gc = IdempotencyGarbageCollector::new(Arc::clone(&storage), pointer_store);
-        let result = gc.clean_table(&table_uuid).await.expect("clean_table");
-
-        assert_eq!(result.deleted, 1);
-        assert!(storage.head(&path).await.expect("head").is_none());
-    }
-
-    #[tokio::test]
-    async fn test_clean_in_progress_marker_finalizes_committed_when_pointer_matches() {
-        let storage = Arc::new(MemoryBackend::new());
-        let table_uuid = Uuid::new_v4();
-
-        let key = "in_progress_stale";
-        let key_hash = IdempotencyMarker::hash_key(key);
-        let path = IdempotencyMarker::storage_path(&table_uuid, &key_hash);
-
-        let mut marker = IdempotencyMarker::new_in_progress(
-            key.to_string(),
-            table_uuid,
-            "hash".to_string(),
-            "base.json".to_string(),
-            "same_metadata.json".to_string(),
-        );
-        marker.started_at = Utc::now() - Duration::hours(48);
-
-        let bytes = serde_json::to_vec(&marker).expect("serialize");
-        storage
-            .put(
-                &path,
-                Bytes::from(bytes),
-                arco_core::storage::WritePrecondition::None,
-            )
-            .await
-            .expect("put");
-
-        let pointer_store = Arc::new(MockPointerStoreWithPointer {
-            table_uuid,
-            metadata_location: "same_metadata.json".to_string(),
-        });
+            .expect("create pointer");
+        storage.inject_failure(TransactionRecord::storage_path(&tx_id));
 
         let gc = IdempotencyGarbageCollector::new(Arc::clone(&storage), pointer_store);
         let result = gc.clean_table(&table_uuid).await.expect("clean_table");
 
         assert_eq!(result.deleted, 0);
+        assert_eq!(result.skipped, 0);
+        assert_eq!(result.failed, 1);
+        assert_eq!(result.retained_in_progress, 1);
+        assert_eq!(result.finalized_committed, 0);
+        assert_eq!(storage.get(&path).await.expect("marker retained"), before);
+    }
+
+    // This backend returns a stale listing version and can install a takeover after the bound read.
+    struct MarkerRecheckBackend {
+        inner: MemoryBackend,
+        takeover: Option<IdempotencyMarker>,
+        unsupported_operation: Option<&'static str>,
+    }
+
+    #[async_trait]
+    impl StorageBackend for MarkerRecheckBackend {
+        async fn get(&self, path: &str) -> arco_core::Result<Bytes> {
+            self.inner.get(path).await
+        }
+
+        async fn get_bounded_with_meta(
+            &self,
+            path: &str,
+            max_bytes: usize,
+        ) -> arco_core::Result<(Bytes, ObjectMeta)> {
+            if let Some(operation) = self.unsupported_operation {
+                return Err(StorageError::UnsupportedOperation { operation });
+            }
+            // MemoryBackend's head and get do not suspend, and these tests have one task.
+            let meta = self.inner.head(path).await?.expect("existing marker");
+            let bytes = self.inner.get(path).await?;
+            assert!(bytes.len() <= max_bytes);
+            if let Some(takeover) = &self.takeover {
+                put_marker(&self.inner, takeover).await;
+            }
+            Ok((bytes, meta))
+        }
+
+        async fn get_range(
+            &self,
+            _path: &str,
+            _range: std::ops::Range<u64>,
+        ) -> arco_core::Result<Bytes> {
+            unimplemented!()
+        }
+
+        async fn put(
+            &self,
+            path: &str,
+            data: Bytes,
+            precondition: arco_core::storage::WritePrecondition,
+        ) -> arco_core::Result<WriteResult> {
+            self.inner.put(path, data, precondition).await
+        }
+
+        async fn delete(&self, path: &str) -> arco_core::Result<()> {
+            self.inner.delete(path).await
+        }
+
+        async fn list(&self, prefix: &str) -> arco_core::Result<Vec<ObjectMeta>> {
+            let mut listed = self.inner.list(prefix).await?;
+            for object in &mut listed {
+                object.version = "stale-list-version".into();
+            }
+            Ok(listed)
+        }
+
+        async fn head(&self, _path: &str) -> arco_core::Result<Option<ObjectMeta>> {
+            unimplemented!()
+        }
+
+        async fn signed_url(
+            &self,
+            _path: &str,
+            _expiry: std::time::Duration,
+        ) -> arco_core::Result<String> {
+            unimplemented!()
+        }
+    }
+
+    #[tokio::test]
+    async fn test_clean_in_progress_marker_finalizes_only_at_the_version_bound_to_exact_proof() {
+        let table_uuid = Uuid::new_v4();
+        let marker = expired_in_progress_marker(table_uuid, "same_metadata.json");
+        let takeover = IdempotencyMarker {
+            metadata_location: "takeover.json".into(),
+            event_id: ulid::Ulid::new(),
+            ..marker.clone()
+        };
+        for replacement in [None, Some(takeover)] {
+            let storage = Arc::new(MarkerRecheckBackend {
+                inner: MemoryBackend::new(),
+                takeover: replacement.clone(),
+                unsupported_operation: None,
+            });
+            let path = put_marker(storage.as_ref(), &marker).await;
+            let pointer_store = Arc::new(MockPointerStoreWithPointer {
+                table_uuid,
+                metadata_location: marker.metadata_location.clone(),
+            });
+            let gc = IdempotencyGarbageCollector::new(Arc::clone(&storage), pointer_store);
+            let result = gc.clean_table(&table_uuid).await.expect("clean_table");
+            assert_eq!(result.deleted, 0);
+            assert_eq!(result.skipped, 1);
+            assert_eq!(result.failed, 0);
+            assert_eq!(result.marked_failed, 0);
+            let bytes = storage.get(&path).await.expect("marker after GC");
+            let stored: IdempotencyMarker = serde_json::from_slice(&bytes).expect("marker");
+
+            if let Some(replacement) = replacement {
+                assert_eq!(result.retained_in_progress, 1);
+                assert_eq!(result.finalized_committed, 0);
+                assert_eq!(stored.status, IdempotencyStatus::InProgress);
+                assert_eq!(stored.metadata_location, replacement.metadata_location);
+                assert_eq!(stored.event_id, replacement.event_id);
+            } else {
+                assert_eq!(result.retained_in_progress, 0);
+                assert_eq!(result.finalized_committed, 1);
+                assert_eq!(stored.status, IdempotencyStatus::Committed);
+                assert_eq!(stored.event_id, marker.event_id);
+                assert_eq!(
+                    stored.response_metadata_location.as_deref(),
+                    Some(marker.metadata_location.as_str())
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn test_clean_in_progress_marker_reports_terminal_recheck_and_unrelated_unsupported() {
+        let table_uuid = Uuid::new_v4();
+        let marker = expired_in_progress_marker(table_uuid, "same_metadata.json");
+        let terminal = marker
+            .clone()
+            .finalize_committed(marker.metadata_location.clone());
+        for (unsupported_operation, expected) in [
+            (None, CleanupOutcome::skipped()),
+            (
+                Some("get_range"),
+                CleanupOutcome::failed().retain_in_progress(),
+            ),
+        ] {
+            let storage = Arc::new(MarkerRecheckBackend {
+                inner: MemoryBackend::new(),
+                takeover: None,
+                unsupported_operation,
+            });
+            let path = put_marker(storage.as_ref(), &terminal).await;
+            let before = storage.inner.head(&path).await.unwrap().unwrap();
+            let observed = MarkerListEntry {
+                path: path.clone(),
+                version: ObjectVersion::new("before-finalization"),
+                marker: marker.clone(),
+            };
+            let pointer_store = Arc::new(MockPointerStoreWithPointer {
+                table_uuid,
+                metadata_location: marker.metadata_location.clone(),
+            });
+            let gc = IdempotencyGarbageCollector::new(Arc::clone(&storage), pointer_store);
+
+            assert_eq!(
+                gc.clean_marker(&observed, Utc::now()).await,
+                expected,
+                "bounded read error: {unsupported_operation:?}"
+            );
+            let after = storage.inner.head(&path).await.unwrap().unwrap();
+            assert_eq!(after.version, before.version);
+        }
+    }
+
+    #[tokio::test]
+    async fn test_clean_in_progress_marker_retained_without_version_bound_read() {
+        let storage = Arc::new(MemoryBackend::new());
+        let marker = expired_in_progress_marker(Uuid::new_v4(), "same_metadata.json");
+        let path = put_marker(storage.as_ref(), &marker).await;
+        let before = storage.get(&path).await.expect("marker before GC");
+        let pointer_store = Arc::new(MockPointerStoreWithPointer {
+            table_uuid: marker.table_uuid,
+            metadata_location: marker.metadata_location,
+        });
+        let gc = IdempotencyGarbageCollector::new(Arc::clone(&storage), pointer_store);
+        let result = gc
+            .clean_table(&marker.table_uuid)
+            .await
+            .expect("clean_table");
+
+        assert_eq!(result.deleted, 0);
         assert_eq!(result.skipped, 1);
         assert_eq!(result.failed, 0);
-        assert_eq!(result.marked_failed, 0);
-        let bytes = storage.get(&path).await.expect("marker retained");
-        let marker: IdempotencyMarker = serde_json::from_slice(&bytes).expect("committed marker");
-        assert_eq!(marker.status, IdempotencyStatus::Committed);
-        assert_eq!(
-            marker.response_metadata_location.as_deref(),
-            Some("same_metadata.json")
-        );
+        assert_eq!(result.retained_in_progress, 1);
+        assert_eq!(result.finalized_committed, 0);
+        assert_eq!(storage.get(&path).await.expect("marker retained"), before);
     }
 
     // ========================================================================

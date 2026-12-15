@@ -1,0 +1,381 @@
+//! Deployment-owned catalog allocation, retained in an independent backend.
+//!
+//! The operator must fence all writers while provisioning or enrolling a root.
+//! Runtime clients receive only the checked backend; provider credentials must
+//! independently deny them writes to the registry and local identity claim.
+
+use std::{ops::Range, sync::Arc, time::Duration};
+
+use arco_core::storage::{ClassifiedBytes, ListPage, ObjectMeta, StorageBackend};
+use arco_core::{CatalogPaths, Error, Result, ScopedStorage, WritePrecondition, WriteResult};
+use async_trait::async_trait;
+use bytes::Bytes;
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+use crate::Tier1Writer;
+
+/// Scope-relative allocation record in the independent registry backend.
+pub const ALLOCATION_RECORD: &str = "admin/catalog-storage-allocation.json";
+/// Scope-relative claim in the catalog backend, owned by the provisioner.
+pub const IDENTITY_CLAIM: &str = "manifests/storage-identity.json";
+const MAX_RECORD_BYTES: u64 = 4096;
+
+/// One explicit operation, retained unchanged across retries.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CatalogAllocation {
+    /// Tenant owning the catalog.
+    pub tenant: String,
+    /// Workspace compatibility root owning the catalog.
+    pub workspace: String,
+    /// Exact configured catalog bucket reference; never inferred from storage.
+    pub storage_bucket: String,
+    /// Non-recycled allocation and provisioning operation identity.
+    pub operation_id: Uuid,
+    /// Enroll existing validated state instead of provisioning an unused root.
+    pub adopt_existing: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Record {
+    version: u32,
+    allocation: CatalogAllocation,
+    ready: bool,
+}
+
+fn refusal() -> Error {
+    Error::storage("catalog allocation requires recovery; refusing storage access")
+}
+
+fn encode(record: &Record) -> Result<Bytes> {
+    let bytes = serde_json::to_vec(record).map_err(|_| refusal())?;
+    if bytes.len() as u64 > MAX_RECORD_BYTES {
+        return Err(refusal());
+    }
+    Ok(Bytes::from(bytes))
+}
+
+async fn read(storage: &ScopedStorage, path: &str) -> Result<(Record, String)> {
+    let meta = storage.head_raw(path).await?.ok_or_else(refusal)?;
+    if meta.size == 0 || meta.size > MAX_RECORD_BYTES {
+        return Err(refusal());
+    }
+    let bytes = storage.get_range(path, 0..meta.size).await?;
+    let after = storage.head_raw(path).await?.ok_or_else(refusal)?;
+    if after.version != meta.version || bytes.len() as u64 != meta.size {
+        return Err(refusal());
+    }
+    let record: Record = serde_json::from_slice(&bytes).map_err(|_| refusal())?;
+    if record.version != 1 {
+        return Err(refusal());
+    }
+    Ok((record, meta.version))
+}
+
+/// A provisioner bound to separate registry and catalog clients for one scope.
+///
+/// Separate handles cannot prove independent physical storage. The deployment
+/// must retain the registry outside the catalog's failure boundary and restrict
+/// registry writes to this offline owner. This type never replaces an allocation.
+pub struct CatalogStorageProvisioner {
+    registry: ScopedStorage,
+    catalog: ScopedStorage,
+    allocation: CatalogAllocation,
+}
+
+impl CatalogStorageProvisioner {
+    /// Binds an explicit allocation to operator-configured storage clients.
+    ///
+    /// # Errors
+    /// Rejects invalid scope, empty bucket, nil operation ID, or identical handles.
+    pub fn new(
+        registry: Arc<dyn StorageBackend>,
+        catalog: Arc<dyn StorageBackend>,
+        allocation: CatalogAllocation,
+    ) -> Result<Self> {
+        if Arc::ptr_eq(&registry, &catalog)
+            || allocation.storage_bucket.trim().is_empty()
+            || allocation.operation_id.is_nil()
+        {
+            return Err(refusal());
+        }
+        let registry = ScopedStorage::new(registry, &allocation.tenant, &allocation.workspace)?;
+        let catalog = ScopedStorage::new(catalog, &allocation.tenant, &allocation.workspace)?;
+        Ok(Self {
+            registry,
+            catalog,
+            allocation,
+        })
+    }
+
+    /// Provisions or enrolls one root under the deployment's exclusive fence.
+    ///
+    /// The caller must close serving, maintenance, and restore writers before
+    /// this operation. Retry with the same allocation after uncertain outcomes.
+    /// A ready allocation is validated, never reinitialized.
+    ///
+    /// # Errors
+    /// Refuses conflicting operations, incomplete enrollment, or missing ready state.
+    pub async fn provision(&self) -> Result<()> {
+        let pending = Record {
+            version: 1,
+            allocation: self.allocation.clone(),
+            ready: false,
+        };
+        if self.registry.head_raw(ALLOCATION_RECORD).await?.is_none() {
+            if self.catalog.head_raw(IDENTITY_CLAIM).await?.is_some() {
+                return Err(refusal());
+            }
+            if self.allocation.adopt_existing {
+                Tier1Writer::new(self.catalog.clone())
+                    .read_manifest()
+                    .await
+                    .map_err(|_| refusal())?;
+            } else if self
+                .catalog
+                .head_raw(CatalogPaths::ROOT_MANIFEST)
+                .await?
+                .is_some()
+                || self
+                    .catalog
+                    .head_raw(CatalogPaths::BOOTSTRAP)
+                    .await?
+                    .is_some()
+            {
+                return Err(refusal());
+            }
+            self.registry
+                .put_raw(
+                    ALLOCATION_RECORD,
+                    encode(&pending)?,
+                    WritePrecondition::DoesNotExist,
+                )
+                .await?;
+        }
+        let (record, version) = read(&self.registry, ALLOCATION_RECORD).await?;
+        if record.allocation != self.allocation {
+            return Err(refusal());
+        }
+        if record.ready {
+            return self.validate_ready(&record).await;
+        }
+        // A pending adoption never grants permission to recreate the original history.
+        if self.allocation.adopt_existing {
+            Tier1Writer::new(self.catalog.clone())
+                .read_manifest()
+                .await
+                .map_err(|_| refusal())?;
+        }
+        // The claim binds the operation, not completion; only the external record opens serving.
+        self.catalog
+            .put_raw(
+                IDENTITY_CLAIM,
+                encode(&pending)?,
+                WritePrecondition::DoesNotExist,
+            )
+            .await?;
+        let (claim, _) = read(&self.catalog, IDENTITY_CLAIM).await?;
+        if claim != pending {
+            return Err(refusal());
+        }
+        Tier1Writer::new(self.catalog.clone())
+            .initialize()
+            .await
+            .map_err(|_| refusal())?;
+        let ready = Record {
+            ready: true,
+            ..pending
+        };
+        match self
+            .registry
+            .put_raw(
+                ALLOCATION_RECORD,
+                encode(&ready)?,
+                WritePrecondition::MatchesVersion(version),
+            )
+            .await?
+        {
+            WriteResult::Success { .. } => Ok(()),
+            WriteResult::PreconditionFailed { .. } => {
+                let (current, _) = read(&self.registry, ALLOCATION_RECORD).await?;
+                if current != ready {
+                    return Err(refusal());
+                }
+                self.validate_ready(&current).await
+            }
+        }
+    }
+
+    async fn validate_ready(&self, record: &Record) -> Result<()> {
+        if !record.ready || record.allocation != self.allocation {
+            return Err(refusal());
+        }
+        let (claim, _) = read(&self.catalog, IDENTITY_CLAIM).await?;
+        if claim
+            != (Record {
+                ready: false,
+                ..record.clone()
+            })
+        {
+            return Err(refusal());
+        }
+        if self
+            .catalog
+            .get_range(CatalogPaths::BOOTSTRAP, 0..32)
+            .await?
+            .as_ref()
+            != b"\"initialized\""
+        {
+            return Err(refusal());
+        }
+        Tier1Writer::new(self.catalog.clone())
+            .read_manifest()
+            .await
+            .map_err(|_| refusal())?;
+        Ok(())
+    }
+
+    /// Opens an allocated root without granting runtime allocation authority.
+    ///
+    /// Each backend operation rechecks the external record and local claim.
+    /// The returned backend accepts only this exact workspace's fully scoped keys.
+    /// Keep raw operator clients out of the serving process.
+    ///
+    /// # Errors
+    /// Refuses missing, pending, conflicting, or incomplete allocation state.
+    pub async fn open(self) -> Result<Arc<dyn StorageBackend>> {
+        let (record, _) = read(&self.registry, ALLOCATION_RECORD).await?;
+        self.validate_ready(&record).await?;
+        Ok(Arc::new(CheckedCatalogBackend {
+            owner: self,
+            expected: record,
+        }))
+    }
+}
+
+struct CheckedCatalogBackend {
+    owner: CatalogStorageProvisioner,
+    expected: Record,
+}
+
+impl CheckedCatalogBackend {
+    async fn check(&self, path: &str, mutation: bool) -> Result<()> {
+        let prefix = format!("{}/", self.owner.catalog.scope().prefix());
+        let relative = path.strip_prefix(&prefix).ok_or_else(refusal)?;
+        if relative.split('/').any(|part| part == "." || part == "..")
+            || (mutation && matches!(relative, IDENTITY_CLAIM | CatalogPaths::BOOTSTRAP))
+        {
+            return Err(refusal());
+        }
+        let (current, _) = read(&self.owner.registry, ALLOCATION_RECORD).await?;
+        if current != self.expected {
+            return Err(refusal());
+        }
+        let (claim, _) = read(&self.owner.catalog, IDENTITY_CLAIM).await?;
+        if claim
+            != (Record {
+                ready: false,
+                ..current
+            })
+        {
+            return Err(refusal());
+        }
+        if self
+            .owner
+            .catalog
+            .get_range(CatalogPaths::BOOTSTRAP, 0..32)
+            .await?
+            .as_ref()
+            != b"\"initialized\""
+            || self
+                .owner
+                .catalog
+                .head_raw(CatalogPaths::ROOT_MANIFEST)
+                .await?
+                .is_none()
+        {
+            return Err(refusal());
+        }
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl StorageBackend for CheckedCatalogBackend {
+    async fn get(&self, path: &str) -> Result<Bytes> {
+        self.check(path, false).await?;
+        self.owner.catalog.backend().get(path).await
+    }
+    async fn get_bounded_with_meta(
+        &self,
+        path: &str,
+        max_bytes: usize,
+    ) -> Result<(Bytes, ObjectMeta)> {
+        self.check(path, false).await?;
+        self.owner
+            .catalog
+            .backend()
+            .get_bounded_with_meta(path, max_bytes)
+            .await
+    }
+    async fn get_range(&self, path: &str, range: Range<u64>) -> Result<Bytes> {
+        self.check(path, false).await?;
+        self.owner.catalog.backend().get_range(path, range).await
+    }
+    async fn get_range_with_ownership(
+        &self,
+        path: &str,
+        range: Range<u64>,
+    ) -> Result<ClassifiedBytes> {
+        self.check(path, false).await?;
+        self.owner
+            .catalog
+            .backend()
+            .get_range_with_ownership(path, range)
+            .await
+    }
+    async fn put(
+        &self,
+        path: &str,
+        data: Bytes,
+        precondition: WritePrecondition,
+    ) -> Result<WriteResult> {
+        self.check(path, true).await?;
+        self.owner
+            .catalog
+            .backend()
+            .put(path, data, precondition)
+            .await
+    }
+    async fn delete(&self, path: &str) -> Result<()> {
+        self.check(path, true).await?;
+        self.owner.catalog.backend().delete(path).await
+    }
+    async fn list(&self, prefix: &str) -> Result<Vec<ObjectMeta>> {
+        self.check(prefix, false).await?;
+        self.owner.catalog.backend().list(prefix).await
+    }
+    async fn list_page(
+        &self,
+        prefix: &str,
+        start_after: Option<&str>,
+        limit: usize,
+    ) -> Result<ListPage> {
+        self.check(prefix, false).await?;
+        self.owner
+            .catalog
+            .backend()
+            .list_page(prefix, start_after, limit)
+            .await
+    }
+    async fn head(&self, path: &str) -> Result<Option<ObjectMeta>> {
+        self.check(path, false).await?;
+        self.owner.catalog.backend().head(path).await
+    }
+    async fn signed_url(&self, path: &str, expiry: Duration) -> Result<String> {
+        self.check(path, false).await?;
+        self.owner.catalog.backend().signed_url(path, expiry).await
+    }
+}

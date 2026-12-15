@@ -368,6 +368,16 @@ impl UsageCompletion {
     }
 
     /// Confirms the owner's sealed pin for `version` is exactly `pin`.
+    ///
+    /// Table identity is bound by the owner, not by this client. A pin ID is a digest over the
+    /// Activity binding (table, Workspace, stream, schema) and root URI, and it is stored and
+    /// loaded only under the caller's Workspace (`routes/event_streams/pins.rs`). The owner
+    /// publish that wrote the receipt validated the same pin against the Workspace's single
+    /// resolved source and recorded that table as `source_table_id` (`routes/usage.rs`
+    /// `verify_input`). A pin that resolves here with a matching receipt therefore names the
+    /// same source table. `receipt_binds_tables` checks the configured table against the receipt
+    /// as an operator-config guard. The cross-source negative control is
+    /// `production_usage_pin_from_another_source_table_never_publishes`.
     async fn verify_source_pin(
         &self,
         credentials: &Credentials,

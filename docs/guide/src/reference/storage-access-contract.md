@@ -96,6 +96,7 @@ Every other access is by exact key.
 
 | Root | Keys start with | Scope |
 |---|---|---|
+| `allocation-registry` | `tenant={tenant}/workspace={workspace}/` | the separately configured registry bucket outside the catalog failure boundary; runtime can only read its allocation record |
 | `workspace` | `tenant={tenant}/workspace={workspace}/` | every workspace-scoped object in the catalog bucket or container named by ARCO_STORAGE_BUCKET; a component that serves one workspace needs access only under that workspace's root |
 | `metastore` | `tenant={tenant}/metastore={metastore}/` | only the named tenant and metastore authority root |
 | `tenant-identity` | `tenant={tenant}/identity/` | the same tenant's identity root, read-only for offline bootstrap |
@@ -119,6 +120,7 @@ it serves.
 |---|---|---|
 | `api` | `arco-api` | HTTP API: catalog, lineage, orchestration, control-plane transaction and native Delta routes, plus the optional Unity Catalog, Iceberg, event-stream and usage surfaces |
 | `metastore-bootstrap` | `arco-api bootstrap-metastore` | offline operator only: bootstrap and forward-only orphan recovery; never grant these permissions to the serving API |
+| `catalog-provisioner` | `arco-api provision-catalog` | offline allocation and enrollment in an independently retained registry; runtime receives read-only registry credentials |
 | `control-store-worker` | `arco_control_store_worker` | scheduled maintenance job for the bound control/v1 root: projection drain and trim, durable maintenance, retention, garbage collection and catalog audit expiry |
 | `compactor` | `arco-compactor serve` | catalog compactor service: Tier-1 and executions compaction, sync compaction for the API, automatic anti-entropy and repair checks |
 | `anti-entropy` | `arco-compactor anti-entropy` | one-shot anti-entropy pass that finds ledger events compaction missed and asks the compactor to reprocess them |
@@ -141,6 +143,7 @@ any two components to share one.
 
 | Gate | Enabled when |
 |---|---|
+| `catalog-enrollment` | arco-api is invoked as serve-enrolled with an allocation configuration file |
 | `control-v1` | the API binds a control/v1 catalog root: ARCO_CATALOG_CONTROL_V1_TENANT_ID and ARCO_CATALOG_CONTROL_V1_WORKSPACE_ID are set (with ARCO_CATALOG_CONTROL_V1_CURSOR_KEY) |
 | `control-store-operator-endpoints` | ARCO_CONTROL_STORE_OPERATOR_ENDPOINTS=true on the API (default off) |
 | `api-local-tier1-compaction` | ARCO_COMPACTOR_URL is unset on the API, so the API compacts Tier-1 catalog domains in-process |
@@ -193,6 +196,8 @@ when the API sets `ARCO_ORCH_COMPACTOR_URL` and every flow controller sets
 | `workspace-restore-journal` | `workspace` | `transactions/restores/{restore_id}/journal.json` | - | - | control-store GC lists restore journals and refuses to collect while one protects the workspace |
 | `control-state-kernel` | `workspace` | `control/{v1/domains/{domain}/...\|directory/v1/domains/{domain}/...\|v1/projections/...}` | if-absent | if-match | the state kernel publishes immutable objects and advances its head by version match; only the control-store worker deletes (garbage collection, audit expiry) and lists (maintenance inventory, GC planning) |
 | `format-capability-marker` | `workspace` | `manifests/format-capability-marker.json` | if-absent | - | the ADR-045 activation check reads the scope's format-capability marker on every catalog read and write path; a marker it cannot read fails closed with FORMAT_MARKER_UNREADABLE and is never treated as absent; the compactor reads it before it publishes a snapshot with owned rows |
+| `catalog-allocation-registry` | `allocation-registry` | `admin/catalog-storage-allocation.json` | if-absent | if-match | the offline provisioner reserves one operation create-only and marks it ready by version match; enrolled runtime only reads the independent record |
+| `catalog-storage-identity` | `workspace` | `manifests/storage-identity.json` | if-absent | - | the offline provisioner creates the claim once; runtime checks it and cannot create, replace, or delete it |
 | `catalog-bootstrap-record` | `workspace` | `manifests/bootstrap.json` | if-absent | if-match | the legacy writer conditionally creates a provisioning record, completes it by version match, and validates initialized state without rewriting the record; validated legacy catalogs register completion with create-if-absent |
 | `catalog-root-manifest` | `workspace` | `manifests/root.manifest.json` | unconditional | unconditional | provisioning and validated legacy migration publish the root manifest without a precondition under the domain lock; initialized catalogs validate it without rewriting it |
 | `catalog-domain-pointers` | `workspace` | `manifests/{domain}.pointer.json` | if-absent | if-match | the legacy writer creates missing pointers and repairs the catalog pointer's history; each Tier-1 compaction publishes its pointer by version match |
@@ -308,12 +313,14 @@ empty prefix covers the whole root.
 | `control-plane-transactions` | `workspace` | `transactions/` | read, create, overwrite | always |
 | `control-state-kernel` | `workspace` | `control/` | read, create, overwrite | `control-v1` or `control-store-operator-endpoints` |
 | `format-capability-marker` | `workspace` | `manifests/format-capability-marker.json` | read | always |
+| `catalog-allocation-registry` | `allocation-registry` | `admin/catalog-storage-allocation.json` | read | `catalog-enrollment` |
+| `catalog-storage-identity` | `workspace` | `manifests/storage-identity.json` | read | `catalog-enrollment` |
 | `catalog-bootstrap-record` | `workspace` | `manifests/bootstrap.json` | read, create, overwrite | always |
 | `catalog-root-manifest` | `workspace` | `manifests/root.manifest.json` | read, create, overwrite | always |
-| `catalog-domain-pointers` | `workspace` | `manifests/` | read, create, overwrite; no write to `manifests/format-capability-marker.json` | always |
+| `catalog-domain-pointers` | `workspace` | `manifests/` | read, create, overwrite; no write to `manifests/format-capability-marker.json`, `manifests/storage-identity.json` | always |
 | `catalog-executions-manifest` | `workspace` | `manifests/executions.manifest.json` | read, create | always |
-| `catalog-manifest-snapshots` | `workspace` | `manifests/` | read, create; no write to `manifests/format-capability-marker.json` | always |
-| `orchestration-deploy-manifests` | `workspace` | `manifests/` | read, create, list; no write to `manifests/format-capability-marker.json` | always |
+| `catalog-manifest-snapshots` | `workspace` | `manifests/` | read, create; no write to `manifests/format-capability-marker.json`, `manifests/storage-identity.json` | always |
+| `orchestration-deploy-manifests` | `workspace` | `manifests/` | read, create, list; no write to `manifests/format-capability-marker.json`, `manifests/storage-identity.json` | always |
 | `orchestration-deploy-idempotency` | `workspace` | `manifests/idempotency/` | read, create | always |
 | `orchestration-deploy-manifest-index` | `workspace` | `manifests/_index.json` | read, create, overwrite | always |
 | `delta-coordinator-state` | `workspace` | `delta/coordinator/` | read, create, overwrite | always |
@@ -389,6 +396,19 @@ empty prefix covers the whole root.
 | `metastore-bootstrap-scope-evidence` | `metastore` | `admin/metastore-bootstrap-scope.json` | read | always |
 | `bootstrap-tenant-principals` | `tenant-identity` | `control/v1/domains/principals/` | read | always |
 
+### `catalog-provisioner` (`arco-api provision-catalog`)
+
+| Family | Root | Prefix | Operations | Enabled when |
+|---|---|---|---|---|
+| `catalog-domain-locks` | `workspace` | `locks/` | read, create, overwrite | always |
+| `catalog-allocation-registry` | `allocation-registry` | `admin/catalog-storage-allocation.json` | read, create, overwrite | always |
+| `catalog-storage-identity` | `workspace` | `manifests/storage-identity.json` | read, create | always |
+| `catalog-bootstrap-record` | `workspace` | `manifests/bootstrap.json` | read, create, overwrite | always |
+| `catalog-root-manifest` | `workspace` | `manifests/root.manifest.json` | read, create, overwrite | always |
+| `catalog-domain-pointers` | `workspace` | `manifests/` | read, create, overwrite; no write to `manifests/format-capability-marker.json`, `manifests/storage-identity.json` | always |
+| `catalog-executions-manifest` | `workspace` | `manifests/executions.manifest.json` | read, create | always |
+| `catalog-manifest-snapshots` | `workspace` | `manifests/` | read, create; no write to `manifests/format-capability-marker.json`, `manifests/storage-identity.json` | always |
+
 ### `control-store-worker` (`arco_control_store_worker`)
 
 | Family | Root | Prefix | Operations | Enabled when |
@@ -411,9 +431,9 @@ empty prefix covers the whole root.
 | `retention-gc-lock` | `workspace` | `locks/workspace-retention-gc.lock.json` | read, create, overwrite | `catalog-repair` |
 | `format-capability-marker` | `workspace` | `manifests/format-capability-marker.json` | read | always |
 | `catalog-root-manifest` | `workspace` | `manifests/root.manifest.json` | read | always |
-| `catalog-domain-pointers` | `workspace` | `manifests/` | read, create, overwrite; no write to `manifests/format-capability-marker.json` | always |
+| `catalog-domain-pointers` | `workspace` | `manifests/` | read, create, overwrite; no write to `manifests/format-capability-marker.json`, `manifests/storage-identity.json` | always |
 | `catalog-executions-manifest` | `workspace` | `manifests/executions.manifest.json` | read, overwrite | always |
-| `catalog-manifest-snapshots` | `workspace` | `manifests/` | read, create; no write to `manifests/format-capability-marker.json` | always |
+| `catalog-manifest-snapshots` | `workspace` | `manifests/` | read, create; no write to `manifests/format-capability-marker.json`, `manifests/storage-identity.json` | always |
 | `retention-mutation-epoch` | `workspace` | `retention/coordination/mutation-epoch.json` | read, create, overwrite | `catalog-repair` |
 | `maintenance-retention-pins` | `workspace` | `retention/pins/` | read, list | `catalog-repair` |
 | `workspace-snapshot-records` | `workspace` | `retention/snapshots/` | read | `catalog-repair` |
@@ -611,8 +631,9 @@ a grant that can write under such a prefix does not exclude the key.
 
 | Key | Root | Denied operations | Excluded from these grants | Only writer | Why |
 |---|---|---|---|---|---|
-| `manifests/format-capability-marker.json` | `workspace` | create, overwrite, delete | `api` (`catalog-domain-pointers`), `compactor` (`catalog-domain-pointers`), `api` (`catalog-manifest-snapshots`), `compactor` (`catalog-manifest-snapshots`), `api` (`orchestration-deploy-manifests`) | the offline bootstrap and cutover tooling | the ADR-045 format-capability marker decides which formats every binary may write in the scope; a runtime component that could replace or delete it could switch formats without the drain attestation |
-| `manifests/format-capability-marker.json` | `metastore` | create, overwrite, delete | `api` (`catalog-domain-pointers`), `compactor` (`catalog-domain-pointers`), `api` (`catalog-manifest-snapshots`), `compactor` (`catalog-manifest-snapshots`), `api` (`orchestration-deploy-manifests`) | the offline bootstrap operator | the dedicated recovery command can create the exact marker once; no runtime component may write it |
+| `manifests/storage-identity.json` | `workspace` | create, overwrite, delete | `catalog-provisioner` (`catalog-domain-pointers`), `api` (`catalog-domain-pointers`), `compactor` (`catalog-domain-pointers`), `catalog-provisioner` (`catalog-manifest-snapshots`), `api` (`catalog-manifest-snapshots`), `compactor` (`catalog-manifest-snapshots`), `api` (`orchestration-deploy-manifests`) | the offline catalog provisioner | runtime must not recreate a lost storage identity or change the allocation it serves |
+| `manifests/format-capability-marker.json` | `workspace` | create, overwrite, delete | `catalog-provisioner` (`catalog-domain-pointers`), `api` (`catalog-domain-pointers`), `compactor` (`catalog-domain-pointers`), `catalog-provisioner` (`catalog-manifest-snapshots`), `api` (`catalog-manifest-snapshots`), `compactor` (`catalog-manifest-snapshots`), `api` (`orchestration-deploy-manifests`) | the offline bootstrap and cutover tooling | the ADR-045 format-capability marker decides which formats every binary may write in the scope; a runtime component that could replace or delete it could switch formats without the drain attestation |
+| `manifests/format-capability-marker.json` | `metastore` | create, overwrite, delete | `catalog-provisioner` (`catalog-domain-pointers`), `api` (`catalog-domain-pointers`), `compactor` (`catalog-domain-pointers`), `catalog-provisioner` (`catalog-manifest-snapshots`), `api` (`catalog-manifest-snapshots`), `compactor` (`catalog-manifest-snapshots`), `api` (`orchestration-deploy-manifests`) | the offline bootstrap operator | the dedicated recovery command can create the exact marker once; no runtime component may write it |
 | `ledger/metastore-latest/protocol-activation.json` | `workspace` | create, overwrite, delete | `api` (`catalog-ledger-events`), `api` (`metastore-ledger-watermarks`) | the offline cutover tooling | only a drain attested for this deployment may switch the scope to slot ownership |
 
 <!-- generated:storage-access-contract:write-exclusions:end -->

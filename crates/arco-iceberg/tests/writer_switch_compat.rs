@@ -1,5 +1,10 @@
 //! Fixture-only v2 metadata handoff between iceberg-rust and Arco's current writer.
-#![allow(clippy::expect_used, clippy::panic)]
+#![allow(
+    clippy::expect_used,
+    clippy::indexing_slicing,
+    clippy::panic,
+    reason = "fixture assertions index known JSON shapes and fail fast on unexpected metadata"
+)]
 
 use std::collections::BTreeSet;
 use std::sync::Arc;

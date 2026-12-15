@@ -154,7 +154,7 @@ async fn advance_retry_head(
 fn retry_permit(
     state: &NativeRetry,
     head: &Head,
-    request: CreateBinding,
+    request: &CreateBinding,
     version: &str,
 ) -> arco_catalog::Result<Option<PublicationSource>> {
     if state.durable {
@@ -163,7 +163,7 @@ fn retry_permit(
                 pointer_sha256: expected,
                 request: rejected,
                 generation,
-            }) if rejected == &request && *expected == pointer_sha256(&head.pointer)? => Some(
+            }) if rejected == request && *expected == pointer_sha256(&head.pointer)? => Some(
                 PublicationSource::DurableRetry(rejected.clone(), *generation + 1),
             ),
             _ => None,
@@ -176,7 +176,7 @@ fn retry_permit(
         .rejected
         .lock()
         .map_err(invalid)?
-        .take_if(|rejected| rejected.version == version && rejected.request == request)
+        .take_if(|rejected| rejected.version == version && rejected.request == *request)
         .is_some();
     Ok(consumed.then_some(PublicationSource::RejectedCreate))
 }
@@ -242,7 +242,7 @@ impl InlineCatalogFixture for Rolling {
         } else if let Some((state, request)) = retry
             && head.inline.is_empty()
         {
-            retry_permit(&state, &head, request, &meta.version)?
+            retry_permit(&state, &head, &request, &meta.version)?
         } else {
             None
         };

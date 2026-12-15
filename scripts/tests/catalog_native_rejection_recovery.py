@@ -673,6 +673,8 @@ def fence_phase(t, label, row):
 
 
 def spent_then_parked(t):
+    # The fake provider holds one parked create, so each scenario must release its own.
+    assert t.wire.pending is None
     with t.server("initial") as initial:
         witness = t.rejected(initial)
     with t.server("writer") as writer:
@@ -930,6 +932,8 @@ def reopened_two_spenders(t):
         bound_spend(spend2, witness, generation=5)
         assert create2["if_match"] == spend2["written_etag"]
         t.committed(create2, spend2["written_etag"], body)
+        assert t.wire.release_parked_create() == 412
+        assert create["completion"] == 412 and not create["applied"]
 
 
 def reopened_foreign_requests(t):
@@ -943,6 +947,9 @@ def reopened_foreign_requests(t):
         body, (spend2, create2) = t.phase(fresh, "owner-spend", status=201, put_count=2)
         bound_spend(spend2, witness, generation=5)
         t.committed(create2, spend2["written_etag"], body)
+        # The stale parked create is released only after the owner's reopened spend.
+        assert t.wire.release_parked_create() == 412
+        assert create["completion"] == 412 and not create["applied"]
 
 
 def legacy_bare_spent(t):

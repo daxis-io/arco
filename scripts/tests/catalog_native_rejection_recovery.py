@@ -642,10 +642,12 @@ def operator(t, label, if_match, src, dst, generation, decision=None, ack=None):
     return row
 
 
-def bound_spend(spend, witness, generation=2):
+def bound_spend(spend, witness, generation=2, responded=True):
     # A spend keeps the witness's pinned pointer and create binding. Only its state and
     # lineage change. A bare legacy spent record is not an accepted terminal shape.
-    assert spend["response"] == 200 and spend["applied"]
+    assert spend["applied"]
+    # A held spend has applied but has not yet recorded its HTTP-side response.
+    assert not responded or spend["response"] == 200
     retry = witness["head"]["native_create_retry"]
     assert spend["head"]["native_create_retry"] == {
         "state": "spent",
@@ -811,7 +813,7 @@ def fenced_reopen_stale_create(t):
             try:
                 assert fresh.held.wait(5), fresh.rows
                 (spend2,) = puts(fresh.rows[start:])
-                bound_spend(spend2, witness, generation=5)
+                bound_spend(spend2, witness, generation=5, responded=False)
                 assert spend2["if_match"] == current
                 # The stale parked create lands after the reopened spend and before its create.
                 assert t.wire.release_parked_create() == 412

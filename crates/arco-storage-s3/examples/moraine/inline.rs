@@ -40,6 +40,8 @@ struct Head {
     pointer: Value,
     // Relative canonical paths -> exact base64 wire bytes, for one revision only.
     inline: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    native_create_retry: Option<rolling::CreateRetry>,
 }
 
 fn field<'a>(value: &'a Value, name: &str) -> Result<&'a str> {
@@ -117,6 +119,8 @@ async fn open_cut(store: &ScopedStorage, workspace: &str, mut head: Head) -> Res
         || head.pointer["scope"] != serde_json::to_value(&scope)?
         || !(1..=3).contains(&seq)
         || !matches!(head.inline.len(), 0 | 4)
+        || (head.native_create_retry.is_some()
+            && (head.format_version != VERSION || !head.inline.is_empty() || seq >= 3))
     {
         return Err("unsupported inline cut".into());
     }
@@ -210,6 +214,7 @@ async fn pin(store: &ScopedStorage, seed_format: Option<u32>) -> Result<(Head, O
             format_version: format,
             pointer: value,
             inline: BTreeMap::new(),
+            native_create_retry: None,
         }
     } else {
         serde_json::from_value(value)?
@@ -311,6 +316,7 @@ async fn read_ticket(
                 format_version: format,
                 pointer: parent,
                 inline: BTreeMap::new(),
+                native_create_retry: None,
             },
         )
         .await?;
@@ -396,6 +402,7 @@ pub async fn verify_pair(store: &ScopedStorage, workspace: &str, arm: &str) -> R
             format_version: VERSION,
             pointer: value,
             inline: BTreeMap::new(),
+            native_create_retry: None,
         }
     } else {
         serde_json::from_value(value)?
@@ -427,6 +434,7 @@ pub async fn verify_pair(store: &ScopedStorage, workspace: &str, arm: &str) -> R
             format_version: format,
             pointer: parent.clone(),
             inline: BTreeMap::new(),
+            native_create_retry: None,
         },
     )
     .await?;
@@ -510,6 +518,7 @@ pub async fn operation(
         } else {
             BTreeMap::new()
         },
+        native_create_retry: None,
     };
     let bytes = serde_json::to_vec(&head)?;
     if bytes.len() > CAP {

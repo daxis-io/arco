@@ -430,8 +430,119 @@ impl<'a> Request<'a> {
     }
 
     pub(crate) async fn do_put(self) -> Result<PutResult> {
-        let response = self.send().await?;
+        #[cfg(feature = "qualification-http-observer")]
+        let simulated_conflict = self.retry_on_conflict
+            && crate::QUALIFICATION_SIMULATED_CONDITIONAL_CONFLICT
+                .get()
+                .is_some();
+        let response = self.send().await;
+        #[cfg(feature = "qualification-http-observer")]
+        if simulated_conflict
+            && matches!(&response, Err(RequestError::Retry { source, .. })
+                if source.status() != Some(reqwest::StatusCode::CONFLICT)
+                    || source.body().and_then(s3_error_code).as_deref() != Some("ConditionalRequestConflict"))
+        {
+            return Err(crate::Error::Generic {
+                store: STORE,
+                source: "loopback conditional PUT outcome unconfirmed".into(),
+            });
+        }
+        let response = response?;
         Ok(get_put_result(response.headers(), VERSION_HEADER).context(MetadataSnafu)?)
+    }
+}
+
+// The qualification fixture uses S3's flat Error envelope with scalar fields.
+#[cfg(feature = "qualification-http-observer")]
+fn s3_error_code(body: &str) -> Option<String> {
+    fn xml_char(c: char) -> bool {
+        matches!(c, '\t' | '\n' | '\r' | ' '..='\u{d7ff}' | '\u{e000}'..='\u{fffd}' | '\u{10000}'..='\u{10ffff}')
+    }
+
+    if !body.chars().all(xml_char) {
+        return None;
+    }
+    let mut reader = quick_xml::Reader::from_str(body);
+    reader.config_mut().expand_empty_elements = true;
+    reader.config_mut().check_comments = true;
+    let mut saw_root = false;
+    let mut root_open = false;
+    let mut code = None;
+    loop {
+        let position = reader.buffer_position();
+        match reader.read_event().ok()? {
+            xml_events::Event::Decl(decl) if position == 0 => {
+                // The attribute iterator accepts adjacent quoted attributes.
+                if decl
+                    .split(|byte| matches!(byte, b'"' | b'\''))
+                    .skip(2)
+                    .step_by(2)
+                    .any(|tail| tail.first().is_some_and(|byte| !byte.is_ascii_whitespace()))
+                {
+                    return None;
+                }
+                let start =
+                    xml_events::BytesStart::from_content(std::str::from_utf8(&decl).ok()?, 3);
+                let mut attrs = start.attributes().peekable();
+                let version = attrs.next()?.ok()?;
+                if version.key.as_ref() != b"version" || version.value.as_ref() != b"1.0" {
+                    return None;
+                }
+                if matches!(attrs.peek(), Some(Ok(attr)) if attr.key.as_ref() == b"encoding") {
+                    let encoding = attrs.next()?.ok()?;
+                    if !encoding.value.eq_ignore_ascii_case(b"UTF-8") {
+                        return None;
+                    }
+                }
+                if let Some(attr) = attrs.next() {
+                    let standalone = attr.ok()?;
+                    if standalone.key.as_ref() != b"standalone"
+                        || !matches!(standalone.value.as_ref(), b"yes" | b"no")
+                        || attrs.next().is_some()
+                    {
+                        return None;
+                    }
+                }
+            }
+            xml_events::Event::Comment(_) => {}
+            xml_events::Event::Text(text)
+                if text
+                    .iter()
+                    .all(|byte| matches!(byte, b' ' | b'\r' | b'\n' | b'\t')) => {}
+            xml_events::Event::Start(tag)
+                if !saw_root
+                    && tag.name().as_ref() == b"Error"
+                    && tag.attributes().next().is_none() =>
+            {
+                saw_root = true;
+                root_open = true;
+            }
+            xml_events::Event::Start(tag) if root_open && tag.attributes().next().is_none() => {
+                let name = tag.name();
+                let name_bytes = name.as_ref();
+                if !name_bytes.first().is_some_and(u8::is_ascii_alphabetic)
+                    || !name_bytes.iter().all(|byte| byte.is_ascii_alphanumeric())
+                {
+                    return None;
+                }
+                let raw = reader.read_text(name).ok()?;
+                let raw = raw.decode().ok()?;
+                if raw.contains('<') || raw.contains("]]>") {
+                    return None;
+                }
+                let text =
+                    quick_xml::escape::unescape_with(&raw, quick_xml::escape::resolve_xml_entity)
+                        .ok()?;
+                if !text.chars().all(xml_char)
+                    || (name_bytes == b"Code" && code.replace(text.into_owned()).is_some())
+                {
+                    return None;
+                }
+            }
+            xml_events::Event::End(_) if root_open => root_open = false,
+            xml_events::Event::Eof if !root_open => return code,
+            _ => return None,
+        }
     }
 }
 

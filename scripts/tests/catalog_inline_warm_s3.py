@@ -242,6 +242,28 @@ def actors(run, blocks):
             inspect(run.evidence, workspace, arm, keys, requests)
 
 
+def publication_pipeline(events):
+    """Prove child -> manifest -> HEAD ordering and count outstanding PUTs."""
+    active = completed = peak = 0
+    for row in events:
+        if row.get("dispatch") == "PUT":
+            path = row["object"]
+            if path == HEAD:
+                assert completed == 4 and active == 0, "HEAD precedes dependencies"
+            elif "/manifests/" in path:
+                assert completed == 3 and active == 0, "manifest precedes children"
+            else:
+                assert completed < 3 and active < 3, "unexpected child upload"
+            active += 1
+            peak = max(peak, active)
+        elif row.get("method") == "PUT":
+            assert active > 0 and row["status"] == 200 and row["retry"] == 0
+            active -= 1
+            completed += 1
+    assert active == 0 and completed == 5, "incomplete publication"
+    return peak
+
+
 def inspect(evidence, workspace, arm, keys, requests=None):
     events = defaultdict(list)
     outcomes = {}
@@ -303,7 +325,7 @@ def inspect(evidence, workspace, arm, keys, requests=None):
         )
     check_exact(verified["first"], expected[:2])
     check_exact(verified["second"], expected)
-    attempts, marker_attempts, immutables = {}, {}, {}
+    attempts, marker_attempts, immutables, pipeline_peaks = {}, {}, {}, {}
     budget = {}
     offset = 0
     for phase in chain.from_iterable(phases.values()):
@@ -322,6 +344,17 @@ def inspect(evidence, workspace, arm, keys, requests=None):
                 phase, dispatches, rows, requests[offset:end]
             )
             offset = end
+        if arm == "stock" and phase in PHASES:
+            pipeline_peaks[phase] = publication_pipeline(events[phase])
+            features = (
+                load(evidence / "build.json")
+                .get("build_options", {})
+                .get("features", [])
+            )
+            parallel = "arco-catalog/experimental-parallel-publication" in features
+            assert pipeline_peaks[phase] == (3 if parallel else 1), (
+                "wrong publication mode"
+            )
         written = [r["object"] for r in dispatches if r["dispatch"] == "PUT"]
         if phase in {"verify", "replay"}:
             assert not written
@@ -355,13 +388,20 @@ def inspect(evidence, workspace, arm, keys, requests=None):
             events["replay"],
             immutables,
         )
-    return [*elapsed, sum(elapsed)], attempts, marker_attempts, debt, budget
+    return (
+        [*elapsed, sum(elapsed)],
+        attempts,
+        marker_attempts,
+        debt,
+        budget,
+        pipeline_peaks,
+    )
 
 
 def summarize(evidence, blocks, mode, expected_head=None):
     manifest = verify_build(evidence, expected_head)
     counts, retries, latencies = defaultdict(Counter), Counter(), defaultdict(list)
-    marker_counts, debt_by_arm = Counter(), {}
+    marker_counts, debt_by_arm, pipeline_peaks = Counter(), {}, defaultdict(list)
     fixture_requests = (
         load(evidence / "fixture-requests.json") if mode == "rehearsal" else None
     )
@@ -390,11 +430,13 @@ def summarize(evidence, blocks, mode, expected_head=None):
                 assert len(set(keys)) == 3 and all_keys.isdisjoint(keys)
                 all_keys.update(keys)
             assert keys == matched
-            times, attempts, marker_attempts, debt, budget = inspect(
+            times, attempts, marker_attempts, debt, budget, peaks = inspect(
                 evidence, ws, arm, keys, requests
             )
             for phase, counters in budget.items():
                 phase_budgets[f"{arm}/{phase}"].append(counters)
+            for phase, peak in peaks.items():
+                pipeline_peaks[f"{arm}/{phase}"].append(peak)
             assert debt_by_arm.setdefault(arm, debt) == debt, (
                 "debt varies within an arm"
             )
@@ -419,6 +461,7 @@ def summarize(evidence, blocks, mode, expected_head=None):
         "attempts": sum(c.total() for c in counts.values()),
         "retry_attempts": retries,
         "format_marker_head_attempts": marker_counts,
+        "peak_in_flight_puts": pipeline_peaks,
         "canonical_puts_outstanding_at_first_second_ack": debt_by_arm,
         "median_within_block_pair_delta_ms_stock_minus_arm": {
             arm: median_pair_delta_ms(latencies["stock"], latencies[arm])

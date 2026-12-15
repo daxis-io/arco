@@ -1,0 +1,111 @@
+name: Native Catalog Loopback
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - '.github/workflows/native-catalog-loopback.yml'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'rust-toolchain.toml'
+      - 'crates/arco-api/**'
+      - 'crates/arco-catalog/**'
+      - 'crates/arco-core/**'
+      - 'crates/arco-storage-object-store/**'
+      - 'crates/arco-storage-s3/**'
+      - 'scripts/tests/catalog_*.py'
+      - 'scripts/tests/moraine_one_put_loopback.py'
+      - 'vendor/object_store-0.11.2/**'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  rejection-recovery:
+    name: Native catalog rejection recovery
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      CARGO_TARGET_DIR: /mnt/target
+      CARGO_PROFILE_DEV_DEBUG: 0
+      CARGO_INCREMENTAL: 0
+      CARGO_TERM_COLOR: always
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@4be9e76fd7c4901c61fb841f559994984270fce7 # stable
+        with:
+          toolchain: 1.95.0
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          cache-targets: "false"
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.11'
+      - name: Install protoc and prepare the Cargo target
+        run: |
+          sudo apt-get update && sudo apt-get install -y protobuf-compiler
+          sudo mkdir -p "$CARGO_TARGET_DIR"
+          sudo chown "$(id -u):$(id -g)" "$CARGO_TARGET_DIR"
+          df -h "$CARGO_TARGET_DIR"
+      - name: Build and run the exact-head loopback proof
+        id: proof
+        env:
+          EXPECTED_HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          source_sha="$(git rev-parse HEAD)"
+          test "$source_sha" = "$EXPECTED_HEAD"
+          test -z "$(git status --porcelain)"
+          receipts="$(mktemp -d "$RUNNER_TEMP/native-catalog-loopback.XXXXXX")"
+          printf 'receipts=%s\n' "$receipts" >> "$GITHUB_OUTPUT"
+          {
+            printf 'source_sha=%s\n' "$source_sha"
+            printf 'source_tree=%s\n' "$(git rev-parse 'HEAD^{tree}')"
+            rustc --version
+            cargo --version
+            sha256sum Cargo.lock scripts/tests/catalog_native_rejection_recovery.py
+          } | tee "$receipts/identity.txt"
+
+          cargo build --locked -j 2 \
+            -p arco-storage-s3 --features arco-storage-s3/qualification --example moraine_one_put \
+            -p arco-api --features arco-api/test-utils --example native_inline_catalog_retry
+          target="$(cargo metadata --locked --no-deps --format-version 1 |
+            python3 -c 'import json, sys; print(json.load(sys.stdin)["target_directory"])')"
+          stock="$target/debug/examples/moraine_one_put"
+          native="$target/debug/examples/native_inline_catalog_retry"
+          sha256sum "$stock" "$native" | tee "$receipts/binaries.sha256"
+
+          mkdir "$receipts/home"
+          env -i PATH="$PATH" HOME="$receipts/home" LD_LIBRARY_PATH="${LD_LIBRARY_PATH:-}" python3 -B \
+            scripts/tests/catalog_native_rejection_recovery.py "$stock" "$native" "$receipts/loopback"
+          sha256sum --check "$receipts/binaries.sha256"
+          python3 - "$receipts/loopback/phases.json" <<'PY' | tee "$receipts/counts.txt"
+          import json
+          import sys
+
+          with open(sys.argv[1], encoding="utf-8") as source:
+              phases = json.load(source)
+          groups = {name.split("/", 1)[0] for name in phases}
+          print(f"phases={len(phases)}")
+          print(f"groups={len(groups)}")
+          PY
+          cat "$receipts/identity.txt" "$receipts/binaries.sha256" "$receipts/counts.txt" >> "$GITHUB_STEP_SUMMARY"
+      - name: Retain synthetic loopback receipts
+        if: always() && steps.proof.outputs.receipts != ''
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: native-catalog-loopback-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ steps.proof.outputs.receipts }}/identity.txt
+            ${{ steps.proof.outputs.receipts }}/binaries.sha256
+            ${{ steps.proof.outputs.receipts }}/counts.txt
+            ${{ steps.proof.outputs.receipts }}/loopback/phases.json
+            ${{ steps.proof.outputs.receipts }}/loopback/trace.json
+          retention-days: 30

@@ -1,17 +1,19 @@
 //! One activation winner can publish one create. Receipt lookup stays in the catalog authority.
 
+use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
 use super::{self as inline, Head, TENANT};
 use arco_catalog::catalog_authority::{
     InlineCatalogCreate, InlineCatalogFixture, InlineCatalogPublication,
 };
-use arco_catalog::{CatalogError, ControlMvpPaths};
+use arco_catalog::{CatalogError, ControlMvpPaths, StateScope};
 use arco_core::scoped_storage::ScopedPath;
 use arco_core::storage::{WritePrecondition, WriteResult};
 use arco_core::{ReplayBinding, ScopedStorage};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 #[derive(Default)]
@@ -47,6 +49,8 @@ pub(super) enum CreateRetry {
         pointer_sha256: String,
         request: CreateBinding,
         generation: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        decision: Option<String>,
     },
     Spent {
         #[serde(default)]
@@ -55,6 +59,9 @@ pub(super) enum CreateRetry {
         request: Option<CreateBinding>,
         #[serde(default)]
         generation: Option<u64>,
+        // A reopened permit's decision stays with the spend, so it cannot be fenced again.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        decision: Option<String>,
     },
     Fenced {
         pointer_sha256: String,
@@ -68,7 +75,7 @@ enum PublicationSource {
     Stock(Option<(Arc<NativeRetry>, CreateBinding)>),
     RejectedCreate,
     // The permit's create binding and the generation its spend will carry.
-    DurableRetry(CreateBinding, u64),
+    DurableRetry(CreateBinding, u64, Option<String>),
 }
 
 struct Publication {
@@ -163,9 +170,14 @@ fn retry_permit(
                 pointer_sha256: expected,
                 request: rejected,
                 generation,
-            }) if rejected == request && *expected == pointer_sha256(&head.pointer)? => Some(
-                PublicationSource::DurableRetry(rejected.clone(), *generation + 1),
-            ),
+                decision,
+            }) if rejected == request && *expected == pointer_sha256(&head.pointer)? => {
+                Some(PublicationSource::DurableRetry(
+                    rejected.clone(),
+                    *generation + 1,
+                    decision.clone(),
+                ))
+            }
             _ => None,
         });
     }
@@ -304,13 +316,14 @@ impl InlineCatalogPublication for Publication {
                 (acknowledged(result)?, retry)
             }
             PublicationSource::RejectedCreate => (self.selected_version, None),
-            PublicationSource::DurableRetry(request, generation) => {
+            PublicationSource::DurableRetry(request, generation, decision) => {
                 // A lost or rejected spend cannot authorize a create PUT. The spend keeps the
                 // pinned pointer and create binding, and advances the generation.
                 self.activation.native_create_retry = Some(CreateRetry::Spent {
                     pointer_sha256: Some(pointer_sha256(&self.activation.pointer)?),
                     request: Some(request),
                     generation: Some(generation),
+                    decision,
                 });
                 let version =
                     advance_retry_head(&self.provider, &self.activation, &self.selected_version)
@@ -350,6 +363,7 @@ impl InlineCatalogPublication for Publication {
                     pointer_sha256,
                     request,
                     generation: 1,
+                    decision: None,
                 });
                 advance_retry_head(&self.provider, &self.activation, &activated).await?;
             } else {
@@ -367,6 +381,227 @@ impl InlineCatalogPublication for Publication {
         acknowledged(result)?;
         Ok(())
     }
+}
+
+// Loopback-only operator. It is a qualification command, not a production route: it pins the
+// selected HEAD bytes and their version, checks a fixture-approved typed request, derives the
+// next image itself, and performs one version-conditional PUT.
+const OPERATOR_SECRET: &str = "moraine-native-loopback-operator-approval-v1";
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OperatorRequest {
+    action: String,
+    root: String,
+    authority: String,
+    key: String,
+    if_match: String,
+    pointer_sha256: String,
+    principal: String,
+    operation: String,
+    request_digest: String,
+    receipt_key: String,
+    expected_state: String,
+    expected_generation: u64,
+    decision: String,
+}
+
+fn refused(reason: &str) -> Value {
+    json!({"status": "refused", "reason": reason})
+}
+
+// Receipt-first: a committed cut replays only a receipt whose request binding matches exactly.
+fn selected_receipt(read: &Value, req: &OperatorRequest, workspace: &str) -> Value {
+    let found = read["receipts"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|receipt| {
+            let binding = &receipt["binding"];
+            binding["operationFamily"] == req.operation.as_str()
+                && binding["principalId"] == req.principal.as_str()
+                && binding["requestDigest"] == req.request_digest.as_str()
+                && binding["scope"]["tenantId"] == TENANT
+                && binding["scope"]["root"]["workspaceId"] == workspace
+        });
+    match found {
+        Some(receipt) => json!({"status": "replayed", "value": receipt["response"]}),
+        None => refused("no selected receipt matches this request"),
+    }
+}
+
+// Decides the next retry record from the pinned selection. Each refusal is a zero-write reply.
+fn next_permit(
+    store: &ScopedStorage,
+    req: &OperatorRequest,
+    head: &Head,
+) -> Result<CreateRetry, Value> {
+    let Some(retry) = head.native_create_retry.as_ref() else {
+        return Err(refused("no retry permit is selected"));
+    };
+    let (state, pointer, request, generation, decision) = match retry {
+        CreateRetry::Spent {
+            pointer_sha256: Some(pointer),
+            request: Some(request),
+            generation: Some(generation),
+            decision,
+        } => ("spent", pointer, request, *generation, decision.clone()),
+        CreateRetry::Ready {
+            pointer_sha256: pointer,
+            request,
+            generation,
+            decision,
+        } => ("ready", pointer, request, *generation, decision.clone()),
+        CreateRetry::Fenced {
+            pointer_sha256: pointer,
+            request,
+            generation,
+            decision,
+        } => (
+            "fenced",
+            pointer,
+            request,
+            *generation,
+            Some(decision.clone()),
+        ),
+        CreateRetry::Spent { .. } => return Err(refused("legacy unbound spent record")),
+    };
+    if state != req.expected_state {
+        return Err(refused("selected state differs from the approved state"));
+    }
+    if generation != req.expected_generation {
+        return Err(refused(
+            "version lineage differs from the approved generation",
+        ));
+    }
+    if *pointer != req.pointer_sha256 {
+        return Err(refused("retry record pointer does not match"));
+    }
+    if request.receipt_key != req.receipt_key.as_bytes() {
+        return Err(refused("create key does not match the original binding"));
+    }
+    if request.caller.principal_id != req.principal {
+        return Err(refused("principal does not match the original binding"));
+    }
+    if request.caller.operation_family != req.operation {
+        return Err(refused("operation does not match the original binding"));
+    }
+    if request.caller.request_digest != req.request_digest {
+        return Err(refused(
+            "request digest does not match the original binding",
+        ));
+    }
+    if !request.caller.scope.is(store.scope()) {
+        return Err(refused("scope does not match the original binding"));
+    }
+    let next = match req.action.as_str() {
+        "fence" => {
+            // One decision consumes the create's permit identity. Any later fence is refused.
+            if state != "spent" || decision.is_some() {
+                return Err(refused(
+                    "a permit decision was already consumed for this create",
+                ));
+            }
+            CreateRetry::Fenced {
+                pointer_sha256: req.pointer_sha256.clone(),
+                request: request.clone(),
+                generation: generation + 1,
+                decision: req.decision.clone(),
+            }
+        }
+        "reopen" => {
+            if state != "fenced" || decision.as_deref() != Some(req.decision.as_str()) {
+                return Err(refused("decision does not match the fenced record"));
+            }
+            CreateRetry::Ready {
+                pointer_sha256: req.pointer_sha256.clone(),
+                request: request.clone(),
+                generation: generation + 1,
+                decision: Some(req.decision.clone()),
+            }
+        }
+        _ => return Err(refused("unknown operator action")),
+    };
+    Ok(next)
+}
+
+pub(super) async fn operator(
+    store: &ScopedStorage,
+    workspace: &str,
+    args: &[String],
+) -> Result<Value, Box<dyn std::error::Error>> {
+    let [raw] = args else {
+        return Err("expected one operator request".into());
+    };
+    let mut value: Value = serde_json::from_str(raw)?;
+    let approval = value
+        .as_object_mut()
+        .and_then(|map| map.remove("approval"))
+        .and_then(|approval| approval.as_str().map(str::to_owned))
+        .ok_or("missing operator approval")?;
+    let fields = value
+        .as_object()
+        .ok_or("operator request must be an object")?
+        .iter()
+        .collect::<BTreeMap<_, _>>();
+    let mut signed = OPERATOR_SECRET.as_bytes().to_vec();
+    signed.push(b'\n');
+    signed.extend(serde_json::to_vec(&fields)?);
+    if format!("{:x}", Sha256::digest(&signed)) != approval {
+        return Ok(refused("approval does not cover this request"));
+    }
+    let req: OperatorRequest = serde_json::from_value(value)?;
+    if req.root != workspace {
+        return Ok(refused("workspace root mismatch"));
+    }
+    if req.authority != "catalog" {
+        return Ok(refused("authority mismatch"));
+    }
+    if req.key != inline::HEAD {
+        return Ok(refused("key mismatch"));
+    }
+    let (selected, meta) = inline::pin_image(store).await?;
+    if meta.version != req.if_match {
+        return Ok(refused("pinned token does not match if_match"));
+    }
+    let head: Head = serde_json::from_value(selected)?;
+    if head.format_version != inline::VERSION {
+        return Ok(refused("selected HEAD is not format 9001"));
+    }
+    if pointer_sha256(&head.pointer)? != req.pointer_sha256 {
+        return Ok(refused("pinned parent pointer does not match"));
+    }
+    if !head.inline.is_empty() {
+        let scope = StateScope::new(TENANT, workspace, "catalog");
+        let cut = inline::open_cut(store, workspace, head).await?;
+        let read = inline::exact(cut.memory, scope).await?;
+        return Ok(selected_receipt(&read, &req, workspace));
+    }
+    let next = match next_permit(store, &req, &head) {
+        Ok(next) => next,
+        Err(reply) => return Ok(reply),
+    };
+    let image = Head {
+        format_version: inline::VERSION,
+        pointer: head.pointer.clone(),
+        inline: BTreeMap::new(),
+        native_create_retry: Some(next),
+    };
+    let bytes = encode(&image)?;
+    let result = store
+        .put_raw(
+            inline::HEAD,
+            bytes,
+            WritePrecondition::MatchesVersion(req.if_match.clone()),
+        )
+        .await;
+    Ok(match result {
+        Ok(WriteResult::Success { version }) if !version.is_empty() => {
+            json!({"status": "applied", "version": version})
+        }
+        Ok(WriteResult::PreconditionFailed { .. }) => json!({"status": "stale"}),
+        _ => json!({"status": "unknown"}),
+    })
 }
 
 #[cfg(test)]

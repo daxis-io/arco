@@ -430,6 +430,10 @@ pub async fn operation(
     if !workspace.starts_with("inline-proof-") {
         return Err("dedicated inline-proof workspace required".into());
     }
+    if command == "inline-operator" {
+        // Loopback-only typed operator: it pins its own HEAD and performs its own PUT.
+        return rolling::operator(&store, workspace, args).await;
+    }
     let scope = StateScope::new(TENANT, workspace, "catalog");
     let seed_format = match command {
         "inline-first" | "inline-replay" => Some(VERSION),

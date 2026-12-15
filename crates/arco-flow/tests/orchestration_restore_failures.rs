@@ -499,6 +499,17 @@ async fn fenced_cut_restores_lost_pointer_with_surviving_reservation() -> Result
     Ok(())
 }
 
+/// Checks the restore's non-lock writes: six replay attempts by kind, with the pointer put last.
+fn assert_replay_shape(replayed: &[String], pointer_put: &str) {
+    assert_eq!(replayed.last().map(String::as_str), Some(pointer_put));
+    let count_kind = |needle: &str| replayed.iter().filter(|m| m.contains(needle)).count();
+    assert_eq!(count_kind("/bootstrap-reservation.v1"), 1);
+    assert_eq!(count_kind("/ledger/orchestration/"), 1);
+    assert_eq!(count_kind("/state/orchestration/l0/"), 2);
+    assert_eq!(count_kind("/state/orchestration/manifests/"), 1);
+    assert_eq!(replayed.len(), 6, "unexpected data writes: {replayed:?}");
+}
+
 #[tokio::test]
 async fn lost_selected_pointer_refuses_claims_then_fenced_restore_preserves_authoritative_versions()
 -> Result<()> {
@@ -508,6 +519,7 @@ async fn lost_selected_pointer_refuses_claims_then_fenced_restore_preserves_auth
     // ScopedStorage prefixes logical keys; the backend records the physical key.
     let physical_pointer = format!("tenant={TENANT}/workspace={WORKSPACE}/{POINTER_PATH}");
     let pointer_delete = format!("delete {physical_pointer}");
+    let deleted = std::slice::from_ref(&pointer_delete);
 
     // Pre-loss witness: the cold selected pointer names the head manifest, and the state loaded
     // through it contains the run that the sealed cut must reproduce.
@@ -547,7 +559,7 @@ async fn lost_selected_pointer_refuses_claims_then_fenced_restore_preserves_auth
     storage.delete(POINTER_PATH).await?;
     let mut without_pointer = before.clone();
     without_pointer.remove(POINTER_PATH);
-    assert_eq!(backend.mutations(), [pointer_delete.clone()]);
+    assert_eq!(backend.mutations(), deleted);
     assert_eq!(scoped_object_versions(&storage).await?, without_pointer);
 
     // Unfenced bootstrap refuses from the selected-pointer load: no data writes and no lock writes.
@@ -561,7 +573,7 @@ async fn lost_selected_pointer_refuses_claims_then_fenced_restore_preserves_auth
     ));
     assert!(bootstrap.to_string().contains("bootstrap refused"));
     let log = backend.mutations();
-    assert_eq!(data_writes(log.as_slice()), [pointer_delete.clone()]);
+    assert_eq!(data_writes(log.as_slice()), deleted);
     assert!(
         log.iter()
             .all(|m| *m == pointer_delete || is_lock(m.as_str()))
@@ -580,7 +592,7 @@ async fn lost_selected_pointer_refuses_claims_then_fenced_restore_preserves_auth
     ));
     assert!(publication.to_string().contains("bootstrap refused"));
     let log = backend.mutations();
-    assert_eq!(data_writes(log.as_slice()), [pointer_delete.clone()]);
+    assert_eq!(data_writes(log.as_slice()), deleted);
     assert!(
         log.iter()
             .all(|m| *m == pointer_delete || is_lock(m.as_str()))
@@ -595,14 +607,7 @@ async fn lost_selected_pointer_refuses_claims_then_fenced_restore_preserves_auth
     restore_fenced(&compactor, &storage, &cut, None).await?;
     let restore_pointer_put = format!("put {physical_pointer}");
     let log = backend.mutations();
-    let replayed = data_writes(log.as_slice());
-    assert_eq!(replayed.last(), Some(&restore_pointer_put));
-    let count_kind = |needle: &str| replayed.iter().filter(|m| m.contains(needle)).count();
-    assert_eq!(count_kind("/bootstrap-reservation.v1"), 1);
-    assert_eq!(count_kind("/ledger/orchestration/"), 1);
-    assert_eq!(count_kind("/state/orchestration/l0/"), 2);
-    assert_eq!(count_kind("/state/orchestration/manifests/"), 1);
-    assert_eq!(replayed.len(), 6, "unexpected data writes: {replayed:?}");
+    assert_replay_shape(&data_writes(log.as_slice()), &restore_pointer_put);
     assert_eq!(storage.get_raw(POINTER_PATH).await?, selected);
     let after = scoped_object_versions(&storage).await?;
     assert!(

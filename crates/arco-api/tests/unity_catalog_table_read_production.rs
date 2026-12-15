@@ -57,6 +57,10 @@ mod tenant_identity_delta;
 #[path = "support/usage.rs"]
 mod usage;
 
+#[cfg(feature = "aws")]
+#[path = "support/packaged_logfood.rs"]
+mod packaged_logfood;
+
 #[path = "support/uc_decision_audit.rs"]
 mod uc_decision_audit;
 

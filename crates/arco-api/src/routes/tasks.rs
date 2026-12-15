@@ -303,7 +303,7 @@ impl TaskStateLookup for ParquetTaskStateLookup {
         };
         let current;
         let selected = if reload {
-            current = Self::load(storage.clone(), self.run_id_scope.clone())
+            current = Self::load(storage.clone(), self.run_id_scope.clone(), true)
                 .await
                 .map_err(|error| {
                     callback_storage_error(error, |error| {
@@ -434,7 +434,7 @@ impl TaskStateLookup for ParquetTaskStateLookup {
         let Some(storage) = self.storage.clone() else {
             return Ok(BoundPublication::Untracked);
         };
-        let current = Self::load(storage, self.run_id_scope.clone())
+        let current = Self::load(storage, self.run_id_scope.clone(), true)
             .await
             .map_err(|error| {
                 callback_storage_error(error, |error| {

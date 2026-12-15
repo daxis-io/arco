@@ -231,6 +231,8 @@ async fn missing_registry_is_authority_failure_not_missing_requested_object() {
     );
 }
 
+// The qualification command captures this deterministic operation breakdown.
+#[allow(clippy::print_stdout)]
 #[tokio::test]
 async fn namespace_trace_separates_guard_reads_from_catalog_operations() {
     use arco_catalog::write_options::WriteOptions;
@@ -264,7 +266,7 @@ async fn namespace_trace_separates_guard_reads_from_catalog_operations() {
                     .await
                     .unwrap();
                 assert_eq!(namespaces.len(), 1);
-                assert_eq!(namespaces[0].name, "trace");
+                assert_eq!(namespaces.first().unwrap().name, "trace");
             }
             let mut calls = data.take_calls();
             let registry_calls = registry.take_calls();

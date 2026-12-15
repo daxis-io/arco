@@ -243,9 +243,16 @@ async fn allocation_reconciles_lost_reserve_claim_and_completion_responses() {
         } else {
             registry.fail_after_write.write().unwrap().insert(record);
         }
-        assert!(owner().provision().await.is_err(), "{phase}");
+        let error = owner().provision().await.unwrap_err();
         owner().provision().await.unwrap();
         assert!(owner().open().await.is_ok(), "{phase}");
+        let stage = match phase {
+            "reserve" => "reserve_allocation",
+            "claim" => "write_identity_claim",
+            "complete" => "publish_ready_allocation",
+            _ => unreachable!(),
+        };
+        assert_allocation_diagnostic(&error, stage, "Injected lost write response");
     }
 }
 

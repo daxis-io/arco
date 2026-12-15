@@ -17,8 +17,12 @@ Use separate provisioner and runtime roles. The provisioner needs exact-key read
 and conditional writes in the registry and the catalog initialization permissions
 listed in the [storage-access contract](storage-access-contract.md). Runtime must
 have only read access to the registry and local identity claim. It retains normal
-catalog permissions elsewhere. Neither role needs registry listing. The serving
-backend also refuses runtime writes to the identity and completion markers.
+catalog permissions elsewhere. Enrollment issues no registry LIST requests, but
+provider permission requirements still apply. On Amazon S3 the provisioner needs
+`s3:ListBucket` on the registry bucket for a missing record's HEAD to return 404;
+without it S3 returns 403 and provisioning refuses. Runtime needs no registry
+listing permission. See [S3 HeadObject permissions](https://docs.aws.amazon.com/AmazonS3/latest/API/API_HeadObject.html).
+The serving backend also refuses runtime writes to the identity and completion markers.
 
 Close serving, compaction, maintenance, and restore writers while provisioning or
 enrolling. The command does not establish this deployment fence. Keep other
@@ -82,6 +86,22 @@ selects the legacy server; the deployment must prevent that downgrade for an
 enrolled scope. Library embedders use `CatalogStorageProvisioner::open` and give
 the returned checked backend to every catalog consumer, not raw operator clients.
 
+## Diagnosing a refusal
+
+Provisioning and startup errors identify the failed stage and retain the underlying
+error as a source. For example, `validate_existing_catalog` is validation before
+reservation, `read_identity_claim` is the claim read after reservation, and
+`initialize_catalog` covers initialization, including its lock acquisition.
+`validate_ready_catalog` means a completed allocation could not validate its
+catalog. The offline command prints the cause chain; preserve the complete output
+alongside the unchanged allocation configuration.
+
+A stage identifies where the command stopped, not whether an earlier write
+committed. A failure at `reserve_allocation`, `write_identity_claim`, or
+`publish_ready_allocation` may be a lost response after a successful write. Resolve
+the underlying problem, retain the exclusive writer fence, and retry the same
+configuration. Do not generate a new operation ID or edit allocation evidence.
+
 ## Recovery limits
 
 The external registry transitions only from pending to ready by conditional write.
@@ -105,3 +125,14 @@ errors do not trigger that fallback, and neither path caches allocation evidence
 Memory-backend tests are not provider, latency, or
 deployment qualification; qualify both independently configured stores and their
 role separation before production use.
+
+The generic request trace exercises namespace creation and listing on matching
+memory backends and separates fresh validation reads from delegated catalog work:
+
+```sh
+cargo shared test --locked -p arco-catalog --all-features --test storage_allocation_io \
+  namespace_trace_separates_guard_reads_from_catalog_operations -- --nocapture
+```
+
+CI captures the same trace. Its counts describe backend method calls, not provider
+requests, request prices, or latency. Provider qualification remains separate.

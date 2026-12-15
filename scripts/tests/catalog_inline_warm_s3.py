@@ -181,6 +181,38 @@ def median_pair_delta_ms(stock, experiment):
     return median(s[2] - e[2] for s, e in zip(stock, experiment, strict=True)) / 1e6
 
 
+def replay_args(key):
+    return [key, "first", "description of first"]
+
+
+def check_replay(arm, replay, first, verified, events, immutables):
+    assert replay["status"] == ("returned" if arm == "stock" else "replayed")
+    assert replay["value"] == first["value"]
+    if arm == "stock":
+        return
+    (receipt,) = (
+        r for r in verified["second"]["receipts"] if r["logicalSequence"] == 2
+    )
+    latest = verified["revisions"][-1]
+    assert replay["receipt"] == receipt
+    assert replay["selected_revision"] == latest
+    assert replay["slot_objects"] == (4 if arm == "inline" else 0)
+
+    # Only the selected manifest is opened. Earlier transaction triples are canonical.
+    manifests = HEAD.removesuffix("head/current.json") + "manifests/"
+    reads = [HEAD]
+    if arm == "canonical":
+        reads.append(f"{manifests}{latest[2]}.json")
+    reads.extend(
+        path
+        for path in chain(immutables["seed"], immutables["second"])
+        if not path.startswith(manifests)
+    )
+    assert Counter(
+        (r["dispatch"], r["object"]) for r in events if "dispatch" in r
+    ) == Counter(("GET", path) for path in reads)
+
+
 def actors(run, blocks):
     for block in range(blocks):
         keys = [request(name)[0] for name in PHASES]
@@ -202,9 +234,7 @@ def actors(run, blocks):
                     "replay",
                     "warm-replay",
                     arm,
-                    keys[1],
-                    "first",
-                    "description of first",
+                    *replay_args(keys[1]),
                     want="returned" if arm == "stock" else "replayed",
                 )
                 requests = run.target.requests[workspace]
@@ -221,7 +251,7 @@ def inspect(evidence, workspace, arm, keys, requests=None):
     args = {
         "pair": keys,
         "verify": [],
-        "replay": [keys[1], "first", "description of first"],
+        "replay": replay_args(keys[1]),
     }
     for label, expected in phases.items():
         stem = f"{workspace}-{label}"
@@ -273,10 +303,6 @@ def inspect(evidence, workspace, arm, keys, requests=None):
         )
     check_exact(verified["first"], expected[:2])
     check_exact(verified["second"], expected)
-    if requests is not None:
-        replay = outcomes["replay"]
-        assert replay["status"] == ("returned" if arm == "stock" else "replayed")
-        assert replay["value"] == expected[1][1]["value"]
     attempts, marker_attempts, immutables = {}, {}, {}
     budget = {}
     offset = 0
@@ -320,6 +346,15 @@ def inspect(evidence, workspace, arm, keys, requests=None):
     )
     elapsed = [m["elapsed_ns"] for m in pair["value"][1:]]
     assert requests is None or offset == len(requests)
+    if requests is not None:
+        check_replay(
+            arm,
+            outcomes["replay"],
+            expected[1][1],
+            verified,
+            events["replay"],
+            immutables,
+        )
     return [*elapsed, sum(elapsed)], attempts, marker_attempts, debt, budget
 
 
@@ -425,12 +460,20 @@ def main():
     )
     parser.add_argument("--evidence", type=Path, required=True)
     parser.add_argument("--expect-head", help="require this full commit when verifying")
-    parser.add_argument("--blocks", type=int, default=36)
+    parser.add_argument(
+        "--blocks",
+        type=int,
+        help="blocks to run (default 36) or require when verifying",
+    )
     args = parser.parse_args()
     require(__debug__, "qualification requires assertions")
     evidence = args.evidence.resolve()
     if args.verify:
         saved = load(evidence / "summary.json")
+        require(
+            args.blocks is None or args.blocks == saved["blocks"],
+            "recorded block count differs from --blocks",
+        )
         require(
             saved
             == summarize(evidence, saved["blocks"], saved["mode"], args.expect_head),
@@ -441,8 +484,9 @@ def main():
         )
         return
     require(args.expect_head is None, "--expect-head requires --verify")
+    blocks = 36 if args.blocks is None else args.blocks
     require(
-        args.blocks in (6, 12, 18, 24, 30, 36) and (args.rehearse or args.blocks == 36),
+        blocks in (6, 12, 18, 24, 30, 36) and (args.rehearse or blocks == 36),
         "expected balanced bounded blocks",
     )
     os.umask(0o077)
@@ -467,10 +511,10 @@ def main():
         )
         with provider as target:
             target.admit()
-            actors(Run(target, actor, evidence), args.blocks)
+            actors(Run(target, actor, evidence), blocks)
         if args.rehearse:
             save(evidence / "fixture-requests.json", target.requests)
-        summary = summarize(evidence, args.blocks, target.mode, head)
+        summary = summarize(evidence, blocks, target.mode, head)
         save(evidence / "summary.json", summary)
         print(json.dumps(summary, indent=2))
     except Exception as exc:

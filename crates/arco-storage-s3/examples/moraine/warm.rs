@@ -21,16 +21,8 @@ pub async fn replay(store: ScopedStorage, workspace: &str, args: &[String]) -> R
     let args: &[String; 3] = args.try_into()?;
     match arm.as_str() {
         "stock" => stock_create(store, workspace, args).await,
-        "inline" | "canonical" => {
-            Box::pin(inline::operation(
-                store,
-                workspace,
-                "inline-replay",
-                args,
-                true,
-            ))
-            .await
-        }
+        "inline" => Box::pin(inline::replay_warm(&store, workspace, args, 4)).await,
+        "canonical" => Box::pin(inline::replay_warm(&store, workspace, args, 0)).await,
         _ => Err("unknown replay arm".into()),
     }
 }

@@ -120,9 +120,24 @@ the measured phases.
 
 An independent cold process verifies the returned catalog rows, keyed receipts
 and projection intents at both selected revisions. A third process then replays
-`first` against that same root after `second` and must return its original
-catalog with zero PUTs. Stock replay uses the same keyed create path. The inline
-arms use their fixture replay path, which reads and validates the selected cut.
+`first` against that same root after `second` using the original key, name
+`first`, and description `description of first`. It must return the original
+catalog with zero PUTs. The staging actor enables `WARM_VERIFY` for both cold
+readback and replay, rejecting PUTs before HTTP dispatch and requiring every
+request to stay within the actor's tenant/workspace prefix.
+
+Stock replay uses the same keyed create path and absent-marker gate. The
+experimental arms use the common [warm receipt reader][warm-receipt-reader]
+on their own format-9002 roots, with four inline objects required for the
+inline arm and zero for the canonical arm. The original `inline-replay`
+command in `inline::operation` also reads the selected receipt before render
+or publish. Its `report_deferred` boolean only controls acknowledgement
+reporting after publication. The warm reader now checks the selected layout
+explicitly and invokes the same receipt lookup on the authenticated,
+memory-hydrated cut. The verifier matches the observed revision and receipt
+against independent cold readback and requires the exact remote GET set on
+each experimental root. This replay path performs no format marker probe.
+
 All non-seed creations use a version-conditional HEAD publication. Immutable
 objects use create-only PUTs. The loopback server records actual application
 separately from dispatch and response, and the verifier reconciles them per
@@ -145,7 +160,7 @@ baseline_head="$(git rev-parse HEAD)"
 ARCO_QUALIFICATION_PROFILE=dev python3 -B scripts/tests/catalog_inline_warm_s3.py \
   --rehearse --blocks 6 --evidence "$baseline_dir/evidence"
 python3 -B scripts/tests/catalog_inline_warm_s3.py --verify \
-  --expect-head "$baseline_head" --evidence "$baseline_dir/evidence"
+  --blocks 6 --expect-head "$baseline_head" --evidence "$baseline_dir/evidence"
 ```
 
 The single-slot comparison is a bounded experiment on the same synthetic
@@ -160,32 +175,47 @@ transport evidence for the keyed Catalog authority and its replay.
 
 ### Observed loopback counts
 
-At `67994707b956f56ebb74c27c8b702c4f376e714d` in the `dev` profile, six
-balanced blocks ran 54 actor processes and observed 1,345 HTTP attempts.
-The table shows counts per root and phase. The stock first create received
-one injected 503 on the HEAD-object GET in one block. Its retry accounts for
-the range in requested GETs. The seed GET received a 404 on the empty root.
+Six balanced `dev` blocks ran 54 actor processes and observed 1,345 HTTP
+attempts. The [PR run receipts](https://github.com/daxis-io/arco/pull/629)
+identify the original measurement, the initial PR-head reproduction, and
+the review-fix reproduction separately. Use each run's `build.json` for its
+source commit and executable digest, and its verified `summary.json` for the
+per-arm counts below.
 
-| Arm and phase | HEAD requests | GET requested / served | PUT requested / applied | Create-only / version-conditional PUTs | Canonical PUTs owed at ACK |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| All arms, empty-root seed | 1 | 1 / 0 | 5 / 5 | 5 / 0 | 0 |
-| Stock first | 15 | 6–7 / 6 | 5 / 5 | 4 / 1 | 0 |
-| Stock successor | 29 | 9 / 9 | 5 / 5 | 4 / 1 | 0 |
-| Stock and canonical cold exact readback | 0 | 18 / 18 | 0 / 0 | 0 / 0 | — |
-| Stock keyed replay | 15 | 9 / 9 | 0 / 0 | 0 / 0 | — |
-| Inline and canonical first | 1 | 5 / 5 | 1 / 1 | 0 / 1 | 4 |
-| Inline successor | 1 | 4 / 4 | 5 / 5 | 4 / 1 | 4 |
-| Inline cold exact readback | 4 | 14 / 14 | 0 / 0 | 0 / 0 | — |
-| Inline fixture replay | 0 | 7 / 7 | 0 / 0 | 0 / 0 | — |
-| Canonical successor | 1 | 4 / 4 | 9 / 9 | 8 / 1 | 0 |
-| Canonical fixture replay | 0 | 11 / 11 | 0 / 0 | 0 / 0 | — |
+The mutable HEAD GET column is included in total GETs. Stock first had one
+injected 503 on that GET across six blocks. Its retry accounts for the range in
+requested GETs. The seed HEAD-object GET received a 404 on each empty root.
+
+| Arm and phase | HTTP HEAD requests (marker) | All GET requested / served | Mutable HEAD GET requested / served | PUT requested / applied | Create-only / version-conditional PUTs | Canonical PUTs owed at ACK |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Stock seed | 1 (1) | 1 / 0 | 1 / 0 | 5 / 5 | 5 / 0 | 0 |
+| Stock first | 15 (1) | 6–7 / 6 | 1–2 / 1 | 5 / 5 | 4 / 1 | 0 |
+| Stock successor | 29 (1) | 9 / 9 | 1 / 1 | 5 / 5 | 4 / 1 | 0 |
+| Stock cold exact readback | 0 (0) | 18 / 18 | 1 / 1 | 0 / 0 | 0 / 0 | — |
+| Stock keyed replay | 15 (1) | 9 / 9 | 1 / 1 | 0 / 0 | 0 / 0 | — |
+| Inline seed | 1 (1) | 1 / 0 | 1 / 0 | 5 / 5 | 5 / 0 | 0 |
+| Inline first | 1 (1) | 5 / 5 | 1 / 1 | 1 / 1 | 0 / 1 | 4 |
+| Inline successor | 1 (1) | 4 / 4 | 1 / 1 | 5 / 5 | 4 / 1 | 4 |
+| Inline cold exact readback | 4 (0) | 14 / 14 | 1 / 1 | 0 / 0 | 0 / 0 | — |
+| Inline format-9002 fixture replay | 0 (0) | 7 / 7 | 1 / 1 | 0 / 0 | 0 / 0 | — |
+| Canonical seed | 1 (1) | 1 / 0 | 1 / 0 | 5 / 5 | 5 / 0 | 0 |
+| Canonical first | 1 (1) | 5 / 5 | 1 / 1 | 1 / 1 | 0 / 1 | 4 |
+| Canonical successor | 1 (1) | 4 / 4 | 1 / 1 | 9 / 9 | 8 / 1 | 0 |
+| Canonical cold exact readback | 0 (0) | 18 / 18 | 1 / 1 | 0 / 0 | 0 / 0 | — |
+| Canonical format-9002 fixture replay | 0 (0) | 11 / 11 | 1 / 1 | 0 / 0 | 0 / 0 | — |
 
 The stock PUTs are one each for the transaction, segment, directory index,
 manifest and mutable HEAD. Both inline layouts owe the four immutable objects
 at their first acknowledgement. The four HEADs during inline exact readback
-verify the final slot's canonical objects are still absent. Stock replay pays
-the ordinary marker probe. Inline replay is a read-only fixture operation on
-its experimental format and has no provider marker probe.
+verify the final slot's canonical objects are still absent. Stock cold
+readback opens the format-9 current and parent cuts. Canonical cold readback
+opens those cuts through the format-9002 wrapper and validates parent
+retention. Each makes one mutable HEAD GET, two manifest GETs, and five
+transaction/segment/index triples. Inline cold readback uses the final slot
+and makes one mutable HEAD GET, one parent manifest GET, and four triples.
+Inline replay serves the selected manifest and latest triple from the slot,
+leaving two triples plus the mutable HEAD GET. Canonical replay reads the
+selected manifest and all three triples in addition to the mutable HEAD GET.
 
 | Stock immutable family | First HEAD / served GET | Successor HEAD / served GET |
 | --- | ---: | ---: |
@@ -204,6 +234,10 @@ Bound the candidate to that attempt, with the exact root, manifest digest,
 directory reference identity, declared size, raw checksum and opaque version.
 Require an exact post-use version check before publication and discard the
 attempt's entries on retry. Keep the fresh commit-time manifest check,
-complete replay and final HEAD CAS. Compare directory HEAD counts on the same
-fixture and exercise missing objects, version changes and scope isolation
+complete replay and final HEAD CAS. On the same six-block fixture, require at
+most six directory HEADs on every stock first create and twelve on every stock
+successor, down from seven and fourteen. The immutable GET and PUT counts
+must not grow. Exercise missing objects, version changes and scope isolation
 before considering reuse beyond that attempt.
+
+[warm-receipt-reader]: ../../crates/arco-storage-s3/examples/moraine/inline.rs

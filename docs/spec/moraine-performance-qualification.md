@@ -157,3 +157,53 @@ for its own S3 request and timing results, and the
 for its hosted lost-response and collection results. Those ran different
 source refs and qualification phases. This request baseline adds local
 transport evidence for the keyed Catalog authority and its replay.
+
+### Observed loopback counts
+
+At `67994707b956f56ebb74c27c8b702c4f376e714d` in the `dev` profile, six
+balanced blocks ran 54 actor processes and observed 1,345 HTTP attempts.
+The table shows counts per root and phase. The stock first create received
+one injected 503 on the HEAD-object GET in one block. Its retry accounts for
+the range in requested GETs. The seed GET received a 404 on the empty root.
+
+| Arm and phase | HEAD requests | GET requested / served | PUT requested / applied | Create-only / version-conditional PUTs | Canonical PUTs owed at ACK |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| All arms, empty-root seed | 1 | 1 / 0 | 5 / 5 | 5 / 0 | 0 |
+| Stock first | 15 | 6–7 / 6 | 5 / 5 | 4 / 1 | 0 |
+| Stock successor | 29 | 9 / 9 | 5 / 5 | 4 / 1 | 0 |
+| Stock and canonical cold exact readback | 0 | 18 / 18 | 0 / 0 | 0 / 0 | — |
+| Stock keyed replay | 15 | 9 / 9 | 0 / 0 | 0 / 0 | — |
+| Inline and canonical first | 1 | 5 / 5 | 1 / 1 | 0 / 1 | 4 |
+| Inline successor | 1 | 4 / 4 | 5 / 5 | 4 / 1 | 4 |
+| Inline cold exact readback | 4 | 14 / 14 | 0 / 0 | 0 / 0 | — |
+| Inline fixture replay | 0 | 7 / 7 | 0 / 0 | 0 / 0 | — |
+| Canonical successor | 1 | 4 / 4 | 9 / 9 | 8 / 1 | 0 |
+| Canonical fixture replay | 0 | 11 / 11 | 0 / 0 | 0 / 0 | — |
+
+The stock PUTs are one each for the transaction, segment, directory index,
+manifest and mutable HEAD. Both inline layouts owe the four immutable objects
+at their first acknowledgement. The four HEADs during inline exact readback
+verify the final slot's canonical objects are still absent. Stock replay pays
+the ordinary marker probe. Inline replay is a read-only fixture operation on
+its experimental format and has no provider marker probe.
+
+| Stock immutable family | First HEAD / served GET | Successor HEAD / served GET |
+| --- | ---: | ---: |
+| Directory indexes | 7 / 1 | 14 / 2 |
+| Transaction metadata | 5 / 1 | 10 / 2 |
+| Segments | 2 / 1 | 4 / 2 |
+| Manifests | 0 / 2 | 0 / 2 |
+
+The next candidate is transaction-local reuse of authenticated L0 directory
+indexes. A stock create gets each selected directory once but probes its
+metadata repeatedly across keyed point reads, the outbox check and commit
+replay. Test carrying one exact version per directory through those reads in
+the same pinned format-9 Catalog transaction, using the existing
+[`cached_directory_with` version-bound path](../../crates/arco-catalog/src/state_store/control_mvp/read_cache.rs#L915).
+Bound the candidate to that attempt, with the exact root, manifest digest,
+directory reference identity, declared size, raw checksum and opaque version.
+Require an exact post-use version check before publication and discard the
+attempt's entries on retry. Keep the fresh commit-time manifest check,
+complete replay and final HEAD CAS. Compare directory HEAD counts on the same
+fixture and exercise missing objects, version changes and scope isolation
+before considering reuse beyond that attempt.

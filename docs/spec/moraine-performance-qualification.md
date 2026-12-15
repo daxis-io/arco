@@ -178,20 +178,15 @@ inline arm and zero for the canonical arm. The
 [original `inline-replay` branch][original-replay-branch] also returns the
 receipt lookup before render or publish. Its `report_deferred` boolean only
 controls acknowledgement reporting after publication. The warm reader checks
-the selected layout and opens the authenticated cut. [Cut hydration][warm-cut-hydration] writes the
-HEAD, manifest, and selected artifacts into a private `MemoryBackend`.
+the selected layout and opens the authenticated cut.
+[Cut hydration][warm-cut-hydration] writes the HEAD, manifest, and selected
+artifacts into a private `MemoryBackend`. The warm reader constructs a
+catalog authority over that store and calls the [replay helper][warm-keyed-replay].
 
-After hydration, the [replay wrapper][warm-keyed-replay] calls
-`replay_inline_fixture_create` on `cut.memory`. The
-[keyed lookup][fixture-receipt-lookup] gets and decodes the receipt, and
-the [matching unbound receipt branch][unbound-receipt-hit] returns its
-stored response after checking the operation family and request digest.
-That hit returns before any catalog mutation or publication. This is a
-source property of the hit after hydration. The loopback fixture measures
-HTTP transport only and does not count in-memory writes. The verifier matches
-the observed revision and receipt against independent cold readback and
-requires the exact remote GET set on each experimental root. This replay
-path performs no format marker probe.
+The loopback fixture measures HTTP transport and excludes in-memory writes
+from its counts. The verifier matches the returned revision and receipt
+against independent cold readback and requires the exact HTTP GET set on each
+experimental root. This replay path performs no format marker probe.
 
 All non-seed creations use a version-conditional HEAD publication. Immutable
 objects use create-only PUTs. The loopback server records actual application
@@ -241,20 +236,21 @@ its own isolated target and receipt. [#628's matched bound-route
 measurements](https://github.com/daxis-io/arco/pull/628) cover its separate
 transaction-observation experiment.
 
-Verify the retained review-fix receipt from a detached checkout of the exact
-historical source below. Its runner verifies the historical source inventory
-and retained executable. Offline verification uses the existing evidence
-directory and performs no build or rehearsal.
+Set `ARCO_BASELINE_EVIDENCE_DIR` to the absolute path of the retained
+review-fix evidence directory. Verify the receipt from a detached checkout
+of the exact historical source below. Its runner verifies the historical
+source inventory and retained executable. Offline verification performs no
+build or rehearsal.
 
 ```sh
 historical_head=540aec50deabf19399b8c01f873ec292728fa014
-historical_evidence="${TMPDIR:-/tmp}/arco-629-review.sWRif7/evidence"
+: "${ARCO_BASELINE_EVIDENCE_DIR:?Set an absolute path to the retained evidence directory}"
 historical_checkout="$(mktemp -d)"
 git worktree add --detach "$historical_checkout" "$historical_head"
 (
   cd "$historical_checkout" || exit 1
   python3 -B scripts/tests/catalog_inline_warm_s3.py --verify \
-    --blocks 6 --expect-head "$historical_head" --evidence "$historical_evidence"
+    --blocks 6 --expect-head "$historical_head" --evidence "$ARCO_BASELINE_EVIDENCE_DIR"
 )
 ```
 
@@ -329,9 +325,7 @@ between the initial read and the post-use check. Also test a HEAD change and
 a coincident directory identity in another tenant/workspace. These tests
 must show that a stale or cross-scope observation cannot authorize publication.
 
-[warm-receipt-reader]: ../../crates/arco-storage-s3/examples/moraine/inline.rs#L361
-[warm-cut-hydration]: ../../crates/arco-storage-s3/examples/moraine/inline.rs#L124
-[warm-keyed-replay]: ../../crates/arco-storage-s3/examples/moraine/inline.rs#L341
-[original-replay-branch]: ../../crates/arco-storage-s3/examples/moraine/inline.rs#L481
-[fixture-receipt-lookup]: ../../crates/arco-catalog/src/catalog_authority.rs#L2486
-[unbound-receipt-hit]: ../../crates/arco-catalog/src/catalog_authority.rs#L852
+[warm-receipt-reader]: https://github.com/daxis-io/arco/blob/540aec50deabf19399b8c01f873ec292728fa014/crates/arco-storage-s3/examples/moraine/inline.rs#L361-L382
+[warm-cut-hydration]: https://github.com/daxis-io/arco/blob/540aec50deabf19399b8c01f873ec292728fa014/crates/arco-storage-s3/examples/moraine/inline.rs#L112-L186
+[warm-keyed-replay]: https://github.com/daxis-io/arco/blob/540aec50deabf19399b8c01f873ec292728fa014/crates/arco-storage-s3/examples/moraine/inline.rs#L341-L357
+[original-replay-branch]: https://github.com/daxis-io/arco/blob/540aec50deabf19399b8c01f873ec292728fa014/crates/arco-storage-s3/examples/moraine/inline.rs#L481-L486

@@ -130,9 +130,10 @@ source revision and actor digest are recorded in the evidence.
 
 The December 15 staging run passed the journal sequence with the canonical endpoint and
 left two selected objects after packing: one HEAD and one pack. An initial default-endpoint
-arm timed out before writing an object, but two independent fresh-prefix repeats passed
-without an endpoint override. The runner now bounds each actor process so a transient
-provider/client stall produces a finite, retained failure artifact. See
+arm timed out without a retained command-level receipt; its object outcome is unresolved.
+The follow-up acceptance gate passed three independent fresh-prefix runs, 10 trials each,
+without an endpoint override. The runner now bounds each actor process and persists a
+structured timeout receipt plus a post-timeout scoped listing. See
 `runs/2026-12-15-catalog-journal-staging.md` for the exact source, prefixes, evidence,
 and gate boundaries.
 

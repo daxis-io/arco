@@ -6,10 +6,11 @@ import hashlib
 import json
 import os
 import subprocess
+import time
 from datetime import UTC, datetime
 from pathlib import Path
 
-from moraine_one_put_staging import Staging, require, save
+from moraine_one_put_staging import Staging, aws, require, save
 
 ROOT = Path(__file__).resolve().parents[2]
 WORKSPACE = "catalog-journal-staging"
@@ -61,16 +62,61 @@ def make_target(base_path, evidence, prefix):
 
 
 class Run:
-    def __init__(self, target, actor, evidence, endpoint=None, actor_timeout=180):
+    def __init__(
+        self,
+        target,
+        actor,
+        evidence,
+        endpoint=None,
+        actor_timeout=180,
+        actor_sha256="",
+        source_head="",
+    ):
         self.target = target
         self.actor = actor
         self.evidence = evidence
         self.endpoint = endpoint
         self.actor_timeout = actor_timeout
+        self.actor_sha256 = actor_sha256
+        self.source_head = source_head
         self.trials = []
+
+    @staticmethod
+    def _output_bytes(value):
+        if value is None:
+            return b""
+        return value if isinstance(value, bytes) else value.encode()
+
+    def _post_timeout_listing(self):
+        try:
+            listing = aws(
+                [
+                    "s3api",
+                    "list-objects-v2",
+                    "--bucket",
+                    self.target.bucket,
+                    "--prefix",
+                    self.target.prefix + "/",
+                    "--max-keys",
+                    "10",
+                    "--no-paginate",
+                ],
+                self.target.cli_env(),
+            )
+            return {
+                "status": "completed",
+                "key_count": listing.get("KeyCount", 0),
+                "is_truncated": listing.get("IsTruncated", False),
+                "sample_keys": [
+                    row["Key"] for row in listing.get("Contents", [])[:10] if "Key" in row
+                ],
+            }
+        except Exception as exc:
+            return {"status": "error", "error": str(exc)}
 
     def call(self, label, command, *args):
         started = datetime.now(UTC).isoformat()
+        started_clock = time.monotonic()
         env = {
             **self.target.env,
             "MORAINE_BUCKET": self.target.bucket,
@@ -78,22 +124,51 @@ class Run:
         }
         if self.endpoint:
             env["AWS_ENDPOINT"] = self.endpoint
-        proc = subprocess.run(
-            [self.actor, "staging", WORKSPACE, command, *args],
-            cwd=self.evidence,
-            env=env,
-            capture_output=True,
-            text=True,
-            timeout=self.actor_timeout,
-            check=False,
-        )
+        actor_command = [self.actor, "staging", WORKSPACE, command, *args]
+        try:
+            proc = subprocess.run(
+                actor_command,
+                cwd=self.evidence,
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=self.actor_timeout,
+                check=False,
+            )
+        except subprocess.TimeoutExpired as exc:
+            stdout = self._output_bytes(getattr(exc, "stdout", exc.output))
+            stderr = self._output_bytes(exc.stderr)
+            record = {
+                "label": label,
+                "command": [command, *args],
+                "started": started,
+                "elapsed_ms": round((time.monotonic() - started_clock) * 1000, 3),
+                "exit": "timeout",
+                "timeout_seconds": self.actor_timeout,
+                "actor_sha256": self.actor_sha256,
+                "source_head": self.source_head,
+                "stdout_bytes": len(stdout),
+                "stderr_bytes": len(stderr),
+                "stdout_sha256": hashlib.sha256(stdout).hexdigest(),
+                "stderr_sha256": hashlib.sha256(stderr).hexdigest(),
+                "post_timeout_listing": self._post_timeout_listing(),
+            }
+            save(self.evidence / f"{label}.json", record)
+            self.trials.append(record)
+            raise RuntimeError(
+                f"{label}: actor timed out after {self.actor_timeout} seconds"
+            ) from exc
         stdout = proc.stdout.strip()
         stderr = proc.stderr.strip()
         record = {
             "label": label,
             "command": [command, *args],
             "started": started,
+            "elapsed_ms": round((time.monotonic() - started_clock) * 1000, 3),
             "exit": proc.returncode,
+            "timeout_seconds": self.actor_timeout,
+            "actor_sha256": self.actor_sha256,
+            "source_head": self.source_head,
             "stdout_sha256": hashlib.sha256(proc.stdout.encode()).hexdigest(),
             "stderr": stderr,
         }
@@ -202,6 +277,10 @@ def main():
     require(__debug__, "assertions required")
     actor = args.actor.resolve(strict=True)
     require(5 <= args.actor_timeout <= 300, "actor timeout must be between 5 and 300 seconds")
+    actor_sha256 = digest(actor)
+    source_head = subprocess.check_output(
+        ["git", "rev-parse", "HEAD"], cwd=ROOT, text=True
+    ).strip()
     evidence = args.evidence.resolve()
     require(not evidence.is_relative_to(ROOT), "use private evidence outside the checkout")
     require(not evidence.exists(), "evidence directory must be new")
@@ -211,14 +290,20 @@ def main():
         target_input = make_target(args.base_target.resolve(strict=True), evidence, args.prefix)
         target = Staging(target_input, evidence)
         target.admit()
-        run = Run(target, str(actor), evidence, args.endpoint, args.actor_timeout)
+        run = Run(
+            target,
+            str(actor),
+            evidence,
+            args.endpoint,
+            args.actor_timeout,
+            actor_sha256,
+            source_head,
+        )
         summary = exercise(run)
         summary.update(
             {
-                "actor_sha256": digest(actor),
-                "source_head": subprocess.check_output(
-                    ["git", "rev-parse", "HEAD"], cwd=ROOT, text=True
-                ).strip(),
+                "actor_sha256": actor_sha256,
+                "source_head": source_head,
                 "target_prefix": target.prefix,
                 "bucket": target.bucket,
                 "endpoint": args.endpoint,

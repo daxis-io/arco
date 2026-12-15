@@ -10,6 +10,7 @@ journal performance campaign.
 
 - Source commit for the original canonical-endpoint arm: `f3cbdcb9aa2db5c774133d3d30bdcd3d0dcfd27e`
 - Source commit for the bounded default-endpoint repeats: `0dfc4bc30573658bba93572c398ef66eb7569259`
+- Source commit for the timeout receipt and acceptance gate: `a9b218f666079d186181104e15f102f51a6959d4`
 - Actor SHA-256: `636bde6e6c1e83a78dfc41edb33c708881f7b12a28aa5905a2ce032860aa950a`
 - Bucket: `arco-030-q-452456948477-20261024`
 - Passed prefix: `conformance/s3/moraine-one-put-20261215-journal-f3cbdcb9-path`
@@ -41,25 +42,32 @@ An initial arm used the default `S3StorageBackend::new` endpoint selection on
 the fresh prefix
 `conformance/s3/moraine-one-put-20261215-journal-f1b069c5`. Role issuance and
 empty-prefix admission passed, but the first `journal-init` actor timed out
-after 180 seconds without producing a journal object or command result. A
-no-write AWS CLI probe with the same prefix-scoped role could list the prefix,
-and a direct TLS probe reached the bucket's virtual-host endpoint. The failure
-is retained as an intermittent transport event; the evidence does not identify
-whether the delay was DNS, connection establishment, or an object-store retry.
+after 180 seconds without a retained actor result. That run used the earlier
+runner, which did not save a command-level timeout receipt or a post-timeout
+listing. Its object outcome is therefore unresolved; it must not be described
+as proof that no object was written. A later no-write AWS CLI probe observed an
+empty prefix, but that observation was not part of the original actor receipt.
+The failure is retained as an intermittent transport event; the evidence does
+not identify whether the delay was DNS, connection establishment, or an
+object-store retry.
 
 The canonical regional endpoint arm passed with
 `https://s3.us-east-2.amazonaws.com`, which is a diagnostic path-style
-configuration. Two independent fresh-prefix repeats then passed using the
-default endpoint configuration with no `AWS_ENDPOINT` override:
+configuration. The acceptance threshold for closing this transport gate was
+three independent fresh prefixes, each completing all 10 journal trials with
+zero actor timeouts under a 45-second per-actor bound, using the default
+endpoint configuration with no `AWS_ENDPOINT` override. Three runs passed:
 
-- `conformance/s3/moraine-one-put-20261215-journal-0dfc4bc3-default`
-- `conformance/s3/moraine-one-put-20261215-journal-0dfc4bc3-repeat`
+- `conformance/s3/moraine-one-put-20261215-journal-a9b218f6-gate-a`
+- `conformance/s3/moraine-one-put-20261215-journal-a9b218f6-gate-b`
+- `conformance/s3/moraine-one-put-20261215-journal-a9b218f6-gate-c`
 
-Each repeat completed all 10 trials with a 45-second per-actor bound. The
-default production endpoint path is therefore not blocked by the initial
-timeout. The staging runner now records a bounded actor timeout so a transient
-provider/client stall cannot consume the old 180-second retry horizon without
-leaving a precise failed-run artifact. No S3 adapter behavior change was made.
+Each run's private evidence contains the source and actor identity, timeout
+bound, per-command timing, and final selected state. A timed-out command now
+also receives a structured receipt with output hashes and a post-timeout
+scoped-prefix listing. The default endpoint passes this qualification gate;
+this does not claim that rare provider stalls are impossible. No S3 adapter
+behavior change was made.
 
 ## Gates not covered
 

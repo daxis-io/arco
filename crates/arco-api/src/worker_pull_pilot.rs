@@ -224,6 +224,12 @@ pub fn validate_api_config(config: &Config) -> Result<()> {
     Ok(())
 }
 
+pub(crate) async fn require_submission_pointer(storage: &ScopedStorage) -> ApiResult<()> {
+    arco_flow::orchestration::compactor::MicroCompactor::require_workspace_pointer(storage)
+        .await
+        .map_err(|error| crate::routes::orchestration::pilot_acceptance_error(&error.into()))
+}
+
 pub fn require_legacy_flow_writes(config: &Config) -> ApiResult<()> {
     if config.worker_pull_pilot_path.is_some() {
         return Err(ApiError::conflict(

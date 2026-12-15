@@ -8,6 +8,7 @@ use std::collections::BTreeSet;
 use arco_flow::compaction_client::compact_orchestration_events_fenced_requiring;
 use arco_flow::error::Error as FlowError;
 use arco_flow::orchestration::OrchestrationLedgerWriter;
+use arco_flow::orchestration::callbacks::CallbackStorageError;
 use arco_flow::orchestration::compactor::MicroCompactor;
 use arco_flow::orchestration::events::OrchestrationEvent;
 use arco_flow::orchestration::fold_capabilities;
@@ -448,7 +449,7 @@ fn require_visible_compaction(
 #[allow(clippy::needless_pass_by_value)]
 fn map_flow_compaction_error(error: FlowError) -> ApiError {
     if let Some(message) = error.missing_manifest_pointer_message() {
-        return ApiError::conflict(message);
+        return ApiError::missing_flow_pointer(message);
     }
     match error {
         FlowError::StaleFencingToken { .. }
@@ -470,10 +471,20 @@ pub fn map_flow_state_load_error(
     error: FlowError,
     fallback: impl FnOnce(FlowError) -> ApiError,
 ) -> ApiError {
-    if matches!(error, FlowError::MissingManifestPointer { .. }) {
-        ApiError::conflict(error.to_string())
+    if let Some(message) = error.missing_manifest_pointer_message() {
+        ApiError::missing_flow_pointer(message)
     } else {
         fallback(error)
+    }
+}
+
+pub(crate) fn callback_storage_error(
+    error: ApiError,
+    fallback: impl FnOnce(ApiError) -> String,
+) -> CallbackStorageError {
+    match error.into_missing_flow_pointer() {
+        Ok(message) => CallbackStorageError::MissingManifestPointer(message),
+        Err(error) => CallbackStorageError::Other(fallback(error)),
     }
 }
 
@@ -493,9 +504,18 @@ impl CompactingLedgerWriter {
 
 impl OrchestrationLedgerWriter for CompactingLedgerWriter {
     async fn write_event(&self, event: &OrchestrationEvent) -> Result<(), String> {
+        self.write_callback_event(event)
+            .await
+            .map_err(|error| error.to_string())
+    }
+
+    async fn write_callback_event(
+        &self,
+        event: &OrchestrationEvent,
+    ) -> Result<(), CallbackStorageError> {
         append_event_and_compact(&self.config, self.storage.clone(), event.clone(), None)
             .await
-            .map_err(|e| format!("{e:?}"))
+            .map_err(|error| callback_storage_error(error, |error| format!("{error:?}")))
             .map(|_| ())
     }
 

@@ -13,6 +13,21 @@ pub(super) const PENDING: &[u8] = br#"{"bootstrap":"pending-v1"}"#;
 const MANIFESTS: &str = "state/orchestration/manifests/";
 
 impl MicroCompactor {
+    /// Checks that the workspace has a selected or pending pointer before staging effects.
+    ///
+    /// # Errors
+    /// Returns the scoped pointer-loss refusal or a storage error.
+    pub async fn require_workspace_pointer(storage: &ScopedStorage) -> Result<()> {
+        if storage
+            .head_raw(orchestration_manifest_pointer_path())
+            .await?
+            .is_none()
+        {
+            return Err(missing_pointer(storage).await);
+        }
+        Ok(())
+    }
+
     /// Authorizes first publication in an independently allocated, unused scope. The caller
     /// must exclude all writers and restore jobs until provisioning finishes.
     /// Never use this to repair a missing pointer. Retain the reservation.

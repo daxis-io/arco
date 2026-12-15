@@ -146,6 +146,17 @@ async fn test_public_posture_blocks_metrics() -> Result<()> {
     Ok(())
 }
 
+async fn scoped_versions(
+    storage: &arco_core::ScopedStorage,
+) -> Result<std::collections::BTreeMap<String, String>> {
+    Ok(storage
+        .list_meta("")
+        .await?
+        .into_iter()
+        .map(|meta| (meta.path.to_string(), meta.version))
+        .collect())
+}
+
 mod helpers {
     use super::*;
     use serde::de::DeserializeOwned;
@@ -1958,9 +1969,6 @@ mod manifests {
         flow_workspace::provision(backend.clone());
         let storage =
             arco_core::ScopedStorage::new(backend.clone(), "test-tenant", "test-workspace")?;
-        storage
-            .delete(arco_flow::orchestration_manifest_pointer_path())
-            .await?;
         let router = ServerBuilder::new()
             .debug(true)
             .storage_backend(backend)
@@ -1981,10 +1989,21 @@ mod manifests {
                 "timezone": "UTC"
             }]
         });
-        let (status, body): (_, serde_json::Value) = helpers::post_json(
-            router,
-            "/api/v1/workspaces/test-workspace/manifests",
+        let path = "/api/v1/workspaces/test-workspace/manifests";
+        let mut unscheduled = request.clone();
+        unscheduled["schedules"] = serde_json::json!([]);
+        let (status, _): (_, serde_json::Value) =
+            helpers::post_json(router.clone(), path, unscheduled.clone()).await?;
+        assert_eq!(status, StatusCode::CREATED);
+        storage
+            .delete(arco_flow::orchestration_manifest_pointer_path())
+            .await?;
+        let before = scoped_versions(&storage).await?;
+        let (status, body): (_, serde_json::Value) = helpers::post_json_with_headers(
+            router.clone(),
+            path,
             request,
+            &[("Idempotency-Key", "scheduled")],
         )
         .await?;
         assert_eq!(status, StatusCode::CONFLICT, "{body}");
@@ -1993,6 +2012,11 @@ mod manifests {
             body["message"],
             "orchestration manifest pointer is missing; bootstrap refused (observed canonical snapshots: [])"
         );
+        assert_eq!(scoped_versions(&storage).await?, before);
+
+        let (status, _): (_, serde_json::Value) =
+            helpers::post_json(router, path, unscheduled).await?;
+        assert_eq!(status, StatusCode::CREATED);
         Ok(())
     }
 }
@@ -2101,6 +2125,70 @@ mod orchestration {
                 run_requests: Vec::new(),
             })
         }
+    }
+
+    #[tokio::test]
+    async fn fresh_push_submission_with_missing_pointer_does_not_stage_effects() -> Result<()> {
+        use arco_flow::orchestration_manifest_pointer_path;
+        use serde_json::{Value, json};
+
+        const MANIFESTS: &str = "/api/v1/workspaces/test-workspace/manifests";
+        const RUNS: &str = "/api/v1/workspaces/test-workspace/runs";
+        for selected in [false, true] {
+            let backend = Arc::new(MemoryBackend::new());
+            flow_workspace::provision(backend.clone());
+            let storage = ScopedStorage::new(backend.clone(), "test-tenant", "test-workspace")?;
+            let router = ServerBuilder::new()
+                .debug(true)
+                .storage_backend(backend)
+                .build()
+                .test_router();
+            let (status, body): (_, Value) = helpers::post_json(
+                router.clone(),
+                MANIFESTS,
+                json!({
+                    "manifestVersion": "1.0", "codeVersionId": "code-1",
+                    "assets": [{"key": {"namespace": "analytics", "name": "users"}, "id": "01HQXYZ123"}]
+                }),
+            )
+            .await?;
+            assert_eq!(status, StatusCode::CREATED, "{body}");
+
+            if selected {
+                let request = json!({"selection": ["analytics.users"], "runKey": "retry"});
+                let (status, created): (_, Value) =
+                    helpers::post_json(router.clone(), RUNS, request.clone()).await?;
+                assert_eq!(status, StatusCode::CREATED, "{created}");
+                let (status, replay): (_, Value) =
+                    helpers::post_json(router.clone(), RUNS, request).await?;
+                assert_eq!(status, StatusCode::OK, "{replay}");
+                assert_eq!(created["runId"], replay["runId"]);
+            }
+
+            storage
+                .delete(orchestration_manifest_pointer_path())
+                .await?;
+            let refusal = MicroCompactor::new(storage.clone())
+                .load_state()
+                .await
+                .err()
+                .context("expected the missing-pointer refusal")?
+                .to_string();
+            let before = scoped_versions(&storage).await?;
+            for key in [None, Some("fresh")] {
+                let mut request = json!({"selection": ["analytics.users"]});
+                if let Some(key) = key {
+                    request["runKey"] = json!(key);
+                }
+                let (status, body): (_, Value) =
+                    helpers::post_json(router.clone(), RUNS, request).await?;
+                assert_eq!(status, StatusCode::CONFLICT, "{body}");
+                assert_eq!(body["code"], "CONFLICT");
+                assert_eq!(body["message"], refusal);
+            }
+            assert_eq!(scoped_versions(&storage).await?, before);
+        }
+        Ok(())
     }
 
     #[tokio::test]

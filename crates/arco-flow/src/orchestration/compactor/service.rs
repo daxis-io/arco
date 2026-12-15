@@ -39,10 +39,13 @@ use ulid::Ulid;
 use arco_core::control_plane_transactions::{
     ControlPlaneTxDomain, ControlPlaneTxPaths, ControlPlaneTxStatus, RootTxManifest, RootTxRecord,
 };
+use arco_core::lock::{DEFAULT_LOCK_TTL, LockGuard};
 use arco_core::publish::{
     SnapshotPointerDurability, SnapshotPointerPublishOutcome, publish_snapshot_pointer_transaction,
 };
-use arco_core::{DistributedLock, Redacted, ScopedStorage, WritePrecondition, WriteResult};
+use arco_core::{
+    DistributedLock, Redacted, ScopedStorage, StorageBackend, WritePrecondition, WriteResult,
+};
 use metrics::{counter, gauge, histogram};
 
 use crate::error::{Error, Result};
@@ -78,14 +81,24 @@ use super::parquet_util::{
     write_tasks, write_timers,
 };
 
-use super::pointer::{self, DecodedPointer, LogicalPointer, ReadPointer, claim::ClaimedPointer};
+use super::pointer::{
+    self, DecodedPointer, LogicalPointer, ReadPointer,
+    claim::{ClaimedPointer, prepare_lock_floor},
+};
 mod replay;
 
 #[derive(Clone, Copy)]
 enum PublicationMode<'a> {
     Live(&'a BTreeSet<String>),
+    ClaimedPush(&'a BTreeSet<String>, &'a ClaimedPointer<'a>),
     Salvage,
     Replay(&'a OrchestrationManifest),
+}
+
+#[derive(Clone, Copy)]
+enum PublicationAuthority<'a> {
+    Pull(&'a PullUpdate<'a>),
+    ClaimedPush(&'a ClaimedPointer<'a>),
 }
 
 const SENSOR_EVAL_RETENTION_DAYS: i64 = 30;
@@ -418,7 +431,9 @@ impl MicroCompactor {
             fold_version: 1,
             origin: Some(match mode {
                 PublicationMode::Salvage => PublicationOrigin::LedgerSalvage,
-                PublicationMode::Live(_) | PublicationMode::Replay(_) => PublicationOrigin::Live,
+                PublicationMode::Live(_)
+                | PublicationMode::ClaimedPush(..)
+                | PublicationMode::Replay(_) => PublicationOrigin::Live,
             }),
             from_genesis,
             emit_tombstones: self.tombstone_mode.emits(),
@@ -778,6 +793,77 @@ impl MicroCompactor {
         .await
     }
 
+    /// Acquires a lease for explicitly opted-in, in-process push compaction.
+    ///
+    /// Requires body-bound reads and conditional writes for the canonical lease
+    /// and pointer. The caller owns release and must exclude legacy effects and
+    /// reclamation for the scope, including in-flight operations.
+    ///
+    /// # Errors
+    ///
+    /// Refuses a missing pointer, unsupported storage, or a conflicting lease.
+    pub async fn acquire_push_compaction_lease(&self) -> Result<LockGuard<dyn StorageBackend>> {
+        let lock = DistributedLock::new(
+            self.storage.backend().clone(),
+            orchestration_compaction_lock_path(),
+        )
+        .with_acquisition_identity();
+        if let Some(floor) = prepare_lock_floor(&self.storage).await? {
+            return lock
+                .try_acquire_after(DEFAULT_LOCK_TTL, floor)
+                .await?
+                .ok_or_else(|| {
+                    arco_core::Error::PreconditionFailed {
+                        message: "orchestration lock changed after floor recovery".into(),
+                    }
+                    .into()
+                });
+        }
+        Ok(lock.acquire(DEFAULT_LOCK_TTL, 10).await?)
+    }
+
+    /// Runs normal push compaction after claiming the pointer with the original lease.
+    ///
+    /// The caller must hold the lease through acknowledgment and use a dedicated
+    /// push scope with legacy effects and reclamation excluded. An empty request
+    /// on a selected workspace only claims the pointer unless it requests a new
+    /// capability. The exact provisioned pending pointer still permits initialization.
+    ///
+    /// # Errors
+    ///
+    /// Refuses an expired or replaced acquisition, a worker-pull selection, and
+    /// any loss of the pinned pointer during publication or acknowledgment.
+    pub async fn compact_events_claimed_requiring(
+        &self,
+        event_paths: Vec<String>,
+        capabilities: &BTreeSet<String>,
+        guard: &LockGuard<dyn StorageBackend>,
+    ) -> Result<CompactionResult> {
+        if self.durability_mode != DurabilityMode::Visible {
+            return Err(Error::configuration(
+                "claimed push compaction requires visible durability",
+            ));
+        }
+        let claim = ClaimedPointer::acquire_checked(&self.storage, guard, async |logical| {
+            if self.manifest_for_pointer(logical).await?.uses_worker_pull() {
+                return Err(Error::configuration(
+                    "worker pull owns compaction for this workspace",
+                ));
+            }
+            Ok(())
+        })
+        .await?;
+        Box::pin(self.compact_events_internal(
+            event_paths,
+            Some(guard.fencing_token().sequence()),
+            Some(orchestration_compaction_lock_path()),
+            None,
+            None,
+            PublicationMode::ClaimedPush(capabilities, &claim),
+        ))
+        .await
+    }
+
     pub(crate) async fn compact_worker_pull(
         &self,
         update: &PullUpdate<'_>,
@@ -815,10 +901,13 @@ impl MicroCompactor {
         mode: PublicationMode<'_>,
     ) -> Result<CompactionResult> {
         let empty = BTreeSet::new();
-        let (replay, requested_capabilities) = match mode {
-            PublicationMode::Live(capabilities) => (None, capabilities),
-            PublicationMode::Salvage => (None, &empty),
-            PublicationMode::Replay(selected) => (Some(selected), &selected.fold_capabilities),
+        let (replay, requested_capabilities, push_claim) = match mode {
+            PublicationMode::Live(capabilities) => (None, capabilities, None),
+            PublicationMode::ClaimedPush(capabilities, claim) => (None, capabilities, Some(claim)),
+            PublicationMode::Salvage => (None, &empty, None),
+            PublicationMode::Replay(selected) => {
+                (Some(selected), &selected.fold_capabilities, None)
+            }
         };
         if let Some(capability) = fold_capabilities::first_unsupported(requested_capabilities) {
             return Err(Error::Core(arco_core::Error::Validation {
@@ -829,10 +918,17 @@ impl MicroCompactor {
             }));
         }
         let ack_started = Instant::now();
-        let claim = pull.and_then(|update| update.pointer_claim);
+        let claim = push_claim.or_else(|| pull.and_then(|update| update.pointer_claim));
+        let authority = push_claim
+            .map(PublicationAuthority::ClaimedPush)
+            .or_else(|| pull.map(PublicationAuthority::Pull));
         'retry: for retry_attempt in 0..=COMPACTION_PUBLISH_RETRY_DELAYS_MS.len() {
-            self.validate_publication_lock(fencing_token, lock_path, claim)
-                .await?;
+            if let Some(claim) = push_claim {
+                claim.verify(&self.storage, &claim.version).await?;
+            } else {
+                self.validate_publication_lock(fencing_token, lock_path, claim)
+                    .await?;
+            }
 
             // A claimed publisher keeps the token and predecessor captured before its decision.
             let (mut manifest, pointer_version, previous_pointer, previous_pointer_bytes) =
@@ -919,13 +1015,15 @@ impl MicroCompactor {
 
             // A capability-only request still publishes, so the barrier exists
             // before any work that depends on it is written.
-            if pull.is_none()
+            let claim_only = push_claim.is_some() && previous_pointer.is_some();
+            let legacy_empty = pull.is_none()
+                && fencing_token.is_none()
                 && !activate_existing_workspace
                 && has_lease_expiry == lease_expiry_enabled
-                && event_paths.is_empty()
-                && fencing_token.is_none()
-                && replay.is_none_or(|m| m.manifest_id == super::manifest::INITIAL_MANIFEST_ID)
+                && replay.is_none_or(|m| m.manifest_id == super::manifest::INITIAL_MANIFEST_ID);
+            if event_paths.is_empty()
                 && requested_capabilities.is_subset(&manifest.fold_capabilities)
+                && (claim_only || legacy_empty)
             {
                 let mut visibility_status = CompactionVisibility::Visible;
                 let mut repair_pending = false;
@@ -983,6 +1081,11 @@ impl MicroCompactor {
                             return Err(error);
                         }
                     }
+                }
+                if let Some(claim) = push_claim {
+                    claim
+                        .verify(&self.storage, &visible_pointer_version)
+                        .await?;
                 }
                 record_compaction_metrics(
                     self.durability_mode,
@@ -1332,6 +1435,7 @@ impl MicroCompactor {
                 || pull.is_some()
                 || feature_changed
                 || requirements_changed
+                || (push_claim.is_some() && previous_pointer.is_none())
                 || (event_paths.is_empty() && (fencing_token.is_some() || replay.is_some()));
             if let Some(update) = pull {
                 manifest.promote_base_schema(super::manifest::MANIFEST_SCHEMA_VERSION_WORKER_PULL);
@@ -1407,10 +1511,11 @@ impl MicroCompactor {
                         previous_pointer_bytes.as_ref(),
                         fencing_token,
                         lock_path,
-                        pull,
+                        authority,
                     )
                     .await;
                 if skipped_snapshot
+                    && push_claim.is_none()
                     && matches!(
                         publish,
                         Err(PublishManifestError::ConcurrentWrite)
@@ -1466,6 +1571,14 @@ impl MicroCompactor {
                         if pull.is_some() && publish_error.retry_reason().is_some() {
                             return Err(pull_recheck());
                         }
+                        if push_claim.is_some()
+                            && matches!(publish_error, PublishManifestError::ConcurrentWrite)
+                        {
+                            return Err(arco_core::Error::PreconditionFailed {
+                                message: "claimed push compaction lost the pointer CAS".into(),
+                            }
+                            .into());
+                        }
                         if let (Some(delay_ms), Some(retry_reason)) = (
                             should_retry_publish_error(&publish_error, retry_attempt),
                             publish_error.retry_reason(),
@@ -1492,6 +1605,11 @@ impl MicroCompactor {
                 }
                 new_revision
             } else {
+                if let Some(claim) = push_claim {
+                    claim
+                        .verify(&self.storage, &visible_pointer_version)
+                        .await?;
+                }
                 manifest.revision_ulid.clone()
             };
 
@@ -2395,7 +2513,7 @@ impl MicroCompactor {
         previous_pointer_bytes: Option<&Bytes>,
         fencing_token: Option<u64>,
         lock_path: Option<&str>,
-        pull: Option<&PullUpdate<'_>>,
+        authority: Option<PublicationAuthority<'_>>,
     ) -> std::result::Result<PublishOutcome, PublishManifestError> {
         let snapshot_path = orchestration_manifest_snapshot_path(&manifest.manifest_id);
         let manifest_json =
@@ -2424,13 +2542,19 @@ impl MicroCompactor {
             updated_at: Utc::now(),
         };
         let pointer_json =
-            serde_json::to_vec_pretty(&pointer).map_err(|e| Error::Serialization {
-                message: format!("failed to serialize manifest pointer: {e}"),
-            })?;
-        let claim = pull.and_then(|update| update.pointer_claim);
+            Bytes::from(
+                serde_json::to_vec_pretty(&pointer).map_err(|e| Error::Serialization {
+                    message: format!("failed to serialize manifest pointer: {e}"),
+                })?,
+            );
+        let claim = match authority {
+            Some(PublicationAuthority::Pull(update)) => update.pointer_claim,
+            Some(PublicationAuthority::ClaimedPush(claim)) => Some(claim),
+            None => None,
+        };
         let pointer_bytes = match claim {
             Some(claim) => claim.wrap(&pointer_json)?,
-            None => Bytes::from(pointer_json),
+            None => pointer_json.clone(),
         };
 
         self.validate_publication_lock(fencing_token, lock_path, claim)
@@ -2463,7 +2587,16 @@ impl MicroCompactor {
             None,
             durability,
             async {
-                if let Some(update) = pull {
+                if let Some(PublicationAuthority::ClaimedPush(claim)) = authority {
+                    claim
+                        .verify(&self.storage, current_pointer_version)
+                        .await
+                        .map_err(|error| match error {
+                            Error::Core(core) => core,
+                            other => arco_core::Error::storage(other.to_string()),
+                        })?;
+                }
+                if let Some(PublicationAuthority::Pull(update)) = authority {
                     self.validate_publication_lock(fencing_token, lock_path, claim)
                         .await
                         .map_err(|error| arco_core::Error::storage(error.to_string()))?;
@@ -2484,10 +2617,24 @@ impl MicroCompactor {
             Ok(SnapshotPointerPublishOutcome::Visible {
                 pointer_version,
                 repair_pending,
-            }) => Ok(PublishOutcome::Visible {
-                pointer_version,
-                repair_pending,
-            }),
+            }) => {
+                if let Some(PublicationAuthority::ClaimedPush(claim)) = authority {
+                    let selected = claim.verify(&self.storage, &pointer_version).await?;
+                    if pointer_version == current_pointer_version
+                        || selected.logical_bytes != pointer_json
+                    {
+                        return Err(arco_core::Error::PreconditionFailed {
+                            message: "claimed push publication did not select the proposed pointer"
+                                .into(),
+                        }
+                        .into());
+                    }
+                }
+                Ok(PublishOutcome::Visible {
+                    pointer_version,
+                    repair_pending,
+                })
+            }
             Ok(SnapshotPointerPublishOutcome::PersistedNotVisible) => {
                 tracing::warn!(
                     manifest_id = %manifest.manifest_id,
@@ -3388,6 +3535,7 @@ fn record_compaction_publish_retry(
     clippy::large_futures
 )]
 mod tests {
+    mod push_pointer_takeover;
     mod selected_history;
     use super::super::manifest::MANIFEST_SCHEMA_VERSION_LEGACY;
     use super::*;

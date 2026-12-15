@@ -91,6 +91,14 @@ impl<'a> ClaimedPointer<'a> {
         storage: &ScopedStorage,
         guard: &'a LockGuard<dyn StorageBackend>,
     ) -> Result<Self> {
+        Self::acquire_checked(storage, guard, async |_| Ok(())).await
+    }
+
+    pub(in crate::orchestration) async fn acquire_checked(
+        storage: &ScopedStorage,
+        guard: &'a LockGuard<dyn StorageBackend>,
+        check: impl AsyncFnOnce(&LogicalPointer) -> Result<()>,
+    ) -> Result<Self> {
         let lease_sequence = NonZeroU64::new(guard.fencing_token().sequence())
             .ok_or_else(|| refused("missing orchestration lease sequence"))?;
         let acquisition_id = guard
@@ -112,6 +120,7 @@ impl<'a> ClaimedPointer<'a> {
             ));
         }
 
+        check(&decoded.logical).await?;
         let mut claimed = Self {
             decoded,
             version,

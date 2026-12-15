@@ -137,7 +137,15 @@ jobs:
         run: |
           case "$ENGINE" in
             pyiceberg) docker compose build pyiceberg ;;
-            spark) docker compose build spark ;;
+            spark)
+              # Retry transient Maven download failures without relaxing the Dockerfile's digest checks.
+              for attempt in 1 2 3; do
+                if docker compose build spark; then break; fi
+                if [ "$attempt" -eq 3 ]; then exit 1; fi
+                echo "Spark image build failed (attempt $attempt/3); retrying in 10 seconds" >&2
+                sleep 10
+              done
+              ;;
             trino) docker compose build pyiceberg ;;
           esac
 

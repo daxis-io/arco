@@ -71,6 +71,23 @@ pub fn from_bucket(bucket: &str) -> Result<Arc<dyn StorageBackend>> {
     }
 }
 
+/// Checks the actual S3 adapter for the configured R2 account and bucket.
+#[must_use]
+pub fn matches_r2_authority(backend: &dyn StorageBackend, endpoint: &str, bucket: &str) -> bool {
+    #[cfg(feature = "aws")]
+    {
+        let backend: &dyn std::any::Any = backend;
+        backend
+            .downcast_ref::<S3StorageBackend>()
+            .is_some_and(|adapter| adapter.matches_r2_authority(endpoint, bucket))
+    }
+    #[cfg(not(feature = "aws"))]
+    {
+        let _ = (backend, endpoint, bucket);
+        false
+    }
+}
+
 #[cfg(feature = "aws")]
 fn build_s3(bucket: &str) -> Result<Arc<dyn StorageBackend>> {
     Ok(Arc::new(S3StorageBackend::new(bucket)?))

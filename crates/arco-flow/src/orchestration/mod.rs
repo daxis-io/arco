@@ -56,6 +56,8 @@ pub mod selection;
 pub mod state;
 /// Operator-hosted Flow sweeper routes.
 pub mod sweeper_service;
+#[cfg(feature = "http-client")]
+pub mod usage_completion;
 pub mod worker_contract;
 pub mod worker_pull;
 

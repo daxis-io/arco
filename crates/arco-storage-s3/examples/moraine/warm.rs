@@ -1,7 +1,9 @@
 //! One backend owns both S3 clients for the seed and both measured publications.
 use super::{Result, TENANT, emit, inline, keyed_create, moraine};
 use arco_catalog::authz::formats::{FormatAccess, load_format_gate};
-use arco_catalog::{ControlCatalogAuthority, StateScope};
+use arco_catalog::{
+    CatalogAuthority, CatalogAuthorityBinding, CatalogAuthorityBindings, StateScope,
+};
 use arco_core::ScopedStorage;
 use serde_json::{Value, json};
 use std::{sync::Arc, time::Instant};
@@ -16,6 +18,8 @@ pub async fn pair(store: ScopedStorage, workspace: &str, args: &[String]) -> Res
         "canonical" => "inline-canonical",
         _ => return Err("unknown pair".into()),
     };
+    let bindings =
+        CatalogAuthorityBindings::new([CatalogAuthorityBinding::control_v1(TENANT, workspace)])?;
     let mut acks = Vec::new();
     for (phase, key, command) in [
         ("seed", seed, "stock"),
@@ -38,11 +42,15 @@ pub async fn pair(store: ScopedStorage, workspace: &str, args: &[String]) -> Res
         emit(&json!({"phase":phase}))?;
         let start = Instant::now();
         let ack = if command == "stock" {
-            let stock = ControlCatalogAuthority::new(
+            let CatalogAuthority::ControlV1(stock) = CatalogAuthority::control_v1_bound(
                 store.clone(),
                 StateScope::new(TENANT, workspace, "catalog"),
+                &bindings,
             )?
-            .with_projection_notifier(Arc::new(moraine::NoDelivery));
+            else {
+                return Err("expected bound control authority".into());
+            };
+            let stock = stock.with_projection_notifier(Arc::new(moraine::NoDelivery));
             let [key, name, description] = &args;
             json!({"status":"returned","value":keyed_create(&stock,key,name,description).await?})
         } else {

@@ -13,6 +13,7 @@
 
 mod authz_migrate;
 mod bootstrap;
+mod catalog_storage;
 mod ledger_repair;
 
 use std::process::ExitCode;
@@ -63,7 +64,7 @@ async fn healthcheck(args: impl Iterator<Item = String>) -> ExitCode {
 #[tokio::main]
 async fn main() -> Result<ExitCode> {
     let mut args = std::env::args().skip(1);
-    match args.next().as_deref() {
+    let enrollment = match args.next().as_deref() {
         Some("healthcheck") => return Ok(healthcheck(args).await),
         Some("metastore-ledger-repair") => return ledger_repair::run(args).await,
         Some("authz-migrate") => return authz_migrate::run(args).await,
@@ -71,8 +72,24 @@ async fn main() -> Result<ExitCode> {
             "authz-cutover is unavailable in P3a; activation and retirement belong to P3d cutover"
         ),
         Some("bootstrap-metastore") => return bootstrap::run(args).await,
-        _ => {}
-    }
+        Some(command @ ("provision-catalog" | "serve-enrolled")) => {
+            let path = args
+                .next()
+                .context("catalog allocation configuration path is required")?;
+            anyhow::ensure!(
+                args.next().is_none(),
+                "unexpected catalog allocation argument"
+            );
+            let enrollment = catalog_storage::Enrollment::load(std::path::Path::new(&path))?;
+            if command == "provision-catalog" {
+                enrollment.provision().await?;
+                return Ok(ExitCode::SUCCESS);
+            }
+            Some(enrollment)
+        }
+        None => None,
+        Some(command) => anyhow::bail!("unknown arco-api command: {command}"),
+    };
 
     let config = Config::from_env()?;
 
@@ -89,10 +106,14 @@ async fn main() -> Result<ExitCode> {
     let exit = lifecycle
         .arm_process_exit()
         .context("arm the shutdown watchdog")?;
-    exit.finish(serve(config, &lifecycle).await)
+    exit.finish(serve(config, &lifecycle, enrollment).await)
 }
 
-async fn serve(config: Config, lifecycle: &Lifecycle) -> Result<()> {
+async fn serve(
+    config: Config,
+    lifecycle: &Lifecycle,
+    enrollment: Option<catalog_storage::Enrollment>,
+) -> Result<()> {
     let storage: Arc<dyn StorageBackend> = if let Some(bucket) = config.storage.bucket.as_deref() {
         let backend = if bucket.trim().starts_with("s3://") || bucket.trim().starts_with("s3a://") {
             "S3"
@@ -111,6 +132,11 @@ async fn serve(config: Config, lifecycle: &Lifecycle) -> Result<()> {
         Arc::new(MemoryBackend::new())
     };
 
+    let storage = if let Some(enrollment) = enrollment {
+        enrollment.open(&config, storage).await?
+    } else {
+        storage
+    };
     let server = Server::with_storage_backend(config, storage);
     // A signal during startup (for example while credentials are discovered)
     // exits cleanly before anything is served.

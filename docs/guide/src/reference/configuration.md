@@ -7,6 +7,11 @@ This page summarizes the main runtime configuration surfaces. Environment-variab
 Canonical config source:
 
 - `crates/arco-api/src/config.rs`
+- `crates/arco-api/src/catalog_storage.rs` for the retained allocation JSON used by
+  `arco-api provision-catalog CONFIG` and `arco-api serve-enrolled CONFIG`. Enrolled
+  mode requires this file in addition to environment settings; its catalog bucket
+  must match `ARCO_STORAGE_BUCKET`. See [Catalog Storage Enrollment](catalog-storage-enrollment.md)
+  for fields, migration, supported topology, and deployment prerequisites.
 
 Representative variables include:
 

@@ -104,6 +104,7 @@ pub mod retention_coordination;
 pub mod search_tombstone;
 mod state;
 pub mod state_store;
+pub mod storage_allocation;
 pub mod storage_governance;
 pub mod sync_compactor;
 pub mod tier1_compactor;

@@ -43,13 +43,18 @@ def capture(*args, env=None):
     return subprocess.check_output(args, cwd=ROOT, text=True, env=env).strip()
 
 
-def source_build_id(head, sources):
-    payload = json.dumps([head, sources], sort_keys=True, separators=(",", ":"))
+def source_build_id(head, sources, build_options=None):
+    identity = [head, sources]
+    if build_options is not None:
+        identity.append(build_options)
+    payload = json.dumps(identity, sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(payload.encode()).hexdigest()
 
 
 def verify_actor_build(rows, manifest):
-    expected = source_build_id(manifest["head"], manifest["sources"])
+    expected = source_build_id(
+        manifest["head"], manifest["sources"], manifest.get("build_options")
+    )
     require(
         manifest.get("build_id") == expected
         and rows
@@ -73,7 +78,10 @@ def build_sources(extra_sources):
                 "crates/arco-storage-object-store/src/lib.rs",
                 "crates/arco-storage-s3/src/lib.rs",
                 "crates/arco-catalog/src/error.rs",
+                "crates/arco-catalog/Cargo.toml",
                 "crates/arco-catalog/src/state_store/control_mvp.rs",
+                "crates/arco-catalog/src/state_store/control_mvp/read_cache.rs",
+                "crates/arco-catalog/src/state_store/control_mvp/lazy.rs",
             )
         ),
         *extra_sources,
@@ -87,13 +95,19 @@ def build_sources(extra_sources):
 def build(evidence, hosted, extra_sources=()):
     profile = os.environ.get("ARCO_QUALIFICATION_PROFILE", "dev")
     require(profile in {"dev", "release"}, "expected dev or release build profile")
+    parallel = os.environ.get("ARCO_QUALIFICATION_PARALLEL_PUBLICATION", "0")
+    require(parallel in {"0", "1"}, "expected parallel publication mode 0 or 1")
+    features = ["moraine-staging"]
+    if parallel == "1":
+        features.append("arco-catalog/experimental-parallel-publication")
+    build_options = {"profile": profile, "features": features}
     head = capture("git", "rev-parse", "HEAD")
     dirty = bool(capture("git", "status", "--porcelain"))
     require(not hosted or not dirty, "hosted run requires committed source")
     sources = {
         str(p.relative_to(ROOT)): digest(p) for p in build_sources(extra_sources)
     }
-    build_id = source_build_id(head, sources)
+    build_id = source_build_id(head, sources, build_options)
     cargo = ["cargo", "shared"] if shutil.which("cargo-shared") else ["cargo"]
     args = [
         *cargo,
@@ -108,7 +122,7 @@ def build(evidence, hosted, extra_sources=()):
         "-p",
         "arco-storage-s3",
         "--features",
-        "moraine-staging",
+        ",".join(features),
         "--example",
         EXAMPLE,
         "--message-format=json",
@@ -139,6 +153,7 @@ def build(evidence, hosted, extra_sources=()):
         "rustc": capture("rustc", "-Vv"),
         "executable_sha256": digest(actor),
         "build_id": build_id,
+        "build_options": build_options,
         "sources": sources,
     }
     save(evidence / "build.json", manifest)

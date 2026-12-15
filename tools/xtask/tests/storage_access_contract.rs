@@ -42,6 +42,7 @@ use arco_catalog::metastore::ledger::protocol::LEDGER_PROTOCOL_ACTIVATION_PATH;
 use arco_catalog::metastore::slot_intent::{
     METASTORE_SLOT_INTENT_PREFIX, metastore_slot_intent_path,
 };
+use arco_catalog::storage_allocation::{ALLOCATION_RECORD, IDENTITY_CLAIM};
 use arco_catalog::workspace_snapshot::{
     export_record_path, retention_pin_latest_path, retention_pin_revision_path,
     snapshot_record_path,
@@ -183,6 +184,7 @@ const WORKSPACE_SNAPSHOT: &str = "crates/arco-catalog/src/workspace_snapshot.rs"
 enum Component {
     Api,
     Bootstrap,
+    CatalogProvisioner,
     ControlStoreWorker,
     Compactor,
     AntiEntropy,
@@ -195,9 +197,10 @@ enum Component {
 }
 
 impl Component {
-    const ALL: [Self; 11] = [
+    const ALL: [Self; 12] = [
         Self::Api,
         Self::Bootstrap,
+        Self::CatalogProvisioner,
         Self::ControlStoreWorker,
         Self::Compactor,
         Self::AntiEntropy,
@@ -213,6 +216,7 @@ impl Component {
         match self {
             Self::Api => "api",
             Self::Bootstrap => "metastore-bootstrap",
+            Self::CatalogProvisioner => "catalog-provisioner",
             Self::ControlStoreWorker => "control-store-worker",
             Self::Compactor => "compactor",
             Self::AntiEntropy => "anti-entropy",
@@ -229,6 +233,7 @@ impl Component {
         match self {
             Self::Api => "arco-api",
             Self::Bootstrap => "arco-api bootstrap-metastore",
+            Self::CatalogProvisioner => "arco-api provision-catalog",
             Self::ControlStoreWorker => "arco_control_store_worker",
             Self::Compactor => "arco-compactor serve",
             Self::AntiEntropy => "arco-compactor anti-entropy",
@@ -248,6 +253,9 @@ impl Component {
             }
             Self::Bootstrap => {
                 "offline operator only: bootstrap and forward-only orphan recovery; never grant these permissions to the serving API"
+            }
+            Self::CatalogProvisioner => {
+                "offline allocation and enrollment in an independently retained registry; runtime receives read-only registry credentials"
             }
             Self::ControlStoreWorker => {
                 "scheduled maintenance job for the bound control/v1 root: projection drain and trim, durable maintenance, retention, garbage collection and catalog audit expiry"
@@ -295,6 +303,11 @@ impl Component {
                 "run",
                 "let ledger = MetastoreLedger::new(storage)?;",
             ),
+            Self::CatalogProvisioner => (
+                "crates/arco-api/src/catalog_storage.rs",
+                "provision",
+                ".provision()",
+            ),
             Self::ControlStoreWorker => (
                 CONTROL_STORE_WORKER,
                 "run_job",
@@ -340,6 +353,7 @@ impl Component {
 /// Where a family's keys start inside the bucket.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum Root {
+    AllocationRegistry,
     Workspace,
     Metastore,
     TenantIdentity,
@@ -349,7 +363,8 @@ enum Root {
 }
 
 impl Root {
-    const ALL: [Self; 6] = [
+    const ALL: [Self; 7] = [
+        Self::AllocationRegistry,
         Self::Workspace,
         Self::Metastore,
         Self::TenantIdentity,
@@ -360,6 +375,7 @@ impl Root {
 
     const fn id(self) -> &'static str {
         match self {
+            Self::AllocationRegistry => "allocation-registry",
             Self::Workspace => "workspace",
             Self::Metastore => "metastore",
             Self::TenantIdentity => "tenant-identity",
@@ -371,6 +387,7 @@ impl Root {
 
     const fn template(self) -> &'static str {
         match self {
+            Self::AllocationRegistry => "tenant={tenant}/workspace={workspace}/",
             Self::Workspace => "tenant={tenant}/workspace={workspace}/",
             Self::Metastore => "tenant={tenant}/metastore={metastore}/",
             Self::TenantIdentity => "tenant={tenant}/identity/",
@@ -382,6 +399,9 @@ impl Root {
 
     const fn description(self) -> &'static str {
         match self {
+            Self::AllocationRegistry => {
+                "the separately configured registry bucket outside the catalog failure boundary; runtime can only read its allocation record"
+            }
             Self::Workspace => {
                 "every workspace-scoped object in the catalog bucket or container named by ARCO_STORAGE_BUCKET; a component that serves one workspace needs access only under that workspace's root"
             }
@@ -483,6 +503,7 @@ impl Cond {
 /// Configuration that enables an access which is not always on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum Gate {
+    CatalogEnrollment,
     ControlV1,
     OperatorEndpoints,
     ApiLocalTier1Compaction,
@@ -498,7 +519,8 @@ enum Gate {
 }
 
 impl Gate {
-    const ALL: [Self; 12] = [
+    const ALL: [Self; 13] = [
+        Self::CatalogEnrollment,
         Self::ControlV1,
         Self::OperatorEndpoints,
         Self::ApiLocalTier1Compaction,
@@ -515,6 +537,7 @@ impl Gate {
 
     const fn id(self) -> &'static str {
         match self {
+            Self::CatalogEnrollment => "catalog-enrollment",
             Self::ControlV1 => "control-v1",
             Self::OperatorEndpoints => "control-store-operator-endpoints",
             Self::ApiLocalTier1Compaction => "api-local-tier1-compaction",
@@ -532,6 +555,9 @@ impl Gate {
 
     const fn enabled_when(self) -> &'static str {
         match self {
+            Self::CatalogEnrollment => {
+                "arco-api is invoked as serve-enrolled with an allocation configuration file"
+            }
             Self::ControlV1 => {
                 "the API binds a control/v1 catalog root: ARCO_CATALOG_CONTROL_V1_TENANT_ID and ARCO_CATALOG_CONTROL_V1_WORKSPACE_ID are set (with ARCO_CATALOG_CONTROL_V1_CURSOR_KEY)"
             }
@@ -566,6 +592,7 @@ impl Gate {
     /// The code that reads the configuration or takes the gated path.
     const fn anchor(self) -> Anchor {
         let (file, item, needle) = match self {
+            Self::CatalogEnrollment => (API_MAIN, Item::Fn("main"), "\"serve-enrolled\""),
             Self::ControlV1 => (
                 API_CONFIG,
                 Item::Fn("from_env"),
@@ -786,6 +813,14 @@ const EXCLUDED_OPS: [Op; 3] = [Op::Create, Op::Overwrite, Op::Delete];
 
 fn write_exclusions() -> Vec<WriteExclusion> {
     vec![
+        WriteExclusion {
+            family: "catalog-storage-identity",
+            root: Root::Workspace,
+            key: IDENTITY_CLAIM,
+            writer: "the offline catalog provisioner",
+            offline_create: true,
+            reason: "runtime must not recreate a lost storage identity or change the allocation it serves",
+        },
         WriteExclusion {
             family: "format-capability-marker",
             root: Root::Workspace,
@@ -1554,7 +1589,11 @@ fn lock_families() -> Vec<Family> {
             .into_iter()
             .map(CatalogPaths::domain_lock)
             .collect(),
-            access: vec![always(Api, LOCK_OPS), always(Compactor, LOCK_OPS)],
+            access: vec![
+                always(Component::CatalogProvisioner, LOCK_OPS),
+                always(Api, LOCK_OPS),
+                always(Compactor, LOCK_OPS),
+            ],
             create: CREATE_ONLY,
             overwrite: COMPARE_AND_SWAP,
             unreached: None,
@@ -2202,12 +2241,79 @@ fn manifest_families() -> Vec<Family> {
             note: "the ADR-045 activation check reads the scope's format-capability marker on every catalog read and write path; a marker it cannot read fails closed with FORMAT_MARKER_UNREADABLE and is never treated as absent; the compactor reads it before it publishes a snapshot with owned rows",
         },
         Family {
+            id: "catalog-allocation-registry",
+            root: Root::AllocationRegistry,
+            prefix: ALLOCATION_RECORD.into(),
+            key_template: "admin/catalog-storage-allocation.json",
+            samples: strings([ALLOCATION_RECORD]),
+            access: vec![
+                always(Component::CatalogProvisioner, &[Read, Create, Overwrite]),
+                gated(Api, &[Read], &[Gate::CatalogEnrollment]),
+            ],
+            create: CREATE_ONLY,
+            overwrite: COMPARE_AND_SWAP,
+            unreached: None,
+            shared_prefix_group: None,
+            anchors: vec![
+                key(
+                    "crates/arco-catalog/src/storage_allocation.rs",
+                    Item::Const("ALLOCATION_RECORD"),
+                    r#""admin/catalog-storage-allocation.json""#,
+                ),
+                does(
+                    Create,
+                    "crates/arco-catalog/src/storage_allocation.rs",
+                    Item::Fn("provision"),
+                    "WritePrecondition::DoesNotExist",
+                ),
+                does(
+                    Overwrite,
+                    "crates/arco-catalog/src/storage_allocation.rs",
+                    Item::Fn("provision"),
+                    "WritePrecondition::MatchesVersion(version)",
+                ),
+            ],
+            note: "the offline provisioner reserves one operation create-only and marks it ready by version match; enrolled runtime only reads the independent record",
+        },
+        Family {
+            id: "catalog-storage-identity",
+            root: Root::Workspace,
+            prefix: IDENTITY_CLAIM.into(),
+            key_template: "manifests/storage-identity.json",
+            samples: strings([IDENTITY_CLAIM]),
+            access: vec![
+                always(Component::CatalogProvisioner, &[Read, Create]),
+                gated(Api, &[Read], &[Gate::CatalogEnrollment]),
+            ],
+            create: CREATE_ONLY,
+            overwrite: NONE,
+            unreached: None,
+            shared_prefix_group: None,
+            anchors: vec![
+                key(
+                    "crates/arco-catalog/src/storage_allocation.rs",
+                    Item::Const("IDENTITY_CLAIM"),
+                    r#""manifests/storage-identity.json""#,
+                ),
+                does(
+                    Create,
+                    "crates/arco-catalog/src/storage_allocation.rs",
+                    Item::Fn("provision"),
+                    "IDENTITY_CLAIM,",
+                ),
+            ],
+            note: "the offline provisioner creates the claim once; runtime checks it and cannot create, replace, or delete it",
+        },
+        Family {
             id: "catalog-bootstrap-record",
             root: Root::Workspace,
             prefix: CatalogPaths::BOOTSTRAP.into(),
             key_template: "manifests/bootstrap.json",
             samples: strings([CatalogPaths::BOOTSTRAP]),
-            access: vec![always(Api, &[Read, Create, Overwrite])],
+            access: vec![
+                always(Component::CatalogProvisioner, &[Read, Create, Overwrite]),
+                always(Api, &[Read, Create, Overwrite]),
+            ],
             create: CREATE_ONLY,
             overwrite: COMPARE_AND_SWAP,
             unreached: None,
@@ -2251,6 +2357,7 @@ fn manifest_families() -> Vec<Family> {
             key_template: "manifests/root.manifest.json",
             samples: strings([CatalogPaths::ROOT_MANIFEST]),
             access: vec![
+                always(Component::CatalogProvisioner, &[Read, Create, Overwrite]),
                 always(Api, &[Read, Create, Overwrite]),
                 always(Compactor, &[Read]),
                 always(AntiEntropy, &[Read]),
@@ -2296,8 +2403,12 @@ fn manifest_families() -> Vec<Family> {
                 .map(CatalogPaths::domain_manifest_pointer)
                 .collect(),
             access: vec![
-                always(Api, &[Read, Create, Overwrite]).except(&[FORMAT_MARKER_PATH]),
-                always(Compactor, &[Read, Create, Overwrite]).except(&[FORMAT_MARKER_PATH]),
+                always(Component::CatalogProvisioner, &[Read, Create, Overwrite])
+                    .except(&[FORMAT_MARKER_PATH, IDENTITY_CLAIM]),
+                always(Api, &[Read, Create, Overwrite])
+                    .except(&[FORMAT_MARKER_PATH, IDENTITY_CLAIM]),
+                always(Compactor, &[Read, Create, Overwrite])
+                    .except(&[FORMAT_MARKER_PATH, IDENTITY_CLAIM]),
                 always(AntiEntropy, &[Read]),
             ],
             create: CREATE_ONLY,
@@ -2366,6 +2477,7 @@ fn manifest_families() -> Vec<Family> {
             key_template: "manifests/executions.manifest.json",
             samples: vec![CatalogPaths::domain_manifest(CatalogDomain::Executions)],
             access: vec![
+                always(Component::CatalogProvisioner, &[Read, Create]),
                 always(Api, &[Read, Create]),
                 always(Compactor, &[Read, Overwrite]),
                 always(AntiEntropy, &[Read]),
@@ -2413,8 +2525,10 @@ fn manifest_families() -> Vec<Family> {
                 })
                 .collect(),
             access: vec![
-                always(Api, &[Read, Create]).except(&[FORMAT_MARKER_PATH]),
-                always(Compactor, &[Read, Create]).except(&[FORMAT_MARKER_PATH]),
+                always(Component::CatalogProvisioner, &[Read, Create])
+                    .except(&[FORMAT_MARKER_PATH, IDENTITY_CLAIM]),
+                always(Api, &[Read, Create]).except(&[FORMAT_MARKER_PATH, IDENTITY_CLAIM]),
+                always(Compactor, &[Read, Create]).except(&[FORMAT_MARKER_PATH, IDENTITY_CLAIM]),
                 always(AntiEntropy, &[Read]),
             ],
             create: CREATE_ONLY,
@@ -2455,7 +2569,7 @@ fn manifest_families() -> Vec<Family> {
             key_template: "manifests/{manifest_id}.json",
             samples: vec![ApiPaths::manifest_path(SAMPLE_ULID)],
             access: vec![
-                always(Api, &[Read, Create, List]).except(&[FORMAT_MARKER_PATH]),
+                always(Api, &[Read, Create, List]).except(&[FORMAT_MARKER_PATH, IDENTITY_CLAIM]),
                 always(FlowAutomationReconciler, &[Read]),
                 always(FlowDispatcher, &[Read]),
                 always(FlowSweeper, &[Read]),
@@ -6007,7 +6121,7 @@ fn write_grants_exclude_protected_keys() {
                     .filter(|access| access.writes())
                     .collect::<Vec<_>>();
                 let valid = if exclusion.offline_create {
-                    matches!(writers.as_slice(), [access] if access.component == Component::Bootstrap && access.ops == [Op::Read, Op::Create] && owner.create == CREATE_ONLY)
+                    matches!(writers.as_slice(), [access] if matches!(access.component, Component::Bootstrap | Component::CatalogProvisioner) && access.ops == [Op::Read, Op::Create] && owner.create == CREATE_ONLY)
                 } else {
                     writers.is_empty() && owner.unreached.is_some()
                 };

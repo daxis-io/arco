@@ -151,6 +151,8 @@ jobs:
           sudo mkdir -p /mnt/target
           sudo chown -R "$(id -u):$(id -g)" /mnt/target
       - run: cargo test --workspace --all-features --exclude arco-flow --exclude arco-api
+      - name: Catalog enrollment request trace (no latency thresholds)
+        run: cargo test --locked -p arco-catalog --all-features --test storage_allocation_io namespace_trace_separates_guard_reads_from_catalog_operations -- --nocapture
       - name: Control state operation-cost smoke (no latency thresholds)
         run: cargo test -p arco-catalog --test control_cost_smoke --locked
       - name: Authority-8 GC transport and process-restart rehearsal

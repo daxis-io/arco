@@ -264,6 +264,7 @@ pub struct ControlMvpStateStore {
     segment_limits: SegmentLimits,
     l1_test_rows: Option<usize>,
     read_cache: Option<ControlMvpReadCache>,
+    transaction_versions: Option<Arc<std::sync::Mutex<read_cache::TransactionVersions>>>,
     cache_namespace: Option<DurableAuthorityBinding>,
     durable_authority_binding: Option<Arc<DurableAuthorityBinding>>,
     absent_restore_fence: Option<Arc<ControlMvpRestoreFenceWitness>>,
@@ -708,6 +709,7 @@ impl ControlMvpStateStore {
             segment_limits: PRODUCTION_SEGMENT_LIMITS,
             l1_test_rows: None,
             read_cache: None,
+            transaction_versions: None,
             cache_namespace: None,
             durable_authority_binding: None,
             absent_restore_fence: None,
@@ -968,8 +970,11 @@ impl ControlMvpStateStore {
     /// Pins a concrete control-MVP transaction without reconstructing data.
     ///
     /// Reads authenticate selected immutable evidence on demand. The pin does
-    /// not renew retention. Commit freshly validates the complete pinned state
-    /// and every required anchor before publishing candidate artifacts.
+    /// not renew retention. Format-9 preparation may reuse a bounded set of
+    /// immutable version observations across keys while the authority version
+    /// remains unchanged. A new lookup checks that version before reusing them.
+    /// Commit discards those observations and freshly validates the complete
+    /// pinned state and every required anchor before publishing candidate artifacts.
     ///
     /// # Errors
     ///
@@ -1019,8 +1024,13 @@ impl ControlMvpStateStore {
             (tx_id, manifest_id)
         };
 
+        let mut store = self.clone();
+        store.transaction_versions = (self.authority_format == CONTROL_MVP_FORMAT_VERSION
+            && self.read_cache.is_some()
+            && self.bounded_recovery_bytes.is_none())
+        .then(Arc::default);
         Ok(ControlMvpTxn {
-            store: self.clone(),
+            store,
             base,
             reads: TransactionReads::default(),
             logical_operation: None,
@@ -1922,28 +1932,6 @@ impl ControlMvpStateStore {
             ));
         }
         Ok(())
-    }
-
-    async fn write_l0_segment(
-        &self,
-        reference: &ControlMvpSegmentRef,
-        bytes: Bytes,
-        index_bytes: Bytes,
-    ) -> Result<()> {
-        put_immutable_matching(
-            &self.storage,
-            &self.paths.l0_segment_object(&reference.segment_id),
-            bytes,
-            "control MVP L0 segment already exists with different bytes",
-        )
-        .await?;
-        put_immutable_matching(
-            &self.storage,
-            &self.paths.segment_index(&reference.segment_id),
-            index_bytes,
-            "control MVP L0 segment index already exists with different bytes",
-        )
-        .await
     }
 
     async fn load_l0_segment_rows(
@@ -6632,6 +6620,8 @@ impl ControlMvpTxn {
     #[allow(unused_mut, reason = "test-only eager reference consumes its snapshot")]
     async fn commit_inner(mut self) -> Result<CommitOutcome> {
         self.store.reject_bounded_v1("V1 commit")?;
+        // Preparation observations never substitute for publication-time liveness checks.
+        self.store.transaction_versions = None;
         // This is the complete Gate 3 publication boundary. Selective caches
         // never substitute for replay or redundant-anchor equivalence checks.
         #[cfg(any(test, feature = "test-utils"))]
@@ -6872,16 +6862,43 @@ impl ControlMvpTxn {
         // published. A capacity failure therefore leaves no orphan candidate.
         drop(rendering_phase);
         cost::phase("candidate_publication", async {
-            put_immutable(
+            let transaction_path = self.store.paths.tx_object(&self.tx_id);
+            let segment_path = self.store.paths.l0_segment_object(&l0_reference.segment_id);
+            let index_path = self.store.paths.segment_index(&l0_reference.segment_id);
+            let transaction = put_immutable(
                 &self.store.storage,
-                &self.store.paths.tx_object(&self.tx_id),
+                &transaction_path,
                 tx_bytes,
                 "control MVP transaction object already exists",
-            )
-            .await?;
-            self.store
-                .write_l0_segment(&l0_reference, l0_bytes, l0_index_bytes)
-                .await?;
+            );
+            let segment = put_immutable_matching(
+                &self.store.storage,
+                &segment_path,
+                l0_bytes,
+                "control MVP L0 segment already exists with different bytes",
+            );
+            let index = put_immutable_matching(
+                &self.store.storage,
+                &index_path,
+                l0_index_bytes,
+                "control MVP L0 segment index already exists with different bytes",
+            );
+            #[cfg(feature = "experimental-parallel-publication")]
+            {
+                // Drain the fixed experimental batch before propagating any error.
+                let (transaction, segment, index) = futures::join!(transaction, segment, index);
+                transaction?;
+                segment?;
+                index?;
+            }
+            #[cfg(not(feature = "experimental-parallel-publication"))]
+            {
+                transaction.await?;
+                segment.await?;
+                index.await?;
+            }
+            // GC expands young manifests, so all dependencies, including
+            // optional anchors, must succeed before the manifest is uploaded.
             for rendered in rendered_anchor {
                 put_immutable_matching(
                     &self.store.storage,
@@ -11619,6 +11636,8 @@ fn segment_capacity_error(level: ControlMvpSegmentLevel, message: &str) -> Catal
 
 #[cfg(test)]
 mod tests {
+    mod parallel_publication;
+
     use std::ops::Range;
     use std::panic::{AssertUnwindSafe, catch_unwind};
     use std::sync::Mutex;
@@ -11633,6 +11652,8 @@ mod tests {
 
     use super::*;
 
+    type ArtifactPutGate = (oneshot::Sender<()>, oneshot::Receiver<()>);
+
     struct PauseCheckpointPutBackend {
         inner: MemoryBackend,
         native_reply: Mutex<Option<arco_core::Result<(Bytes, ObjectMeta)>>>,
@@ -11640,6 +11661,8 @@ mod tests {
         pointer_head_reads: AtomicUsize,
         gate: Mutex<Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>>,
         gate_path: Mutex<String>,
+        artifact_gates: Mutex<BTreeMap<String, ArtifactPutGate>>,
+        fail_artifact: Mutex<Option<String>>,
         delete_gate: Mutex<Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>>,
         pause_after_put: AtomicBool,
         lose_head_response: AtomicBool,
@@ -11663,6 +11686,8 @@ mod tests {
                 pointer_head_reads: AtomicUsize::new(0),
                 gate: Mutex::new(None),
                 gate_path: Mutex::new("/checkpoints/".to_string()),
+                artifact_gates: Mutex::new(BTreeMap::new()),
+                fail_artifact: Mutex::new(None),
                 delete_gate: Mutex::new(None),
                 pause_after_put: AtomicBool::new(false),
                 lose_head_response: AtomicBool::new(false),
@@ -11687,6 +11712,19 @@ mod tests {
 
         fn reset_arrow_gets(&self) {
             self.arrow_gets.store(0, Ordering::SeqCst);
+        }
+
+        fn arm_artifact(&self, path: String) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+            let (reached_tx, reached_rx) = oneshot::channel();
+            let (release_tx, release_rx) = oneshot::channel();
+            assert!(
+                self.artifact_gates
+                    .lock()
+                    .unwrap()
+                    .insert(path, (reached_tx, release_rx))
+                    .is_none()
+            );
+            (reached_rx, release_tx)
         }
 
         fn arrow_gets(&self) -> usize {
@@ -12100,6 +12138,14 @@ mod tests {
             precondition: WritePrecondition,
         ) -> arco_core::Result<WriteResult> {
             self.put_attempts.fetch_add(1, Ordering::SeqCst);
+            let artifact_gate = self.artifact_gates.lock().unwrap().remove(path);
+            if let Some((reached, release)) = artifact_gate {
+                let _ = reached.send(());
+                let _ = release.await;
+            }
+            if self.fail_artifact.lock().unwrap().as_deref() == Some(path) {
+                return Err(arco_core::Error::storage("injected artifact PUT failure"));
+            }
             if path.ends_with("/head/current.json") {
                 self.head_puts.fetch_add(1, Ordering::SeqCst);
                 if self.fail_head_before.swap(false, Ordering::SeqCst) {

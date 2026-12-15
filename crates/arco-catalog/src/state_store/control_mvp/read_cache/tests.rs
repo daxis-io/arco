@@ -514,6 +514,262 @@ fn version_store() -> (Arc<VersionBackend>, ControlMvpStateStore) {
 }
 
 #[tokio::test]
+async fn transaction_reads_reuse_versions_but_new_transactions_probe_again() {
+    let (backend, store) = version_store();
+    let mut seed = store
+        .begin_control_txn(TxnOptions::default())
+        .await
+        .unwrap();
+    for key in [b"a", b"b"] {
+        seed.put(key, Bytes::from_static(b"value")).await.unwrap();
+    }
+    seed.commit().await.unwrap();
+    let mut tx = store
+        .begin_control_txn(TxnOptions::default())
+        .await
+        .unwrap();
+    tx.get(b"a").await.unwrap().unwrap();
+    let first = backend.heads.load(Ordering::Relaxed);
+    assert!(first > 0);
+    assert_eq!(
+        tx.get(b"b").await.unwrap().unwrap().bytes(),
+        &Bytes::from_static(b"value")
+    );
+    assert_eq!(backend.heads.load(Ordering::Relaxed), first);
+
+    let mut next = store
+        .begin_control_txn(TxnOptions::default())
+        .await
+        .unwrap();
+    next.get(b"b").await.unwrap().unwrap();
+    assert!(backend.heads.load(Ordering::Relaxed) > first);
+}
+
+#[tokio::test]
+async fn transaction_version_reuse_cannot_hide_deleted_or_replaced_inputs_at_commit() {
+    for kind in ["directory", "transaction", "segment"] {
+        for replace in [false, true] {
+            let (_, store) = version_store();
+            let mut seed = store
+                .begin_control_txn(TxnOptions::default())
+                .await
+                .unwrap();
+            let path = match kind {
+                "directory" => store.paths.segment_index(seed.tx_id()),
+                "transaction" => store.paths.tx_object(seed.tx_id()),
+                _ => store.paths.l0_segment_object(seed.tx_id()),
+            };
+            for key in [b"a", b"b"] {
+                seed.put(key, Bytes::from_static(b"value")).await.unwrap();
+            }
+            seed.commit().await.unwrap();
+            let before = store
+                .storage
+                .get(&store.paths.current_pointer())
+                .await
+                .unwrap();
+            let mut tx = store
+                .begin_control_txn(TxnOptions::default())
+                .await
+                .unwrap();
+            tx.get(b"a").await.unwrap().unwrap();
+            if replace {
+                let mut bytes = store.retention.get_raw(&path).await.unwrap().to_vec();
+                bytes[0] ^= 1;
+                store
+                    .retention
+                    .put_raw(
+                        &path,
+                        Bytes::from(bytes),
+                        arco_core::storage::WritePrecondition::None,
+                    )
+                    .await
+                    .unwrap();
+            } else {
+                store.retention.delete(&path).await.unwrap();
+            }
+            // Preparation may reuse this pinned snapshot across different keys.
+            assert!(tx.get(b"b").await.unwrap().is_some());
+            tx.put(b"new", Bytes::from_static(b"candidate"))
+                .await
+                .unwrap();
+            let candidate = store.paths.tx_object(tx.tx_id());
+            assert!(tx.commit().await.is_err(), "{kind} replace={replace}");
+            assert!(store.storage.head(&candidate).await.unwrap().is_none());
+            assert_eq!(
+                store
+                    .storage
+                    .get(&store.paths.current_pointer())
+                    .await
+                    .unwrap(),
+                before
+            );
+        }
+    }
+}
+
+#[test]
+fn transaction_version_observations_are_bounded_and_size_specific() {
+    let mut memo = TransactionVersions::default();
+    memo.retain("a", 4, "first");
+    assert_eq!(memo.get("a", 4).as_deref(), Some("first"));
+    assert!(memo.get("a", 5).is_none());
+    let charged = memo.bytes;
+    memo.retain("a", 4, "different");
+    assert_eq!(memo.bytes, charged);
+    memo.retain("large", 4, &"v".repeat(MIB / 8));
+    assert!(memo.get("large", 4).is_none());
+    for index in 0..2000 {
+        memo.retain(&format!("object-{index}"), 4, "version");
+    }
+    assert!(memo.bytes <= MIB / 8);
+    memo.forget("a");
+    assert!(memo.get("a", 4).is_none());
+    let after = memo.bytes;
+    memo.forget("a");
+    assert_eq!(memo.bytes, after);
+}
+
+#[tokio::test]
+async fn failed_post_read_check_discards_transaction_version_observation() {
+    let (backend, store) = version_store();
+    let path = store.paths.segment_index("version-observation");
+    store
+        .retention
+        .put_raw(
+            &path,
+            Bytes::from_static(b"data"),
+            arco_core::storage::WritePrecondition::DoesNotExist,
+        )
+        .await
+        .unwrap();
+    let tx = store
+        .begin_control_txn(TxnOptions::default())
+        .await
+        .unwrap();
+    let cache = tx.store.read_cache().unwrap();
+    backend.mode.store(2, Ordering::Relaxed);
+    for _ in 0..2 {
+        assert!(tx.store.cache_version(&cache, &path, 4).await.is_none());
+    }
+    assert_eq!(backend.heads.load(Ordering::Relaxed), 2);
+    backend.mode.store(0, Ordering::Relaxed);
+    let version = tx.store.cache_version(&cache, &path, 4).await.unwrap();
+    backend.mode.store(1, Ordering::Relaxed);
+    // Admission must still check a cold payload after fetching it.
+    assert!(!tx.store.cache_version_matches(&path, 4, &version).await);
+    assert!(tx.store.cache_version(&cache, &path, 4).await.is_none());
+    assert_eq!(backend.heads.load(Ordering::Relaxed), 5);
+}
+
+#[tokio::test]
+async fn transaction_version_reuse_is_disabled_for_recovery_and_uncached_reads() {
+    let (_, store) = version_store();
+    let tx = store
+        .clone()
+        .without_read_cache()
+        .begin_control_txn(TxnOptions::default())
+        .await
+        .unwrap();
+    assert!(tx.store.transaction_versions.is_none());
+    let mut recovery = store;
+    recovery.bounded_recovery_bytes = Some(Arc::new(Mutex::new(MIB)));
+    let tx = recovery
+        .begin_control_txn(TxnOptions::default())
+        .await
+        .unwrap();
+    assert!(tx.store.transaction_versions.is_none());
+}
+
+#[tokio::test]
+async fn transaction_versions_stop_after_changed_or_uncheckable_authority() {
+    for mode in [0, 1, 3] {
+        let (backend, store) = version_store();
+        let mut seed = store
+            .begin_control_txn(TxnOptions::default())
+            .await
+            .unwrap();
+        for key in [b"a", b"b"] {
+            seed.put(key, Bytes::from_static(b"value")).await.unwrap();
+        }
+        seed.commit().await.unwrap();
+        let mut tx = store
+            .begin_control_txn(TxnOptions::default())
+            .await
+            .unwrap();
+        tx.get(b"a").await.unwrap().unwrap();
+        if mode == 0 {
+            store
+                .begin_control_txn(TxnOptions::default())
+                .await
+                .unwrap()
+                .commit()
+                .await
+                .unwrap();
+        } else {
+            backend.pointer_mode.store(mode, Ordering::Relaxed);
+        }
+        let first = backend.heads.load(Ordering::Relaxed);
+        assert!(tx.get(b"b").await.unwrap().is_some());
+        assert!(backend.heads.load(Ordering::Relaxed) > first);
+        let memo = lock(tx.store.transaction_versions.as_ref().unwrap());
+        assert!(memo.disabled);
+        assert_eq!(memo.bytes, 0);
+        assert!(memo.versions.is_empty());
+    }
+}
+
+#[tokio::test]
+async fn transaction_version_reuse_reduces_probes_with_identical_cold_caches() {
+    let (backend, store) = version_store();
+    for _ in 0..4 {
+        let mut seed = store
+            .begin_control_txn(TxnOptions::default())
+            .await
+            .unwrap();
+        for key in [b"a", b"b", b"c", b"d"] {
+            seed.put(key, Bytes::from_static(b"value")).await.unwrap();
+        }
+        seed.commit().await.unwrap();
+    }
+    let mut counts = Vec::new();
+    let mut pointer_counts = Vec::new();
+    for enabled in [false, true, true, false] {
+        let reader = store
+            .clone()
+            .with_read_cache_config(ControlMvpReadCacheConfig::default())
+            .unwrap();
+        let mut tx = reader
+            .begin_control_txn(TxnOptions::default())
+            .await
+            .unwrap();
+        if !enabled {
+            tx.store.transaction_versions = None;
+        }
+        backend.heads.store(0, Ordering::Relaxed);
+        backend.pointer_heads.store(0, Ordering::Relaxed);
+        for key in [b"a", b"b", b"c", b"d"] {
+            assert_eq!(
+                tx.get(key).await.unwrap().unwrap().bytes(),
+                &Bytes::from_static(b"value")
+            );
+        }
+        counts.push(backend.heads.load(Ordering::Relaxed));
+        pointer_counts.push(backend.pointer_heads.load(Ordering::Relaxed));
+    }
+    assert_eq!(counts[0], counts[3]);
+    assert_eq!(counts[1], counts[2]);
+    assert!(
+        counts[1] < counts[0],
+        "baseline/candidate/candidate/baseline: {counts:?}"
+    );
+    eprintln!("cold-cache index HEAD counts baseline/candidate/candidate/baseline: {counts:?}");
+    assert_eq!(pointer_counts, [0, 3, 3, 0]);
+    assert!(counts[1] + pointer_counts[1] < counts[0] + pointer_counts[0]);
+    eprintln!("additional authority HEAD counts: {pointer_counts:?}");
+}
+
+#[tokio::test]
 async fn bounded_physical_read_cancellation_releases_cache_ownership_and_rechecks_versions() {
     use futures::poll;
     for config in [

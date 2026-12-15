@@ -70,6 +70,87 @@ requires the observed CAS version. This changes neither the authority format
 nor which scopes use the control authority. Current point reads and scans use
 the pinned result directly instead of issuing a preliminary HEAD probe.
 
+## Concurrent immutable publication
+
+The `experimental-parallel-publication` Cargo feature is opt-in. Production
+defaults retain serial uploads: the initial matched loopback experiment proved
+concurrency and correctness but regressed local ACK latency. Provider latency
+qualification is required before considering default activation.
+
+Format-9 commits validate and encode every candidate before starting storage
+writes. With the feature enabled, transaction, L0 segment and directory upload as one fixed
+batch of three concurrent requests. All three results settle before an error
+is returned or publication continues. Optional inline anchor segments and
+directories finish next, followed by the manifest and final conditional HEAD
+write.
+
+HEAD remains the authority. GC also treats young manifests as retention roots
+and expands their dependencies, so a manifest must not upload before its
+children succeed. A failed batch may leave successful members as orphans;
+those objects cannot establish a committed revision or make a retry successful.
+The commit owns the upload futures and does not spawn detached publication.
+Canceling during child or manifest uploads prevents submission of the later
+HEAD write, although storage may still accept an already submitted upload.
+Cancellation during HEAD publication requires the normal response-loss recovery;
+it does not prove the commit aborted. Existing retention and orphan collection
+rules apply.
+
+With the feature enabled, a commit without inline anchors has three upload
+stages instead of five: the batch, manifest and HEAD. It still performs five
+PUTs and retains complete state reconstruction,
+integrity checks, retry receipts, projection intents and HEAD response-loss
+reconciliation. A controlled concurrency test proves the publication ordering;
+the warm S3 replay also checks transport responses precede manifest and HEAD
+dispatches and reports the observed peak of outstanding PUTs. Provider latency
+and throughput require separate matched measurements.
+
+Set `ARCO_QUALIFICATION_PARALLEL_PUBLICATION=1` when running the qualification
+scripts to enable the experimental feature. Its default is `0`. Build manifests
+record the selected features and profile, and the actor build identity binds
+both options as well as source. Offline replay verifies the selected mode's
+observed concurrency. Use separate targets for the serial and experimental
+builds; neither a lower stage count nor loopback concurrency establishes a
+provider latency improvement.
+
+## Transaction preparation observations
+
+Format-9 transactions with an enabled read cache reuse successful immutable
+version observations while preparing the mutation. Observations belong to the
+transaction's private store clone, so backend, root, scope and pinned revision
+cannot be mixed with another transaction. A separately charged 128 KiB budget
+counts normalized path/version lengths plus 128 bytes per entry; this is bounded
+logical ownership accounting, not an RSS measurement. Once full, uncached version
+lookups continue normally. Failed, empty-version and wrong-size observations
+are not retained. Cold cache fills still check storage after fetching payloads;
+a failed post-read check invalidates the corresponding observation.
+
+This extends transaction snapshot reuse across keys. A later preparation read
+can reuse already authenticated cached bytes after an immutable object changes.
+Before a new point, range, scan or outbox lookup reuses observations, one HEAD checks that the
+authority version still matches the transaction's pinned version. A changed,
+missing or uncheckable authority permanently clears and disables these
+observations, restoring individual object probes. This preserves reclamation
+fences without renewing retention. Already memoized point and range results
+keep their existing behavior. Count this additional authority HEAD when
+measuring request savings.
+Commit drops all preparation observations before complete replay and retains
+the existing publication-time availability, integrity, epoch and CAS checks.
+Exact readers, maintenance, bounded recovery and authority-8 keep their existing
+read behavior. This does not eliminate full-state replay or change the storage
+format. Request savings require matched runs with identical initial cache state;
+they do not establish a provider latency or throughput improvement.
+
+The warm keyed-catalog-create rehearsal now constructs stock authorities through
+the exact-root bindings, reusing the production read-cache ownership across
+requests in one actor. Direct authority construction installs a default cache
+but does not share it across separately constructed authorities. Apply the identical fixture change to
+both revisions for a matched comparison; this workload is not a schema-create
+or maintained steady-state qualification.
+
+Use a separate Cargo target for each matched source revision. An actor's build
+identity does not independently identify reused dependency artifacts; compiling
+only the example can leave a library from another worktree in a shared target.
+
 The staging build manifest now includes the shared adapter and core storage
 sources as well as the qualification actors. Builds default to a dedicated
 target under the evidence directory and honor an explicit `CARGO_TARGET_DIR`.

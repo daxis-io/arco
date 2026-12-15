@@ -2026,26 +2026,36 @@ impl ControlMvpStateStore {
         };
         // GC fences the HEAD before deleting. Prove that the new cut no longer
         // selects this key before letting the caller retry against that authority.
-        if let Ok(Some((pointer, version, _))) = self.load_pinned_pointer().await
-            && version != pinned_version
-            && pointer.reclamation_generation > base.reclamation_generation()
-            && let Ok(manifest) = self.load_manifest_for_pointer(&pointer).await
-            && !manifest
-                .tx_refs
-                .iter()
-                .any(|tx| self.paths.segment_index(&tx.tx_id) == *name)
-            && !manifest
+        let (pointer, version, _) = match self.load_pinned_pointer().await {
+            Ok(Some(pinned)) => pinned,
+            Ok(None) => return missing,
+            Err(error) => return error,
+        };
+        if version == pinned_version
+            || pointer.reclamation_generation <= base.reclamation_generation()
+        {
+            return missing;
+        }
+        let manifest = match self.load_manifest_for_pointer(&pointer).await {
+            Ok(manifest) => manifest,
+            Err(error) => return error,
+        };
+        if manifest
+            .tx_refs
+            .iter()
+            .any(|tx| self.paths.segment_index(&tx.tx_id) == *name)
+            || manifest
                 .owning_states()
                 .any(|state| self.paths.segment_index(&state.state_id) == *name)
         {
-            if pointer.writer_epoch > self.writer_epoch {
-                return stale_writer_epoch(self.writer_epoch, pointer.writer_epoch);
-            }
-            return CatalogError::CasFailed {
-                message: "control MVP HEAD advanced and retired the replay directory".into(),
-            };
+            return missing;
         }
-        missing
+        if pointer.writer_epoch > self.writer_epoch {
+            return stale_writer_epoch(self.writer_epoch, pointer.writer_epoch);
+        }
+        CatalogError::CasFailed {
+            message: "control MVP HEAD advanced and retired the replay directory".into(),
+        }
     }
 
     async fn load_complete_segment(&self, reference: &ControlMvpSegmentRef) -> Result<Bytes> {

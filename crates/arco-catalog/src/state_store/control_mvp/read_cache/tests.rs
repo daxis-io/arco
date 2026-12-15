@@ -377,6 +377,7 @@ struct VersionBackend {
     #[cfg(feature = "test-utils")]
     directory_read_phases: Mutex<Vec<&'static str>>,
     index_head_fault: Mutex<Option<(String, CommitDirectoryFault)>>,
+    retirement_read_fault: Mutex<Option<String>>,
     commit_fault: Mutex<Option<(String, CommitDirectoryFault)>>,
     lose_head_ack: AtomicBool,
 }
@@ -405,6 +406,13 @@ impl VersionBackend {
     }
     fn take_native_trace(&self) -> Vec<(&'static str, String)> {
         std::mem::take(&mut *self.native_trace.lock().unwrap())
+    }
+    fn take_retirement_read_fault(&self, path: &str) -> bool {
+        self.retirement_read_fault
+            .lock()
+            .unwrap()
+            .take_if(|target| target == path)
+            .is_some()
     }
     async fn measured_backend<T>(&self, operation: impl Future<Output = T>) -> T {
         let mut operation = std::pin::pin!(operation);
@@ -443,6 +451,11 @@ impl StorageBackend for VersionBackend {
             });
         }
         self.record_native("bounded", path);
+        if self.take_retirement_read_fault(path) {
+            return Err(arco_core::Error::storage(
+                "injected retirement HEAD read failure",
+            ));
+        }
         // The writers below take the same lock, making this a single snapshot.
         let _snapshot = self.native_snapshot.lock().await;
         let bytes = self.inner.get(path).await?;
@@ -477,6 +490,9 @@ impl StorageBackend for VersionBackend {
     }
     async fn get_range(&self, path: &str, range: std::ops::Range<u64>) -> arco_core::Result<Bytes> {
         self.record_native("range", path);
+        if self.take_retirement_read_fault(path) {
+            return Err(arco_core::Error::NotFound(path.into()));
+        }
         if path.ends_with("/head/current.json") && self.pointer_mode.load(Ordering::Relaxed) == 4 {
             return Err(arco_core::Error::NotFound(path.into()));
         }
@@ -870,40 +886,49 @@ async fn commit_directory_falls_back_only_for_explicitly_unsupported_binding() {
 
 #[tokio::test]
 async fn commit_directory_missing_after_gc_fence_retries_only_when_unselected() {
-    for (retired, transport_failure) in [(false, false), (true, false), (true, true)] {
+    enum Case {
+        Selected,
+        Retired,
+        Unfenced,
+        DirectoryHeadFault,
+        ProofHeadFault,
+        ProofManifestFault,
+    }
+    for case in [
+        Case::Selected,
+        Case::Retired,
+        Case::Unfenced,
+        Case::DirectoryHeadFault,
+        Case::ProofHeadFault,
+        Case::ProofManifestFault,
+    ] {
+        let retired = !matches!(case, Case::Selected);
         let (backend, store) = version_store();
         let store = store.with_checkpoint_interval(std::num::NonZeroU64::new(2).unwrap());
         backend.native_binding.store(true, Ordering::Relaxed);
         let (seed_id, _) = seed(&store).await;
         let directory = store.paths.segment_index(&seed_id);
         let stale = commit_directory_candidate(&store).await;
-        commit_directory_candidate(&store)
-            .await
-            .commit()
-            .await
-            .unwrap();
-        if retired {
-            commit_directory_candidate(&store)
-                .await
-                .commit()
-                .await
-                .unwrap();
+        for _ in 0..=usize::from(retired) {
+            let winner = commit_directory_candidate(&store).await;
+            winner.commit().await.unwrap();
         }
         let (pointer, version, _) = store.load_pinned_pointer().await.unwrap().unwrap();
         let manifest = store.load_manifest_for_pointer(&pointer).await.unwrap();
-        assert_eq!(
-            manifest.tx_refs.iter().all(|tx| tx.tx_id != seed_id),
-            retired
-        );
-        super::super::ControlMvpMaintenanceWorker::new(
-            store.retention.clone(),
-            store.scope.clone(),
-        )
-        .unwrap()
-        .fence_reclamation(&version)
-        .await
-        .unwrap();
-        if transport_failure {
+        let selected = manifest.tx_refs.iter().any(|tx| tx.tx_id == seed_id);
+        assert_eq!(selected, !retired);
+        let manifest_path = store.paths.manifest_object(&pointer.manifest_id);
+        if !matches!(case, Case::Unfenced) {
+            super::super::ControlMvpMaintenanceWorker::new(
+                store.retention.clone(),
+                store.scope.clone(),
+            )
+            .unwrap()
+            .fence_reclamation(&version)
+            .await
+            .unwrap();
+        }
+        if matches!(case, Case::DirectoryHeadFault) {
             let path = store.storage.head(&directory).await.unwrap().unwrap().path;
             *backend.index_head_fault.lock().unwrap() =
                 Some((path, CommitDirectoryFault::FailedHead));
@@ -911,27 +936,50 @@ async fn commit_directory_missing_after_gc_fence_retries_only_when_unselected() 
             // Keep the old manifest and transaction available and model just the index deletion.
             store.retention.delete(&directory).await.unwrap();
         }
+        let proof_path = match case {
+            Case::ProofHeadFault => Some(store.paths.current_pointer()),
+            Case::ProofManifestFault => Some(manifest_path.clone()),
+            _ => None,
+        };
+        if let Some(path) = proof_path {
+            *backend.retirement_read_fault.lock().unwrap() =
+                Some(store.storage.head(&path).await.unwrap().unwrap().path);
+        }
         backend.take_native_trace();
         let error = stale.commit().await.unwrap_err();
         let trace = backend.take_native_trace();
         assert_eq!(directory_ops(&trace, &directory), ["head"]);
         assert!(!trace.iter().any(|(op, _)| *op == "put"));
-        if transport_failure {
-            assert!(matches!(error, CatalogError::Storage { .. }));
-            assert!(
-                !trace
-                    .iter()
-                    .any(|(_, path)| path.ends_with("/head/current.json"))
-            );
-        } else if retired {
-            assert!(matches!(error, CatalogError::CasFailed { .. }));
-            commit_directory_candidate(&store)
-                .await
-                .commit()
-                .await
-                .unwrap();
-        } else {
-            assert!(matches!(error, CatalogError::InvariantViolation { .. }));
+        assert!(backend.retirement_read_fault.lock().unwrap().is_none());
+        match case {
+            Case::Selected | Case::Unfenced => {
+                assert!(matches!(error, CatalogError::InvariantViolation { .. }));
+                if matches!(case, Case::Unfenced) {
+                    assert!(directory_ops(&trace, &manifest_path).is_empty());
+                }
+            }
+            Case::DirectoryHeadFault => {
+                assert!(matches!(error, CatalogError::Storage { .. }));
+                assert!(directory_ops(&trace, &store.paths.current_pointer()).is_empty());
+            }
+            Case::ProofHeadFault => {
+                assert!(matches!(error, CatalogError::Storage { message }
+                    if message == "injected retirement HEAD read failure"));
+                assert_eq!(
+                    directory_ops(&trace, &store.paths.current_pointer()),
+                    ["bounded"]
+                );
+            }
+            Case::ProofManifestFault => {
+                assert!(matches!(error, CatalogError::NotFound { entity, name }
+                    if entity == "object" && name.ends_with(&manifest_path)));
+                assert_eq!(directory_ops(&trace, &manifest_path), ["range"]);
+            }
+            Case::Retired => {
+                assert!(matches!(error, CatalogError::CasFailed { .. }));
+                let retry = commit_directory_candidate(&store).await;
+                retry.commit().await.unwrap();
+            }
         }
     }
 }

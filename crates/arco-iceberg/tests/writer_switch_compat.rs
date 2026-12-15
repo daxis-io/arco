@@ -432,11 +432,16 @@ async fn arco_refuses_raw_head_and_accepts_head_with_empty_properties_restored()
     assert_eq!(table.metadata_locations(), locations);
     assert_eq!(table.metadata(&location).await, bytes);
 
-    // Use the same request and location in independent storage with one JSON field restored.
+    // Insert the field before the closing brace to preserve the rest of the emitted bytes.
+    let mut restored_bytes = bytes.strip_suffix(b"}").expect("metadata object").to_vec();
+    restored_bytes.extend_from_slice(br#","properties":{}}"#);
+    let restored_bytes = Bytes::from(restored_bytes);
     let mut restored = candidate.clone();
     restored["properties"] = before["properties"].clone();
-    let restored_bytes =
-        Bytes::from(serde_json::to_vec(&restored).expect("serialize control head"));
+    assert_eq!(
+        serde_json::from_slice::<Value>(&restored_bytes).expect("control metadata JSON"),
+        restored
+    );
     let control = PublishedTable::new("events", &location, restored_bytes.clone()).await;
     control
         .put_metadata(EMPTY_LOCATION, Bytes::from_static(EMPTY))

@@ -8,6 +8,7 @@ import os
 import subprocess
 import sys
 import unittest
+from datetime import datetime
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import Mock, patch
@@ -181,6 +182,7 @@ class FlowRecoveryLoopbackGuardsTests(unittest.TestCase):
             "tenant_id": proof.TENANT,
             "workspace_id": proof.PUSH_WS,
             "pointer": base64.b64encode(b"pointer"),
+            "projection_sha256": "sha256:" + "f" * 64,
             "objects": {path: base64.b64encode(raw) for path, raw in manifests.items()},
         }
         proof.bind_exported_cut(cut, b"pointer", manifests)
@@ -188,6 +190,57 @@ class FlowRecoveryLoopbackGuardsTests(unittest.TestCase):
             proof.bind_exported_cut(cut, b"other pointer", manifests)
         with self.assertRaises(AssertionError):
             proof.bind_exported_cut(cut, b"pointer", {**manifests, first: b"other predecessor"})
+
+        with self.assertRaises(AssertionError):
+            extra = {**cut["objects"], proof.MANIFESTS_PREFIX + "extra.json": base64.b64encode(b"extra")}
+            proof.bind_exported_cut({**cut, "objects": extra}, b"pointer", manifests)
+        with self.assertRaises(AssertionError):
+            proof.bind_exported_cut({**cut, "projection_sha256": "sha256:invalid"}, b"pointer", manifests)
+
+    def test_lock_pair_rejects_changes_to_other_bucket_keys_or_lock_history(self) -> None:
+        lock = {"Key": proof.LOCK_KEY, "VersionId": "prior", "IsLatest": True}
+        acquire = {**lock, "VersionId": "acquire", "IsLatest": False}
+        release = {**lock, "VersionId": "release"}
+        ledger = {"Key": "ledger/orchestration/event", "VersionId": "ledger", "IsLatest": True}
+        intent = {"Key": "intents/run", "VersionId": "intent", "IsLatest": True}
+        prior_history = {**lock, "VersionId": "old", "IsLatest": False}
+        before = {"versions": [intent, ledger, prior_history, lock], "deleteMarkers": []}
+        after = {
+            **before,
+            "versions": [intent, ledger, acquire, prior_history, {**lock, "IsLatest": False}, release],
+        }
+        self.assertEqual(proof.assert_lock_inventory_transition(before, after), (lock, acquire, release))
+        for lost in (ledger, intent, prior_history, release):
+            with self.subTest(lost=lost), self.assertRaises(AssertionError):
+                mutated = {**after, "versions": [entry for entry in after["versions"] if entry != lost]}
+                proof.assert_lock_inventory_transition(before, mutated)
+        marker = {"Key": proof.LOCK_KEY, "VersionId": "marker", "IsLatest": False}
+        with self.assertRaises(AssertionError):
+            proof.assert_lock_inventory_transition(before, {**after, "deleteMarkers": [marker]})
+
+    def test_lock_release_requires_a_single_sequence_increment_and_same_holder(self) -> None:
+        start = datetime.fromisoformat("2026-12-15T12:00:00+00:00")
+        finish = datetime.fromisoformat("2026-12-15T12:00:02+00:00")
+        prior = {"holderId": "old", "sequenceNumber": 3, "expiresAt": "2026-12-15T11:59:59Z"}
+        acquired = {
+            "holderId": "new",
+            "sequenceNumber": 4,
+            "acquiredAt": "2026-12-15T12:00:01Z",
+            "expiresAt": "2026-12-15T12:00:31Z",
+        }
+        released = {**acquired, "expiresAt": "2026-12-15T12:00:00.100Z"}
+        proof.assert_lock_records(prior, acquired, released, start, finish)
+        for mutation in (
+            {"holderId": "other"},
+            {"sequenceNumber": 6},
+            {"expiresAt": "2026-12-15T12:00:31Z"},
+        ):
+            with self.subTest(mutation=mutation), self.assertRaises(AssertionError):
+                proof.assert_lock_records(prior, acquired, {**released, **mutation}, start, finish)
+        with self.assertRaises(AssertionError):
+            proof.assert_lock_records(
+                prior, {**acquired, "sequenceNumber": 5}, {**released, "sequenceNumber": 5}, start, finish
+            )
 
     def test_restore_preserves_every_prior_version_and_marker(self) -> None:
         def entry(key, version, *, latest=False):

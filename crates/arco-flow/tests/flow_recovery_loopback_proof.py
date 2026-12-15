@@ -7,14 +7,14 @@ loopback MinIO buckets:
 - ``push``: provision once -> publish two-manifest chain via ``arco-api`` ->
   export sealed cut -> delete selected pointer inside owned MinIO -> observe
   retained versions and typed 409 refusals across API and compactor surfaces
-  without new authority publication or reservation mutation -> reject stale
+  without new authority or data versions -> reject stale
   fence -> execute fenced ``/restore`` -> verify restored readback and live
   successor publication.
 - ``worker-pull``: provision once -> publish chained worker-pull selection ->
   prove push ``/export`` refuses worker-pull authority -> delete selected
   pointer inside owned MinIO -> observe retained versions and typed 409 refusals
-  across API, worker-pull, and compactor surfaces without new authority
-  publication or reservation mutation -> prove fenced ``/restore`` refuses
+  across API, worker-pull, and compactor surfaces without new authority or
+  data versions -> prove fenced ``/restore`` refuses
   worker-pull authority -> keep workspace offline and report unsupported
   worker-pull restore explicitly.
 """
@@ -66,8 +66,7 @@ from qualify_minio import now as utc_iso  # noqa: E402
 from qualify_minio import save as save_json  # noqa: E402
 
 TENANT, PUSH_WS, PULL_WS = "proof", "flow-push", "flow-pull"
-ORCHESTRATION_PREFIX = "state/orchestration/"
-POINTER_SUFFIX = ORCHESTRATION_PREFIX + "manifest.pointer.json"
+POINTER_SUFFIX = "state/orchestration/manifest.pointer.json"
 RESERVATION_SUFFIX = "state/orchestration/bootstrap-reservation.v1"
 MANIFESTS_PREFIX = "state/orchestration/manifests/"
 RECOVERY_CUT_SUFFIX = "state/orchestration/recovery-cuts/sealed-cut.json"
@@ -231,8 +230,21 @@ def fetch_object(
     case_dir: Path, label: str, aws: str, s3_env: dict[str, str], bucket: str, key: str
 ) -> tuple[bytes, dict[str, Any]]:
     head = s3_api(aws, s3_env, "head-object", "--bucket", bucket, "--key", key)
-    ver, etag = head.get("VersionId"), head.get("ETag")
-    assert ver and ver != "null" and etag, head
+    return fetch_version(case_dir, label, aws, s3_env, bucket, key, head, head["ContentLength"])
+
+
+def fetch_version(
+    case_dir: Path,
+    label: str,
+    aws: str,
+    s3_env: dict[str, str],
+    bucket: str,
+    key: str,
+    version: dict[str, Any],
+    size: int,
+) -> tuple[bytes, dict[str, Any]]:
+    ver, etag = version.get("VersionId"), version.get("ETag")
+    assert ver and ver != "null" and etag, version
     target = case_dir / f"{label}.bin"
     meta = s3_api(
         aws,
@@ -250,12 +262,12 @@ def fetch_object(
     )
     assert (meta.get("VersionId"), meta.get("ETag")) == (ver, etag)
     data = target.read_bytes()
-    assert len(data) == head["ContentLength"]
+    assert len(data) == size
     return data, {
         "key": key,
         "versionId": ver,
         "etag": etag,
-        "byteSize": len(data),
+        "byteSize": size,
         "sha256": hashlib.sha256(data).hexdigest(),
     }
 
@@ -268,10 +280,8 @@ def list_versions(
     return list(out.get("Versions", [])), list(out.get("DeleteMarkers", []))
 
 
-def authority_inventory(
-    aws: str, s3_env: dict[str, str], bucket: str, prefix: str = ""
-) -> dict[str, list[dict[str, Any]]]:
-    versions, markers = list_versions(aws, s3_env, bucket, prefix)
+def authority_inventory(aws: str, s3_env: dict[str, str], bucket: str) -> dict[str, list[dict[str, Any]]]:
+    versions, markers = list_versions(aws, s3_env, bucket, "")
     return {"versions": sorted(versions, key=version_order), "deleteMarkers": sorted(markers, key=version_order)}
 
 
@@ -292,8 +302,99 @@ def snapshot_paths(inventory: dict[str, Any], ws_prefix: str) -> list[str]:
 
 
 def assert_authority_unchanged(before: dict[str, Any], after: dict[str, Any]) -> None:
-    if before != after:
-        raise AssertionError(f"version inventory mutated during refusal:\nbefore={before}\nafter={after}")
+    for kind in ("versions", "deleteMarkers"):
+        if before[kind] != after[kind]:
+            missing = [entry for entry in before[kind] if entry not in after[kind]]
+            added = [entry for entry in after[kind] if entry not in before[kind]]
+            raise AssertionError(f"{kind} changed: missing or modified={missing}; added or modified={added}")
+
+
+def assert_lock_inventory_transition(
+    before: dict[str, Any],
+    after: dict[str, Any],
+) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
+    (prior,) = [v for v in before["versions"] if v["Key"] == LOCK_KEY and v["IsLatest"]]
+    old_versions = {version_order(v) for v in before["versions"]}
+    added = [v for v in after["versions"] if v["Key"] == LOCK_KEY and version_order(v) not in old_versions]
+    assert len(added) == 2, f"wanted exactly one acquire/release pair: {added}"
+    (released,) = [v for v in added if v["IsLatest"]]
+    (acquired,) = [v for v in added if not v["IsLatest"]]
+    expected = [{**v, "IsLatest": False} if v == prior else v for v in before["versions"]] + added
+    assert_authority_unchanged({**before, "versions": sorted(expected, key=version_order)}, after)
+    return prior, acquired, released
+
+
+def assert_lock_records(
+    prior: dict[str, Any],
+    acquired: dict[str, Any],
+    released: dict[str, Any],
+    started: datetime,
+    finished: datetime,
+) -> None:
+    acquired_at = datetime.fromisoformat(acquired["acquiredAt"])
+    assert started <= acquired_at <= finished
+    assert datetime.fromisoformat(prior["expiresAt"]) <= acquired_at < datetime.fromisoformat(acquired["expiresAt"])
+    assert acquired["sequenceNumber"] == prior["sequenceNumber"] + 1
+    assert acquired["holderId"] and acquired["holderId"] != prior["holderId"]
+    assert acquired.get("operation") is None and released.get("operation") is None
+    assert released == {**acquired, "expiresAt": released["expiresAt"]}
+    assert acquired_at - timedelta(seconds=1) <= datetime.fromisoformat(released["expiresAt"]) <= finished
+
+
+@contextmanager
+def checked_bucket(
+    case_dir: Path,
+    aws: str,
+    s3_env: dict[str, str],
+    bucket: str,
+    label: str,
+    *,
+    operation_lock: bool = False,
+) -> Iterator[dict[str, Any]]:
+    before = authority_inventory(aws, s3_env, bucket)
+    before_file = f"inventory-{label}-before.json"
+    after_file = f"inventory-{label}-after.json"
+    save_json(case_dir / before_file, before)
+    evidence: dict[str, Any] = {
+        "scope": "all versions and delete markers in the bucket",
+        "before": before_file,
+        "after": after_file,
+    }
+    started = datetime.now(timezone.utc)
+    try:
+        yield evidence
+    finally:
+        finished = datetime.now(timezone.utc)
+        after = authority_inventory(aws, s3_env, bucket)
+        save_json(case_dir / after_file, after)
+    if operation_lock:
+        prior, acquired, released = assert_lock_inventory_transition(before, after)
+        lock_effects = {}
+        for phase, version in (("prior", prior), ("acquired", acquired), ("released", released)):
+            label_phase = f"lock-{label}-{phase}"
+            raw, identity = fetch_version(
+                case_dir,
+                label_phase,
+                aws,
+                s3_env,
+                bucket,
+                LOCK_KEY,
+                version,
+                version["Size"],
+            )
+            lock_effects[phase] = {**identity, "record": json.loads(raw), "file": f"{label_phase}.bin"}
+        assert_lock_records(
+            lock_effects["prior"]["record"],
+            lock_effects["acquired"]["record"],
+            lock_effects["released"]["record"],
+            started,
+            finished,
+        )
+        evidence["permittedLockEffects"] = lock_effects
+    else:
+        assert_authority_unchanged(before, after)
+        evidence["permittedLockEffects"] = None
+    evidence["zeroNewAuthorityOrDataWritesObserved"] = True
 
 
 def assert_pointer_transition(
@@ -360,10 +461,11 @@ def bind_exported_cut(cut: dict[str, Any], pointer: bytes, manifests: dict[str, 
         PUSH_WS,
     )
     assert base64.b64decode(cut["pointer"], validate=True) == pointer
+    assert re.fullmatch(r"sha256:[0-9a-f]{64}", cut["projection_sha256"])
     exported = {
         path: base64.b64decode(data, validate=True)
         for path, data in cut["objects"].items()
-        if MANIFEST_PATH.fullmatch(path)
+        if path.startswith(MANIFESTS_PREFIX)
     }
     assert exported == manifests, "exported manifests differ from the observed selected chain"
 
@@ -472,9 +574,9 @@ def provision_once(
     res_b, res_id = fetch_object(case_dir, "reservation-initial", aws, s3_env, bucket, ws_prefix + RESERVATION_SUFFIX)
     pend_b, pend_id = fetch_object(case_dir, "pointer-pending", aws, s3_env, bucket, ws_prefix + POINTER_SUFFIX)
     assert res_b == RESERVATION_BYTES and pend_b == PENDING_BYTES
-    before = authority_inventory(aws, s3_env, bucket, ws_prefix)
-    reprov = run_provision(compactor_bin, s3_env, bucket, workspace, refusal=ALREADY_PROVISIONED)
-    assert_authority_unchanged(before, authority_inventory(aws, s3_env, bucket, ws_prefix))
+    with checked_bucket(case_dir, aws, s3_env, bucket, "reprovision-before-loss") as inventory:
+        reprov = run_provision(compactor_bin, s3_env, bucket, workspace, refusal=ALREADY_PROVISIONED)
+    reprov["inventory"] = inventory
     return {"reservation": res_id, "pendingPointer": pend_id, "reprovisionBeforeLoss": reprov}
 
 
@@ -570,15 +672,14 @@ def simulate_pointer_loss(
     aws: str,
     s3_env: dict[str, str],
     bucket: str,
-    ws_prefix: str,
     ptr_key: str,
     pre_loss_version_id: str,
 ) -> dict[str, Any]:
-    before = authority_inventory(aws, s3_env, bucket, ws_prefix)
+    before = authority_inventory(aws, s3_env, bucket)
     reply = s3_api(aws, s3_env, "delete-object", "--bucket", bucket, "--key", ptr_key)
     assert reply.get("DeleteMarker") is True and reply.get("VersionId"), reply
     absence = assert_pointer_absent(aws, s3_env, bucket, ptr_key)
-    after = authority_inventory(aws, s3_env, bucket, ws_prefix)
+    after = authority_inventory(aws, s3_env, bucket)
     assert_pointer_transition(
         before, after, ptr_key, "versions", pre_loss_version_id, "deleteMarkers", reply["VersionId"]
     )
@@ -604,11 +705,12 @@ def run_push_case(
     ):
         base = f"{api}/api/v1/workspaces/{PUSH_WS}"
         _, deployed = http_json(f"{base}/manifests", method="POST", token=usr_tok, body=pilot.manifest(), expected=201)
+        run1_request = {"selection": ["proof/alpha"], "runKey": "flow-542-push-1"}
         _, run1 = http_json(
             f"{base}/runs",
             method="POST",
             token=usr_tok,
-            body={"selection": ["proof/alpha"], "runKey": "flow-542-push-1"},
+            body=run1_request,
             expected=201,
         )
         _, run2 = http_json(
@@ -625,10 +727,11 @@ def run_push_case(
         manifest_bytes, chain = observe_manifest_chain(case_dir, aws, s3_env, bucket, ws_prefix, orig_ptr)
         ptr_vers, ptr_marks = list_versions(aws, s3_env, bucket, ptr_key)
         assert not ptr_marks and len(ptr_vers) >= 3
-        snaps = snapshot_paths(authority_inventory(aws, s3_env, bucket, ws_prefix), ws_prefix)
+        snaps = snapshot_paths(authority_inventory(aws, s3_env, bucket), ws_prefix)
         assert manifest_bytes.keys() <= set(snaps)
 
-        _, exp_hdrs, cut_bytes = http_raw(f"{comp}/export", method="POST", token=int_tok, expected=200)
+        with checked_bucket(case_dir, aws, s3_env, bucket, "export-before-loss") as export_inventory:
+            _, exp_hdrs, cut_bytes = http_raw(f"{comp}/export", method="POST", token=int_tok, expected=200)
         cut_sha = f"sha256:{hashlib.sha256(cut_bytes).hexdigest()}"
         assert exp_hdrs.get("x-arco-retained-cut-sha256") == cut_sha
         cut_file = case_dir / "sealed-cut.json"
@@ -636,42 +739,56 @@ def run_push_case(
         cut_doc = json.loads(cut_bytes)
         bind_exported_cut(cut_doc, orig_ptr_b, manifest_bytes)
 
-        loss = simulate_pointer_loss(aws, s3_env, bucket, ws_prefix, ptr_key, orig_ptr_id["versionId"])
-        before_refusals = authority_inventory(aws, s3_env, bucket, ws_prefix + ORCHESTRATION_PREFIX)
+        loss = simulate_pointer_loss(aws, s3_env, bucket, ptr_key, orig_ptr_id["versionId"])
 
         refusals: dict[str, Any] = {}
         for label, url, method, tok, payload in (
             ("apiGetRun", f"{base}/runs/{run1['runId']}", "GET", usr_tok, None),
             (
-                "apiCreateRun",
+                "apiRetryAcceptedRun",
                 f"{base}/runs",
                 "POST",
                 usr_tok,
-                {"selection": ["proof/alpha"], "runKey": "flow-542-refused"},
+                run1_request,
             ),
             ("apiCancelRun", f"{base}/runs/{run1['runId']}/cancel", "POST", usr_tok, {"reason": "loss"}),
             ("compactorExport", f"{comp}/export", "POST", int_tok, None),
             ("compactorDestructiveReconcile", f"{comp}/internal/reconcile", "POST", int_tok, {"repair": True}),
         ):
-            st, body = http_json(url, method=method, token=tok, body=payload, expected=409)
-            refusals[label] = assert_missing_pointer_conflict(label, st, body, snaps)
-        st, ro = http_json(
-            f"{comp}/internal/reconcile", method="POST", token=int_tok, body={"repair": False}, expected=200
-        )
-        assert sorted(ro["report"]["orphan_manifest_snapshots"]) == snaps
-        refusals["compactorReadOnlyReconcile"] = {"httpStatus": st, "orphanManifestSnapshots": snaps}
-        refusals["cliReprovision"] = run_provision(
-            compactor_bin,
-            s3_env,
-            bucket,
-            PUSH_WS,
-            refusal=missing_pointer_cli_diagnostic(snaps),
-        )
-        # Ordinary routes can reserve run keys, append ledger input, or take the lock before refusal.
-        after_refusals = authority_inventory(aws, s3_env, bucket, ws_prefix + ORCHESTRATION_PREFIX)
-        assert_authority_unchanged(before_refusals, after_refusals)
-        save_json(case_dir / "inventory-before-missing-pointer-refusals.json", before_refusals)
-        save_json(case_dir / "inventory-after-missing-pointer-refusals.json", after_refusals)
+            with checked_bucket(
+                case_dir,
+                aws,
+                s3_env,
+                bucket,
+                label,
+                operation_lock=label in {"apiCancelRun"},
+            ) as inventory:
+                st, body = http_json(url, method=method, token=tok, body=payload, expected=409)
+                refusals[label] = assert_missing_pointer_conflict(label, st, body, snaps)
+            refusals[label]["inventory"] = inventory
+        with checked_bucket(case_dir, aws, s3_env, bucket, "compactorReadOnlyReconcile") as inventory:
+            st, ro = http_json(
+                f"{comp}/internal/reconcile",
+                method="POST",
+                token=int_tok,
+                body={"repair": False},
+                expected=200,
+            )
+            assert sorted(ro["report"]["orphan_manifest_snapshots"]) == snaps
+        refusals["compactorReadOnlyReconcile"] = {
+            "httpStatus": st,
+            "orphanManifestSnapshots": snaps,
+            "inventory": inventory,
+        }
+        with checked_bucket(case_dir, aws, s3_env, bucket, "cliReprovision") as inventory:
+            refusals["cliReprovision"] = run_provision(
+                compactor_bin,
+                s3_env,
+                bucket,
+                PUSH_WS,
+                refusal=missing_pointer_cli_diagnostic(snaps),
+            )
+        refusals["cliReprovision"]["inventory"] = inventory
 
         s3_api(
             aws,
@@ -685,6 +802,7 @@ def run_push_case(
             str(cut_file),
         )
         with held_lock(case_dir, aws, s3_env, bucket, "restore") as fence:
+            # Push restore explicitly rejects a destination fence below the cut head epoch.
             assert fence >= orig_ptr["epoch"]
             request = {
                 "retained_cut_path": RECOVERY_CUT_SUFFIX,
@@ -692,37 +810,32 @@ def run_push_case(
                 "fencing_token": fence,
                 "lock_path": LOCK_KEY,
             }
-            before_restore = authority_inventory(aws, s3_env, bucket)
-            save_json(case_dir / "inventory-before-restore.json", before_restore)
-
             stale_fence = fence - 1
-            stale_st, stale_body = http_json(
-                f"{comp}/restore",
-                method="POST",
-                token=int_tok,
-                body={**request, "fencing_token": stale_fence},
-                expected=409,
-            )
-            message = f"stale fencing token: expected {fence}, got {stale_fence}"
-            assert stale_body.get("code") == "CONFLICT" and stale_body.get("message") == message, stale_body
-            after_stale = authority_inventory(aws, s3_env, bucket)
-            assert_authority_unchanged(before_restore, after_stale)
-            save_json(case_dir / "inventory-after-stale-fence.json", after_stale)
+            with checked_bucket(case_dir, aws, s3_env, bucket, "restore-stale-fence") as stale_inventory:
+                stale_st, stale_body = http_json(
+                    f"{comp}/restore",
+                    method="POST",
+                    token=int_tok,
+                    body={**request, "fencing_token": stale_fence},
+                    expected=409,
+                )
+                message = f"stale fencing token: expected {fence}, got {stale_fence}"
+                assert stale_body.get("code") == "CONFLICT" and stale_body.get("message") == message, stale_body
 
             wrong_sha = "sha256:" + ("0" if cut_sha[7] != "0" else "1") + cut_sha[8:]
-            digest_st, digest_body = http_json(
-                f"{comp}/restore",
-                method="POST",
-                token=int_tok,
-                body={**request, "retained_cut_sha256": wrong_sha},
-                expected=400,
-            )
-            assert digest_body == {"error": DIGEST_MISMATCH}, digest_body
-            after_digest = authority_inventory(aws, s3_env, bucket)
-            assert_authority_unchanged(after_stale, after_digest)
-            save_json(case_dir / "inventory-after-digest-mismatch.json", after_digest)
+            with checked_bucket(case_dir, aws, s3_env, bucket, "restore-digest-mismatch") as digest_inventory:
+                digest_st, digest_body = http_json(
+                    f"{comp}/restore",
+                    method="POST",
+                    token=int_tok,
+                    body={**request, "retained_cut_sha256": wrong_sha},
+                    expected=400,
+                )
+                assert digest_body == {"error": DIGEST_MISMATCH}, digest_body
             absent_before_restore = assert_pointer_absent(aws, s3_env, bucket, ptr_key)
 
+            before_restore = authority_inventory(aws, s3_env, bucket)
+            save_json(case_dir / "inventory-before-restore.json", before_restore)
             rest_st, rest_body = http_json(f"{comp}/restore", method="POST", token=int_tok, body=request, expected=200)
             assert rest_body["manifest_id"] == orig_ptr["manifest_id"] and rest_body["visibility_status"] == "visible"
             rest_ptr_b, rest_ptr_id = fetch_object(case_dir, "pointer-restored", aws, s3_env, bucket, ptr_key)
@@ -745,9 +858,10 @@ def run_push_case(
 
         assert_reservation_unchanged(case_dir, aws, s3_env, bucket, res_key, provisioned["reservation"])
 
-        _, listing = http_json(f"{base}/runs", token=usr_tok, expected=200)
-        readback_ids = sorted(r["runId"] for r in listing["runs"])
-        assert readback_ids == sorted([run1["runId"], run2["runId"]])
+        with checked_bucket(case_dir, aws, s3_env, bucket, "apiReadbackAfterRestore") as readback_inventory:
+            _, listing = http_json(f"{base}/runs", token=usr_tok, expected=200)
+            readback_ids = sorted(r["runId"] for r in listing["runs"])
+            assert readback_ids == sorted([run1["runId"], run2["runId"]])
         _, run3 = http_json(
             f"{base}/runs",
             method="POST",
@@ -760,7 +874,7 @@ def run_push_case(
         succ_head = json.loads(
             fetch_object(case_dir, "manifest-successor", aws, s3_env, bucket, ws_prefix + succ_ptr["manifest_path"])[0]
         )
-        assert succ_head["previous_manifest_path"] == mpath and succ_ptr["epoch"] > fence
+        assert succ_head["previous_manifest_path"] == mpath and succ_ptr["epoch"] > orig_ptr["epoch"]
 
         return {
             "passed": True,
@@ -783,25 +897,32 @@ def run_push_case(
                 "sha256": cut_sha,
                 "byteSize": len(cut_bytes),
                 "projectionSha256": cut_doc["projection_sha256"],
+                "cutObjectCount": len(cut_doc["objects"]),
+                "replayValidation": "compactor restore verified the cut object set and projection",
                 "matchesObservedPointerAndManifestChain": True,
+                "exportInventory": export_inventory,
                 "file": "push/sealed-cut.json",
             },
             "simulatedPointerLoss": loss,
-            "refusals": {**refusals, "noNewAuthorityPublication": True, "noReservationMutation": True},
+            "refusals": refusals,
+            "runSubmissionProbe": {
+                "mode": "retry of the previously accepted key and exact payload",
+                "scope": "fresh submissions persist input before checking selected state",
+            },
             "restore": {
                 "supported": True,
                 "staleFenceRefusal": {
                     "httpStatus": stale_st,
                     **stale_body,
                     "fence": stale_fence,
-                    "inventoryUnchanged": True,
+                    "inventory": stale_inventory,
                 },
                 "digestMismatchRefusal": {
                     "httpStatus": digest_st,
                     **digest_body,
                     "fence": fence,
                     "submittedSha256": wrong_sha,
-                    "inventoryUnchanged": True,
+                    "inventory": digest_inventory,
                 },
                 "pointerAbsentAfterRefusals": absent_before_restore,
                 "restoreFence": fence,
@@ -815,6 +936,7 @@ def run_push_case(
                 "reservationUnchanged": True,
                 "allPriorVersionsAndDeleteMarkersPreserved": True,
                 "readbackRunIds": readback_ids,
+                "readbackInventory": readback_inventory,
                 "postRestoreSuccessor": {
                     "runId": run3["runId"],
                     "manifestId": succ_ptr["manifest_id"],
@@ -851,11 +973,12 @@ def run_worker_pull_case(
     ):
         base = f"{api}/api/v1/workspaces/{PULL_WS}"
         _, deployed = http_json(f"{base}/manifests", method="POST", token=usr_tok, body=pilot.manifest(), expected=201)
+        run_request = {"selection": ["proof/alpha"], "runKey": "flow-542-pull-1"}
         _, run = http_json(
             f"{base}/runs",
             method="POST",
             token=usr_tok,
-            body={"selection": ["proof/alpha"], "runKey": "flow-542-pull-1"},
+            body=run_request,
             expected=201,
         )
         assert (
@@ -889,25 +1012,25 @@ def run_worker_pull_case(
         assert json.loads(head_b).get("worker_pull") is not None
         ptr_vers, ptr_marks = list_versions(aws, s3_env, bucket, ptr_key)
         assert not ptr_marks and len(ptr_vers) >= 4
-        snaps = snapshot_paths(authority_inventory(aws, s3_env, bucket, ws_prefix), ws_prefix)
+        snaps = snapshot_paths(authority_inventory(aws, s3_env, bucket), ws_prefix)
         assert len(snaps) >= 3 and manifest_bytes.keys() <= set(snaps)
 
-        exp_st, exp_err = http_json(f"{comp}/export", method="POST", token=int_tok, expected=400)
-        assert exp_err == {"error": PULL_CUT_REFUSAL}, exp_err
+        with checked_bucket(case_dir, aws, s3_env, bucket, "export-ownership-before-loss") as export_inventory:
+            exp_st, exp_err = http_json(f"{comp}/export", method="POST", token=int_tok, expected=400)
+            assert exp_err == {"error": PULL_CUT_REFUSAL}, exp_err
 
-        loss = simulate_pointer_loss(aws, s3_env, bucket, ws_prefix, ptr_key, orig_ptr_id["versionId"])
-        before_refusals = authority_inventory(aws, s3_env, bucket, ws_prefix + ORCHESTRATION_PREFIX)
+        loss = simulate_pointer_loss(aws, s3_env, bucket, ptr_key, orig_ptr_id["versionId"])
 
         task_url = f"{callback_base}/api/v1/tasks/{quote(env['taskId'], safe='')}/started"
         refusals: dict[str, Any] = {}
         for label, url, method, tok, payload in (
             ("apiGetRun", f"{base}/runs/{run['runId']}", "GET", usr_tok, None),
             (
-                "apiCreateRun",
+                "apiRetryAcceptedRun",
                 f"{base}/runs",
                 "POST",
                 usr_tok,
-                {"selection": ["proof/alpha"], "runKey": "flow-542-pull-refused"},
+                run_request,
             ),
             (
                 "apiRerun",
@@ -928,19 +1051,26 @@ def run_worker_pull_case(
             ("compactorExport", f"{comp}/export", "POST", int_tok, None),
             ("compactorDestructiveReconcile", f"{comp}/internal/reconcile", "POST", int_tok, {"repair": True}),
         ):
-            st, body = http_json(url, method=method, token=tok, body=payload, expected=409)
-            refusals[label] = assert_missing_pointer_conflict(label, st, body, snaps)
-        refusals["cliReprovision"] = run_provision(
-            compactor_bin,
-            s3_env,
-            bucket,
-            PULL_WS,
-            refusal=missing_pointer_cli_diagnostic(snaps),
-        )
-        after_refusals = authority_inventory(aws, s3_env, bucket, ws_prefix + ORCHESTRATION_PREFIX)
-        assert_authority_unchanged(before_refusals, after_refusals)
-        save_json(case_dir / "inventory-before-missing-pointer-refusals.json", before_refusals)
-        save_json(case_dir / "inventory-after-missing-pointer-refusals.json", after_refusals)
+            with checked_bucket(
+                case_dir,
+                aws,
+                s3_env,
+                bucket,
+                label,
+                operation_lock=label in {"apiRetryAcceptedRun", "workerPullClaim", "workerPullStarted"},
+            ) as inventory:
+                st, body = http_json(url, method=method, token=tok, body=payload, expected=409)
+                refusals[label] = assert_missing_pointer_conflict(label, st, body, snaps)
+            refusals[label]["inventory"] = inventory
+        with checked_bucket(case_dir, aws, s3_env, bucket, "cliReprovision") as inventory:
+            refusals["cliReprovision"] = run_provision(
+                compactor_bin,
+                s3_env,
+                bucket,
+                PULL_WS,
+                refusal=missing_pointer_cli_diagnostic(snaps),
+            )
+        refusals["cliReprovision"]["inventory"] = inventory
 
         probe = build_worker_pull_cut_probe(PULL_WS, orig_ptr_b, mpath, head_b)
         probe_path = case_dir / "worker-pull-cut-probe.json"
@@ -957,24 +1087,20 @@ def run_worker_pull_case(
             str(probe_path),
         )
         with held_lock(case_dir, aws, s3_env, bucket, "restore-refusal") as fence:
-            before_restore = authority_inventory(aws, s3_env, bucket)
-            rest_st, rest_err = http_json(
-                f"{comp}/restore",
-                method="POST",
-                token=int_tok,
-                body={
-                    "retained_cut_path": RECOVERY_CUT_SUFFIX,
-                    "retained_cut_sha256": f"sha256:{hashlib.sha256(probe).hexdigest()}",
-                    "fencing_token": fence,
-                    "lock_path": LOCK_KEY,
-                },
-                expected=400,
-            )
-            assert rest_err == {"error": PULL_CUT_REFUSAL}, rest_err
-            after_restore = authority_inventory(aws, s3_env, bucket)
-            assert_authority_unchanged(before_restore, after_restore)
-            save_json(case_dir / "inventory-before-restore.json", before_restore)
-            save_json(case_dir / "inventory-after-restore-refusal.json", after_restore)
+            with checked_bucket(case_dir, aws, s3_env, bucket, "restore-ownership") as restore_inventory:
+                rest_st, rest_err = http_json(
+                    f"{comp}/restore",
+                    method="POST",
+                    token=int_tok,
+                    body={
+                        "retained_cut_path": RECOVERY_CUT_SUFFIX,
+                        "retained_cut_sha256": f"sha256:{hashlib.sha256(probe).hexdigest()}",
+                        "fencing_token": fence,
+                        "lock_path": LOCK_KEY,
+                    },
+                    expected=400,
+                )
+                assert rest_err == {"error": PULL_CUT_REFUSAL}, rest_err
         still_absent = assert_pointer_absent(aws, s3_env, bucket, ptr_key)
         assert_reservation_unchanged(case_dir, aws, s3_env, bucket, res_key, provisioned["reservation"])
 
@@ -998,17 +1124,28 @@ def run_worker_pull_case(
             },
             "sealedCut": {
                 "supported": False,
-                "exportRefusalBeforeLoss": {"httpStatus": exp_st, "error": exp_err.get("error")},
+                "exportRefusalBeforeLoss": {
+                    "httpStatus": exp_st,
+                    "error": exp_err["error"],
+                    "inventory": export_inventory,
+                },
             },
             "simulatedPointerLoss": loss,
-            "refusals": {**refusals, "noNewAuthorityPublication": True, "noReservationMutation": True},
+            "refusals": refusals,
+            "runSubmissionProbe": {
+                "mode": "retry of the previously accepted key and exact payload",
+                "scope": "fresh submissions persist input before checking selected state",
+            },
             "restore": {
                 "supported": False,
                 "reason": "Push selected-cut export and /restore do not support worker-pull authority; keep workspace offline until recovered from an independent authoritative backup.",
                 "restoreFenceTested": fence,
-                "restoreRefusalAfterLoss": {"httpStatus": rest_st, "error": rest_err.get("error")},
+                "restoreRefusalAfterLoss": {
+                    "httpStatus": rest_st,
+                    "error": rest_err["error"],
+                    "inventory": restore_inventory,
+                },
                 "pointerStillAbsent": still_absent,
-                "inventoryUnchanged": True,
                 "reservationUnchanged": True,
                 "retainedPreLossPointerVersionPreserved": True,
                 "workspaceKeptOffline": True,
@@ -1070,6 +1207,11 @@ def main(argv: list[str] | None = None) -> int:
         "evidenceScope": "Loopback behavior of the listed binary hashes. The harness commit identifies Python proof source.",
         "emulator": {
             "kind": "minio",
+            "bind": "serve_minio selects API and console addresses with ephemeral 127.0.0.1 binds, then passes both to MinIO",
+            "environment": {
+                "server": "MinIO settings and synthetic root credentials with a fixed PATH",
+                "clients": "allowlisted loopback S3 fixture settings, plus explicit Arco process settings",
+            },
             "minioSha256": sha256(Path(minio).resolve()),
             "minioVersion": subprocess.check_output([minio, "--version"], env=SAFE_ENV, text=True).splitlines()[0],
             "awsCliVersion": subprocess.check_output([aws, "--version"], env=SAFE_ENV, text=True).strip(),

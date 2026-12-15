@@ -73,6 +73,52 @@ async fn pointer_takeover_recovers_high_floor_after_lock_deletion() {
     assert_delayed_put_loses(true).await;
 }
 
+#[tokio::test]
+async fn pointer_takeover_floor_seed_cannot_replace_a_concurrent_live_lease() {
+    let (backend, host, _) = fixture();
+    let path = orchestration_compaction_lock_path();
+    let high = LockInfo::new("prior-holder", Duration::ZERO, 41_000);
+    backend
+        .put(
+            path,
+            serde_json::to_vec(&high).unwrap().into(),
+            WritePrecondition::DoesNotExist,
+        )
+        .await
+        .unwrap();
+    let stable = plan("stable", 1);
+    let revision = host.accept_plan(&stable).await.unwrap();
+    let (previous, version) = current(&host.storage).await;
+    backend.delete(path).await.unwrap();
+
+    let lock = lock(&host.storage);
+    backend.arm(Fault::PauseLockFloor);
+    let (late, concurrent) = tokio::join!(host.accept_plan(&stable), async {
+        tokio::time::timeout(OPERATION_TIMEOUT, backend.arrived.notified())
+            .await
+            .unwrap();
+        let concurrent = lock.acquire(DEFAULT_LOCK_TTL, 1).await.unwrap();
+        backend.resume.notify_one();
+        concurrent
+    });
+    assert_precondition(late, "orchestration lock changed during floor recovery");
+    assert!(
+        lock.is_current_acquisition(1, concurrent.acquisition_id().unwrap())
+            .await
+            .unwrap()
+    );
+    assert_eq!(current(&host.storage).await.1, version);
+    concurrent.release().await.unwrap();
+
+    backend.take_lock_acquisitions();
+    assert_eq!(host.accept_plan(&stable).await.unwrap(), revision);
+    assert_eq!(backend.take_lock_acquisitions(), 1);
+    let (recovered, changed_version) = current(&host.storage).await;
+    assert_eq!(recovered.logical_bytes, previous.logical_bytes);
+    assert_eq!(recovered.claim().unwrap().0.get(), 41_002);
+    assert_ne!(changed_version, version);
+}
+
 async fn assert_delayed_put_loses(delete_lock: bool) {
     let (backend, first, second) = fixture();
     if delete_lock {

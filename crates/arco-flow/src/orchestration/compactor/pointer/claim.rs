@@ -19,11 +19,13 @@ use crate::paths::{orchestration_compaction_lock_path, orchestration_manifest_po
 
 const LOCK_RECORD_LIMIT: usize = 64 * 1024;
 
-pub(in crate::orchestration) async fn prepare_lock_floor(storage: &ScopedStorage) -> Result<()> {
+pub(in crate::orchestration) async fn prepare_lock_floor(
+    storage: &ScopedStorage,
+) -> Result<Option<u64>> {
     let (pointer, _) = read(storage).await?;
     let floor = lease_floor(&pointer);
     if floor == 0 {
-        return Ok(());
+        return Ok(None);
     }
     if floor == u64::MAX {
         return Err(refused("orchestration lock fencing sequence exhausted"));
@@ -41,7 +43,7 @@ pub(in crate::orchestration) async fn prepare_lock_floor(storage: &ScopedStorage
             let info: LockInfo = serde_json::from_slice(&bytes)
                 .map_err(|error| Error::serialization(error.to_string()))?;
             if info.sequence_number >= floor {
-                return Ok(());
+                return Ok(None);
             }
             if !info.is_expired() {
                 return Err(refused(
@@ -55,13 +57,13 @@ pub(in crate::orchestration) async fn prepare_lock_floor(storage: &ScopedStorage
         }
         Err(error) => return Err(error.into()),
     };
-    // Core acquires the next sequence and assigns the identity. This record grants no lease.
+    // Core accepts the legacy record shape. An expired seed carries no acquisition identity.
     let mut seed = LockInfo::new("flow-pointer-claim-floor", Duration::ZERO, floor);
     seed.expires_at = DateTime::UNIX_EPOCH;
     let bytes =
         serde_json::to_vec(&seed).map_err(|error| Error::serialization(error.to_string()))?;
     match backend.put(path, Bytes::from(bytes), condition).await? {
-        WriteResult::Success { .. } => Ok(()),
+        WriteResult::Success { .. } => Ok(Some(floor)),
         WriteResult::PreconditionFailed { .. } => {
             Err(refused("orchestration lock changed during floor recovery"))
         }

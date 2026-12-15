@@ -1171,13 +1171,25 @@ impl WorkerPull {
         );
         let work_deadline = deadline - LOCK_RELEASE_RESERVE;
         let lock = if self.pointer_claim_enabled {
-            Self::before(work_deadline, prepare_lock_floor(&self.storage)).await??;
             lock.with_acquisition_identity()
         } else {
             lock
         };
         for _ in 0..3 {
-            let guard = Self::before(work_deadline, lock.acquire(DEFAULT_LOCK_TTL, 8)).await??;
+            let guard = Self::before(work_deadline, async {
+                if self.pointer_claim_enabled
+                    && let Some(floor) = prepare_lock_floor(&self.storage).await?
+                {
+                    return lock
+                        .try_acquire_after(DEFAULT_LOCK_TTL, floor)
+                        .await?
+                        .ok_or(PullError::Retryable(
+                            "orchestration lock changed after floor recovery",
+                        ));
+                }
+                Ok(lock.acquire(DEFAULT_LOCK_TTL, 8).await?)
+            })
+            .await??;
             let result = Self::before(
                 work_deadline,
                 Box::pin(async {

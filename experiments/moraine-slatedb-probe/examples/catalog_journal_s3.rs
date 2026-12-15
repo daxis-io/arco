@@ -93,6 +93,12 @@ fn target(mode: &str) -> Result<(String, Option<String>)> {
     {
         return Err("runner-provided staging credentials and region required".into());
     }
+    let region = std::env::var("AWS_DEFAULT_REGION")?;
+    if let Ok(endpoint) = std::env::var("AWS_ENDPOINT")
+        && endpoint != format!("https://s3.{region}.amazonaws.com")
+    {
+        return Err("staging endpoint must be the canonical regional AWS S3 endpoint".into());
+    }
     for (name, _) in std::env::vars_os() {
         let name = name.to_string_lossy().to_ascii_uppercase();
         let allowed = matches!(
@@ -104,6 +110,7 @@ fn target(mode: &str) -> Result<(String, Option<String>)> {
                 | "AWS_SECRET_ACCESS_KEY"
                 | "AWS_SESSION_TOKEN"
                 | "AWS_EC2_METADATA_DISABLED"
+                | "AWS_ENDPOINT"
                 | "AWS_SERVER_SIDE_ENCRYPTION"
                 | "AWS_SSE_KMS_KEY_ID"
                 | "AWS_SSE_BUCKET_KEY_ENABLED"

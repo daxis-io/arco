@@ -61,10 +61,11 @@ def make_target(base_path, evidence, prefix):
 
 
 class Run:
-    def __init__(self, target, actor, evidence):
+    def __init__(self, target, actor, evidence, endpoint=None):
         self.target = target
         self.actor = actor
         self.evidence = evidence
+        self.endpoint = endpoint
         self.trials = []
 
     def call(self, label, command, *args):
@@ -74,6 +75,8 @@ class Run:
             "MORAINE_BUCKET": self.target.bucket,
             "MORAINE_PREFIX": self.target.prefix,
         }
+        if self.endpoint:
+            env["AWS_ENDPOINT"] = self.endpoint
         proc = subprocess.run(
             [self.actor, "staging", WORKSPACE, command, *args],
             cwd=self.evidence,
@@ -183,6 +186,10 @@ def main():
     parser.add_argument("--base-target", type=Path, required=True)
     parser.add_argument("--prefix", required=True)
     parser.add_argument("--evidence", type=Path, required=True)
+    parser.add_argument(
+        "--endpoint",
+        help="optional canonical regional AWS endpoint for path-style diagnosis",
+    )
     args = parser.parse_args()
 
     require(__debug__, "assertions required")
@@ -196,7 +203,7 @@ def main():
         target_input = make_target(args.base_target.resolve(strict=True), evidence, args.prefix)
         target = Staging(target_input, evidence)
         target.admit()
-        run = Run(target, str(actor), evidence)
+        run = Run(target, str(actor), evidence, args.endpoint)
         summary = exercise(run)
         summary.update(
             {
@@ -206,6 +213,7 @@ def main():
                 ).strip(),
                 "target_prefix": target.prefix,
                 "bucket": target.bucket,
+                "endpoint": args.endpoint,
             }
         )
         save(evidence / "summary.json", summary)

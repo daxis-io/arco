@@ -333,15 +333,19 @@ usual retry guidance. An activation that never applied leaves the stock
 revision available for a later activation. An applied activation with a lost
 acknowledgement leaves an empty experimental envelope and no retry witness.
 
-After a lost witness acknowledgement, a fresh exact pin can use the witness
-if it landed. After a lost spend acknowledgement, a fresh request can try
-the spend if the ready witness is still selected. An applied spend can
-permanently exhaust the retry when its acknowledgement is lost, the claimant
-crashes, or the retry create is definitely rejected. If a create may still
-land, requests send zero further PUTs and can replay its receipt once it
-commits. A crash before the witness lands can leave the original definite
-rejection permanently unresolved. The process-local `serve` mode retains
-its existing response and retry behavior.
+A definite rejection can remain unresolved if another revision wins before
+the adapter readback or the publisher's re-pin, if the witness CAS loses, or
+if the process exits before the witness lands. If the witness landed and its
+acknowledgement was lost, a fresh request can use it after pinning the exact
+witness version.
+
+After a lost spend acknowledgement, a fresh request can try the spend if the
+ready witness is still selected. An applied spend can permanently exhaust the
+retry if its acknowledgement is lost, the claimant exits before the create
+PUT, or the retry create is definitely rejected. Without a matching receipt
+or a usable witness, later requests return 503 with zero PUTs. If a pending
+create later commits, a matching request can replay its receipt. The
+process-local `serve` mode retains its existing response and retry behavior.
 
 The local fixture preserves objects across API process restarts. The
 experiment leaves unchanged-HEAD 409 on real S3, storage-process restart,

@@ -194,8 +194,10 @@ fenced deletion are available. `current_head_only` remains for request/config co
 
 - Target the intended production tenant or workspace only after PI-3 code is deployed everywhere in
   scope.
-- Flow reconciliation always requires internal OIDC. Set `ARCO_FLOW_COMPACTOR_ORIGIN` to the
-  private Flow compactor origin, including the scheme. Set `ARCO_INTERNAL_ID_TOKEN` to an ID token
+- Set `ARCO_COMPACTOR_HOST` to the catalog compactor host and optional port. Set
+  `ARCO_FLOW_COMPACTOR_ORIGIN` to the private Flow compactor origin with its scheme and without a
+  trailing slash.
+- Flow reconciliation always requires internal OIDC. Set `ARCO_INTERNAL_ID_TOKEN` to an ID token
   for that compactor's configured issuer and audience from an allowlisted principal.
 - If the catalog compactor uses internal OIDC, fetch a token for its audience and send it as a
   bearer token with the catalog requests below.
@@ -203,7 +205,7 @@ fenced deletion are available. `current_head_only` remains for request/config co
 
 ```bash
 curl -fsS http://$ARCO_COMPACTOR_HOST/ready
-curl -fsS http://$ARCO_FLOW_COMPACTOR_HOST/health
+curl -fsS "${ARCO_FLOW_COMPACTOR_ORIGIN:?set the private Flow compactor origin}/health"
 ```
 
 ## Metrics To Watch
@@ -409,11 +411,11 @@ export ARCO_FLOW_COMPACTOR_REPAIR_AUTOMATION_INTERVAL_SECS=300
 
 2. Restart or redeploy both compactor services.
 
-3. Confirm health:
+3. Confirm health using the endpoints from [Preconditions](#preconditions).
 
 ```bash
 curl -fsS http://$ARCO_COMPACTOR_HOST/ready
-curl -fsS http://$ARCO_FLOW_COMPACTOR_HOST/health
+curl -fsS "${ARCO_FLOW_COMPACTOR_ORIGIN:?set the private Flow compactor origin}/health"
 ```
 
 4. Deploy the core writer surfaces against those compactors:

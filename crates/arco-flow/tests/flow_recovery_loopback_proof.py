@@ -2,8 +2,8 @@
 
 Reuses ``qualify_minio.py`` and ``worker_pull_pilot_proof.py`` against real
 ``arco-api`` and ``arco_flow_compactor`` binaries on isolated versioned
-loopback MinIO buckets. Run-submission refusal probes replay a previously
-accepted key and its original payload. Bucket comparisons require unchanged
+loopback MinIO buckets. Run-submission refusal probes cover accepted-key replay
+only, using the original payload. Bucket comparisons require unchanged
 non-lock history and check each required lock pair in its call window.
 
 - ``push``: provision once -> publish a selected manifest chain via ``arco-api`` ->
@@ -918,6 +918,7 @@ def run_push_case(
             "refusals": refusals,
             "runSubmissionProbe": {
                 "scope": "accepted-key replay",
+                "notCovered": "fresh-key submission",
                 "payload": run1_request,
             },
             "restore": {
@@ -941,6 +942,10 @@ def run_push_case(
                     "path": "/restore",
                     "httpStatus": rest_st,
                     "submittedRetainedCutSha256": request["retained_cut_sha256"],
+                    "acceptanceScope": (
+                        "HTTP 200 for the submitted digest. The harness did not independently validate "
+                        "ledger and projection contents."
+                    ),
                     "manifestId": rest_body["manifest_id"],
                     "visibilityStatus": rest_body["visibility_status"],
                     "pointerVersion": rest_body["pointer_version"],
@@ -1147,6 +1152,7 @@ def run_worker_pull_case(
             "refusals": refusals,
             "runSubmissionProbe": {
                 "scope": "accepted-key replay",
+                "notCovered": "fresh-key submission",
                 "payload": run_request,
             },
             "restore": {

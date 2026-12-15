@@ -102,6 +102,13 @@ jobs:
           cargo test --locked --profile dev -p arco-api --lib "$test_name" -- --exact --color never |
             tee receipts/pilot-reserved-plan.log
           grep -Fq "test $test_name ... ok" receipts/pilot-reserved-plan.log
+      - name: Test API push submission pointer readback
+        run: |
+          set -o pipefail
+          test_name=orchestration::push_submission_refuses_pointer_loss_after_capability_establishment
+          cargo test --locked --profile dev -p arco-api --test api_integration "$test_name" -- --exact --color never |
+            tee receipts/push-pointer-readback.log
+          grep -Fq "test $test_name ... ok" receipts/push-pointer-readback.log
       - name: Exercise independent catalog, execution, publication and repair
         run: |
           target_dir="$(python -c "import json; print(json.load(open('receipts/metadata.json'))['target_directory'])")"

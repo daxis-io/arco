@@ -7,6 +7,7 @@ use std::time::Duration;
 use arco_core::storage::{
     MemoryBackend, ObjectMeta, StorageBackend, WritePrecondition, WriteResult,
 };
+use arco_flow::orchestration::compactor::OrchestrationManifestPointer;
 use arco_flow::orchestration::run_key::{RunKeyReservation, reservation_path};
 use arco_flow::{orchestration_compaction_lock_path, orchestration_manifest_pointer_path};
 use axum::Router;
@@ -949,8 +950,12 @@ async fn pilot_cancel_recovers_before_and_after_publication_and_keeps_the_operat
 
 #[tokio::test]
 async fn keyed_recovery_uses_one_bound_plan_across_both_publication_boundaries() {
-    for fault in [1, 2] {
+    for (fault, bound_pointer_reads) in [(1, true), (1, false), (2, true), (2, false)] {
         let fixture = Fixture::new();
+        fixture
+            .backend
+            .bind_pointer_reads
+            .store(bound_pointer_reads, Ordering::SeqCst);
         let first = fixture.router(true);
         let jwt = jwt(WORKSPACE);
         assert_eq!(
@@ -995,7 +1000,8 @@ async fn keyed_recovery_uses_one_bound_plan_across_both_publication_boundaries()
                 StatusCode::OK
             }
         );
-        assert_reserved_retry_pointer_refusals(&fixture, &restarted, &jwt, &submission).await;
+        assert_reserved_retry_pointer_refusals(&fixture, &restarted, &jwt, &submission, fault == 1)
+            .await;
         let (status, reply) = call(
             &restarted,
             Method::POST,
@@ -1045,10 +1051,17 @@ async fn assert_reserved_retry_pointer_refusals(
     router: &Router,
     user: &str,
     submission: &Value,
+    expect_pending: bool,
 ) {
     let storage = fixture.storage();
     let path = orchestration_manifest_pointer_path();
     let raw = storage.get_raw(path).await.unwrap();
+    if expect_pending {
+        assert_eq!(raw.as_ref(), br#"{"bootstrap":"pending-v1"}"#);
+    } else {
+        serde_json::from_slice::<OrchestrationManifestPointer>(&raw)
+            .expect("the lost write reply must leave a selected pointer");
+    }
     let retry = || {
         call(
             router,
@@ -1088,23 +1101,20 @@ async fn assert_reserved_retry_pointer_refusals(
             .collect::<std::collections::BTreeMap<_, _>>()
     };
     let before = versions().await;
-    for (bound, message) in [
-        (true, "claimed orchestration pointer"),
-        (false, "get_bounded_with_meta"),
-    ] {
-        fixture
-            .backend
-            .bind_pointer_reads
-            .store(bound, Ordering::SeqCst);
-        let (status, reply) = retry().await;
-        assert_eq!(status, StatusCode::CONFLICT, "{reply}");
-        assert_eq!(reply["code"], "CONFLICT");
-        assert!(
-            reply["message"].as_str().unwrap().contains(message),
-            "{reply}"
-        );
-        assert_eq!(versions().await, before);
-    }
+    let message = if fixture.backend.bind_pointer_reads.load(Ordering::SeqCst) {
+        "claimed orchestration pointer"
+    } else {
+        "get_bounded_with_meta"
+    };
+    let (status, reply) = retry().await;
+    assert_eq!(status, StatusCode::CONFLICT, "{reply}");
+    assert_eq!(reply["code"], "CONFLICT");
+    assert!(
+        reply["message"].as_str().unwrap().contains(message),
+        "{reply}"
+    );
+    assert_eq!(versions().await, before);
+
     storage.delete(path).await.unwrap();
     let refusal = arco_flow::orchestration::state::require_workspace_pointer(&storage)
         .await
@@ -1114,15 +1124,9 @@ async fn assert_reserved_retry_pointer_refusals(
         arco_flow::error::Error::MissingManifestPointer { .. }
     ));
     let before = versions().await;
-    for bound in [true, false] {
-        fixture
-            .backend
-            .bind_pointer_reads
-            .store(bound, Ordering::SeqCst);
-        let (status, reply) = retry().await;
-        assert_missing_pointer(status, &reply, &refusal.to_string());
-        assert_eq!(versions().await, before);
-    }
+    let (status, reply) = retry().await;
+    assert_missing_pointer(status, &reply, &refusal.to_string());
+    assert_eq!(versions().await, before);
 
     assert!(matches!(
         storage

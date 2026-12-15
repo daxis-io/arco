@@ -21,8 +21,8 @@ use crate::idempotency::{
 use crate::metrics;
 use crate::paths::resolve_metadata_path;
 use crate::pointer::{
-    CasResult, IcebergTablePointer, PointerStore, PointerStoreImpl, SnapshotRef, SnapshotRefType,
-    UpdateSource, resolve_effective_metadata_location,
+    CasResult, EffectivePointer, IcebergTablePointer, PointerStore, PointerStoreImpl, SnapshotRef,
+    SnapshotRefType, UpdateSource, resolve_effective_metadata_location,
 };
 use crate::transactions::{
     DEFAULT_TRANSACTION_TIMEOUT, TransactionCasResult, TransactionStatus, TransactionStore,
@@ -228,11 +228,8 @@ enum FenceOutcome {
 enum FenceConflict {
     /// The superseded attempt landed before the fence; the key now records it.
     Reconciled(CommitTableResponse),
-    /// This takeover still owns the key, the pointer's history does not
-    /// include the superseded attempt's location, and the pointer does not
-    /// name a newer location that carries the key's hash. It fences again
-    /// from this pointer, at this version, before it commits or caches a
-    /// conflict.
+    /// This takeover still owns the key and proved the superseded attempt
+    /// did not publish. Fence this version before committing or caching a conflict.
     Refence(Box<IcebergTablePointer>, ObjectVersion),
 }
 
@@ -845,16 +842,15 @@ impl<S: StorageBackend> CommitService<S> {
     /// The attempt landed when the current pointer names its exact metadata
     /// location, or when the metadata log of the metadata file the pointer
     /// names lists that location because newer commits cover it. Only that
-    /// one metadata file is read, and only when it is not the base metadata
-    /// this attempt already loaded; earlier metadata files are not walked.
+    /// one metadata file is needed to find a covered commit. Ruling out
+    /// publication can additionally require its immediate predecessor.
     /// The key is then recorded as `Committed` to that location (see
     /// [`Self::record_landed_commit`]).
     ///
     /// This runs before a takeover's marker CAS, while the marker still names
     /// the location. An attempt that fails here leaves the marker, and with it
-    /// the provenance, in place for the next retry. Returns `None` when the
-    /// history does not include the location, and the caller goes on to take
-    /// a stale marker over.
+    /// the provenance, in place for the next retry. Only proven nonpublication
+    /// returns `None` and permits a stale takeover.
     async fn reconcile_in_progress_marker(
         &self,
         context: &StaleTakeoverContext<'_>,
@@ -869,8 +865,9 @@ impl<S: StorageBackend> CommitService<S> {
         let existing = context.existing_marker;
         let landed = if effective.metadata_location == existing.metadata_location {
             LandedCommit::Current {
-                previous_metadata_location: current_pointer.previous_metadata_location,
-                snapshot_id: current_pointer.current_snapshot_id,
+                previous_metadata_location: effective_previous(&current_pointer, &effective)
+                    .map(str::to_owned),
+                snapshot_id: effective.snapshot_id,
             }
         } else {
             let current_metadata = self
@@ -883,6 +880,15 @@ impl<S: StorageBackend> CommitService<S> {
                 )
                 .await?;
             if !metadata_log_lists_file(&current_metadata, &existing.metadata_location) {
+                self.require_unpublished(
+                    existing,
+                    &current_pointer,
+                    &effective,
+                    &current_metadata,
+                    context.tenant,
+                    context.workspace,
+                )
+                .await?;
                 return Ok(None);
             }
             LandedCommit::Covered
@@ -909,6 +915,85 @@ impl<S: StorageBackend> CommitService<S> {
             );
         }
         Ok(Some(response))
+    }
+
+    /// A pointer CAS always publishes a fresh location. Either the base is
+    /// still visible, or the pointer and the last log entry must agree that a
+    /// different commit replaced it directly. A gap can hide a publication.
+    ///
+    /// Legacy takeovers replaced the only record of the preceding attempt.
+    /// Even an unchanged takeover base may already cover an earlier same-key
+    /// commit. Without the original claim or an initial pointer, retries can
+    /// therefore stay unavailable indefinitely. A key match only vetoes reuse.
+    async fn require_unpublished(
+        &self,
+        marker: &IdempotencyMarker,
+        pointer: &IcebergTablePointer,
+        effective: &EffectivePointer,
+        metadata: &TableMetadata,
+        tenant: &str,
+        workspace: &str,
+    ) -> Result<(), CommitError> {
+        let retry = || CommitError::RetryAfter {
+            seconds: self.retry_after_seconds(),
+        };
+        let base = marker.base_metadata_location.as_str();
+        let previous = effective_previous(pointer, effective);
+        let key = &marker.idempotency_key_hash;
+        let log_mentions_key = |file: &TableMetadata| {
+            file.metadata_log
+                .iter()
+                .any(|entry| names_attempt_for_key(&entry.metadata_file, key))
+        };
+        if metadata.table_uuid.as_uuid() != &marker.table_uuid
+            || names_attempt_for_key(&effective.metadata_location, key)
+            || previous.is_some_and(|location| names_attempt_for_key(location, key))
+            || log_mentions_key(metadata)
+        {
+            return Err(retry());
+        }
+
+        let predecessor;
+        let base_metadata = if effective.metadata_location == base {
+            metadata
+        } else {
+            let Some(last) = metadata.metadata_log.last() else {
+                return Err(retry());
+            };
+            if previous != Some(base) || last.metadata_file != base {
+                return Err(retry());
+            }
+            // Read only the pointer-anchored predecessor, never walk the log.
+            predecessor = self
+                .load_metadata(base, tenant, workspace)
+                .await
+                .map_err(|_| retry())?;
+            if last.timestamp_ms != predecessor.last_updated_ms {
+                return Err(retry());
+            }
+            if predecessor.table_uuid != metadata.table_uuid
+                || predecessor.last_sequence_number >= metadata.last_sequence_number
+                || log_mentions_key(&predecessor)
+            {
+                return Err(retry());
+            }
+            &predecessor
+        };
+
+        // Every Arco publication advances the sequence. On an advanced base
+        // require the exact deterministic *marker* allocated by the initial
+        // claim. A takeover has an event-specific target and lost that provenance.
+        let sequence = base_metadata
+            .last_sequence_number
+            .checked_add(1)
+            .ok_or_else(retry)?;
+        if base_metadata.last_sequence_number != 0
+            && marker.metadata_location
+                != build_metadata_location(&base_metadata.location, sequence, key)?
+        {
+            return Err(retry());
+        }
+        Ok(())
     }
 
     /// Takes over a stale in-progress marker for this attempt (#360).
@@ -1070,12 +1155,10 @@ impl<S: StorageBackend> CommitService<S> {
     ///   takeover answers 503 and leaves the key to that attempt, as above,
     ///   whether or not that attempt has recorded its commit yet. Otherwise
     ///   the takeover records the superseded commit, even when a later
-    ///   takeover owns the key. That later takeover holds only this one's
-    ///   location, so if it dies, nothing else can record the commit and a
-    ///   retry would apply the request again. If it lives and commits, it
-    ///   applies the request again and answers with its own location while
-    ///   the key answers with the superseded one (residual risk 1 of the
-    ///   design note).
+    ///   takeover owns the key. That takeover no longer holds the original
+    ///   location and cannot record it on its own.
+    /// - If the superseded attempt could have published, leave the claim
+    ///   unresolved. A second fence cannot disprove an earlier publication.
     /// - A later takeover owns the key, or the key was settled: the takeover
     ///   answers 503 and leaves the key alone. Fencing now would shut out the
     ///   key's owner.
@@ -1102,7 +1185,8 @@ impl<S: StorageBackend> CommitService<S> {
         let superseded = context.superseded_marker;
         if effective.metadata_location == superseded.metadata_location {
             let landed = LandedCommit::Current {
-                previous_metadata_location: current_pointer.previous_metadata_location.clone(),
+                previous_metadata_location: effective_previous(&current_pointer, &effective)
+                    .map(str::to_owned),
                 snapshot_id: effective.snapshot_id,
             };
             return self
@@ -1126,7 +1210,7 @@ impl<S: StorageBackend> CommitService<S> {
             });
         }
         if let Some(response) = self
-            .reconcile_logged_commit(&idempotency_store, context, &effective.metadata_location)
+            .reconcile_logged_commit(&idempotency_store, context, &current_pointer, &effective)
             .await?
         {
             return Ok(FenceConflict::Reconciled(response));
@@ -1152,32 +1236,42 @@ impl<S: StorageBackend> CommitService<S> {
     /// reloaded pointer names. Records the superseded commit and returns its
     /// response when the log lists the superseded location and no later
     /// attempt under the key, answers 503 when a later entry names an attempt
-    /// under the key, and returns `None` when the log does not list it.
+    /// under the key, and returns `None` only for proven nonpublication.
     async fn reconcile_logged_commit(
         &self,
         store: &IdempotencyStoreImpl<S>,
         context: &TakeoverFenceContext<'_>,
-        location: &str,
+        pointer: &IcebergTablePointer,
+        effective: &EffectivePointer,
     ) -> Result<Option<CommitTableResponse>, CommitError> {
         let superseded = context.superseded_marker;
-        let logged = {
-            let current_metadata = self
-                .metadata_for_log_check(
-                    location,
-                    context.pointer,
-                    context.base_metadata,
+        let location = &effective.metadata_location;
+        let current_metadata = self
+            .metadata_for_log_check(
+                location,
+                context.pointer,
+                context.base_metadata,
+                context.tenant,
+                context.workspace,
+            )
+            .await?;
+        match logged_attempt(
+            &current_metadata,
+            &superseded.metadata_location,
+            &superseded.idempotency_key_hash,
+        ) {
+            LoggedAttempt::Unlisted => {
+                self.require_unpublished(
+                    superseded,
+                    pointer,
+                    effective,
+                    &current_metadata,
                     context.tenant,
                     context.workspace,
                 )
                 .await?;
-            logged_attempt(
-                &current_metadata,
-                &superseded.metadata_location,
-                &superseded.idempotency_key_hash,
-            )
-        };
-        match logged {
-            LoggedAttempt::Unlisted => Ok(None),
+                Ok(None)
+            }
             LoggedAttempt::Covered => self
                 .record_superseded_commit(store, context, LandedCommit::Covered)
                 .await
@@ -1454,13 +1548,20 @@ fn keeps_table_state(loaded: &IcebergTablePointer, current: &IcebergTablePointer
     } == *loaded
 }
 
-/// Whether the metadata log of `metadata` lists `location` exactly (#526).
-///
-/// Every commit appends the location of the pointer it replaced to the log it
-/// copies from its base metadata, so the log of a published metadata file
-/// lists every earlier location that a pointer published. Only an exact match
-/// counts: a file name that merely carries an idempotency key's hash proves
-/// nothing (see [`names_attempt_for_key`]).
+/// A committed pending update has replaced the raw current location, even
+/// before the coordinator finalizes the pointer.
+fn effective_previous<'a>(
+    pointer: &'a IcebergTablePointer,
+    effective: &EffectivePointer,
+) -> Option<&'a str> {
+    if effective.is_pending {
+        Some(&pointer.current_metadata_location)
+    } else {
+        pointer.previous_metadata_location.as_deref()
+    }
+}
+
+/// Only exact retained entries prove publication (#526). A log can be pruned.
 fn metadata_log_lists_file(metadata: &TableMetadata, location: &str) -> bool {
     metadata
         .metadata_log

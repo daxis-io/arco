@@ -479,11 +479,9 @@ async fn fresh_pilot_submission_with_missing_pointer_does_not_stage_effects() {
             .delete(orchestration_manifest_pointer_path())
             .await
             .unwrap();
-        let refusal = arco_flow::orchestration::compactor::MicroCompactor::new(storage)
-            .load_state()
+        let refusal = arco_flow::orchestration::state::require_workspace_pointer(&storage)
             .await
-            .err()
-            .unwrap()
+            .unwrap_err()
             .to_string();
         let versions = || async {
             fixture

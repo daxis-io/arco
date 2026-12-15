@@ -1986,23 +1986,17 @@ impl ControlMvpStateStore {
         directories: Option<&mut Vec<read_cache::CommitDirectory>>,
     ) -> Result<Vec<ControlMvpSegmentRow>> {
         if let Some(directories) = directories {
-            let (index_bytes, index, observation) = cost::selection_read(
-                "maintenance-source-metadata",
-                Box::pin(self.cached_commit_directory(reference)),
-            )
+            // The commit already accounts for replay and its metadata reads.
+            let (index_bytes, index, observation) =
+                Box::pin(self.cached_commit_directory(reference)).await?;
+            let rows = Box::pin(self.cached_complete_rows(
+                reference,
+                &index_bytes,
+                &index,
+                Some(observation.version()),
+            ))
             .await?;
-            let rows = Box::pin(
-                self.cached_complete_rows(
-                    reference,
-                    &index_bytes,
-                    &index,
-                    observation
-                        .as_ref()
-                        .map(read_cache::CommitDirectory::version),
-                ),
-            )
-            .await?;
-            directories.extend(observation);
+            directories.push(observation);
             return Ok(rows);
         }
         if self.read_cache.is_some() {
@@ -2013,6 +2007,45 @@ impl ControlMvpStateStore {
         let bytes = self.load_complete_segment(reference).await?;
         let (index_bytes, _) = self.load_segment_index(reference).await?;
         decode_segment_rows(&bytes, &index_bytes, reference, &self.scope)
+    }
+
+    async fn classify_commit_directory_error(
+        &self,
+        base: &TransactionBase,
+        error: CatalogError,
+    ) -> CatalogError {
+        let CatalogError::NotFound { entity, name } = &error else {
+            return error;
+        };
+        if entity != read_cache::CommitDirectory::ENTITY {
+            return error;
+        }
+        let missing = invariant_violation("selected L0 replay directory is missing");
+        let Some(pinned_version) = base.pointer_version() else {
+            return missing;
+        };
+        // GC fences the HEAD before deleting. Prove that the new cut no longer
+        // selects this key before letting the caller retry against that authority.
+        if let Ok(Some((pointer, version, _))) = self.load_pinned_pointer().await
+            && version != pinned_version
+            && pointer.reclamation_generation > base.reclamation_generation()
+            && let Ok(manifest) = self.load_manifest_for_pointer(&pointer).await
+            && !manifest
+                .tx_refs
+                .iter()
+                .any(|tx| self.paths.segment_index(&tx.tx_id) == *name)
+            && !manifest
+                .owning_states()
+                .any(|state| self.paths.segment_index(&state.state_id) == *name)
+        {
+            if pointer.writer_epoch > self.writer_epoch {
+                return stale_writer_epoch(self.writer_epoch, pointer.writer_epoch);
+            }
+            return CatalogError::CasFailed {
+                message: "control MVP HEAD advanced and retired the replay directory".into(),
+            };
+        }
+        missing
     }
 
     async fn load_complete_segment(&self, reference: &ControlMvpSegmentRef) -> Result<Bytes> {
@@ -6705,14 +6738,14 @@ impl ControlMvpTxn {
         // never substitute for replay or redundant-anchor equivalence checks.
         #[cfg(any(test, feature = "test-utils"))]
         let base = match self.eager_base.take() {
-            Some(base) => base,
+            Some(base) => Ok(base),
             None => {
                 cost::phase(
                     "commit_replay",
                     self.base
                         .materialize_for_commit(&self.store, &mut directories),
                 )
-                .await?
+                .await
             }
         };
         #[cfg(not(any(test, feature = "test-utils")))]
@@ -6721,7 +6754,16 @@ impl ControlMvpTxn {
             self.base
                 .materialize_for_commit(&self.store, &mut directories),
         )
-        .await?;
+        .await;
+        let base = match base {
+            Ok(base) => base,
+            Err(error) => {
+                return Err(self
+                    .store
+                    .classify_commit_directory_error(&self.base, error)
+                    .await);
+            }
+        };
         self.reads.validate(&base.state)?;
         for precondition in &self.preconditions {
             base.state.validate_precondition(precondition)?;
@@ -7007,7 +7049,18 @@ impl ControlMvpTxn {
         })
         .await?;
         // Check the consumed directories after candidate writes, just before dispatching HEAD.
-        self.store.check_commit_directories(&directories).await?;
+        if !directories.is_empty()
+            && let Err(error) = cost::phase(
+                "commit_replay",
+                self.store.check_commit_directories(&directories),
+            )
+            .await
+        {
+            return Err(self
+                .store
+                .classify_commit_directory_error(&self.base, error)
+                .await);
+        }
         let pointer_write = cost::phase(
             "head_cas",
             self.store.storage.put(

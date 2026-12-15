@@ -509,6 +509,7 @@ enum Fault {
     PauseLostClaimReply,
     UnchangedClaimToken,
     LoseLockAcquisitionReply,
+    PauseLockFloor,
 }
 
 struct FaultBackend {
@@ -681,6 +682,14 @@ impl StorageBackend for FaultBackend {
         }
         let lock = (path == orchestration_compaction_lock_path())
             .then(|| serde_json::from_slice::<LockInfo>(&data).unwrap());
+        if lock
+            .as_ref()
+            .is_some_and(|info| info.expires_at == DateTime::<Utc>::UNIX_EPOCH)
+            && self.move_fault(Fault::PauseLockFloor, Fault::None)
+        {
+            self.arrived.notify_one();
+            self.resume.notified().await;
+        }
         if lock.as_ref().is_some_and(LockInfo::is_expired)
             && self.hold_release.swap(false, Ordering::SeqCst)
         {

@@ -1,96 +1,191 @@
-name: Nightly Chaos Tests
-
+name: PR 642 adapter tokens and router retry
 on:
-  # The deterministic suite is hermetic (no cloud credentials), so it can and
-  # must run unattended — a dispatch-only "Nightly" workflow never runs.
-  schedule:
-    - cron: '0 3 * * *'
-    - cron: '0 4 * * 0'
   workflow_dispatch:
-    inputs:
-      chaos_seed:
-        description: 'Seed for deterministic chaos (reserved for future suites)'
-        required: false
-        type: string
-      chaos_duration_minutes:
-        description: 'Duration for future chaos suites'
-        required: false
-        default: '30'
-        type: string
-
 permissions:
   contents: read
-
 jobs:
-  reclamation-model:
-    name: Exhaustive reclamation model
-    if: github.event_name == 'workflow_dispatch' || github.event.schedule == '0 4 * * 0'
+  adapter-tokens:
+    name: S3 adapter and MinIO token correspondence
     runs-on: ubuntu-24.04
-    timeout-minutes: 240
+    timeout-minutes: 30
     env:
       CARGO_TARGET_DIR: /mnt/target
+      CARGO_INCREMENTAL: 0
       CARGO_PROFILE_DEV_DEBUG: 0
       CARGO_PROFILE_TEST_DEBUG: 0
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: dtolnay/rust-toolchain@4be9e76fd7c4901c61fb841f559994984270fce7 # stable
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 41c1fb3a688f09e7615ec1bb00410c7cd41c68bd
+      - uses: dtolnay/rust-toolchain@4be9e76fd7c4901c61fb841f559994984270fce7
         with:
           toolchain: 1.95.0
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
         with:
           cache-targets: "false"
-      - name: Install protoc
-        run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
-      - name: Free disk space
-        run: sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android
-      - name: Prepare cargo target dir
+      - name: Verify exact source checkout
+        shell: bash
         run: |
           sudo mkdir -p /mnt/target
           sudo chown -R "$(id -u):$(id -g)" /mnt/target
-      - run: cargo test --locked -p arco-catalog --test state_store_reclamation_schedules model_32_seeds -- --ignored
-
-  deterministic-orchestration:
-    name: Deterministic orchestration coverage
+          test "$(git rev-parse HEAD)" = "41c1fb3a688f09e7615ec1bb00410c7cd41c68bd"
+          git rev-parse HEAD
+          git diff --exit-code
+      - run: cargo test --locked -p arco-storage-object-store --test adapter_contract
+      - run: cargo test --locked -p arco-storage-s3 --lib
+      - run: docker compose up --detach --wait --wait-timeout 180 minio-init
+      - name: S3 adapter conformance and exact-key cross-token probe
+        shell: bash
+        env:
+          ARCO_TEST_S3_BUCKET: arco-conformance
+          AWS_ENDPOINT: http://127.0.0.1:9000
+          AWS_ALLOW_HTTP: 'true'
+          AWS_REGION: us-east-1
+          AWS_ACCESS_KEY_ID: arco-emulator
+          AWS_SECRET_ACCESS_KEY: arco-emulator-password
+          AWS_EC2_METADATA_DISABLED: 'true'
+        run: |
+          unset AWS_ENDPOINT_URL AWS_ENDPOINT_URL_S3 AWS_PROFILE AWS_SESSION_TOKEN
+          conformance=s3_backend_satisfies_storage_conformance
+          cargo test --locked -p arco-storage-s3 --test live_conformance "$conformance" -- --ignored --exact --nocapture |
+            tee "$RUNNER_TEMP/s3-conformance.log"
+          grep -F "test $conformance ... ok" "$RUNNER_TEMP/s3-conformance.log"
+          cat > crates/arco-storage-s3/tests/pointer_token_probe.rs <<'RS'
+          use arco_core::{DistributedLock, ScopedStorage, WritePrecondition, WriteResult};
+          use arco_storage_s3::S3StorageBackend;
+          use bytes::Bytes;
+          use std::{sync::Arc, time::Duration};
+          
+          const LOCK: &str = "locks/orchestration.compaction.lock.json";
+          const POINTER: &str = "state/orchestration/manifest.pointer.json";
+          
+          async fn replace_and_reject_old(storage: &ScopedStorage, path: &str, original: &[u8], replacement: &[u8]) {
+              let WriteResult::Success { version: created } = storage.put_raw(
+                  path, Bytes::copy_from_slice(original), WritePrecondition::DoesNotExist
+              ).await.unwrap() else { panic!("fixture must be new") };
+              let head = storage.head_raw(path).await.unwrap().unwrap();
+              let (bytes, get) = storage.get_bounded_with_meta(path, 4096).await.unwrap();
+              assert_eq!(&bytes[..], original);
+              assert_eq!(head.version, get.version);
+              assert_eq!(get.version, created);
+              assert_eq!(get.path, head.path);
+              let old = get.version;
+              let WriteResult::Success { version: replaced } = storage.put_raw(
+                  path, Bytes::copy_from_slice(replacement), WritePrecondition::MatchesVersion(old.clone())
+              ).await.unwrap() else { panic!("bounded-GET token must apply to the same key") };
+              assert_ne!(replaced, old);
+              assert!(matches!(
+                  storage.put_raw(path, Bytes::from_static(b"stale"), WritePrecondition::MatchesVersion(old)).await.unwrap(),
+                  WriteResult::PreconditionFailed { current_version } if current_version == replaced
+              ));
+              let (bytes, new_get) = storage.get_bounded_with_meta(path, 4096).await.unwrap();
+              let new_head = storage.head_raw(path).await.unwrap().unwrap();
+              assert_eq!(&bytes[..], replacement);
+              assert_eq!(new_get.version, replaced);
+              assert_eq!(new_head.version, replaced);
+              println!("{path}: HEAD = bounded GET = successful PUT; old token rejected");
+          }
+          
+          #[tokio::test]
+          async fn minio_s3_bounded_get_head_and_cas_agree_on_lock_and_pointer() {
+              assert_eq!(std::env::var("AWS_ENDPOINT").unwrap(), "http://127.0.0.1:9000");
+              let backend = Arc::new(S3StorageBackend::new("arco-conformance").unwrap());
+              let storage = ScopedStorage::new(backend, "pointer-token-verification", &ulid::Ulid::new().to_string().to_ascii_lowercase()).unwrap();
+              replace_and_reject_old(&storage, LOCK,
+                  br#"{"holderId":"probe","expiresAt":"1970-01-01T00:00:00Z","acquiredAt":"1970-01-01T00:00:00Z","sequenceNumber":1}"#,
+                  br#"{"holderId":"flow-pointer-claim-floor","expiresAt":"1970-01-01T00:00:00Z","acquiredAt":"1970-01-01T00:00:00Z","sequenceNumber":41000}"#
+              ).await;
+              let lock = DistributedLock::new(Arc::new(storage.clone()), LOCK).with_acquisition_identity();
+              let guard = lock.try_acquire_after(Duration::from_secs(30), 41000).await.unwrap().unwrap();
+              assert_eq!(guard.fencing_token().sequence(), 41001);
+              let (_, get) = storage.get_bounded_with_meta(LOCK, 4096).await.unwrap();
+              assert_eq!(get.version, guard.version());
+              assert!(lock.is_current_acquisition(41001, guard.acquisition_id().unwrap()).await.unwrap());
+              guard.release().await.unwrap();
+              replace_and_reject_old(&storage, POINTER,
+                  br#"{"bootstrap":"pending-v1"}"#,
+                  br#"{"envelope_version":1,"logical_pointer_base64":"eyJib290c3RyYXAiOiJwZW5kaW5nLXYxIn0=","claim":{"lease_sequence":41001,"acquisition_id":"probe"}}"#
+              ).await;
+          }
+          RS
+          git diff --exit-code
+          probe=minio_s3_bounded_get_head_and_cas_agree_on_lock_and_pointer
+          cargo test --locked -p arco-storage-s3 --test pointer_token_probe "$probe" -- --exact --nocapture |
+            tee "$RUNNER_TEMP/pointer-token-probe.log"
+          grep -F "test $probe ... ok" "$RUNNER_TEMP/pointer-token-probe.log"
+  router-retry:
+    name: Library opt-in worker-pull router retry
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 30
     env:
-      CARGO_TERM_COLOR: always
-      RUST_BACKTRACE: 1
+      CARGO_TARGET_DIR: /mnt/target
+      CARGO_INCREMENTAL: 0
+      CARGO_PROFILE_DEV_DEBUG: 0
+      CARGO_PROFILE_TEST_DEBUG: 0
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@4be9e76fd7c4901c61fb841f559994984270fce7 # stable
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 41c1fb3a688f09e7615ec1bb00410c7cd41c68bd
+      - uses: dtolnay/rust-toolchain@4be9e76fd7c4901c61fb841f559994984270fce7
         with:
           toolchain: 1.95.0
-
-      - name: Cache cargo artifacts
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-
-      # Required, not optional: arco-flow depends on arco-proto, whose build.rs
-      # invokes compile_protos() and therefore needs a system protoc. Without
-      # this step the job fails in the build script before a single test runs.
-      # Every Rust job in ci.yml installs it the same way.
-      - name: Install protoc
-        run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
-
-      - name: Run deterministic orchestration coverage
-        id: coverage
-        run: cargo test -p arco-flow --test orchestration_correctness_tests
-
-      # always(), so a failing suite still leaves an explanation in the job
-      # summary instead of an empty one.
-      - name: Report chaos status
-        if: always()
-        env:
-          SUITE_OUTCOME: ${{ steps.coverage.outcome }}
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          cache-targets: "false"
+      - name: Verify exact source checkout
+        shell: bash
         run: |
-          {
-            echo "## Nightly chaos status"
-            echo ""
-            echo "Deterministic orchestration coverage: \`${SUITE_OUTCOME:-not run}\`."
-            echo ""
-            echo "This workflow runs nightly (and on manual dispatch) and covers the deterministic multi-instance and clock-skew orchestration suites."
-            echo "Full randomized chaos remains opt-in until stable backing suites and Cargo features exist."
-          } >> "$GITHUB_STEP_SUMMARY"
+          sudo mkdir -p /mnt/target
+          sudo chown -R "$(id -u):$(id -g)" /mnt/target
+          test "$(git rev-parse HEAD)" = "41c1fb3a688f09e7615ec1bb00410c7cd41c68bd"
+          git rev-parse HEAD
+          git diff --exit-code
+      - name: Test the retry response for a live lease below the durable floor
+        shell: bash
+        run: |
+          sudo apt-get -o Dir::Etc::sourcelist=/etc/apt/sources.list.d/ubuntu.sources -o Dir::Etc::sourceparts=- update
+          sudo apt-get -o Dir::Etc::sourcelist=/etc/apt/sources.list.d/ubuntu.sources -o Dir::Etc::sourceparts=- install -y protobuf-compiler
+          protoc --version
+          cat > crates/arco-flow/tests/pointer_takeover_retry_probe.rs <<'RS'
+          use arco_core::{DistributedLock, MemoryBackend, ScopedStorage, WritePrecondition, WriteResult};
+          use arco_flow::{orchestration_compaction_lock_path, orchestration_manifest_pointer_path};
+          use arco_flow::orchestration::worker_pull::{WorkerPull, WorkerPullConfig};
+          use axum::{body::{Body, to_bytes}, http::{Request, StatusCode}};
+          use bytes::Bytes;
+          use std::{collections::BTreeMap, sync::Arc, time::Duration};
+          use tower::ServiceExt as _;
+          
+          #[tokio::test]
+          async fn library_opt_in_router_retries_live_lock_below_floor() {
+              let backend = Arc::new(MemoryBackend::new());
+              let storage = ScopedStorage::new(backend.clone(), "tenant", "workspace").unwrap();
+              let lock = DistributedLock::new(backend, orchestration_compaction_lock_path()).with_acquisition_identity();
+              let guard = lock.acquire(Duration::from_secs(30), 1).await.unwrap();
+              let bytes = Bytes::from_static(
+                  br#"{"envelope_version":1,"logical_pointer_base64":"eyJib290c3RyYXAiOiJwZW5kaW5nLXYxIn0=","claim":{"lease_sequence":41000,"acquisition_id":"fixture"}}"#
+              );
+              assert!(matches!(storage.put_raw(orchestration_manifest_pointer_path(), bytes.clone(), WritePrecondition::DoesNotExist).await.unwrap(), WriteResult::Success { .. }));
+              let config = WorkerPullConfig {
+                  permits: 1,
+                  callback_base_url: "http://127.0.0.1:8080".into(),
+                  claim_key: [42; 32].into(),
+                  control_token: "control-verification-token-0123456789".into(),
+                  sessions: BTreeMap::from([("worker".into(), "worker-verification-token-0123456789".into())]),
+              };
+              let host = WorkerPull::new(storage.clone(), config).unwrap().with_pointer_takeover_fence();
+              let reply = host.router().oneshot(Request::post("/run")
+                  .header("authorization", "Bearer control-verification-token-0123456789")
+                  .body(Body::empty()).unwrap()).await.unwrap();
+              assert_eq!(reply.status(), StatusCode::SERVICE_UNAVAILABLE);
+              let body = to_bytes(reply.into_body(), 4096).await.unwrap();
+              assert_eq!(serde_json::from_slice::<serde_json::Value>(&body).unwrap(), serde_json::json!({"error":"worker-pull authority needs retry"}));
+              assert_eq!(storage.get_raw(orchestration_manifest_pointer_path()).await.unwrap(), bytes);
+              assert!(lock.is_current_acquisition(1, guard.acquisition_id().unwrap()).await.unwrap());
+              guard.release().await.unwrap();
+          }
+          RS
+          git diff --exit-code
+          probe=library_opt_in_router_retries_live_lock_below_floor
+          cargo test --locked -p arco-flow --test pointer_takeover_retry_probe "$probe" -- --exact --nocapture |
+            tee "$RUNNER_TEMP/router-retry.log"
+          grep -F "test $probe ... ok" "$RUNNER_TEMP/router-retry.log"

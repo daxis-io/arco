@@ -137,8 +137,10 @@ or change the production authority format.
 
 ## Warm Catalog request baseline
 
-The local baseline extends the matched warm runner at Arco main
-`63b25bf6fe2fecdc6d14f71c7d6d135c1d39fb6b`. The workspace version is `0.3.0`.
+The historical baseline extends the matched warm runner from Arco main
+`63b25bf6fe2fecdc6d14f71c7d6d135c1d39fb6b`. The current bound-route fixture
+integrates Arco main at `d83348fd2f1bc6656b110c89169715fd4c87d43c`, including
+#628. The workspace version is `0.3.0`.
 The published `v0.3.0` tag points to `7eb60dcf1e8a3f3906b238d45ea66cf436ffd93b`.
 The manifest in each rehearsal records its own clean source ref, actor build
 profile, toolchain and executable digest. Use that ref to identify the result.
@@ -165,21 +167,31 @@ An independent cold process verifies the returned catalog rows, keyed receipts
 and projection intents at both selected revisions. A third process then replays
 `first` against that same root after `second` using the original key, name
 `first`, and description `description of first`. It must return the original
-catalog with zero PUTs. The staging actor enables `WARM_VERIFY` for both cold
-readback and replay, rejecting PUTs before HTTP dispatch and requiring every
-request to stay within the actor's tenant/workspace prefix.
+catalog with zero HTTP PUTs. The staging actor enables `WARM_VERIFY` for
+both cold readback and replay, rejecting PUTs before HTTP dispatch and
+requiring every request to stay within the actor's tenant/workspace prefix.
 
 Stock replay uses the same keyed create path and absent-marker gate. The
 experimental arms use the common [warm receipt reader][warm-receipt-reader]
 on their own format-9002 roots, with four inline objects required for the
-inline arm and zero for the canonical arm. The original `inline-replay`
-command in `inline::operation` also reads the selected receipt before render
-or publish. Its `report_deferred` boolean only controls acknowledgement
-reporting after publication. The warm reader now checks the selected layout
-explicitly and invokes the same receipt lookup on the authenticated,
-memory-hydrated cut. The verifier matches the observed revision and receipt
-against independent cold readback and requires the exact remote GET set on
-each experimental root. This replay path performs no format marker probe.
+inline arm and zero for the canonical arm. The
+[original `inline-replay` branch][original-replay-branch] also returns the
+receipt lookup before render or publish. Its `report_deferred` boolean only
+controls acknowledgement reporting after publication. The warm reader checks
+the selected layout and opens the authenticated cut. [Cut hydration][warm-cut-hydration] writes the
+HEAD, manifest, and selected artifacts into a private `MemoryBackend`.
+
+After hydration, the [replay wrapper][warm-keyed-replay] calls
+`replay_inline_fixture_create` on `cut.memory`. The
+[keyed lookup][fixture-receipt-lookup] gets and decodes the receipt, and
+the [matching unbound receipt branch][unbound-receipt-hit] returns its
+stored response after checking the operation family and request digest.
+That hit returns before any catalog mutation or publication. This is a
+source property of the hit after hydration. The loopback fixture measures
+HTTP transport only and does not count in-memory writes. The verifier matches
+the observed revision and receipt against independent cold readback and
+requires the exact remote GET set on each experimental root. This replay
+path performs no format marker probe.
 
 All non-seed creations use a version-conditional HEAD publication. Immutable
 objects use create-only PUTs. The loopback server records actual application
@@ -189,8 +201,9 @@ from applied writes and projection delivery. The inline successor settles the
 first slot's debt and leaves its own slot owed. The canonical successor settles
 the first slot and publishes its own artifacts before returning.
 
-Run the local rehearsal from a clean commit with a fresh evidence path outside
-the checkout. The runner uses its dedicated target by default and honors an
+For a new bound-route rehearsal, use a host with space for an isolated Cargo
+target and a clean checkout. Choose a fresh evidence path outside the
+checkout. The runner uses its dedicated target by default and honors an
 explicit `CARGO_TARGET_DIR`. `summary.json` includes per-arm and per-phase
 request count ranges, by object family as well as overall. A served GET is a
 loopback 200 or 206. The separately identified injected retry remains in the
@@ -228,11 +241,28 @@ its own isolated target and receipt. [#628's matched bound-route
 measurements](https://github.com/daxis-io/arco/pull/628) cover its separate
 transaction-observation experiment.
 
+Verify the retained review-fix receipt from a detached checkout of the exact
+historical source below. Its runner verifies the historical source inventory
+and retained executable. Offline verification uses the existing evidence
+directory and performs no build or rehearsal.
+
+```sh
+historical_head=540aec50deabf19399b8c01f873ec292728fa014
+historical_evidence="${TMPDIR:-/tmp}/arco-629-review.sWRif7/evidence"
+historical_checkout="$(mktemp -d)"
+git worktree add --detach "$historical_checkout" "$historical_head"
+(
+  cd "$historical_checkout" || exit 1
+  python3 -B scripts/tests/catalog_inline_warm_s3.py --verify \
+    --blocks 6 --expect-head "$historical_head" --evidence "$historical_evidence"
+)
+```
+
 The mutable HEAD GET column is included in total GETs. Stock first had one
 injected 503 on that GET across six blocks. Its retry accounts for the range in
 requested GETs. The seed HEAD-object GET received a 404 on each empty root.
 
-| Arm and phase | HTTP HEAD requests (marker) | All GET requested / served | Mutable HEAD GET requested / served | PUT requested / applied | Create-only / version-conditional PUTs | Canonical PUTs owed at ACK |
+| Arm and phase | HTTP HEAD requests (marker) | All GET requested / served | Mutable HEAD GET requested / served | HTTP PUT requested / applied | Create-only / version-conditional PUTs | Canonical PUTs owed at ACK |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
 | Stock seed | 1 (1) | 1 / 0 | 1 / 0 | 5 / 5 | 5 / 0 | 0 |
 | Stock first | 15 (1) | 6–7 / 6 | 1–2 / 1 | 5 / 5 | 4 / 1 | 0 |
@@ -262,6 +292,8 @@ and makes one mutable HEAD GET, one parent manifest GET, and four triples.
 Inline replay serves the selected manifest and latest triple from the slot,
 leaving two triples plus the mutable HEAD GET. Canonical replay reads the
 selected manifest and all three triples in addition to the mutable HEAD GET.
+The inline and canonical replay figures are seven and eleven GETs,
+respectively, with zero observed transport PUTs in either arm.
 
 | Stock immutable family | First HEAD / served GET | Successor HEAD / served GET |
 | --- | ---: | ---: |
@@ -270,11 +302,36 @@ selected manifest and all three triples in addition to the mutable HEAD GET.
 | Segments | 2 / 1 | 4 / 2 |
 | Manifests | 0 / 2 | 0 / 2 |
 
-The historical directory-reuse screen targeted at most six directory HEADs on
-each stock first create and twelve on each stock successor, down from seven
-and fourteen with the direct constructor. For follow-up measurements, pin a
-new bound-route baseline, count the authority HEADs added by the observation
-fence, and compare immutable GET and PUT counts on the same six-block fixture.
-Keep the commit-time manifest check, complete replay, and final HEAD CAS.
+### Follow-up directory reuse
 
-[warm-receipt-reader]: ../../crates/arco-storage-s3/examples/moraine/inline.rs
+Establish a fresh, source-pinned matched baseline on the current bound route
+before setting its acceptance thresholds. Count the authority HEADs added by
+the observation fence as well as directory HEADs, immutable GETs, and PUTs
+on the same six-block fixture. The proposed targets of at most six directory
+HEADs for each stock first create and twelve for each successor came from the
+historical direct-constructor counts of seven and fourteen. They remain
+future targets for that historical comparison.
+
+Limit reuse to one format-9 Catalog write attempt. Bind a reusable directory
+to the exact storage backend and tenant/workspace root, the pinned HEAD
+identity and opaque version, the selected manifest identity and authenticated
+digest, and the owning L0 reference and directory object address. Require the
+directory's expected byte length, authenticated digest, and exact opaque
+object version. After using the directory and before accepting the result
+for publication, recheck that directory's length and exact version at its
+scoped object address. A missing, changed, or uncheckable object invalidates
+the observation. Discard all attempt-local observations on retry and pin
+again. Keep the authority fence, commit-time manifest check, complete replay,
+and final HEAD CAS.
+
+Test directory replacement, including a same-length rewrite, and deletion
+between the initial read and the post-use check. Also test a HEAD change and
+a coincident directory identity in another tenant/workspace. These tests
+must show that a stale or cross-scope observation cannot authorize publication.
+
+[warm-receipt-reader]: ../../crates/arco-storage-s3/examples/moraine/inline.rs#L361
+[warm-cut-hydration]: ../../crates/arco-storage-s3/examples/moraine/inline.rs#L124
+[warm-keyed-replay]: ../../crates/arco-storage-s3/examples/moraine/inline.rs#L341
+[original-replay-branch]: ../../crates/arco-storage-s3/examples/moraine/inline.rs#L481
+[fixture-receipt-lookup]: ../../crates/arco-catalog/src/catalog_authority.rs#L2486
+[unbound-receipt-hit]: ../../crates/arco-catalog/src/catalog_authority.rs#L852

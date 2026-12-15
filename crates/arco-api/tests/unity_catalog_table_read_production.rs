@@ -943,10 +943,12 @@ async fn exercise_worker_snapshot_retention(
         let before = workspace_versions(&fixture.storage).await;
         let (status, body) = post_json(&flow, &runs, &token, request("pointer-lost")).await;
         assert_eq!(status, StatusCode::CONFLICT, "{body}");
-        assert_eq!(body["code"], "CONFLICT");
+        assert_eq!(body.get("code").and_then(Value::as_str), Some("CONFLICT"));
         assert_eq!(
-            body["message"],
-            "orchestration manifest pointer is missing; bootstrap refused (observed canonical snapshots: [])"
+            body.get("message").and_then(Value::as_str),
+            Some(
+                "orchestration manifest pointer is missing; bootstrap refused (observed canonical snapshots: [])"
+            )
         );
         assert_eq!(workspace_versions(&fixture.storage).await, before);
         assert!(matches!(

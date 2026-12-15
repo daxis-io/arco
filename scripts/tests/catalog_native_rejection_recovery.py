@@ -1039,6 +1039,103 @@ def pin_binding(t):
     assert create["completion"] == 412 and not create["applied"]
 
 
+def forge(t, state, generation, decision=None):
+    # Fixture-only forged retry record on the pinned witness. The real pointer digest and create
+    # binding stay, so only the lineage under test is malformed. The write moves the ETag.
+    head = json.loads(t.wire.objects[t.head][0])
+    retry = head["native_create_retry"]
+    record = {
+        "state": state,
+        "pointer_sha256": retry["pointer_sha256"],
+        "request": retry["request"],
+        "generation": generation,
+    }
+    if decision is not None:
+        record["decision"] = decision
+    t.wire.apply(t.head, canonical({**head, "native_create_retry": record}), {})
+    return t.wire.objects[t.head][1]
+
+
+def forged_lineage(t):
+    with t.server("initial") as initial:
+        t.rejected(initial)
+    with t.server("fresh") as fresh:
+        # A generation-4 Ready without its decision is malformed: 503 and no PUT.
+        forge(t, "ready", 4)
+        t.unresolved(fresh, "malformed-ready", put_count=0)
+        # A generation-5 Spent without its decision cannot be fenced or reopened.
+        forge(t, "spent", 5)
+        for label, action, state, generation in [
+            ("malformed-spent-fence", "fence", "spent", 5),
+            ("malformed-spent-reopen", "reopen", "fenced", 3),
+        ]:
+            result, writes = operator(
+                t, label, action, state=state, generation=generation
+            )
+            assert result["status"] == "refused" and not writes, (label, result)
+            assert "lineage" in result["reason"], (label, result)
+        # A maximum generation is refused before any arithmetic or write.
+        forge(t, "ready", 2**64 - 1, decision=D1)
+        t.unresolved(fresh, "max-generation-ready", put_count=0)
+        result, writes = operator(
+            t, "max-generation-reopen", "reopen", state="fenced", generation=3
+        )
+        assert result["status"] == "refused" and not writes, result
+        assert "lineage" in result["reason"], result
+
+
+def reopened_spend_lost_unapplied(t):
+    witness, spend, create, current = parked_then_reopened(t)
+    with t.server("uncertain") as uncertain:
+        uncertain.fault = "drop-before-spent"
+        _, (attempt,) = t.unresolved(uncertain, "spend-unapplied", put_count=1)
+        assert attempt["response"] == "dropped" and not attempt["applied"]
+        # The unknown attempt issued no create, and the durable permit is still selected.
+        assert t.wire.objects[t.head][1] == current
+    with t.server("claimant") as claimant:
+        body, (spend2, create2) = t.phase(
+            claimant, "claimant-spend", status=201, put_count=2
+        )
+        bound_spend(spend2, witness, generation=5, decision=D1)
+        assert spend2["if_match"] == current
+        t.committed(create2, spend2["written_etag"], body)
+        assert t.wire.release_parked_create() == 412
+        assert create["completion"] == 412 and not create["applied"]
+
+
+def receipt_controls(t):
+    with t.server("writer") as writer:
+        body, (activation, create) = t.phase(
+            writer, "committed", status=201, put_count=2
+        )
+        t.committed(create, t.activated(activation), body)
+    # Matching key, binding, and receipt replay the original result without a write.
+    result, writes = operator(
+        t, "receipt-matching-key", "fence", state="spent", generation=2
+    )
+    assert result["status"] == "replayed" and not writes, result
+    assert result["value"]["value"]["name"] == CREATE[1]
+    # Same binding fields with another idempotency key never replays the receipt.
+    for label, changed in [
+        ("receipt-wrong-key", {"key": receipt_key_bytes("other-key")}),
+        ("receipt-digest", {"digest": "0" * 64}),
+        ("receipt-principal", {"principal": "other-owner"}),
+    ]:
+        refused, writes = operator(
+            t, label, "fence", state="spent", generation=2, **changed
+        )
+        assert refused["status"] == "refused" and not writes, (label, refused)
+    # An unreadable selected cut fails closed before any PUT.
+    head = json.loads(t.wire.objects[t.head][0])
+    head["inline"] = {next(iter(head["inline"])): "!!!"}
+    t.wire.apply(t.head, canonical(head), {})
+    refused, writes = operator(
+        t, "receipt-unreadable-cut", "fence", state="spent", generation=2
+    )
+    assert refused["status"] == "refused" and not writes, refused
+    assert "unreadable" in refused["reason"], refused
+
+
 def legacy_bare_spent(t):
     with t.server("initial") as initial:
         witness = t.rejected(initial)
@@ -1076,6 +1173,9 @@ def main():
         "pin-binding": pin_binding,
         "operator-refusals": operator_refusals,
         "reopened-spend-lost-ack": reopened_spend_lost_ack,
+        "forged-lineage": forged_lineage,
+        "reopened-spend-lost-unapplied": reopened_spend_lost_unapplied,
+        "receipt-controls": receipt_controls,
         "legacy-bare-spent": legacy_bare_spent,
         "crash-before-witness": crash_before_witness,
         **{fault: lambda t, fault=fault: untyped(t, fault) for fault in UNTYPED},

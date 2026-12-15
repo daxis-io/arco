@@ -545,6 +545,32 @@ CREATE_DIGEST = hashlib.sha256(
 ).hexdigest()
 
 
+def receipt_key_bytes(idempotency_key):
+    # Independent oracle for catalog_authority::receipt_key: tag 3, then each escaped
+    # component (family, then the sha256 hex of the raw key), each closed by 0x00 0x00.
+    out = [3]
+    for component in (
+        b"create_catalog",
+        hashlib.sha256(idempotency_key.encode()).hexdigest().encode(),
+    ):
+        for byte in component:
+            out.extend([0, 255] if byte == 0 else [byte])
+        out.extend([0, 0])
+    return out
+
+
+RECEIPT_KEY = receipt_key_bytes(CREATE[0])
+
+
+def audit_binding(request):
+    # Pinned create binding, checked field by field against the independent oracle.
+    caller = request["caller"]
+    assert caller["principalId"] == CALLER, caller
+    assert caller["operationFamily"] == "create_catalog", caller
+    assert caller["requestDigest"] == CREATE_DIGEST, caller
+    assert request["receipt_key"] == RECEIPT_KEY, request["receipt_key"]
+
+
 def canonical(image):
     return json.dumps(image, sort_keys=True, separators=(",", ":")).encode()
 
@@ -562,6 +588,7 @@ def bound_spend(spend, witness, generation=2, decision=None, responded=True):
     assert not responded or spend["response"] == 200
     retry = witness["head"]["native_create_retry"]
     record = spend["head"]["native_create_retry"]
+    audit_binding(retry["request"])
     assert record.get("decision") == decision
     rest = {k: v for k, v in record.items() if k != "decision"}
     assert rest == {
@@ -603,7 +630,7 @@ def operator(
     ack=None,
     root=None,
     authority="catalog",
-    key=CREATE[0],
+    key=RECEIPT_KEY,
     principal=CALLER,
     digest=CREATE_DIGEST,
     pointer_sha256=None,
@@ -929,7 +956,7 @@ def operator_refusals(t):
         ("authority", {"authority": "retention"}, "authority"),
         ("token", {"if_match": '"' + "0" * 64 + '"'}, "token"),
         ("pointer", {"pointer_sha256": "0" * 64}, "pointer"),
-        ("key", {"key": "other-key"}, "create key"),
+        ("key", {"key": receipt_key_bytes("other-key")}, "create key"),
         ("principal", {"principal": "other-owner"}, "principal"),
         ("digest", {"digest": "0" * 64}, "digest"),
         ("decision", {"decision": "operator-decision-2"}, "decision"),

@@ -397,7 +397,7 @@ struct OperatorRequest {
     principal: String,
     operation: String,
     request_digest: String,
-    receipt_key: String,
+    receipt_key: Vec<u8>,
     expected_state: String,
     expected_generation: u64,
     decision: String,
@@ -474,7 +474,7 @@ fn next_permit(
     if *pointer != req.pointer_sha256 {
         return Err(refused("retry record pointer does not match"));
     }
-    if request.receipt_key != req.receipt_key.as_bytes() {
+    if request.receipt_key != req.receipt_key {
         return Err(refused("create key does not match the original binding"));
     }
     if request.caller.principal_id != req.principal {

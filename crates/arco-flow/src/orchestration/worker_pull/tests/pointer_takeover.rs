@@ -56,9 +56,9 @@ async fn expire_lease(backend: &FaultBackend) {
     ));
 }
 
-fn assert_precondition(result: PullResult<String>, expected: &str) {
+fn assert_precondition(result: &PullResult<String>, expected: &str) {
     assert!(
-        matches!(&result, Err(PullError::Authority(Error::Core(arco_core::Error::PreconditionFailed { message }))) if message == expected),
+        matches!(result, Err(PullError::Authority(Error::Core(arco_core::Error::PreconditionFailed { message }))) if message == expected),
         "{result:?}"
     );
 }
@@ -101,7 +101,7 @@ async fn pointer_takeover_floor_seed_cannot_replace_a_concurrent_live_lease() {
         backend.resume.notify_one();
         concurrent
     });
-    assert_precondition(late, "orchestration lock changed during floor recovery");
+    assert_precondition(&late, "orchestration lock changed during floor recovery");
     assert!(
         lock.is_current_acquisition(1, concurrent.acquisition_id().unwrap())
             .await
@@ -221,7 +221,7 @@ async fn assert_delayed_put_loses(delete_lock: bool) {
         backend.resume.notify_one();
         (before_version, after_version)
     });
-    assert_precondition(late, PULL_RECHECK);
+    assert_precondition(&late, PULL_RECHECK);
     assert_eq!(backend.take_lock_acquisitions(), 2);
     assert!(matches!(
         backend.pointer_writes.lock().unwrap().last().unwrap(),
@@ -251,7 +251,7 @@ async fn pointer_takeover_orders_a_publication_that_lands_before_the_claim() {
         next
     });
     // A's PUT won before B claimed, but A already lost its lock and cannot acknowledge.
-    assert_precondition(late, "orchestration lease acquisition is no longer live");
+    assert_precondition(&late, "orchestration lease acquisition is no longer live");
     assert!(matches!(
         backend.pointer_writes.lock().unwrap().last(),
         Some((_, WriteResult::Success { .. }))
@@ -285,7 +285,7 @@ async fn pointer_takeover_refuses_old_acknowledgement_even_when_batch_is_visible
         revision
     });
     assert_precondition(
-        late,
+        &late,
         "orchestration pointer no longer matches the pinned claim",
     );
     assert_eq!(
@@ -402,7 +402,7 @@ async fn pointer_takeover_hashes_exact_historical_parent_bytes() {
             if message == "orchestration lease did not advance the pointer claim"
     ));
     assert_precondition(
-        first.accept_plan(&raw_plan).await,
+        &first.accept_plan(&raw_plan).await,
         "orchestration lock is live below the pointer claim floor",
     );
     assert_eq!(first.storage.get_raw(path).await.unwrap(), historical);
@@ -472,7 +472,7 @@ async fn pointer_takeover_checks_expiry_at_publication_and_acknowledgement() {
                 assert!(!fold.runs.contains_key("expires"));
             }
             Fault::ArmPausePublicationAck => {
-                assert_precondition(late, "orchestration lease acquisition is no longer live");
+                assert_precondition(&late, "orchestration lease acquisition is no longer live");
                 assert!(fold.runs.contains_key("expires"));
             }
             _ => unreachable!(),

@@ -28,7 +28,9 @@ def make_target(base_path, evidence, prefix):
         if key in base
     }
     target.update(prefix=prefix, session_policy="session-policy.json")
-    input_path = evidence / "target-input.json"
+    input_dir = evidence / "target-input"
+    input_dir.mkdir(mode=0o700)
+    input_path = input_dir / "target.json"
     save(input_path, target)
 
     base_arn = f"arn:aws:s3:::{target['bucket']}"
@@ -54,7 +56,7 @@ def make_target(base_path, evidence, prefix):
             },
         ],
     }
-    save(evidence / "session-policy.json", policy)
+    save(input_dir / "session-policy.json", policy)
     return input_path
 
 

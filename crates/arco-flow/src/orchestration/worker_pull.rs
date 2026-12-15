@@ -382,6 +382,32 @@ pub(crate) struct PullUpdate<'a> {
     pub(super) pointer_claim: Option<&'a ClaimedPointer<'a>>,
 }
 
+impl PullUpdate<'_> {
+    fn verify_callback_receipt(
+        &self,
+        selected: &OrchestrationManifest,
+        request: &str,
+    ) -> PullResult<()> {
+        let expected = self
+            .state
+            .receipts
+            .get(request)
+            .ok_or(PullError::Retryable(
+                "worker-pull callback decision has no receipt",
+            ))?;
+        let actual = selected
+            .worker_pull
+            .as_ref()
+            .and_then(|authority| authority.receipts.get(request));
+        if actual != Some(expected) {
+            return Err(PullError::Retryable(
+                "worker-pull selected callback receipt differs from the decision",
+            ));
+        }
+        Ok(())
+    }
+}
+
 enum Readback {
     Projection,
     CallbackReceipt(String),
@@ -1204,7 +1230,17 @@ impl WorkerPull {
     async fn load_locked_projection(
         &self,
         preloaded: Option<(OrchestrationManifest, FoldState)>,
+        claim: Option<&ClaimedPointer<'_>>,
     ) -> crate::error::Result<(OrchestrationManifest, FoldState)> {
+        if let Some(claim) = claim {
+            let manifest = self
+                .compactor
+                .manifest_for_pointer(&claim.decoded.logical)
+                .await?;
+            let fold = self.compactor.load_manifest_projection(&manifest).await?;
+            claim.verify(&self.storage, &claim.version).await?;
+            return Ok((manifest, fold));
+        }
         if let Some((prior, fold)) = preloaded
             && let Some(current) = self.compactor.selected_worker_pull_manifest().await?
         {
@@ -1235,17 +1271,7 @@ impl WorkerPull {
             u64,
         ) -> PullResult<Decision<T>>,
     ) -> PullResult<SelectedPull<T>> {
-        let (manifest, fold) = if let Some(claim) = claim {
-            let manifest = self
-                .compactor
-                .manifest_for_pointer(&claim.decoded.logical)
-                .await?;
-            let fold = self.compactor.load_manifest_projection(&manifest).await?;
-            claim.verify(&self.storage, &claim.version).await?;
-            (manifest, fold)
-        } else {
-            self.load_locked_projection(preloaded).await?
-        };
+        let (manifest, fold) = self.load_locked_projection(preloaded, claim).await?;
         let mut authority = manifest
             .worker_pull
             .clone()
@@ -1306,22 +1332,7 @@ impl WorkerPull {
             ))?;
         let projection = match decision.readback {
             Readback::CallbackReceipt(request) => {
-                let expected = update
-                    .state
-                    .receipts
-                    .get(&request)
-                    .ok_or(PullError::Retryable(
-                        "worker-pull callback decision has no receipt",
-                    ))?;
-                let actual = selected
-                    .worker_pull
-                    .as_ref()
-                    .and_then(|authority| authority.receipts.get(&request));
-                if actual != Some(expected) {
-                    return Err(PullError::Retryable(
-                        "worker-pull selected callback receipt differs from the decision",
-                    ));
-                }
+                update.verify_callback_receipt(&selected, &request)?;
                 None
             }
             Readback::CompactedProjection => {

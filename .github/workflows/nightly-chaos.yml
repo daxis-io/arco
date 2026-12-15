@@ -51,6 +51,8 @@ jobs:
             tee "$RUNNER_TEMP/s3-conformance.log"
           grep -F "test $conformance ... ok" "$RUNNER_TEMP/s3-conformance.log"
           cat > crates/arco-storage-s3/tests/pointer_token_probe.rs <<'RS'
+          //! Conditional version compatibility through the production S3 adapter on loopback.
+
           use arco_core::{DistributedLock, ScopedStorage, WritePrecondition, WriteResult};
           use arco_storage_s3::S3StorageBackend;
           use bytes::Bytes;
@@ -147,6 +149,8 @@ jobs:
           sudo apt-get -o Dir::Etc::sourcelist=/etc/apt/sources.list.d/ubuntu.sources -o Dir::Etc::sourceparts=- install -y protobuf-compiler
           protoc --version
           cat > crates/arco-flow/tests/pointer_takeover_retry_probe.rs <<'RS'
+          //! HTTP retry behavior of the constructor-opted worker-pull host.
+
           use arco_core::{DistributedLock, MemoryBackend, ScopedStorage, WritePrecondition, WriteResult};
           use arco_flow::{orchestration_compaction_lock_path, orchestration_manifest_pointer_path};
           use arco_flow::orchestration::worker_pull::{WorkerPull, WorkerPullConfig};

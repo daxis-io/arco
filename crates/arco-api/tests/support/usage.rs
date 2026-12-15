@@ -12,6 +12,7 @@ use arco_flow::orchestration::accepted_plan::{ACCEPTED_PLAN_SHA256_LABEL, load_a
 use arco_flow::orchestration::compactor::MicroCompactor;
 use arco_flow::orchestration::events::{OrchestrationEvent, OrchestrationEventData};
 use arco_flow::orchestration::flow_service::append_events_and_compact;
+use arco_flow::orchestration::usage_completion::{UsageCompletion, UsageCompletionConfig};
 use arco_worker_contract::callback_task_id;
 
 const HOUR: i64 = 1_800_000_000_000;
@@ -56,7 +57,7 @@ async fn exercise_usage(backend: Arc<dyn StorageBackend>, root: &str) -> Value {
     MicroCompactor::provision_workspace(&activity.storage)
         .await
         .expect("provision usage fixture");
-    let table_id = seed_usage_table(&activity.storage).await;
+    let table_id = seed_usage_table(&activity.storage, WORKSPACE).await;
     let mut config = production_rs256_config(root);
     config.unity_catalog.activity_tables = serde_json::from_value(json!({
         (format!("{TENANT}/{WORKSPACE}")): activity.table_id,
@@ -432,7 +433,7 @@ const COLUMNS: [(&str, DataType, bool); 11] = [
     ("delivery_denied", DataType::Int64, false),
 ];
 
-async fn seed_usage_table(storage: &ScopedStorage) -> String {
+async fn seed_usage_table(storage: &ScopedStorage, workspace: &str) -> String {
     let writer = CatalogWriter::new(storage.clone())
         .with_sync_compactor(Arc::new(Tier1Compactor::new(storage.clone())));
     let columns = COLUMNS
@@ -467,7 +468,7 @@ async fn seed_usage_table(storage: &ScopedStorage) -> String {
         )
         .await
         .unwrap();
-    let scope = ControlPlaneScope::workspace_alias(TENANT, WORKSPACE).unwrap();
+    let scope = ControlPlaneScope::workspace_alias(TENANT, workspace).unwrap();
     let ledger = MetastoreLedger::new(storage.clone()).unwrap();
     let seq = next_fixture_sequence(&ledger).await;
     let at = 1_800_000_010_000;
@@ -556,6 +557,17 @@ async fn verify_usage_run(
     pin: Value,
     data: Option<Vec<u8>>,
 ) -> Value {
+    verify_usage_run_keyed(router, source, config, pin, data, None).await
+}
+
+async fn verify_usage_run_keyed(
+    router: &Router,
+    source: &TableReadFixture,
+    config: &Config,
+    pin: Value,
+    data: Option<Vec<u8>>,
+    run_key: Option<String>,
+) -> Value {
     let publisher = table_read_rs256_jwt(TENANT, WORKSPACE, PUBLISHER);
     let workspace = format!("/api/v1/workspaces/{WORKSPACE}");
     let code_version = Uuid::now_v7().to_string();
@@ -569,7 +581,7 @@ async fn verify_usage_run(
         router,
         &format!("{workspace}/runs"),
         &publisher,
-        json!({"selection":[TASK],"runKey":format!("usage:{code_version}")}),
+        json!({"selection":[TASK],"runKey":run_key.unwrap_or_else(|| format!("usage:{code_version}"))}),
     )
     .await;
     assert_eq!(status, StatusCode::CREATED, "{run}");
@@ -693,4 +705,412 @@ async fn read_json(router: &Router, path: &str, token: &str) -> (StatusCode, Val
         status,
         serde_json::from_slice(&to_bytes(response.into_body(), 65_536).await.unwrap()).unwrap(),
     )
+}
+
+#[tokio::test]
+async fn production_usage_completion_recovers_after_dropped_response() {
+    exercise_usage_completion(Arc::new(MemoryBackend::new()), STORAGE_ROOT).await;
+}
+
+#[cfg(feature = "aws")]
+#[tokio::test]
+#[ignore = "requires fresh MinIO"]
+async fn production_usage_completion_owner_minio() {
+    let root = std::env::var("ARCO_DELTA_PROOF_BUCKET").expect("a fresh MinIO bucket");
+    exercise_usage_completion(arco_storage::from_bucket(&root).unwrap(), &root).await;
+}
+
+/// Flow checkpoint over the owner: the first successful Usage response is lost after commit,
+/// a denied SELECT never checkpoints, and concurrent recovery commits exactly one checkpoint.
+#[allow(
+    clippy::too_many_lines,
+    reason = "One ordered recovery scenario shares its fixture"
+)]
+async fn exercise_usage_completion(backend: Arc<dyn StorageBackend>, root: &str) {
+    let activity =
+        event_streams::seed_activity_table(backend.clone(), root, WORKSPACE, RECORDER).await;
+    MicroCompactor::provision_workspace(&activity.storage)
+        .await
+        .expect("provision usage completion fixture");
+    let table_id = seed_usage_table(&activity.storage, WORKSPACE).await;
+    let mut config = production_rs256_config(root);
+    config.unity_catalog.activity_tables = serde_json::from_value(json!({
+        (format!("{TENANT}/{WORKSPACE}")): activity.table_id,
+    }))
+    .unwrap();
+    config.usage_bindings = serde_json::from_value(json!([{"tenant":TENANT,"workspace":WORKSPACE,
+        "table_id":table_id,"transform_sha256":TRANSFORM}]))
+    .unwrap();
+    config.task_token = TaskTokenConfig {
+        hs256_secret: "usage-local-fixture-token-signing-key-000000".into(),
+        issuer: Some("flow".into()),
+        audience: Some("worker".into()),
+        ttl_seconds: 900,
+    };
+    let router = ServerBuilder::new()
+        .config(config.clone())
+        .storage_backend(backend.clone())
+        .build()
+        .test_router();
+    let recorder = table_read_rs256_jwt(TENANT, WORKSPACE, RECORDER);
+    let activity_reader = table_read_rs256_jwt(TENANT, WORKSPACE, READER);
+    let publisher = table_read_rs256_jwt(TENANT, WORKSPACE, PUBLISHER);
+    let reader = table_read_rs256_jwt(TENANT, WORKSPACE, USAGE_READER);
+    for slot in 1..=2 {
+        let (status, receipt) = post_json(&router, STREAM, &recorder, json!({
+            "schema_version":1,"source_event_id":Uuid::now_v7(),"occurred_at_ms":HOUR+slot,
+            "stage":"execution","outcome":"succeeded","surface_id":"revenue","release_id":"rel_revenue",
+            "operation_id":format!("req_{slot}"),
+        })).await;
+        assert_eq!(status, StatusCode::OK, "{receipt}");
+        assert_eq!(receipt["commit_version"], slot);
+    }
+    // The sealed pin names source version 2. Its ID is a digest over the stream binding and version.
+    let (status, pin) = post_json(
+        &router,
+        PINS,
+        &activity_reader,
+        json!({"publishedVersion":2}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{pin}");
+    assert_eq!(pin["publishedVersion"], 2);
+    let pin_id = pin["pinId"].as_str().unwrap().to_string();
+    let run_key = format!("logfood:{HOUR}:{pin_id}");
+    let request = verify_usage_run_keyed(
+        &router,
+        &activity,
+        &config,
+        json!({"streamPinId":pin_id,"hourStartMs":HOUR,"transformSha256":TRANSFORM}),
+        Some(usage_parquet_fixture(HOUR, 2, "revenue", 2)),
+        Some(run_key),
+    )
+    .await;
+    let storage = activity.storage.clone();
+    // A distinct principal with no grants is the denial probe for both SELECT paths.
+    let stranger = table_read_rs256_jwt(TENANT, WORKSPACE, "usage_stranger");
+    recover_usage_completion(
+        &router,
+        &storage,
+        &request,
+        2,
+        &publisher,
+        &reader,
+        &activity_reader,
+        &stranger,
+        &table_id,
+        &activity.table_id,
+    )
+    .await;
+}
+
+/// Writes the three scoped token files to a private directory and returns the Flow config that
+/// reads them. The directory guard must outlive the config.
+fn write_usage_completion_config(
+    owner_url: String,
+    publisher: &str,
+    reader: &str,
+    source_reader: &str,
+    usage_table: &str,
+    source_table: &str,
+) -> (tempfile::TempDir, UsageCompletionConfig) {
+    let credentials = tempfile::tempdir().unwrap();
+    let publisher_token_file = credentials.path().join("publisher");
+    let reader_token_file = credentials.path().join("reader");
+    let source_reader_token_file = credentials.path().join("source");
+    std::fs::write(&publisher_token_file, publisher).unwrap();
+    std::fs::write(&reader_token_file, reader).unwrap();
+    std::fs::write(&source_reader_token_file, source_reader).unwrap();
+    let config = UsageCompletionConfig {
+        owner_url,
+        publisher_token_file,
+        reader_token_file,
+        source_reader_token_file,
+        usage_table_id: usage_table.to_string(),
+        source_table_id: source_table.to_string(),
+        hour_start_ms: HOUR,
+        transform_sha256: TRANSFORM.to_string(),
+    };
+    (credentials, config)
+}
+
+/// Serves `router` on loopback. The first successful Usage publish response is replaced by a
+/// dropped body after the owner commits, so the caller must recover through the receipt.
+async fn spawn_lost_publish_owner(router: &Router) -> (String, tokio::task::JoinHandle<()>) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let drop_publish_response = Arc::new(AtomicBool::new(true));
+    let proxy = router.clone().layer(axum::middleware::from_fn(
+        move |request: axum::extract::Request, next: axum::middleware::Next| {
+            let drop_publish_response = drop_publish_response.clone();
+            async move {
+                let publish =
+                    request.method() == axum::http::Method::POST && request.uri().path() == USAGE;
+                let response = next.run(request).await;
+                if publish
+                    && response.status().is_success()
+                    && drop_publish_response.swap(false, Ordering::SeqCst)
+                {
+                    return Response::new(Body::from_stream(futures::stream::once(async {
+                        Err::<Bytes, _>(std::io::Error::other("lost committed Usage response"))
+                    })));
+                }
+                response
+            }
+        },
+    ));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let owner_url = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, proxy).await.unwrap() });
+    (owner_url, server)
+}
+
+/// Opens a reconciler whose configuration differs from the owner's binding in one field.
+fn reconciler_with(
+    storage: &ScopedStorage,
+    config: &UsageCompletionConfig,
+    edit: impl FnOnce(&mut UsageCompletionConfig),
+) -> UsageCompletion {
+    let mut altered = config.clone();
+    edit(&mut altered);
+    UsageCompletion::new(storage.clone(), altered).unwrap()
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Each credential, identity, and table is a separate denial dimension"
+)]
+async fn recover_usage_completion(
+    router: &Router,
+    storage: &ScopedStorage,
+    request: &Value,
+    source_version: i64,
+    publisher: &str,
+    reader: &str,
+    source_reader: &str,
+    stranger: &str,
+    usage_table: &str,
+    source_table: &str,
+) {
+    const OTHER_TABLE: &str = "00000000-0000-7000-8000-00000000000f";
+    let (owner_url, server) = spawn_lost_publish_owner(router).await;
+    let (_credentials, config) = write_usage_completion_config(
+        owner_url,
+        publisher,
+        reader,
+        source_reader,
+        usage_table,
+        source_table,
+    );
+    let (manifest, fold) = MicroCompactor::new(storage.clone())
+        .load_state()
+        .await
+        .unwrap();
+    let run_id = request["run_id"].as_str().unwrap();
+    let checkpoint = format!("flow/usage-completions/{run_id}.json");
+    let pending = UsageCompletion::new(storage.clone(), config.clone()).unwrap();
+    // The first successful Usage response is lost after the owner commits. The body failure
+    // halts the tick, so nothing is checkpointed and the owner receipt is the recovery path.
+    let lost = pending.reconcile(&manifest.watermarks, &fold).await;
+    assert!(lost.halt.is_some());
+    assert_eq!(lost.newly_checkpointed, 0);
+    assert!(storage.head_raw(&checkpoint).await.unwrap().is_none());
+    let receipt_path =
+        format!("{USAGE}/receipt?hour_start_ms={HOUR}&source_delta_version={source_version}");
+    let (status, first) = read_json(router, &receipt_path, reader).await;
+    assert_eq!(status, StatusCode::OK, "{first}");
+    assert_eq!(first["attempt_id"], request["attempt_id"]);
+    assert_eq!(first["table_id"], usage_table);
+    assert_eq!(first["source_table_id"], source_table);
+
+    drop(pending);
+    let recovered = UsageCompletion::new(storage.clone(), config.clone()).unwrap();
+    // A distinct principal without SELECT is denied on the receipt. The denial halts the tick.
+    std::fs::write(&config.reader_token_file, stranger).unwrap();
+    let denied_receipt = recovered.reconcile(&manifest.watermarks, &fold).await;
+    assert!(denied_receipt.halt.is_some());
+    assert_eq!(denied_receipt.newly_checkpointed, 0);
+    assert!(storage.head_raw(&checkpoint).await.unwrap().is_none());
+    // A denied source SELECT for the pin lookup halts the tick and never checkpoints.
+    std::fs::write(&config.reader_token_file, reader).unwrap();
+    std::fs::write(&config.source_reader_token_file, stranger).unwrap();
+    let denied_source = recovered.reconcile(&manifest.watermarks, &fold).await;
+    assert!(denied_source.halt.is_some());
+    assert!(storage.head_raw(&checkpoint).await.unwrap().is_none());
+    // A trailing newline is the same credential. Duplicates halt before any owner request.
+    std::fs::write(&config.source_reader_token_file, source_reader).unwrap();
+    std::fs::write(&config.reader_token_file, format!("{publisher}\n")).unwrap();
+    let duplicated = recovered.reconcile(&manifest.watermarks, &fold).await;
+    assert!(duplicated.halt.is_some());
+    assert!(storage.head_raw(&checkpoint).await.unwrap().is_none());
+    // Distinct credentials again. An approved-transform mismatch rejects only this candidate.
+    std::fs::write(&config.reader_token_file, reader).unwrap();
+    let wrong_transform = reconciler_with(storage, &config, |altered| {
+        altered.transform_sha256 = "b".repeat(64);
+    });
+    let mismatch = wrong_transform.reconcile(&manifest.watermarks, &fold).await;
+    assert!(mismatch.halt.is_none());
+    assert_eq!(mismatch.rejected.len(), 1);
+    assert!(storage.head_raw(&checkpoint).await.unwrap().is_none());
+    // Reviewer counterexample: the owner's receipt names the Usage and Activity tables it bound,
+    // while this configuration names another Activity table. The receipt is rejected for this
+    // run and nothing is checkpointed.
+    let other_source = reconciler_with(storage, &config, |altered| {
+        altered.source_table_id = OTHER_TABLE.to_string();
+    });
+    let other = other_source.reconcile(&manifest.watermarks, &fold).await;
+    assert!(other.halt.is_none());
+    assert_eq!(other.rejected.len(), 1);
+    assert!(other.rejected[0].reason.contains("does not match"));
+    assert!(storage.head_raw(&checkpoint).await.unwrap().is_none());
+    // Concurrent recovery commits exactly one checkpoint.
+    let (first_tick, second_tick) = tokio::join!(
+        recovered.reconcile(&manifest.watermarks, &fold),
+        recovered.reconcile(&manifest.watermarks, &fold),
+    );
+    assert!(first_tick.halt.is_none() && second_tick.halt.is_none());
+    assert_eq!(
+        first_tick.newly_checkpointed + second_tick.newly_checkpointed,
+        1
+    );
+    let settled = recovered.reconcile(&manifest.watermarks, &fold).await;
+    assert_eq!(settled.newly_checkpointed, 0);
+    assert!(settled.rejected.is_empty() && settled.halt.is_none());
+    let saved: Value =
+        serde_json::from_slice(&storage.get_raw(&checkpoint).await.unwrap()).unwrap();
+    assert_eq!(saved, first);
+    // A restart that names another Activity table rejects the existing checkpoint from local
+    // state alone. The valid restart above needed no owner request.
+    let restarted = reconciler_with(storage, &config, |altered| {
+        altered.source_table_id = OTHER_TABLE.to_string();
+    });
+    let restart = restarted.reconcile(&manifest.watermarks, &fold).await;
+    assert!(restart.halt.is_none());
+    assert_eq!(restart.rejected.len(), 1);
+    assert_eq!(
+        read_json(router, &receipt_path, reader).await,
+        (StatusCode::OK, first.clone())
+    );
+    server.abort();
+}
+
+const OTHER_WORKSPACE: &str = "workspace2";
+
+#[tokio::test]
+async fn production_usage_pin_from_another_source_table_never_publishes() {
+    exercise_cross_source_pin(Arc::new(MemoryBackend::new()), STORAGE_ROOT).await;
+}
+
+/// Two authorized Activity tables sit at Delta version 2 in different Workspaces. A plan that
+/// carries the other table's pin must not publish into this Workspace's Usage table or leave a
+/// receipt, because pins are stored and digested per Workspace binding. This Workspace's own pin
+/// still publishes, and its receipt names this Workspace's Activity table as the source.
+#[allow(
+    clippy::too_many_lines,
+    reason = "One ordered cross-source negative control shares its fixture"
+)]
+async fn exercise_cross_source_pin(backend: Arc<dyn StorageBackend>, root: &str) {
+    let first =
+        event_streams::seed_activity_table(backend.clone(), root, WORKSPACE, RECORDER).await;
+    MicroCompactor::provision_workspace(&first.storage)
+        .await
+        .expect("provision first activity");
+    let second =
+        event_streams::seed_activity_table(backend.clone(), root, OTHER_WORKSPACE, RECORDER).await;
+    MicroCompactor::provision_workspace(&second.storage)
+        .await
+        .expect("provision second activity");
+    assert_ne!(first.table_id, second.table_id);
+    let table_id = seed_usage_table(&first.storage, WORKSPACE).await;
+    let mut config = production_rs256_config(root);
+    config.unity_catalog.activity_tables = serde_json::from_value(json!({
+        (format!("{TENANT}/{WORKSPACE}")): first.table_id,
+        (format!("{TENANT}/{OTHER_WORKSPACE}")): second.table_id,
+    }))
+    .unwrap();
+    config.usage_bindings = serde_json::from_value(json!([{"tenant":TENANT,"workspace":WORKSPACE,
+        "table_id":table_id,"transform_sha256":TRANSFORM}]))
+    .unwrap();
+    config.task_token = TaskTokenConfig {
+        hs256_secret: "usage-local-fixture-token-signing-key-000000".into(),
+        issuer: Some("flow".into()),
+        audience: Some("worker".into()),
+        ttl_seconds: 900,
+    };
+    let router = ServerBuilder::new()
+        .config(config.clone())
+        .storage_backend(backend.clone())
+        .build()
+        .test_router();
+    // Each Activity table gets two executions in the same hour, so both sit at Delta version 2.
+    for workspace in [WORKSPACE, OTHER_WORKSPACE] {
+        let recorder = table_read_rs256_jwt(TENANT, workspace, RECORDER);
+        for slot in 1..=2 {
+            let (status, receipt) = post_json(
+                &router,
+                STREAM,
+                &recorder,
+                json!({
+                    "schema_version":1,"source_event_id":Uuid::now_v7(),"occurred_at_ms":HOUR+slot,
+                    "stage":"execution","outcome":"succeeded","surface_id":"revenue",
+                    "release_id":"rel_revenue","operation_id":format!("req_{slot}"),
+                }),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{receipt}");
+            assert_eq!(receipt["commit_version"], slot);
+        }
+    }
+    let mut pins = Vec::new();
+    for workspace in [WORKSPACE, OTHER_WORKSPACE] {
+        let reader = table_read_rs256_jwt(TENANT, workspace, READER);
+        let (status, pin) = post_json(&router, PINS, &reader, json!({"publishedVersion":2})).await;
+        assert_eq!(status, StatusCode::OK, "{pin}");
+        assert_eq!(pin["publishedVersion"], 2);
+        pins.push(pin["pinId"].as_str().unwrap().to_string());
+    }
+    assert_ne!(pins[0], pins[1]);
+    let (own_pin, other_pin) = (pins[0].clone(), pins[1].clone());
+
+    let publisher = table_read_rs256_jwt(TENANT, WORKSPACE, PUBLISHER);
+    let reader = table_read_rs256_jwt(TENANT, WORKSPACE, USAGE_READER);
+    let receipt_path =
+        format!("/api/v1/usage/hourly/receipt?hour_start_ms={HOUR}&source_delta_version=2");
+    // The other Workspace's pin at the same version is not resolvable here, so nothing publishes.
+    let foreign = verify_usage_run_keyed(
+        &router,
+        &first,
+        &config,
+        json!({"streamPinId":other_pin,"hourStartMs":HOUR,"transformSha256":TRANSFORM}),
+        Some(usage_parquet_fixture(HOUR, 2, "revenue", 2)),
+        Some(format!("logfood:{HOUR}:{other_pin}")),
+    )
+    .await;
+    let (status, body) = post_json(&router, USAGE, &publisher, foreign).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    assert_eq!(body["error"]["error_code"], "NOT_FOUND");
+    assert_eq!(body["error"]["message"], "event_pin_not_found");
+    let (status, body) = read_json(&router, &receipt_path, &reader).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    assert_eq!(body["error"]["error_code"], "NOT_FOUND");
+    assert_eq!(body["error"]["message"], "usage_receipt_not_found");
+
+    // This Workspace's own pin at the same version publishes and names this Activity table.
+    let own = verify_usage_run_keyed(
+        &router,
+        &first,
+        &config,
+        json!({"streamPinId":own_pin,"hourStartMs":HOUR,"transformSha256":TRANSFORM}),
+        Some(usage_parquet_fixture(HOUR, 2, "revenue", 2)),
+        Some(format!("logfood:{HOUR}:{own_pin}")),
+    )
+    .await;
+    let (status, body) = post_json(&router, USAGE, &publisher, own).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, receipt) = read_json(&router, &receipt_path, &reader).await;
+    assert_eq!(status, StatusCode::OK, "{receipt}");
+    assert_eq!(receipt["table_id"], table_id);
+    assert_eq!(receipt["source_table_id"], first.table_id);
+    assert_eq!(receipt["source_delta_version"], 2);
+    assert_eq!(receipt["hour_start_ms"], HOUR);
 }

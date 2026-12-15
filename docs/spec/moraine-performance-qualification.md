@@ -70,6 +70,41 @@ requires the observed CAS version. This changes neither the authority format
 nor which scopes use the control authority. Current point reads and scans use
 the pinned result directly instead of issuing a preliminary HEAD probe.
 
+## Transaction preparation observations
+
+Format-9 transactions with an enabled read cache reuse successful immutable
+version observations while preparing the mutation. Observations belong to the
+transaction's private store clone, so backend, root, scope and pinned revision
+cannot be mixed with another transaction. A separately charged 128 KiB budget
+counts normalized path/version lengths plus 128 bytes per entry; this is bounded
+logical ownership accounting, not an RSS measurement. Once full, uncached version
+lookups continue normally. Failed, empty-version and wrong-size observations
+are not retained. Cold cache fills still check storage after fetching payloads;
+a failed post-read check invalidates the corresponding observation.
+
+This extends transaction snapshot reuse across keys. A later preparation read
+can reuse already authenticated cached bytes after an immutable object changes.
+Before a new point, range, scan or outbox lookup reuses observations, one HEAD checks that the
+authority version still matches the transaction's pinned version. A changed,
+missing or uncheckable authority permanently clears and disables these
+observations, restoring individual object probes. This preserves reclamation
+fences without renewing retention. Already memoized point and range results
+keep their existing behavior. Count this additional authority HEAD when
+measuring request savings.
+Commit drops all preparation observations before complete replay and retains
+the existing publication-time availability, integrity, epoch and CAS checks.
+Exact readers, maintenance, bounded recovery and authority-8 keep their existing
+read behavior. This does not eliminate full-state replay or change the storage
+format. Request savings require matched runs with identical initial cache state;
+they do not establish a provider latency or throughput improvement.
+
+The warm keyed-catalog-create rehearsal now constructs stock authorities through
+the exact-root bindings, reusing the production read-cache ownership across
+requests in one actor. Direct authority construction has no read cache and
+does not exercise these observations. Apply the identical fixture change to
+both revisions for a matched comparison; this workload is not a schema-create
+or maintained steady-state qualification.
+
 The staging build manifest now includes the shared adapter and core storage
 sources as well as the qualification actors. Builds default to a dedicated
 target under the evidence directory and honor an explicit `CARGO_TARGET_DIR`.

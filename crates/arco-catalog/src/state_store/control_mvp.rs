@@ -264,6 +264,7 @@ pub struct ControlMvpStateStore {
     segment_limits: SegmentLimits,
     l1_test_rows: Option<usize>,
     read_cache: Option<ControlMvpReadCache>,
+    transaction_versions: Option<Arc<std::sync::Mutex<read_cache::TransactionVersions>>>,
     cache_namespace: Option<DurableAuthorityBinding>,
     durable_authority_binding: Option<Arc<DurableAuthorityBinding>>,
     absent_restore_fence: Option<Arc<ControlMvpRestoreFenceWitness>>,
@@ -708,6 +709,7 @@ impl ControlMvpStateStore {
             segment_limits: PRODUCTION_SEGMENT_LIMITS,
             l1_test_rows: None,
             read_cache: None,
+            transaction_versions: None,
             cache_namespace: None,
             durable_authority_binding: None,
             absent_restore_fence: None,
@@ -968,8 +970,11 @@ impl ControlMvpStateStore {
     /// Pins a concrete control-MVP transaction without reconstructing data.
     ///
     /// Reads authenticate selected immutable evidence on demand. The pin does
-    /// not renew retention. Commit freshly validates the complete pinned state
-    /// and every required anchor before publishing candidate artifacts.
+    /// not renew retention. Format-9 preparation may reuse a bounded set of
+    /// immutable version observations across keys while the authority version
+    /// remains unchanged. A new lookup checks that version before reusing them.
+    /// Commit discards those observations and freshly validates the complete
+    /// pinned state and every required anchor before publishing candidate artifacts.
     ///
     /// # Errors
     ///
@@ -1019,8 +1024,13 @@ impl ControlMvpStateStore {
             (tx_id, manifest_id)
         };
 
+        let mut store = self.clone();
+        store.transaction_versions = (self.authority_format == CONTROL_MVP_FORMAT_VERSION
+            && self.read_cache.is_some()
+            && self.bounded_recovery_bytes.is_none())
+        .then(Arc::default);
         Ok(ControlMvpTxn {
-            store: self.clone(),
+            store,
             base,
             reads: TransactionReads::default(),
             logical_operation: None,
@@ -6632,6 +6642,8 @@ impl ControlMvpTxn {
     #[allow(unused_mut, reason = "test-only eager reference consumes its snapshot")]
     async fn commit_inner(mut self) -> Result<CommitOutcome> {
         self.store.reject_bounded_v1("V1 commit")?;
+        // Preparation observations never substitute for publication-time liveness checks.
+        self.store.transaction_versions = None;
         // This is the complete Gate 3 publication boundary. Selective caches
         // never substitute for replay or redundant-anchor equivalence checks.
         #[cfg(any(test, feature = "test-utils"))]

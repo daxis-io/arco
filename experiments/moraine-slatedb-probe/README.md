@@ -88,20 +88,31 @@ CARGO_TARGET_DIR="$T" cargo build --offline \
   --example catalog_journal_s3
 python3 -B scripts/tests/catalog_journal_loopback.py \
   "$T/debug/examples/catalog_journal_s3" \
-  --trace /private/tmp/catalog-journal-loopback-YYYYMMDD.json
+  --trace experiments/moraine-slatedb-probe/runs/2026-12-15-catalog-journal-normal.json \
+  --fault-trace experiments/moraine-slatedb-probe/runs/2026-12-15-catalog-journal-faults.json
 ```
 
 The December 15, 2026 rehearsal passed with actor SHA-256
-`d57fb5c02a4602c23a45ee2064b1fa6815c42d395a3dd86cda1281b471158f51`.
+`540768d4aa0094f0a646be347a5dc05a4b9064b1e0d059f252cf5909781ff21b`.
 Journal create and rename each applied one HEAD PUT; replay applied zero PUTs;
 packing applied one pack PUT plus one HEAD PUT; stock create and rename each
-applied five PUTs; stock replay applied zero PUTs. The retained trace had 478
-HTTP attempts and 98,151 request-body bytes. These are loopback protocol counts,
+applied five PUTs; stock replay applied zero PUTs. The retained normal trace had
+471 HTTP attempts and 98,151 request-body bytes. These are loopback protocol counts,
 not S3 latency, durability, price, or a matched performance result. The arms
 also intentionally have different physical formats, so this is a contract and
 request-shape gate. Real provider qualification still needs scoped staging S3,
 lost-response and concurrency faults, retention/GC, and the matched workload
 and drain accounting described below.
+
+The follow-up fault rehearsal also passed in the contained fixture and is
+retained in `runs/2026-12-15-catalog-journal-faults.json`: an applied
+but dropped journal HEAD response replayed with zero PUTs; a same-HEAD race
+produced one applied winner and one 412 loser; and a pack uploaded before a
+successor commit remained unselected after its HEAD CAS lost, while a fresh
+reader recovered the successor's exact revision. A read-only cleanup-candidate
+pass listed the orphan and excluded selected pack IDs. GC is not implemented by
+this prototype, so orphan deletion and retained-token protection remain
+explicit provider gates rather than claimed results.
 
 Run that focused contract with:
 

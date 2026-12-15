@@ -1,6 +1,6 @@
 //! Loopback/staging actor for the catalog-shaped bounded journal arm.
 
-use std::sync::Arc;
+use std::{collections::BTreeSet, sync::Arc};
 
 use arco_catalog::{
     ControlCatalogAuthority, RegisterTableInSchemaRequest, StateScope, WriteOptions,
@@ -97,12 +97,41 @@ fn stock_table_value(table: &arco_catalog::Table) -> Value {
     json!({"id": table.id, "name": table.name})
 }
 
+async fn cleanup_candidates(storage: &ScopedStorage) -> Result<Value> {
+    let head: Value = serde_json::from_slice(&storage.get_raw("journal/head.json").await?)?;
+    let mut selected = BTreeSet::new();
+    for pack in head["packs"]
+        .as_array()
+        .ok_or("journal HEAD packs must be an array")?
+    {
+        selected.insert(
+            pack["object_id"]
+                .as_str()
+                .ok_or("journal pack reference must contain object_id")?
+                .to_owned(),
+        );
+    }
+    let mut candidates = Vec::new();
+    for path in storage.list("journal/packs/").await? {
+        if !selected.contains(path.as_str()) {
+            candidates.push(path.to_string());
+        }
+    }
+    Ok(json!({
+        "status": "cleanup_candidates",
+        "selected": selected,
+        "candidates": candidates,
+    }))
+}
+
 async fn run(workspace: &str, command: &str, args: &[String]) -> Result<Value> {
     let storage = ScopedStorage::new(Arc::new(S3StorageBackend::new(BUCKET)?), TENANT, workspace)?;
     let journal =
         CatalogJournalAuthority::new(ObjectJournalAuthority::new(storage.clone(), "catalog", 8)?);
-    let stock =
-        ControlCatalogAuthority::new(storage, StateScope::new(TENANT, workspace, "catalog"))?;
+    let stock = ControlCatalogAuthority::new(
+        storage.clone(),
+        StateScope::new(TENANT, workspace, "catalog"),
+    )?;
     match (command, args) {
         ("journal-init", []) => {
             journal.initialize().await?;
@@ -143,6 +172,7 @@ async fn run(workspace: &str, command: &str, args: &[String]) -> Result<Value> {
             journal.pack(count.parse()?).await?;
             Ok(json!({"status":"packed"}))
         }
+        ("journal-cleanup-candidates", []) => cleanup_candidates(&storage).await,
         ("stock-init", []) => {
             stock
                 .create_catalog("probe", None, WriteOptions::default())

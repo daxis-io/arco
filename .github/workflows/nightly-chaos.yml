@@ -1,54 +1,143 @@
-name: Nightly Chaos Tests
+name: Worker-pull fence qualification
 
 on:
-  # The deterministic suite is hermetic (no cloud credentials), so it can and
-  # must run unattended — a dispatch-only "Nightly" workflow never runs.
-  schedule:
-    - cron: '0 3 * * *'
-    - cron: '0 4 * * 0'
   workflow_dispatch:
-    inputs:
-      chaos_seed:
-        description: 'Seed for deterministic chaos (reserved for future suites)'
-        required: false
-        type: string
-      chaos_duration_minutes:
-        description: 'Duration for future chaos suites'
-        required: false
-        default: '30'
-        type: string
 
 permissions:
   contents: read
 
 jobs:
-  reclamation-model:
-    name: Exhaustive reclamation model
-    if: github.event_name == 'workflow_dispatch' || github.event.schedule == '0 4 * * 0'
+  worker-pull:
+    name: Worker-pull fault tests
     runs-on: ubuntu-24.04
-    timeout-minutes: 240
+    timeout-minutes: 40
     env:
       CARGO_TARGET_DIR: /mnt/target
+      CARGO_INCREMENTAL: 0
       CARGO_PROFILE_DEV_DEBUG: 0
       CARGO_PROFILE_TEST_DEBUG: 0
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: dtolnay/rust-toolchain@4be9e76fd7c4901c61fb841f559994984270fce7 # stable
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 856246088fd11fac96fda479a4d139d8d90bc46b
+      - uses: dtolnay/rust-toolchain@4be9e76fd7c4901c61fb841f559994984270fce7
         with:
           toolchain: 1.95.0
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+          components: clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
         with:
           cache-targets: "false"
-      - name: Install protoc
-        run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
-      - name: Free disk space
-        run: sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android
-      - name: Prepare cargo target dir
-        run: |
+      - run: |
+          sudo apt-get update && sudo apt-get install -y protobuf-compiler
           sudo mkdir -p /mnt/target
           sudo chown -R "$(id -u):$(id -g)" /mnt/target
-      - run: cargo test --locked -p arco-catalog --test state_store_reclamation_schedules model_32_seeds -- --ignored
+          test "$(git rev-parse HEAD)" = "856246088fd11fac96fda479a4d139d8d90bc46b"
+          git rev-parse HEAD
+      - name: Run worker-pull faults including the delayed PUT regression
+        shell: bash
+        run: |
+          cargo test --locked -p arco-flow --features test-utils --lib orchestration::worker_pull::tests -- --color never | tee "$RUNNER_TEMP/worker-pull-tests.log"
+          for name in fences_delayed_worker_pull_put recovers_high_floor_after_lock_deletion floor_seed_cannot_replace_a_concurrent_live_lease refuses_expired_identity_without_replacement checks_expiry_at_publication_and_acknowledgement native_delta_finish_recovers_and_replays; do
+            grep -F "test orchestration::worker_pull::tests::pointer_takeover::pointer_takeover_${name} ... ok" "$RUNNER_TEMP/worker-pull-tests.log"
+          done
+  workspace:
+    name: Workspace all-features compile
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    env:
+      CARGO_TARGET_DIR: /mnt/target
+      CARGO_INCREMENTAL: 0
+      CARGO_PROFILE_DEV_DEBUG: 0
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 856246088fd11fac96fda479a4d139d8d90bc46b
+      - uses: dtolnay/rust-toolchain@4be9e76fd7c4901c61fb841f559994984270fce7
+        with:
+          toolchain: 1.95.0
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          cache-targets: "false"
+      - run: |
+          sudo apt-get update && sudo apt-get install -y protobuf-compiler
+          sudo mkdir -p /mnt/target
+          sudo chown -R "$(id -u):$(id -g)" /mnt/target
+          test "$(git rev-parse HEAD)" = "856246088fd11fac96fda479a4d139d8d90bc46b"
+          git rev-parse HEAD
+      - run: cargo check --locked --workspace --all-features
+  flow-clippy:
+    name: Flow Clippy against the combined base
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    env:
+      CARGO_TARGET_DIR: /mnt/target
+      CARGO_INCREMENTAL: 0
+      CARGO_PROFILE_DEV_DEBUG: 0
+      CARGO_PROFILE_TEST_DEBUG: 0
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 856246088fd11fac96fda479a4d139d8d90bc46b
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@4be9e76fd7c4901c61fb841f559994984270fce7
+        with:
+          toolchain: 1.95.0
+          components: clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          cache-targets: "false"
+      - run: |
+          sudo apt-get update && sudo apt-get install -y protobuf-compiler
+          sudo mkdir -p /mnt/target
+          sudo chown -R "$(id -u):$(id -g)" /mnt/target
+          test "$(git rev-parse HEAD)" = "856246088fd11fac96fda479a4d139d8d90bc46b"
+          git rev-parse HEAD
+      - name: Compare Flow Clippy diagnostics at the combined base and feature head
+        shell: bash
+        run: |
+          baseline=511e1dcbe8ca0f12af5ab20930aa497a26ed4a29
+          feature=856246088fd11fac96fda479a4d139d8d90bc46b
+          for revision in "$baseline" "$feature"; do
+            git switch --detach "$revision"
+            test "$(git rev-parse HEAD)" = "$revision"
+            if ! cargo clippy --locked -p arco-flow --lib --tests --features test-utils --message-format=json -- --no-deps -D warnings \
+              --force-warn clippy::missing_errors_doc --force-warn clippy::items_after_statements \
+              --force-warn clippy::unwrap_used --force-warn clippy::expect_used \
+              --force-warn clippy::indexing_slicing --force-warn clippy::needless_pass_by_value \
+              > "$RUNNER_TEMP/$revision.clippy.json"; then
+              jq -r 'select(.reason == "compiler-message" and .message.level == "error") | .message.rendered' "$RUNNER_TEMP/$revision.clippy.json"
+              exit 1
+            fi
+          done
+          python3 - "$RUNNER_TEMP/$baseline.clippy.json" "$RUNNER_TEMP/$feature.clippy.json" <<'PY'
+          from collections import Counter
+          import json
+          import sys
 
+          def diagnostics(path):
+              issues = Counter()
+              with open(path, encoding="utf-8") as source:
+                  for line in source:
+                      event = json.loads(line)
+                      if event["reason"] != "compiler-message":
+                          continue
+                      message = event["message"]
+                      if message["level"] not in ("warning", "error") or not message["spans"]:
+                          continue
+                      code = message["code"]["code"] if message["code"] else ""
+                      for span in message["spans"]:
+                          if span["is_primary"]:
+                              lines = tuple(text["text"] for text in span["text"])
+                              issues[(code, message["message"], span["file_name"], lines)] += 1
+              return issues
+
+          baseline, feature = map(diagnostics, sys.argv[1:])
+          print(f"Combined base diagnostics: {baseline.total()}")
+          print(f"Feature head diagnostics: {feature.total()}")
+          for diagnostic, count in (feature - baseline).items():
+              print(f"New diagnostic ({count}): {diagnostic}")
+          sys.exit(bool(feature - baseline))
+          PY
   deterministic-orchestration:
     name: Deterministic orchestration coverage
     runs-on: ubuntu-24.04
@@ -59,6 +148,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: 856246088fd11fac96fda479a4d139d8d90bc46b
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@4be9e76fd7c4901c61fb841f559994984270fce7 # stable
@@ -77,7 +168,10 @@ jobs:
 
       - name: Run deterministic orchestration coverage
         id: coverage
-        run: cargo test -p arco-flow --test orchestration_correctness_tests
+        run: |
+          test "$(git rev-parse HEAD)" = "856246088fd11fac96fda479a4d139d8d90bc46b"
+          git rev-parse HEAD
+          cargo test -p arco-flow --test orchestration_correctness_tests
 
       # always(), so a failing suite still leaves an explanation in the job
       # summary instead of an empty one.

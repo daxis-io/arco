@@ -4243,6 +4243,9 @@ pub(crate) fn pilot_acceptance_error(
         PullError::RunNotFound => ApiError::not_found("run not found"),
         PullError::Conflict(message) => ApiError::conflict(*message),
         PullError::Unauthorized => ApiError::unauthorized("worker-pull acceptance is unauthorized"),
+        PullError::Authority(error) if error.refuses_legacy_pointer_effects() => {
+            ApiError::conflict(error.to_string())
+        }
         PullError::Retryable(_) | PullError::Authority(_) => {
             tracing::warn!(%error, "worker-pull acceptance needs a keyed retry");
             ApiError::from_status_and_message(
@@ -4261,6 +4264,7 @@ async fn reconcile_reserved_plan(
 ) -> Result<RunStateResponse, ApiError> {
     let pilot = state.worker_pull_pilot().is_some();
     if pilot {
+        crate::worker_pull_pilot::require_submission_pointer(storage).await?;
         // Validate the reservation's immutable bytes and exact event IDs even after publication.
         recover_reserved_plan(state, ctx, storage, reservation).await?;
     }

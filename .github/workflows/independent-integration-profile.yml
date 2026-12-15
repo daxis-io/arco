@@ -95,6 +95,13 @@ jobs:
           cargo metadata --locked --no-deps --format-version 1 > receipts/metadata.json
           target_dir="$(python -c "import json; print(json.load(open('receipts/metadata.json'))['target_directory'])")"
           sha256sum "$target_dir"/debug/{arco-api,arco_flow_dispatcher,arco_flow_sweeper,arco_flow_automation_reconciler,arco_flow_compactor} > receipts/packaged-binaries.sha256
+      - name: Test API pilot reserved-plan recovery
+        run: |
+          set -o pipefail
+          test_name=worker_pull_pilot_tests::keyed_recovery_uses_one_bound_plan_across_both_publication_boundaries
+          cargo test --locked --profile dev -p arco-api --lib "$test_name" -- --exact --color never |
+            tee receipts/pilot-reserved-plan.log
+          grep -Fq "test $test_name ... ok" receipts/pilot-reserved-plan.log
       - name: Exercise independent catalog, execution, publication and repair
         run: |
           target_dir="$(python -c "import json; print(json.load(open('receipts/metadata.json'))['target_directory'])")"

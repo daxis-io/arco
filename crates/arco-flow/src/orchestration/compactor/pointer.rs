@@ -170,41 +170,54 @@ pub(super) async fn read_if_present(
 
     // GCS, Azure, and other adapters without a body-bound read remain raw-only.
     // Separate HEAD and GET observations can detect drift, but cannot bind a claim.
-    let before = match mode {
+    let mut before = match mode {
         ReadPointer::Logical | ReadPointer::LegacyEffects => None,
         ReadPointer::Versioned | ReadPointer::LegacyWrite => match storage.head_raw(path).await? {
             Some(meta) => Some(meta),
             None => return Ok(None),
         },
     };
-    let bytes = match storage.get_raw(path).await {
-        Ok(bytes) => bytes,
-        Err(CoreError::NotFound(_) | CoreError::ResourceNotFound { .. }) => return Ok(None),
-        Err(error) => return Err(error.into()),
-    };
-    let size = bytes.len() as u64;
-    let decoded = decode(bytes)?;
-    if decoded.claim().is_some() {
-        return Err(CoreError::UnsupportedOperation {
-            operation: "get_bounded_with_meta",
+    for _ in 0..3 {
+        let bytes = match storage.get_raw(path).await {
+            Ok(bytes) => bytes,
+            Err(CoreError::NotFound(_) | CoreError::ResourceNotFound { .. }) => {
+                if before.is_some() {
+                    return Err(super::bootstrap::missing_pointer(storage).await);
+                }
+                return Ok(None);
+            }
+            Err(error) => return Err(error.into()),
+        };
+        let size = bytes.len() as u64;
+        let decoded = decode(bytes)?;
+        if decoded.claim().is_some() {
+            return Err(CoreError::UnsupportedOperation {
+                operation: "get_bounded_with_meta",
+            }
+            .into());
         }
-        .into());
+        let physical_version = if let Some(prior) = &before {
+            let Some(after) = storage.head_raw(path).await? else {
+                return Err(super::bootstrap::missing_pointer(storage).await);
+            };
+            if prior.version != after.version {
+                before = Some(after);
+                continue;
+            }
+            if prior.size != size || after.size != size || after.version.is_empty() {
+                return Err(invalid("inconsistent metadata during legacy pointer read"));
+            }
+            Some(after.version)
+        } else {
+            None
+        };
+        return Ok(Some(PointerObservation {
+            decoded,
+            physical_version,
+        }));
     }
-    if let Some(before) = &before
-        && (before.version.is_empty()
-            || before.size != size
-            || !storage
-                .head_raw(path)
-                .await?
-                .is_some_and(|after| after.version == before.version && after.size == size))
-    {
-        return Err(CoreError::PreconditionFailed {
-            message: "orchestration pointer changed during legacy read".into(),
-        }
-        .into());
+    Err(CoreError::PreconditionFailed {
+        message: "orchestration pointer changed during legacy read".into(),
     }
-    Ok(Some(PointerObservation {
-        decoded,
-        physical_version: before.map(|meta| meta.version),
-    }))
+    .into())
 }

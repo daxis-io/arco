@@ -542,7 +542,7 @@ impl StorageBackend for CountingBackend {
         self.record_if_ledger(path);
         let bytes = self.inner.get(path).await?;
         if path.ends_with(arco_flow::orchestration_manifest_pointer_path())
-            && self.rewrite_pointer_after_get.swap(false, Ordering::SeqCst)
+            && self.rewrite_pointer_after_get.load(Ordering::SeqCst)
         {
             self.inner
                 .put(path, bytes.clone(), WritePrecondition::None)

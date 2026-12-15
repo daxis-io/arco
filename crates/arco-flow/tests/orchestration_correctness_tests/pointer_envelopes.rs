@@ -254,6 +254,9 @@ async fn pointer_envelopes_require_a_body_bound_backend() -> Result<()> {
         Err(Error::Core(arco_core::Error::PreconditionFailed { message }))
             if message.contains("pointer changed during legacy read")
     ));
+    backend
+        .rewrite_pointer_after_get
+        .store(false, Ordering::SeqCst);
     assert!(compactor.visible_manifest().await?.is_some());
 
     let raw = storage

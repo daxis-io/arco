@@ -475,6 +475,58 @@ async fn fenced_cut_restores_lost_pointer_with_surviving_reservation() -> Result
 }
 
 #[tokio::test]
+async fn lost_selected_pointer_refuses_claims_then_fenced_restore_preserves_authoritative_versions()
+-> Result<()> {
+    let (compactor, storage, cut) = populated_source().await?;
+    let selected = storage.get_raw(POINTER_PATH).await?;
+    let before = scoped_object_versions(&storage).await?;
+    assert!(before.contains_key(POINTER_PATH));
+    storage.delete(POINTER_PATH).await?;
+
+    // Bootstrap (unfenced) and fenced claim paths both refuse while the selection is absent.
+    let mut without_pointer = before.clone();
+    without_pointer.remove(POINTER_PATH);
+    let bootstrap = compactor
+        .compact_events(vec![])
+        .await
+        .expect_err("bootstrap must refuse a missing selected pointer");
+    assert!(matches!(
+        bootstrap,
+        arco_flow::error::Error::MissingManifestPointer { .. }
+    ));
+    assert!(bootstrap.to_string().contains("bootstrap refused"));
+    let claim = publish_empty_boundary(&compactor, &storage)
+        .await
+        .expect_err("fenced claim must refuse a missing selected pointer");
+    assert!(matches!(
+        claim,
+        arco_flow::error::Error::MissingManifestPointer { .. }
+    ));
+    assert_eq!(scoped_object_versions(&storage).await?, without_pointer);
+
+    // The sealed push cut restores under the fence and reinstalls the same selection bytes.
+    restore_fenced(&compactor, &storage, &cut, None).await?;
+    assert_eq!(storage.get_raw(POINTER_PATH).await?, selected);
+    let after = scoped_object_versions(&storage).await?;
+    for (path, version) in &without_pointer {
+        assert_eq!(
+            after.get(path),
+            Some(version),
+            "authoritative object {path} changed version during restore"
+        );
+    }
+    assert!(
+        compactor
+            .load_state()
+            .await?
+            .1
+            .runs
+            .contains_key("restore-failure-run")
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn restore_rejects_changed_destination_head_before_install() -> Result<()> {
     let (_source, _source_storage, cut) = populated_source().await?;
     let (destination, storage) = empty_destination()?;

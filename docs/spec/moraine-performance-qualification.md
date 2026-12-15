@@ -100,10 +100,14 @@ they do not establish a provider latency or throughput improvement.
 
 The warm keyed-catalog-create rehearsal now constructs stock authorities through
 the exact-root bindings, reusing the production read-cache ownership across
-requests in one actor. Direct authority construction has no read cache and
-does not exercise these observations. Apply the identical fixture change to
+requests in one actor. Direct authority construction installs a default cache
+but does not share it across separately constructed authorities. Apply the identical fixture change to
 both revisions for a matched comparison; this workload is not a schema-create
 or maintained steady-state qualification.
+
+Use a separate Cargo target for each matched source revision. An actor's build
+identity does not independently identify reused dependency artifacts; compiling
+only the example can leave a library from another worktree in a shared target.
 
 The staging build manifest now includes the shared adapter and core storage
 sources as well as the qualification actors. Builds default to a dedicated

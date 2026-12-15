@@ -95,8 +95,9 @@ Cancellation during HEAD publication requires the normal response-loss recovery;
 it does not prove the commit aborted. Existing retention and orphan collection
 rules apply.
 
-For a normal commit this reduces five serial upload stages to three: the batch,
-manifest and HEAD. It still performs five PUTs and retains complete state reconstruction,
+With the feature enabled, a commit without inline anchors has three upload
+stages instead of five: the batch, manifest and HEAD. It still performs five
+PUTs and retains complete state reconstruction,
 integrity checks, retry receipts, projection intents and HEAD response-loss
 reconciliation. A controlled concurrency test proves the publication ordering;
 the warm S3 replay also checks transport responses precede manifest and HEAD

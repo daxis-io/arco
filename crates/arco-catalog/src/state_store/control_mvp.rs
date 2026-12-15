@@ -11636,7 +11636,6 @@ fn segment_capacity_error(level: ControlMvpSegmentLevel, message: &str) -> Catal
 
 #[cfg(test)]
 mod tests {
-    #[cfg(feature = "experimental-parallel-publication")]
     mod parallel_publication;
 
     use std::ops::Range;
@@ -11715,7 +11714,6 @@ mod tests {
             self.arrow_gets.store(0, Ordering::SeqCst);
         }
 
-        #[cfg(feature = "experimental-parallel-publication")]
         fn arm_artifact(&self, path: String) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
             let (reached_tx, reached_rx) = oneshot::channel();
             let (release_tx, release_rx) = oneshot::channel();

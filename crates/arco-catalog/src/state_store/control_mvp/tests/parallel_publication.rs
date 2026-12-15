@@ -41,6 +41,64 @@ async fn collect_orphans(store: &ControlMvpStateStore) {
     .unwrap();
 }
 
+#[cfg(not(feature = "experimental-parallel-publication"))]
+#[tokio::test]
+async fn parallel_publication_is_serial_by_default_and_stops_after_first_failure() {
+    for failure in [false, true] {
+        let (backend, store, before, _) = native_head_store().await;
+        let mut txn = store
+            .begin_control_txn(TxnOptions::default())
+            .await
+            .unwrap();
+        txn.put(b"new", Bytes::from_static(b"native"))
+            .await
+            .unwrap();
+        let paths = artifact_paths(&store, &txn);
+        let mut gates: Vec<_> = paths
+            .iter()
+            .map(|path| backend.arm_artifact(path.clone()))
+            .collect();
+        if failure {
+            *backend.fail_artifact.lock().unwrap() = Some(paths[0].clone());
+        }
+        let previous_puts = backend.put_attempts.load(Ordering::SeqCst);
+        let mut commit = Box::pin(txn.commit());
+        while !gates.is_empty() {
+            assert!(poll!(commit.as_mut()).is_pending());
+            let (mut reached, release) = gates.remove(0);
+            reached.try_recv().unwrap();
+            for (reached, _) in &mut gates {
+                assert!(reached.try_recv().is_err());
+            }
+            assert_unpublished(&backend, &store, &before).await;
+            release.send(()).unwrap();
+            if failure {
+                break;
+            }
+        }
+        if failure {
+            assert!(commit.await.is_err());
+            assert_eq!(
+                backend.put_attempts.load(Ordering::SeqCst) - previous_puts,
+                1
+            );
+            assert_unpublished(&backend, &store, &before).await;
+            collect_orphans(&store).await;
+        } else {
+            commit.await.unwrap();
+            assert_eq!(
+                backend.put_attempts.load(Ordering::SeqCst) - previous_puts,
+                5
+            );
+            assert_eq!(
+                store.get(b"new").await.unwrap(),
+                Some(Bytes::from_static(b"native"))
+            );
+        }
+    }
+}
+
+#[cfg(feature = "experimental-parallel-publication")]
 #[tokio::test]
 async fn parallel_publication_waits_for_every_artifact_before_head() {
     let (backend, store, before, _) = native_head_store().await;
@@ -99,6 +157,7 @@ async fn parallel_publication_waits_for_every_artifact_before_head() {
     );
 }
 
+#[cfg(feature = "experimental-parallel-publication")]
 #[tokio::test]
 async fn parallel_publication_drains_failed_uploads_without_advancing_head() {
     for collision in [false, true] {
@@ -191,6 +250,7 @@ async fn parallel_publication_drains_failed_uploads_without_advancing_head() {
     }
 }
 
+#[cfg(feature = "experimental-parallel-publication")]
 #[tokio::test]
 async fn parallel_publication_cancellation_does_not_detach_head_publication() {
     for at_manifest in [false, true] {
@@ -239,6 +299,7 @@ async fn parallel_publication_cancellation_does_not_detach_head_publication() {
     }
 }
 
+#[cfg(feature = "experimental-parallel-publication")]
 #[tokio::test]
 async fn parallel_publication_still_waits_for_optional_anchor_dependencies() {
     for directory in [false, true] {

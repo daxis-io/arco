@@ -768,7 +768,6 @@ impl MicroCompactor {
     pub(crate) async fn compact_worker_pull(
         &self,
         update: &PullUpdate<'_>,
-        fence: u64,
         capture_projection: bool,
     ) -> Result<(CompactionResult, Option<(OrchestrationManifest, FoldState)>)> {
         if self.durability_mode != DurabilityMode::Visible || !self.tombstone_mode.emits() {
@@ -780,7 +779,7 @@ impl MicroCompactor {
         let result = self
             .compact_events_internal(
                 Vec::new(),
-                Some(fence),
+                Some(update.fence),
                 Some(orchestration_compaction_lock_path()),
                 Some(update),
                 capture_projection.then_some(&mut projection),
@@ -790,7 +789,7 @@ impl MicroCompactor {
         Ok((result, projection))
     }
 
-    #[tracing::instrument(skip(self, event_paths, pull, projection, mode), fields(event_count = event_paths.len()))]
+    #[tracing::instrument(skip(self, event_paths, lock_path, pull, projection, mode), fields(event_count = event_paths.len()))]
     #[allow(clippy::too_many_lines)]
     async fn compact_events_internal(
         &self,
@@ -1200,6 +1199,11 @@ impl MicroCompactor {
 
             let had_existing_l0 = !manifest.l0_deltas.is_empty();
             let mut delta_id = None;
+            if (should_merge_to_base || has_delta)
+                && let Some(update) = pull
+            {
+                update.trace_stage("projection_write");
+            }
             let storage_changed = if should_merge_to_base {
                 let snapshot_id = Ulid::new().to_string();
                 let base_tables = match self.write_base_snapshot_parquet(&snapshot_id, &state).await
@@ -1251,6 +1255,9 @@ impl MicroCompactor {
                 // preserving `schema_version`, and the resulting contradiction
                 // is what `validate_delete_channel` fails closed on.
                 let deletions_artifact = if self.tombstone_mode.emits() {
+                    if let Some(update) = pull {
+                        update.trace_stage("deletions_write");
+                    }
                     match self.write_delta_deletions(&new_delta_id, &deletions).await {
                         Ok(artifact) => Some(artifact),
                         Err(error) => {
@@ -2321,6 +2328,9 @@ impl MicroCompactor {
                 message: format!("failed to serialize manifest pointer: {e}"),
             })?;
 
+        if let Some(update) = pull {
+            update.trace_stage("fence_before_manifest");
+        }
         self.validate_fencing_lock(fencing_token, lock_path).await?;
 
         if let (Some(previous_manifest), Some(previous_pointer), Some(previous_pointer_hash)) = (
@@ -2340,6 +2350,9 @@ impl MicroCompactor {
             DurabilityMode::Visible => SnapshotPointerDurability::Visible,
             DurabilityMode::Persisted => SnapshotPointerDurability::Persisted,
         };
+        if let Some(update) = pull {
+            update.trace_stage("manifest_write");
+        }
         match publish_snapshot_pointer_transaction(
             &self.storage,
             &snapshot_path,
@@ -2351,6 +2364,7 @@ impl MicroCompactor {
             durability,
             async {
                 if let Some(update) = pull {
+                    update.trace_stage("fence_before_pointer");
                     self.validate_fencing_lock(fencing_token, lock_path)
                         .await
                         .map_err(|error| arco_core::Error::storage(error.to_string()))?;
@@ -2362,6 +2376,7 @@ impl MicroCompactor {
                             message: PULL_RECHECK.into(),
                         });
                     }
+                    update.trace_stage("pointer_cas");
                 }
                 Ok(())
             },

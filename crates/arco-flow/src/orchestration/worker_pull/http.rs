@@ -76,8 +76,8 @@ impl IntoResponse for PullError {
             Self::RunNotFound => (StatusCode::NOT_FOUND, "run not found"),
             Self::Conflict(message) => (StatusCode::CONFLICT, message),
             Self::Retryable(message) => (StatusCode::SERVICE_UNAVAILABLE, message),
-            Self::Authority(error) => {
-                tracing::warn!(%error, "worker-pull authority needs retry");
+            Self::Authority(_) => {
+                tracing::warn!("worker-pull authority needs retry");
                 (
                     StatusCode::SERVICE_UNAVAILABLE,
                     "worker-pull authority needs retry",

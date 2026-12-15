@@ -24,6 +24,43 @@ def marker_response(status, retry=0):
 
 
 class EvidenceTests(unittest.TestCase):
+    def test_actor_identity_binds_profile_and_publication_features(self):
+        sources = {"actor.rs": "source-digest"}
+        options = {"profile": "dev", "features": ["moraine-staging"]}
+        parallel = {
+            **options,
+            "features": options["features"]
+            + ["arco-catalog/experimental-parallel-publication"],
+        }
+        release = {**options, "profile": "release"}
+        identities = [
+            source_build_id("head", sources, value)
+            for value in (options, parallel, release)
+        ]
+        self.assertEqual(len(set(identities)), 3)
+        manifest = {
+            "head": "head",
+            "sources": sources,
+            "build_options": options,
+            "build_id": identities[0],
+        }
+        rows = [{"build_id": identities[0]}]
+        verify_actor_build(rows, manifest)
+        manifest["build_options"] = parallel
+        with self.assertRaises(ValueError):
+            verify_actor_build(rows, manifest)
+
+    def test_invalid_publication_mode_is_rejected_before_build(self):
+        with (
+            patch.dict(
+                "os.environ", {"ARCO_QUALIFICATION_PARALLEL_PUBLICATION": "fast"}
+            ),
+            patch("moraine_one_put_staging.capture") as capture,
+            self.assertRaisesRegex(ValueError, "expected parallel publication mode"),
+        ):
+            build(Path("unused"), True)
+        capture.assert_not_called()
+
     def test_publication_pipeline_accepts_serial_and_parallel_children(self):
         children, manifest, head, response = self.publication_events()
         tail = [manifest, response, head, response]

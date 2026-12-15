@@ -241,6 +241,15 @@ def inspect(evidence, workspace, arm, keys):
         marker_attempts[phase] = marker_heads(events[phase], phase != "verify")
         if arm == "stock" and phase != "verify":
             pipeline_peaks[phase] = publication_pipeline(events[phase])
+            features = (
+                load(evidence / "build.json")
+                .get("build_options", {})
+                .get("features", [])
+            )
+            parallel = "arco-catalog/experimental-parallel-publication" in features
+            assert pipeline_peaks[phase] == (3 if parallel else 1), (
+                "wrong publication mode"
+            )
         written = [r["object"] for r in dispatches if r["dispatch"] == "PUT"]
         if phase == "verify":
             assert not written

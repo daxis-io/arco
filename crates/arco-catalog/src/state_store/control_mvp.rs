@@ -6865,32 +6865,40 @@ impl ControlMvpTxn {
             let transaction_path = self.store.paths.tx_object(&self.tx_id);
             let segment_path = self.store.paths.l0_segment_object(&l0_reference.segment_id);
             let index_path = self.store.paths.segment_index(&l0_reference.segment_id);
-            // All bytes are already validated. Drain this fixed batch even on
-            // failure. GC treats young manifests as retention roots, so the
-            // manifest must remain after all dependencies, including anchors.
-            let (transaction, segment, index) = futures::join!(
-                put_immutable(
-                    &self.store.storage,
-                    &transaction_path,
-                    tx_bytes,
-                    "control MVP transaction object already exists",
-                ),
-                put_immutable_matching(
-                    &self.store.storage,
-                    &segment_path,
-                    l0_bytes,
-                    "control MVP L0 segment already exists with different bytes",
-                ),
-                put_immutable_matching(
-                    &self.store.storage,
-                    &index_path,
-                    l0_index_bytes,
-                    "control MVP L0 segment index already exists with different bytes",
-                ),
+            let transaction = put_immutable(
+                &self.store.storage,
+                &transaction_path,
+                tx_bytes,
+                "control MVP transaction object already exists",
             );
-            transaction?;
-            segment?;
-            index?;
+            let segment = put_immutable_matching(
+                &self.store.storage,
+                &segment_path,
+                l0_bytes,
+                "control MVP L0 segment already exists with different bytes",
+            );
+            let index = put_immutable_matching(
+                &self.store.storage,
+                &index_path,
+                l0_index_bytes,
+                "control MVP L0 segment index already exists with different bytes",
+            );
+            #[cfg(feature = "experimental-parallel-publication")]
+            {
+                // Drain the fixed experimental batch before propagating any error.
+                let (transaction, segment, index) = futures::join!(transaction, segment, index);
+                transaction?;
+                segment?;
+                index?;
+            }
+            #[cfg(not(feature = "experimental-parallel-publication"))]
+            {
+                transaction.await?;
+                segment.await?;
+                index.await?;
+            }
+            // GC expands young manifests, so all dependencies, including
+            // optional anchors, must succeed before the manifest is uploaded.
             for rendered in rendered_anchor {
                 put_immutable_matching(
                     &self.store.storage,
@@ -11628,6 +11636,7 @@ fn segment_capacity_error(level: ControlMvpSegmentLevel, message: &str) -> Catal
 
 #[cfg(test)]
 mod tests {
+    #[cfg(feature = "experimental-parallel-publication")]
     mod parallel_publication;
 
     use std::ops::Range;
@@ -11706,6 +11715,7 @@ mod tests {
             self.arrow_gets.store(0, Ordering::SeqCst);
         }
 
+        #[cfg(feature = "experimental-parallel-publication")]
         fn arm_artifact(&self, path: String) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
             let (reached_tx, reached_rx) = oneshot::channel();
             let (release_tx, release_rx) = oneshot::channel();

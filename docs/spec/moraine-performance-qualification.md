@@ -72,8 +72,13 @@ the pinned result directly instead of issuing a preliminary HEAD probe.
 
 ## Concurrent immutable publication
 
+The `experimental-parallel-publication` Cargo feature is opt-in. Production
+defaults retain serial uploads: the initial matched loopback experiment proved
+concurrency and correctness but regressed local ACK latency. Provider latency
+qualification is required before considering default activation.
+
 Format-9 commits validate and encode every candidate before starting storage
-writes. The transaction, L0 segment and directory then upload as one fixed
+writes. With the feature enabled, transaction, L0 segment and directory upload as one fixed
 batch of three concurrent requests. All three results settle before an error
 is returned or publication continues. Optional inline anchor segments and
 directories finish next, followed by the manifest and final conditional HEAD
@@ -97,6 +102,14 @@ reconciliation. A controlled concurrency test proves the publication ordering;
 the warm S3 replay also checks transport responses precede manifest and HEAD
 dispatches and reports the observed peak of outstanding PUTs. Provider latency
 and throughput require separate matched measurements.
+
+Set `ARCO_QUALIFICATION_PARALLEL_PUBLICATION=1` when running the qualification
+scripts to enable the experimental feature. Its default is `0`. Build manifests
+record the selected features and profile, and the actor build identity binds
+both options as well as source. Offline replay verifies the selected mode's
+observed concurrency. Use separate targets for the serial and experimental
+builds; neither a lower stage count nor loopback concurrency establishes a
+provider latency improvement.
 
 ## Transaction preparation observations
 

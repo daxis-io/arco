@@ -1,4 +1,8 @@
 //! Fixture-only v2 metadata handoff between iceberg-rust and Arco's current writer.
+//!
+//! The test supplies append update lists with placeholder manifest-list paths
+//! and stores serialized table metadata in scoped memory. Data and manifest
+//! I/O and engine handoff are outside this test.
 #![allow(
     clippy::expect_used,
     clippy::indexing_slicing,
@@ -47,7 +51,13 @@ const EMPTY_LOCATION: &str = concat!(
 const BRANCHED_TIMESTAMP: i64 = 1_796_538_381_119;
 const EMPTY_TIMESTAMP: i64 = 1_796_538_381_104;
 
-fn append(uuid: Uuid, parent: Option<i64>, id: i64, sequence: i64, timestamp: i64) -> Value {
+fn append_request(
+    uuid: Uuid,
+    parent: Option<i64>,
+    id: i64,
+    sequence: i64,
+    timestamp: i64,
+) -> Value {
     let mut snapshot = json!({
         "snapshot-id": id, "sequence-number": sequence, "timestamp-ms": timestamp,
         "manifest-list": format!("{SCOPE}warehouse/manifests/snap-{id}.avro"),
@@ -69,7 +79,7 @@ fn append(uuid: Uuid, parent: Option<i64>, id: i64, sequence: i64, timestamp: i6
     })
 }
 
-fn upstream_commit(base: &TableMetadata, location: &str, request: &Value) -> Bytes {
+fn build_upstream_head(base: &TableMetadata, location: &str, request: &Value) -> Bytes {
     let requirements: Vec<TableRequirement> =
         serde_json::from_value(request["requirements"].clone()).expect("upstream requirements");
     let updates: Vec<TableUpdate> =
@@ -156,6 +166,16 @@ impl PublishedTable {
             .expect("metadata refs")
             .iter()
             .map(|(name, reference)| {
+                for field in [
+                    "max-ref-age-ms",
+                    "max-snapshot-age-ms",
+                    "min-snapshots-to-keep",
+                ] {
+                    assert!(
+                        reference.get(field).is_none(),
+                        "{name}: {field} in fixture ref"
+                    );
+                }
                 let pointer_ref = SnapshotRef {
                     snapshot_id: reference["snapshot-id"].as_i64().expect("ref snapshot ID"),
                     ref_type: serde_json::from_value(reference["type"].clone()).expect("ref type"),
@@ -257,14 +277,14 @@ impl PublishedTable {
 }
 
 #[tokio::test]
-async fn branched_v2_upstream_append_hands_off_to_arco_and_replays() {
+async fn branched_v2_upstream_metadata_hands_off_to_arco_and_replays() {
     let base: TableMetadata = serde_json::from_slice(BRANCHED).expect("frozen branch and tag");
     let before: Value = serde_json::from_slice(BRANCHED).expect("frozen JSON");
     let append_ms = BRANCHED_TIMESTAMP + 1;
-    let bytes = upstream_commit(
+    let bytes = build_upstream_head(
         &base,
         BRANCHED_LOCATION,
-        &append(base.uuid(), Some(2), 3, 3, append_ms),
+        &append_request(base.uuid(), Some(2), 3, 3, append_ms),
     );
     let candidate: Value = serde_json::from_slice(&bytes).expect("raw upstream output");
     assert_stable_fields(&before, &candidate);
@@ -284,13 +304,11 @@ async fn branched_v2_upstream_append_hands_off_to_arco_and_replays() {
             Some(snapshot)
         );
     }
-    assert_eq!(
-        upstream
-            .current_snapshot()
-            .expect("upstream snapshot")
-            .parent_snapshot_id(),
-        Some(2)
-    );
+    let snapshot = upstream.current_snapshot().expect("upstream snapshot");
+    assert_eq!(snapshot.snapshot_id(), 3);
+    assert_eq!(snapshot.parent_snapshot_id(), Some(2));
+    assert_eq!(snapshot.sequence_number(), 3);
+    assert_eq!(snapshot.timestamp_ms(), append_ms);
 
     let location = format!("{}/metadata/3-upstream.metadata.json", base.location());
     let table = PublishedTable::new("orders", &location, bytes.clone()).await;
@@ -304,7 +322,7 @@ async fn branched_v2_upstream_append_hands_off_to_arco_and_replays() {
     assert!(initial_pointer.pending.is_none());
     let mut expected_locations = table.metadata_locations();
 
-    let request = append(base.uuid(), Some(3), 4, 4, append_ms + 1);
+    let request = append_request(base.uuid(), Some(3), 4, 4, append_ms + 1);
     let response = table.commit(&request).await.unwrap_or_else(|err| {
         panic!(
             "Arco refused the upstream head: {err:?}\n{}",
@@ -328,6 +346,8 @@ async fn branched_v2_upstream_append_hands_off_to_arco_and_replays() {
     assert_eq!(table.metadata_locations(), expected_locations);
     assert_stable_fields(&candidate, &response.metadata);
     assert_predecessor(&candidate, &response.metadata, &location, append_ms);
+    assert_eq!(response.metadata["current-snapshot-id"], 4);
+    assert_eq!(response.metadata["last-sequence-number"], 4);
     assert_eq!(
         response.metadata["refs"]["main"],
         json!({"snapshot-id": 4, "type": "branch"})
@@ -356,14 +376,15 @@ async fn branched_v2_upstream_append_hands_off_to_arco_and_replays() {
 }
 
 #[tokio::test]
-async fn upstream_omits_empty_properties_and_arco_refuses_the_raw_head() {
+async fn arco_refuses_raw_head_and_accepts_head_with_empty_properties_restored() {
     let base: TableMetadata = serde_json::from_slice(EMPTY).expect("frozen empty table");
     let before: Value = serde_json::from_slice(EMPTY).expect("frozen JSON");
     assert_eq!(before["properties"], json!({}));
-    let bytes = upstream_commit(
+    let append_ms = EMPTY_TIMESTAMP + 1;
+    let bytes = build_upstream_head(
         &base,
         EMPTY_LOCATION,
-        &append(base.uuid(), None, 1, 1, EMPTY_TIMESTAMP + 1),
+        &append_request(base.uuid(), None, 1, 1, append_ms),
     );
     let candidate: Value = serde_json::from_slice(&bytes).expect("raw upstream output");
     assert!(
@@ -379,6 +400,12 @@ async fn upstream_omits_empty_properties_and_arco_refuses_the_raw_head() {
         );
     }
     assert_predecessor(&before, &candidate, EMPTY_LOCATION, EMPTY_TIMESTAMP);
+    assert_eq!(candidate["last-updated-ms"], append_ms);
+    assert_eq!(candidate["current-snapshot-id"], 1);
+    assert_eq!(candidate["last-sequence-number"], 1);
+    assert_eq!(candidate["snapshots"][0]["snapshot-id"], 1);
+    assert_eq!(candidate["snapshots"][0]["sequence-number"], 1);
+    assert_eq!(candidate["snapshots"][0]["timestamp-ms"], append_ms);
 
     let location = format!("{}/metadata/1-upstream.metadata.json", base.location());
     let table = PublishedTable::new("events", &location, bytes.clone()).await;
@@ -387,9 +414,8 @@ async fn upstream_omits_empty_properties_and_arco_refuses_the_raw_head() {
         .await;
     let pointer = table.pointer().await;
     let locations = table.metadata_locations();
-    let result = table
-        .commit(&append(base.uuid(), Some(1), 2, 2, EMPTY_TIMESTAMP + 2))
-        .await;
+    let request = append_request(base.uuid(), Some(1), 2, 2, append_ms + 1);
+    let result = table.commit(&request).await;
     let Err(CommitError::Iceberg(IcebergError::Internal { message })) = result else {
         panic!(
             "Arco must refuse the raw upstream head: {result:?}\n{}",
@@ -405,6 +431,37 @@ async fn upstream_omits_empty_properties_and_arco_refuses_the_raw_head() {
     assert_eq!(table.pointer_puts(), 0);
     assert_eq!(table.metadata_locations(), locations);
     assert_eq!(table.metadata(&location).await, bytes);
+
+    // Use the same request and location in independent storage with one JSON field restored.
+    let mut restored = candidate.clone();
+    restored["properties"] = before["properties"].clone();
+    let restored_bytes =
+        Bytes::from(serde_json::to_vec(&restored).expect("serialize control head"));
+    let control = PublishedTable::new("events", &location, restored_bytes.clone()).await;
+    control
+        .put_metadata(EMPTY_LOCATION, Bytes::from_static(EMPTY))
+        .await;
+    let response = control
+        .commit(&request)
+        .await
+        .expect("append with properties restored");
+    let (published, _) = control.pointer().await;
+    assert_eq!(control.pointer_puts(), 1);
+    assert_eq!(
+        published.current_metadata_location,
+        response.metadata_location
+    );
+    assert_eq!(published.current_snapshot_id, Some(2));
+    assert_eq!(published.last_sequence_number, 2);
+    assert_eq!(response.metadata["current-snapshot-id"], 2);
+    assert_eq!(response.metadata["last-sequence-number"], 2);
+    assert_eq!(response.metadata["properties"], before["properties"]);
+    assert_eq!(
+        response.metadata["snapshots"],
+        json!([candidate["snapshots"][0], request["updates"][0]["snapshot"]])
+    );
+    assert_predecessor(&restored, &response.metadata, &location, append_ms);
+    assert_eq!(control.metadata(&location).await, restored_bytes);
 }
 
 #[tokio::test]
@@ -416,7 +473,7 @@ async fn v2_metadata_only_commit_advances_arco_sequence_but_not_upstream_sequenc
         "updates": [{"action": "set-properties", "updates": {"owner": "new-owner"}}]
     });
 
-    let bytes = upstream_commit(&base, BRANCHED_LOCATION, &request);
+    let bytes = build_upstream_head(&base, BRANCHED_LOCATION, &request);
     let upstream: Value = serde_json::from_slice(&bytes).expect("raw upstream output");
     let table =
         PublishedTable::new("orders", BRANCHED_LOCATION, Bytes::from_static(BRANCHED)).await;
@@ -432,8 +489,6 @@ async fn v2_metadata_only_commit_advances_arco_sequence_but_not_upstream_sequenc
         assert_predecessor(&before, head, BRANCHED_LOCATION, BRANCHED_TIMESTAMP);
     }
 
-    // An equal-sequence upstream successor fails the strict predecessor sequence
-    // check in CommitService::check_takeover_history even with an exact log entry.
     assert_eq!(before["last-sequence-number"], 2);
     assert_eq!(upstream["last-sequence-number"], 2);
     assert_eq!(arco.metadata["last-sequence-number"], 3);

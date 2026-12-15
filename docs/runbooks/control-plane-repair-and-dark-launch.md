@@ -194,9 +194,11 @@ fenced deletion are available. `current_head_only` remains for request/config co
 
 - Target the intended production tenant or workspace only after PI-3 code is deployed everywhere in
   scope.
-- If either compactor has internal OIDC enabled via `ARCO_INTERNAL_AUTH_*`, fetch an allowlisted ID
-  token first and add `-H "Authorization: Bearer $ARCO_INTERNAL_ID_TOKEN"` to the reconcile
-  commands below.
+- Flow reconciliation always requires internal OIDC. Set `ARCO_FLOW_COMPACTOR_ORIGIN` to the
+  private Flow compactor origin, including the scheme. Set `ARCO_INTERNAL_ID_TOKEN` to an ID token
+  for that compactor's configured issuer and audience from an allowlisted principal.
+- If the catalog compactor uses internal OIDC, fetch a token for its audience and send it as a
+  bearer token with the catalog requests below.
 - Confirm the compactor services are healthy:
 
 ```bash
@@ -253,9 +255,11 @@ curl -fsS http://$ARCO_COMPACTOR_HOST/internal/reconcile \
   -H 'Content-Type: application/json' \
   -d '{"domain":"search","repair":false,"repairScope":"full"}' | jq
 
-curl -fsS http://$ARCO_FLOW_COMPACTOR_HOST/internal/reconcile \
+curl --fail-with-body --silent --show-error \
+  "${ARCO_FLOW_COMPACTOR_ORIGIN:?set the private Flow compactor origin}/internal/reconcile" \
+  -H "Authorization: Bearer ${ARCO_INTERNAL_ID_TOKEN:?set the Flow compactor ID token}" \
   -H 'Content-Type: application/json' \
-  -d '{"repair":false,"repairScope":"full"}' | jq
+  -d '{"repair":false,"repairScope":"full"}'
 ```
 
 Enforce catalog cleanup explicitly (the flow request below reports deferred paths; it does not
@@ -274,9 +278,11 @@ curl -fsS http://$ARCO_COMPACTOR_HOST/internal/reconcile \
   -H 'Content-Type: application/json' \
   -d '{"domain":"search","repair":true,"repairScope":"full"}' | jq
 
-curl -fsS http://$ARCO_FLOW_COMPACTOR_HOST/internal/reconcile \
+curl --fail-with-body --silent --show-error \
+  "${ARCO_FLOW_COMPACTOR_ORIGIN:?set the private Flow compactor origin}/internal/reconcile" \
+  -H "Authorization: Bearer ${ARCO_INTERNAL_ID_TOKEN:?set the Flow compactor ID token}" \
   -H 'Content-Type: application/json' \
-  -d '{"repair":true,"repairScope":"full"}' | jq
+  -d '{"repair":true,"repairScope":"full"}'
 ```
 
 `repairScope=current_head_only` remains accepted for compatibility, but it should no longer find

@@ -93,18 +93,18 @@ OVERLAY_FILES = {
     "crates/arco-api/tests/support/packaged_logfood.rs": "aa30acfcfed55615c57cca5056de801308ed7b9b861abd506958dc9f20b34274",
     "crates/arco-api/tests/unity_catalog_table_read_production.rs": "f4054281a25639a1ea9df4e117c306a4713366fb1580f95d786ee2d410f19caf",
 }
-# STALE, do not trust for this head: the binary identities below were derived from the dccace52
-# build (Run 28, original source). They are kept only as historical references until a fresh exact
-# shipping-source build of the 598c06c1-based head produces new receipts and binary digests.
-BUILD_RECEIPT_SHA256 = "c03aa366854203646bbe9ff270ee4a969404933b9df96cb27bb5d08035898c53"  # dccace52 build receipt (see BUILD-RECEIPT.json)
+# Binary identities re-pinned from the guest build of 598c06c1 (receipt sha256 7a5cec37...), built
+# from pristine tree 5b4a9ca4 with the hosted profile arguments and CARGO_BUILD_JOBS=1. The overlay test
+# binary was built from overlay tree 905e8099 with --features aws,test-utils.
+BUILD_RECEIPT_SHA256 = "7a5cec3794a2495ca44b1e8cf3d071a4cfe83660d93f2f4e7f7897f6e1950af0"  # guest build receipt
 PRODUCT_BINARIES = {
-    "arco-api": "82099a52f9faf8febab210127ee20517a209d33d5224e71a0cf312ec4a780854",
-    "arco_flow_automation_reconciler": "22743fd21213f17ab8fe753c28c16b2f87c049f42283a05464d20765ab2acb75",
-    "arco_flow_dispatcher": "1282ab70909393c01a8a89e9c1efc28ccbe6a4b4e50a751093aafe0dfafe389b",
-    "arco_flow_sweeper": "335123cb94299b2e6f1bbc66fbdf8b33d69b00da9a06574c8801a52e6e7ff119",
-    "arco_flow_compactor": "8f6fe1c6fdb37152c2f7ea6fa5be7c0cfaac27cf89da4bad17893d8db96a636b",
+    "arco-api": "141595de59dbaef5b539c81c104f52f228dae7a61ff43311bd77264c6d171c41",
+    "arco_flow_automation_reconciler": "9964abd956ab83007ac295ed3758b3fd61e77ee7bc510f4cf37119306be2f322",
+    "arco_flow_dispatcher": "4dde04ac6332eb18aafa5090adb9f6253bb8d528dd0968945ebcf489f7e87166",
+    "arco_flow_sweeper": "88b2b3ea91e975b2020fd195459ba64be4200b3351e048cb009668659313ae9a",
+    "arco_flow_compactor": "7b1fecb5aa5424b750b5a5a7db127017ad779c7a284937dac8621d4bc6645b25",
 }
-TEST_BINARY_SHA256 = "6821560e1a1124f582f389b66d67a584d138054f3ab858c50cb30446b9862d93"
+TEST_BINARY_SHA256 = "428b9a4c07dc07212d31442671643fb3b441e2e909e8574045f3cf6ad87ee683"
 MINIO_SHA256 = "2fd48aa1ba7c667fb381141c16ac874592af09183a38d40eb25b8383a19e3c0c"
 WHEELS = {
     "Deprecated-1.2.18-py2.py3-none-any.whl": "bd5011788200372a32418f888e326a09ff80d0214bd961147cfed01b5c018eec",

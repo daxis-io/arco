@@ -26,7 +26,7 @@ from catalog_native_http_retry import (
     write_json,
 )
 from catalog_native_http_retry import Wire as NativeWire
-from moraine_one_put_loopback import Fixture
+from moraine_one_put_loopback import TENANT, Fixture
 
 CONFLICT_CODE = b"ConditionalRequestConflict"
 CONFLICT_XML = (
@@ -176,6 +176,8 @@ class Wire(NativeWire):
         # Test-only operator write at the fake provider, outside any API process. The selected
         # bytes and their version are read under one lock. A stale version loses the CAS with a
         # 412 PUT. A current version that fails validation is refused with no PUT at all.
+        # Loopback-only: the operator may touch only the dedicated fixture workspace.
+        assert key.startswith(f"tenant={TENANT}/workspace=inline-proof-rolling-native-")
         with self.lock:
             data, current = self.objects[key]
             row = {
@@ -583,6 +585,9 @@ def validate(data, check):
 
 
 def expect(head, state, generation):
+    if head.get("inline") != {}:
+        # Receipt-first: a committed cut is selected, so no fence or reopen may grant.
+        return "selected committed receipt blocks fence and reopen"
     retry = head.get("native_create_retry")
     if not isinstance(retry, dict) or retry.get("state") != state:
         return f"selected HEAD is not {state}"
@@ -752,6 +757,21 @@ def parked_create_before_fence(t):
         assert fence["response"] == 412 and not fence["applied"]
         assert fence["if_match"] == spend["written_etag"] != committed_version
         assert t.wire.objects[t.head][1] == committed_version
+        # Receipt-first: the selected committed cut carries the matching receipt, so a
+        # current-version fence or reopen is refused with no PUT and no write.
+        writes = len(puts(t.wire.trace))
+        refused = operator(
+            t, "receipt-first-fence", committed_version, "spent", "fenced", 2, D1
+        )
+        assert refused is None
+        assert (
+            "committed receipt" in t.phases[t.name + "/receipt-first-fence"]["refused"]
+        )
+        assert len(puts(t.wire.trace)) == writes
+        result = t.selected(
+            "verify-receipt-first", json.loads(t.wire.objects[t.head][0])
+        )
+        assert result["receipts"] and result["intents"]
         body, _ = t.phase(fresh, "replay", status=201)
         t.committed(create, spend["written_etag"], body)
 
@@ -910,6 +930,19 @@ def reopened_two_spenders(t):
         t.committed(create2, spend2["written_etag"], body)
 
 
+def reopened_foreign_requests(t):
+    witness, spend, create, current = parked_then_reopened(t)
+    with t.server("fresh") as fresh:
+        # Foreign principal and request digests/keys never spend the owner's permit.
+        t.unresolved(fresh, "foreign-caller", caller="other-owner")
+        t.unresolved(fresh, "foreign-digest", req=(*CREATE[:2], "changed"))
+        t.unresolved(fresh, "foreign-key", req=(OTHER[0], *CREATE[1:]))
+        assert t.wire.objects[t.head][1] == current
+        body, (spend2, create2) = t.phase(fresh, "owner-spend", status=201, put_count=2)
+        bound_spend(spend2, witness, generation=5)
+        t.committed(create2, spend2["written_etag"], body)
+
+
 def legacy_bare_spent(t):
     with t.server("initial") as initial:
         witness = t.rejected(initial)
@@ -943,6 +976,7 @@ def main():
         "reopen-ack-lost-applied": lambda t: reopen_ack_lost(t, applied=True),
         "reopen-ack-lost-unapplied": lambda t: reopen_ack_lost(t, applied=False),
         "reopened-two-spenders": reopened_two_spenders,
+        "reopened-foreign-requests": reopened_foreign_requests,
         "legacy-bare-spent": legacy_bare_spent,
         "crash-before-witness": crash_before_witness,
         **{fault: lambda t, fault=fault: untyped(t, fault) for fault in UNTYPED},

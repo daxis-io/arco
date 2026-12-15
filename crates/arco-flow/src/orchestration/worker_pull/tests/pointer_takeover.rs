@@ -593,3 +593,34 @@ async fn pointer_takeover_refuses_exhausted_lease_and_keeps_ambiguous_acquisitio
     );
     assert!(backend.pointer_writes.lock().unwrap().is_empty());
 }
+
+#[tokio::test]
+async fn claimed_worker_pull_selection_refuses_push_before_claim() {
+    let (_, host, _) = fixture();
+    host.accept_plan(&plan("pull-only", 1)).await.unwrap();
+    let storage = &host.storage;
+    let compactor = MicroCompactor::new(storage.clone())
+        .with_delta_tombstones(crate::orchestration::compactor::DeltaTombstoneMode::Emit);
+    let path = orchestration_manifest_pointer_path();
+    let (before, meta) = storage
+        .get_bounded_with_meta(path, usize::MAX)
+        .await
+        .unwrap();
+    assert!(matches!(
+        compactor.acquire_push_compaction_lease().await,
+        Err(Error::Configuration { message }) if message == "worker pull owns compaction for this workspace"
+    ));
+
+    let guard = lock(storage).acquire(DEFAULT_LOCK_TTL, 1).await.unwrap();
+    assert!(matches!(
+        compactor.compact_events_claimed_requiring(Vec::new(), &BTreeSet::new(), &guard).await,
+        Err(Error::Configuration { message }) if message == "worker pull owns compaction for this workspace"
+    ));
+    let (after, after_meta) = storage
+        .get_bounded_with_meta(path, usize::MAX)
+        .await
+        .unwrap();
+    assert_eq!(after, before);
+    assert_eq!(after_meta.version, meta.version);
+    guard.release().await.unwrap();
+}

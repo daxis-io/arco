@@ -15,10 +15,10 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use arco_core::ScopedStorage;
 use arco_core::storage::{MemoryBackend, StorageBackend, WritePrecondition, WriteResult};
+use arco_core::{IcebergPaths, ScopedStorage};
 use arco_iceberg::commit::{CommitError, CommitService};
-use arco_iceberg::events::CommittedReceipt;
+use arco_iceberg::events::{CommittedReceipt, PendingReceipt};
 use arco_iceberg::gc::{MetadataGcPlan, MetadataGcPlanner, OrphanGcConfig};
 use arco_iceberg::idempotency::{
     ClaimResult, IdempotencyMarker, IdempotencyStatus, IdempotencyStore, IdempotencyStoreImpl,
@@ -26,7 +26,7 @@ use arco_iceberg::idempotency::{
 };
 use arco_iceberg::pointer::{
     CasResult, IcebergTablePointer, PendingPointerUpdate, PointerStore, PointerStoreImpl,
-    UpdateSource,
+    SnapshotRef, SnapshotRefType, UpdateSource,
 };
 use arco_iceberg::reconciler::{IcebergReconciler, MetadataLogWalker, Reconciler};
 use arco_iceberg::transactions::{
@@ -215,6 +215,16 @@ impl Catalog {
             keep.into_iter().map(path).collect::<HashSet<_>>()
         );
         plan
+    }
+
+    async fn object_versions(&self) -> HashMap<String, String> {
+        self.storage
+            .list_meta("")
+            .await
+            .expect("inventory fixture scope")
+            .into_iter()
+            .map(|object| (object.path.to_string(), object.version))
+            .collect()
     }
 
     async fn assert_walk(&self, root: i64, reachable: &[i64], missing: usize) {
@@ -461,6 +471,306 @@ async fn covered_commit_retry_loses_direct_proof_when_history_is_trimmed() {
             assert_eq!(after_gc.metadata_location, path(1));
         }
         assert_eq!(marker.event_id, claimed.event_id);
+    }
+}
+
+#[tokio::test]
+#[allow(
+    clippy::too_many_lines,
+    reason = "keep the paired setup and durable replay assertions together"
+)]
+async fn stale_covered_commit_retry_characterizes_writer_switch_defect_after_trim() {
+    let first = metadata(1, &[], Some("1"), false);
+    let second = build_next(
+        serde_json::from_value(first.clone()).expect("decode base"),
+        2,
+    );
+    let original = serde_json::to_value(&second.metadata).expect("serialize original commit");
+    let original_snapshot = original["snapshots"]
+        .as_array()
+        .expect("original snapshots")
+        .iter()
+        .find(|snapshot| snapshot["snapshot-id"] == 2)
+        .expect("original append");
+    let third = build_next(second.metadata, 3);
+    let fourth = build_next(third.metadata.clone(), 4);
+    assert_log(fourth.metadata.metadata_log(), &history([3]));
+    assert_log(&fourth.expired_metadata_logs, &history([2]));
+    let untrimmed = with_untrimmed_log(&fourth.metadata, &history([2, 3]));
+    let trimmed_writer_switch_defect =
+        serde_json::to_value(&fourth.metadata).expect("serialize trimmed metadata");
+
+    let request = json!({
+        "requirements": [{"type": "assert-table-uuid", "uuid": TABLE}],
+        "updates": [
+            {"action": "add-snapshot", "snapshot": original_snapshot},
+            {"action": "set-snapshot-ref", "type": "branch", "ref-name": "main", "snapshot-id": 2}
+        ]
+    });
+    let request_hash = canonical_request_hash(&request).expect("hash append request");
+    let request: CommitTableRequest = serde_json::from_value(request).expect("decode append");
+    let mut claimed = IdempotencyMarker::new_in_progress(
+        "018cc251-f400-7000-8000-000000000003".into(),
+        TABLE,
+        request_hash.clone(),
+        path(1),
+        path(2),
+    );
+    // Backdate both claims to the original commit's fixed fixture timestamp.
+    claimed.started_at = DateTime::from_timestamp_millis(timestamp(2)).expect("fixture timestamp");
+    claimed.event_id = ulid::Ulid::from_parts(timestamp(2).cast_unsigned(), 0);
+    let pending = PendingReceipt {
+        table_uuid: TABLE,
+        commit_key: CommitKey::from_metadata_location(&claimed.metadata_location),
+        event_id: claimed.event_id,
+        metadata_location: claimed.metadata_location.clone(),
+        base_metadata_location: claimed.base_metadata_location.clone(),
+        snapshot_id: Some(2),
+        source: UpdateSource::Unknown,
+        started_at: claimed.started_at,
+    };
+    let pending_path =
+        PendingReceipt::storage_path(pending.started_at.date_naive(), &pending.commit_key);
+    let marker_path = IdempotencyMarker::storage_path(&TABLE, &claimed.idempotency_key_hash);
+    let pointer_path = IcebergPaths::pointer_path(&TABLE);
+    let mut pointer = IcebergTablePointer::new(TABLE, path(4));
+    pointer.updated_at = DateTime::from_timestamp_millis(timestamp(4)).expect("fixture timestamp");
+    pointer.previous_metadata_location = Some(path(3));
+    pointer.last_sequence_number = 4;
+    pointer.current_snapshot_id = Some(4);
+    pointer.refs.insert(
+        "main".into(),
+        SnapshotRef {
+            snapshot_id: 4,
+            ref_type: SnapshotRefType::Branch,
+            max_ref_age_ms: None,
+            max_snapshot_age_ms: None,
+            min_snapshots_to_keep: None,
+        },
+    );
+
+    for (current, retained) in [(untrimmed, true), (trimmed_writer_switch_defect, false)] {
+        let catalog = Catalog::new();
+        catalog.put(1, &first).await;
+        catalog.put(2, &original).await;
+        catalog.put(3, &third.metadata).await;
+        catalog.put(4, &current).await;
+        catalog.point(&pointer).await;
+        catalog.assert_walk(4, &[4, 3, 2, 1], 0).await;
+
+        // Later commits superseded the original pointer publication, leaving its pending receipt and claim.
+        let result = catalog
+            .storage
+            .put(
+                &pending_path,
+                Bytes::from(serde_json::to_vec(&pending).expect("serialize pending receipt")),
+                WritePrecondition::DoesNotExist,
+            )
+            .await
+            .expect("seed original pending receipt");
+        let WriteResult::Success {
+            version: pending_version,
+        } = result
+        else {
+            unreachable!("fixture pending receipt already exists");
+        };
+        let markers = IdempotencyStoreImpl::new(Arc::clone(&catalog.storage));
+        assert!(matches!(
+            markers.claim(&claimed).await.expect("seed stale claim"),
+            ClaimResult::Success { .. }
+        ));
+        let (before_marker, before_marker_version) = markers
+            .load(&TABLE, &claimed.idempotency_key_hash)
+            .await
+            .expect("load original marker")
+            .expect("original marker exists");
+        assert!(before_marker.is_stale(Duration::minutes(10)));
+        assert_eq!(json!(before_marker), json!(claimed));
+
+        let pointers = catalog.pointer_store();
+        let before_pointer = pointers
+            .load(&TABLE)
+            .await
+            .expect("load pointer")
+            .expect("pointer exists");
+        assert_eq!(before_pointer.0, pointer);
+        assert_eq!(current["current-snapshot-id"], 4);
+        assert_eq!(current["refs"]["main"]["snapshot-id"], 4);
+        let current_snapshots = current["snapshots"].as_array().expect("current snapshots");
+        assert!(current_snapshots.contains(original_snapshot));
+        assert_eq!(
+            current_snapshots
+                .iter()
+                .filter(|snapshot| snapshot["snapshot-id"] == 2)
+                .count(),
+            1
+        );
+        let mut expected = catalog.object_versions().await;
+        assert_eq!(expected.len(), 7);
+        assert_eq!(expected.get(&pending_path), Some(&pending_version));
+
+        let service = CommitService::new(Arc::clone(&catalog.storage));
+        let replay = || {
+            service.commit_table(
+                TABLE,
+                "fixture",
+                "table",
+                request.clone(),
+                request_hash.clone(),
+                claimed.idempotency_key.clone(),
+                UpdateSource::Unknown,
+                TENANT,
+                WORKSPACE,
+            )
+        };
+        let response = replay().await.expect("replay stale append");
+        let (marker, marker_version) = markers
+            .load(&TABLE, &claimed.idempotency_key_hash)
+            .await
+            .expect("load replay marker")
+            .expect("replay marker exists");
+        let after_pointer = pointers
+            .load(&TABLE)
+            .await
+            .expect("load replay pointer")
+            .expect("pointer exists");
+        let after = catalog.object_versions().await;
+
+        assert_eq!(marker.status, IdempotencyStatus::Committed);
+        assert_eq!(marker.table_uuid, TABLE);
+        assert_eq!(marker.idempotency_key, claimed.idempotency_key);
+        assert_eq!(marker.idempotency_key_hash, claimed.idempotency_key_hash);
+        assert_eq!(marker.request_hash, claimed.request_hash);
+        assert_eq!(
+            marker.response_metadata_location.as_deref(),
+            Some(response.metadata_location.as_str())
+        );
+        assert_eq!(marker.metadata_location, response.metadata_location);
+        assert_ne!(marker_version, before_marker_version);
+        expected.insert(marker_path.clone(), marker_version.0);
+
+        let version_of = |path: &str| after.get(path).expect("replay object exists").clone();
+        let commit_key = CommitKey::from_metadata_location(&response.metadata_location);
+        // Discover the receipt date from storage so a retry across midnight needs no clock seam.
+        let receipt_path = |status| {
+            let suffix = format!("/iceberg/{status}/{commit_key}.json");
+            after
+                .keys()
+                .find(|path| path.starts_with("events/") && path.ends_with(&suffix))
+                .expect("receipt for replay result")
+                .clone()
+        };
+        let committed_path = receipt_path("committed");
+        let committed: CommittedReceipt = serde_json::from_slice(
+            &catalog
+                .storage
+                .get(&committed_path)
+                .await
+                .expect("read committed receipt"),
+        )
+        .expect("decode committed receipt");
+        assert_eq!(committed.commit_key, commit_key);
+        assert_eq!(committed.table_uuid, TABLE);
+        assert_eq!(committed.event_id, marker.event_id);
+        assert_eq!(committed.metadata_location, response.metadata_location);
+        assert_eq!(
+            committed.previous_metadata_location.as_deref(),
+            Some(marker.base_metadata_location.as_str())
+        );
+        assert_eq!(committed.snapshot_id, Some(2));
+        expected.insert(committed_path.clone(), version_of(&committed_path));
+
+        if retained {
+            assert_eq!(response.metadata_location, path(2));
+            assert_eq!(response.metadata, original);
+            assert_eq!(marker.event_id, claimed.event_id);
+            assert_eq!(
+                marker.base_metadata_location,
+                claimed.base_metadata_location
+            );
+            assert_eq!(marker.started_at, claimed.started_at);
+            assert_eq!(after_pointer, before_pointer);
+        } else {
+            // Negative writer-switch qualification: the UUID still matches, so takeover
+            // reapplies the append. Replace these defect assertions when replay is fixed.
+            assert_ne!(response.metadata_location, claimed.metadata_location);
+            assert_ne!(marker.event_id, claimed.event_id);
+            assert_ne!(commit_key, pending.commit_key);
+            assert_eq!(marker.base_metadata_location, path(4));
+            let (published, version) = after_pointer;
+            assert_ne!(version, before_pointer.1);
+            assert_eq!(
+                published.current_metadata_location,
+                response.metadata_location
+            );
+            assert_eq!(published.previous_metadata_location, Some(path(4)));
+            assert_eq!(published.last_sequence_number, 5);
+            assert_eq!(published.current_snapshot_id, Some(2));
+            assert_eq!(published.refs.get("main").expect("main ref").snapshot_id, 2);
+
+            let stored: Value = serde_json::from_slice(
+                &catalog
+                    .storage
+                    .get(&published.current_metadata_location)
+                    .await
+                    .expect("read published takeover metadata"),
+            )
+            .expect("decode published JSON");
+            assert_eq!(stored, response.metadata);
+            assert_eq!(stored["last-sequence-number"], 5);
+            assert_eq!(stored["current-snapshot-id"], 2);
+            assert_eq!(stored["refs"]["main"]["snapshot-id"], 2);
+            let published_snapshots = stored["snapshots"].as_array().expect("published snapshots");
+            assert_eq!(
+                published_snapshots
+                    .iter()
+                    .filter(|snapshot| snapshot["snapshot-id"] == 2)
+                    .count(),
+                2,
+                "writer-switch defect: the published metadata repeats the original snapshot ID"
+            );
+            assert_eq!(published_snapshots.len(), current_snapshots.len() + 1);
+            assert!(published_snapshots.starts_with(current_snapshots));
+            assert_eq!(published_snapshots.last(), Some(original_snapshot));
+
+            let takeover_pending_path = receipt_path("pending");
+            let takeover_pending: PendingReceipt = serde_json::from_slice(
+                &catalog
+                    .storage
+                    .get(&takeover_pending_path)
+                    .await
+                    .expect("read takeover receipt"),
+            )
+            .expect("decode takeover receipt");
+            assert_eq!(
+                json!(takeover_pending),
+                json!(PendingReceipt {
+                    table_uuid: TABLE,
+                    commit_key,
+                    event_id: marker.event_id,
+                    metadata_location: marker.metadata_location,
+                    base_metadata_location: path(4),
+                    snapshot_id: Some(2),
+                    source: UpdateSource::Unknown,
+                    started_at: marker.started_at,
+                })
+            );
+            expected.insert(
+                takeover_pending_path.clone(),
+                version_of(&takeover_pending_path),
+            );
+            expected.insert(pointer_path.clone(), version.0);
+            expected.insert(
+                response.metadata_location.clone(),
+                version_of(&response.metadata_location),
+            );
+        }
+        // The original pending receipt and all four original metadata objects keep their versions.
+        assert_eq!(after, expected);
+        let again = replay().await.expect("replay finalized marker");
+        assert_eq!(again.metadata_location, response.metadata_location);
+        assert_eq!(again.metadata, response.metadata);
+        assert_eq!(catalog.object_versions().await, after);
     }
 }
 

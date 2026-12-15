@@ -1,0 +1,103 @@
+# Catalog Storage Enrollment
+
+The on-demand `arco-api provision-catalog CONFIG` command owns initial catalog
+allocation. It retains the expected identity in a separate object-storage bucket.
+`arco-api serve-enrolled CONFIG` verifies that identity and refuses to recreate a
+catalog after its entire prefix disappears. These commands support one legacy
+tenant/workspace catalog root. They are not a replacement or restore tool.
+
+## Deployment prerequisites
+
+Retain the registry outside the failure boundary being protected. For whole-bucket
+loss, another prefix in that same bucket is insufficient. The commands reject
+obvious bucket aliases but cannot prove independence of provider endpoints or
+credentials. The deployment owns that proof and registry backup/recovery.
+
+Use separate provisioner and runtime roles. The provisioner needs exact-key reads
+and conditional writes in the registry and the catalog initialization permissions
+listed in the [storage-access contract](storage-access-contract.md). Runtime must
+have only read access to the registry and local identity claim. It retains normal
+catalog permissions elsewhere. Neither role needs registry listing. The serving
+backend also refuses runtime writes to the identity and completion markers.
+
+Close serving, compaction, maintenance, and restore writers while provisioning or
+enrolling. The command does not establish this deployment fence. Keep other
+unprotected writers stopped after enrollment. This initial server mode requires
+in-process compaction and refuses external compactor URLs, control-v1 bindings,
+operator endpoints, and worker-pull pilots. It does not qualify separate Flow,
+metastore, identity, or table-data services.
+
+## Configuration and commands
+
+Create and retain a non-secret configuration file outside the catalog backend:
+
+```json
+{
+  "registry_bucket": "s3://independent-allocation-registry",
+  "allocation": {
+    "tenant": "acme",
+    "workspace": "production",
+    "storage_bucket": "s3://catalog-data",
+    "operation_id": "24b20f13-932e-42d0-929a-4c6fe585c87c",
+    "adopt_existing": false
+  }
+}
+```
+
+Use your own bucket references and generate a new UUID once per allocation; the
+UUID above is illustrative. Preserve the complete file and reuse it on retries.
+Never generate a new operation ID in response to a timeout or recovery error.
+Standard provider credentials are used; no credentials belong in this file.
+
+With the exclusive fence held and the provisioner role:
+
+```sh
+arco-api provision-catalog allocation.json
+```
+
+For an existing valid catalog, set `adopt_existing` to `true` before the first
+attempt. Enrollment validates the existing manifests. Reusing a completed
+operation validates state without reinitializing it. A pending adoption retry
+also requires the original catalog to remain valid; it cannot recreate lost state.
+Changing the operation or
+adoption mode after reservation is a conflict. Missing registry plus a surviving
+identity claim is a recovery error, not permission to reserve again.
+
+After successful provisioning, start every serving replica with its runtime role:
+
+```sh
+export ARCO_STORAGE_BUCKET=s3://catalog-data
+arco-api serve-enrolled allocation.json
+```
+
+The bucket must exactly match the configured allocation. Missing/malformed config,
+missing or pending registry state, a mismatched claim, and missing required catalog
+state prevent startup. Every backend operation rechecks allocation evidence, so a
+running server also refuses after prefix loss. A request for another scope fails;
+this command does not provide a multi-scope registry resolver. Existing authentication
+and authorization configuration still applies.
+
+Pin this command and file in deployment configuration. Starting plain `arco-api`
+selects the legacy server; the deployment must prevent that downgrade for an
+enrolled scope. Library embedders use `CatalogStorageProvisioner::open` and give
+the returned checked backend to every catalog consumer, not raw operator clients.
+
+## Recovery limits
+
+The external registry transitions only from pending to ready by conditional write.
+The local claim is create-only and retained permanently. Do not delete either
+record, edit the ready bit, or copy a claim onto an empty catalog to bypass refusal.
+Provisioning retries can reconcile lost responses, but concurrent destructive
+administration must remain fenced. Once ready, loss is a recovery event.
+
+This implementation deliberately provides no replacement, retirement, generation
+change, or recovery-point selection command. Those operations require the drain
+and restore-authority contract in [ADR-048](../../../adr/adr-048-independent-catalog-storage-identity.md).
+Identity comparison cannot prove that a cloned store or older backup with the same
+identity contains the latest acknowledged history. Already-issued signed URLs retain
+their normal expiration.
+
+Allocation checks add metadata reads to each storage operation and require the
+registry to be available. Memory-backend tests are not provider, latency, or
+deployment qualification; qualify both independently configured stores and their
+role separation before production use.

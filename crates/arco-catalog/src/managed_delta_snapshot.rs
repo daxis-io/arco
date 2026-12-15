@@ -1,11 +1,13 @@
 //! Selected, finite reader holds for the co-located managed Delta read profile.
 
+use std::sync::Arc;
+
 use arco_core::canonical_json::to_canonical_bytes;
 use arco_core::lock::LockGuard;
 use arco_core::managed_delta_snapshot::{
     ManagedDeltaSnapshotObject, ManagedDeltaSnapshotRef, is_snapshot_digest,
 };
-use arco_core::storage::MemoryBackend;
+use arco_core::storage::{MemoryBackend, StorageBackend};
 use arco_core::{DeltaPaths, ScopedStorage, WritePrecondition, WriteResult};
 use bytes::Bytes;
 use chrono::{DateTime, TimeDelta, Utc};
@@ -59,6 +61,63 @@ fn record_path(id: &str) -> String {
 pub fn supports_local_reader_holds(storage: &ScopedStorage) -> bool {
     let backend: &dyn std::any::Any = storage.backend().as_ref();
     storage.scope().workspace_id().is_some() && backend.is::<MemoryBackend>()
+}
+
+/// Operator evidence for the private bucket's deletion boundary.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct R2DeletionBoundaryAttestation {
+    /// Affirms isolation from outside deleters, object expiry, vacuum and log cleanup.
+    pub private_isolated_bucket: bool,
+    /// Non-secret reference to the operator's supporting evidence.
+    pub evidence_ref: String,
+}
+
+/// Deployment approval for reader holds on one co-located R2 workspace.
+pub struct R2ReaderHoldProfile(ScopedStorage);
+
+impl R2ReaderHoldProfile {
+    /// Binds an operator-attested workspace to the exact co-located R2 store.
+    ///
+    /// The caller verifies the deployment mapping and obtains the attestation
+    /// from the operator. This checks the attestation is present and affirmative.
+    /// The backend must independently match the approved R2 endpoint and bucket.
+    ///
+    /// # Errors
+    ///
+    /// Rejects missing attestation, unsupported adapters, mismatched R2 identity and invalid scopes.
+    pub fn from_operator_attestation(
+        backend: Arc<dyn StorageBackend>,
+        endpoint: &str,
+        bucket: &str,
+        tenant: &str,
+        workspace: &str,
+        attestation: &R2DeletionBoundaryAttestation,
+    ) -> arco_core::Result<Self> {
+        if !attestation.private_isolated_bucket
+            || attestation.evidence_ref.trim().is_empty()
+            || attestation.evidence_ref.len() > 256
+            || attestation.evidence_ref.chars().any(char::is_control)
+            || !backend.matches_r2_authority(endpoint, bucket)
+        {
+            return Err(arco_core::Error::InvalidInput(
+                "managed Delta reader retention requires an attested R2 authority".into(),
+            ));
+        }
+        ScopedStorage::new(backend, tenant, workspace).map(Self)
+    }
+}
+
+/// Checks the process-local profile or the exact root approved by the deployment.
+#[must_use]
+pub fn supports_reader_holds(
+    storage: &ScopedStorage,
+    profile: Option<&R2ReaderHoldProfile>,
+) -> bool {
+    profile.map_or_else(
+        || supports_local_reader_holds(storage),
+        |profile| storage.same_root(&profile.0),
+    )
 }
 
 fn delta_target(id: &str, plan_id: &str) -> RetentionTarget {
@@ -242,11 +301,13 @@ pub(crate) async fn protection(
 async fn coordinate(
     storage: &ScopedStorage,
     pin: &str,
+    profile: Option<&R2ReaderHoldProfile>,
     budget: &mut WorkspaceIoBudget,
 ) -> Result<(LockGuard<ScopedStorage>, RetentionMutationEpoch)> {
-    if !supports_local_reader_holds(storage) {
+    if !supports_reader_holds(storage, profile) {
         return Err(CatalogError::UnsupportedOperation {
-            message: "managed Delta reader holds require a co-located process-local store".into(),
+            message: "managed Delta reader holds require an approved co-located workspace store"
+                .into(),
         });
     }
     let mut guard = budget
@@ -344,6 +405,7 @@ pub async fn retain_verified_snapshot(
     catalog_id: uuid::Uuid,
     input_identity: Value,
     objects: Vec<ManagedDeltaSnapshotObject>,
+    profile: Option<&R2ReaderHoldProfile>,
 ) -> Result<(ManagedDeltaSnapshotRef, String)> {
     let descriptor = Descriptor {
         catalog_id,
@@ -356,7 +418,7 @@ pub async fn retain_verified_snapshot(
     let target = delta_target(&reference.descriptor_sha256, plan_id);
     target.validate()?;
     let mut budget = WorkspaceIoBudget::new();
-    let (mut guard, mut epoch) = coordinate(storage, &pin, &mut budget).await?;
+    let (mut guard, mut epoch) = coordinate(storage, &pin, profile, &mut budget).await?;
     let result = async {
         admit_hold_metadata(storage, &mut budget).await?;
         descriptor
@@ -397,7 +459,9 @@ pub async fn reader_hold_deadline(
     reader_lease_ref: &str,
     reference: &ManagedDeltaSnapshotRef,
     now: DateTime<Utc>,
+    profile: Option<&R2ReaderHoldProfile>,
 ) -> Result<Option<DateTime<Utc>>> {
+    require_reader_scope(storage, reference, profile)?;
     let mut budget = WorkspaceIoBudget::new();
     check_reader_hold(
         storage,
@@ -423,7 +487,9 @@ pub async fn reader_hold_for_disclosure(
     plan_id: &str,
     reader_lease_ref: &str,
     reference: &ManagedDeltaSnapshotRef,
+    profile: Option<&R2ReaderHoldProfile>,
 ) -> Result<Option<(DateTime<Utc>, String)>> {
+    require_reader_scope(storage, reference, profile)?;
     let mut budget = WorkspaceIoBudget::new();
     let epoch = settled_epoch_version(storage, &mut budget).await?;
     let until = check_reader_hold(
@@ -444,6 +510,17 @@ pub async fn reader_hold_for_disclosure(
         .map(|until| (until, epoch)))
 }
 
+fn require_reader_scope(
+    storage: &ScopedStorage,
+    reference: &ManagedDeltaSnapshotRef,
+    profile: Option<&R2ReaderHoldProfile>,
+) -> Result<()> {
+    if supports_reader_holds(storage, profile) && reference.matches_scope(storage) {
+        return Ok(());
+    }
+    Err(invalid())
+}
+
 async fn check_reader_hold(
     storage: &ScopedStorage,
     plan_id: &str,
@@ -453,9 +530,6 @@ async fn check_reader_hold(
     verify_source: bool,
     budget: &mut WorkspaceIoBudget,
 ) -> Result<Option<DateTime<Utc>>> {
-    if !supports_local_reader_holds(storage) || !reference.matches_scope(storage) {
-        return Err(invalid());
-    }
     let path = retention_pin_latest_path(reader_lease_ref)?;
     let Some(selector) = budget.head(storage, &path).await? else {
         return Ok(None);
@@ -501,13 +575,13 @@ pub async fn release_reader_hold(
     plan_id: &str,
     reader_lease_ref: &str,
     reference: &ManagedDeltaSnapshotRef,
+    profile: Option<&R2ReaderHoldProfile>,
 ) -> Result<()> {
-    if !reference.matches_scope(storage) {
-        return Err(invalid());
-    }
+    require_reader_scope(storage, reference, profile)?;
     let path = retention_pin_latest_path(reader_lease_ref)?;
     let mut budget = WorkspaceIoBudget::new();
-    let (mut guard, mut epoch) = coordinate(storage, reader_lease_ref, &mut budget).await?;
+    let (mut guard, mut epoch) =
+        coordinate(storage, reader_lease_ref, profile, &mut budget).await?;
     let result = async {
         let (_, bound, _, _) =
             read_descriptor(storage, &reference.descriptor_sha256, &mut budget).await?;
@@ -551,8 +625,6 @@ pub async fn release_reader_hold(
 #[cfg(test)]
 #[allow(clippy::unwrap_used, reason = "fixture setup and exact assertions")]
 mod tests {
-    use std::sync::Arc;
-
     use arco_core::RootStorage;
     use serde_json::json;
 
@@ -623,7 +695,7 @@ mod tests {
     ) {
         let absent_hold = format!("pin_{}", Ulid::new());
         assert!(
-            reader_hold_deadline(storage, PLAN, &absent_hold, reference, now)
+            reader_hold_deadline(storage, PLAN, &absent_hold, reference, now, None)
                 .await
                 .unwrap()
                 .is_none()
@@ -632,21 +704,81 @@ mod tests {
         let mut wrong_catalog = reference.clone();
         wrong_catalog.catalog_id = uuid::Uuid::from_u128(3);
         assert!(
-            reader_hold_deadline(storage, PLAN, hold, &wrong_catalog, now)
+            reader_hold_deadline(storage, PLAN, hold, &wrong_catalog, now, None)
                 .await
                 .is_err()
         );
         let foreign =
             ScopedStorage::new(storage.backend().clone(), "foreign", "workspace").unwrap();
         assert!(
-            reader_hold_deadline(&foreign, PLAN, hold, reference, now)
+            reader_hold_deadline(&foreign, PLAN, hold, reference, now, None)
                 .await
                 .is_err()
         );
         assert!(
-            reader_hold_deadline(storage, OTHER_PLAN, hold, reference, now)
+            reader_hold_deadline(storage, OTHER_PLAN, hold, reference, now, None)
                 .await
                 .is_err()
+        );
+    }
+
+    #[test]
+    fn reader_profile_is_bound_to_one_backend_and_physical_workspace_root() {
+        let backend = Arc::new(MemoryBackend::new());
+        let storage = ScopedStorage::new(backend.clone(), "tenant", "workspace").unwrap();
+        assert!(
+            R2ReaderHoldProfile::from_operator_attestation(
+                backend.clone(),
+                "https://0123456789abcdef0123456789abcdef.r2.cloudflarestorage.com",
+                "test-bucket",
+                "tenant",
+                "workspace",
+                &R2DeletionBoundaryAttestation {
+                    private_isolated_bucket: true,
+                    evidence_ref: "synthetic-evidence".into(),
+                },
+            )
+            .is_err()
+        );
+        let profile = R2ReaderHoldProfile(storage.clone());
+        assert!(supports_reader_holds(&storage, Some(&profile)));
+        let other_workspace = ScopedStorage::new(backend, "tenant", "elsewhere").unwrap();
+        let other_backend =
+            ScopedStorage::new(Arc::new(MemoryBackend::new()), "tenant", "workspace").unwrap();
+        let extra_prefix = storage.with_storage_prefix("extra").unwrap();
+        for drift in [other_workspace, other_backend, extra_prefix] {
+            assert!(!supports_reader_holds(&drift, Some(&profile)));
+        }
+    }
+
+    async fn assert_hold_expires(
+        storage: &ScopedStorage,
+        root: &RootStorage,
+        reference: &ManagedDeltaSnapshotRef,
+        hold: &str,
+        path: &str,
+        now: DateTime<Utc>,
+    ) {
+        let future = now + HOLD_TTL + TimeDelta::seconds(1);
+        assert!(
+            RetainedAuthorityRoots::new(root, future)
+                .next()
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            reader_hold_deadline(storage, PLAN, hold, reference, future, None)
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        assert!(
+            !crate::gc::load_protection_set(storage, future)
+                .await
+                .unwrap()
+                .protects_object(path)
         );
     }
 
@@ -660,12 +792,13 @@ mod tests {
             descriptor.catalog_id,
             descriptor.input_identity.clone(),
             descriptor.objects.clone(),
+            None,
         )
         .await
         .unwrap();
         let now = Utc::now();
         assert!(
-            reader_hold_deadline(&storage, PLAN, &hold, &reference, now)
+            reader_hold_deadline(&storage, PLAN, &hold, &reference, now, None)
                 .await
                 .unwrap()
                 .is_some()
@@ -699,24 +832,10 @@ mod tests {
                 .unwrap()
                 .protects_object(&paths[0])
         );
-        let future = now + HOLD_TTL + TimeDelta::seconds(1);
-        assert!(
-            RetainedAuthorityRoots::new(&root, future)
-                .next()
-                .await
-                .unwrap()
-                .is_none()
-        );
-        assert!(
-            reader_hold_deadline(&storage, PLAN, &hold, &reference, future)
-                .await
-                .unwrap()
-                .is_none()
-        );
-
+        assert_hold_expires(&storage, &root, &reference, &hold, &paths[0], now).await;
         assert_hold_identity_fences(&storage, &reference, &hold, now).await;
 
-        release_reader_hold(&storage, PLAN, &hold, &reference)
+        release_reader_hold(&storage, PLAN, &hold, &reference, None)
             .await
             .unwrap();
         assert!(
@@ -727,10 +846,16 @@ mod tests {
                 .is_none()
         );
         assert!(
-            reader_hold_deadline(&storage, PLAN, &hold, &reference, Utc::now())
+            reader_hold_deadline(&storage, PLAN, &hold, &reference, Utc::now(), None)
                 .await
                 .unwrap()
                 .is_none()
+        );
+        assert!(
+            !crate::gc::load_protection_set(&storage, Utc::now())
+                .await
+                .unwrap()
+                .protects_object(&paths[0])
         );
         let (same_snapshot, new_hold) = retain_verified_snapshot(
             &storage,
@@ -738,6 +863,7 @@ mod tests {
             descriptor.catalog_id,
             descriptor.input_identity,
             descriptor.objects,
+            None,
         )
         .await
         .unwrap();
@@ -750,7 +876,7 @@ mod tests {
         );
         assert!(remaining.next().await.unwrap().is_none());
         assert!(
-            reader_hold_deadline(&storage, PLAN, &new_hold, &reference, Utc::now())
+            reader_hold_deadline(&storage, PLAN, &new_hold, &reference, Utc::now(), None)
                 .await
                 .is_err()
         );
@@ -767,7 +893,7 @@ mod tests {
         let pin = format!("pin_{}", Ulid::new());
         let now = Utc::now();
         let mut budget = WorkspaceIoBudget::new();
-        let (mut guard, mut epoch) = coordinate(&storage, &pin, &mut budget).await.unwrap();
+        let (mut guard, mut epoch) = coordinate(&storage, &pin, None, &mut budget).await.unwrap();
         admit_hold_metadata(&storage, &mut budget).await.unwrap();
         epoch
             .refence_bounded(&mut guard, &mut budget)
@@ -821,7 +947,7 @@ mod tests {
                 .is_none()
         );
         assert!(
-            coordinate(&storage, &pin, &mut WorkspaceIoBudget::new())
+            coordinate(&storage, &pin, None, &mut WorkspaceIoBudget::new())
                 .await
                 .is_err()
         );
@@ -855,6 +981,7 @@ mod tests {
                         descriptor.catalog_id,
                         descriptor.input_identity.clone(),
                         descriptor.objects.clone(),
+                        None,
                     )
                     .await,
                     Err(CatalogError::MaintenanceBackpressure { .. })
@@ -879,6 +1006,7 @@ mod tests {
             descriptor.catalog_id,
             descriptor.input_identity.clone(),
             descriptor.objects.clone(),
+            None,
         )
         .await
         .unwrap();
@@ -888,13 +1016,14 @@ mod tests {
             descriptor.catalog_id,
             descriptor.input_identity,
             descriptor.objects,
+            None,
         )
         .await;
         assert!(matches!(
             result,
             Err(CatalogError::MaintenanceBackpressure { .. })
         ));
-        release_reader_hold(&storage, PLAN, &hold, &reference)
+        release_reader_hold(&storage, PLAN, &hold, &reference, None)
             .await
             .unwrap();
         assert_eq!(
@@ -931,6 +1060,7 @@ mod tests {
                 descriptor.catalog_id,
                 descriptor.input_identity.clone(),
                 descriptor.objects.clone(),
+                None,
             )
             .await
             .is_err()
@@ -960,6 +1090,7 @@ mod tests {
                 descriptor.catalog_id,
                 descriptor.input_identity,
                 descriptor.objects,
+                None,
             )
             .await
             .is_err()

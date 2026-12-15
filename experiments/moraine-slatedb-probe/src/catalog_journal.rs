@@ -67,6 +67,11 @@ impl CatalogJournalAuthority {
         self.journal.pack(count).await
     }
 
+    /// Consolidates selected immutable packs during maintenance.
+    pub async fn consolidate_packs(&self) -> Result<(), ProbeError> {
+        self.journal.consolidate_packs().await
+    }
+
     /// Creates one table, retaining the receipt and projection intent in the same revision.
     pub async fn create_table(
         &self,

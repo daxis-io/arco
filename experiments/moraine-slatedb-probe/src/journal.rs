@@ -455,6 +455,75 @@ impl ObjectJournalAuthority {
         }
     }
 
+    /// Consolidates all selected packs into one immutable pack through HEAD CAS.
+    pub async fn consolidate_packs(&self) -> Result<(), ProbeError> {
+        let (head, version) = self.load_head().await?;
+        if head.packs.len() < 2 {
+            return Err(ProbeError::Invariant(
+                "consolidation requires at least two selected packs".to_string(),
+            ));
+        }
+        let entries = self.selected_pack_entries(&head).await?;
+        if entries.is_empty() {
+            return Err(ProbeError::Invariant(
+                "selected packs are empty".to_string(),
+            ));
+        }
+        let mut history = entries.clone();
+        history.extend(head.tail.iter().cloned());
+        validate_history(&history, head.latest_revision, head.latest_witness)?;
+        let pack = Pack {
+            first_revision: entries[0].revision,
+            last_revision: entries[entries.len() - 1].revision,
+            digest: digest(&entries)?,
+            entries,
+        };
+        validate_pack_size(&pack)?;
+        let path = Self::pack_path(&pack.digest);
+        let bytes = encode(&pack)?;
+        match self
+            .store
+            .put(
+                &path,
+                bytes.clone(),
+                AuthorityWritePrecondition::DoesNotExist,
+            )
+            .await?
+        {
+            WriteResult::Success { .. } => {}
+            WriteResult::PreconditionFailed { .. } => {
+                if self.store.get(&path).await? != bytes {
+                    return Err(ProbeError::Invariant(
+                        "existing consolidated journal pack differs".to_string(),
+                    ));
+                }
+            }
+        }
+        let mut next = head;
+        next.packs = vec![PackRef {
+            first_revision: pack.first_revision,
+            last_revision: pack.last_revision,
+            object_id: path,
+            digest: pack.digest,
+        }];
+        validate_head_size(&next)?;
+        validate_head_shape(&next)?;
+        match self
+            .store
+            .put(
+                Self::HEAD_PATH,
+                encode(&next)?,
+                AuthorityWritePrecondition::MatchesVersion(version),
+            )
+            .await?
+        {
+            WriteResult::Success { .. } => Ok(()),
+            WriteResult::PreconditionFailed { .. } => Err(ProbeError::CasConflict(
+                "object journal HEAD changed during pack consolidation".to_string(),
+            )),
+        }
+    }
+
     /// Reads the exact key/value state at a retained journal token.
     pub async fn read_at(
         &self,
@@ -531,6 +600,12 @@ impl ObjectJournalAuthority {
     }
 
     async fn selected_entries(&self, head: &Head) -> Result<Vec<JournalEntry>, ProbeError> {
+        let mut entries = self.selected_pack_entries(head).await?;
+        entries.extend(head.tail.iter().cloned());
+        Ok(entries)
+    }
+
+    async fn selected_pack_entries(&self, head: &Head) -> Result<Vec<JournalEntry>, ProbeError> {
         let mut entries = Vec::new();
         for reference in &head.packs {
             let pack: Pack = serde_json::from_slice(&self.store.get(&reference.object_id).await?)
@@ -548,7 +623,6 @@ impl ObjectJournalAuthority {
             }
             entries.extend(pack.entries);
         }
-        entries.extend(head.tail.iter().cloned());
         Ok(entries)
     }
 

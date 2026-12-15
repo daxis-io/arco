@@ -311,6 +311,10 @@ async fn run(
             journal.pack(count.parse()?).await?;
             Ok(json!({"status":"packed"}))
         }
+        ("journal-consolidate", []) => {
+            journal.consolidate_packs().await?;
+            Ok(json!({"status":"consolidated"}))
+        }
         ("journal-cleanup-candidates", []) => cleanup_candidates(&storage).await,
         ("stock-init", []) => {
             stock

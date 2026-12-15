@@ -65,7 +65,7 @@ def prepare(run):
     require(stock_seed["status"] == "returned", "stock seed failed")
 
 
-def exercise_pair(run, index):
+def exercise_pair(run, index, consolidate_every):
     suffix = f"{index:03d}"
     journal_name = f"orders_{suffix}"
     journal_renamed = f"orders_v2_{suffix}"
@@ -121,6 +121,18 @@ def exercise_pair(run, index):
         tag="journal-read-before-pack",
     )
     require(before["status"] == "read", "journal pre-pack read failed")
+    if consolidate_every and (index - 1) % consolidate_every == 0:
+        require(
+            call(
+                run,
+                "journal",
+                index,
+                "journal-consolidate",
+                workspace=JOURNAL_WORKSPACE,
+            )
+            == {"status": "consolidated"},
+            "journal consolidation failed",
+        )
     require(
         call(
             run,
@@ -275,10 +287,15 @@ def main():
     parser.add_argument("--prefix", required=True)
     parser.add_argument("--evidence", type=Path, required=True)
     parser.add_argument("--pairs", type=int, default=4)
+    parser.add_argument("--consolidate-every", type=int, default=0)
     parser.add_argument("--actor-timeout", type=int, default=45)
     args = parser.parse_args()
     require(__debug__, "assertions required")
-    require(3 <= args.pairs <= 4, "pairs must be between 3 and 4")
+    require(3 <= args.pairs <= 8, "pairs must be between 3 and 8")
+    require(
+        args.consolidate_every == 0 or args.consolidate_every >= 2,
+        "consolidate-every must be zero or at least two",
+    )
     require(5 <= args.actor_timeout <= 300, "actor timeout must be between 5 and 300 seconds")
     actor = args.actor.resolve(strict=True)
     evidence = args.evidence.resolve()
@@ -302,11 +319,12 @@ def main():
     try:
         prepare(run)
         for index in range(1, args.pairs + 1):
-            exercise_pair(run, index)
+            exercise_pair(run, index, args.consolidate_every)
         summary = {
             "status": "passed",
             "campaign": "matched-stock-vs-journal-pilot",
             "pairs": args.pairs,
+            "consolidate_every": args.consolidate_every,
             "actor_timeout": args.actor_timeout,
             "actor_sha256": actor_sha256,
             "source_head": source_head,

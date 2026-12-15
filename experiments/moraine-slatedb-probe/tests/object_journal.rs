@@ -101,6 +101,45 @@ async fn conditional_head_commit_pack_and_reopen_preserve_exact_history() {
 }
 
 #[tokio::test]
+async fn consolidation_reduces_selected_packs_and_preserves_exact_history() {
+    let storage = ScopedStorage::new(
+        Arc::new(MemoryBackend::new()),
+        "object-journal-tenant",
+        "consolidation",
+    )
+    .expect("scoped storage");
+    let authority = ObjectJournalAuthority::new(storage.clone(), "catalog", 2).expect("authority");
+    authority.initialize().await.expect("initialize");
+
+    let mut tokens = Vec::new();
+    for revision in 1..=6 {
+        let request_id = format!("request-{revision}");
+        tokens.push(
+            authority
+                .commit(&request_id, vec![put(&format!("key-{revision}"), "value")])
+                .await
+                .expect("commit")
+                .token,
+        );
+        if revision % 2 == 0 {
+            authority.pack(2).await.expect("pack");
+        }
+    }
+
+    authority
+        .consolidate_packs()
+        .await
+        .expect("consolidate packs");
+    let reopened = ObjectJournalAuthority::new(storage, "catalog", 2).expect("reopened");
+    for token in tokens {
+        assert_eq!(
+            reopened.read_at(&token).await.expect("exact read").len(),
+            token.revision as usize
+        );
+    }
+}
+
+#[tokio::test]
 async fn object_journal_refuses_changed_replay_payload() {
     let storage = ScopedStorage::new(
         Arc::new(MemoryBackend::new()),

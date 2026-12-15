@@ -151,6 +151,28 @@ def actors(run, blocks):
             inspect(run.evidence, workspace, arm, keys)
 
 
+def publication_pipeline(events):
+    """Prove child -> manifest -> HEAD ordering and count outstanding PUTs."""
+    active = completed = peak = 0
+    for row in events:
+        if row.get("dispatch") == "PUT":
+            path = row["object"]
+            if path == HEAD:
+                assert completed == 4 and active == 0, "HEAD precedes dependencies"
+            elif "/manifests/" in path:
+                assert completed == 3 and active == 0, "manifest precedes children"
+            else:
+                assert completed < 3 and active < 3, "unexpected child upload"
+            active += 1
+            peak = max(peak, active)
+        elif row.get("method") == "PUT":
+            assert active > 0 and row["status"] == 200 and row["retry"] == 0
+            active -= 1
+            completed += 1
+    assert active == 0 and completed == 5, "incomplete publication"
+    return peak
+
+
 def inspect(evidence, workspace, arm, keys):
     events = defaultdict(list)
     outcomes = []
@@ -208,7 +230,7 @@ def inspect(evidence, workspace, arm, keys):
         )
     check_exact(verified["first"], expected[:2])
     check_exact(verified["second"], expected)
-    attempts, marker_attempts, immutables = {}, {}, {}
+    attempts, marker_attempts, immutables, pipeline_peaks = {}, {}, {}, {}
     for phase in (*PHASES, "verify"):
         rows = attempts[phase] = [r for r in events[phase] if "method" in r]
         dispatches = [r for r in events[phase] if "dispatch" in r]
@@ -217,6 +239,8 @@ def inspect(evidence, workspace, arm, keys):
         )
         assert all(r["method"] in {"HEAD", "GET", "PUT"} for r in rows)
         marker_attempts[phase] = marker_heads(events[phase], phase != "verify")
+        if arm == "stock" and phase != "verify":
+            pipeline_peaks[phase] = publication_pipeline(events[phase])
         written = [r["object"] for r in dispatches if r["dispatch"] == "PUT"]
         if phase == "verify":
             assert not written
@@ -240,13 +264,13 @@ def inspect(evidence, workspace, arm, keys):
         arm, immutables, [ack for _, ack in expected[1:]], deferred, checked_paths
     )
     elapsed = [m["elapsed_ns"] for m in pair["value"][1:]]
-    return [*elapsed, sum(elapsed)], attempts, marker_attempts, debt
+    return [*elapsed, sum(elapsed)], attempts, marker_attempts, debt, pipeline_peaks
 
 
 def summarize(evidence, blocks, mode, expected_head=None):
     manifest = verify_build(evidence, expected_head)
     counts, retries, latencies = defaultdict(Counter), Counter(), defaultdict(list)
-    marker_counts, debt_by_arm = Counter(), {}
+    marker_counts, debt_by_arm, pipeline_peaks = Counter(), {}, defaultdict(list)
     all_keys = set()
     for i in range(blocks):
         keys = None
@@ -265,7 +289,11 @@ def summarize(evidence, blocks, mode, expected_head=None):
                 assert len(set(keys)) == 3 and all_keys.isdisjoint(keys)
                 all_keys.update(keys)
             assert keys == matched
-            times, attempts, marker_attempts, debt = inspect(evidence, ws, arm, keys)
+            times, attempts, marker_attempts, debt, peaks = inspect(
+                evidence, ws, arm, keys
+            )
+            for phase, peak in peaks.items():
+                pipeline_peaks[f"{arm}/{phase}"].append(peak)
             assert debt_by_arm.setdefault(arm, debt) == debt, (
                 "debt varies within an arm"
             )
@@ -288,6 +316,7 @@ def summarize(evidence, blocks, mode, expected_head=None):
         "attempts": sum(c.total() for c in counts.values()),
         "retry_attempts": retries,
         "format_marker_head_attempts": marker_counts,
+        "peak_in_flight_puts": pipeline_peaks,
         "canonical_puts_outstanding_at_first_second_ack": debt_by_arm,
         "median_within_block_pair_delta_ms_stock_minus_arm": {
             arm: median_pair_delta_ms(latencies["stock"], latencies[arm])

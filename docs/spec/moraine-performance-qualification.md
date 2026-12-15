@@ -70,6 +70,34 @@ requires the observed CAS version. This changes neither the authority format
 nor which scopes use the control authority. Current point reads and scans use
 the pinned result directly instead of issuing a preliminary HEAD probe.
 
+## Concurrent immutable publication
+
+Format-9 commits validate and encode every candidate before starting storage
+writes. The transaction, L0 segment and directory then upload as one fixed
+batch of three concurrent requests. All three results settle before an error
+is returned or publication continues. Optional inline anchor segments and
+directories finish next, followed by the manifest and final conditional HEAD
+write.
+
+HEAD remains the authority. GC also treats young manifests as retention roots
+and expands their dependencies, so a manifest must not upload before its
+children succeed. A failed batch may leave successful members as orphans;
+those objects cannot establish a committed revision or make a retry successful.
+The commit owns the upload futures and does not spawn detached publication.
+Canceling during child or manifest uploads prevents submission of the later
+HEAD write, although storage may still accept an already submitted upload.
+Cancellation during HEAD publication requires the normal response-loss recovery;
+it does not prove the commit aborted. Existing retention and orphan collection
+rules apply.
+
+For a normal commit this reduces five serial upload stages to three: the batch,
+manifest and HEAD. It still performs five PUTs and retains complete state reconstruction,
+integrity checks, retry receipts, projection intents and HEAD response-loss
+reconciliation. A controlled concurrency test proves the publication ordering;
+the warm S3 replay also checks transport responses precede manifest and HEAD
+dispatches and reports the observed peak of outstanding PUTs. Provider latency
+and throughput require separate matched measurements.
+
 ## Transaction preparation observations
 
 Format-9 transactions with an enabled read cache reuse successful immutable

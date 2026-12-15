@@ -1,9 +1,10 @@
 //! Enrollment request budget and fail-closed checks against a snapshot-capable backend.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+use std::collections::BTreeMap;
 use std::ops::Range;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
 use arco_catalog::storage_allocation::{CatalogAllocation, CatalogStorageProvisioner};
@@ -26,10 +27,40 @@ struct ObservedBackend {
     writes: AtomicUsize,
     unavailable: AtomicBool,
     unsupported: AtomicBool,
+    calls: StdMutex<BTreeMap<(String, String), usize>>,
 }
 
 impl ObservedBackend {
-    fn read(&self) -> Result<()> {
+    fn record(&self, operation: &str, path: &str) {
+        let relative = path
+            .strip_prefix("tenant=acme/workspace=production/")
+            .unwrap();
+        // Keep authority reads distinct; group generated object names by directory.
+        let category = if matches!(
+            relative,
+            "manifests/storage-identity.json"
+                | "manifests/bootstrap.json"
+                | "manifests/root.manifest.json"
+                | "admin/catalog-storage-allocation.json"
+        ) {
+            relative
+        } else {
+            relative.split('/').next().unwrap()
+        };
+        *self
+            .calls
+            .lock()
+            .unwrap()
+            .entry((operation.into(), category.into()))
+            .or_default() += 1;
+    }
+
+    fn take_calls(&self) -> BTreeMap<(String, String), usize> {
+        std::mem::take(&mut *self.calls.lock().unwrap())
+    }
+
+    fn read(&self, operation: &str, path: &str) -> Result<()> {
+        self.record(operation, path);
         self.reads.fetch_add(1, Ordering::SeqCst);
         if self.unavailable.load(Ordering::SeqCst) {
             return Err(Error::storage("registry unavailable"));
@@ -41,7 +72,7 @@ impl ObservedBackend {
 #[async_trait]
 impl StorageBackend for ObservedBackend {
     async fn get(&self, path: &str) -> Result<Bytes> {
-        self.read()?;
+        self.read("get", path)?;
         self.inner.lock().await.get(path).await
     }
 
@@ -55,7 +86,7 @@ impl StorageBackend for ObservedBackend {
                 operation: "get_bounded_with_meta",
             });
         }
-        self.read()?;
+        self.read("snapshot", path)?;
         let inner = self.inner.lock().await;
         let bytes = inner.get(path).await?;
         if bytes.len() > max_bytes {
@@ -70,7 +101,7 @@ impl StorageBackend for ObservedBackend {
     }
 
     async fn get_range(&self, path: &str, range: Range<u64>) -> Result<Bytes> {
-        self.read()?;
+        self.read("range", path)?;
         self.inner.lock().await.get_range(path, range).await
     }
 
@@ -80,22 +111,24 @@ impl StorageBackend for ObservedBackend {
         bytes: Bytes,
         condition: WritePrecondition,
     ) -> Result<WriteResult> {
+        self.record("put", path);
         self.writes.fetch_add(1, Ordering::SeqCst);
         self.inner.lock().await.put(path, bytes, condition).await
     }
 
     async fn delete(&self, path: &str) -> Result<()> {
+        self.record("delete", path);
         self.writes.fetch_add(1, Ordering::SeqCst);
         self.inner.lock().await.delete(path).await
     }
 
     async fn list(&self, prefix: &str) -> Result<Vec<ObjectMeta>> {
-        self.read()?;
+        self.read("list", prefix)?;
         self.inner.lock().await.list(prefix).await
     }
 
     async fn head(&self, path: &str) -> Result<Option<ObjectMeta>> {
-        self.read()?;
+        self.read("head", path)?;
         self.inner.lock().await.head(path).await
     }
 
@@ -196,4 +229,85 @@ async fn missing_registry_is_authority_failure_not_missing_requested_object() {
         matches!(checked.head(ROOT).await, Err(Error::Storage { .. })),
         "callers must not interpret missing allocation evidence as an absent catalog object"
     );
+}
+
+// The qualification command captures this deterministic operation breakdown.
+#[allow(clippy::print_stdout)]
+#[tokio::test]
+async fn namespace_trace_separates_guard_reads_from_catalog_operations() {
+    use arco_catalog::write_options::WriteOptions;
+    use arco_catalog::{CatalogReader, CatalogWriter, Tier1Compactor};
+    use arco_core::ScopedStorage;
+
+    let mut baseline = Vec::new();
+    for guarded in [false, true] {
+        let registry = Arc::new(ObservedBackend::default());
+        let data = Arc::new(ObservedBackend::default());
+        let backend: Arc<dyn StorageBackend> = if guarded {
+            enrolled(registry.clone(), data.clone()).await
+        } else {
+            data.clone()
+        };
+        let storage = ScopedStorage::new(backend, "acme", "production").unwrap();
+        let writer = CatalogWriter::new(storage.clone())
+            .with_sync_compactor(Arc::new(Tier1Compactor::new(storage.clone())));
+        writer.initialize().await.unwrap();
+        data.take_calls();
+        registry.take_calls();
+        for phase in ["create", "list"] {
+            if phase == "create" {
+                writer
+                    .create_namespace("trace", None, WriteOptions::default())
+                    .await
+                    .unwrap();
+            } else {
+                let namespaces = CatalogReader::new(storage.clone())
+                    .list_namespaces()
+                    .await
+                    .unwrap();
+                assert_eq!(namespaces.len(), 1);
+                assert_eq!(namespaces.first().unwrap().name, "trace");
+            }
+            let mut calls = data.take_calls();
+            let registry_calls = registry.take_calls();
+            let guards: usize = registry_calls.values().sum();
+            let backend_calls = guards + calls.values().sum::<usize>();
+            if guarded {
+                assert_eq!(registry_calls.len(), 1);
+                assert_eq!(
+                    registry_calls.get(&(
+                        "snapshot".into(),
+                        "admin/catalog-storage-allocation.json".into()
+                    )),
+                    Some(&guards)
+                );
+                for (operation, path) in [
+                    ("snapshot", "manifests/storage-identity.json"),
+                    ("range", "manifests/bootstrap.json"),
+                    ("head", "manifests/root.manifest.json"),
+                ] {
+                    let key = (operation.into(), path.into());
+                    let count = calls.get_mut(&key).unwrap();
+                    *count = count.checked_sub(guards).unwrap();
+                    if *count == 0 {
+                        calls.remove(&key);
+                    }
+                }
+                let delegated: usize = calls.values().sum();
+                assert_eq!(guards, delegated, "one fresh guard per delegated operation");
+                assert_eq!(backend_calls, 5 * delegated);
+                let (_, expected) = baseline.iter().find(|(name, _)| *name == phase).unwrap();
+                assert_eq!(
+                    &calls, expected,
+                    "guard must not add delegated catalog work"
+                );
+            } else {
+                assert_eq!(guards, 0);
+                baseline.push((phase, calls.clone()));
+            }
+            println!(
+                "enrollment_trace guarded={guarded} phase={phase} backend_calls={backend_calls} guards={guards} delegated={calls:?}"
+            );
+        }
+    }
 }

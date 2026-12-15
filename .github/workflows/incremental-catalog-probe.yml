@@ -27,7 +27,6 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     env:
-      CARGO_TARGET_DIR: ${{ runner.temp }}/indexed-catalog-target
       CARGO_PROFILE_DEV_DEBUG: 0
       CARGO_INCREMENTAL: 0
       CARGO_TERM_COLOR: always
@@ -47,6 +46,7 @@ jobs:
       - name: Check the experimental protocol and actual HTTP shape
         run: |
           set -euo pipefail
+          export CARGO_TARGET_DIR="$RUNNER_TEMP/indexed-catalog-target"
           mkdir -p receipts
           git rev-parse HEAD | tee receipts/source-sha.txt
           cargo fmt --manifest-path "$MANIFEST" -- --check

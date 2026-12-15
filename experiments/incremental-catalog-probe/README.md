@@ -62,8 +62,9 @@ policy are not implemented by this schema-only API.
 | HEAD bytes / recent roots | 256 KiB / 8 |
 | Selected packs | 4 |
 | Pack bytes / index bytes | 4 MiB / 128 KiB |
-| Immutable reads per operation | 32 ranges |
-| Selected read bytes, including HEAD | 512 KiB |
+| Foreground immutable reads per operation | 32 ranges |
+| Foreground selected read bytes, including HEAD | 512 KiB |
+| Maintenance collision verification | One range, at most 4 MiB + 1 byte |
 | Range result | 128 rows |
 | Cache charged ownership | 2 MiB per authority |
 
@@ -92,7 +93,14 @@ remain selected transitively through their content-addressed references.
 
 A packer losing its CAS leaves an unselected object; it does not remove input
 pages. A retry encountering an identical previously uploaded pack verifies its
-bytes and accounts for that read. There is no reclamation of orphans.
+bytes and accounts for that read. This maintenance read has a separate bound:
+the admitted pack length plus one byte, at most 4 MiB + 1, in addition to the
+bounded HEAD read (and a second HEAD read if publication recovery is needed).
+The extra byte detects a longer object. Fixture-page collision verification
+uses the same helper with a page-sized request. It is not part of the foreground
+32-range / 512-KiB budget. Current inline HEAD sizing further constrains generated
+pack payloads to less than 128 KiB; the pack format's 4-MiB cap is an outer limit.
+There is no reclamation of orphans.
 Packing several revisions therefore costs two PUTs total, rather than emitting
 four deferred objects per revision. This is not an unbounded maintenance system:
 at four packs it applies backpressure. Checkpoint consolidation, index-directory

@@ -263,6 +263,35 @@ mod tests {
         );
         let (owner, _) = reference("scope", &Node::Leaf(vec![("key".into(), cell)])).unwrap();
         assert!(reference("scope", &Node::Branch(vec![owner.clone(), owner.clone()])).is_err());
+        let live = Cell {
+            generation: 1,
+            expires_at_ms: None,
+            value: Some(vec![1]),
+        };
+        let (left, _) = reference(
+            "scope",
+            &Node::Leaf(vec![("a".into(), live.clone()), ("m".into(), live.clone())]),
+        )
+        .unwrap();
+        let (right, _) = reference(
+            "scope",
+            &Node::Leaf(vec![("g".into(), live.clone()), ("z".into(), live)]),
+        )
+        .unwrap();
+        let overlapping = Node::Branch(vec![left, right]);
+        assert!(reference("scope", &overlapping).is_err());
+        // A matching digest is insufficient: raw wire with overlapping intervals
+        // must fail even when its claimed outer bounds and count look plausible.
+        let wire = encode(&overlapping).unwrap();
+        let forged = Ref {
+            digest: digest("scope", &wire),
+            bytes: wire.len(),
+            level: 1,
+            count: 4,
+            first: "a".into(),
+            last: "z".into(),
+        };
+        assert!(decode("scope", &forged, &wire, &mut Work::default()).is_err());
         let mut bad = owner;
         bad.level = MAX_DEPTH + 1;
         assert!(validate_ref(&bad).is_err());

@@ -359,6 +359,9 @@ impl Authority {
     }
 
     async fn immutable(&self, path: &str, bytes: Vec<u8>) -> Result<Work> {
+        if bytes.len() > MAX_PACK_BYTES {
+            return Err(Error::Backpressure("immutable upload byte limit"));
+        }
         let mut work = Work {
             put_attempts: 1,
             ..Work::default()

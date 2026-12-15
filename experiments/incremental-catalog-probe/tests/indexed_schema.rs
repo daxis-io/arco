@@ -462,11 +462,27 @@ async fn schema_create_work_is_bounded_across_one_hundred_to_one_hundred_thousan
 async fn lost_pack_upload_then_retry_accounts_for_matching_immutable_readback() {
     let backend = Arc::new(Backend::default());
     let a = Authority::new(backend.storage("workspace"));
-    a.initialize_fixture("catalog", 100).await.unwrap();
+    a.initialize_fixture("catalog", 100_000).await.unwrap();
     let created = a
         .create_schema("catalog", "before", "request")
         .await
         .unwrap();
+    // Verify retry at the largest journal this fixture can admit, not an empty tail.
+    let mut backpressured = false;
+    for i in 2..=9 {
+        match a
+            .create_schema("catalog", &format!("fill_{i}"), &format!("fill_{i}"))
+            .await
+        {
+            Ok(_) => {}
+            Err(Error::Backpressure(_)) => {
+                backpressured = true;
+                break;
+            }
+            Err(error) => panic!("unexpected tail failure: {error}"),
+        }
+    }
+    assert!(backpressured);
     let (reached, release) = backend.arm("/packs/", true);
     let task = tokio::spawn({
         let a = a.clone();
@@ -482,6 +498,8 @@ async fn lost_pack_upload_then_retry_accounts_for_matching_immutable_readback() 
     assert_eq!(work.head_reads, counters[0]);
     assert_eq!(work.range_reads, counters[1]);
     assert_eq!(work.bytes_read, counters[5]);
+    assert_eq!(work.range_reads, 1);
+    assert!(work.bytes_read <= (4 * 1024 * 1024 + 1 + 256 * 1024));
     assert!(
         Authority::new(backend.storage("workspace"))
             .get_at(&created.token, "schema/name/catalog/before")

@@ -48,7 +48,7 @@ use arco_core::{
 };
 use metrics::{counter, gauge, histogram};
 
-use crate::error::{Error, Result};
+use crate::error::{ClaimedPushPublishStatus, Error, Result};
 use crate::metrics::{labels as metric_labels, names as metric_names};
 use crate::orchestration::events::{OrchestrationEvent, OrchestrationEventData};
 use crate::orchestration::fold_capabilities;
@@ -83,14 +83,18 @@ use super::parquet_util::{
 
 use super::pointer::{
     self, DecodedPointer, LogicalPointer, ReadPointer,
-    claim::{ClaimedPointer, prepare_lock_floor},
+    claim::{ClaimedPointer, prepare_lock_floor_checked},
 };
 mod replay;
 
 #[derive(Clone, Copy)]
 enum PublicationMode<'a> {
     Live(&'a BTreeSet<String>),
-    ClaimedPush(&'a BTreeSet<String>, &'a ClaimedPointer<'a>),
+    ClaimedPush {
+        capabilities: &'a BTreeSet<String>,
+        claim: &'a ClaimedPointer<'a>,
+        events: &'a [(String, OrchestrationEvent)],
+    },
     Salvage,
     Replay(&'a OrchestrationManifest),
 }
@@ -432,7 +436,7 @@ impl MicroCompactor {
             origin: Some(match mode {
                 PublicationMode::Salvage => PublicationOrigin::LedgerSalvage,
                 PublicationMode::Live(_)
-                | PublicationMode::ClaimedPush(..)
+                | PublicationMode::ClaimedPush { .. }
                 | PublicationMode::Replay(_) => PublicationOrigin::Live,
             }),
             from_genesis,
@@ -803,12 +807,17 @@ impl MicroCompactor {
     ///
     /// Refuses a missing pointer, unsupported storage, or a conflicting lease.
     pub async fn acquire_push_compaction_lease(&self) -> Result<LockGuard<dyn StorageBackend>> {
+        self.validate_claimed_push_mode()?;
         let lock = DistributedLock::new(
             self.storage.backend().clone(),
             orchestration_compaction_lock_path(),
         )
         .with_acquisition_identity();
-        if let Some(floor) = prepare_lock_floor(&self.storage).await? {
+        if let Some(floor) = prepare_lock_floor_checked(&self.storage, async |logical| {
+            self.validate_push_predecessor(logical).await.map(|_| ())
+        })
+        .await?
+        {
             return lock
                 .try_acquire_after(DEFAULT_LOCK_TTL, floor)
                 .await?
@@ -827,29 +836,28 @@ impl MicroCompactor {
     /// The caller must hold the lease through acknowledgment and use a dedicated
     /// push scope with legacy effects and reclamation excluded. An empty request
     /// on a selected workspace only claims the pointer unless it requests a new
-    /// capability. The exact provisioned pending pointer still permits initialization.
+    /// capability. A claim-only request does not publish readiness markers.
+    /// The exact provisioned pending pointer still permits initialization.
     ///
     /// # Errors
     ///
-    /// Refuses an expired or replaced acquisition, a worker-pull selection, and
-    /// any loss of the pinned pointer during publication or acknowledgment.
+    /// Refuses unsupported work before claiming. If the final pointer PUT does not
+    /// yield a verified acknowledgment, [`Error::ClaimedPushPublish`] identifies the
+    /// attempted revision and reports whether storage rejected or confirmed the PUT,
+    /// or its outcome is unknown. Resolve uncertainty from selected history before
+    /// retrying the batch.
     pub async fn compact_events_claimed_requiring(
         &self,
         event_paths: Vec<String>,
         capabilities: &BTreeSet<String>,
         guard: &LockGuard<dyn StorageBackend>,
     ) -> Result<CompactionResult> {
-        if self.durability_mode != DurabilityMode::Visible {
-            return Err(Error::configuration(
-                "claimed push compaction requires visible durability",
-            ));
-        }
+        self.validate_claimed_push_mode()?;
+        validate_requested_compaction_capabilities(capabilities)?;
+        let events = self.load_compaction_events(&event_paths, None).await?;
         let claim = ClaimedPointer::acquire_checked(&self.storage, guard, async |logical| {
-            if self.manifest_for_pointer(logical).await?.uses_worker_pull() {
-                return Err(Error::configuration(
-                    "worker pull owns compaction for this workspace",
-                ));
-            }
+            let manifest = self.validate_push_predecessor(logical).await?;
+            self.compaction_requirements(&manifest, &events, capabilities)?;
             Ok(())
         })
         .await?;
@@ -859,7 +867,11 @@ impl MicroCompactor {
             Some(orchestration_compaction_lock_path()),
             None,
             None,
-            PublicationMode::ClaimedPush(capabilities, &claim),
+            PublicationMode::ClaimedPush {
+                capabilities,
+                claim: &claim,
+                events: &events,
+            },
         ))
         .await
     }
@@ -901,22 +913,20 @@ impl MicroCompactor {
         mode: PublicationMode<'_>,
     ) -> Result<CompactionResult> {
         let empty = BTreeSet::new();
-        let (replay, requested_capabilities, push_claim) = match mode {
+        let (replay, requested_capabilities, push) = match mode {
             PublicationMode::Live(capabilities) => (None, capabilities, None),
-            PublicationMode::ClaimedPush(capabilities, claim) => (None, capabilities, Some(claim)),
+            PublicationMode::ClaimedPush {
+                capabilities,
+                claim,
+                events,
+            } => (None, capabilities, Some((claim, events))),
             PublicationMode::Salvage => (None, &empty, None),
             PublicationMode::Replay(selected) => {
                 (Some(selected), &selected.fold_capabilities, None)
             }
         };
-        if let Some(capability) = fold_capabilities::first_unsupported(requested_capabilities) {
-            return Err(Error::Core(arco_core::Error::Validation {
-                message: format!(
-                    "compaction requires fold capability '{capability}', which this compactor \
-                     does not implement"
-                ),
-            }));
-        }
+        validate_requested_compaction_capabilities(requested_capabilities)?;
+        let push_claim = push.map(|(claim, _)| claim);
         let ack_started = Instant::now();
         let claim = push_claim.or_else(|| pull.and_then(|update| update.pointer_claim));
         let authority = push_claim
@@ -939,26 +949,7 @@ impl MicroCompactor {
                     self.read_manifest_with_version(ReadPointer::LegacyWrite)
                         .await?
                 };
-            // Fail closed when a writer without delete-channel support stripped
-            // the tombstones out of a manifest that declares them: folding it
-            // forward would republish resurrected rows.
-            manifest
-                .validate_delete_channel()
-                .map_err(|message| Error::Core(arco_core::Error::Validation { message }))?;
-            // Emission is one-way per workspace. A compactor with the flag off
-            // would append tombstone-free deltas to a manifest that promises
-            // tombstones, which is the same strip a pre-change binary performs.
-            if manifest.declares_delete_channel() && !self.tombstone_mode.emits() {
-                return Err(Error::Core(arco_core::Error::Validation {
-                    message: format!(
-                        "orchestration manifest declares the delta delete channel \
-                         (schema_version {}) but this compactor has tombstone emission \
-                         disabled; set {DELTA_TOMBSTONES_ENV}=1 on every process that \
-                         compacts this workspace",
-                        manifest.schema_version
-                    ),
-                }));
-            }
+            self.validate_compaction_manifest(&manifest)?;
             if let Some(update) = pull {
                 let observed = previous_pointer
                     .as_ref()
@@ -1115,85 +1106,16 @@ impl MicroCompactor {
             state.tenant_secret.clone_from(&self.tenant_secret);
             let base_state = state.clone();
 
-            // Process events
-            let mut events = Vec::new();
-            if let Some(update) = pull {
-                for event in &update.events {
-                    let path = LedgerWriter::event_path(event);
-                    self.validate_event_scope(&path, event)?;
-                    events.push((path, event.clone()));
-                }
-            }
-            let mut seen_event_paths = BTreeSet::new();
-            for path in &event_paths {
-                if !seen_event_paths.insert(path) {
-                    continue;
-                }
-                let data = self.storage.get_raw(path).await?;
-                let event: OrchestrationEvent =
-                    serde_json::from_slice(&data).map_err(|e| Error::Serialization {
-                        message: format!("failed to parse event at {path}: {e}"),
-                    })?;
-                self.validate_event_scope(path, &event)?;
-                let canonical_path = LedgerWriter::event_path(&event);
-                if path != &canonical_path {
-                    return Err(Error::from(arco_core::Error::InvalidInput(format!(
-                        "noncanonical event path {path:?}: expected {canonical_path:?}"
-                    ))));
-                }
-                events.push((path.clone(), event));
-            }
+            let loaded_events;
+            let events = if let Some((_, events)) = push {
+                events
+            } else {
+                loaded_events = self.load_compaction_events(&event_paths, pull).await?;
+                &loaded_events
+            };
 
-            // Sort within this batch; selected manifest order governs batches.
-            events.sort_by(|a, b| a.1.event_id.cmp(&b.1.event_id));
-
-            if events
-                .windows(2)
-                .any(|pair| matches!(pair, [a, b] if a.1.event_id == b.1.event_id))
-            {
-                return Err(Error::from(arco_core::Error::InvalidInput(
-                    "ambiguous duplicate event ID in publication".into(),
-                )));
-            }
-
-            // Fold-capability barrier: never fold work whose semantics this
-            // build does not implement, and record what accepted work depends on.
-            let mut required_capabilities =
-                fold_capabilities::required_by(events.iter().map(|(_, event)| event));
-            required_capabilities.extend(requested_capabilities.iter().cloned());
-            if let Some(capability) = fold_capabilities::first_unsupported(&required_capabilities) {
-                return Err(Error::Core(arco_core::Error::Validation {
-                    message: format!(
-                        "orchestration events require fold capability '{capability}', which \
-                         this compactor does not implement; refusing to fold them"
-                    ),
-                }));
-            }
-            let verified_workspace = manifest.fold_capabilities.contains(verified_output)
-                || required_capabilities.contains(verified_output);
-            if required_capabilities.contains(po) && !verified_workspace {
-                return Err(Error::configuration(format!(
-                    "{po} requires {verified_output}"
-                )));
-            }
-            if self.partition_materialization_order_ready && verified_workspace {
-                required_capabilities.insert(po.to_owned());
-            }
-            // Each capability is first enabled only under its own readiness
-            // rule (ADR-046). A marker the selected manifest already carries is
-            // kept whatever this compactor's configuration.
-            if let Some(capability) = required_capabilities.iter().find(|capability| {
-                !manifest.fold_capabilities.contains(*capability)
-                    && !self.fold_capability_ready(capability)
-            }) {
-                return Err(Error::Core(arco_core::Error::Validation {
-                    message: format!(
-                        "fold capability '{capability}' is not ready on this compactor; \
-                         refusing to enable it{}",
-                        fold_capability_readiness_hint(capability)
-                    ),
-                }));
-            }
+            let required_capabilities =
+                self.compaction_requirements(&manifest, events, requested_capabilities)?;
             // Deltas keep acceptance (chain) order in every workspace whose
             // selected manifest carries the fold-capability barrier, whether or
             // not lease expiry is enabled. Only readers that implement the
@@ -1217,7 +1139,7 @@ impl MicroCompactor {
                 .last_committed_event_id
                 .as_deref()
                 .and_then(event_id_reference_time);
-            for (_, event) in &events {
+            for (_, event) in events {
                 if self.tombstone_mode.emits() {
                     advance_retention_frontier(
                         &mut state,
@@ -1417,7 +1339,7 @@ impl MicroCompactor {
             }
 
             let watermark_changed =
-                update_watermarks(&mut manifest, &events, &last_event, self.durability_mode);
+                update_watermarks(&mut manifest, events, &last_event, self.durability_mode);
             if watermark_changed && let Some(selected) = replay {
                 manifest.watermarks.last_processed_at = selected.watermarks.last_processed_at;
             }
@@ -1571,14 +1493,6 @@ impl MicroCompactor {
                         if pull.is_some() && publish_error.retry_reason().is_some() {
                             return Err(pull_recheck());
                         }
-                        if push_claim.is_some()
-                            && matches!(publish_error, PublishManifestError::ConcurrentWrite)
-                        {
-                            return Err(arco_core::Error::PreconditionFailed {
-                                message: "claimed push compaction lost the pointer CAS".into(),
-                            }
-                            .into());
-                        }
                         if let (Some(delay_ms), Some(retry_reason)) = (
                             should_retry_publish_error(&publish_error, retry_attempt),
                             publish_error.retry_reason(),
@@ -1641,6 +1555,151 @@ impl MicroCompactor {
         }
 
         unreachable!("bounded compaction publish retry loop must return or continue")
+    }
+
+    fn validate_claimed_push_mode(&self) -> Result<()> {
+        if self.durability_mode != DurabilityMode::Visible {
+            return Err(Error::configuration(
+                "claimed push compaction requires visible durability",
+            ));
+        }
+        Ok(())
+    }
+
+    async fn validate_push_predecessor(
+        &self,
+        logical: &LogicalPointer,
+    ) -> Result<OrchestrationManifest> {
+        let manifest = self.manifest_for_pointer(logical).await?;
+        self.validate_compaction_manifest(&manifest)?;
+        if manifest.uses_worker_pull() {
+            return Err(Error::configuration(
+                "worker pull owns compaction for this workspace",
+            ));
+        }
+        Ok(manifest)
+    }
+
+    fn validate_compaction_manifest(&self, manifest: &OrchestrationManifest) -> Result<()> {
+        // Fail closed when a writer without delete-channel support stripped
+        // the tombstones out of a manifest that declares them: folding it
+        // forward would republish resurrected rows.
+        manifest
+            .validate_delete_channel()
+            .map_err(|message| Error::Core(arco_core::Error::Validation { message }))?;
+        // Emission is one-way per workspace. A compactor with the flag off
+        // would append tombstone-free deltas to a manifest that promises
+        // tombstones, which is the same strip a pre-change binary performs.
+        if manifest.declares_delete_channel() && !self.tombstone_mode.emits() {
+            return Err(Error::Core(arco_core::Error::Validation {
+                message: format!(
+                    "orchestration manifest declares the delta delete channel \
+                     (schema_version {}) but this compactor has tombstone emission \
+                     disabled; set {DELTA_TOMBSTONES_ENV}=1 on every process that \
+                     compacts this workspace",
+                    manifest.schema_version
+                ),
+            }));
+        }
+        Ok(())
+    }
+
+    async fn load_compaction_events(
+        &self,
+        event_paths: &[String],
+        pull: Option<&PullUpdate<'_>>,
+    ) -> Result<Vec<(String, OrchestrationEvent)>> {
+        // Process events
+        let mut events = Vec::new();
+        if let Some(update) = pull {
+            for event in &update.events {
+                let path = LedgerWriter::event_path(event);
+                self.validate_event_scope(&path, event)?;
+                events.push((path, event.clone()));
+            }
+        }
+        let mut seen_event_paths = BTreeSet::new();
+        for path in event_paths {
+            if !seen_event_paths.insert(path) {
+                continue;
+            }
+            let data = self.storage.get_raw(path).await?;
+            let event: OrchestrationEvent =
+                serde_json::from_slice(&data).map_err(|e| Error::Serialization {
+                    message: format!("failed to parse event at {path}: {e}"),
+                })?;
+            self.validate_event_scope(path, &event)?;
+            let canonical_path = LedgerWriter::event_path(&event);
+            if path != &canonical_path {
+                return Err(Error::from(arco_core::Error::InvalidInput(format!(
+                    "noncanonical event path {path:?}: expected {canonical_path:?}"
+                ))));
+            }
+            events.push((path.clone(), event));
+        }
+
+        // Sort within this batch; selected manifest order governs batches.
+        events.sort_by(|a, b| a.1.event_id.cmp(&b.1.event_id));
+
+        if events
+            .windows(2)
+            .any(|pair| matches!(pair, [a, b] if a.1.event_id == b.1.event_id))
+        {
+            return Err(Error::from(arco_core::Error::InvalidInput(
+                "ambiguous duplicate event ID in publication".into(),
+            )));
+        }
+
+        Ok(events)
+    }
+
+    fn compaction_requirements(
+        &self,
+        manifest: &OrchestrationManifest,
+        events: &[(String, OrchestrationEvent)],
+        requested_capabilities: &BTreeSet<String>,
+    ) -> Result<BTreeSet<String>> {
+        let po = fold_capabilities::PARTITION_MATERIALIZATION_ORDER_V1;
+        let verified_output = fold_capabilities::DEPENDENCY_RELEASE_VERIFIED_OUTPUT_V1;
+        // Fold-capability barrier: never fold work whose semantics this
+        // build does not implement, and record what accepted work depends on.
+        let mut required_capabilities =
+            fold_capabilities::required_by(events.iter().map(|(_, event)| event));
+        required_capabilities.extend(requested_capabilities.iter().cloned());
+        if let Some(capability) = fold_capabilities::first_unsupported(&required_capabilities) {
+            return Err(Error::Core(arco_core::Error::Validation {
+                message: format!(
+                    "orchestration events require fold capability '{capability}', which \
+                     this compactor does not implement; refusing to fold them"
+                ),
+            }));
+        }
+        let verified_workspace = manifest.fold_capabilities.contains(verified_output)
+            || required_capabilities.contains(verified_output);
+        if required_capabilities.contains(po) && !verified_workspace {
+            return Err(Error::configuration(format!(
+                "{po} requires {verified_output}"
+            )));
+        }
+        if self.partition_materialization_order_ready && verified_workspace {
+            required_capabilities.insert(po.to_owned());
+        }
+        // Each capability is first enabled only under its own readiness
+        // rule (ADR-046). A marker the selected manifest already carries is
+        // kept whatever this compactor's configuration.
+        if let Some(capability) = required_capabilities.iter().find(|capability| {
+            !manifest.fold_capabilities.contains(*capability)
+                && !self.fold_capability_ready(capability)
+        }) {
+            return Err(Error::Core(arco_core::Error::Validation {
+                message: format!(
+                    "fold capability '{capability}' is not ready on this compactor; \
+                     refusing to enable it{}",
+                    fold_capability_readiness_hint(capability)
+                ),
+            }));
+        }
+        Ok(required_capabilities)
     }
 
     // Replicas with different rollout settings can select different manifest features.
@@ -2573,6 +2632,19 @@ impl MicroCompactor {
                 .map_err(|message| Error::Core(arco_core::Error::Validation { message }))?;
         }
 
+        if let Some(PublicationAuthority::ClaimedPush(claim)) = authority {
+            return self
+                .publish_claimed_push(
+                    manifest,
+                    &snapshot_path,
+                    manifest_json.into(),
+                    pointer_bytes,
+                    &pointer_json,
+                    claim,
+                )
+                .await;
+        }
+
         let durability = match self.durability_mode {
             DurabilityMode::Visible => SnapshotPointerDurability::Visible,
             DurabilityMode::Persisted => SnapshotPointerDurability::Persisted,
@@ -2587,15 +2659,6 @@ impl MicroCompactor {
             None,
             durability,
             async {
-                if let Some(PublicationAuthority::ClaimedPush(claim)) = authority {
-                    claim
-                        .verify(&self.storage, current_pointer_version)
-                        .await
-                        .map_err(|error| match error {
-                            Error::Core(core) => core,
-                            other => arco_core::Error::storage(other.to_string()),
-                        })?;
-                }
                 if let Some(PublicationAuthority::Pull(update)) = authority {
                     self.validate_publication_lock(fencing_token, lock_path, claim)
                         .await
@@ -2617,24 +2680,10 @@ impl MicroCompactor {
             Ok(SnapshotPointerPublishOutcome::Visible {
                 pointer_version,
                 repair_pending,
-            }) => {
-                if let Some(PublicationAuthority::ClaimedPush(claim)) = authority {
-                    let selected = claim.verify(&self.storage, &pointer_version).await?;
-                    if pointer_version == current_pointer_version
-                        || selected.logical_bytes != pointer_json
-                    {
-                        return Err(arco_core::Error::PreconditionFailed {
-                            message: "claimed push publication did not select the proposed pointer"
-                                .into(),
-                        }
-                        .into());
-                    }
-                }
-                Ok(PublishOutcome::Visible {
-                    pointer_version,
-                    repair_pending,
-                })
-            }
+            }) => Ok(PublishOutcome::Visible {
+                pointer_version,
+                repair_pending,
+            }),
             Ok(SnapshotPointerPublishOutcome::PersistedNotVisible) => {
                 tracing::warn!(
                     manifest_id = %manifest.manifest_id,
@@ -2661,6 +2710,104 @@ impl MicroCompactor {
             Err(error) => Err(PublishManifestError::Other(Error::from(error))),
         }
     }
+
+    async fn publish_claimed_push(
+        &self,
+        manifest: &OrchestrationManifest,
+        snapshot_path: &str,
+        snapshot_bytes: Bytes,
+        pointer_bytes: Bytes,
+        logical_bytes: &Bytes,
+        claim: &ClaimedPointer<'_>,
+    ) -> std::result::Result<PublishOutcome, PublishManifestError> {
+        // Track the final PUT separately from staging and pre-CAS verification.
+        if let WriteResult::PreconditionFailed { .. } = self
+            .storage
+            .put_raw(
+                snapshot_path,
+                snapshot_bytes,
+                WritePrecondition::DoesNotExist,
+            )
+            .await?
+        {
+            return Err(PublishManifestError::SnapshotConflict {
+                snapshot_path: snapshot_path.into(),
+            });
+        }
+        claim.verify(&self.storage, &claim.version).await?;
+
+        let publish_error = |status, source| {
+            PublishManifestError::Other(Error::ClaimedPushPublish {
+                manifest_id: manifest.manifest_id.clone(),
+                manifest_revision: manifest.revision_ulid.clone(),
+                status,
+                source: Box::new(source),
+            })
+        };
+        let pointer_version = match self
+            .storage
+            .put_raw(
+                orchestration_manifest_pointer_path(),
+                pointer_bytes,
+                WritePrecondition::MatchesVersion(claim.version.clone()),
+            )
+            .await
+        {
+            Ok(WriteResult::Success { version }) => version,
+            Ok(WriteResult::PreconditionFailed { .. }) => {
+                return Err(publish_error(
+                    ClaimedPushPublishStatus::Rejected,
+                    arco_core::Error::PreconditionFailed {
+                        message: "claimed push compaction lost the pointer CAS".into(),
+                    }
+                    .into(),
+                ));
+            }
+            Err(error) => {
+                return Err(publish_error(
+                    ClaimedPushPublishStatus::Unknown,
+                    error.into(),
+                ));
+            }
+        };
+
+        let unverified = |error| {
+            publish_error(
+                ClaimedPushPublishStatus::CommittedUnverified {
+                    pointer_version: pointer_version.clone(),
+                },
+                error,
+            )
+        };
+        let selected = claim
+            .verify(&self.storage, &pointer_version)
+            .await
+            .map_err(&unverified)?;
+        if pointer_version == claim.version || selected.logical_bytes != *logical_bytes {
+            return Err(unverified(
+                arco_core::Error::PreconditionFailed {
+                    message: "claimed push publication did not select the proposed pointer".into(),
+                }
+                .into(),
+            ));
+        }
+        Ok(PublishOutcome::Visible {
+            pointer_version,
+            repair_pending: false,
+        })
+    }
+}
+
+fn validate_requested_compaction_capabilities(capabilities: &BTreeSet<String>) -> Result<()> {
+    if let Some(capability) = fold_capabilities::first_unsupported(capabilities) {
+        return Err(Error::Core(arco_core::Error::Validation {
+            message: format!(
+                "compaction requires fold capability '{capability}', which this compactor \
+                 does not implement"
+            ),
+        }));
+    }
+    Ok(())
 }
 
 fn pull_recheck() -> Error {

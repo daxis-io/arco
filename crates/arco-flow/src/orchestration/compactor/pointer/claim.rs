@@ -22,7 +22,15 @@ const LOCK_RECORD_LIMIT: usize = 64 * 1024;
 pub(in crate::orchestration) async fn prepare_lock_floor(
     storage: &ScopedStorage,
 ) -> Result<Option<u64>> {
+    prepare_lock_floor_checked(storage, async |_| Ok(())).await
+}
+
+pub(in crate::orchestration) async fn prepare_lock_floor_checked(
+    storage: &ScopedStorage,
+    check: impl AsyncFnOnce(&LogicalPointer) -> Result<()>,
+) -> Result<Option<u64>> {
     let (pointer, _) = read(storage).await?;
+    check(&pointer.logical).await?;
     let floor = lease_floor(&pointer);
     if floor == 0 {
         return Ok(None);

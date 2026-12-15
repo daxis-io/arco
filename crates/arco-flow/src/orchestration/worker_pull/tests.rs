@@ -1165,12 +1165,13 @@ async fn takeover_claim_replacing_pointer_makes_the_paused_writer_reevaluate() {
         selected.manifest_id
     });
 
-    assert_eq!(advance_a.map(|reply| reply.advanced).unwrap(), 1);
+    // A's re-decision runs over B's accepted state, so it advances both due runs.
+    assert_eq!(advance_a.map(|reply| reply.advanced).unwrap(), 2);
     let (selected, fold) = host_b.compactor.load_state().await.unwrap();
     assert_ne!(selected.manifest_id, selected_b);
     assert!(fold.runs.contains_key("ready"));
     assert!(fold.runs.contains_key("other"));
-    assert_eq!(fold.dispatch_outbox.len(), 1);
+    assert_eq!(fold.dispatch_outbox.len(), 2);
     let published = storage.head_raw(pointer).await.unwrap().unwrap().version;
     // B's publish succeeds, A's first CAS loses to it, and A's re-evaluated publish succeeds
     // against B's version.

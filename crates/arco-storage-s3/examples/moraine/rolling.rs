@@ -7,7 +7,10 @@ use super::{self as inline, Head, TENANT};
 use arco_catalog::catalog_authority::{
     InlineCatalogCreate, InlineCatalogFixture, InlineCatalogPublication,
 };
-use arco_catalog::{CatalogError, ControlMvpPaths, ControlMvpStateStore, ScanRequest, StateScope};
+use arco_catalog::{
+    ArcoStateAdmin, ArcoStateReader, CatalogError, ControlMvpPaths, ControlMvpStateStore,
+    ScanRequest, StateScope,
+};
 use arco_core::scoped_storage::ScopedPath;
 use arco_core::storage::{WritePrecondition, WriteResult};
 use arco_core::{ReplayBinding, ScopedStorage};

@@ -158,12 +158,28 @@ cargo shared test --locked \
   --test catalog_campaign
 ```
 
-The next separately bounded experiment is a matched stock `control/v1` versus
-journal-and-pack campaign on real S3. Fix roots, mutations, payload mix,
-concurrency, warmup, repetitions, retry policy, drain definition, and request,
-byte, time, and spend ceilings before running it. Report HEAD bytes, pack
-bytes, GET/PUT/LIST/DELETE counts, exact-read p99, orphan bytes, and
-maintenance/backpressure lag with source, fixture, and result identities.
+The first separately bounded matched stock `control/v1` versus journal-and-pack
+campaign on real S3 is recorded in
+[`runs/2026-12-15-catalog-journal-campaign.md`](runs/2026-12-15-catalog-journal-campaign.md).
+It used one fresh root per arm, four sequential create/rename pairs, unique
+receipts, exact-read checks before and after each pack, and a 45-second actor
+bound. From the clean source identity, the journal arm completed eight
+foreground mutations at 1,358 ms p50 and 1,633 ms p95, with 229 observed
+HTTP attempts and five final objects (19,342 bytes). Stock completed the same
+eight mutations at 11,596 ms p50 and 18,355 ms p95, with 1,964 attempts and
+45 final objects (192,518 bytes). These are a four-pair pilot, not p99,
+throughput, price, or production qualification; final object bytes are not
+transfer bytes and the arms have different physical formats.
+
+The same campaign shape also reached the prototype's explicit selected-pack
+bound on a seven-pair run: the fifth pack was rejected with typed
+`selected pack read path reached its bound` backpressure. That is useful
+evidence that the current prototype is bounded, not evidence that the bound is
+appropriate for production. The next gate is to add pack consolidation or a
+checkpointed/indexed pack layout, then repeat the campaign with a sustained
+offered load and drained-work accounting. Lost-response and real concurrent
+race tests on S3, deletion/GC with retained tokens, and a fair on-demand
+SlateDB writer arm remain open.
 
 ## Writer lifecycle comparison
 

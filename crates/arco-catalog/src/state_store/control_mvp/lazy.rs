@@ -224,7 +224,9 @@ impl TransactionBase {
                 Vec::new(),
             ),
             Some(manifest) => {
-                let state = store.replay_for_successor(manifest, directories).await?;
+                let state = store
+                    .replay_for_successor_with_directories(manifest, directories)
+                    .await?;
                 let (base_states, tx_refs) = manifest.successor_anchor();
                 (
                     state,

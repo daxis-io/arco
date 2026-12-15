@@ -1545,7 +1545,12 @@ impl ControlMvpStateStore {
         Ok(())
     }
 
-    async fn replay_for_successor(
+    async fn replay_for_successor(&self, manifest: &ControlMvpManifest) -> Result<ReplayState> {
+        self.replay_for_successor_with_directories(manifest, None)
+            .await
+    }
+
+    async fn replay_for_successor_with_directories(
         &self,
         manifest: &ControlMvpManifest,
         directories: Option<&mut Vec<read_cache::CommitDirectory>>,
@@ -3291,7 +3296,7 @@ impl ControlMvpStateStore {
                 "Control MVP restore source manifest sequence mismatch",
             ));
         }
-        let state = self.replay_for_successor(&manifest, None).await?;
+        let state = self.replay_for_successor(&manifest).await?;
         let (base_states, tx_refs) = manifest.successor_anchor();
         Ok(ControlMvpBase {
             history_anchor: manifest.successor_history_anchor(),
@@ -3364,7 +3369,7 @@ impl ControlMvpStateStore {
                     "Control MVP restore base pointer sequence mismatch",
                 ));
             }
-            let state = self.replay_for_successor(&manifest, None).await?;
+            let state = self.replay_for_successor(&manifest).await?;
             let (base_states, tx_refs) = manifest.successor_anchor();
             let current = ControlMvpBase {
                 history_anchor: manifest.successor_history_anchor(),

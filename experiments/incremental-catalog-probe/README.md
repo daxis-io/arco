@@ -1,0 +1,153 @@
+# Incremental catalog state experiment
+
+This is the first implementation milestone toward selective catalog writes:
+create a schema-shaped record without replaying, cloning or hashing unrelated
+catalog state, and publish its row, name index, receipt and intent in one HEAD
+compare-and-swap. It is a standalone experimental workspace. Production format 9,
+catalog APIs and default storage paths are unchanged.
+
+## Ownership and invariants
+
+`Authority` owns one backend- and scope-bound immutable page cache. Each operation
+pins the authoritative HEAD bytes **and version from one native bounded GET**.
+Backends without that primitive fail closed. A prepared mutation belongs to its
+originating authority instance and can publish only against that exact version.
+Independent authorities can prepare concurrently; at most one can replace a
+given HEAD version. The loser must pin again and revalidate.
+
+HEAD selects an authenticated, ordered copy-on-write B-tree root for each
+retained revision. `CREATE SCHEMA` checks the receipt, parent catalog and name
+through point lookups, then changes four keys. It hashes changed paths only.
+Candidate pages reachable from the new root are embedded in the same conditional
+HEAD PUT as the root. Intermediate pages are discarded. The immediate successor
+can read acknowledged state without a projection or maintenance worker.
+
+An exact token includes scope, revision and the complete root reference. A fresh
+reader accepts it only if HEAD or a selected pack authenticates that token. Each
+child reference commits its digest, encoded length, depth, entry count and key
+bounds. Decoding verifies all of those fields against the actual page. Ordered
+child intervals establish authenticated existence, absence and interval
+exhaustion inductively from a valid initialized tree and validated successors.
+This does not repair an arbitrary malformed tree injected by a writer with
+authority to replace HEAD.
+
+Receipts retain the original request payload, schema result and logical revision.
+Retries with the same payload return the original result and token, including
+after successors and packing. A payload mismatch fails. Lost publication
+acknowledgments are resolved only by reading an authenticated matching receipt;
+otherwise the result remains ambiguous. A read-only retry never issues a PUT.
+
+`scan_at` reads a half-open ordered interval. `complete=true` means that interval
+was exhausted. A row-limit truncation returns `complete=false`; missing,
+corrupt or over-budget inputs fail rather than manufacture absence.
+
+## Wire format and bounded resources
+
+All objects are below `experiments/indexed-journal-v1/`, using format tag
+`arco-indexed-journal-probe-v1`. They are incompatible with production objects.
+SHA-256 commitments frame the fixed prefix `arco/incremental-catalog-probe/v1`,
+then the domain length, domain, scope length, UTF-8 scope, byte length and bytes.
+Lengths are unsigned big-endian 64-bit integers. Domains distinguish pages,
+pack indexes, packs and schema identities. Pages use compact serde JSON with
+ordered fields and keys. Independent canonical page vectors in `vectors/`
+cover live values, generations, tombstones, expiry and scope separation.
+Tombstones and expiry are committed by the codec; mutation/deletion and expiry
+policy are not implemented by this schema-only API.
+
+| Resource | Bound |
+| --- | --- |
+| Page fanout / depth | 16 / 8 |
+| Encoded page | 64 KiB |
+| Key / value | 256 bytes / 2 KiB |
+| HEAD bytes / recent roots | 256 KiB / 8 |
+| Selected packs | 4 |
+| Pack bytes / index bytes | 4 MiB / 128 KiB |
+| Immutable reads per operation | 32 ranges |
+| Selected read bytes, including HEAD | 512 KiB |
+| Range result | 128 rows |
+| Cache charged ownership | 2 MiB per authority |
+
+Cache charging includes encoded page bytes and reference overhead; it is not an
+RSS limit. A session reuses authenticated pack directories and pages. It does
+not issue remote metadata HEAD checks for cached immutable bytes. This is safe
+here because there is **no reclamation**: a production cache needs explicit
+retention/liveness and authorization freshness contracts before reuse.
+
+The foreground read budget is checked before each range request. Page lengths
+are committed, so a cold read does not first probe object metadata. `Work`
+reports native HEAD-object GETs, range calls, returned bytes, attempted PUTs,
+selected leaf entries, authenticated pages and candidate hashing. Candidate hash
+counters are not total CPU/hash work. Independent backend counters in the tests
+check the successful, recovery and retry paths. Failed test admissions also have
+their backend request counts retained by the scaling runner.
+
+## Packing and exact revisions
+
+Packing writes one immutable binary object containing an authenticated JSON
+directory, all recent roots and the inline page payloads. It selects that object
+with a second HEAD CAS and clears the inline tail. Relocation changes no logical
+revision or root commitment. Readers fetch the directory and required page
+ranges rather than replay transaction history. Existing immutable base pages
+remain selected transitively through their content-addressed references.
+
+A packer losing its CAS leaves an unselected object; it does not remove input
+pages. A retry encountering an identical previously uploaded pack verifies its
+bytes and accounts for that read. There is no reclamation of orphans.
+Packing several revisions therefore costs two PUTs total, rather than emitting
+four deferred objects per revision. This is not an unbounded maintenance system:
+at four packs it applies backpressure. Checkpoint consolidation, index-directory
+design beyond this limit, retention and GC are still required.
+
+## Reproduce
+
+From the repository root, using Rust 1.95+:
+
+```sh
+cargo shared test --locked --manifest-path experiments/incremental-catalog-probe/Cargo.toml
+cargo shared clippy --locked --manifest-path experiments/incremental-catalog-probe/Cargo.toml --all-targets -- -D warnings
+cargo shared fmt --manifest-path experiments/incremental-catalog-probe/Cargo.toml -- --check
+```
+
+Set `ARCO_INCREMENTAL_REPORT=/absolute/path/report.json` on the test command to
+retain scaling samples. The memory backend loads 100, 1,000 and 100,000 unrelated
+schemas before measuring cold and warm creates. Initialization constructs the
+fixture in bulk and is excluded from mutation samples. At 100,000 schemas it
+also fills the admitted tail, records backpressure, packs the tail and tests a
+cold successor. Packing request counts and bytes are included separately.
+These are work measurements, not remote latency comparisons against Moraine.
+
+The actual S3 adapter can also be exercised against the existing localhost-only
+HTTP fixture, with a 100-schema base:
+
+```sh
+cargo shared build --locked --manifest-path experiments/incremental-catalog-probe/Cargo.toml --example loopback
+python3 experiments/incremental-catalog-probe/scripts/loopback.py --executable /absolute/resolved/target/debug/examples/loopback
+```
+
+Resolve the target with `cargo shared metadata --no-deps --format-version 1`
+using the same manifest/target overrides as the build. The actor rejects remote
+endpoints and unexpected AWS/proxy variables. Its runner supplies only dummy
+credentials. It asserts actual HTTP method order, conditional headers, returned
+byte counts, fresh exact readback, original-result retry and a post-pack write.
+It is not AWS durability, fault or latency qualification.
+
+## Production gates and remaining roadmap
+
+This experiment establishes the data structure and publication slice, not the
+full performance vision. In particular:
+
+1. Adapt the production command interpreter and record codec to these authenticated
+   point/range inputs. Preserve its policy inputs, revocation freshness, receipts
+   and projection ownership; this API does not authorize callers.
+2. Specify a new authoritative format, migration/admission rules, token retention,
+   reclamation fences and rollback behavior. This experiment's tokens are not
+   production `StateToken`s and it cannot open a format-9 metastore.
+3. Add bounded checkpoint consolidation and prove recovery/GC interactions before
+   removing pack backpressure. Repeated pack-directory misses must stay within an
+   absolute request and serial round-trip budget, not just logarithmic complexity.
+4. Qualify matched maintained S3 cold/warm latency, p99, sustained throughput,
+   failed/conflicting work and total maintenance bytes/requests against Moraine.
+   A one-PUT path and local work counts do not establish a 20 ms durable ACK.
+5. Add optional coordinated writers and group commit only after the direct path
+   is qualified. No resident writer, persistent read projection or group commit
+   is implemented here.

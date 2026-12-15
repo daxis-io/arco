@@ -1,0 +1,52 @@
+#!/usr/bin/env python3
+"""Verify actual HTTP shape through Arco's S3 adapter, without provider access."""
+
+import argparse
+import hashlib
+import json
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "scripts/tests"))
+from moraine_one_put_loopback import Actor, Fixture  # noqa: E402
+
+
+def exercise(executable):
+    fixture = Fixture()
+    results = {}
+
+    def phase(command, *args):
+        with Actor(fixture, executable, command, "indexed", command, args) as actor:
+            result, rows = actor.collect()
+        assert result["status"] == "passed", result
+        results[command] = {"result": result["value"], "requests": rows}
+        assert not any(row["method"] == "HEAD" for row in rows), rows
+        return result["value"], rows
+
+    phase("initialize")
+    pair, rows = phase("pair")
+    cold, warm = pair["cold"]["work"], pair["warm"]["work"]
+    assert cold["head_reads"] == warm["head_reads"] == 1
+    assert cold["range_reads"] == 3 and warm["range_reads"] == 0
+    assert [row["method"] for row in rows] == ["GET"] * 4 + ["PUT", "GET", "PUT"], rows
+    for row in (rows[4], rows[6]):
+        assert row["if_match"] and row["if_none_match"] is None and row["applied"], row
+    assert cold["bytes_read"] + warm["bytes_read"] == sum(row["response_bytes"] for row in rows)
+    packed, rows = phase("pack")
+    assert [row["method"] for row in rows] == ["GET", "PUT", "PUT"], rows
+    assert rows[1]["if_none_match"] == "*" and rows[2]["if_match"]
+    assert packed["work"]["put_attempts"] == 2
+    verified, rows = phase("verify", json.dumps(pair["cold"]["token"]))
+    assert verified["duplicate"]["schema"] == pair["cold"]["schema"]
+    assert verified["successor"]["token"]["revision"] == 3
+    assert sum(row["method"] == "PUT" for row in rows) == 1
+    assert all(row["response"] in (200, 206) for row in fixture.trace)
+    return {"adapter": "arco-storage-s3", "backend": "localhost fixture", "provider_qualified": False,
+            "executable_sha256": hashlib.sha256(executable.read_bytes()).hexdigest(), "phases": results}
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--executable", type=Path, required=True)
+    args = parser.parse_args()
+    print(json.dumps(exercise(args.executable.resolve()), indent=2))

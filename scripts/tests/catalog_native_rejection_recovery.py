@@ -986,6 +986,32 @@ def reopened_foreign_requests(t):
         assert create["completion"] == 412 and not create["applied"]
 
 
+def pin_binding(t):
+    # The CAS identity is the provider ETag. The adapter's wrapped version token must be refused.
+    _, spend, create = spent_then_parked(t)
+    etag = spend["written_etag"]
+    wrapped = json.dumps({"e_tag": etag, "version": None}, separators=(",", ":"))
+    result, writes = operator(
+        t,
+        "operator-fence-wrapped-token",
+        "fence",
+        state="spent",
+        generation=2,
+        if_match=wrapped,
+    )
+    assert result["status"] == "refused" and not writes, result
+    assert "token" in result["reason"], result
+    assert t.wire.objects[t.head][1] == etag
+    result, writes = operator(
+        t, "operator-fence-exact-etag", "fence", state="spent", generation=2
+    )
+    assert result["status"] == "applied", result
+    (fence,) = writes
+    assert fence["applied"] and fence["if_match"] == etag
+    assert t.wire.release_parked_create() == 412
+    assert create["completion"] == 412 and not create["applied"]
+
+
 def legacy_bare_spent(t):
     with t.server("initial") as initial:
         witness = t.rejected(initial)
@@ -1020,6 +1046,7 @@ def main():
         "reopen-ack-lost-unapplied": lambda t: reopen_ack_lost(t, applied=False),
         "reopened-two-spenders": reopened_two_spenders,
         "reopened-foreign-requests": reopened_foreign_requests,
+        "pin-binding": pin_binding,
         "operator-refusals": operator_refusals,
         "reopened-spend-lost-ack": reopened_spend_lost_ack,
         "legacy-bare-spent": legacy_bare_spent,

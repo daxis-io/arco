@@ -430,7 +430,24 @@ impl<'a> Request<'a> {
     }
 
     pub(crate) async fn do_put(self) -> Result<PutResult> {
-        let response = self.send().await?;
+        #[cfg(feature = "qualification-http-observer")]
+        let simulated_conflict = self.retry_on_conflict
+            && crate::QUALIFICATION_SIMULATED_CONDITIONAL_CONFLICT
+                .get()
+                .is_some();
+        let response = self.send().await;
+        #[cfg(feature = "qualification-http-observer")]
+        if simulated_conflict
+            && matches!(&response, Err(RequestError::Retry { source, .. })
+                if source.status() != Some(reqwest::StatusCode::CONFLICT)
+                    || source.body() != Some("<Error><Code>ConditionalRequestConflict</Code></Error>"))
+        {
+            return Err(crate::Error::Generic {
+                store: STORE,
+                source: "loopback conditional PUT outcome unconfirmed".into(),
+            });
+        }
+        let response = response?;
         Ok(get_put_result(response.headers(), VERSION_HEADER).context(MetadataSnafu)?)
     }
 }

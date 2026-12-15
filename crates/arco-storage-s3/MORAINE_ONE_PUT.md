@@ -282,3 +282,54 @@ visibility, not historical-version deletion or reclamation, real elapsed
 retention or projection delivery. Verify archived runs with their recorded
 source. Offline verification reads local receipts and checks the retained
 executable and source hashes.
+
+### Native create recovery after a definite rejection
+
+The local format-9001 actor has a separate `serve-durable-rejection` mode for
+authenticated `POST /api/v1/catalogs`. Run the fault cases against the normal
+native handler and S3 adapter with synthetic credentials and a loopback object
+store.
+
+```sh
+cargo shared build --locked -j 2 -p arco-storage-s3 --features qualification --example moraine_one_put -p arco-api --features test-utils --example native_inline_catalog_retry
+proof_target="$(cargo shared metadata --locked --no-deps --format-version 1 |
+  python3 -c 'import json, sys; print(json.load(sys.stdin)["target_directory"])')"
+python3 -B scripts/tests/catalog_native_rejection_recovery.py \
+  "$proof_target/debug/examples/moraine_one_put" \
+  "$proof_target/debug/examples/native_inline_catalog_retry" /private/new-local-run
+```
+
+The actor requires a typed, simulated `ConditionalRequestConflict` rejection
+and pins the exact activation version and image before attempting a witness
+CAS. The witness lives in the bounded HEAD envelope and binds the full
+pointer, workspace, authenticated caller, operation, receipt key, and request
+digest. The HEAD CAS that records it leaves the catalog revision unchanged.
+An unconfirmed witness write can authorize a new attempt only if a fresh pin
+finds the matching witness. Arbitrary 409 or 412 responses and an empty HEAD
+leave the native path read-only.
+
+The next matching request renders privately, then CASes the witness to spent.
+Only the caller that gets the spend acknowledgement sends the create CAS
+against that spent version. The successful publication atomically replaces the
+witness with the new revision, receipt and intent. Competing processes may
+each attempt a spend PUT. Each witness version allows one successful spend and
+one native create PUT from the acknowledged winner. A fresh pin that still sees
+the ready witness can contend for the spend again. A lost spend acknowledgement
+or a crash after spending can leave that retry permanently spent. If the
+retry's create may still land, fresh callers read for its receipt and send no
+additional PUTs. A crash before the witness lands can leave the original
+definite rejection unrecoverable by this mode.
+
+| Native phase | Conditional HEAD PUTs |
+|---|---:|
+| Activation of the seeded format-9 revision | 1 |
+| Normal create after activation through acknowledgement | 1 |
+| Definite create rejection and durable witness after activation | 2, one rejected create and one witness attempt |
+| Recovery with a confirmed witness | 2 for the winner, one spend and one create |
+| Concurrent loser already pinned to the witness | 1 rejected spend, 0 creates |
+| Pending or ambiguous create observed with the witness absent or spent | 0 |
+| Committed receipt replay | 0 |
+
+The local fixture preserves objects across API process restarts. The
+experiment leaves unchanged-HEAD 409 on real S3, storage-process restart,
+and deployment unverified.

@@ -542,6 +542,11 @@ pub struct QualificationHttpObserver {
 pub static QUALIFICATION_HTTP_OBSERVER: std::sync::OnceLock<QualificationHttpObserver> =
     std::sync::OnceLock::new();
 
+/// Restrict typed conflicts to the exact synthetic 409 emitted by the loopback fixture.
+#[cfg(feature = "qualification-http-observer")]
+pub static QUALIFICATION_SIMULATED_CONDITIONAL_CONFLICT: std::sync::OnceLock<()> =
+    std::sync::OnceLock::new();
+
 #[cfg(feature = "cloud")]
 pub use client::{
     backoff::BackoffConfig, retry::RetryConfig, Certificate, ClientConfigKey, ClientOptions,

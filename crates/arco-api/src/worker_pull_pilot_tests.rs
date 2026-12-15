@@ -495,11 +495,9 @@ async fn fresh_pilot_submission_with_missing_pointer_does_not_stage_effects() {
             .delete(orchestration_manifest_pointer_path())
             .await
             .unwrap();
-        let refusal = arco_flow::orchestration::compactor::MicroCompactor::new(storage)
-            .load_state()
+        let refusal = arco_flow::orchestration::state::require_workspace_pointer(&storage)
             .await
-            .err()
-            .unwrap()
+            .unwrap_err()
             .to_string();
         let versions = || async {
             fixture
@@ -997,7 +995,7 @@ async fn keyed_recovery_uses_one_bound_plan_across_both_publication_boundaries()
                 StatusCode::OK
             }
         );
-        assert_claimed_reserved_retry_refused(&fixture, &restarted, &jwt, &submission).await;
+        assert_reserved_retry_pointer_refusals(&fixture, &restarted, &jwt, &submission).await;
         let (status, reply) = call(
             &restarted,
             Method::POST,
@@ -1042,7 +1040,7 @@ async fn keyed_recovery_uses_one_bound_plan_across_both_publication_boundaries()
     }
 }
 
-async fn assert_claimed_reserved_retry_refused(
+async fn assert_reserved_retry_pointer_refusals(
     fixture: &Fixture,
     router: &Router,
     user: &str,
@@ -1051,6 +1049,16 @@ async fn assert_claimed_reserved_retry_refused(
     let storage = fixture.storage();
     let path = orchestration_manifest_pointer_path();
     let raw = storage.get_raw(path).await.unwrap();
+    let retry = || {
+        call(
+            router,
+            Method::POST,
+            RUNS,
+            user,
+            Some("stable-key"),
+            submission.clone(),
+        )
+    };
     let envelope = json!({
         "envelope_version": 1,
         "logical_pointer_base64": STANDARD.encode(&raw),
@@ -1088,15 +1096,7 @@ async fn assert_claimed_reserved_retry_refused(
             .backend
             .bind_pointer_reads
             .store(bound, Ordering::SeqCst);
-        let (status, reply) = call(
-            router,
-            Method::POST,
-            RUNS,
-            user,
-            Some("stable-key"),
-            submission.clone(),
-        )
-        .await;
+        let (status, reply) = retry().await;
         assert_eq!(status, StatusCode::CONFLICT, "{reply}");
         assert_eq!(reply["code"], "CONFLICT");
         assert!(
@@ -1105,6 +1105,25 @@ async fn assert_claimed_reserved_retry_refused(
         );
         assert_eq!(versions().await, before);
     }
+    storage.delete(path).await.unwrap();
+    let refusal = arco_flow::orchestration::state::require_workspace_pointer(&storage)
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        refusal,
+        arco_flow::error::Error::MissingManifestPointer { .. }
+    ));
+    let before = versions().await;
+    for bound in [true, false] {
+        fixture
+            .backend
+            .bind_pointer_reads
+            .store(bound, Ordering::SeqCst);
+        let (status, reply) = retry().await;
+        assert_missing_pointer(status, &reply, &refusal.to_string());
+        assert_eq!(versions().await, before);
+    }
+
     assert!(matches!(
         storage
             .put_raw(path, raw, WritePrecondition::None)

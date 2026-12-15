@@ -65,12 +65,12 @@ fn assert_precondition(result: PullResult<String>, expected: &str) {
 
 #[tokio::test]
 async fn pointer_takeover_fences_delayed_worker_pull_put() {
-    assert_delayed_put_loses(false).await;
+    Box::pin(assert_delayed_put_loses(false)).await;
 }
 
 #[tokio::test]
 async fn pointer_takeover_recovers_high_floor_after_lock_deletion() {
-    assert_delayed_put_loses(true).await;
+    Box::pin(assert_delayed_put_loses(true)).await;
 }
 
 #[tokio::test]
@@ -387,7 +387,7 @@ async fn pointer_takeover_hashes_exact_historical_parent_bytes() {
         .await
         .unwrap();
 
-    // A recreated lease starts at the already published epoch and cannot claim it.
+    // A recreated lease starts below the already published epoch and cannot claim it.
     backend
         .delete(orchestration_compaction_lock_path())
         .await

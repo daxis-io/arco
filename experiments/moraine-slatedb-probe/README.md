@@ -175,11 +175,17 @@ The same campaign shape also reached the prototype's explicit selected-pack
 bound on a seven-pair run: the fifth pack was rejected with typed
 `selected pack read path reached its bound` backpressure. That is useful
 evidence that the current prototype is bounded, not evidence that the bound is
-appropriate for production. The next gate is to add pack consolidation or a
-checkpointed/indexed pack layout, then repeat the campaign with a sustained
-offered load and drained-work accounting. Lost-response and real concurrent
-race tests on S3, deletion/GC with retained tokens, and a fair on-demand
-SlateDB writer arm remain open.
+appropriate for production. The object-store arm now has a consolidation path
+that creates one immutable replacement pack and selects it through the same
+conditional HEAD authority; its exact-history/reopen gate is green locally.
+The clean eight-pair S3 follow-up was prepared but blocked before prefix
+admission because the configured AWS SSO token had expired and refresh failed.
+That boundary is recorded in
+[`runs/2026-12-15-catalog-journal-consolidation.md`](runs/2026-12-15-catalog-journal-consolidation.md).
+After SSO re-authentication, rerun that campaign with a sustained offered load
+and drained-work accounting. Lost-response and real concurrent race tests on
+S3, deletion/GC with retained tokens, and a fair on-demand SlateDB writer arm
+remain open.
 
 ## Writer lifecycle comparison
 

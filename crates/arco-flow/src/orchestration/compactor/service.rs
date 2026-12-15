@@ -78,7 +78,7 @@ use super::parquet_util::{
     write_tasks, write_timers,
 };
 
-use super::pointer::{self, LogicalPointer, ReadPointer};
+use super::pointer::{self, DecodedPointer, LogicalPointer, ReadPointer, claim::ClaimedPointer};
 mod replay;
 
 #[derive(Clone, Copy)]
@@ -829,13 +829,20 @@ impl MicroCompactor {
             }));
         }
         let ack_started = Instant::now();
+        let claim = pull.and_then(|update| update.pointer_claim);
         'retry: for retry_attempt in 0..=COMPACTION_PUBLISH_RETRY_DELAYS_MS.len() {
-            self.validate_fencing_lock(fencing_token, lock_path).await?;
-
-            // A legacy publisher cannot replace a pointer carrying a claim.
-            let (mut manifest, pointer_version, previous_pointer, previous_pointer_bytes) = self
-                .read_manifest_with_version(ReadPointer::LegacyWrite)
+            self.validate_publication_lock(fencing_token, lock_path, claim)
                 .await?;
+
+            // A claimed publisher keeps the token and predecessor captured before its decision.
+            let (mut manifest, pointer_version, previous_pointer, previous_pointer_bytes) =
+                if let Some(claim) = claim {
+                    self.manifest_with_pointer_version(&claim.decoded, claim.version.clone())
+                        .await?
+                } else {
+                    self.read_manifest_with_version(ReadPointer::LegacyWrite)
+                        .await?
+                };
             // Fail closed when a writer without delete-channel support stripped
             // the tombstones out of a manifest that declares them: folding it
             // forward would republish resurrected rows.
@@ -1542,6 +1549,18 @@ impl MicroCompactor {
         Ok(None)
     }
 
+    async fn validate_publication_lock(
+        &self,
+        fencing_token: Option<u64>,
+        lock_path: Option<&str>,
+        claim: Option<&ClaimedPointer<'_>>,
+    ) -> Result<()> {
+        if let Some(claim) = claim {
+            return claim.validate_lock(&self.storage).await;
+        }
+        self.validate_fencing_lock(fencing_token, lock_path).await
+    }
+
     async fn validate_fencing_lock(
         &self,
         fencing_token: Option<u64>,
@@ -1613,17 +1632,29 @@ impl MicroCompactor {
         let version = observation
             .physical_version
             .ok_or_else(|| Error::storage("orchestration pointer read has no physical version"))?;
-        let manifest = self
-            .manifest_for_pointer(&observation.decoded.logical)
-            .await?;
-        let LogicalPointer::Selected(pointer) = observation.decoded.logical else {
+        self.manifest_with_pointer_version(&observation.decoded, version)
+            .await
+    }
+
+    async fn manifest_with_pointer_version(
+        &self,
+        decoded: &DecodedPointer,
+        version: String,
+    ) -> Result<(
+        OrchestrationManifest,
+        String,
+        Option<OrchestrationManifestPointer>,
+        Option<Bytes>,
+    )> {
+        let manifest = self.manifest_for_pointer(&decoded.logical).await?;
+        let LogicalPointer::Selected(pointer) = &decoded.logical else {
             return Ok((manifest, version, None, None));
         };
         Ok((
             manifest,
             version,
-            Some(pointer),
-            Some(observation.decoded.logical_bytes),
+            Some(pointer.clone()),
+            Some(decoded.logical_bytes.clone()),
         ))
     }
 
@@ -1642,7 +1673,7 @@ impl MicroCompactor {
         ))
     }
 
-    async fn manifest_for_pointer(
+    pub(in crate::orchestration) async fn manifest_for_pointer(
         &self,
         logical: &LogicalPointer,
     ) -> Result<OrchestrationManifest> {
@@ -1750,12 +1781,26 @@ impl MicroCompactor {
     pub(crate) async fn read_worker_pull_manifest(
         &self,
         published: &CompactionResult,
+        claim: Option<&ClaimedPointer<'_>>,
     ) -> Result<Option<OrchestrationManifest>> {
-        let (selected, version, _, _) = self
-            .read_manifest_with_version(ReadPointer::Versioned)
-            .await?;
+        let selected = if let Some(claim) = claim {
+            if published.pointer_version == claim.version {
+                return Ok(None);
+            }
+            let decoded = claim
+                .verify(&self.storage, &published.pointer_version)
+                .await?;
+            self.manifest_for_pointer(&decoded.logical).await?
+        } else {
+            let (selected, version, _, _) = self
+                .read_manifest_with_version(ReadPointer::Versioned)
+                .await?;
+            if version != published.pointer_version {
+                return Ok(None);
+            }
+            selected
+        };
         if published.visibility_status != CompactionVisibility::Visible
-            || version != published.pointer_version
             || selected.manifest_id != published.manifest_id
             || selected.revision_ulid != published.manifest_revision
         {
@@ -2379,11 +2424,17 @@ impl MicroCompactor {
             updated_at: Utc::now(),
         };
         let pointer_json =
-            serde_json::to_string_pretty(&pointer).map_err(|e| Error::Serialization {
+            serde_json::to_vec_pretty(&pointer).map_err(|e| Error::Serialization {
                 message: format!("failed to serialize manifest pointer: {e}"),
             })?;
+        let claim = pull.and_then(|update| update.pointer_claim);
+        let pointer_bytes = match claim {
+            Some(claim) => claim.wrap(&pointer_json)?,
+            None => Bytes::from(pointer_json),
+        };
 
-        self.validate_fencing_lock(fencing_token, lock_path).await?;
+        self.validate_publication_lock(fencing_token, lock_path, claim)
+            .await?;
 
         if let (Some(previous_manifest), Some(previous_pointer), Some(previous_pointer_hash)) = (
             previous_manifest,
@@ -2407,13 +2458,13 @@ impl MicroCompactor {
             &snapshot_path,
             Bytes::from(manifest_json.clone()),
             pointer_path,
-            Bytes::from(pointer_json),
+            pointer_bytes,
             Some(current_pointer_version),
             None,
             durability,
             async {
                 if let Some(update) = pull {
-                    self.validate_fencing_lock(fencing_token, lock_path)
+                    self.validate_publication_lock(fencing_token, lock_path, claim)
                         .await
                         .map_err(|error| arco_core::Error::storage(error.to_string()))?;
                     if update

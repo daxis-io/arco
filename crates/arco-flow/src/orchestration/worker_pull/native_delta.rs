@@ -233,10 +233,13 @@ impl WorkerPull {
     ///
     /// Fails closed if the visible receipt and permit differ.
     pub async fn pending_native_delta(&self) -> PullResult<Option<NativeDeltaIntent>> {
-        let manifest = Self::before(
-            Self::invocation_deadline(),
-            self.compactor.selected_worker_pull_manifest(),
-        )
+        let manifest = Self::before(Self::invocation_deadline(), async {
+            if self.pointer_claim_enabled {
+                self.compactor.visible_manifest().await
+            } else {
+                self.compactor.selected_worker_pull_manifest().await
+            }
+        })
         .await??;
         let Some(state) = manifest.and_then(|manifest| manifest.worker_pull) else {
             return Ok(None);

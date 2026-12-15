@@ -61,11 +61,12 @@ def make_target(base_path, evidence, prefix):
 
 
 class Run:
-    def __init__(self, target, actor, evidence, endpoint=None):
+    def __init__(self, target, actor, evidence, endpoint=None, actor_timeout=180):
         self.target = target
         self.actor = actor
         self.evidence = evidence
         self.endpoint = endpoint
+        self.actor_timeout = actor_timeout
         self.trials = []
 
     def call(self, label, command, *args):
@@ -83,7 +84,7 @@ class Run:
             env=env,
             capture_output=True,
             text=True,
-            timeout=180,
+            timeout=self.actor_timeout,
             check=False,
         )
         stdout = proc.stdout.strip()
@@ -190,10 +191,17 @@ def main():
         "--endpoint",
         help="optional canonical regional AWS endpoint for path-style diagnosis",
     )
+    parser.add_argument(
+        "--actor-timeout",
+        type=int,
+        default=180,
+        help="maximum seconds for each fresh actor process",
+    )
     args = parser.parse_args()
 
     require(__debug__, "assertions required")
     actor = args.actor.resolve(strict=True)
+    require(5 <= args.actor_timeout <= 300, "actor timeout must be between 5 and 300 seconds")
     evidence = args.evidence.resolve()
     require(not evidence.is_relative_to(ROOT), "use private evidence outside the checkout")
     require(not evidence.exists(), "evidence directory must be new")
@@ -203,7 +211,7 @@ def main():
         target_input = make_target(args.base_target.resolve(strict=True), evidence, args.prefix)
         target = Staging(target_input, evidence)
         target.admit()
-        run = Run(target, str(actor), evidence, args.endpoint)
+        run = Run(target, str(actor), evidence, args.endpoint, args.actor_timeout)
         summary = exercise(run)
         summary.update(
             {
@@ -214,6 +222,7 @@ def main():
                 "target_prefix": target.prefix,
                 "bucket": target.bucket,
                 "endpoint": args.endpoint,
+                "actor_timeout": args.actor_timeout,
             }
         )
         save(evidence / "summary.json", summary)

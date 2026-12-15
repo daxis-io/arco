@@ -81,7 +81,7 @@ PATH_ENV = "/usr/local/bin:/usr/bin:/bin"
 
 # Source pins follow the harness base, polly/logfood-proof-worker (#620 head). They are deterministic
 # git/SHA-256 values of the source tree and overlay bytes only; they do not attest any binary.
-PRISTINE_HEAD = "598c06c183496180b14e8a30b77c5df9c40e303e"
+PRISTINE_HEAD = "63b25bf6fe2fecdc6d14f71c7d6d135c1d39fb6b"  # landed #620 squash on main (tree identical to stack base 598c06c1)
 PRISTINE_TREE = "5b4a9ca45a9e637407cb4a41ac37cf4b23883ebc"
 HELPER_COMMIT = "c553b1ecdfc78c10f8616e0ec1b782ecc69be163"
 HELPER_MODULES = {
@@ -93,10 +93,12 @@ OVERLAY_FILES = {
     "crates/arco-api/tests/support/packaged_logfood.rs": "aa30acfcfed55615c57cca5056de801308ed7b9b861abd506958dc9f20b34274",
     "crates/arco-api/tests/unity_catalog_table_read_production.rs": "f4054281a25639a1ea9df4e117c306a4713366fb1580f95d786ee2d410f19caf",
 }
-# Binary identities re-pinned from the guest build of 598c06c1 (receipt sha256 7a5cec37...), built
-# from pristine tree 5b4a9ca4 with the hosted profile arguments and CARGO_BUILD_JOBS=1. The overlay test
-# binary was built from overlay tree 905e8099 with --features aws,test-utils.
-BUILD_RECEIPT_SHA256 = "7a5cec3794a2495ca44b1e8cf3d071a4cfe83660d93f2f4e7f7897f6e1950af0"  # guest build receipt
+# Binary identities from the landed-commit guest build (sourceCommit 63b25bf6, pristine tree 5b4a9ca4,
+# receipt sha256 b444a6b4...). The five product binaries are byte-identical to the stack build of 598c06c1.
+# The overlay test binary differs from the stack build (428b9a4c...) because it embeds the checkout path:
+# the stack build used src/pristine and the landed build used src/landed. Stack provenance is kept in
+# the commit history (e74377be); it is not relabelled here.
+BUILD_RECEIPT_SHA256 = "b444a6b443e81082158274c7caf64361896f7138e952c0853346cb0f341f7c4e"  # landed guest build receipt
 PRODUCT_BINARIES = {
     "arco-api": "141595de59dbaef5b539c81c104f52f228dae7a61ff43311bd77264c6d171c41",
     "arco_flow_automation_reconciler": "9964abd956ab83007ac295ed3758b3fd61e77ee7bc510f4cf37119306be2f322",
@@ -104,7 +106,7 @@ PRODUCT_BINARIES = {
     "arco_flow_sweeper": "88b2b3ea91e975b2020fd195459ba64be4200b3351e048cb009668659313ae9a",
     "arco_flow_compactor": "7b1fecb5aa5424b750b5a5a7db127017ad779c7a284937dac8621d4bc6645b25",
 }
-TEST_BINARY_SHA256 = "428b9a4c07dc07212d31442671643fb3b441e2e909e8574045f3cf6ad87ee683"
+TEST_BINARY_SHA256 = "768f12a9567808720bacbe6f3996b3b9152bbfd9713f96aab546ff4588843a43"  # landed overlay test binary
 MINIO_SHA256 = "2fd48aa1ba7c667fb381141c16ac874592af09183a38d40eb25b8383a19e3c0c"
 WHEELS = {
     "Deprecated-1.2.18-py2.py3-none-any.whl": "bd5011788200372a32418f888e326a09ff80d0214bd961147cfed01b5c018eec",

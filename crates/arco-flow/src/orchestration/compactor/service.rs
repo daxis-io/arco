@@ -502,9 +502,7 @@ impl MicroCompactor {
     ///
     /// Returns an error if the manifest or Parquet files cannot be read.
     pub async fn load_state(&self) -> Result<(OrchestrationManifest, FoldState)> {
-        let (manifest, _, _, _) = self
-            .read_manifest_with_version(ReadPointer::Versioned)
-            .await?;
+        let (manifest, _) = self.read_manifest_selection(false).await?;
         let state = self.load_manifest_projection(&manifest).await?;
         Ok((manifest, state))
     }
@@ -633,9 +631,7 @@ impl MicroCompactor {
         &self,
         rebuild_manifest: LedgerRebuildManifest,
     ) -> Result<CompactionResult> {
-        let (manifest, _, _, _) = self
-            .read_manifest_with_version(ReadPointer::Versioned)
-            .await?;
+        let (manifest, _) = self.read_manifest_selection(true).await?;
         let event_paths = rebuild_manifest
             .event_paths_after_watermark(&manifest.watermarks)
             .map_err(|message| Error::Core(arco_core::Error::InvalidInput(message)))?;
@@ -706,9 +702,7 @@ impl MicroCompactor {
         fencing_token: u64,
         lock_path: &str,
     ) -> Result<CompactionResult> {
-        let (manifest, _, _, _) = self
-            .read_manifest_with_version(ReadPointer::Versioned)
-            .await?;
+        let (manifest, _) = self.read_manifest_selection(true).await?;
         let event_paths = rebuild_manifest
             .event_paths_after_watermark(&manifest.watermarks)
             .map_err(|message| Error::Core(arco_core::Error::InvalidInput(message)))?;
@@ -1606,7 +1600,40 @@ impl MicroCompactor {
         let version = observation
             .physical_version
             .ok_or_else(|| Error::storage("orchestration pointer read has no physical version"))?;
+        let manifest = self
+            .manifest_for_pointer(&observation.decoded.logical)
+            .await?;
         let LogicalPointer::Selected(pointer) = observation.decoded.logical else {
+            return Ok((manifest, version, None, None));
+        };
+        Ok((
+            manifest,
+            version,
+            Some(pointer),
+            Some(observation.decoded.logical_bytes),
+        ))
+    }
+
+    async fn read_manifest_selection(
+        &self,
+        legacy_effects: bool,
+    ) -> Result<(OrchestrationManifest, bool)> {
+        let observation =
+            pointer::read(&self.storage, ReadPointer::Manifest { legacy_effects }).await?;
+        let manifest = self
+            .manifest_for_pointer(&observation.decoded.logical)
+            .await?;
+        Ok((
+            manifest,
+            matches!(observation.decoded.logical, LogicalPointer::Selected(_)),
+        ))
+    }
+
+    async fn manifest_for_pointer(
+        &self,
+        logical: &LogicalPointer,
+    ) -> Result<OrchestrationManifest> {
+        let LogicalPointer::Selected(pointer) = logical else {
             let legacy_path = arco_core::FlowPaths::orchestration_manifest_path();
             let manifest = if self.storage.head_raw(legacy_path).await?.is_some() {
                 let bytes = self.storage.get_raw(legacy_path).await?;
@@ -1624,7 +1651,7 @@ impl MicroCompactor {
             } else {
                 OrchestrationManifest::new(Ulid::new().to_string())
             };
-            return Ok((manifest, version, None, None));
+            return Ok(manifest);
         };
 
         let manifest_data = self.storage.get_raw(&pointer.manifest_path).await?;
@@ -1646,12 +1673,7 @@ impl MicroCompactor {
         manifest.manifest_id.clone_from(&pointer.manifest_id);
         manifest.epoch = manifest.epoch.max(pointer.epoch);
 
-        Ok((
-            manifest,
-            version,
-            Some(pointer),
-            Some(observation.decoded.logical_bytes),
-        ))
+        Ok(manifest)
     }
 
     async fn read_manifest_for_root_token(
@@ -1708,10 +1730,8 @@ impl MicroCompactor {
     pub(crate) async fn selected_worker_pull_manifest(
         &self,
     ) -> Result<Option<OrchestrationManifest>> {
-        let (manifest, _, pointer, _) = self
-            .read_manifest_with_version(ReadPointer::Versioned)
-            .await?;
-        Ok((pointer.is_some() && manifest.uses_worker_pull()).then_some(manifest))
+        let (manifest, selected) = self.read_manifest_selection(false).await?;
+        Ok((selected && manifest.uses_worker_pull()).then_some(manifest))
     }
 
     pub(crate) async fn read_worker_pull_manifest(
@@ -1748,10 +1768,15 @@ impl MicroCompactor {
     ///
     /// Returns an error if the pointer or the manifest it selects cannot be read.
     pub async fn visible_manifest(&self) -> Result<Option<OrchestrationManifest>> {
-        let (manifest, _, pointer, _) = self
-            .read_manifest_with_version(ReadPointer::Versioned)
-            .await?;
-        Ok(pointer.is_some().then_some(manifest))
+        let (manifest, selected) = self.read_manifest_selection(false).await?;
+        Ok(selected.then_some(manifest))
+    }
+
+    pub(crate) async fn visible_manifest_for_legacy_effects(
+        &self,
+    ) -> Result<Option<OrchestrationManifest>> {
+        let (manifest, selected) = self.read_manifest_selection(true).await?;
+        Ok(selected.then_some(manifest))
     }
 
     /// Loads the selected manifest without reading projection artifacts.
@@ -1760,18 +1785,13 @@ impl MicroCompactor {
     ///
     /// Returns an error if the pointer or manifest cannot be read or decoded.
     pub async fn load_current_manifest_only(&self) -> Result<OrchestrationManifest> {
-        let (manifest, _, _, _) = self
-            .read_manifest_with_version(ReadPointer::Versioned)
-            .await?;
+        let (manifest, _) = self.read_manifest_selection(false).await?;
         Ok(manifest)
     }
 
     #[cfg(test)]
     async fn get_or_create_manifest(&self) -> Result<OrchestrationManifest> {
-        let (manifest, _, _, _) = self
-            .read_manifest_with_version(ReadPointer::Versioned)
-            .await?;
-        Ok(manifest)
+        self.load_current_manifest_only().await
     }
 
     /// Loads current fold state from base snapshot + L0 deltas.

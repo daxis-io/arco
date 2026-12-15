@@ -5,14 +5,17 @@ use sha2::{Digest, Sha256};
 use arco_core::storage::{WritePrecondition, WriteResult};
 use arco_core::{DistributedLock, MemoryBackend, ScopedStorage};
 use bytes::Bytes;
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use arco_flow::error::{Error, Result};
 use arco_flow::orchestration::LedgerWriter;
 use arco_flow::orchestration::compactor::{
-    MicroCompactor, OrchestrationManifestPointer, OrchestrationReconciler,
+    LedgerRebuildManifest, MicroCompactor, OrchestrationManifestPointer, OrchestrationReconciler,
+    OrchestrationReconciliationPolicy,
 };
+use arco_flow::orchestration::interim_manifest_planning::DependencyRelease;
 use arco_flow::orchestration::state::{
     OrchestrationPublicationWitness, validate_selected_orchestration_publication,
 };
@@ -220,6 +223,13 @@ async fn pointer_envelopes_preserve_pending_and_refuse_corruption() -> Result<()
         set_pointer(&storage, corrupt.to_string()).await?;
         assert!(
             matches!(
+                MicroCompactor::require_workspace_pointer(&storage).await,
+                Err(Error::Serialization { .. })
+            ),
+            "{corrupt}"
+        );
+        assert!(
+            matches!(
                 compactor.visible_manifest().await,
                 Err(Error::Serialization { .. })
             ),
@@ -242,46 +252,207 @@ async fn pointer_envelopes_require_a_body_bound_backend() -> Result<()> {
     let storage = ScopedStorage::new(backend.clone(), "tenant", "workspace")?;
     let compactor = MicroCompactor::new(storage.clone());
     MicroCompactor::provision_workspace(&storage).await?;
-    assert!(compactor.visible_manifest().await?.is_none());
     compact_run(&compactor, &storage, "raw").await?;
+    drop(backend.take_pointer_requests());
+
+    MicroCompactor::require_workspace_pointer(&storage).await?;
+    assert_eq!(backend.take_pointer_requests(), ["GET"]);
     assert!(compactor.visible_manifest().await?.is_some());
+    assert_eq!(backend.take_pointer_requests(), ["HEAD", "GET"]);
     assert!(!compactor.export_selected_cut().await?.is_empty());
+    assert_eq!(backend.take_pointer_requests(), ["GET"]);
+    compactor.compact_events(Vec::new()).await?;
+    assert_eq!(backend.take_pointer_requests(), ["HEAD", "GET", "HEAD"]);
+
     backend
         .rewrite_pointer_after_get
         .store(true, Ordering::SeqCst);
     assert!(matches!(
-        compactor.visible_manifest().await,
+        compactor.compact_events(Vec::new()).await,
         Err(Error::Core(arco_core::Error::PreconditionFailed { message }))
             if message.contains("pointer changed during legacy read")
     ));
+    assert_eq!(
+        backend.take_pointer_requests(),
+        ["HEAD", "GET", "HEAD", "GET", "HEAD", "GET", "HEAD"]
+    );
     backend
         .rewrite_pointer_after_get
         .store(false, Ordering::SeqCst);
-    assert!(compactor.visible_manifest().await?.is_some());
 
     let raw = storage
         .get_raw(orchestration_manifest_pointer_path())
         .await?;
+    drop(backend.take_pointer_requests());
     let mut hybrid: Value = serde_json::from_slice(&raw).expect("legacy selected pointer");
     hybrid["envelope_version"] = json!(2);
     set_pointer(&storage, hybrid.to_string()).await?;
     assert!(matches!(
+        MicroCompactor::require_workspace_pointer(&storage).await,
+        Err(Error::Serialization { .. })
+    ));
+    assert_eq!(backend.take_pointer_requests(), ["GET"]);
+    assert!(matches!(
         compactor.visible_manifest().await,
         Err(Error::Serialization { .. })
     ));
+    assert_eq!(backend.take_pointer_requests(), ["HEAD", "GET"]);
 
-    set_pointer(&storage, envelope(&raw, 1).to_string()).await?;
-    for result in [
-        compactor.visible_manifest().await.map(|_| ()),
-        compactor.export_selected_cut().await.map(|_| ()),
-        compactor.compact_events(Vec::new()).await.map(|_| ()),
-    ] {
-        assert!(matches!(
-            result,
-            Err(Error::Core(arco_core::Error::UnsupportedOperation {
-                operation: "get_bounded_with_meta"
-            }))
-        ));
+    for logical in [PENDING, raw.as_ref()] {
+        set_pointer(&storage, envelope(logical, 1).to_string()).await?;
+        let before = artifact_versions(&storage).await?;
+        assert_unsupported(MicroCompactor::require_workspace_pointer(&storage).await);
+        assert_eq!(backend.take_pointer_requests(), ["GET"]);
+        assert_unsupported(compactor.visible_manifest().await);
+        assert_eq!(backend.take_pointer_requests(), ["HEAD", "GET"]);
+        assert_unsupported(compactor.export_selected_cut().await);
+        assert_eq!(backend.take_pointer_requests(), ["GET"]);
+        assert_unsupported(compactor.compact_events(Vec::new()).await);
+        assert_eq!(backend.take_pointer_requests(), ["HEAD", "GET"]);
+        assert_eq!(artifact_versions(&storage).await?, before);
     }
+    Ok(())
+}
+
+fn assert_unsupported<T>(result: Result<T>) {
+    assert!(matches!(
+        result,
+        Err(Error::Core(arco_core::Error::UnsupportedOperation {
+            operation: "get_bounded_with_meta"
+        }))
+    ));
+}
+
+async fn artifact_versions(storage: &ScopedStorage) -> Result<BTreeMap<String, String>> {
+    Ok(storage
+        .list_meta("")
+        .await?
+        .into_iter()
+        .map(|meta| (meta.path.to_string(), meta.version))
+        .collect())
+}
+
+#[tokio::test]
+async fn claimed_pointer_refuses_legacy_effects_before_planning_or_writing() -> Result<()> {
+    for selected in [false, true] {
+        let backend = Arc::new(CountingBackend {
+            bound_reads: true,
+            ..CountingBackend::new()
+        });
+        let storage = ScopedStorage::new(backend.clone(), "tenant", "workspace")?;
+        let compactor = MicroCompactor::new(storage.clone());
+        MicroCompactor::provision_workspace(&storage).await?;
+        if selected {
+            compact_run(&compactor, &storage, "selected").await?;
+        }
+        let path = orchestration_manifest_pointer_path();
+        let raw = storage.get_raw(path).await?;
+        let orphan = "state/orchestration/manifests/00000000000000000090.json";
+        assert!(matches!(
+            storage
+                .put_raw(
+                    orphan,
+                    Bytes::from_static(b"unselected"),
+                    WritePrecondition::DoesNotExist
+                )
+                .await?,
+            WriteResult::Success { .. }
+        ));
+        let reconciler = OrchestrationReconciler::with_policy(
+            storage.clone(),
+            OrchestrationReconciliationPolicy {
+                minimum_report_age_before_delete: chrono::Duration::zero(),
+            },
+        );
+        let report = reconciler.check().await?;
+        assert!(
+            report
+                .orphan_manifest_snapshots
+                .iter()
+                .any(|path| path == orphan)
+        );
+
+        let event = run_triggered_event("rebuild", "plan");
+        let event_path = LedgerWriter::event_path(&event);
+        LedgerWriter::new(storage.clone()).append(event).await?;
+        set_pointer(&storage, envelope(&raw, 1).to_string()).await?;
+        let lock_path = orchestration_compaction_lock_path();
+        let lock = DistributedLock::new(storage.backend().clone(), lock_path);
+        let guard = lock.acquire(std::time::Duration::from_secs(30), 1).await?;
+        let fence = guard.fencing_token().sequence();
+        let before = artifact_versions(&storage).await?;
+        let prior_manifest_reads = backend.manifest_reads.load(Ordering::SeqCst);
+        backend.reset_ledger_reads();
+        drop(backend.take_pointer_requests());
+
+        // The invalid path proves the claim check precedes even rebuild input planning.
+        for path in [event_path.clone(), "invalid-ledger-path".into()] {
+            let rebuild = LedgerRebuildManifest {
+                event_paths: vec![path],
+            };
+            assert_claim_refusal(
+                compactor
+                    .salvage_from_ledger_manifest(rebuild.clone())
+                    .await,
+            );
+            assert_claim_refusal(
+                compactor
+                    .salvage_from_ledger_manifest_fenced(rebuild, fence, lock_path)
+                    .await,
+            );
+        }
+        assert_claim_refusal(
+            compactor
+                .compact_events_fenced(vec![event_path], fence, lock_path)
+                .await,
+        );
+        assert_claim_refusal(reconciler.repair(&report).await);
+        assert_claim_refusal(
+            DependencyRelease::preflight_push_submission(&storage, &compactor, None).await,
+        );
+        assert_eq!(backend.take_pointer_requests(), ["GET+metadata"; 7]);
+        assert_eq!(
+            backend.manifest_reads.load(Ordering::SeqCst),
+            prior_manifest_reads
+        );
+        assert_eq!(backend.ledger_reads(), 0);
+        assert_eq!(artifact_versions(&storage).await?, before);
+        guard.release().await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn oversized_legacy_json_preserves_extent_and_identity() -> Result<()> {
+    // Keep a migration fixture above a typical metadata budget. Padding is part
+    // of the existing pointer identity and cannot be trimmed to meet a future cap.
+    let storage = ScopedStorage::new(Arc::new(MemoryBackend::new()), "tenant", "workspace")?;
+    let compactor = MicroCompactor::new(storage.clone());
+    MicroCompactor::provision_workspace(&storage).await?;
+    compact_run(&compactor, &storage, "raw").await?;
+    let mut raw = vec![b' '; 1024 * 1024];
+    raw.extend_from_slice(
+        &storage
+            .get_raw(orchestration_manifest_pointer_path())
+            .await?,
+    );
+    set_pointer(&storage, raw.clone()).await?;
+    let cut = compactor.export_selected_cut().await?;
+    let exported: Value = serde_json::from_slice(&cut).expect("retained cut");
+    assert_eq!(
+        exported["pointer"].as_str(),
+        Some(STANDARD.encode(&raw).as_str())
+    );
+    compact_run(&compactor, &storage, "successor").await?;
+    let selected: OrchestrationManifestPointer = serde_json::from_slice(
+        &storage
+            .get_raw(orchestration_manifest_pointer_path())
+            .await?,
+    )
+    .expect("raw successor");
+    assert_eq!(
+        selected.parent_pointer_hash,
+        Some(format!("sha256:{:x}", Sha256::digest(&raw)))
+    );
     Ok(())
 }

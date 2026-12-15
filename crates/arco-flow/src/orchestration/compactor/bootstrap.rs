@@ -15,6 +15,9 @@ const MANIFESTS: &str = "state/orchestration/manifests/";
 impl MicroCompactor {
     /// Checks that the workspace has a selected or pending pointer before staging effects.
     ///
+    /// The probe fetches the body so it can refuse a claim before callers create a
+    /// snapshot hold or freeze a plan. A healthy pointer takes one storage request.
+    ///
     /// # Errors
     /// Returns an error if the pointer is absent, unreadable, or claimed.
     pub async fn require_workspace_pointer(storage: &ScopedStorage) -> Result<()> {

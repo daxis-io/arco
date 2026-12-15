@@ -1838,20 +1838,17 @@ impl DependencyRelease<'static> {
     /// using the same selected manifest to check the dependency-release barrier.
     ///
     /// # Errors
-    /// Returns the scoped refusal if the initial read finds no pointer.
+    /// Returns an error if the initial selection is unavailable or carries a claim.
     pub async fn preflight_push_submission(
         storage: &ScopedStorage,
         compactor: &MicroCompactor,
         orch_compactor_url: Option<&str>,
     ) -> Result<Self> {
-        let selected = match compactor.visible_manifest().await {
-            Err(error @ Error::MissingManifestPointer { .. }) => return Err(error),
-            selected => selected,
-        };
+        let selected = compactor.visible_manifest_for_legacy_effects().await?;
         Ok(Self::Preflight(
             verified_output_ready(
                 compactor,
-                selected,
+                Ok(selected),
                 establish_verified_output(storage, compactor, orch_compactor_url),
             )
             .await,

@@ -78,6 +78,7 @@ pub(in crate::orchestration) struct PointerObservation {
 #[derive(Clone, Copy)]
 pub(in crate::orchestration) enum ReadPointer {
     Logical,
+    Manifest { legacy_effects: bool },
     Versioned,
     LegacyWrite,
     LegacyEffects,
@@ -146,14 +147,25 @@ pub(super) async fn read_if_present(
     mode: ReadPointer,
 ) -> Result<Option<PointerObservation>> {
     let path = orchestration_manifest_pointer_path();
-    // Raw pointers historically had no byte limit, including their JSON whitespace.
+    // Preserve the legacy byte budget, including noncanonical JSON. Before enabling
+    // envelope writes, inventory retained pointer sizes and derive the transport cap
+    // from the writer's maximum payload and claim sizes. A typed size refusal
+    // must preserve a raw-only route for oversized historical pointers without
+    // normalizing their bytes or downgrading claimed reads.
     match storage.get_bounded_with_meta(path, usize::MAX).await {
         Ok((bytes, meta)) => {
             if meta.version.is_empty() || meta.size != bytes.len() as u64 {
                 return Err(invalid("inconsistent metadata for pointer body"));
             }
             let decoded = decode(bytes)?;
-            if matches!(mode, ReadPointer::LegacyWrite | ReadPointer::LegacyEffects) {
+            if matches!(
+                mode,
+                ReadPointer::LegacyWrite
+                    | ReadPointer::LegacyEffects
+                    | ReadPointer::Manifest {
+                        legacy_effects: true
+                    }
+            ) {
                 decoded.require_unclaimed()?;
             }
             return Ok(Some(PointerObservation {
@@ -169,13 +181,16 @@ pub(super) async fn read_if_present(
     }
 
     // GCS, Azure, and other adapters without a body-bound read remain raw-only.
-    // Separate HEAD and GET observations can detect drift, but cannot bind a claim.
-    let mut before = match mode {
-        ReadPointer::Logical | ReadPointer::LegacyEffects => None,
-        ReadPointer::Versioned | ReadPointer::LegacyWrite => match storage.head_raw(path).await? {
-            Some(meta) => Some(meta),
-            None => return Ok(None),
-        },
+    // The version bracket can detect drift on a raw-only store. Reused content
+    // ETags can hide intervening changes, so this cannot bind a claimed read.
+    let needs_version = matches!(mode, ReadPointer::Versioned | ReadPointer::LegacyWrite);
+    let mut before = if needs_version || matches!(mode, ReadPointer::Manifest { .. }) {
+        let Some(meta) = storage.head_raw(path).await? else {
+            return Ok(None);
+        };
+        Some(meta)
+    } else {
+        None
     };
     for _ in 0..3 {
         let bytes = match storage.get_raw(path).await {
@@ -196,7 +211,9 @@ pub(super) async fn read_if_present(
             }
             .into());
         }
-        let physical_version = if let Some(prior) = &before {
+        let physical_version = if let Some(prior) = &before
+            && needs_version
+        {
             let Some(after) = storage.head_raw(path).await? else {
                 return Err(super::bootstrap::missing_pointer(storage).await);
             };

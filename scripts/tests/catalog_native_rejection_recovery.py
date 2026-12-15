@@ -13,6 +13,7 @@ from http.client import RemoteDisconnected
 from pathlib import Path
 
 from catalog_native_http_retry import (
+    CALLER,
     CREATE,
     HEAD,
     OTHER,
@@ -26,7 +27,7 @@ from catalog_native_http_retry import (
     write_json,
 )
 from catalog_native_http_retry import Wire as NativeWire
-from moraine_one_put_loopback import TENANT, Fixture
+from moraine_one_put_loopback import Fixture
 
 CONFLICT_CODE = b"ConditionalRequestConflict"
 CONFLICT_XML = (
@@ -171,48 +172,6 @@ class Wire(NativeWire):
         status, _, _ = Fixture.dispatch(self, actor, row, body)
         row["completion"] = status
         return status
-
-    def operator_transition(self, label, key, if_match, check, build, ack=None):
-        # Test-only operator write at the fake provider, outside any API process. The selected
-        # bytes and their version are read under one lock. A stale version loses the CAS with a
-        # 412 PUT. A current version that fails validation is refused with no PUT at all.
-        # Loopback-only: the operator may touch only the dedicated fixture workspace.
-        assert key.startswith(f"tenant={TENANT}/workspace=inline-proof-rolling-native-")
-        with self.lock:
-            data, current = self.objects[key]
-            row = {
-                "phase": label,
-                "actor": "operator",
-                "method": "PUT",
-                "path": key,
-                "if_match": if_match,
-                "if_none_match": None,
-                "etag": current,
-                "bytes": 0,
-                "head": None,
-                "response": None,
-                "applied": False,
-            }
-            if current != if_match:
-                row["response"] = 412
-                self.trace.append(row)
-                return row
-            reason = validate(data, check)
-            if reason is not None:
-                self.refusals.append({"phase": label, "reason": reason})
-                return None
-            body = canonical(build(json.loads(data)))
-            etag = '"' + hashlib.sha256(body).hexdigest() + '"'
-            seen = {r.get(f) for r in self.trace for f in ("etag", "written_etag")}
-            assert etag not in seen, "operator version token was previously observed"
-            row.update(bytes=len(body), head=json.loads(body))
-            self.trace.append(row)
-            if ack == "before":
-                row["response"] = "dropped"
-            else:
-                self.apply(key, body, row)
-                row["response"] = "dropped" if ack == "after" else 200
-        return row
 
 
 class Trial(NativeTrial):
@@ -569,87 +528,43 @@ def foreign_scope(t):
 
 
 D1 = "operator-decision-1"
+OPERATOR_SECRET = "moraine-native-loopback-operator-approval-v1"
+ACTION_TARGET = {"fence": "fenced", "reopen": "ready"}
+CREATE_DIGEST = hashlib.sha256(
+    json.dumps(
+        {
+            "type": "create_catalog",
+            "name": CREATE[1],
+            "description": CREATE[2],
+            "properties": None,
+            "storage_root": None,
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+    ).encode()
+).hexdigest()
 
 
 def canonical(image):
     return json.dumps(image, sort_keys=True, separators=(",", ":")).encode()
 
 
-def validate(data, check):
-    # Unreadable selected bytes fail closed before any operator write is built.
-    try:
-        head = json.loads(data)
-    except ValueError as error:
-        return f"unreadable selected HEAD: {error}"
-    return check(head)
+def approval(value):
+    # Fixture operator approval over every typed field, including the exact root and key.
+    return hashlib.sha256(
+        OPERATOR_SECRET.encode() + b"\n" + canonical(value)
+    ).hexdigest()
 
 
-def expect(head, state, generation):
-    if head.get("inline") != {}:
-        # Receipt-first: a committed cut is selected, so no fence or reopen may grant.
-        return "selected committed receipt blocks fence and reopen"
-    retry = head.get("native_create_retry")
-    if not isinstance(retry, dict) or retry.get("state") != state:
-        return f"selected HEAD is not {state}"
-    if head.get("format_version") != 9001 or head.get("inline") != {}:
-        return "selected HEAD is not an empty format-9001 envelope"
-    if not isinstance(retry.get("request"), dict):
-        return "selected retry record has no create binding"
-    if retry.get("pointer_sha256") != pointer_digest(head["pointer"]):
-        return "pinned parent pointer does not match"
-    if retry.get("generation") != generation:
-        return f"version lineage expected generation {generation}"
-    return None
-
-
-def transition(src, dst, generation, decision=None):
-    # Each operator transition keeps the pinned pointer and the original create binding.
-    # It advances the generation, so no earlier HEAD bytes can reappear.
-    def check(head):
-        reason = expect(head, src, generation)
-        if reason is None and src == "fenced":
-            if head["native_create_retry"].get("decision") != decision:
-                reason = "explicit decision does not match the fenced HEAD"
-        return reason
-
-    def build(head):
-        retry = head["native_create_retry"]
-        record = {
-            "state": dst,
-            "pointer_sha256": retry["pointer_sha256"],
-            "request": retry["request"],
-            "generation": generation + 1,
-        }
-        if dst == "fenced":
-            record["decision"] = decision
-        return {**head, "native_create_retry": record}
-
-    return check, build
-
-
-def operator(t, label, if_match, src, dst, generation, decision=None, ack=None):
-    check, build = transition(src, dst, generation, decision)
-    row = t.wire.operator_transition(
-        t.name + "/" + label, t.head, if_match, check, build, ack
-    )
-    if row is None:
-        t.phases[t.name + "/" + label] = {
-            "refused": t.wire.refusals[-1]["reason"],
-            "put_count": 0,
-        }
-    else:
-        fence_phase(t, label, row)
-    return row
-
-
-def bound_spend(spend, witness, generation=2, responded=True):
-    # A spend keeps the witness's pinned pointer and create binding. Only its state and
-    # lineage change. A bare legacy spent record is not an accepted terminal shape.
+def bound_spend(spend, witness, generation=2, decision=None, responded=True):
     assert spend["applied"]
     # A held spend has applied but has not yet recorded its HTTP-side response.
     assert not responded or spend["response"] == 200
     retry = witness["head"]["native_create_retry"]
-    assert spend["head"]["native_create_retry"] == {
+    record = spend["head"]["native_create_retry"]
+    assert record.get("decision") == decision
+    rest = {k: v for k, v in record.items() if k != "decision"}
+    assert rest == {
         "state": "spent",
         "pointer_sha256": retry["pointer_sha256"],
         "request": retry["request"],
@@ -658,17 +573,6 @@ def bound_spend(spend, witness, generation=2, responded=True):
     assert {**spend["head"], "native_create_retry": None} == {
         **witness["head"],
         "native_create_retry": None,
-    }
-
-
-def fence_phase(t, label, row):
-    t.phases[t.name + "/" + label] = {
-        "if_match": row["if_match"],
-        "observed_current_etag": row["etag"],
-        "written_etag": row.get("written_etag"),
-        "response": row["response"],
-        "put_count": 1,
-        "bytes": row["bytes"],
     }
 
 
@@ -685,6 +589,84 @@ def spent_then_parked(t):
         assert create["response"] == "dropped" and not create["applied"]
         assert t.wire.objects[t.head][1] == spend["written_etag"]
     return witness, spend, create
+
+
+def operator(
+    t,
+    label,
+    action,
+    *,
+    state,
+    generation,
+    decision=D1,
+    if_match=None,
+    ack=None,
+    root=None,
+    authority="catalog",
+    key=CREATE[0],
+    principal=CALLER,
+    digest=CREATE_DIGEST,
+    pointer_sha256=None,
+):
+    # Loopback operator: the Python bridge signs a typed request and schedules faults. The Rust
+    # command pins HEAD, decides, derives the next image, and performs the version-conditional PUT.
+    head = json.loads(t.wire.objects[t.head][0])
+    etag = t.wire.objects[t.head][1]
+    value = {
+        "action": action,
+        "root": t.root if root is None else root,
+        "authority": authority,
+        "key": HEAD,
+        "if_match": etag if if_match is None else if_match,
+        "pointer_sha256": (
+            pointer_digest(head["pointer"])
+            if pointer_sha256 is None
+            else pointer_sha256
+        ),
+        "principal": principal,
+        "operation": "create_catalog",
+        "request_digest": digest,
+        "receipt_key": key,
+        "expected_state": state,
+        "expected_generation": generation,
+        "decision": decision,
+    }
+    value["approval"] = approval(value)
+    actor = t.actor(label, "inline-operator", (json.dumps(value),), "upgraded")
+    if ack is not None:
+        actor.fault = "drop-" + ack + "-" + ACTION_TARGET[action]
+    with actor as running:
+        result, rows = t.collect(running)
+    writes = puts(rows)
+    t.phases[t.name + "/" + label] = {
+        "status": result["status"],
+        "reason": result.get("reason"),
+        "put_count": len(writes),
+        "storage_put_responses": [r["response"] for r in writes],
+    }
+    if result["status"] == "refused":
+        assert not writes, (label, rows)
+    return result, writes
+
+
+def parked_then_fenced(t):
+    witness, spend, create = spent_then_parked(t)
+    result, writes = operator(t, "operator-fence", "fence", state="spent", generation=2)
+    assert result["status"] == "applied", result
+    (fence,) = writes
+    assert fence["applied"] and fence["if_match"] == spend["written_etag"]
+    return witness, spend, create, fence
+
+
+def parked_then_reopened(t):
+    witness, spend, create, fence = parked_then_fenced(t)
+    result, writes = operator(
+        t, "operator-reopen", "reopen", state="fenced", generation=3
+    )
+    assert result["status"] == "applied", result
+    (reopen,) = writes
+    assert reopen["applied"] and reopen["if_match"] == fence["written_etag"]
+    return witness, spend, create, reopen["written_etag"]
 
 
 def exit_after_spend(t):
@@ -720,28 +702,19 @@ def fence_before_parked_create(t):
     _, spend, create = spent_then_parked(t)
     with t.server("fresh") as fresh:
         t.unresolved(fresh, "still-pending")
-        fence = operator(
-            t, "operator-fence", spend["written_etag"], "spent", "fenced", 2, D1
+        result, writes = operator(
+            t, "operator-fence", "fence", state="spent", generation=2
         )
-        assert fence["response"] == 200 and fence["applied"]
-        assert fence["if_match"] == spend["written_etag"] == fence["etag"]
-        assert fence["written_etag"] != spend["written_etag"]
-        assert t.wire.objects[t.head][1] == fence["written_etag"]
+        assert result["status"] == "applied", result
+        (fence,) = writes
+        assert fence["applied"] and fence["response"] == 200
         assert fence["head"]["native_create_retry"]["decision"] == D1
-        assert (
-            fence["head"]["native_create_retry"]["request"]
-            == spend["head"]["native_create_retry"]["request"]
-        )
+        assert t.wire.objects[t.head][1] == fence["written_etag"]
         # The parked create still carries the original spent token S, not the fence token.
         assert create["if_match"] == spend["written_etag"] != fence["written_etag"]
         assert t.wire.release_parked_create() == 412
         assert create["completion"] == 412 and not create["applied"]
         assert t.wire.objects[t.head][1] == fence["written_etag"]
-        t.phases[t.name + "/parked-release"] = {
-            "if_match": create["if_match"],
-            "completion": 412,
-            "put_count": 1,
-        }
         t.unresolved(fresh, "after-fence", put_count=0)
         check_exact(t.selected("verify-fence", fence["head"]), t.previous)
 
@@ -750,64 +723,52 @@ def parked_create_before_fence(t):
     _, spend, create = spent_then_parked(t)
     with t.server("fresh") as fresh:
         t.unresolved(fresh, "still-pending")
-        assert t.wire.objects[t.head][1] == spend["written_etag"]
         assert t.wire.release_parked_create() == 200
         assert create["completion"] == 200 and create["applied"]
         committed_version = create["written_etag"]
-        # The competing fence carries the stale spent token and loses to the committed create.
-        fence = operator(
-            t, "operator-fence", spend["written_etag"], "spent", "fenced", 2, D1
+        # A stale token is refused before any write.
+        stale, writes = operator(
+            t,
+            "operator-fence-stale",
+            "fence",
+            state="spent",
+            generation=2,
+            if_match=spend["written_etag"],
         )
-        assert fence["response"] == 412 and not fence["applied"]
-        assert fence["if_match"] == spend["written_etag"] != committed_version
+        assert stale["status"] == "refused" and not writes
+        # Receipt-first: the matching selected receipt replays the original result, no PUT.
+        replay, writes = operator(
+            t, "operator-receipt-replay", "fence", state="spent", generation=2
+        )
+        assert replay["status"] == "replayed" and not writes, replay
+        assert replay["value"]["value"]["name"] == CREATE[1]
+        # A nonmatching receipt never authorizes replay or mutation.
+        for label, changed in [
+            ("receipt-digest", {"digest": "0" * 64}),
+            ("receipt-principal", {"principal": "other-owner"}),
+        ]:
+            refused, writes = operator(
+                t, label, "fence", state="spent", generation=2, **changed
+            )
+            assert refused["status"] == "refused" and not writes, (label, refused)
         assert t.wire.objects[t.head][1] == committed_version
-        # Receipt-first: the selected committed cut carries the matching receipt, so a
-        # current-version fence or reopen is refused with no PUT and no write.
-        writes = len(puts(t.wire.trace))
-        refused = operator(
-            t, "receipt-first-fence", committed_version, "spent", "fenced", 2, D1
-        )
-        assert refused is None
-        assert (
-            "committed receipt" in t.phases[t.name + "/receipt-first-fence"]["refused"]
-        )
-        assert len(puts(t.wire.trace)) == writes
-        result = t.selected(
-            "verify-receipt-first", json.loads(t.wire.objects[t.head][0])
-        )
-        assert result["receipts"] and result["intents"]
         body, _ = t.phase(fresh, "replay", status=201)
         t.committed(create, spend["written_etag"], body)
-
-
-def parked_then_fenced(t):
-    witness, spend, create = spent_then_parked(t)
-    fence = operator(
-        t, "operator-fence", spend["written_etag"], "spent", "fenced", 2, D1
-    )
-    assert fence["response"] == 200 and fence["applied"]
-    return witness, spend, create, fence
-
-
-def parked_then_reopened(t):
-    witness, spend, create, fence = parked_then_fenced(t)
-    reopen = operator(
-        t, "operator-reopen", fence["written_etag"], "fenced", "ready", 3, D1
-    )
-    assert reopen["response"] == 200 and reopen["applied"]
-    return witness, spend, create, reopen["written_etag"]
 
 
 def fenced_reopen_stale_create(t):
     witness, spend, create, current = parked_then_reopened(t)
     with t.server("fresh") as fresh:
-        before = len(t.wire.trace)
-        # Decisions are one-shot: replaying the same fence or reopen finds the wrong state.
-        assert operator(t, "duplicate-fence", current, "spent", "fenced", 2, D1) is None
-        assert (
-            operator(t, "duplicate-reopen", current, "fenced", "ready", 3, D1) is None
-        )
-        assert len(t.wire.trace) == before and t.wire.objects[t.head][1] == current
+        # Decisions are one-shot: each replay of a consumed or wrong-state step is refused.
+        for label, action, state, generation in [
+            ("duplicate-fence", "fence", "spent", 2),
+            ("duplicate-reopen", "reopen", "fenced", 3),
+        ]:
+            result, writes = operator(
+                t, label, action, state=state, generation=generation
+            )
+            assert result["status"] == "refused" and not writes, (label, result)
+        assert t.wire.objects[t.head][1] == current
         fresh.fault = "hold-after-spent"
         start = len(fresh.rows)
         with ThreadPoolExecutor(1) as pool:
@@ -815,8 +776,19 @@ def fenced_reopen_stale_create(t):
             try:
                 assert fresh.held.wait(5), fresh.rows
                 (spend2,) = puts(fresh.rows[start:])
-                bound_spend(spend2, witness, generation=5, responded=False)
+                bound_spend(spend2, witness, generation=5, decision=D1, responded=False)
                 assert spend2["if_match"] == current
+                # Decisive reuse after the second spend, with the true current pin: refused.
+                reuse, writes = operator(
+                    t, "reuse-fence", "fence", state="spent", generation=5
+                )
+                assert reuse["status"] == "refused" and not writes, reuse
+                assert "consumed" in reuse["reason"]
+                reopen, writes = operator(
+                    t, "reuse-reopen", "reopen", state="fenced", generation=3
+                )
+                assert reopen["status"] == "refused" and not writes, reopen
+                assert t.wire.objects[t.head][1] == spend2["written_etag"]
                 # The stale parked create lands after the reopened spend and before its create.
                 assert t.wire.release_parked_create() == 412
                 assert create["completion"] == 412 and not create["applied"]
@@ -845,27 +817,24 @@ def fence_ack_lost(t, applied):
     with t.server("writer") as writer:
         writer.fault = "park"
         _, (spend, create) = t.unresolved(writer, "unknown", put_count=2)
-    fence = operator(
-        t,
-        "operator-fence",
-        spend["written_etag"],
-        "spent",
-        "fenced",
-        2,
-        D1,
-        ack="after" if applied else "before",
+    ack = "after" if applied else "before"
+    result, writes = operator(
+        t, "operator-fence-lost", "fence", state="spent", generation=2, ack=ack
     )
+    assert result["status"] == "unknown", result
+    (fence,) = writes
     assert fence["response"] == "dropped" and fence["applied"] is applied
+    # Fresh selected bytes decide the state; the operator never retries on its own.
+    current = fence["written_etag"] if applied else spend["written_etag"]
+    assert t.wire.objects[t.head][1] == current
     with t.server("fresh") as fresh:
         t.unresolved(fresh, "after-lost-fence")
         if applied:
-            assert t.wire.objects[t.head][1] == fence["written_etag"]
             assert t.wire.release_parked_create() == 412
             assert create["completion"] == 412 and not create["applied"]
             t.unresolved(fresh, "fenced-after-stale-release")
             check_exact(t.selected("verify-fenced", fence["head"]), t.previous)
         else:
-            assert t.wire.objects[t.head][1] == spend["written_etag"]
             assert t.wire.release_parked_create() == 200
             assert create["completion"] == 200 and create["applied"]
             body, _ = t.phase(fresh, "replay", status=201)
@@ -874,34 +843,50 @@ def fence_ack_lost(t, applied):
 
 def reopen_ack_lost(t, applied):
     witness, spend, create, fence = parked_then_fenced(t)
-    reopen = operator(
-        t,
-        "operator-reopen",
-        fence["written_etag"],
-        "fenced",
-        "ready",
-        3,
-        D1,
-        ack="after" if applied else "before",
+    ack = "after" if applied else "before"
+    result, writes = operator(
+        t, "operator-reopen-lost", "reopen", state="fenced", generation=3, ack=ack
     )
+    assert result["status"] == "unknown", result
+    (reopen,) = writes
     assert reopen["response"] == "dropped" and reopen["applied"] is applied
+    current = reopen["written_etag"] if applied else fence["written_etag"]
+    assert t.wire.objects[t.head][1] == current
     with t.server("fresh") as fresh:
         if applied:
             body, (spend2, create2) = t.phase(
                 fresh, "spend-after-lost-ack", status=201, put_count=2
             )
-            bound_spend(spend2, witness, generation=5)
-            assert spend2["if_match"] == reopen["written_etag"]
-            assert create2["if_match"] == spend2["written_etag"] and create2["applied"]
+            bound_spend(spend2, witness, generation=5, decision=D1)
+            assert spend2["if_match"] == current
             assert t.wire.release_parked_create() == 412
             assert create["completion"] == 412 and not create["applied"]
             t.committed(create2, spend2["written_etag"], body)
         else:
             t.unresolved(fresh, "fenced-after-lost-reopen")
-            assert t.wire.objects[t.head][1] == fence["written_etag"]
             assert t.wire.release_parked_create() == 412
             assert create["completion"] == 412 and not create["applied"]
             check_exact(t.selected("verify-fenced", fence["head"]), t.previous)
+
+
+def reopened_spend_lost_ack(t):
+    witness, spend, create, current = parked_then_reopened(t)
+    with t.server("fresh") as fresh:
+        # The reopened spend applies, but its acknowledgement is lost before any create.
+        fresh.fault = "drop-after-spent"
+        _, (spend2,) = t.unresolved(fresh, "spend-response-lost", put_count=1)
+        bound_spend(spend2, witness, generation=5, decision=D1, responded=False)
+        assert spend2["applied"] and spend2["response"] == "dropped"
+        assert t.wire.objects[t.head][1] == spend2["written_etag"]
+        # No automatic create PUT: only the spend is on the wire, and a fresh pin is spent.
+        t.unresolved(fresh, "spent-after-lost-ack", put_count=0)
+        reuse, writes = operator(
+            t, "reuse-after-lost-ack", "fence", state="spent", generation=5
+        )
+        assert reuse["status"] == "refused" and not writes, reuse
+        assert t.wire.release_parked_create() == 412
+        assert create["completion"] == 412 and not create["applied"]
+        check_exact(t.selected("verify-lost-spend", spend2["head"]), t.previous)
 
 
 def reopened_two_spenders(t):
@@ -929,15 +914,65 @@ def reopened_two_spenders(t):
         (lost,) = puts(first.rows[start:])
         assert lost["if_match"] == current and lost["response"] == 412
         assert not lost["applied"]
-        bound_spend(spend2, witness, generation=5)
+        bound_spend(spend2, witness, generation=5, decision=D1)
         assert create2["if_match"] == spend2["written_etag"]
         t.committed(create2, spend2["written_etag"], body)
         assert t.wire.release_parked_create() == 412
         assert create["completion"] == 412 and not create["applied"]
 
 
+def operator_refusals(t):
+    witness, spend, create, fence = parked_then_fenced(t)
+    # Each mismatched field is refused by the operator itself, with zero PUTs.
+    cases = [
+        ("root", {"root": "inline-proof-rolling-native-other"}, "root"),
+        ("authority", {"authority": "retention"}, "authority"),
+        ("token", {"if_match": '"' + "0" * 64 + '"'}, "token"),
+        ("pointer", {"pointer_sha256": "0" * 64}, "pointer"),
+        ("key", {"key": "other-key"}, "create key"),
+        ("principal", {"principal": "other-owner"}, "principal"),
+        ("digest", {"digest": "0" * 64}, "digest"),
+        ("decision", {"decision": "operator-decision-2"}, "decision"),
+    ]
+    for name, changed, expected in cases:
+        result, writes = operator(
+            t, "refuse-" + name, "reopen", state="fenced", generation=3, **changed
+        )
+        assert result["status"] == "refused" and not writes, (name, result)
+        assert expected in result["reason"], (name, result)
+    assert t.wire.objects[t.head][1] == fence["written_etag"]
+    result, writes = operator(
+        t, "operator-reopen", "reopen", state="fenced", generation=3
+    )
+    assert result["status"] == "applied", result
+    (reopen,) = writes
+    with t.server("fresh") as fresh:
+        body, (spend2, create2) = t.phase(fresh, "owner-spend", status=201, put_count=2)
+        bound_spend(spend2, witness, generation=5, decision=D1)
+        t.committed(create2, spend2["written_etag"], body)
+        assert t.wire.release_parked_create() == 412
+        assert create["completion"] == 412 and not create["applied"]
+    assert reopen["applied"]
+
+
 def reopened_foreign_requests(t):
     witness, spend, create, current = parked_then_reopened(t)
+    # A genuine foreign workspace cannot act on the owner's pinned authority, and the
+    # owner's permit is not consumed by the attempt.
+    foreign = Trial(t.wire, t.binaries["stock"], t.native, "foreign", t.phases)
+    foreign_head = t.wire.objects[foreign.head][1]
+    result, writes = operator(
+        foreign,
+        "foreign-workspace-reopen",
+        "reopen",
+        state="fenced",
+        generation=3,
+        root=t.root,
+    )
+    assert result["status"] == "refused" and not writes, result
+    assert "root" in result["reason"]
+    assert t.wire.objects[foreign.head][1] == foreign_head
+    assert t.wire.objects[t.head][1] == current
     with t.server("fresh") as fresh:
         # Foreign principal and request digests/keys never spend the owner's permit.
         t.unresolved(fresh, "foreign-caller", caller="other-owner")
@@ -945,9 +980,8 @@ def reopened_foreign_requests(t):
         t.unresolved(fresh, "foreign-key", req=(OTHER[0], *CREATE[1:]))
         assert t.wire.objects[t.head][1] == current
         body, (spend2, create2) = t.phase(fresh, "owner-spend", status=201, put_count=2)
-        bound_spend(spend2, witness, generation=5)
+        bound_spend(spend2, witness, generation=5, decision=D1)
         t.committed(create2, spend2["written_etag"], body)
-        # The stale parked create is released only after the owner's reopened spend.
         assert t.wire.release_parked_create() == 412
         assert create["completion"] == 412 and not create["applied"]
 
@@ -986,6 +1020,8 @@ def main():
         "reopen-ack-lost-unapplied": lambda t: reopen_ack_lost(t, applied=False),
         "reopened-two-spenders": reopened_two_spenders,
         "reopened-foreign-requests": reopened_foreign_requests,
+        "operator-refusals": operator_refusals,
+        "reopened-spend-lost-ack": reopened_spend_lost_ack,
         "legacy-bare-spent": legacy_bare_spent,
         "crash-before-witness": crash_before_witness,
         **{fault: lambda t, fault=fault: untyped(t, fault) for fault in UNTYPED},

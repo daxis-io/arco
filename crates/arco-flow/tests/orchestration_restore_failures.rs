@@ -39,6 +39,8 @@ enum Fault {
     LosePointerReply,
     RejectPointerCas,
     FailSecondEvent,
+    /// Injects nothing; only records mutations for inventory assertions.
+    Observe,
 }
 
 #[derive(Debug)]
@@ -46,6 +48,8 @@ struct FaultBackend {
     inner: MemoryBackend,
     fault: Fault,
     matching_puts: AtomicUsize,
+    /// Every attempted `put` and `delete`, in order, including short-lived lock objects.
+    mutations: std::sync::Mutex<Vec<String>>,
 }
 
 impl FaultBackend {
@@ -54,7 +58,20 @@ impl FaultBackend {
             inner: MemoryBackend::new(),
             fault,
             matching_puts: AtomicUsize::new(0),
+            mutations: std::sync::Mutex::new(Vec::new()),
         }
+    }
+
+    fn record(&self, mutation: String) {
+        self.mutations.lock().expect("mutation log").push(mutation);
+    }
+
+    fn mutations(&self) -> Vec<String> {
+        self.mutations.lock().expect("mutation log").clone()
+    }
+
+    fn clear_mutations(&self) {
+        self.mutations.lock().expect("mutation log").clear();
     }
 }
 
@@ -72,6 +89,7 @@ impl StorageBackend for FaultBackend {
         data: Bytes,
         condition: WritePrecondition,
     ) -> arco_core::Result<WriteResult> {
+        self.record(format!("put {path}"));
         match self.fault {
             Fault::FailSecondEvent
                 if path.contains("ledger/orchestration")
@@ -113,6 +131,7 @@ impl StorageBackend for FaultBackend {
         }
     }
     async fn delete(&self, path: &str) -> arco_core::Result<()> {
+        self.record(format!("delete {path}"));
         self.inner.delete(path).await
     }
 
@@ -149,7 +168,13 @@ fn source_event() -> OrchestrationEvent {
 }
 
 async fn populated_source() -> Result<(MicroCompactor, ScopedStorage, Vec<u8>)> {
-    let storage = ScopedStorage::new(Arc::new(MemoryBackend::new()), TENANT, WORKSPACE)?;
+    populated_source_on(Arc::new(MemoryBackend::new())).await
+}
+
+async fn populated_source_on(
+    backend: Arc<dyn StorageBackend>,
+) -> Result<(MicroCompactor, ScopedStorage, Vec<u8>)> {
+    let storage = ScopedStorage::new(backend, TENANT, WORKSPACE)?;
     MicroCompactor::provision_workspace(&storage).await?;
     let compactor = MicroCompactor::new(storage.clone());
     let event = source_event();
@@ -477,15 +502,55 @@ async fn fenced_cut_restores_lost_pointer_with_surviving_reservation() -> Result
 #[tokio::test]
 async fn lost_selected_pointer_refuses_claims_then_fenced_restore_preserves_authoritative_versions()
 -> Result<()> {
-    let (compactor, storage, cut) = populated_source().await?;
+    let backend = Arc::new(FaultBackend::new(Fault::Observe));
+    let (compactor, storage, cut) = populated_source_on(backend.clone()).await?;
+    let lock = orchestration_compaction_lock_path();
+    // ScopedStorage prefixes logical keys; the backend records the physical key.
+    let physical_pointer = format!("tenant={TENANT}/workspace={WORKSPACE}/{POINTER_PATH}");
+    let pointer_delete = format!("delete {physical_pointer}");
+
+    // Pre-loss witness: the cold selected pointer names the head manifest, and the state loaded
+    // through it contains the run that the sealed cut must reproduce.
     let selected = storage.get_raw(POINTER_PATH).await?;
+    let pointer: serde_json::Value = serde_json::from_slice(&selected).expect("pointer is JSON");
+    let (manifest, state) = compactor.load_state().await?;
+    assert_eq!(
+        pointer["manifest_path"].as_str(),
+        Some(
+            format!(
+                "state/orchestration/manifests/{}.json",
+                manifest.manifest_id
+            )
+            .as_str()
+        )
+    );
+    assert!(state.runs.contains_key("restore-failure-run"));
     let before = scoped_object_versions(&storage).await?;
     assert!(before.contains_key(POINTER_PATH));
-    storage.delete(POINTER_PATH).await?;
+    backend.clear_mutations();
 
-    // Bootstrap (unfenced) and fenced claim paths both refuse while the selection is absent.
+    // Data writes are every attempted mutation outside the compaction lock object. Lock writes are
+    // the only other mutations allowed, and each must target the lock path exactly.
+    let is_lock = |mutation: &str| {
+        mutation
+            .split_once(' ')
+            .is_some_and(|(_, path)| path == lock)
+    };
+    let data_writes = |log: &[String]| -> Vec<String> {
+        log.iter()
+            .filter(|m| !is_lock(m.as_str()))
+            .cloned()
+            .collect()
+    };
+
+    // Loss: the only attempted data write is the selection delete. Inventory is asserted directly.
+    storage.delete(POINTER_PATH).await?;
     let mut without_pointer = before.clone();
     without_pointer.remove(POINTER_PATH);
+    assert_eq!(backend.mutations(), [pointer_delete.clone()]);
+    assert_eq!(scoped_object_versions(&storage).await?, without_pointer);
+
+    // Unfenced bootstrap refuses from the selected-pointer load: no data writes and no lock writes.
     let bootstrap = compactor
         .compact_events(vec![])
         .await
@@ -495,19 +560,50 @@ async fn lost_selected_pointer_refuses_claims_then_fenced_restore_preserves_auth
         arco_flow::error::Error::MissingManifestPointer { .. }
     ));
     assert!(bootstrap.to_string().contains("bootstrap refused"));
-    let claim = publish_empty_boundary(&compactor, &storage)
-        .await
-        .expect_err("fenced claim must refuse a missing selected pointer");
-    assert!(matches!(
-        claim,
-        arco_flow::error::Error::MissingManifestPointer { .. }
-    ));
+    let log = backend.mutations();
+    assert_eq!(data_writes(log.as_slice()), [pointer_delete.clone()]);
+    assert!(
+        log.iter()
+            .all(|m| *m == pointer_delete || is_lock(m.as_str()))
+    );
     assert_eq!(scoped_object_versions(&storage).await?, without_pointer);
 
-    // The sealed push cut restores under the fence and reinstalls the same selection bytes.
+    // Fenced publication (`compact_events_fenced`, live mode; not a worker claim) takes the
+    // compaction lock, refuses on the same selected-pointer load, and releases the lock. Only
+    // lock writes may appear beside the earlier data write.
+    let publication = publish_empty_boundary(&compactor, &storage)
+        .await
+        .expect_err("fenced publication must refuse a missing selected pointer");
+    assert!(matches!(
+        publication,
+        arco_flow::error::Error::MissingManifestPointer { .. }
+    ));
+    assert!(publication.to_string().contains("bootstrap refused"));
+    let log = backend.mutations();
+    assert_eq!(data_writes(log.as_slice()), [pointer_delete.clone()]);
+    assert!(
+        log.iter()
+            .all(|m| *m == pointer_delete || is_lock(m.as_str()))
+    );
+    assert_eq!(scoped_object_versions(&storage).await?, without_pointer);
+
+    // The sealed push cut restores under the fence. Its data writes are exactly the selection put;
+    // lock writes around it are allowed.
+    backend.clear_mutations();
     restore_fenced(&compactor, &storage, &cut, None).await?;
+    let restore_pointer_put = format!("put {physical_pointer}");
+    let log = backend.mutations();
+    assert_eq!(data_writes(log.as_slice()), [restore_pointer_put.clone()]);
+    assert!(
+        log.iter()
+            .all(|m| *m == restore_pointer_put || is_lock(m.as_str()))
+    );
     assert_eq!(storage.get_raw(POINTER_PATH).await?, selected);
     let after = scoped_object_versions(&storage).await?;
+    assert!(
+        after.keys().eq(before.keys()),
+        "restore changed the inventory"
+    );
     for (path, version) in &without_pointer {
         assert_eq!(
             after.get(path),

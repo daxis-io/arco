@@ -302,7 +302,7 @@ async fn test_orphan_cleanup_flow() {
     allowlist.insert("metadata/v1.metadata.json".to_string());
     allowlist.insert("metadata/v2.metadata.json".to_string());
 
-    // Use zero retention for testing
+    // Make the orphan immediately age-eligible.
     let config = OrphanGcConfig {
         min_age: Duration::zero(),
     };
@@ -314,30 +314,19 @@ async fn test_orphan_cleanup_flow() {
         .expect("clean_orphans");
 
     assert_eq!(result.orphans_found, 1);
-    assert_eq!(result.orphans_deleted, 1);
+    assert_eq!(result.orphans_deferred, 1);
+    assert_eq!(result.orphans_deleted, 0);
 
-    // Verify orphan is deleted but valid files remain
-    assert!(
-        storage
-            .head("metadata/v1.metadata.json")
-            .await
-            .expect("head")
-            .is_some()
-    );
-    assert!(
-        storage
-            .head("metadata/v2.metadata.json")
-            .await
-            .expect("head")
-            .is_some()
-    );
-    assert!(
-        storage
-            .head("metadata/orphan.metadata.json")
-            .await
-            .expect("head")
-            .is_none()
-    );
+    for path in [
+        "metadata/v1.metadata.json",
+        "metadata/v2.metadata.json",
+        "metadata/orphan.metadata.json",
+    ] {
+        assert_eq!(
+            storage.get(path).await.expect("read retained file"),
+            Bytes::from_static(b"{}")
+        );
+    }
 }
 
 #[tokio::test]

@@ -2,7 +2,7 @@
 //!
 //! This module implements GC for:
 //! - Idempotency markers (Section 9.2 of design doc)
-//! - Orphan metadata files
+//! - Orphan metadata candidate reporting
 //! - Event receipts
 //!
 //! GC rules:
@@ -782,13 +782,13 @@ impl CleanupOutcome {
 // Orphan Metadata Cleanup (Task 8)
 // ============================================================================
 
-/// Default minimum age for orphan deletion (24 hours).
+/// Default minimum age for reporting deferred orphan candidates (24 hours).
 pub const DEFAULT_ORPHAN_MIN_AGE_HOURS: i64 = 24;
 
 /// Configuration for orphan metadata GC.
 #[derive(Debug, Clone)]
 pub struct OrphanGcConfig {
-    /// Minimum age before an orphan can be deleted.
+    /// Minimum age for counting a candidate as deferred instead of too recent.
     pub min_age: Duration,
 }
 
@@ -805,24 +805,26 @@ impl Default for OrphanGcConfig {
 pub struct OrphanCleanupResult {
     /// Table that was processed.
     pub table_uuid: Uuid,
-    /// Number of orphan files found.
+    /// Number of listed metadata files outside the allowlist.
     pub orphans_found: usize,
-    /// Number of orphans deleted.
+    /// Legacy deletion count, always zero for new sweeps.
     pub orphans_deleted: usize,
-    /// Number of orphans skipped (too recent).
+    /// Number of candidates younger than the minimum age.
     pub orphans_skipped: usize,
-    /// Number of orphans that failed to delete.
+    /// Legacy deletion failure count, always zero for new sweeps.
     pub orphans_failed: usize,
     /// Total files scanned in metadata directory.
     pub files_scanned: usize,
+    /// Number of candidates at least as old as the minimum age that were retained.
+    #[serde(default)]
+    pub orphans_deferred: usize,
 }
 
 /// Orphan metadata file cleaner.
 ///
-/// Identifies and removes orphan metadata files that are:
-/// 1. Not referenced by current pointer
-/// 2. Not in the metadata log chain
-/// 3. Older than the minimum age window
+/// Reports metadata files outside a supplied allowlist and retains every file.
+/// An allowlist and object listing cannot establish safe reclamation without
+/// writer coordination and provider support for exact-object deletion.
 pub struct OrphanMetadataCleaner<S> {
     storage: Arc<S>,
     config: OrphanGcConfig,
@@ -850,7 +852,9 @@ impl<S: StorageBackend> OrphanMetadataCleaner<S> {
         &self.config
     }
 
-    /// Identifies orphan metadata files in a table's metadata directory.
+    /// Lists candidate orphan metadata files in a table's metadata directory.
+    ///
+    /// Absence from the allowlist does not prove a file is unreachable.
     ///
     /// # Arguments
     ///
@@ -907,11 +911,12 @@ impl<S: StorageBackend> OrphanMetadataCleaner<S> {
         })
     }
 
-    /// Cleans orphan metadata files for a table.
+    /// Scans for candidate orphan metadata files and reports age-eligible files
+    /// as deferred. The sweep retains every file, including at zero minimum age.
     ///
     /// # Arguments
     ///
-    /// * `table_uuid` - The table to clean
+    /// * `table_uuid` - The table to scan
     /// * `metadata_prefix` - The storage prefix for metadata files
     /// * `allowlist` - Set of valid metadata file paths to keep
     ///
@@ -938,7 +943,7 @@ impl<S: StorageBackend> OrphanMetadataCleaner<S> {
         };
 
         for orphan in &orphans {
-            // Check if orphan is old enough to delete
+            // Distinguish age-eligible candidates from recent files.
             if now - orphan.last_modified < self.config.min_age {
                 tracing::debug!(
                     path = %orphan.path,
@@ -949,28 +954,16 @@ impl<S: StorageBackend> OrphanMetadataCleaner<S> {
                 continue;
             }
 
-            // Delete the orphan
-            match self.storage.delete(&orphan.path).await {
-                Ok(()) => {
-                    tracing::info!(
-                        path = %orphan.path,
-                        table_uuid = %table_uuid,
-                        "Deleted orphan metadata file"
-                    );
-                    result.orphans_deleted += 1;
-                }
-                Err(e) => {
-                    tracing::warn!(
-                        path = %orphan.path,
-                        error = %e,
-                        "Failed to delete orphan metadata file"
-                    );
-                    result.orphans_failed += 1;
-                }
-            }
+            result.orphans_deferred += 1;
         }
 
-        metrics::record_gc_orphans_deleted(result.orphans_deleted as u64);
+        if result.orphans_deferred > 0 {
+            tracing::info!(
+                table_uuid = %table_uuid,
+                orphans_deferred = result.orphans_deferred,
+                "Deferred orphan metadata reclamation without writer coordination and exact-object deletion"
+            );
+        }
         metrics::record_gc_duration("metadata", start.elapsed().as_secs_f64());
 
         Ok(result)
@@ -1010,9 +1003,9 @@ const METADATA_DELETE_AFTER_COMMIT_KEY: &str = "metadata.delete-after-commit";
 /// Parsed metadata retention policy from Iceberg table metadata.
 #[derive(Debug, Clone)]
 pub struct MetadataRetentionPolicy {
-    /// Maximum number of previous metadata versions to retain.
+    /// Policy limit on previous metadata versions included from the log.
     pub previous_versions_max: usize,
-    /// Whether to delete metadata files after commit.
+    /// Whether the table requests metadata deletion after commit.
     pub delete_after_commit: bool,
 }
 
@@ -1071,16 +1064,16 @@ pub struct MetadataGcPlan {
 pub struct MetadataGcResult {
     /// Table that was processed.
     pub table_uuid: Uuid,
-    /// Whether metadata deletion was enabled by policy.
+    /// Whether the table requested metadata deletion, which enables candidate scanning.
     pub delete_after_commit: bool,
-    /// Maximum previous versions retained.
+    /// Configured limit on previous versions considered for the allowlist.
     pub previous_versions_max: usize,
     /// Size of the allowlist.
     pub allowlist_len: usize,
     /// Whether GC was skipped due to policy.
     #[serde(default)]
     pub skipped_due_to_policy: bool,
-    /// Orphan cleanup results, if GC ran.
+    /// Orphan candidate report, if the sweep ran.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub orphan_result: Option<OrphanCleanupResult>,
 }
@@ -1220,11 +1213,12 @@ impl<S: StorageBackend, P: PointerStore> MetadataGcPlanner<S, P> {
         })
     }
 
-    /// Executes metadata GC for a table based on the plan.
+    /// Plans metadata GC and scans for candidates when the table requests
+    /// deletion. All metadata files are retained regardless of policy.
     ///
     /// # Errors
     ///
-    /// Returns error if planning or metadata file deletion fails.
+    /// Returns error if planning or metadata listing fails.
     #[tracing::instrument(skip(self), fields(table_uuid = %table_uuid, tenant = %tenant, workspace = %workspace))]
     pub async fn clean_table(
         &self,
@@ -1562,6 +1556,7 @@ pub struct ReceiptCleanupResult {
 mod tests {
     use super::*;
     use arco_core::storage::{MemoryBackend, ObjectMeta, WriteResult};
+    use arco_test_utils::storage::{StorageOp, TracingMemoryBackend};
     use async_trait::async_trait;
     use bytes::Bytes;
 
@@ -2273,7 +2268,6 @@ mod tests {
     async fn test_clean_in_progress_marker_retained_when_transaction_lookup_fails() {
         use crate::pointer::{IcebergTablePointer, PendingPointerUpdate, PointerStoreImpl};
         use crate::transactions::TransactionRecord;
-        use arco_test_utils::storage::TracingMemoryBackend;
 
         let storage = Arc::new(TracingMemoryBackend::new());
         let table_uuid = Uuid::new_v4();
@@ -2627,64 +2621,62 @@ mod tests {
         assert_eq!(scan.files_scanned, 2);
     }
 
+    async fn metadata_inventory(
+        storage: &TracingMemoryBackend,
+        prefix: &str,
+    ) -> std::collections::HashMap<String, (Bytes, String)> {
+        let mut inventory = std::collections::HashMap::new();
+        for object in storage.list(prefix).await.expect("list metadata") {
+            let bytes = storage.get(&object.path).await.expect("read metadata");
+            inventory.insert(object.path, (bytes, object.version));
+        }
+        inventory
+    }
+
     #[tokio::test]
-    async fn test_clean_orphans_deletes_old_orphans() {
-        let storage = Arc::new(MemoryBackend::new());
+    async fn test_clean_orphans_defers_old_orphans() {
+        let storage = Arc::new(TracingMemoryBackend::new());
         let table_uuid = Uuid::new_v4();
 
-        // Create a valid metadata file
-        storage
-            .put(
-                "metadata/v1.metadata.json",
-                Bytes::from("{}"),
-                arco_core::storage::WritePrecondition::None,
-            )
-            .await
-            .expect("put");
+        for (path, body) in [
+            ("metadata/v1.metadata.json", r#"{"file":"current"}"#),
+            ("metadata/orphan.metadata.json", r#"{"file":"orphan"}"#),
+        ] {
+            storage
+                .put(
+                    path,
+                    Bytes::from(body),
+                    arco_core::storage::WritePrecondition::None,
+                )
+                .await
+                .expect("put");
+        }
+        let before = metadata_inventory(&storage, "metadata/").await;
+        storage.clear_operations();
 
-        // Create an orphan (it will have a recent timestamp from MemoryBackend)
-        storage
-            .put(
-                "metadata/orphan.metadata.json",
-                Bytes::from("{}"),
-                arco_core::storage::WritePrecondition::None,
-            )
-            .await
-            .expect("put");
-
-        // Use a config with no minimum age (delete immediately)
         let config = OrphanGcConfig {
             min_age: Duration::zero(),
         };
         let cleaner = OrphanMetadataCleaner::with_config(Arc::clone(&storage), config);
-
-        let mut allowlist = HashSet::new();
-        allowlist.insert("metadata/v1.metadata.json".to_string());
-
+        let allowlist = HashSet::from(["metadata/v1.metadata.json".to_string()]);
         let result = cleaner
             .clean_orphans(table_uuid, "metadata/", &allowlist)
             .await
             .expect("clean_orphans");
 
+        assert_eq!(result.files_scanned, 2);
         assert_eq!(result.orphans_found, 1);
-        assert_eq!(result.orphans_deleted, 1);
+        assert_eq!(result.orphans_deferred, 1);
         assert_eq!(result.orphans_skipped, 0);
-
-        // Verify orphan is deleted but valid file remains
+        assert_eq!(result.orphans_deleted, 0);
+        assert_eq!(result.orphans_failed, 0);
         assert!(
-            storage
-                .head("metadata/v1.metadata.json")
-                .await
-                .expect("head")
-                .is_some()
+            !storage
+                .operations()
+                .iter()
+                .any(|op| matches!(op, StorageOp::Delete { .. }))
         );
-        assert!(
-            storage
-                .head("metadata/orphan.metadata.json")
-                .await
-                .expect("head")
-                .is_none()
-        );
+        assert_eq!(metadata_inventory(&storage, "metadata/").await, before);
     }
 
     #[tokio::test]
@@ -2716,6 +2708,7 @@ mod tests {
         assert_eq!(result.orphans_found, 1);
         assert_eq!(result.orphans_deleted, 0);
         assert_eq!(result.orphans_skipped, 1);
+        assert_eq!(result.orphans_deferred, 0);
 
         // Orphan should still exist
         assert!(
@@ -2771,29 +2764,9 @@ mod tests {
             .expect("clean_orphans");
 
         assert_eq!(result.orphans_found, 2);
-        assert_eq!(result.orphans_deleted, 2);
+        assert_eq!(result.orphans_deferred, 2);
+        assert_eq!(result.orphans_deleted, 0);
         assert_eq!(result.files_scanned, 5);
-
-        // Valid files remain
-        for i in 1..=3 {
-            assert!(
-                storage
-                    .head(&format!("metadata/v{i}.metadata.json"))
-                    .await
-                    .expect("head")
-                    .is_some()
-            );
-        }
-        // Orphans are deleted
-        for i in 1..=2 {
-            assert!(
-                storage
-                    .head(&format!("metadata/orphan{i}.metadata.json"))
-                    .await
-                    .expect("head")
-                    .is_none()
-            );
-        }
     }
 
     // ========================================================================
@@ -2906,7 +2879,7 @@ mod tests {
     async fn test_metadata_gc_clean_table_skips_when_delete_after_commit_false() {
         use crate::pointer::PointerStoreImpl;
 
-        let storage = Arc::new(MemoryBackend::new());
+        let storage = Arc::new(TracingMemoryBackend::new());
         let pointer_store = Arc::new(PointerStoreImpl::new(Arc::clone(&storage)));
 
         let table_uuid = Uuid::new_v4();
@@ -2930,7 +2903,8 @@ mod tests {
             .await
             .expect("create pointer");
 
-        let planner = MetadataGcPlanner::new(storage, pointer_store);
+        storage.clear_operations();
+        let planner = MetadataGcPlanner::new(Arc::clone(&storage), pointer_store);
         let result = planner
             .clean_table(&table_uuid, "acme", "prod")
             .await
@@ -2939,13 +2913,19 @@ mod tests {
         assert!(result.skipped_due_to_policy);
         assert!(result.orphan_result.is_none());
         assert!(!result.delete_after_commit);
+        assert!(
+            !storage
+                .operations()
+                .iter()
+                .any(|op| matches!(op, StorageOp::List { .. } | StorageOp::Delete { .. }))
+        );
     }
 
     #[tokio::test]
-    async fn test_metadata_gc_clean_table_deletes_orphans() {
+    async fn test_metadata_gc_clean_table_defers_orphans() {
         use crate::pointer::PointerStoreImpl;
 
-        let storage = Arc::new(MemoryBackend::new());
+        let storage = Arc::new(TracingMemoryBackend::new());
         let pointer_store = Arc::new(PointerStoreImpl::new(Arc::clone(&storage)));
 
         let table_uuid = Uuid::new_v4();
@@ -2991,28 +2971,32 @@ mod tests {
         let config = OrphanGcConfig {
             min_age: Duration::zero(),
         };
+        let prefix = "warehouse/table/metadata/";
+        let before = metadata_inventory(&storage, prefix).await;
+        storage.clear_operations();
+
         let planner = MetadataGcPlanner::with_config(Arc::clone(&storage), pointer_store, config);
         let result = planner
             .clean_table(&table_uuid, "acme", "prod")
             .await
             .expect("clean table");
 
+        assert!(result.delete_after_commit);
+        assert!(!result.skipped_due_to_policy);
         let orphan_result = result.orphan_result.expect("orphan result");
-        assert_eq!(orphan_result.orphans_deleted, 1);
+        assert_eq!(orphan_result.files_scanned, 3);
+        assert_eq!(orphan_result.orphans_found, 1);
+        assert_eq!(orphan_result.orphans_deferred, 1);
+        assert_eq!(orphan_result.orphans_skipped, 0);
+        assert_eq!(orphan_result.orphans_deleted, 0);
+        assert_eq!(orphan_result.orphans_failed, 0);
         assert!(
-            storage
-                .head("warehouse/table/metadata/orphan.metadata.json")
-                .await
-                .expect("head")
-                .is_none()
+            !storage
+                .operations()
+                .iter()
+                .any(|op| matches!(op, StorageOp::Delete { .. }))
         );
-        assert!(
-            storage
-                .head(current_location)
-                .await
-                .expect("head")
-                .is_some()
-        );
+        assert_eq!(metadata_inventory(&storage, prefix).await, before);
     }
 
     // ========================================================================

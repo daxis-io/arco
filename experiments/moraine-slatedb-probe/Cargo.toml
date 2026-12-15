@@ -43,6 +43,9 @@ sha2 = "0.10"
 hex = "0.4"
 tokio = { version = "1.52", features = ["macros", "rt-multi-thread", "sync", "time"] }
 
+[dev-dependencies]
+arco-storage-s3 = { path = "../../crates/arco-storage-s3" }
+
 # Root-workspace security patches, reapplied because [patch] tables do not
 # cross workspace boundaries. Only the patched packages that occur in this
 # graph are listed: the root's object_store 0.11.2 patch is omitted because

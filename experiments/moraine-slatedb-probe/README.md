@@ -70,6 +70,39 @@ metered `MemoryBackend` stores. Its request and payload-byte counts are local
 API measurements; they are not a matched performance result, transport count,
 or S3 result.
 
+`examples/catalog_journal_s3.rs` and `scripts/tests/catalog_journal_loopback.py`
+are the next provider-rehearsal slice. The Rust actor uses Arco's real
+`S3StorageBackend` and exposes both the stock `ControlCatalogAuthority`
+(`control/v1`) arm and the catalog-shaped journal arm. The Python fixture is a
+contained HTTP object store with conditional PUTs, range GETs, ETags, and a
+request/byte trace. It runs create, rename, idempotent replay, exact historical
+read, and pack/read-after-pack for the journal, plus create, rename, and replay
+for stock.
+
+Build and run it with:
+
+```sh
+T=/private/tmp/arco-catalog-journal-loopback-target
+CARGO_TARGET_DIR="$T" cargo build --offline \
+  --manifest-path experiments/moraine-slatedb-probe/Cargo.toml \
+  --example catalog_journal_s3
+python3 -B scripts/tests/catalog_journal_loopback.py \
+  "$T/debug/examples/catalog_journal_s3" \
+  --trace /private/tmp/catalog-journal-loopback-YYYYMMDD.json
+```
+
+The December 15, 2026 rehearsal passed with actor SHA-256
+`d57fb5c02a4602c23a45ee2064b1fa6815c42d395a3dd86cda1281b471158f51`.
+Journal create and rename each applied one HEAD PUT; replay applied zero PUTs;
+packing applied one pack PUT plus one HEAD PUT; stock create and rename each
+applied five PUTs; stock replay applied zero PUTs. The retained trace had 478
+HTTP attempts and 98,151 request-body bytes. These are loopback protocol counts,
+not S3 latency, durability, price, or a matched performance result. The arms
+also intentionally have different physical formats, so this is a contract and
+request-shape gate. Real provider qualification still needs scoped staging S3,
+lost-response and concurrency faults, retention/GC, and the matched workload
+and drain accounting described below.
+
 Run that focused contract with:
 
 ```sh

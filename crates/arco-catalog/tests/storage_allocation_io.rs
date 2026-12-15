@@ -65,6 +65,7 @@ impl StorageBackend for ObservedBackend {
             .head(path)
             .await?
             .ok_or_else(|| Error::NotFound(path.into()))?;
+        drop(inner);
         Ok((bytes, meta))
     }
 

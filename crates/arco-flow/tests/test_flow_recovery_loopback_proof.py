@@ -5,10 +5,12 @@ from __future__ import annotations
 import base64
 import json
 import os
-from pathlib import Path
 import subprocess
 import sys
 import unittest
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest.mock import Mock, patch
 
 sys.dont_write_bytecode = True
 
@@ -30,6 +32,7 @@ def valid_s3_env() -> dict[str, str]:
         "AWS_EC2_METADATA_DISABLED": "true",
         "AWS_SHARED_CREDENTIALS_FILE": os.devnull,
         "AWS_CONFIG_FILE": os.devnull,
+        "NO_PROXY": "127.0.0.1",
     }
 
 
@@ -90,12 +93,16 @@ class FlowRecoveryLoopbackGuardsTests(unittest.TestCase):
         proof.assert_loopback_s3_env(valid_s3_env())
         for label, mutation in (
             ("non-loopback endpoint", {"AWS_ENDPOINT": "https://s3.amazonaws.com"}),
+            ("endpoint with path", {"AWS_ENDPOINT": "http://127.0.0.1:19000/path"}),
             ("session token", {"AWS_SESSION_TOKEN": "ambient-session"}),
             ("profile", {"AWS_PROFILE": "prod"}),
             ("endpoint url override", {"AWS_ENDPOINT_URL": "http://127.0.0.1:9000"}),
             ("wrong access key", {"AWS_ACCESS_KEY_ID": "AKIAIOSFODNN7EXAMPLE"}),
             ("ambient config file", {"AWS_CONFIG_FILE": "/tmp/aws-config"}),
             ("metadata enabled", {"AWS_EC2_METADATA_DISABLED": "false"}),
+            ("proxy", {"HTTPS_PROXY": "http://proxy.invalid"}),
+            ("Arco endpoint", {"ARCO_FLOW_COMPACTOR_URL": "https://compactor.invalid"}),
+            ("unlisted provider variable", {"R2_ENDPOINT": "https://r2.invalid"}),
         ):
             with self.subTest(case=label):
                 env = {**valid_s3_env(), **mutation}
@@ -128,33 +135,99 @@ class FlowRecoveryLoopbackGuardsTests(unittest.TestCase):
                 proof.assert_missing_pointer_conflict("bad", status, body, snapshots)
 
     def test_authority_unchanged_detects_reservation_or_snapshot_mutation(self) -> None:
-        base = {
-            "reservationVersions": [["v-res-1", '"etag-res"', True]],
-            "reservationDeleteMarkers": [],
-            "pointerVersions": [["v-ptr-1", '"etag-1"', False]],
-            "pointerDeleteMarkers": [["v-del-1", True]],
-            "snapshots": {
-                "tenant=proof/workspace=flow-push/state/orchestration/manifests/00000000000000000001.json": [
-                    ["v-snap-1", '"etag-s1"', True]
-                ]
-            },
-            "snapshotDeleteMarkers": [],
-        }
+        reservation = {"Key": "reservation", "VersionId": "v-res", "IsLatest": True}
+        snapshot = {"Key": "manifest/1", "VersionId": "v-snap", "IsLatest": True}
+        base = {"versions": [reservation, snapshot], "deleteMarkers": []}
         proof.assert_authority_unchanged(base, json.loads(json.dumps(base)))
-        mutated_res = {**base, "reservationVersions": [["v-res-2", '"etag-res-2"', True]]}
-        with self.assertRaises(AssertionError):
-            proof.assert_authority_unchanged(base, mutated_res)
-        mutated_snap = {
-            **base,
-            "snapshots": {
-                **base["snapshots"],
-                "tenant=proof/workspace=flow-push/state/orchestration/manifests/00000000000000000002.json": [
-                    ["v-snap-2", '"etag-s2"', True]
-                ],
-            },
+        for mutation in (
+            {"versions": [{**reservation, "VersionId": "v-replacement"}, snapshot]},
+            {"versions": [reservation, snapshot, {**snapshot, "Key": "manifest/2"}]},
+        ):
+            with self.subTest(mutation=mutation), self.assertRaises(AssertionError):
+                proof.assert_authority_unchanged(base, {**base, **mutation})
+
+    def test_pointer_head_requires_s3_not_found(self) -> None:
+        absent = "An error occurred (404) when calling the HeadObject operation: Not Found"
+        with patch.object(proof.subprocess, "run") as run:
+            run.return_value = subprocess.CompletedProcess([], 254, "", absent + "\n")
+            evidence = proof.assert_pointer_absent("aws", valid_s3_env(), "bucket", "pointer")
+            self.assertEqual(evidence["diagnostic"], absent)
+            for code, stderr in (
+                (0, ""),
+                (255, "Could not connect to the endpoint URL"),
+                (254, "An error occurred (403) when calling the HeadObject operation: Forbidden"),
+                (254, "An error occurred (404) when calling the GetObject operation: Not Found"),
+                (2, absent),
+            ):
+                with self.subTest(code=code, stderr=stderr), self.assertRaises(AssertionError):
+                    run.return_value = subprocess.CompletedProcess([], code, "", stderr)
+                    proof.assert_pointer_absent("aws", valid_s3_env(), "bucket", "pointer")
+
+    def test_provision_refusal_requires_normal_exit_and_exact_diagnostic(self) -> None:
+        diagnostic = proof.missing_pointer_cli_diagnostic(["manifest/1"])
+        accepted = subprocess.CompletedProcess([], 1, "", diagnostic + "\n")
+        self.assertEqual(proof.assert_provision_refusal(accepted, diagnostic)["exitCode"], 1)
+        for code, stderr in ((101, diagnostic), (-15, diagnostic), (1, diagnostic + "\nthread panicked")):
+            with self.subTest(code=code, stderr=stderr), self.assertRaises(AssertionError):
+                proof.assert_provision_refusal(subprocess.CompletedProcess([], code, "", stderr), diagnostic)
+
+    def test_cut_binding_detects_pointer_and_predecessor_mismatch(self) -> None:
+        first = f"{proof.MANIFESTS_PREFIX}{1:020d}.json"
+        second = f"{proof.MANIFESTS_PREFIX}{2:020d}.json"
+        manifests = {first: b"first", second: b"second"}
+        cut = {
+            "format_version": 1,
+            "profile": "push",
+            "tenant_id": proof.TENANT,
+            "workspace_id": proof.PUSH_WS,
+            "pointer": base64.b64encode(b"pointer"),
+            "objects": {path: base64.b64encode(raw) for path, raw in manifests.items()},
         }
+        proof.bind_exported_cut(cut, b"pointer", manifests)
         with self.assertRaises(AssertionError):
-            proof.assert_authority_unchanged(base, mutated_snap)
+            proof.bind_exported_cut(cut, b"other pointer", manifests)
+        with self.assertRaises(AssertionError):
+            proof.bind_exported_cut(cut, b"pointer", {**manifests, first: b"other predecessor"})
+
+    def test_restore_preserves_every_prior_version_and_marker(self) -> None:
+        def entry(key, version, *, latest=False):
+            return {"Key": key, "VersionId": version, "IsLatest": latest}
+
+        key = "pointer"
+        pending = entry(key, "pending")
+        older_marker = entry(key, "deleted-older")
+        loss = entry(key, "loss", latest=True)
+        manifest = entry("manifest", "first", latest=True)
+        previous = entry(key, "previous")
+        restored = entry(key, "restored", latest=True)
+        before = {"versions": [manifest, pending, previous], "deleteMarkers": [older_marker, loss]}
+        after = {
+            "versions": [manifest, pending, previous, restored],
+            "deleteMarkers": [older_marker, {**loss, "IsLatest": False}],
+        }
+        proof.assert_pointer_transition(before, after, key, "deleteMarkers", "loss", "versions", "restored")
+        for kind, lost in (("versions", pending), ("versions", manifest), ("deleteMarkers", older_marker)):
+            with self.subTest(lost=lost), self.assertRaises(AssertionError):
+                mutated = {**after, kind: [item for item in after[kind] if item != lost]}
+                proof.assert_pointer_transition(before, mutated, key, "deleteMarkers", "loss", "versions", "restored")
+
+    def test_stack_closes_logs_and_stops_compactor_when_api_spawn_fails(self) -> None:
+        child = Mock()
+        with (
+            TemporaryDirectory() as tmp,
+            patch.object(proof.subprocess, "Popen", side_effect=[child, OSError("spawn failed")]) as spawn,
+            patch.object(proof.pilot, "ready"),
+            patch.object(proof.pilot, "stop") as stop,
+        ):
+            with self.assertRaisesRegex(OSError, "spawn failed"):
+                with proof.running_stack(
+                    Path(tmp), Path("api"), Path("compactor"), valid_s3_env(), "bucket", proof.PUSH_WS
+                ):
+                    self.fail("stack unexpectedly started")
+            stop.assert_called_once_with(child)
+            self.assertEqual(spawn.call_count, 2)
+            for call in spawn.call_args_list:
+                self.assertTrue(call.kwargs["stdout"].closed)
 
     def test_worker_pull_cut_probe_encodes_pointer_and_manifest(self) -> None:
         pointer = b'{"manifest_id":"00000000000000000003"}'

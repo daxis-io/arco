@@ -123,8 +123,17 @@ python3 -B scripts/tests/catalog_journal_staging.py \
 ```
 
 The staging actor requires runner-issued temporary credentials, `/dev/null` AWS
-configuration files, and no endpoint or proxy overrides. The staging role is limited to
-the fresh prefix. The source revision and actor digest are recorded in the evidence.
+configuration files, and no proxy overrides. An optional endpoint diagnostic is accepted
+only when it is the canonical regional AWS endpoint; it must not be used to hide a
+production endpoint mismatch. The staging role is limited to the fresh prefix. The
+source revision and actor digest are recorded in the evidence.
+
+The December 15 staging run passed the journal sequence with that canonical endpoint and
+left two selected objects after packing: one HEAD and one pack. The default endpoint arm
+timed out on its first actor before writing an object, so default production endpoint
+qualification remains open. See
+`runs/2026-12-15-catalog-journal-staging.md` for the exact source, prefixes, evidence,
+and gate boundaries.
 
 The follow-up fault rehearsal also passed in the contained fixture and is
 retained in `runs/2026-12-15-catalog-journal-faults.json`: an applied

@@ -128,10 +128,11 @@ only when it is the canonical regional AWS endpoint; it must not be used to hide
 production endpoint mismatch. The staging role is limited to the fresh prefix. The
 source revision and actor digest are recorded in the evidence.
 
-The December 15 staging run passed the journal sequence with that canonical endpoint and
-left two selected objects after packing: one HEAD and one pack. The default endpoint arm
-timed out on its first actor before writing an object, so default production endpoint
-qualification remains open. See
+The December 15 staging run passed the journal sequence with the canonical endpoint and
+left two selected objects after packing: one HEAD and one pack. An initial default-endpoint
+arm timed out before writing an object, but two independent fresh-prefix repeats passed
+without an endpoint override. The runner now bounds each actor process so a transient
+provider/client stall produces a finite, retained failure artifact. See
 `runs/2026-12-15-catalog-journal-staging.md` for the exact source, prefixes, evidence,
 and gate boundaries.
 

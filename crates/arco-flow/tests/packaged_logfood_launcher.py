@@ -79,8 +79,10 @@ PATH_ENV = "/usr/local/bin:/usr/bin:/bin"
 
 # --- trust anchors (pinned; see module docstring) -----------------------------------------------
 
-PRISTINE_HEAD = "dccace5232f2e13d6809ad081ebea6d4e9b0021c"
-PRISTINE_TREE = "b01eb72502198cb3849ac953b1479bc8684f2c70"
+# Source pins follow the harness base, polly/logfood-proof-worker (#620 head). They are deterministic
+# git/SHA-256 values of the source tree and overlay bytes only; they do not attest any binary.
+PRISTINE_HEAD = "598c06c183496180b14e8a30b77c5df9c40e303e"
+PRISTINE_TREE = "5b4a9ca45a9e637407cb4a41ac37cf4b23883ebc"
 HELPER_COMMIT = "c553b1ecdfc78c10f8616e0ec1b782ecc69be163"
 HELPER_MODULES = {
     "packaged_logfood_worker.py": "7a660d60cdc016639f911388de88626ba9d094a28fef664c13a81cd0063444a5",
@@ -88,10 +90,13 @@ HELPER_MODULES = {
     "representative_callback_proxy.py": "e4603b73e0ef354bf2205cb4ae33dbfcbc8dd8df6d3d5a404fe7840df3d6fd1a",
 }
 OVERLAY_FILES = {
-    "crates/arco-api/tests/support/packaged_logfood.rs": "7395c7d685773c298641b3dbf752e3000bc364f53a269345e8f5c2735b8d49f0",
-    "crates/arco-api/tests/unity_catalog_table_read_production.rs": "1ec25853c9d12a12e20cf3cda66802d7fcdb8d6853c49a6996ea6153ea783507",
+    "crates/arco-api/tests/support/packaged_logfood.rs": "aa30acfcfed55615c57cca5056de801308ed7b9b861abd506958dc9f20b34274",
+    "crates/arco-api/tests/unity_catalog_table_read_production.rs": "f4054281a25639a1ea9df4e117c306a4713366fb1580f95d786ee2d410f19caf",
 }
-BUILD_RECEIPT_SHA256 = "c03aa366854203646bbe9ff270ee4a969404933b9df96cb27bb5d08035898c53"  # pinned scoped build receipt (see BUILD-RECEIPT.json)
+# STALE, do not trust for this head: the binary identities below were derived from the dccace52
+# build (Run 28, original source). They are kept only as historical references until a fresh exact
+# shipping-source build of the 598c06c1-based head produces new receipts and binary digests.
+BUILD_RECEIPT_SHA256 = "c03aa366854203646bbe9ff270ee4a969404933b9df96cb27bb5d08035898c53"  # dccace52 build receipt (see BUILD-RECEIPT.json)
 PRODUCT_BINARIES = {
     "arco-api": "82099a52f9faf8febab210127ee20517a209d33d5224e71a0cf312ec4a780854",
     "arco_flow_automation_reconciler": "22743fd21213f17ab8fe753c28c16b2f87c049f42283a05464d20765ab2acb75",

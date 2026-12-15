@@ -5,10 +5,7 @@
 //! and Parquet fixtures that the packaged binaries and the test-only worker consume. It adds no
 //! product route and performs no live-data access.
 
-#![allow(
-    clippy::indexing_slicing,
-    reason = "Fixture JSON paths are fixed"
-)]
+#![allow(clippy::indexing_slicing, reason = "Fixture JSON paths are fixed")]
 
 use super::*;
 use arco_flow::orchestration::compactor::MicroCompactor;
@@ -36,10 +33,16 @@ async fn packaged_logfood_seed() {
     let usage_table_id = seed_usage_table(&activity.storage).await;
     // Fixtures for the two pins the driver creates: source version 2 (two executions) and the
     // late-Activity replacement at version 3 (three executions), both in the same hour.
-    std::fs::write(dir.join("fixture-v2.parquet"), usage_parquet_fixture(HOUR, 2, "revenue", 2))
-        .unwrap();
-    std::fs::write(dir.join("fixture-v3.parquet"), usage_parquet_fixture(HOUR, 3, "revenue", 3))
-        .unwrap();
+    std::fs::write(
+        dir.join("fixture-v2.parquet"),
+        usage_parquet_fixture(HOUR, 2, "revenue", 2),
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("fixture-v3.parquet"),
+        usage_parquet_fixture(HOUR, 3, "revenue", 3),
+    )
+    .unwrap();
     let manifest = json!({
         "tenant": TENANT,
         "workspace": WORKSPACE,
@@ -181,7 +184,6 @@ async fn seed_usage_table(storage: &ScopedStorage) -> String {
     table.id
 }
 
-
 fn usage_parquet_fixture(hour: i64, version: i64, surface: &str, executions: i64) -> Vec<u8> {
     let schema = Arc::new(Schema::new(
         COLUMNS
@@ -212,7 +214,6 @@ fn usage_parquet_fixture(hour: i64, version: i64, surface: &str, executions: i64
     writer.into_inner().unwrap()
 }
 
-
 /// Stages one synthetic Usage output under the scoped owner-visible object path and writes the
 /// readback evidence (object path, verified version, checksum, byte size) as JSON.
 #[tokio::test]
@@ -222,10 +223,13 @@ async fn packaged_logfood_put_output() {
     let run_id = std::env::var("ARCO_LOGFOOD_RUN_ID").expect("a run ID");
     assert!(
         !run_id.is_empty()
-            && run_id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'),
+            && run_id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'),
         "run ID must be a safe path segment"
     );
-    let file = PathBuf::from(std::env::var_os("ARCO_LOGFOOD_PARQUET_FILE").expect("a Parquet file"));
+    let file =
+        PathBuf::from(std::env::var_os("ARCO_LOGFOOD_PARQUET_FILE").expect("a Parquet file"));
     let out = PathBuf::from(std::env::var_os("ARCO_LOGFOOD_OUTPUT_JSON").expect("an output JSON"));
     let data = std::fs::read(&file).expect("read Parquet fixture");
     let backend = arco_storage::from_bucket(&root).unwrap();
@@ -246,7 +250,10 @@ async fn packaged_logfood_put_output() {
         .await
         .expect("head_raw")
         .expect("object exists after put");
-    assert!(!meta.version.trim().is_empty(), "store returned a blank object version");
+    assert!(
+        !meta.version.trim().is_empty(),
+        "store returned a blank object version"
+    );
     let readback = storage.get_raw(&path).await.expect("scoped read-back");
     let evidence = json!({
         "objectPath": path,

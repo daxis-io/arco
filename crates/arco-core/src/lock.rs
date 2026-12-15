@@ -34,6 +34,7 @@ use std::time::Duration;
 use bytes::Bytes;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+use uuid::Uuid;
 
 use crate::error::{Error, Result};
 use crate::publish::{FencingToken, PermitIssuer};
@@ -78,7 +79,7 @@ pub struct LockInfo {
     /// When the lock was acquired.
     pub acquired_at: DateTime<Utc>,
 
-    /// Monotonically increasing sequence number for distributed fencing.
+    /// Sequence number for distributed fencing, increasing while the record is retained.
     ///
     /// This value is incremented on each lock acquisition and provides the
     /// fencing token that allows detection of stale lock holders.
@@ -124,6 +125,28 @@ impl LockInfo {
     }
 }
 
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct LockRecord {
+    #[serde(flatten)]
+    info: LockInfo,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    acquisition_id: Option<Uuid>,
+}
+
+impl LockRecord {
+    fn is_live_acquisition(&self, sequence: u64, acquisition_id: Option<Uuid>) -> bool {
+        self.acquisition_id == acquisition_id
+            && self.info.sequence_number == sequence
+            && !self.info.is_expired()
+    }
+
+    fn expire(&mut self, operation: Option<String>) {
+        self.info.expires_at = crate::wall_clock() - chrono::Duration::seconds(1);
+        self.info.operation = operation;
+    }
+}
+
 /// A distributed lock backed by object storage.
 ///
 /// Uses CAS operations to ensure only one writer can hold the lock at a time.
@@ -132,6 +155,7 @@ pub struct DistributedLock<S: StorageBackend + ?Sized> {
     lock_path: String,
     holder_id: String,
     bounded_records: bool,
+    acquisition_identity: bool,
 }
 
 // Manual Clone implementation to avoid requiring S: Clone
@@ -143,6 +167,7 @@ impl<S: StorageBackend + ?Sized> Clone for DistributedLock<S> {
             lock_path: self.lock_path.clone(),
             holder_id: self.holder_id.clone(),
             bounded_records: self.bounded_records,
+            acquisition_identity: self.acquisition_identity,
         }
     }
 }
@@ -158,6 +183,27 @@ impl<S: StorageBackend + ?Sized> DistributedLock<S> {
             lock_path: lock_path.into(),
             holder_id: crate::fresh_nonce().to_string(),
             bounded_records: false,
+            acquisition_identity: false,
+        }
+    }
+
+    /// Persists a fresh acquisition ID on each successful acquisition of this lock.
+    ///
+    /// All writers for a path must support the field and opt in to get identity
+    /// on every lease. Older writers can read these records but can strip the
+    /// field when rewriting them. Identity verification then fails closed.
+    #[must_use]
+    pub fn with_acquisition_identity(mut self) -> Self {
+        self.acquisition_identity = true;
+        self
+    }
+
+    fn new_record(&self, ttl: Duration, sequence: u64, operation: Option<String>) -> LockRecord {
+        let mut info = LockInfo::new(&self.holder_id, ttl, sequence);
+        info.operation = operation;
+        LockRecord {
+            info,
+            acquisition_id: self.acquisition_identity.then(Uuid::new_v4),
         }
     }
 
@@ -275,10 +321,9 @@ impl<S: StorageBackend + ?Sized> DistributedLock<S> {
     ) -> std::result::Result<LockGuard<S>, LockError> {
         // First, try to create lock with DoesNotExist precondition
         // New locks start with sequence_number = 1
-        let mut lock_info = LockInfo::new(&self.holder_id, ttl, 1);
-        lock_info.operation.clone_from(&operation);
+        let record = self.new_record(ttl, 1, operation.clone());
 
-        let lock_bytes = Bytes::from(serde_json::to_vec(&lock_info).map_err(|e| {
+        let lock_bytes = Bytes::from(serde_json::to_vec(&record).map_err(|e| {
             LockError::Storage(Error::Internal {
                 message: format!("serialize lock: {e}"),
             })
@@ -302,6 +347,7 @@ impl<S: StorageBackend + ?Sized> DistributedLock<S> {
                     holder_id: self.holder_id.clone(),
                     version,
                     fencing_token: FencingToken::new(1),
+                    acquisition_id: record.acquisition_id,
                     released: false,
                     bounded_records: self.bounded_records,
                 });
@@ -315,7 +361,8 @@ impl<S: StorageBackend + ?Sized> DistributedLock<S> {
     }
 
     /// Acquires a released lock only if its fencing sequence still matches the observed cut.
-    /// A missing, held or changed lock returns `None` without advancing its sequence.
+    /// A missing, held, changed, or exhausted lock returns `None`.
+    /// The sequence alone can recur after loss of the lock record.
     ///
     /// # Errors
     /// Returns an error if the lock record cannot be read or written.
@@ -361,9 +408,11 @@ impl<S: StorageBackend + ?Sized> DistributedLock<S> {
         if let Some(observer) = observer.as_deref_mut() {
             observer(LockResponseMetadata::Head(&meta)).map_err(LockError::Storage)?;
         }
-        let existing = self.read_lock().await.map_err(LockError::Storage)?;
+        let existing = read_lock(self.storage.as_ref(), &self.lock_path, self.bounded_records)
+            .await
+            .map_err(LockError::Storage)?;
 
-        match existing {
+        match existing.map(|record| record.info) {
             Some(info)
                 if info.is_expired()
                     && expected_sequence
@@ -371,16 +420,18 @@ impl<S: StorageBackend + ?Sized> DistributedLock<S> {
             {
                 // Expired lock - try to take it over using version from HEAD above.
                 // Increment the sequence number for distributed fencing.
-                let new_sequence = info.sequence_number.saturating_add(1);
-                let mut new_lock_info = LockInfo::new(&self.holder_id, ttl, new_sequence);
-                new_lock_info.operation = operation;
+                let new_sequence = info.sequence_number.checked_add(1).ok_or_else(|| {
+                    LockError::Storage(Error::PreconditionFailed {
+                        message: "lock fencing sequence exhausted".into(),
+                    })
+                })?;
+                let record = self.new_record(ttl, new_sequence, operation);
 
-                let new_lock_bytes =
-                    Bytes::from(serde_json::to_vec(&new_lock_info).map_err(|e| {
-                        LockError::Storage(Error::Internal {
-                            message: format!("serialize lock: {e}"),
-                        })
-                    })?);
+                let new_lock_bytes = Bytes::from(serde_json::to_vec(&record).map_err(|e| {
+                    LockError::Storage(Error::Internal {
+                        message: format!("serialize lock: {e}"),
+                    })
+                })?);
 
                 check_lock_record_size(self.bounded_records, new_lock_bytes.len())
                     .map_err(LockError::Storage)?;
@@ -405,6 +456,7 @@ impl<S: StorageBackend + ?Sized> DistributedLock<S> {
                         holder_id: self.holder_id.clone(),
                         version,
                         fencing_token: FencingToken::new(new_sequence),
+                        acquisition_id: record.acquisition_id,
                         released: false,
                         bounded_records: self.bounded_records,
                     }),
@@ -414,29 +466,11 @@ impl<S: StorageBackend + ?Sized> DistributedLock<S> {
                     }
                 }
             }
-            Some(info) => {
-                // Lock is held and not expired
-                Err(LockError::AlreadyHeld(info.holder_id))
-            }
+            Some(info) => Err(LockError::AlreadyHeld(info.holder_id)),
             None => {
                 // Lock disappeared after HEAD - retry from start
                 Err(LockError::AlreadyHeld("race".into()))
             }
-        }
-    }
-
-    /// Reads the current lock info, if any.
-    async fn read_lock(&self) -> Result<Option<LockInfo>> {
-        match read_lock_bytes(self.storage.as_ref(), &self.lock_path, self.bounded_records).await {
-            Ok(data) => {
-                let info: LockInfo =
-                    serde_json::from_slice(&data).map_err(|e| Error::Internal {
-                        message: format!("parse lock: {e}"),
-                    })?;
-                Ok(Some(info))
-            }
-            Err(Error::NotFound(_)) => Ok(None),
-            Err(e) => Err(e),
         }
     }
 
@@ -462,20 +496,16 @@ impl<S: StorageBackend + ?Sized> DistributedLock<S> {
         let Some(meta) = self.storage.head(&self.lock_path).await? else {
             return Ok(());
         };
-        let Some(info) = self.read_lock().await? else {
+        let Some(mut record) =
+            read_lock(self.storage.as_ref(), &self.lock_path, self.bounded_records).await?
+        else {
             return Ok(());
         };
 
-        let broken_info = LockInfo {
-            holder_id: info.holder_id,
-            expires_at: crate::wall_clock() - chrono::Duration::seconds(1),
-            acquired_at: info.acquired_at,
-            sequence_number: info.sequence_number,
-            operation: Some(FORCE_BREAK_OPERATION.to_string()),
-        };
+        record.expire(Some(FORCE_BREAK_OPERATION.to_string()));
         let broken_bytes =
             Bytes::from(
-                serde_json::to_vec(&broken_info).map_err(|error| Error::Internal {
+                serde_json::to_vec(&record).map_err(|error| Error::Internal {
                     message: format!("serialize broken lock: {error}"),
                 })?,
             );
@@ -504,7 +534,7 @@ impl<S: StorageBackend + ?Sized> DistributedLock<S> {
     /// Returns an error if the lock state could not be read.
     pub async fn is_locked(&self) -> Result<bool> {
         Ok(self
-            .read_lock()
+            .read_lock_info()
             .await?
             .is_some_and(|info| !info.is_expired()))
     }
@@ -512,12 +542,37 @@ impl<S: StorageBackend + ?Sized> DistributedLock<S> {
     /// Reads the current lock info without acquiring the lock.
     ///
     /// Intended for validation by infrastructure components (e.g., sync compactor).
+    /// For identity-based fencing, use [`Self::is_current_acquisition`].
     ///
     /// # Errors
     ///
     /// Returns an error if the lock state could not be read.
     pub async fn read_lock_info(&self) -> Result<Option<LockInfo>> {
-        self.read_lock().await
+        Ok(
+            read_lock(self.storage.as_ref(), &self.lock_path, self.bounded_records)
+                .await?
+                .map(|record| record.info),
+        )
+    }
+
+    /// Checks that the observed record is live and matches the expected acquisition.
+    ///
+    /// Pass the sequence and ID captured from the original acquisition. A missing
+    /// or legacy record returns `false`. The lease can change after this read.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the lock state could not be read or decoded.
+    pub async fn is_current_acquisition(
+        &self,
+        sequence: u64,
+        acquisition_id: Uuid,
+    ) -> Result<bool> {
+        Ok(
+            read_lock(self.storage.as_ref(), &self.lock_path, self.bounded_records)
+                .await?
+                .is_some_and(|record| record.is_live_acquisition(sequence, Some(acquisition_id))),
+        )
     }
 }
 
@@ -544,6 +599,7 @@ pub struct LockGuard<S: StorageBackend + ?Sized> {
     version: String,
     /// Fencing token from lock acquisition (for distributed fencing).
     fencing_token: FencingToken,
+    acquisition_id: Option<Uuid>,
     released: bool,
     bounded_records: bool,
 }
@@ -555,7 +611,7 @@ impl<S: StorageBackend + ?Sized> LockGuard<S> {
         &self.holder_id
     }
 
-    /// Returns the version at which the lock was acquired.
+    /// Returns the current storage version, updated after each successful renewal.
     #[must_use]
     pub fn version(&self) -> &str {
         &self.version
@@ -563,12 +619,16 @@ impl<S: StorageBackend + ?Sized> LockGuard<S> {
 
     /// Returns the fencing token for this lock acquisition.
     ///
-    /// The fencing token is a monotonically increasing value that can be used
-    /// to detect stale lock holders. A higher fencing token always takes
-    /// precedence over a lower one.
+    /// The sequence increases across acquisitions while the lock record is retained.
     #[must_use]
     pub fn fencing_token(&self) -> FencingToken {
         self.fencing_token
+    }
+
+    /// Returns the persisted ID of this acquisition, if identity was enabled.
+    #[must_use]
+    pub fn acquisition_id(&self) -> Option<Uuid> {
+        self.acquisition_id
     }
 
     /// Returns a permit issuer for this lock.
@@ -619,26 +679,17 @@ impl<S: StorageBackend + ?Sized> LockGuard<S> {
             return Ok(());
         }
 
-        // Read current lock to verify ownership
-        if let Some(info) = self.read_lock().await?
-            && info.holder_id == self.holder_id
+        if let Some(mut record) =
+            read_lock(self.storage.as_ref(), &self.lock_path, self.bounded_records).await?
+            && record.info.holder_id == self.holder_id
+            && (self.acquisition_id.is_none()
+                || record.is_live_acquisition(self.fencing_token.sequence(), self.acquisition_id))
         {
-            // Create an expired lock record (releases the lock)
-            // Preserve sequence_number so next acquisition can increment it
-            let expired_info = LockInfo {
-                holder_id: self.holder_id.clone(),
-                expires_at: crate::wall_clock() - chrono::Duration::seconds(1),
-                acquired_at: info.acquired_at,
-                sequence_number: info.sequence_number,
-                operation: None,
-            };
-
+            record.expire(None);
             let expired_bytes =
-                Bytes::from(
-                    serde_json::to_vec(&expired_info).map_err(|e| Error::Internal {
-                        message: format!("serialize expired lock: {e}"),
-                    })?,
-                );
+                Bytes::from(serde_json::to_vec(&record).map_err(|e| Error::Internal {
+                    message: format!("serialize expired lock: {e}"),
+                })?);
 
             check_lock_record_size(self.bounded_records, expired_bytes.len())?;
             // CAS write with our version - if another holder took over,
@@ -665,21 +716,6 @@ impl<S: StorageBackend + ?Sized> LockGuard<S> {
 
         self.released = true;
         Ok(())
-    }
-
-    /// Reads the current lock info.
-    async fn read_lock(&self) -> Result<Option<LockInfo>> {
-        match read_lock_bytes(self.storage.as_ref(), &self.lock_path, self.bounded_records).await {
-            Ok(data) => {
-                let info: LockInfo =
-                    serde_json::from_slice(&data).map_err(|e| Error::Internal {
-                        message: format!("parse lock: {e}"),
-                    })?;
-                Ok(Some(info))
-            }
-            Err(Error::NotFound(_)) => Ok(None),
-            Err(e) => Err(e),
-        }
     }
 
     /// Renews a bounded-record lock, charging returned HEAD and PUT metadata before further I/O.
@@ -728,28 +764,24 @@ impl<S: StorageBackend + ?Sized> LockGuard<S> {
         if let Some(observer) = observer.as_deref_mut() {
             observer(LockResponseMetadata::Head(&meta))?;
         }
-        let info = self
-            .read_lock()
+        let mut record = read_lock(self.storage.as_ref(), &self.lock_path, self.bounded_records)
             .await?
             .ok_or_else(|| Error::NotFound(self.lock_path.clone()))?;
 
         if meta.version != self.version
-            || info.holder_id != self.holder_id
-            || info.sequence_number != self.fencing_token.sequence()
-            || info.is_expired()
+            || record.info.holder_id != self.holder_id
+            || !record.is_live_acquisition(self.fencing_token.sequence(), self.acquisition_id)
         {
             return Err(Error::PreconditionFailed {
                 message: "lock lease is expired or held by a different owner".into(),
             });
         }
 
-        let mut renewed = info;
-        renewed.expires_at = crate::wall_clock()
+        record.info.expires_at = crate::wall_clock()
             + chrono::Duration::from_std(additional_ttl).unwrap_or(chrono::Duration::seconds(30));
-        let lock_bytes =
-            Bytes::from(serde_json::to_vec(&renewed).map_err(|e| Error::Internal {
-                message: format!("serialize lock: {e}"),
-            })?);
+        let lock_bytes = Bytes::from(serde_json::to_vec(&record).map_err(|e| Error::Internal {
+            message: format!("serialize lock: {e}"),
+        })?);
 
         check_lock_record_size(self.bounded_records, lock_bytes.len())?;
         let result = self
@@ -793,6 +825,8 @@ impl<S: StorageBackend + ?Sized> Drop for LockGuard<S> {
             let path = self.lock_path.clone();
             let holder = self.holder_id.clone();
             let version = self.version.clone();
+            let sequence = self.fencing_token.sequence();
+            let acquisition_id = self.acquisition_id;
 
             handle.spawn(async move {
                 // Write expired record via CAS - same approach as do_release().
@@ -800,17 +834,13 @@ impl<S: StorageBackend + ?Sized> Drop for LockGuard<S> {
                 if let Ok(Some(meta)) = storage.head(&path).await
                     && meta.version == version
                     && let Ok(data) = storage.get(&path).await
-                    && let Ok(info) = serde_json::from_slice::<LockInfo>(&data)
-                    && info.holder_id == holder
+                    && let Ok(mut record) = serde_json::from_slice::<LockRecord>(&data)
+                    && record.info.holder_id == holder
+                    && (acquisition_id.is_none()
+                        || record.is_live_acquisition(sequence, acquisition_id))
                 {
-                    let expired = LockInfo {
-                        holder_id: holder,
-                        expires_at: crate::wall_clock() - chrono::Duration::seconds(1),
-                        acquired_at: info.acquired_at,
-                        sequence_number: info.sequence_number,
-                        operation: None,
-                    };
-                    if let Ok(bytes) = serde_json::to_vec(&expired) {
+                    record.expire(None);
+                    if let Ok(bytes) = serde_json::to_vec(&record) {
                         let _ = storage
                             .put(
                                 &path,
@@ -834,19 +864,28 @@ fn check_lock_record_size(bounded: bool, size: usize) -> Result<()> {
     Ok(())
 }
 
-async fn read_lock_bytes<S: StorageBackend + ?Sized>(
+async fn read_lock<S: StorageBackend + ?Sized>(
     storage: &S,
     path: &str,
     bounded: bool,
-) -> Result<Bytes> {
+) -> Result<Option<LockRecord>> {
     let bytes = if bounded {
         let probe_end = BOUNDED_LOCK_RECORD_BYTES as u64 + 1;
-        storage.get_range(path, 0..probe_end).await?
+        storage.get_range(path, 0..probe_end).await
     } else {
-        storage.get(path).await?
+        storage.get(path).await
+    };
+    let bytes = match bytes {
+        Ok(bytes) => bytes,
+        Err(Error::NotFound(_)) => return Ok(None),
+        Err(error) => return Err(error),
     };
     check_lock_record_size(bounded, bytes.len())?;
-    Ok(bytes)
+    serde_json::from_slice(&bytes)
+        .map(Some)
+        .map_err(|error| Error::Internal {
+            message: format!("parse lock: {error}"),
+        })
 }
 
 /// Internal lock acquisition errors.
@@ -1277,6 +1316,198 @@ mod tests {
 
         // Lock should be gone
         assert!(!lock.is_locked().await.expect("check"));
+    }
+
+    #[tokio::test]
+    async fn acquisition_identity_survives_renewal_and_changes_on_same_holder_reacquire() {
+        let backend = Arc::new(MemoryBackend::new());
+        let lock = DistributedLock::new(backend.clone(), "test.lock").with_acquisition_identity();
+        let ttl = Duration::from_secs(30);
+        let mut guard = lock.acquire(ttl, 1).await.expect("acquire");
+        let id = guard.acquisition_id().expect("acquisition ID");
+        let version = guard.version().to_string();
+        let sequence = guard.fencing_token().sequence();
+        assert_ne!(id.to_string(), guard.holder_id());
+        assert_ne!(id.to_string(), version);
+
+        guard.extend(ttl).await.expect("renew");
+        assert_ne!(guard.version(), version);
+        assert_eq!(guard.acquisition_id(), Some(id));
+        assert_eq!(guard.fencing_token().sequence(), sequence);
+        assert!(
+            lock.is_current_acquisition(sequence, id)
+                .await
+                .expect("verify renewed lease")
+        );
+        assert!(
+            !lock
+                .is_current_acquisition(sequence + 1, id)
+                .await
+                .expect("reject wrong sequence")
+        );
+
+        guard.release().await.expect("release");
+        let bytes = backend.get("test.lock").await.expect("released record");
+        let record: LockRecord = serde_json::from_slice(&bytes).expect("read released record");
+        assert_eq!(record.acquisition_id, Some(id));
+        assert_eq!(record.info.sequence_number, sequence);
+        assert!(
+            !lock
+                .is_current_acquisition(sequence, id)
+                .await
+                .expect("reject expired lease")
+        );
+
+        let guard = lock.clone().acquire(ttl, 1).await.expect("reacquire");
+        assert_eq!(guard.holder_id(), lock.holder_id());
+        assert_eq!(guard.fencing_token().sequence(), sequence + 1);
+        assert_ne!(guard.acquisition_id().expect("new ID"), id);
+        guard.release().await.expect("release new lease");
+    }
+
+    #[tokio::test]
+    async fn acquisition_verification_rejects_recreated_lock_with_same_holder_and_sequence() {
+        let backend = Arc::new(MemoryBackend::new());
+        let lock = DistributedLock::new(backend.clone(), "test.lock").with_acquisition_identity();
+        let ttl = Duration::from_secs(30);
+        let mut stale = lock.acquire(ttl, 1).await.expect("acquire original");
+        let stale_id = stale.acquisition_id().expect("original ID");
+        let sequence = stale.fencing_token().sequence();
+        assert!(
+            lock.is_current_acquisition(sequence, stale_id)
+                .await
+                .expect("verify original")
+        );
+
+        backend
+            .delete("test.lock")
+            .await
+            .expect("simulate object loss");
+        assert!(
+            !lock
+                .is_current_acquisition(sequence, stale_id)
+                .await
+                .expect("missing record")
+        );
+        let replacement = lock.acquire(ttl, 1).await.expect("recreate lock");
+        let replacement_id = replacement.acquisition_id().expect("replacement ID");
+        assert_eq!(replacement.holder_id(), stale.holder_id());
+        assert_eq!(replacement.fencing_token().sequence(), sequence);
+        assert_ne!(replacement_id, stale_id);
+        assert!(
+            !lock
+                .is_current_acquisition(sequence, stale_id)
+                .await
+                .expect("reject stale ID")
+        );
+        assert!(matches!(
+            stale.extend(ttl).await,
+            Err(Error::PreconditionFailed { .. })
+        ));
+        stale.release().await.expect("stale release is a no-op");
+        assert!(
+            lock.is_current_acquisition(sequence, replacement_id)
+                .await
+                .expect("verify replacement")
+        );
+        replacement.release().await.expect("release replacement");
+    }
+
+    #[tokio::test]
+    async fn acquisition_identity_is_compatible_with_legacy_json_and_opt_in() {
+        let backend = Arc::new(MemoryBackend::new());
+        let legacy = DistributedLock::new(backend.clone(), "test.lock");
+        let modern = legacy.clone().with_acquisition_identity();
+        let ttl = Duration::from_secs(30);
+        let mut legacy_guard = legacy.acquire(ttl, 1).await.expect("legacy acquire");
+        assert_eq!(legacy_guard.acquisition_id(), None);
+        assert!(
+            !modern
+                .is_current_acquisition(1, Uuid::new_v4())
+                .await
+                .expect("reject live legacy lease")
+        );
+        legacy_guard.extend(ttl).await.expect("legacy renew");
+        let data = backend.get("test.lock").await.expect("read legacy record");
+        let info: LockInfo = serde_json::from_slice(&data).expect("legacy JSON");
+        assert_eq!(
+            data,
+            Bytes::from(serde_json::to_vec(&info).expect("serialize legacy JSON"))
+        );
+        legacy_guard.release().await.expect("release legacy lease");
+
+        // Oldest records also omit the sequence, which defaults to zero.
+        let old_json = Bytes::from_static(br#"{"holderId":"old","expiresAt":"2000-01-01T00:00:02Z","acquiredAt":"2000-01-01T00:00:01Z"}"#);
+        backend
+            .put("test.lock", old_json, WritePrecondition::None)
+            .await
+            .expect("old fixture");
+        assert_eq!(
+            legacy
+                .read_lock_info()
+                .await
+                .expect("read old JSON")
+                .expect("record")
+                .sequence_number,
+            0
+        );
+        let guard = modern.acquire(ttl, 1).await.expect("take over old record");
+        let id = guard.acquisition_id().expect("modern ID");
+        let data = backend.get("test.lock").await.expect("read modern record");
+        let info: LockInfo =
+            serde_json::from_slice(&data).expect("legacy reader accepts modern JSON");
+        assert_eq!(info.sequence_number, 1);
+        assert!(
+            legacy
+                .is_current_acquisition(1, id)
+                .await
+                .expect("verify modern record without write opt-in")
+        );
+        legacy.force_break().await.expect("break modern lease");
+        assert!(
+            !modern
+                .is_current_acquisition(1, id)
+                .await
+                .expect("reject broken lease")
+        );
+        let data = backend.get("test.lock").await.expect("read broken record");
+        let record: LockRecord = serde_json::from_slice(&data).expect("broken record");
+        assert_eq!(record.acquisition_id, Some(id));
+        assert_eq!(record.info.sequence_number, 1);
+        guard.release().await.expect("release broken lease");
+    }
+
+    #[tokio::test]
+    async fn acquisition_fails_closed_at_sequence_exhaustion() {
+        let backend = Arc::new(MemoryBackend::new());
+        let lock = DistributedLock::new(backend.clone(), "test.lock").with_acquisition_identity();
+        let ttl = Duration::from_secs(30);
+        let expired = LockInfo::new("previous", Duration::ZERO, u64::MAX - 1);
+        backend
+            .put(
+                "test.lock",
+                Bytes::from(serde_json::to_vec(&expired).expect("serialize lock")),
+                WritePrecondition::None,
+            )
+            .await
+            .expect("fixture");
+
+        let guard = lock.acquire(ttl, 1).await.expect("last available sequence");
+        assert_eq!(guard.fencing_token().sequence(), u64::MAX);
+        assert!(
+            lock.is_current_acquisition(u64::MAX, guard.acquisition_id().expect("ID"))
+                .await
+                .expect("verify last sequence")
+        );
+        guard.release().await.expect("release last sequence");
+        let before = backend.get("test.lock").await.expect("released record");
+        assert!(
+            matches!(lock.acquire(ttl, 1).await, Err(Error::PreconditionFailed { message }) if message == "lock fencing sequence exhausted")
+        );
+        assert_eq!(
+            backend.get("test.lock").await.expect("current record"),
+            before
+        );
     }
 
     #[tokio::test]

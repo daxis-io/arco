@@ -17,7 +17,12 @@ Use separate provisioner and runtime roles. The provisioner needs exact-key read
 and conditional writes in the registry and the catalog initialization permissions
 listed in the [storage-access contract](storage-access-contract.md). Runtime must
 have only read access to the registry and local identity claim. It retains normal
-catalog permissions elsewhere. Neither role needs registry listing. The serving
+catalog permissions elsewhere. The application does not list the registry.
+On S3, the provisioner nevertheless needs `s3:ListBucket` permission on the
+registry bucket: an absent `HeadObject` returns 403 without it, instead of the
+404 required to reserve a new allocation. Runtime does not need registry listing
+permission. See [S3 HeadObject permissions](https://docs.aws.amazon.com/AmazonS3/latest/API/API_HeadObject.html).
+The serving
 backend also refuses runtime writes to the identity and completion markers.
 
 Close serving, compaction, maintenance, and restore writers while provisioning or

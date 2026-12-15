@@ -42,6 +42,7 @@ async fn pointer_takeover_fences_delayed_worker_pull_put() {
     let (selected, _) = first.compactor.load_state().await.unwrap();
     let authority = selected.worker_pull.unwrap();
     assert_eq!(authority.receipts["first"].generation, grant.generation);
+    backend.take_lock_acquisitions();
 
     backend.arm(Fault::ArmPausePublication);
     let abandoned = plan("abandoned", 1);
@@ -50,6 +51,13 @@ async fn pointer_takeover_fences_delayed_worker_pull_put() {
         // This is A's actual final PUT, with the bytes and CAS token it already chose.
         let (path, candidate, condition) = backend.delayed_put.lock().unwrap().take().unwrap();
         let (before, before_version) = current(&first.storage).await;
+        let before_digest = Sha256::digest(
+            first
+                .storage
+                .get_raw(orchestration_manifest_pointer_path())
+                .await
+                .unwrap(),
+        );
         assert!(path.ends_with(orchestration_manifest_pointer_path()));
         assert_eq!(
             path,
@@ -78,6 +86,16 @@ async fn pointer_takeover_fences_delayed_worker_pull_put() {
         assert_eq!(after.logical_bytes, before.logical_bytes);
         assert_ne!(after.claim(), before.claim());
         assert_ne!(after_version, before_version);
+        assert_ne!(
+            Sha256::digest(
+                second
+                    .storage
+                    .get_raw(orchestration_manifest_pointer_path())
+                    .await
+                    .unwrap()
+            ),
+            before_digest,
+        );
         assert_eq!(after.selected().unwrap().manifest_id, selected.manifest_id);
         assert_eq!(after.selected().unwrap().epoch, selected.epoch);
         let visible = second.compactor.load_current_manifest_only().await.unwrap();
@@ -96,6 +114,7 @@ async fn pointer_takeover_fences_delayed_worker_pull_put() {
         (before_version, after_version)
     });
     assert!(late.is_err());
+    assert_eq!(backend.take_lock_acquisitions(), 2);
     assert!(matches!(
         backend.pointer_writes.lock().unwrap().last().unwrap(),
         (WritePrecondition::MatchesVersion(expected), WriteResult::PreconditionFailed { current_version })
@@ -235,9 +254,10 @@ async fn pointer_takeover_pending_resume_renewal_and_recreated_sequence() {
 
 #[tokio::test]
 async fn pointer_takeover_hashes_exact_historical_parent_bytes() {
-    let (_, first, second) = fixture();
+    let (backend, first, second) = fixture();
     let legacy = WorkerPull::new(first.storage.clone(), config()).unwrap();
-    legacy.accept_plan(&plan("raw", 1)).await.unwrap();
+    let raw_plan = plan("raw", 1);
+    legacy.accept_plan(&raw_plan).await.unwrap();
     let path = orchestration_manifest_pointer_path();
     let raw = first.storage.get_raw(path).await.unwrap();
     let historical = Bytes::from([b" \r\n".as_slice(), &raw, b"\t"].concat());
@@ -247,7 +267,16 @@ async fn pointer_takeover_hashes_exact_historical_parent_bytes() {
         .await
         .unwrap();
 
-    first.accept_plan(&plan("raw", 1)).await.unwrap();
+    // A recreated lease starts at the already published epoch and cannot claim it.
+    backend
+        .delete(orchestration_compaction_lock_path())
+        .await
+        .unwrap();
+    let error = first.advance().await.unwrap_err();
+    assert!(error.to_string().contains("lease did not advance"));
+    assert_eq!(first.storage.get_raw(path).await.unwrap(), historical);
+
+    first.accept_plan(&raw_plan).await.unwrap();
     let (claimed, _) = current(&first.storage).await;
     assert_eq!(claimed.logical_bytes, historical);
     assert!(legacy.advance().await.is_err());

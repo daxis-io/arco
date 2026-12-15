@@ -1778,7 +1778,7 @@ impl MicroCompactor {
         Ok((selected && manifest.uses_worker_pull()).then_some(manifest))
     }
 
-    pub(crate) async fn read_worker_pull_manifest(
+    pub(in crate::orchestration) async fn read_worker_pull_manifest(
         &self,
         published: &CompactionResult,
         claim: Option<&ClaimedPointer<'_>>,

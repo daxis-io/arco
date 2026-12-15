@@ -5,7 +5,7 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use arco_core::ScopedStorage;
-use arco_core::storage::{WritePrecondition, WriteResult};
+use arco_core::storage::{StorageBackend, WritePrecondition, WriteResult};
 use arco_iceberg::commit::{CommitError, CommitService};
 use arco_iceberg::error::IcebergError;
 use arco_iceberg::idempotency::canonical_request_hash;

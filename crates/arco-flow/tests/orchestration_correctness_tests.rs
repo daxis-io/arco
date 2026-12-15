@@ -512,6 +512,7 @@ struct CountingBackend {
     manifest_reads: AtomicUsize,
     pointer_requests: Mutex<Vec<&'static str>>,
     bound_reads: bool,
+    fail_pointer_reads: AtomicBool,
     rewrite_pointer_after_get: AtomicBool,
 }
 
@@ -523,6 +524,7 @@ impl CountingBackend {
             manifest_reads: AtomicUsize::new(0),
             pointer_requests: Mutex::new(Vec::new()),
             bound_reads: false,
+            fail_pointer_reads: AtomicBool::new(false),
             rewrite_pointer_after_get: AtomicBool::new(false),
         }
     }
@@ -539,6 +541,17 @@ impl CountingBackend {
         if path.ends_with(arco_flow::orchestration_manifest_pointer_path()) {
             self.pointer_requests.lock().unwrap().push(method);
         }
+    }
+
+    fn check_pointer_read(&self, path: &str) -> arco_core::Result<()> {
+        if path.ends_with(arco_flow::orchestration_manifest_pointer_path())
+            && self.fail_pointer_reads.load(Ordering::SeqCst)
+        {
+            return Err(arco_core::Error::storage(
+                "injected transient pointer read failure",
+            ));
+        }
+        Ok(())
     }
 
     fn take_pointer_requests(&self) -> Vec<&'static str> {
@@ -565,12 +578,14 @@ impl StorageBackend for CountingBackend {
             });
         }
         self.record_pointer_request(path, "GET+metadata");
+        self.check_pointer_read(path)?;
         self.inner.get_bounded_with_meta(path, max_bytes).await
     }
 
     async fn get(&self, path: &str) -> arco_core::error::Result<Bytes> {
         self.record_if_ledger(path);
         self.record_pointer_request(path, "GET");
+        self.check_pointer_read(path)?;
         if path.contains("/state/orchestration/manifests/") {
             self.manifest_reads.fetch_add(1, Ordering::Relaxed);
         }

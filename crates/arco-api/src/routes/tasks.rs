@@ -179,9 +179,18 @@ struct ParquetTaskStateLookup {
 }
 
 impl ParquetTaskStateLookup {
-    async fn load(storage: ScopedStorage, run_id_scope: Option<String>) -> Result<Self, ApiError> {
+    async fn load(
+        storage: ScopedStorage,
+        run_id_scope: Option<String>,
+        legacy_effects: bool,
+    ) -> Result<Self, ApiError> {
         let compactor = MicroCompactor::new(storage.clone());
-        let (manifest, state) = compactor.load_state().await.map_err(|error| {
+        let result = if legacy_effects {
+            compactor.load_state_for_legacy_effects().await
+        } else {
+            compactor.load_state().await
+        };
+        let (manifest, state) = result.map_err(|error| {
             map_flow_state_load_error(error, |error| {
                 ApiError::internal(format!("failed to load orchestration state: {error}"))
             })
@@ -843,7 +852,7 @@ async fn build_callback_dependencies(
 > {
     let backend = state.storage_backend()?;
     let storage = ctx.scoped_storage(backend)?;
-    let lookup = ParquetTaskStateLookup::load(storage.clone(), run_id_scope).await?;
+    let lookup = ParquetTaskStateLookup::load(storage.clone(), run_id_scope, true).await?;
     let verifier = Arc::new(ScopedStoragePublicationVerifier::new(storage.clone()));
     let ledger = Arc::new(CompactingLedgerWriter::new(storage, state.config.clone()));
     let debug_allowed = state.config.debug && state.config.posture.is_dev();
@@ -1156,7 +1165,8 @@ struct TaskLogScope<'a> {
 impl TaskLogScope<'_> {
     async fn authorize(&self) -> Result<CallbackResult<TaskRow>, ApiError> {
         let lookup =
-            ParquetTaskStateLookup::load(self.storage.clone(), self.run_id_scope.clone()).await?;
+            ParquetTaskStateLookup::load(self.storage.clone(), self.run_id_scope.clone(), true)
+                .await?;
         let row = match lookup.get_task_row(self.task_id) {
             Ok(Some(row)) => row,
             Ok(None) => {
@@ -1834,7 +1844,7 @@ pub(crate) async fn inspect_publication(
     let run_id_scope = scoped_run_id_from_claims(claims.as_ref(), &task_id)
         .map_err(|error| ApiError::unauthorized(error.message))?;
     let storage = ctx.scoped_storage(state.storage_backend()?)?;
-    let lookup = ParquetTaskStateLookup::load(storage, run_id_scope).await?;
+    let lookup = ParquetTaskStateLookup::load(storage, run_id_scope, false).await?;
     let row = lookup
         .get_task_row(&task_id)
         .map_err(ApiError::bad_request)?
@@ -1972,7 +1982,7 @@ mod tests {
         MicroCompactor::provision_workspace(&storage)
             .await
             .expect("provision");
-        let lookup = ParquetTaskStateLookup::load(storage.clone(), Some("run".into()))
+        let lookup = ParquetTaskStateLookup::load(storage.clone(), Some("run".into()), true)
             .await
             .expect("callback precheck");
         storage

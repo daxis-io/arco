@@ -2146,13 +2146,17 @@ async fn backfill_record_is_visible(
     record: &BackfillIdempotencyRecord,
 ) -> Result<bool, ApiError> {
     let compactor = MicroCompactor::new(storage.clone());
-    let (_manifest, fold_state) = compactor.load_state().await.map_err(|error| {
-        crate::orchestration_compaction::map_flow_state_load_error(error, |error| {
-            ApiError::internal(format!(
-                "failed to verify backfill idempotency visibility: {error}"
-            ))
-        })
-    })?;
+    let (_manifest, fold_state) =
+        compactor
+            .load_state_for_legacy_effects()
+            .await
+            .map_err(|error| {
+                crate::orchestration_compaction::map_flow_state_load_error(error, |error| {
+                    ApiError::internal(format!(
+                        "failed to verify backfill idempotency visibility: {error}"
+                    ))
+                })
+            })?;
     Ok(fold_state
         .backfills
         .get(&record.backfill_id)
@@ -2602,10 +2606,30 @@ async fn load_orchestration_state(
     ctx: &RequestContext,
     state: &AppState,
 ) -> Result<FoldState, ApiError> {
+    load_orchestration_selection(ctx, state, false).await
+}
+
+async fn load_orchestration_state_for_legacy_effects(
+    ctx: &RequestContext,
+    state: &AppState,
+) -> Result<FoldState, ApiError> {
+    load_orchestration_selection(ctx, state, true).await
+}
+
+async fn load_orchestration_selection(
+    ctx: &RequestContext,
+    state: &AppState,
+    legacy_effects: bool,
+) -> Result<FoldState, ApiError> {
     let backend = state.storage_backend()?;
     let storage = ctx.scoped_storage(backend)?;
     let compactor = MicroCompactor::new(storage);
-    let (_, fold_state) = compactor.load_state().await.map_err(|error| {
+    let result = if legacy_effects {
+        compactor.load_state_for_legacy_effects().await
+    } else {
+        compactor.load_state().await
+    };
+    let (_, fold_state) = result.map_err(|error| {
         crate::orchestration_compaction::map_flow_state_load_error(error, |error| {
             ApiError::internal(format!("failed to load orchestration state: {error}"))
         })
@@ -4240,7 +4264,7 @@ async fn reconcile_reserved_plan(
         // Validate the reservation's immutable bytes and exact event IDs even after publication.
         recover_reserved_plan(state, ctx, storage, reservation).await?;
     }
-    match load_orchestration_state(ctx, state).await {
+    match load_orchestration_state_for_legacy_effects(ctx, state).await {
         Ok(folded) => {
             if let Some(run) = folded.runs.get(&reservation.run_id) {
                 let tasks: Vec<_> = folded
@@ -5186,7 +5210,7 @@ pub(crate) async fn manual_evaluate_sensor(
     ensure_workspace(&ctx, &workspace_id)?;
     require_legacy_flow_writes(&state.config)?;
 
-    let warning = match load_orchestration_state(&ctx, &state).await {
+    let warning = match load_orchestration_state_for_legacy_effects(&ctx, &state).await {
         Ok(fold_state) => {
             fold_state
                 .sensor_state
@@ -5930,7 +5954,7 @@ pub(crate) async fn upsert_schedule(
     require_legacy_flow_writes(&state.config)?;
     validate_schedule_upsert(&schedule_id, &request)?;
 
-    let fold_state = load_orchestration_state(&ctx, &state).await?;
+    let fold_state = load_orchestration_state_for_legacy_effects(&ctx, &state).await?;
     let existing = fold_state.schedule_definitions.get(schedule_id.as_str());
     let schedule_state = fold_state.schedule_state.get(schedule_id.as_str());
     let requested_schedule = request.clone();
@@ -6030,7 +6054,7 @@ pub(crate) async fn enable_schedule(
     ensure_workspace(&ctx, &workspace_id)?;
     require_legacy_flow_writes(&state.config)?;
 
-    let fold_state = load_orchestration_state(&ctx, &state).await?;
+    let fold_state = load_orchestration_state_for_legacy_effects(&ctx, &state).await?;
     let existing = fold_state
         .schedule_definitions
         .get(schedule_id.as_str())
@@ -6118,7 +6142,7 @@ pub(crate) async fn disable_schedule(
     ensure_workspace(&ctx, &workspace_id)?;
     require_legacy_flow_writes(&state.config)?;
 
-    let fold_state = load_orchestration_state(&ctx, &state).await?;
+    let fold_state = load_orchestration_state_for_legacy_effects(&ctx, &state).await?;
     let existing = fold_state
         .schedule_definitions
         .get(schedule_id.as_str())
@@ -6883,7 +6907,7 @@ async fn change_backfill_state(
     ensure_workspace(ctx, workspace_id)?;
     require_legacy_flow_writes(&state.config)?;
     let storage = ctx.scoped_storage(state.storage_backend()?)?;
-    let mut projection = load_orchestration_state(ctx, state).await?;
+    let mut projection = load_orchestration_state_for_legacy_effects(ctx, state).await?;
     let missing = || ApiError::not_found(format!("backfill not found: {backfill_id}"));
     let row = projection.backfills.get(backfill_id).ok_or_else(missing)?;
     if target == BackfillState::Running {

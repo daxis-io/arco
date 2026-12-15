@@ -32,7 +32,7 @@ pub async fn validate_cancellable_runs(
     events: &[OrchestrationEventEnvelope],
 ) -> Result<(), ApiError> {
     let (_, state) = MicroCompactor::new(storage)
-        .load_state()
+        .load_state_for_legacy_effects()
         .await
         .map_err(|error| map_flow_state_load_error(error, |error| {
             tracing::warn!(%error, "failed to load orchestration state for transaction admission");
@@ -473,6 +473,8 @@ pub fn map_flow_state_load_error(
 ) -> ApiError {
     if let Some(message) = error.missing_manifest_pointer_message() {
         ApiError::missing_flow_pointer(message)
+    } else if error.refuses_legacy_pointer_effects() {
+        ApiError::conflict(error.to_string())
     } else {
         fallback(error)
     }

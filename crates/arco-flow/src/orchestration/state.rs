@@ -610,7 +610,9 @@ impl OrchestrationStateService {
             .map_err(crate::error::Error::from)?;
 
         let outcome = async {
-            let (_, state) = self.load_state().await?;
+            let (_, state) = MicroCompactor::new(self.storage.clone())
+                .load_state_for_legacy_effects()
+                .await?;
             let run = state
                 .runs
                 .get(&run_id)

@@ -502,7 +502,20 @@ impl MicroCompactor {
     ///
     /// Returns an error if the manifest or Parquet files cannot be read.
     pub async fn load_state(&self) -> Result<(OrchestrationManifest, FoldState)> {
-        let (manifest, _) = self.read_manifest_selection(false).await?;
+        let manifest = self.load_current_manifest_only().await?;
+        let state = self.load_manifest_projection(&manifest).await?;
+        Ok((manifest, state))
+    }
+
+    /// Loads a projection for a legacy operation that can stage effects.
+    ///
+    /// # Errors
+    ///
+    /// Refuses a claimed pointer or an unreadable projection.
+    pub async fn load_state_for_legacy_effects(
+        &self,
+    ) -> Result<(OrchestrationManifest, FoldState)> {
+        let manifest = self.load_current_manifest_for_legacy_effects().await?;
         let state = self.load_manifest_projection(&manifest).await?;
         Ok((manifest, state))
     }
@@ -1730,7 +1743,7 @@ impl MicroCompactor {
     pub(crate) async fn selected_worker_pull_manifest(
         &self,
     ) -> Result<Option<OrchestrationManifest>> {
-        let (manifest, selected) = self.read_manifest_selection(false).await?;
+        let (manifest, selected) = self.read_manifest_selection(true).await?;
         Ok((selected && manifest.uses_worker_pull()).then_some(manifest))
     }
 
@@ -1786,6 +1799,16 @@ impl MicroCompactor {
     /// Returns an error if the pointer or manifest cannot be read or decoded.
     pub async fn load_current_manifest_only(&self) -> Result<OrchestrationManifest> {
         let (manifest, _) = self.read_manifest_selection(false).await?;
+        Ok(manifest)
+    }
+
+    /// Loads the selected manifest before a legacy operation stages effects.
+    ///
+    /// # Errors
+    ///
+    /// Refuses a claimed pointer or an unreadable selection.
+    pub async fn load_current_manifest_for_legacy_effects(&self) -> Result<OrchestrationManifest> {
+        let (manifest, _) = self.read_manifest_selection(true).await?;
         Ok(manifest)
     }
 

@@ -241,7 +241,7 @@ pub fn router(state: SweeperServiceState) -> Router {
 async fn run_handler(
     State(state): State<SweeperServiceState>,
 ) -> Result<Json<RunSummary>, ApiError> {
-    let (mut manifest, mut fold_state) = state.compactor.load_state().await?;
+    let (mut manifest, mut fold_state) = state.compactor.load_state_for_legacy_effects().await?;
     if manifest.uses_worker_pull() {
         return Err(Error::configuration("use the worker-pull host for this workspace").into());
     }
@@ -599,7 +599,10 @@ async fn retry_pending_publications(
         &state.ledger,
         state.orch_compactor_url.as_ref().map(Redacted::expose_str),
         async |_| {
-            let selected = state.compactor.load_current_manifest_only().await?;
+            let selected = state
+                .compactor
+                .load_current_manifest_for_legacy_effects()
+                .await?;
             if selected.uses_worker_pull() {
                 return Err(Error::configuration(
                     "use the worker-pull host for this workspace",

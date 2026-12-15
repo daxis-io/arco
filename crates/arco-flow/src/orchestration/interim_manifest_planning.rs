@@ -1821,8 +1821,9 @@ impl DependencyRelease<'static> {
         storage: &ScopedStorage,
         compactor: &MicroCompactor,
         orch_compactor_url: Option<&str>,
-    ) -> Self {
-        let ready = verified_output_ready(compactor, compactor.visible_manifest().await, async {
+    ) -> Result<Self> {
+        let selected = compactor.visible_manifest_for_legacy_effects().await;
+        let ready = verified_output_ready(compactor, selected, async {
             if let Some(url) = orch_compactor_url {
                 crate::compaction_client::refresh_remote_capability(url, "refresh-verified-output")
                     .await
@@ -1830,28 +1831,31 @@ impl DependencyRelease<'static> {
                 establish_verified_output(storage, compactor, None).await
             }
         })
-        .await;
-        Self::Preflight(ready)
+        .await?;
+        Ok(Self::Preflight(ready))
     }
 
     /// Checks pointer authority before a fresh push submission can freeze a plan,
     /// using the same selected manifest to check the dependency-release barrier.
     ///
     /// # Errors
-    /// Returns an error if the initial selection is unavailable or carries a claim.
+    /// Returns an error for a missing pointer or a pointer envelope that refuses legacy effects.
     pub async fn preflight_push_submission(
         storage: &ScopedStorage,
         compactor: &MicroCompactor,
         orch_compactor_url: Option<&str>,
     ) -> Result<Self> {
-        let selected = compactor.visible_manifest_for_legacy_effects().await?;
+        let selected = match compactor.visible_manifest_for_legacy_effects().await {
+            Err(error @ Error::MissingManifestPointer { .. }) => return Err(error),
+            selected => selected,
+        };
         Ok(Self::Preflight(
             verified_output_ready(
                 compactor,
-                Ok(selected),
+                selected,
                 establish_verified_output(storage, compactor, orch_compactor_url),
             )
-            .await,
+            .await?,
         ))
     }
 }
@@ -1877,7 +1881,7 @@ async fn verified_output_ready(
     compactor: &MicroCompactor,
     selected: Result<Option<OrchestrationManifest>>,
     establish: impl Future<Output = Result<()>>,
-) -> bool {
+) -> Result<bool> {
     use super::fold_capabilities::{
         DEPENDENCY_RELEASE_VERIFIED_OUTPUT_V1 as CAPABILITY, manifest_supports,
     };
@@ -1893,16 +1897,17 @@ async fn verified_output_ready(
         establish.await?;
         Ok::<_, Error>(
             compactor
-                .visible_manifest()
+                .visible_manifest_for_legacy_effects()
                 .await?
                 .is_some_and(|manifest| manifest_supports(&manifest, CAPABILITY)),
         )
     };
     match check.await {
-        Ok(ready) => ready,
+        Ok(ready) => Ok(ready),
+        Err(error) if error.refuses_legacy_pointer_effects() => Err(error),
         Err(error) => {
             tracing::warn!(%error, capability = CAPABILITY, "fold-capability barrier unavailable; the run keeps the legacy rule");
-            false
+            Ok(false)
         }
     }
 }
@@ -1914,9 +1919,7 @@ async fn bind_dependency_release(
     plan: &mut AcceptedRunPlan,
     release: DependencyRelease<'_>,
 ) -> Result<()> {
-    if plan.binds_verified_output_release() {
-        return Ok(());
-    }
+    let already_bound = plan.binds_verified_output_release();
     let bind = match release {
         DependencyRelease::Atomic => true,
         DependencyRelease::Preflight(ready) => ready,
@@ -1924,15 +1927,22 @@ async fn bind_dependency_release(
             compactor,
             orch_compactor_url,
         } => {
+            let selected = compactor.visible_manifest_for_legacy_effects().await;
+            if already_bound {
+                return match selected {
+                    Err(error) if error.refuses_legacy_pointer_effects() => Err(error),
+                    _ => Ok(()),
+                };
+            }
             verified_output_ready(
                 compactor,
-                compactor.visible_manifest().await,
+                selected,
                 establish_verified_output(storage, compactor, orch_compactor_url),
             )
-            .await
+            .await?
         }
     };
-    if bind {
+    if bind && !already_bound {
         plan.bind_verified_output_release()?;
     }
     Ok(())

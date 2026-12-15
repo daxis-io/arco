@@ -9,7 +9,7 @@ use bytes::Bytes;
 use serde::Deserialize;
 
 use super::manifest::OrchestrationManifestPointer;
-use crate::error::{Error, Result};
+use crate::error::{CLAIMED_MANIFEST_POINTER, Error, INVALID_POINTER_ENVELOPE_PREFIX, Result};
 use crate::paths::orchestration_manifest_pointer_path;
 
 pub(super) const PENDING: &[u8] = br#"{"bootstrap":"pending-v1"}"#;
@@ -62,7 +62,7 @@ impl DecodedPointer {
     pub(super) fn require_unclaimed(&self) -> Result<()> {
         if self.claim().is_some() {
             return Err(CoreError::PreconditionFailed {
-                message: "legacy Flow operation cannot use a claimed orchestration pointer".into(),
+                message: CLAIMED_MANIFEST_POINTER.into(),
             }
             .into());
         }
@@ -94,41 +94,46 @@ fn has_envelope_fields(value: &serde_json::Value) -> bool {
         .any(|key| value.get(key).is_some())
 }
 
-fn decode_logical(bytes: &[u8]) -> Result<LogicalPointer> {
+fn invalid_envelope(error: impl std::fmt::Display) -> Error {
+    Error::serialization(format!("{INVALID_POINTER_ENVELOPE_PREFIX}{error}"))
+}
+
+fn decode_logical(bytes: &[u8]) -> serde_json::Result<LogicalPointer> {
     if bytes == PENDING {
         return Ok(LogicalPointer::Pending);
     }
-    serde_json::from_slice(bytes)
-        .map(LogicalPointer::Selected)
-        .map_err(invalid)
+    serde_json::from_slice(bytes).map(LogicalPointer::Selected)
 }
 
 pub(super) fn decode(bytes: Bytes) -> Result<DecodedPointer> {
     let value = serde_json::from_slice(&bytes).map_err(invalid)?;
-    let (logical_bytes, claim) = if has_envelope_fields(&value) {
-        let envelope: PointerEnvelope = serde_json::from_slice(&bytes).map_err(invalid)?;
-        if envelope.envelope_version != 1 || envelope.claim.acquisition_id.trim().is_empty() {
-            return Err(invalid(
-                "unsupported envelope version or missing acquisition identity",
-            ));
-        }
-        let inner = Bytes::from(
-            STANDARD
-                .decode(envelope.logical_pointer_base64)
-                .map_err(invalid)?,
-        );
-        if has_envelope_fields(&serde_json::from_slice(&inner).map_err(invalid)?) {
-            return Err(invalid("nested pointer envelope"));
-        }
-        (inner, Some(envelope.claim))
-    } else {
-        (bytes, None)
-    };
-    let logical = decode_logical(&logical_bytes)?;
+    if !has_envelope_fields(&value) {
+        let logical = decode_logical(&bytes).map_err(invalid)?;
+        return Ok(DecodedPointer {
+            logical_bytes: bytes,
+            logical,
+            claim: None,
+        });
+    }
+    let envelope: PointerEnvelope = serde_json::from_slice(&bytes).map_err(invalid_envelope)?;
+    if envelope.envelope_version != 1 || envelope.claim.acquisition_id.trim().is_empty() {
+        return Err(invalid_envelope(
+            "unsupported envelope version or missing acquisition identity",
+        ));
+    }
+    let inner = Bytes::from(
+        STANDARD
+            .decode(envelope.logical_pointer_base64)
+            .map_err(invalid_envelope)?,
+    );
+    if has_envelope_fields(&serde_json::from_slice(&inner).map_err(invalid_envelope)?) {
+        return Err(invalid_envelope("nested pointer envelope"));
+    }
+    let logical = decode_logical(&inner).map_err(invalid_envelope)?;
     Ok(DecodedPointer {
-        logical_bytes,
+        logical_bytes: inner,
         logical,
-        claim,
+        claim: Some(envelope.claim),
     })
 }
 
@@ -154,9 +159,7 @@ pub(super) async fn read_if_present(
     // normalizing their bytes or downgrading claimed reads.
     match storage.get_bounded_with_meta(path, usize::MAX).await {
         Ok((bytes, meta)) => {
-            if meta.version.is_empty() || meta.size != bytes.len() as u64 {
-                return Err(invalid("inconsistent metadata for pointer body"));
-            }
+            let body_size = bytes.len() as u64;
             let decoded = decode(bytes)?;
             if matches!(
                 mode,
@@ -167,6 +170,9 @@ pub(super) async fn read_if_present(
                     }
             ) {
                 decoded.require_unclaimed()?;
+            }
+            if meta.version.is_empty() || meta.size != body_size {
+                return Err(invalid("inconsistent metadata for pointer body"));
             }
             return Ok(Some(PointerObservation {
                 decoded,

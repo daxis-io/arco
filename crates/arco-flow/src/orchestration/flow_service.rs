@@ -302,7 +302,7 @@ pub async fn load_backfill_cut(
     orch_compactor_url: Option<&str>,
 ) -> Result<(OrchestrationManifest, FoldState, LedgerFreshness)> {
     let storage = ledger.storage();
-    let (mut manifest, mut state) = compactor.load_state().await?;
+    let (mut manifest, mut state) = compactor.load_state_for_legacy_effects().await?;
     let mut witness = ledger_freshness_witness(&storage, &manifest).await;
     if !repairable_unpublished_backfill_cut(&manifest, &state, &witness) {
         return Ok((manifest, state, freshness_from_witness(witness)));
@@ -311,7 +311,7 @@ pub async fn load_backfill_cut(
 
     // Another writer may have closed the epoch after the first witness. Reload
     // before taking the bucket-wide lease so a repair does not add needless churn.
-    (manifest, state) = compactor.load_state().await?;
+    (manifest, state) = compactor.load_state_for_legacy_effects().await?;
     witness = ledger_freshness_witness(&storage, &manifest).await;
     if manifest.epoch != observed_epoch
         || !repairable_unpublished_backfill_cut(&manifest, &state, &witness)
@@ -323,7 +323,7 @@ pub async fn load_backfill_cut(
         .acquire(DEFAULT_LOCK_TTL, 10)
         .await?;
     append_with_guard(ledger, orch_compactor_url, Vec::new(), guard, compactor).await?;
-    (manifest, state) = compactor.load_state().await?;
+    (manifest, state) = compactor.load_state_for_legacy_effects().await?;
     witness = ledger_freshness_witness(&storage, &manifest).await;
     if witness.is_ok() {
         metrics::counter!(crate::metrics::names::BACKFILL_CAS_TOTAL, "outcome" => "stale_repaired")

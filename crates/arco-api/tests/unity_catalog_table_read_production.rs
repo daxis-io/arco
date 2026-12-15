@@ -952,14 +952,10 @@ async fn exercise_worker_snapshot_retention(
         assert!(matches!(
             fixture
                 .storage
-                .put_raw(
-                    pointer_path,
-                    pointer,
-                    arco_core::WritePrecondition::DoesNotExist
-                )
+                .put_raw(pointer_path, pointer, WritePrecondition::DoesNotExist)
                 .await
                 .unwrap(),
-            arco_core::WriteResult::Success { .. },
+            WriteResult::Success { .. },
         ));
     }
     let (left, right) = tokio::join!(

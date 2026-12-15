@@ -509,6 +509,7 @@ async fn test_controller_never_reads_ledger() -> Result<()> {
 struct CountingBackend {
     inner: MemoryBackend,
     ledger_reads: AtomicUsize,
+    rewrite_pointer_after_get: AtomicBool,
 }
 
 impl CountingBackend {
@@ -516,6 +517,7 @@ impl CountingBackend {
         Self {
             inner: MemoryBackend::new(),
             ledger_reads: AtomicUsize::new(0),
+            rewrite_pointer_after_get: AtomicBool::new(false),
         }
     }
 
@@ -538,7 +540,15 @@ impl CountingBackend {
 impl StorageBackend for CountingBackend {
     async fn get(&self, path: &str) -> arco_core::error::Result<Bytes> {
         self.record_if_ledger(path);
-        self.inner.get(path).await
+        let bytes = self.inner.get(path).await?;
+        if path.ends_with(arco_flow::orchestration_manifest_pointer_path())
+            && self.rewrite_pointer_after_get.swap(false, Ordering::SeqCst)
+        {
+            self.inner
+                .put(path, bytes.clone(), WritePrecondition::None)
+                .await?;
+        }
+        Ok(bytes)
     }
 
     async fn get_range(&self, path: &str, range: Range<u64>) -> arco_core::error::Result<Bytes> {
@@ -788,3 +798,6 @@ fn test_fold_run_requested_is_idempotent_on_same_fingerprint() {
         "same fingerprint should not create conflict"
     );
 }
+
+#[path = "orchestration_correctness_tests/pointer_envelopes.rs"]
+mod pointer_envelopes;

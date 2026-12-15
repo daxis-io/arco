@@ -1,6 +1,7 @@
 //! Provisioning reserves the scope once. Ordinary publishers can replace the
 //! pending pointer by version match, but can never recreate a missing pointer.
 use super::MicroCompactor;
+use super::pointer::{self, PENDING, ReadPointer};
 use crate::error::{Error, MissingPointerReason, Result};
 use crate::orchestration::compactor::parse_manifest_id;
 use crate::paths::orchestration_manifest_pointer_path;
@@ -9,22 +10,15 @@ use arco_core::{WritePrecondition, WriteResult};
 use bytes::Bytes;
 
 const RESERVATION: &str = "state/orchestration/bootstrap-reservation.v1";
-pub(super) const PENDING: &[u8] = br#"{"bootstrap":"pending-v1"}"#;
 const MANIFESTS: &str = "state/orchestration/manifests/";
 
 impl MicroCompactor {
     /// Checks that the workspace has a selected or pending pointer before staging effects.
     ///
     /// # Errors
-    /// Returns the scoped pointer-loss refusal or a storage error.
+    /// Returns an error if the pointer is absent, unreadable, or claimed.
     pub async fn require_workspace_pointer(storage: &ScopedStorage) -> Result<()> {
-        if storage
-            .head_raw(orchestration_manifest_pointer_path())
-            .await?
-            .is_none()
-        {
-            return Err(missing_pointer(storage).await);
-        }
+        pointer::read(storage, ReadPointer::LegacyEffects).await?;
         Ok(())
     }
 
@@ -108,21 +102,6 @@ pub(super) async fn reserve(storage: &ScopedStorage) -> Result<bool> {
             .await?,
         WriteResult::Success { .. }
     ))
-}
-
-pub(in crate::orchestration) async fn read_pointer(storage: &ScopedStorage) -> Result<Bytes> {
-    match read_pointer_if_present(storage).await? {
-        Some(bytes) => Ok(bytes),
-        None => Err(missing_pointer(storage).await),
-    }
-}
-
-pub(super) async fn read_pointer_if_present(storage: &ScopedStorage) -> Result<Option<Bytes>> {
-    match storage.get_raw(orchestration_manifest_pointer_path()).await {
-        Ok(bytes) => Ok(Some(bytes)),
-        Err(arco_core::Error::NotFound(_) | arco_core::Error::ResourceNotFound { .. }) => Ok(None),
-        Err(error) => Err(error.into()),
-    }
 }
 
 pub(super) async fn missing_pointer(storage: &ScopedStorage) -> Error {

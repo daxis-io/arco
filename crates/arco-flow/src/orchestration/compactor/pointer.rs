@@ -1,0 +1,210 @@
+//! Flow pointer decoding. Hashes and retained cuts identify the logical bytes.
+//! A storage version identifies the physical object, including any claim.
+
+use std::num::NonZeroU64;
+
+use arco_core::{Error as CoreError, ScopedStorage};
+use base64::{Engine as _, engine::general_purpose::STANDARD};
+use bytes::Bytes;
+use serde::Deserialize;
+
+use super::manifest::OrchestrationManifestPointer;
+use crate::error::{Error, Result};
+use crate::paths::orchestration_manifest_pointer_path;
+
+pub(super) const PENDING: &[u8] = br#"{"bootstrap":"pending-v1"}"#;
+
+#[derive(Debug)]
+pub(in crate::orchestration) enum LogicalPointer {
+    Pending,
+    Selected(OrchestrationManifestPointer),
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PointerClaim {
+    lease_sequence: NonZeroU64,
+    acquisition_id: String,
+}
+
+// V1 carries the exact raw selected or pending representation inside the envelope.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PointerEnvelope {
+    envelope_version: u32,
+    logical_pointer_base64: String,
+    claim: PointerClaim,
+}
+
+#[derive(Debug)]
+pub(in crate::orchestration) struct DecodedPointer {
+    pub logical_bytes: Bytes,
+    pub logical: LogicalPointer,
+    claim: Option<PointerClaim>,
+}
+
+impl DecodedPointer {
+    pub(in crate::orchestration) fn selected(&self) -> Result<&OrchestrationManifestPointer> {
+        match &self.logical {
+            LogicalPointer::Selected(pointer) => Ok(pointer),
+            LogicalPointer::Pending => Err(Error::serialization(
+                "orchestration manifest selection is pending",
+            )),
+        }
+    }
+
+    pub(super) fn claim(&self) -> Option<(NonZeroU64, &str)> {
+        self.claim
+            .as_ref()
+            .map(|claim| (claim.lease_sequence, claim.acquisition_id.as_str()))
+    }
+
+    pub(super) fn require_unclaimed(&self) -> Result<()> {
+        if self.claim().is_some() {
+            return Err(CoreError::PreconditionFailed {
+                message: "legacy Flow operation cannot use a claimed orchestration pointer".into(),
+            }
+            .into());
+        }
+        Ok(())
+    }
+}
+
+pub(in crate::orchestration) struct PointerObservation {
+    pub decoded: DecodedPointer,
+    pub physical_version: Option<String>,
+}
+
+#[derive(Clone, Copy)]
+pub(in crate::orchestration) enum ReadPointer {
+    Logical,
+    Versioned,
+    LegacyWrite,
+    LegacyEffects,
+}
+
+fn invalid(error: impl std::fmt::Display) -> Error {
+    Error::serialization(format!("invalid orchestration manifest pointer: {error}"))
+}
+
+fn has_envelope_fields(value: &serde_json::Value) -> bool {
+    ["envelope_version", "logical_pointer_base64", "claim"]
+        .iter()
+        .any(|key| value.get(key).is_some())
+}
+
+fn decode_logical(bytes: &[u8]) -> Result<LogicalPointer> {
+    if bytes == PENDING {
+        return Ok(LogicalPointer::Pending);
+    }
+    serde_json::from_slice(bytes)
+        .map(LogicalPointer::Selected)
+        .map_err(invalid)
+}
+
+pub(super) fn decode(bytes: Bytes) -> Result<DecodedPointer> {
+    let value = serde_json::from_slice(&bytes).map_err(invalid)?;
+    let (logical_bytes, claim) = if has_envelope_fields(&value) {
+        let envelope: PointerEnvelope = serde_json::from_slice(&bytes).map_err(invalid)?;
+        if envelope.envelope_version != 1 || envelope.claim.acquisition_id.trim().is_empty() {
+            return Err(invalid(
+                "unsupported envelope version or missing acquisition identity",
+            ));
+        }
+        let inner = Bytes::from(
+            STANDARD
+                .decode(envelope.logical_pointer_base64)
+                .map_err(invalid)?,
+        );
+        if has_envelope_fields(&serde_json::from_slice(&inner).map_err(invalid)?) {
+            return Err(invalid("nested pointer envelope"));
+        }
+        (inner, Some(envelope.claim))
+    } else {
+        (bytes, None)
+    };
+    let logical = decode_logical(&logical_bytes)?;
+    Ok(DecodedPointer {
+        logical_bytes,
+        logical,
+        claim,
+    })
+}
+
+pub(in crate::orchestration) async fn read(
+    storage: &ScopedStorage,
+    mode: ReadPointer,
+) -> Result<PointerObservation> {
+    match read_if_present(storage, mode).await? {
+        Some(pointer) => Ok(pointer),
+        None => Err(super::bootstrap::missing_pointer(storage).await),
+    }
+}
+
+pub(super) async fn read_if_present(
+    storage: &ScopedStorage,
+    mode: ReadPointer,
+) -> Result<Option<PointerObservation>> {
+    let path = orchestration_manifest_pointer_path();
+    // Raw pointers historically had no byte limit, including their JSON whitespace.
+    match storage.get_bounded_with_meta(path, usize::MAX).await {
+        Ok((bytes, meta)) => {
+            if meta.version.is_empty() || meta.size != bytes.len() as u64 {
+                return Err(invalid("inconsistent metadata for pointer body"));
+            }
+            let decoded = decode(bytes)?;
+            if matches!(mode, ReadPointer::LegacyWrite | ReadPointer::LegacyEffects) {
+                decoded.require_unclaimed()?;
+            }
+            return Ok(Some(PointerObservation {
+                decoded,
+                physical_version: Some(meta.version),
+            }));
+        }
+        Err(CoreError::NotFound(_) | CoreError::ResourceNotFound { .. }) => return Ok(None),
+        Err(CoreError::UnsupportedOperation {
+            operation: "get_bounded_with_meta",
+        }) => {}
+        Err(error) => return Err(error.into()),
+    }
+
+    // GCS, Azure, and other adapters without a body-bound read remain raw-only.
+    // Separate HEAD and GET observations can detect drift, but cannot bind a claim.
+    let before = match mode {
+        ReadPointer::Logical | ReadPointer::LegacyEffects => None,
+        ReadPointer::Versioned | ReadPointer::LegacyWrite => match storage.head_raw(path).await? {
+            Some(meta) => Some(meta),
+            None => return Ok(None),
+        },
+    };
+    let bytes = match storage.get_raw(path).await {
+        Ok(bytes) => bytes,
+        Err(CoreError::NotFound(_) | CoreError::ResourceNotFound { .. }) => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    let size = bytes.len() as u64;
+    let decoded = decode(bytes)?;
+    if decoded.claim().is_some() {
+        return Err(CoreError::UnsupportedOperation {
+            operation: "get_bounded_with_meta",
+        }
+        .into());
+    }
+    if let Some(before) = &before
+        && (before.version.is_empty()
+            || before.size != size
+            || !storage
+                .head_raw(path)
+                .await?
+                .is_some_and(|after| after.version == before.version && after.size == size))
+    {
+        return Err(CoreError::PreconditionFailed {
+            message: "orchestration pointer changed during legacy read".into(),
+        }
+        .into());
+    }
+    Ok(Some(PointerObservation {
+        decoded,
+        physical_version: before.map(|meta| meta.version),
+    }))
+}

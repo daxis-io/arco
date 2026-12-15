@@ -114,7 +114,7 @@ pub struct OrchestrationManifestPointer {
     /// Lock epoch that published this pointer.
     #[serde(default)]
     pub epoch: u64,
-    /// Hash of the previous raw pointer payload.
+    /// Hash of the previous logical pointer payload.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub parent_pointer_hash: Option<String>,
     /// Publish timestamp.
@@ -544,11 +544,11 @@ impl OrchestrationManifestPointer {
     /// # Errors
     ///
     /// Returns an error when manifest IDs regress, epochs go backwards, or the
-    /// stored parent hash does not match the previous raw pointer payload.
+    /// stored parent hash does not match the previous logical pointer payload.
     pub fn validate_succession(
         &self,
         previous: &Self,
-        previous_raw_hash: &str,
+        previous_logical_hash: &str,
     ) -> Result<(), String> {
         let previous_manifest_id = parse_manifest_id(&previous.manifest_id)?;
         let next_manifest_id = parse_manifest_id(&self.manifest_id)?;
@@ -567,9 +567,9 @@ impl OrchestrationManifestPointer {
         }
 
         match self.parent_pointer_hash.as_deref() {
-            Some(parent_pointer_hash) if parent_pointer_hash == previous_raw_hash => Ok(()),
+            Some(parent_pointer_hash) if parent_pointer_hash == previous_logical_hash => Ok(()),
             Some(parent_pointer_hash) => Err(format!(
-                "parent pointer hash mismatch: expected {previous_raw_hash}, got {parent_pointer_hash}"
+                "parent pointer hash mismatch: expected {previous_logical_hash}, got {parent_pointer_hash}"
             )),
             None => Err("missing parent_pointer_hash for pointer succession".to_string()),
         }

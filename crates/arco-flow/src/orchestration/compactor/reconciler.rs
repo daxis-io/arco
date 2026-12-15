@@ -13,7 +13,8 @@ use crate::error::{Error, Result};
 use crate::metrics::{labels as metric_labels, names as metric_names};
 use crate::paths::{orchestration_base_snapshot_dir, orchestration_l0_dir};
 
-use super::manifest::{OrchestrationManifest, OrchestrationManifestPointer};
+use super::manifest::OrchestrationManifest;
+use super::pointer::{self, LogicalPointer, ReadPointer};
 
 const ORCHESTRATION_BASE_PREFIX: &str = "state/orchestration/base";
 const ORCHESTRATION_L0_PREFIX: &str = "state/orchestration/l0";
@@ -152,7 +153,7 @@ impl OrchestrationReconciler {
     ///
     /// Returns an error if manifests or storage metadata cannot be read.
     pub async fn check(&self) -> Result<OrchestrationReconciliationReport> {
-        let protected = self.current_references().await?;
+        let protected = self.current_references(ReadPointer::Logical).await?;
         let manifest_paths = self.list_paths(ORCHESTRATION_MANIFEST_PREFIX).await?;
         let base_dirs = self.list_top_level_dirs(ORCHESTRATION_BASE_PREFIX).await?;
         let l0_dirs = self.list_top_level_dirs(ORCHESTRATION_L0_PREFIX).await?;
@@ -225,7 +226,7 @@ impl OrchestrationReconciler {
         report: &OrchestrationReconciliationReport,
         scope: OrchestrationRepairScope,
     ) -> Result<OrchestrationRepairResult> {
-        let protected = self.current_references().await?;
+        let protected = self.current_references(ReadPointer::LegacyEffects).await?;
         let report_ready_for_delete = self.report_ready_for_delete(report);
         if scope.allows_generic_cleanup()
             && protected.current_manifest_path.is_none()
@@ -409,8 +410,9 @@ impl OrchestrationReconciler {
             >= self.policy.minimum_report_age_before_delete
     }
 
-    async fn current_references(&self) -> Result<ProtectedReferences> {
-        let Some((current_manifest_path, manifest)) = self.read_current_manifest().await? else {
+    async fn current_references(&self, mode: ReadPointer) -> Result<ProtectedReferences> {
+        let Some((current_manifest_path, manifest)) = self.read_current_manifest(mode).await?
+        else {
             return Ok(ProtectedReferences {
                 pointer_missing: true,
                 ..ProtectedReferences::default()
@@ -475,33 +477,22 @@ impl OrchestrationReconciler {
 
     async fn read_current_manifest(
         &self,
+        mode: ReadPointer,
     ) -> Result<Option<(Option<String>, OrchestrationManifest)>> {
-        match super::bootstrap::read_pointer_if_present(&self.storage).await? {
-            Some(pointer_bytes) if pointer_bytes.as_ref() == super::bootstrap::PENDING => Ok(Some(
-                (None, OrchestrationManifest::new(Ulid::new().to_string())),
-            )),
-            Some(pointer_bytes) => {
-                let pointer: OrchestrationManifestPointer = serde_json::from_slice(&pointer_bytes)
-                    .map_err(|e| Error::Serialization {
-                        message: format!("failed to parse manifest pointer: {e}"),
-                    })?;
-
-                match self.storage.get_raw(&pointer.manifest_path).await {
-                    Ok(manifest_bytes) => {
-                        let mut manifest: OrchestrationManifest =
-                            serde_json::from_slice(&manifest_bytes).map_err(|e| {
-                                Error::Serialization {
-                                    message: format!("failed to parse manifest: {e}"),
-                                }
-                            })?;
-                        manifest.manifest_id.clone_from(&pointer.manifest_id);
-                        manifest.epoch = manifest.epoch.max(pointer.epoch);
-                        Ok(Some((Some(pointer.manifest_path), manifest)))
-                    }
-                    Err(error) => Err(error.into()),
-                }
+        let Some(pointer) = pointer::read_if_present(&self.storage, mode).await? else {
+            return Ok(None);
+        };
+        match pointer.decoded.logical {
+            LogicalPointer::Pending => Ok(Some((
+                None,
+                OrchestrationManifest::new(Ulid::new().to_string()),
+            ))),
+            LogicalPointer::Selected(pointer) => {
+                let mut manifest = self.read_manifest_at(&pointer.manifest_path).await?;
+                manifest.manifest_id.clone_from(&pointer.manifest_id);
+                manifest.epoch = manifest.epoch.max(pointer.epoch);
+                Ok(Some((Some(pointer.manifest_path), manifest)))
             }
-            None => Ok(None),
         }
     }
 
@@ -557,6 +548,7 @@ impl OrchestrationReconciler {
 // lints conflict with test ergonomics here; production code keeps them active.
 #[allow(clippy::default_trait_access)]
 mod tests {
+    use super::super::manifest::OrchestrationManifestPointer;
     use super::*;
     use crate::paths::orchestration_manifest_pointer_path;
 

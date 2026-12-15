@@ -1,0 +1,284 @@
+use base64::{Engine as _, engine::general_purpose::STANDARD};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+
+use arco_core::storage::{WritePrecondition, WriteResult};
+use arco_core::{DistributedLock, MemoryBackend, ScopedStorage};
+use bytes::Bytes;
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+
+use arco_flow::error::{Error, Result};
+use arco_flow::orchestration::LedgerWriter;
+use arco_flow::orchestration::compactor::{
+    MicroCompactor, OrchestrationManifestPointer, OrchestrationReconciler,
+};
+use arco_flow::orchestration::state::{
+    OrchestrationPublicationWitness, validate_selected_orchestration_publication,
+};
+use arco_flow::{orchestration_compaction_lock_path, orchestration_manifest_pointer_path};
+
+use super::{CountingBackend, run_triggered_event};
+
+const PENDING: &[u8] = br#"{"bootstrap":"pending-v1"}"#;
+
+fn envelope(bytes: &[u8], sequence: u64) -> Value {
+    json!({
+        "envelope_version": 1,
+        "logical_pointer_base64": STANDARD.encode(bytes),
+        "claim": {"lease_sequence": sequence, "acquisition_id": format!("test-{sequence}")},
+    })
+}
+
+async fn set_pointer(storage: &ScopedStorage, bytes: impl Into<Bytes>) -> Result<String> {
+    match storage
+        .put_raw(
+            orchestration_manifest_pointer_path(),
+            bytes.into(),
+            WritePrecondition::None,
+        )
+        .await?
+    {
+        WriteResult::Success { version } => Ok(version),
+        WriteResult::PreconditionFailed { .. } => Err(Error::storage("fixture pointer write lost")),
+    }
+}
+
+async fn compact_run(
+    compactor: &MicroCompactor,
+    storage: &ScopedStorage,
+    run_id: &str,
+) -> Result<OrchestrationPublicationWitness> {
+    let event = run_triggered_event(run_id, "plan");
+    let path = LedgerWriter::event_path(&event);
+    let witness = OrchestrationPublicationWitness::for_events(std::slice::from_ref(&event))
+        .map_err(Error::serialization)?;
+    LedgerWriter::new(storage.clone()).append(event).await?;
+    compactor.compact_events(vec![path]).await?;
+    Ok(witness)
+}
+
+#[tokio::test]
+async fn pointer_envelopes_preserve_lineage_and_portable_retained_bytes() -> Result<()> {
+    let path = orchestration_manifest_pointer_path();
+    let storage = ScopedStorage::new(Arc::new(MemoryBackend::new()), "tenant", "workspace")?;
+    let compactor = MicroCompactor::new(storage.clone());
+    MicroCompactor::provision_workspace(&storage).await?;
+    compact_run(&compactor, &storage, "first").await?;
+    let parent = [b" \r\n".as_slice(), &storage.get_raw(path).await?, b"\t"].concat();
+    set_pointer(&storage, parent.clone()).await?;
+    let witness = compact_run(&compactor, &storage, "second").await?;
+
+    let raw = storage.get_raw(path).await?;
+    let pointer: OrchestrationManifestPointer =
+        serde_json::from_slice(&raw).expect("legacy pointer");
+    assert_eq!(
+        pointer.parent_pointer_hash,
+        Some(format!("sha256:{:x}", Sha256::digest(&parent)))
+    );
+    let logical = [b"\n".as_slice(), &raw, b" \r\n"].concat();
+    let mut version = set_pointer(&storage, logical.clone()).await?;
+    let visible = compactor.load_current_manifest_only().await?;
+    let cut = compactor.export_selected_cut().await?;
+    let reconciler = OrchestrationReconciler::new(storage.clone());
+    let report = reconciler.check().await?;
+
+    for sequence in [7, 8] {
+        let next = set_pointer(&storage, envelope(&logical, sequence).to_string()).await?;
+        assert_ne!(next, version);
+        version = next;
+        let (wrapped, fold) = compactor.load_state().await?;
+        assert_eq!(wrapped.revision_ulid, visible.revision_ulid);
+        assert!(fold.runs.contains_key("second"));
+        assert_eq!(compactor.export_selected_cut().await?, cut);
+        assert_eq!(
+            reconciler.check().await?.current_manifest_path,
+            report.current_manifest_path
+        );
+        assert_eq!(
+            validate_selected_orchestration_publication(
+                &storage,
+                &visible.manifest_id,
+                &visible.revision_ulid,
+                visible.epoch,
+                None,
+                &witness,
+            )
+            .await?,
+            visible.published_at
+        );
+    }
+    assert_claim_refusal(compactor.compact_events(Vec::new()).await);
+    assert_claim_refusal(reconciler.repair(&report).await);
+    let path_lock = orchestration_compaction_lock_path();
+    let lock = DistributedLock::new(storage.backend().clone(), path_lock);
+    let guard = lock.acquire(std::time::Duration::from_secs(30), 1).await?;
+    assert_claim_refusal(
+        compactor
+            .restore_selected_cut(
+                &cut,
+                Some(&version),
+                guard.fencing_token().sequence(),
+                path_lock,
+            )
+            .await,
+    );
+    guard.release().await?;
+    assert_eq!(
+        storage.get_raw(path).await?,
+        envelope(&logical, 8).to_string()
+    );
+
+    assert_retained_cut_restores(&cut, &logical).await
+}
+
+async fn assert_retained_cut_restores(cut: &[u8], logical: &[u8]) -> Result<()> {
+    let path = orchestration_manifest_pointer_path();
+    let path_lock = orchestration_compaction_lock_path();
+    let destination = ScopedStorage::new(Arc::new(MemoryBackend::new()), "tenant", "workspace")?;
+    MicroCompactor::provision_workspace(&destination).await?;
+    let restored = MicroCompactor::new(destination.clone());
+    let lock = DistributedLock::new(destination.backend().clone(), path_lock);
+    let guard = lock.acquire(std::time::Duration::from_secs(30), 1).await?;
+    let sequence = guard.fencing_token().sequence();
+    let mut wrapped_cut: Value = serde_json::from_slice(cut).expect("retained cut");
+    wrapped_cut["pointer"] = json!(STANDARD.encode(envelope(logical, 8).to_string()));
+    assert_claim_refusal(
+        restored
+            .restore_selected_cut(
+                wrapped_cut.to_string().as_bytes(),
+                None,
+                sequence,
+                path_lock,
+            )
+            .await,
+    );
+    assert_eq!(destination.get_raw(path).await?.as_ref(), PENDING);
+    restored
+        .restore_selected_cut(cut, None, sequence, path_lock)
+        .await?;
+    guard.release().await?;
+    assert_eq!(destination.get_raw(path).await?.as_ref(), logical);
+    assert_eq!(restored.export_selected_cut().await?, cut);
+    Ok(())
+}
+
+fn assert_claim_refusal<T>(result: Result<T>) {
+    assert!(matches!(
+        result,
+        Err(Error::Core(arco_core::Error::PreconditionFailed { message }))
+            if message.contains("claimed orchestration pointer")
+    ));
+}
+
+#[tokio::test]
+async fn pointer_envelopes_preserve_pending_and_refuse_corruption() -> Result<()> {
+    let path = orchestration_manifest_pointer_path();
+    let storage = ScopedStorage::new(Arc::new(MemoryBackend::new()), "tenant", "workspace")?;
+    let compactor = MicroCompactor::new(storage.clone());
+    assert!(matches!(
+        compactor.visible_manifest().await,
+        Err(Error::MissingManifestPointer { .. })
+    ));
+    MicroCompactor::provision_workspace(&storage).await?;
+    assert_eq!(storage.get_raw(path).await?.as_ref(), PENDING);
+    assert!(compactor.visible_manifest().await?.is_none());
+    MicroCompactor::require_workspace_pointer(&storage).await?;
+
+    let wrapped = envelope(PENDING, 1);
+    set_pointer(&storage, wrapped.to_string()).await?;
+    assert!(compactor.visible_manifest().await?.is_none());
+    assert_claim_refusal(MicroCompactor::require_workspace_pointer(&storage).await);
+    assert_claim_refusal(compactor.compact_events(Vec::new()).await);
+    assert_eq!(storage.get_raw(path).await?, wrapped.to_string());
+
+    for (field, bad) in [
+        ("envelope_version", json!(2)),
+        ("extra", json!(true)),
+        ("logical_pointer_base64", json!("bad base64!")),
+        (
+            "logical_pointer_base64",
+            json!(STANDARD.encode(b" { \"bootstrap\": \"pending-v1\" } ")),
+        ),
+        (
+            "logical_pointer_base64",
+            json!(STANDARD.encode(wrapped.to_string())),
+        ),
+        (
+            "claim",
+            json!({"lease_sequence": 0, "acquisition_id": "test"}),
+        ),
+        ("claim", json!({"lease_sequence": 1, "acquisition_id": " "})),
+        (
+            "claim",
+            json!({"lease_sequence": 1, "acquisition_id": "test", "extra": true}),
+        ),
+        ("claim", Value::Null),
+    ] {
+        let mut corrupt = wrapped.clone();
+        corrupt[field] = bad;
+        set_pointer(&storage, corrupt.to_string()).await?;
+        assert!(
+            matches!(
+                compactor.visible_manifest().await,
+                Err(Error::Serialization { .. })
+            ),
+            "{corrupt}"
+        );
+        assert!(
+            matches!(
+                compactor.compact_events(Vec::new()).await,
+                Err(Error::Serialization { .. })
+            ),
+            "{corrupt}"
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn pointer_envelopes_require_a_body_bound_backend() -> Result<()> {
+    let backend = Arc::new(CountingBackend::new());
+    let storage = ScopedStorage::new(backend.clone(), "tenant", "workspace")?;
+    let compactor = MicroCompactor::new(storage.clone());
+    MicroCompactor::provision_workspace(&storage).await?;
+    assert!(compactor.visible_manifest().await?.is_none());
+    compact_run(&compactor, &storage, "raw").await?;
+    assert!(compactor.visible_manifest().await?.is_some());
+    assert!(!compactor.export_selected_cut().await?.is_empty());
+    backend
+        .rewrite_pointer_after_get
+        .store(true, Ordering::SeqCst);
+    assert!(matches!(
+        compactor.visible_manifest().await,
+        Err(Error::Core(arco_core::Error::PreconditionFailed { message }))
+            if message.contains("pointer changed during legacy read")
+    ));
+    assert!(compactor.visible_manifest().await?.is_some());
+
+    let raw = storage
+        .get_raw(orchestration_manifest_pointer_path())
+        .await?;
+    let mut hybrid: Value = serde_json::from_slice(&raw).expect("legacy selected pointer");
+    hybrid["envelope_version"] = json!(2);
+    set_pointer(&storage, hybrid.to_string()).await?;
+    assert!(matches!(
+        compactor.visible_manifest().await,
+        Err(Error::Serialization { .. })
+    ));
+
+    set_pointer(&storage, envelope(&raw, 1).to_string()).await?;
+    for result in [
+        compactor.visible_manifest().await.map(|_| ()),
+        compactor.export_selected_cut().await.map(|_| ()),
+        compactor.compact_events(Vec::new()).await.map(|_| ()),
+    ] {
+        assert!(matches!(
+            result,
+            Err(Error::Core(arco_core::Error::UnsupportedOperation {
+                operation: "get_bounded_with_meta"
+            }))
+        ));
+    }
+    Ok(())
+}

@@ -53,8 +53,10 @@ pub async fn validate_selected_orchestration_publication(
         ));
     }
 
-    let pointer_bytes = crate::orchestration::compactor::bootstrap::read_pointer(storage).await?;
-    let mut ancestry = SelectedAncestry::new(storage, &pointer_bytes)?;
+    use super::compactor::pointer::{self, ReadPointer};
+
+    let pointer = pointer::read(storage, ReadPointer::Logical).await?;
+    let mut ancestry = SelectedAncestry::new(storage, pointer.decoded.selected()?)?;
     let target_path = orchestration_manifest_snapshot_path(target_manifest_id);
     let mut target_published_at = None;
     while let Some((current_path, _, manifest)) = ancestry.next().await? {
@@ -106,12 +108,11 @@ pub(crate) struct SelectedAncestry<'a> {
 }
 
 impl<'a> SelectedAncestry<'a> {
-    pub(crate) fn new(storage: &'a ScopedStorage, pointer: &[u8]) -> crate::error::Result<Self> {
+    pub(crate) fn new(
+        storage: &'a ScopedStorage,
+        pointer: &OrchestrationManifestPointer,
+    ) -> crate::error::Result<Self> {
         use crate::error::Error;
-        let pointer: OrchestrationManifestPointer =
-            serde_json::from_slice(pointer).map_err(|e| {
-                Error::serialization(format!("invalid orchestration manifest pointer: {e}"))
-            })?;
         if pointer.manifest_path != orchestration_manifest_snapshot_path(&pointer.manifest_id) {
             return Err(Error::serialization(
                 "orchestration manifest pointer path is non-canonical",
@@ -120,7 +121,7 @@ impl<'a> SelectedAncestry<'a> {
         Ok(Self {
             storage,
             path: Some(pointer.manifest_path.clone()),
-            pointer,
+            pointer: pointer.clone(),
             child: None,
         })
     }

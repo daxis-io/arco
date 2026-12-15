@@ -343,6 +343,18 @@ struct StoredObject {
     last_modified: DateTime<Utc>,
 }
 
+impl StoredObject {
+    fn metadata(&self, path: &str) -> ObjectMeta {
+        ObjectMeta {
+            path: path.to_string(),
+            size: self.data.len() as u64,
+            version: self.version.to_string(),
+            last_modified: Some(self.last_modified),
+            etag: Some(format!("\"{}\"", self.version)),
+        }
+    }
+}
+
 impl MemoryBackend {
     /// Creates a new empty memory backend.
     #[must_use]
@@ -353,6 +365,23 @@ impl MemoryBackend {
 
 #[async_trait]
 impl StorageBackend for MemoryBackend {
+    async fn get_bounded_with_meta(
+        &self,
+        path: &str,
+        max_bytes: usize,
+    ) -> Result<(Bytes, ObjectMeta)> {
+        let objects = self.objects.read().map_err(|_| Error::Internal {
+            message: "lock poisoned".into(),
+        })?;
+        let object = objects
+            .get(path)
+            .ok_or_else(|| Error::NotFound(format!("object not found: {path}")))?;
+        if object.data.len() > max_bytes {
+            return Err(Error::storage("object exceeds bounded read limit"));
+        }
+        Ok((object.data.clone(), object.metadata(path)))
+    }
+
     async fn get_range_with_ownership(
         &self,
         path: &str,
@@ -524,13 +553,7 @@ impl StorageBackend for MemoryBackend {
             message: "lock poisoned".into(),
         })?;
 
-        Ok(objects.get(path).map(|obj| ObjectMeta {
-            path: path.to_string(),
-            size: obj.data.len() as u64,
-            version: obj.version.to_string(),
-            last_modified: Some(obj.last_modified),
-            etag: Some(format!("\"{}\"", obj.version)),
-        }))
+        Ok(objects.get(path).map(|object| object.metadata(path)))
     }
 
     async fn signed_url(&self, path: &str, expiry: Duration) -> Result<String> {

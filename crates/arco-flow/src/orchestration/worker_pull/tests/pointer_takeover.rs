@@ -611,8 +611,12 @@ async fn pointer_takeover_stale_advance_loses_to_a_winning_claim_publication() {
         // The stale advance's final selected-pointer PUT, with the candidate and CAS it chose.
         let (path, candidate, condition) = backend.delayed_put.lock().unwrap().take().unwrap();
         assert!(path.ends_with(orchestration_manifest_pointer_path()));
+        // The advance's own lock acquisition claims the pointer first, so its CAS is conditional
+        // on the version observed at the pause, not the pre-advance version.
+        let (_, paused_version) = current(&first.storage).await;
+        assert_ne!(paused_version, before_version);
         assert!(
-            matches!(condition, WritePrecondition::MatchesVersion(version) if version == before_version)
+            matches!(condition, WritePrecondition::MatchesVersion(version) if version == paused_version)
         );
         let proposed = crate::orchestration::compactor::pointer::decode(candidate).unwrap();
         assert_ne!(proposed.logical_bytes, before.logical_bytes);
@@ -637,6 +641,7 @@ async fn pointer_takeover_stale_advance_loses_to_a_winning_claim_publication() {
 
         backend.resume.notify_one();
         (
+            paused_version,
             winning_revision,
             winning_pointer_version,
             winning_watermarks,
@@ -645,6 +650,7 @@ async fn pointer_takeover_stale_advance_loses_to_a_winning_claim_publication() {
         )
     });
     let (
+        paused_version,
         winning_revision,
         winning_pointer_version,
         winning_watermarks,
@@ -661,7 +667,7 @@ async fn pointer_takeover_stale_advance_loses_to_a_winning_claim_publication() {
     assert!(matches!(
         backend.pointer_writes.lock().unwrap().last().unwrap(),
         (WritePrecondition::MatchesVersion(expected), WriteResult::PreconditionFailed { current_version })
-            if expected == &before_version && current_version == &winning_pointer_version
+            if expected == &paused_version && current_version == &winning_pointer_version
     ));
     assert_eq!(backend.take_lock_acquisitions(), 0);
 

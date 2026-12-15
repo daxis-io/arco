@@ -4695,7 +4695,12 @@ pub(crate) async fn trigger_run(
                 .map(arco_core::Redacted::expose_str),
         )
         .await
-        .map_err(api_error_from_flow_error)?
+        .map_err(|error| {
+            crate::orchestration_compaction::map_flow_state_load_error(
+                error,
+                api_error_from_flow_error,
+            )
+        })?
     };
     let sha256 = arco_flow::orchestration::interim_manifest_planning::persist_plan(
         &storage,

@@ -2192,6 +2192,105 @@ mod orchestration {
     }
 
     #[tokio::test]
+    async fn push_submission_refuses_pointer_loss_after_capability_establishment() -> Result<()> {
+        use arco_core::{OrchestrationCompactRequest, OrchestrationCompactionResponse};
+        use arco_flow::orchestration::compactor::CompactionVisibility;
+        use arco_flow::orchestration::fold_capabilities::DEPENDENCY_RELEASE_VERIFIED_OUTPUT_V1;
+        use arco_flow::orchestration::run_key::get_reservation;
+        use arco_flow::orchestration_manifest_pointer_path;
+        use axum::Json;
+        use axum::routing::post;
+        use serde_json::{Value, json};
+
+        let backend = Arc::new(MemoryBackend::new());
+        flow_workspace::provision(backend.clone());
+        let storage = ScopedStorage::new(backend.clone(), "test-tenant", "test-workspace")?;
+        let remote_storage = storage.clone();
+        let app = axum::Router::new().route(
+            "/compact",
+            post(move |Json(request): Json<OrchestrationCompactRequest>| {
+                let storage = remote_storage.clone();
+                async move {
+                    assert!(
+                        request.event_paths.is_empty(),
+                        "expected the capability barrier"
+                    );
+                    assert_eq!(
+                        request.required_fold_capabilities,
+                        [DEPENDENCY_RELEASE_VERIFIED_OUTPUT_V1],
+                    );
+                    let result = MicroCompactor::new(storage.clone())
+                        .require_fold_capabilities_fenced(
+                            &request.required_fold_capabilities.into_iter().collect(),
+                            request.fencing_token,
+                            &request.lock_path,
+                        )
+                        .await
+                        .expect("establish capability under the API fence");
+                    assert_eq!(result.visibility_status, CompactionVisibility::Visible);
+                    storage
+                        .delete(orchestration_manifest_pointer_path())
+                        .await
+                        .expect("lose pointer before the API capability readback");
+                    Json(OrchestrationCompactionResponse {
+                        events_processed: result.events_processed,
+                        delta_id: result.delta_id,
+                        manifest_id: result.manifest_id,
+                        manifest_revision: result.manifest_revision,
+                        pointer_version: result.pointer_version,
+                        visibility_status: result.visibility_status.into(),
+                        repair_pending: result.repair_pending,
+                    })
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let config = Config {
+            debug: true,
+            orchestration_compactor_url: Some(format!("http://{}", listener.local_addr()?).into()),
+            ..Config::default()
+        };
+        let server = tokio::spawn(async move { axum::serve(listener, app).await });
+        let router = Server::with_storage_backend(config, backend).test_router();
+        let (status, body): (_, Value) = helpers::post_json(
+            router.clone(),
+            "/api/v1/workspaces/test-workspace/manifests",
+            json!({
+                "manifestVersion": "1.0", "codeVersionId": "code-1",
+                "assets": [{"key": {"namespace": "analytics", "name": "users"}, "id": "01HQXYZ123"}],
+            }),
+        )
+        .await?;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+
+        let reply = helpers::post_json::<Value>(
+            router,
+            "/api/v1/workspaces/test-workspace/runs",
+            json!({"selection": ["analytics.users"], "runKey": "fresh"}),
+        )
+        .await;
+        server.abort();
+        let (status, body) = reply?;
+        assert!(
+            !storage
+                .list("state/orchestration/manifests/")
+                .await?
+                .is_empty()
+        );
+        assert!(storage.list("accepted_plans/").await?.is_empty());
+        assert!(get_reservation(&storage, "fresh").await?.is_none());
+        assert!(storage.list("ledger/orchestration/").await?.is_empty());
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert_eq!(body["code"], "CONFLICT");
+        let refusal = MicroCompactor::new(storage)
+            .visible_manifest()
+            .await
+            .unwrap_err();
+        assert_eq!(body["message"], refusal.to_string());
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn manual_computation_only_completion_and_default_output_requirement() -> Result<()> {
         for publishes_output in [false, true] {
             let backend: Arc<dyn StorageBackend> = Arc::new(MemoryBackend::new());

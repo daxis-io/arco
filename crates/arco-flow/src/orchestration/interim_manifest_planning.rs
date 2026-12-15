@@ -15,7 +15,7 @@ use super::accepted_plan::{
     read_metadata_if_present,
 };
 use super::compactor::fold::BackfillRow;
-use super::compactor::{FoldState, MicroCompactor, OrchestrationManifest};
+use super::compactor::{FoldState, MicroCompactor};
 use super::controllers::{BackfillController, PartitionResolver};
 use super::events::{
     BackfillState, OrchestrationEvent, OrchestrationEventData, PartitionSelector, TaskDef,
@@ -1822,7 +1822,7 @@ impl DependencyRelease<'static> {
         compactor: &MicroCompactor,
         orch_compactor_url: Option<&str>,
     ) -> Self {
-        let ready = verified_output_ready(compactor, compactor.visible_manifest().await, async {
+        let readiness = verified_output_ready(compactor, async {
             if let Some(url) = orch_compactor_url {
                 crate::compaction_client::refresh_remote_capability(url, "refresh-verified-output")
                     .await
@@ -1831,31 +1831,30 @@ impl DependencyRelease<'static> {
             }
         })
         .await;
-        Self::Preflight(ready)
+        Self::Preflight(verified_output_or_legacy(readiness))
     }
 
     /// Checks pointer authority before a fresh push submission can freeze a plan,
     /// using the same selected manifest to check the dependency-release barrier.
     ///
     /// # Errors
-    /// Returns the scoped refusal if the initial read finds no pointer.
+    /// Returns the scoped refusal if the preflight observes pointer loss.
+    /// Loss after preflight can leave staged artifacts; fenced publication
+    /// still requires pointer authority.
     pub async fn preflight_push_submission(
         storage: &ScopedStorage,
         compactor: &MicroCompactor,
         orch_compactor_url: Option<&str>,
     ) -> Result<Self> {
-        let selected = match compactor.visible_manifest().await {
-            Err(error @ Error::MissingManifestPointer { .. }) => return Err(error),
-            selected => selected,
-        };
-        Ok(Self::Preflight(
-            verified_output_ready(
-                compactor,
-                selected,
-                establish_verified_output(storage, compactor, orch_compactor_url),
-            )
-            .await,
-        ))
+        let readiness = verified_output_ready(
+            compactor,
+            establish_verified_output(storage, compactor, orch_compactor_url),
+        )
+        .await;
+        match readiness {
+            Err(error) if error.missing_manifest_pointer_message().is_some() => Err(error),
+            readiness => Ok(Self::Preflight(verified_output_or_legacy(readiness))),
+        }
     }
 }
 
@@ -1878,36 +1877,35 @@ async fn establish_verified_output(
 
 async fn verified_output_ready(
     compactor: &MicroCompactor,
-    selected: Result<Option<OrchestrationManifest>>,
     establish: impl Future<Output = Result<()>>,
-) -> bool {
+) -> Result<bool> {
     use super::fold_capabilities::{
         DEPENDENCY_RELEASE_VERIFIED_OUTPUT_V1 as CAPABILITY, manifest_supports,
     };
-    let check = async {
-        if let Some(manifest) = selected? {
-            if manifest_supports(&manifest, CAPABILITY) {
-                return Ok(true);
-            }
-            if manifest.uses_worker_pull() {
-                return Ok(false);
-            }
+    if let Some(manifest) = compactor.visible_manifest().await? {
+        if manifest_supports(&manifest, CAPABILITY) {
+            return Ok(true);
         }
-        establish.await?;
-        Ok::<_, Error>(
-            compactor
-                .visible_manifest()
-                .await?
-                .is_some_and(|manifest| manifest_supports(&manifest, CAPABILITY)),
-        )
-    };
-    match check.await {
-        Ok(ready) => ready,
-        Err(error) => {
-            tracing::warn!(%error, capability = CAPABILITY, "fold-capability barrier unavailable; the run keeps the legacy rule");
-            false
+        if manifest.uses_worker_pull() {
+            return Ok(false);
         }
     }
+    establish.await?;
+    Ok(compactor
+        .visible_manifest()
+        .await?
+        .is_some_and(|manifest| manifest_supports(&manifest, CAPABILITY)))
+}
+
+fn verified_output_or_legacy(readiness: Result<bool>) -> bool {
+    readiness.unwrap_or_else(|error| {
+        tracing::warn!(
+            %error,
+            capability = super::fold_capabilities::DEPENDENCY_RELEASE_VERIFIED_OUTPUT_V1,
+            "fold-capability barrier unavailable; the run keeps the legacy rule"
+        );
+        false
+    })
 }
 
 /// Binds the verified-output dependency-release rule to a plan about to be
@@ -1927,12 +1925,12 @@ async fn bind_dependency_release(
             compactor,
             orch_compactor_url,
         } => {
-            verified_output_ready(
+            let readiness = verified_output_ready(
                 compactor,
-                compactor.visible_manifest().await,
                 establish_verified_output(storage, compactor, orch_compactor_url),
             )
-            .await
+            .await;
+            verified_output_or_legacy(readiness)
         }
     };
     if bind {

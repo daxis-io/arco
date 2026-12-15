@@ -2,21 +2,21 @@
 
 Reuses ``qualify_minio.py`` and ``worker_pull_pilot_proof.py`` against real
 ``arco-api`` and ``arco_flow_compactor`` binaries on isolated versioned
-loopback MinIO buckets:
+loopback MinIO buckets. Run-submission refusal probes replay a previously
+accepted key and its original payload. Bucket comparisons require unchanged
+non-lock history and check each required lock pair in its call window.
 
-- ``push``: provision once -> publish two-manifest chain via ``arco-api`` ->
-  export sealed cut -> delete selected pointer inside owned MinIO -> observe
-  retained versions and typed 409 refusals across API and compactor surfaces
-  without new authority or data versions -> reject stale
-  fence -> execute fenced ``/restore`` -> verify restored readback and live
-  successor publication.
+- ``push``: provision once -> publish a selected manifest chain via ``arco-api`` ->
+  export a cut and bind its pointer and manifest subset -> delete selected
+  pointer inside owned MinIO -> observe retained versions and typed 409
+  refusals across API and compactor surfaces -> reject stale fence -> execute
+  fenced ``/restore`` -> verify restored readback and live successor publication.
 - ``worker-pull``: provision once -> publish chained worker-pull selection ->
   prove push ``/export`` refuses worker-pull authority -> delete selected
   pointer inside owned MinIO -> observe retained versions and typed 409 refusals
-  across API, worker-pull, and compactor surfaces without new authority or
-  data versions -> prove fenced ``/restore`` refuses
-  worker-pull authority -> keep workspace offline and report unsupported
-  worker-pull restore explicitly.
+  across API, worker-pull, and compactor surfaces -> observe fenced
+  ``/restore`` refuse worker-pull ownership
+  while the selected pointer remains absent.
 """
 
 from __future__ import annotations
@@ -349,7 +349,7 @@ def checked_bucket(
     bucket: str,
     label: str,
     *,
-    operation_lock: bool = False,
+    require_lock_pair: bool = False,
 ) -> Iterator[dict[str, Any]]:
     before = authority_inventory(aws, s3_env, bucket)
     before_file = f"inventory-{label}-before.json"
@@ -367,7 +367,7 @@ def checked_bucket(
         finished = datetime.now(timezone.utc)
         after = authority_inventory(aws, s3_env, bucket)
         save_json(case_dir / after_file, after)
-    if operation_lock:
+    if require_lock_pair:
         prior, acquired, released = assert_lock_inventory_transition(before, after)
         lock_effects = {}
         for phase, version in (("prior", prior), ("acquired", acquired), ("released", released)):
@@ -390,11 +390,17 @@ def checked_bucket(
             started,
             finished,
         )
-        evidence["permittedLockEffects"] = lock_effects
+        evidence["requiredLockAcquireReleasePair"] = lock_effects
+        evidence["lockObservation"] = {
+            "scope": "isolated call window",
+            "startedAt": started.isoformat(),
+            "finishedAt": finished.isoformat(),
+            "requestBoundHolderCorrelation": False,
+        }
     else:
         assert_authority_unchanged(before, after)
-        evidence["permittedLockEffects"] = None
-    evidence["zeroNewAuthorityOrDataWritesObserved"] = True
+        evidence["requiredLockAcquireReleasePair"] = None
+    evidence["noNonLockWritesObserved"] = True
 
 
 def assert_pointer_transition(
@@ -453,7 +459,7 @@ def observe_manifest_chain(
     return objects, identities
 
 
-def bind_exported_cut(cut: dict[str, Any], pointer: bytes, manifests: dict[str, bytes]) -> None:
+def assert_exported_pointer_and_manifests(cut: dict[str, Any], pointer: bytes, manifests: dict[str, bytes]) -> None:
     assert (cut["format_version"], cut["profile"], cut["tenant_id"], cut["workspace_id"]) == (
         1,
         "push",
@@ -462,12 +468,13 @@ def bind_exported_cut(cut: dict[str, Any], pointer: bytes, manifests: dict[str, 
     )
     assert base64.b64decode(cut["pointer"], validate=True) == pointer
     assert re.fullmatch(r"sha256:[0-9a-f]{64}", cut["projection_sha256"])
-    exported = {
+    # Cuts also contain ledger events and projection artifacts.
+    exported_manifests = {
         path: base64.b64decode(data, validate=True)
         for path, data in cut["objects"].items()
         if path.startswith(MANIFESTS_PREFIX)
     }
-    assert exported == manifests, "exported manifests differ from the observed selected chain"
+    assert exported_manifests == manifests, "exported manifest keys or bytes differ from the observed selected chain"
 
 
 def expected_missing_pointer_message(snapshots: list[str]) -> str:
@@ -737,7 +744,7 @@ def run_push_case(
         cut_file = case_dir / "sealed-cut.json"
         cut_file.write_bytes(cut_bytes)
         cut_doc = json.loads(cut_bytes)
-        bind_exported_cut(cut_doc, orig_ptr_b, manifest_bytes)
+        assert_exported_pointer_and_manifests(cut_doc, orig_ptr_b, manifest_bytes)
 
         loss = simulate_pointer_loss(aws, s3_env, bucket, ptr_key, orig_ptr_id["versionId"])
 
@@ -761,7 +768,7 @@ def run_push_case(
                 s3_env,
                 bucket,
                 label,
-                operation_lock=label in {"apiCancelRun"},
+                require_lock_pair=label in {"apiCancelRun"},
             ) as inventory:
                 st, body = http_json(url, method=method, token=tok, body=payload, expected=409)
                 refusals[label] = assert_missing_pointer_conflict(label, st, body, snaps)
@@ -898,16 +905,20 @@ def run_push_case(
                 "byteSize": len(cut_bytes),
                 "projectionSha256": cut_doc["projection_sha256"],
                 "cutObjectCount": len(cut_doc["objects"]),
-                "replayValidation": "compactor restore verified the cut object set and projection",
-                "matchesObservedPointerAndManifestChain": True,
+                "projectionSha256Check": "format only",
+                "matchesObservedPointerBytes": True,
+                "objectComparison": {
+                    "scope": "manifest objects only",
+                    "exactKeysAndBytesMatched": sorted(manifest_bytes),
+                },
                 "exportInventory": export_inventory,
                 "file": "push/sealed-cut.json",
             },
             "simulatedPointerLoss": loss,
             "refusals": refusals,
             "runSubmissionProbe": {
-                "mode": "retry of the previously accepted key and exact payload",
-                "scope": "fresh submissions persist input before checking selected state",
+                "scope": "accepted-key replay",
+                "payload": run1_request,
             },
             "restore": {
                 "supported": True,
@@ -927,7 +938,9 @@ def run_push_case(
                 "pointerAbsentAfterRefusals": absent_before_restore,
                 "restoreFence": fence,
                 "response": {
+                    "path": "/restore",
                     "httpStatus": rest_st,
+                    "submittedRetainedCutSha256": request["retained_cut_sha256"],
                     "manifestId": rest_body["manifest_id"],
                     "visibilityStatus": rest_body["visibility_status"],
                     "pointerVersion": rest_body["pointer_version"],
@@ -1057,7 +1070,7 @@ def run_worker_pull_case(
                 s3_env,
                 bucket,
                 label,
-                operation_lock=label in {"apiRetryAcceptedRun", "workerPullClaim", "workerPullStarted"},
+                require_lock_pair=label in {"apiRetryAcceptedRun", "workerPullClaim", "workerPullStarted"},
             ) as inventory:
                 st, body = http_json(url, method=method, token=tok, body=payload, expected=409)
                 refusals[label] = assert_missing_pointer_conflict(label, st, body, snaps)
@@ -1133,12 +1146,11 @@ def run_worker_pull_case(
             "simulatedPointerLoss": loss,
             "refusals": refusals,
             "runSubmissionProbe": {
-                "mode": "retry of the previously accepted key and exact payload",
-                "scope": "fresh submissions persist input before checking selected state",
+                "scope": "accepted-key replay",
+                "payload": run_request,
             },
             "restore": {
                 "supported": False,
-                "reason": "Push selected-cut export and /restore do not support worker-pull authority; keep workspace offline until recovered from an independent authoritative backup.",
                 "restoreFenceTested": fence,
                 "restoreRefusalAfterLoss": {
                     "httpStatus": rest_st,
@@ -1148,7 +1160,6 @@ def run_worker_pull_case(
                 "pointerStillAbsent": still_absent,
                 "reservationUnchanged": True,
                 "retainedPreLossPointerVersionPreserved": True,
-                "workspaceKeptOffline": True,
             },
         }
 

@@ -185,17 +185,36 @@ class FlowRecoveryLoopbackGuardsTests(unittest.TestCase):
             "projection_sha256": "sha256:" + "f" * 64,
             "objects": {path: base64.b64encode(raw) for path, raw in manifests.items()},
         }
-        proof.bind_exported_cut(cut, b"pointer", manifests)
+        proof.assert_exported_pointer_and_manifests(cut, b"pointer", manifests)
         with self.assertRaises(AssertionError):
-            proof.bind_exported_cut(cut, b"other pointer", manifests)
+            proof.assert_exported_pointer_and_manifests(cut, b"other pointer", manifests)
         with self.assertRaises(AssertionError):
-            proof.bind_exported_cut(cut, b"pointer", {**manifests, first: b"other predecessor"})
+            proof.assert_exported_pointer_and_manifests(cut, b"pointer", {**manifests, first: b"other predecessor"})
 
         with self.assertRaises(AssertionError):
             extra = {**cut["objects"], proof.MANIFESTS_PREFIX + "extra.json": base64.b64encode(b"extra")}
-            proof.bind_exported_cut({**cut, "objects": extra}, b"pointer", manifests)
+            proof.assert_exported_pointer_and_manifests({**cut, "objects": extra}, b"pointer", manifests)
         with self.assertRaises(AssertionError):
-            proof.bind_exported_cut({**cut, "projection_sha256": "sha256:invalid"}, b"pointer", manifests)
+            proof.assert_exported_pointer_and_manifests(
+                {**cut, "projection_sha256": "sha256:invalid"}, b"pointer", manifests
+            )
+
+    def test_cut_binding_covers_only_manifest_objects(self) -> None:
+        manifest = f"{proof.MANIFESTS_PREFIX}{1:020d}.json"
+        cut = {
+            "format_version": 1,
+            "profile": "push",
+            "tenant_id": proof.TENANT,
+            "workspace_id": proof.PUSH_WS,
+            "pointer": base64.b64encode(b"pointer"),
+            "projection_sha256": "sha256:" + "f" * 64,
+            "objects": {
+                manifest: base64.b64encode(b"manifest"),
+                "ledger/orchestration/2026-12-15/event.json": base64.b64encode(b"event"),
+                "state/orchestration/l0/revision/runs.digest.parquet": base64.b64encode(b"parquet"),
+            },
+        }
+        proof.assert_exported_pointer_and_manifests(cut, b"pointer", {manifest: b"manifest"})
 
     def test_lock_pair_rejects_changes_to_other_bucket_keys_or_lock_history(self) -> None:
         lock = {"Key": proof.LOCK_KEY, "VersionId": "prior", "IsLatest": True}

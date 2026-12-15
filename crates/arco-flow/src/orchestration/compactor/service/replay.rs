@@ -18,6 +18,7 @@ use super::{
     sha256_prefixed,
 };
 use crate::error::{Error, Result};
+use crate::orchestration::compactor::bootstrap;
 use crate::orchestration::compactor::pointer::{self, LogicalPointer, ReadPointer};
 use crate::orchestration::compactor::{
     LEASE_EXPIRY_V1, OrchestrationManifestPointer, manifest_supports,
@@ -394,7 +395,7 @@ impl MicroCompactor {
         }
         if destination.is_none() {
             // A verified, fenced cut can restore a lost head even if its permanent reservation survived.
-            super::bootstrap::reserve(&self.storage).await?;
+            bootstrap::reserve(&self.storage).await?;
         }
         for (path, data) in objects {
             put_immutable(&self.storage, &path, data).await?;

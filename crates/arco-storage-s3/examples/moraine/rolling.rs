@@ -7,7 +7,7 @@ use super::{self as inline, Head, TENANT};
 use arco_catalog::catalog_authority::{
     InlineCatalogCreate, InlineCatalogFixture, InlineCatalogPublication,
 };
-use arco_catalog::{CatalogError, ControlMvpPaths, StateScope};
+use arco_catalog::{CatalogError, ControlMvpPaths, ControlMvpStateStore, ScanRequest, StateScope};
 use arco_core::scoped_storage::ScopedPath;
 use arco_core::storage::{WritePrecondition, WriteResult};
 use arco_core::{ReplayBinding, ScopedStorage};
@@ -171,12 +171,13 @@ fn retry_permit(
                 request: rejected,
                 generation,
                 decision,
-            }) if rejected == request && *expected == pointer_sha256(&head.pointer)? => {
-                Some(PublicationSource::DurableRetry(
-                    rejected.clone(),
-                    *generation + 1,
-                    decision.clone(),
-                ))
+            }) if rejected == request
+                && *expected == pointer_sha256(&head.pointer)?
+                && legal_lineage("ready", *generation, decision.as_deref()) =>
+            {
+                generation.checked_add(1).map(|next| {
+                    PublicationSource::DurableRetry(rejected.clone(), next, decision.clone())
+                })
             }
             _ => None,
         });
@@ -407,24 +408,66 @@ fn refused(reason: &str) -> Value {
     json!({"status": "refused", "reason": reason})
 }
 
-// Receipt-first: a committed cut replays only a receipt whose request binding matches exactly.
-fn selected_receipt(read: &Value, req: &OperatorRequest, workspace: &str) -> Value {
-    let found = read["receipts"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .find(|receipt| {
-            let binding = &receipt["binding"];
-            binding["operationFamily"] == req.operation.as_str()
-                && binding["principalId"] == req.principal.as_str()
-                && binding["requestDigest"] == req.request_digest.as_str()
-                && binding["scope"]["tenantId"] == TENANT
-                && binding["scope"]["root"]["workspaceId"] == workspace
-        });
+// Shape of the bounded one-reopen protocol. Witness Ready and Spent sit at generations 1 and 2
+// with no decision. The fence is generation 3 with its decision. The reopened Ready and Spent
+// are generations 4 and 5 and keep that decision. Any other combination is malformed.
+fn legal_lineage(state: &str, generation: u64, decision: Option<&str>) -> bool {
+    matches!(
+        (state, generation, decision.is_some()),
+        ("ready" | "spent", 1 | 2, false) | ("fenced", 3, true) | ("ready" | "spent", 4 | 5, true)
+    )
+}
+
+// Every selected receipt keyed by its authoritative receipt key (scan prefix = receipt tag).
+async fn selected_receipts(
+    memory: ScopedStorage,
+    scope: StateScope,
+) -> Result<Vec<(Vec<u8>, Value)>, Box<dyn std::error::Error>> {
+    let store = ControlMvpStateStore::new(memory, scope)?;
+    let token = store.current_state_token().await?;
+    let reader = store.read_at(token).await?;
+    let page = reader.scan(ScanRequest::new(vec![3])).await?;
+    if page.continuation().is_some() {
+        return Err("unexpected paginated cut".into());
+    }
+    page.entries()
+        .iter()
+        .map(
+            |entry| -> Result<(Vec<u8>, Value), Box<dyn std::error::Error>> {
+                Ok((
+                    entry.key().to_vec(),
+                    serde_json::from_slice::<Value>(entry.value().bytes())?,
+                ))
+            },
+        )
+        .collect()
+}
+
+// Receipt-first: replay only the receipt stored under this exact key with a matching binding.
+fn matching_receipt(
+    receipts: &[(Vec<u8>, Value)],
+    req: &OperatorRequest,
+    workspace: &str,
+) -> Value {
+    let found = receipts.iter().find(|(key, receipt)| {
+        let binding = &receipt["binding"];
+        key.as_slice() == req.receipt_key.as_slice()
+            && binding["operationFamily"] == req.operation.as_str()
+            && binding["principalId"] == req.principal.as_str()
+            && binding["requestDigest"] == req.request_digest.as_str()
+            && binding["scope"]["tenantId"] == TENANT
+            && binding["scope"]["root"]["workspaceId"] == workspace
+    });
     found.map_or_else(
         || refused("no selected receipt matches this request"),
-        |receipt| json!({"status": "replayed", "value": receipt["response"]}),
+        |(_, receipt)| json!({"status": "replayed", "value": receipt["response"]}),
     )
+}
+
+fn next_generation(generation: u64) -> Result<u64, Value> {
+    generation
+        .checked_add(1)
+        .ok_or_else(|| refused("retry generation would overflow"))
 }
 
 // Decides the next retry record from the pinned selection. Each refusal is a zero-write reply.
@@ -463,6 +506,9 @@ fn next_permit(
         ),
         CreateRetry::Spent { .. } => return Err(refused("legacy unbound spent record")),
     };
+    if !legal_lineage(state, generation, decision.as_deref()) {
+        return Err(refused("retry lineage is not a legal protocol shape"));
+    }
     if state != req.expected_state {
         return Err(refused("selected state differs from the approved state"));
     }
@@ -502,7 +548,7 @@ fn next_permit(
             CreateRetry::Fenced {
                 pointer_sha256: req.pointer_sha256.clone(),
                 request: request.clone(),
-                generation: generation + 1,
+                generation: next_generation(generation)?,
                 decision: req.decision.clone(),
             }
         }
@@ -513,7 +559,7 @@ fn next_permit(
             CreateRetry::Ready {
                 pointer_sha256: req.pointer_sha256.clone(),
                 request: request.clone(),
-                generation: generation + 1,
+                generation: next_generation(generation)?,
                 decision: Some(req.decision.clone()),
             }
         }
@@ -572,9 +618,13 @@ pub(super) async fn operator(
     }
     if !head.inline.is_empty() {
         let scope = StateScope::new(TENANT, workspace, "catalog");
-        let cut = inline::open_cut(store, workspace, head).await?;
-        let read = inline::exact(cut.memory, scope).await?;
-        return Ok(selected_receipt(&read, &req, workspace));
+        let Ok(cut) = inline::open_cut(store, workspace, head).await else {
+            return Ok(refused("unreadable selected cut"));
+        };
+        let Ok(receipts) = selected_receipts(cut.memory, scope).await else {
+            return Ok(refused("unreadable selected cut"));
+        };
+        return Ok(matching_receipt(&receipts, &req, workspace));
     }
     let next = match next_permit(store, &req, &head) {
         Ok(next) => next,

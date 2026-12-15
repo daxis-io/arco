@@ -149,6 +149,38 @@ async fn advance_retry_head(
     }
 }
 
+// Decides whether this request may publish: a durable permit must match the pinned pointer and
+// create binding, and a witness-only fixture must match its one-use rejected create.
+fn retry_permit(
+    state: &NativeRetry,
+    head: &Head,
+    request: CreateBinding,
+    version: &str,
+) -> arco_catalog::Result<Option<PublicationSource>> {
+    if state.durable {
+        return Ok(match &head.native_create_retry {
+            Some(CreateRetry::Ready {
+                pointer_sha256: expected,
+                request: rejected,
+                generation,
+            }) if rejected == &request && *expected == pointer_sha256(&head.pointer)? => Some(
+                PublicationSource::DurableRetry(rejected.clone(), *generation + 1),
+            ),
+            _ => None,
+        });
+    }
+    if head.native_create_retry.is_some() {
+        return Ok(None);
+    }
+    let consumed = state
+        .rejected
+        .lock()
+        .map_err(invalid)?
+        .take_if(|rejected| rejected.version == version && rejected.request == request)
+        .is_some();
+    Ok(consumed.then_some(PublicationSource::RejectedCreate))
+}
+
 #[async_trait::async_trait]
 impl InlineCatalogFixture for Rolling {
     async fn open(
@@ -210,34 +242,7 @@ impl InlineCatalogFixture for Rolling {
         } else if let Some((state, request)) = retry
             && head.inline.is_empty()
         {
-            if state.durable {
-                match &head.native_create_retry {
-                    Some(CreateRetry::Ready {
-                        pointer_sha256: expected,
-                        request: rejected,
-                        generation,
-                    }) if rejected == &request && *expected == pointer_sha256(&head.pointer)? => {
-                        Some(PublicationSource::DurableRetry(
-                            rejected.clone(),
-                            *generation + 1,
-                        ))
-                    }
-                    _ => None,
-                }
-            } else if head.native_create_retry.is_none()
-                && state
-                    .rejected
-                    .lock()
-                    .map_err(invalid)?
-                    .take_if(|rejected| {
-                        rejected.version == meta.version && rejected.request == request
-                    })
-                    .is_some()
-            {
-                Some(PublicationSource::RejectedCreate)
-            } else {
-                None
-            }
+            retry_permit(&state, &head, request, &meta.version)?
         } else {
             None
         };

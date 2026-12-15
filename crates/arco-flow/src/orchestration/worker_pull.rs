@@ -43,7 +43,7 @@ use super::{
     },
     compactor::{
         DispatchOutboxRow, DispatchStatus, FoldState, MicroCompactor, OrchestrationManifest,
-        TaskRow, TaskState, service::DeltaTombstoneMode,
+        TaskRow, TaskState, pointer::claim::ClaimedPointer, service::DeltaTombstoneMode,
     },
     events::{OrchestrationEvent, OrchestrationEventData, TaskOutcome},
     state::{CancelRunDisposition, CancelRunOutcome, CancelRunRequest, run_detail_from_state},
@@ -379,6 +379,7 @@ pub(crate) struct PullUpdate<'a> {
     pub(crate) preloaded_projection: Option<(&'a OrchestrationManifest, &'a FoldState)>,
     pub(crate) valid_before: Option<DateTime<Utc>>,
     pub(crate) clock: Clock,
+    pub(super) pointer_claim: Option<&'a ClaimedPointer<'a>>,
 }
 
 enum Readback {
@@ -464,6 +465,7 @@ pub struct WorkerPull {
     config: Arc<WorkerPullConfig>,
     config_id: String,
     clock: Clock,
+    pointer_claim_enabled: bool,
     native_delta_table: Option<String>,
     snapshot_hold: Option<(SnapshotWorkspaceScope, CheckSnapshotHold)>,
 }
@@ -513,6 +515,7 @@ impl WorkerPull {
             config: Arc::new(config),
             config_id: hex::encode(mac.finalize().into_bytes()),
             clock: Arc::new(Utc::now),
+            pointer_claim_enabled: false,
             native_delta_table: None,
             snapshot_hold: None,
         })
@@ -1089,6 +1092,17 @@ impl WorkerPull {
         )
     }
 
+    /// Opts an isolated worker-pull host into claiming its workspace pointer on lock acquisition.
+    ///
+    /// All writers for the scope must support claimed pointers and this host needs a
+    /// backend with body-bound CAS reads. An ambiguous lock acquisition can leave the
+    /// lock held until TTL, since the host cannot assume it won.
+    #[must_use]
+    pub fn with_pointer_takeover_fence(mut self) -> Self {
+        self.pointer_claim_enabled = true;
+        self
+    }
+
     fn invocation_deadline() -> TokioInstant {
         TokioInstant::now() + OPERATION_TIMEOUT
     }
@@ -1127,23 +1141,38 @@ impl WorkerPull {
             self.storage.backend().clone(),
             orchestration_compaction_lock_path(),
         );
+        let lock = if self.pointer_claim_enabled {
+            lock.with_acquisition_identity()
+        } else {
+            lock
+        };
         let work_deadline = deadline - LOCK_RELEASE_RESERVE;
         for _ in 0..3 {
             let guard = Self::before(work_deadline, lock.acquire(DEFAULT_LOCK_TTL, 8)).await??;
             let result = Self::before(
                 work_deadline,
-                Box::pin(self.transact_locked(
-                    sequence,
-                    guard.fencing_token().sequence(),
-                    preloaded.take(),
-                    &mut decide,
-                )),
+                Box::pin(async {
+                    let claim = if self.pointer_claim_enabled {
+                        Some(ClaimedPointer::acquire(&self.storage, &guard).await?)
+                    } else {
+                        None
+                    };
+                    self.transact_locked(
+                        sequence,
+                        guard.fencing_token().sequence(),
+                        claim.as_ref(),
+                        preloaded.take(),
+                        &mut decide,
+                    )
+                    .await
+                }),
             )
             .await;
             // Keep the guard outside the canceled work so one-shot hosts can await release.
             Self::before(deadline, guard.release()).await??;
             let result = result?;
-            if matches!(&result, Err(PullError::Authority(Error::Core(arco_core::Error::PreconditionFailed { message }))) if message == PULL_RECHECK)
+            if !self.pointer_claim_enabled
+                && matches!(&result, Err(PullError::Authority(Error::Core(arco_core::Error::PreconditionFailed { message }))) if message == PULL_RECHECK)
             {
                 continue;
             }
@@ -1197,6 +1226,7 @@ impl WorkerPull {
         &self,
         sequence: bool,
         fence: u64,
+        claim: Option<&ClaimedPointer<'_>>,
         preloaded: Option<(OrchestrationManifest, FoldState)>,
         decide: &mut impl FnMut(
             &FoldState,
@@ -1205,7 +1235,17 @@ impl WorkerPull {
             u64,
         ) -> PullResult<Decision<T>>,
     ) -> PullResult<SelectedPull<T>> {
-        let (manifest, fold) = self.load_locked_projection(preloaded).await?;
+        let (manifest, fold) = if let Some(claim) = claim {
+            let manifest = self
+                .compactor
+                .manifest_for_pointer(&claim.decoded.logical)
+                .await?;
+            let fold = self.compactor.load_manifest_projection(&manifest).await?;
+            claim.verify(&self.storage, &claim.version).await?;
+            (manifest, fold)
+        } else {
+            self.load_locked_projection(preloaded).await?
+        };
         let mut authority = manifest
             .worker_pull
             .clone()
@@ -1224,6 +1264,9 @@ impl WorkerPull {
             }
         }
         if !decision.changed && manifest.uses_worker_pull() {
+            if let Some(claim) = claim {
+                claim.verify(&self.storage, &claim.version).await?;
+            }
             return Ok(SelectedPull {
                 value: decision.value,
                 manifest,
@@ -1244,6 +1287,7 @@ impl WorkerPull {
             preloaded_projection,
             valid_before: decision.valid_before,
             clock: self.clock.clone(),
+            pointer_claim: claim,
         };
         let (published, compacted_projection) = self
             .compactor
@@ -1255,7 +1299,7 @@ impl WorkerPull {
             .await?;
         let selected = self
             .compactor
-            .read_worker_pull_manifest(&published)
+            .read_worker_pull_manifest(&published, claim)
             .await?
             .ok_or(PullError::Retryable(
                 "worker-pull revision needs visible readback",
@@ -1297,6 +1341,11 @@ impl WorkerPull {
             }
             Readback::Projection => Some(self.compactor.load_manifest_projection(&selected).await?),
         };
+        if let Some(claim) = claim {
+            claim
+                .verify(&self.storage, &published.pointer_version)
+                .await?;
+        }
         Ok(SelectedPull {
             value: decision.value,
             manifest: selected,

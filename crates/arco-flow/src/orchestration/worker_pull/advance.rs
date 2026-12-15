@@ -16,14 +16,18 @@ impl WorkerPull {
     /// Returns an error on an uncertain read or publication. Callers may retry.
     pub async fn advance(&self) -> PullResult<AdvanceReply> {
         let deadline = Self::invocation_deadline();
-        let preloaded = Self::before(deadline - LOCK_RELEASE_RESERVE, async {
-            let Some(manifest) = self.compactor.selected_worker_pull_manifest().await? else {
-                return Ok::<_, crate::error::Error>(None);
-            };
-            let fold = self.compactor.load_manifest_projection(&manifest).await?;
-            Ok(Some((manifest, fold)))
-        })
-        .await??;
+        let preloaded = if self.pointer_claim_enabled {
+            None
+        } else {
+            Self::before(deadline - LOCK_RELEASE_RESERVE, async {
+                let Some(manifest) = self.compactor.selected_worker_pull_manifest().await? else {
+                    return Ok::<_, crate::error::Error>(None);
+                };
+                let fold = self.compactor.load_manifest_projection(&manifest).await?;
+                Ok(Some((manifest, fold)))
+            })
+            .await??
+        };
 
         // An idle hint describes the immutable head observed by this invocation.
         if let Some((manifest, fold)) = &preloaded

@@ -1,0 +1,343 @@
+use super::*;
+use crate::orchestration::compactor::pointer::{DecodedPointer, LogicalPointer, ReadPointer, read};
+use crate::orchestration_manifest_pointer_path;
+use sha2::Digest as _;
+
+fn fixture() -> (Arc<FaultBackend>, WorkerPull, WorkerPull) {
+    let backend =
+        Arc::new(FaultBackend::new(Arc::new(MemoryBackend::new())).with_bound_pointer_reads());
+    let clock = ManualClock::new();
+    let first = clock.attach(
+        WorkerPull::new(backend.scope(), config())
+            .unwrap()
+            .with_pointer_takeover_fence(),
+    );
+    let second = clock.attach(
+        WorkerPull::new(backend.scope(), config())
+            .unwrap()
+            .with_pointer_takeover_fence(),
+    );
+    (backend, first, second)
+}
+
+fn lock(storage: &ScopedStorage) -> DistributedLock<dyn StorageBackend> {
+    DistributedLock::new(
+        storage.backend().clone(),
+        orchestration_compaction_lock_path(),
+    )
+    .with_acquisition_identity()
+}
+
+async fn current(storage: &ScopedStorage) -> (DecodedPointer, String) {
+    let observed = read(storage, ReadPointer::Claim).await.unwrap();
+    (observed.decoded, observed.physical_version.unwrap())
+}
+
+#[tokio::test]
+async fn pointer_takeover_fences_delayed_worker_pull_put() {
+    let (backend, first, second) = fixture();
+    let stable = plan("stable", 1);
+    first.accept_plan(&stable).await.unwrap();
+    let grant = grant(first.claim("left", "first").await.unwrap());
+    let (selected, _) = first.compactor.load_state().await.unwrap();
+    let authority = selected.worker_pull.unwrap();
+    assert_eq!(authority.receipts["first"].generation, grant.generation);
+
+    backend.arm(Fault::ArmPausePublication);
+    let abandoned = plan("abandoned", 1);
+    let (late, winner_version) = tokio::join!(first.accept_plan(&abandoned), async {
+        backend.arrived.notified().await;
+        // This is A's actual final PUT, with the bytes and CAS token it already chose.
+        let (path, candidate, condition) = backend.delayed_put.lock().unwrap().take().unwrap();
+        let (before, before_version) = current(&first.storage).await;
+        assert!(path.ends_with(orchestration_manifest_pointer_path()));
+        assert_eq!(
+            path,
+            first
+                .storage
+                .head_raw(orchestration_manifest_pointer_path())
+                .await
+                .unwrap()
+                .unwrap()
+                .path
+        );
+        let proposed = crate::orchestration::compactor::pointer::decode(candidate).unwrap();
+        assert_eq!(proposed.claim(), before.claim());
+        assert_ne!(proposed.logical_bytes, before.logical_bytes);
+        assert!(
+            matches!(condition, WritePrecondition::MatchesVersion(version) if version == before_version)
+        );
+
+        lock(&second.storage).force_break().await.unwrap();
+        assert_eq!(
+            second.accept_plan(&stable).await.unwrap(),
+            selected.revision_ulid
+        );
+
+        let (after, after_version) = current(&second.storage).await;
+        assert_eq!(after.logical_bytes, before.logical_bytes);
+        assert_ne!(after.claim(), before.claim());
+        assert_ne!(after_version, before_version);
+        assert_eq!(after.selected().unwrap().manifest_id, selected.manifest_id);
+        assert_eq!(after.selected().unwrap().epoch, selected.epoch);
+        let visible = second.compactor.load_current_manifest_only().await.unwrap();
+        assert_eq!(visible.revision_ulid, selected.revision_ulid);
+        assert_eq!(
+            visible.previous_manifest_path,
+            selected.previous_manifest_path
+        );
+        assert_eq!(
+            serde_json::to_value(&visible.watermarks).unwrap(),
+            serde_json::to_value(&selected.watermarks).unwrap()
+        );
+        assert_eq!(visible.worker_pull.unwrap().receipts, authority.receipts);
+
+        backend.resume.notify_one();
+        (before_version, after_version)
+    });
+    assert!(late.is_err());
+    assert!(matches!(
+        backend.pointer_writes.lock().unwrap().last().unwrap(),
+        (WritePrecondition::MatchesVersion(expected), WriteResult::PreconditionFailed { current_version })
+            if expected == &winner_version.0 && current_version == &winner_version.1
+    ));
+    let (visible, fold) = second.compactor.load_state().await.unwrap();
+    assert_eq!(visible.revision_ulid, selected.revision_ulid);
+    let state = visible.worker_pull.unwrap();
+    assert_eq!(state.receipts, authority.receipts);
+    assert!(!state.accepted_runs.contains_key("abandoned"));
+    assert!(!fold.runs.contains_key("abandoned"));
+}
+
+#[tokio::test]
+async fn pointer_takeover_orders_a_publication_that_lands_before_the_claim() {
+    let (backend, first, second) = fixture();
+    first.accept_plan(&plan("stable", 1)).await.unwrap();
+    backend.arm(Fault::ArmPausePublication);
+    let candidate = plan("already-landed", 1);
+    let (late, next) = tokio::join!(first.accept_plan(&candidate), async {
+        backend.arrived.notified().await;
+        let next_lock = lock(&second.storage);
+        next_lock.force_break().await.unwrap();
+        let next = next_lock.acquire(DEFAULT_LOCK_TTL, 1).await.unwrap();
+        backend.resume.notify_one();
+        next
+    });
+    // A's PUT won before B claimed, but A already lost its lock and cannot acknowledge.
+    assert!(late.is_err());
+    assert!(matches!(
+        backend.pointer_writes.lock().unwrap().last(),
+        Some((_, WriteResult::Success { .. }))
+    ));
+    let (prior, prior_version) = current(&second.storage).await;
+    let claimed = ClaimedPointer::acquire(&second.storage, &next)
+        .await
+        .unwrap();
+    assert_eq!(claimed.decoded.logical_bytes, prior.logical_bytes);
+    assert_ne!(claimed.version, prior_version);
+    let (_, fold) = second.compactor.load_state().await.unwrap();
+    assert!(fold.runs.contains_key("already-landed"));
+    next.release().await.unwrap();
+}
+
+#[tokio::test]
+async fn pointer_takeover_refuses_old_acknowledgement_even_when_batch_is_visible() {
+    let (backend, first, second) = fixture();
+    first.accept_plan(&plan("stable", 1)).await.unwrap();
+    backend.arm(Fault::ArmPausePublicationAck);
+    let candidate = plan("published", 1);
+    let (late, selected) = tokio::join!(first.accept_plan(&candidate), async {
+        backend.arrived.notified().await;
+        let (published, old_version) = current(&first.storage).await;
+        lock(&second.storage).force_break().await.unwrap();
+        let revision = second.accept_plan(&candidate).await.unwrap();
+        let (claimed, new_version) = current(&second.storage).await;
+        assert_eq!(published.logical_bytes, claimed.logical_bytes);
+        assert_ne!(new_version, old_version);
+        backend.resume.notify_one();
+        revision
+    });
+    assert!(late.is_err());
+    assert_eq!(
+        second
+            .compactor
+            .load_current_manifest_only()
+            .await
+            .unwrap()
+            .revision_ulid,
+        selected
+    );
+}
+
+#[tokio::test]
+async fn pointer_takeover_pending_resume_renewal_and_recreated_sequence() {
+    let (backend, host, _) = fixture();
+    let lock = lock(&host.storage);
+    let mut first = lock.acquire(DEFAULT_LOCK_TTL, 1).await.unwrap();
+    let (pending, original_version) = current(&host.storage).await;
+    assert!(matches!(pending.logical, LogicalPointer::Pending));
+
+    {
+        let claimed = ClaimedPointer::acquire(&host.storage, &first)
+            .await
+            .unwrap();
+        assert_eq!(claimed.decoded.logical_bytes, pending.logical_bytes);
+        assert_ne!(claimed.version, original_version);
+        assert!(host.compactor.visible_manifest().await.unwrap().is_none());
+    }
+    let (_, claimed_version) = current(&host.storage).await;
+    first.extend(Duration::from_secs(5)).await.unwrap();
+    let cached = ClaimedPointer::acquire(&host.storage, &first)
+        .await
+        .unwrap();
+    assert_eq!(cached.version, claimed_version);
+    assert_eq!(backend.pointer_writes.lock().unwrap().len(), 1);
+
+    backend
+        .delete(orchestration_compaction_lock_path())
+        .await
+        .unwrap();
+    let recreated = lock.acquire(DEFAULT_LOCK_TTL, 1).await.unwrap();
+    assert_eq!(
+        first.fencing_token().sequence(),
+        recreated.fencing_token().sequence()
+    );
+    assert_ne!(first.acquisition_id(), recreated.acquisition_id());
+    assert!(
+        ClaimedPointer::acquire(&host.storage, &recreated)
+            .await
+            .is_err()
+    );
+    assert!(cached.verify(&host.storage, &cached.version).await.is_err());
+    recreated.release().await.unwrap();
+
+    let next = lock.acquire(DEFAULT_LOCK_TTL, 1).await.unwrap();
+    let replacement = ClaimedPointer::acquire(&host.storage, &next).await.unwrap();
+    assert_ne!(replacement.version, claimed_version);
+    assert!(cached.verify(&host.storage, &cached.version).await.is_err());
+    assert!(
+        cached
+            .verify(&host.storage, &replacement.version)
+            .await
+            .is_err()
+    );
+    assert!(
+        ClaimedPointer::acquire(&host.storage, &first)
+            .await
+            .is_err()
+    );
+    next.release().await.unwrap();
+
+    host.accept_plan(&plan("initial", 1)).await.unwrap();
+    let (selected, _) = current(&host.storage).await;
+    assert!(selected.selected().unwrap().parent_pointer_hash.is_none());
+}
+
+#[tokio::test]
+async fn pointer_takeover_hashes_exact_historical_parent_bytes() {
+    let (_, first, second) = fixture();
+    let legacy = WorkerPull::new(first.storage.clone(), config()).unwrap();
+    legacy.accept_plan(&plan("raw", 1)).await.unwrap();
+    let path = orchestration_manifest_pointer_path();
+    let raw = first.storage.get_raw(path).await.unwrap();
+    let historical = Bytes::from([b" \r\n".as_slice(), &raw, b"\t"].concat());
+    first
+        .storage
+        .put_raw(path, historical.clone(), WritePrecondition::None)
+        .await
+        .unwrap();
+
+    first.accept_plan(&plan("raw", 1)).await.unwrap();
+    let (claimed, _) = current(&first.storage).await;
+    assert_eq!(claimed.logical_bytes, historical);
+    assert!(legacy.advance().await.is_err());
+    assert!(legacy.compactor.compact_events(vec![]).await.is_err());
+
+    second.accept_plan(&plan("next", 1)).await.unwrap();
+    let (next, _) = current(&second.storage).await;
+    assert_eq!(
+        next.selected().unwrap().parent_pointer_hash,
+        Some(format!("sha256:{:x}", Sha256::digest(&historical)))
+    );
+}
+
+#[tokio::test]
+async fn pointer_takeover_reconciles_own_lost_reply_and_rejects_a_newer_claim() {
+    let (backend, first, second) = fixture();
+    let stable = plan("stable", 1);
+    first.accept_plan(&stable).await.unwrap();
+    let initial = backend.pointer_writes.lock().unwrap().len();
+    backend.arm(Fault::After);
+    let stable_revision = first.accept_plan(&stable).await.unwrap();
+    assert_eq!(backend.pointer_writes.lock().unwrap().len(), initial + 1);
+
+    backend.arm(Fault::PauseLostClaimReply);
+    let (late, winner) = tokio::join!(first.accept_plan(&stable), async {
+        backend.arrived.notified().await;
+        lock(&second.storage).force_break().await.unwrap();
+        let result = second.accept_plan(&stable).await.unwrap();
+        backend.resume.notify_one();
+        result
+    });
+    assert!(late.is_err());
+    assert_eq!(winner, stable_revision);
+    assert_eq!(backend.pointer_writes.lock().unwrap().len(), initial + 3);
+}
+
+#[tokio::test]
+async fn pointer_takeover_refuses_missing_unsupported_and_unusable_tokens() {
+    let (backend, host, _) = fixture();
+    let path = orchestration_manifest_pointer_path();
+    backend.arm(Fault::UnchangedClaimToken);
+    assert!(host.advance().await.is_err());
+    assert_eq!(backend.pointer_writes.lock().unwrap().len(), 1);
+    assert!(host.compactor.visible_manifest().await.unwrap().is_none());
+
+    backend.pointer_writes.lock().unwrap().clear();
+    host.storage.delete(path).await.unwrap();
+    let error = host.advance().await.unwrap_err();
+    assert!(error.missing_manifest_pointer_message().is_some());
+    assert!(backend.pointer_writes.lock().unwrap().is_empty());
+    assert!(host.storage.head_raw(path).await.unwrap().is_none());
+
+    for blank_pointer_token in [false, true] {
+        let mut backend = FaultBackend::new(Arc::new(MemoryBackend::new()));
+        backend.bind_pointer_reads = blank_pointer_token;
+        backend.blank_pointer_token = blank_pointer_token;
+        let backend = Arc::new(backend);
+        let host = WorkerPull::new(backend.scope(), config())
+            .unwrap()
+            .with_pointer_takeover_fence();
+        assert!(host.advance().await.is_err());
+        assert!(backend.pointer_writes.lock().unwrap().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn pointer_takeover_refuses_exhausted_lease_and_keeps_ambiguous_acquisition_held() {
+    let (backend, host, _) = fixture();
+    let lock_path = orchestration_compaction_lock_path();
+    backend.arm(Fault::LoseLockAcquisitionReply);
+    assert!(host.advance().await.is_err());
+    assert!(lock(&host.storage).is_locked().await.unwrap());
+    assert_eq!(backend.take_lock_acquisitions(), 1);
+    assert!(backend.pointer_writes.lock().unwrap().is_empty());
+
+    let exhausted = LockInfo::new("exhausted", Duration::ZERO, u64::MAX);
+    backend
+        .put(
+            lock_path,
+            serde_json::to_vec(&exhausted).unwrap().into(),
+            WritePrecondition::None,
+        )
+        .await
+        .unwrap();
+    assert!(
+        host.advance()
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("sequence exhausted")
+    );
+    assert!(backend.pointer_writes.lock().unwrap().is_empty());
+}

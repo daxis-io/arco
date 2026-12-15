@@ -114,6 +114,7 @@ async fn live_paths(
                 format_version: VERSION,
                 pointer: parent,
                 inline: BTreeMap::new(),
+                native_create_retry: None,
             },
         )
         .await?;

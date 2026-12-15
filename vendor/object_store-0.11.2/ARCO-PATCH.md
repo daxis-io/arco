@@ -29,6 +29,22 @@ Installing the observer disables redirects and reqwest retries so object_store
 owns retries at the observed boundary. The workspace pins reqwest 0.12.28 for
 this API.
 
+## Qualification-only S3 conditional rejection
+
+The same `qualification-http-observer` feature exposes the explicit
+`QUALIFICATION_SIMULATED_CONDITIONAL_CONFLICT` switch in `src/lib.rs`. The
+numeric-loopback native catalog example sets it before creating clients.
+`src/client/mod.rs` disables redirects and reqwest retries for that process.
+
+For S3 If-Match PUTs, `src/aws/client.rs` uses the existing quick-xml reader
+to recognize HTTP 409 with one direct `ConditionalRequestConflict` code in
+a well-formed, flat S3 `Error` envelope. The qualification parser admits an
+XML 1.0 UTF-8 declaration and scalar provider metadata. `src/client/retry.rs`
+uses strict UTF-8 for these qualification responses before classification.
+Malformed, unrelated, ambiguous, and nested error bodies and HTTP 412 take
+the unconfirmed error path. The ordinary S3 client keeps its existing
+classification and response decoding.
+
 ## Rust 1.95 lint cleanup
 
 `src/azure/credential.rs` drops redundant parentheses around the Azure header

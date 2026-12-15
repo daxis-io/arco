@@ -11,6 +11,8 @@ use arco_core::scoped_storage::ScopedPath;
 use arco_core::storage::{WritePrecondition, WriteResult};
 use arco_core::{ReplayBinding, ScopedStorage};
 use base64::{Engine, engine::general_purpose::STANDARD};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 #[derive(Default)]
 pub struct Rolling {
@@ -19,7 +21,7 @@ pub struct Rolling {
 
 struct NativeRetry {
     workspace: String,
-    // This exact root has one activation winner. Restarting loses its rejection evidence.
+    durable: bool,
     rejected: Mutex<Option<RejectedCreate>>,
 }
 
@@ -28,15 +30,27 @@ struct RejectedCreate {
     request: CreateBinding,
 }
 
-#[derive(PartialEq, Eq)]
-struct CreateBinding {
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct CreateBinding {
     receipt_key: Vec<u8>,
     caller: ReplayBinding,
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case", deny_unknown_fields)]
+pub(super) enum CreateRetry {
+    Ready {
+        pointer_sha256: String,
+        request: CreateBinding,
+    },
+    Spent,
 }
 
 enum PublicationSource {
     Stock(Option<(Arc<NativeRetry>, CreateBinding)>),
     RejectedCreate,
+    DurableRetry,
 }
 
 struct Publication {
@@ -45,14 +59,16 @@ struct Publication {
     selected_version: String,
     activation: Head,
     source: PublicationSource,
+    durable: bool,
     before: Vec<ScopedPath>,
 }
 
 impl Rolling {
-    pub fn native_retry(workspace: String) -> Self {
+    pub fn native_retry(workspace: String, durable: bool) -> Self {
         Self {
             native_retry: Some(Arc::new(NativeRetry {
                 workspace,
+                durable,
                 rejected: Mutex::new(None),
             })),
         }
@@ -85,6 +101,36 @@ fn acknowledged(result: arco_core::Result<WriteResult>) -> arco_catalog::Result<
     }
 }
 
+fn pointer_sha256(pointer: &serde_json::Value) -> arco_catalog::Result<String> {
+    let bytes = arco_core::canonical_json::to_canonical_bytes(pointer).map_err(invalid)?;
+    Ok(format!("{:x}", Sha256::digest(bytes)))
+}
+
+async fn advance_retry_head(
+    provider: &ScopedStorage,
+    head: &Head,
+    previous: &str,
+) -> arco_catalog::Result<String> {
+    let image = encode(head).map_err(|error| CatalogError::AmbiguousAuthorityOutcome {
+        message: format!("native create retry state cannot be recorded: {error}"),
+    })?;
+    let result = provider
+        .put_raw(
+            inline::HEAD,
+            image,
+            WritePrecondition::MatchesVersion(previous.to_owned()),
+        )
+        .await;
+    match result {
+        Ok(WriteResult::Success { version }) if !version.is_empty() && version != previous => {
+            Ok(version)
+        }
+        result => Err(CatalogError::AmbiguousAuthorityOutcome {
+            message: format!("native create retry state transition unconfirmed: {result:?}"),
+        }),
+    }
+}
+
 #[async_trait::async_trait]
 impl InlineCatalogFixture for Rolling {
     async fn open(
@@ -93,12 +139,10 @@ impl InlineCatalogFixture for Rolling {
         create: Option<InlineCatalogCreate<'_>>,
     ) -> arco_catalog::Result<(ScopedStorage, Option<Box<dyn InlineCatalogPublication>>)> {
         let workspace = storage.workspace_id();
+        let native = self.native_retry.as_deref();
         if storage.tenant_id() != TENANT
             || !workspace.starts_with("inline-proof-rolling-")
-            || self
-                .native_retry
-                .as_ref()
-                .is_some_and(|retry| workspace != retry.workspace)
+            || native.is_some_and(|retry| workspace != retry.workspace)
         {
             return Err(invalid("dedicated rolling fixture required"));
         }
@@ -112,11 +156,12 @@ impl InlineCatalogFixture for Rolling {
                 format_version: inline::VERSION,
                 pointer: value,
                 inline: std::collections::BTreeMap::new(),
+                native_create_retry: None,
             }
         } else {
             serde_json::from_value(value).map_err(invalid)?
         };
-        if self.native_retry.is_some() && head.format_version != inline::VERSION {
+        if native.is_some() && head.format_version != inline::VERSION {
             return Err(invalid("native retry requires format 9001"));
         }
         let memory = inline::open_cut(storage, workspace, head.clone())
@@ -128,30 +173,49 @@ impl InlineCatalogFixture for Rolling {
             .as_ref()
             .zip(create.as_ref())
             .and_then(|(state, request)| {
-                Some((
-                    Arc::clone(state),
-                    CreateBinding {
-                        receipt_key: request.receipt_key.to_vec(),
-                        caller: request.binding?.clone(),
-                    },
-                ))
+                let caller = request.binding?;
+                caller.scope.is(storage.scope()).then(|| {
+                    (
+                        Arc::clone(state),
+                        CreateBinding {
+                            receipt_key: request.receipt_key.to_vec(),
+                            caller: caller.clone(),
+                        },
+                    )
+                })
             });
-        // Spending before rendering keeps the activation closed if the retry fails or is canceled.
         let source = if stock && create.is_some() {
             if inline::sequence(&head.pointer).map_err(invalid)? >= 3 {
                 return Err(invalid("create would exceed the three-revision fixture"));
             }
             Some(PublicationSource::Stock(retry))
-        } else if head.inline.is_empty()
-            && let Some((state, request)) = retry
-            && state
-                .rejected
-                .lock()
-                .map_err(invalid)?
-                .take_if(|rejected| rejected.version == meta.version && rejected.request == request)
-                .is_some()
+        } else if let Some((state, request)) = retry
+            && head.inline.is_empty()
         {
-            Some(PublicationSource::RejectedCreate)
+            if state.durable {
+                match &head.native_create_retry {
+                    Some(CreateRetry::Ready {
+                        pointer_sha256: expected,
+                        request: rejected,
+                    }) if rejected == &request && *expected == pointer_sha256(&head.pointer)? => {
+                        Some(PublicationSource::DurableRetry)
+                    }
+                    _ => None,
+                }
+            } else if head.native_create_retry.is_none()
+                && state
+                    .rejected
+                    .lock()
+                    .map_err(invalid)?
+                    .take_if(|rejected| {
+                        rejected.version == meta.version && rejected.request == request
+                    })
+                    .is_some()
+            {
+                Some(PublicationSource::RejectedCreate)
+            } else {
+                None
+            }
         } else {
             None
         };
@@ -165,6 +229,7 @@ impl InlineCatalogFixture for Rolling {
                 selected_version: meta.version,
                 activation: head,
                 source,
+                durable: native.is_some_and(|state| state.durable),
                 before,
             }))
         } else {
@@ -176,7 +241,7 @@ impl InlineCatalogFixture for Rolling {
 
 #[async_trait::async_trait]
 impl InlineCatalogPublication for Publication {
-    async fn publish(self: Box<Self>) -> arco_catalog::Result<()> {
+    async fn publish(mut self: Box<Self>) -> arco_catalog::Result<()> {
         let objects = inline::candidate_objects(&self.memory, &self.before)
             .await
             .map_err(invalid)?;
@@ -189,10 +254,17 @@ impl InlineCatalogPublication for Publication {
                 .into_iter()
                 .map(|(p, b)| (p, STANDARD.encode(b)))
                 .collect(),
+            native_create_retry: None,
         };
         // Validate both images before retiring format 9.
         let create = encode(&head)?;
         let (activated, retry) = match self.source {
+            PublicationSource::Stock(retry) if self.durable => {
+                let version =
+                    advance_retry_head(&self.provider, &self.activation, &self.selected_version)
+                        .await?;
+                (version, retry)
+            }
             PublicationSource::Stock(retry) => {
                 let result = self
                     .provider
@@ -205,6 +277,14 @@ impl InlineCatalogPublication for Publication {
                 (acknowledged(result)?, retry)
             }
             PublicationSource::RejectedCreate => (self.selected_version, None),
+            PublicationSource::DurableRetry => {
+                // A lost or rejected spend cannot authorize a create PUT.
+                self.activation.native_create_retry = Some(CreateRetry::Spent);
+                let version =
+                    advance_retry_head(&self.provider, &self.activation, &self.selected_version)
+                        .await?;
+                (version, None)
+            }
         };
         let result = self
             .provider
@@ -218,13 +298,37 @@ impl InlineCatalogPublication for Publication {
         if let Some((state, request)) = retry
             && let Ok(WriteResult::PreconditionFailed { current_version }) = &result
             && current_version == &activated
-            && let Ok((selected, meta)) = inline::pin_image(&self.provider).await
-            && meta.version == activated
-            && serde_json::from_value::<Head>(selected).is_ok_and(|head| head == self.activation)
+            && inline::pin_image(&self.provider)
+                .await
+                .is_ok_and(|(selected, meta)| {
+                    meta.version == activated
+                        && serde_json::from_value::<Head>(selected)
+                            .is_ok_and(|head| head == self.activation)
+                })
         {
-            *state.rejected.lock().map_err(invalid)? = Some(RejectedCreate {
-                version: activated,
-                request,
+            if state.durable {
+                let pointer_sha256 = pointer_sha256(&self.activation.pointer).map_err(|error| {
+                    CatalogError::AmbiguousAuthorityOutcome {
+                        message: format!(
+                            "native create retry cannot bind the activation pointer: {error}"
+                        ),
+                    }
+                })?;
+                self.activation.native_create_retry = Some(CreateRetry::Ready {
+                    pointer_sha256,
+                    request,
+                });
+                advance_retry_head(&self.provider, &self.activation, &activated).await?;
+            } else {
+                *state.rejected.lock().map_err(invalid)? = Some(RejectedCreate {
+                    version: activated,
+                    request,
+                });
+            }
+        } else if self.durable && matches!(&result, Ok(WriteResult::PreconditionFailed { .. })) {
+            return Err(CatalogError::AmbiguousAuthorityOutcome {
+                message: "native create was rejected without a usable retry witness or receipt"
+                    .into(),
             });
         }
         acknowledged(result)?;
@@ -260,6 +364,7 @@ mod tests {
             format_version: inline::VERSION,
             pointer,
             inline: std::collections::BTreeMap::new(),
+            native_create_retry: None,
         };
         let version = acknowledged(
             storage
@@ -287,7 +392,7 @@ mod tests {
         let owner_binding = binding(&owner)?;
         let foreign_binding = binding(&foreign)?;
         let receipt_key = b"same-receipt-key";
-        let publisher = Rolling::native_retry(workspace.to_owned());
+        let publisher = Rolling::native_retry(workspace.to_owned(), false);
         let state = publisher
             .native_retry
             .as_ref()
@@ -344,7 +449,7 @@ mod tests {
         let owner_binding = binding(&owner)?;
         let foreign_binding = binding(&foreign)?;
         let receipt_key = b"same-receipt-key";
-        let mut publisher = Rolling::native_retry(foreign.workspace_id().to_owned());
+        let mut publisher = Rolling::native_retry(foreign.workspace_id().to_owned(), false);
         let state = publisher
             .native_retry
             .as_ref()

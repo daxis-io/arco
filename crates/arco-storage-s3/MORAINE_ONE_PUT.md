@@ -282,3 +282,71 @@ visibility, not historical-version deletion or reclamation, real elapsed
 retention or projection delivery. Verify archived runs with their recorded
 source. Offline verification reads local receipts and checks the retained
 executable and source hashes.
+
+### Native create recovery after a definite rejection
+
+The local format-9001 actor has a separate `serve-durable-rejection` mode for
+authenticated `POST /api/v1/catalogs`. Run the fault cases against the normal
+native handler and S3 adapter with synthetic credentials and a loopback object
+store.
+
+```sh
+cargo shared build --locked -j 2 -p arco-storage-s3 --features qualification --example moraine_one_put -p arco-api --features test-utils --example native_inline_catalog_retry
+proof_target="$(cargo shared metadata --locked --no-deps --format-version 1 |
+  python3 -c 'import json, sys; print(json.load(sys.stdin)["target_directory"])')"
+python3 -B scripts/tests/catalog_native_rejection_recovery.py \
+  "$proof_target/debug/examples/moraine_one_put" \
+  "$proof_target/debug/examples/native_inline_catalog_retry" /private/new-local-run
+```
+
+The actor recognizes the simulated HTTP 409 only when a well-formed S3
+`Error` envelope has one direct `Code` equal to `ConditionalRequestConflict`.
+It verifies both the adapter's readback version and a fresh pin of the exact
+activation image before attempting the witness CAS. The bounded witness
+records a SHA-256 digest of the canonical pointer alongside the workspace,
+authenticated caller, operation, receipt key, and request digest. The witness
+CAS leaves the catalog revision unchanged.
+
+The next matching request renders privately and CASes the witness to spent.
+Only the caller that receives the spend acknowledgement sends the create CAS
+against that spent version. Publication replaces the witness with the new
+revision, receipt, and intent atomically. Each witness permits one successful
+spend and at most one retry create PUT. Several contenders may attempt spend
+PUTs, including after an unacknowledged spend that leaves the witness ready.
+
+| Durable native outcome | HTTP response | Conditional HEAD PUTs |
+|---|---|---:|
+| Normal create from a seeded format-9 revision | 201 | 1 activation and 1 create |
+| Rejected or unacknowledged activation | 503 | 1 activation attempt |
+| Definite create rejection with an acknowledged ready witness | 409 with retry guidance | After activation, 1 rejected create and 1 witness PUT |
+| Arbitrary 409 or 412, or malformed, duplicate, nested, or unrelated XML | 503 | After activation, 1 create attempt and 0 witness PUTs |
+| Definite rejection with a changed adapter readback version or a changed re-pin | 503 | After activation, 1 rejected create and 0 witness PUTs |
+| Witness CAS lost or acknowledgement missing | 503 | After activation, 1 rejected create and 1 witness attempt |
+| Acknowledged spend and successful retry create | 201 | 1 spend and 1 create |
+| Spend CAS lost or acknowledgement missing | 503 | 1 spend attempt and 0 creates |
+| Retry create rejected or unacknowledged after an acknowledged spend | 503 | 1 spend and 1 create attempt |
+| Fresh request with a pending create, missing witness, spent witness, or mismatched binding and no matching receipt | 503 | 0 |
+| Committed receipt replay | 201 | 0 |
+
+The 503 cases use `CATALOG_AUTHORITY_UNKNOWN_OUTCOME` and the native API's
+usual retry guidance. An activation that never applied leaves the stock
+revision available for a later activation. An applied activation with a lost
+acknowledgement leaves an empty experimental envelope and no retry witness.
+
+A definite rejection can remain unresolved if another revision wins before
+the adapter readback or the publisher's re-pin, if the witness CAS loses, or
+if the process exits before the witness lands. If the witness landed and its
+acknowledgement was lost, a fresh request can use it after pinning the exact
+witness version.
+
+After a lost spend acknowledgement, a fresh request can try the spend if the
+ready witness is still selected. An applied spend can permanently exhaust the
+retry if its acknowledgement is lost, the claimant exits before the create
+PUT, or the retry create is definitely rejected. Without a matching receipt
+or a usable witness, later requests return 503 with zero PUTs. If a pending
+create later commits, a matching request can replay its receipt. The
+process-local `serve` mode retains its existing response and retry behavior.
+
+The local fixture preserves objects across API process restarts. The
+experiment leaves unchanged-HEAD 409 on real S3, storage-process restart,
+and deployment unverified.

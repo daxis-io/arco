@@ -646,7 +646,7 @@ def operator(
         "key": HEAD,
         "if_match": etag if if_match is None else if_match,
         "pointer_sha256": (
-            pointer_digest(head["pointer"])
+            pointer_digest(head.get("pointer", head))
             if pointer_sha256 is None
             else pointer_sha256
         ),

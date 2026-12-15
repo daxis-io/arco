@@ -593,3 +593,88 @@ async fn pointer_takeover_refuses_exhausted_lease_and_keeps_ambiguous_acquisitio
     );
     assert!(backend.pointer_writes.lock().unwrap().is_empty());
 }
+
+#[tokio::test]
+async fn pointer_takeover_stale_advance_loses_to_a_winning_claim_publication() {
+    let (backend, first, second) = fixture();
+    first.accept_plan(&plan("ready", 1)).await.unwrap();
+    let (before_state, _) = first.compactor.load_state().await.unwrap();
+    let before_watermarks = serde_json::to_value(&before_state.watermarks).unwrap();
+    let (before, before_version) = current(&first.storage).await;
+    backend.take_lock_acquisitions();
+
+    backend.arm(Fault::ArmPausePublication);
+    let (late, winner) = tokio::join!(first.advance(), async {
+        tokio::time::timeout(OPERATION_TIMEOUT, backend.arrived.notified())
+            .await
+            .unwrap();
+        // The stale advance's final selected-pointer PUT, with the candidate and CAS it chose.
+        let (path, candidate, condition) = backend.delayed_put.lock().unwrap().take().unwrap();
+        assert!(path.ends_with(orchestration_manifest_pointer_path()));
+        assert!(
+            matches!(condition, WritePrecondition::MatchesVersion(version) if version == before_version)
+        );
+        let proposed = crate::orchestration::compactor::pointer::decode(candidate).unwrap();
+        assert_ne!(proposed.logical_bytes, before.logical_bytes);
+
+        // The winner takes the fence over the paused writer, then commits a distinct revision
+        // with a claimed receipt and advanced watermarks.
+        lock(&second.storage).force_break().await.unwrap();
+        second.accept_plan(&plan("winner", 1)).await.unwrap();
+        grant(second.claim("right", "winner").await.unwrap());
+        let (winning, winning_fold) = second.compactor.load_state().await.unwrap();
+        let (_, winning_pointer_version) = current(&second.storage).await;
+        assert_ne!(winning.revision_ulid, before_state.revision_ulid);
+        let winning_watermarks = serde_json::to_value(&winning.watermarks).unwrap();
+        assert_ne!(winning_watermarks, before_watermarks);
+        let winning_authority = winning.worker_pull.as_ref().unwrap();
+        assert!(winning_authority.receipts.contains_key("winner"));
+        let winning_receipts = winning_authority.receipts.len();
+        let winning_dispatch = winning_fold.dispatch_outbox.len();
+        let winning_revision = winning.revision_ulid.clone();
+        // Discard the winner's lock traffic so the post-resume count isolates the stale writer.
+        backend.take_lock_acquisitions();
+
+        backend.resume.notify_one();
+        (
+            winning_revision,
+            winning_pointer_version,
+            winning_watermarks,
+            winning_receipts,
+            winning_dispatch,
+        )
+    });
+    let (
+        winning_revision,
+        winning_pointer_version,
+        winning_watermarks,
+        winning_receipts,
+        winning_dispatch,
+    ) = winner;
+
+    // The stale advance fails closed with PULL_RECHECK and does not re-decide or reacquire.
+    assert!(matches!(
+        late,
+        Err(PullError::Authority(Error::Core(arco_core::Error::PreconditionFailed { message })))
+            if message == PULL_RECHECK
+    ));
+    assert!(matches!(
+        backend.pointer_writes.lock().unwrap().last().unwrap(),
+        (WritePrecondition::MatchesVersion(expected), WriteResult::PreconditionFailed { current_version })
+            if expected == &before_version && current_version == &winning_pointer_version
+    ));
+    assert_eq!(backend.take_lock_acquisitions(), 0);
+
+    // The winning pointer, revision, receipts, watermarks, and dispatch survive the stale write.
+    let (visible, fold) = second.compactor.load_state().await.unwrap();
+    assert_eq!(current(&second.storage).await.1, winning_pointer_version);
+    assert_eq!(visible.revision_ulid, winning_revision);
+    assert_eq!(
+        serde_json::to_value(&visible.watermarks).unwrap(),
+        winning_watermarks
+    );
+    let authority = visible.worker_pull.as_ref().unwrap();
+    assert_eq!(authority.receipts.len(), winning_receipts);
+    assert!(authority.receipts.contains_key("winner"));
+    assert_eq!(fold.dispatch_outbox.len(), winning_dispatch);
+}

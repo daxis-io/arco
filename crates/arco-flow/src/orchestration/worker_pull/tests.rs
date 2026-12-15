@@ -594,7 +594,9 @@ impl StorageBackend for FaultBackend {
         path: &str,
         max_bytes: usize,
     ) -> arco_core::Result<(Bytes, ObjectMeta)> {
-        if !self.bind_pointer_reads || !Self::pointer(path) {
+        if !self.bind_pointer_reads
+            || (!Self::pointer(path) && path != orchestration_compaction_lock_path())
+        {
             return Err(arco_core::Error::UnsupportedOperation {
                 operation: "get_bounded_with_meta",
             });
@@ -693,6 +695,7 @@ impl StorageBackend for FaultBackend {
         let fault = if Self::pointer(path)
             && armed != Fault::ArmPausePublication as u8
             && armed != Fault::ArmPausePublicationAck as u8
+            && armed != Fault::PausePreparedSnapshot as u8
         {
             self.armed.swap(Fault::None as u8, Ordering::SeqCst)
         } else {

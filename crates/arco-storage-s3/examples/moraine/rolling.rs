@@ -37,20 +37,38 @@ pub(super) struct CreateBinding {
     caller: ReplayBinding,
 }
 
+// Every durable state carries its pinned pointer and create binding. Each transition advances
+// `generation`, so earlier HEAD bytes never reappear. A bare legacy spent record has no
+// binding, parses as closed, and never matches a permit.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "state", rename_all = "snake_case", deny_unknown_fields)]
 pub(super) enum CreateRetry {
     Ready {
         pointer_sha256: String,
         request: CreateBinding,
+        generation: u64,
     },
-    Spent,
+    Spent {
+        #[serde(default)]
+        pointer_sha256: Option<String>,
+        #[serde(default)]
+        request: Option<CreateBinding>,
+        #[serde(default)]
+        generation: Option<u64>,
+    },
+    Fenced {
+        pointer_sha256: String,
+        request: CreateBinding,
+        generation: u64,
+        decision: String,
+    },
 }
 
 enum PublicationSource {
     Stock(Option<(Arc<NativeRetry>, CreateBinding)>),
     RejectedCreate,
-    DurableRetry,
+    // The permit's create binding and the generation its spend will carry.
+    DurableRetry(CreateBinding, u64),
 }
 
 struct Publication {
@@ -197,8 +215,12 @@ impl InlineCatalogFixture for Rolling {
                     Some(CreateRetry::Ready {
                         pointer_sha256: expected,
                         request: rejected,
+                        generation,
                     }) if rejected == &request && *expected == pointer_sha256(&head.pointer)? => {
-                        Some(PublicationSource::DurableRetry)
+                        Some(PublicationSource::DurableRetry(
+                            rejected.clone(),
+                            *generation + 1,
+                        ))
                     }
                     _ => None,
                 }
@@ -277,9 +299,14 @@ impl InlineCatalogPublication for Publication {
                 (acknowledged(result)?, retry)
             }
             PublicationSource::RejectedCreate => (self.selected_version, None),
-            PublicationSource::DurableRetry => {
-                // A lost or rejected spend cannot authorize a create PUT.
-                self.activation.native_create_retry = Some(CreateRetry::Spent);
+            PublicationSource::DurableRetry(request, generation) => {
+                // A lost or rejected spend cannot authorize a create PUT. The spend keeps the
+                // pinned pointer and create binding, and advances the generation.
+                self.activation.native_create_retry = Some(CreateRetry::Spent {
+                    pointer_sha256: Some(pointer_sha256(&self.activation.pointer)?),
+                    request: Some(request),
+                    generation: Some(generation),
+                });
                 let version =
                     advance_retry_head(&self.provider, &self.activation, &self.selected_version)
                         .await?;
@@ -317,6 +344,7 @@ impl InlineCatalogPublication for Publication {
                 self.activation.native_create_retry = Some(CreateRetry::Ready {
                     pointer_sha256,
                     request,
+                    generation: 1,
                 });
                 advance_retry_head(&self.provider, &self.activation, &activated).await?;
             } else {

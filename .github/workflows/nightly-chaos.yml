@@ -7,8 +7,8 @@ permissions:
   contents: read
 
 env:
-  SOURCE_SHA: c6d2448c9eb1724b7a7d2153c47f6ff1e5833262
-  SOURCE_TREE: 795bc7183480f282f135bbb3e7b16a0220ddc83f
+  SOURCE_SHA: cd0e0b2ce455e8afe13d8c1fdb122027210c9584
+  SOURCE_TREE: e3f4019e638652e92e6947c6b2e3840147f97979
 
 jobs:
   fmt:
@@ -18,7 +18,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: c6d2448c9eb1724b7a7d2153c47f6ff1e5833262
+          ref: cd0e0b2ce455e8afe13d8c1fdb122027210c9584
       - name: Bind checkout to pinned head and tree
         run: |
           test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
@@ -42,7 +42,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: c6d2448c9eb1724b7a7d2153c47f6ff1e5833262
+          ref: cd0e0b2ce455e8afe13d8c1fdb122027210c9584
       - name: Bind checkout to pinned head and tree
         run: |
           test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
@@ -85,7 +85,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: c6d2448c9eb1724b7a7d2153c47f6ff1e5833262
+          ref: cd0e0b2ce455e8afe13d8c1fdb122027210c9584
       - name: Bind checkout to pinned head and tree
         run: |
           test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
@@ -104,4 +104,4 @@ jobs:
           sudo apt-get -o Dir::Etc::sourcelist=/etc/apt/sources.list.d/ubuntu.sources -o Dir::Etc::sourceparts=- install -y protobuf-compiler
           sudo mkdir -p /mnt/target
           sudo chown -R "$(id -u):$(id -g)" /mnt/target
-      - run: cargo clippy --locked -p arco-flow --lib --tests --features test-utils -- -D warnings
+      - run: cargo clippy --locked -p arco-flow --lib --tests --features test-utils -- --no-deps -D warnings

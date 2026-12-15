@@ -47,6 +47,121 @@ fn allocation() -> CatalogAllocation {
     }
 }
 
+fn assert_allocation_diagnostic(error: &CoreError, stage: &str, cause: &str) {
+    use std::error::Error;
+
+    assert!(error.to_string().contains(stage), "{error:?}");
+    let mut source = error.source();
+    while let Some(error) = source {
+        if error.to_string().contains(cause) {
+            return;
+        }
+        source = error.source();
+    }
+    panic!("missing cause {cause:?}: {error:?}");
+}
+
+#[tokio::test]
+async fn allocation_diagnostic_identifies_adoption_precheck_before_reservation() {
+    let registry = Arc::new(MemoryBackend::new());
+    let data = Arc::new(FailingBackend::new());
+    let storage = ScopedStorage::new(data.clone(), "acme", "production").unwrap();
+    Tier1Writer::new(storage).initialize().await.unwrap();
+    let mut allocation = allocation();
+    allocation.adopt_existing = true;
+    let owner = || {
+        CatalogStorageProvisioner::new(registry.clone(), data.clone(), allocation.clone()).unwrap()
+    };
+    data.fail_on_read("tenant=acme/workspace=production/manifests/root.manifest.json");
+    let error = owner().provision().await.unwrap_err();
+    assert!(registry.list("").await.unwrap().is_empty());
+    assert!(owner().open().await.is_err());
+    owner().provision().await.unwrap();
+    assert!(owner().open().await.is_ok());
+    assert_allocation_diagnostic(&error, "validate_existing_catalog", "Injected read failure");
+}
+
+#[tokio::test]
+async fn allocation_diagnostic_distinguishes_claim_read_from_initialization() {
+    for (stage, fault, write) in [
+        ("read_identity_claim", IDENTITY_CLAIM, false),
+        ("initialize_catalog", "locks/catalog.lock.json", true),
+        (
+            "validate_pending_adoption",
+            CatalogPaths::ROOT_MANIFEST,
+            false,
+        ),
+    ] {
+        let registry = Arc::new(FailingBackend::new());
+        let data = Arc::new(FailingBackend::new());
+        let storage = ScopedStorage::new(data.clone(), "acme", "production").unwrap();
+        Tier1Writer::new(storage.clone())
+            .initialize()
+            .await
+            .unwrap();
+        let mut before = Vec::new();
+        for object in data.list("").await.unwrap() {
+            if !object.path.contains("/locks/") {
+                let bytes = data.get(&object.path).await.unwrap();
+                before.push((object.path, object.version, bytes));
+            }
+        }
+        let mut allocation = allocation();
+        allocation.adopt_existing = true;
+        let owner = || {
+            CatalogStorageProvisioner::new(registry.clone(), data.clone(), allocation.clone())
+                .unwrap()
+        };
+        // Retain a pending allocation so a claim-read fault cannot be consumed
+        // by the initial preflight HEAD. Retry always uses the same operation.
+        data.fail_on_write(&format!(
+            "tenant=acme/workspace=production/{IDENTITY_CLAIM}"
+        ));
+        assert!(owner().provision().await.is_err());
+        let path = format!("tenant=acme/workspace=production/{fault}");
+        if write {
+            data.fail_on_write(&path);
+        } else {
+            data.fail_on_read(&path);
+        }
+        let error = owner().provision().await.unwrap_err();
+        let record_path = format!("tenant=acme/workspace=production/{ALLOCATION_RECORD}");
+        let pending: serde_json::Value =
+            serde_json::from_slice(&registry.get(&record_path).await.unwrap()).unwrap();
+        assert_eq!(pending["ready"], false);
+        assert!(owner().open().await.is_err());
+        owner().provision().await.unwrap();
+        assert!(owner().open().await.is_ok());
+        for (path, version, bytes) in before {
+            assert_eq!(data.get(&path).await.unwrap(), bytes, "{stage}: {path}");
+            assert_eq!(data.head(&path).await.unwrap().unwrap().version, version);
+        }
+        assert_allocation_diagnostic(&error, stage, "Injected");
+    }
+}
+
+#[tokio::test]
+async fn allocation_diagnostic_preserves_ready_state_after_validation_failure() {
+    let registry = Arc::new(MemoryBackend::new());
+    let data = Arc::new(FailingBackend::new());
+    let allocation = allocation();
+    let owner = || {
+        CatalogStorageProvisioner::new(registry.clone(), data.clone(), allocation.clone()).unwrap()
+    };
+    owner().provision().await.unwrap();
+    let record_path = format!("tenant=acme/workspace=production/{ALLOCATION_RECORD}");
+    let before = registry.head(&record_path).await.unwrap().unwrap();
+    data.fail_on_read("tenant=acme/workspace=production/manifests/root.manifest.json");
+    let error = owner().provision().await.unwrap_err();
+    assert_eq!(
+        registry.head(&record_path).await.unwrap().unwrap().version,
+        before.version
+    );
+    owner().provision().await.unwrap();
+    assert!(owner().open().await.is_ok());
+    assert_allocation_diagnostic(&error, "validate_ready_catalog", "Injected read failure");
+}
+
 #[tokio::test]
 async fn allocation_survives_complete_catalog_loss() {
     let registry = Arc::new(MemoryBackend::new());

@@ -33,9 +33,59 @@ async fn current(storage: &ScopedStorage) -> (DecodedPointer, String) {
     (observed.decoded, observed.physical_version.unwrap())
 }
 
+async fn expire_lease(backend: &FaultBackend) {
+    let path = orchestration_compaction_lock_path();
+    let (bytes, meta) = backend
+        .inner
+        .get_bounded_with_meta(path, 4096)
+        .await
+        .unwrap();
+    let mut lease: Value = serde_json::from_slice(&bytes).unwrap();
+    assert!(lease["acquisitionId"].is_string());
+    lease["expiresAt"] = serde_json::json!(DateTime::<Utc>::UNIX_EPOCH);
+    assert!(matches!(
+        backend
+            .put(
+                path,
+                serde_json::to_vec(&lease).unwrap().into(),
+                WritePrecondition::MatchesVersion(meta.version)
+            )
+            .await
+            .unwrap(),
+        WriteResult::Success { .. },
+    ));
+}
+
+fn assert_precondition(result: PullResult<String>, expected: &str) {
+    assert!(
+        matches!(&result, Err(PullError::Authority(Error::Core(arco_core::Error::PreconditionFailed { message }))) if message == expected),
+        "{result:?}"
+    );
+}
+
 #[tokio::test]
 async fn pointer_takeover_fences_delayed_worker_pull_put() {
+    assert_delayed_put_loses(false).await;
+}
+
+#[tokio::test]
+async fn pointer_takeover_recovers_high_floor_after_lock_deletion() {
+    assert_delayed_put_loses(true).await;
+}
+
+async fn assert_delayed_put_loses(delete_lock: bool) {
     let (backend, first, second) = fixture();
+    if delete_lock {
+        let high = LockInfo::new("prior-holder", Duration::ZERO, 41_000);
+        backend
+            .put(
+                orchestration_compaction_lock_path(),
+                serde_json::to_vec(&high).unwrap().into(),
+                WritePrecondition::DoesNotExist,
+            )
+            .await
+            .unwrap();
+    }
     let stable = plan("stable", 1);
     first.accept_plan(&stable).await.unwrap();
     let grant = grant(first.claim("left", "first").await.unwrap());
@@ -47,7 +97,9 @@ async fn pointer_takeover_fences_delayed_worker_pull_put() {
     backend.arm(Fault::ArmPausePublication);
     let abandoned = plan("abandoned", 1);
     let (late, winner_version) = tokio::join!(first.accept_plan(&abandoned), async {
-        backend.arrived.notified().await;
+        tokio::time::timeout(OPERATION_TIMEOUT, backend.arrived.notified())
+            .await
+            .unwrap();
         // This is A's actual final PUT, with the bytes and CAS token it already chose.
         let (path, candidate, condition) = backend.delayed_put.lock().unwrap().take().unwrap();
         let (before, before_version) = current(&first.storage).await;
@@ -76,13 +128,23 @@ async fn pointer_takeover_fences_delayed_worker_pull_put() {
             matches!(condition, WritePrecondition::MatchesVersion(version) if version == before_version)
         );
 
-        lock(&second.storage).force_break().await.unwrap();
+        let predecessor = before.claim().unwrap().0.get();
+        if delete_lock {
+            assert!(predecessor > 41_000);
+            backend
+                .delete(orchestration_compaction_lock_path())
+                .await
+                .unwrap();
+        } else {
+            lock(&second.storage).force_break().await.unwrap();
+        }
         assert_eq!(
             second.accept_plan(&stable).await.unwrap(),
             selected.revision_ulid
         );
 
         let (after, after_version) = current(&second.storage).await;
+        assert_eq!(after.claim().unwrap().0.get(), predecessor + 1);
         assert_eq!(after.logical_bytes, before.logical_bytes);
         assert_ne!(after.claim(), before.claim());
         assert_ne!(after_version, before_version);
@@ -113,7 +175,7 @@ async fn pointer_takeover_fences_delayed_worker_pull_put() {
         backend.resume.notify_one();
         (before_version, after_version)
     });
-    assert!(late.is_err());
+    assert_precondition(late, PULL_RECHECK);
     assert_eq!(backend.take_lock_acquisitions(), 2);
     assert!(matches!(
         backend.pointer_writes.lock().unwrap().last().unwrap(),
@@ -143,7 +205,7 @@ async fn pointer_takeover_orders_a_publication_that_lands_before_the_claim() {
         next
     });
     // A's PUT won before B claimed, but A already lost its lock and cannot acknowledge.
-    assert!(late.is_err());
+    assert_precondition(late, "orchestration lease acquisition is no longer live");
     assert!(matches!(
         backend.pointer_writes.lock().unwrap().last(),
         Some((_, WriteResult::Success { .. }))
@@ -176,7 +238,10 @@ async fn pointer_takeover_refuses_old_acknowledgement_even_when_batch_is_visible
         backend.resume.notify_one();
         revision
     });
-    assert!(late.is_err());
+    assert_precondition(
+        late,
+        "orchestration pointer no longer matches the pinned claim",
+    );
     assert_eq!(
         second
             .compactor
@@ -255,6 +320,15 @@ async fn pointer_takeover_pending_resume_renewal_and_recreated_sequence() {
 #[tokio::test]
 async fn pointer_takeover_hashes_exact_historical_parent_bytes() {
     let (backend, first, second) = fixture();
+    let high = LockInfo::new("historical-holder", Duration::ZERO, 1000);
+    backend
+        .put(
+            orchestration_compaction_lock_path(),
+            serde_json::to_vec(&high).unwrap().into(),
+            WritePrecondition::DoesNotExist,
+        )
+        .await
+        .unwrap();
     let legacy = WorkerPull::new(first.storage.clone(), config()).unwrap();
     let raw_plan = plan("raw", 1);
     legacy.accept_plan(&raw_plan).await.unwrap();
@@ -272,13 +346,26 @@ async fn pointer_takeover_hashes_exact_historical_parent_bytes() {
         .delete(orchestration_compaction_lock_path())
         .await
         .unwrap();
-    let error = first.advance().await.unwrap_err();
-    assert!(error.to_string().contains("lease did not advance"));
+    let below_floor = lock(&first.storage)
+        .acquire(DEFAULT_LOCK_TTL, 1)
+        .await
+        .unwrap();
+    assert!(matches!(
+        ClaimedPointer::acquire(&first.storage, &below_floor).await,
+        Err(Error::Core(arco_core::Error::PreconditionFailed { message }))
+            if message == "orchestration lease did not advance the pointer claim"
+    ));
+    assert_precondition(
+        first.accept_plan(&raw_plan).await,
+        "orchestration lock is live below the pointer claim floor",
+    );
     assert_eq!(first.storage.get_raw(path).await.unwrap(), historical);
 
+    expire_lease(&backend).await;
     first.accept_plan(&raw_plan).await.unwrap();
     let (claimed, _) = current(&first.storage).await;
     assert_eq!(claimed.logical_bytes, historical);
+    assert_eq!(claimed.claim().unwrap().0.get(), 1002);
     assert!(legacy.advance().await.is_err());
     assert!(legacy.compactor.compact_events(vec![]).await.is_err());
 
@@ -288,6 +375,96 @@ async fn pointer_takeover_hashes_exact_historical_parent_bytes() {
         next.selected().unwrap().parent_pointer_hash,
         Some(format!("sha256:{:x}", Sha256::digest(&historical)))
     );
+}
+
+#[tokio::test]
+async fn pointer_takeover_refuses_expired_identity_without_replacement() {
+    let (backend, host, _) = fixture();
+    let lock = lock(&host.storage);
+    let guard = lock.acquire(DEFAULT_LOCK_TTL, 1).await.unwrap();
+    let sequence = guard.fencing_token().sequence();
+    let id = guard.acquisition_id().unwrap();
+    assert!(lock.is_current_acquisition(sequence, id).await.unwrap());
+    expire_lease(&backend).await;
+    assert!(!lock.is_current_acquisition(sequence, id).await.unwrap());
+    assert!(matches!(
+        ClaimedPointer::acquire(&host.storage, &guard).await,
+        Err(Error::Core(arco_core::Error::PreconditionFailed { message }))
+            if message == "orchestration lease acquisition is no longer live"
+    ));
+    assert!(backend.pointer_writes.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn pointer_takeover_checks_expiry_at_publication_and_acknowledgement() {
+    for fault in [Fault::PausePreparedSnapshot, Fault::ArmPausePublicationAck] {
+        let (backend, host, _) = fixture();
+        host.accept_plan(&plan("stable", 1)).await.unwrap();
+        backend.arm(fault);
+        let candidate = plan("expires", 1);
+        let (late, paused_version) = tokio::join!(host.accept_plan(&candidate), async {
+            tokio::time::timeout(OPERATION_TIMEOUT, backend.arrived.notified())
+                .await
+                .unwrap();
+            let (_, version) = current(&host.storage).await;
+            expire_lease(&backend).await;
+            backend.resume.notify_one();
+            version
+        });
+        let (_, version) = current(&host.storage).await;
+        assert_eq!(version, paused_version);
+        let (_, fold) = host.compactor.load_state().await.unwrap();
+        match fault {
+            Fault::PausePreparedSnapshot => {
+                assert!(
+                    matches!(
+                        &late, Err(PullError::Authority(Error::Core(arco_core::Error::Storage { message, .. })))
+                            if message.ends_with("orchestration lease acquisition is no longer live")
+                    ),
+                    "{late:?}"
+                );
+                assert!(!fold.runs.contains_key("expires"));
+            }
+            Fault::ArmPausePublicationAck => {
+                assert_precondition(late, "orchestration lease acquisition is no longer live");
+                assert!(fold.runs.contains_key("expires"));
+            }
+            _ => unreachable!(),
+        }
+    }
+}
+
+#[tokio::test]
+async fn pointer_takeover_native_delta_finish_recovers_and_replays() {
+    let (backend, host, _) = fixture();
+    let table = "9122e377-55dd-4a31-9e54-3e37bb2e5a0b";
+    let clock = ManualClock::new();
+    let host = clock.attach(host.with_native_delta_table(table.into()));
+    let (_, intent) = Box::pin(select_replacement_native_intent(&host, &clock, table)).await;
+    clock.jump(60);
+    backend
+        .delete(orchestration_compaction_lock_path())
+        .await
+        .unwrap();
+    let log = DeltaLogIdentity {
+        version: 1,
+        path: "delta/1.json".into(),
+        object_version: "log-version".into(),
+        etag: Some("log-etag".into()),
+        sha256: "b".repeat(64),
+    };
+    let receipt = host.finish_native_delta(&intent, &log).await.unwrap();
+    let (published, version) = current(&host.storage).await;
+    assert_eq!(
+        host.finish_native_delta(&intent, &log).await.unwrap(),
+        receipt
+    );
+    let (replayed, new_version) = current(&host.storage).await;
+    assert_eq!(replayed.logical_bytes, published.logical_bytes);
+    assert_ne!(new_version, version);
+    assert!(host.pending_native_delta().await.unwrap().is_none());
+    let selected = host.compactor.load_current_manifest_only().await.unwrap();
+    assert_eq!(selected.worker_pull.unwrap().permits, [None]);
 }
 
 #[tokio::test]

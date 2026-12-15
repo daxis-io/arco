@@ -43,7 +43,9 @@ use super::{
     },
     compactor::{
         DispatchOutboxRow, DispatchStatus, FoldState, MicroCompactor, OrchestrationManifest,
-        TaskRow, TaskState, pointer::claim::ClaimedPointer, service::DeltaTombstoneMode,
+        TaskRow, TaskState,
+        pointer::claim::{ClaimedPointer, prepare_lock_floor},
+        service::DeltaTombstoneMode,
     },
     events::{OrchestrationEvent, OrchestrationEventData, TaskOutcome},
     state::{CancelRunDisposition, CancelRunOutcome, CancelRunRequest, run_detail_from_state},
@@ -1121,7 +1123,7 @@ impl WorkerPull {
     /// Opts an isolated worker-pull host into claiming its workspace pointer on lock acquisition.
     ///
     /// All writers for the scope must support claimed pointers and this host needs a
-    /// backend with body-bound CAS reads. An ambiguous lock acquisition can leave the
+    /// backend with body-bound CAS reads for the pointer and lock. An ambiguous lock acquisition can leave the
     /// lock held until TTL, since the host cannot assume it won.
     #[must_use]
     pub fn with_pointer_takeover_fence(mut self) -> Self {
@@ -1167,12 +1169,13 @@ impl WorkerPull {
             self.storage.backend().clone(),
             orchestration_compaction_lock_path(),
         );
+        let work_deadline = deadline - LOCK_RELEASE_RESERVE;
         let lock = if self.pointer_claim_enabled {
+            Self::before(work_deadline, prepare_lock_floor(&self.storage)).await??;
             lock.with_acquisition_identity()
         } else {
             lock
         };
-        let work_deadline = deadline - LOCK_RELEASE_RESERVE;
         for _ in 0..3 {
             let guard = Self::before(work_deadline, lock.acquire(DEFAULT_LOCK_TTL, 8)).await??;
             let result = Self::before(

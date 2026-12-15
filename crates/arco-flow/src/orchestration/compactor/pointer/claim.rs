@@ -1,16 +1,81 @@
 //! Takeover of the physical workspace pointer while preserving its logical bytes.
 
 use std::num::NonZeroU64;
+use std::time::Duration;
 
 use arco_core::lock::LockGuard;
-use arco_core::{DistributedLock, ScopedStorage, StorageBackend, WritePrecondition, WriteResult};
+use arco_core::{
+    DistributedLock, Error as CoreError, LockInfo, ScopedStorage, StorageBackend,
+    WritePrecondition, WriteResult,
+};
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use bytes::Bytes;
+use chrono::DateTime;
 
 use super::{DecodedPointer, LogicalPointer, PointerClaim, PointerEnvelope, ReadPointer};
 use crate::error::{Error, Result};
 use crate::paths::{orchestration_compaction_lock_path, orchestration_manifest_pointer_path};
+
+const LOCK_RECORD_LIMIT: usize = 64 * 1024;
+
+pub(in crate::orchestration) async fn prepare_lock_floor(storage: &ScopedStorage) -> Result<()> {
+    let (pointer, _) = read(storage).await?;
+    let floor = lease_floor(&pointer);
+    if floor == 0 {
+        return Ok(());
+    }
+    if floor == u64::MAX {
+        return Err(refused("orchestration lock fencing sequence exhausted"));
+    }
+
+    let backend = storage.backend();
+    let path = orchestration_compaction_lock_path();
+    let condition = match backend.get_bounded_with_meta(path, LOCK_RECORD_LIMIT).await {
+        Ok((bytes, meta)) => {
+            if matches!(meta.version.trim(), "" | "*") || meta.size != bytes.len() as u64 {
+                return Err(refused(
+                    "unusable CAS token for orchestration lock recovery",
+                ));
+            }
+            let info: LockInfo = serde_json::from_slice(&bytes)
+                .map_err(|error| Error::serialization(error.to_string()))?;
+            if info.sequence_number >= floor {
+                return Ok(());
+            }
+            if !info.is_expired() {
+                return Err(refused(
+                    "orchestration lock is live below the pointer claim floor",
+                ));
+            }
+            WritePrecondition::MatchesVersion(meta.version)
+        }
+        Err(CoreError::NotFound(_) | CoreError::ResourceNotFound { .. }) => {
+            WritePrecondition::DoesNotExist
+        }
+        Err(error) => return Err(error.into()),
+    };
+    // Core acquires the next sequence and assigns the identity. This record grants no lease.
+    let mut seed = LockInfo::new("flow-pointer-claim-floor", Duration::ZERO, floor);
+    seed.expires_at = DateTime::UNIX_EPOCH;
+    let bytes =
+        serde_json::to_vec(&seed).map_err(|error| Error::serialization(error.to_string()))?;
+    match backend.put(path, Bytes::from(bytes), condition).await? {
+        WriteResult::Success { .. } => Ok(()),
+        WriteResult::PreconditionFailed { .. } => {
+            Err(refused("orchestration lock changed during floor recovery"))
+        }
+    }
+}
+
+fn lease_floor(pointer: &DecodedPointer) -> u64 {
+    let epoch = match &pointer.logical {
+        LogicalPointer::Selected(selected) => selected.epoch,
+        LogicalPointer::Pending => 0,
+    };
+    let claim = pointer.claim().map_or(0, |(sequence, _)| sequence.get());
+    epoch.max(claim)
+}
 
 pub(in crate::orchestration) struct ClaimedPointer<'a> {
     pub decoded: DecodedPointer,
@@ -37,17 +102,9 @@ impl<'a> ClaimedPointer<'a> {
         let (decoded, version) = read(storage).await?;
         let expected = (lease_sequence, identity.acquisition_id.as_str());
         let resume = decoded.claim() == Some(expected);
-        let selected_epoch = match &decoded.logical {
-            LogicalPointer::Selected(pointer) => pointer.epoch,
-            LogicalPointer::Pending => 0,
-        };
-        if lease_sequence.get() < selected_epoch
-            || (!resume
-                && (lease_sequence.get() == selected_epoch
-                    || decoded
-                        .claim()
-                        .is_some_and(|(sequence, _)| sequence >= lease_sequence)))
-        {
+        // The pointer can advance between repairing the lock floor and acquiring the lease.
+        let floor = lease_floor(&decoded);
+        if lease_sequence.get() < floor || (!resume && lease_sequence.get() == floor) {
             return Err(refused(
                 "orchestration lease did not advance the pointer claim",
             ));

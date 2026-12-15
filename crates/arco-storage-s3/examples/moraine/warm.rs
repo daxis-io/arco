@@ -6,6 +6,35 @@ use arco_core::ScopedStorage;
 use serde_json::{Value, json};
 use std::{sync::Arc, time::Instant};
 
+async fn stock_create(store: ScopedStorage, workspace: &str, args: &[String; 3]) -> Result<Value> {
+    let authority =
+        ControlCatalogAuthority::new(store, StateScope::new(TENANT, workspace, "catalog"))?
+            .with_projection_notifier(Arc::new(moraine::NoDelivery));
+    let [key, name, description] = args;
+    Ok(json!({"status":"returned","value":keyed_create(&authority,key,name,description).await?}))
+}
+
+pub async fn replay(store: ScopedStorage, workspace: &str, args: &[String]) -> Result<Value> {
+    let [arm, args @ ..] = args else {
+        return Err("expected replay arm and request".into());
+    };
+    let args: &[String; 3] = args.try_into()?;
+    match arm.as_str() {
+        "stock" => stock_create(store, workspace, args).await,
+        "inline" | "canonical" => {
+            Box::pin(inline::operation(
+                store,
+                workspace,
+                "inline-replay",
+                args,
+                true,
+            ))
+            .await
+        }
+        _ => Err("unknown replay arm".into()),
+    }
+}
+
 pub async fn pair(store: ScopedStorage, workspace: &str, args: &[String]) -> Result<Value> {
     let [arm, seed, first, second] = args else {
         return Err("expected arm and three keys".into());
@@ -38,13 +67,7 @@ pub async fn pair(store: ScopedStorage, workspace: &str, args: &[String]) -> Res
         emit(&json!({"phase":phase}))?;
         let start = Instant::now();
         let ack = if command == "stock" {
-            let stock = ControlCatalogAuthority::new(
-                store.clone(),
-                StateScope::new(TENANT, workspace, "catalog"),
-            )?
-            .with_projection_notifier(Arc::new(moraine::NoDelivery));
-            let [key, name, description] = &args;
-            json!({"status":"returned","value":keyed_create(&stock,key,name,description).await?})
+            stock_create(store.clone(), workspace, &args).await?
         } else {
             // The private renderer has no copy of the scope's provider marker.
             if load_format_gate(&store, FormatAccess::Write)

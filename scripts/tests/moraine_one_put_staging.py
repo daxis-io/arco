@@ -419,7 +419,7 @@ class Run:
                 return None
             require(result["outcome"]["status"] == want, "unexpected combined outcome")
             return result["outcome"]
-        if command in {"warm-pair", "warm-verify"}:
+        if command in {"warm-pair", "warm-verify", "warm-replay"}:
             outcome = result["outcome"]
             require(outcome["status"] == want, "unexpected warm actor result")
             return outcome

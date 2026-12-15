@@ -95,3 +95,65 @@ canonical history and spills displaced objects. Approaching a one-PUT warm
 commit requires a separately verified way to reuse an authenticated cut and
 keep successor/maintenance work bounded. This change does not add that cache
 or change the production authority format.
+
+## Warm Catalog request baseline
+
+The local baseline extends the matched warm runner at Arco main
+`63b25bf6fe2fecdc6d14f71c7d6d135c1d39fb6b`. The workspace version is `0.3.0`.
+The published `v0.3.0` tag points to `7eb60dcf1e8a3f3906b238d45ea66cf436ffd93b`.
+The manifest in each rehearsal records its own clean source ref, actor build
+profile, toolchain and executable digest. Use that ref to identify the result.
+
+Each arm has one exact tenant/workspace root. It starts empty, seeds one
+catalog, then creates `first` at sequence 2 and `second` at sequence 3 in one
+process with the same S3 backend and clients. `first` is the first eligible
+post-seed create. The stock arm uses `ControlCatalogAuthority::create_catalog`
+with an idempotency key and the ordinary write gate under `control/v1` format 9.
+The scope's ADR-045 format-capability marker is absent and every timed create
+pays that probe. The native HTTP route also performs its own format gates and
+exact-root authority resolution. Deployments default to the legacy authority
+unless the root is explicitly bound to `control/v1`. This fixture exercises the
+authority boundary directly, with no authenticated caller and an inert
+projection notifier. It measures canonical publication and retains the durable
+projection intents. Projection delivery, layout maintenance and GC are outside
+the measured phases.
+
+An independent cold process verifies the returned catalog rows, keyed receipts
+and projection intents at both selected revisions. A third process then replays
+`first` against that same root after `second` and must return its original
+catalog with zero PUTs. Stock replay uses the same keyed create path. The inline
+arms use their fixture replay path, which reads and validates the selected cut.
+All non-seed creations use a version-conditional HEAD publication. Immutable
+objects use create-only PUTs. The loopback server records actual application
+separately from dispatch and response, and the verifier reconciles them per
+phase. Canonical writes owed at each acknowledgement are tracked separately
+from applied writes and projection delivery. The inline successor settles the
+first slot's debt and leaves its own slot owed. The canonical successor settles
+the first slot and publishes its own artifacts before returning.
+
+Run the local rehearsal from a clean commit with a fresh evidence path outside
+the checkout. The runner uses its dedicated target by default and honors an
+explicit `CARGO_TARGET_DIR`. `summary.json` includes per-arm and per-phase
+request count ranges, by object family as well as overall. A served GET is a
+loopback 200 or 206. The separately identified injected retry remains in the
+attempt count. The evidence directory includes synthetic receipts, traces and
+the executable and should stay out of Git.
+
+```sh
+baseline_dir="$(mktemp -d)"
+baseline_head="$(git rev-parse HEAD)"
+ARCO_QUALIFICATION_PROFILE=dev python3 -B scripts/tests/catalog_inline_warm_s3.py \
+  --rehearse --blocks 6 --evidence "$baseline_dir/evidence"
+python3 -B scripts/tests/catalog_inline_warm_s3.py --verify \
+  --expect-head "$baseline_head" --evidence "$baseline_dir/evidence"
+```
+
+The single-slot comparison is a bounded experiment on the same synthetic
+HTTP fixture, with a matched seed, marker probe and write-debt accounting.
+The format-9002 layout and its private renderer are experimental. Use the
+historical [#611 in-region release proof](https://github.com/daxis-io/arco/pull/611)
+for its own S3 request and timing results, and the
+[#594 recovery proof](https://github.com/daxis-io/arco/pull/594)
+for its hosted lost-response and collection results. Those ran different
+source refs and qualification phases. This request baseline adds local
+transport evidence for the keyed Catalog authority and its replay.

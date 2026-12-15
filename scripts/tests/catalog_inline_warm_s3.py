@@ -10,7 +10,7 @@ import re
 import subprocess
 from collections import Counter, defaultdict
 from contextlib import nullcontext
-from itertools import permutations
+from itertools import chain, permutations
 from pathlib import Path
 from statistics import median
 
@@ -116,6 +116,52 @@ def families(paths):
     return sorted(p.removeprefix(prefix).split("/")[0] for p in paths)
 
 
+def request_counts(phase, dispatches, responses, requests):
+    # Requests can overlap within a phase. Each phase drains before the next one starts.
+    assert Counter((r["method"], r["object"]) for r in requests) == Counter(
+        (r["dispatch"], r["object"]) for r in dispatches
+    )
+    assert Counter((r["method"], r["status"]) for r in requests) == Counter(
+        (r["method"], r["status"]) for r in responses
+    )
+    counts = Counter(
+        {
+            "HEAD requested": 0,
+            "GET requested": 0,
+            "GET served": 0,
+            "PUT requested": 0,
+            "PUT applied": 0,
+            "PUT If-Match": 0,
+            "PUT If-None-Match": 0,
+        }
+    )
+    successful_immutable_gets = Counter()
+    for row in requests:
+        method, path = row["method"], row["object"]
+        family = "marker" if path == MARKER else families([path])[0]
+        counts[f"{method} requested"] += 1
+        counts[f"{method} {family} requested"] += 1
+        if row["if_match"]:
+            counts[f"{method} If-Match"] += 1
+        if row["if_none_match"] is not None:
+            counts[f"{method} If-None-Match"] += 1
+        if method == "PUT":
+            cas = path == HEAD and phase != "seed"
+            assert row["if_match"] is cas
+            assert row["if_none_match"] == (None if cas else "*")
+            assert row["applied"] is True and row["status"] == 200
+            counts["PUT applied"] += 1
+            counts[f"PUT {family} applied"] += 1
+        if method == "GET" and row["status"] in (200, 206):
+            counts["GET served"] += 1
+            counts[f"GET {family} served"] += 1
+            if family in FAMILIES and not (row["if_match"] or row["if_none_match"]):
+                successful_immutable_gets[family, path, row["range"]] += 1
+    for (family, _, _), copies in successful_immutable_gets.items():
+        counts[f"GET {family} repeats after first success"] += copies - 1
+    return counts
+
+
 def canonical_debt(arm, immutables, acks, verified, absent):
     first, second = [ack.get("deferred", []) for ack in acks]
     assert len(first) == len(set(first)) and len(second) == len(set(second))
@@ -147,21 +193,40 @@ def actors(run, blocks):
             run.call(
                 "verify", arm, workspace, "verify", "warm-verify", arm, want="verified"
             )
+            requests = None
+            if run.target.mode == "rehearsal":
+                run.call(
+                    "replay",
+                    arm,
+                    workspace,
+                    "replay",
+                    "warm-replay",
+                    arm,
+                    keys[1],
+                    "first",
+                    "description of first",
+                    want="returned" if arm == "stock" else "replayed",
+                )
+                requests = run.target.requests[workspace]
             # Check each arm before authorizing further provider work.
-            inspect(run.evidence, workspace, arm, keys)
+            inspect(run.evidence, workspace, arm, keys, requests)
 
 
-def inspect(evidence, workspace, arm, keys):
+def inspect(evidence, workspace, arm, keys, requests=None):
     events = defaultdict(list)
-    outcomes = []
-    for label, expected in (("pair", PHASES), ("verify", ("verify",))):
+    outcomes = {}
+    phases = {"pair": PHASES, "verify": ("verify",)}
+    if requests is not None:
+        phases["replay"] = ("replay",)
+    args = {
+        "pair": keys,
+        "verify": [],
+        "replay": [keys[1], "first", "description of first"],
+    }
+    for label, expected in phases.items():
         stem = f"{workspace}-{label}"
         actor = load(evidence / f"{stem}.json")
-        assert actor["command"] == [
-            f"warm-{label}",
-            arm,
-            *(keys if label == "pair" else []),
-        ]
+        assert actor["command"] == [f"warm-{label}", arm, *args[label]]
         assert (
             actor["exit"] == 0
             and actor["workspace"] == workspace
@@ -179,8 +244,8 @@ def inspect(evidence, workspace, arm, keys):
             else:
                 events[seen[-1]].append(row)
         assert tuple(seen) == expected
-        outcomes.append(rows[-1]["outcome"])
-    pair, verified = outcomes
+        outcomes[label] = rows[-1]["outcome"]
+    pair, verified = outcomes["pair"], outcomes["verify"]
     assert pair["status"] == "paired" and verified["status"] == "verified"
     revisions = verified["revisions"]
     assert len(revisions) == len(pair["value"]) == 3
@@ -208,17 +273,31 @@ def inspect(evidence, workspace, arm, keys):
         )
     check_exact(verified["first"], expected[:2])
     check_exact(verified["second"], expected)
+    if requests is not None:
+        replay = outcomes["replay"]
+        assert replay["status"] == ("returned" if arm == "stock" else "replayed")
+        assert replay["value"] == expected[1][1]["value"]
     attempts, marker_attempts, immutables = {}, {}, {}
-    for phase in (*PHASES, "verify"):
+    budget = {}
+    offset = 0
+    for phase in chain.from_iterable(phases.values()):
         rows = attempts[phase] = [r for r in events[phase] if "method" in r]
         dispatches = [r for r in events[phase] if "dispatch" in r]
         assert rows and Counter(r["dispatch"] for r in dispatches) == Counter(
             r["method"] for r in rows
         )
         assert all(r["method"] in {"HEAD", "GET", "PUT"} for r in rows)
-        marker_attempts[phase] = marker_heads(events[phase], phase != "verify")
+        marker_attempts[phase] = marker_heads(
+            events[phase], phase in PHASES or (phase == "replay" and arm == "stock")
+        )
+        if requests is not None:
+            end = offset + len(dispatches)
+            budget[phase] = request_counts(
+                phase, dispatches, rows, requests[offset:end]
+            )
+            offset = end
         written = [r["object"] for r in dispatches if r["dispatch"] == "PUT"]
-        if phase == "verify":
+        if phase in {"verify", "replay"}:
             assert not written
             continue
         assert all(
@@ -240,13 +319,18 @@ def inspect(evidence, workspace, arm, keys):
         arm, immutables, [ack for _, ack in expected[1:]], deferred, checked_paths
     )
     elapsed = [m["elapsed_ns"] for m in pair["value"][1:]]
-    return [*elapsed, sum(elapsed)], attempts, marker_attempts, debt
+    assert requests is None or offset == len(requests)
+    return [*elapsed, sum(elapsed)], attempts, marker_attempts, debt, budget
 
 
 def summarize(evidence, blocks, mode, expected_head=None):
     manifest = verify_build(evidence, expected_head)
     counts, retries, latencies = defaultdict(Counter), Counter(), defaultdict(list)
     marker_counts, debt_by_arm = Counter(), {}
+    fixture_requests = (
+        load(evidence / "fixture-requests.json") if mode == "rehearsal" else None
+    )
+    phase_budgets = defaultdict(list)
     all_keys = set()
     for i in range(blocks):
         keys = None
@@ -259,13 +343,23 @@ def summarize(evidence, blocks, mode, expected_head=None):
                 last_end is None or last_end < writer["started"]
             )
             last_end = reader["started"]
+            requests = None
+            if fixture_requests is not None:
+                replay = load(evidence / f"{ws}-replay.json")
+                assert last_end < replay["started"]
+                last_end = replay["started"]
+                requests = fixture_requests.pop(ws)
             matched = writer["command"][2:]
             if keys is None:
                 keys = matched
                 assert len(set(keys)) == 3 and all_keys.isdisjoint(keys)
                 all_keys.update(keys)
             assert keys == matched
-            times, attempts, marker_attempts, debt = inspect(evidence, ws, arm, keys)
+            times, attempts, marker_attempts, debt, budget = inspect(
+                evidence, ws, arm, keys, requests
+            )
+            for phase, counters in budget.items():
+                phase_budgets[f"{arm}/{phase}"].append(counters)
             assert debt_by_arm.setdefault(arm, debt) == debt, (
                 "debt varies within an arm"
             )
@@ -277,13 +371,15 @@ def summarize(evidence, blocks, mode, expected_head=None):
                 )
                 retries[group] += sum(r["retry"] > 0 for r in rows)
                 marker_counts[group] += marker_attempts[phase]
-    assert len(list(evidence.glob("*.jsonl"))) == 6 * blocks
-    return {
+    assert not fixture_requests, "unexpected fixture workspace"
+    actor_count = (9 if mode == "rehearsal" else 6) * blocks
+    assert len(list(evidence.glob("*.jsonl"))) == actor_count
+    summary = {
         "mode": mode,
         "blocks": blocks,
         "head": manifest["head"],
         "actor_sha256": manifest["executable_sha256"],
-        "actors": blocks * 6,
+        "actors": actor_count,
         "http": counts,
         "attempts": sum(c.total() for c in counts.values()),
         "retry_attempts": retries,
@@ -305,6 +401,18 @@ def summarize(evidence, blocks, mode, expected_head=None):
             for arm, samples in latencies.items()
         },
     }
+    if phase_budgets:
+        summary["fixture_request_count_ranges"] = {
+            group: {
+                name: [
+                    min(sample[name] for sample in samples),
+                    max(sample[name] for sample in samples),
+                ]
+                for name in sorted(set().union(*samples))
+            }
+            for group, samples in phase_budgets.items()
+        }
+    return summary
 
 
 def main():
@@ -329,7 +437,7 @@ def main():
             "summary differs from actor evidence",
         )
         print(
-            "Reconciled pinned source, actors, phases, exact results, debt and timings."
+            "Reconciled pinned source, actors, phases, exact results, requests, debt and timings."
         )
         return
     require(args.expect_head is None, "--expect-head requires --verify")
@@ -355,11 +463,13 @@ def main():
         provider = (
             nullcontext(Staging(args.target, evidence))
             if args.target
-            else rehearsal(evidence)
+            else rehearsal(evidence, record_requests=True)
         )
         with provider as target:
             target.admit()
             actors(Run(target, actor, evidence), args.blocks)
+        if args.rehearse:
+            save(evidence / "fixture-requests.json", target.requests)
         summary = summarize(evidence, args.blocks, target.mode, head)
         save(evidence / "summary.json", summary)
         print(json.dumps(summary, indent=2))

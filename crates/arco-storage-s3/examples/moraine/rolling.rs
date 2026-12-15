@@ -126,7 +126,7 @@ fn acknowledged(result: arco_core::Result<WriteResult>) -> arco_catalog::Result<
     }
 }
 
-fn pointer_sha256(pointer: &serde_json::Value) -> arco_catalog::Result<String> {
+fn pointer_sha256(pointer: &Value) -> arco_catalog::Result<String> {
     let bytes = arco_core::canonical_json::to_canonical_bytes(pointer).map_err(invalid)?;
     Ok(format!("{:x}", Sha256::digest(bytes)))
 }
@@ -209,15 +209,12 @@ impl InlineCatalogFixture for Rolling {
             return Err(invalid("dedicated rolling fixture required"));
         }
         let (value, meta) = inline::pin_image(storage).await.map_err(invalid)?;
-        let stock = value
-            .get("format_version")
-            .and_then(serde_json::Value::as_u64)
-            == Some(9);
+        let stock = value.get("format_version").and_then(Value::as_u64) == Some(9);
         let head = if stock {
             Head {
                 format_version: inline::VERSION,
                 pointer: value,
-                inline: std::collections::BTreeMap::new(),
+                inline: BTreeMap::new(),
                 native_create_retry: None,
             }
         } else {
@@ -424,10 +421,10 @@ fn selected_receipt(read: &Value, req: &OperatorRequest, workspace: &str) -> Val
                 && binding["scope"]["tenantId"] == TENANT
                 && binding["scope"]["root"]["workspaceId"] == workspace
         });
-    match found {
-        Some(receipt) => json!({"status": "replayed", "value": receipt["response"]}),
-        None => refused("no selected receipt matches this request"),
-    }
+    found.map_or_else(
+        || refused("no selected receipt matches this request"),
+        |receipt| json!({"status": "replayed", "value": receipt["response"]}),
+    )
 }
 
 // Decides the next retry record from the pinned selection. Each refusal is a zero-write reply.
@@ -631,7 +628,7 @@ mod tests {
         let head = Head {
             format_version: inline::VERSION,
             pointer,
-            inline: std::collections::BTreeMap::new(),
+            inline: BTreeMap::new(),
             native_create_retry: None,
         };
         let version = acknowledged(

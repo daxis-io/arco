@@ -1092,6 +1092,156 @@ async fn due_wake_reloads_when_the_selected_predecessor_changes() {
     assert_eq!(dispatched, BTreeSet::from(["concurrent", "first"]));
 }
 
+/// Expires the fixture compaction lock and returns its sequence, so the next acquisition takes
+/// sequence + 1.
+async fn expire_compaction_lock(backend: &FaultBackend) -> u64 {
+    let path = orchestration_compaction_lock_path();
+    let held = backend.inner.head(path).await.unwrap().unwrap();
+    let mut info: LockInfo =
+        serde_json::from_slice(&backend.inner.get(path).await.unwrap()).unwrap();
+    info.expires_at = DateTime::from_timestamp_millis(0).unwrap();
+    let expired = backend
+        .inner
+        .put(
+            path,
+            serde_json::to_vec(&info).unwrap().into(),
+            WritePrecondition::MatchesVersion(held.version),
+        )
+        .await
+        .unwrap();
+    assert!(matches!(expired, WriteResult::Success { .. }));
+    info.sequence_number
+}
+
+async fn manifest_snapshot_paths(backend: &FaultBackend) -> Vec<String> {
+    backend
+        .inner
+        .list("")
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|object| object.path)
+        .filter(|path| path.contains("/state/orchestration/manifests/"))
+        .collect()
+}
+
+// Historical characterization, not the target contract. Writer A validates its fenced lock and
+// parks at the underlying pointer PUT. The fixture expires A's lock, B takes the next sequence and
+// replaces the pointer, and A's conditional pointer write loses its CAS. A's retry then fails closed
+// on the fencing lock, and the snapshot A wrote before pausing remains an unselected orphan.
+// DO NOT MERGE until the claim-writer fix lands: that fix must make B's claim alone invalidate A's
+// conditional pointer write.
+#[tokio::test]
+async fn takeover_claim_replacing_pointer_fails_the_paused_writer_cas() {
+    use crate::paths::orchestration_manifest_snapshot_path;
+
+    let backend = Arc::new(FaultBackend::new(Arc::new(MemoryBackend::new())));
+    let host_a = WorkerPull::new(backend.scope(), config()).unwrap();
+    host_a.accept_plan(&plan("ready", 1)).await.unwrap();
+    let host_b = WorkerPull::new(backend.scope(), config()).unwrap();
+    let storage = backend.scope();
+    let pointer = crate::orchestration_manifest_pointer_path();
+    let pre = storage.head_raw(pointer).await.unwrap().unwrap().version;
+    backend.pointer_writes.lock().unwrap().clear();
+    let snapshots_before = manifest_snapshot_paths(&backend).await;
+    let lock_path = orchestration_compaction_lock_path();
+
+    backend.arm(Fault::Pause);
+    let (advance_a, selected_b) = tokio::join!(host_a.advance(), async {
+        tokio::time::timeout(Duration::from_secs(5), backend.arrived.notified())
+            .await
+            .unwrap();
+        let writer_a_sequence = expire_compaction_lock(&backend).await;
+        let claim = DistributedLock::new(backend.clone(), lock_path)
+            .acquire(DEFAULT_LOCK_TTL, 1)
+            .await
+            .unwrap();
+        assert_eq!(claim.fencing_token().sequence(), writer_a_sequence + 1);
+        claim.release().await.unwrap();
+        host_b.accept_plan(&plan("other", 1)).await.unwrap();
+        let (selected, _) = host_b.compactor.load_state().await.unwrap();
+        backend.resume.notify_one();
+        selected.manifest_id
+    });
+
+    assert!(
+        advance_a.is_err(),
+        "a writer whose lock was taken over must not publish over the takeover"
+    );
+    let (selected, fold) = host_b.compactor.load_state().await.unwrap();
+    assert_eq!(selected.manifest_id, selected_b);
+    assert!(fold.runs.contains_key("ready"));
+    assert!(fold.runs.contains_key("other"));
+    assert!(fold.dispatch_outbox.is_empty());
+    let published = storage.head_raw(pointer).await.unwrap().unwrap().version;
+    assert!(matches!(
+        backend.pointer_writes.lock().unwrap().as_slice(),
+        [
+            (WritePrecondition::MatchesVersion(a), WriteResult::Success { version }),
+            (WritePrecondition::MatchesVersion(b), WriteResult::PreconditionFailed { current_version }),
+        ] if a == &pre && b == &pre && version == &published && current_version == version
+    ));
+    // Control: the only unselected snapshot written during the race is writer A's pre-pause
+    // orphan. It is harmless because the pointer never names it.
+    let snapshot = orchestration_manifest_snapshot_path(&selected.manifest_id);
+    let orphans: Vec<String> = manifest_snapshot_paths(&backend)
+        .await
+        .into_iter()
+        .filter(|path| !snapshots_before.contains(path))
+        .collect();
+    assert_eq!(orphans.len(), 2);
+    assert_eq!(
+        orphans
+            .iter()
+            .filter(|path| !path.ends_with(snapshot.as_str()))
+            .count(),
+        1
+    );
+}
+
+// Historical characterization, not the target contract. Writer A validates its fenced lock and
+// parks at the underlying pointer PUT. The fixture expires A's lock, and B takes the next sequence
+// and holds it without replacing the pointer. A's conditional pointer write still succeeds.
+// DO NOT MERGE until the claim-writer fix lands: that fix must make B's claim alone invalidate A's
+// conditional pointer write, and this test should then assert the refusal instead.
+#[tokio::test]
+async fn takeover_claim_alone_leaves_the_paused_writer_pointer_cas_selectable() {
+    let backend = Arc::new(FaultBackend::new(Arc::new(MemoryBackend::new())));
+    let host_a = WorkerPull::new(backend.scope(), config()).unwrap();
+    host_a.accept_plan(&plan("ready", 1)).await.unwrap();
+    let storage = backend.scope();
+    let pointer = crate::orchestration_manifest_pointer_path();
+    let pre = storage.head_raw(pointer).await.unwrap().unwrap().version;
+    backend.pointer_writes.lock().unwrap().clear();
+    let lock_path = orchestration_compaction_lock_path();
+
+    backend.arm(Fault::Pause);
+    let (advance_a, claim) = tokio::join!(host_a.advance(), async {
+        tokio::time::timeout(Duration::from_secs(5), backend.arrived.notified())
+            .await
+            .unwrap();
+        let writer_a_sequence = expire_compaction_lock(&backend).await;
+        let claim = DistributedLock::new(backend.clone(), lock_path)
+            .acquire(DEFAULT_LOCK_TTL, 1)
+            .await
+            .unwrap();
+        assert_eq!(claim.fencing_token().sequence(), writer_a_sequence + 1);
+        backend.resume.notify_one();
+        claim
+    });
+
+    assert_eq!(advance_a.unwrap().advanced, 1);
+    claim.release().await.unwrap();
+    let (_, fold) = host_a.compactor.load_state().await.unwrap();
+    assert_eq!(fold.dispatch_outbox.len(), 1);
+    let published = storage.head_raw(pointer).await.unwrap().unwrap().version;
+    assert!(matches!(
+        backend.pointer_writes.lock().unwrap().as_slice(),
+        [(WritePrecondition::MatchesVersion(a), WriteResult::Success { version })]
+            if a == &pre && version == &published
+    ));
+}
+
 #[tokio::test]
 async fn claim_http_returns_typed_conflict_when_pointer_is_missing() {
     let storage = ScopedStorage::new(Arc::new(MemoryBackend::new()), "tenant", "pull").unwrap();

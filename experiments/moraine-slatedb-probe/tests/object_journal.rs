@@ -120,3 +120,25 @@ async fn object_journal_refuses_changed_replay_payload() {
         .expect_err("changed replay must fail");
     assert!(error.to_string().contains("replay changed its payload"));
 }
+
+#[tokio::test]
+async fn object_journal_rejects_a_stale_catalog_validation_token() {
+    let storage = ScopedStorage::new(
+        Arc::new(MemoryBackend::new()),
+        "object-journal-tenant",
+        "stale-validation",
+    )
+    .expect("scoped storage");
+    let authority = ObjectJournalAuthority::new(storage, "catalog", 2).expect("authority");
+    authority.initialize().await.expect("initialize");
+    let stale = authority.latest_token().await.expect("stale token");
+    authority
+        .commit("request-1", vec![put("name", "first")])
+        .await
+        .expect("first commit");
+    let error = authority
+        .commit_at(&stale, "request-2", vec![put("name", "second")])
+        .await
+        .expect_err("stale validation must fail");
+    assert!(error.to_string().contains("logical HEAD changed"));
+}

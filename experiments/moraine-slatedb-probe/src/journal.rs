@@ -306,8 +306,38 @@ impl ObjectJournalAuthority {
         request_id: &str,
         changes: Vec<Change>,
     ) -> Result<CommitResult, ProbeError> {
+        self.commit_inner(None, request_id, changes).await
+    }
+
+    /// Commits one mutation only if the logical HEAD still matches `expected`.
+    pub async fn commit_at(
+        &self,
+        expected: &RevisionToken,
+        request_id: &str,
+        changes: Vec<Change>,
+    ) -> Result<CommitResult, ProbeError> {
+        if expected.root != self.root {
+            return Err(ProbeError::Invariant("revision root mismatch".to_string()));
+        }
+        self.commit_inner(Some(expected), request_id, changes).await
+    }
+
+    async fn commit_inner(
+        &self,
+        expected: Option<&RevisionToken>,
+        request_id: &str,
+        changes: Vec<Change>,
+    ) -> Result<CommitResult, ProbeError> {
         validate_mutation(request_id, &changes)?;
         let (head, version) = self.load_head().await?;
+        if let Some(expected) = expected
+            && (head.latest_revision != expected.revision
+                || head.latest_witness != expected.witness)
+        {
+            return Err(ProbeError::CasConflict(
+                "logical HEAD changed during catalog validation".to_string(),
+            ));
+        }
         let entries = self.selected_entries(&head).await?;
         validate_history(&entries, head.latest_revision, head.latest_witness)?;
         if let Some(existing) = entries.iter().find(|entry| entry.request_id == request_id) {
@@ -457,6 +487,16 @@ impl ObjectJournalAuthority {
             ));
         }
         Ok(values)
+    }
+
+    /// Returns the exact token selected by the current HEAD.
+    pub async fn latest_token(&self) -> Result<RevisionToken, ProbeError> {
+        let (head, _) = self.load_head().await?;
+        Ok(RevisionToken {
+            root: self.root.clone(),
+            revision: head.latest_revision,
+            witness: head.latest_witness,
+        })
     }
 
     async fn load_head(&self) -> Result<(Head, String), ProbeError> {

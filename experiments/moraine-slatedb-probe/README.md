@@ -57,9 +57,18 @@ bounded HEAD and immutable-pack model through `ScopedAuthorityStore`: an
 eligible commit is one conditional HEAD PUT after its read/validation phase,
 and packing is one create-only pack PUT followed by one conditional HEAD PUT.
 `tests/object_journal.rs` verifies initialization, exact reads across packing,
-reopen, and changed-payload replay rejection on `MemoryBackend`. This is an
-object-store contract test, not yet the matched provider campaign and not a
-format-9 catalog adapter.
+reopen, changed-payload replay rejection, and stale semantic-token rejection
+on `MemoryBackend`. This is an object-store contract test, not yet the matched
+provider campaign and not a format-9 catalog adapter.
+
+`catalog_journal.rs` adds the smallest catalog-shaped arm used by
+`tests/catalog_campaign.rs`: schema/name indexes, stable table rows,
+idempotency receipts, and minimal projection intents are committed together.
+The contract campaign runs the same create, rename, and replay sequence
+through stock `ControlCatalogAuthority` and the journal arm over separately
+metered `MemoryBackend` stores. Its request and payload-byte counts are local
+API measurements; they are not a matched performance result, transport count,
+or S3 result.
 
 Run that focused contract with:
 
@@ -67,6 +76,9 @@ Run that focused contract with:
 cargo shared test --locked \
   --manifest-path experiments/moraine-slatedb-probe/Cargo.toml \
   --test object_journal
+cargo shared test --locked \
+  --manifest-path experiments/moraine-slatedb-probe/Cargo.toml \
+  --test catalog_campaign
 ```
 
 The next separately bounded experiment is a matched stock `control/v1` versus

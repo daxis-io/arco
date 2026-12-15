@@ -7,6 +7,7 @@
 //! does and does not show.
 
 pub mod backend;
+pub mod catalog_journal;
 pub mod journal;
 pub mod keys;
 pub mod oracle;

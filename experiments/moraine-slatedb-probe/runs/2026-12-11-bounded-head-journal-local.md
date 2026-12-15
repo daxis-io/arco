@@ -6,6 +6,9 @@ Branch: `codex/slatedb-writer-benchmark`
 
 Parent: `bc93596b Diagnose SlateDB durability flush tails`
 
+Catalog-contract phase source: `a7542201 Bind journal experiment to catalog
+contract`.
+
 This is a deterministic in-memory contract slice for the proposed bounded HEAD
 journal and immutable packs. It does not qualify S3, implement format-9 rows,
 deliver projection outbox entries, or establish retention and GC behavior.
@@ -85,3 +88,27 @@ is restored from serialized state, but this is still not a provider or process
 crash result. Pack upload-before-selection is represented logically, but crash
 timing, S3 conditional requests, retention/GC and drained request or byte cost
 remain unqualified.
+
+The catalog-shaped storage slice then passed `tests/catalog_campaign.rs`. It
+ran the same create, rename, and idempotent replay contract through stock
+`ControlCatalogAuthority` and `CatalogJournalAuthority`, checked stable
+identity and exact journal reads (including replaying the original revision
+token), and recorded foreground versus pack-maintenance requests and payload
+bytes through a metered `MemoryBackend`. This binds the journal experiment to
+the catalog's basic row/index/receipt/minimal-intent shape, but it remains a
+local API-call contract campaign; it does not qualify S3 transport, provider
+latency, or full format-9 parity.
+
+Post-fix focused verification at the source above:
+
+```text
+cargo shared fmt --manifest-path experiments/moraine-slatedb-probe/Cargo.toml -- --check: passed
+cargo shared test --locked --manifest-path experiments/moraine-slatedb-probe/Cargo.toml --test object_journal: 3 passed
+cargo shared test --locked --manifest-path experiments/moraine-slatedb-probe/Cargo.toml --test catalog_campaign: 1 passed
+cargo shared clippy --locked --all-targets --manifest-path experiments/moraine-slatedb-probe/Cargo.toml -- -D warnings: passed
+```
+
+The full nested suite passed before the final stale-token guard and regression
+test were added. A post-fix full-suite invocation was started but canceled
+after extended shared-target contention; the focused affected suites and
+Clippy completed on the final source.

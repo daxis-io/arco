@@ -56,6 +56,68 @@ fn require_loopback() -> Result<()> {
     Ok(())
 }
 
+fn target(mode: &str) -> Result<(String, Option<String>)> {
+    if mode == "loopback" {
+        require_loopback()?;
+        return Ok((BUCKET.to_string(), None));
+    }
+    if mode != "staging" {
+        return Err("expected loopback or staging mode".into());
+    }
+    let bucket = std::env::var("MORAINE_BUCKET")?;
+    let prefix = std::env::var("MORAINE_PREFIX")?;
+    if !prefix
+        .rsplit('/')
+        .next()
+        .is_some_and(|name| name.starts_with("moraine-one-put-"))
+        || prefix.split('/').any(|part| {
+            part.is_empty()
+                || !part
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+        })
+        || bucket.is_empty()
+        || !bucket.bytes().all(|byte| {
+            byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'-' | b'.')
+        })
+    {
+        return Err("invalid staging bucket or run prefix".into());
+    }
+    if std::env::var("AWS_SESSION_TOKEN")?.is_empty()
+        || std::env::var("AWS_CONFIG_FILE")? != "/dev/null"
+        || std::env::var("AWS_SHARED_CREDENTIALS_FILE")? != "/dev/null"
+        || std::env::var("AWS_EC2_METADATA_DISABLED")? != "true"
+        || std::env::var("AWS_DEFAULT_REGION")?.is_empty()
+        || std::env::var("AWS_ACCESS_KEY_ID")?.is_empty()
+        || std::env::var("AWS_SECRET_ACCESS_KEY")?.is_empty()
+    {
+        return Err("runner-provided staging credentials and region required".into());
+    }
+    for (name, _) in std::env::vars_os() {
+        let name = name.to_string_lossy().to_ascii_uppercase();
+        let allowed = matches!(
+            name.as_str(),
+            "AWS_DEFAULT_REGION"
+                | "AWS_CONFIG_FILE"
+                | "AWS_SHARED_CREDENTIALS_FILE"
+                | "AWS_ACCESS_KEY_ID"
+                | "AWS_SECRET_ACCESS_KEY"
+                | "AWS_SESSION_TOKEN"
+                | "AWS_EC2_METADATA_DISABLED"
+                | "AWS_SERVER_SIDE_ENCRYPTION"
+                | "AWS_SSE_KMS_KEY_ID"
+                | "AWS_SSE_BUCKET_KEY_ENABLED"
+                | "AWS_REQUEST_PAYER"
+        );
+        if (name.starts_with("AWS_") && !allowed)
+            || matches!(name.as_str(), "HTTP_PROXY" | "HTTPS_PROXY" | "ALL_PROXY")
+        {
+            return Err(format!("unexpected staging setting {name}").into());
+        }
+    }
+    Ok((bucket, Some(prefix)))
+}
+
 fn token(revision: &str, witness: &str) -> Result<RevisionToken> {
     let bytes = hex::decode(witness)?;
     let witness: [u8; 32] = bytes
@@ -124,8 +186,18 @@ async fn cleanup_candidates(storage: &ScopedStorage) -> Result<Value> {
     }))
 }
 
-async fn run(workspace: &str, command: &str, args: &[String]) -> Result<Value> {
-    let storage = ScopedStorage::new(Arc::new(S3StorageBackend::new(BUCKET)?), TENANT, workspace)?;
+async fn run(
+    bucket: &str,
+    prefix: Option<&str>,
+    workspace: &str,
+    command: &str,
+    args: &[String],
+) -> Result<Value> {
+    let mut storage =
+        ScopedStorage::new(Arc::new(S3StorageBackend::new(bucket)?), TENANT, workspace)?;
+    if let Some(prefix) = prefix {
+        storage = storage.with_storage_prefix(prefix)?;
+    }
     let journal =
         CatalogJournalAuthority::new(ObjectJournalAuthority::new(storage.clone(), "catalog", 8)?);
     let stock = ControlCatalogAuthority::new(
@@ -215,12 +287,24 @@ async fn run(workspace: &str, command: &str, args: &[String]) -> Result<Value> {
 )]
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<()> {
-    require_loopback()?;
     let args = std::env::args().skip(1).collect::<Vec<_>>();
-    let [command, workspace, rest @ ..] = args.as_slice() else {
-        return Err("usage: catalog_journal_s3 COMMAND WORKSPACE [args...]".into());
+    let (mode, workspace, command, rest) = match args.first().map(String::as_str) {
+        Some("loopback" | "staging") => (
+            args[0].as_str(),
+            args.get(1).ok_or("missing workspace")?,
+            args.get(2).ok_or("missing command")?,
+            args.get(3..).ok_or("missing command arguments")?,
+        ),
+        Some(_) => (
+            "loopback",
+            args.get(1).ok_or("missing workspace")?,
+            &args[0],
+            args.get(2..).ok_or("missing command arguments")?,
+        ),
+        None => return Err("usage: catalog_journal_s3 COMMAND WORKSPACE [args...]".into()),
     };
-    let outcome = run(workspace, command, rest).await?;
+    let (bucket, prefix) = target(mode)?;
+    let outcome = run(&bucket, prefix.as_deref(), workspace, command, rest).await?;
     println!("{}", serde_json::to_string(&outcome)?);
     Ok(())
 }

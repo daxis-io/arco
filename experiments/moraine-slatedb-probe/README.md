@@ -104,6 +104,28 @@ request-shape gate. Real provider qualification still needs scoped staging S3,
 lost-response and concurrency faults, retention/GC, and the matched workload
 and drain accounting described below.
 
+The actor also accepts a guarded `staging` mode. `scripts/tests/catalog_journal_staging.py`
+creates a fresh target description from a private target reference, admits the prefix
+through the existing scoped-role runner, and executes the journal sequence in fresh
+processes: create, rename, receipt replay, exact reads before and after packing, and a
+read-only cleanup-candidate pass. It does not claim lost-response injection or deletion
+and GC qualification. Run it only with a new reserved prefix and private evidence path:
+
+```sh
+T=/private/tmp/arco-catalog-journal-staging-target
+CARGO_TARGET_DIR="$T" cargo build --locked --manifest-path \
+  experiments/moraine-slatedb-probe/Cargo.toml --example catalog_journal_s3
+python3 -B scripts/tests/catalog_journal_staging.py \
+  "$T/debug/examples/catalog_journal_s3" \
+  --base-target /private/path/to/private-target.json \
+  --prefix conformance/s3/moraine-one-put-<fresh-id> \
+  --evidence /private/path/to/new-evidence
+```
+
+The staging actor requires runner-issued temporary credentials, `/dev/null` AWS
+configuration files, and no endpoint or proxy overrides. The staging role is limited to
+the fresh prefix. The source revision and actor digest are recorded in the evidence.
+
 The follow-up fault rehearsal also passed in the contained fixture and is
 retained in `runs/2026-12-15-catalog-journal-faults.json`: an applied
 but dropped journal HEAD response replayed with zero PUTs; a same-HEAD race

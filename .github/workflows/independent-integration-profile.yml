@@ -102,13 +102,6 @@ jobs:
           cargo test --locked --profile dev -p arco-api --lib "$test_name" -- --exact --color never |
             tee receipts/pilot-reserved-plan.log
           grep -Fq "test $test_name ... ok" receipts/pilot-reserved-plan.log
-      - name: Test API push submission pointer readback
-        run: |
-          set -o pipefail
-          test_name=orchestration::push_submission_refuses_pointer_loss_after_capability_establishment
-          cargo test --locked --profile dev -p arco-api --test api_integration "$test_name" -- --exact --color never |
-            tee receipts/push-pointer-readback.log
-          grep -Fq "test $test_name ... ok" receipts/push-pointer-readback.log
       - name: Exercise independent catalog, execution, publication and repair
         run: |
           target_dir="$(python -c "import json; print(json.load(open('receipts/metadata.json'))['target_directory'])")"
@@ -138,6 +131,15 @@ jobs:
           python crates/arco-flow/tests/test_representative_callback_proxy.py
           python crates/arco-flow/tests/representative_dag_emulator.py \
             "$target_dir/debug" "$RUNNER_TEMP/arco-representative-dag" --expect-commit "$GITHUB_SHA"
+      # Cargo builds the API binary for integration tests. Run this after the
+      # process proofs have exercised and verified the packaged binary.
+      - name: Test API push submission pointer readback
+        run: |
+          set -o pipefail
+          test_name=orchestration::push_submission_refuses_pointer_loss_after_capability_establishment
+          cargo test --locked --profile dev -p arco-api --test api_integration "$test_name" -- --exact --color never |
+            tee receipts/push-pointer-readback.log
+          grep -Fq "test $test_name ... ok" receipts/push-pointer-readback.log
       - name: Retain sanitized receipts and process logs
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

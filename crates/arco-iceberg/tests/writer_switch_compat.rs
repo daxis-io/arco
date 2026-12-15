@@ -15,7 +15,7 @@ use arco_iceberg::commit::{CommitError, CommitService};
 use arco_iceberg::error::IcebergError;
 use arco_iceberg::idempotency::canonical_request_hash;
 use arco_iceberg::pointer::{
-    CasResult, IcebergTablePointer, PointerStore, PointerStoreImpl, UpdateSource,
+    CasResult, IcebergTablePointer, PointerStore, PointerStoreImpl, SnapshotRef, UpdateSource,
 };
 use arco_iceberg::types::ObjectVersion;
 use arco_iceberg::types::commit::CommitTableResponse;
@@ -150,7 +150,22 @@ impl PublishedTable {
         let mut pointer = IcebergTablePointer::new(uuid, location.to_owned());
         pointer.current_snapshot_id = raw["current-snapshot-id"].as_i64();
         pointer.last_sequence_number = raw["last-sequence-number"].as_i64().expect("sequence");
-        pointer.refs = serde_json::from_value(raw["refs"].clone()).expect("pointer refs");
+        // The pointer has its own wire format for refs. Store the metadata bytes as emitted.
+        pointer.refs = raw["refs"]
+            .as_object()
+            .expect("metadata refs")
+            .iter()
+            .map(|(name, reference)| {
+                let pointer_ref = SnapshotRef {
+                    snapshot_id: reference["snapshot-id"].as_i64().expect("ref snapshot ID"),
+                    ref_type: serde_json::from_value(reference["type"].clone()).expect("ref type"),
+                    max_ref_age_ms: None,
+                    max_snapshot_age_ms: None,
+                    min_snapshots_to_keep: None,
+                };
+                (name.clone(), pointer_ref)
+            })
+            .collect();
         pointer.previous_metadata_location = raw["metadata-log"]
             .as_array()
             .and_then(|log| log.last())

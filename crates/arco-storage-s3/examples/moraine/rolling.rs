@@ -558,7 +558,8 @@ pub(super) async fn operator(
         return Ok(refused("key mismatch"));
     }
     let (selected, meta) = inline::pin_image(store).await?;
-    if meta.version != req.if_match {
+    // The adapter and the harness may spell the same ETag with or without quotes.
+    if meta.version.trim_matches('"') != req.if_match.trim_matches('"') {
         return Ok(refused("pinned token does not match if_match"));
     }
     let head: Head = serde_json::from_value(selected)?;
@@ -589,7 +590,7 @@ pub(super) async fn operator(
         .put_raw(
             inline::HEAD,
             bytes,
-            WritePrecondition::MatchesVersion(req.if_match.clone()),
+            WritePrecondition::MatchesVersion(meta.version.clone()),
         )
         .await;
     Ok(match result {

@@ -19,7 +19,7 @@ use crate::idempotency::{
     IdempotencyStoreImpl,
 };
 use crate::metrics;
-use crate::paths::resolve_metadata_path;
+use crate::paths::{iceberg_idempotency_table_prefix, resolve_metadata_path};
 use crate::pointer::{
     CasResult, EffectivePointer, IcebergTablePointer, PointerStore, PointerStoreImpl, SnapshotRef,
     SnapshotRefType, UpdateSource, resolve_effective_metadata_location,
@@ -229,7 +229,9 @@ impl PublicationPermit {
     }
 
     fn path(table: Uuid, event: ulid::Ulid) -> String {
-        format!("_catalog/iceberg_publication/v1/{table}/{event}.json")
+        // Permits are idempotency state. Only .json files are GC markers.
+        let prefix = iceberg_idempotency_table_prefix(&table);
+        format!("{prefix}publication/v1/{event}.permit")
     }
 }
 

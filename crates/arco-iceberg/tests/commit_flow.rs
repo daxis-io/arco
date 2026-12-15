@@ -2019,7 +2019,7 @@ impl StorageBackend for TakeoverRaceBackend {
         }
         // Hold revocable writers at the one-shot grant. Writers already
         // inside the pointer CAS have an uncertain outcome after a crash.
-        if path.contains("/iceberg_publication/v1/")
+        if path.contains("/publication/v1/")
             && matches!(precondition, WritePrecondition::MatchesVersion(_))
         {
             let permit: serde_json::Value = serde_json::from_slice(&data).unwrap();
@@ -3008,7 +3008,7 @@ impl TakeoverRaceFixture {
 
     fn permit_path(&self, marker: &IdempotencyMarker) -> String {
         format!(
-            "tenant={}/workspace={}/_catalog/iceberg_publication/v1/{}/{}.json",
+            "tenant={}/workspace={}/_catalog/iceberg_idempotency/{}/publication/v1/{}.permit",
             self.tenant, self.workspace, self.table_uuid, marker.event_id
         )
     }
@@ -4326,6 +4326,16 @@ async fn unreadable_or_mismatched_permit_cannot_authorize_takeover() {
     end_attempt("A crashes", original).await;
     let path = fixture.permit_path(&fixture.marker().await);
     let backend = &fixture.backend.inner;
+    let gc = IdempotencyGarbageCollector::new(
+        Arc::clone(&fixture.storage),
+        Arc::new(PointerStoreImpl::new(Arc::clone(&fixture.storage))),
+    );
+    let markers = gc.list_all_markers().await.unwrap();
+    assert_eq!(markers.total_count, 1);
+    assert_eq!(
+        markers.parse_errors + markers.path_mismatches + markers.read_errors,
+        0
+    );
     backend.inject_failure(&path);
     fixture.assert_unresolved_on_restart().await;
     backend.clear_failures();

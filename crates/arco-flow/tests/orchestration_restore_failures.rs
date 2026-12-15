@@ -587,17 +587,22 @@ async fn lost_selected_pointer_refuses_claims_then_fenced_restore_preserves_auth
     );
     assert_eq!(scoped_object_versions(&storage).await?, without_pointer);
 
-    // The sealed push cut restores under the fence. Its data writes are exactly the selection put;
-    // lock writes around it are allowed.
+    // The sealed push cut restores under the fence. It replays the selected history before the
+    // selection: attempted puts to the reservation, one ledger event, two L0 parquet files and the
+    // head manifest, then the pointer. These are attempts; the version assertions below prove that
+    // the existing objects are unchanged. Paths carry runtime ULIDs, so classify them by kind.
     backend.clear_mutations();
     restore_fenced(&compactor, &storage, &cut, None).await?;
     let restore_pointer_put = format!("put {physical_pointer}");
     let log = backend.mutations();
-    assert_eq!(data_writes(log.as_slice()), [restore_pointer_put.clone()]);
-    assert!(
-        log.iter()
-            .all(|m| *m == restore_pointer_put || is_lock(m.as_str()))
-    );
+    let replayed = data_writes(log.as_slice());
+    assert_eq!(replayed.last(), Some(&restore_pointer_put));
+    let count_kind = |needle: &str| replayed.iter().filter(|m| m.contains(needle)).count();
+    assert_eq!(count_kind("/bootstrap-reservation.v1"), 1);
+    assert_eq!(count_kind("/ledger/orchestration/"), 1);
+    assert_eq!(count_kind("/state/orchestration/l0/"), 2);
+    assert_eq!(count_kind("/state/orchestration/manifests/"), 1);
+    assert_eq!(replayed.len(), 6, "unexpected data writes: {replayed:?}");
     assert_eq!(storage.get_raw(POINTER_PATH).await?, selected);
     let after = scoped_object_versions(&storage).await?;
     assert!(

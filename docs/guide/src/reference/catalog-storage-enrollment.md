@@ -122,6 +122,15 @@ registry to be available. Snapshot-capable adapters, including S3, read each
 allocation/claim record with one bounded response carrying its version metadata.
 Other adapters retain the HEAD/GET/HEAD validation path. Permission and transport
 errors do not trigger that fallback, and neither path caches allocation evidence.
+After a valid fresh registry read, the local claim, bootstrap marker, and root
+existence reads run concurrently. Every read must finish and every check must pass
+before the requested operation is forwarded. Errors retain claim, bootstrap, then
+root precedence; a slow local read can therefore delay a refusal from another
+check. Cancelling validation drops its pending reads without detached work.
+Successful operations issue the same number of validation reads. Failed local
+checks can now issue the other local metadata reads too, but cannot delegate the
+requested operation. This does not make the separate objects an atomic snapshot
+or remove the deployment's writer-fencing requirement.
 Memory-backend tests are not provider, latency, or
 deployment qualification; qualify both independently configured stores and their
 role separation before production use.

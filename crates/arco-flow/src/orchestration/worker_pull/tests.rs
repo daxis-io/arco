@@ -1126,13 +1126,14 @@ async fn manifest_snapshot_paths(backend: &FaultBackend) -> Vec<String> {
 }
 
 // Historical characterization, not the target contract. Writer A validates its fenced lock and
-// parks at the underlying pointer PUT. The fixture expires A's lock, B takes the next sequence and
-// replaces the pointer, and A's conditional pointer write loses its CAS. A's retry then fails closed
-// on the fencing lock, and the snapshot A wrote before pausing remains an unselected orphan.
+// parks at the underlying pointer PUT. The fixture expires A's lock, and B takes the next sequence,
+// replaces the pointer, and releases. A's conditional pointer write loses its CAS. On the pull path
+// that loss becomes a PULL_RECHECK, so A re-acquires the lock under a fresh sequence, re-decides on
+// B's selected pointer, and publishes on top of it. A's pre-pause snapshot stays an unselected orphan.
 // DO NOT MERGE until the claim-writer fix lands: that fix must make B's claim alone invalidate A's
 // conditional pointer write.
 #[tokio::test]
-async fn takeover_claim_replacing_pointer_fails_the_paused_writer_cas() {
+async fn takeover_claim_replacing_pointer_makes_the_paused_writer_reevaluate() {
     use crate::paths::orchestration_manifest_snapshot_path;
 
     let backend = Arc::new(FaultBackend::new(Arc::new(MemoryBackend::new())));
@@ -1164,38 +1165,38 @@ async fn takeover_claim_replacing_pointer_fails_the_paused_writer_cas() {
         selected.manifest_id
     });
 
-    assert!(
-        advance_a.is_err(),
-        "a writer whose lock was taken over must not publish over the takeover"
-    );
+    assert_eq!(advance_a.map(|reply| reply.advanced).unwrap(), 1);
     let (selected, fold) = host_b.compactor.load_state().await.unwrap();
-    assert_eq!(selected.manifest_id, selected_b);
+    assert_ne!(selected.manifest_id, selected_b);
     assert!(fold.runs.contains_key("ready"));
     assert!(fold.runs.contains_key("other"));
-    assert!(fold.dispatch_outbox.is_empty());
+    assert_eq!(fold.dispatch_outbox.len(), 1);
     let published = storage.head_raw(pointer).await.unwrap().unwrap().version;
+    // B's publish succeeds, A's first CAS loses to it, and A's re-evaluated publish succeeds
+    // against B's version.
     assert!(matches!(
         backend.pointer_writes.lock().unwrap().as_slice(),
         [
-            (WritePrecondition::MatchesVersion(a), WriteResult::Success { version }),
+            (WritePrecondition::MatchesVersion(a), WriteResult::Success { version: first }),
             (WritePrecondition::MatchesVersion(b), WriteResult::PreconditionFailed { current_version }),
-        ] if a == &pre && b == &pre && version == &published && current_version == version
+            (WritePrecondition::MatchesVersion(c), WriteResult::Success { version }),
+        ] if a == &pre && b == &pre && current_version == first && c == first && version == &published
     ));
-    // Control: the only unselected snapshot written during the race is writer A's pre-pause
-    // orphan. It is harmless because the pointer never names it.
+    // Control: the unselected snapshots written during the race are B's superseded publish and
+    // A's first-attempt orphan. Neither is named by the pointer.
     let snapshot = orchestration_manifest_snapshot_path(&selected.manifest_id);
     let orphans: Vec<String> = manifest_snapshot_paths(&backend)
         .await
         .into_iter()
         .filter(|path| !snapshots_before.contains(path))
         .collect();
-    assert_eq!(orphans.len(), 2);
+    assert_eq!(orphans.len(), 3);
     assert_eq!(
         orphans
             .iter()
             .filter(|path| !path.ends_with(snapshot.as_str()))
             .count(),
-        1
+        2
     );
 }
 

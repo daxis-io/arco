@@ -7,6 +7,7 @@ import json
 import os
 import subprocess
 import time
+from collections import Counter
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -87,6 +88,20 @@ class Run:
             return b""
         return value if isinstance(value, bytes) else value.encode()
 
+    @staticmethod
+    def _http_summary(rows):
+        http = [row for row in rows if "method" in row]
+        methods = Counter(row["method"] for row in http)
+        responses = Counter(
+            f"{row['method']} {row['status'] if row.get('status') is not None else 'transport-error'}"
+            for row in http
+        )
+        return {
+            "attempts": len(http),
+            "methods": dict(methods),
+            "responses": dict(responses),
+        }
+
     def _post_timeout_listing(self):
         try:
             listing = aws(
@@ -114,17 +129,18 @@ class Run:
         except Exception as exc:
             return {"status": "error", "error": str(exc)}
 
-    def call(self, label, command, *args):
+    def call(self, label, command, *args, workspace=WORKSPACE):
         started = datetime.now(UTC).isoformat()
         started_clock = time.monotonic()
         env = {
             **self.target.env,
             "MORAINE_BUCKET": self.target.bucket,
             "MORAINE_PREFIX": self.target.prefix,
+            "MORAINE_TRACE": "1",
         }
         if self.endpoint:
             env["AWS_ENDPOINT"] = self.endpoint
-        actor_command = [self.actor, "staging", WORKSPACE, command, *args]
+        actor_command = [self.actor, "staging", workspace, command, *args]
         try:
             proc = subprocess.run(
                 actor_command,
@@ -140,6 +156,7 @@ class Run:
             stderr = self._output_bytes(exc.stderr)
             record = {
                 "label": label,
+                "workspace": workspace,
                 "command": [command, *args],
                 "started": started,
                 "elapsed_ms": round((time.monotonic() - started_clock) * 1000, 3),
@@ -162,6 +179,7 @@ class Run:
         stderr = proc.stderr.strip()
         record = {
             "label": label,
+            "workspace": workspace,
             "command": [command, *args],
             "started": started,
             "elapsed_ms": round((time.monotonic() - started_clock) * 1000, 3),
@@ -172,10 +190,11 @@ class Run:
             "stdout_sha256": hashlib.sha256(proc.stdout.encode()).hexdigest(),
             "stderr": stderr,
         }
+        rows = [json.loads(line) for line in stdout.splitlines()]
+        record["http"] = self._http_summary(rows)
         if proc.returncode == 0:
-            lines = stdout.splitlines()
-            require(lines, f"{label}: actor returned no JSON")
-            record["outcome"] = json.loads(lines[-1])
+            require(rows, f"{label}: actor returned no JSON")
+            record["outcome"] = rows[-1]
         save(self.evidence / f"{label}.json", record)
         self.trials.append(record)
         require(proc.returncode == 0, f"{label}: actor failed ({proc.returncode})")

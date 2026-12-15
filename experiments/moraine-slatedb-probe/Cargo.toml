@@ -37,6 +37,7 @@ slatedb = { version = "=0.16.0", default-features = false }
 async-trait = "0.1.91"
 bytes = "1.12"
 chrono = { version = "0.4.45", default-features = false, features = ["clock"] }
+object_store = { version = "=0.11.2", default-features = false, features = ["aws", "qualification-http-observer"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
@@ -52,6 +53,7 @@ arco-storage-s3 = { path = "../../crates/arco-storage-s3" }
 # nothing here depends on object_store 0.11 (SlateDB uses 0.14, and Cargo
 # warns about unused patches). Keep in sync with the root [patch.crates-io].
 [patch.crates-io]
+object_store = { path = "../../vendor/object_store-0.11.2" }
 thrift = { path = "../../vendor/thrift-0.17.1" }
 arrow-data-54 = { package = "arrow-data", path = "../../vendor/arrow-data-54.3.1" }
 

@@ -65,6 +65,30 @@ class CatalogJournalStagingTimeoutTest(unittest.TestCase):
                 receipt["post_timeout_listing"]["sample_keys"], ["journal/head.json"]
             )
 
+    def test_call_records_http_attempts_before_actor_outcome(self):
+        with tempfile.TemporaryDirectory() as directory:
+            evidence = Path(directory)
+            run = Run(
+                Target(),
+                "/private/tmp/catalog-journal-actor",
+                evidence,
+                actor_sha256="actor-sha",
+                source_head="source-head",
+            )
+            completed = subprocess.CompletedProcess(
+                ["actor"],
+                0,
+                stdout='{"method":"HEAD","status":200,"retry":0}\n{"status":"ok"}\n',
+                stderr="",
+            )
+            with patch("catalog_journal_staging.subprocess.run", return_value=completed):
+                self.assertEqual(run.call("journal-init", "journal-init"), {"status": "ok"})
+
+            receipt = json.loads((evidence / "journal-init.json").read_text())
+            self.assertEqual(receipt["http"]["attempts"], 1)
+            self.assertEqual(receipt["http"]["methods"], {"HEAD": 1})
+            self.assertEqual(receipt["http"]["responses"], {"HEAD 200": 1})
+
 
 if __name__ == "__main__":
     unittest.main()

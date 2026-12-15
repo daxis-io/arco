@@ -1,6 +1,10 @@
 //! Loopback/staging actor for the catalog-shaped bounded journal arm.
 
-use std::{collections::BTreeSet, sync::Arc};
+use std::{
+    collections::BTreeSet,
+    io::{self, Write},
+    sync::{Arc, OnceLock},
+};
 
 use arco_catalog::{
     ControlCatalogAuthority, RegisterTableInSchemaRequest, StateScope, WriteOptions,
@@ -15,6 +19,60 @@ const BUCKET: &str = "moraine-loopback";
 const TENANT: &str = "moraine";
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+
+static TRACE_SCOPE: OnceLock<(String, String)> = OnceLock::new();
+
+fn emit(value: &Value) -> io::Result<()> {
+    let mut stdout = io::stdout().lock();
+    serde_json::to_writer(&mut stdout, value)?;
+    writeln!(stdout)?;
+    stdout.flush()
+}
+
+fn check_trace_scope(method: &str, host: &str, path: &str, _prefix: Option<&str>, _if_match: bool) {
+    let in_scope = TRACE_SCOPE
+        .get()
+        .is_some_and(|(expected_host, root)| host == expected_host && path.starts_with(root));
+    if !in_scope || !matches!(method, "GET" | "HEAD" | "PUT") {
+        let _ = emit(&json!({"error":"request outside admitted scope"}));
+        std::process::exit(1);
+    }
+}
+
+fn observe_http(method: &str, retry: usize, status: Option<u16>, _delete_marker: bool) {
+    if emit(&json!({
+        "method": method,
+        "retry": retry,
+        "status": status,
+    }))
+    .is_err()
+    {
+        std::process::exit(1);
+    }
+}
+
+fn configure_trace(mode: &str, bucket: &str, prefix: Option<&str>, workspace: &str) -> Result<()> {
+    if std::env::var("MORAINE_TRACE").as_deref() != Ok("1") {
+        return Ok(());
+    }
+    let prefix = prefix.ok_or("request tracing requires a scoped storage prefix")?;
+    let host = if mode == "staging" {
+        format!("s3.{}.amazonaws.com", std::env::var("AWS_DEFAULT_REGION")?)
+    } else {
+        "127.0.0.1".to_string()
+    };
+    let root = format!("/{bucket}/{prefix}/tenant%3D{TENANT}/workspace%3D{workspace}/");
+    TRACE_SCOPE
+        .set((host, root))
+        .map_err(|_| "duplicate trace scope")?;
+    object_store::QUALIFICATION_HTTP_OBSERVER
+        .set(object_store::QualificationHttpObserver {
+            before: check_trace_scope,
+            after: observe_http,
+        })
+        .map_err(|_| "duplicate HTTP observer")?;
+    Ok(())
+}
 
 fn require_loopback() -> Result<()> {
     let endpoint = std::env::var("AWS_ENDPOINT")?;
@@ -194,12 +252,14 @@ async fn cleanup_candidates(storage: &ScopedStorage) -> Result<Value> {
 }
 
 async fn run(
+    mode: &str,
     bucket: &str,
     prefix: Option<&str>,
     workspace: &str,
     command: &str,
     args: &[String],
 ) -> Result<Value> {
+    configure_trace(mode, bucket, prefix, workspace)?;
     let mut storage =
         ScopedStorage::new(Arc::new(S3StorageBackend::new(bucket)?), TENANT, workspace)?;
     if let Some(prefix) = prefix {
@@ -311,7 +371,7 @@ async fn main() -> Result<()> {
         None => return Err("usage: catalog_journal_s3 COMMAND WORKSPACE [args...]".into()),
     };
     let (bucket, prefix) = target(mode)?;
-    let outcome = run(&bucket, prefix.as_deref(), workspace, command, rest).await?;
-    println!("{}", serde_json::to_string(&outcome)?);
+    let outcome = run(mode, &bucket, prefix.as_deref(), workspace, command, rest).await?;
+    emit(&outcome)?;
     Ok(())
 }

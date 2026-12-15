@@ -26,6 +26,7 @@ from catalog_native_http_retry import (
     write_json,
 )
 from catalog_native_http_retry import Wire as NativeWire
+from moraine_one_put_loopback import Fixture
 
 CONFLICT_CODE = b"ConditionalRequestConflict"
 CONFLICT_XML = (
@@ -124,6 +125,8 @@ class Wire(NativeWire):
                     if fault == "drop-before-" + retry:
                         return "dropped", {}, b""
                     response = super().dispatch(actor, row, body)
+                    if retry == "spent" and response[0] == 200 and row["applied"]:
+                        actor.spend_acked = True
                     if fault == "drop-after-" + retry:
                         assert response[0] == 200 and row["applied"]
                         return "dropped", {}, b""
@@ -131,6 +134,16 @@ class Wire(NativeWire):
                 if fault == "reject-activation" and not image.get("inline"):
                     assert self.objects[row["path"]][1] == row["if_match"]
                     return xml_response(409, CONFLICT_XML)
+                if (
+                    image.get("inline")
+                    and fault == "exit-after-spend"
+                    and getattr(actor, "spend_acked", False)
+                ):
+                    # Pre-provider boundary: the create is observed here and never applied.
+                    assert self.objects[row["path"]][1] == row["if_match"]
+                    self.actors[actor.label]["killed_at_boundary"] = True
+                    actor.process.kill()
+                    return "dropped", {}, b""
                 if image.get("inline"):
                     if fault in UNTYPED:
                         assert self.objects[row["path"]][1] == row["if_match"]
@@ -141,6 +154,42 @@ class Wire(NativeWire):
                         row["rejection_fixture"] = "s3-error-envelope"
                         return xml_response(409, CONFLICT_XML)
         return super().dispatch(actor, row, body)
+
+    def release_parked_create(self):
+        # Completes the parked create at the fake provider; the status is the real CAS outcome.
+        actor, row, body = self.pending
+        self.pending = None
+        status, _, _ = Fixture.dispatch(self, actor, row, body)
+        row["completion"] = status
+        return status
+
+    def operator_cas(self, label, key, if_match, body):
+        # Test-only operator write at the fake provider, outside any API process.
+        etag = '"' + hashlib.sha256(body).hexdigest() + '"'
+        row = {
+            "phase": label,
+            "actor": "operator",
+            "method": "PUT",
+            "path": key,
+            "if_match": if_match,
+            "if_none_match": None,
+            "bytes": len(body),
+            "head": json.loads(body),
+            "response": None,
+            "applied": False,
+        }
+        with self.lock:
+            current = self.objects[key]
+            row["etag"] = current[1]
+            seen = {r.get(f) for r in self.trace for f in ("etag", "written_etag")}
+            assert etag not in seen, "fence version token was previously observed"
+            self.trace.append(row)
+            if current[1] == if_match:
+                self.apply(key, body, row)
+                row["response"] = 200
+            else:
+                row["response"] = 412
+        return row
 
 
 class Trial(NativeTrial):
@@ -161,7 +210,10 @@ class Trial(NativeTrial):
             metadata = self.wire.actors[actor.label] = {"pid": actor.process.pid}
             yield actor
             assert not actor.failures, actor.failures
-            if not metadata.get("killed_before_witness"):
+            if not (
+                metadata.get("killed_before_witness")
+                or metadata.get("killed_at_boundary")
+            ):
                 assert actor.process.poll() is None, actor.label
 
     def unresolved(self, actor, label, **kwargs):
@@ -498,6 +550,123 @@ def foreign_scope(t):
         t.recovered(fresh, witness)
 
 
+FENCE_SPACES = 7
+
+
+def fence_bytes(spent):
+    # Synthetic, test-only terminal bytes: the same spent Head re-encoded, plus trailing
+    # ASCII spaces. serde ignores trailing whitespace, so this parses as the same
+    # terminal state, while its content-hash ETag is a new version token.
+    image = json.loads(spent)
+    assert image["inline"] == {} and image["native_create_retry"] == {"state": "spent"}
+    canonical = json.dumps(image, sort_keys=True, separators=(",", ":")).encode()
+    return canonical + b" " * FENCE_SPACES
+
+
+def fence_phase(t, label, row):
+    t.phases[t.name + "/" + label] = {
+        "if_match": row["if_match"],
+        "observed_current_etag": row["etag"],
+        "written_etag": row.get("written_etag"),
+        "response": row["response"],
+        "put_count": 1,
+        "bytes": row["bytes"],
+    }
+
+
+def spent_then_parked(t):
+    with t.server("initial") as initial:
+        t.rejected(initial)
+    with t.server("writer") as writer:
+        writer.fault = "park"
+        _, (spend, create) = t.unresolved(writer, "unknown", put_count=2)
+        assert spend["response"] == 200 and spend["applied"]
+        assert spend["head"]["native_create_retry"] == {"state": "spent"}
+        assert create["if_match"] == spend["written_etag"]
+        assert create["response"] == "dropped" and not create["applied"]
+        assert t.wire.objects[t.head][1] == spend["written_etag"]
+        spent_bytes = t.wire.objects[t.head][0]
+    return spend, create, spent_bytes
+
+
+def exit_after_spend(t):
+    with t.server("initial") as initial:
+        t.rejected(initial)
+    with t.server("writer") as writer:
+        writer.fault = "exit-after-spend"
+        try:
+            t.send(writer)
+        except (RemoteDisconnected, ConnectionError):
+            pass
+        else:
+            raise AssertionError("writer survived the boundary exit")
+        code = writer.process.wait(timeout=5)
+        assert code < 0 and t.wire.actors[writer.label]["killed_at_boundary"]
+        spend, create = puts(writer.rows)
+        assert spend["response"] == 200 and spend["applied"]
+        assert spend["head"]["native_create_retry"] == {"state": "spent"}
+        assert create["if_match"] == spend["written_etag"]
+        assert create["response"] == "dropped" and not create["applied"]
+        assert t.wire.objects[t.head][1] == spend["written_etag"]
+        t.phases[t.name + "/exit-writer"] = {
+            "client": "disconnected",
+            "process_exit": code,
+            "storage_put_responses": [200, "dropped"],
+            "put_count": 2,
+        }
+    with t.server("fresh") as fresh:
+        t.unresolved(fresh, "after-exit")
+        check_exact(t.selected("verify-exit-spent", spend["head"]), t.previous)
+
+
+def fence_before_parked_create(t):
+    spend, create, spent_bytes = spent_then_parked(t)
+    with t.server("fresh") as fresh:
+        t.unresolved(fresh, "still-pending")
+        fence = t.wire.operator_cas(
+            "operator-fence", t.head, spend["written_etag"], fence_bytes(spent_bytes)
+        )
+        fence_phase(t, "operator-fence", fence)
+        assert fence["response"] == 200 and fence["applied"]
+        assert fence["if_match"] == spend["written_etag"] == fence["etag"]
+        assert fence["written_etag"] != spend["written_etag"]
+        assert t.wire.objects[t.head][1] == fence["written_etag"]
+        # The parked create still carries the original spent token S, not the fence token.
+        assert create["if_match"] == spend["written_etag"] != fence["written_etag"]
+        assert t.wire.release_parked_create() == 412
+        assert create["completion"] == 412 and not create["applied"]
+        assert t.wire.objects[t.head] == (
+            fence_bytes(spent_bytes),
+            fence["written_etag"],
+        )
+        t.phases[t.name + "/parked-release"] = {
+            "if_match": create["if_match"],
+            "completion": 412,
+            "put_count": 1,
+        }
+        t.unresolved(fresh, "after-fence", put_count=0)
+        check_exact(t.selected("verify-fence", fence["head"]), t.previous)
+
+
+def parked_create_before_fence(t):
+    spend, create, spent_bytes = spent_then_parked(t)
+    with t.server("fresh") as fresh:
+        t.unresolved(fresh, "still-pending")
+        assert t.wire.objects[t.head][1] == spend["written_etag"]
+        assert t.wire.release_parked_create() == 200
+        assert create["completion"] == 200 and create["applied"]
+        committed_version = create["written_etag"]
+        fence = t.wire.operator_cas(
+            "operator-fence", t.head, spend["written_etag"], fence_bytes(spent_bytes)
+        )
+        fence_phase(t, "operator-fence", fence)
+        assert fence["response"] == 412 and not fence["applied"]
+        assert fence["if_match"] == spend["written_etag"] != committed_version
+        assert t.wire.objects[t.head][1] == committed_version
+        body, _ = t.phase(fresh, "replay", status=201)
+        t.committed(create, spend["written_etag"], body)
+
+
 def main():
     if not __debug__:
         raise SystemExit("qualification requires assertions enabled")
@@ -510,6 +679,9 @@ def main():
         "restart": restart,
         "pending": pending,
         "pending-after-spend": lambda t: pending(t, after_witness=True),
+        "exit-after-spend": exit_after_spend,
+        "fence-before-parked-create": fence_before_parked_create,
+        "parked-create-before-fence": parked_create_before_fence,
         "crash-before-witness": crash_before_witness,
         **{fault: lambda t, fault=fault: untyped(t, fault) for fault in UNTYPED},
         "activation-rejected": rejected_activation,

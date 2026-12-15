@@ -17,7 +17,8 @@ use arco_flow::orchestration::compactor::{
 };
 use arco_flow::orchestration::interim_manifest_planning::DependencyRelease;
 use arco_flow::orchestration::state::{
-    OrchestrationPublicationWitness, validate_selected_orchestration_publication,
+    OrchestrationPublicationWitness, require_workspace_pointer,
+    validate_selected_orchestration_publication,
 };
 use arco_flow::{orchestration_compaction_lock_path, orchestration_manifest_pointer_path};
 
@@ -198,12 +199,12 @@ async fn pointer_envelopes_preserve_pending_and_refuse_corruption() -> Result<()
     MicroCompactor::provision_workspace(&storage).await?;
     assert_eq!(storage.get_raw(path).await?.as_ref(), PENDING);
     assert!(compactor.visible_manifest().await?.is_none());
-    MicroCompactor::require_workspace_pointer(&storage).await?;
+    require_workspace_pointer(&storage).await?;
 
     let wrapped = envelope(PENDING, 1);
     set_pointer(&storage, wrapped.to_string()).await?;
     assert!(compactor.visible_manifest().await?.is_none());
-    assert_claim_refusal(MicroCompactor::require_workspace_pointer(&storage).await);
+    assert_claim_refusal(require_workspace_pointer(&storage).await);
     assert_claim_refusal(compactor.compact_events(Vec::new()).await);
     assert_eq!(storage.get_raw(path).await?, wrapped.to_string());
 
@@ -235,7 +236,7 @@ async fn pointer_envelopes_preserve_pending_and_refuse_corruption() -> Result<()
         set_pointer(&storage, corrupt.to_string()).await?;
         assert!(
             matches!(
-                MicroCompactor::require_workspace_pointer(&storage).await,
+                require_workspace_pointer(&storage).await,
                 Err(Error::Serialization { .. })
             ),
             "{corrupt}"
@@ -267,7 +268,7 @@ async fn pointer_envelopes_require_a_body_bound_backend() -> Result<()> {
     compact_run(&compactor, &storage, "raw").await?;
     drop(backend.take_pointer_requests());
 
-    MicroCompactor::require_workspace_pointer(&storage).await?;
+    require_workspace_pointer(&storage).await?;
     assert_eq!(backend.take_pointer_requests(), ["GET"]);
     assert!(compactor.visible_manifest().await?.is_some());
     assert_eq!(backend.take_pointer_requests(), ["HEAD", "GET"]);
@@ -300,7 +301,7 @@ async fn pointer_envelopes_require_a_body_bound_backend() -> Result<()> {
     hybrid["envelope_version"] = json!(2);
     set_pointer(&storage, hybrid.to_string()).await?;
     assert!(matches!(
-        MicroCompactor::require_workspace_pointer(&storage).await,
+        require_workspace_pointer(&storage).await,
         Err(Error::Serialization { .. })
     ));
     assert_eq!(backend.take_pointer_requests(), ["GET"]);
@@ -313,7 +314,7 @@ async fn pointer_envelopes_require_a_body_bound_backend() -> Result<()> {
     for logical in [PENDING, raw.as_ref()] {
         set_pointer(&storage, envelope(logical, 1).to_string()).await?;
         let before = artifact_versions(&storage).await?;
-        assert_unsupported(MicroCompactor::require_workspace_pointer(&storage).await);
+        assert_unsupported(require_workspace_pointer(&storage).await);
         assert_eq!(backend.take_pointer_requests(), ["GET"]);
         assert_unsupported(compactor.visible_manifest().await);
         assert_eq!(backend.take_pointer_requests(), ["HEAD", "GET"]);

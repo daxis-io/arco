@@ -9,6 +9,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::compaction_client::compact_orchestration_events_fenced;
+use crate::orchestration::compactor::pointer::{self, ReadPointer};
 use crate::orchestration::compactor::{
     DepResolution, FoldState, MicroCompactor, OrchestrationManifest, OrchestrationManifestPointer,
     RunRow, RunState as FoldRunState, TaskRow, TaskState as FoldTaskState,
@@ -26,6 +27,18 @@ const DEFAULT_RUN_LIST_LIMIT: usize = 20;
 const DEFAULT_MAX_RUN_LIST_LIMIT: usize = 100;
 const LABEL_PARENT_RUN_ID: &str = "arco.parent_run_id";
 const LABEL_RERUN_KIND: &str = "arco.rerun.kind";
+
+/// Checks that the workspace has a selected or pending pointer before staging effects.
+///
+/// The probe fetches the body so it can refuse a claim before callers create a
+/// snapshot hold or freeze a plan. A healthy pointer takes one storage request.
+///
+/// # Errors
+/// Returns an error if the pointer is absent, unreadable, or claimed.
+pub async fn require_workspace_pointer(storage: &ScopedStorage) -> crate::error::Result<()> {
+    pointer::read(storage, ReadPointer::LegacyEffects).await?;
+    Ok(())
+}
 
 /// Proves that an exact orchestration manifest and event batch belong to the
 /// currently selected immutable manifest lineage.
@@ -52,8 +65,6 @@ pub async fn validate_selected_orchestration_publication(
             "orchestration publication witness is empty",
         ));
     }
-
-    use super::compactor::pointer::{self, ReadPointer};
 
     let pointer = pointer::read(storage, ReadPointer::Logical).await?;
     let mut ancestry = SelectedAncestry::new(storage, pointer.decoded.selected()?)?;

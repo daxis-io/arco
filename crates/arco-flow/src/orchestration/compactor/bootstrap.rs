@@ -1,7 +1,7 @@
 //! Provisioning reserves the scope once. Ordinary publishers can replace the
 //! pending pointer by version match, but can never recreate a missing pointer.
 use super::MicroCompactor;
-use super::pointer::{self, PENDING, ReadPointer};
+use super::pointer::PENDING;
 use crate::error::{Error, MissingPointerReason, Result};
 use crate::orchestration::compactor::parse_manifest_id;
 use crate::paths::orchestration_manifest_pointer_path;
@@ -13,18 +13,6 @@ const RESERVATION: &str = "state/orchestration/bootstrap-reservation.v1";
 const MANIFESTS: &str = "state/orchestration/manifests/";
 
 impl MicroCompactor {
-    /// Checks that the workspace has a selected or pending pointer before staging effects.
-    ///
-    /// The probe fetches the body so it can refuse a claim before callers create a
-    /// snapshot hold or freeze a plan. A healthy pointer takes one storage request.
-    ///
-    /// # Errors
-    /// Returns an error if the pointer is absent, unreadable, or claimed.
-    pub async fn require_workspace_pointer(storage: &ScopedStorage) -> Result<()> {
-        pointer::read(storage, ReadPointer::LegacyEffects).await?;
-        Ok(())
-    }
-
     /// Authorizes first publication in an independently allocated, unused scope. The caller
     /// must exclude all writers and restore jobs until provisioning finishes.
     /// Never use this to repair a missing pointer. Retain the reservation.
@@ -107,7 +95,7 @@ pub(super) async fn reserve(storage: &ScopedStorage) -> Result<bool> {
     ))
 }
 
-pub(super) async fn missing_pointer(storage: &ScopedStorage) -> Error {
+pub(in crate::orchestration) async fn missing_pointer(storage: &ScopedStorage) -> Error {
     let reason = match storage.list(MANIFESTS).await {
         Ok(paths) => MissingPointerReason::CanonicalSnapshots(canonical_snapshot_keys(&paths)),
         Err(error) => MissingPointerReason::SnapshotListingFailed(error),

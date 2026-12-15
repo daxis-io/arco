@@ -224,7 +224,8 @@ pub fn validate_api_config(config: &Config) -> Result<()> {
     Ok(())
 }
 
-pub(crate) async fn require_submission_pointer(storage: &ScopedStorage) -> ApiResult<()> {
+/// Checks pointer presence before a fresh worker-pull submission stages effects.
+pub async fn require_submission_pointer(storage: &ScopedStorage) -> ApiResult<()> {
     arco_flow::orchestration::compactor::MicroCompactor::require_workspace_pointer(storage)
         .await
         .map_err(|error| crate::routes::orchestration::pilot_acceptance_error(&error.into()))

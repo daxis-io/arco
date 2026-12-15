@@ -471,16 +471,20 @@ pub fn map_flow_state_load_error(
     error: FlowError,
     fallback: impl FnOnce(FlowError) -> ApiError,
 ) -> ApiError {
-    if let Some(message) = error.missing_manifest_pointer_message() {
-        ApiError::missing_flow_pointer(message)
-    } else if error.refuses_legacy_pointer_effects() {
-        ApiError::conflict(error.to_string())
-    } else {
-        fallback(error)
-    }
+    error.missing_manifest_pointer_message().map_or_else(
+        || {
+            if error.refuses_legacy_pointer_effects() {
+                ApiError::conflict(error.to_string())
+            } else {
+                fallback(error)
+            }
+        },
+        ApiError::missing_flow_pointer,
+    )
 }
 
-pub(crate) fn callback_storage_error(
+/// Keeps pointer loss distinct from other callback storage errors.
+pub fn callback_storage_error(
     error: ApiError,
     fallback: impl FnOnce(ApiError) -> String,
 ) -> CallbackStorageError {

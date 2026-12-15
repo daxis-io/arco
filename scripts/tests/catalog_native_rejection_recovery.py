@@ -20,12 +20,71 @@ from catalog_native_http_retry import (
     Actor,
     NativeTrial,
     check_exact,
-    error,
     publish_competitor,
     puts,
+    rejection_reads,
     write_json,
 )
 from catalog_native_http_retry import Wire as NativeWire
+
+CONFLICT_CODE = b"ConditionalRequestConflict"
+CONFLICT_XML = (
+    b'<?xml version="1.0" encoding="UTF-8"?>\n'
+    b"<Error><Code>" + CONFLICT_CODE + b"</Code>"
+    b"<Message>A conflicting conditional operation is currently in progress "
+    b"against this resource. Please try again.</Message>"
+    b"<Key>control/v1/domains/catalog/head/current.json</Key>"
+    b"<RequestId>LOOPBACKREQUEST</RequestId><HostId>local&amp;loopback</HostId></Error>"
+)
+UNTYPED = {
+    "untyped-409": (409, b"<Error><Code>MissingETag</Code></Error>"),
+    "untyped-412": (412, CONFLICT_XML),
+    "xml-unrelated-root": (
+        409,
+        b"<Result><Code>" + CONFLICT_CODE + b"</Code></Result>",
+    ),
+    "xml-malformed": (409, CONFLICT_XML.removesuffix(b"</Error>")),
+    "xml-malformed-utf8": (
+        409,
+        CONFLICT_XML.replace(b"LOOPBACKREQUEST", b"LOOPBACK\xff"),
+    ),
+    "xml-malformed-declaration": (
+        409,
+        CONFLICT_XML.replace(b'version="1.0"', b'version="1.0" version="1.0"'),
+    ),
+    "xml-adjacent-declaration-attributes": (
+        409,
+        CONFLICT_XML.replace(b'" encoding=', b'"encoding='),
+    ),
+    "xml-duplicate-code": (
+        409,
+        CONFLICT_XML.replace(
+            b"</Code>", b"</Code><Code>" + CONFLICT_CODE + b"</Code>", 1
+        ),
+    ),
+    "xml-conflicting-code": (
+        409,
+        CONFLICT_XML.replace(b"<Code>", b"<Code>AccessDenied</Code><Code>", 1),
+    ),
+    "xml-nested-code": (
+        409,
+        b"<Error><Message><Code>" + CONFLICT_CODE + b"</Code></Message></Error>",
+    ),
+    "xml-trailing-document": (409, CONFLICT_XML + b"<Error/>"),
+}
+REJECT_CREATE = {
+    "reject",
+    "crash-before-witness",
+    "hold-ready",
+    "drop-before-ready",
+    "drop-after-ready",
+    "advance-before-readback",
+    "advance-before-repin",
+}
+
+
+def xml_response(status, body):
+    return status, {"Content-Type": "application/xml"}, body
 
 
 def pointer_digest(pointer):
@@ -37,6 +96,13 @@ class Wire(NativeWire):
     def dispatch(self, actor, row, body):
         fault = getattr(actor, "fault", None)
         if row["path"].endswith("/" + HEAD):
+            if (fault, row["method"]) in {
+                ("advance-before-readback", "HEAD"),
+                ("advance-before-repin", "GET"),
+            } and any(r["response"] == 409 for r in puts(actor.rows)):
+                assert not actor.held.is_set()
+                actor.held.set()
+                assert actor.release.wait(15), actor.label
             if (
                 row["method"] == "GET"
                 and fault == "crash-before-witness"
@@ -62,20 +128,18 @@ class Wire(NativeWire):
                         assert response[0] == 200 and row["applied"]
                         return "dropped", {}, b""
                     return response
-                if image.get("inline") and fault in {
-                    "untyped-409",
-                    "untyped-412",
-                    "crash-before-witness",
-                    "hold-ready",
-                    "drop-before-ready",
-                    "drop-after-ready",
-                }:
+                if fault == "reject-activation" and not image.get("inline"):
                     assert self.objects[row["path"]][1] == row["if_match"]
-                    if fault == "untyped-409":
-                        return error(409, "MissingETag")
-                    if fault == "untyped-412":
-                        return error(412, "ConditionalRequestConflict")
-                    return error(409, "ConditionalRequestConflict")
+                    return xml_response(409, CONFLICT_XML)
+                if image.get("inline"):
+                    if fault in UNTYPED:
+                        assert self.objects[row["path"]][1] == row["if_match"]
+                        row["rejection_fixture"] = fault
+                        return xml_response(*UNTYPED[fault])
+                    if fault in REJECT_CREATE:
+                        assert self.objects[row["path"]][1] == row["if_match"]
+                        row["rejection_fixture"] = "s3-error-envelope"
+                        return xml_response(409, CONFLICT_XML)
         return super().dispatch(actor, row, body)
 
 
@@ -115,6 +179,7 @@ class Trial(NativeTrial):
         version = self.activated(activation)
         assert create["if_match"] == version
         assert create["response"] == 409 and not create["applied"]
+        assert create["rejection_fixture"] == "s3-error-envelope"
         assert any(
             r["method"] == "GET" and r["path"] == self.head and r["etag"] == version
             for r in writer.rows[
@@ -263,7 +328,7 @@ def untyped(t, fault):
     with t.server("writer") as writer:
         writer.fault = fault
         _, (activation, create) = t.unresolved(writer, "untyped", put_count=2)
-        assert create["response"] == int(fault[-3:]) and not create["applied"]
+        assert create["response"] == UNTYPED[fault][0] and not create["applied"]
         assert t.wire.objects[t.head][1] == t.activated(activation)
     with t.server("fresh") as fresh:
         t.unresolved(fresh, "no-witness")
@@ -296,10 +361,10 @@ def spent(t, fault):
             assert spend["response"] == "dropped"
             assert spend["applied"] == (fault == "drop-after-spent")
         else:
-            _, (spend, create) = t.phase(
-                claimer, "retry-rejected", status=409, code="CONFLICT", put_count=2
-            )
+            _, (spend, create) = t.unresolved(claimer, "retry-rejected", put_count=2)
+            assert create["if_match"] == spend["written_etag"]
             assert create["response"] == 409 and not create["applied"]
+            check_exact(t.selected("verify-spent", spend["head"]), t.previous)
         assert spend["if_match"] == witness["written_etag"]
         selected = spend.get("written_etag", witness["written_etag"])
         assert t.wire.objects[t.head][1] == selected
@@ -308,6 +373,57 @@ def spent(t, fault):
             t.recovered(fresh, witness)
         else:
             t.unresolved(fresh, "spent")
+
+
+def rejected_activation(t):
+    with t.server("writer") as writer:
+        writer.fault = "reject-activation"
+        _, (activation,) = t.unresolved(writer, "activation-rejected", put_count=1)
+        assert activation["response"] == 409 and not activation["applied"]
+        assert activation["if_match"] == t.stock_head[1]
+        assert t.wire.objects[t.head] == t.stock_head
+    with t.server("fresh") as fresh:
+        body, (activation, create) = t.phase(
+            fresh, "activate-and-create", status=201, put_count=2
+        )
+        t.committed(create, t.activated(activation), body)
+
+
+def advance_during_rejection(t, before_repin):
+    with t.server("writer") as writer, ThreadPoolExecutor(1) as pool:
+        writer.fault = (
+            "advance-before-repin" if before_repin else "advance-before-readback"
+        )
+        pending_request = pool.submit(t.send, writer)
+        try:
+            assert writer.held.wait(5), writer.rows
+            activation, rejected = puts(writer.rows)
+            previous = t.activated(activation)
+            assert rejected["response"] == 409 and not rejected["applied"]
+            first, winner = publish_competitor(t, "inline-first", OTHER, previous, 1)
+        finally:
+            writer.release.set()
+        t.record(
+            "rejection-without-permit",
+            pending_request.result(timeout=15),
+            writer.rows,
+            status=503,
+            put_count=2,
+            code=UNKNOWN,
+        )
+        current = winner["written_etag"]
+        reads = (
+            [("HEAD", previous), ("GET", current)]
+            if before_repin
+            else [("HEAD", current)]
+        )
+        assert rejection_reads(writer, rejected) == reads
+    with t.server("fresh") as fresh:
+        t.unresolved(fresh, "head-advanced")
+    assert t.wire.objects[t.head][1] == current
+    check_exact(
+        t.selected("verify-advanced", winner["head"]), [*t.previous, (OTHER, first)]
+    )
 
 
 def advanced(t, after_witness):
@@ -395,8 +511,14 @@ def main():
         "pending": pending,
         "pending-after-spend": lambda t: pending(t, after_witness=True),
         "crash-before-witness": crash_before_witness,
-        "untyped-409": lambda t: untyped(t, "untyped-409"),
-        "untyped-412": lambda t: untyped(t, "untyped-412"),
+        **{fault: lambda t, fault=fault: untyped(t, fault) for fault in UNTYPED},
+        "activation-rejected": rejected_activation,
+        "readback-version-changed": lambda t: advance_during_rejection(
+            t, before_repin=False
+        ),
+        "repin-version-changed": lambda t: advance_during_rejection(
+            t, before_repin=True
+        ),
         "witness-response-lost-applied": lambda t: uncertain_witness(t, applied=True),
         "witness-response-lost-unapplied": lambda t: uncertain_witness(
             t, applied=False

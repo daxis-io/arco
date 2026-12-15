@@ -59,6 +59,7 @@ struct Publication {
     selected_version: String,
     activation: Head,
     source: PublicationSource,
+    durable: bool,
     before: Vec<ScopedPath>,
 }
 
@@ -110,10 +111,13 @@ async fn advance_retry_head(
     head: &Head,
     previous: &str,
 ) -> arco_catalog::Result<String> {
+    let image = encode(head).map_err(|error| CatalogError::AmbiguousAuthorityOutcome {
+        message: format!("native create retry state cannot be recorded: {error}"),
+    })?;
     let result = provider
         .put_raw(
             inline::HEAD,
-            encode(head)?,
+            image,
             WritePrecondition::MatchesVersion(previous.to_owned()),
         )
         .await;
@@ -135,12 +139,10 @@ impl InlineCatalogFixture for Rolling {
         create: Option<InlineCatalogCreate<'_>>,
     ) -> arco_catalog::Result<(ScopedStorage, Option<Box<dyn InlineCatalogPublication>>)> {
         let workspace = storage.workspace_id();
+        let native = self.native_retry.as_deref();
         if storage.tenant_id() != TENANT
             || !workspace.starts_with("inline-proof-rolling-")
-            || self
-                .native_retry
-                .as_ref()
-                .is_some_and(|retry| workspace != retry.workspace)
+            || native.is_some_and(|retry| workspace != retry.workspace)
         {
             return Err(invalid("dedicated rolling fixture required"));
         }
@@ -159,7 +161,7 @@ impl InlineCatalogFixture for Rolling {
         } else {
             serde_json::from_value(value).map_err(invalid)?
         };
-        if self.native_retry.is_some() && head.format_version != inline::VERSION {
+        if native.is_some() && head.format_version != inline::VERSION {
             return Err(invalid("native retry requires format 9001"));
         }
         let memory = inline::open_cut(storage, workspace, head.clone())
@@ -227,6 +229,7 @@ impl InlineCatalogFixture for Rolling {
                 selected_version: meta.version,
                 activation: head,
                 source,
+                durable: native.is_some_and(|state| state.durable),
                 before,
             }))
         } else {
@@ -256,6 +259,12 @@ impl InlineCatalogPublication for Publication {
         // Validate both images before retiring format 9.
         let create = encode(&head)?;
         let (activated, retry) = match self.source {
+            PublicationSource::Stock(retry) if self.durable => {
+                let version =
+                    advance_retry_head(&self.provider, &self.activation, &self.selected_version)
+                        .await?;
+                (version, retry)
+            }
             PublicationSource::Stock(retry) => {
                 let result = self
                     .provider
@@ -298,8 +307,15 @@ impl InlineCatalogPublication for Publication {
                 })
         {
             if state.durable {
+                let pointer_sha256 = pointer_sha256(&self.activation.pointer).map_err(|error| {
+                    CatalogError::AmbiguousAuthorityOutcome {
+                        message: format!(
+                            "native create retry cannot bind the activation pointer: {error}"
+                        ),
+                    }
+                })?;
                 self.activation.native_create_retry = Some(CreateRetry::Ready {
-                    pointer_sha256: pointer_sha256(&self.activation.pointer)?,
+                    pointer_sha256,
                     request,
                 });
                 advance_retry_head(&self.provider, &self.activation, &activated).await?;
@@ -309,6 +325,11 @@ impl InlineCatalogPublication for Publication {
                     request,
                 });
             }
+        } else if self.durable && matches!(&result, Ok(WriteResult::PreconditionFailed { .. })) {
+            return Err(CatalogError::AmbiguousAuthorityOutcome {
+                message: "native create was rejected without a usable retry witness or receipt"
+                    .into(),
+            });
         }
         acknowledged(result)?;
         Ok(())

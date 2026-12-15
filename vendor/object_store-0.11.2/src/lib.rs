@@ -542,7 +542,8 @@ pub struct QualificationHttpObserver {
 pub static QUALIFICATION_HTTP_OBSERVER: std::sync::OnceLock<QualificationHttpObserver> =
     std::sync::OnceLock::new();
 
-/// Restrict typed conflicts to the exact synthetic 409 emitted by the loopback fixture.
+/// Restrict qualification S3 compare-and-swap rejections to a 409 with a valid
+/// `ConditionalRequestConflict` error envelope.
 #[cfg(feature = "qualification-http-observer")]
 pub static QUALIFICATION_SIMULATED_CONDITIONAL_CONFLICT: std::sync::OnceLock<()> =
     std::sync::OnceLock::new();

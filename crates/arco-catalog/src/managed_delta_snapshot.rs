@@ -1066,7 +1066,7 @@ mod tests {
             .delta_log_json(version)
             .unwrap();
         let bytes = b"next log";
-        storage
+        let written = storage
             .put_raw(
                 &path,
                 Bytes::from_static(bytes),
@@ -1074,6 +1074,7 @@ mod tests {
             )
             .await
             .unwrap();
+        assert!(matches!(written, WriteResult::Success { .. }));
         let mut objects = descriptor.objects.clone();
         objects.insert(
             1,
@@ -1109,6 +1110,50 @@ mod tests {
         count
     }
 
+    async fn assert_expiry_observation(
+        storage: &ScopedStorage,
+        unreleased: &[(String, String, DateTime<Utc>)],
+        s1: &ManagedDeltaSnapshotRef,
+        s2: &ManagedDeltaSnapshotRef,
+        protected_paths: &BTreeSet<String>,
+    ) {
+        let (expiring_plan, expiring_hold, expires_at) = unreleased
+            .iter()
+            .min_by_key(|(_, _, until)| *until)
+            .unwrap();
+        let (live_plan, live_hold, live_until) = unreleased
+            .iter()
+            .max_by_key(|(_, _, until)| *until)
+            .unwrap();
+        assert!(live_until > expires_at);
+        let expected_active = unreleased
+            .iter()
+            .filter(|(_, _, until)| until > expires_at)
+            .count();
+        let root = RootStorage::from(storage.clone());
+        assert_eq!(
+            reader_hold_deadline(storage, expiring_plan, expiring_hold, s1, *expires_at, None)
+                .await
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            count_exact_protections(&root, *expires_at, s1, protected_paths).await,
+            expected_active
+        );
+        assert_eq!(
+            reader_hold_deadline(storage, live_plan, live_hold, s1, *expires_at, None)
+                .await
+                .unwrap(),
+            Some(*live_until)
+        );
+        assert!(matches!(
+            reader_hold_deadline(storage, live_plan, live_hold, s2, *expires_at, None).await,
+            Err(CatalogError::Validation { message })
+                if message == "invalid managed Delta snapshot descriptor or reader hold"
+        ));
+    }
+
     #[tokio::test]
     async fn admitted_reader_holds_keep_metadata_charged_after_release_and_expiry() {
         let (storage, descriptor, paths) = fixture().await;
@@ -1138,7 +1183,11 @@ mod tests {
             assert_eq!(reference, s1);
             assert!(expected_pins.insert(retention_pin_latest_path(&hold).unwrap()));
             assert!(expected_pins.insert(retention_pin_revision_path(&hold, 1).unwrap()));
-            holds.push((plan, hold));
+            let (_, selected) = WorkspaceIoBudget::new()
+                .read_pin(&storage, &hold)
+                .await
+                .unwrap();
+            holds.push((plan, hold, selected.retained_until()));
         }
         let descriptors = BTreeSet::from([record_path(&s1.descriptor_sha256)]);
         assert_eq!(expected_pins.len(), 256);
@@ -1157,13 +1206,36 @@ mod tests {
         };
         assert_full(&storage, &expected_pins).await;
 
-        let released = holds.get(1).unwrap();
-        let (released_plan, released_hold) = released;
-        release_reader_hold(&storage, released_plan, released_hold, &s1, None)
+        let root = RootStorage::from(storage.clone());
+        let protected_paths = paths
+            .into_iter()
+            .chain(descriptors.iter().cloned())
+            .collect();
+        let before_release = Utc::now();
+        assert_eq!(
+            count_exact_protections(&root, before_release, &s1, &protected_paths).await,
+            128
+        );
+        let (released_plan, released_hold, released_until) = holds.swap_remove(1);
+        let released_deadline = async |at| {
+            reader_hold_deadline(&storage, &released_plan, &released_hold, &s1, at, None)
+                .await
+                .unwrap()
+        };
+        assert_eq!(
+            released_deadline(before_release).await,
+            Some(released_until)
+        );
+        release_reader_hold(&storage, &released_plan, &released_hold, &s1, None)
             .await
             .unwrap();
-        let now = Utc::now();
-        assert!(expected_pins.insert(retention_pin_revision_path(released_hold, 2).unwrap()));
+        let after_release = Utc::now();
+        assert_eq!(released_deadline(after_release).await, None);
+        assert_eq!(
+            count_exact_protections(&root, after_release, &s1, &protected_paths).await,
+            127
+        );
+        assert!(expected_pins.insert(retention_pin_revision_path(&released_hold, 2).unwrap()));
         assert_eq!(expected_pins.len(), 257);
         assert_full(&storage, &expected_pins).await;
 
@@ -1171,39 +1243,10 @@ mod tests {
         assert_eq!((s1.delta_version, s2.delta_version), (0, 1));
         assert_ne!(s1.snapshot_id, s2.snapshot_id);
         assert_ne!(s1.descriptor_sha256, s2.descriptor_sha256);
-        let reopened =
+        let fresh_storage =
             ScopedStorage::new(storage.backend().clone(), &s1.tenant, &s1.workspace).unwrap();
-        let root = RootStorage::from(reopened.clone());
-        let protected_paths = paths
-            .into_iter()
-            .chain(descriptors.iter().cloned())
-            .collect();
-
-        let deadline = async |(plan, hold): &(String, String), at| {
-            reader_hold_deadline(&reopened, plan, hold, &s1, at, None)
-                .await
-                .unwrap()
-        };
-        assert_eq!(deadline(released, now).await, None);
-        let expiring = holds.first().unwrap();
-        let expires_at = deadline(expiring, now).await.unwrap();
-        assert_eq!(
-            count_exact_protections(&root, now, &s1, &protected_paths).await,
-            127
-        );
-        // Observe the persisted deadline directly so the later S1 hold stays live.
-        assert_eq!(deadline(expiring, expires_at).await, None);
-        let remaining = count_exact_protections(&root, expires_at, &s1, &protected_paths).await;
-        assert!((1..127).contains(&remaining));
-        assert_full(&reopened, &expected_pins).await;
-
-        let live = holds.last().unwrap();
-        assert!(deadline(live, expires_at).await.is_some());
-        assert!(
-            reader_hold_deadline(&reopened, &live.0, &live.1, &s2, expires_at, None)
-                .await
-                .is_err()
-        );
+        assert_expiry_observation(&fresh_storage, &holds, &s1, &s2, &protected_paths).await;
+        assert_full(&fresh_storage, &expected_pins).await;
     }
 
     #[tokio::test]

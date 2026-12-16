@@ -612,6 +612,35 @@ impl ScopedStorage {
         self.backend.delete(&self.scoped_path(path)).await
     }
 
+    pub(crate) fn delete_memory_if_versions_match(
+        &self,
+        path: &str,
+        version: &str,
+        lease: (&str, &str),
+        witnesses: &[(&str, Option<&str>)],
+    ) -> Result<bool> {
+        let backend: &dyn std::any::Any = self.backend.as_ref();
+        let backend = backend
+            .downcast_ref::<crate::storage::MemoryBackend>()
+            .ok_or_else(|| Error::UnsupportedOperation {
+                operation: "exact fenced deletion requires MemoryBackend",
+            })?;
+        Self::validate_path(path)?;
+        let witnesses = witnesses
+            .iter()
+            .map(|(path, version)| {
+                Self::validate_path(path)?;
+                Ok((self.scoped_path(path), *version))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        backend.delete_if_versions_match(
+            &self.scoped_path(path),
+            version,
+            (&self.scoped_path(lease.0), lease.1),
+            &witnesses,
+        )
+    }
+
     /// Lists objects at a scope-relative path prefix.
     ///
     /// Returns relative paths (without the scope prefix).

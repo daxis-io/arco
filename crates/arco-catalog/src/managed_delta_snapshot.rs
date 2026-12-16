@@ -1,5 +1,8 @@
 //! Selected, finite reader holds for the co-located managed Delta read profile.
 
+mod reclamation;
+pub use reclamation::reclaim_expired_reader_hold;
+
 use std::sync::Arc;
 
 use arco_core::canonical_json::to_canonical_bytes;
@@ -633,10 +636,10 @@ mod tests {
     use super::*;
     use crate::gc::reachability::RetainedAuthorityRoots;
 
-    const PLAN: &str = "01ARZ3NDEKTSV4RRFFQ69G5FAV";
-    const OTHER_PLAN: &str = "01ARZ3NDEKTSV4RRFFQ69G5FAW";
+    pub(super) const PLAN: &str = "01ARZ3NDEKTSV4RRFFQ69G5FAV";
+    pub(super) const OTHER_PLAN: &str = "01ARZ3NDEKTSV4RRFFQ69G5FAW";
 
-    async fn fixture() -> (ScopedStorage, Descriptor, Vec<String>) {
+    pub(super) async fn fixture() -> (ScopedStorage, Descriptor, Vec<String>) {
         let storage =
             ScopedStorage::new(Arc::new(MemoryBackend::new()), "tenant", "workspace").unwrap();
         crate::CatalogWriter::new(storage.clone())
@@ -1247,6 +1250,104 @@ mod tests {
             ScopedStorage::new(storage.backend().clone(), &s1.tenant, &s1.workspace).unwrap();
         assert_expiry_observation(&fresh_storage, &holds, &s1, &s2, &protected_paths).await;
         assert_full(&fresh_storage, &expected_pins).await;
+
+        let (expired_plan, expired_hold, expired_until) =
+            holds.iter().min_by_key(|(_, _, until)| *until).unwrap();
+        let (live_plan, live_hold, live_until) =
+            holds.iter().max_by_key(|(_, _, until)| *until).unwrap();
+        let reclaim_at = (*expired_until).max(released_until) + TimeDelta::nanoseconds(1);
+        assert!(reclaim_at < *live_until);
+        let reclaim = async |plan: &str, hold: &str, at| {
+            reclamation::reclaim_at(&fresh_storage, plan, hold, &s1, at).await
+        };
+        for (plan, hold, deadline) in [
+            (
+                released_plan.as_str(),
+                released_hold.as_str(),
+                released_until,
+            ),
+            (expired_plan.as_str(), expired_hold.as_str(), *expired_until),
+        ] {
+            assert!(matches!(
+                reclaim(plan, hold, deadline).await,
+                Err(CatalogError::Validation { .. })
+            ));
+        }
+        assert_full(&fresh_storage, &expected_pins).await;
+
+        let live_paths = protected_paths
+            .iter()
+            .cloned()
+            .chain([
+                retention_pin_latest_path(live_hold).unwrap(),
+                retention_pin_revision_path(live_hold, 1).unwrap(),
+            ])
+            .collect::<Vec<_>>();
+        let identities = async || {
+            let mut versions = Vec::new();
+            for path in &live_paths {
+                let meta = fresh_storage.head_raw(path).await.unwrap().unwrap();
+                versions.push((meta.version, fresh_storage.get_raw(path).await.unwrap()));
+            }
+            versions
+        };
+        let live_records = identities().await;
+        assert_eq!(
+            reclaim(expired_plan, expired_hold, reclaim_at)
+                .await
+                .unwrap(),
+            2
+        );
+        assert!(expected_pins.remove(&retention_pin_latest_path(expired_hold).unwrap()));
+        assert!(expected_pins.remove(&retention_pin_revision_path(expired_hold, 1).unwrap()));
+        assert_eq!(
+            stored_paths(&fresh_storage, pin_prefix).await,
+            expected_pins
+        );
+        assert_eq!(
+            reclaim(&released_plan, &released_hold, reclaim_at)
+                .await
+                .unwrap(),
+            3
+        );
+        assert!(expected_pins.remove(&retention_pin_latest_path(&released_hold).unwrap()));
+        assert!(expected_pins.remove(&retention_pin_revision_path(&released_hold, 1).unwrap()));
+        assert!(expected_pins.remove(&retention_pin_revision_path(&released_hold, 2).unwrap()));
+        assert_eq!(
+            stored_paths(&fresh_storage, pin_prefix).await,
+            expected_pins
+        );
+        assert_eq!(
+            stored_paths(&fresh_storage, DESCRIPTOR_PREFIX).await,
+            descriptors
+        );
+        assert_eq!(identities().await, live_records);
+        assert_eq!(
+            count_exact_protections(&root, reclaim_at, &s1, &protected_paths).await,
+            holds
+                .iter()
+                .filter(|(_, _, until)| *until > reclaim_at)
+                .count()
+        );
+        assert_eq!(
+            reader_hold_deadline(&fresh_storage, live_plan, live_hold, &s1, reclaim_at, None)
+                .await
+                .unwrap(),
+            Some(*live_until)
+        );
+        assert!(
+            reader_hold_deadline(&fresh_storage, live_plan, live_hold, &s2, reclaim_at, None)
+                .await
+                .is_err()
+        );
+        let (admitted, hold) = retain(&fresh_storage, &plan_129).await.unwrap();
+        assert_eq!(admitted, s1);
+        assert!(expected_pins.insert(retention_pin_latest_path(&hold).unwrap()));
+        assert!(expected_pins.insert(retention_pin_revision_path(&hold, 1).unwrap()));
+        assert_eq!(
+            stored_paths(&fresh_storage, pin_prefix).await,
+            expected_pins
+        );
     }
 
     #[tokio::test]

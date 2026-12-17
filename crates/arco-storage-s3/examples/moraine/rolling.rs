@@ -573,6 +573,23 @@ fn next_permit(
     Ok(next)
 }
 
+// The record an operator transition would write. Only the fenced and ready shapes are produced.
+fn outgoing_legal(next: &CreateRetry) -> bool {
+    match next {
+        CreateRetry::Fenced {
+            generation,
+            decision,
+            ..
+        } => legal_lineage("fenced", *generation, Some(decision.as_str())),
+        CreateRetry::Ready {
+            generation,
+            decision,
+            ..
+        } => legal_lineage("ready", *generation, decision.as_deref()),
+        CreateRetry::Spent { .. } => false,
+    }
+}
+
 pub(super) async fn operator(
     store: &ScopedStorage,
     workspace: &str,
@@ -635,6 +652,13 @@ pub(super) async fn operator(
         Ok(next) => next,
         Err(reply) => return Ok(reply),
     };
+    // The outgoing record must itself be a legal protocol shape before any conditional PUT.
+    // This covers fence and reopen, so an empty decision can never reach the write.
+    if !outgoing_legal(&next) {
+        return Ok(refused(
+            "outgoing retry lineage is not a legal protocol shape",
+        ));
+    }
     let image = Head {
         format_version: inline::VERSION,
         pointer: head.pointer.clone(),

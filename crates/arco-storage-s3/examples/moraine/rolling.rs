@@ -411,14 +411,16 @@ fn refused(reason: &str) -> Value {
     json!({"status": "refused", "reason": reason})
 }
 
-// Shape of the bounded one-reopen protocol. Witness Ready and Spent sit at generations 1 and 2
-// with no decision. The fence is generation 3 with its decision. The reopened Ready and Spent
-// are generations 4 and 5 and keep that decision. Any other combination is malformed.
+// Exact shapes of the bounded one-reopen protocol. The witness Ready(1) and its spend Spent(2)
+// are undecided. The fence Fenced(3) and the reopened Ready(4) and its spend Spent(5) carry one
+// nonempty decision. Every other (state, generation, decision) tuple is malformed.
 fn legal_lineage(state: &str, generation: u64, decision: Option<&str>) -> bool {
-    matches!(
-        (state, generation, decision.is_some()),
-        ("ready" | "spent", 1 | 2, false) | ("fenced", 3, true) | ("ready" | "spent", 4 | 5, true)
-    )
+    let decided = decision.is_some_and(|value| !value.is_empty());
+    match (state, generation) {
+        ("ready", 1) | ("spent", 2) => decision.is_none(),
+        ("fenced", 3) | ("ready", 4) | ("spent", 5) => decided,
+        _ => false,
+    }
 }
 
 // Every selected receipt keyed by its authoritative receipt key (scan prefix = receipt tag).
@@ -696,6 +698,37 @@ mod tests {
                 .await,
         )?;
         Ok((storage, version))
+    }
+
+    #[test]
+    fn lineage_gate_accepts_exactly_the_protocol_shapes() {
+        let decided = Some("operator-decision-1");
+        for (state, generation, decision, legal) in [
+            ("ready", 1, None, true),
+            ("spent", 2, None, true),
+            ("fenced", 3, decided, true),
+            ("ready", 4, decided, true),
+            ("spent", 5, decided, true),
+            ("ready", 2, None, false),
+            ("spent", 1, None, false),
+            ("ready", 5, decided, false),
+            ("spent", 4, decided, false),
+            ("ready", 1, decided, false),
+            ("spent", 2, decided, false),
+            ("fenced", 3, None, false),
+            ("ready", 4, None, false),
+            ("spent", 5, None, false),
+            ("fenced", 3, Some(""), false),
+            ("ready", 4, Some(""), false),
+            ("ready", u64::MAX, decided, false),
+            ("pending", 1, None, false),
+        ] {
+            assert_eq!(
+                legal_lineage(state, generation, decision),
+                legal,
+                "{state} {generation} {decision:?}"
+            );
+        }
     }
 
     #[tokio::test]

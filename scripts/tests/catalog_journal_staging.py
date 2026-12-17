@@ -209,7 +209,8 @@ class Run:
         self.trials.append(record)
         if require_success:
             require(proc.returncode == 0, f"{label}: actor failed ({proc.returncode})")
-        return record.get("outcome", record)
+            return record["outcome"]
+        return record
 
 
 def exercise(run):

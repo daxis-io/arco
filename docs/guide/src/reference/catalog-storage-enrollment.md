@@ -145,3 +145,40 @@ cargo shared test --locked -p arco-catalog --all-features --test storage_allocat
 
 CI captures the same trace. Its counts describe backend method calls, not provider
 requests, request prices, or latency. Provider qualification remains separate.
+
+The HTTP-router trace covers two namespace creates and their listings after a seed
+namespace. Both arms provision the same legacy layout; only the enrolled arm wraps
+the runtime backend. Setup, opening the backend, and the seed request are excluded.
+Each create sample waits for its asynchronous decision-audit PUT before closing,
+including the seed, so audit work cannot drift into a later sample.
+Listing responses must preserve the complete namespace identities returned by the
+creates. The test subtracts fresh enrollment checks and requires the remaining
+method/path counts to match the unguarded arm on every measured request:
+
+```sh
+cargo shared test --locked -p arco-api --all-features --test storage_allocation_http_io -- --nocapture
+```
+
+The merged-overlap baseline produces the same counts for both measured creates
+and both listings:
+
+| API operation | Unguarded calls | Enrolled calls | Fresh guards | Added validation reads |
+| --- | ---: | ---: | ---: | ---: |
+| Create namespace, including asynchronous audit | 72 | 360 | 72 | 288 |
+| List namespaces | 7 | 35 | 7 | 28 |
+
+The create trace includes five reads of the selected catalog manifest, three each
+of the root, execution, lineage and search manifests, fourteen snapshot reads,
+and one decision-audit PUT. Listing includes one format-marker HEAD, the catalog
+pointer and selected manifest reads, and four snapshot reads. These paths identify
+where to investigate repeated work; they do not establish which reads can safely
+be reused across authority checks or concurrent writes.
+
+API/Flow CI retains this trace. Fixed manifest paths are reported individually;
+generated object names are grouped by directory. The fixture counts calls to a
+snapshot-capable memory backend through the in-process HTTP router. It does not
+measure wire requests, retries, network latency, hosted authentication, or S3
+billing. Differences from the direct-library trace include API authority and
+format checks and the seeded workspace; compare like-for-like phases before
+attributing an increase to one layer. Neither trace permits caching enrollment
+evidence or omitting freshness checks.

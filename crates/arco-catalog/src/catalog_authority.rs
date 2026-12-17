@@ -60,6 +60,9 @@ tokio::task_local! {
     )>>;
 }
 
+mod schema_point_txn;
+use schema_point_txn::SchemaPointTxn;
+
 const OBJECT_KEY_TAG: u8 = 1;
 const NAME_INDEX_KEY_TAG: u8 = 2;
 const IDEMPOTENCY_KEY_TAG: u8 = 3;
@@ -4694,7 +4697,7 @@ async fn delete_catalog(
     reason = "the frozen command fields remain explicit at the shared interpreter boundary"
 )]
 async fn create_schema(
-    txn: &mut ControlMvpTxn,
+    txn: &mut (impl SchemaPointTxn + ?Sized),
     id: &str,
     catalog: &str,
     name: &str,
@@ -4720,12 +4723,12 @@ async fn create_schema(
         updated_at: occurred_at_ms,
         owner_principal_id: owner.map(str::to_string),
     };
-    txn.put(
+    txn.point_put(
         &object_key(SCHEMA_KIND, id),
         encode_json(&record, "schema object")?,
     )
     .await?;
-    txn.put(&index_key, Bytes::copy_from_slice(id.as_bytes()))
+    txn.point_put(&index_key, Bytes::copy_from_slice(id.as_bytes()))
         .await?;
     Ok(MutationResponseV1::Schema(record))
 }
@@ -4966,7 +4969,7 @@ async fn delete_table_record(
 }
 
 async fn resolve_catalog(
-    txn: &mut ControlMvpTxn,
+    txn: &mut (impl SchemaPointTxn + ?Sized),
     name: &str,
 ) -> Result<(Vec<u8>, CatalogRecordV1)> {
     let index_key = name_index_key(CATALOG_KIND, None, name);
@@ -4998,12 +5001,12 @@ async fn resolve_table(
 }
 
 async fn require_index(
-    txn: &mut ControlMvpTxn,
+    txn: &mut (impl SchemaPointTxn + ?Sized),
     key: &[u8],
     entity: &str,
     name: &str,
 ) -> Result<String> {
-    txn.get(key)
+    txn.point_get(key)
         .await?
         .map(|value| decode_index_id(value.bytes()))
         .transpose()?
@@ -5014,12 +5017,12 @@ async fn require_index(
 }
 
 async fn require_record<T: AuthorityRecord>(
-    txn: &mut ControlMvpTxn,
+    txn: &mut (impl SchemaPointTxn + ?Sized),
     key: &[u8],
     entity: &str,
     name: &str,
 ) -> Result<T> {
-    txn.get(key)
+    txn.point_get(key)
         .await?
         .map(|value| decode_authority_record(value.bytes()))
         .transpose()?
@@ -5029,18 +5032,18 @@ async fn require_record<T: AuthorityRecord>(
 }
 
 async fn assert_name_available(
-    txn: &mut ControlMvpTxn,
+    txn: &mut (impl SchemaPointTxn + ?Sized),
     key: &[u8],
     entity: &str,
     name: &str,
 ) -> Result<()> {
-    if txn.get(key).await?.is_some() {
+    if txn.point_get(key).await?.is_some() {
         return Err(CatalogError::AlreadyExists {
             entity: entity.to_string(),
             name: name.to_string(),
         });
     }
-    txn.assert_absent(key).await
+    txn.point_assert_absent(key).await
 }
 
 async fn txn_scan_decoded<T: AuthorityRecord>(

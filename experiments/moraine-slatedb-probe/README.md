@@ -182,10 +182,12 @@ The clean eight-pair S3 follow-up was prepared but blocked before prefix
 admission because the configured AWS SSO token had expired and refresh failed.
 That boundary is recorded in
 [`runs/2026-12-15-catalog-journal-consolidation.md`](runs/2026-12-15-catalog-journal-consolidation.md).
-After SSO re-authentication, rerun that campaign with a sustained offered load
-and drained-work accounting. Lost-response and real concurrent race tests on
-S3, deletion/GC with retained tokens, and a fair on-demand SlateDB writer arm
-remain open.
+After re-authentication, the eight-pair retry passed with consolidation every
+three pairs; see
+[`runs/2026-12-17-catalog-journal-consolidation.md`](runs/2026-12-17-catalog-journal-consolidation.md).
+It still needs a sustained offered-load run with drained-work accounting.
+Lost-response and real concurrent race tests on S3, deletion/GC with retained
+tokens, and a fair on-demand SlateDB writer arm remain open.
 
 ## Writer lifecycle comparison
 

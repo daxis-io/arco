@@ -171,7 +171,7 @@ boundary. Older experiment binaries with a 256-byte key limit cannot read those
 larger keys; no production format admission or compatibility is implied.
 
 A point transaction pins once, overlays staged writes, retains cell generations,
-and checks absence against that base. Publication fences the base with the exact
+and checks absence against that base. Staged values report no committed generation, matching `ControlMvpTxn`; after publication their stored generation is available. Publication fences the base with the exact
 HEAD version. Any point-operation failure poisons the transaction. An interpreter
 error requires the caller to discard it. No change is externally visible before
 publication. Transactions admit at most 32 point operations, in addition to the
@@ -179,7 +179,7 @@ existing byte/range/page/HEAD bounds.
 
 The qualification tests compare response bytes and both staged records to the
 same interpreter running over a real `ControlMvpTxn`. They exercise ownerless
-and owned records, the 255-byte Unicode name bound, metadata, error parity,
+and owned records, the 255-byte Unicode name bound, metadata, error parity for admitted inputs,
 100/1,000/100,000 complete production-schema fixture entries, conflicting writers,
 poisoned staging, exact reads after packing and lost publication acknowledgment.
 The localhost actor uses the same adapter and verifies real HTTP work and fresh
@@ -193,3 +193,8 @@ returns `Ambiguous`; it does not synthesize an original-result ACK. The earlier
 schema-shaped receipt path remains separately tested. Production command retry,
 policy freshness, audit/outbox atomicity and format migration must be integrated
 before this can become a live catalog endpoint.
+
+Production-valid records larger than 2 KiB remain deliberately unsupported by
+this layout. The negative test proves production accepts such a record while
+the indexed transaction returns `UnsupportedAuthorityFormat` and poisons it before any PUT. That case is an
+eligibility difference, not validation-error parity.

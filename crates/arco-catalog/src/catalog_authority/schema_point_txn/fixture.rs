@@ -30,8 +30,10 @@ pub struct SchemaCreateFixture<'a> {
 }
 
 /// Interprets production fields and returns the production response codec.
+///
 /// This fixture never authorizes, commits, emits a receipt or publishes an outbox.
 /// Callers must discard the transaction after any error.
+///
 /// # Errors
 /// Propagates production validation, format, point read and staged-write failures.
 pub async fn interpret_schema_fixture(
@@ -54,6 +56,7 @@ pub async fn interpret_schema_fixture(
 }
 
 /// Bulk fixture rows using production keys and record codecs. Not a migration API.
+///
 /// # Errors
 /// Returns codec errors or rejects fixtures beyond 100,000 schemas.
 pub fn schema_fixture_rows(count: usize) -> Result<BTreeMap<Vec<u8>, Bytes>> {

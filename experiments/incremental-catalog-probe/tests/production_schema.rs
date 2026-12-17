@@ -63,14 +63,26 @@ async fn actual_production_codec_matches_control_transaction_and_survives_packin
         assert_eq!(indexed.reads.len(), 3);
         assert_eq!(indexed.writes.len(), 2);
         assert_eq!(backend.counts.snapshot()[4], 0);
-        for (k, v) in &indexed.writes {
-            assert_eq!(control.get(k).await.unwrap().unwrap().bytes(), v);
+        let writes = indexed.writes.clone();
+        for (k, v) in &writes {
+            let oracle_value = control.get(k).await.unwrap().unwrap();
+            let indexed_value =
+                arco_catalog::catalog_authority::schema_point_txn::SchemaPointTxn::point_get(
+                    &mut indexed,
+                    k,
+                )
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(oracle_value.bytes(), v);
+            assert_eq!(indexed_value.bytes(), oracle_value.bytes());
+            assert_eq!(indexed_value.generation(), oracle_value.generation());
+            assert_eq!(indexed_value.generation(), None);
             assert_eq!(
                 indexed.txn.get(&key(k)).await.unwrap().unwrap().0,
                 v.as_ref()
             );
         }
-        let writes = indexed.writes.clone();
         let (token, work) = indexed.txn.publish().await.unwrap();
         assert_eq!(work.head_reads, 1);
         assert_eq!(backend.counts.snapshot()[4], 1);
@@ -185,7 +197,20 @@ async fn production_errors_match_and_never_publish_partial_candidates() {
         }
         let actual = interpret_schema_fixture(&mut indexed, request).await;
         if case == "too-large" {
-            assert!(matches!(actual, Err(CatalogError::Storage { .. })));
+            // Production admits this record; the prototype refuses it before publication.
+            let mut production_request = command(name, None);
+            production_request.description = Some("x".repeat(4096));
+            assert!(
+                interpret_schema_fixture(&mut control, production_request)
+                    .await
+                    .unwrap()
+                    .len()
+                    > 2048
+            );
+            assert!(matches!(
+                actual,
+                Err(CatalogError::UnsupportedAuthorityFormat { .. })
+            ));
             assert!(indexed.txn.publish().await.is_err());
         } else {
             let expected = interpret_schema_fixture(&mut control, command(name, None))
@@ -248,7 +273,7 @@ async fn lost_indexed_publication_ack_remains_ambiguous_and_operation_budget_is_
     for (k, v) in writes {
         let (found, generation) = fresh.get(&key(&k)).await.unwrap().unwrap();
         assert_eq!(found, v.as_ref());
-        assert_eq!(generation, 1);
+        assert_eq!(generation, Some(1));
     }
     backend.counts.reset();
     let mut bounded = authority.begin_points().await.unwrap();

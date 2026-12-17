@@ -12,8 +12,13 @@ pub(crate) fn rows(rows: &BTreeMap<Vec<u8>, Bytes>) -> BTreeMap<String, Vec<u8>>
     rows.iter().map(|(k, v)| (key(k), v.to_vec())).collect()
 }
 fn storage_error(error: Error) -> CatalogError {
-    CatalogError::Storage {
-        message: error.to_string(),
+    match error {
+        Error::Backpressure("point value bound") => CatalogError::UnsupportedAuthorityFormat {
+            message: "encoded record exceeds the indexed experiment eligibility limit".into(),
+        },
+        error => CatalogError::Storage {
+            message: error.to_string(),
+        },
     }
 }
 pub(crate) struct Indexed {
@@ -38,7 +43,7 @@ impl SchemaPointTxn for Indexed {
             .get(&key(k))
             .await
             .map_err(storage_error)?
-            .map(|(bytes, generation)| VersionedValue::new(Bytes::from(bytes), Some(generation))))
+            .map(|(bytes, generation)| VersionedValue::new(Bytes::from(bytes), generation)))
     }
     async fn point_put(&mut self, k: &[u8], value: Bytes) -> arco_catalog::Result<()> {
         self.txn

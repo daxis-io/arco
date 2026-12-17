@@ -9,6 +9,7 @@ use crate::state_store::{ArcoStateTxn, ControlMvpTxn, VersionedValue};
 // No publication or policy owner moves into this seam: the caller supplies one
 // pinned transaction and commits its receipt/outbox through the existing path.
 /// Transaction-local point operations used by the production schema interpreter.
+///
 /// Reads bind one pinned revision and overlay staged writes. Puts stage only;
 /// callers discard the transaction on error and own publication and authorization.
 pub trait SchemaPointTxn: Send {

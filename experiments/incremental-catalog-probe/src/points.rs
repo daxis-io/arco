@@ -50,15 +50,22 @@ impl PointTxn {
         Ok(())
     }
 
-    /// Reads bytes and committed generation, overlaying this transaction's writes.
-    pub async fn get(&mut self, key: &str) -> Result<Option<(Vec<u8>, u64)>> {
+    /// Reads bytes and committed generation; staged writes have no committed generation.
+    pub async fn get(&mut self, key: &str) -> Result<Option<(Vec<u8>, Option<u64>)>> {
         let result = async {
             self.ready(key)?;
             let cell = self
                 .authority
                 .cell(&self.root, key, &mut self.session)
                 .await?;
-            Ok(cell.and_then(|cell| cell.value.map(|value| (value, cell.generation))))
+            Ok(cell.and_then(|cell| {
+                cell.value.map(|value| {
+                    (
+                        value,
+                        (cell.generation != self.revision).then_some(cell.generation),
+                    )
+                })
+            }))
         }
         .await;
         self.poisoned |= result.is_err();

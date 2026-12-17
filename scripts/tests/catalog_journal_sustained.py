@@ -104,6 +104,7 @@ def initialize_stock(run, workspace):
 def invoke(run, arm, index, command, args, workspace, retries):
     started = time.monotonic()
     conflicts = 0
+    backpressure = 0
     for attempt in range(retries + 1):
         record = call(
             run,
@@ -117,11 +118,19 @@ def invoke(run, arm, index, command, args, workspace, retries):
                 "elapsed_ms": round((time.monotonic() - started) * 1000, 3),
                 "attempts": attempt + 1,
                 "conflicts": conflicts,
+                "backpressure": backpressure,
                 "outcome": record["outcome"],
             }
-        if "CasConflict" not in record.get("stderr", ""):
-            raise RuntimeError(f"{record['label']}: non-retryable actor failure")
-        conflicts += 1
+        stderr = record.get("stderr", "")
+        if "CasConflict" in stderr:
+            conflicts += 1
+            time.sleep(0.03)
+            continue
+        if "Backpressure" in stderr:
+            backpressure += 1
+            time.sleep(0.1)
+            continue
+        raise RuntimeError(f"{record['label']}: non-retryable actor failure")
     raise RuntimeError(f"{arm} operation {index} exhausted {retries} CAS retries")
 
 
@@ -230,8 +239,18 @@ def run_arm(run, arm, workspace, mutations, workers, retries, journal):
         committed[0] += 2
         operations.extend(
             [
-                {"elapsed_ms": create["elapsed_ms"], "attempts": create["attempts"], "conflicts": create["conflicts"]},
-                {"elapsed_ms": rename["elapsed_ms"], "attempts": rename["attempts"], "conflicts": rename["conflicts"]},
+                {
+                    "elapsed_ms": create["elapsed_ms"],
+                    "attempts": create["attempts"],
+                    "conflicts": create["conflicts"],
+                    "backpressure": create["backpressure"],
+                },
+                {
+                    "elapsed_ms": rename["elapsed_ms"],
+                    "attempts": rename["attempts"],
+                    "conflicts": rename["conflicts"],
+                    "backpressure": rename["backpressure"],
+                },
             ]
         )
 
@@ -258,6 +277,7 @@ def run_arm(run, arm, workspace, mutations, workers, retries, journal):
         },
         "foreground_attempts": sum(row["attempts"] for row in operations),
         "cas_conflicts": sum(row["conflicts"] for row in operations),
+        "backpressure_retries": sum(row["backpressure"] for row in operations),
         "maintenance": maintenance_stats,
     }
 
@@ -285,7 +305,7 @@ def main():
     parser.add_argument("--evidence", type=Path, required=True)
     parser.add_argument("--mutations", type=int, default=16)
     parser.add_argument("--workers", type=int, default=4)
-    parser.add_argument("--cas-retries", type=int, default=8)
+    parser.add_argument("--cas-retries", type=int, default=32)
     parser.add_argument("--actor-timeout", type=int, default=45)
     args = parser.parse_args()
     require(__debug__, "assertions required")

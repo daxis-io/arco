@@ -3,7 +3,7 @@ name: Incremental Catalog Probe
 on:
   workflow_dispatch:
   pull_request:
-    branches: [main, experiment/incremental-catalog-state]
+    branches: [main, experiment/incremental-catalog-state, experiment/indexed-production-schema]
     paths:
       - '.github/workflows/incremental-catalog-probe.yml'
       - 'experiments/incremental-catalog-probe/**'
@@ -58,6 +58,7 @@ jobs:
           cargo clippy --locked --manifest-path "$MANIFEST" -j 2 --all-targets -- -D warnings
           ARCO_INCREMENTAL_REPORT="$PWD/receipts/scaling.json" \
           ARCO_PRODUCTION_SCHEMA_REPORT="$PWD/receipts/production-scaling.json" \
+          ARCO_COMMIT_RECORD_REPORT="$PWD/receipts/commit-record-scaling.json" \
             cargo test --locked --manifest-path "$MANIFEST" -j 2
           cargo build --locked --manifest-path "$MANIFEST" -j 2 --example loopback
           target="$(cargo metadata --locked --manifest-path "$MANIFEST" --no-deps --format-version 1 |

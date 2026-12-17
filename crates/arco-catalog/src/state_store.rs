@@ -297,14 +297,32 @@ impl ProjectionIntentV1 {
         source: &StateToken,
         payload: impl AsRef<[u8]>,
     ) -> Result<Self> {
+        Self::from_source(
+            intent_id.into(),
+            projection_kind.into(),
+            source.scope.clone(),
+            source.logical_sequence,
+            source.authority_manifest_id.clone(),
+            payload.as_ref().to_vec(),
+        )
+    }
+
+    pub(crate) fn from_source(
+        intent_id: String,
+        projection_kind: String,
+        source_scope: StateScope,
+        source_logical_sequence: u64,
+        source_authority_manifest_id: String,
+        payload: Vec<u8>,
+    ) -> Result<Self> {
         let intent = Self {
             contract_version: Self::CONTRACT_VERSION,
-            intent_id: intent_id.into(),
-            projection_kind: projection_kind.into(),
-            source_scope: source.scope.clone(),
-            source_logical_sequence: source.logical_sequence,
-            source_authority_manifest_id: source.authority_manifest_id.clone(),
-            payload: payload.as_ref().to_vec(),
+            intent_id,
+            projection_kind,
+            source_scope,
+            source_logical_sequence,
+            source_authority_manifest_id,
+            payload,
         };
         intent.validate()?;
         Ok(intent)

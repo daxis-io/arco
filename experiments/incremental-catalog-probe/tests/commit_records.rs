@@ -1,0 +1,328 @@
+//! Production receipt, binding, expiry and audit records selected in the indexed journal.
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+#[path = "../examples/support/commit.rs"]
+mod commit;
+#[path = "../examples/support/production.rs"]
+mod production;
+mod support;
+use arco_catalog::authz::enforce::CatalogCaller;
+use arco_catalog::authz::formats::{
+    FORMAT_MARKER_PATH, FormatCapabilityMarkerV1, MarkerAttestation,
+};
+use arco_catalog::catalog_authority::commit_records::{FrozenSchemaCommit, freeze_schema_commit};
+use arco_catalog::catalog_authority::schema_point_txn::schema_fixture_rows;
+use arco_catalog::{CatalogError, WriteOptions};
+use arco_core::storage::WritePrecondition;
+use arco_core::{ControlPlaneScope, ScopedStorage};
+use arco_incremental_catalog_probe::Authority;
+use std::sync::Arc;
+use support::Backend;
+
+fn frozen(name: &str, idempotency: &str, principal: Option<&str>) -> FrozenSchemaCommit {
+    let mut options = WriteOptions::default().with_idempotency_key(idempotency);
+    if let Some(principal) = principal {
+        options = options.with_caller(CatalogCaller::new(
+            principal,
+            ControlPlaneScope::workspace_alias("tenant", "workspace").unwrap(),
+            None,
+        ));
+    }
+    freeze_schema_commit(production::command(name, Some("untrusted-owner")), options).unwrap()
+}
+async fn fixture(active: bool, count: usize) -> (Arc<Backend>, ScopedStorage, Authority) {
+    let backend = Arc::new(Backend::default());
+    let storage = backend.storage("workspace");
+    if active {
+        let marker = FormatCapabilityMarkerV1::new(
+            storage.scope(),
+            MarkerAttestation {
+                attested_by: "fixture".into(),
+                drain_attestation: "fixture-only".into(),
+                attested_at_ms: 1,
+            },
+        )
+        .unwrap();
+        storage
+            .put_raw(
+                FORMAT_MARKER_PATH,
+                serde_json::to_vec(&marker).unwrap().into(),
+                WritePrecondition::DoesNotExist,
+            )
+            .await
+            .unwrap();
+    }
+    let authority = Authority::new(storage.clone());
+    authority
+        .initialize_rows_fixture(production::rows(&schema_fixture_rows(count).unwrap()))
+        .await
+        .unwrap();
+    backend.counts.reset();
+    (backend, storage, authority)
+}
+
+#[tokio::test]
+async fn production_bound_receipt_audit_and_expiry_publish_together_and_replay_after_packing() {
+    let (backend, storage, authority) = fixture(true, 100).await;
+    let request = frozen("new", "retry-key", Some("alice"));
+    let pending = commit::prepare(&authority, &storage, &request)
+        .await
+        .unwrap();
+    assert_eq!(pending.records.len(), 4);
+    assert_eq!(backend.counts.snapshot()[4], 0);
+    let records = pending.records.clone();
+    let first = pending.publish().await.unwrap();
+    assert_eq!(backend.counts.snapshot()[4], 1);
+    assert!(!first.duplicate);
+    let response: serde_json::Value = serde_json::from_slice(&first.response).unwrap();
+    assert_eq!(response["value"]["ownerPrincipalId"], "alice");
+    let (_, receipt, expiry) = &records[2];
+    let receipt: serde_json::Value = serde_json::from_slice(receipt).unwrap();
+    assert_eq!(receipt["version"], 3);
+    assert_eq!(receipt["authorityManifestId"], first.token.logical_id());
+    assert_eq!(receipt["binding"]["principalId"], "alice");
+    assert!(expiry.is_some());
+    let intent: serde_json::Value = serde_json::from_slice(&records[3].1).unwrap();
+    assert_eq!(
+        intent["sourceAuthorityManifestId"],
+        first.token.logical_id()
+    );
+    let payload: Vec<u8> = serde_json::from_value(intent["payload"].clone()).unwrap();
+    let audit: serde_json::Value = serde_json::from_slice(&payload).unwrap();
+    assert_eq!(audit["actor"], "alice");
+    authority.pack().await.unwrap();
+    let fresh = Authority::new(storage.clone());
+    for (key, bytes, expiry) in records {
+        assert_eq!(
+            fresh.get_at(&first.token, &key).await.unwrap().0.unwrap(),
+            bytes
+        );
+        let mut txn = fresh.begin_points().await.unwrap();
+        assert_eq!(txn.get_with_expiry(&key).await.unwrap().unwrap().2, expiry);
+    }
+    backend.counts.reset();
+    let replay = commit::execute(&fresh, &storage, &request).await.unwrap();
+    assert!(replay.duplicate);
+    assert_eq!(replay.token, first.token);
+    assert_eq!(replay.response, first.response);
+    assert_eq!(backend.counts.snapshot()[4], 0);
+    for rejected in [
+        frozen("new", "retry-key", Some("bob")),
+        frozen("changed", "retry-key", Some("alice")),
+        frozen("new", "retry-key", None),
+    ] {
+        assert!(commit::execute(&fresh, &storage, &rejected).await.is_err());
+    }
+    assert_eq!(backend.counts.snapshot()[4], 0);
+}
+
+#[tokio::test]
+async fn marker_absence_keeps_old_owner_and_receipt_rules_and_wrong_root_fails() {
+    let (backend, storage, authority) = fixture(false, 100).await;
+    let result = commit::execute(
+        &authority,
+        &storage,
+        &frozen("new", "old-key", Some("alice")),
+    )
+    .await
+    .unwrap();
+    let response: serde_json::Value = serde_json::from_slice(&result.response).unwrap();
+    assert!(response["value"].get("ownerPrincipalId").is_none());
+    backend.counts.reset();
+    assert!(
+        commit::prepare(
+            &authority,
+            &Arc::new(Backend::default()).storage("workspace"),
+            &frozen("other", "other", None)
+        )
+        .await
+        .is_err()
+    );
+    assert_eq!(backend.counts.snapshot()[4], 0);
+}
+
+#[tokio::test]
+async fn lost_ack_with_a_successor_recovers_the_original_bound_result_without_a_second_put() {
+    let (backend, storage, authority) = fixture(true, 100).await;
+    let request = Arc::new(frozen("new", "lost-key", Some("alice")));
+    let (reached, release) = backend.arm("/head.json", true);
+    let task = tokio::spawn({
+        let authority = authority.clone();
+        let storage = storage.clone();
+        let request = request.clone();
+        async move { commit::execute(&authority, &storage, &request).await }
+    });
+    reached.await.unwrap();
+    let mut command = production::command("successor", None);
+    command.id = "successor-id";
+    let next = freeze_schema_commit(
+        command,
+        WriteOptions::default().with_idempotency_key("next-key"),
+    )
+    .unwrap();
+    let successor = commit::execute(&authority, &storage, &next).await.unwrap();
+    release.send(()).unwrap();
+    let original = task.await.unwrap().unwrap();
+    assert!(original.duplicate);
+    assert_eq!(original.work.put_attempts, 1);
+    assert_eq!(original.work.head_reads, 2);
+    assert_eq!(original.token.revision() + 1, successor.token.revision());
+    assert_eq!(backend.counts.snapshot()[4], 2);
+    assert_eq!(
+        commit::execute(&authority, &storage, &request)
+            .await
+            .unwrap()
+            .token,
+        original.token
+    );
+}
+
+#[tokio::test]
+async fn failed_or_conflicting_publication_never_acknowledges_unselected_records() {
+    let (backend, storage, authority) = fixture(true, 100).await;
+    let one = commit::prepare(&authority, &storage, &frozen("one", "one", Some("alice")))
+        .await
+        .unwrap();
+    let two = commit::prepare(&authority, &storage, &frozen("two", "two", Some("alice")))
+        .await
+        .unwrap();
+    one.publish().await.unwrap();
+    assert!(two.publish().await.is_err());
+    backend.counts.reset();
+    backend
+        .fail_head
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let mut command = production::command("failed", None);
+    command.id = "failed-id";
+    let request = freeze_schema_commit(
+        command,
+        WriteOptions::default().with_idempotency_key("failed"),
+    )
+    .unwrap();
+    assert!(matches!(
+        commit::execute(&authority, &storage, &request).await,
+        Err(CatalogError::AmbiguousAuthorityOutcome { .. })
+    ));
+    assert_eq!(backend.counts.snapshot()[4], 1);
+}
+
+#[tokio::test]
+async fn complete_commit_work_is_bounded_with_caller_bound_records() {
+    let mut report = Vec::new();
+    for count in [100, 1000, 100_000] {
+        let (backend, storage, authority) = fixture(true, count).await;
+        let cold = commit::execute(
+            &authority,
+            &storage,
+            &frozen("first", "first", Some("alice")),
+        )
+        .await
+        .unwrap();
+        let cold_counts = backend.counts.snapshot();
+        assert_eq!(cold.work.put_attempts, 1);
+        assert_eq!(cold_counts[4], 1);
+        assert!(cold.work.range_reads <= 24);
+        assert!(cold.work.rows_examined <= 256);
+        backend.counts.reset();
+        let mut command = production::command("second", None);
+        command.id = "second-id";
+        let warm_request = freeze_schema_commit(
+            command,
+            WriteOptions::default()
+                .with_idempotency_key("second")
+                .with_caller(CatalogCaller::new(
+                    "alice",
+                    ControlPlaneScope::workspace_alias("tenant", "workspace").unwrap(),
+                    None,
+                )),
+        )
+        .unwrap();
+        let warm = commit::execute(&authority, &storage, &warm_request)
+            .await
+            .unwrap();
+        report.push(serde_json::json!({"schemas":count,"cold_index_work":cold.work,"cold_total_backend":cold_counts,
+            "warm_index_work":warm.work,"warm_total_backend":backend.counts.snapshot()}));
+    }
+    println!("{}", serde_json::to_string_pretty(&report).unwrap());
+    if let Ok(path) = std::env::var("ARCO_COMMIT_RECORD_REPORT") {
+        std::fs::write(path, serde_json::to_vec_pretty(&report).unwrap()).unwrap();
+    }
+}
+
+#[tokio::test]
+async fn malformed_marker_and_foreign_caller_scope_refuse_before_publication() {
+    let (backend, storage, authority) = fixture(true, 100).await;
+    let wrong = freeze_schema_commit(
+        production::command("new", None),
+        WriteOptions::default()
+            .with_idempotency_key("wrong")
+            .with_caller(CatalogCaller::new(
+                "alice",
+                ControlPlaneScope::workspace_alias("tenant", "different").unwrap(),
+                None,
+            )),
+    )
+    .unwrap();
+    assert!(commit::execute(&authority, &storage, &wrong).await.is_err());
+    assert_eq!(backend.counts.snapshot()[4], 0);
+    storage
+        .put_raw(
+            FORMAT_MARKER_PATH,
+            bytes::Bytes::from_static(b"{}"),
+            WritePrecondition::None,
+        )
+        .await
+        .unwrap();
+    backend.counts.reset();
+    assert!(
+        commit::execute(&authority, &storage, &frozen("new", "key", Some("alice")))
+            .await
+            .is_err()
+    );
+    assert_eq!(backend.counts.snapshot()[4], 0);
+}
+
+#[tokio::test]
+async fn unselected_receipt_source_and_retained_intent_conflicts_fail_closed() {
+    let (backend, storage, authority) = fixture(true, 100).await;
+    let request = frozen("new", "identity", Some("alice"));
+    let pending = commit::prepare(&authority, &storage, &request)
+        .await
+        .unwrap();
+    let records = pending.records.clone();
+    pending.publish().await.unwrap();
+    let mut receipt: serde_json::Value = serde_json::from_slice(&records[2].1).unwrap();
+    receipt["authorityManifestId"] = "0".repeat(64).into();
+    let mut damage = authority.begin_points().await.unwrap();
+    damage
+        .put_with_expiry(
+            &records[2].0,
+            serde_json::to_vec(&receipt).unwrap(),
+            records[2].2.unwrap(),
+        )
+        .await
+        .unwrap();
+    damage.publish().await.unwrap();
+    backend.counts.reset();
+    assert!(
+        commit::execute(&authority, &storage, &request)
+            .await
+            .is_err()
+    );
+    assert_eq!(backend.counts.snapshot()[4], 0);
+
+    let (backend, storage, authority) = fixture(true, 100).await;
+    let pending = commit::prepare(&authority, &storage, &request)
+        .await
+        .unwrap();
+    let intent = pending.records[3].clone();
+    drop(pending);
+    let mut retained = authority.begin_points().await.unwrap();
+    retained.put(&intent.0, intent.1).await.unwrap();
+    retained.publish().await.unwrap();
+    backend.counts.reset();
+    assert!(matches!(
+        commit::execute(&authority, &storage, &request).await,
+        Err(CatalogError::AlreadyExists { .. })
+    ));
+    assert_eq!(backend.counts.snapshot()[4], 0);
+}

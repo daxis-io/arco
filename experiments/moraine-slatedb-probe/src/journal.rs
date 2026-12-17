@@ -582,7 +582,7 @@ impl ObjectJournalAuthority {
             || before.size != after.size
             || bytes.len() as u64 != after.size
         {
-            return Err(ProbeError::Invariant(
+            return Err(ProbeError::CasConflict(
                 "object journal HEAD changed while reading".to_string(),
             ));
         }

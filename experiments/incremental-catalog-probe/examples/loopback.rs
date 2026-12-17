@@ -1,11 +1,20 @@
 //! Real S3-adapter actor restricted to the repository's localhost fixture.
 
 use std::sync::Arc;
+#[path = "support/commit.rs"]
+mod commit;
 #[path = "support/production.rs"]
 mod production;
+use arco_catalog::WriteOptions;
+use arco_catalog::authz::enforce::CatalogCaller;
+use arco_catalog::authz::formats::{
+    FORMAT_MARKER_PATH, FormatCapabilityMarkerV1, MarkerAttestation,
+};
+use arco_catalog::catalog_authority::commit_records::freeze_schema_commit;
 use arco_catalog::catalog_authority::schema_point_txn::{
     interpret_schema_fixture, schema_fixture_rows,
 };
+use arco_core::{ControlPlaneScope, storage::WritePrecondition};
 
 use arco_core::ScopedStorage;
 use arco_incremental_catalog_probe::{Authority, Outcome, Token};
@@ -54,8 +63,79 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         "moraine",
         &workspace,
     )?;
-    let authority = Authority::new(storage);
+    let authority = Authority::new(storage.clone());
     let value = match command.as_str() {
+        "commit-initialize" => {
+            let marker = FormatCapabilityMarkerV1::new(
+                storage.scope(),
+                MarkerAttestation {
+                    attested_by: "fixture".into(),
+                    drain_attestation: "fixture-only".into(),
+                    attested_at_ms: 1,
+                },
+            )?;
+            storage
+                .put_raw(
+                    FORMAT_MARKER_PATH,
+                    serde_json::to_vec(&marker)?.into(),
+                    WritePrecondition::DoesNotExist,
+                )
+                .await?;
+            json!({"token":authority.initialize_rows_fixture(production::rows(&schema_fixture_rows(100)?)).await?})
+        }
+        "commit-pair" => {
+            let caller_scope = ControlPlaneScope::workspace_alias("moraine", &workspace)?;
+            let options = |key: &str| {
+                WriteOptions::default()
+                    .with_idempotency_key(key)
+                    .with_caller(CatalogCaller::new("alice", caller_scope.clone(), None))
+            };
+            let frozen =
+                freeze_schema_commit(production::command("first", None), options("commit-first"))?;
+            let pending = commit::prepare(&authority, &storage, &frozen).await?;
+            let records = pending.records.clone();
+            let cold = pending.publish().await?;
+            let mut command = production::command("second", None);
+            command.id = "second-commit-id";
+            let warm = commit::execute(
+                &authority,
+                &storage,
+                &freeze_schema_commit(command, options("commit-second"))?,
+            )
+            .await?;
+            json!({"token":cold.token,"response":serde_json::from_slice::<Value>(&cold.response)?,"records":records,"cold":cold.work,"warm":warm.work})
+        }
+        "commit-pack" => json!({"work":authority.pack().await?}),
+        "commit-verify" => {
+            let token: Token = serde_json::from_str(&args.next().ok_or("token required")?)?;
+            let records: Vec<(String, Vec<u8>, Option<i64>)> =
+                serde_json::from_str(&args.next().ok_or("records required")?)?;
+            if records.len() != 4 {
+                return Err("four atomic records required".into());
+            }
+            for (key, expected, _) in records {
+                if authority.get_at(&token, &key).await?.0.as_deref() != Some(expected.as_slice()) {
+                    return Err("atomic record mismatch".into());
+                }
+            }
+            let options = WriteOptions::default()
+                .with_idempotency_key("commit-first")
+                .with_caller(CatalogCaller::new(
+                    "alice",
+                    ControlPlaneScope::workspace_alias("moraine", &workspace)?,
+                    None,
+                ));
+            let replay = commit::execute(
+                &authority,
+                &storage,
+                &freeze_schema_commit(production::command("first", None), options)?,
+            )
+            .await?;
+            if !replay.duplicate || replay.token != token {
+                return Err("original bound receipt token changed".into());
+            }
+            json!({"exact_four_records":true,"replayed":true,"response":serde_json::from_slice::<Value>(&replay.response)?})
+        }
         "production-initialize" => {
             json!({"token": authority.initialize_rows_fixture(production::rows(&schema_fixture_rows(100)?)).await?})
         }

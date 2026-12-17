@@ -16,12 +16,13 @@ def exercise(executable):
     results = {}
 
     def phase(command, *args):
-        workspace = "production" if command.startswith("production-") else "indexed"
+        workspace = "records" if command.startswith("commit-") else ("production" if command.startswith("production-") else "indexed")
         with Actor(fixture, executable, command, workspace, command, args) as actor:
             result, rows = actor.collect()
         assert result["status"] == "passed", result
         results[command] = {"result": result["value"], "requests": rows}
-        assert not any(row["method"] == "HEAD" for row in rows), rows
+        if not command.startswith("commit-"):
+            assert not any(row["method"] == "HEAD" for row in rows), rows
         return result["value"], rows
 
     phase("initialize")
@@ -53,6 +54,18 @@ def exercise(executable):
     assert actual["response"]["value"]["ownerPrincipalId"] == "principal-id"
     phase("production-pack")
     _, rows = phase("production-verify", json.dumps(actual["token"]), json.dumps(actual["writes"]))
+    assert not any(row["method"] == "PUT" for row in rows)
+    phase("commit-initialize")
+    complete, rows = phase("commit-pair")
+    cold, warm = complete["cold"],complete["warm"]
+    assert len(complete["records"]) == 4
+    assert warm["range_reads"] == 0
+    assert [row["method"] for row in rows] == ["GET","HEAD","GET"] + ["GET"] * cold["range_reads"] + ["PUT","GET","HEAD","GET","PUT"], rows
+    assert all(row["if_match"] for row in rows if row["method"] == "PUT")
+    assert complete["response"]["value"]["ownerPrincipalId"] == "alice"
+    phase("commit-pack")
+    verified, rows = phase("commit-verify",json.dumps(complete["token"]),json.dumps(complete["records"]))
+    assert verified["replayed"] and verified["exact_four_records"]
     assert not any(row["method"] == "PUT" for row in rows)
     assert all(row["response"] in (200, 206) for row in fixture.trace)
     return {"adapter": "arco-storage-s3", "backend": "localhost fixture", "provider_qualified": False,

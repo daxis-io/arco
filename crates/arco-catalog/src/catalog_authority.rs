@@ -66,6 +66,11 @@ mod schema_point_txn;
 #[doc(hidden)]
 pub mod schema_point_txn;
 use schema_point_txn::SchemaPointTxn;
+#[cfg(not(feature = "test-utils"))]
+mod commit_records;
+#[cfg(feature = "test-utils")]
+#[doc(hidden)]
+pub mod commit_records;
 
 const OBJECT_KEY_TAG: u8 = 1;
 const NAME_INDEX_KEY_TAG: u8 = 2;
@@ -4279,8 +4284,8 @@ fn command_value(command: &FrozenCommand) -> serde_json::Value {
     }
 }
 
-async fn load_receipt(txn: &mut ControlMvpTxn, key: &[u8]) -> Result<Option<StoredReceipt>> {
-    txn.get(key)
+async fn load_receipt(txn: &mut impl SchemaPointTxn, key: &[u8]) -> Result<Option<StoredReceipt>> {
+    txn.point_get(key)
         .await?
         .map(|value| StoredReceipt::decode(value.bytes()))
         .transpose()
@@ -4375,6 +4380,31 @@ async fn stage_commit_records(
     binding: Option<&arco_core::ReplayBinding>,
     lifetime: ReceiptLifetime,
 ) -> Result<()> {
+    let (receipt, expires_at_ms, audit) = commit_record_bytes(
+        frozen,
+        response,
+        &commit_records::CommitSource::from_token(predicted),
+        binding,
+        lifetime,
+    )?;
+    txn.put_with_expiry(&frozen.receipt_key, receipt, expires_at_ms)
+        .await?;
+    txn.stage_projection_intent(
+        frozen.operation_id.clone(),
+        CATALOG_PARQUET_PROJECTION_CONSUMER_ID,
+        audit,
+    )
+    .await?;
+    Ok(())
+}
+
+fn commit_record_bytes(
+    frozen: &FrozenMutation,
+    response: &MutationResponseV1,
+    predicted: &commit_records::CommitSource,
+    binding: Option<&arco_core::ReplayBinding>,
+    lifetime: ReceiptLifetime,
+) -> Result<(Bytes, i64, Bytes)> {
     // Before the scope's marker, or without a principal, the receipt keeps
     // the version 1 format and the default retention. After it, the receipt
     // is bound to its caller (version 3) and records its lifetime.
@@ -4415,8 +4445,6 @@ async fn stage_commit_records(
             )
         }
     };
-    txn.put_with_expiry(&frozen.receipt_key, receipt, expires_at_ms)
-        .await?;
     let audit = CatalogAuditRecordV1 {
         version: if frozen.decision_audit.is_some() {
             2
@@ -4439,13 +4467,11 @@ async fn stage_commit_records(
                 message: error.to_string(),
             })?,
     };
-    txn.stage_projection_intent(
-        frozen.operation_id.clone(),
-        CATALOG_PARQUET_PROJECTION_CONSUMER_ID,
+    Ok((
+        receipt,
+        expires_at_ms,
         encode_json(&audit, "catalog audit record")?,
-    )
-    .await?;
-    Ok(())
+    ))
 }
 
 #[allow(clippy::too_many_lines)]

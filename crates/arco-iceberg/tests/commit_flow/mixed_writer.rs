@@ -1,0 +1,553 @@
+//! ADR-047 v2 mixed-writer qualification through the single-table REST route.
+
+use super::*;
+use arco_iceberg::pointer::CasResult;
+use iceberg::spec::{FormatVersion, TableMetadata as UpstreamMetadata};
+use serde_json::{Value, json};
+
+const KEY: &str = "018f0000-0000-7000-8000-000000000001";
+const OTHER_KEY: &str = "018f0000-0000-7000-8000-000000000002";
+const URI: &str = "/v1/arco/namespaces/sales/tables/orders";
+const SNAPSHOT: i64 = 101;
+
+async fn post(app: Router, key: &str, body: Value) -> (StatusCode, Option<String>, Value) {
+    let response = app
+        .oneshot(
+            Request::post(URI)
+                .header("X-Tenant-Id", "acme")
+                .header("X-Workspace-Id", "analytics")
+                .header("Idempotency-Key", key)
+                .header("User-Agent", ORIGINAL_CLIENT)
+                .header("Content-Type", "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let status = response.status();
+    let retry = response
+        .headers()
+        .get("Retry-After")
+        .map(|v| v.to_str().unwrap().to_owned());
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    (status, retry, serde_json::from_slice(&body).unwrap())
+}
+
+async fn commit(app: Router, key: &str, body: Value) -> CommitTableResponse {
+    let (status, retry, response) = post(app, key, body).await;
+    assert_eq!((status, retry), (StatusCode::OK, None), "{response}");
+    serde_json::from_value(response).unwrap()
+}
+
+fn main_requirement() -> Value {
+    json!({"type": "assert-ref-snapshot-id", "ref": "main", "snapshot-id": SNAPSHOT})
+}
+
+fn set_owner(owner: &str) -> Value {
+    json!({"action": "set-properties", "updates": {"owner": owner}})
+}
+
+fn change_owner(owner: &str) -> Value {
+    json!({"requirements": [main_requirement()], "updates": [set_owner(owner)]})
+}
+
+struct InterruptedCommit {
+    fixture: SingleTableHttpFixture,
+    base: CommitTableResponse,
+}
+
+impl InterruptedCommit {
+    async fn new(published: bool) -> Self {
+        let fixture = SingleTableHttpFixture::new().await;
+        let mut seed = commit_request(SNAPSHOT);
+        let Some(TableUpdate::AddSnapshot { snapshot }) = seed.updates.first_mut() else {
+            unreachable!("seed starts with an append");
+        };
+        snapshot
+            .summary
+            .insert("operation".to_string(), "append".to_string());
+        seed.updates
+            .push(serde_json::from_value(set_owner("base")).unwrap());
+        let base = commit(
+            fixture.app.clone(),
+            &Uuid::now_v7().to_string(),
+            serde_json::to_value(seed).unwrap(),
+        )
+        .await;
+
+        let pointers = PointerStoreImpl::new(Arc::clone(&fixture.storage));
+        let (pointer, version) = pointers.load(&fixture.table_uuid).await.unwrap().unwrap();
+        assert_eq!(pointer.last_sequence_number, 1);
+        assert_eq!(pointer.current_snapshot_id, Some(SNAPSHOT));
+        assert_eq!(
+            base.metadata
+                .get("metadata-log")
+                .unwrap()
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        let key_hash = IdempotencyMarker::hash_key(KEY);
+        let dir = base.metadata_location.rsplit_once('/').unwrap().0;
+        let original = format!("{dir}/2-{key_hash}.metadata.json");
+        let takeover_prefix = format!("{dir}/{}-{key_hash}-", if published { 3 } else { 2 });
+        let backend = TakeoverRaceBackend {
+            inner: (*fixture.backend).clone(),
+            ..TakeoverRaceBackend::new(TakeoverRaceSetup {
+                mode: if published {
+                    RaceMode::OriginalCoveredBeforeRetry
+                } else {
+                    RaceMode::OriginalDiesBeforePointerCas
+                },
+                marker_path: IdempotencyMarker::storage_path(&fixture.table_uuid, &key_hash),
+                pointer_path: IcebergTablePointer::storage_path(&fixture.table_uuid),
+                base_metadata_path: base.metadata_location.clone(),
+                original_metadata_path: original.clone(),
+                original_metadata_location: original.clone(),
+                takeover_metadata_path_prefix: takeover_prefix.clone(),
+                takeover_metadata_location_prefix: takeover_prefix,
+            })
+        };
+        backend.record_stored_pointer(version.as_str().to_owned(), pointer.clone());
+        backend.enable();
+        let backend = Arc::new(backend);
+        let app = SingleTableHttpFixture::router(backend.clone());
+        let attempt = tokio::spawn(post(app, KEY, change_owner("original")));
+        if published {
+            within(
+                "REST writer published",
+                backend.latches.original_committed.wait(),
+            )
+            .await;
+        } else {
+            within(
+                "REST writer at grant CAS",
+                backend.latches.original_cas_entered.wait(),
+            )
+            .await;
+        }
+        attempt.abort();
+        assert!(
+            within("abort REST request", attempt)
+                .await
+                .unwrap_err()
+                .is_cancelled()
+        );
+
+        let interrupted = Self { fixture, base };
+        let (marker, _) = interrupted.marker().await;
+        assert_eq!(
+            marker.base_metadata_location,
+            interrupted.base.metadata_location
+        );
+        assert_eq!(marker.metadata_location, original);
+        assert_eq!(marker.status, IdempotencyStatus::InProgress);
+        assert!(marker.is_stale(chrono::Duration::minutes(10)));
+        assert!(marker.response_metadata_location.is_none());
+        assert_eq!(
+            interrupted
+                .permit(&marker)
+                .await
+                .get("state")
+                .and_then(Value::as_str),
+            Some(if published { "Publishing" } else { "Open" })
+        );
+        assert_eq!(
+            interrupted
+                .metadata(&original)
+                .await
+                .pointer("/properties/owner")
+                .and_then(Value::as_str),
+            Some("original")
+        );
+        let head = interrupted.pointer().await;
+        if published {
+            assert_ne!(head.1, version);
+            assert_eq!(head.0.current_metadata_location, original);
+        } else {
+            assert_eq!(head, (pointer, version));
+        }
+        interrupted
+    }
+
+    fn restart(&self) -> Router {
+        SingleTableHttpFixture::router(self.fixture.backend.clone())
+    }
+
+    async fn pointer(&self) -> (IcebergTablePointer, ObjectVersion) {
+        PointerStoreImpl::new(Arc::clone(&self.fixture.storage))
+            .load(&self.fixture.table_uuid)
+            .await
+            .unwrap()
+            .unwrap()
+    }
+
+    async fn marker(&self) -> (IdempotencyMarker, ObjectVersion) {
+        IdempotencyStoreImpl::new(Arc::clone(&self.fixture.storage))
+            .load(&self.fixture.table_uuid, &IdempotencyMarker::hash_key(KEY))
+            .await
+            .unwrap()
+            .unwrap()
+    }
+
+    fn scope(&self, path: &str) -> String {
+        format!(
+            "tenant={}/workspace={}/{path}",
+            self.fixture.tenant, self.fixture.workspace
+        )
+    }
+
+    async fn permit(&self, marker: &IdempotencyMarker) -> Value {
+        let path = self.scope(&format!(
+            "_catalog/iceberg_idempotency/{}/publication/v1/{}.permit",
+            self.fixture.table_uuid, marker.event_id
+        ));
+        serde_json::from_slice(&self.fixture.backend.get(&path).await.unwrap()).unwrap()
+    }
+
+    async fn metadata(&self, location: &str) -> Value {
+        serde_json::from_slice(&self.fixture.backend.get(location).await.unwrap()).unwrap()
+    }
+
+    async fn publish_upstream(&self, update: Value) -> (String, Bytes) {
+        let (base_pointer, version) = self.pointer().await;
+        let base_bytes = self
+            .fixture
+            .backend
+            .get(&base_pointer.current_metadata_location)
+            .await
+            .unwrap();
+        let base: UpstreamMetadata = serde_json::from_slice(&base_bytes).unwrap();
+        let requirement: iceberg::TableRequirement =
+            serde_json::from_value(main_requirement()).unwrap();
+        requirement.check(Some(&base)).unwrap();
+        let update: iceberg::TableUpdate = serde_json::from_value(update).unwrap();
+        let built = update
+            .apply(
+                base.clone()
+                    .into_builder(Some(base_pointer.current_metadata_location.clone())),
+            )
+            .unwrap()
+            .build()
+            .unwrap();
+        assert!(built.expired_metadata_logs.is_empty());
+        let bytes = Bytes::from(serde_json::to_vec(&built.metadata).unwrap());
+        let candidate: UpstreamMetadata = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(candidate, built.metadata);
+        assert_eq!(candidate.format_version(), FormatVersion::V2);
+        assert_eq!(candidate.uuid(), base.uuid());
+        assert_eq!(
+            candidate.last_sequence_number(),
+            base.last_sequence_number()
+        );
+        assert_eq!(candidate.current_snapshot_id(), Some(SNAPSHOT));
+        assert!(candidate.metadata_log().starts_with(base.metadata_log()));
+        let json: Value = serde_json::from_slice(&bytes).unwrap();
+        self.assert_snapshot_state(&json);
+        let log = json.get("metadata-log").unwrap().as_array().unwrap();
+        assert_eq!(log.len(), base.metadata_log().len() + 1);
+        assert_eq!(
+            log.last().unwrap(),
+            &json!({
+                "metadata-file": base_pointer.current_metadata_location,
+                "timestamp-ms": base.last_updated_ms()
+            })
+        );
+
+        // Fixture-only publication of exact library bytes through Arco's pointer store.
+        let location = format!("{}/metadata/upstream.metadata.json", base.location());
+        let pointer = IcebergTablePointer {
+            current_metadata_location: location.clone(),
+            previous_metadata_location: Some(base_pointer.current_metadata_location),
+            updated_at: chrono::Utc::now(),
+            updated_by: UpdateSource::Unknown,
+            ..base_pointer
+        };
+        self.install_head(pointer, &version, bytes.clone()).await;
+        (location, bytes)
+    }
+
+    async fn install_head(
+        &self,
+        pointer: IcebergTablePointer,
+        version: &ObjectVersion,
+        bytes: Bytes,
+    ) {
+        let prefix = self.scope("");
+        assert!(matches!(
+            self.fixture
+                .storage
+                .put(
+                    pointer
+                        .current_metadata_location
+                        .strip_prefix(&prefix)
+                        .unwrap(),
+                    bytes,
+                    WritePrecondition::DoesNotExist
+                )
+                .await
+                .unwrap(),
+            WriteResult::Success { .. }
+        ));
+        let pointers = PointerStoreImpl::new(Arc::clone(&self.fixture.storage));
+        let CasResult::Success { new_version } = pointers
+            .compare_and_swap(&self.fixture.table_uuid, version, &pointer)
+            .await
+            .unwrap()
+        else {
+            unreachable!("install fixture head against the observed version");
+        };
+        assert_ne!(&new_version, version);
+        assert_eq!(self.pointer().await, (pointer, new_version));
+    }
+
+    fn assert_snapshot_state(&self, metadata: &Value) {
+        for field in ["current-snapshot-id", "snapshots", "snapshot-log", "refs"] {
+            assert_eq!(
+                metadata.get(field).unwrap(),
+                self.base.metadata.get(field).unwrap(),
+                "{field}"
+            );
+        }
+        assert_eq!(
+            metadata
+                .pointer("/refs/main/snapshot-id")
+                .and_then(Value::as_i64),
+            Some(SNAPSHOT)
+        );
+    }
+
+    fn assert_no_mutations(&self) {
+        assert!(
+            self.fixture
+                .backend
+                .operations()
+                .iter()
+                .all(|op| !matches!(op, StorageOp::Put { .. } | StorageOp::Delete { .. }))
+        );
+    }
+
+    async fn assert_committed(&self, marker_event: ulid::Ulid, result: &CommitTableResponse) {
+        let (marker, _) = self.marker().await;
+        assert_eq!(marker.status, IdempotencyStatus::Committed);
+        assert_eq!(marker.event_id, marker_event);
+        assert_eq!(
+            marker.response_metadata_location.as_deref(),
+            Some(result.metadata_location.as_str())
+        );
+        assert_eq!(
+            self.metadata(&result.metadata_location).await,
+            result.metadata
+        );
+        self.assert_snapshot_state(&result.metadata);
+    }
+
+    async fn assert_read_only_replay(&self, expected: &CommitTableResponse) {
+        let head = self.pointer().await;
+        let (_, marker_version) = self.marker().await;
+        self.fixture.backend.clear_operations();
+        let replay = commit(self.restart(), KEY, change_owner("original")).await;
+        assert_eq!(replay.metadata_location, expected.metadata_location);
+        assert_eq!(replay.metadata, expected.metadata);
+        assert_eq!(self.pointer().await, head);
+        assert_eq!(self.marker().await.1, marker_version);
+        self.assert_no_mutations();
+    }
+}
+
+#[tokio::test]
+async fn mixed_writer_arco_successor_allows_unpublished_takeover() {
+    let run = InterruptedCommit::new(false).await;
+    let (original, original_version) = run.marker().await;
+    let other = commit(run.restart(), OTHER_KEY, change_owner("other")).await;
+    let (head, version) = run.pointer().await;
+    assert_eq!(head.current_metadata_location, other.metadata_location);
+    assert_eq!(
+        head.previous_metadata_location.as_deref(),
+        Some(run.base.metadata_location.as_str())
+    );
+    assert_eq!(head.last_sequence_number, 2);
+    run.assert_snapshot_state(&other.metadata);
+
+    run.fixture.backend.clear_operations();
+    let result = commit(run.restart(), KEY, change_owner("original")).await;
+    let (settled, settled_version) = run.marker().await;
+    assert_ne!(settled.event_id, original.event_id);
+    assert_ne!(settled_version, original_version);
+    assert_ne!(result.metadata_location, original.metadata_location);
+    assert_eq!(run.permit(&original).await["state"], "Retired");
+    assert_eq!(run.permit(&settled).await["state"], "Publishing");
+    run.assert_committed(settled.event_id, &result).await;
+    let (new_head, new_version) = run.pointer().await;
+    assert_ne!(new_version, version);
+    assert_eq!(new_head.current_metadata_location, result.metadata_location);
+    assert_eq!(
+        new_head.previous_metadata_location,
+        Some(other.metadata_location)
+    );
+    assert_eq!(new_head.last_sequence_number, 3);
+    assert_eq!(new_head.current_snapshot_id, head.current_snapshot_id);
+    assert_eq!(new_head.refs, head.refs);
+    assert_eq!(result.metadata["properties"]["owner"], "original");
+    let pointer_path = run.scope(&IcebergTablePointer::storage_path(&run.fixture.table_uuid));
+    let pointer_writes = run.fixture.backend.operations().iter().filter(|op| {
+        matches!(op, StorageOp::Put { path, precondition: WritePrecondition::MatchesVersion(_), .. } if path == &pointer_path)
+    }).count();
+    assert_eq!(pointer_writes, 2, "fence and publication");
+    run.assert_read_only_replay(&result).await;
+}
+
+#[tokio::test]
+async fn mixed_writer_equal_sequence_blocks_unpublished_takeover() {
+    let run = InterruptedCommit::new(false).await;
+    let (location, bytes) = run.publish_upstream(set_owner("upstream")).await;
+    let head = run.pointer().await;
+    assert_eq!(head.0.last_sequence_number, 1);
+    assert_eq!(
+        run.metadata(&location).await["properties"]["owner"],
+        "upstream"
+    );
+    let (original, marker_version) = run.marker().await;
+
+    run.fixture.backend.clear_operations();
+    for _ in 0..2 {
+        let (status, retry, body) = post(run.restart(), KEY, change_owner("original")).await;
+        assert_eq!(
+            (status, retry.as_deref()),
+            (StatusCode::SERVICE_UNAVAILABLE, Some("600")),
+            "{body}"
+        );
+        assert_eq!(run.pointer().await, head);
+        let (retained, version) = run.marker().await;
+        assert_eq!(version, marker_version);
+        assert_eq!(retained.event_id, original.event_id);
+        assert_eq!(retained.status, IdempotencyStatus::InProgress);
+        assert_eq!(run.permit(&retained).await["state"], "Open");
+        assert_eq!(run.fixture.backend.get(&location).await.unwrap(), bytes);
+    }
+    assert!(
+        run.fixture.backend.operations().iter().any(|op| {
+            matches!(op, StorageOp::Get { path } if path == &run.base.metadata_location)
+        }),
+        "retry reads the pointer-anchored predecessor"
+    );
+    run.assert_no_mutations();
+
+    // A distinct, unrelated operation shows the natural head is readable by REST commit.
+    let probe = commit(run.restart(), OTHER_KEY, change_owner("probe")).await;
+    let (new_head, _) = run.pointer().await;
+    assert_eq!(
+        new_head.previous_metadata_location.as_deref(),
+        Some(location.as_str())
+    );
+    assert_eq!(probe.metadata["properties"]["owner"], "probe");
+    run.assert_snapshot_state(&probe.metadata);
+    assert_eq!(run.marker().await.1, marker_version);
+}
+
+#[tokio::test]
+async fn mixed_writer_equal_sequence_replays_covered_publication() {
+    let run = InterruptedCommit::new(true).await;
+    let (original, marker_version) = run.marker().await;
+    let (location, bytes) = run.publish_upstream(set_owner("upstream")).await;
+    let head = run.pointer().await;
+    assert_eq!(head.0.last_sequence_number, 2);
+    assert_eq!(
+        head.0.previous_metadata_location.as_deref(),
+        Some(original.metadata_location.as_str())
+    );
+
+    run.fixture.backend.clear_operations();
+    let replayed = commit(run.restart(), KEY, change_owner("original")).await;
+    assert_eq!(replayed.metadata_location, original.metadata_location);
+    assert_eq!(replayed.metadata["properties"]["owner"], "original");
+    run.assert_committed(original.event_id, &replayed).await;
+    let receipt_key = CommitKey::from_metadata_location(&original.metadata_location);
+    let receipt_suffix = format!("/iceberg/committed/{receipt_key}.json");
+    let receipt_path = run
+        .fixture
+        .backend
+        .paths()
+        .into_iter()
+        .find(|path| path.ends_with(&receipt_suffix))
+        .expect("recovered receipt");
+    let receipt: CommittedReceipt =
+        serde_json::from_slice(&run.fixture.backend.get(&receipt_path).await.unwrap()).unwrap();
+    assert_eq!(receipt.event_id, original.event_id);
+    assert_eq!(receipt.metadata_location, original.metadata_location);
+    assert_eq!(
+        receipt.previous_metadata_location.as_deref(),
+        Some(run.base.metadata_location.as_str())
+    );
+    assert_eq!(receipt.snapshot_id, Some(SNAPSHOT));
+    assert_ne!(run.marker().await.1, marker_version);
+    assert_eq!(run.pointer().await, head);
+    assert_eq!(run.fixture.backend.get(&location).await.unwrap(), bytes);
+    assert_eq!(
+        run.metadata(&location).await["properties"]["owner"],
+        "upstream"
+    );
+    assert!(run.fixture.backend.operations().iter().all(|op| {
+        !matches!(op, StorageOp::Put { path, .. } if path.ends_with(".metadata.json") || path.ends_with(&IcebergTablePointer::storage_path(&run.fixture.table_uuid)))
+    }));
+    run.assert_read_only_replay(&replayed).await;
+}
+
+#[tokio::test]
+async fn mixed_writer_omitted_empty_properties_returns_parse_error() {
+    let run = InterruptedCommit::new(false).await;
+    let (location, bytes) = run
+        .publish_upstream(json!({
+            "action": "remove-properties", "removals": ["owner"]
+        }))
+        .await;
+    assert!(run.metadata(&location).await.get("properties").is_none());
+    let head = run.pointer().await;
+    let (_, marker_version) = run.marker().await;
+
+    run.fixture.backend.clear_operations();
+    let (status, retry, body) = post(run.restart(), KEY, change_owner("original")).await;
+    assert_eq!(
+        (status, retry),
+        (StatusCode::INTERNAL_SERVER_ERROR, None),
+        "{body}"
+    );
+    assert!(
+        body["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("missing field `properties`"),
+        "{body}"
+    );
+    assert_eq!(run.pointer().await, head);
+    assert_eq!(run.marker().await.1, marker_version);
+    assert_eq!(run.fixture.backend.get(&location).await.unwrap(), bytes);
+    run.assert_no_mutations();
+
+    // Install an alternate fixture head with the same predecessor and only
+    // the missing field restored. Keep the exact upstream object write-once.
+    let mut restored = bytes.strip_suffix(b"}").unwrap().to_vec();
+    restored.extend_from_slice(br#","properties":{}}"#);
+    let control = IcebergTablePointer {
+        current_metadata_location: location
+            .replace("upstream.metadata.json", "properties-control.metadata.json"),
+        ..head.0
+    };
+    run.install_head(control, &head.1, Bytes::from(restored))
+        .await;
+    let control_head = run.pointer().await;
+    run.fixture.backend.clear_operations();
+    let (status, retry, body) = post(run.restart(), KEY, change_owner("original")).await;
+    assert_eq!(
+        (status, retry.as_deref()),
+        (StatusCode::SERVICE_UNAVAILABLE, Some("600")),
+        "{body}"
+    );
+    assert_eq!(run.pointer().await, control_head);
+    assert_eq!(run.marker().await.1, marker_version);
+    assert_eq!(run.fixture.backend.get(&location).await.unwrap(), bytes);
+    run.assert_no_mutations();
+}

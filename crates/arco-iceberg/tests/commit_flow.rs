@@ -45,6 +45,9 @@ use tokio::task::JoinHandle;
 use tower::ServiceExt;
 use uuid::Uuid;
 
+#[path = "commit_flow/mixed_writer.rs"]
+mod mixed_writer;
+
 struct Fixture {
     backend: Arc<TracingMemoryBackend>,
     storage: Arc<ScopedStorage>,
@@ -4845,6 +4848,7 @@ async fn test_transactions_commit_single_table_without_idempotency_key_returns_2
 
 struct SingleTableHttpFixture {
     app: Router,
+    backend: Arc<TracingMemoryBackend>,
     storage: Arc<ScopedStorage>,
     table_uuid: Uuid,
     tenant: String,
@@ -4860,13 +4864,6 @@ impl SingleTableHttpFixture {
         let table_name = "orders".to_string();
 
         let storage_backend: Arc<dyn StorageBackend> = backend.clone();
-        let config = IcebergConfig {
-            allow_write: true,
-            ..Default::default()
-        };
-        let state = IcebergState::with_config(storage_backend.clone(), config)
-            .with_compactor_factory(Arc::new(Tier1CompactorFactory));
-
         let catalog_storage =
             ScopedStorage::new(storage_backend.clone(), tenant.clone(), workspace.clone())
                 .expect("scoped storage");
@@ -4923,7 +4920,26 @@ impl SingleTableHttpFixture {
             .await
             .expect("put pointer");
 
-        let app = Router::new()
+        Self {
+            app: Self::router(storage_backend),
+            backend,
+            storage: Arc::new(catalog_storage),
+            table_uuid,
+            tenant,
+            workspace,
+            table_name,
+        }
+    }
+
+    fn router(storage_backend: Arc<dyn StorageBackend>) -> Router {
+        let config = IcebergConfig {
+            allow_write: true,
+            ..Default::default()
+        };
+        let state = IcebergState::with_config(storage_backend, config)
+            .with_compactor_factory(Arc::new(Tier1CompactorFactory));
+
+        Router::new()
             .nest(
                 "/v1/:prefix",
                 arco_iceberg::routes::catalog::routes()
@@ -4932,16 +4948,7 @@ impl SingleTableHttpFixture {
             .layer(axum::middleware::from_fn(
                 arco_iceberg::context::context_middleware,
             ))
-            .with_state(state);
-
-        Self {
-            app,
-            storage: Arc::new(catalog_storage),
-            table_uuid,
-            tenant,
-            workspace,
-            table_name,
-        }
+            .with_state(state)
     }
 
     fn request_body(&self, snapshot_id: i64) -> serde_json::Value {

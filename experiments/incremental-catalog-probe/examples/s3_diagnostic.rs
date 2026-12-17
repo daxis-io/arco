@@ -27,6 +27,13 @@ fn admitted(method: &str, host: &str, path: &str, listing: Option<&str>) -> bool
     TARGET
         .get()
         .is_some_and(|(expected, root)| host == expected && path.starts_with(root))
+        && path.split('/').all(|segment| {
+            segment != "."
+                && segment != ".."
+                && segment
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"_-.".contains(&b))
+        })
         && matches!(method, "GET" | "HEAD" | "PUT")
         && listing.is_none()
 }
@@ -314,6 +321,31 @@ mod http_guard_tests {
         ));
         for (method, host, path, listing) in [
             ("DELETE", "s3.test.amazonaws.com", "/bucket/owned/key", None),
+            (
+                "PUT",
+                "s3.test.amazonaws.com",
+                "/bucket/owned/../other",
+                None,
+            ),
+            (
+                "PUT",
+                "s3.test.amazonaws.com",
+                "/bucket/owned/./other",
+                None,
+            ),
+            (
+                "PUT",
+                "s3.test.amazonaws.com",
+                "/bucket/owned/%2e%2e/other",
+                None,
+            ),
+            (
+                "PUT",
+                "s3.test.amazonaws.com",
+                "/bucket/owned/%252e/other",
+                None,
+            ),
+            ("PUT", "s3.test.amazonaws.com", "/bucket/owned/a%2fb", None),
             ("GET", "other.example", "/bucket/owned/key", None),
             ("PUT", "s3.test.amazonaws.com", "/bucket/foreign/key", None),
             (

@@ -281,3 +281,24 @@ provider failure recovery or production activation qualification.
 Diagnostic `Work.put_bytes` counts bodies submitted by logical PUT attempts.
 Actual retry attempts remain in the HTTP trace; those bytes are not silently
 counted as one transport upload if retries occur.
+
+Build the diagnostic from a clean, committed checkout and verify its embedded
+identity before supplying credentials. The environment variable is a compile-time
+input; an ordinary build without it intentionally produces an ineligible binary.
+For a retained provider run, also record the binary hash, lockfile hash, compiler
+version and exact invocation.
+
+```sh
+test -z "$(git status --porcelain)"
+export ARCO_INDEXED_BUILD_SHA="$(git rev-parse HEAD)"
+cargo build --release --locked \
+  --manifest-path experiments/incremental-catalog-probe/Cargo.toml \
+  --example s3_diagnostic
+probe_target="$(cargo metadata --locked --no-deps --format-version 1 \
+  --manifest-path experiments/incremental-catalog-probe/Cargo.toml |
+  python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')"
+"$probe_target/release/examples/s3_diagnostic" --build-id
+```
+
+The request guard rejects dot segments, percent encoding and unexpected path
+characters before dispatch; generated qualification keys require none of them.

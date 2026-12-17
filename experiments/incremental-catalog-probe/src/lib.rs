@@ -5,6 +5,8 @@
 //! This crate intentionally does not implement production authorization or GC.
 
 mod index;
+mod points;
+pub use points::PointTxn;
 
 use std::collections::BTreeMap;
 use std::ops::Range;
@@ -329,6 +331,33 @@ impl Authority {
                 },
             );
         }
+        self.initialize_rows_fixture(
+            rows.into_iter()
+                .map(|(key, cell)| (key, cell.value.unwrap_or_default()))
+                .collect(),
+        )
+        .await
+    }
+
+    /// Bulk-loads qualification rows before measurement, without warming the cache.
+    /// This helper is not a production migration or restore entry point.
+    pub async fn initialize_rows_fixture(&self, rows: BTreeMap<String, Vec<u8>>) -> Result<Token> {
+        if rows.len() > 200_002 {
+            return Err(Error::Backpressure("fixture row bound"));
+        }
+        let rows = rows
+            .into_iter()
+            .map(|(key, value)| {
+                (
+                    key,
+                    Cell {
+                        generation: 0,
+                        expires_at_ms: None,
+                        value: Some(value),
+                    },
+                )
+            })
+            .collect();
         let (root, pages) = index::bulk(&self.context.scope, rows)?;
         for (digest, bytes) in pages {
             self.immutable(&page_path(&digest), bytes).await?;
@@ -650,6 +679,13 @@ impl Authority {
     }
 
     async fn value(&self, root: &Ref, key: &str, session: &mut Session) -> Result<Option<Vec<u8>>> {
+        Ok(self
+            .cell(root, key, session)
+            .await?
+            .and_then(|cell| cell.value))
+    }
+
+    async fn cell(&self, root: &Ref, key: &str, session: &mut Session) -> Result<Option<Cell>> {
         let mut current = root.clone();
         loop {
             if current.count == 0 || key < current.first.as_str() || key > current.last.as_str() {
@@ -662,7 +698,7 @@ impl Authority {
                     return Ok(entries
                         .iter()
                         .find(|(k, _)| k == key)
-                        .and_then(|(_, c)| c.value.clone()));
+                        .map(|(_, c)| c.clone()));
                 }
                 Node::Branch(children) => {
                     current = children

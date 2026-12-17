@@ -68,7 +68,7 @@ policy are not implemented by this schema-only API.
 | Range result | 128 rows |
 | Cache charged ownership | 2 MiB per authority |
 
-Cache charging includes encoded page bytes and reference overhead; it is not an
+Cache charging includes encoded page/directory bytes and reference overhead; it is not an
 RSS limit. A session reuses authenticated pack directories and pages. It does
 not issue remote metadata HEAD checks for cached immutable bytes. This is safe
 here because there is **no reclamation**: a production cache needs explicit
@@ -311,3 +311,28 @@ reserved prefix, away from journal authority. Unconditional scratch writes do no
 relax the journal's conditional publication requirement. This compares adapter
 paths (including their separate normal/conditional clients), not a pure server
 precondition-cost experiment.
+
+
+## Cache continuity across packing
+
+Candidate pages admitted by the existing decoder enter the authority cache while
+rendering reachable pending pages. They remain content-addressed observations:
+a failed CAS cannot select their root, and each read still pins HEAD and admits
+its revision before resolving pages. Caching candidates before publication avoids
+adding a fallible cache operation after a successful durable PUT.
+
+Authenticated pack directories are shared across sessions in the same authority.
+The complete selected pack reference is compared on a shared hit; changed byte
+extents, path or revision bounds fail closed. The packer also retains its generated
+directory after immutable upload. Pages and directories share the existing 2 MiB
+charged budget and are evicted together when full. There is still no reclamation;
+this cache does not establish policy freshness or a production retention lease.
+
+The six-create/three-pack complete-record test checks GET+PUT on every warmed
+create, including successors after packing, and verifies all four historical
+records through a fresh authority. A separate cold reader proves directory reuse
+across requests and rejects changed pack-reference metadata. Existing conflict,
+lost-ACK, corrupted-page, scope and scaling tests continue to apply. The localhost
+cached pair now includes a pack and successor in the same process and asserts its
+actual GET+conditional-PUT shape. These request counts are local evidence; rerun
+the regional diagnostic on the new source before claiming an S3 latency gain.

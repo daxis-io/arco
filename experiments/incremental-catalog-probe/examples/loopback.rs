@@ -109,7 +109,23 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             } else {
                 commit::execute(&authority, &storage, &next).await?
             };
-            json!({"token":cold.token,"response":serde_json::from_slice::<Value>(&cold.response)?,"records":records,"cold":cold.work,"warm":warm.work})
+            let after_pack = if cached {
+                authority.pack().await?;
+                let mut command = production::command("after-pack", None);
+                command.id = "after-pack-id";
+                Some(
+                    commit::execute_cached(
+                        &authority,
+                        &context,
+                        &freeze_schema_commit(command, options("after-pack"))?,
+                    )
+                    .await?
+                    .work,
+                )
+            } else {
+                None
+            };
+            json!({"token":cold.token,"response":serde_json::from_slice::<Value>(&cold.response)?,"records":records,"cold":cold.work,"warm":warm.work,"after_pack":after_pack})
         }
         "commit-pack" | "cached-pack" => json!({"work":authority.pack().await?}),
         "commit-verify" | "cached-verify" => {

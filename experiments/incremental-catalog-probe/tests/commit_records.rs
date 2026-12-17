@@ -463,3 +463,54 @@ async fn pre_marker_context_reloads_until_activation_and_new_context_rejects_cor
         .duplicate
     );
 }
+
+#[tokio::test]
+async fn complete_records_stay_warm_across_three_packs_and_fresh_reads_stay_exact() {
+    use arco_catalog::catalog_authority::commit_records::SchemaCommitContext;
+    let (backend, storage, authority) = fixture(true, 100).await;
+    let context = SchemaCommitContext::new(storage.clone());
+    commit::execute_cached(&authority, &context, &frozen("seed", "seed", Some("alice")))
+        .await
+        .unwrap();
+    let mut revisions = Vec::new();
+    for index in 0..6 {
+        let name = format!("next-{index}");
+        let mut command = production::command(&name, None);
+        let id = format!("id-{index}");
+        command.id = &id;
+        let options = WriteOptions::default()
+            .with_idempotency_key(&name)
+            .with_caller(CatalogCaller::new(
+                "alice",
+                ControlPlaneScope::workspace_alias("tenant", "workspace").unwrap(),
+                None,
+            ));
+        let request = freeze_schema_commit(command, options).unwrap();
+        backend.counts.reset();
+        let pending = commit::prepare_cached(&authority, &context, &request)
+            .await
+            .unwrap();
+        let records = pending.records.clone();
+        let outcome = pending.publish().await.unwrap();
+        assert_eq!(
+            &backend.counts.snapshot()[..5],
+            &[1, 0, 0, 0, 1],
+            "create {index}"
+        );
+        assert_eq!(outcome.work.range_reads, 0);
+        revisions.push((outcome.token, records));
+        if index % 2 == 1 {
+            authority.pack().await.unwrap();
+        }
+        assert!(authority.cached_bytes().unwrap() <= 2 * 1024 * 1024);
+    }
+    let fresh = Authority::new(storage);
+    backend.counts.reset();
+    for (token, rows) in revisions {
+        for (key, bytes, _) in rows {
+            assert_eq!(fresh.get_at(&token, &key).await.unwrap().0.unwrap(), bytes);
+        }
+    }
+    assert!(backend.counts.snapshot()[1] > 0);
+    assert_eq!(backend.counts.snapshot()[4], 0);
+}

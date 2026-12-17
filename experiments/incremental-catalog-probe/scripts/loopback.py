@@ -71,7 +71,10 @@ def exercise(executable):
     cached, rows = phase("cached-pair")
     cold, warm = cached["cold"], cached["warm"]
     assert warm["range_reads"] == 0
-    assert [row["method"] for row in rows] == ["GET", "HEAD", "GET"] + ["GET"] * cold["range_reads"] + ["PUT", "GET", "PUT"], rows
+    assert cached["after_pack"]["range_reads"] == 0, cached
+    assert cached["after_pack"]["head_reads"] == cached["after_pack"]["put_attempts"] == 1
+    assert [row["method"] for row in rows] == ["GET", "HEAD", "GET"] + ["GET"] * cold["range_reads"] + ["PUT", "GET", "PUT", "GET", "PUT", "PUT", "GET", "PUT"], rows
+    assert all(row["if_match"] for row in rows if row["method"] == "PUT" and row["path"].endswith("/head.json"))
     phase("cached-pack")
     verified, rows = phase("cached-verify", json.dumps(cached["token"]), json.dumps(cached["records"]))
     assert verified["replayed"] and verified["exact_four_records"]

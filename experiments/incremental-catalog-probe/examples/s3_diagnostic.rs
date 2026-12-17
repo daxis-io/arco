@@ -142,6 +142,71 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         "diagnostic",
     )?
     .with_storage_prefix(&prefix)?;
+    if mode == "put-controls" {
+        let mut groups = Vec::new();
+        for size in [4096, 65536] {
+            let mut bytes = vec![42; size];
+            let cas_path = format!("controls/{size}/cas.bin");
+            let overwrite_path = format!("controls/{size}/overwrite.bin");
+            phase("controls-initialize");
+            let WriteResult::Success { mut version } = storage
+                .put_raw(
+                    &cas_path,
+                    bytes.clone().into(),
+                    WritePrecondition::DoesNotExist,
+                )
+                .await?
+            else {
+                return Err("control prefix occupied".into());
+            };
+            storage
+                .put_raw(
+                    &overwrite_path,
+                    bytes.clone().into(),
+                    WritePrecondition::None,
+                )
+                .await?;
+            let mut samples = [Vec::new(), Vec::new(), Vec::new()];
+            let labels = ["overwrite", "create-only", "compare-and-swap"];
+            for index in 0_u64..20 {
+                bytes[..8].copy_from_slice(&index.to_be_bytes());
+                // Rotate order to avoid always assigning drift to one mode.
+                for step in 0..3 {
+                    let operation = (index as usize + step) % 3;
+                    phase(&format!("controls-{size}-{}", labels[operation]));
+                    let (path, precondition) = match operation {
+                        0 => (overwrite_path.clone(), WritePrecondition::None),
+                        1 => (
+                            format!("controls/{size}/create-{index}.bin"),
+                            WritePrecondition::DoesNotExist,
+                        ),
+                        _ => (
+                            cas_path.clone(),
+                            WritePrecondition::MatchesVersion(version.clone()),
+                        ),
+                    };
+                    let start = Instant::now();
+                    let WriteResult::Success { version: next } = storage
+                        .put_raw(&path, bytes.clone().into(), precondition)
+                        .await?
+                    else {
+                        return Err("control precondition failed".into());
+                    };
+                    samples[operation].push(start.elapsed().as_nanos());
+                    if operation == 2 {
+                        version = next;
+                    }
+                }
+            }
+            for (operation, samples) in labels.iter().zip(samples) {
+                groups.push(json!({"bytes":size,"operation":operation,"samples_ns":samples}));
+            }
+        }
+        emit(
+            json!({"source_sha":built,"mode":mode,"groups":groups,"trace":*TRACE.lock().map_err(|_|"trace lock")?}),
+        );
+        return Ok(());
+    }
     if mode == "floor" {
         let mut groups = Vec::new();
         for size in [4096, 65536] {

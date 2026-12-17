@@ -303,3 +303,11 @@ probe_target="$(cargo metadata --locked --no-deps --format-version 1 \
 The request guard admits the SDK's percent-encoded equals signs in authority
 prefixes. It rejects dot segments, all other percent encoding and unexpected
 path characters before dispatch.
+
+`put-controls` isolates the adapter's scratch-object PUT costs at 4 and 64 KiB:
+unconditional overwrite, create-only and version-conditional replacement, with
+20 samples per mode/size and rotating order. All objects remain inside the
+reserved prefix, away from journal authority. Unconditional scratch writes do not
+relax the journal's conditional publication requirement. This compares adapter
+paths (including their separate normal/conditional clients), not a pure server
+precondition-cost experiment.

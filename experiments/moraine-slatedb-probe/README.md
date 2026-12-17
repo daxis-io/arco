@@ -185,9 +185,10 @@ That boundary is recorded in
 After re-authentication, the eight-pair retry passed with consolidation every
 three pairs; see
 [`runs/2026-12-17-catalog-journal-consolidation.md`](runs/2026-12-17-catalog-journal-consolidation.md).
-It still needs a sustained offered-load run with drained-work accounting.
-Lost-response and real concurrent race tests on S3, deletion/GC with retained
-tokens, and a fair on-demand SlateDB writer arm remain open.
+The real-S3 lost-acknowledgment and same-HEAD race gate also passed; see
+[`runs/2026-12-17-catalog-journal-s3-faults.md`](runs/2026-12-17-catalog-journal-s3-faults.md).
+It still needs a sustained offered-load run with drained-work accounting,
+deletion/GC with retained tokens, and a fair on-demand SlateDB writer arm.
 
 ## Writer lifecycle comparison
 

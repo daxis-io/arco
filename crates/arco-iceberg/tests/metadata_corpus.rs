@@ -124,12 +124,19 @@ const fn expect(name: &'static str) -> Expectation {
     }
 }
 
-/// Empty logs and snapshots are omitted by iceberg-rust and required by Arco.
-const EMPTY_TABLE_OMITS: &[&str] = &["metadata-log", "snapshot-log", "snapshots"];
-/// As [`EMPTY_TABLE_OMITS`], plus v1's omitted `last-sequence-number`.
+/// iceberg-rust leaves out an empty `snapshots`, `properties`, `snapshot-log`
+/// and `metadata-log`. Arco's model requires all four.
+const EMPTY_TABLE_OMITS: &[&str] = &["metadata-log", "properties", "snapshot-log", "snapshots"];
+/// As [`EMPTY_TABLE_OMITS`], for a table with properties.
+const EMPTY_LOGS_OMITS: &[&str] = &["metadata-log", "snapshot-log", "snapshots"];
+/// A table with snapshots and a metadata log, but no properties.
+const EMPTY_PROPERTIES_OMITS: &[&str] = &["properties"];
+/// As [`EMPTY_TABLE_OMITS`], plus v1's `last-sequence-number`, which v1 does
+/// not have.
 const V1_EMPTY_TABLE_OMITS: &[&str] = &[
     "last-sequence-number",
     "metadata-log",
+    "properties",
     "snapshot-log",
     "snapshots",
 ];
@@ -201,7 +208,7 @@ const EXPECTATIONS: &[Expectation] = &[
         ..expect("create-unpartitioned")
     },
     Expectation {
-        iceberg_output_omits: EMPTY_TABLE_OMITS,
+        iceberg_output_omits: EMPTY_LOGS_OMITS,
         ..expect("create-partitioned-sorted")
     },
     Expectation {
@@ -265,20 +272,23 @@ const EXPECTATIONS: &[Expectation] = &[
             "refs/audit/snapshot-id",
             "refs/audit/type",
         ],
-        iceberg_output_omits: &["last-sequence-number"],
+        iceberg_output_omits: &["last-sequence-number", "properties"],
         ..expect("commit-v1-append-and-branch")
     },
-    expect("commit-v1-upgrade-to-v2"),
+    Expectation {
+        iceberg_output_omits: EMPTY_PROPERTIES_OMITS,
+        ..expect("commit-v1-upgrade-to-v2")
+    },
     // Register v3. Since the stopgap, Arco's rewrite keeps `next-row-id`,
     // row lineage and field defaults, so iceberg-rust reads it like the engine
     // file. The frozen copy, which lacks them, is in
     // `PRE_STOPGAP_EXPECTATIONS`.
     Expectation {
-        iceberg_output_omits: &["metadata-log"],
+        iceberg_output_omits: &["metadata-log", "properties"],
         ..expect("engine-v3-input")
     },
     Expectation {
-        iceberg_output_omits: &["metadata-log"],
+        iceberg_output_omits: &["metadata-log", "properties"],
         ..expect("register-v3")
     },
     // Register does not check that the current schema exists, so it persists
@@ -292,9 +302,18 @@ const EXPECTATIONS: &[Expectation] = &[
     },
     // The multi-table coordinator and the one-table transaction route, on
     // tables created without a spec or order.
-    expect("transaction-two-tables-a"),
-    expect("transaction-two-tables-b"),
-    expect("transaction-one-table"),
+    Expectation {
+        iceberg_output_omits: EMPTY_PROPERTIES_OMITS,
+        ..expect("transaction-two-tables-a")
+    },
+    Expectation {
+        iceberg_output_omits: EMPTY_PROPERTIES_OMITS,
+        ..expect("transaction-two-tables-b")
+    },
+    Expectation {
+        iceberg_output_omits: EMPTY_PROPERTIES_OMITS,
+        ..expect("transaction-one-table")
+    },
 ];
 
 /// Frozen files whose findings differ from what Arco writes now. Before the
@@ -304,9 +323,9 @@ const PRE_STOPGAP_EXPECTATIONS: &[Expectation] = &[
     // These tables predate explicit unpartitioned and unsorted defaults on create.
     empty_spec_and_order("create-unpartitioned", EMPTY_TABLE_OMITS),
     empty_spec_and_order("create-for-upgrade", EMPTY_TABLE_OMITS),
-    empty_spec_and_order("transaction-two-tables-a", &[]),
-    empty_spec_and_order("transaction-two-tables-b", &[]),
-    empty_spec_and_order("transaction-one-table", &[]),
+    empty_spec_and_order("transaction-two-tables-a", EMPTY_PROPERTIES_OMITS),
+    empty_spec_and_order("transaction-two-tables-b", EMPTY_PROPERTIES_OMITS),
+    empty_spec_and_order("transaction-one-table", EMPTY_PROPERTIES_OMITS),
     // Arco accepted `upgrade-format-version` to 3 and kept only its modeled
     // fields, so it wrote v3 without the required `next-row-id`.
     Expectation {
@@ -478,38 +497,6 @@ fn diff_views(before: &View, after: &View) -> ViewDiff {
         }
     }
     diff
-}
-
-#[test]
-fn strict_metadata_properties_default_only_for_omission() {
-    let mut metadata = commit_flow_base();
-    for invalid in [
-        Value::Null,
-        json!("owner"),
-        json!([]),
-        json!(true),
-        json!({"owner": 42}),
-        json!({"owner": null}),
-        json!({"owner": {}}),
-        json!({"owner": []}),
-    ] {
-        metadata["properties"] = invalid.clone();
-        let bytes = serde_json::to_vec(&metadata).expect("metadata JSON");
-        assert!(
-            serde_json::from_slice::<ArcoMetadata>(&bytes).is_err(),
-            "accepted properties {invalid}"
-        );
-    }
-
-    metadata
-        .as_object_mut()
-        .expect("metadata object")
-        .remove("properties");
-    let bytes = serde_json::to_vec(&metadata).expect("metadata JSON");
-    let decoded: ArcoMetadata = serde_json::from_slice(&bytes).expect("omitted properties");
-    assert!(decoded.properties.is_empty());
-    let encoded = serde_json::to_value(decoded).expect("Arco metadata");
-    assert_eq!(encoded["properties"], json!({}));
 }
 
 /// The top-level keys Arco's `TableMetadata` cannot be read without, found by

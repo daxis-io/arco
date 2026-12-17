@@ -37,6 +37,20 @@ use crate::types::{
     TableMetadata, TableUuid,
 };
 
+pub(crate) fn decode_commit_metadata(bytes: &[u8]) -> serde_json::Result<TableMetadata> {
+    serde_json::from_slice(bytes).or_else(|strict_error| {
+        let (object, trailing) = bytes.split_at(bytes.trim_ascii_end().len());
+        let Some(prefix) = object.strip_suffix(b"}") else {
+            return Err(strict_error);
+        };
+        // Keep the original fields so Serde still detects duplicate keys on retry.
+        let mut normalized = prefix.to_vec();
+        normalized.extend_from_slice(br#","properties":{}}"#);
+        normalized.extend_from_slice(trailing);
+        serde_json::from_slice(&normalized).or(Err(strict_error))
+    })
+}
+
 /// Validates update requirements against current table metadata.
 ///
 /// # Errors
@@ -802,7 +816,7 @@ impl<S: StorageBackend> CommitService<S> {
             .map_err(|err| IcebergError::Internal {
                 message: err.to_string(),
             })?;
-        serde_json::from_slice(&bytes).map_err(|err| IcebergError::Internal {
+        decode_commit_metadata(&bytes).map_err(|err| IcebergError::Internal {
             message: format!("Failed to parse table metadata: {err}"),
         })
     }
@@ -1992,6 +2006,50 @@ mod tests {
     use crate::types::{SnapshotRefMetadata, TableUuid};
     use std::collections::HashMap;
     use uuid::Uuid;
+
+    #[test]
+    fn commit_metadata_defaults_only_omitted_properties() {
+        use serde_json::{Value, json};
+
+        let mut metadata = serde_json::to_value(test_metadata()).unwrap();
+        for invalid in [
+            Value::Null,
+            json!("owner"),
+            json!([]),
+            json!(true),
+            json!({"owner": 42}),
+            json!({"owner": null}),
+            json!({"owner": {}}),
+            json!({"owner": []}),
+        ] {
+            metadata["properties"] = invalid.clone();
+            let bytes = serde_json::to_vec(&metadata).unwrap();
+            assert!(decode_commit_metadata(&bytes).is_err(), "{invalid}");
+        }
+
+        metadata.as_object_mut().unwrap().remove("properties");
+        let omitted = metadata.to_string();
+        assert!(serde_json::from_str::<TableMetadata>(&omitted).is_err());
+        let decoded = decode_commit_metadata(omitted.as_bytes()).unwrap();
+        assert!(decoded.properties.is_empty());
+        assert_eq!(
+            serde_json::to_value(decoded).unwrap()["properties"],
+            json!({})
+        );
+
+        let prefix = omitted.strip_suffix('}').unwrap();
+        for invalid in [
+            format!("{prefix},\"location\":\"warehouse/table\"}}"),
+            format!("{omitted}\x0c"),
+        ] {
+            assert!(
+                decode_commit_metadata(invalid.as_bytes()).is_err(),
+                "{invalid:?}"
+            );
+        }
+        metadata.as_object_mut().unwrap().remove("metadata-log");
+        assert!(decode_commit_metadata(metadata.to_string().as_bytes()).is_err());
+    }
 
     fn test_metadata() -> TableMetadata {
         TableMetadata {

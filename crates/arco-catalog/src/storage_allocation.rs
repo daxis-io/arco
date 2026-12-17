@@ -355,7 +355,15 @@ impl CheckedCatalogBackend {
         if current != self.expected {
             return Err(refusal());
         }
-        let (claim, _) = read(&self.owner.catalog, IDENTITY_CLAIM).await?;
+        // Keep registry validation first, then overlap independent local reads.
+        // Joining (rather than spawning or short-circuiting) keeps cancellation
+        // scoped to this operation and preserves error precedence below.
+        let (claim, bootstrap, root) = tokio::join!(
+            read(&self.owner.catalog, IDENTITY_CLAIM),
+            self.owner.catalog.get_range(CatalogPaths::BOOTSTRAP, 0..32),
+            self.owner.catalog.head_raw(CatalogPaths::ROOT_MANIFEST),
+        );
+        let (claim, _) = claim?;
         if claim
             != (Record {
                 ready: false,
@@ -364,20 +372,7 @@ impl CheckedCatalogBackend {
         {
             return Err(refusal());
         }
-        if self
-            .owner
-            .catalog
-            .get_range(CatalogPaths::BOOTSTRAP, 0..32)
-            .await?
-            .as_ref()
-            != b"\"initialized\""
-            || self
-                .owner
-                .catalog
-                .head_raw(CatalogPaths::ROOT_MANIFEST)
-                .await?
-                .is_none()
-        {
+        if bootstrap?.as_ref() != b"\"initialized\"" || root?.is_none() {
             return Err(refusal());
         }
         Ok(())

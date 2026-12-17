@@ -121,7 +121,7 @@ def exercise_pair(run, index, consolidate_every):
         tag="journal-read-before-pack",
     )
     require(before["status"] == "read", "journal pre-pack read failed")
-    if consolidate_every and (index - 1) % consolidate_every == 0:
+    if consolidate_every and index % consolidate_every == 0:
         require(
             call(
                 run,

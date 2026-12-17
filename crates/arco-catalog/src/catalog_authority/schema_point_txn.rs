@@ -9,11 +9,14 @@ use crate::state_store::{ArcoStateTxn, ControlMvpTxn, VersionedValue};
 // No publication or policy owner moves into this seam: the caller supplies one
 // pinned transaction and commits its receipt/outbox through the existing path.
 pub(super) trait SchemaPointTxn: Send {
+    // Reads use one pinned revision and include this transaction's staged writes.
     fn point_get(
         &mut self,
         key: &[u8],
     ) -> impl Future<Output = Result<Option<VersionedValue>>> + Send;
+    // Stage only; the caller must discard all staged changes on interpreter error.
     fn point_put(&mut self, key: &[u8], value: Bytes) -> impl Future<Output = Result<()>> + Send;
+    // Record a commit-time precondition against that same pinned revision.
     fn point_assert_absent(&mut self, key: &[u8]) -> impl Future<Output = Result<()>> + Send;
 }
 

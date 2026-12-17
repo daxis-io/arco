@@ -16,10 +16,12 @@ use crate::error::CatalogError;
 #[derive(Default)]
 struct Points {
     rows: BTreeMap<Vec<u8>, Bytes>,
+    staged: BTreeMap<Vec<u8>, Bytes>,
     reads: Vec<Vec<u8>>,
     writes: Vec<Vec<u8>>,
     absent: Vec<Vec<u8>>,
     fail_assert: bool,
+    fail_absent_io: bool,
     fail_read: Option<usize>,
     fail_write: Option<usize>,
 }
@@ -33,8 +35,9 @@ impl SchemaPointTxn for Points {
             });
         }
         Ok(self
-            .rows
+            .staged
             .get(key)
+            .or_else(|| self.rows.get(key))
             .cloned()
             .map(|bytes| VersionedValue::new(bytes, Some(7))))
     }
@@ -45,11 +48,16 @@ impl SchemaPointTxn for Points {
                 message: "fixture stage failure".into(),
             });
         }
-        self.rows.insert(key.to_vec(), value);
+        self.staged.insert(key.to_vec(), value);
         Ok(())
     }
     async fn point_assert_absent(&mut self, key: &[u8]) -> Result<()> {
         self.absent.push(key.to_vec());
+        if self.fail_absent_io {
+            return Err(CatalogError::Storage {
+                message: "fixture assertion I/O failure".into(),
+            });
+        }
         if self.fail_assert || self.rows.contains_key(key) {
             return Err(CatalogError::PreconditionFailed {
                 message: "fixture absence conflict".into(),
@@ -124,9 +132,10 @@ async fn production_schema_interpreter_selects_three_keys_independent_of_catalog
                 txn.writes,
                 vec![object_key(SCHEMA_KIND, "schema-id"), name_key.clone()]
             );
-            assert_eq!(txn.rows[&name_key], Bytes::from_static(b"schema-id"));
+            assert_eq!(txn.staged[&name_key], Bytes::from_static(b"schema-id"));
             let record: SchemaRecordV1 =
-                decode_authority_record(&txn.rows[&object_key(SCHEMA_KIND, "schema-id")]).unwrap();
+                decode_authority_record(&txn.staged[&object_key(SCHEMA_KIND, "schema-id")])
+                    .unwrap();
             assert_eq!(record.version, if owner.is_some() { 2 } else { 1 });
             assert_eq!(record.owner_principal_id.as_deref(), owner);
             assert_eq!(record.catalog_id, "parent-id");
@@ -198,6 +207,13 @@ async fn production_schema_interpreter_preserves_failure_boundaries() {
 
 #[tokio::test]
 async fn production_schema_interpreter_propagates_every_point_io_failure() {
+    let mut txn = fixture(0);
+    txn.fail_absent_io = true;
+    assert!(matches!(
+        apply(&mut txn, "new", None).await,
+        Err(CatalogError::Storage { .. })
+    ));
+    assert!(txn.writes.is_empty() && txn.staged.is_empty());
     for read in 1..=3 {
         let mut txn = fixture(0);
         txn.fail_read = Some(read);
@@ -216,6 +232,7 @@ async fn production_schema_interpreter_propagates_every_point_io_failure() {
             Err(CatalogError::Storage { .. })
         ));
         assert_eq!(txn.writes.len(), write);
+        assert!(!txn.rows.contains_key(&object_key(SCHEMA_KIND, "schema-id")));
         assert!(
             !txn.rows
                 .contains_key(&name_index_key(SCHEMA_KIND, Some("parent-id"), "new"))

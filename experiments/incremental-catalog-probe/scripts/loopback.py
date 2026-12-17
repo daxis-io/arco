@@ -16,7 +16,8 @@ def exercise(executable):
     results = {}
 
     def phase(command, *args):
-        with Actor(fixture, executable, command, "indexed", command, args) as actor:
+        workspace = "production" if command.startswith("production-") else "indexed"
+        with Actor(fixture, executable, command, workspace, command, args) as actor:
             result, rows = actor.collect()
         assert result["status"] == "passed", result
         results[command] = {"result": result["value"], "requests": rows}
@@ -40,6 +41,19 @@ def exercise(executable):
     assert verified["duplicate"]["schema"] == pair["cold"]["schema"]
     assert verified["successor"]["token"]["revision"] == 3
     assert sum(row["method"] == "PUT" for row in rows) == 1
+    phase("production-initialize")
+    actual, rows = phase("production-pair")
+    cold, warm = actual["cold"], actual["warm"]
+    assert cold["head_reads"] == warm["head_reads"] == 1
+    assert cold["put_attempts"] == warm["put_attempts"] == 1
+    assert warm["range_reads"] == 0, warm
+    assert [row["method"] for row in rows] == ["GET"] * (1 + cold["range_reads"]) + ["PUT", "GET", "PUT"], rows
+    assert sum(row["response_bytes"] for row in rows) == cold["bytes_read"] + warm["bytes_read"]
+    assert all(row["if_match"] for row in rows if row["method"] == "PUT")
+    assert actual["response"]["value"]["ownerPrincipalId"] == "principal-id"
+    phase("production-pack")
+    _, rows = phase("production-verify", json.dumps(actual["token"]), json.dumps(actual["writes"]))
+    assert not any(row["method"] == "PUT" for row in rows)
     assert all(row["response"] in (200, 206) for row in fixture.trace)
     return {"adapter": "arco-storage-s3", "backend": "localhost fixture", "provider_qualified": False,
             "executable_sha256": hashlib.sha256(executable.read_bytes()).hexdigest(), "phases": results}

@@ -58,7 +58,7 @@ policy are not implemented by this schema-only API.
 | --- | --- |
 | Page fanout / depth | 16 / 8 |
 | Encoded page | 64 KiB |
-| Key / value | 256 bytes / 2 KiB |
+| Key / value | 1,024 bytes / 2 KiB |
 | HEAD bytes / recent roots | 256 KiB / 8 |
 | Selected packs | 4 |
 | Pack bytes / index bytes | 4 MiB / 128 KiB |
@@ -159,3 +159,37 @@ full performance vision. In particular:
 5. Add optional coordinated writers and group commit only after the direct path
    is qualified. No resident writer, persistent read projection or group commit
    is implemented here.
+
+## Production interpreter conformance bridge
+
+With the dependent schema-point interpreter change (#656), this workspace now
+runs the actual production interpreter through `PointTxn`. The bridge is exposed
+only by `arco-catalog/test-utils`; normal builds keep it private. Binary production
+keys are reversibly hex-encoded under `kv/` in the ordered index. This preserves
+byte ordering; a 1,024-byte index key limit admits the production 255-byte name
+boundary. Older experiment binaries with a 256-byte key limit cannot read those
+larger keys; no production format admission or compatibility is implied.
+
+A point transaction pins once, overlays staged writes, retains cell generations,
+and checks absence against that base. Publication fences the base with the exact
+HEAD version. Any point-operation failure poisons the transaction. An interpreter
+error requires the caller to discard it. No change is externally visible before
+publication. Transactions admit at most 32 point operations, in addition to the
+existing byte/range/page/HEAD bounds.
+
+The qualification tests compare response bytes and both staged records to the
+same interpreter running over a real `ControlMvpTxn`. They exercise ownerless
+and owned records, the 255-byte Unicode name bound, metadata, error parity,
+100/1,000/100,000 complete production-schema fixture entries, conflicting writers,
+poisoned staging, exact reads after packing and lost publication acknowledgment.
+The localhost actor uses the same adapter and verifies real HTTP work and fresh
+exact production record reads after packing. Set `ARCO_PRODUCTION_SCHEMA_REPORT`
+to retain the production-codec scaling samples.
+
+This bridge deliberately has **no authorization, durable command receipt or
+projection-outbox integration**. A point publication token proves indexed bytes
+were selected, not that a production command can be acknowledged. A lost response
+returns `Ambiguous`; it does not synthesize an original-result ACK. The earlier
+schema-shaped receipt path remains separately tested. Production command retry,
+policy freshness, audit/outbox atomicity and format migration must be integrated
+before this can become a live catalog endpoint.

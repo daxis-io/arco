@@ -60,7 +60,11 @@ tokio::task_local! {
     )>>;
 }
 
+#[cfg(not(feature = "test-utils"))]
 mod schema_point_txn;
+#[cfg(feature = "test-utils")]
+#[doc(hidden)]
+pub mod schema_point_txn;
 use schema_point_txn::SchemaPointTxn;
 
 const OBJECT_KEY_TAG: u8 = 1;

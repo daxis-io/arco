@@ -1,6 +1,11 @@
 //! Real S3-adapter actor restricted to the repository's localhost fixture.
 
 use std::sync::Arc;
+#[path = "support/production.rs"]
+mod production;
+use arco_catalog::catalog_authority::schema_point_txn::{
+    interpret_schema_fixture, schema_fixture_rows,
+};
 
 use arco_core::ScopedStorage;
 use arco_incremental_catalog_probe::{Authority, Outcome, Token};
@@ -51,6 +56,41 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     )?;
     let authority = Authority::new(storage);
     let value = match command.as_str() {
+        "production-initialize" => {
+            json!({"token": authority.initialize_rows_fixture(production::rows(&schema_fixture_rows(100)?)).await?})
+        }
+        "production-pair" => {
+            let mut cold = production::Indexed::open(&authority).await?;
+            let response = interpret_schema_fixture(
+                &mut cold,
+                production::command("first", Some("principal-id")),
+            )
+            .await?;
+            let writes = cold.writes.clone();
+            let (token, work) = cold.txn.publish().await?;
+            let mut warm = production::Indexed::open(&authority).await?;
+            let mut command = production::command("second", None);
+            command.id = "schema-next-id";
+            interpret_schema_fixture(&mut warm, command).await?;
+            let (_, warm_work) = warm.txn.publish().await?;
+            json!({"token":token,"response":serde_json::from_slice::<Value>(&response)?,"writes":writes,"cold":work,"warm":warm_work})
+        }
+        "production-pack" => json!({"work": authority.pack().await?}),
+        "production-verify" => {
+            let token: Token = serde_json::from_str(&args.next().ok_or("token required")?)?;
+            let writes: Vec<(Vec<u8>, Vec<u8>)> =
+                serde_json::from_str(&args.next().ok_or("writes required")?)?;
+            if writes.len() != 2 {
+                return Err("two production writes required".into());
+            }
+            for (key, expected) in writes {
+                let (value, _) = authority.get_at(&token, &production::key(&key)).await?;
+                if value.as_deref() != Some(expected.as_slice()) {
+                    return Err("production exact read differs".into());
+                }
+            }
+            json!({"exact_production_records":true})
+        }
         "initialize" => json!({"token": authority.initialize_fixture("catalog", 100).await?}),
         "pair" => {
             let cold = authority

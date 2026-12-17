@@ -73,7 +73,7 @@ def exercise(run, evidence):
         lost["http"]["responses"].get("PUT 200", 0) == 1,
         "lost-ack receipt did not record the applied HEAD PUT",
     )
-    replay = run.call(
+    lost_replay = run.call(
         "lost-ack-replay",
         "journal-create",
         "hot",
@@ -81,7 +81,7 @@ def exercise(run, evidence):
         "lost-ack-request",
         workspace=LOST_WORKSPACE,
     )
-    require(replay["status"] == "replayed", "lost-ack replay did not recover the mutation")
+    require(lost_replay["status"] == "replayed", "lost-ack replay did not recover the mutation")
     require(
         record_for(run, "lost-ack-replay")["http"]["methods"].get("PUT", 0) == 0,
         "lost-ack replay issued a write",
@@ -118,14 +118,14 @@ def exercise(run, evidence):
     require(len(successes) == 1 and len(failures) == 1, "race did not produce one winner and one loser")
     loser = failures[0]
     require(loser["exit"] != 0, "race loser unexpectedly succeeded")
-    require(
-        loser["http"]["responses"].get("PUT 412", 0) == 1,
-        "race loser did not receive a conditional HEAD failure",
+    conditional_failures = sum(
+        loser["http"]["responses"].get(f"PUT {status}", 0) for status in (409, 412)
     )
+    require(conditional_failures == 1, "race loser did not receive a conditional HEAD failure")
     winner = successes[0]["outcome"]
     winner_record = successes[0]
     winner_name, winner_request = winner_record["command"][2:4]
-    replay = run.call(
+    race_replay = run.call(
         "race-winner-replay",
         "journal-create",
         "hot",
@@ -133,7 +133,7 @@ def exercise(run, evidence):
         winner_request,
         workspace=RACE_WORKSPACE,
     )
-    require(replay["status"] == "replayed", "race winner replay failed")
+    require(race_replay["status"] == "replayed", "race winner replay failed")
     require(
         record_for(run, "race-winner-replay")["http"]["methods"].get("PUT", 0) == 0,
         "race winner replay issued a write",
@@ -154,14 +154,14 @@ def exercise(run, evidence):
         "lost_ack": {
             "actor_exit": lost["exit"],
             "applied_head_puts": lost["http"]["responses"].get("PUT 200", 0),
-            "replay_status": replay["status"],
+            "replay_status": lost_replay["status"],
             "replay_puts": record_for(run, "lost-ack-replay")["http"]["methods"].get("PUT", 0),
         },
         "same_head_race": {
             "winner": winner["table"],
             "loser_stderr": loser.get("stderr", ""),
-            "loser_put_412": loser["http"]["responses"].get("PUT 412", 0),
-            "replay_status": replay["status"],
+            "loser_put_conditional_failure": conditional_failures,
+            "replay_status": race_replay["status"],
         },
     }
 

@@ -5100,6 +5100,7 @@ async fn single_table_routes_retry_ambiguous_claims_and_replay_proven_success() 
 
 struct MultiTableHttpFixture {
     app: Router,
+    backend: Arc<TracingMemoryBackend>,
     tenant: String,
     workspace: String,
     table_names: Vec<String>,
@@ -5190,6 +5191,7 @@ impl MultiTableHttpFixture {
 
         Self {
             app,
+            backend,
             tenant,
             workspace,
             table_names,
@@ -5689,6 +5691,99 @@ async fn commit_on_upstream_v2_heads(multi_table: bool) {
             );
             assert_eq!(response.metadata, written);
         }
+    }
+}
+
+#[tokio::test]
+async fn commit_routes_reject_omitted_properties_with_invalid_current_schema() {
+    use arco_iceberg::transactions::{TransactionRecord, TransactionStatus};
+    use serde_json::{Value, json};
+
+    let fixture = MultiTableHttpFixture::new(IcebergConfig {
+        allow_write: true,
+        allow_multi_table_transactions: true,
+        ..IcebergConfig::default()
+    })
+    .await;
+    let pointers = PointerStoreImpl::new(Arc::clone(&fixture.storage));
+    let mut heads = Vec::new();
+    for uuid in &fixture.table_ids {
+        heads.push(pointers.load(uuid).await.unwrap().unwrap());
+    }
+    // The coordinator prepares in UUID order, so fail before any table is prepared.
+    let (index, (head, _)) = heads
+        .iter()
+        .enumerate()
+        .min_by_key(|(_, (pointer, _))| pointer.table_uuid)
+        .unwrap();
+    let scope = format!("tenant={}/workspace={}/", fixture.tenant, fixture.workspace);
+    let path = head.current_metadata_location.strip_prefix(&scope).unwrap();
+    let mut metadata: Value =
+        serde_json::from_slice(&fixture.storage.get(path).await.unwrap()).unwrap();
+    assert_eq!(
+        metadata.as_object_mut().unwrap().remove("properties"),
+        Some(json!({}))
+    );
+    assert!(serde_json::from_value::<iceberg::spec::TableMetadata>(metadata.clone()).is_ok());
+    metadata["current-schema-id"] = json!(999);
+    let bytes = Bytes::from(metadata.to_string());
+    fixture
+        .storage
+        .put(path, bytes.clone(), WritePrecondition::None)
+        .await
+        .unwrap();
+
+    let mut request = fixture.multi_table_request_body();
+    for change in request["table-changes"].as_array_mut().unwrap() {
+        change["updates"] = json!([{"action": "set-properties", "updates": {"owner": "probe"}}]);
+    }
+    let table_uri = format!(
+        "/v1/arco/namespaces/sales/tables/{}",
+        fixture.table_names[index]
+    );
+    for (uri, payload, multi_table) in [
+        (table_uri.as_str(), &request["table-changes"][index], false),
+        ("/v1/arco/transactions/commit", &request, true),
+    ] {
+        let key = Uuid::now_v7().to_string();
+        let tx_path = TransactionRecord::storage_path(&key);
+        let scoped_tx_path = format!("{scope}{tx_path}");
+        fixture.backend.clear_operations();
+        let response = fixture.send_transaction(uri, Some(key), payload).await;
+        let status = response.status();
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let message = String::from_utf8_lossy(&body);
+        assert_eq!(
+            status,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "{uri}: {message}"
+        );
+        assert!(
+            message.contains("current schema id 999"),
+            "{uri}: {message}"
+        );
+
+        let operations = fixture.backend.operations();
+        assert!(
+            operations.iter().all(|op| match op {
+                StorageOp::Put { path, .. } => multi_table && path == &scoped_tx_path,
+                StorageOp::Delete { .. } => false,
+                _ => true,
+            }),
+            "{uri}: unexpected writes in {operations:?}"
+        );
+        if multi_table {
+            let record: TransactionRecord =
+                serde_json::from_slice(&fixture.storage.get(&tx_path).await.unwrap()).unwrap();
+            assert_eq!(record.status, TransactionStatus::Aborted);
+            assert!(record.tables.is_empty());
+        }
+        for (uuid, original) in fixture.table_ids.iter().zip(&heads) {
+            assert_eq!(&pointers.load(uuid).await.unwrap().unwrap(), original);
+        }
+        assert_eq!(fixture.storage.get(path).await.unwrap(), bytes);
     }
 }
 

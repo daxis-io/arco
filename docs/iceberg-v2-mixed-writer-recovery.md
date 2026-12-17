@@ -77,8 +77,7 @@ publication from the successor's metadata log. Those steps are synthetic
 fixture writes, not a production path, and the fresh claim is backdated so
 the retry reaches the stale-claim check. During fixture preparation, changing
 only the sequence comparison from `>=` to `>` made the pruned-history and both
-equal-sequence tests fail with HTTP 200. Preparation commit
-`a7f84fd30c9088a73586548c89e47bf2c2c786db` records that temporary mutation.
+equal-sequence tests fail with HTTP 200.
 
 The fixture covers one retained-history schedule per outcome on synthetic
 memory storage. The omitted-properties row covers only removal of the sole

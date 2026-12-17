@@ -582,8 +582,8 @@ async fn mixed_writer_omitted_empty_properties_blocks_equal_sequence_takeover() 
     let head = run.pointer().await;
     let (original, marker_version) = run.marker().await;
 
-    run.fixture.backend.clear_operations();
     for _ in 0..2 {
+        run.fixture.backend.clear_operations();
         let (status, retry, body) = post(run.restart(), KEY, change_owner("original")).await;
         assert_eq!(
             (status, retry.as_deref()),
@@ -591,6 +591,13 @@ async fn mixed_writer_omitted_empty_properties_blocks_equal_sequence_takeover() 
             "{body}"
         );
         assert!(!body.to_string().contains("missing field"), "{body}");
+        assert!(
+            run.fixture.backend.operations().iter().any(|op| {
+                matches!(op, StorageOp::Get { path } if path == &run.base.metadata_location)
+            }),
+            "retry reads the pointer-anchored predecessor"
+        );
+        run.assert_no_mutations();
         assert_eq!(run.pointer().await, head);
         let (retained, version) = run.marker().await;
         assert_eq!(version, marker_version);
@@ -600,13 +607,6 @@ async fn mixed_writer_omitted_empty_properties_blocks_equal_sequence_takeover() 
         assert_eq!(run.fixture.backend.get(&location).await.unwrap(), bytes);
         run.assert_snapshot_state(&run.metadata(&location).await);
     }
-    assert!(
-        run.fixture.backend.operations().iter().any(|op| {
-            matches!(op, StorageOp::Get { path } if path == &run.base.metadata_location)
-        }),
-        "retry reads the pointer-anchored predecessor"
-    );
-    run.assert_no_mutations();
 
     // A distinct, unrelated operation shows the omitted-properties head is readable.
     let probe = commit(run.restart(), OTHER_KEY, change_owner("probe")).await;

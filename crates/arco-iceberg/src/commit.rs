@@ -47,7 +47,10 @@ pub(crate) fn decode_commit_metadata(bytes: &[u8]) -> serde_json::Result<TableMe
         let mut normalized = prefix.to_vec();
         normalized.extend_from_slice(br#","properties":{}}"#);
         normalized.extend_from_slice(trailing);
-        serde_json::from_slice(&normalized).or(Err(strict_error))
+        let metadata = serde_json::from_slice(&normalized).map_err(|_| strict_error)?;
+        // Only the new compatibility path requires upstream semantic validation.
+        serde_json::from_slice::<iceberg::spec::TableMetadata>(&normalized)?;
+        Ok(metadata)
     })
 }
 
@@ -2011,7 +2014,10 @@ mod tests {
     fn commit_metadata_defaults_only_omitted_properties() {
         use serde_json::{Value, json};
 
-        let mut metadata = serde_json::to_value(test_metadata()).unwrap();
+        let mut metadata: Value = serde_json::from_slice(include_bytes!(
+            "../tests/fixtures/metadata-corpus/create-unpartitioned.metadata.json"
+        ))
+        .unwrap();
         for invalid in [
             Value::Null,
             json!("owner"),

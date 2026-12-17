@@ -1295,13 +1295,16 @@ impl Authority {
 }
 
 #[cfg(test)]
+#[path = "../tests/support/mod.rs"]
+mod cache_test_support;
+
+#[cfg(test)]
 mod cache_tests {
     use super::*;
 
     #[tokio::test]
     async fn shared_budget_evicts_pages_and_directories_and_cold_reads_recover() -> Result<()> {
-        let storage =
-            ScopedStorage::new(Arc::new(arco_core::MemoryBackend::new()), "test", "cache")?;
+        let storage = Arc::new(cache_test_support::Backend::default()).storage("cache");
         let authority = Authority::new(storage);
         authority.initialize_fixture("catalog", 100).await?;
         let created = authority.create_schema("catalog", "new", "request").await?;

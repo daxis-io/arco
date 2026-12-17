@@ -3077,14 +3077,22 @@ impl CatalogAuthority {
         }
     }
 
-    /// Constructs and initializes the legacy catalog authority.
+    /// Constructs the legacy authority, validating completed initialization with fresh reads.
+    ///
+    /// Missing or incomplete bootstrap state uses the locked initialization path.
     ///
     /// # Errors
     ///
     /// Returns an error when legacy authority initialization fails.
     pub async fn legacy(storage: ScopedStorage, compactor: Arc<dyn SyncCompactor>) -> Result<Self> {
         let writer = Arc::new(CatalogWriter::new(storage.clone()).with_sync_compactor(compactor));
-        writer.initialize().await?;
+        // Completed opens validate fresh state; only provisioning needs the initialization lock.
+        if !crate::Tier1Writer::new(storage.clone())
+            .validate_initialized()
+            .await?
+        {
+            writer.initialize().await?;
+        }
         Ok(Self::Legacy {
             writer,
             reader: Arc::new(CatalogReader::new(storage)),

@@ -159,13 +159,24 @@ method/path counts to match the unguarded arm on every measured request:
 cargo shared test --locked -p arco-api --all-features --test storage_allocation_http_io -- --nocapture
 ```
 
-The merged-overlap baseline produces the same counts for both measured creates
+The completed-authority fast path produces the same counts for both measured creates
 and both listings:
 
 | API operation | Unguarded calls | Enrolled calls | Fresh guards | Added validation reads |
 | --- | ---: | ---: | ---: | ---: |
-| Create namespace, including asynchronous audit | 72 | 360 | 72 | 288 |
+| Create namespace, including asynchronous audit | 65 | 325 | 65 | 260 |
 | List namespaces | 7 | 35 | 7 | 28 |
+
+Before the completed-authority fast path, the same trace reported 72 unguarded
+and 360 enrolled calls per create. The reduction removes three initialization-lock
+PUTs, three lock reads, and one bootstrap HEAD. The native, Unity Catalog, and
+Iceberg legacy authority constructor now reads the completion marker and validates
+all required manifests without taking the initialization lock when the marker is
+initialized. It caches no evidence. Missing or incomplete markers still enter the
+locked initialization path; malformed markers and unavailable or missing required
+state refuse. Cold or incomplete authority opens add one bootstrap read before
+the locked fallback. Explicit provisioning retains its existing lock behavior. Mutation
+locks, publication checks, and the deployment fence are still required.
 
 The create trace includes five reads of the selected catalog manifest, three each
 of the root, execution, lineage and search manifests, fourteen snapshot reads,

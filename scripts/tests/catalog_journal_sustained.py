@@ -122,7 +122,7 @@ def invoke(run, arm, index, command, args, workspace, retries):
                 "outcome": record["outcome"],
             }
         stderr = record.get("stderr", "")
-        if "CasConflict" in stderr:
+        if "CasConflict" in stderr or "CasFailed" in stderr:
             conflicts += 1
             time.sleep(0.03)
             continue

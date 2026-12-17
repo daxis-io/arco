@@ -246,3 +246,38 @@ A live catalog endpoint, actual policy/revocation decision evidence, class-B aud
 consumer delivery/ack/trim wiring, StateToken admission/migration, checkpoints,
 retention/GC and sustained matched provider performance remain qualification gates.
 The test owner does not activate the new layout or notify a production queue.
+
+
+## Active-marker reuse and bounded regional diagnostic
+
+`SchemaCommitContext` owns the exact backend/root binding and the same active
+format-marker cache used by `ControlCatalogAuthority`. Both call one shared
+loader. Only a successfully admitted active marker is retained; pre-marker roots
+reload until activation. The cache concerns immutable format capability metadata,
+not ACL or revocation decisions. A fresh context still rejects invalid markers.
+An already-admitted marker follows the production writer's cache contract.
+
+The complete-record fixture retains its uncached path as an A/B control. After
+one seed admits the marker, cached warm writes make authority GET + conditional
+PUT, with no marker HEAD/GET. Receipt caller binding and scope checks still run.
+The localhost rehearsal verifies both paths, exact four-record reads, and bound
+replay from a fresh process, which must admit the marker independently.
+
+The `s3_diagnostic` example is opt-in qualification code: it requires temporary
+credentials, the exact regional AWS endpoint, a reserved dated qualification prefix
+and an embedded source SHA. The existing object-store HTTP observer rejects
+requests outside that bucket/prefix or methods beyond GET/HEAD/PUT. It records
+attempts, retries, statuses and response-header times without credentials,
+headers, query strings or bodies. Operation timers include complete responses.
+
+Each run bulk-loads 100 production-codec schemas, performs one untimed seed,
+then six serial complete-record commits, packing after every two. Three packs
+fit within the existing limit. A separate fresh process verifies all four
+records at each exact revision. A floor mode measures 4-KiB and 64-KiB conditional
+replacements using versions returned by PUT, without inserting a GET. This is a
+bounded packing diagnostic, not sustained maintenance, concurrent throughput,
+provider failure recovery or production activation qualification.
+
+Diagnostic `Work.put_bytes` counts bodies submitted by logical PUT attempts.
+Actual retry attempts remain in the HTTP trace; those bytes are not silently
+counted as one transport upload if retries occur.

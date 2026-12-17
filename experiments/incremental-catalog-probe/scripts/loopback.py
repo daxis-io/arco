@@ -16,12 +16,12 @@ def exercise(executable):
     results = {}
 
     def phase(command, *args):
-        workspace = "records" if command.startswith("commit-") else ("production" if command.startswith("production-") else "indexed")
+        workspace = "cached" if command.startswith("cached-") else "records" if command.startswith("commit-") else ("production" if command.startswith("production-") else "indexed")
         with Actor(fixture, executable, command, workspace, command, args) as actor:
             result, rows = actor.collect()
         assert result["status"] == "passed", result
         results[command] = {"result": result["value"], "requests": rows}
-        if not command.startswith("commit-"):
+        if not command.startswith(("commit-", "cached-")):
             assert not any(row["method"] == "HEAD" for row in rows), rows
         return result["value"], rows
 
@@ -65,6 +65,15 @@ def exercise(executable):
     assert complete["response"]["value"]["ownerPrincipalId"] == "alice"
     phase("commit-pack")
     verified, rows = phase("commit-verify",json.dumps(complete["token"]),json.dumps(complete["records"]))
+    assert verified["replayed"] and verified["exact_four_records"]
+    assert not any(row["method"] == "PUT" for row in rows)
+    phase("cached-initialize")
+    cached, rows = phase("cached-pair")
+    cold, warm = cached["cold"], cached["warm"]
+    assert warm["range_reads"] == 0
+    assert [row["method"] for row in rows] == ["GET", "HEAD", "GET"] + ["GET"] * cold["range_reads"] + ["PUT", "GET", "PUT"], rows
+    phase("cached-pack")
+    verified, rows = phase("cached-verify", json.dumps(cached["token"]), json.dumps(cached["records"]))
     assert verified["replayed"] and verified["exact_four_records"]
     assert not any(row["method"] == "PUT" for row in rows)
     assert all(row["response"] in (200, 206) for row in fixture.trace)

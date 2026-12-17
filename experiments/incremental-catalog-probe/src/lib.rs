@@ -93,6 +93,8 @@ pub struct Work {
     pub bytes_read: u64,
     /// Attempted PUTs, including failed preconditions.
     pub put_attempts: u64,
+    /// Body bytes submitted by logical PUT attempts; transport retries are traced separately.
+    pub put_bytes: u64,
     /// Pages decoded and authenticated after a cache miss.
     pub nodes_authenticated: u64,
     /// Candidate pages hashed; includes superseded intermediate paths.
@@ -112,6 +114,7 @@ impl Work {
         self.range_reads += other.range_reads;
         self.bytes_read += other.bytes_read;
         self.put_attempts += other.put_attempts;
+        self.put_bytes += other.put_bytes;
         self.nodes_authenticated += other.nodes_authenticated;
         self.nodes_hashed += other.nodes_hashed;
         self.bytes_hashed += other.bytes_hashed;
@@ -418,6 +421,7 @@ impl Authority {
         }
         let mut work = Work {
             put_attempts: 1,
+            put_bytes: bytes.len() as u64,
             ..Work::default()
         };
         match self
@@ -1006,6 +1010,7 @@ impl Authority {
             return Ok(prepared.outcome);
         };
         prepared.outcome.work.put_attempts += 1;
+        prepared.outcome.work.put_bytes += bytes.len() as u64;
         match self
             .context
             .store
@@ -1201,6 +1206,7 @@ impl Authority {
         session.head.inline.clear();
         let bytes = self.head_bytes(&session.head)?;
         session.work.put_attempts += 1;
+        session.work.put_bytes += bytes.len() as u64;
         match self
             .context
             .store

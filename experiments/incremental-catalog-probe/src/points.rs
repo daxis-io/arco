@@ -242,6 +242,7 @@ impl PointTxn {
         self.session.head.recent.push(token.clone());
         let bytes = self.authority.head_bytes(&self.session.head)?;
         self.session.work.put_attempts += 1;
+        self.session.work.put_bytes += bytes.len() as u64;
         match self
             .authority
             .context

@@ -326,3 +326,140 @@ async fn unselected_receipt_source_and_retained_intent_conflicts_fail_closed() {
     ));
     assert_eq!(backend.counts.snapshot()[4], 0);
 }
+
+#[tokio::test]
+async fn active_marker_reuse_removes_only_marker_reads_and_keeps_binding_checks() {
+    use arco_catalog::catalog_authority::commit_records::SchemaCommitContext;
+    let (backend, storage, authority) = fixture(true, 100).await;
+    let context = SchemaCommitContext::new(storage.clone());
+    let request = frozen("first", "cached-first", Some("alice"));
+    commit::execute_cached(&authority, &context, &request)
+        .await
+        .unwrap();
+    backend.counts.reset();
+    let mut command = production::command("second", None);
+    command.id = "cached-second-id";
+    let options = WriteOptions::default()
+        .with_idempotency_key("cached-second")
+        .with_caller(CatalogCaller::new(
+            "alice",
+            ControlPlaneScope::workspace_alias("tenant", "workspace").unwrap(),
+            None,
+        ));
+    let warm = commit::prepare_cached(
+        &authority,
+        &context,
+        &freeze_schema_commit(command, options).unwrap(),
+    )
+    .await
+    .unwrap();
+    let warm = warm.publish().await.unwrap();
+    let calls = backend.counts.snapshot();
+    assert_eq!(&calls[..5], &[1, 0, 0, 0, 1]);
+    assert_eq!(warm.work.head_reads, 1);
+    assert_eq!(warm.work.put_bytes, calls[6]);
+    backend.counts.reset();
+    assert!(
+        commit::execute_cached(
+            &authority,
+            &context,
+            &frozen("first", "cached-first", Some("bob"))
+        )
+        .await
+        .is_err()
+    );
+    assert_eq!(backend.counts.snapshot()[4], 0);
+    let foreign = SchemaCommitContext::new(Arc::new(Backend::default()).storage("workspace"));
+    assert!(
+        commit::execute_cached(&authority, &foreign, &request)
+            .await
+            .is_err()
+    );
+    assert_eq!(backend.counts.snapshot()[4], 0);
+}
+
+#[tokio::test]
+async fn pre_marker_context_reloads_until_activation_and_new_context_rejects_corruption() {
+    use arco_catalog::catalog_authority::commit_records::SchemaCommitContext;
+    let (backend, storage, authority) = fixture(false, 100).await;
+    let context = SchemaCommitContext::new(storage.clone());
+    let before = commit::execute_cached(
+        &authority,
+        &context,
+        &frozen("first", "pre-marker", Some("alice")),
+    )
+    .await
+    .unwrap();
+    assert!(
+        serde_json::from_slice::<serde_json::Value>(&before.response).unwrap()["value"]
+            .get("ownerPrincipalId")
+            .is_none()
+    );
+    let marker = FormatCapabilityMarkerV1::new(
+        storage.scope(),
+        MarkerAttestation {
+            attested_by: "fixture".into(),
+            drain_attestation: "fixture-only".into(),
+            attested_at_ms: 1,
+        },
+    )
+    .unwrap();
+    storage
+        .put_raw(
+            FORMAT_MARKER_PATH,
+            serde_json::to_vec(&marker).unwrap().into(),
+            WritePrecondition::DoesNotExist,
+        )
+        .await
+        .unwrap();
+    let mut command = production::command("activated", None);
+    command.id = "activated-id";
+    let options = WriteOptions::default()
+        .with_idempotency_key("activated")
+        .with_caller(CatalogCaller::new(
+            "alice",
+            ControlPlaneScope::workspace_alias("tenant", "workspace").unwrap(),
+            None,
+        ));
+    let after = commit::execute_cached(
+        &authority,
+        &context,
+        &freeze_schema_commit(command, options).unwrap(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&after.response).unwrap()["value"]["ownerPrincipalId"],
+        "alice"
+    );
+    storage
+        .put_raw(
+            FORMAT_MARKER_PATH,
+            bytes::Bytes::from_static(b"{}"),
+            WritePrecondition::None,
+        )
+        .await
+        .unwrap();
+    backend.counts.reset();
+    assert!(
+        commit::execute_cached(
+            &authority,
+            &SchemaCommitContext::new(storage.clone()),
+            &frozen("bad", "bad", Some("alice"))
+        )
+        .await
+        .is_err()
+    );
+    assert_eq!(backend.counts.snapshot()[4], 0);
+    // An already admitted immutable active marker follows the production writer cache contract.
+    assert!(
+        commit::execute_cached(
+            &authority,
+            &context,
+            &frozen("first", "pre-marker", Some("alice"))
+        )
+        .await
+        .unwrap()
+        .duplicate
+    );
+}

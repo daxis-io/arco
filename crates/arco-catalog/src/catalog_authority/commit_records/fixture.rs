@@ -13,6 +13,43 @@ use crate::{ProjectionIntentV1, StateScope, WriteOptions};
 use arco_core::ScopedStorage;
 use bytes::Bytes;
 
+/// Scope-owned qualification context using the real production active-marker cache.
+///
+/// Only an admitted active marker is cached; pre-marker attempts reload. This is
+/// format capability evidence, not an authorization or revocation decision cache.
+pub struct SchemaCommitContext {
+    storage: ScopedStorage,
+    active: std::sync::OnceLock<Box<crate::authz::formats::FormatCapabilityMarkerV1>>,
+}
+impl SchemaCommitContext {
+    /// Binds cache ownership to this exact backend, scope and physical prefix.
+    #[must_use]
+    pub fn new(storage: ScopedStorage) -> Self {
+        Self {
+            storage,
+            active: std::sync::OnceLock::new(),
+        }
+    }
+    /// Returns the cache's immutable storage binding.
+    #[must_use]
+    pub const fn storage(&self) -> &ScopedStorage {
+        &self.storage
+    }
+    /// Prepares with the same active-marker reuse as the production writer.
+    /// # Errors
+    /// Propagates admission, scope, interpreter and record errors.
+    pub async fn prepare(
+        &self,
+        txn: &mut impl SchemaPointTxn,
+        frozen: &FrozenSchemaCommit,
+        source: CommitSource,
+    ) -> Result<SchemaCommitPreparation> {
+        let gate =
+            crate::authz::formats::cached_write_format_gate(&self.storage, &self.active).await?;
+        prepare_with_gate(txn, &self.storage, frozen, source, gate).await
+    }
+}
+
 /// Opaque frozen production request reused across CAS attempts.
 pub struct FrozenSchemaCommit(FrozenMutation);
 
@@ -74,6 +111,17 @@ pub async fn prepare_schema_commit(
     frozen: &FrozenSchemaCommit,
     source: CommitSource,
 ) -> Result<SchemaCommitPreparation> {
+    let gate = load_format_gate(storage, FormatAccess::Write).await?;
+    prepare_with_gate(txn, storage, frozen, source, gate).await
+}
+
+async fn prepare_with_gate(
+    txn: &mut impl SchemaPointTxn,
+    storage: &ScopedStorage,
+    frozen: &FrozenSchemaCommit,
+    source: CommitSource,
+    gate: crate::authz::formats::FormatGate,
+) -> Result<SchemaCommitPreparation> {
     let frozen = &frozen.0;
     let expected_scope = StateScope::from_authority_scope(storage.scope(), "catalog")?;
     if source.scope != expected_scope
@@ -84,7 +132,6 @@ pub async fn prepare_schema_commit(
             message: "indexed commit source differs from authority scope".into(),
         });
     }
-    let gate = load_format_gate(storage, FormatAccess::Write).await?;
     let owners_allowed = crate::authz::formats::new_format_permit(&gate, storage.scope()).is_some();
     let identity = WriteIdentity::resolve_with(storage.scope(), frozen.caller.as_ref(), || {
         std::future::ready(Ok(gate))

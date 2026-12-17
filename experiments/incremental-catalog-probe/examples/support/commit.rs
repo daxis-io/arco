@@ -2,7 +2,7 @@
 
 use super::production::{Indexed, key};
 use arco_catalog::catalog_authority::commit_records::{
-    CommitSource, FrozenSchemaCommit, prepare_schema_commit,
+    CommitSource, FrozenSchemaCommit, SchemaCommitContext, prepare_schema_commit,
 };
 use arco_catalog::{CatalogError, StateScope};
 use arco_core::ScopedStorage;
@@ -32,6 +32,23 @@ pub(crate) async fn prepare(
     storage: &ScopedStorage,
     frozen: &FrozenSchemaCommit,
 ) -> arco_catalog::Result<Pending> {
+    prepare_inner(authority, storage, None, frozen).await
+}
+
+pub(crate) async fn prepare_cached(
+    authority: &Authority,
+    context: &SchemaCommitContext,
+    frozen: &FrozenSchemaCommit,
+) -> arco_catalog::Result<Pending> {
+    prepare_inner(authority, context.storage(), Some(context), frozen).await
+}
+
+async fn prepare_inner(
+    authority: &Authority,
+    storage: &ScopedStorage,
+    context: Option<&SchemaCommitContext>,
+    frozen: &FrozenSchemaCommit,
+) -> arco_catalog::Result<Pending> {
     if !authority.matches_storage(storage) {
         return Err(CatalogError::InvariantViolation {
             message: "format evidence belongs to another backend/root".into(),
@@ -43,7 +60,10 @@ pub(crate) async fn prepare(
         sequence: indexed.txn.revision(),
         manifest_id: indexed.txn.logical_id().into(),
     };
-    let records = prepare_schema_commit(&mut indexed, storage, frozen, source).await?;
+    let records = match context {
+        Some(context) => context.prepare(&mut indexed, frozen, source).await?,
+        None => prepare_schema_commit(&mut indexed, storage, frozen, source).await?,
+    };
     if records.duplicate {
         let selected = indexed
             .txn
@@ -157,7 +177,24 @@ pub(crate) async fn execute(
     storage: &ScopedStorage,
     frozen: &FrozenSchemaCommit,
 ) -> arco_catalog::Result<Outcome> {
-    let pending = prepare(authority, storage, frozen).await?;
+    execute_inner(authority, storage, None, frozen).await
+}
+
+pub(crate) async fn execute_cached(
+    authority: &Authority,
+    context: &SchemaCommitContext,
+    frozen: &FrozenSchemaCommit,
+) -> arco_catalog::Result<Outcome> {
+    execute_inner(authority, context.storage(), Some(context), frozen).await
+}
+
+async fn execute_inner(
+    authority: &Authority,
+    storage: &ScopedStorage,
+    context: Option<&SchemaCommitContext>,
+    frozen: &FrozenSchemaCommit,
+) -> arco_catalog::Result<Outcome> {
+    let pending = prepare_inner(authority, storage, context, frozen).await?;
     let source = pending.source.clone();
     let response = pending.response.clone();
     let (result, attempted) = pending.publish_tracked().await;
@@ -165,7 +202,7 @@ pub(crate) async fn execute(
         Ok(outcome) => Ok(outcome),
         Err(Error::Ambiguous) => {
             // Recovery is read-only: an absent receipt must never submit a new candidate.
-            if let Ok(recovered) = prepare(authority, storage, frozen).await
+            if let Ok(recovered) = prepare_inner(authority, storage, context, frozen).await
                 && recovered.selected.as_ref().is_some_and(|t| {
                     t.logical_id() == source.manifest_id && t.revision() == source.sequence
                 })

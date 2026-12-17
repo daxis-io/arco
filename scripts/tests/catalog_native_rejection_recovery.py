@@ -1084,6 +1084,51 @@ def forged_lineage(t):
         assert "lineage" in result["reason"], result
 
 
+# Wrong-generation tuples that the one-reopen protocol never produces. Each is otherwise valid: the
+# pinned pointer and create binding are correct, and the approval is signed for the same state.
+WRONG_LINEAGE = (
+    ("ready-2-undecided", "ready", 2, None, "http"),
+    ("spent-1-undecided", "spent", 1, None, "operator"),
+    ("ready-5-decided", "ready", 5, D1, "http"),
+    ("spent-4-decided", "spent", 4, D1, "operator"),
+)
+
+
+def wrong_lineage_case(t, label, state, generation, decision, route):
+    # Each tuple gets its own witness, workspace, and fresh replica, so no case inherits another's
+    # HEAD, parked create, or PUT trace.
+    case = Trial(t.wire, t.binaries["stock"], t.native, "lineage-" + label, t.phases)
+    with case.server("initial") as initial:
+        case.rejected(initial)
+    with case.server("fresh") as fresh:
+        before = forge(case, state, generation, decision)
+        if route == "http":
+            # Native HTTP permit acquisition must refuse the wrong generation: 503, zero PUTs.
+            case.unresolved(fresh, "wrong-generation", put_count=0)
+        else:
+            result, writes = operator(
+                case,
+                "operator-wrong-generation",
+                "fence",
+                state=state,
+                generation=generation,
+            )
+            assert result["status"] == "refused" and not writes, (label, result)
+            assert "lineage" in result["reason"], (label, result)
+        assert case.wire.objects[case.head][1] == before, label
+
+
+def wrong_generation_lineage(t):
+    # Every tuple runs to completion before the scenario fails, so one hosted run reports all of them.
+    failures = []
+    for label, state, generation, decision, route in WRONG_LINEAGE:
+        try:
+            wrong_lineage_case(t, label, state, generation, decision, route)
+        except AssertionError as error:
+            failures.append(f"{label}: {str(error)[:300]}")
+    assert not failures, failures
+
+
 def reopened_spend_lost_unapplied(t):
     witness, spend, create, current = parked_then_reopened(t)
     with t.server("uncertain") as uncertain:
@@ -1174,6 +1219,7 @@ def main():
         "operator-refusals": operator_refusals,
         "reopened-spend-lost-ack": reopened_spend_lost_ack,
         "forged-lineage": forged_lineage,
+        "wrong-generation-lineage": wrong_generation_lineage,
         "reopened-spend-lost-unapplied": reopened_spend_lost_unapplied,
         "receipt-controls": receipt_controls,
         "legacy-bare-spent": legacy_bare_spent,

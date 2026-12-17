@@ -169,7 +169,8 @@ pub struct TableMetadata {
     #[serde(rename = "metadata-log")]
     pub metadata_log: Vec<MetadataLogEntry>,
 
-    /// Table properties.
+    /// Table properties. An omitted map is empty.
+    #[serde(default)]
     pub properties: HashMap<String, String>,
 
     /// Default partition spec ID.

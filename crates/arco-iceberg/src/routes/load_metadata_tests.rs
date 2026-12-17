@@ -282,7 +282,7 @@ async fn f7_projection_preserves_duplicate_key_rejection() {
     let (ctx, storage) = context_and_storage();
     let location = "warehouse/duplicate/metadata/00001.metadata.json";
     let mut v1 = frozen("register-v1");
-    v1.as_object_mut().unwrap().remove("properties");
+    v1.as_object_mut().unwrap().remove("metadata-log");
     let uuid = serde_json::from_value(v1["table-uuid"].clone()).unwrap();
     let pointer = IcebergTablePointer::new(uuid, location.to_string());
     let valid = v1.to_string();

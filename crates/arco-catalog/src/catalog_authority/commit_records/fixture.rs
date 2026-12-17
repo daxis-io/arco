@@ -167,3 +167,100 @@ pub async fn prepare_schema_commit(
         intent: Some(intent),
     })
 }
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, reason = "synthetic unsupported-input fixtures")]
+    use super::*;
+    use crate::write_options::{CatalogTransactionIdentity, DecisionSink, SnapshotVersion};
+    use crate::writer::CatalogTransactionRequest;
+    use arco_core::audit::{
+        DecisionAuditFields, DecisionAuditKind, DecisionAuditRecord, DecisionAuditScope,
+        DurableAuditSink,
+    };
+    use arco_core::storage::StorageBackend;
+    use std::sync::Arc;
+
+    #[tokio::test]
+    async fn every_unsupported_option_is_rejected_before_freezing_or_side_effects() {
+        let backend = Arc::new(arco_core::MemoryBackend::new());
+        let scope = arco_core::AuthorityScope::workspace("tenant", "workspace").unwrap();
+        let decision = DecisionAuditRecord::new(
+            DecisionAuditKind::Allow,
+            DecisionAuditFields {
+                scope: DecisionAuditScope::new(&scope),
+                request_id: "fixture".into(),
+                principal: "alice".into(),
+                securable: "fixture".into(),
+                privilege: "CREATE_SCHEMA".into(),
+                reason: "fixture-only".into(),
+                allow_via: None,
+                watermark: "1".into(),
+                identity_cut: None,
+                operation: "create_schema".into(),
+            },
+        );
+        let sink = WriteOptions {
+            decision_sink: Some(DecisionSink::new(Arc::new(DurableAuditSink::new(
+                backend.clone(),
+            )))),
+            ..WriteOptions::default()
+        };
+        let snapshot = WriteOptions {
+            if_match: Some(SnapshotVersion::new(1)),
+            ..WriteOptions::default()
+        };
+        // Deliberately non-authorizing fixture: presence must be refused, never interpreted.
+        let participant = WriteOptions {
+            transaction_identity: Some(CatalogTransactionIdentity {
+                tx_id: "fixture".into(),
+                request_hash: "fixture".into(),
+                tenant_id: "tenant".into(),
+                workspace_id: "workspace".into(),
+                request_id: "fixture".into(),
+                idempotency_key: "fixture".into(),
+                handle_id: "fixture".into(),
+                ordinal: 1,
+                staged_sha256: "fixture".into(),
+                reviewed_request: CatalogTransactionRequest::CreateSchema {
+                    catalog: "parent".into(),
+                    schema: "new".into(),
+                    description: None,
+                },
+                mutation_authorized: false,
+            }),
+            ..WriteOptions::default()
+        };
+        for (label, options) in [
+            (
+                "policy audit",
+                WriteOptions::default().with_decision_audit(decision),
+            ),
+            ("decision sink", sink),
+            ("snapshot", snapshot),
+            ("participant", participant),
+        ] {
+            let command = SchemaCreateFixture {
+                id: "id",
+                catalog: "parent",
+                name: "new",
+                description: None,
+                properties: None,
+                storage_root: None,
+                occurred_at_ms: 1,
+                owner: None,
+            };
+            assert!(
+                matches!(
+                    freeze_schema_commit(command, options),
+                    Err(CatalogError::UnsupportedAuthorityFormat { .. })
+                ),
+                "{label}"
+            );
+            assert!(
+                backend.list("").await.unwrap().is_empty(),
+                "{label} wrote an object"
+            );
+        }
+    }
+}

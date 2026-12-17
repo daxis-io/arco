@@ -1129,6 +1129,33 @@ def wrong_generation_lineage(t):
     assert not failures, failures
 
 
+def empty_decision_fence(t):
+    # A correctly signed fence with an empty decision ID from a valid Spent(2, undecided) must be
+    # refused before any PUT. The same valid Spent then accepts the nonempty fence.
+    _, spend, create = spent_then_parked(t)
+    before = t.wire.objects[t.head][1]
+    result, writes = operator(
+        t,
+        "operator-fence-empty-decision",
+        "fence",
+        state="spent",
+        generation=2,
+        decision="",
+    )
+    assert result["status"] == "refused" and not writes, result
+    assert "lineage" in result["reason"], result
+    assert t.wire.objects[t.head][1] == before
+    fence_result, fence_writes = operator(
+        t, "operator-fence-nonempty-decision", "fence", state="spent", generation=2
+    )
+    assert fence_result["status"] == "applied", fence_result
+    (fence,) = fence_writes
+    assert fence["applied"] and fence["response"] == 200, fence
+    assert fence["head"]["native_create_retry"]["decision"] == D1
+    assert t.wire.release_parked_create() == 412
+    assert create["completion"] == 412 and not create["applied"]
+
+
 def reopened_spend_lost_unapplied(t):
     witness, spend, create, current = parked_then_reopened(t)
     with t.server("uncertain") as uncertain:
@@ -1220,6 +1247,7 @@ def main():
         "reopened-spend-lost-ack": reopened_spend_lost_ack,
         "forged-lineage": forged_lineage,
         "wrong-generation-lineage": wrong_generation_lineage,
+        "empty-decision-fence": empty_decision_fence,
         "reopened-spend-lost-unapplied": reopened_spend_lost_unapplied,
         "receipt-controls": receipt_controls,
         "legacy-bare-spent": legacy_bare_spent,

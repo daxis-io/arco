@@ -129,7 +129,15 @@ class Run:
         except Exception as exc:
             return {"status": "error", "error": str(exc)}
 
-    def call(self, label, command, *args, workspace=WORKSPACE):
+    def call(
+        self,
+        label,
+        command,
+        *args,
+        workspace=WORKSPACE,
+        extra_env=None,
+        require_success=True,
+    ):
         started = datetime.now(UTC).isoformat()
         started_clock = time.monotonic()
         env = {
@@ -138,6 +146,8 @@ class Run:
             "MORAINE_PREFIX": self.target.prefix,
             "MORAINE_TRACE": "1",
         }
+        if extra_env:
+            env.update(extra_env)
         if self.endpoint:
             env["AWS_ENDPOINT"] = self.endpoint
         actor_command = [self.actor, "staging", workspace, command, *args]
@@ -197,8 +207,9 @@ class Run:
             record["outcome"] = rows[-1]
         save(self.evidence / f"{label}.json", record)
         self.trials.append(record)
-        require(proc.returncode == 0, f"{label}: actor failed ({proc.returncode})")
-        return record["outcome"]
+        if require_success:
+            require(proc.returncode == 0, f"{label}: actor failed ({proc.returncode})")
+        return record.get("outcome", record)
 
 
 def exercise(run):

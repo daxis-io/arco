@@ -2,8 +2,15 @@
 
 use std::{
     collections::BTreeSet,
+    fs::{self, OpenOptions},
     io::{self, Write},
-    sync::{Arc, OnceLock},
+    path::PathBuf,
+    sync::{
+        Arc, OnceLock,
+        atomic::{AtomicBool, Ordering},
+    },
+    thread,
+    time::{Duration, Instant},
 };
 
 use arco_catalog::{
@@ -21,6 +28,7 @@ const TENANT: &str = "moraine";
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 static TRACE_SCOPE: OnceLock<(String, String)> = OnceLock::new();
+static DROP_HEAD_ACK: AtomicBool = AtomicBool::new(false);
 
 fn emit(value: &Value) -> io::Result<()> {
     let mut stdout = io::stdout().lock();
@@ -29,7 +37,61 @@ fn emit(value: &Value) -> io::Result<()> {
     stdout.flush()
 }
 
-fn check_trace_scope(method: &str, host: &str, path: &str, _prefix: Option<&str>, _if_match: bool) {
+fn race_barrier(if_match: bool) {
+    if !if_match {
+        return;
+    }
+    let Ok(directory) = std::env::var("MORAINE_RACE_DIR") else {
+        return;
+    };
+    let participant = std::env::var("MORAINE_RACE_PARTICIPANT").unwrap_or_default();
+    let expected: usize = std::env::var("MORAINE_RACE_PARTICIPANTS")
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(2);
+    if expected < 2
+        || participant.is_empty()
+        || !participant
+            .bytes()
+            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
+    {
+        let _ = emit(&json!({"error":"invalid race barrier configuration"}));
+        std::process::exit(1);
+    }
+    let directory = PathBuf::from(directory);
+    if fs::create_dir_all(&directory).is_err()
+        || OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(directory.join(format!("{participant}.ready")))
+            .is_err()
+    {
+        let _ = emit(&json!({"error":"race barrier setup failed"}));
+        std::process::exit(1);
+    }
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let ready = fs::read_dir(&directory)
+            .ok()
+            .map(|entries| {
+                entries
+                    .filter_map(|entry| entry.ok())
+                    .filter(|entry| entry.file_name().to_string_lossy().ends_with(".ready"))
+                    .count()
+            })
+            .unwrap_or(0);
+        if ready >= expected {
+            return;
+        }
+        if Instant::now() >= deadline {
+            let _ = emit(&json!({"error":"race barrier timed out"}));
+            std::process::exit(1);
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn check_trace_scope(method: &str, host: &str, path: &str, _prefix: Option<&str>, if_match: bool) {
     let in_scope = TRACE_SCOPE
         .get()
         .is_some_and(|(expected_host, root)| host == expected_host && path.starts_with(root));
@@ -37,9 +99,17 @@ fn check_trace_scope(method: &str, host: &str, path: &str, _prefix: Option<&str>
         let _ = emit(&json!({"error":"request outside admitted scope"}));
         std::process::exit(1);
     }
+    let head_put = method == "PUT" && if_match && path.ends_with("/journal/head.json");
+    if head_put && std::env::var("MORAINE_DROP_HEAD_ACK").as_deref() == Ok("1") {
+        DROP_HEAD_ACK.store(true, Ordering::Release);
+    }
+    if head_put {
+        race_barrier(true);
+    }
 }
 
 fn observe_http(method: &str, retry: usize, status: Option<u16>, _delete_marker: bool) {
+    let drop_ack = status == Some(200) && DROP_HEAD_ACK.swap(false, Ordering::AcqRel);
     if emit(&json!({
         "method": method,
         "retry": retry,
@@ -48,6 +118,9 @@ fn observe_http(method: &str, retry: usize, status: Option<u16>, _delete_marker:
     .is_err()
     {
         std::process::exit(1);
+    }
+    if drop_ack {
+        std::process::exit(97);
     }
 }
 

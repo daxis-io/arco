@@ -24,6 +24,9 @@ static PHASE: Mutex<String> = Mutex::new(String::new());
 static ACTIVE: Mutex<Option<(String, String, String, Instant)>> = Mutex::new(None);
 static TRACE: Mutex<Vec<Value>> = Mutex::new(Vec::new());
 fn admitted(method: &str, host: &str, path: &str, listing: Option<&str>) -> bool {
+    // S3 percent-encodes the equals signs in ScopedStorage authority prefixes.
+    // Decode only that spelling; all other escapes remain rejected below.
+    let path = path.replace("%3D", "=").replace("%3d", "=");
     TARGET
         .get()
         .is_some_and(|(expected, root)| host == expected && path.starts_with(root))
@@ -32,7 +35,7 @@ fn admitted(method: &str, host: &str, path: &str, listing: Option<&str>) -> bool
                 && segment != ".."
                 && segment
                     .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b"_-.".contains(&b))
+                    .all(|b| b.is_ascii_alphanumeric() || b"_-.=".contains(&b))
         })
         && matches!(method, "GET" | "HEAD" | "PUT")
         && listing.is_none()
@@ -319,6 +322,12 @@ mod http_guard_tests {
             "/bucket/owned/key",
             None
         ));
+        assert!(super::admitted(
+            "PUT",
+            "s3.test.amazonaws.com",
+            "/bucket/owned/tenant%3Dbench/workspace%3Ddiagnostic/floor/4096.bin",
+            None
+        ));
         for (method, host, path, listing) in [
             ("DELETE", "s3.test.amazonaws.com", "/bucket/owned/key", None),
             (
@@ -346,6 +355,12 @@ mod http_guard_tests {
                 None,
             ),
             ("PUT", "s3.test.amazonaws.com", "/bucket/owned/a%2fb", None),
+            (
+                "PUT",
+                "s3.test.amazonaws.com",
+                "/bucket/owned/a%253Db",
+                None,
+            ),
             ("GET", "other.example", "/bucket/owned/key", None),
             ("PUT", "s3.test.amazonaws.com", "/bucket/foreign/key", None),
             (

@@ -300,5 +300,6 @@ probe_target="$(cargo metadata --locked --no-deps --format-version 1 \
 "$probe_target/release/examples/s3_diagnostic" --build-id
 ```
 
-The request guard rejects dot segments, percent encoding and unexpected path
-characters before dispatch; generated qualification keys require none of them.
+The request guard admits the SDK's percent-encoded equals signs in authority
+prefixes. It rejects dot segments, all other percent encoding and unexpected
+path characters before dispatch.

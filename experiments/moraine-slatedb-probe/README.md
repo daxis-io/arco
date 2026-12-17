@@ -187,8 +187,11 @@ three pairs; see
 [`runs/2026-12-17-catalog-journal-consolidation.md`](runs/2026-12-17-catalog-journal-consolidation.md).
 The real-S3 lost-acknowledgment and same-HEAD race gate also passed; see
 [`runs/2026-12-17-catalog-journal-s3-faults.md`](runs/2026-12-17-catalog-journal-s3-faults.md).
-It still needs a sustained offered-load run with drained-work accounting,
-deletion/GC with retained tokens, and a fair on-demand SlateDB writer arm.
+The completed two-worker hot-root pilot also passed its drain gate; see
+[`runs/2026-12-17-catalog-journal-sustained.md`](runs/2026-12-17-catalog-journal-sustained.md).
+It still needs deletion/GC with retained tokens and a fair on-demand SlateDB
+writer arm. The four-worker stress gate exceeded the 45-second stock actor
+bound and is recorded separately in that report.
 
 ## Writer lifecycle comparison
 

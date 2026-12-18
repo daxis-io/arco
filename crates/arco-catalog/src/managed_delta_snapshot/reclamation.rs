@@ -510,39 +510,62 @@ mod tests {
         complete_versions: Option<&'a [Option<&'a ExactPinVersion>]>,
     }
 
-    fn observed_versions<'a>(
-        intent: &ArmedReaderHoldDeletion,
-        authority: &str,
-        authenticated: &ScopedStorage,
-        reopened: &ScopedStorage,
-        histories: [FakeHistory<'a>; 3],
-    ) -> Result<[Option<&'a ExactPinVersion>; 3]> {
-        if authority != intent.authority || !authenticated.same_root(reopened) {
-            return Err(invalid());
-        }
-        let mut observations = [None; 3];
-        for ((path, history), observed) in
-            intent.paths()?.iter().zip(histories).zip(&mut observations)
-        {
-            if history.path != path.as_str() {
+    struct FakeVersionAuthority<'a> {
+        id: &'static str,
+        storage: &'a ScopedStorage,
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    enum InventoryProof {
+        ExactTargetsPresent,
+        SomeExactVersionsGone,
+        FullyReconciled,
+    }
+
+    impl FakeVersionAuthority<'_> {
+        fn verify(
+            &self,
+            intent: &ArmedReaderHoldDeletion,
+            reopened: &ScopedStorage,
+            histories: [FakeHistory<'_>; 3],
+        ) -> Result<InventoryProof> {
+            if self.id != intent.authority || !self.storage.same_root(reopened) {
                 return Err(invalid());
             }
-            *observed = match history.complete_versions.ok_or_else(invalid)? {
-                [] => None,
-                [Some(version)] => Some(*version),
-                _ => return Err(invalid()),
-            };
+            let mut missing = 0;
+            let mut present = 0;
+            for ((path, history), target) in
+                intent.paths()?.iter().zip(histories).zip(&intent.targets)
+            {
+                if history.path != path.as_str() {
+                    return Err(invalid());
+                }
+                match (history.complete_versions.ok_or_else(invalid)?, target) {
+                    ([], None) => {}
+                    ([], Some(_)) => missing += 1,
+                    ([Some(version)], Some(target)) if *version == target => present += 1,
+                    _ => return Err(invalid()),
+                }
+            }
+            Ok(if missing == 0 {
+                InventoryProof::ExactTargetsPresent
+            } else if present == 0 {
+                InventoryProof::FullyReconciled
+            } else {
+                InventoryProof::SomeExactVersionsGone
+            })
         }
-        Ok(observations)
     }
 
     async fn verified_deletion_intent(
+        authority: &FakeVersionAuthority<'_>,
         storage: &ScopedStorage,
         pin: &str,
         reference: &ManagedDeltaSnapshotRef,
         now: DateTime<Utc>,
         budget: &mut WorkspaceIoBudget,
     ) -> ArmedReaderHoldDeletion {
+        assert!(authority.storage.same_root(storage));
         let hold = HoldRecords::read(storage, PLAN, pin, reference, now, None, budget)
             .await
             .unwrap();
@@ -563,7 +586,7 @@ mod tests {
             });
         }
         ArmedReaderHoldDeletion {
-            authority: OFFLINE_AUTHORITY.into(),
+            authority: authority.id.into(),
             tenant: storage.tenant_id().into(),
             workspace: storage.workspace_id().into(),
             pin: pin.into(),
@@ -574,34 +597,39 @@ mod tests {
 
     fn assert_fake_version_evidence(
         intent: &ArmedReaderHoldDeletion,
-        authenticated: &ScopedStorage,
+        authority: &FakeVersionAuthority<'_>,
         reopened: &ScopedStorage,
     ) {
         let [selector, release, initial] = intent.paths().unwrap();
-        let expected = intent.targets.each_ref().map(Option::as_ref);
-        let [current, no_release, original] = expected;
+        let [current, no_release, original] = intent.targets.each_ref().map(Option::as_ref);
         assert_eq!(no_release, None);
         let old = ExactPinVersion {
             version: "earlier-selector-incarnation".into(),
             sha256: "00".repeat(32),
         };
-        let other = ScopedStorage::new(
+        let other_storage = ScopedStorage::new(
             Arc::new(arco_core::MemoryBackend::new()),
             reopened.tenant_id(),
             reopened.workspace_id(),
         )
         .unwrap();
+        let wrong_id = FakeVersionAuthority {
+            id: "other-authority",
+            storage: authority.storage,
+        };
+        let wrong_root = FakeVersionAuthority {
+            id: authority.id,
+            storage: &other_storage,
+        };
         let matching = [current];
         let previous = [Some(&old)];
         let multiple = [current, Some(&old)];
         let marker = [None];
         let initial_history = [original];
-        let evidence = |authority, storage, selector_versions, initial_versions| {
-            observed_versions(
+        let evidence = |source: &FakeVersionAuthority<'_>, selector_versions, initial_versions| {
+            source.verify(
                 intent,
-                authority,
-                authenticated,
-                storage,
+                reopened,
                 [
                     FakeHistory {
                         path: &selector,
@@ -618,34 +646,28 @@ mod tests {
                 ],
             )
         };
-        let inspect = |selector_versions| {
-            evidence(
-                OFFLINE_AUTHORITY,
-                reopened,
-                selector_versions,
-                &initial_history,
-            )
-        };
-        assert_eq!(inspect(Some(&matching)).unwrap(), expected);
-        assert_ne!(
-            inspect(Some(&previous)).unwrap(),
-            expected,
-            "selector version differs"
+        let inspect = |selector_versions| evidence(authority, selector_versions, &initial_history);
+        assert_eq!(
+            inspect(Some(&matching)).unwrap(),
+            InventoryProof::ExactTargetsPresent
         );
-        for unproven in [Some(multiple.as_slice()), Some(marker.as_slice()), None] {
+        for unproven in [
+            Some(previous.as_slice()),
+            Some(multiple.as_slice()),
+            Some(marker.as_slice()),
+            None,
+        ] {
             assert!(inspect(unproven).is_err());
         }
-        assert!(evidence("other-authority", reopened, Some(&[]), &initial_history).is_err());
-        assert!(evidence(OFFLINE_AUTHORITY, &other, Some(&[]), &initial_history).is_err());
+        assert!(evidence(&wrong_id, Some(&[]), &initial_history).is_err());
+        assert!(evidence(&wrong_root, Some(&[]), &initial_history).is_err());
         assert_eq!(
             inspect(Some(&[])).unwrap(),
-            [None, None, original],
-            "selector gone, original revision still present",
+            InventoryProof::SomeExactVersionsGone
         );
         assert_eq!(
-            evidence(OFFLINE_AUTHORITY, reopened, Some(&[]), &[]).unwrap(),
-            [None; 3],
-            "complete empty exact-key inventories would qualify for settlement",
+            evidence(authority, Some(&[]), &[]).unwrap(),
+            InventoryProof::FullyReconciled
         );
     }
 
@@ -726,7 +748,13 @@ mod tests {
         )
         .await
         .unwrap();
-        let intent = verified_deletion_intent(&storage, &pin, &s1, now, &mut budget).await;
+        let authority = FakeVersionAuthority {
+            id: OFFLINE_AUTHORITY,
+            storage: &storage,
+        };
+        let intent =
+            verified_deletion_intent(&authority, &storage, &pin, &s1, now, &mut budget).await;
+        assert_fake_version_evidence(&intent, &authority, &storage);
         let mut mutation = epoch.begin_bounded_mutation();
         mutation
             .arm_reader_hold_deletion(intent.clone(), &mut guard, &mut budget)
@@ -746,10 +774,10 @@ mod tests {
                 .unwrap()
                 .unwrap();
         assert_eq!(selected, intent);
-        assert_fake_version_evidence(&selected, &storage, &reopened);
+        assert_fake_version_evidence(&selected, &authority, &reopened);
         assert!(reclaim_at(&reopened, PLAN, &pin, &s1, now).await.is_err());
         assert_eq!(
-            verified_deletion_intent(&reopened, &pin, &s1, now, &mut budget).await,
+            verified_deletion_intent(&authority, &reopened, &pin, &s1, now, &mut budget).await,
             selected
         );
 

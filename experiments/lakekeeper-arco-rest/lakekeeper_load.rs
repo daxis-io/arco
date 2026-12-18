@@ -65,7 +65,7 @@ impl TablesService<Arco> for Adapter {
         _: RequestMetadata,
     ) -> Result<LoadTableResultOrNotModified> {
         if parameters.prefix.as_ref().map(|prefix| prefix.0.as_str()) != Some("arco")
-            || parameters.table.namespace.as_ref() != ["sales"]
+            || parameters.table.namespace.as_ref().as_slice() != ["sales"]
             || parameters.table.name != "orders"
             || request != LoadTableRequest::default()
         {

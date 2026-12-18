@@ -7,7 +7,9 @@
 mod byte_string;
 mod index;
 mod points;
+mod retention;
 pub use points::{PointTxn, Successor};
+pub use retention::{FoldIntent, Protection, Refusal, RetentionPlan};
 
 use std::collections::BTreeMap;
 use std::ops::Range;

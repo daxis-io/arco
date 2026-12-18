@@ -437,5 +437,28 @@ old roots would not satisfy that contract. The tests exercise twelve mutations
 and six pack publications with two consolidations, all historical tokens and
 complete production records/retries, conflicts, corruption and lost replies.
 
+## Advisory fold-retention reachability (simulated)
+
+`Authority::plan_fold_retention(pins, intents)` is a read-only dry-run: it never
+writes, deletes or grants reclamation authority. It pins HEAD, lists the
+`experiments/indexed-journal-v3` inventory, and walks every page reachable from
+recent roots, selected-pack roots and the supplied pins, protecting HEAD, selected
+packs and standalone pages. Each unselected pack is read and reported in
+`reclaimable` only if its name matches its digest and all of its roots and pages
+are already retained by the selection; anything else lands in `unverified`.
+The plan re-pins HEAD last. It returns no keys when HEAD is missing/unreadable,
+a pin is not retained, listing fails or omits a reachable object, HEAD moves during
+determination, or a `FoldIntent` is open.
+
+Limits: the experiment has no durable pin or publisher registry. Pins and
+`FoldIntent` are fixture-local; only fold intents are modelled, so `pack()` or
+fixture uploads in flight are not protected. `FoldIntent::release` accepts only
+success (including replay-acknowledged success) or a lost CAS (`Conflict`);
+`Ambiguous` stays protected until a fresh attempt resolves it. Output is advisory
+and makes no latency or provider claim. `tests/fold_retention.rs` covers pre-fold
+tokens resolving exact results/receipts from the folded pack without touching its
+inputs, held-CAS overlap, lost-ack/conflict/unresolved folds, every refusal with
+unchanged object listings, and zero deletes (counted at the backend).
+
 The [performance work inventory](../../docs/spec/catalog-performance-inventory.md)
 tracks known costs, completed experimental fixes and unmeasured qualification gaps.

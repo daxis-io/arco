@@ -1,0 +1,324 @@
+//! Advisory, read-only reachability proof for pack-consolidation inputs.
+//!
+//! Nothing here deletes, writes or grants authority to reclaim. A plan names the
+//! objects a future collector could examine only if every precondition held while
+//! the plan was determined. Durable publisher/pin registries do not exist in this
+//! experiment: pins and in-flight folds are explicit, caller-supplied fixture
+//! state (see [`FoldIntent`]) and no other in-flight publisher is modelled.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use super::*;
+
+const INVENTORY_PREFIX: &str = "experiments/indexed-journal-v3";
+const INVENTORY_PAGE: usize = 128;
+const MAX_INVENTORY: usize = 512;
+const MAX_WALK_PAGES: usize = 4096;
+const PACK_PREFIX: &str = "experiments/indexed-journal-v3/packs/";
+
+/// Why an object is protected from the advisory report.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Protection {
+    /// The authority HEAD object or a pack/page it selects.
+    SelectedHead,
+    /// Reachable from a recent root or a root of a selected pack.
+    DurableRoot,
+    /// Reachable from an explicitly supplied fixture pin.
+    FixturePin,
+}
+
+/// Why a plan produced no reclaimable keys.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Refusal {
+    /// The selected root is missing, unreadable or fails validation.
+    RootUnreadable,
+    /// Object inventory or reachable-page resolution was incomplete.
+    InventoryIncomplete,
+    /// HEAD changed between the first pin and the final confirmation.
+    AuthorityChanged,
+    /// A fixture fold intent is open (in flight or unresolved).
+    FoldInFlight,
+    /// A fixture pin is not retained by the selected root.
+    PinNotRetained,
+}
+
+/// Fixture-local record that a fold may be in flight or unresolved.
+///
+/// This is not a durable publisher registry. Open it before calling
+/// `consolidate` and keep it open until [`FoldIntent::release`] accepts a
+/// definite outcome: success (including replay-acknowledged success) or a lost
+/// CAS. Any other outcome, notably [`Error::Ambiguous`], stays protected.
+#[derive(Clone, Debug)]
+pub struct FoldIntent {
+    open: bool,
+}
+
+impl FoldIntent {
+    /// Opens a fold intent.
+    pub fn begin() -> Self {
+        Self { open: true }
+    }
+    /// Whether the fold remains in flight or unresolved.
+    pub fn is_open(&self) -> bool {
+        self.open
+    }
+    /// Explicitly releases the intent for a definite outcome; returns whether it did.
+    pub fn release(&mut self, outcome: &Result<Work>) -> bool {
+        if matches!(outcome, Ok(_) | Err(Error::Conflict)) {
+            self.open = false;
+        }
+        !self.open
+    }
+}
+
+/// Result of one advisory determination. Reporting a key is never deletion authority.
+#[derive(Clone, Debug, Default)]
+pub struct RetentionPlan {
+    /// Set when no key may be reclaimed; `reclaimable` is then empty.
+    pub refusal: Option<Refusal>,
+    /// Orphan packs fully covered by the selection, advisory only.
+    pub reclaimable: Vec<String>,
+    /// Unselected objects that could not be proven covered; always retained.
+    pub unverified: Vec<String>,
+    /// Physical objects protected, with every reason.
+    pub protected: BTreeMap<String, BTreeSet<Protection>>,
+    /// Reads performed; a plan never writes.
+    pub work: Work,
+}
+
+fn spend(plan: &mut RetentionPlan, session: &mut Session) {
+    plan.work.add(&session.work);
+    session.work = Work::default();
+}
+
+impl Authority {
+    /// Determines advisory reclaimability without writes or deletes.
+    ///
+    /// Candidates are unselected packs whose roots and pages are all retained by
+    /// the selection. Pins and open intents are fixture state. The plan is
+    /// invalidated if HEAD changes while it is determined.
+    pub async fn plan_fold_retention(
+        &self,
+        pins: &[Token],
+        intents: &[FoldIntent],
+    ) -> RetentionPlan {
+        let mut plan = RetentionPlan::default();
+        let outcome = self.determine(pins, intents, &mut plan).await;
+        if let Err(refusal) = outcome {
+            plan.refusal = Some(refusal);
+            plan.reclaimable.clear();
+        }
+        plan
+    }
+
+    async fn inventory(&self) -> std::result::Result<BTreeMap<String, u64>, Refusal> {
+        let mut found = BTreeMap::new();
+        let mut after: Option<String> = None;
+        loop {
+            let page = self
+                .context
+                .storage
+                .list_page_meta(INVENTORY_PREFIX, after.as_deref(), INVENTORY_PAGE)
+                .await
+                .map_err(|_| Refusal::InventoryIncomplete)?;
+            for object in page.objects {
+                found.insert(object.path.as_str().to_string(), object.size);
+            }
+            if found.len() > MAX_INVENTORY {
+                return Err(Refusal::InventoryIncomplete);
+            }
+            match page.next_start_after {
+                Some(cursor) => after = Some(cursor),
+                None => return Ok(found),
+            }
+        }
+    }
+
+    async fn determine(
+        &self,
+        pins: &[Token],
+        intents: &[FoldIntent],
+        plan: &mut RetentionPlan,
+    ) -> std::result::Result<(), Refusal> {
+        let mut session = self.pin().await.map_err(|_| Refusal::RootUnreadable)?;
+        let first_version = session.version.clone();
+        spend(plan, &mut session);
+        if intents.iter().any(FoldIntent::is_open) {
+            return Err(Refusal::FoldInFlight);
+        }
+        for pin in pins {
+            self.token(pin, &mut session)
+                .await
+                .map_err(|_| Refusal::PinNotRetained)?;
+            spend(plan, &mut session);
+        }
+        let inventory = self.inventory().await?;
+        mark(plan, HEAD, Protection::SelectedHead);
+        let mut roots: Vec<Token> = session.head.recent.clone();
+        for pack in session.head.packs.clone() {
+            mark(plan, &pack.path, Protection::SelectedHead);
+            let index = self
+                .pack_index(&pack, &mut session)
+                .await
+                .map_err(|_| Refusal::InventoryIncomplete)?;
+            spend(plan, &mut session);
+            roots.extend(index.roots.iter().cloned());
+        }
+        let mut reachable = BTreeSet::new();
+        for root in &roots {
+            self.walk(
+                &root.state,
+                Protection::DurableRoot,
+                &inventory,
+                &mut session,
+                plan,
+                &mut reachable,
+            )
+            .await?;
+        }
+        for pin in pins {
+            self.walk(
+                &pin.state,
+                Protection::FixturePin,
+                &inventory,
+                &mut session,
+                plan,
+                &mut BTreeSet::new(),
+            )
+            .await?;
+        }
+        let mut orphans = Vec::new();
+        for path in inventory.keys() {
+            if !plan.protected.contains_key(path) {
+                orphans.push(path.clone());
+            }
+        }
+        for path in orphans {
+            let covered = if path.starts_with(PACK_PREFIX) {
+                self.covered_pack(&path, &roots, &reachable, plan).await
+            } else {
+                false
+            };
+            if covered {
+                plan.reclaimable.push(path);
+            } else {
+                plan.unverified.push(path);
+            }
+        }
+        // The determination holds only if the authority did not move underneath it.
+        let last = self.pin().await.map_err(|_| Refusal::RootUnreadable)?;
+        plan.work.add(&last.work);
+        if last.version != first_version {
+            return Err(Refusal::AuthorityChanged);
+        }
+        Ok(())
+    }
+
+    /// Resolves every page below `root`, protecting its physical objects.
+    async fn walk(
+        &self,
+        root: &Ref,
+        label: Protection,
+        inventory: &BTreeMap<String, u64>,
+        session: &mut Session,
+        plan: &mut RetentionPlan,
+        seen: &mut BTreeSet<String>,
+    ) -> std::result::Result<(), Refusal> {
+        let mut stack = vec![root.clone()];
+        let mut walked = BTreeSet::new();
+        while let Some(page) = stack.pop() {
+            if page.count == 0 || !walked.insert(page.digest.clone()) {
+                continue;
+            }
+            if walked.len() > MAX_WALK_PAGES {
+                return Err(Refusal::InventoryIncomplete);
+            }
+            let mut location = Some(page_path(&page.digest));
+            if session.head.inline.contains_key(&page.digest) {
+                location = None;
+            } else {
+                for pack in session.head.packs.clone().iter().rev() {
+                    let index = self
+                        .pack_index(pack, session)
+                        .await
+                        .map_err(|_| Refusal::InventoryIncomplete)?;
+                    if index.nodes.contains_key(&page.digest) {
+                        location = Some(pack.path.clone());
+                        break;
+                    }
+                }
+            }
+            if let Some(path) = location {
+                if !inventory.contains_key(&path) {
+                    return Err(Refusal::InventoryIncomplete);
+                }
+                mark(plan, &path, label);
+            }
+            let node = self
+                .node(&page, session)
+                .await
+                .map_err(|_| Refusal::InventoryIncomplete)?;
+            spend(plan, session);
+            seen.insert(page.digest.clone());
+            if let Node::Branch(children) = node.as_ref() {
+                stack.extend(children.iter().cloned());
+            }
+        }
+        Ok(())
+    }
+
+    /// Authenticates an unselected pack and proves the selection already retains
+    /// every root and page it holds.
+    async fn covered_pack(
+        &self,
+        path: &str,
+        roots: &[Token],
+        reachable: &BTreeSet<String>,
+        plan: &mut RetentionPlan,
+    ) -> bool {
+        let Ok(bytes) = self
+            .context
+            .store
+            .get_range(path, 0..MAX_PACK_BYTES as u64 + 1)
+            .await
+        else {
+            return false;
+        };
+        plan.work.range_reads += 1;
+        plan.work.bytes_read += bytes.len() as u64;
+        if bytes.len() > MAX_PACK_BYTES
+            || format!(
+                "{PACK_PREFIX}{}.bin",
+                index::commitment(&self.context.scope, b"pack", &bytes)
+            ) != path
+        {
+            return false;
+        }
+        let mut stream = serde_json::Deserializer::from_slice(&bytes).into_iter::<PackIndex>();
+        let Some(Ok(index)) = stream.next() else {
+            return false;
+        };
+        let header = stream.byte_offset();
+        if index.format != FORMAT
+            || index.scope != self.context.scope
+            || index.roots.is_empty()
+            || index.roots.iter().any(|root| !roots.contains(root))
+        {
+            return false;
+        }
+        index.nodes.iter().all(|(digest, span)| {
+            let start = header.saturating_add(span.offset as usize);
+            bytes
+                .get(start..start.saturating_add(span.bytes))
+                .is_some_and(|page| index::digest(&self.context.scope, page) == *digest)
+                && reachable.contains(digest)
+        })
+    }
+}
+
+fn mark(plan: &mut RetentionPlan, path: &str, label: Protection) {
+    plan.protected
+        .entry(path.to_string())
+        .or_default()
+        .insert(label);
+}

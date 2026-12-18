@@ -16,6 +16,8 @@ use std::time::Instant;
 mod commit;
 #[path = "support/production.rs"]
 mod production;
+#[path = "support/put_paths.rs"]
+mod put_paths;
 
 type RevisionRecords = Vec<(String, Vec<u8>, Option<i64>)>;
 
@@ -136,6 +138,22 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     object_store::QUALIFICATION_HTTP_OBSERVER
         .set(object_store::QualificationHttpObserver { before, after })
         .map_err(|_| "duplicate observer")?;
+    if mode == "paired-put-controls" {
+        use object_store::aws::{AmazonS3Builder, S3ConditionalPut};
+        let client = AmazonS3Builder::from_env()
+            .with_bucket_name(&bucket)
+            .with_conditional_put(S3ConditionalPut::ETagMatch)
+            .with_retry(object_store::RetryConfig {
+                max_retries: 0,
+                ..Default::default()
+            })
+            .build()?;
+        let result = put_paths::run(&client, &prefix).await?;
+        emit(
+            json!({"source_sha":built,"mode":mode,"result":result,"trace":*TRACE.lock().map_err(|_|"trace lock")?}),
+        );
+        return Ok(());
+    }
     let storage = ScopedStorage::new(
         Arc::new(S3StorageBackend::new(&bucket)?),
         "bench",

@@ -20,13 +20,13 @@ use crate::{
 
 use super::read_request;
 
-const BUCKET: &str = "proof";
+pub(super) const BUCKET: &str = "proof";
 const PIN_KEY: &str = "pins/synthetic.json";
 const PIN_PATH: &str = "/proof/pins/synthetic.json";
 const PIN_BYTES: &str = r#"{"hold":"synthetic"}"#;
 const ETAG: &str = "\"same-etag\"";
-const REGION: &str = "us-east-1";
-const IO_TIMEOUT: Duration = Duration::from_secs(5);
+pub(super) const REGION: &str = "us-east-1";
+pub(super) const IO_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Copy)]
 enum DeleteReply {
@@ -180,7 +180,7 @@ fn exact_delete_version(endpoint: &str, target: &str, request: &str) -> String {
     version.into_owned()
 }
 
-fn loopback_backend(builder: &AmazonS3Builder) -> S3StorageBackend {
+pub(super) fn loopback_backend(builder: &AmazonS3Builder) -> S3StorageBackend {
     // Loopback supplies the endpoint exception only. The production bounded read,
     // target validation, configured signing, transport, and outcome mapping run below.
     assert!(!supports_exact_delete(BUCKET, builder));

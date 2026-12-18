@@ -52,6 +52,10 @@ use itertools::Itertools;
 use md5::{Digest, Md5};
 use percent_encoding::{utf8_percent_encode, PercentEncode};
 use quick_xml::events::{self as xml_events};
+use super::key_versions::{
+    parse_key_versions, KeyVersionsError, KeyVersionsPage, KEY_VERSIONS_MAX_BODY_BYTES,
+    KEY_VERSIONS_MAX_KEYS,
+};
 use reqwest::{Client as ReqwestClient, Method, RequestBuilder, Response};
 use ring::digest;
 use ring::digest::Context;
@@ -595,6 +599,69 @@ impl S3Client {
             }
             Err(_) => false,
         })
+    }
+
+    /// One signed, single-attempt ListObjectVersions page for exactly this key prefix.
+    ///
+    /// Bypasses retries, redirects, proxies and compression, reads at most
+    /// `KEY_VERSIONS_MAX_BODY_BYTES`, and validates the response against the request.
+    pub(super) async fn list_key_versions_once(
+        &self,
+        path: &Path,
+    ) -> std::result::Result<KeyVersionsPage, KeyVersionsError> {
+        if self.config.skip_signature || self.config.is_s3_express() || path.as_ref().is_empty() {
+            return Err(KeyVersionsError::Unsupported);
+        }
+        let credential = self
+            .config
+            .get_session_credential()
+            .await
+            .map_err(|_| KeyVersionsError::Transport)?;
+        let client = self
+            .config
+            .client_options
+            .single_attempt_client()
+            .map_err(|_| KeyVersionsError::Transport)?;
+        let max_keys = KEY_VERSIONS_MAX_KEYS.to_string();
+        let mut response = client
+            .get(&self.config.bucket_endpoint)
+            .query(&[
+                ("versions", ""),
+                ("prefix", path.as_ref()),
+                ("max-keys", max_keys.as_str()),
+                ("encoding-type", "url"),
+            ])
+            .with_aws_sigv4(credential.authorizer(), None)
+            .send()
+            .await
+            .map_err(|_| KeyVersionsError::Transport)?;
+        match response.status() {
+            reqwest::StatusCode::OK => {}
+            reqwest::StatusCode::UNAUTHORIZED | reqwest::StatusCode::FORBIDDEN => {
+                return Err(KeyVersionsError::Unauthorized)
+            }
+            status => return Err(KeyVersionsError::Status(status.as_u16())),
+        }
+        if response
+            .content_length()
+            .is_some_and(|len| len > KEY_VERSIONS_MAX_BODY_BYTES as u64)
+        {
+            return Err(KeyVersionsError::TooLarge);
+        }
+        let mut body = Vec::new();
+        while let Some(chunk) = response
+            .chunk()
+            .await
+            .map_err(|_| KeyVersionsError::Transport)?
+        {
+            if body.len() + chunk.len() > KEY_VERSIONS_MAX_BODY_BYTES {
+                return Err(KeyVersionsError::TooLarge);
+            }
+            body.extend_from_slice(&chunk);
+        }
+        let body = std::str::from_utf8(&body).map_err(|_| KeyVersionsError::Malformed("not utf-8"))?;
+        parse_key_versions(body, &self.config.bucket, path.as_ref())
+            .map_err(KeyVersionsError::Malformed)
     }
 
     pub(crate) fn request<'a>(&'a self, method: Method, path: &'a Path) -> Request<'a> {

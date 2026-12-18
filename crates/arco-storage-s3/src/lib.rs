@@ -14,7 +14,10 @@ use arco_storage_object_store::{
 };
 use async_trait::async_trait;
 use bytes::Bytes;
-use object_store::aws::{AmazonS3, AmazonS3Builder, AmazonS3ConfigKey, S3ConditionalPut};
+use object_store::aws::{
+    AmazonS3, AmazonS3Builder, AmazonS3ConfigKey, KeyVersionEntry, KeyVersionKind,
+    KeyVersionsError, S3ConditionalPut,
+};
 use object_store::path::Path;
 use object_store::signer::Signer as ObjectStoreSigner;
 use object_store::{ClientConfigKey, DynObjectStore};
@@ -34,6 +37,156 @@ pub enum ExactDeleteOutcome {
     Confirmed,
     /// The request may have applied. Retain the target for reconciliation.
     Indeterminate,
+}
+
+/// Authenticated evidence that one exact key currently has exactly one data version.
+///
+/// Produced only by [`S3StorageBackend::attest_sole_current_version`] from a complete,
+/// untruncated `ListObjectVersions` page for this key. It is a point-in-time observation of
+/// the key's version history, not key-prefix absence: a key-only LIST or HEAD cannot
+/// establish it. It does not lock the key.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct S3SoleCurrentVersion {
+    key: String,
+    version: String,
+}
+
+impl S3SoleCurrentVersion {
+    /// The physical object key that was observed.
+    #[must_use]
+    pub fn key(&self) -> &str {
+        &self.key
+    }
+
+    /// The only data version of the key, which is also its current version.
+    #[must_use]
+    pub fn version(&self) -> &str {
+        &self.version
+    }
+}
+
+/// Why a version-history observation did not attest a sole current version.
+///
+/// Every variant is a refusal. Only [`Self::Unauthorized`], [`Self::UnexpectedStatus`] and
+/// [`Self::Transport`] say nothing about the key's history.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum S3VersionHistoryRefusal {
+    /// The configured profile is not the standard signed general-purpose AWS profile.
+    Unsupported,
+    /// The incarnation was read through a different adapter.
+    ForeignAuthority,
+    /// S3 answered 401 or 403.
+    Unauthorized,
+    /// S3 answered another non-200 status. Redirects are never followed.
+    UnexpectedStatus(u16),
+    /// The request failed or the response body could not be read in full.
+    Transport,
+    /// The response exceeded the fixed byte bound and was not read further.
+    ResponseTooLarge,
+    /// The response was not a well-formed, consistent answer to this request.
+    Malformed(&'static str),
+    /// The page is truncated, so the history is not proven complete.
+    Truncated,
+    /// No version of this exact key was listed.
+    NoVersions,
+    /// A delete marker exists for this key.
+    DeleteMarker,
+    /// A null or missing version identifier exists for this key.
+    NullVersion,
+    /// More than one version or marker exists for this key.
+    ExtraIncarnation,
+    /// The only version is not the one held.
+    VersionMismatch,
+    /// The only version is not marked as the latest.
+    NotLatest,
+}
+
+impl std::fmt::Display for S3VersionHistoryRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Unsupported => {
+                f.write_str("version history requires the standard signed S3 profile")
+            }
+            Self::ForeignAuthority => f.write_str("incarnation belongs to another adapter"),
+            Self::Unauthorized => f.write_str("version history request was not authorized"),
+            Self::UnexpectedStatus(status) => {
+                write!(f, "version history request answered with status {status}")
+            }
+            Self::Transport => f.write_str("version history request failed in transport"),
+            Self::ResponseTooLarge => f.write_str("version history response exceeded its bound"),
+            Self::Malformed(reason) => write!(f, "malformed version history response: {reason}"),
+            Self::Truncated => f.write_str("version history is truncated"),
+            Self::NoVersions => f.write_str("no version of the key is listed"),
+            Self::DeleteMarker => f.write_str("key has a delete marker"),
+            Self::NullVersion => f.write_str("key has a null or missing version"),
+            Self::ExtraIncarnation => f.write_str("key has more than one version"),
+            Self::VersionMismatch => f.write_str("the only version is not the held version"),
+            Self::NotLatest => f.write_str("the only version is not the latest"),
+        }
+    }
+}
+
+impl std::error::Error for S3VersionHistoryRefusal {}
+
+impl From<KeyVersionsError> for S3VersionHistoryRefusal {
+    fn from(error: KeyVersionsError) -> Self {
+        match error {
+            KeyVersionsError::Unsupported => Self::Unsupported,
+            KeyVersionsError::Unauthorized => Self::Unauthorized,
+            KeyVersionsError::Status(status) => Self::UnexpectedStatus(status),
+            KeyVersionsError::Transport => Self::Transport,
+            KeyVersionsError::TooLarge => Self::ResponseTooLarge,
+            KeyVersionsError::Malformed(reason) => Self::Malformed(reason),
+        }
+    }
+}
+
+fn judge_sole_current_version(
+    entries: &[KeyVersionEntry],
+    truncated: bool,
+    key: &str,
+    held: &str,
+) -> std::result::Result<(), S3VersionHistoryRefusal> {
+    // Neighbouring keys share the prefix and are expected. Only this exact key counts.
+    let own: Vec<&KeyVersionEntry> = entries.iter().filter(|entry| entry.key == key).collect();
+    if own
+        .iter()
+        .any(|entry| entry.kind == KeyVersionKind::DeleteMarker)
+    {
+        return Err(S3VersionHistoryRefusal::DeleteMarker);
+    }
+    if own.iter().any(|entry| {
+        entry
+            .version_id
+            .as_deref()
+            .is_none_or(|id| id.trim().is_empty() || id == "null")
+    }) {
+        return Err(S3VersionHistoryRefusal::NullVersion);
+    }
+    let [only] = own.as_slice() else {
+        return Err(if own.is_empty() {
+            if truncated {
+                S3VersionHistoryRefusal::Truncated
+            } else {
+                S3VersionHistoryRefusal::NoVersions
+            }
+        } else {
+            S3VersionHistoryRefusal::ExtraIncarnation
+        });
+    };
+    if only.version_id.as_deref() != Some(held) {
+        return Err(S3VersionHistoryRefusal::VersionMismatch);
+    }
+    if only.is_latest != Some(true) {
+        return Err(S3VersionHistoryRefusal::NotLatest);
+    }
+    // Truncation cannot be excused by neighbours: the provider's ordering of delete
+    // markers relative to versions is not relied on here.
+    if truncated {
+        return Err(S3VersionHistoryRefusal::Truncated);
+    }
+    Ok(())
 }
 
 /// Amazon S3 implementation of the Arco storage contract.
@@ -154,6 +307,50 @@ impl S3StorageBackend {
             ExactDeleteOutcome::Confirmed
         } else {
             ExactDeleteOutcome::Indeterminate
+        })
+    }
+
+    /// Attests that the held incarnation is the only version of its key, and is current.
+    ///
+    /// Sends one signed, single-attempt, read-only `ListObjectVersions` request whose prefix
+    /// is the incarnation's key, through the same configured signer and authority that read
+    /// it. The request has no markers or delimiter, asks for at most 32 entries, and reads
+    /// at most 256 KiB. Neighbouring keys that share the prefix are tolerated and ignored.
+    /// Truncation is refused rather than followed.
+    ///
+    /// Refuses unless the page is complete and the exact key has exactly one entry, which is
+    /// a non-null data version equal to the held version and marked latest. A delete marker,
+    /// null version, second incarnation, mismatch, malformed or truncated response, oversized
+    /// body, unauthorized response or transport failure is a refusal. It never sends a
+    /// DELETE and never retries.
+    ///
+    /// This is an observation, not a lock. The caller must hold its own fence and decide
+    /// what later writers can change.
+    ///
+    /// # Errors
+    ///
+    /// Returns an [`S3VersionHistoryRefusal`] for every case other than attestation.
+    pub async fn attest_sole_current_version(
+        &self,
+        target: &S3ObjectIncarnation,
+    ) -> std::result::Result<S3SoleCurrentVersion, S3VersionHistoryRefusal> {
+        let authority = self
+            .exact_delete_client
+            .as_ref()
+            .ok_or(S3VersionHistoryRefusal::Unsupported)?;
+        if !Arc::ptr_eq(authority, &target.authority) {
+            return Err(S3VersionHistoryRefusal::ForeignAuthority);
+        }
+        let page = authority.list_key_versions_once(&target.key).await?;
+        judge_sole_current_version(
+            &page.entries,
+            page.truncated,
+            target.key.as_ref(),
+            &target.version,
+        )?;
+        Ok(S3SoleCurrentVersion {
+            key: target.key.as_ref().to_owned(),
+            version: target.version.clone(),
         })
     }
 
@@ -449,6 +646,7 @@ impl StorageBackend for S3StorageBackend {
 #[cfg(test)]
 mod tests {
     mod exact_version_delete;
+    mod selector_version_history;
 
     use std::fmt::Write as _;
     use std::io;

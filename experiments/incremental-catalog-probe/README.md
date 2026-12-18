@@ -370,3 +370,15 @@ after packing. Each sample records whether it used a continuation. All modes
 retain the same six timed four-record writes, three packs and fresh exact reads.
 The driver must count the refreshes and packing work as well as uninterrupted
 continuation latency; these runs do not represent an unbounded warm service.
+
+
+`paired-put-controls` is an opt-in transport diagnostic using one single-attempt
+object-store S3 client for all modes. Six fresh pairs per size (4/64/256 KiB)
+receive alternating unconditional and CAS replacements; create-only uses unique
+keys. All six operation permutations rotate, with 36 samples per mode/size.
+Every measured body is read back outside its timer. Each pair also requires a
+stale-CAS refusal. The trace retains those expected 412s separately by phase.
+No objects are deleted. These are scratch keys in the reserved diagnostic prefix,
+not authority writes. The direct object-store client bypasses the Arco adapter to
+isolate shared transport, and does not measure TLS/upload/service time separately.
+The original adapter controls remain available for comparison.

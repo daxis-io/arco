@@ -451,14 +451,23 @@ a pin is not retained, listing fails or omits a reachable object, HEAD moves dur
 determination, or a `FoldIntent` is open.
 
 Limits: the experiment has no durable pin or publisher registry. Pins and
-`FoldIntent` are fixture-local; only fold intents are modelled, so `pack()` or
-fixture uploads in flight are not protected. `FoldIntent::release` accepts only
-success (including replay-acknowledged success) or a lost CAS (`Conflict`);
-`Ambiguous` stays protected until a fresh attempt resolves it. Output is advisory
-and makes no latency or provider claim. `tests/fold_retention.rs` covers pre-fold
-tokens resolving exact results/receipts from the folded pack without touching its
-inputs, held-CAS overlap, lost-ack/conflict/unresolved folds, every refusal with
-unchanged object listings, and zero deletes (counted at the backend).
+`FoldIntent` are fixture-local, in-process evidence, not an authoritative registry;
+only folds are modelled, so `pack()` or fixture uploads in flight are not
+protected. A `FoldIntent` is bound to the attempts it runs itself
+(`FoldIntent::consolidate` records the pinned HEAD version and input pair).
+`release(&authority)` ignores outcomes produced elsewhere and closes only when
+fresh HEAD evidence shows that attempt's exact-version CAS is definite: success
+with the inputs unselected, or a `Conflict` after HEAD moved. `Ambiguous`, and
+unrelated successes, conflicts or no-ops, leave it open. Listing must contain HEAD
+and every selected pack, uses a bounded number of LIST requests and rejects a
+non-advancing cursor. Output is advisory and makes no latency or provider claim.
+`tests/fold_retention.rs` covers pre-fold tokens resolving exact results/receipts
+from the folded pack without touching its inputs (and excluding newer schemas), a
+held-CAS overlap, a staged-before-CAS barrier with a forced conflict whose
+revalidation preserves the winner and receipt, replay-acknowledged lost ACKs with a
+single applied HEAD publication, unrelated outcomes not releasing an unresolved
+fold, every refusal (including omitted HEAD/page/pack listings and an unreadable
+selected payload), and zero PUT attempts and deletes around every plan.
 
 The [performance work inventory](../../docs/spec/catalog-performance-inventory.md)
 tracks known costs, completed experimental fixes and unmeasured qualification gaps.

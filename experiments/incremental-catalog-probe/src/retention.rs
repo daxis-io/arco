@@ -13,6 +13,7 @@ use super::*;
 const INVENTORY_PREFIX: &str = "experiments/indexed-journal-v3";
 const INVENTORY_PAGE: usize = 128;
 const MAX_INVENTORY: usize = 512;
+const MAX_LIST_REQUESTS: usize = MAX_INVENTORY / INVENTORY_PAGE + 2;
 const MAX_WALK_PAGES: usize = 4096;
 const PACK_PREFIX: &str = "experiments/indexed-journal-v3/packs/";
 
@@ -42,32 +43,102 @@ pub enum Refusal {
     PinNotRetained,
 }
 
+/// HEAD version and selected input pair observed by one fold attempt.
+#[derive(Clone, Debug)]
+pub(crate) struct Base {
+    pub(crate) version: String,
+    pub(crate) inputs: Vec<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Attempt {
+    Applied,
+    Lost,
+    Unresolved,
+}
+
+#[derive(Debug)]
+struct IntentState {
+    open: bool,
+    base: Option<Base>,
+    attempt: Option<Attempt>,
+}
+
 /// Fixture-local record that a fold may be in flight or unresolved.
 ///
-/// This is not a durable publisher registry. Open it before calling
-/// `consolidate` and keep it open until [`FoldIntent::release`] accepts a
-/// definite outcome: success (including replay-acknowledged success) or a lost
-/// CAS. Any other outcome, notably [`Error::Ambiguous`], stays protected.
+/// The intent is bound to the attempts it ran itself ([`FoldIntent::consolidate`]):
+/// it records the HEAD version and input pair that attempt pinned and its own
+/// outcome. [`FoldIntent::release`] ignores every outcome produced elsewhere and
+/// closes only on fresh authority evidence about that attempt: the CAS result was
+/// definite (success or `Conflict`) and HEAD has moved past the pinned version (so
+/// that exact-version CAS can never apply), with the inputs unselected for a
+/// success. An `Ambiguous`/failed attempt, or an unrelated success, conflict or
+/// no-op, leaves it open. Not a durable registry: it lives in this process only.
 #[derive(Clone, Debug)]
 pub struct FoldIntent {
-    open: bool,
+    state: Arc<Mutex<IntentState>>,
 }
 
 impl FoldIntent {
-    /// Opens a fold intent.
+    /// Opens an unbound fold intent; it protects until released with evidence.
     pub fn begin() -> Self {
-        Self { open: true }
+        Self {
+            state: Arc::new(Mutex::new(IntentState {
+                open: true,
+                base: None,
+                attempt: None,
+            })),
+        }
     }
     /// Whether the fold remains in flight or unresolved.
     pub fn is_open(&self) -> bool {
-        self.open
+        self.state.lock().map(|s| s.open).unwrap_or(true)
     }
-    /// Explicitly releases the intent for a definite outcome; returns whether it did.
-    pub fn release(&mut self, outcome: &Result<Work>) -> bool {
-        if matches!(outcome, Ok(_) | Err(Error::Conflict)) {
-            self.open = false;
+    /// Runs one consolidation attempt owned by this intent and records its result.
+    pub async fn consolidate(&self, authority: &Authority) -> Result<Work> {
+        let seen = Mutex::new(None);
+        let result = authority.consolidate_observed(Some(&seen)).await;
+        let attempt = match &result {
+            Ok(_) => Attempt::Applied,
+            Err(Error::Conflict) => Attempt::Lost,
+            Err(_) => Attempt::Unresolved,
+        };
+        let base = seen.into_inner().ok().flatten();
+        if let Ok(mut state) = self.state.lock() {
+            state.base = base;
+            state.attempt = Some(attempt);
         }
-        !self.open
+        result
+    }
+    /// Closes the intent only on authority evidence for its own attempt.
+    pub async fn release(&self, authority: &Authority) -> bool {
+        let (base, attempt) = match self.state.lock() {
+            Ok(state) if !state.open => return true,
+            Ok(state) => (state.base.clone(), state.attempt),
+            Err(_) => return false,
+        };
+        let (Some(base), Some(attempt)) = (base, attempt) else {
+            return false;
+        };
+        let Ok(now) = authority.pin().await else {
+            return false;
+        };
+        let selected = now
+            .head
+            .packs
+            .iter()
+            .filter(|pack| base.inputs.contains(&pack.path))
+            .count();
+        let moved = now.version != base.version;
+        let released = match attempt {
+            Attempt::Applied => moved && selected == 0,
+            Attempt::Lost => moved,
+            Attempt::Unresolved => false,
+        };
+        if released && let Ok(mut state) = self.state.lock() {
+            state.open = false;
+        }
+        released
     }
 }
 
@@ -114,7 +185,7 @@ impl Authority {
     async fn inventory(&self) -> std::result::Result<BTreeMap<String, u64>, Refusal> {
         let mut found = BTreeMap::new();
         let mut after: Option<String> = None;
-        loop {
+        for _ in 0..MAX_LIST_REQUESTS {
             let page = self
                 .context
                 .storage
@@ -128,10 +199,14 @@ impl Authority {
                 return Err(Refusal::InventoryIncomplete);
             }
             match page.next_start_after {
-                Some(cursor) => after = Some(cursor),
+                Some(cursor) if after.as_deref().is_none_or(|prev| cursor.as_str() > prev) => {
+                    after = Some(cursor);
+                }
+                Some(_) => return Err(Refusal::InventoryIncomplete),
                 None => return Ok(found),
             }
         }
+        Err(Refusal::InventoryIncomplete)
     }
 
     async fn determine(
@@ -153,6 +228,16 @@ impl Authority {
             spend(plan, &mut session);
         }
         let inventory = self.inventory().await?;
+        // Listing must contain HEAD and every selected pack before anything is classified.
+        if !inventory.contains_key(HEAD)
+            || session
+                .head
+                .packs
+                .iter()
+                .any(|pack| !inventory.contains_key(&pack.path))
+        {
+            return Err(Refusal::InventoryIncomplete);
+        }
         mark(plan, HEAD, Protection::SelectedHead);
         let mut roots: Vec<Token> = session.head.recent.clone();
         for pack in session.head.packs.clone() {
@@ -176,6 +261,8 @@ impl Authority {
             )
             .await?;
         }
+        // `token` above established exact equality with a retained root, so walking
+        // the pin's state walks authenticated, selected state.
         for pin in pins {
             self.walk(
                 &pin.state,

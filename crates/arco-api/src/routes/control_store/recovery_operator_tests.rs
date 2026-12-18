@@ -13,6 +13,8 @@ use arco_test_utils::storage::{StorageOp, TracingMemoryBackend};
 use axum::http::{HeaderMap, StatusCode};
 use bytes::Bytes;
 
+pub(super) mod http;
+
 use super::authorize_operator;
 use crate::config::{Config, ControlV1CatalogRootConfig, ControlV1CursorKeyConfig, Posture};
 use crate::context::{RequestContext, request_context_from_headers};
@@ -29,6 +31,13 @@ const FAKE_HEAD: &str = "test-recovery/HEAD";
 struct AuditStorage {
     trace: TracingMemoryBackend,
     lose_attempt_ack: bool,
+    attempt_ack_gate: Option<Arc<AttemptAckGate>>,
+}
+
+#[derive(Default)]
+struct AttemptAckGate {
+    persisted: tokio::sync::Notify,
+    release: tokio::sync::Notify,
 }
 
 #[async_trait::async_trait]
@@ -40,14 +49,19 @@ impl StorageBackend for AuditStorage {
         precondition: WritePrecondition,
     ) -> arco_core::Result<WriteResult> {
         let result = self.trace.put(path, data, precondition).await?;
-        // Leave the attempt readable while withholding the storage acknowledgement.
-        if self.lose_attempt_ack
-            && path.contains("/decision-audit/v1/attempts/")
+        if path.contains("/decision-audit/v1/attempts/")
             && matches!(result, WriteResult::Success { .. })
         {
-            return Err(arco_core::Error::storage(
-                "lost audit attempt acknowledgement",
-            ));
+            // Fault injection runs after persistence and before the sink sees the acknowledgement.
+            if self.lose_attempt_ack {
+                return Err(arco_core::Error::storage(
+                    "lost audit attempt acknowledgement",
+                ));
+            }
+            if let Some(gate) = &self.attempt_ack_gate {
+                gate.persisted.notify_one();
+                gate.release.notified().await;
+            }
         }
         Ok(result)
     }
@@ -77,7 +91,7 @@ impl StorageBackend for AuditStorage {
     }
 }
 
-async fn fixture(lose_attempt_ack: bool) -> (AppState, TracingMemoryBackend, String) {
+fn config() -> Config {
     let mut config = Config {
         posture: Posture::Private,
         debug: false,
@@ -92,6 +106,11 @@ async fn fixture(lose_attempt_ack: bool) -> (AppState, TracingMemoryBackend, Str
         ..Config::default()
     };
     config.jwt.hs256_secret = Some(JWT_SECRET.into());
+    config
+}
+
+async fn fixture(lose_attempt_ack: bool) -> (AppState, TracingMemoryBackend, String) {
+    let config = config();
     let bindings = Arc::new(
         config
             .catalog_authority_bindings()
@@ -101,6 +120,7 @@ async fn fixture(lose_attempt_ack: bool) -> (AppState, TracingMemoryBackend, Str
     let storage = Arc::new(AuditStorage {
         trace: trace.clone(),
         lose_attempt_ack,
+        attempt_ack_gate: None,
     });
     let seed = ScopedStorage::new(storage.clone(), TENANT, WORKSPACE).expect("fixture scope");
     let WriteResult::Success { version } = seed
@@ -119,7 +139,7 @@ async fn fixture(lose_attempt_ack: bool) -> (AppState, TracingMemoryBackend, Str
     (state, trace, version)
 }
 
-fn verified_context(state: &AppState, workspace: &str, group: &str) -> RequestContext {
+fn bearer(workspace: &str, group: &str) -> String {
     let token = jsonwebtoken::encode(
         &jsonwebtoken::Header::new(jsonwebtoken::Algorithm::HS256),
         &serde_json::json!({
@@ -130,10 +150,14 @@ fn verified_context(state: &AppState, workspace: &str, group: &str) -> RequestCo
         &jsonwebtoken::EncodingKey::from_secret(JWT_SECRET.as_bytes()),
     )
     .expect("sign synthetic JWT");
+    format!("Bearer {token}")
+}
+
+fn verified_context(state: &AppState, workspace: &str, group: &str) -> RequestContext {
     let mut headers = HeaderMap::new();
     headers.insert(
         "Authorization",
-        format!("Bearer {token}").parse().expect("bearer header"),
+        bearer(workspace, group).parse().expect("bearer header"),
     );
     headers.insert("x-request-id", "test-reopen".parse().expect("request ID"));
     headers.insert(

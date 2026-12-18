@@ -337,7 +337,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         let request = freeze_schema_commit(command, options(&name))?;
         phase(&format!("schema-{index:02}"));
         let start = Instant::now();
-        let used_successor = successor.is_some();
         let pending = if let Some(previous) = successor.take() {
             commit::prepare_successor(&authority, &context, &request, previous).await?
         } else if cached {
@@ -354,6 +353,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             pending.publish().await?
         };
         let elapsed = start.elapsed().as_nanos();
+        let used_successor = continued && result.work.head_reads == 0;
         let response: Value = serde_json::from_slice(&result.response)?;
         if result.duplicate || response["value"]["name"] != name {
             return Err("unexpected original result".into());

@@ -28,16 +28,20 @@ const JWT_SECRET: &str = "synthetic-catalog-recovery-test-key";
 const RESOURCE: &str = "catalog/reopen";
 const FAKE_HEAD: &str = "test-recovery/HEAD";
 
+#[derive(Default)]
 struct AuditStorage {
     trace: TracingMemoryBackend,
     lose_attempt_ack: bool,
     lose_head_ack: bool,
-    attempt_ack_gate: Option<Arc<AttemptAckGate>>,
+    drop_head_before_apply: bool,
+    claim_ack_gate: Option<Arc<PutGate>>,
+    head_apply_gate: Option<Arc<PutGate>>,
+    attempt_ack_gate: Option<Arc<PutGate>>,
 }
 
 #[derive(Default)]
-struct AttemptAckGate {
-    persisted: tokio::sync::Notify,
+struct PutGate {
+    reached: tokio::sync::Notify,
     release: tokio::sync::Notify,
 }
 
@@ -49,7 +53,26 @@ impl StorageBackend for AuditStorage {
         data: Bytes,
         precondition: WritePrecondition,
     ) -> arco_core::Result<WriteResult> {
+        let is_head = path.ends_with(arco_catalog::qualification_inline::HEAD);
+        if is_head {
+            if let Some(gate) = &self.head_apply_gate {
+                gate.reached.notify_one();
+                gate.release.notified().await;
+            }
+            if self.drop_head_before_apply {
+                return Err(arco_core::Error::storage(
+                    "HEAD acknowledgement lost before apply",
+                ));
+            }
+        }
         let result = self.trace.put(path, data, precondition).await?;
+        if path.contains("/test-recovery/approvals/")
+            && matches!(result, WriteResult::Success { .. })
+            && let Some(gate) = &self.claim_ack_gate
+        {
+            gate.reached.notify_one();
+            gate.release.notified().await;
+        }
         if path.contains("/decision-audit/v1/attempts/")
             && matches!(result, WriteResult::Success { .. })
         {
@@ -60,14 +83,11 @@ impl StorageBackend for AuditStorage {
                 ));
             }
             if let Some(gate) = &self.attempt_ack_gate {
-                gate.persisted.notify_one();
+                gate.reached.notify_one();
                 gate.release.notified().await;
             }
         }
-        if self.lose_head_ack
-            && path.ends_with(arco_catalog::qualification_inline::HEAD)
-            && matches!(result, WriteResult::Success { .. })
-        {
+        if self.lose_head_ack && is_head && matches!(result, WriteResult::Success { .. }) {
             return Err(arco_core::Error::storage("lost HEAD acknowledgement"));
         }
         Ok(result)
@@ -149,8 +169,7 @@ async fn fixture(lose_attempt_ack: bool) -> (AppState, TracingMemoryBackend, Str
     let storage = Arc::new(AuditStorage {
         trace: trace.clone(),
         lose_attempt_ack,
-        lose_head_ack: false,
-        attempt_ack_gate: None,
+        ..AuditStorage::default()
     });
     let seed = ScopedStorage::new(storage.clone(), TENANT, WORKSPACE).expect("fixture scope");
     let WriteResult::Success { version } = seed

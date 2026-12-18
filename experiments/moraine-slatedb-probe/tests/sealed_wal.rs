@@ -74,7 +74,7 @@ async fn takeover_seals_stale_owner_and_replays_receipts() {
 }
 
 #[tokio::test]
-async fn successive_claimers_advance_head_without_duplicate_epoch() {
+async fn same_head_claimers_share_seal_but_only_one_wins_head_cas() {
     let storage = storage();
     SealedWalOwner::initialize(storage.clone(), "catalog")
         .await
@@ -87,15 +87,18 @@ async fn successive_claimers_advance_head_without_duplicate_epoch() {
         .await
         .expect("r1");
 
-    let (left, right) = tokio::join!(
-        SealedWalOwner::attach(storage.clone(), "catalog", "claim-b"),
-        SealedWalOwner::attach(storage, "catalog", "claim-c"),
-    );
+    let left = SealedWalOwner::prepare_attach(storage.clone(), "catalog", "claim-b")
+        .await
+        .expect("left prepare");
+    let right = SealedWalOwner::prepare_attach(storage, "catalog", "claim-c")
+        .await
+        .expect("right prepare");
+    let (left, right) = tokio::join!(left.publish(), right.publish());
     match (left, right) {
-        (Ok(left), Ok(right)) => assert_ne!(left.epoch(), right.epoch()),
-        (Err(error), Ok(_)) | (Ok(_), Err(error)) => {
+        (Ok(_), Err(error)) | (Err(error), Ok(_)) => {
             assert!(matches!(error, ProbeError::CasConflict(_)));
         }
+        (Ok(_), Ok(_)) => panic!("both same-HEAD claimers won"),
         (Err(left), Err(right)) => panic!("both claimers failed: {left}; {right}"),
     }
 }

@@ -157,6 +157,14 @@ pub struct SealedWalOwner {
     seen: BTreeMap<String, WalRecord>,
 }
 
+/// A writer claim prepared against one exact HEAD version.
+pub struct PreparedWalClaim {
+    store: ScopedAuthorityStore,
+    root: String,
+    expected_version: String,
+    next_head: WalHead,
+}
+
 impl SealedWalOwner {
     /// Creates the empty authority HEAD if it does not already exist.
     pub async fn initialize(storage: ScopedStorage, root: &str) -> Result<(), ProbeError> {
@@ -193,6 +201,21 @@ impl SealedWalOwner {
         root: &str,
         claim: &str,
     ) -> Result<Self, ProbeError> {
+        Self::prepare_attach(storage, root, claim)
+            .await?
+            .publish()
+            .await
+    }
+
+    /// Prepares a writer claim without changing HEAD.
+    ///
+    /// This split exists so deterministic tests and a future router can hold
+    /// multiple claims against one observed HEAD before competing to publish.
+    pub async fn prepare_attach(
+        storage: ScopedStorage,
+        root: &str,
+        claim: &str,
+    ) -> Result<PreparedWalClaim, ProbeError> {
         if claim.is_empty() {
             return Err(ProbeError::Invariant(
                 "sealed WAL claim nonce must not be empty".to_string(),
@@ -225,11 +248,35 @@ impl SealedWalOwner {
             predecessor,
         };
         let bytes = encode(&next_head)?;
+        if bytes.len() > MAX_HEAD_BYTES {
+            return Err(ProbeError::Backpressure(
+                "sealed WAL HEAD exceeded its byte bound".to_string(),
+            ));
+        }
+        Ok(PreparedWalClaim {
+            store,
+            root: root.to_string(),
+            expected_version: version,
+            next_head,
+        })
+    }
+}
+
+impl PreparedWalClaim {
+    /// Publishes a previously prepared claim through the exact HEAD CAS.
+    pub async fn publish(self) -> Result<SealedWalOwner, ProbeError> {
+        let PreparedWalClaim {
+            store,
+            root,
+            expected_version,
+            next_head,
+        } = self;
+        let bytes = encode(&next_head)?;
         match store
             .put(
                 HEAD_PATH,
                 bytes,
-                AuthorityWritePrecondition::MatchesVersion(version),
+                AuthorityWritePrecondition::MatchesVersion(expected_version),
             )
             .await?
         {
@@ -242,16 +289,16 @@ impl SealedWalOwner {
         }
         let mut seen = BTreeMap::new();
         if let Some(link) = next_head.predecessor.as_deref() {
-            load_link_records(&store, root, link, &mut seen).await?;
+            load_link_records(&store, &root, link, &mut seen).await?;
         }
         let next_revision = next_head
             .predecessor
             .as_deref()
             .map_or(1, |link| link.last_revision.saturating_add(1));
-        Ok(Self {
+        Ok(SealedWalOwner {
             store,
-            root: root.to_string(),
-            epoch: format!("{active_epoch}-{claim}"),
+            root,
+            epoch: format!("{}-{}", next_head.active_epoch, next_head.active_claim),
             next_slot: 0,
             next_revision,
             predecessor_digest: next_head
@@ -261,7 +308,9 @@ impl SealedWalOwner {
             seen,
         })
     }
+}
 
+impl SealedWalOwner {
     /// Appends one durable mutation or returns its original durable result.
     pub async fn append(
         &mut self,

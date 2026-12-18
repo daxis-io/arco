@@ -231,8 +231,8 @@ jobs:
           grep -q '^test result: ok[.] 1 passed;' "$ARCO_RECOVERY_PROCESS_TRACE_DIR/log"
           docker compose exec -T minio-init mc ls --versions --recursive --json \
             "emulator/arco-conformance/$ARCO_RECOVERY_S3_PREFIX/" > "$ARCO_RECOVERY_PROCESS_TRACE_DIR/versions.jsonl"
-          version="$(jq -er '.outcome_version | fromjson | .version' \
-            "$ARCO_RECOVERY_PROCESS_TRACE_DIR"/*/exact-witness/reconcile.verified.json)"
+          version="$(find "$ARCO_RECOVERY_PROCESS_TRACE_DIR" -path '*/exact-witness/reconcile.verified.json' \
+            -exec jq -er '.outcome_version | fromjson | .version' {} +)"
           jq -es --arg version "$version" 'map(select(.key | contains("/decision-audit/v1/outcomes/"))) |
             length == 1 and all(.[]; .versionId == $version)' \
             "$ARCO_RECOVERY_PROCESS_TRACE_DIR/versions.jsonl" > /dev/null

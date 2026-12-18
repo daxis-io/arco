@@ -17,7 +17,7 @@ use serde::Deserialize;
 use serde_json::Value;
 use tower::ServiceExt;
 
-const PATH: &str = "/v1/arco/namespaces/sales/tables/orders";
+const TABLES_PATH: &str = "/v1/arco/namespaces/sales/tables";
 
 tokio::task_local! {
     static AUTHORIZATION: Option<HeaderValue>;
@@ -64,18 +64,23 @@ impl TablesService<Arco> for Adapter {
         state: ApiContext<Arco>,
         _: RequestMetadata,
     ) -> Result<LoadTableResultOrNotModified> {
-        if parameters.prefix.as_ref().map(|prefix| prefix.0.as_str()) != Some("arco")
+        let name = parameters.table.name.as_str();
+        if parameters.prefix.as_ref().map(Prefix::as_str) != Some("arco")
             || parameters.table.namespace.as_ref().as_slice() != ["sales"]
-            || parameters.table.name != "orders"
             || request != LoadTableRequest::default()
+            || name.is_empty()
+            || !name
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
         {
             return unsupported();
         }
 
         let arco = state.v1_state;
-        let mut load = arco
-            .client
-            .get(format!("http://{}/iceberg{PATH}", arco.address));
+        let mut load = arco.client.get(format!(
+            "http://{}/iceberg{TABLES_PATH}/{name}",
+            arco.address
+        ));
         if let Some(token) = AUTHORIZATION.with(Clone::clone) {
             load = load.header(header::AUTHORIZATION, token);
         }
@@ -181,6 +186,13 @@ impl TablesService<Arco> for Adapter {
 struct Fixture {
     address: SocketAddr,
     token: String,
+    wrong_signature_token: String,
+    tables: [FixtureTable; 2],
+}
+
+#[derive(Deserialize)]
+struct FixtureTable {
+    name: String,
     table_uuid: String,
     metadata_location: String,
 }
@@ -201,46 +213,83 @@ async fn upstream_load_table_uses_arco_state_and_authentication() {
     };
     let router = axum::Router::new()
         .nest("/v1", tables::router::<Adapter, Arco>())
-        .with_state(ApiContext { v1_state: arco })
+        .with_state(ApiContext {
+            v1_state: arco.clone(),
+        })
         .layer(axum::Extension(RequestMetadata::new_unauthenticated()))
         .layer(middleware::from_fn(bridge_headers));
 
-    let request = Request::builder()
-        .uri(PATH)
-        .header(header::AUTHORIZATION, format!("Bearer {}", fixture.token))
-        .body(Body::empty())
-        .unwrap();
-    let response = router.clone().oneshot(request).await.unwrap();
-    let status = response.status();
-    let has_etag = response.headers().contains_key(header::ETAG);
-    let body: Value =
-        serde_json::from_slice(&to_bytes(response.into_body(), 64 * 1024).await.unwrap()).unwrap();
-    assert_eq!(status, StatusCode::OK, "{body}");
-    assert!(has_etag);
-    assert_eq!(body["metadata-location"], fixture.metadata_location);
-    assert_eq!(body["metadata"]["table-uuid"], fixture.table_uuid);
-    assert_eq!(body["metadata"]["properties"]["spike"], "arco-owned");
-
-    for token in [None, Some("Bearer invalid")] {
-        let mut request = Request::builder().uri(PATH);
+    let direct = |path: &str| {
+        arco.client
+            .get(format!("http://{}/iceberg{path}", arco.address))
+            .bearer_auth(&fixture.token)
+            .send()
+    };
+    let route = |path: &str, token: Option<&str>| {
+        let mut request = Request::builder().uri(path);
         if let Some(token) = token {
-            request = request.header(header::AUTHORIZATION, token);
+            request = request.header(header::AUTHORIZATION, format!("Bearer {token}"));
         }
-        let denied = router
-            .clone()
-            .oneshot(request.body(Body::empty()).unwrap())
-            .await
-            .unwrap();
+        router.clone().oneshot(request.body(Body::empty()).unwrap())
+    };
+    let [orders, returns] = &fixture.tables;
+    assert_ne!(orders.table_uuid, returns.table_uuid);
+    assert_ne!(orders.metadata_location, returns.metadata_location);
+    for table in &fixture.tables {
+        let path = format!("{TABLES_PATH}/{}", table.name);
+        let arco_response = direct(&path).await.unwrap();
+        assert_eq!(arco_response.status(), StatusCode::OK);
+        let response = route(&path, Some(&fixture.token)).await.unwrap();
+        let status = response.status();
+        let etag = response.headers().get(header::ETAG).cloned();
+        let body = read_json(response).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(
+            &etag.unwrap(),
+            arco_response.headers().get(header::ETAG).unwrap()
+        );
+        assert_eq!(body["metadata-location"], table.metadata_location);
+        assert_eq!(body["metadata"]["table-uuid"], table.table_uuid);
+        assert_eq!(body["metadata"]["properties"]["spike"], table.name);
+        assert!(body.get("storage-credentials").is_none(), "{body}");
+        assert!(body.get("remote-signing-config").is_none(), "{body}");
+        assert!(body.get("config").is_none(), "{body}");
+    }
+
+    let unknown = format!("{TABLES_PATH}/unknown");
+    let arco_missing = direct(&unknown).await.unwrap();
+    let missing = route(&unknown, Some(&fixture.token)).await.unwrap();
+    assert_eq!(arco_missing.status(), StatusCode::NOT_FOUND);
+    assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+    let arco_error: Value = arco_missing.json().await.unwrap();
+    let error = read_json(missing).await;
+    assert_eq!(error["error"]["type"], "NoSuchTableException");
+    for field in ["code", "type", "message"] {
+        assert_eq!(error["error"][field], arco_error["error"][field]);
+    }
+
+    let path = format!("{TABLES_PATH}/{}", orders.name);
+    for token in [
+        None,
+        Some("invalid"),
+        Some(fixture.wrong_signature_token.as_str()),
+    ] {
+        let denied = route(&path, token).await.unwrap();
         assert_eq!(denied.status(), StatusCode::UNAUTHORIZED);
-        let body = to_bytes(denied.into_body(), 64 * 1024).await.unwrap();
-        let body = String::from_utf8_lossy(&body);
-        assert!(!body.contains(&fixture.metadata_location), "{body}");
-        assert!(!body.contains(&fixture.table_uuid), "{body}");
+        assert!(!denied.headers().contains_key(header::ETAG));
+        let denied = read_json(denied).await;
+        assert!(denied.get("metadata").is_none(), "{denied}");
+        assert!(denied.get("metadata-location").is_none(), "{denied}");
+        let body = denied.to_string();
+        for table in &fixture.tables {
+            assert!(!body.contains(&table.metadata_location), "{body}");
+            assert!(!body.contains(&table.table_uuid), "{body}");
+        }
     }
 
     let commit = Request::builder()
         .method("POST")
-        .uri(PATH)
+        .uri(path.as_str())
         .header(header::AUTHORIZATION, format!("Bearer {}", fixture.token))
         .header(header::CONTENT_TYPE, "application/json")
         .body(Body::from(r#"{"requirements":[],"updates":[]}"#))
@@ -248,6 +297,10 @@ async fn upstream_load_table_uses_arco_state_and_authentication() {
     let response = router.oneshot(commit).await.unwrap();
     assert_eq!(response.status(), StatusCode::NOT_IMPLEMENTED);
     println!(
-        "Lakekeeper loadTable returned the Arco pointer and metadata. Arco rejected missing and invalid JWTs. Commit is closed."
+        "Lakekeeper returned both Arco table identities and ETags, preserved Arco's 404, exposed no credentials, and rejected missing, malformed, and wrong-signature JWTs. POST returned 501."
     );
+}
+
+async fn read_json(response: Response) -> Value {
+    serde_json::from_slice(&to_bytes(response.into_body(), 64 * 1024).await.unwrap()).unwrap()
 }

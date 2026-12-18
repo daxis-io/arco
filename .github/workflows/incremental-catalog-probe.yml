@@ -3,7 +3,7 @@ name: Incremental Catalog Probe
 on:
   workflow_dispatch:
   pull_request:
-    branches: [main, experiment/incremental-catalog-state, experiment/indexed-production-schema, experiment/indexed-schema-commit-records, perf/indexed-marker-reuse-s3]
+    branches: [main, experiment/incremental-catalog-state, experiment/indexed-production-schema, experiment/indexed-schema-commit-records, perf/indexed-marker-reuse-s3, experiment/put-path-isolation]
     paths:
       - '.github/workflows/incremental-catalog-probe.yml'
       - 'experiments/incremental-catalog-probe/**'
@@ -54,6 +54,7 @@ jobs:
           export CARGO_TARGET_DIR="$RUNNER_TEMP/indexed-catalog-target"
           mkdir -p receipts
           git rev-parse HEAD | tee receipts/source-sha.txt
+          python3 -B experiments/incremental-catalog-probe/vectors/check_v3.py
           cargo fmt --manifest-path "$MANIFEST" -- --check
           cargo fmt --all -- --check
           cargo clippy --locked -p arco-catalog --features test-utils --lib --tests -j 2 -- -D warnings
@@ -65,6 +66,7 @@ jobs:
           ARCO_INCREMENTAL_REPORT="$PWD/receipts/scaling.json" \
           ARCO_PRODUCTION_SCHEMA_REPORT="$PWD/receipts/production-scaling.json" \
           ARCO_COMMIT_RECORD_REPORT="$PWD/receipts/commit-record-scaling.json" \
+          ARCO_CODEC_CAPACITY_REPORT="$PWD/receipts/codec-capacity.json" \
             cargo test --locked --manifest-path "$MANIFEST" -j 2
           cargo build --locked --manifest-path "$MANIFEST" -j 2 --example loopback
           target="$(cargo metadata --locked --manifest-path "$MANIFEST" --no-deps --format-version 1 |

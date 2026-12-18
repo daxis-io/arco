@@ -17,6 +17,7 @@ pub(crate) const MAX_VALUE_BYTES: usize = 2048;
 pub(crate) struct Cell {
     pub generation: u64,
     pub expires_at_ms: Option<i64>,
+    #[serde(with = "crate::byte_string")]
     pub value: Option<Vec<u8>>,
 }
 
@@ -45,7 +46,7 @@ pub(crate) fn digest(scope: &str, bytes: &[u8]) -> String {
 pub(crate) fn commitment(scope: &str, domain: &[u8], bytes: &[u8]) -> String {
     use sha2::{Digest, Sha256};
     let mut hash = Sha256::new();
-    hash.update(b"arco/incremental-catalog-probe/v1");
+    hash.update(b"arco/incremental-catalog-probe/v3");
     hash.update((domain.len() as u64).to_be_bytes());
     hash.update(domain);
     hash.update((scope.len() as u64).to_be_bytes());
@@ -229,7 +230,7 @@ mod tests {
     #[test]
     fn page_vectors_bind_scope_generation_tombstones_and_expiry() {
         let vectors: Vec<serde_json::Value> =
-            serde_json::from_str(include_str!("../vectors/page-v1.json")).unwrap();
+            serde_json::from_str(include_str!("../vectors/page-v3.json")).unwrap();
         for vector in vectors {
             let scope = vector["scope"].as_str().unwrap();
             let node: Node = serde_json::from_value(vector["node"].clone()).unwrap();
@@ -245,6 +246,33 @@ mod tests {
                 commitment(scope, b"pack-index", &wire)
             );
         }
+    }
+
+    #[test]
+    fn compact_cells_distinguish_empty_live_values_and_tombstones() {
+        let live = Cell {
+            generation: 1,
+            expires_at_ms: None,
+            value: Some(vec![]),
+        };
+        let dead = Cell {
+            value: None,
+            ..live.clone()
+        };
+        assert_eq!(serde_json::to_value(&live).unwrap()["value"], "");
+        assert!(serde_json::to_value(&dead).unwrap()["value"].is_null());
+        for cell in [live, dead] {
+            assert_eq!(
+                serde_json::from_slice::<Cell>(&encode(&cell).unwrap()).unwrap(),
+                cell
+            );
+        }
+        assert!(
+            serde_json::from_str::<Cell>(
+                r#"{"generation":1,"expires_at_ms":null,"value":[0,255]}"#
+            )
+            .is_err()
+        );
     }
 
     #[test]

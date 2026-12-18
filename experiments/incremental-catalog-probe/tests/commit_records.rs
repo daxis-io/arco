@@ -721,3 +721,91 @@ async fn successor_validation_error_refreshes_before_returning() {
     assert!(matches!(error, Err(CatalogError::AlreadyExists { .. })));
     assert_eq!(&backend.counts.snapshot()[..5], &[1, 0, 0, 0, 0]);
 }
+
+#[tokio::test]
+async fn capacity_ledger_preserves_every_admitted_revision_across_packing() {
+    use arco_catalog::catalog_authority::commit_records::SchemaCommitContext;
+    use arco_core::storage::StorageBackend;
+    let (backend, storage, authority) = fixture(true, 100).await;
+    let context = SchemaCommitContext::new(storage.clone());
+    let objects = backend
+        .inner
+        .list("tenant=tenant/workspace=workspace/experiments/")
+        .await
+        .unwrap();
+    let head_path = &objects
+        .iter()
+        .find(|object| object.path.ends_with("/head.json"))
+        .unwrap()
+        .path;
+    let mut revisions = Vec::new();
+    let mut ledger = Vec::new();
+    let mut stopped = None;
+    for index in 0..8 {
+        let name = format!("capacity-{index}");
+        let request = continuation_request(&name, &name, Some("alice"));
+        backend.counts.reset();
+        let pending = commit::prepare_cached(&authority, &context, &request)
+            .await
+            .unwrap();
+        let records = pending.records.clone();
+        match pending.publish().await {
+            Ok(result) => {
+                let put_counts = backend.counts.snapshot();
+                let head_bytes = backend.inner.get(head_path).await.unwrap();
+                let head: serde_json::Value = serde_json::from_slice(&head_bytes).unwrap();
+                let inline = head["inline"].as_object().unwrap();
+                let encoded: usize = inline.values().map(|v| v.as_str().unwrap().len()).sum();
+                let page_bytes: usize = inline
+                    .values()
+                    .map(|v| {
+                        let text = v.as_str().unwrap();
+                        if head["format"] == "arco-indexed-journal-probe-v2" {
+                            text.len() / 2
+                        } else {
+                            text.len() / 4 * 3
+                                - text.bytes().rev().take_while(|b| *b == b'=').count()
+                        }
+                    })
+                    .sum();
+                ledger.push(serde_json::json!({"revision":index+1,"format":head["format"],"head_bytes":head_bytes.len(),
+                    "inline_pages":inline.len(),"inline_encoded_bytes":encoded,"inline_page_bytes":page_bytes,
+                    "head_nonpayload_bytes":head_bytes.len()-encoded,
+                    "new_record_value_bytes":records.iter().map(|(_,b,_)|b.len()).sum::<usize>(),
+                    "put_bytes":result.work.put_bytes,"backend_puts":put_counts[4]}));
+                revisions.push((result.token, records));
+            }
+            Err(arco_incremental_catalog_probe::Error::Backpressure(reason)) => {
+                assert_eq!(backend.counts.snapshot()[4], 0);
+                stopped = Some(reason);
+                break;
+            }
+            Err(error) => panic!("unexpected publication: {error}"),
+        }
+    }
+    assert!(revisions.len() >= 2);
+    let before = Authority::new(storage.clone());
+    for (token, rows) in &revisions {
+        for (key, bytes, _) in rows {
+            assert_eq!(
+                before.get_at(token, key).await.unwrap().0.as_ref(),
+                Some(bytes)
+            );
+        }
+    }
+    let packing = authority.pack().await.unwrap();
+    let fresh = Authority::new(storage);
+    for (token, rows) in &revisions {
+        for (key, bytes, _) in rows {
+            assert_eq!(
+                fresh.get_at(token, key).await.unwrap().0.as_ref(),
+                Some(bytes)
+            );
+        }
+    }
+    let report = serde_json::json!({"base_schemas":100,"admitted":revisions.len(),"stopped":stopped,
+        "samples":ledger,"packing":packing,"exact_records_verified_before_and_after":revisions.len()*4});
+    if let Ok(path) = std::env::var("ARCO_CODEC_CAPACITY_REPORT") {
+        std::fs::write(path, serde_json::to_vec_pretty(&report).unwrap()).unwrap();
+    }
+}

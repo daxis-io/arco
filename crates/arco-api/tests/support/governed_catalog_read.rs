@@ -557,7 +557,7 @@ fn net_revenue_cents(orders: &Bytes, refunds: &Bytes) -> i64 {
         .sum()
 }
 
-pub(super) async fn append_grant(
+pub async fn append_grant(
     storage: &ScopedStorage,
     table_id: &str,
     principal: &str,

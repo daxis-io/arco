@@ -370,13 +370,8 @@ async fn governed_delta_preview_serves_pinned_manifest_and_exact_ranges_until_re
         managed_delta_fixture(probe.clone(), STORAGE_ROOT, WORKSPACE).await;
     let reader = table_read_rs256_jwt(TENANT, WORKSPACE, READER);
     let other_reader = table_read_rs256_jwt(TENANT, WORKSPACE, INTRUDER);
-    super::governed_catalog_read::append_grant(
-        &fixture.storage,
-        &fixture.table_id,
-        INTRUDER,
-        "SELECT",
-    )
-    .await;
+    governed_catalog_read::append_grant(&fixture.storage, &fixture.table_id, INTRUDER, "SELECT")
+        .await;
     let log = delta_orders_commit(&fixture, &paths, 0, &[100], None).await;
     commit_delta(&owner, &fixture.table_id, &reader, 0, &log).await;
 

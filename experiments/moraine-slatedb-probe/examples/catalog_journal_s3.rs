@@ -91,11 +91,27 @@ fn race_barrier(if_match: bool) {
     }
 }
 
-fn check_trace_scope(method: &str, host: &str, path: &str, _prefix: Option<&str>, if_match: bool) {
-    let in_scope = TRACE_SCOPE
-        .get()
-        .is_some_and(|(expected_host, root)| host == expected_host && path.starts_with(root));
-    if !in_scope || !matches!(method, "DELETE" | "GET" | "HEAD" | "LIST" | "PUT") {
+fn check_trace_scope(method: &str, host: &str, path: &str, prefix: Option<&str>, if_match: bool) {
+    let in_scope = TRACE_SCOPE.get().is_some_and(|(expected_host, root)| {
+        if host != expected_host {
+            return false;
+        }
+        if path.starts_with(root) {
+            return true;
+        }
+        let Some((expected_path, expected_prefix)) = root
+            .strip_prefix('/')
+            .and_then(|value| value.split_once('/'))
+        else {
+            return false;
+        };
+        method == "GET"
+            && path == format!("/{expected_path}")
+            && prefix.is_some_and(|value| {
+                value.starts_with(&expected_prefix.replace("%3D", "="))
+            })
+    });
+    if !in_scope || !matches!(method, "DELETE" | "GET" | "HEAD" | "PUT") {
         let _ = emit(&json!({"error":"request outside admitted scope"}));
         std::process::exit(1);
     }

@@ -97,6 +97,8 @@ pub mod metastore;
 pub mod metrics;
 pub mod objects;
 pub mod parquet_util;
+#[cfg(feature = "test-utils")]
+pub mod qualification_inline;
 mod read_model;
 pub mod reader;
 pub mod reconciler;

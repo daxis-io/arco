@@ -45,6 +45,9 @@ use tokio::task::JoinHandle;
 use tower::ServiceExt;
 use uuid::Uuid;
 
+#[path = "commit_flow/mixed_writer.rs"]
+mod mixed_writer;
+
 struct Fixture {
     backend: Arc<TracingMemoryBackend>,
     storage: Arc<ScopedStorage>,
@@ -1007,7 +1010,7 @@ async fn test_remove_snapshots_prunes_snapshot_log_before_removed_entry() {
 }
 
 #[tokio::test]
-async fn test_stale_marker_takeover_uses_fresh_metadata_location_when_orphan_exists() {
+async fn legacy_orphan_cannot_be_distinguished_from_a_restored_pointer() {
     let fixture = Fixture::new().await;
     let service = CommitService::new(Arc::clone(&fixture.storage));
 
@@ -1083,30 +1086,15 @@ async fn test_stale_marker_takeover_uses_fresh_metadata_location_when_orphan_exi
             &fixture.tenant,
             &fixture.workspace,
         )
-        .await
-        .expect("stale takeover should commit with a fresh metadata location");
-
-    assert_ne!(response.metadata_location, stale_metadata_location);
-    assert!(
-        response.metadata_location.starts_with(&format!(
-            "{}/metadata/1-{key_hash}-",
-            fixture.table_location
-        )),
-        "takeover metadata location should remain tied to the idempotency key"
-    );
-
-    let idempotency_store = IdempotencyStoreImpl::new(Arc::clone(&fixture.storage));
-    let (marker, _) = idempotency_store
-        .load(&fixture.table_uuid, &key_hash)
-        .await
-        .expect("load marker")
-        .expect("marker exists");
-    assert_eq!(marker.status, IdempotencyStatus::Committed);
-    assert_ne!(marker.event_id, stale_marker.event_id);
-    assert_eq!(
-        marker.response_metadata_location.as_deref(),
-        Some(response.metadata_location.as_str())
-    );
+        .await;
+    assert!(matches!(
+        response,
+        Err(CommitError::RetryAfter { seconds: 600 })
+    ));
+    let retained: IdempotencyMarker =
+        serde_json::from_slice(&fixture.storage.get(&marker_path).await.unwrap()).unwrap();
+    assert_eq!(retained.event_id, stale_marker.event_id);
+    assert_eq!(retained.status, IdempotencyStatus::InProgress);
 }
 
 // Stale-marker takeover races (#360, #526).
@@ -1144,10 +1132,10 @@ enum RaceMode {
     /// releases it.
     OriginalStallsAfterPointerCas,
     /// The takeover's fence lands first. The takeover then waits at its
-    /// commit CAS until the original attempt's pointer CAS has run.
+    /// commit CAS until the original attempt's permit CAS has run.
     FenceLandsFirst,
     /// An unrelated writer commits while the takeover's first pointer write is
-    /// held; the original attempt's pointer CAS runs after it.
+    /// held. The original tries to publish after the takeover retires it.
     UnrelatedWriterWinsBeforeFence,
     /// The original attempt's pointer CAS lands and the attempt stalls as in
     /// `OriginalStallsAfterPointerCas`. An unrelated writer then commits on
@@ -1158,7 +1146,7 @@ enum RaceMode {
     TakeoverFailsBeforeFence,
     /// Three attempts. The first takeover's fence is held until a second
     /// takeover has loaded the pointer and won K's marker, then lands before
-    /// the second takeover's fence. The first takeover's commit CAS and the
+    /// the second takeover's fence. The first takeover's permit CAS and the
     /// original attempt's metadata write are held until the test releases
     /// them.
     SupersededTakeoverFencesLate,
@@ -1176,8 +1164,7 @@ enum RaceMode {
     /// The takeover attempt loads the pointer and is held reading its base
     /// metadata. An unrelated writer commits, and only then does the original
     /// attempt load the pointer, build on that commit and claim K, so it holds
-    /// a newer pointer version than the takeover. It is held at its pointer
-    /// CAS, and after it, until the test releases it.
+    /// a newer pointer version than the takeover. It is held at its permit CAS.
     OriginalHoldsNewerVersion,
     /// Just before each of the takeover's fence writes, the backend rewrites
     /// the stored pointer with a later `updated_at`, as another attempt's
@@ -1212,46 +1199,45 @@ enum RaceMode {
     /// original attempt is held at its pointer CAS loads the pointer and is
     /// held reading the base metadata until the test releases it.
     OriginalLandsWhileRetryLoads,
-    /// Three attempts. The first takeover's fence is held until the test
-    /// releases it. Meanwhile the original attempt's pointer CAS lands, and
-    /// the original attempt is then held before it records its commit until
-    /// the test ends it. A second takeover then starts from the pointer that
-    /// names the original commit and runs unheld.
-    LaterTakeoverCommitsOnOriginal,
-    /// As `LaterTakeoverCommitsOnOriginal`, but once the second takeover's
-    /// pointer CAS lands, the write that records its own commit for K is held
-    /// until the test releases it.
+    /// The original publishes while the first takeover waits at its fence.
+    /// A restart sees only the takeover marker. Some tests simulate legacy
+    /// marker removal to exercise a later publication under the same key.
+    OriginalLandsBeforeRestart,
+    /// As above, but hold the later writer at committed-marker finalization.
     LaterTakeoverRecordHeld,
-    /// Three attempts. The first takeover's fence is held until the test
-    /// releases it. Meanwhile the original attempt's pointer CAS lands, and
-    /// the original attempt is then held before it records its commit until
-    /// the test ends it. A second takeover that starts after that takes K
-    /// over from the first and is held at its fence until the test ends it.
+    /// Both takeovers win their markers before the original publishes.
+    /// The second dies at its fence and the first resumes after another commit.
     LaterTakeoverDiesAtFence,
-    /// The original attempt is held at its pointer CAS until the test ends
-    /// it, so its commit never lands.
+    /// Hold the original after publishing snapshot 2 on top of snapshot 1.
+    OriginalAppendBeforeTrim,
+    /// On a non-empty table A holds at the permission CAS, T1 at its fence.
+    TakeoverCrash,
+    /// The original attempt is held before its publication permission CAS.
     OriginalDiesBeforePointerCas,
 }
 
 impl RaceMode {
-    /// Whether a second takeover replaces the first one's marker.
+    /// Whether to backdate the first takeover for another stale retry.
     const fn chains_takeovers(self) -> bool {
         matches!(
             self,
             Self::SupersededTakeoverFencesLate
                 | Self::NewerTakeoverFencesFirst
                 | Self::OriginalLandsMidChain
-                | Self::LaterTakeoverCommitsOnOriginal
+                | Self::OriginalLandsBeforeRestart
                 | Self::LaterTakeoverRecordHeld
+                | Self::TakeoverCrash
                 | Self::LaterTakeoverDiesAtFence
         )
     }
 
     /// The sequence number of the metadata file the original attempt writes:
-    /// it builds on the unrelated commit in `OriginalHoldsNewerVersion`, and
-    /// on the base commit otherwise.
+    /// some schedules publish an unrelated commit before it claims the key.
     const fn original_sequence(self) -> i64 {
-        if matches!(self, Self::OriginalHoldsNewerVersion) {
+        if matches!(
+            self,
+            Self::OriginalHoldsNewerVersion | Self::OriginalAppendBeforeTrim | Self::TakeoverCrash
+        ) {
             2
         } else {
             1
@@ -1364,14 +1350,11 @@ struct RaceLatches {
     second_fence_entered: Latch,
     /// `FenceLandsFirst`: the takeover reached its commit CAS.
     takeover_cas_entered: Latch,
-    /// `FenceLandsFirst`, and the modes that hold the original attempt at its
-    /// pointer CAS: the original attempt's pointer CAS ran.
+    /// The original attempt ran its intercepted permit or pointer CAS.
     original_attempted: Latch,
-    /// The original attempt reached its pointer CAS, in the modes that hold
-    /// it there.
+    /// The original attempt reached its intercepted permit or pointer CAS.
     original_cas_entered: Latch,
-    /// Opened by the test: the original attempt may run its pointer CAS, in
-    /// the modes that hold it there.
+    /// The test allows the original attempt to run its intercepted CAS.
     original_cas_released: Latch,
     /// In the modes that hold the takeover attempt's base-metadata read (see
     /// [`TakeoverRaceBackend::held_base_read`]): that read is held, after the
@@ -1382,7 +1365,7 @@ struct RaceLatches {
     takeover_load_released: Latch,
     /// `OriginalLandsRecordHeld` and `OriginalLandsRecreateHeld`: a write that
     /// settles K's marker as `Committed` is held. `LaterTakeoverRecordHeld`:
-    /// the second takeover's write that records its own commit is held.
+    /// the later writer's committed marker is held.
     record_entered: Latch,
     /// In the modes that hold a write that records a commit for K: opened by
     /// the test: that write may run.
@@ -1443,6 +1426,8 @@ struct TakeoverRaceBackend {
     inner: TracingMemoryBackend,
     setup: Arc<TakeoverRaceSetup>,
     enabled: Arc<AtomicBool>,
+    // Keep the requested number of oldest entries plus the immediate predecessor.
+    trim_next_log: Arc<Mutex<Option<usize>>>,
     latches: Arc<RaceLatches>,
     fence_attempts: Arc<Mutex<Vec<FenceAttempt>>>,
     /// Fence writes seen so far, whatever their outcome.
@@ -1463,6 +1448,7 @@ impl TakeoverRaceBackend {
             inner: TracingMemoryBackend::new(),
             setup: Arc::new(setup),
             enabled: Arc::new(AtomicBool::new(false)),
+            trim_next_log: Arc::default(),
             latches: Arc::new(RaceLatches::default()),
             fence_attempts: Arc::new(Mutex::new(Vec::new())),
             fence_writes: Arc::new(AtomicUsize::new(0)),
@@ -1568,18 +1554,23 @@ impl TakeoverRaceBackend {
                 wait_for: Some(&latches.original_released),
                 ..Gate::default()
             },
-            (RaceMode::OriginalLandsMidChain, MetadataWrite::Original) => Gate {
+            (
+                RaceMode::OriginalLandsMidChain | RaceMode::LaterTakeoverDiesAtFence,
+                MetadataWrite::Original,
+            ) => Gate {
                 wait_for: Some(&latches.second_takeover),
                 ..Gate::default()
             },
             (
                 RaceMode::OriginalHoldsNewerVersion
                 | RaceMode::OtherRequestReclaimsKey
+                | RaceMode::OriginalAppendBeforeTrim
                 | RaceMode::OriginalCoveredBeforeRetry
                 | RaceMode::OriginalCoveredWhileRetryLoads
                 | RaceMode::OriginalLandsRecordHeld
                 | RaceMode::OriginalLandsRecreateHeld
                 | RaceMode::OriginalLandsWhileRetryLoads
+                | RaceMode::TakeoverCrash
                 | RaceMode::OriginalDiesBeforePointerCas,
                 MetadataWrite::Original,
             ) => Gate::default(),
@@ -1614,11 +1605,12 @@ impl TakeoverRaceBackend {
                 | RaceMode::OriginalStallsAfterPointerCas
                 | RaceMode::UnrelatedWriterLandsOnOriginal
                 | RaceMode::OriginalLandsMidChain
+                | RaceMode::OriginalAppendBeforeTrim
                 | RaceMode::OriginalCoveredBeforeRetry
                 | RaceMode::OriginalCoveredWhileRetryLoads
                 | RaceMode::OriginalLandsRecordHeld
                 | RaceMode::OriginalLandsRecreateHeld
-                | RaceMode::LaterTakeoverCommitsOnOriginal
+                | RaceMode::OriginalLandsBeforeRestart
                 | RaceMode::LaterTakeoverRecordHeld
                 | RaceMode::LaterTakeoverDiesAtFence,
                 PointerWrite::Original,
@@ -1626,7 +1618,10 @@ impl TakeoverRaceBackend {
                 on_success: Some(&latches.original_committed),
                 ..Gate::default()
             },
-            (RaceMode::OriginalLandsWhileRetryLoads, PointerWrite::Original) => Gate {
+            (
+                RaceMode::TakeoverCrash | RaceMode::OriginalLandsWhileRetryLoads,
+                PointerWrite::Original,
+            ) => Gate {
                 announce: Some(&latches.original_cas_entered),
                 wait_for: Some(&latches.original_cas_released),
                 on_success: Some(&latches.original_committed),
@@ -1669,8 +1664,11 @@ impl TakeoverRaceBackend {
                 wait_for: Some(&latches.unrelated_landed),
                 ..Gate::default()
             },
-            (RaceMode::UnrelatedWriterWinsBeforeFence, PointerWrite::Original)
-            | (
+            (RaceMode::UnrelatedWriterWinsBeforeFence, PointerWrite::Original) => Gate {
+                wait_for: Some(&latches.original_cas_released),
+                ..Gate::default()
+            },
+            (
                 RaceMode::UnrelatedWriterLandsOnOriginal,
                 PointerWrite::Fence { .. } | PointerWrite::Takeover { .. },
             ) => Gate {
@@ -1700,14 +1698,17 @@ impl TakeoverRaceBackend {
             (RaceMode::SupersededTakeoverFencesLate, PointerWrite::Takeover { nth: 0 })
             | (
                 RaceMode::OriginalLandsMidChain
-                | RaceMode::LaterTakeoverCommitsOnOriginal
+                | RaceMode::OriginalLandsBeforeRestart
                 | RaceMode::LaterTakeoverRecordHeld,
                 PointerWrite::Fence { nth: 0 },
             ) => Gate {
                 wait_for: Some(&latches.superseded_released),
                 ..Gate::default()
             },
-            (RaceMode::LaterTakeoverDiesAtFence, PointerWrite::Fence { nth: 0 }) => Gate {
+            (
+                RaceMode::TakeoverCrash | RaceMode::LaterTakeoverDiesAtFence,
+                PointerWrite::Fence { nth: 0 },
+            ) => Gate {
                 announce: Some(&latches.takeover_pointer_entered),
                 wait_for: Some(&latches.superseded_released),
                 ..Gate::default()
@@ -1738,15 +1739,17 @@ impl TakeoverRaceBackend {
     fn original_receipt_gate(&self) -> Gate<'_> {
         match self.setup.mode {
             RaceMode::OriginalStallsAfterPointerCas
+            | RaceMode::TakeoverCrash
             | RaceMode::UnrelatedWriterLandsOnOriginal
             | RaceMode::OriginalLandsMidChain
             | RaceMode::OriginalHoldsNewerVersion
+            | RaceMode::OriginalAppendBeforeTrim
             | RaceMode::OriginalCoveredBeforeRetry
             | RaceMode::OriginalCoveredWhileRetryLoads
             | RaceMode::OriginalLandsRecordHeld
             | RaceMode::OriginalLandsRecreateHeld
             | RaceMode::OriginalLandsWhileRetryLoads
-            | RaceMode::LaterTakeoverCommitsOnOriginal
+            | RaceMode::OriginalLandsBeforeRestart
             | RaceMode::LaterTakeoverRecordHeld
             | RaceMode::LaterTakeoverDiesAtFence => Gate {
                 wait_for: Some(&self.latches.original_released),
@@ -1816,8 +1819,7 @@ impl TakeoverRaceBackend {
             RaceMode::OriginalLandsRecordHeld | RaceMode::OriginalLandsRecreateHeld => {
                 Some((&latches.record_entered, &latches.record_released))
             }
-            // The second takeover records its own location; a record of the
-            // original commit passes.
+            // Hold the later writer's record but allow the original's.
             RaceMode::LaterTakeoverRecordHeld
                 if marker.metadata_location != self.setup.original_metadata_location =>
             {
@@ -2018,6 +2020,41 @@ impl StorageBackend for TakeoverRaceBackend {
         if !self.enabled.load(Ordering::SeqCst) {
             return self.inner.put(path, data, precondition).await;
         }
+        // Hold revocable writers at the one-shot grant. Writers already
+        // inside the pointer CAS have an uncertain outcome after a crash.
+        if path.contains("/publication/v1/")
+            && matches!(precondition, WritePrecondition::MatchesVersion(_))
+        {
+            let permit: serde_json::Value = serde_json::from_slice(&data).unwrap();
+            if permit.get("state").unwrap() == "Publishing" {
+                let target = permit.pointer("/attempt/target").unwrap().as_str().unwrap();
+                let write = if target == self.setup.original_metadata_location
+                    && matches!(
+                        self.setup.mode,
+                        RaceMode::TakeoverCrash
+                            | RaceMode::OriginalHoldsNewerVersion
+                            | RaceMode::OriginalDiesBeforePointerCas
+                            | RaceMode::FenceLandsFirst
+                            | RaceMode::UnrelatedWriterWinsBeforeFence
+                    ) {
+                    Some(PointerWrite::Original)
+                } else if self.setup.mode == RaceMode::SupersededTakeoverFencesLate
+                    && self
+                        .takeover_locations()
+                        .first()
+                        .is_some_and(|first| first == target)
+                {
+                    Some(PointerWrite::Takeover { nth: 0 })
+                } else {
+                    None
+                };
+                if let Some(write) = write {
+                    let mut gate = self.pointer_gate(write);
+                    gate.on_success = None;
+                    return self.put_gated(gate, path, data, precondition).await;
+                }
+            }
+        }
         if path.ends_with(&self.setup.marker_path) {
             return self.put_marker(path, data, precondition).await;
         }
@@ -2030,6 +2067,16 @@ impl StorageBackend for TakeoverRaceBackend {
                 .await;
         }
         if let Some(write) = self.classify_metadata(path) {
+            assert!(matches!(precondition, WritePrecondition::DoesNotExist));
+            let mut data = data;
+            let trim = self.trim_next_log.lock().unwrap().take();
+            if let Some(keep) = trim {
+                let mut metadata: TableMetadata = serde_json::from_slice(&data).unwrap();
+                let last = metadata.metadata_log.pop().unwrap();
+                metadata.metadata_log.truncate(keep);
+                metadata.metadata_log.push(last);
+                data = Bytes::from(serde_json::to_vec(&metadata).unwrap());
+            }
             return self
                 .put_gated(self.metadata_gate(write), path, data, precondition)
                 .await;
@@ -2111,7 +2158,7 @@ impl TakeoverRaceFixture {
             .put(
                 &format!("{metadata_dir}/00000.metadata.json"),
                 Bytes::from(serde_json::to_vec(&metadata).expect("serialize base metadata")),
-                WritePrecondition::None,
+                WritePrecondition::DoesNotExist,
             )
             .await
             .expect("put base metadata");
@@ -2332,7 +2379,7 @@ impl TakeoverRaceFixture {
         serde_json::from_slice(&bytes).expect("decode the committed receipt")
     }
 
-    /// Removes K's marker, as idempotency GC does after its grace period.
+    /// Simulates legacy removal of an unresolved marker before #623.
     async fn remove_marker(&self) {
         self.storage
             .delete(&IdempotencyMarker::storage_path(
@@ -2645,6 +2692,7 @@ async fn test_stale_takeover_keeps_conflict_when_unrelated_writer_wins_pointer()
     .await
     .expect("unrelated writer should commit");
     let takeover_result = join("takeover attempt", takeover).await;
+    fixture.backend.latches.original_cas_released.open();
     let original_result = join("original attempt", original).await;
 
     assert!(
@@ -2907,32 +2955,17 @@ async fn test_superseded_stale_takeover_does_not_fence_again_after_losing_the_ke
         .await;
 }
 
-/// #360, three attempts: the original attempt's commit lands after a second
-/// takeover loaded the pointer, while the first takeover's fence is still
-/// held. The second takeover only holds the first takeover's location, so it
-/// cannot prove which attempt landed, but the landed location carries K's key
-/// hash. It must answer 503 without caching a conflict, and the original
-/// attempt and the first takeover then record the landed commit.
+/// The second takeover can follow the first takeover's link back to A.
 #[tokio::test]
-async fn test_stale_takeover_does_not_cache_conflict_when_original_lands_mid_chain() {
+async fn second_takeover_recovers_original_that_lands_mid_chain() {
     let fixture = TakeoverRaceFixture::new(RaceMode::OriginalLandsMidChain).await;
     let (original, first, second) = fixture.start_chain().await;
-    let second_result = join("second takeover", second).await;
-    assert!(
-        matches!(second_result, Err(CommitError::RetryAfter { .. })),
-        "the second takeover must not cache a conflict for a commit under its key, \
-         got {second_result:?}"
-    );
-    let open_marker = fixture.marker().await;
+    let second_result = join("second takeover", second).await.unwrap();
     assert_eq!(
-        open_marker.status,
-        IdempotencyStatus::InProgress,
-        "K must stay open for the landed attempt to record"
-    );
-    assert_eq!(
-        fixture.pointer().await.current_metadata_location,
+        second_result.metadata_location,
         fixture.original_metadata_location
     );
+    assert_eq!(fixture.marker().await.status, IdempotencyStatus::Committed);
 
     fixture.backend.latches.original_released.open();
     let original_response = join("original attempt", original)
@@ -2963,48 +2996,458 @@ async fn test_stale_takeover_does_not_cache_conflict_when_original_lands_mid_cha
         .await;
 }
 
-/// #360, #526, three attempts: the original attempt's commit lands after the
-/// first takeover won K's marker, while that takeover's fence is held, and the
-/// original attempt then stalls. A second takeover loads the pointer, which
-/// names the original commit, and takes K over from the first. It holds only
-/// the first takeover's location, so it applies the request again (residual
-/// risk 1) and records its own commit for K. The first takeover's late fence
-/// then loses, and the pointer names the second takeover's commit: its file
-/// name carries K's hash, and its metadata log lists the original location.
-/// The first takeover must leave K to that commit, as for any commit under K
-/// it cannot attribute, rather than return the original location, so its
-/// client's retry, the second takeover and every replay get one answer.
+impl TakeoverRaceFixture {
+    fn object_versions(&self) -> HashMap<String, String> {
+        let storage = &self.backend.inner;
+        storage
+            .paths()
+            .into_iter()
+            .map(|path| {
+                let version = storage.version(&path).unwrap();
+                (path, version)
+            })
+            .collect()
+    }
+
+    fn permit_path(&self, marker: &IdempotencyMarker) -> String {
+        format!(
+            "tenant={}/workspace={}/_catalog/iceberg_idempotency/{}/publication/v1/{}.permit",
+            self.tenant, self.workspace, self.table_uuid, marker.event_id
+        )
+    }
+
+    async fn assert_unresolved_on_restart(&self) {
+        let (marker, _) = self.marker_with_version().await;
+        assert!(marker.is_stale(chrono::Duration::minutes(10)));
+        let before = self.object_versions();
+        for _ in 0..2 {
+            self.backend.inner.clear_operations();
+            // replay() constructs a new CommitService on every call.
+            assert!(matches!(
+                self.replay().await,
+                Err(CommitError::RetryAfter { seconds: 600 })
+            ));
+            assert_eq!(self.object_versions(), before);
+            assert!(
+                !self
+                    .backend
+                    .inner
+                    .operations()
+                    .iter()
+                    .any(|op| matches!(op, StorageOp::Put { .. } | StorageOp::Delete { .. }))
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn stale_deterministic_reclaim_after_legacy_cleanup_and_pruning_is_ambiguous() {
+    let fixture = TakeoverRaceFixture::new(RaceMode::OriginalCoveredBeforeRetry).await;
+    let original = fixture.spawn_attempt(ORIGINAL_CLIENT);
+    within(
+        "K published",
+        fixture.backend.latches.original_committed.wait(),
+    )
+    .await;
+    end_attempt("crash after pointer CAS", original).await;
+    let claimed = fixture.marker().await;
+    fixture.commit_unrelated().await;
+    fixture.remove_marker().await;
+    *fixture.backend.trim_next_log.lock().unwrap() = Some(0);
+    let head = join(
+        "pruning successor",
+        fixture.spawn_commit("other", &Uuid::now_v7().to_string(), 909),
+    )
+    .await
+    .unwrap();
+    let current: TableMetadata = serde_json::from_slice(
+        &fixture
+            .backend
+            .inner
+            .get(&head.metadata_location)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(current.metadata_log.len(), 1);
+    assert!(
+        !current
+            .metadata_log
+            .iter()
+            .any(|entry| entry.metadata_file == claimed.metadata_location)
+    );
+    assert_eq!(
+        current
+            .snapshots
+            .iter()
+            .filter(|s| s.snapshot_id == TAKEOVER_RACE_SNAPSHOT_ID)
+            .count(),
+        1
+    );
+
+    // Crash just after a new create-only claim for K on the later base.
+    let reclaim = IdempotencyMarker::new_in_progress(
+        fixture.idempotency_key.clone(),
+        fixture.table_uuid,
+        claimed.request_hash,
+        head.metadata_location,
+        format!(
+            "{}/metadata/4-{}.metadata.json",
+            current.location, fixture.key_hash
+        ),
+    );
+    assert!(matches!(
+        IdempotencyStoreImpl::new(Arc::clone(&fixture.storage))
+            .claim(&reclaim)
+            .await
+            .unwrap(),
+        ClaimResult::Success { .. }
+    ));
+    fixture.assert_unresolved_on_restart().await;
+    assert_eq!(fixture.pointer().await.current_snapshot_id, Some(909));
+
+    // Also exercise the current claim path, stopping before the metadata PUT.
+    fixture.remove_marker().await;
+    fixture
+        .backend
+        .inner
+        .inject_failure(&reclaim.metadata_location);
+    assert!(matches!(
+        fixture.replay().await,
+        Err(CommitError::Iceberg(
+            arco_iceberg::error::IcebergError::Internal { .. }
+        ))
+    ));
+    fixture.backend.inner.clear_failures();
+    let fresh = fixture.marker().await;
+    assert_ne!(fresh.event_id, reclaim.event_id);
+    assert_eq!(fresh.metadata_location, reclaim.metadata_location);
+    assert!(
+        fixture
+            .backend
+            .inner
+            .version(&fixture.permit_path(&fresh))
+            .is_some()
+    );
+    fixture.assert_unresolved_on_restart().await;
+    fixture.commit_unrelated().await;
+    fixture.assert_unresolved_on_restart().await;
+}
+
+#[tokio::test]
+async fn stale_claim_after_same_uuid_pointer_restore_is_ambiguous() {
+    let fixture = TakeoverRaceFixture::new(RaceMode::OriginalCoveredBeforeRetry).await;
+    let base = fixture.pointer().await;
+    assert_eq!(base.version, 1);
+    let original = fixture.spawn_attempt(ORIGINAL_CLIENT);
+    within(
+        "K published",
+        fixture.backend.latches.original_committed.wait(),
+    )
+    .await;
+    end_attempt("crash before committed receipt", original).await;
+    let store = PointerStoreImpl::new(Arc::clone(&fixture.storage));
+    let (published, version) = store.load(&fixture.table_uuid).await.unwrap().unwrap();
+    assert_eq!(
+        published.current_metadata_location,
+        fixture.marker().await.metadata_location
+    );
+    assert!(matches!(
+        store
+            .compare_and_swap(&fixture.table_uuid, &version, &base)
+            .await
+            .unwrap(),
+        arco_iceberg::pointer::CasResult::Success { .. }
+    ));
+    assert_eq!(fixture.pointer().await, base);
+    fixture.assert_unresolved_on_restart().await;
+    let (_, version) = store.load(&fixture.table_uuid).await.unwrap().unwrap();
+    assert!(matches!(
+        store
+            .compare_and_swap(&fixture.table_uuid, &version, &published)
+            .await
+            .unwrap(),
+        arco_iceberg::pointer::CasResult::Success { .. }
+    ));
+    // Legacy v1 claims have no permit. Exact evidence still recovers them.
+    fixture
+        .backend
+        .inner
+        .delete(&fixture.permit_path(&fixture.marker().await))
+        .await
+        .unwrap();
+    let replay = fixture.replay().await.unwrap();
+    assert_eq!(
+        replay.metadata_location,
+        published.current_metadata_location
+    );
+    assert_eq!(replay.metadata, fixture.stored_original_metadata().await);
+}
+
+#[tokio::test]
+async fn stale_append_replays_only_with_exact_retained_history() {
+    for retained in [false, true] {
+        let fixture = TakeoverRaceFixture::new(RaceMode::OriginalAppendBeforeTrim).await;
+        let append = |id| fixture.spawn_commit("other", &Uuid::now_v7().to_string(), id);
+        join("snapshot 1", append(1)).await.unwrap();
+        let original = fixture.spawn_commit(ORIGINAL_CLIENT, &fixture.idempotency_key, 2);
+        within(
+            "snapshot 2 published",
+            fixture.backend.latches.original_committed.wait(),
+        )
+        .await;
+        end_attempt("crash after pointer CAS", original).await;
+        let claimed = fixture.marker().await;
+        let original = fixture.stored_original_metadata().await;
+        let third = join("snapshot 3", append(3)).await.unwrap();
+        if !retained {
+            *fixture.backend.trim_next_log.lock().unwrap() = Some(0);
+        }
+        let fourth = join("snapshot 4", append(4)).await.unwrap();
+        let before = fixture.object_versions();
+        for _ in 0..2 {
+            let retry = join(
+                "fresh retry",
+                fixture.spawn_commit("retry", &fixture.idempotency_key, 2),
+            )
+            .await;
+            if retained {
+                let response = retry.expect("replay snapshot 2");
+                assert_eq!(response.metadata_location, claimed.metadata_location);
+                assert_eq!(response.metadata, original);
+                let marker = fixture.marker().await;
+                assert_eq!(marker.status, IdempotencyStatus::Committed);
+                assert_eq!(marker.event_id, claimed.event_id);
+                let receipt = fixture.committed_receipt(&claimed.metadata_location).await;
+                assert_eq!(receipt.event_id, claimed.event_id);
+                assert_eq!(receipt.snapshot_id, Some(2));
+                assert_eq!(
+                    receipt.previous_metadata_location.as_ref(),
+                    Some(&claimed.base_metadata_location)
+                );
+            } else {
+                assert!(matches!(
+                    retry,
+                    Err(CommitError::RetryAfter { seconds: 600 })
+                ));
+                assert_eq!(fixture.object_versions(), before);
+            }
+            let pointer = fixture.pointer().await;
+            assert_eq!(pointer.current_metadata_location, fourth.metadata_location);
+            assert_eq!(
+                pointer.previous_metadata_location.as_ref(),
+                Some(&third.metadata_location)
+            );
+            assert_eq!(pointer.refs["main"].snapshot_id, 4);
+            let head: TableMetadata = serde_json::from_slice(
+                &fixture
+                    .backend
+                    .inner
+                    .get(&pointer.current_metadata_location)
+                    .await
+                    .unwrap(),
+            )
+            .unwrap();
+            assert_eq!(head.current_snapshot_id, Some(4));
+            assert_eq!(head.refs["main"].snapshot_id, 4);
+            assert_eq!(
+                head.snapshots.iter().filter(|s| s.snapshot_id == 2).count(),
+                1
+            );
+            assert_eq!(fixture.stored_original_metadata().await, original);
+        }
+    }
+}
+
+#[tokio::test]
+async fn restart_after_takeover_dies_before_fence_never_reapplies_an_earlier_attempt() {
+    let fixture = TakeoverRaceFixture::new(RaceMode::OriginalLandsBeforeRestart).await;
+    let (original, takeover) = fixture.start_race().await;
+    within(
+        "original published after takeover",
+        fixture.backend.latches.original_committed.wait(),
+    )
+    .await;
+    end_attempt("original before recording", original).await;
+    end_attempt("takeover before fence", takeover).await;
+    assert_ne!(
+        fixture.marker().await.metadata_location,
+        fixture.original_metadata_location
+    );
+    fixture.commit_unrelated().await;
+    *fixture.backend.trim_next_log.lock().unwrap() = Some(0);
+    let head = fixture.commit_unrelated().await;
+    fixture.assert_unresolved_on_restart().await;
+
+    // An older binary could have replaced the claim again *after* the trim.
+    // Its own base is unchanged, but it already includes the original append.
+    let (mut legacy, version) = fixture.marker_with_version().await;
+    legacy.event_id = ulid::Ulid::new();
+    legacy.base_metadata_location = head.metadata_location;
+    legacy.metadata_location = format!(
+        "{}/metadata/4-{}-{}.metadata.json",
+        head.metadata["location"].as_str().unwrap(),
+        fixture.key_hash,
+        legacy.event_id
+    );
+    assert!(matches!(
+        IdempotencyStoreImpl::new(Arc::clone(&fixture.storage))
+            .finalize(&legacy, &version)
+            .await
+            .unwrap(),
+        FinalizeResult::Success { .. }
+    ));
+    fixture.assert_unresolved_on_restart().await;
+    assert!(fixture.backend.fence_attempts().is_empty());
+}
+
+#[tokio::test]
+async fn lost_fence_with_a_gap_neither_refences_nor_caches_a_conflict() {
+    let fixture = TakeoverRaceFixture::new(RaceMode::OriginalLandsBeforeRestart).await;
+    let (original, takeover) = fixture.start_race().await;
+    within(
+        "original published after takeover",
+        fixture.backend.latches.original_committed.wait(),
+    )
+    .await;
+    end_attempt("original before recording", original).await;
+    fixture.commit_unrelated().await;
+    // Even a retained base is insufficient when the actual successor is missing.
+    *fixture.backend.trim_next_log.lock().unwrap() = Some(1);
+    fixture.commit_unrelated().await;
+    let before = fixture.object_versions();
+    fixture.backend.latches.superseded_released.open();
+    assert!(matches!(
+        join("lost fence", takeover).await,
+        Err(CommitError::RetryAfter { .. })
+    ));
+    assert_eq!(fixture.object_versions(), before);
+    assert_eq!(
+        fixture.backend.fence_attempts(),
+        vec![state_preserving_fence(FenceWriteResult::Rejected)]
+    );
+    fixture.assert_unresolved_on_restart().await;
+}
+
+#[tokio::test]
+async fn lost_fence_uses_transaction_visibility_for_the_log_check() {
+    use arco_iceberg::pointer::PendingPointerUpdate;
+    use arco_iceberg::transactions::TransactionRecord;
+
+    for committed in [false, true] {
+        let fixture = TakeoverRaceFixture::new(RaceMode::OriginalLandsBeforeRestart).await;
+        let (original, takeover) = fixture.start_race().await;
+        within(
+            "original published",
+            fixture.backend.latches.original_committed.wait(),
+        )
+        .await;
+        end_attempt("original before recording", original).await;
+        let covered = fixture.commit_unrelated().await;
+        let pointer = fixture.pointer().await;
+
+        // Only the pending head has pruned the original. The raw current log
+        // still proves it landed until the transaction record commits.
+        let tx_id = Uuid::now_v7().to_string();
+        let mut tx = TransactionRecord::new_preparing(tx_id.clone(), "tx-hash".into());
+        if committed {
+            tx = tx.commit();
+        }
+        let mut head: TableMetadata = serde_json::from_value(covered.metadata).unwrap();
+        head.metadata_log = vec![arco_iceberg::types::MetadataLogEntry {
+            extra: serde_json::Map::new(),
+            metadata_file: covered.metadata_location,
+            timestamp_ms: head.last_updated_ms,
+        }];
+        head.last_sequence_number += 1;
+        let location = format!("{}/metadata/{tx_id}.metadata.json", head.location);
+        fixture
+            .backend
+            .inner
+            .put(
+                &location,
+                Bytes::from(serde_json::to_vec(&head).unwrap()),
+                WritePrecondition::DoesNotExist,
+            )
+            .await
+            .unwrap();
+        let pending = pointer.with_pending(PendingPointerUpdate {
+            tx_id: tx_id.clone(),
+            metadata_location: location,
+            snapshot_id: head.current_snapshot_id,
+            last_sequence_number: head.last_sequence_number,
+            prepared_at: chrono::Utc::now(),
+        });
+        let tx_path = TransactionRecord::storage_path(&tx_id);
+        fixture
+            .storage
+            .put(
+                &tx_path,
+                Bytes::from(serde_json::to_vec(&tx).unwrap()),
+                WritePrecondition::DoesNotExist,
+            )
+            .await
+            .unwrap();
+        // Seed the prepare outside the backend's single-table fence gates.
+        let pointer_path = format!(
+            "tenant={}/workspace={}/{}",
+            fixture.tenant, fixture.workspace, fixture.backend.setup.pointer_path
+        );
+        fixture
+            .backend
+            .inner
+            .put(
+                &pointer_path,
+                Bytes::from(serde_json::to_vec(&pending).unwrap()),
+                WritePrecondition::None,
+            )
+            .await
+            .unwrap();
+
+        let before = fixture.object_versions();
+        fixture.backend.latches.superseded_released.open();
+        let result = join("lost fence", takeover).await;
+        if committed {
+            assert!(matches!(result, Err(CommitError::RetryAfter { .. })));
+            assert_eq!(fixture.object_versions(), before);
+            fixture.assert_unresolved_on_restart().await;
+        } else {
+            assert_eq!(
+                result.unwrap().metadata_location,
+                fixture.original_metadata_location
+            );
+            assert_eq!(fixture.marker().await.status, IdempotencyStatus::Committed);
+        }
+        assert_eq!(fixture.pointer().await, pending);
+        assert_eq!(
+            fixture.storage.get(&tx_path).await.unwrap(),
+            serde_json::to_vec(&tx).unwrap()
+        );
+    }
+}
+
+// #526: simulate legacy marker removal after the original landed. This
+// deliberately creates a later same-key publication without relying on the
+// stale retry to duplicate a commit. Exercise current, covered and still
+// unrecorded later attempts separately when the old fence loses.
 #[tokio::test]
 async fn test_superseded_takeover_leaves_the_key_to_a_later_commit_under_it() {
-    let fixture = TakeoverRaceFixture::new(RaceMode::LaterTakeoverCommitsOnOriginal).await;
+    let fixture = TakeoverRaceFixture::new(RaceMode::OriginalLandsBeforeRestart).await;
     let (original, first) = fixture.start_race().await;
     within(
         "original attempt's pointer CAS should land",
         fixture.backend.latches.original_committed.wait(),
     )
     .await;
-    let second_response = join(
-        "second takeover",
-        fixture.spawn_attempt("second-takeover-writer"),
-    )
-    .await
-    .expect("the second takeover should commit its own attempt");
-    let takeover_locations = fixture.backend.takeover_locations();
-    assert_eq!(
-        takeover_locations.len(),
-        2,
-        "two takeovers should have won K's marker, got {takeover_locations:?}"
-    );
-    assert_eq!(
-        takeover_locations.last(),
-        Some(&second_response.metadata_location),
-        "the second takeover should publish its own attempt-unique location"
-    );
+    fixture.remove_marker().await;
+    let second_response = join("later writer", fixture.spawn_attempt("later-writer"))
+        .await
+        .expect("the later writer should commit its own attempt");
     assert!(
         second_response
             .metadata_location
-            .contains(&format!("/metadata/2-{}-", fixture.key_hash)),
-        "the second takeover should commit on top of the original commit, got {}",
+            .contains(&format!("/metadata/2-{}.metadata.json", fixture.key_hash)),
+        "the later writer should commit on top of the original commit, got {}",
         second_response.metadata_location
     );
     let (_, recorded_version) = fixture.marker_with_version().await;
@@ -3017,11 +3460,8 @@ async fn test_superseded_takeover_leaves_the_key_to_a_later_commit_under_it() {
     );
     assert_eq!(
         fixture.backend.fence_attempts(),
-        vec![
-            state_preserving_fence(FenceWriteResult::Applied),
-            state_preserving_fence(FenceWriteResult::Rejected),
-        ],
-        "the second takeover's fence lands, and the first takeover's late fence loses"
+        vec![state_preserving_fence(FenceWriteResult::Rejected)],
+        "the first takeover's late fence loses"
     );
     let (_, version) = fixture.marker_with_version().await;
     assert_eq!(
@@ -3034,29 +3474,19 @@ async fn test_superseded_takeover_leaves_the_key_to_a_later_commit_under_it() {
     end_attempt("original attempt", original).await;
 }
 
-/// #526, three attempts: as
-/// `test_superseded_takeover_leaves_the_key_to_a_later_commit_under_it`, but
-/// an unrelated commit lands on top of the second takeover's commit before the
-/// first takeover's late fence. The pointer then names the unrelated commit,
-/// whose metadata log lists the original location and, after it, the second
-/// takeover's location, which carries K's hash. The first takeover must still
-/// leave K to the second takeover's commit rather than return the original
-/// location.
 #[tokio::test]
 async fn test_superseded_takeover_leaves_the_key_to_a_covered_later_commit_under_it() {
-    let fixture = TakeoverRaceFixture::new(RaceMode::LaterTakeoverCommitsOnOriginal).await;
+    let fixture = TakeoverRaceFixture::new(RaceMode::OriginalLandsBeforeRestart).await;
     let (original, first) = fixture.start_race().await;
     within(
         "original attempt's pointer CAS should land",
         fixture.backend.latches.original_committed.wait(),
     )
     .await;
-    let second_response = join(
-        "second takeover",
-        fixture.spawn_attempt("second-takeover-writer"),
-    )
-    .await
-    .expect("the second takeover should commit its own attempt");
+    fixture.remove_marker().await;
+    let second_response = join("later writer", fixture.spawn_attempt("later-writer"))
+        .await
+        .expect("the later writer should commit its own attempt");
     let unrelated = fixture.commit_unrelated().await;
     let covering: TableMetadata = serde_json::from_value(unrelated.metadata.clone())
         .expect("decode the unrelated commit's metadata");
@@ -3071,7 +3501,7 @@ async fn test_superseded_takeover_leaves_the_key_to_a_covered_later_commit_under
             fixture.original_metadata_location.as_str(),
             second_response.metadata_location.as_str(),
         ],
-        "the unrelated commit should cover the second takeover's commit on the original one"
+        "the unrelated commit should cover the later writer's commit on the original one"
     );
     let (_, recorded_version) = fixture.marker_with_version().await;
 
@@ -3084,11 +3514,8 @@ async fn test_superseded_takeover_leaves_the_key_to_a_covered_later_commit_under
     );
     assert_eq!(
         fixture.backend.fence_attempts(),
-        vec![
-            state_preserving_fence(FenceWriteResult::Applied),
-            state_preserving_fence(FenceWriteResult::Rejected),
-        ],
-        "the second takeover's fence lands, and the first takeover's late fence loses"
+        vec![state_preserving_fence(FenceWriteResult::Rejected)],
+        "the first takeover's late fence loses"
     );
     let (marker, version) = fixture.marker_with_version().await;
     assert_eq!(
@@ -3102,7 +3529,7 @@ async fn test_superseded_takeover_leaves_the_key_to_a_covered_later_commit_under
     let replay = fixture
         .replay()
         .await
-        .expect("a replay must return the second takeover's commit");
+        .expect("a replay must return the later writer's commit");
     assert_eq!(replay.metadata_location, second_response.metadata_location);
     assert_eq!(
         fixture.pointer().await.current_metadata_location,
@@ -3111,13 +3538,6 @@ async fn test_superseded_takeover_leaves_the_key_to_a_covered_later_commit_under
     end_attempt("original attempt", original).await;
 }
 
-/// #526, three attempts: as
-/// `test_superseded_takeover_leaves_the_key_to_a_covered_later_commit_under_it`,
-/// but the second takeover is held after its pointer CAS lands, before it
-/// records its commit for K, while the unrelated commit lands on top and the
-/// first takeover's late fence loses. K's marker is still the second
-/// takeover's in-progress one. The first takeover must leave it alone, so
-/// that the second takeover records its own commit and K keeps one answer.
 #[tokio::test]
 async fn test_superseded_takeover_leaves_the_key_to_a_later_attempt_that_has_not_recorded_it() {
     let fixture = TakeoverRaceFixture::new(RaceMode::LaterTakeoverRecordHeld).await;
@@ -3127,22 +3547,23 @@ async fn test_superseded_takeover_leaves_the_key_to_a_later_attempt_that_has_not
         fixture.backend.latches.original_committed.wait(),
     )
     .await;
-    let second = fixture.spawn_attempt("second-takeover-writer");
+    fixture.remove_marker().await;
+    let second = fixture.spawn_attempt("later-writer");
     within(
-        "second takeover should commit and reach its record of that commit",
+        "later writer should commit and reach its record of that commit",
         fixture.backend.latches.record_entered.wait(),
     )
     .await;
     let second_location = fixture.pointer().await.current_metadata_location;
     assert!(
-        second_location.contains(&format!("/metadata/2-{}-", fixture.key_hash)),
-        "the second takeover should commit on top of the original commit, got {second_location}"
+        second_location.contains(&format!("/metadata/2-{}.metadata.json", fixture.key_hash)),
+        "the later writer should commit on top of the original commit, got {second_location}"
     );
     let (owner, owner_version) = fixture.marker_with_version().await;
     assert_eq!(owner.status, IdempotencyStatus::InProgress);
     assert_eq!(
         owner.metadata_location, second_location,
-        "K's marker must be the second takeover's"
+        "K's marker must be the later writer's"
     );
     let unrelated = fixture.commit_unrelated().await;
 
@@ -3156,21 +3577,18 @@ async fn test_superseded_takeover_leaves_the_key_to_a_later_attempt_that_has_not
     let (_, version) = fixture.marker_with_version().await;
     assert_eq!(
         version, owner_version,
-        "the first takeover must leave the second takeover's marker alone"
+        "the first takeover must leave the later writer's marker alone"
     );
 
     fixture.backend.latches.record_released.open();
-    let second_response = join("second takeover", second)
+    let second_response = join("later writer", second)
         .await
-        .expect("the second takeover should record its own commit");
+        .expect("the later writer should record its own commit");
     assert_eq!(second_response.metadata_location, second_location);
     assert_eq!(
         fixture.backend.fence_attempts(),
-        vec![
-            state_preserving_fence(FenceWriteResult::Applied),
-            state_preserving_fence(FenceWriteResult::Rejected),
-        ],
-        "the second takeover's fence lands, and the first takeover's late fence loses"
+        vec![state_preserving_fence(FenceWriteResult::Rejected)],
+        "the first takeover's late fence loses"
     );
     let marker = fixture.marker().await;
     assert_eq!(marker.status, IdempotencyStatus::Committed);
@@ -3182,7 +3600,7 @@ async fn test_superseded_takeover_leaves_the_key_to_a_later_attempt_that_has_not
     let replay = fixture
         .replay()
         .await
-        .expect("a replay must return the second takeover's commit");
+        .expect("a replay must return the later writer's commit");
     assert_eq!(replay.metadata_location, second_location);
     assert_eq!(
         fixture.pointer().await.current_metadata_location,
@@ -3191,38 +3609,29 @@ async fn test_superseded_takeover_leaves_the_key_to_a_later_attempt_that_has_not
     end_attempt("original attempt", original).await;
 }
 
-/// #526, three attempts: the original attempt's commit lands while the first
-/// takeover's fence is held, and the original attempt stalls. An unrelated
-/// commit lands on top, and a second takeover then takes K over from the
-/// first, which leaves it only the first takeover's location, and dies at its
-/// fence. When the first takeover's late fence loses, it no longer owns K,
-/// but the metadata log of the unrelated commit's metadata file lists the
-/// original location and no later attempt under K. The first takeover checks
-/// that log before it checks ownership, so it records the original commit.
-/// Checking ownership first would answer 503 and leave K in progress under
-/// the dead takeover, and a retry after the in-progress timeout would apply
-/// the request again.
+/// #526: the second takeover dies at its fence. The first no longer owns
+/// the marker, but still holds the original location and can prove it landed.
 #[tokio::test]
 async fn test_superseded_takeover_records_a_covered_commit_after_a_later_takeover_dies() {
     let fixture = TakeoverRaceFixture::new(RaceMode::LaterTakeoverDiesAtFence).await;
     let (original, first) = fixture.start_race().await;
     within(
-        "original attempt's pointer CAS should land",
-        fixture.backend.latches.original_committed.wait(),
-    )
-    .await;
-    within(
         "first takeover should reach its fence",
         fixture.backend.latches.takeover_pointer_entered.wait(),
     )
     .await;
-    let unrelated = fixture.commit_unrelated().await;
     let second = fixture.spawn_attempt("second-takeover-writer");
     within(
         "second takeover should take K over and reach its fence",
         fixture.backend.latches.second_fence_entered.wait(),
     )
     .await;
+    within(
+        "original attempt's pointer CAS should land",
+        fixture.backend.latches.original_committed.wait(),
+    )
+    .await;
+    let unrelated = fixture.commit_unrelated().await;
     let owner = fixture.marker().await;
     assert_eq!(owner.status, IdempotencyStatus::InProgress);
     assert_eq!(
@@ -3338,7 +3747,7 @@ async fn test_stale_takeover_fences_reloaded_pointer_before_caching_conflict() {
 
     fixture.backend.latches.original_cas_released.open();
     within(
-        "original attempt's pointer CAS should run",
+        "original attempt's permit CAS should run",
         fixture.backend.latches.original_attempted.wait(),
     )
     .await;
@@ -3889,17 +4298,172 @@ async fn test_retry_reloads_the_pointer_after_claiming_the_key() {
     end_attempt("original attempt", original).await;
 }
 
-/// #526 control: the original attempt dies before its pointer CAS, so its
-/// commit never lands, and an unrelated commit lands on the base commit. The
-/// metadata log of the unrelated commit's metadata file does not list the
-/// original location, so the retry takes K over and commits its own attempt,
-/// as before.
 #[tokio::test]
-async fn test_retry_takes_over_when_original_location_is_not_in_the_metadata_log() {
+async fn writer_inside_pointer_cas_stays_unresolved_until_it_lands() {
+    let fixture = TakeoverRaceFixture::new(RaceMode::OtherRequestReclaimsKey).await;
+    let original = fixture.spawn_attempt(ORIGINAL_CLIENT);
+    within(
+        "inside pointer CAS",
+        fixture.backend.latches.original_cas_entered.wait(),
+    )
+    .await;
+    fixture.assert_unresolved_on_restart().await;
+    fixture.backend.latches.original_cas_released.open();
+    let published = join("A publishes", original).await.unwrap();
+    let after = fixture.object_versions();
+    let replay = fixture.replay().await.unwrap();
+    assert_eq!(replay.metadata_location, published.metadata_location);
+    assert_eq!(replay.metadata, published.metadata);
+    assert_eq!(fixture.object_versions(), after);
+}
+
+#[tokio::test]
+async fn unreadable_or_mismatched_permit_cannot_authorize_takeover() {
     let fixture = TakeoverRaceFixture::new(RaceMode::OriginalDiesBeforePointerCas).await;
     let original = fixture.spawn_attempt(ORIGINAL_CLIENT);
     within(
-        "original attempt should reach its pointer CAS",
+        "before grant",
+        fixture.backend.latches.original_cas_entered.wait(),
+    )
+    .await;
+    end_attempt("A crashes", original).await;
+    let path = fixture.permit_path(&fixture.marker().await);
+    let backend = &fixture.backend.inner;
+    let gc = IdempotencyGarbageCollector::new(
+        Arc::clone(&fixture.storage),
+        Arc::new(PointerStoreImpl::new(Arc::clone(&fixture.storage))),
+    );
+    let markers = gc.list_all_markers().await.unwrap();
+    assert_eq!(markers.total_count, 1);
+    assert_eq!(
+        markers.parse_errors + markers.path_mismatches + markers.read_errors,
+        0
+    );
+    backend.inject_failure(&path);
+    fixture.assert_unresolved_on_restart().await;
+    backend.clear_failures();
+    let mut permit: serde_json::Value =
+        serde_json::from_slice(&backend.get(&path).await.unwrap()).unwrap();
+    permit["request_hash"] = "different".into();
+    backend
+        .put(
+            &path,
+            Bytes::from(serde_json::to_vec(&permit).unwrap()),
+            WritePrecondition::MatchesVersion(backend.version(&path).unwrap()),
+        )
+        .await
+        .unwrap();
+    fixture.assert_unresolved_on_restart().await;
+}
+
+#[tokio::test]
+async fn live_second_takeover_after_crash_before_fence_on_nonempty_table() {
+    for advanced in [false, true] {
+        for original_wins in [false, true] {
+            let fixture = TakeoverRaceFixture::new(RaceMode::TakeoverCrash).await;
+            fixture.commit_unrelated().await;
+            let original = fixture.spawn_attempt(ORIGINAL_CLIENT);
+            within(
+                "A ready",
+                fixture.backend.latches.original_cas_entered.wait(),
+            )
+            .await;
+            let a = fixture.marker().await;
+            let first = fixture.spawn_attempt("T1");
+            within(
+                "T1 before fence",
+                fixture.backend.latches.takeover_pointer_entered.wait(),
+            )
+            .await;
+            end_attempt("T1 before fence", first).await;
+            let t1 = fixture.marker().await;
+            assert_ne!(a.event_id, t1.event_id);
+            assert!(t1.is_stale(chrono::Duration::minutes(10)));
+            if original_wins {
+                fixture.backend.latches.original_cas_released.open();
+                within(
+                    "A publishes",
+                    fixture.backend.latches.original_committed.wait(),
+                )
+                .await;
+            }
+            end_attempt("A crashes", original).await;
+            if advanced {
+                join(
+                    "other",
+                    fixture.spawn_commit("other", &Uuid::now_v7().to_string(), 909),
+                )
+                .await
+                .unwrap();
+            }
+            let before = fixture.pointer().await;
+            if original_wins {
+                fixture
+                    .backend
+                    .inner
+                    .inject_failure(fixture.permit_path(&a));
+                fixture.assert_unresolved_on_restart().await;
+                fixture.backend.inner.clear_failures();
+            }
+            let replay = fixture.replay().await.unwrap();
+            let owner = fixture.marker().await;
+            if original_wins {
+                assert_eq!(replay.metadata_location, a.metadata_location);
+                assert_eq!(replay.metadata, fixture.stored_original_metadata().await);
+                assert_eq!(owner.event_id, a.event_id);
+                assert_eq!(fixture.pointer().await, before);
+                assert_eq!(fixture.backend.takeover_locations().len(), 1);
+            } else {
+                assert_eq!(fixture.backend.takeover_locations().len(), 2);
+                assert_ne!(owner.event_id, a.event_id);
+                assert_ne!(owner.event_id, t1.event_id);
+                assert_eq!(
+                    fixture.pointer().await.previous_metadata_location,
+                    Some(before.current_metadata_location)
+                );
+            }
+            assert_eq!(
+                fixture
+                    .committed_receipt(&replay.metadata_location)
+                    .await
+                    .event_id,
+                owner.event_id
+            );
+            let after = fixture.object_versions();
+            assert_eq!(
+                fixture.replay().await.unwrap().metadata_location,
+                replay.metadata_location
+            );
+            assert_eq!(fixture.object_versions(), after);
+            let head = fixture.pointer().await;
+            let visible: TableMetadata = serde_json::from_slice(
+                &fixture
+                    .backend
+                    .inner
+                    .get(&head.current_metadata_location)
+                    .await
+                    .unwrap(),
+            )
+            .unwrap();
+            assert_eq!(
+                visible
+                    .snapshots
+                    .iter()
+                    .filter(|s| s.snapshot_id == TAKEOVER_RACE_SNAPSHOT_ID)
+                    .count(),
+                1
+            );
+        }
+    }
+}
+
+/// The unrelated commit directly replaced the original attempt's base.
+#[tokio::test]
+async fn test_retry_takes_over_after_a_proven_unrelated_successor() {
+    let fixture = TakeoverRaceFixture::new(RaceMode::OriginalDiesBeforePointerCas).await;
+    let original = fixture.spawn_attempt(ORIGINAL_CLIENT);
+    within(
+        "original attempt should reach its permit CAS",
         fixture.backend.latches.original_cas_entered.wait(),
     )
     .await;
@@ -4284,6 +4848,9 @@ async fn test_transactions_commit_single_table_without_idempotency_key_returns_2
 
 struct SingleTableHttpFixture {
     app: Router,
+    backend: Arc<TracingMemoryBackend>,
+    storage: Arc<ScopedStorage>,
+    table_uuid: Uuid,
     tenant: String,
     workspace: String,
     table_name: String,
@@ -4297,13 +4864,6 @@ impl SingleTableHttpFixture {
         let table_name = "orders".to_string();
 
         let storage_backend: Arc<dyn StorageBackend> = backend.clone();
-        let config = IcebergConfig {
-            allow_write: true,
-            ..Default::default()
-        };
-        let state = IcebergState::with_config(storage_backend.clone(), config)
-            .with_compactor_factory(Arc::new(Tier1CompactorFactory));
-
         let catalog_storage =
             ScopedStorage::new(storage_backend.clone(), tenant.clone(), workspace.clone())
                 .expect("scoped storage");
@@ -4343,7 +4903,7 @@ impl SingleTableHttpFixture {
             .put(
                 &metadata_path,
                 Bytes::from(metadata_bytes),
-                WritePrecondition::None,
+                WritePrecondition::DoesNotExist,
             )
             .await
             .expect("put metadata");
@@ -4360,19 +4920,35 @@ impl SingleTableHttpFixture {
             .await
             .expect("put pointer");
 
-        let app = Router::new()
-            .nest("/v1/:prefix", arco_iceberg::routes::catalog::routes())
-            .layer(axum::middleware::from_fn(
-                arco_iceberg::context::context_middleware,
-            ))
-            .with_state(state);
-
         Self {
-            app,
+            app: Self::router(storage_backend),
+            backend,
+            storage: Arc::new(catalog_storage),
+            table_uuid,
             tenant,
             workspace,
             table_name,
         }
+    }
+
+    fn router(storage_backend: Arc<dyn StorageBackend>) -> Router {
+        let config = IcebergConfig {
+            allow_write: true,
+            ..Default::default()
+        };
+        let state = IcebergState::with_config(storage_backend, config)
+            .with_compactor_factory(Arc::new(Tier1CompactorFactory));
+
+        Router::new()
+            .nest(
+                "/v1/:prefix",
+                arco_iceberg::routes::catalog::routes()
+                    .merge(arco_iceberg::routes::tables::routes()),
+            )
+            .layer(axum::middleware::from_fn(
+                arco_iceberg::context::context_middleware,
+            ))
+            .with_state(state)
     }
 
     fn request_body(&self, snapshot_id: i64) -> serde_json::Value {
@@ -4432,8 +5008,99 @@ impl SingleTableHttpFixture {
     }
 }
 
+#[tokio::test]
+async fn single_table_routes_retry_ambiguous_claims_and_replay_proven_success() {
+    for transaction in [false, true] {
+        let fixture = SingleTableHttpFixture::new().await;
+        let key = Uuid::now_v7().to_string();
+        let body = fixture.request_body(2);
+        let (uri, payload, success) = if transaction {
+            (
+                "/v1/arco/transactions/commit",
+                &body,
+                StatusCode::NO_CONTENT,
+            )
+        } else {
+            (
+                "/v1/arco/namespaces/sales/tables/orders",
+                &body["table-changes"][0],
+                StatusCode::OK,
+            )
+        };
+        let send = || {
+            fixture.app.clone().oneshot(
+                Request::post(uri)
+                    .header("X-Tenant-Id", &fixture.tenant)
+                    .header("X-Workspace-Id", &fixture.workspace)
+                    .header("Idempotency-Key", &key)
+                    .header("Content-Type", "application/json")
+                    .body(Body::from(payload.to_string()))
+                    .unwrap(),
+            )
+        };
+        let pointers = PointerStoreImpl::new(Arc::clone(&fixture.storage));
+        let (base, _) = pointers.load(&fixture.table_uuid).await.unwrap().unwrap();
+        let response = send().await.unwrap();
+        assert_eq!(response.status(), success);
+        let original = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let markers = IdempotencyStoreImpl::new(Arc::clone(&fixture.storage));
+        let (mut marker, version) = markers
+            .load(&fixture.table_uuid, &IdempotencyMarker::hash_key(&key))
+            .await
+            .unwrap()
+            .unwrap();
+        marker.status = IdempotencyStatus::InProgress;
+        marker.started_at -= chrono::Duration::hours(1);
+        marker.committed_at = None;
+        marker.response_metadata_location = None;
+        let FinalizeResult::Success { version } =
+            markers.finalize(&marker, &version).await.unwrap()
+        else {
+            unreachable!()
+        };
+        let (published, current) = pointers.load(&fixture.table_uuid).await.unwrap().unwrap();
+        let arco_iceberg::pointer::CasResult::Success { new_version } = pointers
+            .compare_and_swap(&fixture.table_uuid, &current, &base)
+            .await
+            .unwrap()
+        else {
+            unreachable!()
+        };
+        let response = send().await.unwrap();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(response.headers()["Retry-After"], "600");
+        assert_eq!(
+            markers
+                .load(&fixture.table_uuid, &marker.idempotency_key_hash)
+                .await
+                .unwrap()
+                .unwrap()
+                .1,
+            version
+        );
+        assert!(matches!(
+            pointers
+                .compare_and_swap(&fixture.table_uuid, &new_version, &published)
+                .await
+                .unwrap(),
+            arco_iceberg::pointer::CasResult::Success { .. }
+        ));
+        let replay = send().await.unwrap();
+        assert_eq!(replay.status(), success);
+        assert_eq!(
+            axum::body::to_bytes(replay.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+            original
+        );
+    }
+}
+
 struct MultiTableHttpFixture {
     app: Router,
+    backend: Arc<TracingMemoryBackend>,
     tenant: String,
     workspace: String,
     table_names: Vec<String>,
@@ -4524,6 +5191,7 @@ impl MultiTableHttpFixture {
 
         Self {
             app,
+            backend,
             tenant,
             workspace,
             table_names,
@@ -4881,6 +5549,242 @@ async fn test_transactions_commit_multi_table_returns_204() {
         StatusCode::NO_CONTENT,
         "Multi-table transaction should return 204"
     );
+}
+
+#[tokio::test]
+async fn rest_commit_reads_upstream_v2_without_properties() {
+    commit_on_upstream_v2_heads(false).await;
+}
+
+#[tokio::test]
+async fn multi_table_commit_reads_upstream_v2_without_properties() {
+    commit_on_upstream_v2_heads(true).await;
+}
+
+async fn commit_on_upstream_v2_heads(multi_table: bool) {
+    use serde_json::json;
+
+    let fixture = MultiTableHttpFixture::new(IcebergConfig {
+        allow_write: true,
+        allow_multi_table_transactions: true,
+        ..IcebergConfig::default()
+    })
+    .await;
+    let transaction = "/v1/arco/transactions/commit";
+    let mut seed = fixture.multi_table_request_body();
+    for change in seed
+        .get_mut("table-changes")
+        .unwrap()
+        .as_array_mut()
+        .unwrap()
+    {
+        *change.pointer_mut("/updates/0/snapshot/summary").unwrap() =
+            json!({"operation": "append"});
+    }
+    seed.pointer_mut("/table-changes/1/updates")
+        .unwrap()
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"action": "set-properties", "updates": {"owner": "data-eng"}}));
+    let response = fixture
+        .send_transaction(transaction, Some(Uuid::now_v7().to_string()), &seed)
+        .await;
+    let status = response.status();
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    assert_eq!(
+        status,
+        StatusCode::NO_CONTENT,
+        "{}",
+        String::from_utf8_lossy(&body)
+    );
+
+    let pointers = PointerStoreImpl::new(Arc::clone(&fixture.storage));
+    let scope = format!("tenant={}/workspace={}/", fixture.tenant, fixture.workspace);
+    let read_path = |location: &str| location.strip_prefix(&scope).unwrap().to_string();
+    let mut heads = Vec::new();
+    for (index, uuid) in fixture.table_ids.iter().enumerate() {
+        let (pointer, _) = pointers.load(uuid).await.unwrap().unwrap();
+        let path = read_path(&pointer.current_metadata_location);
+        let original = fixture.storage.get(&path).await.unwrap();
+        let upstream: iceberg::spec::TableMetadata = serde_json::from_slice(&original).unwrap();
+        let bytes = Bytes::from(serde_json::to_vec(&upstream).unwrap());
+        let wire: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(wire.get("format-version"), Some(&json!(2)));
+        for key in ["snapshots", "snapshot-log", "metadata-log"] {
+            assert!(
+                !wire.get(key).unwrap().as_array().unwrap().is_empty(),
+                "{key}"
+            );
+        }
+        if index == 0 {
+            assert!(wire.get("properties").is_none());
+        } else {
+            assert_eq!(wire.get("properties"), Some(&json!({"owner": "data-eng"})));
+        }
+        fixture
+            .storage
+            .put(&path, bytes.clone(), WritePrecondition::None)
+            .await
+            .unwrap();
+        heads.push((pointer, path, bytes));
+    }
+
+    let mut request = seed;
+    for change in request
+        .get_mut("table-changes")
+        .unwrap()
+        .as_array_mut()
+        .unwrap()
+    {
+        *change.get_mut("updates").unwrap() =
+            json!([{"action": "remove-properties", "removals": ["absent"]}]);
+    }
+    let (uri, body, status) = if multi_table {
+        (transaction, &request, StatusCode::NO_CONTENT)
+    } else {
+        (
+            "/v1/arco/namespaces/sales/tables/orders",
+            request.pointer("/table-changes/0").unwrap(),
+            StatusCode::OK,
+        )
+    };
+    let response = fixture
+        .send_transaction(uri, Some(Uuid::now_v7().to_string()), body)
+        .await;
+    let actual = response.status();
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    assert_eq!(actual, status, "{}", String::from_utf8_lossy(&body));
+
+    let changed_tables = if multi_table { 2 } else { 1 };
+    for (index, (previous, path, bytes)) in heads.iter().take(changed_tables).enumerate() {
+        let (pointer, _) = pointers.load(&previous.table_uuid).await.unwrap().unwrap();
+        assert_eq!(
+            pointer.last_sequence_number,
+            previous.last_sequence_number + 1
+        );
+        assert_eq!(
+            pointer.previous_metadata_location.as_deref(),
+            Some(previous.current_metadata_location.as_str())
+        );
+        assert_eq!(fixture.storage.get(path).await.unwrap(), *bytes);
+        let written = fixture
+            .storage
+            .get(&read_path(&pointer.current_metadata_location))
+            .await
+            .unwrap();
+        let written: serde_json::Value = serde_json::from_slice(&written).unwrap();
+        let expected = if index == 0 {
+            json!({})
+        } else {
+            json!({"owner": "data-eng"})
+        };
+        assert_eq!(written.get("properties"), Some(&expected));
+        if !multi_table {
+            let response: CommitTableResponse = serde_json::from_slice(&body).unwrap();
+            assert_eq!(
+                response.metadata_location,
+                pointer.current_metadata_location
+            );
+            assert_eq!(response.metadata, written);
+        }
+    }
+}
+
+#[tokio::test]
+async fn commit_routes_reject_omitted_properties_with_invalid_current_schema() {
+    use arco_iceberg::transactions::{TransactionRecord, TransactionStatus};
+    use serde_json::{Value, json};
+
+    let fixture = MultiTableHttpFixture::new(IcebergConfig {
+        allow_write: true,
+        allow_multi_table_transactions: true,
+        ..IcebergConfig::default()
+    })
+    .await;
+    let pointers = PointerStoreImpl::new(Arc::clone(&fixture.storage));
+    let mut heads = Vec::new();
+    for uuid in &fixture.table_ids {
+        heads.push(pointers.load(uuid).await.unwrap().unwrap());
+    }
+    // The coordinator prepares in UUID order, so fail before any table is prepared.
+    let (index, (head, _)) = heads
+        .iter()
+        .enumerate()
+        .min_by_key(|(_, (pointer, _))| pointer.table_uuid)
+        .unwrap();
+    let scope = format!("tenant={}/workspace={}/", fixture.tenant, fixture.workspace);
+    let path = head.current_metadata_location.strip_prefix(&scope).unwrap();
+    let mut metadata: Value =
+        serde_json::from_slice(&fixture.storage.get(path).await.unwrap()).unwrap();
+    assert_eq!(
+        metadata.as_object_mut().unwrap().remove("properties"),
+        Some(json!({}))
+    );
+    assert!(serde_json::from_value::<iceberg::spec::TableMetadata>(metadata.clone()).is_ok());
+    metadata["current-schema-id"] = json!(999);
+    let bytes = Bytes::from(metadata.to_string());
+    fixture
+        .storage
+        .put(path, bytes.clone(), WritePrecondition::None)
+        .await
+        .unwrap();
+
+    let mut request = fixture.multi_table_request_body();
+    for change in request["table-changes"].as_array_mut().unwrap() {
+        change["updates"] = json!([{"action": "set-properties", "updates": {"owner": "probe"}}]);
+    }
+    let table_uri = format!(
+        "/v1/arco/namespaces/sales/tables/{}",
+        fixture.table_names[index]
+    );
+    for (uri, payload, multi_table) in [
+        (table_uri.as_str(), &request["table-changes"][index], false),
+        ("/v1/arco/transactions/commit", &request, true),
+    ] {
+        let key = Uuid::now_v7().to_string();
+        let tx_path = TransactionRecord::storage_path(&key);
+        let scoped_tx_path = format!("{scope}{tx_path}");
+        fixture.backend.clear_operations();
+        let response = fixture.send_transaction(uri, Some(key), payload).await;
+        let status = response.status();
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let message = String::from_utf8_lossy(&body);
+        assert_eq!(
+            status,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "{uri}: {message}"
+        );
+        assert!(
+            message.contains("current schema id 999"),
+            "{uri}: {message}"
+        );
+
+        let operations = fixture.backend.operations();
+        assert!(
+            operations.iter().all(|op| match op {
+                StorageOp::Put { path, .. } => multi_table && path == &scoped_tx_path,
+                StorageOp::Delete { .. } => false,
+                _ => true,
+            }),
+            "{uri}: unexpected writes in {operations:?}"
+        );
+        if multi_table {
+            let record: TransactionRecord =
+                serde_json::from_slice(&fixture.storage.get(&tx_path).await.unwrap()).unwrap();
+            assert_eq!(record.status, TransactionStatus::Aborted);
+            assert!(record.tables.is_empty());
+        }
+        for (uuid, original) in fixture.table_ids.iter().zip(&heads) {
+            assert_eq!(&pointers.load(uuid).await.unwrap().unwrap(), original);
+        }
+        assert_eq!(fixture.storage.get(path).await.unwrap(), bytes);
+    }
 }
 
 #[tokio::test]

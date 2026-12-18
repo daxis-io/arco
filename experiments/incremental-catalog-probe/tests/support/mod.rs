@@ -66,6 +66,7 @@ pub struct Backend {
     pub fail_head: AtomicBool,
     pub unsupported_native: AtomicBool,
     pub paths: Mutex<Vec<String>>,
+    pub ranges: Mutex<Vec<(String, Range<u64>)>>,
 }
 impl Backend {
     pub fn storage(self: &Arc<Self>, workspace: &str) -> ScopedStorage {
@@ -131,6 +132,10 @@ impl StorageBackend for Backend {
         let _gate = self.gate.lock().await;
         self.counts.range.fetch_add(1, Ordering::SeqCst);
         self.paths.lock().unwrap().push(path.into());
+        self.ranges
+            .lock()
+            .unwrap()
+            .push((path.into(), range.clone()));
         let bytes = self.inner.get_range(path, range).await?;
         self.counts
             .read_bytes

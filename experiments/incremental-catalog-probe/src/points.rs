@@ -41,6 +41,7 @@ impl Authority {
             version: successor.version,
             pending: BTreeMap::new(),
             indexes: BTreeMap::new(),
+            checkpoints: BTreeMap::new(),
             work: Work::default(),
         })
     }
@@ -79,25 +80,12 @@ impl PointTxn {
         let result = async {
             self.ready("source-token")?;
             if let Some(token) = self
-                .session
-                .head
-                .recent
-                .iter()
-                .find(|t| t.logical_id == id && t.revision == revision)
+                .authority
+                .selected_token(revision, &mut self.session)
+                .await?
+                && token.logical_id == id
             {
-                return Ok(token.clone());
-            }
-            for pack in self.session.head.packs.clone() {
-                if (pack.first..=pack.last).contains(&revision) {
-                    let index = self.authority.pack_index(&pack, &mut self.session).await?;
-                    if let Some(token) = index
-                        .roots
-                        .iter()
-                        .find(|t| t.logical_id == id && t.revision == revision)
-                    {
-                        return Ok(token.clone());
-                    }
-                }
+                return Ok(token);
             }
             Err(invalid("receipt source is not selected"))
         }

@@ -4,6 +4,7 @@ use super::*;
 use arco_iceberg::pointer::CasResult;
 use iceberg::spec::{FormatVersion, TableMetadata as UpstreamMetadata};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 
 const KEY: &str = "018f0000-0000-7000-8000-000000000001";
 const OTHER_KEY: &str = "018f0000-0000-7000-8000-000000000002";
@@ -309,6 +310,7 @@ impl InterruptedCommit {
             previous_metadata_location: Some(base_pointer.current_metadata_location),
             updated_at: chrono::Utc::now(),
             updated_by: UpdateSource::Unknown,
+            selected_publication: None,
             ..base_pointer
         };
         self.install_head(pointer, &version, bytes.clone()).await;
@@ -751,4 +753,419 @@ async fn mixed_writer_pruned_history_fresh_claim_blocks_equal_sequence_redo() {
         assert_eq!(run.object_versions(), before_objects);
     }
     run.assert_no_mutations();
+}
+
+#[derive(Clone, Copy)]
+enum LostCas {
+    BeforeApply,
+    AfterApply,
+}
+
+/// Injects a lost pointer CAS acknowledgement and, for one successor, a pruned
+/// log in the metadata builder's input. Stored metadata and its digest are
+/// always produced together by the real REST writer.
+struct PublicationBackend {
+    inner: Arc<TracingMemoryBackend>,
+    pointer_path: String,
+    lose_next_cas: Mutex<Option<LostCas>>,
+    prune_on_read: Mutex<Option<(String, String)>>,
+}
+
+#[async_trait::async_trait]
+impl StorageBackend for PublicationBackend {
+    async fn get(&self, path: &str) -> CoreResult<Bytes> {
+        let bytes = self.inner.get(path).await?;
+        let prune = self
+            .prune_on_read
+            .lock()
+            .unwrap()
+            .take_if(|(head, _)| head == path);
+        let Some((_, removed)) = prune else {
+            return Ok(bytes);
+        };
+        let mut metadata: Value = serde_json::from_slice(&bytes).unwrap();
+        let log = metadata
+            .get_mut("metadata-log")
+            .and_then(Value::as_array_mut)
+            .unwrap();
+        let before = log.len();
+        log.retain(|entry| {
+            entry.get("metadata-file").and_then(Value::as_str) != Some(removed.as_str())
+        });
+        assert_eq!(log.len() + 1, before);
+        Ok(Bytes::from(serde_json::to_vec(&metadata).unwrap()))
+    }
+
+    async fn get_bounded_with_meta(
+        &self,
+        path: &str,
+        max_bytes: usize,
+    ) -> CoreResult<(Bytes, ObjectMeta)> {
+        self.inner.get_snapshot(path, max_bytes).await
+    }
+
+    async fn get_range(&self, path: &str, range: Range<u64>) -> CoreResult<Bytes> {
+        self.inner.get_range(path, range).await
+    }
+
+    async fn put(
+        &self,
+        path: &str,
+        data: Bytes,
+        precondition: WritePrecondition,
+    ) -> CoreResult<WriteResult> {
+        let fault = if path == self.pointer_path {
+            assert!(matches!(precondition, WritePrecondition::MatchesVersion(_)));
+            self.lose_next_cas.lock().unwrap().take()
+        } else {
+            None
+        };
+        if matches!(fault, Some(LostCas::BeforeApply)) {
+            return Err(CoreError::Internal {
+                message: "pointer CAS never reached storage".into(),
+            });
+        }
+        let result = self.inner.put(path, data, precondition).await?;
+        if matches!(fault, Some(LostCas::AfterApply)) {
+            assert!(matches!(result, WriteResult::Success { .. }));
+            return Err(CoreError::Internal {
+                message: "lost pointer CAS acknowledgement".into(),
+            });
+        }
+        Ok(result)
+    }
+
+    async fn delete(&self, path: &str) -> CoreResult<()> {
+        self.inner.delete(path).await
+    }
+
+    async fn list(&self, prefix: &str) -> CoreResult<Vec<ObjectMeta>> {
+        self.inner.list(prefix).await
+    }
+
+    async fn head(&self, path: &str) -> CoreResult<Option<ObjectMeta>> {
+        self.inner.head(path).await
+    }
+
+    async fn signed_url(&self, path: &str, expiry: StdDuration) -> CoreResult<String> {
+        self.inner.signed_url(path, expiry).await
+    }
+}
+
+async fn publication_fixture(fault: LostCas) -> (InterruptedCommit, Arc<PublicationBackend>) {
+    let fixture = SingleTableHttpFixture::new().await;
+    let mut seed = commit_request(SNAPSHOT);
+    let Some(TableUpdate::AddSnapshot { snapshot }) = seed.updates.first_mut() else {
+        unreachable!();
+    };
+    snapshot.summary.insert("operation".into(), "append".into());
+    let base = commit(
+        fixture.app.clone(),
+        &Uuid::now_v7().to_string(),
+        serde_json::to_value(seed).unwrap(),
+    )
+    .await;
+    let run = InterruptedCommit { fixture, base };
+    let backend = Arc::new(PublicationBackend {
+        inner: run.fixture.backend.clone(),
+        pointer_path: run.scope(&IcebergTablePointer::storage_path(&run.fixture.table_uuid)),
+        lose_next_cas: Mutex::new(Some(fault)),
+        prune_on_read: Mutex::default(),
+    });
+    let (status, _, body) = post(
+        SingleTableHttpFixture::router_with_receipts(backend.clone(), true),
+        KEY,
+        change_owner("original"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+    let (marker, _) = run.marker().await;
+    assert_eq!(marker.status, IdempotencyStatus::InProgress);
+    assert_eq!(
+        run.permit(&marker)
+            .await
+            .get("state")
+            .and_then(Value::as_str),
+        Some("Publishing")
+    );
+    let head = run.pointer().await.0;
+    if matches!(fault, LostCas::AfterApply) {
+        assert_eq!(head.current_metadata_location, marker.metadata_location);
+        assert_eq!(head.selected_publication.unwrap().event_id, marker.event_id);
+    } else {
+        assert_eq!(head.current_metadata_location, run.base.metadata_location);
+        assert!(head.selected_publication.is_none());
+    }
+    (run, backend)
+}
+
+async fn participating_pruned_head(
+    run: &InterruptedCommit,
+    backend: &Arc<PublicationBackend>,
+    original: &IdempotencyMarker,
+) -> CommitTableResponse {
+    let app = SingleTableHttpFixture::router_with_receipts(backend.clone(), true);
+    let successor = commit(app.clone(), OTHER_KEY, change_owner("successor")).await;
+    assert!(
+        successor
+            .metadata
+            .get("metadata-log")
+            .and_then(Value::as_array)
+            .unwrap()
+            .iter()
+            .any(|entry| entry.get("metadata-file").and_then(Value::as_str)
+                == Some(original.metadata_location.as_str()))
+    );
+    *backend.prune_on_read.lock().unwrap() = Some((
+        successor.metadata_location,
+        original.metadata_location.clone(),
+    ));
+    let pruned = commit(app, &Uuid::now_v7().to_string(), change_owner("pruned")).await;
+    assert!(backend.prune_on_read.lock().unwrap().is_none());
+    assert!(
+        pruned
+            .metadata
+            .get("metadata-log")
+            .and_then(Value::as_array)
+            .unwrap()
+            .iter()
+            .all(|entry| entry.get("metadata-file").and_then(Value::as_str)
+                != Some(original.metadata_location.as_str()))
+    );
+    assert_eq!(
+        run.metadata(&pruned.metadata_location).await,
+        pruned.metadata
+    );
+    pruned
+}
+
+#[tokio::test]
+async fn selected_publication_replays_lost_ack_after_participating_pruning() {
+    let (run, backend) = publication_fixture(LostCas::AfterApply).await;
+    let (original, _) = run.marker().await;
+    let original_metadata = run.metadata(&original.metadata_location).await;
+    let pruned = participating_pruned_head(&run, &backend, &original).await;
+    let head = run.pointer().await;
+    assert_eq!(head.0.current_metadata_location, pruned.metadata_location);
+
+    let writes = run
+        .fixture
+        .backend
+        .operations()
+        .into_iter()
+        .filter(|op| {
+            matches!(op, StorageOp::Put { path, precondition: WritePrecondition::DoesNotExist, .. }
+            if path.ends_with(".receipt"))
+        })
+        .count();
+    assert_eq!(
+        writes, 3,
+        "one immutable receipt write per participating attempt"
+    );
+
+    run.fixture.backend.clear_operations();
+    let app = SingleTableHttpFixture::router_with_receipts(backend, true);
+    let result = commit(app.clone(), KEY, change_owner("original")).await;
+    let writes: Vec<_> = run
+        .fixture
+        .backend
+        .operations()
+        .into_iter()
+        .filter(|op| matches!(op, StorageOp::Put { .. } | StorageOp::Delete { .. }))
+        .collect();
+    assert_eq!(writes.len(), 2, "{writes:?}");
+    assert!(writes.iter().any(|op| matches!(op,
+        StorageOp::Put { path, precondition: WritePrecondition::MatchesVersion(_), .. }
+            if path.ends_with(&IdempotencyMarker::storage_path(&original.table_uuid, &original.idempotency_key_hash))
+    )));
+    assert!(writes.iter().any(|op| matches!(op,
+        StorageOp::Put { path, precondition: WritePrecondition::DoesNotExist, .. }
+            if path.contains("/committed/")
+    )));
+    assert_eq!(result.metadata_location, original.metadata_location);
+    assert_eq!(result.metadata, original_metadata);
+    assert_eq!(run.pointer().await, head);
+    run.assert_committed(original.event_id, &result).await;
+    let date = chrono::DateTime::from_timestamp_millis(
+        result.metadata["last-updated-ms"].as_i64().unwrap(),
+    )
+    .unwrap()
+    .date_naive();
+    let key = CommitKey::from_metadata_location(&result.metadata_location);
+    let event_path = run.scope(&CommittedReceipt::storage_path(date, &key));
+    let event: CommittedReceipt =
+        serde_json::from_slice(&run.fixture.backend.get(&event_path).await.unwrap()).unwrap();
+    assert_eq!(event.event_id, original.event_id);
+    assert_eq!(event.metadata_location, original.metadata_location);
+    assert_eq!(
+        event.previous_metadata_location,
+        Some(original.base_metadata_location)
+    );
+
+    run.fixture.backend.clear_operations();
+    let replay = commit(app, KEY, change_owner("original")).await;
+    assert_eq!(replay.metadata, result.metadata);
+    assert_eq!(replay.metadata_location, result.metadata_location);
+    run.assert_no_mutations();
+
+    let legacy = commit(
+        run.restart(),
+        &Uuid::now_v7().to_string(),
+        change_owner("legacy"),
+    )
+    .await;
+    let legacy_head = run.pointer().await.0;
+    assert_eq!(
+        legacy_head.current_metadata_location,
+        legacy.metadata_location
+    );
+    assert!(legacy_head.selected_publication.is_none());
+}
+
+async fn assert_unresolved_selected(run: &InterruptedCommit, app: Router) {
+    let before = run.object_versions();
+    run.fixture.backend.clear_operations();
+    let (status, retry, body) = post(app, KEY, change_owner("original")).await;
+    assert_eq!(
+        (status, retry.as_deref()),
+        (StatusCode::SERVICE_UNAVAILABLE, Some("600")),
+        "{body}"
+    );
+    run.assert_no_mutations();
+    assert_eq!(run.object_versions(), before);
+}
+
+#[tokio::test]
+async fn selected_publication_ignores_unselected_candidate_and_requires_coherent_pointer() {
+    let (run, backend) = publication_fixture(LostCas::BeforeApply).await;
+    let (marker, _) = run.marker().await;
+    assert!(
+        run.fixture
+            .backend
+            .paths()
+            .iter()
+            .any(|path| path.ends_with(&format!("{}.receipt", marker.event_id)))
+    );
+    assert_unresolved_selected(
+        &run,
+        SingleTableHttpFixture::router_with_receipts(backend, true),
+    )
+    .await;
+
+    // The plain tracing backend reports the exact unsupported signal.
+    run.fixture.backend.clear_operations();
+    let (status, _, body) = post(
+        SingleTableHttpFixture::router_with_receipts(run.fixture.backend.clone(), true),
+        OTHER_KEY,
+        change_owner("another"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+    run.assert_no_mutations();
+}
+
+#[tokio::test]
+async fn selected_publication_requires_intact_chain_target_and_exact_attempt() {
+    let (run, backend) = publication_fixture(LostCas::AfterApply).await;
+    let (original, version) = run.marker().await;
+    participating_pruned_head(&run, &backend, &original).await;
+    let app = SingleTableHttpFixture::router_with_receipts(backend, true);
+    let (head, _) = run.pointer().await;
+    let head_path = IcebergTablePointer::storage_path(&head.table_uuid);
+    let mut detached = head.clone();
+    detached.selected_publication = None;
+    run.fixture
+        .storage
+        .put(
+            &head_path,
+            Bytes::from(serde_json::to_vec(&detached).unwrap()),
+            WritePrecondition::None,
+        )
+        .await
+        .unwrap();
+    assert_unresolved_selected(&run, app.clone()).await;
+    run.fixture
+        .storage
+        .put(
+            &head_path,
+            Bytes::from(serde_json::to_vec(&head).unwrap()),
+            WritePrecondition::None,
+        )
+        .await
+        .unwrap();
+
+    let selected = head.selected_publication.as_ref().unwrap();
+    let path = run.scope(&format!(
+        "_catalog/iceberg_idempotency/{}/publication/v1/{}.receipt",
+        head.table_uuid, selected.event_id
+    ));
+    let bytes = run.fixture.backend.get(&path).await.unwrap();
+    run.fixture
+        .backend
+        .put(&path, Bytes::from_static(b"{}"), WritePrecondition::None)
+        .await
+        .unwrap();
+    assert_unresolved_selected(&run, app.clone()).await;
+    // A receipt whose digest matches but whose body has the wrong type.
+    let mut mistyped = head.clone();
+    mistyped.selected_publication.as_mut().unwrap().sha256 = hex::encode(Sha256::digest(b"{}"));
+    run.fixture
+        .storage
+        .put(
+            &head_path,
+            Bytes::from(serde_json::to_vec(&mistyped).unwrap()),
+            WritePrecondition::None,
+        )
+        .await
+        .unwrap();
+    assert_unresolved_selected(&run, app.clone()).await;
+    run.fixture
+        .storage
+        .put(
+            &head_path,
+            Bytes::from(serde_json::to_vec(&head).unwrap()),
+            WritePrecondition::None,
+        )
+        .await
+        .unwrap();
+    run.fixture
+        .backend
+        .put(&path, bytes, WritePrecondition::None)
+        .await
+        .unwrap();
+
+    let bytes = run
+        .fixture
+        .backend
+        .get(&original.metadata_location)
+        .await
+        .unwrap();
+    let mut changed = bytes.to_vec();
+    changed.push(b' ');
+    run.fixture
+        .backend
+        .put(
+            &original.metadata_location,
+            Bytes::from(changed),
+            WritePrecondition::None,
+        )
+        .await
+        .unwrap();
+    assert_unresolved_selected(&run, app.clone()).await;
+    run.fixture
+        .backend
+        .put(&original.metadata_location, bytes, WritePrecondition::None)
+        .await
+        .unwrap();
+
+    let wrong_attempt = IdempotencyMarker {
+        event_id: ulid::Ulid::new(),
+        ..original
+    };
+    let store = IdempotencyStoreImpl::new(run.fixture.storage.clone());
+    assert!(matches!(
+        store.finalize(&wrong_attempt, &version).await.unwrap(),
+        FinalizeResult::Success { .. }
+    ));
+    assert_unresolved_selected(&run, app).await;
 }

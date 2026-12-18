@@ -93,6 +93,41 @@ is safe. The proven-replay and sequence-progress
 controls are unchanged. Data-file writer handoff, provider recovery,
 multi-table transactions and activation remain outside this qualification.
 
+## Selected publication receipts
+
+The internal `IcebergState::with_selected_publication_receipts` opt-in covers
+fresh single-table REST commits. It defaults off and has no deployment setting.
+The writer stages one create-only receipt after writing metadata. The metadata
+pointer CAS selects the receipt's event ID and SHA-256 in the same write that
+advances the metadata location. The receipt binds the table, permit and marker
+attempt, key and request hashes, base and target locations, target bytes, and
+the previous selected receipt reference.
+
+The API accesses receipts through request-scoped storage at
+`tenant={tenant}/workspace={workspace}/_catalog/iceberg_idempotency/{table_uuid}/publication/v1/{event_id}.receipt`.
+The single-table route uses create-only PUT and direct versioned GET. Receipt
+paths are derived from the scoped table UUID and typed event ID. The existing
+marker GC processes `.json` markers and ignores these receipt objects. There is
+no receipt cleanup or retention guarantee in this mode.
+
+Replay starts from a pointer whose bytes and CAS version came from one backend
+response. It follows at most 32 selected receipts, checking the table, digest
+and metadata-location links. It skips the selected path while the pointer has a
+pending transaction. The retry verifies the matching Publishing permit and
+target metadata bytes, then uses a version-bound CAS to finalize the exact
+in-progress marker. It returns the original metadata and projects the original
+event ID. A fresh writer extends the selected suffix. An ordinary metadata
+advance without participation, including a stale takeover, or committed
+transaction finalization cuts coverage. A fence-only rewrite or an aborted
+pending clear can preserve it.
+
+Missing coverage provides no evidence of nonpublication. The existing
+equal-sequence and stale-takeover rules still apply. The REST qualification
+uses synthetic lost acknowledgements and a pruned metadata-log input to the
+normal successor writer. It exercises Arco's route, scoped reads and writes,
+and response recovery on test storage. Provider policy, recovery, and retention
+remain separate qualification work.
+
 ## Reproduce
 
 Run from the PR checkout with the repository's pinned Rust toolchain.

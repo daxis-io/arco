@@ -1,0 +1,142 @@
+#!/usr/bin/env python3
+"""Qualify the experimental sealed WAL owner against a scoped staging S3 prefix."""
+
+import argparse
+import json
+import os
+import subprocess
+from pathlib import Path
+
+from catalog_journal_staging import ROOT, Run, Staging, digest, make_target, require, save
+
+
+WORKSPACE = "sealed-wal-staging"
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("actor", type=Path)
+    parser.add_argument("--base-target", type=Path, required=True)
+    parser.add_argument("--prefix", required=True)
+    parser.add_argument("--evidence", type=Path, required=True)
+    parser.add_argument("--actor-timeout", type=int, default=90)
+    args = parser.parse_args()
+    require(__debug__, "assertions required")
+    require(5 <= args.actor_timeout <= 300, "actor timeout must be between 5 and 300 seconds")
+    actor = args.actor.resolve(strict=True)
+    evidence = args.evidence.resolve()
+    require(not evidence.is_relative_to(ROOT), "use private evidence outside the checkout")
+    require(not evidence.exists(), "evidence directory must be new")
+    os.umask(0o077)
+    evidence.mkdir(mode=0o700, parents=True)
+    source_head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
+    actor_sha256 = digest(actor)
+    target_input = make_target(args.base_target.resolve(strict=True), evidence, args.prefix)
+    target = Staging(target_input, evidence)
+    target.admit()
+    run = Run(
+        target,
+        str(actor),
+        evidence,
+        actor_timeout=args.actor_timeout,
+        actor_sha256=actor_sha256,
+        source_head=source_head,
+    )
+    try:
+        initialized = run.call("sealed-init", "sealed-init", workspace=WORKSPACE)
+        require(initialized == {"status": "initialized"}, "sealed WAL initialization failed")
+
+        first = run.call(
+            "sealed-first",
+            "sealed-append",
+            "claim-a",
+            "request-1",
+            "catalog/orders",
+            "table-1",
+            workspace=WORKSPACE,
+        )
+        require(first["status"] == "applied" and not first["duplicate"], "first append failed")
+
+        second = run.call(
+            "sealed-second",
+            "sealed-append",
+            "claim-b",
+            "request-2",
+            "catalog/customers",
+            "table-2",
+            workspace=WORKSPACE,
+        )
+        require(second["status"] == "applied" and second["revision"] == 2, "successor append failed")
+
+        replay = run.call(
+            "sealed-replay",
+            "sealed-append",
+            "claim-c",
+            "request-1",
+            "catalog/orders",
+            "table-1",
+            workspace=WORKSPACE,
+        )
+        require(
+            replay["status"] == "replayed"
+            and replay["duplicate"]
+            and replay["revision"] == first["revision"]
+            and replay["digest"] == first["digest"],
+            "replay did not recover the original record",
+        )
+
+        lost = run.call(
+            "sealed-lost-ack",
+            "sealed-append",
+            "claim-d",
+            "lost-request",
+            "catalog/lost",
+            "table-lost",
+            workspace=WORKSPACE,
+            extra_env={"MORAINE_DROP_WAL_ACK": "1"},
+            require_success=False,
+        )
+        require(lost["exit"] == 97, "lost-ack actor did not stop after durable append")
+        lost_replay = run.call(
+            "sealed-lost-ack-replay",
+            "sealed-append",
+            "claim-e",
+            "lost-request",
+            "catalog/lost",
+            "table-lost",
+            workspace=WORKSPACE,
+        )
+        require(lost_replay["status"] == "replayed", "lost-ack replay did not recover")
+
+        fenced = run.call("sealed-stale-fence", "sealed-stale-fence", workspace=WORKSPACE)
+        require(fenced == {"status": "fenced"}, "stale owner was not fenced")
+
+        race = run.call("sealed-same-head-race", "sealed-same-head-race", workspace=WORKSPACE)
+        require(race == {"status": "one_claim_won"}, "same-HEAD race did not have one winner")
+
+        summary = {
+            "status": "passed",
+            "campaign": "sealed-wal-real-s3-owner",
+            "workspace": WORKSPACE,
+            "source_head": source_head,
+            "actor_sha256": actor_sha256,
+            "target_prefix": target.prefix,
+            "bucket": target.bucket,
+            "checks": {
+                "append_and_successor": True,
+                "replay_exact_identity": True,
+                "lost_ack_recovery": True,
+                "stale_owner_fencing": True,
+                "same_head_single_winner": True,
+            },
+            "trials": len(run.trials),
+        }
+        save(evidence / "summary.json", summary)
+        print(json.dumps(summary, indent=2))
+    except Exception as exc:
+        save(evidence / "failed.json", {"error": str(exc), "source_head": source_head})
+        raise
+
+
+if __name__ == "__main__":
+    main()

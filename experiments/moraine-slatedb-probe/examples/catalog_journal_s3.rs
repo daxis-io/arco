@@ -19,7 +19,10 @@ use arco_catalog::{
 use arco_core::ScopedStorage;
 use arco_storage_s3::S3StorageBackend;
 use moraine_slatedb_probe::catalog_journal::CatalogJournalAuthority;
-use moraine_slatedb_probe::journal::{ObjectJournalAuthority, ObjectJournalGc, RevisionToken};
+use moraine_slatedb_probe::journal::{
+    Change, ObjectJournalAuthority, ObjectJournalGc, RevisionToken,
+};
+use moraine_slatedb_probe::sealed_wal::{SealedWalOwner, WalCommitResult};
 use serde_json::{Value, json};
 
 const BUCKET: &str = "moraine-loopback";
@@ -107,9 +110,7 @@ fn check_trace_scope(method: &str, host: &str, path: &str, prefix: Option<&str>,
         };
         method == "GET"
             && path == format!("/{expected_path}")
-            && prefix.is_some_and(|value| {
-                value.starts_with(&expected_prefix.replace("%3D", "="))
-            })
+            && prefix.is_some_and(|value| value.starts_with(&expected_prefix.replace("%3D", "=")))
     });
     if !in_scope || !matches!(method, "DELETE" | "GET" | "HEAD" | "PUT") {
         let _ = emit(&json!({"error":"request outside admitted scope"}));
@@ -297,6 +298,18 @@ fn commit_value(
     })
 }
 
+fn sealed_commit_value(status: &str, commit: &WalCommitResult) -> Value {
+    json!({
+        "status": status,
+        "duplicate": commit.duplicate,
+        "root": commit.token.root,
+        "epoch": commit.token.epoch,
+        "slot": commit.token.slot,
+        "revision": commit.token.logical_revision,
+        "digest": hex::encode(commit.token.digest),
+    })
+}
+
 fn stock_table_request(name: &str) -> RegisterTableInSchemaRequest {
     RegisterTableInSchemaRequest {
         name: name.to_string(),
@@ -423,6 +436,78 @@ async fn run(
                 "status":"read",
                 "value": journal.tables_at(&token, schema).await?,
             }))
+        }
+        ("sealed-init", []) => {
+            SealedWalOwner::initialize(storage, "catalog").await?;
+            Ok(json!({"status":"initialized"}))
+        }
+        ("sealed-append", [claim, request_id, key, value]) => {
+            let mut owner = SealedWalOwner::attach(storage, "catalog", claim).await?;
+            let commit = owner
+                .append(
+                    request_id,
+                    vec![Change::Put {
+                        key: key.to_string(),
+                        value: value.as_bytes().to_vec().into(),
+                    }],
+                )
+                .await?;
+            let output = sealed_commit_value(
+                if commit.duplicate {
+                    "replayed"
+                } else {
+                    "applied"
+                },
+                &commit,
+            );
+            if std::env::var("MORAINE_DROP_WAL_ACK").as_deref() == Ok("1") {
+                std::process::exit(97);
+            }
+            Ok(output)
+        }
+        ("sealed-stale-fence", []) => {
+            let mut old = SealedWalOwner::attach(storage.clone(), "catalog", "stale-a").await?;
+            old.append(
+                "stale-seed",
+                vec![Change::Put {
+                    key: "stale-seed".to_string(),
+                    value: "seed".as_bytes().to_vec().into(),
+                }],
+            )
+            .await?;
+            let _successor = SealedWalOwner::attach(storage, "catalog", "stale-b").await?;
+            match old
+                .append(
+                    "stale-after",
+                    vec![Change::Put {
+                        key: "stale-after".to_string(),
+                        value: "must-fail".as_bytes().to_vec().into(),
+                    }],
+                )
+                .await
+            {
+                Err(moraine_slatedb_probe::ProbeError::CasConflict(_)) => {
+                    Ok(json!({"status":"fenced"}))
+                }
+                Ok(_) => Err("stale writer unexpectedly appended after takeover".into()),
+                Err(error) => Err(error.into()),
+            }
+        }
+        ("sealed-same-head-race", []) => {
+            let left = SealedWalOwner::prepare_attach(storage.clone(), "catalog", "race-a").await?;
+            let right = SealedWalOwner::prepare_attach(storage, "catalog", "race-b").await?;
+            let (left, right) = tokio::join!(left.publish(), right.publish());
+            match (left, right) {
+                (Ok(_), Err(moraine_slatedb_probe::ProbeError::CasConflict(_)))
+                | (Err(moraine_slatedb_probe::ProbeError::CasConflict(_)), Ok(_)) => {
+                    Ok(json!({"status":"one_claim_won"}))
+                }
+                (Ok(_), Ok(_)) => Err("both same-HEAD claims won".into()),
+                (Err(left), Err(right)) => {
+                    Err(format!("both claims failed: {left}; {right}").into())
+                }
+                (Err(left), Ok(_)) | (Ok(_), Err(left)) => Err(left.into()),
+            }
         }
         ("journal-pack", [count]) => {
             journal.pack(count.parse()?).await?;

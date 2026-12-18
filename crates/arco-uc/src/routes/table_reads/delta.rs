@@ -41,7 +41,7 @@ use crate::state::UnityCatalogState;
 
 mod range;
 
-pub(crate) use range::preview_routes;
+pub use range::preview_routes;
 
 pub use range::{
     DeltaObjectRangeRequest, VerifiedDeltaRangeSnapshot, prepare_delta_range_snapshot,

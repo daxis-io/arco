@@ -17,7 +17,7 @@ use super::{
 
 mod http;
 
-pub(crate) use http::preview_routes;
+pub use http::preview_routes;
 
 const MAX_RANGE_BYTES: u64 = 1024 * 1024;
 

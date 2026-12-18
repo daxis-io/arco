@@ -604,7 +604,7 @@ async fn governed_delta_preview_expires_preparations_and_bounds_admission() {
         "expected_snapshot_id": prepared["input_identity"]["snapshot_id"],
         "request": {"action": "list"},
     });
-    tokio::time::advance(Duration::from_secs(60)).await;
+    tokio::time::advance(Duration::from_mins(1)).await;
     let (status, _) = post_json(&router, &objects, &token, old_request.clone()).await;
     assert_eq!(status, StatusCode::CONFLICT);
     assert_eq!(probe.reads.load(Ordering::Relaxed), 0);

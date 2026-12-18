@@ -22,7 +22,7 @@ use crate::context::UnityCatalogRequestContext;
 use crate::error::{UnityCatalogError, UnityCatalogResult};
 use crate::state::{GovernedCatalogReadConfig, UnityCatalogState};
 
-const PREPARATION_TTL: Duration = Duration::from_secs(60);
+const PREPARATION_TTL: Duration = Duration::from_mins(1);
 const MAX_PREPARATIONS: usize = 8;
 
 #[derive(Default)]
@@ -37,7 +37,7 @@ struct Preparation {
     snapshot: VerifiedDeltaRangeSnapshot,
 }
 
-pub(crate) fn preview_routes() -> Router<UnityCatalogState> {
+pub fn preview_routes() -> Router<UnityCatalogState> {
     Router::new()
         .route("/extensions/delta-preview/:table_id/prepare", post(prepare))
         .route("/extensions/delta-preview/:table_id/objects", post(objects))

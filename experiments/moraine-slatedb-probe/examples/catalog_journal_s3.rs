@@ -99,7 +99,7 @@ fn check_trace_scope(method: &str, host: &str, path: &str, _prefix: Option<&str>
         let _ = emit(&json!({"error":"request outside admitted scope"}));
         std::process::exit(1);
     }
-    let head_put = method == "PUT" && if_match && path.ends_with("/journal/head.json");
+    let head_put = method == "PUT" && if_match && path.ends_with("/journal/v2/head.json");
     if head_put && std::env::var("MORAINE_DROP_HEAD_ACK").as_deref() == Ok("1") {
         DROP_HEAD_ACK.store(true, Ordering::Release);
     }
@@ -298,7 +298,7 @@ fn stock_table_value(table: &arco_catalog::Table) -> Value {
 }
 
 async fn cleanup_candidates(storage: &ScopedStorage) -> Result<Value> {
-    let head_path = "journal/head.json";
+    let head_path = "journal/v2/head.json";
     let before = storage
         .head_raw(head_path)
         .await?
@@ -320,13 +320,13 @@ async fn cleanup_candidates(storage: &ScopedStorage) -> Result<Value> {
             .as_str()
             .ok_or("journal pack reference must contain object_id")?
             .to_owned();
-        if !object_id.starts_with("journal/packs/") || object_id.contains("..") {
+        if !object_id.starts_with("journal/v2/packs/") || object_id.contains("..") {
             return Err("journal pack reference is outside the pack prefix".into());
         }
         selected.insert(object_id);
     }
     let candidates = storage
-        .list_meta("journal/packs/")
+        .list_meta("journal/v2/packs/")
         .await?
         .into_iter()
         .filter(|meta| !selected.contains(meta.path.as_str()))

@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use arco_core::ScopedStorage;
 use arco_core::authority_storage::{AuthorityWritePrecondition, ScopedAuthorityStore};
-use arco_core::storage::WriteResult;
+use arco_core::storage::{WritePrecondition, WriteResult};
 use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -17,7 +17,11 @@ use sha2::{Digest, Sha256};
 use crate::ProbeError;
 
 const ZERO_WITNESS: [u8; 32] = [0; 32];
+const JOURNAL_FORMAT_VERSION: u16 = 2;
 const MAX_SELECTED_PACKS: usize = 4;
+const MAX_GC_CANDIDATES: usize = 256;
+const MAX_GC_SCAN_OBJECTS: usize = 1_024;
+const GC_LIST_PAGE_SIZE: usize = 64;
 const MAX_HEAD_BYTES: usize = 64 * 1024;
 const MAX_PACK_BYTES: usize = 4 * 1024 * 1024;
 const MAX_SNAPSHOT_BYTES: usize = 32 * 1024 * 1024;
@@ -93,11 +97,21 @@ struct PackRef {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct GcFence {
+    epoch: u64,
+    candidates: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Head {
+    format_version: u16,
     root: String,
     max_inline_entries: usize,
     latest_revision: u64,
     latest_witness: [u8; 32],
+    gc_epoch: u64,
+    gc_fence: Option<GcFence>,
     packs: Vec<PackRef>,
     tail: Vec<JournalEntry>,
 }
@@ -123,10 +137,13 @@ impl JournalStore {
             inner: Arc::new(Mutex::new(StoreState {
                 head_version: 0,
                 head: Head {
+                    format_version: JOURNAL_FORMAT_VERSION,
                     root,
                     max_inline_entries,
                     latest_revision: 0,
                     latest_witness: ZERO_WITNESS,
+                    gc_epoch: 0,
+                    gc_fence: None,
                     packs: Vec::new(),
                     tail: Vec::new(),
                 },
@@ -177,6 +194,10 @@ pub struct HeadView {
     pub selected_pack_count: usize,
     /// IDs of immutable packs currently selected by HEAD.
     pub selected_pack_ids: Vec<String>,
+    /// Monotonic reclamation epoch observed by this HEAD.
+    pub gc_epoch: u64,
+    /// Whether a reclamation fence currently blocks new writes.
+    pub gc_fenced: bool,
     /// Number of inline entries remaining in HEAD.
     pub inline_tail_count: usize,
     /// Number of uploaded but unselected pack objects.
@@ -191,6 +212,7 @@ pub struct PreparedCommit {
     root: String,
     expected_head_version: u64,
     expected_witness: [u8; 32],
+    expected_gc_epoch: u64,
     new_head: Head,
     result: CommitResult,
 }
@@ -198,7 +220,7 @@ pub struct PreparedCommit {
 /// A commit can either publish a new revision or replay an existing receipt.
 pub enum CommitPlan {
     /// New logical revision awaiting conditional publication.
-    New(PreparedCommit),
+    New(Box<PreparedCommit>),
     /// Existing receipt; no publication is required.
     Replay(CommitResult),
 }
@@ -209,6 +231,7 @@ pub struct PreparedPack {
     root: String,
     expected_head_version: u64,
     expected_witness: [u8; 32],
+    expected_gc_epoch: u64,
     prefix_len: usize,
     pack: Pack,
 }
@@ -219,8 +242,27 @@ pub struct PreparedConsolidation {
     root: String,
     expected_head_version: u64,
     expected_witness: [u8; 32],
+    expected_gc_epoch: u64,
     expected_packs: Vec<PackRef>,
     pack: Pack,
+}
+
+/// A reclamation plan prepared against one coherent journal HEAD.
+pub struct PreparedGc {
+    store_identity: usize,
+    root: String,
+    expected_head_version: u64,
+    expected_witness: [u8; 32],
+    expected_gc_epoch: u64,
+    candidates: BTreeSet<String>,
+}
+
+/// An active reclamation fence that authorizes deletion of its candidates.
+pub struct GcLease {
+    store_identity: usize,
+    root: String,
+    epoch: u64,
+    candidates: BTreeSet<String>,
 }
 
 /// One Arco-shaped bounded journal authority.
@@ -243,9 +285,35 @@ pub struct ObjectJournalAuthority {
     max_inline_entries: usize,
 }
 
+/// Separate lifecycle capability for journal pack inventory and reclamation.
+///
+/// This deliberately does not become part of [`ObjectJournalAuthority`]: the
+/// commit path may publish authority state, while this owner may enumerate and
+/// delete only under a persisted HEAD fence.
+pub struct ObjectJournalGc {
+    storage: ScopedStorage,
+    root: String,
+}
+
+/// A provider-backed reclamation plan prepared from one stable HEAD.
+pub struct ObjectGcPlan {
+    root: String,
+    expected_head_version: String,
+    expected_witness: [u8; 32],
+    expected_gc_epoch: u64,
+    candidates: BTreeSet<String>,
+}
+
+/// A provider-backed reclamation lease held by the journal GC owner.
+pub struct ObjectGcLease {
+    root: String,
+    epoch: u64,
+    candidates: BTreeSet<String>,
+}
+
 impl ObjectJournalAuthority {
-    const HEAD_PATH: &'static str = "journal/head.json";
-    const PACK_PREFIX: &'static str = "journal/packs/";
+    const HEAD_PATH: &'static str = "journal/v2/head.json";
+    const PACK_PREFIX: &'static str = "journal/v2/packs/";
 
     /// Creates an object-store-backed authority handle.
     pub fn new(
@@ -268,10 +336,13 @@ impl ObjectJournalAuthority {
     /// Creates the empty HEAD if it does not exist.
     pub async fn initialize(&self) -> Result<(), ProbeError> {
         let head = Head {
+            format_version: JOURNAL_FORMAT_VERSION,
             root: self.root.clone(),
             max_inline_entries: self.max_inline_entries,
             latest_revision: 0,
             latest_witness: ZERO_WITNESS,
+            gc_epoch: 0,
+            gc_fence: None,
             packs: Vec::new(),
             tail: Vec::new(),
         };
@@ -350,6 +421,11 @@ impl ObjectJournalAuthority {
             }
             return Ok(commit_result(&self.root, existing, true));
         }
+        if head.gc_fence.is_some() {
+            return Err(ProbeError::Backpressure(
+                "journal reclamation fence is active".to_string(),
+            ));
+        }
         if head.tail.len() >= head.max_inline_entries {
             return Err(ProbeError::Backpressure(format!(
                 "HEAD inline tail reached {} entries",
@@ -390,6 +466,11 @@ impl ObjectJournalAuthority {
             ));
         }
         let (head, version) = self.load_head().await?;
+        if head.gc_fence.is_some() {
+            return Err(ProbeError::Backpressure(
+                "journal reclamation fence is active".to_string(),
+            ));
+        }
         if head.packs.len() >= MAX_SELECTED_PACKS {
             return Err(ProbeError::Backpressure(
                 "selected pack read path reached its bound".to_string(),
@@ -411,7 +492,7 @@ impl ObjectJournalAuthority {
             entries,
         };
         validate_pack_size(&pack)?;
-        let path = Self::pack_path(&pack.digest);
+        let path = Self::pack_path(&pack.digest, head.gc_epoch);
         let bytes = encode(&pack)?;
         match self
             .store
@@ -431,12 +512,13 @@ impl ObjectJournalAuthority {
                 }
             }
         }
+        let gc_epoch = head.gc_epoch;
         let mut next = head;
         next.tail.drain(..count);
         next.packs.push(PackRef {
             first_revision: pack.first_revision,
             last_revision: pack.last_revision,
-            object_id: Self::pack_path(&pack.digest),
+            object_id: Self::pack_path(&pack.digest, gc_epoch),
             digest: pack.digest,
         });
         validate_head_size(&next)?;
@@ -460,6 +542,11 @@ impl ObjectJournalAuthority {
     /// Consolidates all selected packs into one immutable pack through HEAD CAS.
     pub async fn consolidate_packs(&self) -> Result<(), ProbeError> {
         let (head, version) = self.load_head().await?;
+        if head.gc_fence.is_some() {
+            return Err(ProbeError::Backpressure(
+                "journal reclamation fence is active".to_string(),
+            ));
+        }
         if head.packs.len() < 2 {
             return Err(ProbeError::Invariant(
                 "consolidation requires at least two selected packs".to_string(),
@@ -481,7 +568,7 @@ impl ObjectJournalAuthority {
             entries,
         };
         validate_pack_size(&pack)?;
-        let path = Self::pack_path(&pack.digest);
+        let path = Self::pack_path(&pack.digest, head.gc_epoch);
         let bytes = encode(&pack)?;
         match self
             .store
@@ -628,13 +715,305 @@ impl ObjectJournalAuthority {
         Ok(entries)
     }
 
-    fn pack_id(digest: &[u8; 32]) -> String {
-        format!("pack-{}", hex::encode(digest))
+    fn pack_id(digest: &[u8; 32], gc_epoch: u64) -> String {
+        format!("pack-e{gc_epoch}-{}", hex::encode(digest))
     }
 
-    fn pack_path(digest: &[u8; 32]) -> String {
-        format!("{}{}.json", Self::PACK_PREFIX, Self::pack_id(digest))
+    fn pack_path(digest: &[u8; 32], gc_epoch: u64) -> String {
+        format!(
+            "{}{}.json",
+            Self::PACK_PREFIX,
+            Self::pack_id(digest, gc_epoch)
+        )
     }
+}
+
+impl ObjectJournalGc {
+    /// Creates a lifecycle owner for one journal root.
+    #[must_use]
+    pub fn new(storage: ScopedStorage, root: impl Into<String>) -> Self {
+        Self {
+            storage,
+            root: root.into(),
+        }
+    }
+
+    /// Inventories unselected packs from one stable, integrity-checked HEAD.
+    pub async fn prepare(&self) -> Result<ObjectGcPlan, ProbeError> {
+        let (head, version) = load_stable_object_head(&self.storage, &self.root).await?;
+        if head.gc_fence.is_some() {
+            return Err(ProbeError::Backpressure(
+                "journal reclamation fence is already active".to_string(),
+            ));
+        }
+        let metadata = self.list_pack_metadata_bounded().await?;
+        let selected = self.validate_selected_packs(&head, &metadata).await?;
+        let candidates: BTreeSet<String> = metadata
+            .into_iter()
+            .map(|meta| meta.path.to_string())
+            .filter(|path| !selected.contains(path))
+            .collect();
+        if candidates.len() > MAX_GC_CANDIDATES {
+            return Err(ProbeError::Backpressure(format!(
+                "GC candidate set exceeds {} objects",
+                MAX_GC_CANDIDATES
+            )));
+        }
+        Ok(ObjectGcPlan {
+            root: self.root.clone(),
+            expected_head_version: version,
+            expected_witness: head.latest_witness,
+            expected_gc_epoch: head.gc_epoch,
+            candidates,
+        })
+    }
+
+    /// Arms the persisted fence if the prepared HEAD is still current.
+    pub async fn arm(&self, plan: ObjectGcPlan) -> Result<ObjectGcLease, ProbeError> {
+        if plan.root != self.root {
+            return Err(ProbeError::Invariant(
+                "GC plan belongs to another journal root".to_string(),
+            ));
+        }
+        let (mut head, version) = load_stable_object_head(&self.storage, &self.root).await?;
+        let metadata = self.list_pack_metadata_bounded().await?;
+        self.validate_selected_packs(&head, &metadata).await?;
+        if head.gc_fence.is_some() {
+            return Err(ProbeError::Backpressure(
+                "journal reclamation fence is already active".to_string(),
+            ));
+        }
+        if version != plan.expected_head_version
+            || head.latest_witness != plan.expected_witness
+            || head.gc_epoch != plan.expected_gc_epoch
+        {
+            return Err(ProbeError::CasConflict(
+                "HEAD changed before reclamation fence".to_string(),
+            ));
+        }
+        let epoch = head
+            .gc_epoch
+            .checked_add(1)
+            .ok_or_else(|| ProbeError::Invariant("GC epoch exhausted".to_string()))?;
+        head.gc_epoch = epoch;
+        head.gc_fence = Some(GcFence {
+            epoch,
+            candidates: plan.candidates.iter().cloned().collect(),
+        });
+        validate_head_size(&head)?;
+        match self
+            .storage
+            .put_raw(
+                ObjectJournalAuthority::HEAD_PATH,
+                encode(&head)?,
+                WritePrecondition::MatchesVersion(version),
+            )
+            .await?
+        {
+            WriteResult::Success { .. } => Ok(ObjectGcLease {
+                root: self.root.clone(),
+                epoch,
+                candidates: plan.candidates,
+            }),
+            WriteResult::PreconditionFailed { .. } => Err(ProbeError::CasConflict(
+                "HEAD changed while arming reclamation fence".to_string(),
+            )),
+        }
+    }
+
+    /// Reconstructs a lease after a GC owner restart, if a fence is selected.
+    pub async fn recover(&self) -> Result<Option<ObjectGcLease>, ProbeError> {
+        let (head, _) = load_stable_object_head(&self.storage, &self.root).await?;
+        let Some(fence) = head.gc_fence else {
+            return Ok(None);
+        };
+        Ok(Some(ObjectGcLease {
+            root: self.root.clone(),
+            epoch: fence.epoch,
+            candidates: fence.candidates.into_iter().collect(),
+        }))
+    }
+
+    /// Deletes one plan candidate while the persisted fence is still selected.
+    pub async fn delete_candidate(
+        &self,
+        lease: &ObjectGcLease,
+        object_id: &str,
+    ) -> Result<(), ProbeError> {
+        if lease.root != self.root {
+            return Err(ProbeError::Invariant(
+                "GC lease belongs to another journal root".to_string(),
+            ));
+        }
+        let (head, _) = load_stable_object_head(&self.storage, &self.root).await?;
+        if head
+            .gc_fence
+            .as_ref()
+            .is_none_or(|fence| fence.epoch != lease.epoch)
+        {
+            return Err(ProbeError::CasConflict(
+                "reclamation fence is no longer active".to_string(),
+            ));
+        }
+        if !lease.candidates.contains(object_id) {
+            return Err(ProbeError::Invariant(
+                "object was not in the fenced reclamation plan".to_string(),
+            ));
+        }
+        if head.packs.iter().any(|pack| pack.object_id == object_id) {
+            return Err(ProbeError::Invariant(
+                "reclamation plan tried to delete a selected pack".to_string(),
+            ));
+        }
+        self.storage.delete(object_id).await?;
+        Ok(())
+    }
+
+    /// Clears the persisted fence after candidate processing completes.
+    pub async fn release(&self, lease: ObjectGcLease) -> Result<(), ProbeError> {
+        if lease.root != self.root {
+            return Err(ProbeError::Invariant(
+                "GC lease belongs to another journal root".to_string(),
+            ));
+        }
+        let (mut head, version) = load_stable_object_head(&self.storage, &self.root).await?;
+        if head
+            .gc_fence
+            .as_ref()
+            .is_none_or(|fence| fence.epoch != lease.epoch)
+        {
+            return Err(ProbeError::CasConflict(
+                "reclamation fence is no longer active".to_string(),
+            ));
+        }
+        for object_id in &lease.candidates {
+            if self.storage.head_raw(object_id).await?.is_some() {
+                return Err(ProbeError::Backpressure(
+                    "cannot release GC while a candidate remains".to_string(),
+                ));
+            }
+        }
+        head.gc_fence = None;
+        validate_head_size(&head)?;
+        match self
+            .storage
+            .put_raw(
+                ObjectJournalAuthority::HEAD_PATH,
+                encode(&head)?,
+                WritePrecondition::MatchesVersion(version),
+            )
+            .await?
+        {
+            WriteResult::Success { .. } => Ok(()),
+            WriteResult::PreconditionFailed { .. } => Err(ProbeError::CasConflict(
+                "HEAD changed while releasing reclamation fence".to_string(),
+            )),
+        }
+    }
+
+    async fn validate_selected_packs(
+        &self,
+        head: &Head,
+        metadata: &[arco_core::scoped_storage::ScopedObjectMeta],
+    ) -> Result<BTreeSet<String>, ProbeError> {
+        let available: BTreeSet<String> =
+            metadata.iter().map(|meta| meta.path.to_string()).collect();
+        let mut selected = BTreeSet::new();
+        for reference in &head.packs {
+            if !reference
+                .object_id
+                .starts_with(ObjectJournalAuthority::PACK_PREFIX)
+                || reference.object_id.contains("..")
+            {
+                return Err(ProbeError::Invariant(
+                    "journal pack reference is outside the pack prefix".to_string(),
+                ));
+            }
+            if !available.contains(&reference.object_id) {
+                return Err(ProbeError::Invariant(format!(
+                    "selected journal pack {} is missing",
+                    reference.object_id
+                )));
+            }
+            let pack: Pack =
+                serde_json::from_slice(&self.storage.get_raw(&reference.object_id).await?)
+                    .map_err(|error| {
+                        ProbeError::Invariant(format!("journal pack decoding failed: {error}"))
+                    })?;
+            validate_pack(&pack)?;
+            if pack.digest != reference.digest
+                || pack.first_revision != reference.first_revision
+                || pack.last_revision != reference.last_revision
+            {
+                return Err(ProbeError::Invariant(
+                    "selected journal pack failed integrity validation".to_string(),
+                ));
+            }
+            selected.insert(reference.object_id.clone());
+        }
+        Ok(selected)
+    }
+
+    async fn list_pack_metadata_bounded(
+        &self,
+    ) -> Result<Vec<arco_core::scoped_storage::ScopedObjectMeta>, ProbeError> {
+        let mut cursor = None;
+        let mut objects = Vec::new();
+        loop {
+            let page = self
+                .storage
+                .list_page_meta(
+                    ObjectJournalAuthority::PACK_PREFIX,
+                    cursor.as_deref(),
+                    GC_LIST_PAGE_SIZE,
+                )
+                .await?;
+            objects.extend(page.objects);
+            if objects.len() > MAX_GC_SCAN_OBJECTS {
+                return Err(ProbeError::Backpressure(format!(
+                    "GC inventory exceeds {} objects",
+                    MAX_GC_SCAN_OBJECTS
+                )));
+            }
+            match page.next_start_after {
+                Some(next) => cursor = Some(next),
+                None => return Ok(objects),
+            }
+        }
+    }
+}
+
+async fn load_stable_object_head(
+    storage: &ScopedStorage,
+    root: &str,
+) -> Result<(Head, String), ProbeError> {
+    let before = storage
+        .head_raw(ObjectJournalAuthority::HEAD_PATH)
+        .await?
+        .ok_or_else(|| ProbeError::Invariant("object journal HEAD is missing".to_string()))?;
+    let bytes = storage.get_raw(ObjectJournalAuthority::HEAD_PATH).await?;
+    let after = storage
+        .head_raw(ObjectJournalAuthority::HEAD_PATH)
+        .await?
+        .ok_or_else(|| ProbeError::Invariant("object journal HEAD disappeared".to_string()))?;
+    if before.version != after.version
+        || before.size != after.size
+        || bytes.len() as u64 != after.size
+    {
+        return Err(ProbeError::CasConflict(
+            "object journal HEAD changed while reading".to_string(),
+        ));
+    }
+    let head: Head = serde_json::from_slice(&bytes)
+        .map_err(|error| ProbeError::Invariant(format!("journal HEAD decoding failed: {error}")))?;
+    if head.root != root {
+        return Err(ProbeError::Invariant(
+            "object journal HEAD belongs to another root".to_string(),
+        ));
+    }
+    validate_head_size(&head)?;
+    validate_head_shape(&head)?;
+    Ok((head, after.version))
 }
 
 fn encode<T: Serialize>(value: &T) -> Result<Bytes, ProbeError> {
@@ -717,6 +1096,8 @@ impl JournalAuthority {
             latest_revision: state.head.latest_revision,
             selected_pack_count: state.head.packs.len(),
             selected_pack_ids,
+            gc_epoch: state.head.gc_epoch,
+            gc_fenced: state.head.gc_fence.is_some(),
             inline_tail_count: state.head.tail.len(),
             orphan_pack_count: orphan_pack_ids.len(),
             orphan_pack_ids,
@@ -752,6 +1133,11 @@ impl JournalAuthority {
                 &self.root, existing, true,
             )));
         }
+        if state.head.gc_fence.is_some() {
+            return Err(ProbeError::Backpressure(
+                "journal reclamation fence is active".to_string(),
+            ));
+        }
         if state.head.tail.len() >= state.head.max_inline_entries {
             return Err(ProbeError::Backpressure(format!(
                 "HEAD inline tail reached {} entries",
@@ -770,11 +1156,12 @@ impl JournalAuthority {
         new_head.tail.push(entry);
         validate_head_size(&new_head)?;
         let latest_witness = new_head.latest_witness;
-        Ok(CommitPlan::New(PreparedCommit {
+        Ok(CommitPlan::New(Box::new(PreparedCommit {
             store_identity: self.store.identity(),
             root: self.root.clone(),
             expected_head_version: state.head_version,
             expected_witness: state.head.latest_witness,
+            expected_gc_epoch: state.head.gc_epoch,
             new_head,
             result: CommitResult {
                 token: RevisionToken {
@@ -784,7 +1171,7 @@ impl JournalAuthority {
                 },
                 duplicate: false,
             },
-        }))
+        })))
     }
 
     /// Prepares and conditionally publishes one mutation.
@@ -794,7 +1181,7 @@ impl JournalAuthority {
         changes: Vec<Change>,
     ) -> Result<CommitResult, ProbeError> {
         match self.prepare_commit(request_id, changes)? {
-            CommitPlan::New(plan) => self.publish_commit(plan),
+            CommitPlan::New(plan) => self.publish_commit(*plan),
             CommitPlan::Replay(result) => Ok(result),
         }
     }
@@ -804,6 +1191,16 @@ impl JournalAuthority {
         let mut state = self.store.lock()?;
         validate_plan_identity(plan.store_identity, &plan.root, &self.store, &self.root)?;
         validate_selected_history(&state)?;
+        if state.head.gc_epoch != plan.expected_gc_epoch {
+            return Err(ProbeError::CasConflict(
+                "mutation plan predates journal reclamation fence".to_string(),
+            ));
+        }
+        if state.head.gc_fence.is_some() {
+            return Err(ProbeError::Backpressure(
+                "journal reclamation fence is active".to_string(),
+            ));
+        }
         if state.head_version != plan.expected_head_version
             || state.head.latest_witness != plan.expected_witness
         {
@@ -828,6 +1225,11 @@ impl JournalAuthority {
             ));
         }
         let state = self.store.lock()?;
+        if state.head.gc_fence.is_some() {
+            return Err(ProbeError::Backpressure(
+                "journal reclamation fence is active".to_string(),
+            ));
+        }
         if state.head.packs.len() >= MAX_SELECTED_PACKS {
             return Err(ProbeError::Backpressure(
                 "selected pack read path reached its bound".to_string(),
@@ -853,6 +1255,7 @@ impl JournalAuthority {
             root: self.root.clone(),
             expected_head_version: state.head_version,
             expected_witness: state.head.latest_witness,
+            expected_gc_epoch: state.head.gc_epoch,
             prefix_len: count,
             pack,
         })
@@ -863,16 +1266,26 @@ impl JournalAuthority {
         let mut state = self.store.lock()?;
         validate_plan_identity(plan.store_identity, &plan.root, &self.store, &self.root)?;
         validate_selected_history(&state)?;
+        if state.head.gc_epoch != plan.expected_gc_epoch {
+            return Err(ProbeError::CasConflict(
+                "pack plan predates journal reclamation fence".to_string(),
+            ));
+        }
+        if state.head.gc_fence.is_some() {
+            return Err(ProbeError::Backpressure(
+                "journal reclamation fence is active".to_string(),
+            ));
+        }
         if state.head_version != plan.expected_head_version
             || state.head.latest_witness != plan.expected_witness
         {
-            let id = pack_id(&plan.pack.digest);
+            let id = pack_id(&plan.pack.digest, plan.expected_gc_epoch);
             state.packs.entry(id).or_insert(plan.pack);
             return Err(ProbeError::CasConflict(
                 "HEAD changed before pack selection".to_string(),
             ));
         }
-        let id = pack_id(&plan.pack.digest);
+        let id = pack_id(&plan.pack.digest, plan.expected_gc_epoch);
         let next_head_version = state
             .head_version
             .checked_add(1)
@@ -895,6 +1308,11 @@ impl JournalAuthority {
     pub fn prepare_consolidation(&self) -> Result<PreparedConsolidation, ProbeError> {
         let state = self.store.lock()?;
         validate_selected_history(&state)?;
+        if state.head.gc_fence.is_some() {
+            return Err(ProbeError::Backpressure(
+                "journal reclamation fence is active".to_string(),
+            ));
+        }
         if state.head.packs.len() < 2 {
             return Err(ProbeError::Invariant(
                 "consolidation requires at least two selected packs".to_string(),
@@ -920,6 +1338,7 @@ impl JournalAuthority {
             root: self.root.clone(),
             expected_head_version: state.head_version,
             expected_witness: state.head.latest_witness,
+            expected_gc_epoch: state.head.gc_epoch,
             expected_packs: state.head.packs.clone(),
             pack,
         })
@@ -930,7 +1349,17 @@ impl JournalAuthority {
         let mut state = self.store.lock()?;
         validate_plan_identity(plan.store_identity, &plan.root, &self.store, &self.root)?;
         validate_selected_history(&state)?;
-        let id = pack_id(&plan.pack.digest);
+        if state.head.gc_epoch != plan.expected_gc_epoch {
+            return Err(ProbeError::CasConflict(
+                "consolidation plan predates journal reclamation fence".to_string(),
+            ));
+        }
+        if state.head.gc_fence.is_some() {
+            return Err(ProbeError::Backpressure(
+                "journal reclamation fence is active".to_string(),
+            ));
+        }
+        let id = pack_id(&plan.pack.digest, plan.expected_gc_epoch);
         if state.head_version != plan.expected_head_version
             || state.head.latest_witness != plan.expected_witness
             || state.head.packs != plan.expected_packs
@@ -952,6 +1381,149 @@ impl JournalAuthority {
             digest: plan.pack.digest,
         }];
         state.head_version = next_head_version;
+        Ok(())
+    }
+
+    /// Prepares a fail-closed reclamation plan from the currently selected HEAD.
+    pub fn prepare_gc(&self) -> Result<PreparedGc, ProbeError> {
+        let state = self.store.lock()?;
+        validate_selected_history(&state)?;
+        if state.head.gc_fence.is_some() {
+            return Err(ProbeError::Backpressure(
+                "journal reclamation fence is already active".to_string(),
+            ));
+        }
+        let selected: BTreeSet<&str> = state
+            .head
+            .packs
+            .iter()
+            .map(|pack| pack.object_id.as_str())
+            .collect();
+        let candidates: BTreeSet<String> = state
+            .packs
+            .keys()
+            .filter(|object_id| !selected.contains(object_id.as_str()))
+            .cloned()
+            .collect();
+        if candidates.len() > MAX_GC_CANDIDATES {
+            return Err(ProbeError::Backpressure(format!(
+                "GC candidate set exceeds {} objects",
+                MAX_GC_CANDIDATES
+            )));
+        }
+        Ok(PreparedGc {
+            store_identity: self.store.identity(),
+            root: self.root.clone(),
+            expected_head_version: state.head_version,
+            expected_witness: state.head.latest_witness,
+            expected_gc_epoch: state.head.gc_epoch,
+            candidates,
+        })
+    }
+
+    /// Arms a reclamation fence by advancing HEAD without changing logical history.
+    pub fn arm_gc(&self, plan: PreparedGc) -> Result<GcLease, ProbeError> {
+        let mut state = self.store.lock()?;
+        validate_plan_identity(plan.store_identity, &plan.root, &self.store, &self.root)?;
+        validate_selected_history(&state)?;
+        if state.head.gc_fence.is_some() {
+            return Err(ProbeError::Backpressure(
+                "journal reclamation fence is already active".to_string(),
+            ));
+        }
+        if state.head_version != plan.expected_head_version
+            || state.head.latest_witness != plan.expected_witness
+            || state.head.gc_epoch != plan.expected_gc_epoch
+        {
+            return Err(ProbeError::CasConflict(
+                "HEAD changed before reclamation fence".to_string(),
+            ));
+        }
+        let epoch = state
+            .head
+            .gc_epoch
+            .checked_add(1)
+            .ok_or_else(|| ProbeError::Invariant("GC epoch exhausted".to_string()))?;
+        state.head.gc_epoch = epoch;
+        state.head.gc_fence = Some(GcFence {
+            epoch,
+            candidates: plan.candidates.iter().cloned().collect(),
+        });
+        validate_head_size(&state.head)?;
+        state.head_version = state
+            .head_version
+            .checked_add(1)
+            .ok_or_else(|| ProbeError::Invariant("HEAD storage version exhausted".to_string()))?;
+        Ok(GcLease {
+            store_identity: self.store.identity(),
+            root: self.root.clone(),
+            epoch,
+            candidates: plan.candidates,
+        })
+    }
+
+    /// Deletes one candidate while its reclamation fence is active.
+    pub fn delete_gc_candidate(&self, lease: &GcLease, object_id: &str) -> Result<(), ProbeError> {
+        let mut state = self.store.lock()?;
+        validate_plan_identity(lease.store_identity, &lease.root, &self.store, &self.root)?;
+        if state
+            .head
+            .gc_fence
+            .as_ref()
+            .is_none_or(|fence| fence.epoch != lease.epoch)
+        {
+            return Err(ProbeError::CasConflict(
+                "reclamation fence is no longer active".to_string(),
+            ));
+        }
+        if !lease.candidates.contains(object_id) {
+            return Err(ProbeError::Invariant(
+                "object was not in the fenced reclamation plan".to_string(),
+            ));
+        }
+        if state
+            .head
+            .packs
+            .iter()
+            .any(|pack| pack.object_id == object_id)
+        {
+            return Err(ProbeError::Invariant(
+                "reclamation plan tried to delete a selected pack".to_string(),
+            ));
+        }
+        state.packs.remove(object_id);
+        Ok(())
+    }
+
+    /// Releases a reclamation fence after its candidate set has been processed.
+    pub fn release_gc(&self, lease: GcLease) -> Result<(), ProbeError> {
+        let mut state = self.store.lock()?;
+        validate_plan_identity(lease.store_identity, &lease.root, &self.store, &self.root)?;
+        if state
+            .head
+            .gc_fence
+            .as_ref()
+            .is_none_or(|fence| fence.epoch != lease.epoch)
+        {
+            return Err(ProbeError::CasConflict(
+                "reclamation fence is no longer active".to_string(),
+            ));
+        }
+        if lease
+            .candidates
+            .iter()
+            .any(|object_id| state.packs.contains_key(object_id))
+        {
+            return Err(ProbeError::Backpressure(
+                "cannot release GC while a candidate remains".to_string(),
+            ));
+        }
+        state.head.gc_fence = None;
+        validate_head_size(&state.head)?;
+        state.head_version = state
+            .head_version
+            .checked_add(1)
+            .ok_or_else(|| ProbeError::Invariant("HEAD storage version exhausted".to_string()))?;
         Ok(())
     }
 
@@ -1140,6 +1712,12 @@ fn validate_head_size(head: &Head) -> Result<(), ProbeError> {
 }
 
 fn validate_head_shape(head: &Head) -> Result<(), ProbeError> {
+    if head.format_version != JOURNAL_FORMAT_VERSION {
+        return Err(ProbeError::Invariant(format!(
+            "unsupported journal HEAD format {}",
+            head.format_version
+        )));
+    }
     if head.max_inline_entries == 0 || head.tail.len() > head.max_inline_entries {
         return Err(ProbeError::Backpressure(
             "HEAD inline tail exceeds its persisted bound".to_string(),
@@ -1149,6 +1727,20 @@ fn validate_head_shape(head: &Head) -> Result<(), ProbeError> {
         return Err(ProbeError::Backpressure(
             "selected pack read path exceeds its bound".to_string(),
         ));
+    }
+    if let Some(fence) = &head.gc_fence {
+        if fence.epoch != head.gc_epoch || fence.candidates.len() > MAX_GC_CANDIDATES {
+            return Err(ProbeError::Backpressure(
+                "journal reclamation fence exceeds its persisted bound".to_string(),
+            ));
+        }
+        if fence.candidates.iter().any(|path| {
+            !path.starts_with(ObjectJournalAuthority::PACK_PREFIX) || path.contains("..")
+        }) {
+            return Err(ProbeError::Invariant(
+                "journal reclamation candidate is outside the pack prefix".to_string(),
+            ));
+        }
     }
     Ok(())
 }
@@ -1297,8 +1889,8 @@ fn digest<T: Serialize>(value: &T) -> Result<[u8; 32], ProbeError> {
     Ok(output)
 }
 
-fn pack_id(digest: &[u8; 32]) -> String {
-    format!("pack-{}", hex::encode(digest))
+fn pack_id(digest: &[u8; 32], gc_epoch: u64) -> String {
+    format!("pack-e{gc_epoch}-{}", hex::encode(digest))
 }
 
 fn commit_result(root: &str, entry: &JournalEntry, duplicate: bool) -> CommitResult {

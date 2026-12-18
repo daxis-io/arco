@@ -8,9 +8,10 @@
 
 use std::sync::Arc;
 
+use arco_core::storage::{WritePrecondition, WriteResult};
 use arco_core::{MemoryBackend, ScopedStorage};
 use bytes::Bytes;
-use moraine_slatedb_probe::journal::{Change, ObjectJournalAuthority};
+use moraine_slatedb_probe::journal::{Change, ObjectJournalAuthority, ObjectJournalGc};
 
 fn put(key: &str, value: &str) -> Change {
     Change::Put {
@@ -180,4 +181,92 @@ async fn object_journal_rejects_a_stale_catalog_validation_token() {
         .await
         .expect_err("stale validation must fail");
     assert!(error.to_string().contains("logical HEAD changed"));
+}
+
+#[tokio::test]
+async fn object_gc_fences_writers_and_reclaims_only_unselected_packs() {
+    let storage = ScopedStorage::new(
+        Arc::new(MemoryBackend::new()),
+        "object-journal-tenant",
+        "gc-fence",
+    )
+    .expect("scoped storage");
+    let authority = ObjectJournalAuthority::new(storage.clone(), "catalog", 4).expect("authority");
+    authority.initialize().await.expect("initialize");
+    let first = authority
+        .commit("request-1", vec![put("a", "1")])
+        .await
+        .expect("first commit");
+    authority
+        .commit("request-2", vec![put("b", "2")])
+        .await
+        .expect("second commit");
+    authority.pack(2).await.expect("selected pack");
+
+    let orphan_path = "journal/v2/packs/orphan.json";
+    assert!(matches!(
+        storage
+            .put_raw(
+                orphan_path,
+                Bytes::from_static(b"orphan"),
+                WritePrecondition::DoesNotExist,
+            )
+            .await
+            .expect("orphan upload"),
+        WriteResult::Success { .. }
+    ));
+
+    let gc = ObjectJournalGc::new(storage.clone(), "catalog");
+    let stale_plan = gc.prepare().await.expect("prepare stale GC");
+    authority
+        .commit("request-3", vec![put("c", "3")])
+        .await
+        .expect("write before fence");
+    let error = match gc.arm(stale_plan).await {
+        Err(error) => error,
+        Ok(_) => panic!("stale GC plan must lose the HEAD race"),
+    };
+    assert!(error.to_string().contains("HEAD changed"));
+
+    let lease = gc
+        .arm(gc.prepare().await.expect("prepare GC"))
+        .await
+        .expect("arm GC");
+    drop(lease);
+    let restarted_gc = ObjectJournalGc::new(storage.clone(), "catalog");
+    let lease = restarted_gc
+        .recover()
+        .await
+        .expect("recover GC")
+        .expect("persisted fence");
+    let error = authority
+        .commit("request-4", vec![put("d", "4")])
+        .await
+        .expect_err("fenced writer must be blocked");
+    assert!(error.to_string().contains("reclamation fence"));
+    restarted_gc
+        .delete_candidate(&lease, orphan_path)
+        .await
+        .expect("delete orphan");
+    restarted_gc.release(lease).await.expect("release GC");
+
+    assert!(
+        storage
+            .head_raw(orphan_path)
+            .await
+            .expect("orphan HEAD")
+            .is_none()
+    );
+    assert_eq!(
+        authority
+            .read_at(&first.token)
+            .await
+            .expect("retained exact read")
+            .len(),
+        1
+    );
+    authority
+        .commit("request-4", vec![put("d", "4")])
+        .await
+        .expect("writer resumes after GC");
 }

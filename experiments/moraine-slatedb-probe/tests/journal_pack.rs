@@ -191,6 +191,49 @@ fn retained_tokens_survive_selected_pack_and_orphan_reclamation() {
 }
 
 #[test]
+fn gc_fence_blocks_writers_and_stale_publishers() {
+    let authority = JournalAuthority::new("root-gc-fence", 4).expect("authority");
+    authority.commit("r1", vec![put("a", "1")]).expect("r1");
+    authority.commit("r2", vec![put("b", "2")]).expect("r2");
+
+    let stale = authority.prepare_pack(2).expect("prepare stale pack");
+    authority.commit("r3", vec![put("c", "3")]).expect("r3");
+    authority
+        .publish_pack(stale)
+        .expect_err("stale pack must become an orphan");
+    let orphan_id = authority
+        .head()
+        .expect("head")
+        .orphan_pack_ids
+        .into_iter()
+        .next()
+        .expect("orphan pack id");
+
+    let pre_gc_pack = authority.prepare_pack(1).expect("prepare pre-GC pack");
+    let gc_plan = authority.prepare_gc().expect("prepare GC");
+    let lease = authority.arm_gc(gc_plan).expect("arm GC");
+    assert!(authority.head().expect("fenced head").gc_fenced);
+    let error = match authority.prepare_commit("r4", vec![put("d", "4")]) {
+        Err(error) => error,
+        Ok(_) => panic!("fenced writer must be blocked"),
+    };
+    assert!(error.to_string().contains("reclamation fence"));
+
+    authority
+        .delete_gc_candidate(&lease, &orphan_id)
+        .expect("delete fenced orphan");
+    authority.release_gc(lease).expect("release GC");
+    assert!(!authority.head().expect("released head").gc_fenced);
+
+    let error = authority
+        .publish_pack(pre_gc_pack)
+        .expect_err("pre-fence pack must not be re-uploaded after GC");
+    assert!(error.to_string().contains("predates"));
+    assert_eq!(authority.head().expect("head").orphan_pack_count, 0);
+    authority.commit("r4", vec![put("d", "4")]).expect("r4");
+}
+
+#[test]
 fn serialized_reopen_preserves_selected_state_and_lost_ack_replay() {
     let authority = JournalAuthority::new("root-serialized", 3).expect("authority");
     let first = authority.commit("r1", vec![put("a", "1")]).expect("r1");
@@ -228,7 +271,7 @@ fn serialized_reopen_preserves_selected_state_and_lost_ack_replay() {
 
     let acknowledged = authority
         .publish_commit(match pending {
-            CommitPlan::New(plan) => plan,
+            CommitPlan::New(plan) => *plan,
             CommitPlan::Replay(_) => panic!("pending request unexpectedly replayed"),
         })
         .expect("publish pending");
@@ -419,7 +462,7 @@ fn lost_ack_replays_and_changed_payload_is_rejected() {
         .prepare_commit("request-1", vec![put("orders", "table-1")])
         .expect("prepare");
     let first = match plan {
-        CommitPlan::New(plan) => authority.publish_commit(plan).expect("publish"),
+        CommitPlan::New(plan) => authority.publish_commit(*plan).expect("publish"),
         CommitPlan::Replay(_) => panic!("first request unexpectedly replayed"),
     };
 
@@ -447,11 +490,11 @@ fn only_one_prepared_writer_can_publish_from_a_head() {
         .expect("second prepare");
 
     let first = match first {
-        CommitPlan::New(plan) => authority.publish_commit(plan).expect("first publish"),
+        CommitPlan::New(plan) => authority.publish_commit(*plan).expect("first publish"),
         CommitPlan::Replay(_) => panic!("first request unexpectedly replayed"),
     };
     let conflict = match second {
-        CommitPlan::New(plan) => authority.publish_commit(plan).expect_err("second publish"),
+        CommitPlan::New(plan) => authority.publish_commit(*plan).expect_err("second publish"),
         CommitPlan::Replay(_) => panic!("second request unexpectedly replayed"),
     };
     assert!(conflict.to_string().contains("HEAD changed"));
@@ -509,7 +552,7 @@ fn plans_cannot_cross_roots_and_corruption_invalidates_prepared_publication() {
         .prepare_commit("left-1", vec![put("a", "1")])
         .expect("prepare left");
     let plan = match plan {
-        CommitPlan::New(plan) => plan,
+        CommitPlan::New(plan) => *plan,
         CommitPlan::Replay(_) => panic!("first request unexpectedly replayed"),
     };
     let error = right
@@ -534,7 +577,7 @@ fn plans_cannot_cross_roots_and_corruption_invalidates_prepared_publication() {
     let pack = left.prepare_pack(1).expect("prepare pack");
     left.publish_pack(pack).expect("publish pack");
     let prepared = match prepared {
-        CommitPlan::New(plan) => plan,
+        CommitPlan::New(plan) => *plan,
         CommitPlan::Replay(_) => panic!("successor unexpectedly replayed"),
     };
     left.corrupt_selected_pack().expect("corrupt predecessor");

@@ -91,7 +91,7 @@ use crate::server::AppState;
 /// The caller mounts these under `/internal` and applies the authentication
 /// layer; see [`crate::server`].
 pub fn routes() -> Router<Arc<AppState>> {
-    Router::new()
+    let router = Router::new()
         .route(
             "/control-store/projection-outbox",
             post(projection_outbox_handler),
@@ -100,7 +100,12 @@ pub fn routes() -> Router<Arc<AppState>> {
         .route(
             "/control-store/catalog-projection/urls",
             post(catalog_projection_urls_handler),
-        )
+        );
+
+    #[cfg(test)]
+    let router = router.merge(recovery_operator_tests::http::routes());
+
+    router
 }
 
 const CATALOG_READ_DESCRIPTOR_VERSION: u32 = 1;
@@ -798,3 +803,6 @@ fn control_store_error(error: CatalogError) -> ApiError {
         None => api_error,
     }
 }
+
+#[cfg(test)]
+mod recovery_operator_tests;

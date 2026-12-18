@@ -6,10 +6,12 @@ from unittest.mock import patch
 
 from catalog_inline_warm_s3 import (
     FAMILIES,
+    HEAD,
     MARKER,
     canonical_debt,
     marker_heads,
     median_pair_delta_ms,
+    publication_pipeline,
 )
 from moraine_one_put_staging import build, source_build_id, verify_actor_build
 
@@ -22,6 +24,78 @@ def marker_response(status, retry=0):
 
 
 class EvidenceTests(unittest.TestCase):
+    def test_actor_identity_binds_profile_and_publication_features(self):
+        sources = {"actor.rs": "source-digest"}
+        options = {"profile": "dev", "features": ["moraine-staging"]}
+        parallel = {
+            **options,
+            "features": options["features"]
+            + ["arco-catalog/experimental-parallel-publication"],
+        }
+        release = {**options, "profile": "release"}
+        identities = [
+            source_build_id("head", sources, value)
+            for value in (options, parallel, release)
+        ]
+        self.assertEqual(len(set(identities)), 3)
+        manifest = {
+            "head": "head",
+            "sources": sources,
+            "build_options": options,
+            "build_id": identities[0],
+        }
+        rows = [{"build_id": identities[0]}]
+        verify_actor_build(rows, manifest)
+        manifest["build_options"] = parallel
+        with self.assertRaises(ValueError):
+            verify_actor_build(rows, manifest)
+
+    def test_invalid_publication_mode_is_rejected_before_build(self):
+        with (
+            patch.dict(
+                "os.environ", {"ARCO_QUALIFICATION_PARALLEL_PUBLICATION": "fast"}
+            ),
+            patch("moraine_one_put_staging.capture") as capture,
+            self.assertRaisesRegex(ValueError, "expected parallel publication mode"),
+        ):
+            build(Path("unused"), True)
+        capture.assert_not_called()
+
+    def test_publication_pipeline_accepts_serial_and_parallel_children(self):
+        children, manifest, head, response = self.publication_events()
+        tail = [manifest, response, head, response]
+        serial = [row for child in children for row in (child, response)]
+        self.assertEqual(publication_pipeline(serial + tail), 1)
+        self.assertEqual(publication_pipeline(children + [response] * 3 + tail), 3)
+
+    def test_publication_pipeline_rejects_early_manifest_head_or_missing_response(self):
+        children, manifest, head, response = self.publication_events()
+        for rows in (
+            children + [manifest] + [response] * 4 + [head, response],
+            children + [response] * 3 + [manifest, head, response, response],
+            children + [response] * 3 + [manifest, response, head],
+        ):
+            with self.subTest(rows=rows), self.assertRaises(AssertionError):
+                publication_pipeline(rows)
+
+    @staticmethod
+    def publication_events():
+        prefix = "control/v1/domains/catalog/"
+        children = [
+            {"dispatch": "PUT", "object": prefix + path}
+            for path in (
+                "transactions/tx.json",
+                "segments/l0/tx.arrow",
+                "indexes/tx.idx",
+            )
+        ]
+        return (
+            children,
+            {"dispatch": "PUT", "object": prefix + "manifests/manifest.json"},
+            {"dispatch": "PUT", "object": HEAD},
+            {"method": "PUT", "status": 200, "retry": 0},
+        )
+
     def test_invalid_build_profile_is_rejected_before_build_or_provider_work(self):
         with (
             patch.dict("os.environ", {"ARCO_QUALIFICATION_PROFILE": "custom"}),

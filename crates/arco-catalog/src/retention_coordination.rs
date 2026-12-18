@@ -89,6 +89,8 @@ pub enum RetentionMutationKind {
     MaintenanceRootPublish,
     /// Selects or releases a bounded managed Delta reader hold.
     ManagedDeltaReaderHold,
+    /// Explicit, version-fenced reader hold metadata reclamation in memory.
+    ManagedDeltaReaderHoldReclamation,
     /// A reconciler repair pass deleting orphaned or superseded artifacts
     /// (reclamation only).
     CatalogRepair,

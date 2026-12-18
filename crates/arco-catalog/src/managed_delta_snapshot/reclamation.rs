@@ -370,13 +370,18 @@ impl HoldRecords {
 #[cfg(test)]
 #[allow(clippy::unwrap_used, reason = "fixture setup and exact assertions")]
 mod tests {
-    use super::super::tests::{OTHER_PLAN, PLAN, fixture};
+    use super::super::tests::{
+        OTHER_PLAN, PLAN, advance_fixture_snapshot, count_exact_protections, fixture,
+    };
     use super::super::{
         Descriptor, HOLD_TTL, reader_hold_for_disclosure, release_reader_hold,
         retain_verified_snapshot,
     };
     use super::*;
-    use crate::retention_coordination::settled_epoch_version;
+    use crate::retention_coordination::{
+        ArmedReaderHoldDeletion, ExactPinVersion, recover_stale_retention_epoch,
+        settled_epoch_version,
+    };
     use crate::workspace_snapshot::{
         RETENTION_GC_LOCK_PATH, RetentionPinLatest, RetentionPinRevision,
     };
@@ -494,6 +499,273 @@ mod tests {
                     .is_none()
             );
         }
+    }
+
+    const OFFLINE_AUTHORITY: &str = "offline-reader-hold-store";
+
+    #[derive(Clone, Copy)]
+    struct FakeHistory<'a> {
+        path: &'a str,
+        // A missing listing is unknown. A missing version within a listing is a delete marker.
+        complete_versions: Option<&'a [Option<&'a ExactPinVersion>]>,
+    }
+
+    fn observed_versions<'a>(
+        intent: &ArmedReaderHoldDeletion,
+        authority: &str,
+        authenticated: &ScopedStorage,
+        reopened: &ScopedStorage,
+        histories: [FakeHistory<'a>; 3],
+    ) -> Result<[Option<&'a ExactPinVersion>; 3]> {
+        if authority != intent.authority || !authenticated.same_root(reopened) {
+            return Err(invalid());
+        }
+        let mut observations = [None; 3];
+        for ((path, history), observed) in
+            intent.paths()?.iter().zip(histories).zip(&mut observations)
+        {
+            if history.path != path.as_str() {
+                return Err(invalid());
+            }
+            *observed = match history.complete_versions.ok_or_else(invalid)? {
+                [] => None,
+                [Some(version)] => Some(*version),
+                _ => return Err(invalid()),
+            };
+        }
+        Ok(observations)
+    }
+
+    async fn verified_deletion_intent(
+        storage: &ScopedStorage,
+        pin: &str,
+        reference: &ManagedDeltaSnapshotRef,
+        now: DateTime<Utc>,
+        budget: &mut WorkspaceIoBudget,
+    ) -> ArmedReaderHoldDeletion {
+        let hold = HoldRecords::read(storage, PLAN, pin, reference, now, None, budget)
+            .await
+            .unwrap();
+        hold.check_protection(storage, now, budget).await.unwrap();
+        let mut targets = [None, None, None];
+        for ((path, expected_version), target) in hold.records().zip(&mut targets) {
+            let record = budget
+                .read_stable(storage, path, SELECTOR_BYTES)
+                .await
+                .unwrap();
+            assert_eq!(
+                record.as_ref().map(|(_, version)| version.as_str()),
+                expected_version
+            );
+            *target = record.map(|(bytes, version)| ExactPinVersion {
+                version,
+                sha256: digest(&bytes),
+            });
+        }
+        ArmedReaderHoldDeletion {
+            authority: OFFLINE_AUTHORITY.into(),
+            tenant: storage.tenant_id().into(),
+            workspace: storage.workspace_id().into(),
+            pin: pin.into(),
+            descriptor_sha256: reference.descriptor_sha256.clone(),
+            targets,
+        }
+    }
+
+    fn assert_fake_version_evidence(
+        intent: &ArmedReaderHoldDeletion,
+        authenticated: &ScopedStorage,
+        reopened: &ScopedStorage,
+    ) {
+        let [selector, release, initial] = intent.paths().unwrap();
+        let expected = intent.targets.each_ref().map(Option::as_ref);
+        let [current, no_release, original] = expected;
+        assert_eq!(no_release, None);
+        let old = ExactPinVersion {
+            version: "earlier-selector-incarnation".into(),
+            sha256: "00".repeat(32),
+        };
+        let other = ScopedStorage::new(
+            Arc::new(arco_core::MemoryBackend::new()),
+            reopened.tenant_id(),
+            reopened.workspace_id(),
+        )
+        .unwrap();
+        let matching = [current];
+        let previous = [Some(&old)];
+        let multiple = [current, Some(&old)];
+        let marker = [None];
+        let initial_history = [original];
+        let evidence = |authority, storage, selector_versions, initial_versions| {
+            observed_versions(
+                intent,
+                authority,
+                authenticated,
+                storage,
+                [
+                    FakeHistory {
+                        path: &selector,
+                        complete_versions: selector_versions,
+                    },
+                    FakeHistory {
+                        path: &release,
+                        complete_versions: Some(&[]),
+                    },
+                    FakeHistory {
+                        path: &initial,
+                        complete_versions: Some(initial_versions),
+                    },
+                ],
+            )
+        };
+        let inspect = |selector_versions| {
+            evidence(
+                OFFLINE_AUTHORITY,
+                reopened,
+                selector_versions,
+                &initial_history,
+            )
+        };
+        assert_eq!(inspect(Some(&matching)).unwrap(), expected);
+        assert_ne!(
+            inspect(Some(&previous)).unwrap(),
+            expected,
+            "selector version differs"
+        );
+        for unproven in [Some(multiple.as_slice()), Some(marker.as_slice()), None] {
+            assert!(inspect(unproven).is_err());
+        }
+        assert!(evidence("other-authority", reopened, Some(&[]), &initial_history).is_err());
+        assert!(evidence(OFFLINE_AUTHORITY, &other, Some(&[]), &initial_history).is_err());
+        assert_eq!(
+            inspect(Some(&[])).unwrap(),
+            [None, None, original],
+            "selector gone, original revision still present",
+        );
+        assert_eq!(
+            evidence(OFFLINE_AUTHORITY, reopened, Some(&[]), &[]).unwrap(),
+            [None; 3],
+            "complete empty exact-key inventories would qualify for settlement",
+        );
+    }
+
+    async fn assert_generic_recovery_preserves(
+        storage: &ScopedStorage,
+        pin: &str,
+        budget: &mut WorkspaceIoBudget,
+    ) {
+        let before = storage
+            .get_raw(RETENTION_MUTATION_EPOCH_PATH)
+            .await
+            .unwrap();
+        let mut successor = budget
+            .acquire_retention_lock(storage.clone(), "takeover")
+            .await
+            .unwrap();
+        assert!(
+            RetentionMutationEpoch::claim_bounded(
+                storage.clone(),
+                &mut successor,
+                KIND,
+                pin,
+                budget,
+            )
+            .await
+            .is_err()
+        );
+        assert!(
+            RetentionMutationEpoch::settle_terminal_matching_bounded(
+                storage,
+                &mut successor,
+                KIND,
+                &BTreeSet::from([pin.to_owned()]),
+                budget,
+            )
+            .await
+            .is_err()
+        );
+        budget.release_retention_lock(successor).await.unwrap();
+        assert!(
+            recover_stale_retention_epoch(
+                &storage.clone().into(),
+                "operator supplied no exact evidence",
+            )
+            .await
+            .is_err()
+        );
+        assert_eq!(
+            storage
+                .get_raw(RETENTION_MUTATION_EPOCH_PATH)
+                .await
+                .unwrap(),
+            before
+        );
+    }
+
+    #[tokio::test]
+    async fn armed_reader_hold_deletion_blocks_recovery_and_preserves_live_s1() {
+        let (storage, descriptor, paths) = fixture().await;
+        let (s1, pin) = retain(&storage, &descriptor, PLAN).await;
+        let (_, live) = retain(&storage, &descriptor, OTHER_PLAN).await;
+        let s2 = advance_fixture_snapshot(&storage, &descriptor, &s1).await;
+        assert_eq!(s2.delta_version, s1.delta_version + 1);
+        assert_ne!(s1.descriptor_sha256, s2.descriptor_sha256);
+        let mut budget = WorkspaceIoBudget::new();
+        let (expired, _) = budget.read_pin(&storage, &pin).await.unwrap();
+        let now = expired.retained_until() + TimeDelta::nanoseconds(1);
+        let mut guard = budget
+            .acquire_retention_lock(storage.clone(), "arm-deletion")
+            .await
+            .unwrap();
+        let mut epoch = RetentionMutationEpoch::claim_bounded(
+            storage.clone(),
+            &mut guard,
+            KIND,
+            &pin,
+            &mut budget,
+        )
+        .await
+        .unwrap();
+        let intent = verified_deletion_intent(&storage, &pin, &s1, now, &mut budget).await;
+        let mut mutation = epoch.begin_bounded_mutation();
+        mutation
+            .arm_reader_hold_deletion(intent.clone(), &mut guard, &mut budget)
+            .await
+            .unwrap();
+        mutation.finish(Ok(())).unwrap();
+        drop(epoch);
+        budget.release_retention_lock(guard).await.unwrap();
+
+        let reopened =
+            ScopedStorage::new(storage.backend().clone(), &s1.tenant, &s1.workspace).unwrap();
+        let mut budget = WorkspaceIoBudget::new();
+        assert_generic_recovery_preserves(&reopened, &pin, &mut budget).await;
+        let selected =
+            RetentionMutationEpoch::read_armed_reader_hold_deletion(&reopened, &pin, &mut budget)
+                .await
+                .unwrap()
+                .unwrap();
+        assert_eq!(selected, intent);
+        assert_fake_version_evidence(&selected, &storage, &reopened);
+        assert!(reclaim_at(&reopened, PLAN, &pin, &s1, now).await.is_err());
+        assert_eq!(
+            verified_deletion_intent(&reopened, &pin, &s1, now, &mut budget).await,
+            selected
+        );
+
+        let protected = paths
+            .into_iter()
+            .chain([record_path(&s1.descriptor_sha256)])
+            .collect();
+        assert_eq!(
+            count_exact_protections(&reopened.clone().into(), now, &s1, &protected).await,
+            1
+        );
+        assert!(
+            reader_hold_for_disclosure(&reopened, OTHER_PLAN, &live, &s1, None)
+                .await
+                .is_err()
+        );
     }
 
     async fn assert_bad_predecessor_is_retained(

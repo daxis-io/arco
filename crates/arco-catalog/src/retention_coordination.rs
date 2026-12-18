@@ -1,8 +1,12 @@
 //! Durable exclusion between retained-root publication and mutating GC runs.
 
 mod bounded;
+mod delete_intent;
 mod restore_intent;
 pub(crate) use bounded::{BoundedMutation, RetainedPointerSend};
+pub(crate) use delete_intent::ArmedReaderHoldDeletion;
+#[cfg(test)]
+pub(crate) use delete_intent::ExactPinVersion;
 pub(crate) use restore_intent::ArmedRestorePublicationIntent;
 
 use std::collections::BTreeSet;
@@ -28,6 +32,7 @@ use crate::workspace_snapshot::{
 const RECORD_TYPE: &str = "arco.retention_mutation_epoch";
 const VERSION: u32 = 1;
 const ARMED_RESTORE_VERSION: u32 = 2;
+const ARMED_READER_HOLD_DELETION_VERSION: u32 = 3;
 
 /// The one workspace-scoped durable exclusion record.
 pub const RETENTION_MUTATION_EPOCH_PATH: &str = "retention/coordination/mutation-epoch.json";
@@ -190,11 +195,15 @@ struct RetentionMutationEpochRecord {
     armed_retained_pointer: Option<ArmedRetainedPointerIntent>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     armed_restore_publication: Option<Box<ArmedRestorePublicationIntent>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    armed_reader_hold_deletion: Option<Box<ArmedReaderHoldDeletion>>,
 }
 
 impl RetentionMutationEpochRecord {
     fn has_armed_intent(&self) -> bool {
-        self.armed_retained_pointer.is_some() || self.armed_restore_publication.is_some()
+        self.armed_retained_pointer.is_some()
+            || self.armed_restore_publication.is_some()
+            || self.armed_reader_hold_deletion.is_some()
     }
 
     fn in_flight(
@@ -215,6 +224,7 @@ impl RetentionMutationEpochRecord {
             completed_at: None,
             armed_retained_pointer: None,
             armed_restore_publication: None,
+            armed_reader_hold_deletion: None,
         };
         record.validate()?;
         Ok(record)
@@ -223,7 +233,7 @@ impl RetentionMutationEpochRecord {
     fn completed(&self) -> Result<Self> {
         if self.has_armed_intent() {
             return Err(validation(
-                "armed publication requires exact publication reconciliation",
+                "armed retention mutation requires exact reconciliation",
             ));
         }
         let completed_at = wall_clock().max(self.started_at);
@@ -237,7 +247,9 @@ impl RetentionMutationEpochRecord {
     }
 
     fn validate(&self) -> Result<()> {
-        let expected_version = if self.armed_restore_publication.is_some() {
+        let expected_version = if self.armed_reader_hold_deletion.is_some() {
+            ARMED_READER_HOLD_DELETION_VERSION
+        } else if self.armed_restore_publication.is_some() {
             ARMED_RESTORE_VERSION
         } else {
             VERSION
@@ -247,6 +259,18 @@ impl RetentionMutationEpochRecord {
         }
         if self.epoch == 0 {
             return Err(validation("retention mutation epoch must be positive"));
+        }
+        if let Some(intent) = &self.armed_reader_hold_deletion {
+            if self.state != RetentionMutationState::InFlight
+                || self.operation_kind != RetentionMutationKind::ManagedDeltaReaderHoldReclamation
+                || self.armed_retained_pointer.is_some()
+                || self.armed_restore_publication.is_some()
+            {
+                return Err(validation(
+                    "reader hold deletion requires an exclusive in-flight reclamation epoch",
+                ));
+            }
+            intent.validate()?;
         }
         if let Some(intent) = &self.armed_restore_publication {
             if self.state != RetentionMutationState::InFlight
@@ -885,6 +909,12 @@ async fn recover_stale_epoch_while_locked(
         return Err(CatalogError::PreconditionFailed {
             message: "retention lease was lost before stale epoch recovery".to_string(),
         });
+    }
+
+    if record.armed_reader_hold_deletion.is_some() {
+        return Err(validation(
+            "armed reader hold deletion requires exact reconciliation",
+        ));
     }
 
     // This explicit operator override requires all remote requests to be
@@ -1748,6 +1778,7 @@ mod tests {
             completed_at: None,
             armed_retained_pointer: None,
             armed_restore_publication: None,
+            armed_reader_hold_deletion: None,
         };
         let result = storage
             .put_raw(

@@ -1057,3 +1057,331 @@ async fn lost_consolidation_upload_retry_accounts_for_immutable_collision_readba
     .unwrap();
     assert_eq!(head["packs"].as_array().unwrap().len(), 1);
 }
+
+#[tokio::test]
+async fn checkpoint_exceeds_old_history_capacity_and_preserves_every_exact_token() {
+    let backend = Arc::new(Backend::default());
+    let storage = backend.storage("workspace");
+    let authority = Authority::new(storage.clone());
+    let initial = authority.initialize_fixture("catalog", 100).await.unwrap();
+    let mut cuts = Vec::new();
+    let mut checkpoints = 0;
+    let mut checkpoint_work = Vec::new();
+    let mut foreground_work = Vec::new();
+    let mut packing_work = Vec::new();
+    for i in 0..80 {
+        let name = format!("checkpoint_{i}");
+        cuts.push(
+            authority
+                .create_schema("catalog", &name, &name)
+                .await
+                .unwrap(),
+        );
+        foreground_work.push(cuts.last().unwrap().work.clone());
+        if i >= 4 {
+            let before: serde_json::Value = serde_json::from_slice(
+                &storage
+                    .get_raw("experiments/indexed-journal-v3/head.json")
+                    .await
+                    .unwrap(),
+            )
+            .unwrap();
+            let expected_index = before["packs"][0]["index_bytes"].as_u64().unwrap();
+            backend.ranges.lock().unwrap().clear();
+            backend.counts.reset();
+            // Fresh maintenance authority must resolve metadata without cached directories.
+            let work = Authority::new(storage.clone()).checkpoint().await.unwrap();
+            assert_eq!(work.put_attempts, 2);
+            assert_eq!(work.head_reads, 1);
+            assert_eq!(backend.counts.snapshot()[4], 2);
+            assert_eq!(backend.counts.snapshot()[1], work.range_reads);
+            assert_eq!(
+                backend.counts.read_bytes.load(Ordering::SeqCst),
+                work.bytes_read
+            );
+            assert_eq!(
+                backend.counts.write_bytes.load(Ordering::SeqCst),
+                work.put_bytes
+            );
+            for (path, range) in backend.ranges.lock().unwrap().iter() {
+                if path.contains("/packs/") {
+                    assert_eq!(range, &(0..expected_index));
+                } else {
+                    assert!(path.contains("/checkpoints/"));
+                }
+            }
+            checkpoint_work.push(work);
+            checkpoints += 1;
+        }
+        packing_work.push(authority.pack().await.unwrap());
+    }
+    assert_eq!(checkpoints, 76);
+    let head: serde_json::Value = serde_json::from_slice(
+        &storage
+            .get_raw("experiments/indexed-journal-v3/head.json")
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(head["format"], "arco-indexed-journal-probe-v4");
+    assert_eq!(head["packs"].as_array().unwrap().len(), 4);
+    assert!(serde_json::to_vec(&head).unwrap().len() < 4096);
+    if let Ok(path) = std::env::var("ARCO_CHECKPOINT_REPORT") {
+        std::fs::write(
+            path,
+            serde_json::to_vec_pretty(&serde_json::json!({
+                "scope":"memory-backend logical accounting; not provider latency or throughput",
+                "mutations":80,"pack_publications":80,"checkpoints":checkpoints,
+                "final_head_bytes":serde_json::to_vec(&head).unwrap().len(),
+                "foreground":foreground_work,"packing":packing_work,"checkpoint":checkpoint_work,
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+    }
+    let fresh = Authority::new(storage);
+    assert!(
+        fresh
+            .get_at(&initial, "catalog/catalog")
+            .await
+            .unwrap()
+            .0
+            .is_some()
+    );
+    for cut in cuts {
+        assert_eq!(
+            fresh
+                .get_at(
+                    &cut.token,
+                    &format!("schema/name/catalog/{}", cut.schema.name)
+                )
+                .await
+                .unwrap()
+                .0
+                .unwrap(),
+            cut.schema.id.as_bytes()
+        );
+        let replay = fresh
+            .create_schema("catalog", &cut.schema.name, &cut.schema.name)
+            .await
+            .unwrap();
+        assert!(replay.duplicate);
+        assert_eq!(replay.token, cut.token);
+    }
+}
+
+#[tokio::test]
+async fn checkpoint_fences_stale_publication_and_losing_maintenance() {
+    let backend = Arc::new(Backend::default());
+    let storage = backend.storage("workspace");
+    let authority = Authority::new(storage.clone());
+    authority.initialize_fixture("catalog", 10).await.unwrap();
+    let first = authority
+        .create_schema("catalog", "first", "first")
+        .await
+        .unwrap();
+    authority.pack().await.unwrap();
+    let stale = authority
+        .prepare_create("catalog", "stale", "stale")
+        .await
+        .unwrap();
+    let (reached, release) = backend.arm("/checkpoints/", false);
+    let task = tokio::spawn({
+        let authority = authority.clone();
+        async move { authority.checkpoint().await }
+    });
+    reached.await.unwrap();
+    let winner = Authority::new(storage.clone())
+        .create_schema("catalog", "winner", "winner")
+        .await
+        .unwrap();
+    release.send(()).unwrap();
+    assert!(matches!(task.await.unwrap(), Err(Error::Conflict)));
+    authority.checkpoint().await.unwrap();
+    assert!(matches!(
+        authority.publish(stale).await,
+        Err(Error::Conflict)
+    ));
+    let fresh = Authority::new(storage);
+    for cut in [first, winner] {
+        assert!(
+            fresh
+                .get_at(
+                    &cut.token,
+                    &format!("schema/name/catalog/{}", cut.schema.name)
+                )
+                .await
+                .unwrap()
+                .0
+                .is_some()
+        );
+    }
+}
+
+#[tokio::test]
+async fn checkpoint_lost_selection_and_upload_responses_preserve_history() {
+    for upload in [false, true] {
+        let backend = Arc::new(Backend::default());
+        let storage = backend.storage("workspace");
+        let authority = Authority::new(storage.clone());
+        authority.initialize_fixture("catalog", 10).await.unwrap();
+        let first = authority
+            .create_schema("catalog", "first", "first")
+            .await
+            .unwrap();
+        authority.pack().await.unwrap();
+        let (reached, release) = backend.arm(
+            if upload {
+                "/checkpoints/"
+            } else {
+                "/head.json"
+            },
+            true,
+        );
+        let task = tokio::spawn({
+            let authority = authority.clone();
+            async move { authority.checkpoint().await }
+        });
+        reached.await.unwrap();
+        release.send(()).unwrap();
+        let result = task.await.unwrap();
+        if upload {
+            assert!(matches!(result, Err(Error::Storage(_))));
+            let work = authority.checkpoint().await.unwrap();
+            assert_eq!(work.put_attempts, 2);
+            assert!(work.range_reads >= 1); // Existing immutable bundle is compared byte-for-byte.
+        } else {
+            let work = result.unwrap();
+            assert_eq!(work.head_reads, 2);
+        }
+        let fresh = Authority::new(storage);
+        assert!(
+            fresh
+                .get_at(&first.token, "schema/name/catalog/first")
+                .await
+                .unwrap()
+                .0
+                .is_some()
+        );
+    }
+}
+
+#[tokio::test]
+async fn checkpoint_corrupt_metadata_and_cross_scope_tokens_fail_closed() {
+    let backend = Arc::new(Backend::default());
+    let storage = backend.storage("workspace");
+    let authority = Authority::new(storage.clone());
+    let initial = authority.initialize_fixture("catalog", 10).await.unwrap();
+    authority.pack().await.unwrap();
+    authority.checkpoint().await.unwrap();
+    let head: serde_json::Value = serde_json::from_slice(
+        &storage
+            .get_raw("experiments/indexed-journal-v3/head.json")
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let path = head["archive"]["root"]["path"].as_str().unwrap();
+    let bytes = storage.get_raw(path).await.unwrap();
+    let mut corrupt = bytes.to_vec();
+    let offset = head["archive"]["root"]["offset"].as_u64().unwrap() as usize;
+    corrupt[offset] ^= 1;
+    storage
+        .put_raw(path, corrupt.into(), WritePrecondition::None)
+        .await
+        .unwrap();
+    let fresh = Authority::new(storage.clone());
+    assert!(fresh.get_at(&initial, "catalog/catalog").await.is_err());
+    storage
+        .put_raw(path, bytes, WritePrecondition::None)
+        .await
+        .unwrap();
+    let foreign = Authority::new(backend.storage("foreign"));
+    let foreign_token = foreign.initialize_fixture("catalog", 10).await.unwrap();
+    assert!(
+        fresh
+            .get_at(&foreign_token, "catalog/catalog")
+            .await
+            .is_err()
+    );
+    storage.delete(path).await.unwrap();
+    assert!(
+        Authority::new(storage)
+            .get_at(&initial, "catalog/catalog")
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn checkpoint_v4_transition_rejects_mixed_formats_and_prepared_v3_writer() {
+    let backend = Arc::new(Backend::default());
+    let storage = backend.storage("workspace");
+    let authority = Authority::new(storage.clone());
+    authority.initialize_fixture("catalog", 10).await.unwrap();
+    authority.pack().await.unwrap();
+    let stale = authority
+        .prepare_create("catalog", "stale", "stale")
+        .await
+        .unwrap();
+    authority.checkpoint().await.unwrap();
+    assert!(matches!(
+        authority.publish(stale).await,
+        Err(Error::Conflict)
+    ));
+    let bytes = storage
+        .get_raw("experiments/indexed-journal-v3/head.json")
+        .await
+        .unwrap();
+    let head: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    let mut invalid = head.clone();
+    invalid["format"] = "arco-indexed-journal-probe-v3".into();
+    storage
+        .put_raw(
+            "experiments/indexed-journal-v3/head.json",
+            serde_json::to_vec(&invalid).unwrap().into(),
+            WritePrecondition::None,
+        )
+        .await
+        .unwrap();
+    backend.counts.reset();
+    assert!(
+        Authority::new(storage.clone())
+            .begin_points()
+            .await
+            .is_err()
+    );
+    assert_eq!(backend.counts.snapshot()[4], 0);
+    let mut invalid = head;
+    invalid.as_object_mut().unwrap().remove("archive");
+    storage
+        .put_raw(
+            "experiments/indexed-journal-v3/head.json",
+            serde_json::to_vec(&invalid).unwrap().into(),
+            WritePrecondition::None,
+        )
+        .await
+        .unwrap();
+    assert!(Authority::new(storage).begin_points().await.is_err());
+}
+
+#[tokio::test]
+async fn checkpoint_warm_metadata_reuse_stays_within_shared_cache_budget() {
+    let backend = Arc::new(Backend::default());
+    let authority = Authority::new(backend.storage("workspace"));
+    authority.initialize_fixture("catalog", 10).await.unwrap();
+    for name in ["first", "second"] {
+        authority
+            .create_schema("catalog", name, name)
+            .await
+            .unwrap();
+        authority.pack().await.unwrap();
+        backend.counts.reset();
+        let work = authority.checkpoint().await.unwrap();
+        assert_eq!(work.head_reads, 1);
+        assert_eq!(work.range_reads, 0);
+        assert_eq!(work.put_attempts, 2);
+        assert_eq!(&backend.counts.snapshot()[..5], &[1, 0, 0, 0, 2]);
+        assert!(authority.cached_bytes().unwrap() <= 2 * 1024 * 1024);
+    }
+}

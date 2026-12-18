@@ -844,3 +844,37 @@ async fn consolidation_preserves_complete_records_and_bound_original_result_repl
         assert_eq!(replay.token, token);
     }
 }
+
+#[tokio::test]
+async fn checkpoint_preserves_complete_records_and_caller_bound_retry_beyond_thirty_two_roots() {
+    use arco_catalog::catalog_authority::commit_records::SchemaCommitContext;
+    let (_, storage, authority) = fixture(true, 100).await;
+    let context = SchemaCommitContext::new(storage.clone());
+    let mut revisions = Vec::new();
+    for i in 0..48 {
+        let name = format!("archive-{i}");
+        let request = continuation_request(&name, &name, Some("alice"));
+        let pending = commit::prepare_cached(&authority, &context, &request)
+            .await
+            .unwrap();
+        let records = pending.records.clone();
+        let result = pending.publish().await.unwrap();
+        revisions.push((result.token, records, request));
+        if i >= 4 {
+            authority.checkpoint().await.unwrap();
+        }
+        authority.pack().await.unwrap();
+    }
+    let fresh = Authority::new(storage.clone());
+    let context = SchemaCommitContext::new(storage);
+    for (token, rows, request) in revisions {
+        for (key, bytes, _) in rows {
+            assert_eq!(fresh.get_at(&token, &key).await.unwrap().0.unwrap(), bytes);
+        }
+        let replay = commit::execute_cached(&fresh, &context, &request)
+            .await
+            .unwrap();
+        assert!(replay.duplicate);
+        assert_eq!(replay.token, token);
+    }
+}

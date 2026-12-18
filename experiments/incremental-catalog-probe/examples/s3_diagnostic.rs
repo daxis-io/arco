@@ -72,7 +72,7 @@ fn after(method: &str, retry: usize, status: Option<u16>, deleted: bool) {
     if method != expected || deleted {
         std::process::exit(2);
     }
-    let lose = phase == "maintenance-lost"
+    let lose = matches!(phase.as_str(), "maintenance-lost" | "checkpoint-lost")
         && method == "PUT"
         && path.ends_with("/head.json")
         && status == Some(200);
@@ -277,12 +277,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
     let authority = Authority::new(storage.clone());
-    if mode == "maintenance-lost" {
-        phase("maintenance-lost");
-        authority.consolidate().await?;
+    if mode == "maintenance-lost" || mode == "checkpoint-lost" {
+        phase(mode);
+        if mode == "checkpoint-lost" {
+            authority.checkpoint().await?;
+        } else {
+            authority.consolidate().await?;
+        }
         return Err("lost-response injection did not fire".into());
     }
-    if mode == "maintenance-race" {
+    if mode == "maintenance-race" || mode == "checkpoint-race" {
         let context = SchemaCommitContext::new(storage.clone());
         let mut command = production::command("rejected-race", None);
         command.id = "rejected-race-id";
@@ -298,8 +302,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         )?;
         phase("race-prepare");
         let pending = commit::prepare_cached(&authority, &context, &request).await?;
-        phase("race-consolidate");
-        let work = authority.consolidate().await?;
+        let work = if mode == "checkpoint-race" {
+            phase("race-checkpoint");
+            authority.checkpoint().await?
+        } else {
+            phase("race-consolidate");
+            authority.consolidate().await?
+        };
         phase("race-stale-publish");
         if !matches!(
             pending.publish().await,
@@ -308,20 +317,26 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             return Err("stale writer was not rejected".into());
         }
         emit(
-            json!({"source_sha":built,"mode":mode,"stale_rejected":true,"consolidation":work,"trace":*TRACE.lock().map_err(|_|"trace lock")?}),
+            json!({"source_sha":built,"mode":mode,"stale_rejected":true,"maintenance_work":work,"trace":*TRACE.lock().map_err(|_|"trace lock")?}),
         );
         return Ok(());
     }
-    if mode == "verify" || mode == "verify-maintenance" {
+    if matches!(
+        mode.as_str(),
+        "verify" | "verify-maintenance" | "verify-checkpoint"
+    ) {
         let plan: Value = serde_json::from_str(&std::fs::read_to_string(
             args.get(1).ok_or("readback plan required")?,
         )?)?;
         phase("fresh-exact-read");
         let tokens: Vec<Token> = serde_json::from_value(plan["tokens"].clone())?;
         let records: Vec<RevisionRecords> = serde_json::from_value(plan["records"].clone())?;
-        if tokens.len() != records.len()
-            || tokens.len() != if mode == "verify-maintenance" { 12 } else { 6 }
-        {
+        let expected_count = match mode.as_str() {
+            "verify-checkpoint" => 48,
+            "verify-maintenance" => 12,
+            _ => 6,
+        };
+        if tokens.len() != records.len() || tokens.len() != expected_count {
             return Err("unexpected readback count".into());
         }
         for (token, rows) in tokens.iter().zip(&records) {
@@ -345,10 +360,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     if mode != "run" {
         return Err("unsupported diagnostic mode".into());
     }
-    let maintenance = args.get(1).is_some_and(|arg| arg == "maintenance");
+    let checkpoint = args.get(1).is_some_and(|arg| arg == "checkpoint");
+    let maintenance = checkpoint || args.get(1).is_some_and(|arg| arg == "maintenance");
+    let count = if checkpoint {
+        48
+    } else if maintenance {
+        12
+    } else {
+        6
+    };
     let continued = maintenance || args.get(1).is_some_and(|arg| arg == "successor");
     let cached = match args.get(1).map(String::as_str) {
-        Some("cached" | "successor" | "maintenance") => true,
+        Some("cached" | "successor" | "maintenance" | "checkpoint") => true,
         Some("uncached") => false,
         _ => return Err("cache mode required".into()),
     };
@@ -401,9 +424,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut samples = Vec::new();
     let mut packs = Vec::new();
     let mut consolidations = Vec::new();
+    let mut checkpoints = Vec::new();
     let mut tokens = Vec::new();
     let mut records = Vec::new();
-    for index in 0..if maintenance { 12 } else { 6 } {
+    for index in 0..count {
         let name = format!("n{index:02}");
         let id = format!("schema-{index:02}");
         let mut command = production::command(&name, None);
@@ -437,10 +461,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         records.push(rows);
         if index % 2 == 1 {
             if maintenance && index >= 9 {
-                phase(&format!("consolidate-{index:02}"));
-                let start = Instant::now();
-                let work = authority.consolidate().await?;
-                consolidations.push(json!({"elapsed_ns":start.elapsed().as_nanos(),"work":work}));
+                if checkpoint {
+                    phase(&format!("checkpoint-{index:02}"));
+                    let start = Instant::now();
+                    let work = authority.checkpoint().await?;
+                    checkpoints.push(json!({"elapsed_ns":start.elapsed().as_nanos(),"work":work}));
+                } else {
+                    phase(&format!("consolidate-{index:02}"));
+                    let start = Instant::now();
+                    let work = authority.consolidate().await?;
+                    consolidations
+                        .push(json!({"elapsed_ns":start.elapsed().as_nanos(),"work":work}));
+                }
             }
             phase(&format!("pack-{index:02}"));
             let start = Instant::now();
@@ -450,7 +482,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
     emit(
-        json!({"source_sha":built,"mode":mode,"cache":cached,"continuation":continued,"base_schemas":100,"timed_commits":if maintenance {12} else {6},"samples":samples,"packing":packs,"consolidations":consolidations,"tokens":tokens,"records":records,"trace":*TRACE.lock().map_err(|_|"trace lock")?,"scope":"bounded diagnostic; no sustained maintenance or live policy qualification"}),
+        json!({"source_sha":built,"mode":mode,"cache":cached,"continuation":continued,"base_schemas":100,"timed_commits":count,"samples":samples,"packing":packs,"consolidations":consolidations,"checkpoints":checkpoints,"tokens":tokens,"records":records,"trace":*TRACE.lock().map_err(|_|"trace lock")?,"scope":"bounded diagnostic; no sustained maintenance or live policy qualification"}),
     );
     Ok(())
 }

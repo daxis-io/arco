@@ -5,6 +5,7 @@
 //! This crate intentionally does not implement production authorization or GC.
 
 mod byte_string;
+mod checkpoint;
 mod index;
 mod points;
 pub use points::{PointTxn, Successor};
@@ -203,6 +204,8 @@ struct Head {
     recent: Vec<Token>,
     inline: BTreeMap<String, String>,
     packs: Vec<PackRef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    archive: Option<checkpoint::Archive>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -226,6 +229,7 @@ struct Cache {
     bytes: usize,
     nodes: BTreeMap<String, (Ref, Arc<Node>, usize)>,
     indexes: BTreeMap<String, (PackRef, Arc<PackIndex>)>,
+    checkpoints: checkpoint::CachedPages,
 }
 impl Cache {
     fn reserve(&mut self, charge: usize) -> bool {
@@ -235,6 +239,7 @@ impl Cache {
         if self.bytes + charge > CACHE_BYTES {
             self.nodes.clear();
             self.indexes.clear();
+            self.checkpoints.clear();
             self.bytes = 0;
         }
         self.bytes += charge;
@@ -259,6 +264,7 @@ struct Session {
     version: String,
     pending: BTreeMap<String, Vec<u8>>,
     indexes: BTreeMap<String, Arc<PackIndex>>,
+    checkpoints: checkpoint::Pages,
     work: Work,
 }
 
@@ -308,6 +314,24 @@ fn hex_hash(value: &str) -> bool {
         && value
             .bytes()
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+fn validate_pack_reference(pack: &PackRef) -> Result<()> {
+    if !pack
+        .path
+        .strip_prefix("experiments/indexed-journal-v3/packs/")
+        .and_then(|p| p.strip_suffix(".bin"))
+        .is_some_and(hex_hash)
+        || !hex_hash(&pack.index_digest)
+        || pack.bytes > MAX_PACK_BYTES as u64
+        || pack.index_bytes == 0
+        || pack.index_bytes > MAX_PACK_INDEX_BYTES
+        || pack.index_bytes as u64 > pack.bytes
+        || pack.last < pack.first
+    {
+        return Err(invalid("pack reference"));
+    }
+    Ok(())
 }
 
 impl Authority {
@@ -436,6 +460,7 @@ impl Authority {
             recent: vec![token.clone()],
             inline: BTreeMap::new(),
             packs: Vec::new(),
+            archive: None,
         };
         let bytes = self.head_bytes(&head)?;
         match self
@@ -486,7 +511,7 @@ impl Authority {
     }
 
     fn validate_head(&self, head: &Head) -> Result<()> {
-        if head.format != FORMAT
+        if !checkpoint::valid_format(head)
             || head.scope != self.context.scope
             || head.current.scope != head.scope
             || !hex_hash(&head.current.logical_id)
@@ -496,31 +521,16 @@ impl Authority {
             return Err(invalid("HEAD format, scope or inventory bound"));
         }
         index::validate_ref(&head.current.state)?;
-        let mut next = 0_u64;
+        let mut next = if let Some(archive) = &head.archive {
+            checkpoint::validate_archive(archive)?;
+            archive.through + 1
+        } else {
+            0
+        };
         for pack in &head.packs {
-            let path = format!(
-                "experiments/indexed-journal-v3/packs/{}.bin",
-                pack.path
-                    .rsplit('/')
-                    .next()
-                    .unwrap_or("")
-                    .trim_end_matches(".bin")
-            );
-            if pack.path != path
-                || !pack
-                    .path
-                    .strip_prefix("experiments/indexed-journal-v3/packs/")
-                    .and_then(|p| p.strip_suffix(".bin"))
-                    .is_some_and(hex_hash)
-                || !hex_hash(&pack.index_digest)
-                || pack.bytes > MAX_PACK_BYTES as u64
-                || pack.index_bytes == 0
-                || pack.index_bytes > MAX_PACK_INDEX_BYTES
-                || pack.index_bytes as u64 > pack.bytes
-                || pack.first != next
-                || pack.last < pack.first
-            {
-                return Err(invalid("pack reference"));
+            validate_pack_reference(pack)?;
+            if pack.first != next {
+                return Err(invalid("pack revision continuity"));
             }
             next = pack
                 .last
@@ -569,6 +579,7 @@ impl Authority {
             version: meta.version,
             pending: BTreeMap::new(),
             indexes: BTreeMap::new(),
+            checkpoints: BTreeMap::new(),
             work: Work {
                 head_reads: 1,
                 bytes_read: bytes.len() as u64,
@@ -727,14 +738,18 @@ impl Authority {
             match selected {
                 Some(bytes) => bytes,
                 None => {
-                    let bytes = self
-                        .range(
-                            &page_path(&reference.digest),
-                            0..reference.bytes as u64,
-                            session,
-                        )
-                        .await?;
-                    bytes.to_vec()
+                    if let Some(bytes) = self.archived_page(reference, session).await? {
+                        bytes.to_vec()
+                    } else {
+                        let bytes = self
+                            .range(
+                                &page_path(&reference.digest),
+                                0..reference.bytes as u64,
+                                session,
+                            )
+                            .await?;
+                        bytes.to_vec()
+                    }
                 }
             }
         };
@@ -897,22 +912,28 @@ impl Authority {
         Ok(())
     }
 
+    async fn selected_token(&self, revision: u64, session: &mut Session) -> Result<Option<Token>> {
+        if let Some(token) = session.head.recent.iter().find(|t| t.revision == revision) {
+            return Ok(Some(token.clone()));
+        }
+        for pack in session.head.packs.clone() {
+            if (pack.first..=pack.last).contains(&revision) {
+                let index = self.pack_index(&pack, session).await?;
+                return Ok(index.roots.iter().find(|t| t.revision == revision).cloned());
+            }
+        }
+        self.archived_token(revision, session).await
+    }
+
     async fn token(&self, token: &Token, session: &mut Session) -> Result<()> {
         if token.scope != self.context.scope {
             return Err(invalid("token scope"));
         }
-        if session.head.recent.iter().any(|root| root == token) {
-            return Ok(());
+        if self.selected_token(token.revision, session).await?.as_ref() == Some(token) {
+            Ok(())
+        } else {
+            Err(invalid("revision not selected"))
         }
-        for pack in session.head.packs.clone() {
-            if (pack.first..=pack.last).contains(&token.revision) {
-                let index = self.pack_index(&pack, session).await?;
-                if index.roots.iter().any(|root| root == token) {
-                    return Ok(());
-                }
-            }
-        }
-        Err(invalid("revision not selected"))
     }
 
     /// Prepares a schema-shaped mutation using authenticated point inputs only.
@@ -937,30 +958,10 @@ impl Authority {
             if receipt.catalog != catalog || receipt.name != name {
                 return Err(invalid("request payload changed"));
             }
-            let token = if receipt.revision == current.revision {
-                current
-            } else {
-                let mut token = session
-                    .head
-                    .recent
-                    .iter()
-                    .find(|t| t.revision == receipt.revision)
-                    .cloned();
-                if token.is_none() {
-                    for pack in session.head.packs.clone() {
-                        if (pack.first..=pack.last).contains(&receipt.revision) {
-                            token = self
-                                .pack_index(&pack, &mut session)
-                                .await?
-                                .roots
-                                .iter()
-                                .find(|t| t.revision == receipt.revision)
-                                .cloned();
-                        }
-                    }
-                }
-                token.ok_or_else(|| invalid("receipt revision unavailable"))?
-            };
+            let token = self
+                .selected_token(receipt.revision, &mut session)
+                .await?
+                .ok_or_else(|| invalid("receipt revision unavailable"))?;
             let outcome = Outcome {
                 token,
                 schema: receipt.schema.clone(),
@@ -1421,6 +1422,7 @@ mod cache_tests {
         authority.initialize_fixture("catalog", 100).await?;
         let created = authority.create_schema("catalog", "new", "request").await?;
         authority.pack().await?;
+        authority.checkpoint().await?;
         {
             let mut cache = authority
                 .context
@@ -1428,11 +1430,14 @@ mod cache_tests {
                 .lock()
                 .map_err(|_| invalid("cache lock"))?;
             assert!(!cache.nodes.is_empty() && !cache.indexes.is_empty());
+            assert!(!cache.checkpoints.is_empty());
             let charged = cache.bytes;
             assert!(!cache.reserve(CACHE_BYTES + 1));
             assert_eq!(cache.bytes, charged);
             assert!(cache.reserve(CACHE_BYTES));
-            assert!(cache.nodes.is_empty() && cache.indexes.is_empty());
+            assert!(
+                cache.nodes.is_empty() && cache.indexes.is_empty() && cache.checkpoints.is_empty()
+            );
             assert_eq!(cache.bytes, CACHE_BYTES);
         }
         let (value, work) = authority

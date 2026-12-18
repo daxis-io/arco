@@ -728,7 +728,9 @@ impl<S: StorageBackend> CommitService<S> {
                     &marker,
                     &metadata_location,
                     new_pointer.previous_metadata_location.clone(),
-                    new_metadata.current_snapshot_id,
+                    new_metadata
+                        .current_snapshot_id
+                        .filter(|id| new_pointer.selected_publication.is_none() || *id != -1),
                     source.clone(),
                     new_pointer
                         .selected_publication
@@ -1079,7 +1081,8 @@ impl<S: StorageBackend> CommitService<S> {
                 Some(receipt.attempt.base.clone()),
                 metadata
                     .get("current-snapshot-id")
-                    .and_then(serde_json::Value::as_i64),
+                    .and_then(serde_json::Value::as_i64)
+                    .filter(|id| *id != -1),
                 receipt.source.clone(),
                 metadata
                     .get("last-updated-ms")

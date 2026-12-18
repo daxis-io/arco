@@ -257,10 +257,10 @@ async fn selected(disk: &Disk, key: &str) -> (Bytes, String) {
 #[tokio::test]
 async fn recovery_across_os_processes() {
     let retained = std::env::var_os(TRACE_DIR);
-    let temp = match &retained {
-        Some(root) => tempfile::tempdir_in(root).unwrap(),
-        None => tempfile::tempdir().unwrap(),
-    };
+    let temp = retained
+        .as_ref()
+        .map_or_else(tempfile::tempdir, tempfile::tempdir_in)
+        .unwrap();
     if retained.is_some() {
         run_process_cases(&temp.keep()).await;
     } else {
@@ -315,21 +315,23 @@ async fn run_process_cases(root: &Path) {
         let outcome_key = format!("{prefix}/decision-audit/v1/outcomes/{id}.json");
         let witness_key = format!("{prefix}/{}", effect_path(id));
         let mut expected = vec![put_event(&claim_key, &WritePrecondition::DoesNotExist)];
-        let mut cut_key = &claim_key;
         if cut != Cut::Claim {
             expected.push(put_event(&attempt_key, &WritePrecondition::DoesNotExist));
             expected.push(put_event(
                 &head,
                 &WritePrecondition::MatchesVersion(request.expected_version.clone()),
             ));
-            cut_key = &head;
         }
         if cut == Cut::Witness {
             expected.push(put_event(&outcome_key, &WritePrecondition::DoesNotExist));
             expected.push(json!({"fault": "outcome_append_failed", "path": outcome_key}));
             expected.push(put_event(&witness_key, &WritePrecondition::DoesNotExist));
-            cut_key = &witness_key;
         }
+        let cut_key = match cut {
+            Cut::Claim => &claim_key,
+            Cut::HeadUnapplied | Cut::HeadApplied => &head,
+            Cut::Witness => &witness_key,
+        };
         expected.push(json!({"cut": cut.exit_code(), "path": cut_key}));
         assert_eq!(events, expected, "{scenario}");
 

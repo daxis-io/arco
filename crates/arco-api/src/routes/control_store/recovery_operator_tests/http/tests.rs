@@ -139,13 +139,7 @@ impl Seed {
             }),
         });
         let head = format!("{prefix}/{HEAD}");
-        let version = put_head(
-            backend.as_ref(),
-            &head,
-            original.clone(),
-            WritePrecondition::None,
-        )
-        .await;
+        let version = put_head(&*backend, &head, original.clone(), WritePrecondition::None).await;
         Self {
             storage,
             head,

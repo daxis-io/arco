@@ -165,6 +165,18 @@ impl ObjectStoreBackend {
     }
 }
 
+/// Extracts a non-null provider version from an adapter-issued version token.
+///
+/// This requires the structured token issued by this adapter. Legacy raw tokens
+/// and `ETag`-only identity cannot authorize an exact-incarnation operation.
+#[must_use]
+pub fn exact_provider_version(token: &str) -> Option<String> {
+    serde_json::from_str::<VersionToken>(token)
+        .ok()?
+        .version
+        .filter(|version| !matches!(version.trim(), "" | "null"))
+}
+
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
 struct VersionToken {
     e_tag: Option<String>,
@@ -701,6 +713,12 @@ mod tests {
         );
         let etag = object_store_meta_to_meta(meta, true);
         assert_eq!(etag.version, r#"{"e_tag":"\"etag\"","version":null}"#);
+        assert_eq!(
+            super::exact_provider_version(&default.version).as_deref(),
+            Some("object-version")
+        );
+        assert_eq!(super::exact_provider_version(&etag.version), None);
+        assert_eq!(super::exact_provider_version(r#""etag""#), None);
         // Previously persisted R2 tokens still carry the ETag required for CAS.
         let legacy = VersionToken::decode(&default.version).to_update_version();
         assert_eq!(legacy.e_tag.as_deref(), Some("\"etag\""));

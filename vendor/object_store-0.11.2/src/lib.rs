@@ -542,6 +542,12 @@ pub struct QualificationHttpObserver {
 pub static QUALIFICATION_HTTP_OBSERVER: std::sync::OnceLock<QualificationHttpObserver> =
     std::sync::OnceLock::new();
 
+/// Restrict qualification S3 compare-and-swap rejections to a 409 with a valid
+/// `ConditionalRequestConflict` error envelope.
+#[cfg(feature = "qualification-http-observer")]
+pub static QUALIFICATION_SIMULATED_CONDITIONAL_CONFLICT: std::sync::OnceLock<()> =
+    std::sync::OnceLock::new();
+
 #[cfg(feature = "cloud")]
 pub use client::{
     backoff::BackoffConfig, retry::RetryConfig, Certificate, ClientConfigKey, ClientOptions,

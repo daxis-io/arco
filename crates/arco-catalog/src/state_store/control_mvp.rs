@@ -1934,28 +1934,6 @@ impl ControlMvpStateStore {
         Ok(())
     }
 
-    async fn write_l0_segment(
-        &self,
-        reference: &ControlMvpSegmentRef,
-        bytes: Bytes,
-        index_bytes: Bytes,
-    ) -> Result<()> {
-        put_immutable_matching(
-            &self.storage,
-            &self.paths.l0_segment_object(&reference.segment_id),
-            bytes,
-            "control MVP L0 segment already exists with different bytes",
-        )
-        .await?;
-        put_immutable_matching(
-            &self.storage,
-            &self.paths.segment_index(&reference.segment_id),
-            index_bytes,
-            "control MVP L0 segment index already exists with different bytes",
-        )
-        .await
-    }
-
     async fn load_l0_segment_rows(
         &self,
         reference: &ControlMvpSegmentRef,
@@ -6884,16 +6862,43 @@ impl ControlMvpTxn {
         // published. A capacity failure therefore leaves no orphan candidate.
         drop(rendering_phase);
         cost::phase("candidate_publication", async {
-            put_immutable(
+            let transaction_path = self.store.paths.tx_object(&self.tx_id);
+            let segment_path = self.store.paths.l0_segment_object(&l0_reference.segment_id);
+            let index_path = self.store.paths.segment_index(&l0_reference.segment_id);
+            let transaction = put_immutable(
                 &self.store.storage,
-                &self.store.paths.tx_object(&self.tx_id),
+                &transaction_path,
                 tx_bytes,
                 "control MVP transaction object already exists",
-            )
-            .await?;
-            self.store
-                .write_l0_segment(&l0_reference, l0_bytes, l0_index_bytes)
-                .await?;
+            );
+            let segment = put_immutable_matching(
+                &self.store.storage,
+                &segment_path,
+                l0_bytes,
+                "control MVP L0 segment already exists with different bytes",
+            );
+            let index = put_immutable_matching(
+                &self.store.storage,
+                &index_path,
+                l0_index_bytes,
+                "control MVP L0 segment index already exists with different bytes",
+            );
+            #[cfg(feature = "experimental-parallel-publication")]
+            {
+                // Drain the fixed experimental batch before propagating any error.
+                let (transaction, segment, index) = futures::join!(transaction, segment, index);
+                transaction?;
+                segment?;
+                index?;
+            }
+            #[cfg(not(feature = "experimental-parallel-publication"))]
+            {
+                transaction.await?;
+                segment.await?;
+                index.await?;
+            }
+            // GC expands young manifests, so all dependencies, including
+            // optional anchors, must succeed before the manifest is uploaded.
             for rendered in rendered_anchor {
                 put_immutable_matching(
                     &self.store.storage,
@@ -11631,6 +11636,8 @@ fn segment_capacity_error(level: ControlMvpSegmentLevel, message: &str) -> Catal
 
 #[cfg(test)]
 mod tests {
+    mod parallel_publication;
+
     use std::ops::Range;
     use std::panic::{AssertUnwindSafe, catch_unwind};
     use std::sync::Mutex;
@@ -11645,6 +11652,8 @@ mod tests {
 
     use super::*;
 
+    type ArtifactPutGate = (oneshot::Sender<()>, oneshot::Receiver<()>);
+
     struct PauseCheckpointPutBackend {
         inner: MemoryBackend,
         native_reply: Mutex<Option<arco_core::Result<(Bytes, ObjectMeta)>>>,
@@ -11652,6 +11661,8 @@ mod tests {
         pointer_head_reads: AtomicUsize,
         gate: Mutex<Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>>,
         gate_path: Mutex<String>,
+        artifact_gates: Mutex<BTreeMap<String, ArtifactPutGate>>,
+        fail_artifact: Mutex<Option<String>>,
         delete_gate: Mutex<Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>>,
         pause_after_put: AtomicBool,
         lose_head_response: AtomicBool,
@@ -11675,6 +11686,8 @@ mod tests {
                 pointer_head_reads: AtomicUsize::new(0),
                 gate: Mutex::new(None),
                 gate_path: Mutex::new("/checkpoints/".to_string()),
+                artifact_gates: Mutex::new(BTreeMap::new()),
+                fail_artifact: Mutex::new(None),
                 delete_gate: Mutex::new(None),
                 pause_after_put: AtomicBool::new(false),
                 lose_head_response: AtomicBool::new(false),
@@ -11699,6 +11712,19 @@ mod tests {
 
         fn reset_arrow_gets(&self) {
             self.arrow_gets.store(0, Ordering::SeqCst);
+        }
+
+        fn arm_artifact(&self, path: String) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+            let (reached_tx, reached_rx) = oneshot::channel();
+            let (release_tx, release_rx) = oneshot::channel();
+            assert!(
+                self.artifact_gates
+                    .lock()
+                    .unwrap()
+                    .insert(path, (reached_tx, release_rx))
+                    .is_none()
+            );
+            (reached_rx, release_tx)
         }
 
         fn arrow_gets(&self) -> usize {
@@ -12112,6 +12138,14 @@ mod tests {
             precondition: WritePrecondition,
         ) -> arco_core::Result<WriteResult> {
             self.put_attempts.fetch_add(1, Ordering::SeqCst);
+            let artifact_gate = self.artifact_gates.lock().unwrap().remove(path);
+            if let Some((reached, release)) = artifact_gate {
+                let _ = reached.send(());
+                let _ = release.await;
+            }
+            if self.fail_artifact.lock().unwrap().as_deref() == Some(path) {
+                return Err(arco_core::Error::storage("injected artifact PUT failure"));
+            }
             if path.ends_with("/head/current.json") {
                 self.head_puts.fetch_add(1, Ordering::SeqCst);
                 if self.fail_head_before.swap(false, Ordering::SeqCst) {

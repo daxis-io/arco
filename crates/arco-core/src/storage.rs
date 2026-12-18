@@ -361,6 +361,41 @@ impl MemoryBackend {
     pub fn new() -> Self {
         Self::default()
     }
+
+    pub(crate) fn delete_if_versions_match(
+        &self,
+        path: &str,
+        version: &str,
+        lease: (&str, &str),
+        witnesses: &[(String, Option<&str>)],
+    ) -> Result<bool> {
+        let mut objects = self.objects.write().map_err(|_| Error::Internal {
+            message: "lock poisoned".into(),
+        })?;
+        let matches = |path: &str, version: Option<&str>| match (objects.get(path), version) {
+            (Some(object), Some(version)) => version == object.version.to_string(),
+            (None, None) => true,
+            _ => false,
+        };
+        if !matches(path, Some(version))
+            || !matches(lease.0, Some(lease.1))
+            || !witnesses
+                .iter()
+                .all(|(path, version)| matches(path, *version))
+        {
+            return Ok(false);
+        }
+        let Some(lock) = objects.get(lease.0) else {
+            return Ok(false);
+        };
+        let lock: crate::lock::LockInfo = serde_json::from_slice(&lock.data).map_err(|error| {
+            Error::InvalidInput(format!("invalid memory delete lease: {error}"))
+        })?;
+        if lock.is_expired() {
+            return Ok(false);
+        }
+        Ok(objects.remove(path).is_some())
+    }
 }
 
 #[async_trait]

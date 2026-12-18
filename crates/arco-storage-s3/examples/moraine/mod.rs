@@ -18,7 +18,7 @@ pub const OBJECT: &str = "experiments/moraine-one-put.json";
 const BYTE_CAP: usize = 4096;
 const COUNT_CAP: usize = 2;
 
-pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Catalog {

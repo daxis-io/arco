@@ -45,6 +45,21 @@ Malformed, unrelated, ambiguous, and nested error bodies and HTTP 412 take
 the unconfirmed error path. The ordinary S3 client keeps its existing
 classification and response decoding.
 
+## Bounded exact-key version observation
+
+`src/aws/key_versions.rs` and `S3Client::list_key_versions_once` add one hidden
+`AmazonS3::list_key_versions_once(path)`. It sends a single signed
+ListObjectVersions GET with `versions`, `prefix=<key>`, `max-keys=32` and
+`encoding-type=url` and nothing else: no markers, no delimiter, no
+continuation. It uses the single-attempt client (no retry, redirect or proxy),
+refuses a body over 256 KiB without buffering it, and returns the one page after
+checking it against the request: root, bucket name, echoed prefix, url encoding,
+max-keys, no markers, no common prefixes, at most 32 entries, every key under the
+prefix and keys in non-decreasing order. Unknown well-formed elements are
+skipped. Duplicate or malformed known fields are refused, and so is a nonempty
+`NextKeyMarker` or `NextVersionIdMarker` on a page with `IsTruncated=false`. Statuses 401/403 and any other non-200 status
+are reported without reading the body. The caller owns every semantic decision.
+
 ## Rust 1.95 lint cleanup
 
 `src/azure/credential.rs` drops redundant parentheses around the Azure header

@@ -57,12 +57,18 @@ mod checksum;
 mod client;
 mod credential;
 mod dynamo;
+mod key_versions;
 mod precondition;
 mod resolve;
 
 pub use builder::{AmazonS3Builder, AmazonS3ConfigKey};
 pub use checksum::Checksum;
 pub use dynamo::DynamoCommit;
+#[doc(hidden)]
+pub use key_versions::{
+    KeyVersionEntry, KeyVersionKind, KeyVersionsError, KeyVersionsPage, KEY_VERSIONS_MAX_BODY_BYTES,
+    KEY_VERSIONS_MAX_KEYS,
+};
 pub use precondition::{S3ConditionalPut, S3CopyIfNotExists};
 pub use resolve::resolve_bucket_region;
 
@@ -103,6 +109,19 @@ impl AmazonS3 {
     #[doc(hidden)]
     pub async fn delete_version_once(&self, path: &Path, version: &str) -> Result<bool> {
         self.client.delete_version_once(path, version).await
+    }
+
+    /// Sends one signed, single-attempt ListObjectVersions request whose prefix is `path`.
+    ///
+    /// The request carries no markers or delimiter and fixed bounds, and the response is
+    /// read under a fixed byte cap and validated against the request. The page may include
+    /// neighbouring keys that share the prefix; callers must select the exact key.
+    #[doc(hidden)]
+    pub async fn list_key_versions_once(
+        &self,
+        path: &Path,
+    ) -> std::result::Result<KeyVersionsPage, KeyVersionsError> {
+        self.client.list_key_versions_once(path).await
     }
 
     /// Create a full URL to the resource specified by `path` with this instance's configuration.

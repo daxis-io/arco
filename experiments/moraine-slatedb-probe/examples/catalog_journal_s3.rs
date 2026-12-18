@@ -513,7 +513,14 @@ async fn main() -> Result<()> {
         None => return Err("usage: catalog_journal_s3 COMMAND WORKSPACE [args...]".into()),
     };
     let (bucket, prefix) = target(mode)?;
-    let outcome = run(mode, &bucket, prefix.as_deref(), workspace, command, rest).await?;
-    emit(&outcome)?;
-    Ok(())
+    match run(mode, &bucket, prefix.as_deref(), workspace, command, rest).await {
+        Ok(outcome) => {
+            emit(&outcome)?;
+            Ok(())
+        }
+        Err(error) => {
+            eprintln!("{error}");
+            Err(error)
+        }
+    }
 }

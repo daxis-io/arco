@@ -1125,13 +1125,14 @@ async fn keyed_acceptance_without_selected_workspace_arm() {
     let accepted = pull["accepted_runs"].as_object().unwrap();
     assert_eq!(accepted.len(), 1);
     let identity = &accepted[&reservation.run_id];
-    assert_eq!(identity["key"], key);
     assert_eq!(identity["plan_id"], reservation.plan_id);
     assert_eq!(identity["sha256"], digest);
     let [trigger, plan] = pull["events"].as_array().unwrap().as_slice() else {
         panic!("expected exactly one selected acceptance event pair");
     };
     assert_eq!(trigger["event_id"], reservation.event_id);
+    assert_eq!(trigger["idempotency_key"], format!("run:{key}"));
+    assert_eq!(identity["key"], trigger["idempotency_key"]);
     assert_eq!(
         plan["event_id"],
         reservation.plan_event_id.as_deref().unwrap()
@@ -1165,7 +1166,8 @@ async fn keyed_acceptance_without_selected_workspace_arm() {
         json!({
             "beforeSelection": "pending-v1", "manifestId": manifest.manifest_id,
             "acceptedRevision": manifest.revision_ulid, "replayedRevision": replayed.revision_ulid,
-            "runKey": key, "requestFingerprint": reservation.request_fingerprint.as_ref().unwrap(),
+            "runKey": key, "selectedIdempotencyKey": identity["key"],
+            "requestFingerprint": reservation.request_fingerprint.as_ref().unwrap(),
             "runId": reservation.run_id, "planId": reservation.plan_id, "planSha256": digest,
             "taskState": "READY", "workspaceArmObligation": false,
             "taskTimers": fold.timers.len(), "dispatches": fold.dispatch_outbox.len()

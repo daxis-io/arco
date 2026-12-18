@@ -5618,8 +5618,9 @@ async fn commit_on_upstream_heads(multi_table: bool, format_version: i32) {
         let original = fixture.storage.get(&path).await.unwrap();
         let upstream: iceberg::spec::TableMetadata = if format_version == 3 {
             let mut wire: Value = serde_json::from_slice(&original).unwrap();
-            wire["format-version"] = json!(3);
-            wire["next-row-id"] = json!(0);
+            let fields = wire.as_object_mut().unwrap();
+            fields.insert("format-version".to_string(), json!(3));
+            fields.insert("next-row-id".to_string(), json!(0));
             serde_json::from_value(wire).unwrap()
         } else {
             serde_json::from_slice(&original).unwrap()
@@ -5785,7 +5786,7 @@ async fn commit_on_upstream_heads(multi_table: bool, format_version: i32) {
             .get(&read_path(&pointer.current_metadata_location))
             .await
             .unwrap();
-        let written: serde_json::Value = serde_json::from_slice(&written).unwrap();
+        let written: Value = serde_json::from_slice(&written).unwrap();
         let expected = if index == 0 {
             json!({})
         } else {

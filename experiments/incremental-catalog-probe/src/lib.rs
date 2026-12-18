@@ -1346,6 +1346,7 @@ impl Authority {
             *seen.lock().map_err(|_| invalid("observer lock"))? = Some(retention::Base {
                 version: session.version.clone(),
                 inputs: selected.iter().map(|pack| pack.path.clone()).collect(),
+                output: None,
             });
         }
         let mut roots = Vec::new();
@@ -1381,6 +1382,11 @@ impl Authority {
             }
         }
         let (reference, bytes, index) = self.render_pack(roots, pages)?;
+        if let Some(seen) = seen
+            && let Some(base) = seen.lock().map_err(|_| invalid("observer lock"))?.as_mut()
+        {
+            base.output = Some(reference.path.clone());
+        }
         // Render and bound the selected layout before uploading any candidate.
         session
             .head

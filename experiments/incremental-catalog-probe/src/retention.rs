@@ -43,11 +43,12 @@ pub enum Refusal {
     PinNotRetained,
 }
 
-/// HEAD version and selected input pair observed by one fold attempt.
+/// HEAD version, selected input pair and intended output of one fold attempt.
 #[derive(Clone, Debug)]
 pub(crate) struct Base {
     pub(crate) version: String,
     pub(crate) inputs: Vec<String>,
+    pub(crate) output: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -57,34 +58,56 @@ enum Attempt {
     Unresolved,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Phase {
+    Unclaimed,
+    Running,
+    Recorded,
+}
+
 struct IntentState {
     open: bool,
+    phase: Phase,
+    authority: Option<Arc<Context>>,
     base: Option<Base>,
     attempt: Option<Attempt>,
 }
 
-/// Fixture-local record that a fold may be in flight or unresolved.
+/// Fixture-local, single-use record that one fold may be in flight or unresolved.
 ///
-/// The intent is bound to the attempts it ran itself ([`FoldIntent::consolidate`]):
-/// it records the HEAD version and input pair that attempt pinned and its own
-/// outcome. [`FoldIntent::release`] ignores every outcome produced elsewhere and
-/// closes only on fresh authority evidence about that attempt: the CAS result was
-/// definite (success or `Conflict`) and HEAD has moved past the pinned version (so
-/// that exact-version CAS can never apply), with the inputs unselected for a
-/// success. An `Ambiguous`/failed attempt, or an unrelated success, conflict or
-/// no-op, leaves it open. Not a durable registry: it lives in this process only.
-#[derive(Clone, Debug)]
+/// All clones share one state machine `Unclaimed -> Running -> Recorded`. The one
+/// invocation of [`FoldIntent::consolidate`] atomically claims `Running` before its
+/// first await and binds the calling authority; overlap and every later call
+/// (ambiguous, resolved or closed) is rejected without storage effects. The original
+/// evidence (HEAD version, input pair, intended output, outcome) is written once and
+/// never replaced. A cancelled or faulted invocation stays `Running`: open forever.
+///
+/// [`FoldIntent::release`] closes only for the bound authority, only after the
+/// attempt is `Recorded`, and only on read-only HEAD evidence for that attempt: a
+/// definite `Conflict` after HEAD moved, or a success/ambiguous attempt whose exact
+/// intended output is now selected with its inputs unselected. A fresh attempt needs
+/// a fresh intent and never clears an earlier one. Not a registry: in-process only.
+#[derive(Clone)]
 pub struct FoldIntent {
     state: Arc<Mutex<IntentState>>,
 }
 
+impl std::fmt::Debug for FoldIntent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FoldIntent")
+            .field("open", &self.is_open())
+            .finish()
+    }
+}
+
 impl FoldIntent {
-    /// Opens an unbound fold intent; it protects until released with evidence.
+    /// Opens an unclaimed, single-use fold intent; it protects until released.
     pub fn begin() -> Self {
         Self {
             state: Arc::new(Mutex::new(IntentState {
                 open: true,
+                phase: Phase::Unclaimed,
+                authority: None,
                 base: None,
                 attempt: None,
             })),
@@ -94,8 +117,16 @@ impl FoldIntent {
     pub fn is_open(&self) -> bool {
         self.state.lock().map(|s| s.open).unwrap_or(true)
     }
-    /// Runs one consolidation attempt owned by this intent and records its result.
+    /// Runs this intent's only consolidation attempt and records its result once.
     pub async fn consolidate(&self, authority: &Authority) -> Result<Work> {
+        {
+            let mut state = self.state.lock().map_err(|_| invalid("fold intent lock"))?;
+            if state.phase != Phase::Unclaimed {
+                return Err(invalid("fold intent is single-use"));
+            }
+            state.phase = Phase::Running;
+            state.authority = Some(authority.context.clone());
+        }
         let seen = Mutex::new(None);
         let result = authority.consolidate_observed(Some(&seen)).await;
         let attempt = match &result {
@@ -107,34 +138,45 @@ impl FoldIntent {
         if let Ok(mut state) = self.state.lock() {
             state.base = base;
             state.attempt = Some(attempt);
+            state.phase = Phase::Recorded;
         }
         result
     }
-    /// Closes the intent only on authority evidence for its own attempt.
+    /// Closes the intent only on read-only authority evidence for its own attempt.
     pub async fn release(&self, authority: &Authority) -> bool {
-        let (base, attempt) = match self.state.lock() {
+        let (base, attempt, bound) = match self.state.lock() {
             Ok(state) if !state.open => return true,
-            Ok(state) => (state.base.clone(), state.attempt),
+            Ok(state) if state.phase != Phase::Recorded => return false,
+            Ok(state) => (state.base.clone(), state.attempt, state.authority.clone()),
             Err(_) => return false,
         };
-        let (Some(base), Some(attempt)) = (base, attempt) else {
+        let (Some(base), Some(attempt), Some(bound)) = (base, attempt, bound) else {
             return false;
         };
+        if !Arc::ptr_eq(&bound, &authority.context) {
+            return false;
+        }
         let Ok(now) = authority.pin().await else {
             return false;
         };
-        let selected = now
+        let inputs_selected = now
             .head
             .packs
             .iter()
             .filter(|pack| base.inputs.contains(&pack.path))
             .count();
+        let output_selected = base
+            .output
+            .as_ref()
+            .is_some_and(|out| now.head.packs.iter().any(|pack| &pack.path == out));
         let moved = now.version != base.version;
         let released = match attempt {
-            Attempt::Applied => moved && selected == 0,
             Attempt::Lost => moved,
-            Attempt::Unresolved => false,
+            Attempt::Applied | Attempt::Unresolved => {
+                moved && inputs_selected == 0 && output_selected
+            }
         };
+        // Evidence is immutable after `Recorded`; closing is the only transition left.
         if released && let Ok(mut state) = self.state.lock() {
             state.open = false;
         }

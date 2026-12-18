@@ -453,12 +453,16 @@ determination, or a `FoldIntent` is open.
 Limits: the experiment has no durable pin or publisher registry. Pins and
 `FoldIntent` are fixture-local, in-process evidence, not an authoritative registry;
 only folds are modelled, so `pack()` or fixture uploads in flight are not
-protected. A `FoldIntent` is bound to the attempts it runs itself
-(`FoldIntent::consolidate` records the pinned HEAD version and input pair).
-`release(&authority)` ignores outcomes produced elsewhere and closes only when
-fresh HEAD evidence shows that attempt's exact-version CAS is definite: success
-with the inputs unselected, or a `Conflict` after HEAD moved. `Ambiguous`, and
-unrelated successes, conflicts or no-ops, leave it open. Listing must contain HEAD
+protected. A `FoldIntent` is single-use across all clones and bound to one
+authority: `FoldIntent::consolidate` atomically claims `Running` before its first
+await and records the pinned HEAD version, input pair, intended output and outcome
+once; overlap and any later call are rejected without storage effects, and a
+cancelled call stays open permanently. `release(&authority)` works only for the
+bound authority after the attempt is recorded and only on read-only HEAD evidence:
+a `Conflict` after HEAD moved, or the exact intended output selected with the
+inputs unselected (also how an `Ambiguous` original is resolved, e.g. after a fresh
+intent's attempt; a fresh attempt never clears the original). Unrelated successes,
+conflicts or no-ops leave it open. Listing must contain HEAD
 and every selected pack, uses a bounded number of LIST requests and rejects a
 non-advancing cursor. Output is advisory and makes no latency or provider claim.
 `tests/fold_retention.rs` covers pre-fold tokens resolving exact results/receipts

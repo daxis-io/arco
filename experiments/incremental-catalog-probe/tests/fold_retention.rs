@@ -446,14 +446,88 @@ async fn unresolved_fold_stays_protected_against_unrelated_outcomes() {
     let plan = guarded(&f.spy, &f.authority, &[], std::slice::from_ref(&intent)).await;
     assert_no_keys(&plan, Refusal::FoldInFlight);
 
-    // Only the intent's own revalidated attempt, with authority evidence, resolves it.
-    assert!(intent.consolidate(&f.authority).await.is_ok());
+    // The ambiguous original cannot be overwritten or retried through the same intent.
+    assert!(matches!(
+        intent.clone().consolidate(&f.authority).await,
+        Err(Error::Invalid(_))
+    ));
+    assert!(!intent.release(&f.authority).await && intent.is_open());
+
+    // A fresh attempt needs a fresh intent and does not clear the original.
+    let fresh = FoldIntent::begin();
+    assert!(fresh.consolidate(&f.authority).await.is_ok());
+    assert!(fresh.release(&f.authority).await);
+    assert!(
+        intent.is_open(),
+        "a fresh attempt must not clear the original"
+    );
+    // Only the same authority, with the exact intended output now selected, closes it.
+    let other = Authority::new(f.storage.clone());
+    assert!(!intent.release(&other).await && intent.is_open());
     assert!(intent.release(&f.authority).await);
-    let plan = guarded(&f.spy, &f.authority, &[], &[intent]).await;
+    let plan = guarded(&f.spy, &f.authority, &[], &[intent, fresh]).await;
     assert_eq!(plan.refusal, None);
     assert_eq!(keys(&plan), set(&f.inputs));
     assert!(plan.unverified.is_empty());
     assert_eq!(f.spy.deletes.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn single_use_intent_rejects_overlap_reuse_wrong_authority_and_cancellation() {
+    let f = fixture().await;
+    let (reached, release) = f.spy.inner.arm("/packs/", false);
+    let intent = FoldIntent::begin();
+    let task = tokio::spawn({
+        let (a, intent) = (f.authority.clone(), intent.clone());
+        async move { intent.consolidate(&a).await }
+    });
+    reached.await.unwrap();
+    // Overlapping clone: rejected before any storage effect.
+    let puts = f.spy.inner.counts.put.load(Ordering::SeqCst);
+    assert!(matches!(
+        intent.clone().consolidate(&f.authority).await,
+        Err(Error::Invalid(_))
+    ));
+    assert_eq!(f.spy.inner.counts.put.load(Ordering::SeqCst), puts);
+    // Release while Running is refused.
+    assert!(!intent.release(&f.authority).await && intent.is_open());
+    release.send(()).unwrap();
+    assert!(task.await.unwrap().is_ok());
+    // Reuse after the attempt was recorded is rejected, even by another authority.
+    let other = Authority::new(f.storage.clone());
+    for authority in [&f.authority, &other] {
+        assert!(matches!(
+            intent.consolidate(authority).await,
+            Err(Error::Invalid(_))
+        ));
+    }
+    assert!(!intent.release(&other).await && intent.is_open());
+    assert!(intent.release(&f.authority).await && !intent.is_open());
+    // Reuse after closure is rejected; release stays idempotent.
+    assert!(matches!(
+        intent.consolidate(&f.authority).await,
+        Err(Error::Invalid(_))
+    ));
+    assert!(intent.release(&f.authority).await);
+
+    // A cancelled invocation never records evidence and stays open permanently.
+    let g = fixture().await;
+    let (reached, _hold) = g.spy.inner.arm("/packs/", false);
+    let doomed = FoldIntent::begin();
+    let task = tokio::spawn({
+        let (a, doomed) = (g.authority.clone(), doomed.clone());
+        async move { doomed.consolidate(&a).await }
+    });
+    reached.await.unwrap();
+    task.abort();
+    assert!(task.await.is_err());
+    assert!(doomed.is_open() && !doomed.release(&g.authority).await);
+    assert!(matches!(
+        doomed.consolidate(&g.authority).await,
+        Err(Error::Invalid(_))
+    ));
+    let plan = guarded(&g.spy, &g.authority, &[], &[doomed]).await;
+    assert_no_keys(&plan, Refusal::FoldInFlight);
 }
 
 #[tokio::test]
@@ -498,6 +572,13 @@ async fn staged_output_before_cas_then_forced_conflict_revalidates_without_loss(
     assert_eq!(selected_packs(&f.storage).await, f.inputs);
 
     // Revalidation: the fresh attempt re-derives the same output and keeps the winner.
+    let receipt_before = value(
+        &Authority::new(f.storage.clone()),
+        &winner.token,
+        "receipt/winner",
+    )
+    .await;
+    assert!(receipt_before.is_some());
     let retry = FoldIntent::begin();
     assert!(retry.consolidate(&f.authority).await.is_ok());
     assert!(retry.release(&f.authority).await);
@@ -509,10 +590,9 @@ async fn staged_output_before_cas_then_forced_conflict_revalidates_without_loss(
             .as_deref(),
         Some(winner.schema.id.as_bytes())
     );
-    assert!(
-        value(&reader, &winner.token, "receipt/winner")
-            .await
-            .is_some()
+    assert_eq!(
+        value(&reader, &winner.token, "receipt/winner").await,
+        receipt_before
     );
     let replay = reader
         .create_schema("catalog", "winner", "winner")
@@ -597,9 +677,10 @@ async fn unreadable_root_incomplete_inventory_or_moving_authority_yield_no_keys(
     release.send(()).unwrap();
     let plan = task.await.unwrap();
     assert_no_keys(&plan, Refusal::AuthorityChanged);
-    assert!(
-        f.spy.inner.counts.put.load(Ordering::SeqCst) > puts,
-        "only the concurrent writer put"
+    assert_eq!(
+        f.spy.inner.counts.put.load(Ordering::SeqCst),
+        puts + 1,
+        "only the concurrent writer's one HEAD put; the planner issued none"
     );
     let settled = guarded(&f.spy, &f.authority, &[], &[]).await;
     assert_eq!(keys(&settled), set(&f.inputs));

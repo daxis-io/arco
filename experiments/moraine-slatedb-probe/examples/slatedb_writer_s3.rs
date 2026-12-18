@@ -1,0 +1,100 @@
+//! Narrow S3 lifecycle actor for the SlateDB writer comparison.
+
+use std::{env, sync::Arc, time::Duration};
+
+use moraine_slatedb_probe::writer::SlateWriter;
+use serde_json::{Value, json};
+use slatedb::{config::Settings, object_store::ObjectStore};
+
+type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+
+const TENANT: &str = "moraine";
+
+fn settings() -> Settings {
+    let milliseconds = env::var("SLATEDB_FLUSH_INTERVAL_MS")
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(100);
+    Settings {
+        flush_interval: Some(Duration::from_millis(milliseconds)),
+        compactor_options: None,
+        garbage_collector_options: None,
+        ..Settings::default()
+    }
+}
+
+fn store(workspace: &str) -> Result<Arc<dyn ObjectStore>> {
+    let bucket = env::var("MORAINE_BUCKET")?;
+    let prefix = env::var("MORAINE_PREFIX")?;
+    let scoped_prefix = format!(
+        "{prefix}/tenant={TENANT}/workspace={workspace}/slatedb-writer"
+    );
+    let s3 = slatedb::object_store::aws::AmazonS3Builder::from_env()
+        .with_bucket_name(bucket)
+        .build()?;
+    Ok(Arc::new(
+        slatedb::object_store::prefix::PrefixStore::new(s3, scoped_prefix),
+    ))
+}
+
+async fn run(workspace: &str, command: &str, args: &[String]) -> Result<Value> {
+    let object_store = store(workspace)?;
+    match (command, args) {
+        ("slatedb-init", []) => {
+            let writer = SlateWriter::open_with_settings("catalog", object_store, settings()).await?;
+            writer.ensure_genesis().await?;
+            writer.close().await?;
+            Ok(json!({"status": "initialized"}))
+        }
+        ("slatedb-create", [table, request_id]) => {
+            let receipt = SlateWriter::mutate_cold_with_settings(
+                "catalog",
+                object_store,
+                request_id,
+                table,
+                settings(),
+            )
+            .await?;
+            Ok(json!({
+                "status": if receipt.duplicate { "replayed" } else { "applied" },
+                "revision": receipt.revision,
+                "duplicate": receipt.duplicate,
+                "table": {"id": request_id, "name": table},
+            }))
+        }
+        ("slatedb-read", [table]) => {
+            let writer = SlateWriter::open_with_settings("catalog", object_store, settings()).await?;
+            let head = writer.head().await?;
+            let value = writer.table_value(table).await?;
+            writer.close().await?;
+            Ok(json!({
+                "status": "read",
+                "head": head,
+                "value": value.map(|bytes| String::from_utf8(bytes.to_vec())).transpose()?,
+            }))
+        }
+        _ => Err("usage: slatedb_writer_s3 staging WORKSPACE COMMAND [args...]".into()),
+    }
+}
+
+#[tokio::main(flavor = "current_thread")]
+async fn main() -> Result<()> {
+    let args = env::args().skip(1).collect::<Vec<_>>();
+    let (mode, workspace, command, rest) = match args.as_slice() {
+        [mode, workspace, command, rest @ ..] if mode == "staging" => {
+            (mode.as_str(), workspace.as_str(), command.as_str(), rest)
+        }
+        _ => return Err("usage: slatedb_writer_s3 staging WORKSPACE COMMAND [args...]".into()),
+    };
+    let _ = mode;
+    match run(workspace, command, rest).await {
+        Ok(value) => {
+            println!("{}", serde_json::to_string(&value)?);
+            Ok(())
+        }
+        Err(error) => {
+            eprintln!("{error}");
+            Err(error)
+        }
+    }
+}

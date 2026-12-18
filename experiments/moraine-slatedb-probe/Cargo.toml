@@ -33,7 +33,7 @@ arco-core = { path = "../../crates/arco-core" }
 # object_store 0.14 line and the Db/DbSnapshot/WriteBatch API the probe uses
 # (`Db::snapshot` is async there). See README.md "Toolchain and SlateDB
 # version".
-slatedb = { version = "=0.16.0", default-features = false }
+slatedb = { version = "=0.16.0", default-features = false, features = ["aws"] }
 async-trait = "0.1.91"
 bytes = "1.12"
 chrono = { version = "0.4.45", default-features = false, features = ["clock"] }

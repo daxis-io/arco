@@ -370,3 +370,8 @@ after packing. Each sample records whether it used a continuation. All modes
 retain the same six timed four-record writes, three packs and fresh exact reads.
 The driver must count the refreshes and packing work as well as uninterrupted
 continuation latency; these runs do not represent an unbounded warm service.
+
+The next hot-writer lane is a [sealed-slot WAL protocol candidate](../../docs/spec/catalog-sealed-wal-lane.md).
+Its executable `models/sealed_wal.py` explores bounded takeover/response-loss races
+and includes negative controls for missing seals and epoch-only claim recovery.
+It does not implement a WAL storage engine or qualify provider performance.

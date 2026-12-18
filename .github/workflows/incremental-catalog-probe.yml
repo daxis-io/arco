@@ -3,9 +3,10 @@ name: Incremental Catalog Probe
 on:
   workflow_dispatch:
   pull_request:
-    branches: [main, experiment/incremental-catalog-state, experiment/indexed-production-schema, experiment/indexed-schema-commit-records]
+    branches: [main, experiment/incremental-catalog-state, experiment/indexed-production-schema, experiment/indexed-schema-commit-records, perf/indexed-marker-reuse-s3]
     paths:
       - '.github/workflows/incremental-catalog-probe.yml'
+      - 'docs/spec/catalog-sealed-wal-lane.md'
       - 'experiments/incremental-catalog-probe/**'
       - 'crates/arco-catalog/**'
       - 'crates/arco-proto/**'
@@ -54,6 +55,7 @@ jobs:
           export CARGO_TARGET_DIR="$RUNNER_TEMP/indexed-catalog-target"
           mkdir -p receipts
           git rev-parse HEAD | tee receipts/source-sha.txt
+          python3 -B experiments/incremental-catalog-probe/models/sealed_wal.py > receipts/sealed-wal-model.json
           cargo fmt --manifest-path "$MANIFEST" -- --check
           cargo fmt --all -- --check
           cargo clippy --locked -p arco-catalog --features test-utils --lib --tests -j 2 -- -D warnings

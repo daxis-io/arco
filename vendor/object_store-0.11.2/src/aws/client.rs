@@ -558,6 +558,45 @@ impl S3Client {
         Ok(Self { config, client })
     }
 
+    pub(super) async fn delete_version_once(&self, path: &Path, version: &str) -> Result<bool> {
+        if self.config.skip_signature
+            || self.config.is_s3_express()
+            || path.as_ref().is_empty()
+            || matches!(version.trim(), "" | "null")
+        {
+            return Err(crate::Error::NotSupported {
+                source: "exact S3 deletion requires a signed object key and non-null version"
+                    .into(),
+            });
+        }
+
+        let credential = self.config.get_session_credential().await?;
+        // Use a fresh client and bypass RetryExt, redirects, protocol retries, and proxies.
+        let client = self.config.client_options.single_attempt_client()?;
+        let response = client
+            .delete(self.config.path_url(path))
+            .query(&[("versionId", version)])
+            .with_aws_sigv4(credential.authorizer(), None)
+            .send()
+            .await;
+
+        Ok(match response {
+            Ok(response) => {
+                let headers = response.headers();
+                let version_headers = headers.get_all(VERSION_HEADER);
+                let mut versions = version_headers.iter();
+                response.status() == reqwest::StatusCode::NO_CONTENT
+                    && matches!(versions.next(), Some(header) if header.as_bytes() == version.as_bytes())
+                    && versions.next().is_none()
+                    && headers
+                        .get_all("x-amz-delete-marker")
+                        .iter()
+                        .all(|header| header.as_bytes() == b"false")
+            }
+            Err(_) => false,
+        })
+    }
+
     pub(crate) fn request<'a>(&'a self, method: Method, path: &'a Path) -> Request<'a> {
         let url = self.config.path_url(path);
         Request {

@@ -603,7 +603,22 @@ impl ClientOptions {
     }
 
     pub(crate) fn client(&self) -> Result<Client> {
+        self.client_with_policy(false)
+    }
+
+    #[cfg(feature = "aws")]
+    pub(crate) fn single_attempt_client(&self) -> Result<Client> {
+        self.client_with_policy(true)
+    }
+
+    fn client_with_policy(&self, single_attempt: bool) -> Result<Client> {
         let mut builder = ClientBuilder::new();
+        if single_attempt {
+            builder = builder
+                .no_proxy()
+                .redirect(reqwest::redirect::Policy::none())
+                .retry(reqwest::retry::never());
+        }
         #[cfg(feature = "qualification-http-observer")]
         if crate::QUALIFICATION_HTTP_OBSERVER.get().is_some()
             || crate::QUALIFICATION_SIMULATED_CONDITIONAL_CONFLICT
@@ -627,7 +642,7 @@ impl ClientOptions {
             builder = builder.default_headers(headers.clone())
         }
 
-        if let Some(proxy) = &self.proxy_url {
+        if let Some(proxy) = self.proxy_url.as_ref().filter(|_| !single_attempt) {
             let mut proxy = Proxy::all(proxy).map_err(map_client_error)?;
 
             if let Some(certificate) = &self.proxy_ca_certificate {

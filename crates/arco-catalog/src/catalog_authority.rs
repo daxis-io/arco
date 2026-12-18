@@ -868,6 +868,43 @@ impl StoredReceipt {
     }
 }
 
+#[cfg(feature = "test-utils")]
+pub(crate) fn validate_recovery_receipt(
+    bytes: &[u8],
+    binding: &arco_core::ReplayBinding,
+    selected: &StateToken,
+) -> Result<()> {
+    let StoredReceipt::Bound(receipt) = StoredReceipt::decode(bytes)? else {
+        return Err(idempotency_conflict());
+    };
+    if receipt.binding.admits(Some(binding)).is_err()
+        || receipt.replayable_until_ms <= Utc::now().timestamp_millis()
+        || receipt.logical_sequence == 0
+        || receipt.logical_sequence > selected.logical_sequence()
+        || receipt.authority_manifest_id.is_empty()
+        || (receipt.logical_sequence == selected.logical_sequence()
+            && receipt.authority_manifest_id != selected.authority_manifest_id())
+    {
+        return Err(idempotency_conflict());
+    }
+    response_catalog(receipt.response)?;
+    Ok(())
+}
+
+#[cfg(feature = "test-utils")]
+pub(crate) fn is_keyed_create_receipt(key: &[u8]) -> bool {
+    let mut prefix = vec![IDEMPOTENCY_KEY_TAG];
+    push_component(&mut prefix, b"create_catalog");
+    key.strip_prefix(prefix.as_slice())
+        .and_then(|suffix| suffix.strip_suffix(&[0, 0]))
+        .is_some_and(|digest| {
+            digest.len() == 64
+                && digest
+                    .iter()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(b))
+        })
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct CatalogAuditRecordV1 {

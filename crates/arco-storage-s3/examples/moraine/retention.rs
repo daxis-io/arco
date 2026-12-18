@@ -9,7 +9,8 @@ use super::{
     open_cut, parent_pointer, revision, sequence,
 };
 
-pub(super) const VERSION: u32 = 9002;
+pub(super) use arco_catalog::qualification_inline::RETENTION_VERSION as VERSION;
+use arco_catalog::qualification_inline::check_retention_manifest as check_manifest;
 const DAY: i64 = 86_400;
 const SKEW: i64 = 3_600;
 
@@ -38,20 +39,6 @@ pub(super) fn protected(head: &ObjectMeta, now: i64) -> Result<bool> {
     Ok(age(head.last_modified, now)? <= 30 * DAY + SKEW)
 }
 
-pub(super) fn check_manifest(manifest: &Value) -> Result<()> {
-    if manifest["format_version"] != 9
-        || manifest["base_states"] != json!([])
-        || manifest["anchor_states"] != json!([])
-        || !manifest["maintenance_intent"].is_null()
-        || !manifest["retention_horizon"].is_null()
-        || !manifest["equivalence"].is_null()
-        || !manifest["age_anchor"].is_null()
-    {
-        return Err("unsupported retention manifest".into());
-    }
-    Ok(())
-}
-
 pub(super) fn check_successor(
     objects: &super::Objects,
     pointer: &Value,
@@ -60,7 +47,8 @@ pub(super) fn check_successor(
     let path = ControlMvpPaths::new("catalog").manifest_object(id(pointer, "manifest_id")?);
     let manifest =
         serde_json::from_slice::<Value>(objects.get(&path).ok_or("missing rendered manifest")?)?;
-    check_manifest(&manifest["payload"])?;
+    check_manifest(&manifest["payload"])
+        .map_err(|error| -> Box<dyn std::error::Error> { error })?;
     if revision(&parent_pointer(pointer, &manifest["payload"])?) != revision(previous) {
         return Err("successor does not displace pinned cut".into());
     }
@@ -127,7 +115,8 @@ async fn live_paths(
         let digest = field(&parent, "manifest_checksum_sha256")?;
         let bytes = object(store, &mut BTreeMap::new(), &path, digest, false).await?;
         let envelope: Value = serde_json::from_slice(&bytes)?;
-        check_manifest(&envelope["payload"])?;
+        check_manifest(&envelope["payload"])
+            .map_err(|error| -> Box<dyn std::error::Error> { error })?;
         live.insert(path);
     }
     Ok(live)

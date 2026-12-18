@@ -7,6 +7,9 @@ use super::{self as inline, Head, TENANT};
 use arco_catalog::catalog_authority::{
     InlineCatalogCreate, InlineCatalogFixture, InlineCatalogPublication,
 };
+use arco_catalog::qualification_inline::{
+    CreateBinding, CreateRetry, RecoveryAction, legal_lineage, next_permit, pointer_sha256,
+};
 use arco_catalog::{
     ArcoStateAdmin, ArcoStateReader, CatalogError, ControlMvpPaths, ControlMvpStateStore,
     ScanRequest, StateScope,
@@ -15,7 +18,7 @@ use arco_core::scoped_storage::ScopedPath;
 use arco_core::storage::{WritePrecondition, WriteResult};
 use arco_core::{ReplayBinding, ScopedStorage};
 use base64::{Engine, engine::general_purpose::STANDARD};
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
@@ -33,45 +36,6 @@ struct NativeRetry {
 struct RejectedCreate {
     version: String,
     request: CreateBinding,
-}
-
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(super) struct CreateBinding {
-    receipt_key: Vec<u8>,
-    caller: ReplayBinding,
-}
-
-// Every durable state carries its pinned pointer and create binding. Each transition advances
-// `generation`, so earlier HEAD bytes never reappear. A bare legacy spent record has no
-// binding, parses as closed, and never matches a permit.
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "state", rename_all = "snake_case", deny_unknown_fields)]
-pub(super) enum CreateRetry {
-    Ready {
-        pointer_sha256: String,
-        request: CreateBinding,
-        generation: u64,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        decision: Option<String>,
-    },
-    Spent {
-        #[serde(default)]
-        pointer_sha256: Option<String>,
-        #[serde(default)]
-        request: Option<CreateBinding>,
-        #[serde(default)]
-        generation: Option<u64>,
-        // A reopened permit's decision stays with the spend, so it cannot be fenced again.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        decision: Option<String>,
-    },
-    Fenced {
-        pointer_sha256: String,
-        request: CreateBinding,
-        generation: u64,
-        decision: String,
-    },
 }
 
 enum PublicationSource {
@@ -127,11 +91,6 @@ fn acknowledged(result: arco_core::Result<WriteResult>) -> arco_catalog::Result<
             message: format!("conditional inline HEAD unacknowledged: {result:?}"),
         }),
     }
-}
-
-fn pointer_sha256(pointer: &Value) -> arco_catalog::Result<String> {
-    let bytes = arco_core::canonical_json::to_canonical_bytes(pointer).map_err(invalid)?;
-    Ok(format!("{:x}", Sha256::digest(bytes)))
 }
 
 async fn advance_retry_head(
@@ -411,18 +370,6 @@ fn refused(reason: &str) -> Value {
     json!({"status": "refused", "reason": reason})
 }
 
-// Exact shapes of the bounded one-reopen protocol. The witness Ready(1) and its spend Spent(2)
-// are undecided. The fence Fenced(3) and the reopened Ready(4) and its spend Spent(5) carry one
-// nonempty decision. Every other (state, generation, decision) tuple is malformed.
-fn legal_lineage(state: &str, generation: u64, decision: Option<&str>) -> bool {
-    let decided = decision.is_some_and(|value| !value.is_empty());
-    match (state, generation) {
-        ("ready", 1) | ("spent", 2) => decision.is_none(),
-        ("fenced", 3) | ("ready", 4) | ("spent", 5) => decided,
-        _ => false,
-    }
-}
-
 // Every selected receipt keyed by its authoritative receipt key (scan prefix = receipt tag).
 async fn selected_receipts(
     memory: ScopedStorage,
@@ -469,127 +416,6 @@ fn matching_receipt(
     )
 }
 
-fn next_generation(generation: u64) -> Result<u64, Value> {
-    generation
-        .checked_add(1)
-        .ok_or_else(|| refused("retry generation would overflow"))
-}
-
-// Decides the next retry record from the pinned selection. Each refusal is a zero-write reply.
-fn next_permit(
-    store: &ScopedStorage,
-    req: &OperatorRequest,
-    head: &Head,
-) -> Result<CreateRetry, Value> {
-    let Some(retry) = head.native_create_retry.as_ref() else {
-        return Err(refused("no retry permit is selected"));
-    };
-    let (state, pointer, request, generation, decision) = match retry {
-        CreateRetry::Spent {
-            pointer_sha256: Some(pointer),
-            request: Some(request),
-            generation: Some(generation),
-            decision,
-        } => ("spent", pointer, request, *generation, decision.clone()),
-        CreateRetry::Ready {
-            pointer_sha256: pointer,
-            request,
-            generation,
-            decision,
-        } => ("ready", pointer, request, *generation, decision.clone()),
-        CreateRetry::Fenced {
-            pointer_sha256: pointer,
-            request,
-            generation,
-            decision,
-        } => (
-            "fenced",
-            pointer,
-            request,
-            *generation,
-            Some(decision.clone()),
-        ),
-        CreateRetry::Spent { .. } => return Err(refused("legacy unbound spent record")),
-    };
-    if !legal_lineage(state, generation, decision.as_deref()) {
-        return Err(refused("retry lineage is not a legal protocol shape"));
-    }
-    if state != req.expected_state {
-        return Err(refused("selected state differs from the approved state"));
-    }
-    if generation != req.expected_generation {
-        return Err(refused(
-            "version lineage differs from the approved generation",
-        ));
-    }
-    if *pointer != req.pointer_sha256 {
-        return Err(refused("retry record pointer does not match"));
-    }
-    if request.receipt_key != req.receipt_key {
-        return Err(refused("create key does not match the original binding"));
-    }
-    if request.caller.principal_id != req.principal {
-        return Err(refused("principal does not match the original binding"));
-    }
-    if request.caller.operation_family != req.operation {
-        return Err(refused("operation does not match the original binding"));
-    }
-    if request.caller.request_digest != req.request_digest {
-        return Err(refused(
-            "request digest does not match the original binding",
-        ));
-    }
-    if !request.caller.scope.is(store.scope()) {
-        return Err(refused("scope does not match the original binding"));
-    }
-    let next = match req.action.as_str() {
-        "fence" => {
-            // One decision consumes the create's permit identity. Any later fence is refused.
-            if state != "spent" || decision.is_some() {
-                return Err(refused(
-                    "a permit decision was already consumed for this create",
-                ));
-            }
-            CreateRetry::Fenced {
-                pointer_sha256: req.pointer_sha256.clone(),
-                request: request.clone(),
-                generation: next_generation(generation)?,
-                decision: req.decision.clone(),
-            }
-        }
-        "reopen" => {
-            if state != "fenced" || decision.as_deref() != Some(req.decision.as_str()) {
-                return Err(refused("decision does not match the fenced record"));
-            }
-            CreateRetry::Ready {
-                pointer_sha256: req.pointer_sha256.clone(),
-                request: request.clone(),
-                generation: next_generation(generation)?,
-                decision: Some(req.decision.clone()),
-            }
-        }
-        _ => return Err(refused("unknown operator action")),
-    };
-    Ok(next)
-}
-
-// The record an operator transition would write. Only the fenced and ready shapes are produced.
-fn outgoing_legal(next: &CreateRetry) -> bool {
-    match next {
-        CreateRetry::Fenced {
-            generation,
-            decision,
-            ..
-        } => legal_lineage("fenced", *generation, Some(decision.as_str())),
-        CreateRetry::Ready {
-            generation,
-            decision,
-            ..
-        } => legal_lineage("ready", *generation, decision.as_deref()),
-        CreateRetry::Spent { .. } => false,
-    }
-}
-
 pub(super) async fn operator(
     store: &ScopedStorage,
     workspace: &str,
@@ -631,7 +457,7 @@ pub(super) async fn operator(
     if meta.etag.as_deref() != Some(req.if_match.as_str()) {
         return Ok(refused("pinned token does not match if_match"));
     }
-    let head: Head = serde_json::from_value(selected)?;
+    let mut head: Head = serde_json::from_value(selected)?;
     if head.format_version != inline::VERSION {
         return Ok(refused("selected HEAD is not format 9001"));
     }
@@ -648,24 +474,33 @@ pub(super) async fn operator(
         };
         return Ok(matching_receipt(&receipts, &req, workspace));
     }
-    let next = match next_permit(store, &req, &head) {
+    let action = match req.action.as_str() {
+        "fence" => RecoveryAction::Fence,
+        "reopen" => RecoveryAction::Reopen,
+        _ => return Ok(refused("unknown operator action")),
+    };
+    let binding = CreateBinding {
+        receipt_key: req.receipt_key,
+        caller: ReplayBinding::new(
+            store.scope(),
+            req.principal,
+            req.operation,
+            req.request_digest,
+        )?,
+    };
+    let next = match next_permit(
+        &head,
+        action,
+        (&req.expected_state, req.expected_generation),
+        &req.pointer_sha256,
+        &binding,
+        &req.decision,
+    ) {
         Ok(next) => next,
-        Err(reply) => return Ok(reply),
+        Err(reason) => return Ok(refused(reason)),
     };
-    // The outgoing record must itself be a legal protocol shape before any conditional PUT.
-    // This covers fence and reopen, so an empty decision can never reach the write.
-    if !outgoing_legal(&next) {
-        return Ok(refused(
-            "outgoing retry lineage is not a legal protocol shape",
-        ));
-    }
-    let image = Head {
-        format_version: inline::VERSION,
-        pointer: head.pointer.clone(),
-        inline: BTreeMap::new(),
-        native_create_retry: Some(next),
-    };
-    let bytes = encode(&image)?;
+    head.native_create_retry = Some(next);
+    let bytes = encode(&head)?;
     let result = store
         .put_raw(
             inline::HEAD,

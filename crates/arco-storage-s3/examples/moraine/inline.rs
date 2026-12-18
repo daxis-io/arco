@@ -14,55 +14,19 @@ use arco_catalog::{
     ControlMvpStateStore, ScanRequest, StateScope,
 };
 use arco_core::ScopedStorage;
-use arco_core::storage::{
-    MemoryBackend, ObjectMeta, StorageBackend, WritePrecondition, WriteResult,
-};
+use arco_core::storage::{ObjectMeta, StorageBackend, WritePrecondition, WriteResult};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use bytes::Bytes;
-use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 
 #[path = "retention.rs"]
 mod retention;
 
 use super::{Result, TENANT, keyed_create, moraine::NoDelivery};
 
-const VERSION: u32 = 9001;
-const CAP: usize = 64 * 1024;
-const HEAD: &str = "control/v1/domains/catalog/head/current.json";
-type Objects = BTreeMap<String, Bytes>;
-
-#[derive(Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Head {
-    format_version: u32,
-    pointer: Value,
-    // Relative canonical paths -> exact base64 wire bytes, for one revision only.
-    inline: BTreeMap<String, String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    native_create_retry: Option<rolling::CreateRetry>,
-}
-
-fn field<'a>(value: &'a Value, name: &str) -> Result<&'a str> {
-    value[name]
-        .as_str()
-        .ok_or_else(|| format!("missing {name}").into())
-}
-
-fn id<'a>(value: &'a Value, name: &str) -> Result<&'a str> {
-    let id = field(value, name)?;
-    if id.is_empty() || !id.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-') {
-        return Err("unexpected immutable ID".into());
-    }
-    Ok(id)
-}
-
-fn sequence(pointer: &Value) -> Result<u64> {
-    pointer["logical_sequence"]
-        .as_u64()
-        .ok_or_else(|| "missing sequence".into())
-}
+use arco_catalog::qualification_inline::{
+    CAP, Cut, HEAD, Head, Objects, VERSION, field, id, object, sequence,
+};
 
 fn revision(pointer: &Value) -> Value {
     json!([
@@ -73,121 +37,13 @@ fn revision(pointer: &Value) -> Value {
     ])
 }
 
-// Derive every address and digest from the pinned pointer and its authenticated children.
-// Unconsumed inline entries are rejected before publishing any immutable.
-async fn object(
-    store: &ScopedStorage,
-    inline: &mut BTreeMap<String, String>,
-    path: &str,
-    digest: &str,
-    from_slot: bool,
-) -> Result<Bytes> {
-    let data = if from_slot {
-        STANDARD
-            .decode(inline.remove(path).ok_or("incomplete inline closure")?)?
-            .into()
-    } else {
-        store.get_range(path, 0..(CAP + 1) as u64).await?
-    };
-    if data.len() > CAP || format!("{:x}", Sha256::digest(&data)) != digest {
-        return Err(format!("invalid immutable bytes at {path}").into());
+async fn open_cut(store: &ScopedStorage, workspace: &str, head: Head) -> Result<Cut> {
+    if store.tenant_id() != TENANT || store.workspace_id() != workspace {
+        return Err("inline fixture scope mismatch".into());
     }
-    Ok(data)
-}
-
-async fn put_private(memory: &ScopedStorage, path: &str, data: Bytes) -> Result<()> {
-    match memory
-        .put_raw(path, data, WritePrecondition::DoesNotExist)
-        .await?
-    {
-        WriteResult::Success { .. } => Ok(()),
-        WriteResult::PreconditionFailed { .. } => Err("duplicate path in rendered cut".into()),
-    }
-}
-
-struct Cut {
-    memory: ScopedStorage,
-    manifest: Value,
-    spill: Objects,
-}
-
-async fn open_cut(store: &ScopedStorage, workspace: &str, mut head: Head) -> Result<Cut> {
-    let scope = StateScope::new(TENANT, workspace, "catalog");
-    let seq = sequence(&head.pointer)?;
-    if !matches!(head.format_version, VERSION | retention::VERSION)
-        || head.pointer["format_version"] != 9
-        || head.pointer["scope"] != serde_json::to_value(&scope)?
-        || !(1..=3).contains(&seq)
-        || !matches!(head.inline.len(), 0 | 4)
-        || (head.native_create_retry.is_some()
-            && (head.format_version != VERSION || !head.inline.is_empty() || seq >= 3))
-    {
-        return Err("unsupported inline cut".into());
-    }
-    let paths = ControlMvpPaths::new("catalog");
-    let memory = ScopedStorage::new(Arc::new(MemoryBackend::new()), TENANT, workspace)?;
-    put_private(&memory, HEAD, serde_json::to_vec(&head.pointer)?.into()).await?;
-    let has_slot = !head.inline.is_empty();
-    let mut spill = Objects::new();
-    let path = paths.manifest_object(id(&head.pointer, "manifest_id")?);
-    let manifest_digest = field(&head.pointer, "manifest_checksum_sha256")?;
-    let data = object(store, &mut head.inline, &path, manifest_digest, has_slot).await?;
-    let manifest = serde_json::from_slice::<Value>(&data)?["payload"].take();
-    put_private(&memory, &path, data.clone()).await?;
-    if has_slot {
-        spill.insert(path, data);
-    }
-    if head.format_version == retention::VERSION {
-        retention::check_manifest(&manifest)?;
-    }
-    let refs = manifest["tx_refs"].as_array().ok_or("missing tx_refs")?;
-    if refs.len() as u64 != seq
-        || manifest["logical_sequence"] != seq
-        || manifest["manifest_id"] != head.pointer["manifest_id"]
-        || manifest["scope"] != head.pointer["scope"]
-    {
-        return Err("expected uncompacted small-create manifest".into());
-    }
-    for (i, tx) in refs.iter().enumerate() {
-        let from_slot = has_slot && i + 1 == refs.len();
-        let tx_path = paths.tx_object(id(tx, "tx_id")?);
-        let tx_digest = field(tx, "checksum_sha256")?;
-        let tx_data = object(store, &mut head.inline, &tx_path, tx_digest, from_slot).await?;
-        let tx_payload = &serde_json::from_slice::<Value>(&tx_data)?["payload"];
-        let segment = &tx_payload["l0_segment"];
-        let segment_id = id(segment, "segment_id")?;
-        let seg_path = paths.l0_segment_object(segment_id);
-        let idx_path = paths.segment_index(segment_id);
-        let segment_digest = field(segment, "checksum_sha256")?;
-        let seg_data = object(
-            store,
-            &mut head.inline,
-            &seg_path,
-            segment_digest,
-            from_slot,
-        )
-        .await?;
-        let index_digest = field(segment, "index_checksum_sha256")?;
-        let idx_data = object(store, &mut head.inline, &idx_path, index_digest, from_slot).await?;
-        for (path, data) in [
-            (tx_path, tx_data),
-            (seg_path, seg_data),
-            (idx_path, idx_data),
-        ] {
-            put_private(&memory, &path, data.clone()).await?;
-            if from_slot {
-                spill.insert(path, data);
-            }
-        }
-    }
-    if !head.inline.is_empty() {
-        return Err("unexpected inline artifact".into());
-    }
-    Ok(Cut {
-        memory,
-        manifest,
-        spill,
-    })
+    arco_catalog::qualification_inline::open_cut(store, head)
+        .await
+        .map_err(|error| -> Box<dyn std::error::Error> { error })
 }
 
 async fn pin_image(store: &ScopedStorage) -> Result<(Value, ObjectMeta)> {

@@ -449,6 +449,7 @@ is a deterministic stale-publication ordering, not a concurrent throughput test.
 selection PUT headers, before the SDK returns to the caller. It emits a safe
 trace event and no command success. A fresh process must verify the prior tokens
 and compare the emitted selected-pack inventory before and after maintenance;
-this simulates loss of delivery to the caller, not an
+The inventory is a separate validated HEAD cut, with its version emitted;
+it is not the snapshot of the earlier point reads. This simulates loss of delivery to the caller, not an
 S3 failure or an unconfirmed in-flight request. Use separate phases/prefixes and
 retain the expected refused/injected outcome instead of counting them as writes.

@@ -329,6 +329,24 @@ impl Authority {
         self.context.storage.same_root(storage)
     }
 
+    /// Pins and validates a fresh physical selection for diagnostics.
+    ///
+    /// Returns its version and selected immutable pack paths. This is an
+    /// independent observation, not a snapshot shared with earlier point reads.
+    /// It authenticates the HEAD inventory; pack bytes are checked on reads.
+    pub async fn selected_pack_paths(&self) -> Result<(String, Vec<String>)> {
+        let selected = self.pin().await?;
+        Ok((
+            selected.version,
+            selected
+                .head
+                .packs
+                .into_iter()
+                .map(|pack| pack.path)
+                .collect(),
+        ))
+    }
+
     /// Bulk-loads a deterministic fixture before measurement; never used by a mutation.
     ///
     /// Existing authority objects cannot be overwritten. Partial initialization

@@ -1,5 +1,10 @@
 //! Narrow S3 lifecycle actor for the SlateDB writer comparison.
 
+#![allow(
+    clippy::print_stdout,
+    reason = "the staging runner reads the actor's JSON outcome"
+)]
+
 use std::{env, sync::Arc, time::Duration};
 
 use moraine_slatedb_probe::writer::SlateWriter;

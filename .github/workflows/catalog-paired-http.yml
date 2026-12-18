@@ -39,9 +39,6 @@ jobs:
         with:
           persist-credentials: false
           fetch-depth: 0
-      - uses: dtolnay/rust-toolchain@4be9e76fd7c4901c61fb841f559994270fce7 # stable
-        with:
-          toolchain: 1.95.0
       - name: Prepare pinned sources and evidence directory
         id: prepare
         shell: bash
@@ -49,6 +46,8 @@ jobs:
           evidence="$RUNNER_TEMP/catalog-paired-http"
           mkdir -p "$evidence"/{binaries,reference,candidate,harness}
           printf 'evidence=%s\n' "$evidence" >> "$GITHUB_OUTPUT"
+          df -h "$RUNNER_TEMP" /mnt
+          rustup toolchain install "$TOOLCHAIN" --profile minimal
           {
             df -h "$RUNNER_TEMP" /mnt
             cat /etc/os-release

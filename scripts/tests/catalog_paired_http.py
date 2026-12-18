@@ -101,6 +101,7 @@ def call(evidence, label, target, fixture, command, phases, *args):
         (command, *args),
         prefix=f"{PREFIX}/",
     )
+    del actor.env["AWS_REGION"]
     actor.env.update(
         AWS_DEFAULT_REGION="us-east-1", MORAINE_BUCKET=BUCKET, MORAINE_PREFIX=PREFIX
     )
@@ -278,24 +279,36 @@ def main():
         raise SystemExit("run with Python assertions enabled")
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("evidence", type=lambda path: Path(path).resolve(strict=True))
+    parser.add_argument(
+        "--reuse-seed", action="store_true", help="load the retained seed objects"
+    )
     args = parser.parse_args()
     evidence = args.evidence
-    fixture = VersionedFixture()
-    seed_value, phases, _ = call(
-        evidence, "setup-seed", "reference", fixture, "paired-seed", ["seed"]
-    )
-    logical(seed_value, "seed")
-    before = selected(fixture, 1)
-    publication(phases["seed"], before)
-    seed = fixture.snapshot()
-    save(evidence / "seed-objects.json", seed)
-    receipt = {
-        "status": "verified",
-        "fixture": {
+    if args.reuse_seed:
+        seed = json.loads((evidence / "seed-objects.json").read_text())
+        setup = json.loads((evidence / "seed-setup.json").read_text())
+        assert selected(VersionedFixture(seed), 1) == setup["selection"]
+        seed_value = setup["seed"]
+    else:
+        fixture = VersionedFixture()
+        seed_value, phases, _ = call(
+            evidence, "setup-seed", "reference", fixture, "paired-seed", ["seed"]
+        )
+        before = selected(fixture, 1)
+        publication(phases["seed"], before)
+        seed = fixture.snapshot()
+        setup = {
             "selection": before,
             "seed": seed_value,
             "phase": counts(phases["seed"], before),
-        },
+        }
+        save(evidence / "seed-objects.json", seed)
+        save(evidence / "seed-setup.json", setup)
+    logical(seed_value, "seed")
+    before = setup["selection"]
+    receipt = {
+        "status": "verified",
+        "fixture": setup,
         "pairs": {},
     }
     for case in CASES:

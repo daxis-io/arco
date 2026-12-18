@@ -83,7 +83,7 @@ async fn start_fixture(
     let server = tokio::spawn(async move {
         let mut versions = vec![initial_version];
         let mut requests = Vec::new();
-        let mut withheld_replies = Vec::new();
+        let mut withheld_reply = None;
         loop {
             let (mut socket, _) = tokio::select! {
                 biased;
@@ -116,27 +116,15 @@ async fn start_fixture(
                 }
                 socket.write_all(response.as_bytes()).await.unwrap();
             } else if method == "DELETE" && target.starts_with(&format!("{PIN_PATH}?")) {
-                let url = Url::parse(&format!("{endpoint}{target}")).unwrap();
-                let mut query = url.query_pairs();
-                let (name, version) = query.next().unwrap();
-                assert_eq!(name, "versionId");
-                assert!(query.next().is_none());
-                assert!(request.lines().any(|header| {
-                    header
-                        .to_ascii_lowercase()
-                        .starts_with("authorization: aws4-hmac-sha256 credential=test-access-key/")
-                }));
-                assert!(request.lines().any(|header| {
-                    header.eq_ignore_ascii_case("x-amz-security-token: test-session-token")
-                }));
-                versions.retain(|id| *id != Some(version.as_ref()));
+                let version = exact_delete_version(&endpoint, target, &request);
+                versions.retain(|id| *id != Some(version.as_str()));
                 let response = match delete_reply {
-                    DeleteReply::Confirmed => {
-                        format!("204 No Content\r\nx-amz-version-id: {version}")
-                    }
-                    DeleteReply::Timeout => {
-                        withheld_replies.push(socket);
+                    DeleteReply::Timeout if withheld_reply.is_none() => {
+                        withheld_reply = Some(socket);
                         continue;
+                    }
+                    DeleteReply::Confirmed | DeleteReply::Timeout => {
+                        format!("204 No Content\r\nx-amz-version-id: {version}")
                     }
                     DeleteReply::ServiceUnavailable => "503 Service Unavailable".into(),
                     DeleteReply::Redirect => {
@@ -171,6 +159,25 @@ async fn start_fixture(
         Observed { requests, versions }
     });
     (backend, builder, stop, server)
+}
+
+fn exact_delete_version(endpoint: &str, target: &str, request: &str) -> String {
+    let url = Url::parse(&format!("{endpoint}{target}")).unwrap();
+    let mut query = url.query_pairs();
+    let (name, version) = query.next().unwrap();
+    assert_eq!(name, "versionId");
+    assert!(query.next().is_none());
+    assert!(request.lines().any(|header| {
+        header
+            .to_ascii_lowercase()
+            .starts_with("authorization: aws4-hmac-sha256 credential=test-access-key/")
+    }));
+    assert!(
+        request.lines().any(|header| {
+            header.eq_ignore_ascii_case("x-amz-security-token: test-session-token")
+        })
+    );
+    version.into_owned()
 }
 
 fn loopback_backend(builder: &AmazonS3Builder) -> S3StorageBackend {

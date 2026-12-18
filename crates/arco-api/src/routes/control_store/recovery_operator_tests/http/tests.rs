@@ -26,6 +26,8 @@ use super::super::{
 use super::*;
 use crate::server::Server;
 
+mod process_restart;
+
 const URI: &str = "/internal/control-store/test/catalog-reopen-cas";
 const RECONCILE_URI: &str = "/internal/control-store/test/catalog-reopen-reconcile";
 const OPERATOR: &str = "recovery-operator";
@@ -48,10 +50,17 @@ struct Fixture {
     fence: RecoveryRequest,
 }
 
-impl Fixture {
-    async fn new() -> Self {
-        let trace = TracingMemoryBackend::new();
-        let storage = ScopedStorage::new(Arc::new(trace.clone()), TENANT, WORKSPACE).unwrap();
+struct Seed {
+    storage: ScopedStorage,
+    head: String,
+    original: Bytes,
+    winner: Bytes,
+    fence: RecoveryRequest,
+}
+
+impl Seed {
+    async fn new(backend: Arc<dyn StorageBackend>) -> Self {
+        let storage = ScopedStorage::new(backend.clone(), TENANT, WORKSPACE).unwrap();
         let scope = StateScope::new(TENANT, WORKSPACE, "catalog");
         let authority = ControlCatalogAuthority::new(storage.clone(), scope.clone())
             .unwrap()
@@ -107,7 +116,7 @@ impl Fixture {
                     path.as_str().to_owned(),
                     STANDARD.encode(storage.get_raw(path.as_str()).await.unwrap()),
                 );
-                trace.delete(&format!("{prefix}/{path}")).await.unwrap();
+                backend.delete(&format!("{prefix}/{path}")).await.unwrap();
             }
         }
         assert_eq!(inline.len(), 4);
@@ -130,10 +139,14 @@ impl Fixture {
             }),
         });
         let head = format!("{prefix}/{HEAD}");
-        let version = put_head(&trace, &head, original.clone(), WritePrecondition::None).await;
-        trace.clear_operations();
+        let version = put_head(
+            backend.as_ref(),
+            &head,
+            original.clone(),
+            WritePrecondition::None,
+        )
+        .await;
         Self {
-            trace,
             storage,
             head,
             original,
@@ -147,6 +160,28 @@ impl Fixture {
                 generation: 2,
                 decision: "fixture-recovery-decision".into(),
             },
+        }
+    }
+}
+
+impl Fixture {
+    async fn new() -> Self {
+        let trace = TracingMemoryBackend::new();
+        let Seed {
+            storage,
+            head,
+            original,
+            winner,
+            fence,
+        } = Seed::new(Arc::new(trace.clone())).await;
+        trace.clear_operations();
+        Self {
+            trace,
+            storage,
+            head,
+            original,
+            winner,
+            fence,
         }
     }
 
@@ -169,26 +204,14 @@ impl Fixture {
     }
 
     fn router_with_faults(&self, requests: &[RecoveryRequest], faults: AuditStorage) -> Router {
-        let approvals = requests
-            .iter()
-            .map(|request| Approval {
-                scope: self.storage.scope().clone(),
-                operator: OPERATOR.into(),
-                request: request.clone(),
-            })
-            .collect();
-        Server::with_storage_backend(
-            crate::config::Config {
-                control_store_operator_endpoints: true,
-                ..config()
-            },
+        operator_router(
             Arc::new(AuditStorage {
                 trace: self.trace.clone(),
                 ..faults
             }),
+            self.storage.scope(),
+            requests,
         )
-        .test_router()
-        .layer(Extension(Approvals(approvals)))
     }
 
     async fn assert_head(&self, bytes: &Bytes, version: &str) {
@@ -294,12 +317,36 @@ impl Fixture {
     }
 }
 
+fn operator_router(
+    backend: Arc<dyn StorageBackend>,
+    scope: &AuthorityScope,
+    requests: &[RecoveryRequest],
+) -> Router {
+    let approvals = requests
+        .iter()
+        .map(|request| Approval {
+            scope: scope.clone(),
+            operator: OPERATOR.into(),
+            request: request.clone(),
+        })
+        .collect();
+    Server::with_storage_backend(
+        crate::config::Config {
+            control_store_operator_endpoints: true,
+            ..config()
+        },
+        backend,
+    )
+    .test_router()
+    .layer(Extension(Approvals(approvals)))
+}
+
 fn encode(head: &Head) -> Bytes {
     serde_json::to_vec(head).unwrap().into()
 }
 
 async fn put_head(
-    trace: &TracingMemoryBackend,
+    trace: &dyn StorageBackend,
     path: &str,
     bytes: Bytes,
     condition: WritePrecondition,

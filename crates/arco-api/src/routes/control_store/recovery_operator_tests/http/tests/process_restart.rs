@@ -1,0 +1,495 @@
+//! Run the recovery router in disposable OS processes over a single-owner disk fixture.
+//! Closed, renamed files survive actor exit. The fixture makes no power-loss claim.
+
+use std::fs::{self, File};
+use std::io::Write;
+use std::ops::Range;
+use std::path::Path;
+use std::process;
+use std::time::Duration;
+
+use arco_core::storage::ObjectMeta;
+use arco_storage_object_store::ObjectStoreBackend;
+use object_store::local::LocalFileSystem;
+use tokio::process::Command;
+
+use super::*;
+
+const ACTOR_DIR: &str = "ARCO_RECOVERY_PROCESS_ACTOR_DIR";
+const ACTOR_PHASE: &str = "ARCO_RECOVERY_PROCESS_ACTOR_PHASE";
+const TRACE_DIR: &str = "ARCO_RECOVERY_PROCESS_TRACE_DIR";
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Cut {
+    Claim,
+    HeadUnapplied,
+    HeadApplied,
+    Witness,
+}
+
+impl Cut {
+    const fn exit_code(self) -> i32 {
+        match self {
+            Self::Claim => 71,
+            Self::HeadUnapplied => 72,
+            Self::HeadApplied => 73,
+            Self::Witness => 74,
+        }
+    }
+}
+
+struct Disk {
+    inner: ObjectStoreBackend,
+    // Actors issue one request at a time. LocalFileSystem has no CAS, so hold a
+    // process-wide file lock across version checks and atomic replacements.
+    _owner: File,
+    trace: Option<File>,
+    cut: Option<Cut>,
+}
+
+impl Disk {
+    fn open(dir: &Path, trace: Option<File>, cut: Option<Cut>) -> Arc<Self> {
+        let owner = File::options()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(dir.join("owner.lock"))
+            .unwrap();
+        owner.try_lock().expect("one disk fixture owner at a time");
+        let local = Arc::new(LocalFileSystem::new_with_prefix(dir.join("objects")).unwrap());
+        Arc::new(Self {
+            inner: ObjectStoreBackend::new_with_conditional_write_store(local.clone(), local, None),
+            _owner: owner,
+            trace,
+            cut,
+        })
+    }
+
+    fn log(&self, event: &Value) {
+        if let Some(mut file) = self.trace.as_ref() {
+            writeln!(file, "{event}").unwrap();
+        }
+    }
+
+    fn cut_at(&self, cut: Cut, path: &str) {
+        if self.cut == Some(cut) {
+            self.log(&json!({"cut": cut.exit_code(), "path": path}));
+            process::exit(cut.exit_code());
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl StorageBackend for Disk {
+    async fn put(
+        &self,
+        path: &str,
+        data: Bytes,
+        condition: WritePrecondition,
+    ) -> arco_core::Result<WriteResult> {
+        self.log(&put_event(path, &condition));
+        let head = path.ends_with(HEAD);
+        if head {
+            self.cut_at(Cut::HeadUnapplied, path);
+        }
+        if self.cut == Some(Cut::Witness) && path.contains("/decision-audit/v1/outcomes/") {
+            self.log(&json!({"fault": "outcome_append_failed", "path": path}));
+            return Err(arco_core::Error::storage("injected outcome append failure"));
+        }
+        let condition = match condition {
+            WritePrecondition::MatchesVersion(expected) => {
+                let current = self.inner.head(path).await?.map(|meta| meta.version);
+                if current.as_deref() != Some(expected.as_str()) {
+                    return Ok(WriteResult::PreconditionFailed {
+                        current_version: current.unwrap_or_default(),
+                    });
+                }
+                WritePrecondition::None
+            }
+            other => other,
+        };
+        let result = self.inner.put(path, data, condition).await?;
+        if matches!(result, WriteResult::Success { .. }) {
+            if head {
+                self.cut_at(Cut::HeadApplied, path);
+            } else if path.contains("/test-recovery/approvals/") {
+                self.cut_at(Cut::Claim, path);
+            } else if path.contains("/test-recovery/acknowledged-effects/") {
+                self.cut_at(Cut::Witness, path);
+            }
+        }
+        Ok(result)
+    }
+
+    async fn get(&self, path: &str) -> arco_core::Result<Bytes> {
+        self.inner.get(path).await
+    }
+
+    async fn get_bounded_with_meta(
+        &self,
+        path: &str,
+        max: usize,
+    ) -> arco_core::Result<(Bytes, ObjectMeta)> {
+        self.inner.get_bounded_with_meta(path, max).await
+    }
+
+    async fn get_range(&self, path: &str, range: Range<u64>) -> arco_core::Result<Bytes> {
+        self.inner.get_range(path, range).await
+    }
+
+    async fn head(&self, path: &str) -> arco_core::Result<Option<ObjectMeta>> {
+        self.inner.head(path).await
+    }
+
+    async fn list(&self, prefix: &str) -> arco_core::Result<Vec<ObjectMeta>> {
+        self.inner.list(prefix).await
+    }
+
+    async fn delete(&self, path: &str) -> arco_core::Result<()> {
+        self.log(&json!({"delete": path}));
+        self.inner.delete(path).await
+    }
+
+    async fn signed_url(&self, path: &str, expiry: Duration) -> arco_core::Result<String> {
+        self.inner.signed_url(path, expiry).await
+    }
+}
+
+fn put_event(path: &str, condition: &WritePrecondition) -> Value {
+    json!({"put": path, "condition": format!("{condition:?}")})
+}
+
+#[tokio::test]
+#[ignore = "child entry point for recovery_across_os_processes"]
+async fn recovery_actor() {
+    let dir = std::env::var_os(ACTOR_DIR).expect("actor fixture directory");
+    let dir = Path::new(&dir);
+    let phase = std::env::var(ACTOR_PHASE).unwrap();
+    let cut = match phase.as_str() {
+        "claim" => Some(Cut::Claim),
+        "head-unapplied" => Some(Cut::HeadUnapplied),
+        "head-applied" => Some(Cut::HeadApplied),
+        "witness" => Some(Cut::Witness),
+        "reconcile" | "reconcile-replay" | "retry-claim" => None,
+        _ => panic!("unknown actor phase {phase}"),
+    };
+    let trace = File::create_new(dir.join(format!("{phase}.jsonl"))).unwrap();
+    let disk = Disk::open(dir, Some(trace), cut);
+    disk.log(&json!({"pid": process::id(), "phase": phase}));
+    let request: RecoveryRequest =
+        serde_json::from_slice(&fs::read(dir.join("approval.json")).unwrap()).unwrap();
+    let scope = AuthorityScope::workspace(TENANT, WORKSPACE).unwrap();
+    let router = operator_router(disk.clone(), &scope, std::slice::from_ref(&request));
+    let uri = if phase.starts_with("reconcile") {
+        RECONCILE_URI
+    } else {
+        URI
+    };
+    let response = post_as(
+        router,
+        uri,
+        json!(request),
+        WORKSPACE,
+        OPERATOR_GROUP,
+        OPERATOR,
+    )
+    .await;
+    let status = response.status();
+    disk.log(&json!({"status": status.as_u16(), "reply": body(response).await}));
+}
+
+async fn actor(dir: &Path, phase: &str, exit_code: i32) -> (u32, Vec<Value>) {
+    let module = module_path!().split_once("::").unwrap().1;
+    let child = Command::new(std::env::current_exe().unwrap())
+        .args(["--ignored", "--exact", &format!("{module}::recovery_actor")])
+        .env(ACTOR_DIR, dir)
+        .env(ACTOR_PHASE, phase)
+        .stdout(process::Stdio::piped())
+        .stderr(process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let pid = child.id().unwrap();
+    assert_ne!(pid, process::id());
+    let output = tokio::time::timeout(Duration::from_secs(30), child.wait_with_output())
+        .await
+        .expect("actor must exit")
+        .unwrap();
+    let exit = json!({"pid": pid, "parent_pid": process::id(), "phase": phase, "os_exit": output.status.code()});
+    fs::write(dir.join(format!("{phase}.exit.json")), exit.to_string()).unwrap();
+    assert_eq!(
+        output.status.code(),
+        Some(exit_code),
+        "{exit}\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let trace = fs::read_to_string(dir.join(format!("{phase}.jsonl"))).unwrap();
+    let mut events = trace
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap());
+    assert_eq!(events.next(), Some(json!({"pid": pid, "phase": phase})));
+    let events: Vec<Value> = events.collect();
+    report(dir, phase, &json!({"exit": exit, "events": events}));
+    (pid, events)
+}
+
+#[allow(clippy::print_stdout, reason = "show trace records with --nocapture")]
+fn report(dir: &Path, phase: &str, event: &Value) {
+    let case = dir.file_name().unwrap().to_string_lossy();
+    if std::env::var_os("GITHUB_ACTIONS").is_some() {
+        // The existing CI job captures passing libtest stdout.
+        writeln!(
+            std::io::stdout().lock(),
+            "catalog-recovery {case}/{phase} {event}"
+        )
+        .unwrap();
+    } else {
+        println!("catalog-recovery {case}/{phase} {event}");
+    }
+}
+
+async fn selected(disk: &Disk, key: &str) -> (Bytes, String) {
+    let (bytes, meta) = disk.get_bounded_with_meta(key, CAP).await.unwrap();
+    (bytes, meta.version)
+}
+
+#[tokio::test]
+async fn recovery_across_os_processes() {
+    let retained = std::env::var_os(TRACE_DIR);
+    let temp = match &retained {
+        Some(root) => tempfile::tempdir_in(root).unwrap(),
+        None => tempfile::tempdir().unwrap(),
+    };
+    if retained.is_some() {
+        run_process_cases(&temp.keep()).await;
+    } else {
+        run_process_cases(temp.path()).await;
+    }
+}
+
+#[allow(
+    clippy::print_stdout,
+    clippy::too_many_lines,
+    reason = "retain the evidence path and keep each scenario’s cut and replay assertions together"
+)]
+async fn run_process_cases(root: &Path) {
+    println!("catalog recovery process traces: {}", root.display());
+    for (scenario, phase, cut) in [
+        ("claim-only", "claim", Cut::Claim),
+        ("unapplied-cas", "head-unapplied", Cut::HeadUnapplied),
+        ("lost-ack", "head-applied", Cut::HeadApplied),
+        ("exact-witness", "witness", Cut::Witness),
+        ("superseded-witness", "witness", Cut::Witness),
+    ] {
+        let dir = root.join(scenario);
+        fs::create_dir_all(dir.join("objects")).unwrap();
+        let Seed {
+            storage,
+            head,
+            original,
+            winner,
+            fence: request,
+        } = Seed::new(Disk::open(&dir, None, None)).await;
+        let scope = storage.scope().clone();
+        drop(storage);
+        let prefix = scope.prefix();
+        let audit_scope = DecisionAuditScope::new(&scope);
+        let claim_key = format!("{prefix}/{}", claim_path(&request));
+        fs::write(
+            dir.join("approval.json"),
+            serde_json::to_vec(&request).unwrap(),
+        )
+        .unwrap();
+
+        let (interrupted_pid, events) = actor(&dir, phase, cut.exit_code()).await;
+        let disk = Disk::open(&dir, None, None);
+        let claim_record = selected(&disk, &claim_key).await;
+        let claim: ApprovalClaim = serde_json::from_slice(&claim_record.0).unwrap();
+        let id = &claim.attempt_id;
+        assert_eq!(
+            claim.binding,
+            request_binding(&audit_scope, OPERATOR, &request).unwrap()
+        );
+        let attempt_key = format!("{prefix}/decision-audit/v1/attempts/{id}.json");
+        let outcome_key = format!("{prefix}/decision-audit/v1/outcomes/{id}.json");
+        let witness_key = format!("{prefix}/{}", effect_path(id));
+        let mut expected = vec![put_event(&claim_key, &WritePrecondition::DoesNotExist)];
+        let mut cut_key = &claim_key;
+        if cut != Cut::Claim {
+            expected.push(put_event(&attempt_key, &WritePrecondition::DoesNotExist));
+            expected.push(put_event(
+                &head,
+                &WritePrecondition::MatchesVersion(request.expected_version.clone()),
+            ));
+            cut_key = &head;
+        }
+        if cut == Cut::Witness {
+            expected.push(put_event(&outcome_key, &WritePrecondition::DoesNotExist));
+            expected.push(json!({"fault": "outcome_append_failed", "path": outcome_key}));
+            expected.push(put_event(&witness_key, &WritePrecondition::DoesNotExist));
+            cut_key = &witness_key;
+        }
+        expected.push(json!({"cut": cut.exit_code(), "path": cut_key}));
+        assert_eq!(events, expected, "{scenario}");
+
+        let selected_head = selected(&disk, &head).await;
+        if matches!(cut, Cut::HeadApplied | Cut::Witness) {
+            let mut effect: Head = serde_json::from_slice(&original).unwrap();
+            effect.native_create_retry = Some(CreateRetry::Fenced {
+                pointer_sha256: request.pointer_sha256.clone(),
+                request: request.create.clone(),
+                generation: 3,
+                decision: request.decision.clone(),
+            });
+            assert_eq!(selected_head.0, encode(&effect));
+            assert_ne!(selected_head.1, request.expected_version);
+        } else {
+            assert_eq!(selected_head, (original, request.expected_version.clone()));
+        }
+        let attempt_record = if cut == Cut::Claim {
+            assert!(disk.head(&attempt_key).await.unwrap().is_none());
+            None
+        } else {
+            let sink = DurableAuditSink::new(disk.clone());
+            let attempt = sink.load_attempt(&audit_scope, id).await.unwrap();
+            assert_eq!(
+                attempt.fields().reason,
+                attempt_reason(&request, &claim.binding)
+            );
+            assert_eq!(attempt.fields().operation, OPERATION);
+            assert_eq!(attempt.fields().principal, OPERATOR);
+            assert_eq!(attempt.fields().watermark, request.expected_version);
+            Some(selected(&disk, &attempt_key).await)
+        };
+        assert!(disk.head(&outcome_key).await.unwrap().is_none());
+        let witness_record = if cut == Cut::Witness {
+            let record = selected(&disk, &witness_key).await;
+            let witness: AcknowledgedEffect = serde_json::from_slice(&record.0).unwrap();
+            assert!(witness.claim == claim);
+            assert_eq!(witness.version, selected_head.1);
+            assert_eq!(witness.image_sha256, sha256(&selected_head.0));
+            Some(record)
+        } else {
+            assert!(disk.head(&witness_key).await.unwrap().is_none());
+            None
+        };
+        fs::write(
+            dir.join(format!("{phase}.verified.json")),
+            json!({
+                "head_version": selected_head.1,
+                "head_sha256": sha256(&selected_head.0),
+                "claim_version": claim_record.1,
+                "attempt_version": attempt_record.as_ref().map(|(_, version)| version),
+                "witness_version": witness_record.as_ref().map(|(_, version)| version),
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let selected_head = if scenario == "superseded-witness" {
+            let version = put_head(
+                disk.as_ref(),
+                &head,
+                winner.clone(),
+                WritePrecondition::MatchesVersion(selected_head.1.clone()),
+            )
+            .await;
+            assert_ne!(version, selected_head.1);
+            assert_eq!(
+                selected(&disk, &head).await,
+                (winner.clone(), version.clone())
+            );
+            (winner, version)
+        } else {
+            selected_head
+        };
+        let (status, reply) = if cut == Cut::Claim {
+            (503, json!({"disposition": "claimed_attempt_missing"}))
+        } else if scenario == "exact-witness" {
+            (200, json!({"disposition": "committed", "attemptId": id}))
+        } else {
+            (503, json!({"disposition": "unresolved", "attemptId": id}))
+        };
+        let mut outcome_record = None;
+        drop(disk);
+        for phase in ["reconcile", "reconcile-replay"] {
+            let (pid, events) = actor(&dir, phase, 0).await;
+            assert_ne!(pid, interrupted_pid);
+            let mut expected = Vec::new();
+            if status == 200 && phase == "reconcile" {
+                expected.push(put_event(&outcome_key, &WritePrecondition::DoesNotExist));
+            }
+            expected.push(json!({"status": status, "reply": reply}));
+            assert_eq!(events, expected, "{scenario}/{phase}");
+
+            let disk = Disk::open(&dir, None, None);
+            assert_eq!(selected(&disk, &head).await, selected_head);
+            assert_eq!(selected(&disk, &claim_key).await, claim_record);
+            for (key, record) in [
+                (&attempt_key, &attempt_record),
+                (&witness_key, &witness_record),
+            ] {
+                if let Some(record) = record {
+                    assert_eq!(&selected(&disk, key).await, record);
+                } else {
+                    assert!(disk.head(key).await.unwrap().is_none());
+                }
+            }
+            if status == 200 {
+                let sink = DurableAuditSink::new(disk.clone());
+                let attempt = sink.load_attempt(&audit_scope, id).await.unwrap();
+                assert_eq!(
+                    sink.attempt_outcome(&attempt).await.unwrap(),
+                    Some(DecisionAuditOutcome::Committed)
+                );
+                let stored = selected(&disk, &outcome_key).await;
+                if let Some(record) = outcome_record.as_ref() {
+                    assert_eq!(&stored, record);
+                }
+                outcome_record = Some(stored);
+            } else {
+                assert!(disk.head(&outcome_key).await.unwrap().is_none());
+            }
+            let evidence = json!({
+                "head_version": selected_head.1,
+                "head_sha256": sha256(&selected_head.0),
+                "claim_version": claim_record.1,
+                "attempt_version": attempt_record.as_ref().map(|(_, version)| version),
+                "witness_version": witness_record.as_ref().map(|(_, version)| version),
+                "outcome_version": outcome_record.as_ref().map(|(_, version)| version),
+            });
+            report(&dir, phase, &evidence);
+            fs::write(
+                dir.join(format!("{phase}.verified.json")),
+                evidence.to_string(),
+            )
+            .unwrap();
+        }
+        if cut == Cut::Claim {
+            let (pid, events) = actor(&dir, "retry-claim", 0).await;
+            assert_ne!(pid, interrupted_pid);
+            let [put, response] = events.as_slice() else {
+                panic!("unexpected claim retry: {events:?}")
+            };
+            assert_eq!(
+                put,
+                &put_event(&claim_key, &WritePrecondition::DoesNotExist)
+            );
+            assert_eq!(response["status"], 409);
+            assert_eq!(
+                response["reply"]["message"],
+                "recovery approval was already consumed"
+            );
+            let disk = Disk::open(&dir, None, None);
+            assert_eq!(selected(&disk, &claim_key).await, claim_record);
+            assert_eq!(selected(&disk, &head).await, selected_head);
+            assert!(
+                disk.list(&format!("{prefix}/decision-audit/v1"))
+                    .await
+                    .unwrap()
+                    .is_empty()
+            );
+            assert!(disk.head(&witness_key).await.unwrap().is_none());
+        }
+    }
+}

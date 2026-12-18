@@ -189,6 +189,35 @@ pub trait StorageBackend: Send + Sync + std::any::Any {
     /// Clamps end to object length if end > length.
     async fn get_range(&self, path: &str, range: Range<u64>) -> Result<Bytes>;
 
+    /// Reads a complete bounded object with the exact provider identity for
+    /// a later conditional range read. The version can differ from the CAS
+    /// token returned by HEAD. Adapters must bind it to the same response as
+    /// the bytes and include a strong `ETag`.
+    async fn get_bounded_for_conditional_range(
+        &self,
+        _path: &str,
+        _max_bytes: usize,
+    ) -> Result<(Bytes, ObjectMeta)> {
+        Err(Error::UnsupportedOperation {
+            operation: "get_bounded_for_conditional_range",
+        })
+    }
+
+    /// Reads an exact nonempty range of the current object identified by a
+    /// prior `get_bounded_for_conditional_range` call. The adapter must check the range, length,
+    /// size, version and `ETag` against the request and captured metadata.
+    /// Changed or missing objects fail without returning bytes.
+    async fn get_range_if_match(
+        &self,
+        _path: &str,
+        _range: Range<u64>,
+        _expected: &ObjectMeta,
+    ) -> Result<Bytes> {
+        Err(Error::UnsupportedOperation {
+            operation: "get_range_if_match",
+        })
+    }
+
     /// Reads a range with an explicit backing-ownership statement.
     ///
     /// Existing adapters preserve their range behavior and report unknown

@@ -388,12 +388,22 @@ async fn collect_range(result: GetResult, requested: Range<usize>) -> Result<Byt
     Ok(bytes.into())
 }
 
-#[async_trait]
-impl StorageBackend for ObjectStoreBackend {
-    async fn get_bounded_with_meta(
+fn strong_etag(etag: Option<&str>) -> Option<&str> {
+    etag.filter(|tag| {
+        !tag.is_empty()
+            && !tag.starts_with("W/")
+            && !tag
+                .bytes()
+                .any(|byte| byte <= b' ' || matches!(byte, b'*' | b','))
+    })
+}
+
+impl ObjectStoreBackend {
+    async fn read_bounded(
         &self,
         path: &str,
         max_bytes: usize,
+        preserve_provider_version: bool,
     ) -> Result<(Bytes, ObjectMeta)> {
         let result = self
             .store
@@ -403,12 +413,38 @@ impl StorageBackend for ObjectStoreBackend {
         if result.meta.size > max_bytes {
             return Err(Error::storage("object exceeds bounded read limit"));
         }
-        let meta = object_store_meta_to_meta(result.meta.clone(), self.etag_version_tokens);
-        if meta.etag.as_deref().is_none_or(str::is_empty) {
+        let meta = object_store_meta_to_meta(
+            result.meta.clone(),
+            self.etag_version_tokens && !preserve_provider_version,
+        );
+        let etag = meta.etag.as_deref();
+        if etag.is_none_or(str::is_empty) {
             return Err(Error::storage("bounded object read has no ETag"));
+        }
+        if preserve_provider_version && strong_etag(etag).is_none() {
+            return Err(Error::storage("conditional read requires a strong ETag"));
         }
         let bytes = collect_range(result, 0..max_bytes).await?;
         Ok((bytes, meta))
+    }
+}
+
+#[async_trait]
+impl StorageBackend for ObjectStoreBackend {
+    async fn get_bounded_with_meta(
+        &self,
+        path: &str,
+        max_bytes: usize,
+    ) -> Result<(Bytes, ObjectMeta)> {
+        self.read_bounded(path, max_bytes, false).await
+    }
+
+    async fn get_bounded_for_conditional_range(
+        &self,
+        path: &str,
+        max_bytes: usize,
+    ) -> Result<(Bytes, ObjectMeta)> {
+        self.read_bounded(path, max_bytes, true).await
     }
 
     async fn get(&self, path: &str) -> Result<Bytes> {
@@ -468,6 +504,52 @@ impl StorageBackend for ObjectStoreBackend {
             )));
         }
         Ok(Bytes::new())
+    }
+
+    async fn get_range_if_match(
+        &self,
+        path: &str,
+        range: Range<u64>,
+        expected: &ObjectMeta,
+    ) -> Result<Bytes> {
+        let mismatch = || Error::PreconditionFailed {
+            message: "conditional range object identity changed".into(),
+        };
+        let etag = strong_etag(expected.etag.as_deref()).ok_or_else(mismatch)?;
+        if expected.path != path || range.start >= range.end || range.end > expected.size {
+            return Err(Error::InvalidInput("invalid conditional range".into()));
+        }
+        let start = usize::try_from(range.start)
+            .map_err(|_| Error::InvalidInput("range start is out of bounds".into()))?;
+        let end = usize::try_from(range.end)
+            .map_err(|_| Error::InvalidInput("range end is out of bounds".into()))?;
+        // Read the current object so a newer version does not silently select old bytes.
+        let result =
+            self.store
+                .get_opts(
+                    &ObjectStorePath::from(path),
+                    GetOptions {
+                        if_match: Some(etag.into()),
+                        range: Some(GetRange::Bounded(start..end)),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .map_err(|error| match error {
+                    object_store::Error::Precondition { .. }
+                    | object_store::Error::NotFound { .. } => mismatch(),
+                    error => map_object_store_error(error),
+                })?;
+        let actual = object_store_meta_to_meta(result.meta.clone(), false);
+        if actual.path != path
+            || actual.size != expected.size
+            || actual.version != expected.version
+            || actual.etag != expected.etag
+            || result.range != (start..end)
+        {
+            return Err(mismatch());
+        }
+        collect_range(result, start..end).await
     }
 
     async fn put(

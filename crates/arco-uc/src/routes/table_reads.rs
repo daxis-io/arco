@@ -7,6 +7,7 @@ pub(super) mod delta;
 mod discovery;
 
 pub use delta::{
+    DeltaObjectRangeRequest, VerifiedDeltaRangeSnapshot, prepare_delta_range_snapshot,
     read_managed_delta_input, retain_managed_delta_input, validate_native_delta_append,
 };
 

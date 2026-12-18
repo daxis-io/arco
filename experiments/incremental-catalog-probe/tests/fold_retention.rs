@@ -519,7 +519,13 @@ async fn staged_output_before_cas_then_forced_conflict_revalidates_without_loss(
         .await
         .unwrap();
     assert!(replay.duplicate && replay.token == winner.token && replay.schema == winner.schema);
-    let plan = guarded(&f.spy, &f.authority, &[winner.token.clone()], &[retry]).await;
+    let plan = guarded(
+        &f.spy,
+        &f.authority,
+        std::slice::from_ref(&winner.token),
+        &[retry],
+    )
+    .await;
     assert_eq!(keys(&plan), set(&f.inputs));
     assert_eq!(f.spy.deletes.load(Ordering::SeqCst), 0);
 }

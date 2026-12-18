@@ -4932,12 +4932,21 @@ impl SingleTableHttpFixture {
     }
 
     fn router(storage_backend: Arc<dyn StorageBackend>) -> Router {
+        Self::router_with_receipts(storage_backend, false)
+    }
+
+    fn router_with_receipts(storage_backend: Arc<dyn StorageBackend>, enabled: bool) -> Router {
         let config = IcebergConfig {
             allow_write: true,
             ..Default::default()
         };
         let state = IcebergState::with_config(storage_backend, config)
             .with_compactor_factory(Arc::new(Tier1CompactorFactory));
+        let state = if enabled {
+            state.with_selected_publication_receipts()
+        } else {
+            state
+        };
 
         Router::new()
             .nest(

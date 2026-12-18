@@ -3,7 +3,7 @@ name: Incremental Catalog Probe
 on:
   workflow_dispatch:
   pull_request:
-    branches: [main, experiment/incremental-catalog-state, experiment/indexed-production-schema, experiment/indexed-schema-commit-records, perf/indexed-marker-reuse-s3, experiment/put-path-isolation, experiment/compact-indexed-v3, experiment/bounded-pack-consolidation]
+    branches: [main, experiment/incremental-catalog-state, experiment/indexed-production-schema, experiment/indexed-schema-commit-records, perf/indexed-marker-reuse-s3, experiment/put-path-isolation, experiment/compact-indexed-v3, experiment/bounded-pack-consolidation, experiment/consolidation-s3]
     paths:
       - '.github/workflows/incremental-catalog-probe.yml'
       - 'experiments/incremental-catalog-probe/**'
@@ -55,6 +55,7 @@ jobs:
           mkdir -p receipts
           git rev-parse HEAD | tee receipts/source-sha.txt
           python3 -B experiments/incremental-catalog-probe/vectors/check_v3.py
+          python3 -B experiments/incremental-catalog-probe/vectors/check_checkpoint.py
           cargo fmt --manifest-path "$MANIFEST" -- --check
           cargo fmt --all -- --check
           cargo clippy --locked -p arco-catalog --features test-utils --lib --tests -j 2 -- -D warnings
@@ -63,6 +64,7 @@ jobs:
           cargo test --locked -p arco-catalog --features test-utils \
             --test catalog_authority_control_v1 --test adr045_writers -j 2
           cargo clippy --locked --manifest-path "$MANIFEST" -j 2 --all-targets -- -D warnings
+          ARCO_CHECKPOINT_REPORT="$PWD/receipts/checkpoint.json" \
           ARCO_INCREMENTAL_REPORT="$PWD/receipts/scaling.json" \
           ARCO_PRODUCTION_SCHEMA_REPORT="$PWD/receipts/production-scaling.json" \
           ARCO_COMMIT_RECORD_REPORT="$PWD/receipts/commit-record-scaling.json" \

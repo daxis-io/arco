@@ -23,7 +23,8 @@ HEAD PUT as the root. Intermediate pages are discarded. The immediate successor
 can read acknowledged state without a projection or maintenance worker.
 
 An exact token includes scope, revision and the complete root reference. A fresh
-reader accepts it only if HEAD or a selected pack authenticates that token. Each
+reader accepts it only if HEAD, a selected pack or the selected checkpoint
+authenticates that token. Each
 child reference commits its digest, encoded length, depth, entry count and key
 bounds. Decoding verifies all of those fields against the actual page. Ordered
 child intervals establish authenticated existence, absence and interval
@@ -43,8 +44,12 @@ corrupt or over-budget inputs fail rather than manufacture absence.
 
 ## Wire format and bounded resources
 
-All objects are below `experiments/indexed-journal-v3/`, using format tag
-`arco-indexed-journal-probe-v3`. They are incompatible with production objects.
+All objects are below `experiments/indexed-journal-v3/`. State pages and pack
+indexes retain their V3 codec and pack-index tag `arco-indexed-journal-probe-v3`.
+HEAD begins with that V3 tag and explicitly upgrades to
+`arco-indexed-journal-probe-v4` on its first successful checkpoint. Existing token,
+state-page and pack identities remain unchanged. These are experimental objects,
+incompatible with production format9; no production path is migrated.
 SHA-256 commitments frame the fixed prefix `arco/incremental-catalog-probe/v3`,
 then the domain length, domain, scope length, UTF-8 scope, byte length and bytes.
 Lengths are unsigned big-endian 64-bit integers. Domains distinguish pages,
@@ -64,6 +69,9 @@ policy are not implemented by this schema-only API.
 | Pack bytes / index bytes | 4 MiB / 128 KiB |
 | Foreground immutable reads per operation | 32 ranges |
 | Foreground selected read bytes, including HEAD | 512 KiB |
+| Checkpoint input metadata | 128 ranges / 8 MiB, including pinned HEAD and pack index |
+| New checkpoint metadata bundle | 4 MiB / 2,048 rendered pages |
+| Checkpoint page fanout / depth / bytes | 16 / 8 / 64 KiB |
 | Maintenance collision verification | One range, at most 4 MiB + 1 byte |
 | Range result | 128 rows |
 | Cache charged ownership | 2 MiB per authority |
@@ -103,8 +111,9 @@ pack payloads to less than 192 KiB; the pack format's 4-MiB cap is an outer limi
 There is no reclamation of orphans.
 Packing several revisions therefore costs two PUTs total, rather than emitting
 four deferred objects per revision. This is not an unbounded maintenance system:
-at four packs it applies backpressure. Checkpoint consolidation, index-directory
-design beyond this limit, retention and GC are still required.
+at four active packs it applies backpressure. `checkpoint()` can archive the
+oldest pack's token/page directory and recover a slot without copying its data.
+Larger cold-history/provider qualification, retention and GC remain open.
 
 ## Reproduce
 
@@ -430,10 +439,10 @@ requires fresh selection readback. No logical revision/root is changed, and fres
 exact reads and bound receipts use the same authenticated cuts after relocation.
 
 This operation can recover a selected-pack slot but cannot store indefinite
-history. Four selected packs and eight roots per pack remain hard limits. If no
-adjacent pair fits, it backpressures before PUT. An indexed historical checkpoint
-and explicit retention/GC contract are later work; raising limits or discarding
-old roots would not satisfy that contract. The tests exercise twelve mutations
+history. Four active packs and eight roots per pack remain hard limits. If no
+adjacent pair fits, it backpressures before PUT. The optional indexed checkpoint
+below archives older history; retention/GC remains a separate contract. Raising
+limits or discarding old roots would not satisfy that contract. The tests exercise twelve mutations
 and six pack publications with two consolidations, all historical tokens and
 complete production records/retries, conflicts, corruption and lost replies.
 
@@ -453,3 +462,78 @@ The inventory is a separate validated HEAD cut, with its version emitted;
 it is not the snapshot of the earlier point reads. This simulates loss of delivery to the caller, not an
 S3 failure or an unconfirmed in-flight request. Use separate phases/prefixes and
 retain the expected refused/injected outcome instead of counting them as writes.
+
+
+## Indexed historical checkpoint and V4 HEAD
+
+`Authority::checkpoint()` authenticates the oldest selected pack's directory,
+then moves its exact token identities and page locations into a persistent ordered
+index. It keeps the old pack unchanged. The selected partition is contiguous:
+archive revisions `0..=through`, then at most four active packs, then at most eight
+recent roots. Exact reads, native receipt recovery and caller-bound source-token
+resolution share this selection logic. No historical token is dropped.
+
+The index maps ordered revision keys to complete tokens, and page-digest keys to
+pack references and bounded spans. A physical child pointer commits its scoped
+node digest, logical bounds/depth/count, immutable path, offset and length.
+Canonical metadata nodes use the separate `checkpoint-node-v1` hash domain under
+the existing V3 framing. Decoders check exact returned length and digest before
+JSON decoding, then canonical encoding and child metadata. A point lookup follows
+only an authenticated path; it does not enumerate historical packs.
+
+Changed metadata nodes are rendered children first into one bounded immutable
+bundle. Its deterministic write ID commits the selected HEAD version and retired
+pack reference, avoiding a content-address cycle with pointers inside the same
+bundle. Individual node commitments authenticate every consumed byte; unrelated
+bundle bytes are not read. Existing-object collisions compare the complete body.
+The operation uploads that one metadata bundle and selects its root, archived
+revision bound and active-pack removal in one exact-version HEAD CAS. It never
+copies data-pack contents or deletes objects. A lost selection response succeeds
+only after fresh validated HEAD readback of the exact archive root and bound.
+
+The first selection changes only this isolated authority's HEAD protocol to V4.
+A V3-tagged HEAD with an archive, or V4 without an archive, is rejected. Older V3
+readers reject the new tag/field; prepared older writers lose their stale CAS.
+There is no downgrade path or automatic production admission. V3 data codecs and
+historical token identities stay unchanged. An isolated fixture must already have
+its format/caller admission configured; this API does not supply live policy,
+revocation, retention or reclamation authorization.
+
+Successful work reports count all HEAD/range requests and submitted/returned body
+bytes. Checkpoint construction has a separate bounded metadata-read budget;
+foreground lookups retain the existing 32-range/512-KiB budget and fail closed
+when exceeded. Sessions and the existing authority cache reuse verified immutable metadata
+pages within the same shared2-MiB budget; checkpoint output warms that cache.
+There is no process-global cache. Metadata hashing/staging is not included in the state-page hash counters;
+those counters are not a complete CPU or resident-memory profile. Checkpoint COW
+work and retained obsolete metadata objects still need maintained provider
+measurement before any cost or latency improvement claim.
+
+Local acceptance retains all81 revisions across80 schema-shaped writes and76
+checkpoints; a second test retains48 complete-record writes and caller-bound
+original-result retries. Fresh maintenance counters reconcile with actual backend
+calls/bytes and assert data-pack reads are directory ranges only. Adverse tests
+cover stale writers, corruption/missing metadata, scope/format mismatch, upload
+collision retry, lost selection response and output-cap refusal. The localhost
+S3-adapter rehearsal additionally checks immutable create/HEAD CAS headers followed
+by fresh four-record reads and original-result recovery. This is not S3 provider,
+indefinite-history, sustained-throughput or production qualification.
+
+```sh
+python3 -B experiments/incremental-catalog-probe/vectors/check_checkpoint.py
+ARCO_CHECKPOINT_REPORT=/tmp/checkpoint.json cargo shared test --locked \
+  --manifest-path experiments/incremental-catalog-probe/Cargo.toml \
+  --test indexed_schema --test commit_records checkpoint
+```
+
+Regional diagnostic modes `run checkpoint` / `verify-checkpoint` retain48 timed
+complete-record writes with24 packs and20 checkpoints. `checkpoint-race` tests
+stale publication after archiving; its successful maintenance counters are emitted
+as `maintenance_work` (also used by `maintenance-race`). `checkpoint-lost` uses
+the same exit75-after-confirmed-selection injection as `maintenance-lost`. Keep
+all older source-pinned diagnostic receipts separate; these modes do not declare
+provider qualification until their actual run receipts pass.
+
+`verify-checkpoint` also submits the original first caller-bound request through
+the fresh interpreter and requires the exact original response bytes/token with
+no PUT. The run plan retains those response bytes outside ACK timing.

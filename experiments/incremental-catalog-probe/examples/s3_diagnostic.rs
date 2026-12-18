@@ -72,7 +72,21 @@ fn after(method: &str, retry: usize, status: Option<u16>, deleted: bool) {
     if method != expected || deleted {
         std::process::exit(2);
     }
+    let lose = phase == "maintenance-lost"
+        && method == "PUT"
+        && path.ends_with("/head.json")
+        && status == Some(200);
     TRACE.lock().unwrap_or_else(|_|std::process::exit(2)).push(json!({"phase":phase,"method":method,"path":path,"retry":retry,"status":status,"headers_ns":start.elapsed().as_nanos()}));
+    if lose {
+        use std::io::Write;
+        emit(
+            json!({"source_sha":option_env!("ARCO_INDEXED_BUILD_SHA").unwrap_or("unsealed"),"event":"selection-response-not-delivered","trace":*TRACE.lock().unwrap_or_else(|_|std::process::exit(2))}),
+        );
+        if std::io::stdout().flush().is_err() {
+            std::process::exit(2);
+        }
+        std::process::exit(75);
+    }
 }
 fn phase(value: &str) {
     *PHASE.lock().unwrap_or_else(|_| std::process::exit(2)) = value.into();
@@ -263,14 +277,51 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
     let authority = Authority::new(storage.clone());
-    if mode == "verify" {
+    if mode == "maintenance-lost" {
+        phase("maintenance-lost");
+        authority.consolidate().await?;
+        return Err("lost-response injection did not fire".into());
+    }
+    if mode == "maintenance-race" {
+        let context = SchemaCommitContext::new(storage.clone());
+        let mut command = production::command("rejected-race", None);
+        command.id = "rejected-race-id";
+        let request = freeze_schema_commit(
+            command,
+            WriteOptions::default()
+                .with_idempotency_key("rejected-race")
+                .with_caller(CatalogCaller::new(
+                    "alice",
+                    ControlPlaneScope::workspace_alias("bench", "diagnostic")?,
+                    None,
+                )),
+        )?;
+        phase("race-prepare");
+        let pending = commit::prepare_cached(&authority, &context, &request).await?;
+        phase("race-consolidate");
+        let work = authority.consolidate().await?;
+        phase("race-stale-publish");
+        if !matches!(
+            pending.publish().await,
+            Err(arco_incremental_catalog_probe::Error::Conflict)
+        ) {
+            return Err("stale writer was not rejected".into());
+        }
+        emit(
+            json!({"source_sha":built,"mode":mode,"stale_rejected":true,"consolidation":work,"trace":*TRACE.lock().map_err(|_|"trace lock")?}),
+        );
+        return Ok(());
+    }
+    if mode == "verify" || mode == "verify-maintenance" {
         let plan: Value = serde_json::from_str(&std::fs::read_to_string(
             args.get(1).ok_or("readback plan required")?,
         )?)?;
         phase("fresh-exact-read");
         let tokens: Vec<Token> = serde_json::from_value(plan["tokens"].clone())?;
         let records: Vec<RevisionRecords> = serde_json::from_value(plan["records"].clone())?;
-        if tokens.len() != records.len() || tokens.len() != 6 {
+        if tokens.len() != records.len()
+            || tokens.len() != if mode == "verify-maintenance" { 12 } else { 6 }
+        {
             return Err("unexpected readback count".into());
         }
         for (token, rows) in tokens.iter().zip(&records) {
@@ -283,17 +334,31 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
             }
         }
+        // Physical selection witness is separate from logical token readback.
+        // Keep the same bounded V3 HEAD read used by the authority.
+        phase("fresh-selection-witness");
+        let (bytes, meta) = storage
+            .get_bounded_with_meta("experiments/indexed-journal-v3/head.json", 256 * 1024)
+            .await?;
+        if bytes.len() != meta.size as usize || meta.version.is_empty() {
+            return Err("selection witness byte/version binding".into());
+        }
+        let selected: Value = serde_json::from_slice(&bytes)?;
+        let packs = selected["packs"]
+            .as_array()
+            .ok_or("selected packs missing")?;
         emit(
-            json!({"source_sha":built,"mode":mode,"verified_revisions":tokens.len(),"trace":*TRACE.lock().map_err(|_|"trace lock")?}),
+            json!({"source_sha":built,"mode":mode,"verified_revisions":tokens.len(),"selected_packs":packs,"trace":*TRACE.lock().map_err(|_|"trace lock")?}),
         );
         return Ok(());
     }
     if mode != "run" {
         return Err("unsupported diagnostic mode".into());
     }
-    let continued = args.get(1).is_some_and(|arg| arg == "successor");
+    let maintenance = args.get(1).is_some_and(|arg| arg == "maintenance");
+    let continued = maintenance || args.get(1).is_some_and(|arg| arg == "successor");
     let cached = match args.get(1).map(String::as_str) {
-        Some("cached" | "successor") => true,
+        Some("cached" | "successor" | "maintenance") => true,
         Some("uncached") => false,
         _ => return Err("cache mode required".into()),
     };
@@ -345,9 +410,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     let mut samples = Vec::new();
     let mut packs = Vec::new();
+    let mut consolidations = Vec::new();
     let mut tokens = Vec::new();
     let mut records = Vec::new();
-    for index in 0..6 {
+    for index in 0..if maintenance { 12 } else { 6 } {
         let name = format!("n{index:02}");
         let id = format!("schema-{index:02}");
         let mut command = production::command(&name, None);
@@ -380,6 +446,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         tokens.push(result.token);
         records.push(rows);
         if index % 2 == 1 {
+            if maintenance && index >= 9 {
+                phase(&format!("consolidate-{index:02}"));
+                let start = Instant::now();
+                let work = authority.consolidate().await?;
+                consolidations.push(json!({"elapsed_ns":start.elapsed().as_nanos(),"work":work}));
+            }
             phase(&format!("pack-{index:02}"));
             let start = Instant::now();
             let work = authority.pack().await?;
@@ -388,7 +460,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
     emit(
-        json!({"source_sha":built,"mode":mode,"cache":cached,"continuation":continued,"base_schemas":100,"timed_commits":6,"samples":samples,"packing":packs,"tokens":tokens,"records":records,"trace":*TRACE.lock().map_err(|_|"trace lock")?,"scope":"bounded diagnostic; no sustained maintenance or live policy qualification"}),
+        json!({"source_sha":built,"mode":mode,"cache":cached,"continuation":continued,"base_schemas":100,"timed_commits":if maintenance {12} else {6},"samples":samples,"packing":packs,"consolidations":consolidations,"tokens":tokens,"records":records,"trace":*TRACE.lock().map_err(|_|"trace lock")?,"scope":"bounded diagnostic; no sustained maintenance or live policy qualification"}),
     );
     Ok(())
 }

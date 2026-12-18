@@ -439,3 +439,16 @@ complete production records/retries, conflicts, corruption and lost replies.
 
 The [performance work inventory](../../docs/spec/catalog-performance-inventory.md)
 tracks known costs, completed experimental fixes and unmeasured qualification gaps.
+
+`run maintenance` extends the regional fixture to twelve complete-record creates,
+six packs and two consolidations, retaining the seed. Fresh `verify-maintenance`
+checks all twelve exact tokens. `maintenance-race` prepares a new command, then
+consolidates before its publication and requires the stale CAS to conflict. This
+is a deterministic stale-publication ordering, not a concurrent throughput test.
+`maintenance-lost` exits with code 75 immediately after S3 returns successful
+selection PUT headers, before the SDK returns to the caller. It emits a safe
+trace event and no command success. A fresh process must verify the prior tokens
+and compare the emitted selected-pack inventory before and after maintenance;
+this simulates loss of delivery to the caller, not an
+S3 failure or an unconfirmed in-flight request. Use separate phases/prefixes and
+retain the expected refused/injected outcome instead of counting them as writes.

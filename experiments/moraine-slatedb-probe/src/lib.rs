@@ -12,6 +12,7 @@ pub mod journal;
 pub mod keys;
 pub mod oracle;
 pub mod projection;
+pub mod sealed_wal;
 pub mod writer;
 
 use std::fmt;

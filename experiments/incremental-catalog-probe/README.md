@@ -409,3 +409,33 @@ Recompute the checked-in V3 vectors without Rust using the standard library:
 ```sh
 python3 -B experiments/incremental-catalog-probe/vectors/check_v3.py
 ```
+
+## Bounded adjacent-pack consolidation
+
+`Authority::consolidate` selects one adjacent pair whose combined historical-root
+count fits the existing eight-root pack bound. It fetches each complete pack with
+one range request plus one sentinel byte, verifies exact extent, full pack digest,
+index bounds and each retained page digest, then deduplicates identical pages.
+All roots remain in order. It uploads one immutable replacement and selects it
+with one exact-version HEAD CAS. The shared renderer and selector also serve
+ordinary packing, preserving collision and lost-response recovery behavior.
+
+The maximum input is two 4 MiB packs plus one byte each, separately accounted
+from the 512 KiB foreground budget; output retains the 4 MiB / 128 KiB index caps.
+An existing identical output can require the existing 4 MiB-plus-one collision
+read; lost selection replies can require a second bounded HEAD GET. These are
+additional maintenance work, retained in successful `Work` and transport counters.
+No objects are deleted. A losing CAS cannot select the replacement; a lost reply
+requires fresh selection readback. No logical revision/root is changed, and fresh
+exact reads and bound receipts use the same authenticated cuts after relocation.
+
+This operation can recover a selected-pack slot but cannot store indefinite
+history. Four selected packs and eight roots per pack remain hard limits. If no
+adjacent pair fits, it backpressures before PUT. An indexed historical checkpoint
+and explicit retention/GC contract are later work; raising limits or discarding
+old roots would not satisfy that contract. The tests exercise twelve mutations
+and six pack publications with two consolidations, all historical tokens and
+complete production records/retries, conflicts, corruption and lost replies.
+
+The [performance work inventory](../../docs/spec/catalog-performance-inventory.md)
+tracks known costs, completed experimental fixes and unmeasured qualification gaps.

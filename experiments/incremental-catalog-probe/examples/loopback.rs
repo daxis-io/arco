@@ -138,6 +138,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             };
             json!({"token":cold.token,"response":serde_json::from_slice::<Value>(&cold.response)?,"records":records,"cold":cold.work,"warm":warm.work,"after_pack":after_pack})
         }
+        "cached-consolidate" => json!({"work":authority.consolidate().await?}),
         "commit-pack" | "cached-pack" | "successor-pack" => json!({"work":authority.pack().await?}),
         "commit-verify" | "cached-verify" | "successor-verify" => {
             let token: Token = serde_json::from_str(&args.next().ok_or("token required")?)?;

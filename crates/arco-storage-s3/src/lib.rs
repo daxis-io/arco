@@ -309,6 +309,8 @@ impl StorageBackend for S3StorageBackend {
 
 #[cfg(test)]
 mod tests {
+    mod exact_version_delete;
+
     use std::fmt::Write as _;
     use std::io;
     use std::sync::atomic::{AtomicUsize, Ordering};

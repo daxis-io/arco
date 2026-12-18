@@ -11,8 +11,8 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use uuid::Uuid;
 
-use arco_core::IcebergPaths;
 use arco_core::storage::{StorageBackend, WritePrecondition, WriteResult};
+use arco_core::{Error as StorageError, IcebergPaths};
 
 use crate::error::{IcebergError, IcebergResult};
 use crate::paths::{ICEBERG_POINTER_PREFIX, iceberg_pointer_path};
@@ -386,6 +386,10 @@ pub enum CasResult {
 #[async_trait]
 pub trait PointerStore: Send + Sync {
     /// Loads a pointer and its version.
+    ///
+    /// The tuple carries no read provenance. Backends without coherent reads
+    /// can supply it via separate HEAD and GET requests. Evidence-producing
+    /// callers must obtain their observation through a coherent-only read.
     async fn load(
         &self,
         table_uuid: &Uuid,
@@ -430,19 +434,16 @@ impl<S: StorageBackend> PointerStoreImpl<S> {
     pub fn new(storage: Arc<S>) -> Self {
         Self { storage }
     }
-}
 
-#[async_trait]
-impl<S: StorageBackend> PointerStore for PointerStoreImpl<S> {
-    async fn load(
+    // Compatibility for the exact unsupported-operation signal. A version from
+    // this path can describe a different object than the bytes returned by GET.
+    async fn load_unbound(
         &self,
-        table_uuid: &Uuid,
+        path: &str,
     ) -> IcebergResult<Option<(IcebergTablePointer, ObjectVersion)>> {
-        let path = IcebergTablePointer::storage_path(table_uuid);
-
         let meta = self
             .storage
-            .head(&path)
+            .head(path)
             .await
             .map_err(|e| IcebergError::Internal {
                 message: format!("Failed to check pointer existence: {e}"),
@@ -454,18 +455,45 @@ impl<S: StorageBackend> PointerStore for PointerStoreImpl<S> {
 
         let bytes = self
             .storage
-            .get(&path)
+            .get(path)
             .await
             .map_err(|e| IcebergError::Internal {
                 message: format!("Failed to read pointer: {e}"),
             })?;
 
-        let pointer: IcebergTablePointer =
-            serde_json::from_slice(&bytes).map_err(|e| IcebergError::Internal {
-                message: format!("Failed to parse pointer: {e}"),
-            })?;
+        decode_pointer(&bytes, meta.version).map(Some)
+    }
+}
 
-        Ok(Some((pointer, ObjectVersion::new(meta.version))))
+fn decode_pointer(
+    bytes: &[u8],
+    version: String,
+) -> IcebergResult<(IcebergTablePointer, ObjectVersion)> {
+    let pointer = serde_json::from_slice(bytes).map_err(|e| IcebergError::Internal {
+        message: format!("Failed to parse pointer: {e}"),
+    })?;
+    Ok((pointer, ObjectVersion::new(version)))
+}
+
+#[async_trait]
+impl<S: StorageBackend> PointerStore for PointerStoreImpl<S> {
+    async fn load(
+        &self,
+        table_uuid: &Uuid,
+    ) -> IcebergResult<Option<(IcebergTablePointer, ObjectVersion)>> {
+        let path = IcebergTablePointer::storage_path(table_uuid);
+        // shortcut: use the addressable limit to preserve existing pointers with
+        // uncapped refs and strings, set a smaller bound once the schema has a size contract.
+        match self.storage.get_bounded_with_meta(&path, usize::MAX).await {
+            Ok((bytes, meta)) => decode_pointer(&bytes, meta.version).map(Some),
+            Err(StorageError::UnsupportedOperation {
+                operation: "get_bounded_with_meta",
+            }) => self.load_unbound(&path).await,
+            Err(StorageError::NotFound(_)) => Ok(None),
+            Err(e) => Err(IcebergError::Internal {
+                message: format!("Failed to read pointer: {e}"),
+            }),
+        }
     }
 
     async fn create(

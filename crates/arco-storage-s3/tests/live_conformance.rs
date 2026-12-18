@@ -17,8 +17,10 @@ mod native_owner_conformance;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use arco_core::storage::StorageBackend;
+use arco_core::storage::{StorageBackend, WritePrecondition, WriteResult};
 use arco_storage_s3::S3StorageBackend;
+use bytes::Bytes;
+use ulid::Ulid;
 
 struct R2LiveConfig {
     #[cfg(feature = "qualification")]
@@ -278,6 +280,32 @@ async fn s3_backend_satisfies_storage_conformance() {
         Arc::new(S3StorageBackend::new(&bucket).expect("S3 backend"));
     live_conformance::assert_storage_conformance("s3", backend.clone()).await;
     live_conformance::assert_bounded_list_conformance("s3", &backend).await;
+
+    let path = format!("conformance/s3/{}/versioned-read.json", Ulid::new());
+    let original = Bytes::from_static(br#"{"pointer":"a"}"#);
+    let created = backend
+        .put(&path, original.clone(), WritePrecondition::DoesNotExist)
+        .await
+        .expect("create versioned read probe");
+    let (bytes, meta) = backend
+        .get_bounded_with_meta(&path, original.len())
+        .await
+        .expect("read bytes and CAS version together");
+    assert_eq!(bytes, original);
+    assert!(matches!(created, WriteResult::Success { version } if version == meta.version));
+    let updated = backend
+        .put(
+            &path,
+            Bytes::from_static(br#"{"pointer":"b"}"#),
+            WritePrecondition::MatchesVersion(meta.version),
+        )
+        .await
+        .expect("CAS using the version from GET");
+    assert!(matches!(updated, WriteResult::Success { .. }));
+    backend
+        .delete(&path)
+        .await
+        .expect("delete versioned read probe");
 }
 
 #[tokio::test]

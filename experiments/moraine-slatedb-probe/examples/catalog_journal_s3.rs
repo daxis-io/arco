@@ -95,7 +95,7 @@ fn check_trace_scope(method: &str, host: &str, path: &str, _prefix: Option<&str>
     let in_scope = TRACE_SCOPE
         .get()
         .is_some_and(|(expected_host, root)| host == expected_host && path.starts_with(root));
-    if !in_scope || !matches!(method, "DELETE" | "GET" | "HEAD" | "PUT") {
+    if !in_scope || !matches!(method, "DELETE" | "GET" | "HEAD" | "LIST" | "PUT") {
         let _ = emit(&json!({"error":"request outside admitted scope"}));
         std::process::exit(1);
     }

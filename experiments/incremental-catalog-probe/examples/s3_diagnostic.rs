@@ -349,11 +349,42 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
             }
         }
+        let replayed = if mode == "verify-checkpoint" {
+            phase("fresh-bound-replay");
+            let responses: Vec<Vec<u8>> = serde_json::from_value(plan["responses"].clone())?;
+            if responses.len() != expected_count {
+                return Err("original response count".into());
+            }
+            let mut command = production::command("n00", None);
+            command.id = "schema-00";
+            let request = freeze_schema_commit(
+                command,
+                WriteOptions::default()
+                    .with_idempotency_key("n00")
+                    .with_caller(CatalogCaller::new(
+                        "alice",
+                        ControlPlaneScope::workspace_alias("bench", "diagnostic")?,
+                        None,
+                    )),
+            )?;
+            let result = commit::execute_cached(
+                &authority,
+                &SchemaCommitContext::new(storage.clone()),
+                &request,
+            )
+            .await?;
+            if !result.duplicate || result.token != tokens[0] || result.response != responses[0] {
+                return Err("checkpoint original bound result mismatch".into());
+            }
+            true
+        } else {
+            false
+        };
         // A separate validated HEAD cut, not the snapshot of earlier reads.
         phase("fresh-selection-witness");
         let (head_version, packs) = authority.selected_pack_paths().await?;
         emit(
-            json!({"source_sha":built,"mode":mode,"verified_revisions":tokens.len(),"selected_head_version":head_version,"selected_packs":packs,"trace":*TRACE.lock().map_err(|_|"trace lock")?}),
+            json!({"source_sha":built,"mode":mode,"verified_revisions":tokens.len(),"replayed":replayed,"selected_head_version":head_version,"selected_packs":packs,"trace":*TRACE.lock().map_err(|_|"trace lock")?}),
         );
         return Ok(());
     }
@@ -427,6 +458,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut checkpoints = Vec::new();
     let mut tokens = Vec::new();
     let mut records = Vec::new();
+    let mut responses = Vec::new();
     for index in 0..count {
         let name = format!("n{index:02}");
         let id = format!("schema-{index:02}");
@@ -457,6 +489,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             return Err("unexpected original result".into());
         }
         samples.push(json!({"name":name,"elapsed_ns":elapsed,"continued":used_successor,"index_work":result.work}));
+        responses.push(result.response.clone());
         tokens.push(result.token);
         records.push(rows);
         if index % 2 == 1 {
@@ -482,7 +515,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
     emit(
-        json!({"source_sha":built,"mode":mode,"cache":cached,"continuation":continued,"base_schemas":100,"timed_commits":count,"samples":samples,"packing":packs,"consolidations":consolidations,"checkpoints":checkpoints,"tokens":tokens,"records":records,"trace":*TRACE.lock().map_err(|_|"trace lock")?,"scope":"bounded diagnostic; no sustained maintenance or live policy qualification"}),
+        json!({"source_sha":built,"mode":mode,"cache":cached,"continuation":continued,"base_schemas":100,"timed_commits":count,"samples":samples,"packing":packs,"consolidations":consolidations,"checkpoints":checkpoints,"tokens":tokens,"records":records,"responses":responses,"trace":*TRACE.lock().map_err(|_|"trace lock")?,"scope":"bounded diagnostic; no sustained maintenance or live policy qualification"}),
     );
     Ok(())
 }

@@ -533,3 +533,7 @@ as `maintenance_work` (also used by `maintenance-race`). `checkpoint-lost` uses
 the same exit75-after-confirmed-selection injection as `maintenance-lost`. Keep
 all older source-pinned diagnostic receipts separate; these modes do not declare
 provider qualification until their actual run receipts pass.
+
+`verify-checkpoint` also submits the original first caller-bound request through
+the fresh interpreter and requires the exact original response bytes/token with
+no PUT. The run plan retains those response bytes outside ACK timing.

@@ -336,21 +336,25 @@ def exercise_gc(run):
 
 
 def list_versions(target):
-    listing = aws(
-        [
-            "s3api",
-            "list-object-versions",
-            "--bucket",
-            target.bucket,
-            "--prefix",
-            target.prefix + "/",
-            "--max-keys",
-            "1000",
-            "--no-paginate",
-        ],
-        target.cli_env(),
-    )
+    try:
+        listing = aws(
+            [
+                "s3api",
+                "list-object-versions",
+                "--bucket",
+                target.bucket,
+                "--prefix",
+                target.prefix + "/",
+                "--max-keys",
+                "1000",
+                "--no-paginate",
+            ],
+            target.cli_env(),
+        )
+    except RuntimeError as error:
+        return {"status": "unavailable", "error": str(error)}
     return {
+        "status": "available",
         "versions": [
             {
                 "key": row["Key"],

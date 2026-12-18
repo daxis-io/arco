@@ -131,7 +131,7 @@ class Staging:
             "session_policy",
         }
         require(
-            required <= target.keys() <= required | {"client_env"},
+            required <= target.keys() <= required | {"client_env", "gc"},
             "unexpected target fields",
         )
         require(
@@ -194,6 +194,15 @@ class Staging:
                     "Effect": "Allow",
                     "Action": ["s3:DeleteObject"],
                     "Resource": f"{base}/{self.prefix}/{disposable_key}",
+                }
+            )
+        if target.get("gc", False):
+            self.policy["Statement"][1]["Action"].append("s3:ListBucketVersions")
+            self.policy["Statement"].append(
+                {
+                    "Effect": "Allow",
+                    "Action": ["s3:DeleteObject"],
+                    "Resource": f"{base}/{self.prefix}/*/journal/v2/packs/*",
                 }
             )
         require(

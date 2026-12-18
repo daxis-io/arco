@@ -29,7 +29,7 @@ def make_target(base_path, evidence, prefix, *, enable_gc=False):
         for key in ("profile", "region", "role_arn", "bucket", "client_env")
         if key in base
     }
-    target.update(prefix=prefix, session_policy="session-policy.json")
+    target.update(prefix=prefix, session_policy="session-policy.json", gc=enable_gc)
     input_dir = evidence / "target-input"
     input_dir.mkdir(mode=0o700)
     input_path = input_dir / "target.json"
@@ -64,7 +64,7 @@ def make_target(base_path, evidence, prefix, *, enable_gc=False):
             {
                 "Effect": "Allow",
                 "Action": ["s3:DeleteObject"],
-                "Resource": f"{base_arn}/{prefix}/journal/v2/packs/*",
+                "Resource": f"{base_arn}/{prefix}/*/journal/v2/packs/*",
             }
         )
     save(input_dir / "session-policy.json", policy)
@@ -343,7 +343,7 @@ def list_versions(target):
             "--bucket",
             target.bucket,
             "--prefix",
-            target.prefix + "/journal/v2/",
+            target.prefix + "/",
             "--max-keys",
             "1000",
             "--no-paginate",

@@ -564,7 +564,7 @@ mod tests {
         reference: &ManagedDeltaSnapshotRef,
         now: DateTime<Utc>,
         budget: &mut WorkspaceIoBudget,
-    ) -> ArmedReaderHoldDeletion {
+    ) -> (String, ArmedReaderHoldDeletion) {
         assert!(authority.storage.same_root(storage));
         let hold = HoldRecords::read(storage, PLAN, pin, reference, now, None, budget)
             .await
@@ -585,14 +585,17 @@ mod tests {
                 sha256: digest(&bytes),
             });
         }
-        ArmedReaderHoldDeletion {
-            authority: authority.id.into(),
-            tenant: storage.tenant_id().into(),
-            workspace: storage.workspace_id().into(),
-            pin: pin.into(),
-            descriptor_sha256: reference.descriptor_sha256.clone(),
-            targets,
-        }
+        (
+            hold.operation_id(pin),
+            ArmedReaderHoldDeletion {
+                authority: authority.id.into(),
+                tenant: storage.tenant_id().into(),
+                workspace: storage.workspace_id().into(),
+                pin: pin.into(),
+                descriptor_sha256: reference.descriptor_sha256.clone(),
+                targets,
+            },
+        )
     }
 
     fn assert_fake_version_evidence(
@@ -673,7 +676,7 @@ mod tests {
 
     async fn assert_generic_recovery_preserves(
         storage: &ScopedStorage,
-        pin: &str,
+        operation_id: &str,
         budget: &mut WorkspaceIoBudget,
     ) {
         let before = storage
@@ -684,37 +687,38 @@ mod tests {
             .acquire_retention_lock(storage.clone(), "takeover")
             .await
             .unwrap();
+        let claim = RetentionMutationEpoch::claim_bounded(
+            storage.clone(),
+            &mut successor,
+            KIND,
+            operation_id,
+            budget,
+        )
+        .await;
         assert!(
-            RetentionMutationEpoch::claim_bounded(
-                storage.clone(),
-                &mut successor,
-                KIND,
-                pin,
-                budget,
-            )
-            .await
-            .is_err()
+            matches!(claim, Err(CatalogError::PreconditionFailed { message })
+            if message == "a retention mutation epoch is already in flight")
         );
+        let settlement = RetentionMutationEpoch::settle_terminal_matching_bounded(
+            storage,
+            &mut successor,
+            KIND,
+            &BTreeSet::from([operation_id.to_owned()]),
+            budget,
+        )
+        .await;
         assert!(
-            RetentionMutationEpoch::settle_terminal_matching_bounded(
-                storage,
-                &mut successor,
-                KIND,
-                &BTreeSet::from([pin.to_owned()]),
-                budget,
-            )
-            .await
-            .is_err()
+            matches!(settlement, Err(CatalogError::Validation { message })
+            if message == "generic settlement cannot clear an armed retention intent")
         );
         budget.release_retention_lock(successor).await.unwrap();
-        assert!(
-            recover_stale_retention_epoch(
-                &storage.clone().into(),
-                "operator supplied no exact evidence",
-            )
-            .await
-            .is_err()
-        );
+        let recovery = recover_stale_retention_epoch(
+            &storage.clone().into(),
+            "operator supplied no exact evidence",
+        )
+        .await;
+        assert!(matches!(recovery, Err(CatalogError::Validation { message })
+            if message == "armed reader hold deletion requires exact reconciliation"));
         assert_eq!(
             storage
                 .get_raw(RETENTION_MUTATION_EPOCH_PATH)
@@ -739,22 +743,22 @@ mod tests {
             .acquire_retention_lock(storage.clone(), "arm-deletion")
             .await
             .unwrap();
-        let mut epoch = RetentionMutationEpoch::claim_bounded(
-            storage.clone(),
-            &mut guard,
-            KIND,
-            &pin,
-            &mut budget,
-        )
-        .await
-        .unwrap();
         let authority = FakeVersionAuthority {
             id: OFFLINE_AUTHORITY,
             storage: &storage,
         };
-        let intent =
+        let (operation_id, intent) =
             verified_deletion_intent(&authority, &storage, &pin, &s1, now, &mut budget).await;
         assert_fake_version_evidence(&intent, &authority, &storage);
+        let mut epoch = RetentionMutationEpoch::claim_bounded(
+            storage.clone(),
+            &mut guard,
+            KIND,
+            &operation_id,
+            &mut budget,
+        )
+        .await
+        .unwrap();
         let mut mutation = epoch.begin_bounded_mutation();
         mutation
             .arm_reader_hold_deletion(intent.clone(), &mut guard, &mut budget)
@@ -767,18 +771,25 @@ mod tests {
         let reopened =
             ScopedStorage::new(storage.backend().clone(), &s1.tenant, &s1.workspace).unwrap();
         let mut budget = WorkspaceIoBudget::new();
-        assert_generic_recovery_preserves(&reopened, &pin, &mut budget).await;
-        let selected =
-            RetentionMutationEpoch::read_armed_reader_hold_deletion(&reopened, &pin, &mut budget)
-                .await
-                .unwrap()
-                .unwrap();
+        assert_generic_recovery_preserves(&reopened, &operation_id, &mut budget).await;
+        let selected = RetentionMutationEpoch::read_armed_reader_hold_deletion(
+            &reopened,
+            &operation_id,
+            &mut budget,
+        )
+        .await
+        .unwrap()
+        .unwrap();
         assert_eq!(selected, intent);
         assert_fake_version_evidence(&selected, &authority, &reopened);
-        assert!(reclaim_at(&reopened, PLAN, &pin, &s1, now).await.is_err());
+        let reclamation = reclaim_at(&reopened, PLAN, &pin, &s1, now).await;
+        assert!(
+            matches!(reclamation, Err(CatalogError::Validation { message })
+            if message == "generic settlement cannot clear an armed retention intent")
+        );
         assert_eq!(
             verified_deletion_intent(&authority, &reopened, &pin, &s1, now, &mut budget).await,
-            selected
+            (operation_id, selected)
         );
 
         let protected = paths

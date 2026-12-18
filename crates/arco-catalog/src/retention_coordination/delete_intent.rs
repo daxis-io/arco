@@ -28,10 +28,20 @@ pub struct ArmedReaderHoldDeletion {
 }
 
 impl ArmedReaderHoldDeletion {
-    pub(super) fn validate(&self) -> Result<()> {
+    pub(super) fn validate(&self, operation_id: &str) -> Result<()> {
         AuthorityScope::workspace(&self.tenant, &self.workspace)?;
         validate_identity(&self.authority, "deletion authority")?;
         retention_pin_latest_path(&self.pin)?;
+        // HoldRecords puts the pin before the descriptor and three local slot versions.
+        let mut fields = operation_id.split('.');
+        if fields.next() != Some(self.pin.as_str())
+            || fields.clone().count() != 4
+            || fields.any(str::is_empty)
+        {
+            return Err(validation(
+                "reader hold deletion operation identity does not match the pin",
+            ));
+        }
         if !valid_digest(&self.descriptor_sha256) || !matches!(self.targets, [Some(_), _, Some(_)])
         {
             return Err(validation(

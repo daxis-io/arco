@@ -790,6 +790,12 @@ mod tests {
         (storage, budget, guard, epoch)
     }
 
+    const DELETION_PIN: &str = "pin_01ARZ3NDEKTSV4RRFFQ69G5FAV";
+
+    fn deletion_operation_id() -> String {
+        format!("{DELETION_PIN}.descriptor-version.provider-version.-.provider-version")
+    }
+
     fn deletion_intent() -> super::super::ArmedReaderHoldDeletion {
         let target = super::super::ExactPinVersion {
             version: "provider-version".into(),
@@ -799,7 +805,7 @@ mod tests {
             authority: "offline-authority".into(),
             tenant: "tenant".into(),
             workspace: "workspace".into(),
-            pin: "pin_01ARZ3NDEKTSV4RRFFQ69G5FAV".into(),
+            pin: DELETION_PIN.into(),
             descriptor_sha256: "22".repeat(32),
             targets: [Some(target.clone()), None, Some(target)],
         }
@@ -819,7 +825,7 @@ mod tests {
                 storage.clone(),
                 &mut guard,
                 kind,
-                "delete",
+                &deletion_operation_id(),
                 &mut budget,
             )
             .await
@@ -848,7 +854,7 @@ mod tests {
                 .unwrap();
             let persisted = RetentionMutationEpoch::read_armed_reader_hold_deletion(
                 &storage,
-                "delete",
+                &deletion_operation_id(),
                 &mut takeover_budget,
             )
             .await
@@ -873,7 +879,7 @@ mod tests {
                 storage.clone(),
                 &mut guard,
                 RetentionMutationKind::ManagedDeltaReaderHoldReclamation,
-                "delete",
+                &deletion_operation_id(),
                 &mut budget,
             )
             .await
@@ -908,6 +914,56 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn reader_hold_deletion_refuses_mismatched_pin_before_write_and_on_readback() {
+        let (backend, storage, mut budget, mut guard) = fault_fixture().await;
+        let operation_id = deletion_operation_id();
+        let mut epoch = RetentionMutationEpoch::claim_bounded(
+            storage.clone(),
+            &mut guard,
+            RetentionMutationKind::ManagedDeltaReaderHoldReclamation,
+            &operation_id,
+            &mut budget,
+        )
+        .await
+        .unwrap();
+        let mut intent = deletion_intent();
+        intent.pin = "pin_01ARZ3NDEKTSV4RRFFQ69G5FAW".into();
+        backend.set(Fault::None);
+        let mut mutation = epoch.begin_bounded_mutation();
+        let result = mutation
+            .arm_reader_hold_deletion(intent.clone(), &mut guard, &mut budget)
+            .await;
+        let mismatch = "reader hold deletion operation identity does not match the pin";
+        assert!(matches!(result, Err(CatalogError::Validation { message }) if message == mismatch));
+        assert_eq!(backend.writes.load(SeqCst), 0);
+        mutation.finish(Ok(())).unwrap();
+
+        // Seed bytes directly so the test exercises the reader's validation independently.
+        let mut malformed = epoch.record.clone();
+        malformed.version = super::super::ARMED_READER_HOLD_DELETION_VERSION;
+        malformed.armed_reader_hold_deletion = Some(Box::new(intent));
+        let outcome = storage
+            .put_raw(
+                RETENTION_MUTATION_EPOCH_PATH,
+                serde_jcs::to_vec(&malformed).unwrap().into(),
+                WritePrecondition::MatchesVersion(epoch.claimed_version().into()),
+            )
+            .await
+            .unwrap();
+        assert!(matches!(outcome, WriteResult::Success { .. }));
+        budget.release_retention_lock(guard).await.unwrap();
+        let readback = RetentionMutationEpoch::read_armed_reader_hold_deletion(
+            &storage,
+            &operation_id,
+            &mut budget,
+        )
+        .await;
+        assert!(
+            matches!(readback, Err(CatalogError::Validation { message }) if message == mismatch)
+        );
+    }
+
     #[test]
     fn reader_hold_deletion_epoch_requires_its_own_validated_envelope() {
         let mut record = RetentionMutationEpochRecord::in_flight(
@@ -922,6 +978,7 @@ mod tests {
             encode_record(&decode_record(&legacy).unwrap()).unwrap(),
             legacy
         );
+        record.operation_id = deletion_operation_id();
         record.armed_reader_hold_deletion = Some(Box::new(deletion_intent()));
         record.version = super::super::ARMED_READER_HOLD_DELETION_VERSION;
         let armed = encode_record(&record).unwrap();
@@ -936,6 +993,7 @@ mod tests {
         assert_eq!(decode_record(&armed).unwrap(), record);
         for invalid in [
             serde_json::json!({"version": 1}),
+            serde_json::json!({"operation_id": DELETION_PIN}),
             serde_json::json!({"armed_reader_hold_deletion": null}),
             serde_json::json!({"operation_kind": "control_gc"}),
             serde_json::json!({"state": "IDLE"}),
@@ -1577,6 +1635,7 @@ mod tests {
         heads: std::sync::atomic::AtomicUsize,
         head_owned_bytes: std::sync::atomic::AtomicUsize,
         puts: std::sync::atomic::AtomicUsize,
+        writes: std::sync::atomic::AtomicUsize,
         lock_ranges: std::sync::atomic::AtomicUsize,
         pointer_puts: std::sync::atomic::AtomicUsize,
         ranges: std::sync::Mutex<Vec<std::ops::Range<u64>>>,
@@ -1603,6 +1662,7 @@ mod tests {
             self.heads.store(0, SeqCst);
             self.head_owned_bytes.store(0, SeqCst);
             self.puts.store(0, SeqCst);
+            self.writes.store(0, SeqCst);
             self.ranges.lock().expect("ranges").clear();
         }
         fn counts(&self, heads: usize, ranges: usize, puts: usize) {
@@ -1619,6 +1679,7 @@ mod tests {
             self.inner.get(path).await
         }
         async fn delete(&self, path: &str) -> arco_core::Result<()> {
+            self.writes.fetch_add(1, SeqCst);
             self.inner.delete(path).await
         }
         async fn list(&self, prefix: &str) -> arco_core::Result<Vec<ObjectMeta>> {
@@ -1681,6 +1742,7 @@ mod tests {
             bytes: Bytes,
             precondition: WritePrecondition,
         ) -> arco_core::Result<WriteResult> {
+            self.writes.fetch_add(1, SeqCst);
             if path.ends_with("retained/v1/current.json") {
                 self.pointer_puts.fetch_add(1, SeqCst);
             }

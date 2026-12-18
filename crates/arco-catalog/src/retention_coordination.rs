@@ -270,7 +270,7 @@ impl RetentionMutationEpochRecord {
                     "reader hold deletion requires an exclusive in-flight reclamation epoch",
                 ));
             }
-            intent.validate()?;
+            intent.validate(&self.operation_id)?;
         }
         if let Some(intent) = &self.armed_restore_publication {
             if self.state != RetentionMutationState::InFlight

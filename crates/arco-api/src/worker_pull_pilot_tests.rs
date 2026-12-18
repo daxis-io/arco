@@ -7,8 +7,9 @@ use std::time::Duration;
 use arco_core::storage::{
     MemoryBackend, ObjectMeta, StorageBackend, WritePrecondition, WriteResult,
 };
-use arco_flow::orchestration::compactor::OrchestrationManifestPointer;
-use arco_flow::orchestration::run_key::{RunKeyReservation, reservation_path};
+use arco_flow::orchestration::compactor::fold::TaskState;
+use arco_flow::orchestration::compactor::{MicroCompactor, OrchestrationManifestPointer};
+use arco_flow::orchestration::run_key::{RunKeyReservation, get_reservation, reservation_path};
 use arco_flow::{orchestration_compaction_lock_path, orchestration_manifest_pointer_path};
 use axum::Router;
 use axum::body::{Body, to_bytes};
@@ -1046,6 +1047,175 @@ async fn keyed_recovery_uses_one_bound_plan_across_both_publication_boundaries()
     }
 }
 
+#[tokio::test]
+#[allow(clippy::print_stdout, clippy::too_many_lines)]
+async fn keyed_acceptance_without_selected_workspace_arm() {
+    let fixture = Fixture::new();
+    fixture
+        .backend
+        .bind_pointer_reads
+        .store(true, Ordering::SeqCst);
+    let user = jwt(WORKSPACE);
+    let key = "wake-baseline";
+    let submit = async |router: &Router| {
+        call(
+            router,
+            Method::POST,
+            RUNS,
+            &user,
+            Some(key),
+            json!({"selection": ["proof/alpha"]}),
+        )
+        .await
+    };
+    let first = fixture.router(true);
+    assert_eq!(
+        call(&first, Method::POST, MANIFESTS, &user, None, manifest())
+            .await
+            .0,
+        StatusCode::CREATED
+    );
+    let storage = fixture.storage();
+    let pointer_path = orchestration_manifest_pointer_path();
+    let pending = storage.get_raw(pointer_path).await.unwrap();
+    assert_eq!(pending.as_ref(), br#"{"bootstrap":"pending-v1"}"#);
+
+    fixture.backend.fault.store(1, Ordering::SeqCst);
+    let (status, body) = submit(&first).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    drop(first);
+    let reservation = get_reservation(&fixture.storage(), key)
+        .await
+        .unwrap()
+        .unwrap();
+    let scope = format!("{PREFIX}/tenant={TENANT}/workspace={WORKSPACE}");
+    let staged_digest = assert_recovered_plan_storage(&fixture, &scope, &reservation).await;
+    assert_eq!(
+        fixture.storage().get_raw(pointer_path).await.unwrap(),
+        pending
+    );
+    assert!(
+        MicroCompactor::new(fixture.storage())
+            .visible_manifest()
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    fixture.backend.fault.store(2, Ordering::SeqCst);
+    let second = fixture.router(true);
+    let (status, body) = submit(&second).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    drop(second);
+    let restarted = fixture.router(true);
+    let path = format!("{RUNS}/{}", reservation.run_id);
+    let (status, run) = call(&restarted, Method::GET, &path, &user, None, Value::Null).await;
+    assert_eq!(status, StatusCode::OK, "{run}");
+    let (manifest, fold) = MicroCompactor::new(fixture.storage())
+        .load_state()
+        .await
+        .unwrap();
+    let selected = selected_manifest(&fixture).await;
+    let digest = assert_recovered_plan_storage(&fixture, &scope, &reservation).await;
+    assert_eq!(digest, staged_digest);
+    assert!(manifest.uses_worker_pull());
+    assert_eq!(selected["revision_ulid"], manifest.revision_ulid);
+    assert_eq!(selected["manifest_id"], manifest.manifest_id);
+    let pull = &selected["worker_pull"];
+    let accepted = pull["accepted_runs"].as_object().unwrap();
+    assert_eq!(accepted.len(), 1);
+    let identity = &accepted[&reservation.run_id];
+    assert_eq!(identity["key"], key);
+    assert_eq!(identity["plan_id"], reservation.plan_id);
+    assert_eq!(identity["sha256"], digest);
+    let [trigger, plan] = pull["events"].as_array().unwrap().as_slice() else {
+        panic!("expected exactly one selected acceptance event pair");
+    };
+    assert_eq!(trigger["event_id"], reservation.event_id);
+    assert_eq!(
+        plan["event_id"],
+        reservation.plan_event_id.as_deref().unwrap()
+    );
+    assert_eq!(fold.runs.len(), 1);
+    assert_eq!(fold.runs[&reservation.run_id].run_key.as_deref(), Some(key));
+    assert_eq!(fold.tasks.len(), 1);
+    assert_eq!(fold.tasks.values().next().unwrap().state, TaskState::Ready);
+    assert_acceptance_has_no_workspace_arm(&selected);
+    assert!(fold.timers.is_empty());
+    assert!(fold.dispatch_outbox.is_empty());
+
+    let (status, reply) = submit(&restarted).await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_eq!(reply["runId"], reservation.run_id);
+    assert_eq!(reply["planId"], reservation.plan_id);
+    assert_eq!(reply["created"], false);
+    let (replayed, replayed_fold) = MicroCompactor::new(fixture.storage())
+        .load_state()
+        .await
+        .unwrap();
+    assert_eq!(replayed.revision_ulid, manifest.revision_ulid);
+    assert_eq!(selected_manifest(&fixture).await, selected);
+    assert_eq!(replayed_fold, fold);
+    assert_eq!(
+        assert_recovered_plan_storage(&fixture, &scope, &reservation).await,
+        digest
+    );
+    println!(
+        "{}",
+        json!({
+            "beforeSelection": "pending-v1", "manifestId": manifest.manifest_id,
+            "acceptedRevision": manifest.revision_ulid, "replayedRevision": replayed.revision_ulid,
+            "runKey": key, "requestFingerprint": reservation.request_fingerprint.as_ref().unwrap(),
+            "runId": reservation.run_id, "planId": reservation.plan_id, "planSha256": digest,
+            "taskState": "READY", "workspaceArmObligation": false,
+            "taskTimers": fold.timers.len(), "dispatches": fold.dispatch_outbox.len()
+        })
+    );
+}
+
+fn assert_acceptance_has_no_workspace_arm(selected: &Value) {
+    // Inspect the persisted fields that carry authority, including any the typed reader ignores.
+    let manifest_fields = [
+        "manifest_id",
+        "epoch",
+        "previous_manifest_path",
+        "schema_version",
+        "fold_capabilities",
+        "fold_capability_base_schema_version",
+        "revision_ulid",
+        "published_at",
+        "watermarks",
+        "base_snapshot",
+        "l0_deltas",
+        "l0_count",
+        "l0_limits",
+        "worker_pull",
+    ];
+    assert!(
+        selected
+            .as_object()
+            .unwrap()
+            .keys()
+            .all(|key| manifest_fields.contains(&key.as_str())),
+        "new selected manifest fields require revisiting the wake baseline"
+    );
+    let pull = selected["worker_pull"].as_object().unwrap();
+    let pull_fields = [
+        "config_id",
+        "permits",
+        "last_generation",
+        "accepted_runs",
+        "receipts",
+        "events",
+    ];
+    assert_eq!(pull.len(), pull_fields.len());
+    assert!(pull_fields.iter().all(|field| pull.contains_key(*field)));
+    // This generation counts worker claims. Pull advance derives a deadline from leases and retries.
+    assert_eq!(pull["last_generation"], 0);
+    assert_eq!(pull["permits"], json!([null, null]));
+    assert_eq!(pull["receipts"], json!({}));
+}
+
 async fn assert_reserved_retry_pointer_refusals(
     fixture: &Fixture,
     router: &Router,
@@ -1141,7 +1311,7 @@ async fn assert_recovered_plan_storage(
     fixture: &Fixture,
     scope: &str,
     reservation: &RunKeyReservation,
-) {
+) -> String {
     let plan = fixture
         .backend
         .inner
@@ -1192,6 +1362,7 @@ async fn assert_recovered_plan_storage(
             .iter()
             .any(|meta| meta.path == format!("{PREFIX}/{}", orchestration_compaction_lock_path()))
     );
+    sha
 }
 
 #[tokio::test]

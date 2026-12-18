@@ -16,7 +16,6 @@ use std::sync::Arc;
 use arco_core::ScopedStorage;
 use arco_core::storage::{StorageBackend, WritePrecondition, WriteResult};
 use arco_iceberg::commit::{CommitError, CommitService};
-use arco_iceberg::error::IcebergError;
 use arco_iceberg::idempotency::canonical_request_hash;
 use arco_iceberg::pointer::{
     CasResult, IcebergTablePointer, PointerStore, PointerStoreImpl, SnapshotRef, UpdateSource,
@@ -256,6 +255,16 @@ impl PublishedTable {
             .collect()
     }
 
+    fn metadata_puts(&self) -> usize {
+        self.backend
+            .operations()
+            .iter()
+            .filter(|op| {
+                matches!(op, StorageOp::Put { path, .. } if path.starts_with(&self.metadata_prefix))
+            })
+            .count()
+    }
+
     async fn commit(&self, request: &Value) -> Result<CommitTableResponse, CommitError> {
         CommitService::new(Arc::clone(&self.storage))
             .commit_table(
@@ -376,7 +385,7 @@ async fn branched_v2_upstream_metadata_hands_off_to_arco_and_replays() {
 }
 
 #[tokio::test]
-async fn arco_refuses_raw_head_and_accepts_head_with_empty_properties_restored() {
+async fn arco_commits_and_replays_raw_head_with_omitted_empty_properties() {
     let base: TableMetadata = serde_json::from_slice(EMPTY).expect("frozen empty table");
     let before: Value = serde_json::from_slice(EMPTY).expect("frozen JSON");
     assert_eq!(before["properties"], json!({}));
@@ -412,52 +421,37 @@ async fn arco_refuses_raw_head_and_accepts_head_with_empty_properties_restored()
     table
         .put_metadata(EMPTY_LOCATION, Bytes::from_static(EMPTY))
         .await;
-    let pointer = table.pointer().await;
-    let locations = table.metadata_locations();
-    let request = append_request(base.uuid(), Some(1), 2, 2, append_ms + 1);
-    let result = table.commit(&request).await;
-    let Err(CommitError::Iceberg(IcebergError::Internal { message })) = result else {
-        panic!(
-            "Arco must refuse the raw upstream head: {result:?}\n{}",
-            String::from_utf8_lossy(&bytes)
-        );
-    };
-    assert!(
-        message.starts_with("Failed to parse table metadata: missing field `properties`"),
-        "{message}\n{}",
-        String::from_utf8_lossy(&bytes)
-    );
-    assert_eq!(table.pointer().await, pointer);
-    assert_eq!(table.pointer_puts(), 0);
-    assert_eq!(table.metadata_locations(), locations);
     assert_eq!(table.metadata(&location).await, bytes);
-
-    // Insert the field before the closing brace to preserve the rest of the emitted bytes.
-    let mut restored_bytes = bytes.strip_suffix(b"}").expect("metadata object").to_vec();
-    restored_bytes.extend_from_slice(br#","properties":{}}"#);
-    let restored_bytes = Bytes::from(restored_bytes);
-    let mut restored = candidate.clone();
-    restored["properties"] = before["properties"].clone();
-    assert_eq!(
-        serde_json::from_slice::<Value>(&restored_bytes).expect("control metadata JSON"),
-        restored
-    );
-    let control = PublishedTable::new("events", &location, restored_bytes.clone()).await;
-    control
-        .put_metadata(EMPTY_LOCATION, Bytes::from_static(EMPTY))
-        .await;
-    let response = control
-        .commit(&request)
-        .await
-        .expect("append with properties restored");
-    let (published, _) = control.pointer().await;
-    assert_eq!(control.pointer_puts(), 1);
+    let (initial_pointer, initial_version) = table.pointer().await;
+    assert_eq!(initial_pointer.current_metadata_location, location);
+    assert_eq!(initial_pointer.current_snapshot_id, Some(1));
+    assert!(initial_pointer.pending.is_none());
+    let mut expected_locations = table.metadata_locations();
+    let request = append_request(base.uuid(), Some(1), 2, 2, append_ms + 1);
+    table.backend.clear_operations();
+    let response = table.commit(&request).await.unwrap_or_else(|err| {
+        panic!(
+            "Arco refused the raw upstream head: {err:?}\n{}",
+            String::from_utf8_lossy(&bytes)
+        )
+    });
+    assert_eq!(table.metadata_puts(), 1);
+    let (published, version) = table.pointer().await;
+    assert_ne!(version, initial_version);
+    assert_eq!(table.pointer_puts(), 1);
     assert_eq!(
         published.current_metadata_location,
         response.metadata_location
     );
+    assert_eq!(
+        published.previous_metadata_location.as_deref(),
+        Some(location.as_str())
+    );
     assert_eq!(published.current_snapshot_id, Some(2));
     assert_eq!(published.last_sequence_number, 2);
+    assert!(published.pending.is_none());
+    assert!(expected_locations.insert(response.metadata_location.clone()));
+    assert_eq!(table.metadata_locations(), expected_locations);
     assert_eq!(response.metadata["current-snapshot-id"], 2);
     assert_eq!(response.metadata["last-sequence-number"], 2);
     assert_eq!(response.metadata["properties"], before["properties"]);
@@ -465,8 +459,23 @@ async fn arco_refuses_raw_head_and_accepts_head_with_empty_properties_restored()
         response.metadata["snapshots"],
         json!([candidate["snapshots"][0], request["updates"][0]["snapshot"]])
     );
-    assert_predecessor(&restored, &response.metadata, &location, append_ms);
-    assert_eq!(control.metadata(&location).await, restored_bytes);
+    assert_predecessor(&candidate, &response.metadata, &location, append_ms);
+    let persisted: Value =
+        serde_json::from_slice(&table.metadata(&response.metadata_location).await)
+            .expect("persisted Arco metadata");
+    assert_eq!(response.metadata, persisted);
+
+    let replay = table
+        .commit(&request)
+        .await
+        .expect("replay original key and payload");
+    assert_eq!(table.metadata_puts(), 1);
+    assert_eq!(replay.metadata_location, response.metadata_location);
+    assert_eq!(replay.metadata, response.metadata);
+    assert_eq!(table.pointer().await, (published, version));
+    assert_eq!(table.pointer_puts(), 1);
+    assert_eq!(table.metadata_locations(), expected_locations);
+    assert_eq!(table.metadata(&location).await, bytes);
 }
 
 #[tokio::test]

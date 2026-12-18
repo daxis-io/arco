@@ -5100,6 +5100,7 @@ async fn single_table_routes_retry_ambiguous_claims_and_replay_proven_success() 
 
 struct MultiTableHttpFixture {
     app: Router,
+    backend: Arc<TracingMemoryBackend>,
     tenant: String,
     workspace: String,
     table_names: Vec<String>,
@@ -5190,6 +5191,7 @@ impl MultiTableHttpFixture {
 
         Self {
             app,
+            backend,
             tenant,
             workspace,
             table_names,
@@ -5547,6 +5549,242 @@ async fn test_transactions_commit_multi_table_returns_204() {
         StatusCode::NO_CONTENT,
         "Multi-table transaction should return 204"
     );
+}
+
+#[tokio::test]
+async fn rest_commit_reads_upstream_v2_without_properties() {
+    commit_on_upstream_v2_heads(false).await;
+}
+
+#[tokio::test]
+async fn multi_table_commit_reads_upstream_v2_without_properties() {
+    commit_on_upstream_v2_heads(true).await;
+}
+
+async fn commit_on_upstream_v2_heads(multi_table: bool) {
+    use serde_json::json;
+
+    let fixture = MultiTableHttpFixture::new(IcebergConfig {
+        allow_write: true,
+        allow_multi_table_transactions: true,
+        ..IcebergConfig::default()
+    })
+    .await;
+    let transaction = "/v1/arco/transactions/commit";
+    let mut seed = fixture.multi_table_request_body();
+    for change in seed
+        .get_mut("table-changes")
+        .unwrap()
+        .as_array_mut()
+        .unwrap()
+    {
+        *change.pointer_mut("/updates/0/snapshot/summary").unwrap() =
+            json!({"operation": "append"});
+    }
+    seed.pointer_mut("/table-changes/1/updates")
+        .unwrap()
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"action": "set-properties", "updates": {"owner": "data-eng"}}));
+    let response = fixture
+        .send_transaction(transaction, Some(Uuid::now_v7().to_string()), &seed)
+        .await;
+    let status = response.status();
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    assert_eq!(
+        status,
+        StatusCode::NO_CONTENT,
+        "{}",
+        String::from_utf8_lossy(&body)
+    );
+
+    let pointers = PointerStoreImpl::new(Arc::clone(&fixture.storage));
+    let scope = format!("tenant={}/workspace={}/", fixture.tenant, fixture.workspace);
+    let read_path = |location: &str| location.strip_prefix(&scope).unwrap().to_string();
+    let mut heads = Vec::new();
+    for (index, uuid) in fixture.table_ids.iter().enumerate() {
+        let (pointer, _) = pointers.load(uuid).await.unwrap().unwrap();
+        let path = read_path(&pointer.current_metadata_location);
+        let original = fixture.storage.get(&path).await.unwrap();
+        let upstream: iceberg::spec::TableMetadata = serde_json::from_slice(&original).unwrap();
+        let bytes = Bytes::from(serde_json::to_vec(&upstream).unwrap());
+        let wire: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(wire.get("format-version"), Some(&json!(2)));
+        for key in ["snapshots", "snapshot-log", "metadata-log"] {
+            assert!(
+                !wire.get(key).unwrap().as_array().unwrap().is_empty(),
+                "{key}"
+            );
+        }
+        if index == 0 {
+            assert!(wire.get("properties").is_none());
+        } else {
+            assert_eq!(wire.get("properties"), Some(&json!({"owner": "data-eng"})));
+        }
+        fixture
+            .storage
+            .put(&path, bytes.clone(), WritePrecondition::None)
+            .await
+            .unwrap();
+        heads.push((pointer, path, bytes));
+    }
+
+    let mut request = seed;
+    for change in request
+        .get_mut("table-changes")
+        .unwrap()
+        .as_array_mut()
+        .unwrap()
+    {
+        *change.get_mut("updates").unwrap() =
+            json!([{"action": "remove-properties", "removals": ["absent"]}]);
+    }
+    let (uri, body, status) = if multi_table {
+        (transaction, &request, StatusCode::NO_CONTENT)
+    } else {
+        (
+            "/v1/arco/namespaces/sales/tables/orders",
+            request.pointer("/table-changes/0").unwrap(),
+            StatusCode::OK,
+        )
+    };
+    let response = fixture
+        .send_transaction(uri, Some(Uuid::now_v7().to_string()), body)
+        .await;
+    let actual = response.status();
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    assert_eq!(actual, status, "{}", String::from_utf8_lossy(&body));
+
+    let changed_tables = if multi_table { 2 } else { 1 };
+    for (index, (previous, path, bytes)) in heads.iter().take(changed_tables).enumerate() {
+        let (pointer, _) = pointers.load(&previous.table_uuid).await.unwrap().unwrap();
+        assert_eq!(
+            pointer.last_sequence_number,
+            previous.last_sequence_number + 1
+        );
+        assert_eq!(
+            pointer.previous_metadata_location.as_deref(),
+            Some(previous.current_metadata_location.as_str())
+        );
+        assert_eq!(fixture.storage.get(path).await.unwrap(), *bytes);
+        let written = fixture
+            .storage
+            .get(&read_path(&pointer.current_metadata_location))
+            .await
+            .unwrap();
+        let written: serde_json::Value = serde_json::from_slice(&written).unwrap();
+        let expected = if index == 0 {
+            json!({})
+        } else {
+            json!({"owner": "data-eng"})
+        };
+        assert_eq!(written.get("properties"), Some(&expected));
+        if !multi_table {
+            let response: CommitTableResponse = serde_json::from_slice(&body).unwrap();
+            assert_eq!(
+                response.metadata_location,
+                pointer.current_metadata_location
+            );
+            assert_eq!(response.metadata, written);
+        }
+    }
+}
+
+#[tokio::test]
+async fn commit_routes_reject_omitted_properties_with_invalid_current_schema() {
+    use arco_iceberg::transactions::{TransactionRecord, TransactionStatus};
+    use serde_json::{Value, json};
+
+    let fixture = MultiTableHttpFixture::new(IcebergConfig {
+        allow_write: true,
+        allow_multi_table_transactions: true,
+        ..IcebergConfig::default()
+    })
+    .await;
+    let pointers = PointerStoreImpl::new(Arc::clone(&fixture.storage));
+    let mut heads = Vec::new();
+    for uuid in &fixture.table_ids {
+        heads.push(pointers.load(uuid).await.unwrap().unwrap());
+    }
+    // The coordinator prepares in UUID order, so fail before any table is prepared.
+    let (index, (head, _)) = heads
+        .iter()
+        .enumerate()
+        .min_by_key(|(_, (pointer, _))| pointer.table_uuid)
+        .unwrap();
+    let scope = format!("tenant={}/workspace={}/", fixture.tenant, fixture.workspace);
+    let path = head.current_metadata_location.strip_prefix(&scope).unwrap();
+    let mut metadata: Value =
+        serde_json::from_slice(&fixture.storage.get(path).await.unwrap()).unwrap();
+    assert_eq!(
+        metadata.as_object_mut().unwrap().remove("properties"),
+        Some(json!({}))
+    );
+    assert!(serde_json::from_value::<iceberg::spec::TableMetadata>(metadata.clone()).is_ok());
+    metadata["current-schema-id"] = json!(999);
+    let bytes = Bytes::from(metadata.to_string());
+    fixture
+        .storage
+        .put(path, bytes.clone(), WritePrecondition::None)
+        .await
+        .unwrap();
+
+    let mut request = fixture.multi_table_request_body();
+    for change in request["table-changes"].as_array_mut().unwrap() {
+        change["updates"] = json!([{"action": "set-properties", "updates": {"owner": "probe"}}]);
+    }
+    let table_uri = format!(
+        "/v1/arco/namespaces/sales/tables/{}",
+        fixture.table_names[index]
+    );
+    for (uri, payload, multi_table) in [
+        (table_uri.as_str(), &request["table-changes"][index], false),
+        ("/v1/arco/transactions/commit", &request, true),
+    ] {
+        let key = Uuid::now_v7().to_string();
+        let tx_path = TransactionRecord::storage_path(&key);
+        let scoped_tx_path = format!("{scope}{tx_path}");
+        fixture.backend.clear_operations();
+        let response = fixture.send_transaction(uri, Some(key), payload).await;
+        let status = response.status();
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let message = String::from_utf8_lossy(&body);
+        assert_eq!(
+            status,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "{uri}: {message}"
+        );
+        assert!(
+            message.contains("current schema id 999"),
+            "{uri}: {message}"
+        );
+
+        let operations = fixture.backend.operations();
+        assert!(
+            operations.iter().all(|op| match op {
+                StorageOp::Put { path, .. } => multi_table && path == &scoped_tx_path,
+                StorageOp::Delete { .. } => false,
+                _ => true,
+            }),
+            "{uri}: unexpected writes in {operations:?}"
+        );
+        if multi_table {
+            let record: TransactionRecord =
+                serde_json::from_slice(&fixture.storage.get(&tx_path).await.unwrap()).unwrap();
+            assert_eq!(record.status, TransactionStatus::Aborted);
+            assert!(record.tables.is_empty());
+        }
+        for (uuid, original) in fixture.table_ids.iter().zip(&heads) {
+            assert_eq!(&pointers.load(uuid).await.unwrap().unwrap(), original);
+        }
+        assert_eq!(fixture.storage.get(path).await.unwrap(), bytes);
+    }
 }
 
 #[tokio::test]

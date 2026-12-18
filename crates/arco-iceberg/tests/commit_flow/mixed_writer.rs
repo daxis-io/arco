@@ -213,6 +213,19 @@ impl InterruptedCommit {
     }
 
     async fn publish_upstream(&self, update: Value) -> (String, Bytes) {
+        self.publish_successor("upstream.metadata.json", update, None)
+            .await
+    }
+
+    /// Publishes `update` over the current head as `file`. `dropped` removes
+    /// that entry from the successor's metadata log, a synthetic pruning of
+    /// the publication proof. Every other log entry is kept.
+    async fn publish_successor(
+        &self,
+        file: &str,
+        update: Value,
+        dropped: Option<&str>,
+    ) -> (String, Bytes) {
         let (base_pointer, version) = self.pointer().await;
         let base_bytes = self
             .fixture
@@ -234,9 +247,30 @@ impl InterruptedCommit {
             .build()
             .unwrap();
         assert!(built.expired_metadata_logs.is_empty());
-        let bytes = Bytes::from(serde_json::to_vec(&built.metadata).unwrap());
+        // Unpruned successors keep the library's exact serialization. Only the
+        // synthetic pruning path rewrites the document, and it does so as a Value.
+        let bytes = match dropped {
+            None => Bytes::from(serde_json::to_vec(&built.metadata).unwrap()),
+            Some(dropped) => {
+                let mut pruned = serde_json::to_value(&built.metadata).unwrap();
+                let log = pruned
+                    .get_mut("metadata-log")
+                    .unwrap()
+                    .as_array_mut()
+                    .unwrap();
+                let before = log.len();
+                log.retain(|entry| {
+                    entry.get("metadata-file").and_then(Value::as_str) != Some(dropped)
+                });
+                assert_eq!(log.len() + 1, before, "exactly one entry is dropped");
+                Bytes::from(serde_json::to_vec(&pruned).unwrap())
+            }
+        };
+        let json: Value = serde_json::from_slice(&bytes).unwrap();
         let candidate: UpstreamMetadata = serde_json::from_slice(&bytes).unwrap();
-        assert_eq!(candidate, built.metadata);
+        if dropped.is_none() {
+            assert_eq!(candidate, built.metadata);
+        }
         assert_eq!(candidate.format_version(), FormatVersion::V2);
         assert_eq!(candidate.uuid(), base.uuid());
         assert_eq!(
@@ -244,11 +278,22 @@ impl InterruptedCommit {
             base.last_sequence_number()
         );
         assert_eq!(candidate.current_snapshot_id(), Some(SNAPSHOT));
-        assert!(candidate.metadata_log().starts_with(base.metadata_log()));
-        let json: Value = serde_json::from_slice(&bytes).unwrap();
+        if dropped.is_none() {
+            assert!(candidate.metadata_log().starts_with(base.metadata_log()));
+        }
         self.assert_snapshot_state(&json);
         let log = json.get("metadata-log").unwrap().as_array().unwrap();
-        assert_eq!(log.len(), base.metadata_log().len() + 1);
+        assert_eq!(
+            log.len(),
+            base.metadata_log().len() + 1 - usize::from(dropped.is_some())
+        );
+        if let Some(dropped) = dropped {
+            assert!(
+                log.iter().all(
+                    |entry| entry.get("metadata-file").and_then(Value::as_str) != Some(dropped)
+                )
+            );
+        }
         assert_eq!(
             log.last().unwrap(),
             &json!({
@@ -258,7 +303,7 @@ impl InterruptedCommit {
         );
 
         // Fixture-only publication of exact library bytes through Arco's pointer store.
-        let location = format!("{}/metadata/upstream.metadata.json", base.location());
+        let location = format!("{}/metadata/{file}", base.location());
         let pointer = IcebergTablePointer {
             current_metadata_location: location.clone(),
             previous_metadata_location: Some(base_pointer.current_metadata_location),
@@ -267,6 +312,7 @@ impl InterruptedCommit {
             ..base_pointer
         };
         self.install_head(pointer, &version, bytes.clone()).await;
+        assert_eq!(self.fixture.backend.get(&location).await.unwrap(), bytes);
         (location, bytes)
     }
 
@@ -318,6 +364,22 @@ impl InterruptedCommit {
                 .and_then(Value::as_i64),
             Some(SNAPSHOT)
         );
+    }
+
+    /// Every stored object path with its version, sorted.
+    fn object_versions(&self) -> Vec<(String, String)> {
+        let mut versions: Vec<_> = self
+            .fixture
+            .backend
+            .paths()
+            .into_iter()
+            .map(|path| {
+                let version = self.fixture.backend.version(&path).unwrap();
+                (path, version)
+            })
+            .collect();
+        versions.sort();
+        versions
     }
 
     fn assert_no_mutations(&self) {
@@ -412,13 +474,27 @@ async fn mixed_writer_equal_sequence_blocks_unpublished_takeover() {
     );
     let (original, marker_version) = run.marker().await;
 
-    run.fixture.backend.clear_operations();
     for _ in 0..2 {
+        run.fixture.backend.clear_operations();
         let (status, retry, body) = post(run.restart(), KEY, change_owner("original")).await;
         assert_eq!(
             (status, retry.as_deref()),
             (StatusCode::SERVICE_UNAVAILABLE, Some("600")),
             "{body}"
+        );
+        // Check the retry's own trace before any verification read below.
+        let trace = run.fixture.backend.operations();
+        assert!(
+            trace.iter().any(|op| {
+                matches!(op, StorageOp::Get { path } if path == &run.base.metadata_location)
+            }),
+            "retry reads the pointer-anchored predecessor"
+        );
+        assert!(
+            trace
+                .iter()
+                .all(|op| !matches!(op, StorageOp::Put { .. } | StorageOp::Delete { .. })),
+            "retry records no puts or deletes"
         );
         assert_eq!(run.pointer().await, head);
         let (retained, version) = run.marker().await;
@@ -428,12 +504,6 @@ async fn mixed_writer_equal_sequence_blocks_unpublished_takeover() {
         assert_eq!(run.permit(&retained).await["state"], "Open");
         assert_eq!(run.fixture.backend.get(&location).await.unwrap(), bytes);
     }
-    assert!(
-        run.fixture.backend.operations().iter().any(|op| {
-            matches!(op, StorageOp::Get { path } if path == &run.base.metadata_location)
-        }),
-        "retry reads the pointer-anchored predecessor"
-    );
     run.assert_no_mutations();
 
     // A distinct, unrelated operation shows the natural head is readable by REST commit.
@@ -497,7 +567,7 @@ async fn mixed_writer_equal_sequence_replays_covered_publication() {
 }
 
 #[tokio::test]
-async fn mixed_writer_omitted_empty_properties_returns_parse_error() {
+async fn mixed_writer_omitted_empty_properties_blocks_equal_sequence_takeover() {
     let run = InterruptedCommit::new(false).await;
     let (location, bytes) = run
         .publish_upstream(json!({
@@ -505,49 +575,180 @@ async fn mixed_writer_omitted_empty_properties_returns_parse_error() {
         }))
         .await;
     assert!(run.metadata(&location).await.get("properties").is_none());
+    assert!(
+        !String::from_utf8_lossy(&bytes).contains("\"properties\""),
+        "raw upstream bytes omit the field"
+    );
     let head = run.pointer().await;
-    let (_, marker_version) = run.marker().await;
+    let (original, marker_version) = run.marker().await;
 
-    run.fixture.backend.clear_operations();
+    for _ in 0..2 {
+        run.fixture.backend.clear_operations();
+        let (status, retry, body) = post(run.restart(), KEY, change_owner("original")).await;
+        assert_eq!(
+            (status, retry.as_deref()),
+            (StatusCode::SERVICE_UNAVAILABLE, Some("600")),
+            "{body}"
+        );
+        assert!(!body.to_string().contains("missing field"), "{body}");
+        assert!(
+            run.fixture.backend.operations().iter().any(|op| {
+                matches!(op, StorageOp::Get { path } if path == &run.base.metadata_location)
+            }),
+            "retry reads the pointer-anchored predecessor"
+        );
+        run.assert_no_mutations();
+        assert_eq!(run.pointer().await, head);
+        let (retained, version) = run.marker().await;
+        assert_eq!(version, marker_version);
+        assert_eq!(retained.event_id, original.event_id);
+        assert_eq!(retained.status, IdempotencyStatus::InProgress);
+        assert_eq!(run.permit(&retained).await["state"], "Open");
+        assert_eq!(run.fixture.backend.get(&location).await.unwrap(), bytes);
+        run.assert_snapshot_state(&run.metadata(&location).await);
+    }
+
+    // A distinct, unrelated operation shows the omitted-properties head is readable.
+    let probe = commit(run.restart(), OTHER_KEY, change_owner("probe")).await;
+    let (new_head, _) = run.pointer().await;
+    assert_eq!(
+        new_head.previous_metadata_location.as_deref(),
+        Some(location.as_str())
+    );
+    assert_eq!(probe.metadata["properties"]["owner"], "probe");
+    run.assert_snapshot_state(&probe.metadata);
+    assert_eq!(run.marker().await.1, marker_version);
+}
+
+#[tokio::test]
+async fn mixed_writer_pruned_history_fresh_claim_blocks_equal_sequence_redo() {
+    // Setup is synthetic where marked: K publishes once, K's historical marker
+    // is deleted, and the publication proof is pruned from the metadata log.
+    // Then K is claimed afresh with an Open permit and an equal-sequence
+    // successor links that claim's base. Only the sequence check stands between
+    // this retry and a second publication of K.
+    let run = InterruptedCommit::new(true).await;
+    let (original, _) = run.marker().await;
+    let other = commit(run.restart(), OTHER_KEY, change_owner("other")).await;
+    // Creation, seed and original entries precede other.
+    assert_eq!(other.metadata["metadata-log"].as_array().unwrap().len(), 3);
+    let key_hash = IdempotencyMarker::hash_key(KEY);
+
+    let (pruned_location, pruned_bytes) = run
+        .publish_successor(
+            "pruned.metadata.json",
+            set_owner("pruned"),
+            Some(&original.metadata_location),
+        )
+        .await;
+    let pruned_head = run.pointer().await;
+    assert_eq!(pruned_head.0.current_metadata_location, pruned_location);
+    assert_eq!(pruned_head.0.last_sequence_number, 3);
+    let pruned_metadata = run.metadata(&pruned_location).await;
+    let pruned_log = pruned_metadata["metadata-log"].as_array().unwrap();
+    assert_eq!(pruned_log.len(), 3, "creation, seed and other remain");
+    assert!(
+        pruned_log
+            .iter()
+            .all(|entry| entry["metadata-file"] != original.metadata_location.as_str())
+    );
+
+    // Synthetic: delete K's historical marker, as if its record were lost.
+    run.fixture
+        .storage
+        .delete(&IdempotencyMarker::storage_path(
+            &run.fixture.table_uuid,
+            &key_hash,
+        ))
+        .await
+        .expect("delete historical marker");
+
+    // Claim K afresh. The metadata PUT fails, so the claim keeps an Open permit.
+    let dir = pruned_location.rsplit_once('/').unwrap().0;
+    let claim_location = format!("{dir}/4-{key_hash}.metadata.json");
+    run.fixture.backend.inject_failure(&claim_location);
     let (status, retry, body) = post(run.restart(), KEY, change_owner("original")).await;
     assert_eq!(
         (status, retry),
         (StatusCode::INTERNAL_SERVER_ERROR, None),
         "{body}"
     );
-    assert!(
-        body["error"]["message"]
-            .as_str()
-            .unwrap()
-            .contains("missing field `properties`"),
-        "{body}"
-    );
-    assert_eq!(run.pointer().await, head);
-    assert_eq!(run.marker().await.1, marker_version);
-    assert_eq!(run.fixture.backend.get(&location).await.unwrap(), bytes);
-    run.assert_no_mutations();
+    run.fixture.backend.clear_failures();
+    let (claim, claim_version) = run.marker().await;
+    assert_ne!(claim.event_id, original.event_id);
+    assert_eq!(claim.base_metadata_location, pruned_location);
+    assert_eq!(claim.metadata_location, claim_location);
+    assert_eq!(claim.status, IdempotencyStatus::InProgress);
+    assert_eq!(run.permit(&claim).await["state"], "Open");
 
-    // Install an alternate fixture head with the same predecessor and only
-    // the missing field restored. Keep the exact upstream object write-once.
-    let mut restored = bytes.strip_suffix(b"}").unwrap().to_vec();
-    restored.extend_from_slice(br#","properties":{}}"#);
-    let control = IcebergTablePointer {
-        current_metadata_location: location
-            .replace("upstream.metadata.json", "properties-control.metadata.json"),
-        ..head.0
+    // Synthetic: backdate the fresh claim so the retry takes the stale-claim
+    // path. An in-progress claim would return the same 503 for any reason.
+    let backdated = IdempotencyMarker {
+        started_at: chrono::Utc::now() - chrono::Duration::minutes(20),
+        ..claim
     };
-    run.install_head(control, &head.1, Bytes::from(restored))
+    assert!(matches!(
+        IdempotencyStoreImpl::new(Arc::clone(&run.fixture.storage))
+            .finalize(&backdated, &claim_version)
+            .await
+            .unwrap(),
+        FinalizeResult::Success { .. }
+    ));
+    let (marker, marker_version) = run.marker().await;
+    assert!(marker.is_stale(chrono::Duration::minutes(10)));
+
+    // Parseable equal-sequence successor that directly links the claim's base.
+    let (equal_location, equal_bytes) = run
+        .publish_successor("equal.metadata.json", set_owner("upstream"), None)
         .await;
-    let control_head = run.pointer().await;
-    run.fixture.backend.clear_operations();
-    let (status, retry, body) = post(run.restart(), KEY, change_owner("original")).await;
+    let head = run.pointer().await;
+    assert_eq!(head.0.last_sequence_number, 3);
     assert_eq!(
-        (status, retry.as_deref()),
-        (StatusCode::SERVICE_UNAVAILABLE, Some("600")),
-        "{body}"
+        head.0.previous_metadata_location.as_deref(),
+        Some(pruned_location.as_str())
     );
-    assert_eq!(run.pointer().await, control_head);
-    assert_eq!(run.marker().await.1, marker_version);
-    assert_eq!(run.fixture.backend.get(&location).await.unwrap(), bytes);
+
+    let before_objects = run.object_versions();
+    for _ in 0..2 {
+        run.fixture.backend.clear_operations();
+        let (status, retry, body) = post(run.restart(), KEY, change_owner("original")).await;
+        assert_eq!(
+            (status, retry.as_deref()),
+            (StatusCode::SERVICE_UNAVAILABLE, Some("600")),
+            "{body}"
+        );
+        // Inspect the retry's own trace before any verification read below,
+        // so the predecessor read cannot be the fixture's own get.
+        let trace = run.fixture.backend.operations();
+        assert!(
+            trace
+                .iter()
+                .any(|op| matches!(op, StorageOp::Get { path } if path == &pruned_location)),
+            "retry reads the pointer-anchored predecessor"
+        );
+        assert!(
+            trace
+                .iter()
+                .all(|op| !matches!(op, StorageOp::Put { .. } | StorageOp::Delete { .. })),
+            "retry records no puts or deletes"
+        );
+
+        assert_eq!(run.pointer().await, head);
+        let (retained, version) = run.marker().await;
+        assert_eq!(version, marker_version);
+        assert_eq!(retained.event_id, marker.event_id);
+        assert_eq!(retained.status, IdempotencyStatus::InProgress);
+        assert_eq!(run.permit(&retained).await["state"], "Open");
+        assert_eq!(
+            run.fixture.backend.get(&pruned_location).await.unwrap(),
+            pruned_bytes
+        );
+        assert_eq!(
+            run.fixture.backend.get(&equal_location).await.unwrap(),
+            equal_bytes
+        );
+        run.assert_snapshot_state(&run.metadata(&equal_location).await);
+        assert_eq!(run.object_versions(), before_objects);
+    }
     run.assert_no_mutations();
 }

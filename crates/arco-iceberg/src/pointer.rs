@@ -424,6 +424,11 @@ pub trait PointerStore: Send + Sync {
 }
 
 /// Implementation of `PointerStore` using `StorageBackend`.
+///
+/// A coherent GET that reports `NotFound` returns `Ok(None)` directly. The
+/// exact unsupported signal selects the legacy split read, where a missing
+/// HEAD returns `Ok(None)` and any subsequent GET failure is internal. All
+/// other coherent read failures return an internal error.
 pub struct PointerStoreImpl<S> {
     storage: Arc<S>,
 }

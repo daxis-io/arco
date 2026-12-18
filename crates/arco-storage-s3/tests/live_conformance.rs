@@ -280,18 +280,27 @@ async fn s3_backend_satisfies_storage_conformance() {
         Arc::new(S3StorageBackend::new(&bucket).expect("S3 backend"));
     live_conformance::assert_storage_conformance("s3", backend.clone()).await;
     live_conformance::assert_bounded_list_conformance("s3", &backend).await;
+    assert_versioned_read_cas("s3", backend.as_ref()).await;
+}
 
-    let path = format!("conformance/s3/{}/versioned-read.json", Ulid::new());
+async fn assert_versioned_read_cas(provider: &str, backend: &dyn StorageBackend) {
+    let path = format!("conformance/{provider}/{}/versioned-read.json", Ulid::new());
     let original = Bytes::from_static(br#"{"pointer":"a"}"#);
     let created = backend
         .put(&path, original.clone(), WritePrecondition::DoesNotExist)
         .await
         .expect("create versioned read probe");
-    let (bytes, meta) = backend
+    let (finite_bytes, finite_meta) = backend
         .get_bounded_with_meta(&path, original.len())
         .await
-        .expect("read bytes and CAS version together");
+        .expect("read bytes and CAS version at the exact size");
+    assert_eq!(finite_bytes, original);
+    let (bytes, meta) = backend
+        .get_bounded_with_meta(&path, usize::MAX)
+        .await
+        .expect("read bytes and CAS version at the Iceberg limit");
     assert_eq!(bytes, original);
+    assert_eq!(meta.version, finite_meta.version);
     assert!(matches!(created, WriteResult::Success { version } if version == meta.version));
     let updated = backend
         .put(
@@ -316,6 +325,7 @@ async fn r2_backend_satisfies_storage_conformance() {
         Arc::new(S3StorageBackend::new(&config.bucket).expect("R2 S3-compatible backend"));
     live_conformance::assert_storage_conformance("r2", backend.clone()).await;
     live_conformance::assert_bounded_list_conformance("r2", &backend).await;
+    assert_versioned_read_cas("r2", backend.as_ref()).await;
 }
 
 #[cfg(feature = "qualification")]

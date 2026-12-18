@@ -9,10 +9,14 @@ use std::time::Duration;
 use arco_core::storage::{ObjectMeta, StorageBackend, WritePrecondition, WriteResult};
 use arco_core::{Error, Result, ScopedStorage};
 use arco_iceberg::error::IcebergError;
-use arco_iceberg::pointer::{CasResult, IcebergTablePointer, PointerStore, PointerStoreImpl};
+use arco_iceberg::pointer::{
+    CasResult, IcebergTablePointer, PointerStore, PointerStoreImpl, SnapshotRef, SnapshotRefType,
+};
 use async_trait::async_trait;
 use bytes::Bytes;
 use uuid::Uuid;
+
+const TABLE_UUID: Uuid = Uuid::from_u128(1);
 
 struct ScheduledStorage {
     path: String,
@@ -51,13 +55,17 @@ impl StorageBackend for ScheduledStorage {
         max_bytes: usize,
     ) -> Result<(Bytes, ObjectMeta)> {
         assert_eq!(path, self.path);
+        assert_eq!(
+            max_bytes,
+            usize::MAX,
+            "Iceberg preserves the existing payload limit"
+        );
         let mut state = self.state.lock().expect("schedule");
         state.calls.push("bounded GET");
         if let Some(error) = state.read_error.take() {
             return Err(error);
         }
         assert_eq!(state.version, "A");
-        assert!(self.b.len() <= max_bytes);
         // B replaces A before the GET snapshot. The response is captured before A is restored.
         state.version = "B";
         let response = (self.b.clone(), self.metadata(state.version, &self.b));
@@ -130,20 +138,28 @@ impl StorageBackend for ScheduledStorage {
 fn fixture(
     read_error: Option<Error>,
 ) -> (Arc<ScheduledStorage>, PointerStoreImpl<ScopedStorage>, Uuid) {
-    let table_uuid = Uuid::from_u128(1);
-    let encode = |location: &str| {
-        Bytes::from(
-            serde_json::to_vec(&IcebergTablePointer::new(table_uuid, location.into()))
-                .expect("serialize pointer"),
-        )
-    };
+    let pointer = IcebergTablePointer::new(TABLE_UUID, "b.metadata.json".into());
+    fixture_with_bytes(encode(&pointer), read_error)
+}
+
+fn encode(pointer: &IcebergTablePointer) -> Bytes {
+    Bytes::from(serde_jcs::to_vec(pointer).expect("serialize pointer"))
+}
+
+fn fixture_with_bytes(
+    bytes: Bytes,
+    read_error: Option<Error>,
+) -> (Arc<ScheduledStorage>, PointerStoreImpl<ScopedStorage>, Uuid) {
     let backend = Arc::new(ScheduledStorage {
         path: format!(
             "tenant=acme/workspace=analytics/{}",
-            IcebergTablePointer::storage_path(&table_uuid)
+            IcebergTablePointer::storage_path(&TABLE_UUID)
         ),
-        a: encode("a.metadata.json"),
-        b: encode("b.metadata.json"),
+        a: encode(&IcebergTablePointer::new(
+            TABLE_UUID,
+            "a.metadata.json".into(),
+        )),
+        b: bytes,
         state: Mutex::new(Schedule {
             version: "A",
             calls: Vec::new(),
@@ -154,7 +170,7 @@ fn fixture(
     (
         backend,
         PointerStoreImpl::new(Arc::new(storage)),
-        table_uuid,
+        TABLE_UUID,
     )
 }
 
@@ -177,6 +193,8 @@ async fn one_response_binds_pointer_bytes_to_the_cas_token_across_restore() {
 
 #[tokio::test]
 async fn only_explicit_unsupported_uses_the_split_read() {
+    // Characterize the legacy fallback. It can pair B's body with A's token
+    // and accept a CAS after A is restored. Publication evidence requires a coherent read.
     let (backend, store, table_uuid) = fixture(Some(Error::UnsupportedOperation {
         operation: "get_bounded_with_meta",
     }));
@@ -195,6 +213,46 @@ async fn only_explicit_unsupported_uses_the_split_read() {
         CasResult::Success { .. }
     ));
     backend.assert_calls(&["bounded GET", "HEAD", "GET", "PUT"]);
+}
+
+#[tokio::test]
+async fn coherent_read_preserves_valid_pointer_over_one_mib() {
+    let mut expected = IcebergTablePointer::new(
+        TABLE_UUID,
+        "s3://iceberg/warehouse/table/metadata/v1.metadata.json".into(),
+    );
+    expected.updated_at = chrono::DateTime::UNIX_EPOCH;
+    let tag = SnapshotRef {
+        snapshot_id: 42,
+        ref_type: SnapshotRefType::Tag,
+        max_ref_age_ms: None,
+        max_snapshot_age_ms: None,
+        min_snapshots_to_keep: None,
+    };
+    expected.current_snapshot_id = Some(tag.snapshot_id);
+    expected.refs.insert(
+        "main".into(),
+        SnapshotRef {
+            ref_type: SnapshotRefType::Branch,
+            ..tag.clone()
+        },
+    );
+    expected
+        .refs
+        .extend((0..24_000).map(|index| (format!("archived_snapshot_{index:05}"), tag.clone())));
+    expected.validate_version().expect("valid pointer schema");
+    let bytes = encode(&expected);
+    assert!(bytes.len() > 1024 * 1024, "fixture must exceed 1 MiB");
+
+    let (backend, store, table_uuid) = fixture_with_bytes(bytes, None);
+    let (loaded, token) = store
+        .load(&table_uuid)
+        .await
+        .expect("read")
+        .expect("pointer");
+    assert_eq!(loaded, expected);
+    assert_eq!(token.as_str(), "B");
+    backend.assert_calls(&["bounded GET"]);
 }
 
 #[tokio::test]

@@ -10,14 +10,14 @@ use crate::workspace_snapshot::retention_pin_revision_path;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct ExactPinVersion {
+pub struct ExactPinVersion {
     pub(crate) version: String,
     pub(crate) sha256: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct ArmedReaderHoldDeletion {
+pub struct ArmedReaderHoldDeletion {
     pub(crate) authority: String,
     pub(crate) tenant: String,
     pub(crate) workspace: String,

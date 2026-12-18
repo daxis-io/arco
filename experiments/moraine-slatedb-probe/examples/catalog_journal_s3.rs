@@ -450,15 +450,27 @@ async fn run(
                 .ok_or("journal GC fence is not active")?;
             let candidates = lease.candidate_ids();
             let requested: usize = count.parse()?;
-            let delete_count = requested.min(candidates.len());
-            for object_id in candidates.iter().take(delete_count) {
-                gc.delete_candidate(&lease, object_id).await?;
+            let mut deleted = 0;
+            for object_id in &candidates {
+                if deleted >= requested {
+                    break;
+                }
+                if storage.head_raw(object_id).await?.is_some() {
+                    gc.delete_candidate(&lease, object_id).await?;
+                    deleted += 1;
+                }
+            }
+            let mut remaining = 0;
+            for object_id in &candidates {
+                if storage.head_raw(object_id).await?.is_some() {
+                    remaining += 1;
+                }
             }
             Ok(json!({
                 "status": "gc_deleted",
                 "epoch": lease.epoch(),
-                "deleted": delete_count,
-                "remaining": candidates.len() - delete_count,
+                "deleted": deleted,
+                "remaining": remaining,
             }))
         }
         ("journal-gc-release", []) => {

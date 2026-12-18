@@ -798,3 +798,6 @@ fn control_store_error(error: CatalogError) -> ApiError {
         None => api_error,
     }
 }
+
+#[cfg(test)]
+mod recovery_operator_tests;

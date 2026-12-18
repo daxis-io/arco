@@ -15,6 +15,10 @@ use super::{
     limit_exceeded, sha256_hex, table_read_conflict, table_read_storage_error, verify_snapshot,
 };
 
+mod http;
+
+pub(crate) use http::preview_routes;
+
 const MAX_RANGE_BYTES: u64 = 1024 * 1024;
 
 /// Browser request payload for an owner-held Delta binding.
@@ -151,29 +155,19 @@ impl VerifiedDeltaRangeSnapshot {
         request: &DeltaObjectRangeRequest,
     ) -> UnityCatalogResult<Response> {
         require_enabled(state)?;
-        if self.tenant != ctx.tenant
-            || self.workspace != ctx.workspace
-            || ctx.user_id.as_deref() != Some(&self.principal)
-        {
-            return Err(binding_denied());
-        }
-        if request.table_id.to_string() != self.table_id
-            || request.delta_version != self.version
-            || request.expected_snapshot_id != self.snapshot_id
-        {
-            return Err(UnityCatalogError::Conflict {
-                message: "table_read_snapshot_mismatch".into(),
-            });
-        }
+        self.require_match(
+            ctx,
+            &request.table_id.to_string(),
+            request.delta_version,
+            &request.expected_snapshot_id,
+        )?;
         tokio::time::timeout(READ_TIMEOUT, async {
             let authority = self.authorize_source(state, ctx).await?;
             let (object, expected) = self
                 .objects
                 .iter()
                 .find(|(object, _)| object.path == request.path)
-                .ok_or_else(|| UnityCatalogError::NotFound {
-                    message: "delta_read_object_not_in_snapshot".into(),
-                })?;
+                .ok_or_else(object_not_in_snapshot)?;
             let (start, end) = (request.start, request.end);
             let length = end.saturating_sub(start);
             if length == 0 || length > MAX_RANGE_BYTES || end > object.byte_size {
@@ -209,21 +203,59 @@ impl VerifiedDeltaRangeSnapshot {
                 "data_base64": base64::engine::general_purpose::STANDARD.encode(&bytes),
             }))?;
             let final_authority = self.authorize_source(state, ctx).await?;
-            final_authority.governance(ctx)?.check(&object.path)?;
-            let final_authorization = final_authority.authorization;
-            final_authorization.revalidate(state, ctx).await?;
-            audit::emit_table_read_allow(
-                state,
-                ctx,
-                &self.table_id,
-                &self.snapshot_id,
-                &final_authorization.observed.published.ledger_watermark,
-                &final_authorization.decision,
-            );
+            self.authorize_disclosure(state, ctx, final_authority, [&object.path])
+                .await?;
             Ok(response)
         })
         .await
         .map_err(|_| deadline_exceeded())?
+    }
+
+    fn require_match(
+        &self,
+        ctx: &UnityCatalogRequestContext,
+        table_id: &str,
+        delta_version: i64,
+        expected_snapshot_id: &str,
+    ) -> UnityCatalogResult<()> {
+        if self.tenant != ctx.tenant
+            || self.workspace != ctx.workspace
+            || ctx.user_id.as_deref() != Some(&self.principal)
+        {
+            return Err(binding_denied());
+        }
+        if table_id != self.table_id
+            || delta_version != self.version
+            || expected_snapshot_id != self.snapshot_id
+        {
+            return Err(UnityCatalogError::Conflict {
+                message: "table_read_snapshot_mismatch".into(),
+            });
+        }
+        Ok(())
+    }
+
+    async fn authorize_disclosure<'a>(
+        &self,
+        state: &UnityCatalogState,
+        ctx: &UnityCatalogRequestContext,
+        authority: SnapshotAuthority,
+        paths: impl IntoIterator<Item = &'a String>,
+    ) -> UnityCatalogResult<()> {
+        let governance = authority.governance(ctx)?;
+        for path in paths {
+            governance.check(path)?;
+        }
+        authority.authorization.revalidate(state, ctx).await?;
+        audit::emit_table_read_allow(
+            state,
+            ctx,
+            &self.table_id,
+            &self.snapshot_id,
+            &authority.authorization.observed.published.ledger_watermark,
+            &authority.authorization.decision,
+        );
+        Ok(())
     }
 
     async fn authorize_source(
@@ -237,6 +269,12 @@ impl VerifiedDeltaRangeSnapshot {
             return Err(table_read_conflict());
         }
         Ok(authority)
+    }
+}
+
+fn object_not_in_snapshot() -> UnityCatalogError {
+    UnityCatalogError::NotFound {
+        message: "delta_read_object_not_in_snapshot".into(),
     }
 }
 

@@ -557,7 +557,12 @@ fn net_revenue_cents(orders: &Bytes, refunds: &Bytes) -> i64 {
         .sum()
 }
 
-async fn append_grant(storage: &ScopedStorage, table_id: &str, principal: &str, privilege: &str) {
+pub(super) async fn append_grant(
+    storage: &ScopedStorage,
+    table_id: &str,
+    principal: &str,
+    privilege: &str,
+) {
     let scope =
         ControlPlaneScope::workspace_alias(storage.tenant_id(), storage.workspace_id()).unwrap();
     let ledger = MetastoreLedger::new(storage.clone()).unwrap();

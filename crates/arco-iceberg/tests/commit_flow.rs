@@ -5632,12 +5632,17 @@ async fn commit_on_upstream_v2_heads(multi_table: bool) {
     }
 
     let mut request = seed;
-    for change in request
+    for (change, (pointer, _, _)) in request
         .get_mut("table-changes")
         .unwrap()
         .as_array_mut()
         .unwrap()
+        .iter_mut()
+        .zip(&heads)
     {
+        *change.get_mut("requirements").unwrap() = json!([
+            {"type": "assert-ref-snapshot-id", "ref": "main", "snapshot-id": pointer.current_snapshot_id}
+        ]);
         *change.get_mut("updates").unwrap() =
             json!([{"action": "remove-properties", "removals": ["absent"]}]);
     }
@@ -5650,6 +5655,37 @@ async fn commit_on_upstream_v2_heads(multi_table: bool) {
             StatusCode::OK,
         )
     };
+
+    let mut stale = request.clone();
+    *stale
+        .pointer_mut("/table-changes/0/requirements/0/snapshot-id")
+        .unwrap() = json!(null);
+    let stale_body = if multi_table {
+        &stale
+    } else {
+        stale.pointer("/table-changes/0").unwrap()
+    };
+    let rejection = fixture
+        .send_transaction(uri, Some(Uuid::now_v7().to_string()), stale_body)
+        .await;
+    assert_eq!(rejection.status(), StatusCode::CONFLICT);
+    let error: arco_iceberg::error::IcebergErrorResponse = serde_json::from_slice(
+        &axum::body::to_bytes(rejection.into_body(), usize::MAX)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(error.error.error_type, "CommitFailedException");
+    assert_eq!(
+        error.error.message,
+        "Ref 'main' snapshot mismatch: expected None, found Some(1000)"
+    );
+    for (previous, path, bytes) in &heads {
+        let (pointer, _) = pointers.load(&previous.table_uuid).await.unwrap().unwrap();
+        assert_eq!(&pointer, previous);
+        assert_eq!(fixture.storage.get(path).await.unwrap(), *bytes);
+    }
+
     let response = fixture
         .send_transaction(uri, Some(Uuid::now_v7().to_string()), body)
         .await;

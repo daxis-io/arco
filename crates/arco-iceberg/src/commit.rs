@@ -82,6 +82,7 @@ pub(crate) fn validate_commit_requirements(
     if !matches!(metadata.format_version, 2 | 3) || metadata.current_snapshot_id == Some(-1) {
         return validate_requirements(metadata, requirements);
     }
+    // Historical Arco metadata can be writable even when the strict decoder declines it.
     let Ok(upstream) = serde_json::from_slice::<iceberg::spec::TableMetadata>(bytes) else {
         return validate_requirements(metadata, requirements);
     };

@@ -497,6 +497,19 @@ impl ControlMvpReadCache {
     pub fn statistics(&self) -> ControlMvpReadCacheStatistics {
         lock(&self.0.ledger).clone()
     }
+    #[cfg(feature = "test-utils")]
+    pub(crate) fn test_residency(&self) -> [usize; 3] {
+        let mut counts = [0; 3];
+        for entry in lock(&self.0.directory).entries.values() {
+            match &entry.value {
+                Value::Directory(..) => counts[0] += 1,
+                Value::Certificate(_) => counts[1] += 1,
+                Value::Block(_) => counts[2] += 1,
+                _ => (),
+            }
+        }
+        counts
+    }
     fn fallback(&self) {
         lock(&self.0.ledger).fallbacks += 1;
     }

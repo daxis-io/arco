@@ -56,33 +56,33 @@ impl ActorStore {
         let race = phase
             .filter(|phase| phase.starts_with("reconcile-race-"))
             .map(|phase| (dir.to_owned(), phase.to_owned()));
-        let (inner, owner, s3_prefix): (Box<dyn StorageBackend>, _, _) = if let Some(target) =
-            s3::Target::from_env()
-        {
-            let prefix = target.case_prefix(dir);
-            if let Some(phase) = phase {
-                target.observe(dir, phase, &prefix);
-            }
-            (Box::new(target.backend()), None, Some(prefix))
-        } else {
-            let owner = File::options()
-                .write(true)
-                .create(true)
-                .truncate(false)
-                .open(dir.join("owner.lock"))
-                .unwrap();
-            owner.try_lock().expect("one disk fixture owner at a time");
-            let local = Arc::new(LocalFileSystem::new_with_prefix(dir.join("objects")).unwrap());
-            (
-                Box::new(ObjectStoreBackend::new_with_conditional_write_store(
-                    local.clone(),
-                    local,
-                    None,
-                )),
-                Some(owner),
-                None,
-            )
-        };
+        let (inner, owner, s3_prefix) = s3::Target::from_env().map_or_else(
+            || {
+                let owner = File::options()
+                    .write(true)
+                    .create(true)
+                    .truncate(false)
+                    .open(dir.join("owner.lock"))
+                    .unwrap();
+                owner.try_lock().expect("one disk fixture owner at a time");
+                let local =
+                    Arc::new(LocalFileSystem::new_with_prefix(dir.join("objects")).unwrap());
+                let inner: Box<dyn StorageBackend> =
+                    Box::new(ObjectStoreBackend::new_with_conditional_write_store(
+                        local.clone(),
+                        local,
+                        None,
+                    ));
+                (inner, Some(owner), None)
+            },
+            |target| {
+                let prefix = target.case_prefix(dir);
+                if let Some(phase) = phase {
+                    target.observe(dir, phase, &prefix);
+                }
+                (Box::new(target.backend()), None, Some(prefix))
+            },
+        );
         Arc::new(Self {
             inner,
             _owner: owner,

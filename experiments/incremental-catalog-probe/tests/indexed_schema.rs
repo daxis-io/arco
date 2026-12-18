@@ -278,7 +278,7 @@ async fn packer_losing_to_a_successor_leaves_its_uploaded_pack_unselected() {
     );
     let head = backend
         .inner
-        .get("tenant=tenant/workspace=workspace/experiments/indexed-journal-v2/head.json")
+        .get("tenant=tenant/workspace=workspace/experiments/indexed-journal-v3/head.json")
         .await
         .unwrap();
     assert!(
@@ -302,7 +302,7 @@ async fn corrupt_selected_page_or_pack_index_fails_without_candidate_writes() {
             a.pack().await.unwrap();
             let objects = backend
                 .inner
-                .list("tenant=tenant/workspace=workspace/experiments/indexed-journal-v2/packs/")
+                .list("tenant=tenant/workspace=workspace/experiments/indexed-journal-v3/packs/")
                 .await
                 .unwrap();
             let path = &objects[0].path;
@@ -616,7 +616,7 @@ async fn selected_packed_page_corruption_is_detected_after_a_valid_index() {
     a.pack().await.unwrap();
     let head = backend
         .inner
-        .get("tenant=tenant/workspace=workspace/experiments/indexed-journal-v2/head.json")
+        .get("tenant=tenant/workspace=workspace/experiments/indexed-journal-v3/head.json")
         .await
         .unwrap();
     let head: serde_json::Value = serde_json::from_slice(&head).unwrap();
@@ -731,7 +731,7 @@ async fn missing_selected_input_and_an_unknown_wire_format_fail_before_publicati
             let path = backend.paths.lock().unwrap()[0].clone();
             backend.inner.delete(&path).await.unwrap();
         } else {
-            let path = "tenant=tenant/workspace=workspace/experiments/indexed-journal-v2/head.json";
+            let path = "tenant=tenant/workspace=workspace/experiments/indexed-journal-v3/head.json";
             let mut value: serde_json::Value =
                 serde_json::from_slice(&backend.inner.get(path).await.unwrap()).unwrap();
             value["format"] = "unsupported-format".into();
@@ -776,7 +776,7 @@ async fn cached_pack_directory_is_shared_but_its_complete_reference_is_checked()
     assert_eq!(&backend.counts.snapshot()[..5], &[1, 0, 0, 0, 0]);
     let mut head: serde_json::Value = serde_json::from_slice(
         &storage
-            .get_raw("experiments/indexed-journal-v2/head.json")
+            .get_raw("experiments/indexed-journal-v3/head.json")
             .await
             .unwrap(),
     )
@@ -785,7 +785,7 @@ async fn cached_pack_directory_is_shared_but_its_complete_reference_is_checked()
     head["packs"][0]["bytes"] = (bytes + 1).into();
     storage
         .put_raw(
-            "experiments/indexed-journal-v2/head.json",
+            "experiments/indexed-journal-v3/head.json",
             serde_json::to_vec(&head).unwrap().into(),
             WritePrecondition::None,
         )
@@ -799,4 +799,52 @@ async fn cached_pack_directory_is_shared_but_its_complete_reference_is_checked()
         authority.get_at(&created.token, key).await,
         Err(Error::Invalid(_))
     ));
+}
+
+#[tokio::test]
+async fn compact_namespace_and_format_refuse_old_experimental_authority() {
+    let backend = Arc::new(Backend::default());
+    let storage = backend.storage("workspace");
+    storage
+        .put_raw(
+            "experiments/indexed-journal-v2/head.json",
+            Bytes::from_static(b"old-v2"),
+            WritePrecondition::DoesNotExist,
+        )
+        .await
+        .unwrap();
+    let authority = Authority::new(storage.clone());
+    let token = authority.initialize_fixture("catalog", 1).await.unwrap();
+    assert_eq!(
+        storage
+            .get_raw("experiments/indexed-journal-v2/head.json")
+            .await
+            .unwrap()
+            .as_ref(),
+        b"old-v2"
+    );
+    let mut head: serde_json::Value = serde_json::from_slice(
+        &storage
+            .get_raw("experiments/indexed-journal-v3/head.json")
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    head["format"] = "arco-indexed-journal-probe-v2".into();
+    storage
+        .put_raw(
+            "experiments/indexed-journal-v3/head.json",
+            serde_json::to_vec(&head).unwrap().into(),
+            WritePrecondition::None,
+        )
+        .await
+        .unwrap();
+    backend.counts.reset();
+    assert!(
+        Authority::new(storage)
+            .get_at(&token, "catalog/catalog")
+            .await
+            .is_err()
+    );
+    assert_eq!(backend.counts.snapshot()[4], 0);
 }

@@ -10,6 +10,7 @@ description = "Experimental authenticated indexed schema mutations over a bounde
 [workspace]
 
 [dependencies]
+base64 = "0.22"
 arco-core = { path = "../../crates/arco-core" }
 bytes = { version = "1.12", features = ["serde"] }
 hex = "0.4"

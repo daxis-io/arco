@@ -1,4 +1,4 @@
-//! Run the recovery router in disposable OS processes over a single-owner disk fixture.
+//! Run the recovery router in disposable OS processes over disk or opt-in versioned S3.
 //! Closed, renamed files survive actor exit. The fixture makes no power-loss claim.
 
 use std::fs::{self, File};
@@ -14,6 +14,8 @@ use object_store::local::LocalFileSystem;
 use tokio::process::Command;
 
 use super::*;
+
+mod s3;
 
 const ACTOR_DIR: &str = "ARCO_RECOVERY_PROCESS_ACTOR_DIR";
 const ACTOR_PHASE: &str = "ARCO_RECOVERY_PROCESS_ACTOR_PHASE";
@@ -38,31 +40,63 @@ impl Cut {
     }
 }
 
-struct Disk {
-    inner: ObjectStoreBackend,
+struct ActorStore {
+    inner: Box<dyn StorageBackend>,
+    s3_prefix: Option<String>,
     // Actors issue one request at a time. LocalFileSystem has no CAS, so hold a
     // process-wide file lock across version checks and atomic replacements.
-    _owner: File,
+    _owner: Option<File>,
     trace: Option<File>,
     cut: Option<Cut>,
+    race: Option<(std::path::PathBuf, String)>,
 }
 
-impl Disk {
-    fn open(dir: &Path, trace: Option<File>, cut: Option<Cut>) -> Arc<Self> {
-        let owner = File::options()
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(dir.join("owner.lock"))
-            .unwrap();
-        owner.try_lock().expect("one disk fixture owner at a time");
-        let local = Arc::new(LocalFileSystem::new_with_prefix(dir.join("objects")).unwrap());
+impl ActorStore {
+    fn open(dir: &Path, trace: Option<File>, cut: Option<Cut>, phase: Option<&str>) -> Arc<Self> {
+        let race = phase
+            .filter(|phase| phase.starts_with("reconcile-race-"))
+            .map(|phase| (dir.to_owned(), phase.to_owned()));
+        let (inner, owner, s3_prefix): (Box<dyn StorageBackend>, _, _) = if let Some(target) =
+            s3::Target::from_env()
+        {
+            let prefix = target.case_prefix(dir);
+            if let Some(phase) = phase {
+                target.observe(dir, phase, &prefix);
+            }
+            (Box::new(target.backend()), None, Some(prefix))
+        } else {
+            let owner = File::options()
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(dir.join("owner.lock"))
+                .unwrap();
+            owner.try_lock().expect("one disk fixture owner at a time");
+            let local = Arc::new(LocalFileSystem::new_with_prefix(dir.join("objects")).unwrap());
+            (
+                Box::new(ObjectStoreBackend::new_with_conditional_write_store(
+                    local.clone(),
+                    local,
+                    None,
+                )),
+                Some(owner),
+                None,
+            )
+        };
         Arc::new(Self {
-            inner: ObjectStoreBackend::new_with_conditional_write_store(local.clone(), local, None),
+            inner,
             _owner: owner,
+            s3_prefix,
             trace,
             cut,
+            race,
         })
+    }
+
+    fn key<'a>(&self, path: &'a str) -> std::borrow::Cow<'a, str> {
+        self.s3_prefix
+            .as_ref()
+            .map_or_else(|| path.into(), |prefix| format!("{prefix}/{path}").into())
     }
 
     fn log(&self, event: &Value) {
@@ -80,7 +114,7 @@ impl Disk {
 }
 
 #[async_trait::async_trait]
-impl StorageBackend for Disk {
+impl StorageBackend for ActorStore {
     async fn put(
         &self,
         path: &str,
@@ -96,9 +130,15 @@ impl StorageBackend for Disk {
             self.log(&json!({"fault": "outcome_append_failed", "path": path}));
             return Err(arco_core::Error::storage("injected outcome append failure"));
         }
+        if let Some((dir, phase)) = &self.race {
+            assert!(path.contains("/decision-audit/v1/outcomes/"));
+            assert!(matches!(condition, WritePrecondition::DoesNotExist));
+            s3::park_at_outcome(dir, phase).await;
+        }
+        let key = self.key(path);
         let condition = match condition {
-            WritePrecondition::MatchesVersion(expected) => {
-                let current = self.inner.head(path).await?.map(|meta| meta.version);
+            WritePrecondition::MatchesVersion(expected) if self.s3_prefix.is_none() => {
+                let current = self.inner.head(&key).await?.map(|meta| meta.version);
                 if current.as_deref() != Some(expected.as_str()) {
                     return Ok(WriteResult::PreconditionFailed {
                         current_version: current.unwrap_or_default(),
@@ -108,7 +148,10 @@ impl StorageBackend for Disk {
             }
             other => other,
         };
-        let result = self.inner.put(path, data, condition).await?;
+        let result = self.inner.put(&key, data, condition).await?;
+        if let Some((dir, phase)) = &self.race {
+            s3::retain_race_result(dir, phase, &result);
+        }
         if matches!(result, WriteResult::Success { .. }) {
             if head {
                 self.cut_at(Cut::HeadApplied, path);
@@ -122,7 +165,7 @@ impl StorageBackend for Disk {
     }
 
     async fn get(&self, path: &str) -> arco_core::Result<Bytes> {
-        self.inner.get(path).await
+        self.inner.get(&self.key(path)).await
     }
 
     async fn get_bounded_with_meta(
@@ -130,28 +173,29 @@ impl StorageBackend for Disk {
         path: &str,
         max: usize,
     ) -> arco_core::Result<(Bytes, ObjectMeta)> {
-        self.inner.get_bounded_with_meta(path, max).await
+        self.inner.get_bounded_with_meta(&self.key(path), max).await
     }
 
     async fn get_range(&self, path: &str, range: Range<u64>) -> arco_core::Result<Bytes> {
-        self.inner.get_range(path, range).await
+        self.inner.get_range(&self.key(path), range).await
     }
 
     async fn head(&self, path: &str) -> arco_core::Result<Option<ObjectMeta>> {
-        self.inner.head(path).await
+        self.inner.head(&self.key(path)).await
     }
 
     async fn list(&self, prefix: &str) -> arco_core::Result<Vec<ObjectMeta>> {
-        self.inner.list(prefix).await
+        self.inner.list(&self.key(prefix)).await
     }
 
     async fn delete(&self, path: &str) -> arco_core::Result<()> {
         self.log(&json!({"delete": path}));
+        assert!(self.s3_prefix.is_none(), "S3 fixture does not delete");
         self.inner.delete(path).await
     }
 
     async fn signed_url(&self, path: &str, expiry: Duration) -> arco_core::Result<String> {
-        self.inner.signed_url(path, expiry).await
+        self.inner.signed_url(&self.key(path), expiry).await
     }
 }
 
@@ -170,11 +214,15 @@ async fn recovery_actor() {
         "head-unapplied" => Some(Cut::HeadUnapplied),
         "head-applied" => Some(Cut::HeadApplied),
         "witness" => Some(Cut::Witness),
-        "reconcile" | "reconcile-replay" | "retry-claim" => None,
+        "reconcile"
+        | "reconcile-replay"
+        | "reconcile-race-left"
+        | "reconcile-race-right"
+        | "retry-claim" => None,
         _ => panic!("unknown actor phase {phase}"),
     };
     let trace = File::create_new(dir.join(format!("{phase}.jsonl"))).unwrap();
-    let disk = Disk::open(dir, Some(trace), cut);
+    let disk = ActorStore::open(dir, Some(trace), cut, Some(&phase));
     disk.log(&json!({"pid": process::id(), "phase": phase}));
     let request: RecoveryRequest =
         serde_json::from_slice(&fs::read(dir.join("approval.json")).unwrap()).unwrap();
@@ -230,7 +278,11 @@ async fn actor(dir: &Path, phase: &str, exit_code: i32) -> (u32, Vec<Value>) {
         .map(|line| serde_json::from_str::<Value>(line).unwrap());
     assert_eq!(events.next(), Some(json!({"pid": pid, "phase": phase})));
     let events: Vec<Value> = events.collect();
-    report(dir, phase, &json!({"exit": exit, "events": events}));
+    if s3::Target::from_env().is_some() {
+        s3::verify_http(dir, phase, &events);
+    } else {
+        report(dir, phase, &json!({"exit": exit, "events": events}));
+    }
     (pid, events)
 }
 
@@ -249,14 +301,23 @@ fn report(dir: &Path, phase: &str, event: &Value) {
     }
 }
 
-async fn selected(disk: &Disk, key: &str) -> (Bytes, String) {
+async fn selected(disk: &ActorStore, key: &str) -> (Bytes, String) {
     let (bytes, meta) = disk.get_bounded_with_meta(key, CAP).await.unwrap();
+    if disk.s3_prefix.is_some() {
+        s3::exact_version(&meta.version);
+    }
     (bytes, meta.version)
 }
 
 #[tokio::test]
 async fn recovery_across_os_processes() {
     let retained = std::env::var_os(TRACE_DIR);
+    if s3::Target::from_env().is_some() {
+        assert!(
+            retained.is_some(),
+            "S3 qualification requires private retained evidence"
+        );
+    }
     let temp = retained
         .as_ref()
         .map_or_else(tempfile::tempdir, tempfile::tempdir_in)
@@ -275,6 +336,8 @@ async fn recovery_across_os_processes() {
 )]
 async fn run_process_cases(root: &Path) {
     println!("catalog recovery process traces: {}", root.display());
+    let s3_enabled = s3::Target::from_env().is_some();
+    let mut pids = std::collections::HashSet::new();
     for (scenario, phase, cut) in [
         ("claim-only", "claim", Cut::Claim),
         ("unapplied-cas", "head-unapplied", Cut::HeadUnapplied),
@@ -284,13 +347,19 @@ async fn run_process_cases(root: &Path) {
     ] {
         let dir = root.join(scenario);
         fs::create_dir_all(dir.join("objects")).unwrap();
+        let seed = ActorStore::open(&dir, None, None, None);
         let Seed {
             storage,
             head,
             original,
             winner,
             fence: request,
-        } = Seed::new(Disk::open(&dir, None, None)).await;
+        } = if s3_enabled {
+            assert!(seed.list("").await.unwrap().is_empty(), "occupied S3 case");
+            s3::seed(seed).await
+        } else {
+            Seed::new(seed).await
+        };
         let scope = storage.scope().clone();
         drop(storage);
         let prefix = scope.prefix();
@@ -303,7 +372,8 @@ async fn run_process_cases(root: &Path) {
         .unwrap();
 
         let (interrupted_pid, events) = actor(&dir, phase, cut.exit_code()).await;
-        let disk = Disk::open(&dir, None, None);
+        assert!(pids.insert(interrupted_pid));
+        let disk = ActorStore::open(&dir, None, None, None);
         let claim_record = selected(&disk, &claim_key).await;
         let claim: ApprovalClaim = serde_json::from_slice(&claim_record.0).unwrap();
         let id = &claim.attempt_id;
@@ -415,16 +485,25 @@ async fn run_process_cases(root: &Path) {
         let mut outcome_record = None;
         drop(disk);
         for phase in ["reconcile", "reconcile-replay"] {
-            let (pid, events) = actor(&dir, phase, 0).await;
-            assert_ne!(pid, interrupted_pid);
-            let mut expected = Vec::new();
-            if status == 200 && phase == "reconcile" {
-                expected.push(put_event(&outcome_key, &WritePrecondition::DoesNotExist));
-            }
-            expected.push(json!({"status": status, "reply": reply}));
-            assert_eq!(events, expected, "{scenario}/{phase}");
+            let race_version = if s3_enabled && status == 200 && phase == "reconcile" {
+                let (pids_in_race, version) = s3::race(&dir, &outcome_key, &reply).await;
+                for pid in pids_in_race {
+                    assert!(pids.insert(pid));
+                }
+                Some(version)
+            } else {
+                let (pid, events) = actor(&dir, phase, 0).await;
+                assert!(pids.insert(pid));
+                let mut expected = Vec::new();
+                if status == 200 && phase == "reconcile" {
+                    expected.push(put_event(&outcome_key, &WritePrecondition::DoesNotExist));
+                }
+                expected.push(json!({"status": status, "reply": reply}));
+                assert_eq!(events, expected, "{scenario}/{phase}");
+                None
+            };
 
-            let disk = Disk::open(&dir, None, None);
+            let disk = ActorStore::open(&dir, None, None, None);
             assert_eq!(selected(&disk, &head).await, selected_head);
             assert_eq!(selected(&disk, &claim_key).await, claim_record);
             for (key, record) in [
@@ -445,6 +524,9 @@ async fn run_process_cases(root: &Path) {
                     Some(DecisionAuditOutcome::Committed)
                 );
                 let stored = selected(&disk, &outcome_key).await;
+                if let Some(version) = race_version {
+                    assert_eq!(stored.1, version);
+                }
                 if let Some(record) = outcome_record.as_ref() {
                     assert_eq!(&stored, record);
                 }
@@ -460,7 +542,9 @@ async fn run_process_cases(root: &Path) {
                 "witness_version": witness_record.as_ref().map(|(_, version)| version),
                 "outcome_version": outcome_record.as_ref().map(|(_, version)| version),
             });
-            report(&dir, phase, &evidence);
+            if !s3_enabled {
+                report(&dir, phase, &evidence);
+            }
             fs::write(
                 dir.join(format!("{phase}.verified.json")),
                 evidence.to_string(),
@@ -469,7 +553,7 @@ async fn run_process_cases(root: &Path) {
         }
         if cut == Cut::Claim {
             let (pid, events) = actor(&dir, "retry-claim", 0).await;
-            assert_ne!(pid, interrupted_pid);
+            assert!(pids.insert(pid));
             let [put, response] = events.as_slice() else {
                 panic!("unexpected claim retry: {events:?}")
             };
@@ -482,7 +566,7 @@ async fn run_process_cases(root: &Path) {
                 response["reply"]["message"],
                 "recovery approval was already consumed"
             );
-            let disk = Disk::open(&dir, None, None);
+            let disk = ActorStore::open(&dir, None, None, None);
             assert_eq!(selected(&disk, &claim_key).await, claim_record);
             assert_eq!(selected(&disk, &head).await, selected_head);
             assert!(
@@ -493,5 +577,11 @@ async fn run_process_cases(root: &Path) {
             );
             assert!(disk.head(&witness_key).await.unwrap().is_none());
         }
+    }
+    if s3_enabled {
+        println!(
+            "versioned S3 reconciliation passed: {} retired actors; two conditional outcome PUTs, one acknowledged; zero reconciliation or replay authority PUTs",
+            pids.len()
+        );
     }
 }

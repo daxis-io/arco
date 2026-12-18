@@ -55,8 +55,9 @@ continuation. It uses the single-attempt client (no retry, redirect or proxy),
 refuses a body over 256 KiB without buffering it, and returns the one page after
 checking it against the request: root, bucket name, echoed prefix, url encoding,
 max-keys, no markers, no common prefixes, at most 32 entries, every key under the
-prefix and keys in non-decreasing order. Unknown fields are skipped, duplicate or
-malformed known fields are refused. Statuses 401/403 and any other non-200 status
+prefix and keys in non-decreasing order. Unknown well-formed elements are
+skipped. Duplicate or malformed known fields are refused, and so is a nonempty
+`NextKeyMarker` or `NextVersionIdMarker` on a page with `IsTruncated=false`. Statuses 401/403 and any other non-200 status
 are reported without reading the body. The caller owns every semantic decision.
 
 ## Rust 1.95 lint cleanup

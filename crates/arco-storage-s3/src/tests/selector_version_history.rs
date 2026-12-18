@@ -772,3 +772,46 @@ async fn key_only_reads_are_not_version_history_evidence() {
     let requests = server.await.unwrap();
     assert!(requests.iter().all(|request| !request.contains("versions")));
 }
+
+#[tokio::test]
+async fn continuation_markers_contradict_a_complete_page() {
+    let good = valid(KEY, "v1");
+    let with = |markers: &str| good.replace("</IsTruncated>", &format!("</IsTruncated>{markers}"));
+    for markers in [
+        "<NextKeyMarker>x</NextKeyMarker>",
+        "<NextVersionIdMarker>y</NextVersionIdMarker>",
+        "<NextKeyMarker> </NextKeyMarker>",
+        "<NextVersionIdMarker> </NextVersionIdMarker>",
+        "<NextKeyMarker>x</NextKeyMarker><NextVersionIdMarker>y</NextVersionIdMarker>",
+    ] {
+        let run = observe(KEY, "v1", Reply::Body(with(markers))).await;
+        assert!(
+            matches!(refusal(&run), S3VersionHistoryRefusal::Malformed(_)),
+            "{markers}: {:?}",
+            run.outcome
+        );
+        assert_read_only(&run);
+    }
+    // Absent or empty markers on a complete page remain legitimate.
+    for markers in [
+        "",
+        "<NextKeyMarker></NextKeyMarker>",
+        "<NextVersionIdMarker/>",
+        "<NextKeyMarker/><NextVersionIdMarker></NextVersionIdMarker>",
+    ] {
+        let run = observe(KEY, "v1", Reply::Body(with(markers))).await;
+        assert_eq!(run.outcome.unwrap().version(), "v1", "{markers}");
+    }
+    // A truncated page with markers keeps its own verdict.
+    let truncated = listing(
+        KEY,
+        true,
+        &[
+            Entry::Version(KEY, "v1", true),
+            Entry::Version("pins/selector.json.bak", "n1", true),
+        ],
+    );
+    assert!(truncated.contains("<NextKeyMarker>x</NextKeyMarker>"));
+    let run = observe(KEY, "v1", Reply::Body(truncated)).await;
+    assert_eq!(refusal(&run), &S3VersionHistoryRefusal::Truncated);
+}

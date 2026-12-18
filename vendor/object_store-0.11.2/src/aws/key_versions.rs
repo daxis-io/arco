@@ -19,8 +19,11 @@
 //!
 //! This is deliberately not a general listing API. The request is fixed to one
 //! unsigned-payload GET with `prefix` set to the key, no delimiter, no markers
-//! and the fixed bounds below. The response parser is strict: anything it does
-//! not understand is reported as malformed rather than skipped.
+//! and the fixed bounds below. The response parser is strict about every field it
+//! relies on: a missing, duplicated or inconsistent known field is reported as
+//! malformed. Well-formed optional fields it does not use, including unknown
+//! elements, are skipped without effect on the verdict. A nonempty continuation
+//! marker on a page that claims to be complete is a contradiction and is malformed.
 
 use quick_xml::events as xml_events;
 use quick_xml::name::QName;
@@ -194,6 +197,7 @@ pub(crate) fn parse_key_versions(
     let (mut name, mut prefix, mut encoding, mut max_keys, mut truncated) =
         (None, None, None, None, None);
     let mut entries = Vec::new();
+    let mut continuation_marker = false;
 
     loop {
         let position = reader.buffer_position();
@@ -245,8 +249,12 @@ pub(crate) fn parse_key_versions(
                     }
                     b"CommonPrefixes" => return Err("common prefixes without a delimiter"),
                     b"NextKeyMarker" | b"NextVersionIdMarker" => {
-                        // Present only when truncated. Never followed, but still bounded.
-                        leaf_text(&mut reader, element)?;
+                        // Documented for truncated responses only. Never followed. An empty
+                        // or absent marker is fine; a nonempty one is checked against
+                        // `IsTruncated` below.
+                        if !leaf_text(&mut reader, element)?.is_empty() {
+                            continuation_marker = true;
+                        }
                     }
                     _ => {
                         reader
@@ -283,6 +291,9 @@ pub(crate) fn parse_key_versions(
             .as_deref()
             .ok_or("response without truncation flag")?,
     )?;
+    if continuation_marker && !truncated {
+        return Err("continuation marker on a page that is not truncated");
+    }
 
     let mut previous: Option<&str> = None;
     for entry in &entries {

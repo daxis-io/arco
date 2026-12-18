@@ -67,8 +67,13 @@ impl S3SoleCurrentVersion {
 
 /// Why a version-history observation did not attest a sole current version.
 ///
-/// Every variant is a refusal. Only [`Self::Unauthorized`], [`Self::UnexpectedStatus`] and
-/// [`Self::Transport`] say nothing about the key's history.
+/// Every variant is a refusal. [`Self::NoVersions`], [`Self::DeleteMarker`],
+/// [`Self::NullVersion`], [`Self::ExtraIncarnation`], [`Self::VersionMismatch`] and
+/// [`Self::NotLatest`] are definitive findings from a well-formed response. All others are
+/// inconclusive about the key's history: [`Self::Unsupported`], [`Self::ForeignAuthority`],
+/// [`Self::Unauthorized`], [`Self::UnexpectedStatus`], [`Self::Transport`],
+/// [`Self::ResponseTooLarge`] and [`Self::Malformed`] mean no usable listing was obtained, and
+/// [`Self::Truncated`] means only part of the history was seen.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum S3VersionHistoryRefusal {

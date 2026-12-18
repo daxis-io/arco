@@ -848,3 +848,212 @@ async fn compact_namespace_and_format_refuse_old_experimental_authority() {
     );
     assert_eq!(backend.counts.snapshot()[4], 0);
 }
+
+#[tokio::test]
+async fn consolidation_reopens_pack_capacity_without_losing_historical_tokens() {
+    let backend = Arc::new(Backend::default());
+    let storage = backend.storage("workspace");
+    let a = Authority::new(storage.clone());
+    a.initialize_fixture("catalog", 100).await.unwrap();
+    let mut cuts = Vec::new();
+    for i in 0..12 {
+        let name = format!("consolidated_{i}");
+        cuts.push(a.create_schema("catalog", &name, &name).await.unwrap());
+        if i % 2 == 1 {
+            if i == 9 {
+                backend.counts.reset();
+                assert!(matches!(a.pack().await, Err(Error::Backpressure(_))));
+                assert_eq!(backend.counts.snapshot()[4], 0);
+                backend.counts.reset();
+                let work = a.consolidate().await.unwrap();
+                assert_eq!(work.head_reads, 1);
+                assert_eq!(work.range_reads, 2);
+                assert_eq!(work.put_attempts, 2);
+                assert_eq!(&backend.counts.snapshot()[..5], &[1, 2, 0, 0, 2]);
+                assert!(work.bytes_read <= 256 * 1024 + 8 * 1024 * 1024 + 2);
+            }
+            // A second merge admits the sixth pack without raising the inventory cap.
+            if i == 11 {
+                a.consolidate().await.unwrap();
+            }
+            a.pack().await.unwrap();
+        }
+    }
+    let fresh = Authority::new(storage.clone());
+    for cut in cuts {
+        assert_eq!(
+            fresh
+                .get_at(
+                    &cut.token,
+                    &format!("schema/name/catalog/{}", cut.schema.name)
+                )
+                .await
+                .unwrap()
+                .0
+                .unwrap(),
+            cut.schema.id.as_bytes()
+        );
+    }
+    let head: serde_json::Value = serde_json::from_slice(
+        &storage
+            .get_raw("experiments/indexed-journal-v3/head.json")
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(head["packs"].as_array().unwrap().len(), 4);
+}
+
+#[tokio::test]
+async fn consolidation_conflict_keeps_original_selection_and_allows_fresh_retry() {
+    let backend = Arc::new(Backend::default());
+    let storage = backend.storage("workspace");
+    let a = Authority::new(storage.clone());
+    a.initialize_fixture("catalog", 100).await.unwrap();
+    let first = a.create_schema("catalog", "first", "first").await.unwrap();
+    a.pack().await.unwrap();
+    a.create_schema("catalog", "second", "second")
+        .await
+        .unwrap();
+    a.pack().await.unwrap();
+    let (reached, release) = backend.arm("/packs/", false);
+    let task = tokio::spawn({
+        let a = a.clone();
+        async move { a.consolidate().await }
+    });
+    reached.await.unwrap();
+    let winner = Authority::new(storage.clone())
+        .create_schema("catalog", "winner", "winner")
+        .await
+        .unwrap();
+    release.send(()).unwrap();
+    assert!(matches!(task.await.unwrap(), Err(Error::Conflict)));
+    a.consolidate().await.unwrap();
+    let fresh = Authority::new(storage);
+    for cut in [first, winner] {
+        assert!(
+            fresh
+                .get_at(
+                    &cut.token,
+                    &format!("schema/name/catalog/{}", cut.schema.name)
+                )
+                .await
+                .unwrap()
+                .0
+                .is_some()
+        );
+    }
+}
+
+#[tokio::test]
+async fn consolidation_refuses_corrupt_selected_pack_before_any_put() {
+    let backend = Arc::new(Backend::default());
+    let storage = backend.storage("workspace");
+    let a = Authority::new(storage.clone());
+    a.initialize_fixture("catalog", 100).await.unwrap();
+    for name in ["one", "two"] {
+        a.create_schema("catalog", name, name).await.unwrap();
+        a.pack().await.unwrap();
+    }
+    let head: serde_json::Value = serde_json::from_slice(
+        &storage
+            .get_raw("experiments/indexed-journal-v3/head.json")
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let path = format!(
+        "tenant=tenant/workspace=workspace/{}",
+        head["packs"][0]["path"].as_str().unwrap()
+    );
+    let mut bytes = backend.inner.get(&path).await.unwrap().to_vec();
+    bytes[0] ^= 1;
+    backend
+        .inner
+        .put(&path, bytes.into(), WritePrecondition::None)
+        .await
+        .unwrap();
+    backend.counts.reset();
+    assert!(a.consolidate().await.is_err());
+    assert_eq!(backend.counts.snapshot()[4], 0);
+}
+
+#[tokio::test]
+async fn lost_consolidation_ack_recovers_selection_without_changing_logical_root() {
+    let backend = Arc::new(Backend::default());
+    let storage = backend.storage("workspace");
+    let a = Authority::new(storage.clone());
+    a.initialize_fixture("catalog", 100).await.unwrap();
+    a.create_schema("catalog", "one", "one").await.unwrap();
+    a.pack().await.unwrap();
+    let cut = a.create_schema("catalog", "two", "two").await.unwrap();
+    a.pack().await.unwrap();
+    let (reached, release) = backend.arm("/head.json", true);
+    let task = tokio::spawn({
+        let a = a.clone();
+        async move { a.consolidate().await }
+    });
+    reached.await.unwrap();
+    release.send(()).unwrap();
+    let work = task.await.unwrap().unwrap();
+    assert_eq!(work.head_reads, 2);
+    assert_eq!(work.put_attempts, 2);
+    assert!(
+        Authority::new(storage)
+            .get_at(&cut.token, "schema/name/catalog/two")
+            .await
+            .unwrap()
+            .0
+            .is_some()
+    );
+}
+
+#[tokio::test]
+async fn consolidation_stops_at_existing_retained_root_bound_before_writing() {
+    let backend = Arc::new(Backend::default());
+    let a = Authority::new(backend.storage("workspace"));
+    a.initialize_fixture("catalog", 1).await.unwrap();
+    for i in 0..7 {
+        let name = format!("full_{i}");
+        a.create_schema("catalog", &name, &name).await.unwrap();
+    }
+    a.pack().await.unwrap();
+    a.create_schema("catalog", "next", "next").await.unwrap();
+    a.pack().await.unwrap();
+    backend.counts.reset();
+    assert!(matches!(a.consolidate().await, Err(Error::Backpressure(_))));
+    assert_eq!(&backend.counts.snapshot()[..5], &[1, 0, 0, 0, 0]);
+}
+
+#[tokio::test]
+async fn lost_consolidation_upload_retry_accounts_for_immutable_collision_readback() {
+    let backend = Arc::new(Backend::default());
+    let storage = backend.storage("workspace");
+    let a = Authority::new(storage.clone());
+    a.initialize_fixture("catalog", 100).await.unwrap();
+    for name in ["one", "two"] {
+        a.create_schema("catalog", name, name).await.unwrap();
+        a.pack().await.unwrap();
+    }
+    let (reached, release) = backend.arm("/packs/", true);
+    let task = tokio::spawn({
+        let a = a.clone();
+        async move { a.consolidate().await }
+    });
+    reached.await.unwrap();
+    release.send(()).unwrap();
+    assert!(task.await.unwrap().is_err());
+    backend.counts.reset();
+    let work = a.consolidate().await.unwrap();
+    assert_eq!(work.range_reads, 3);
+    assert_eq!(work.put_attempts, 2);
+    assert_eq!(&backend.counts.snapshot()[..5], &[1, 3, 0, 0, 2]);
+    let head: serde_json::Value = serde_json::from_slice(
+        &storage
+            .get_raw("experiments/indexed-journal-v3/head.json")
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(head["packs"].as_array().unwrap().len(), 1);
+}

@@ -76,6 +76,11 @@ def exercise(executable):
     assert [row["method"] for row in rows] == ["GET", "HEAD", "GET"] + ["GET"] * cold["range_reads"] + ["PUT", "GET", "PUT", "GET", "PUT", "PUT", "GET", "PUT"], rows
     assert all(row["if_match"] for row in rows if row["method"] == "PUT" and row["path"].endswith("/head.json"))
     phase("cached-pack")
+    consolidated, rows = phase("cached-consolidate")
+    assert [row["method"] for row in rows] == ["GET", "GET", "GET", "PUT", "PUT"], rows
+    assert consolidated["work"]["head_reads"] == 1
+    assert consolidated["work"]["range_reads"] == consolidated["work"]["put_attempts"] == 2
+    assert rows[-2]["if_none_match"] == "*" and rows[-1]["if_match"]
     verified, rows = phase("cached-verify", json.dumps(cached["token"]), json.dumps(cached["records"]))
     assert verified["replayed"] and verified["exact_four_records"]
     assert not any(row["method"] == "PUT" for row in rows)

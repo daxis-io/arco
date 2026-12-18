@@ -60,7 +60,7 @@ impl Target {
 
 static HTTP: OnceLock<(String, String, File)> = OnceLock::new();
 
-fn emit(event: Value) {
+fn emit(event: &Value) {
     let mut trace = &HTTP.get().unwrap().2;
     writeln!(trace, "{event}").unwrap();
 }
@@ -73,11 +73,11 @@ fn before(method: &str, host: &str, path: &str, _: Option<&str>, if_match: bool)
         .strip_prefix(root)
         .expect("request inside admitted S3 case");
     let object = object_store::path::Path::from_url_path(object).unwrap();
-    emit(json!({"send": method, "object": object.as_ref(), "if_match": if_match}));
+    emit(&json!({"send": method, "object": object.as_ref(), "if_match": if_match}));
 }
 
 fn after(method: &str, retry: usize, status: Option<u16>, _: bool) {
-    emit(json!({"method": method, "retry": retry, "status": status}));
+    emit(&json!({"method": method, "retry": retry, "status": status}));
 }
 
 pub(super) fn exact_version(token: &str) {

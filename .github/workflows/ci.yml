@@ -223,7 +223,10 @@ jobs:
             jq -er 'select(.reason == "compiler-artifact" and .target.name == "arco_api" and .executable != null) | .executable')"
           git rev-parse HEAD 'HEAD^{tree}'
           sha256sum "$actor" Cargo.lock rust-toolchain.toml
-          "$actor" recovery_across_os_processes --nocapture > "$ARCO_RECOVERY_PROCESS_TRACE_DIR/log" 2>&1
+          if ! "$actor" recovery_across_os_processes --nocapture > "$ARCO_RECOVERY_PROCESS_TRACE_DIR/log" 2>&1; then
+            sed -nE 's/^thread .* panicked at (crates\/[^:]+:[0-9]+:[0-9]+):$/\1/p' "$ARCO_RECOVERY_PROCESS_TRACE_DIR/log"
+            exit 1
+          fi
           grep -E '^(versioned S3 reconciliation passed:|test result: ok[.] 1 passed;)' "$ARCO_RECOVERY_PROCESS_TRACE_DIR/log"
           grep -q '^test result: ok[.] 1 passed;' "$ARCO_RECOVERY_PROCESS_TRACE_DIR/log"
           docker compose exec -T minio-init mc ls --versions --recursive --json \

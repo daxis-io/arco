@@ -1,4 +1,4 @@
-name: Validate PR 644 focused cases
+name: Validate PR 644 plus preflight doc
 
 on:
   workflow_dispatch:
@@ -7,8 +7,8 @@ permissions:
   contents: read
 
 env:
-  SOURCE_SHA: cd0e0b2ce455e8afe13d8c1fdb122027210c9584
-  SOURCE_TREE: e3f4019e638652e92e6947c6b2e3840147f97979
+  SOURCE_SHA: 069c4f6f1d03e5e3da28f808090d66b7400b2085
+  SOURCE_TREE: 973657f65b8ba4f83cbd364b313883d1cc75e9e2
 
 jobs:
   fmt:
@@ -18,7 +18,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: cd0e0b2ce455e8afe13d8c1fdb122027210c9584
+          ref: 069c4f6f1d03e5e3da28f808090d66b7400b2085
       - name: Bind checkout to pinned head and tree
         run: |
           test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
@@ -42,7 +42,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: cd0e0b2ce455e8afe13d8c1fdb122027210c9584
+          ref: 069c4f6f1d03e5e3da28f808090d66b7400b2085
       - name: Bind checkout to pinned head and tree
         run: |
           test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
@@ -85,7 +85,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: cd0e0b2ce455e8afe13d8c1fdb122027210c9584
+          ref: 069c4f6f1d03e5e3da28f808090d66b7400b2085
       - name: Bind checkout to pinned head and tree
         run: |
           test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
@@ -117,7 +117,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: cd0e0b2ce455e8afe13d8c1fdb122027210c9584
+          ref: 069c4f6f1d03e5e3da28f808090d66b7400b2085
       - name: Bind checkout to pinned head and tree
         run: |
           test "$(git rev-parse HEAD)" = "$SOURCE_SHA"

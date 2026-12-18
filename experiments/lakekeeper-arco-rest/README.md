@@ -23,4 +23,4 @@ Append `--prepare-only` to verify source staging and record both lockfile hashes
 
 Production qualification still needs an Arco-owned replay gate, multi-table atomic publication and recovery, the production authz and audit path, credential and client interoperability, and a dependency path that meets Arco's source and advisory policies. The scratch Lakekeeper graph still consumes upstream's Git forks and a separate Iceberg package.
 
-The working implementation is restricted to the single load shape in the test. Conditional loads, delegated credentials, alternate table identifiers and table writes are outside its scope.
+The adapter supports the single unconditional load shape in the test. It bridges the bearer header into Arco and maps the response body and ETag into Lakekeeper's typed result. Arbitrary response headers and raw request bodies would need a separate boundary if required by a later operation. Conditional loads, delegated credentials, alternate table identifiers and table writes are outside this experiment.

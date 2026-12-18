@@ -51,7 +51,6 @@ export CARGO_TARGET_DIR="$scratch/arco-target"
 cd "$scratch/arco"
 rustc --version | tee "$receipts/arco-rustc.txt"
 cargo build --locked -p arco-api --example lakekeeper_load_fixture 2>&1 | tee "$receipts/arco-build.log"
-cargo clippy --locked -p arco-api --example lakekeeper_load_fixture --no-deps 2>&1 | tee "$receipts/arco-clippy.log"
 
 export ARCO_LAKEKEEPER_READY="$scratch/fixture.json"
 "$CARGO_TARGET_DIR/debug/examples/lakekeeper_load_fixture" "$ARCO_LAKEKEEPER_READY" \
@@ -68,10 +67,17 @@ for ((tries=0; tries<100; tries++)); do
     fi
     sleep 0.1
 done
-test -s "$ARCO_LAKEKEEPER_READY"
+if [[ ! -s "$ARCO_LAKEKEEPER_READY" ]]; then
+    cat "$receipts/arco-fixture.log"
+    exit 1
+fi
 
 export CARGO_TARGET_DIR="$scratch/lakekeeper-target"
 cd "$lakekeeper"
 rustc --version | tee "$receipts/lakekeeper-rustc.txt"
-cargo test --locked -p lakekeeper --no-default-features --test arco_load -- --nocapture 2>&1 | tee "$receipts/lakekeeper-test.log"
-cargo clippy --locked -p lakekeeper --no-default-features --test arco_load --no-deps 2>&1 | tee "$receipts/lakekeeper-clippy.log"
+cargo test --locked -p lakekeeper --no-default-features --features test-utils --test arco_load -- --nocapture 2>&1 | tee "$receipts/lakekeeper-test.log"
+cargo clippy --locked -p lakekeeper --no-default-features --features test-utils --test arco_load --no-deps 2>&1 | tee "$receipts/lakekeeper-clippy.log"
+
+export CARGO_TARGET_DIR="$scratch/arco-target"
+cd "$scratch/arco"
+cargo clippy --locked -p arco-api --example lakekeeper_load_fixture --no-deps 2>&1 | tee "$receipts/arco-clippy.log"

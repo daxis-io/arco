@@ -20,7 +20,9 @@ const LOCATION: &str = "tenant=spike/workspace=analytics/warehouse/orders";
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    let ready = std::env::args_os().nth(1).expect("readiness file path");
+    let ready = std::env::args_os()
+        .nth(1)
+        .ok_or_else(|| anyhow::anyhow!("missing readiness file path"))?;
     let backend: Arc<dyn StorageBackend> = Arc::new(MemoryBackend::new());
     let storage = ScopedStorage::new(Arc::clone(&backend), TENANT, WORKSPACE)?;
     let writer = CatalogWriter::new(storage.clone())

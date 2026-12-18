@@ -45,8 +45,13 @@ fn unsupported<T>() -> Result<T> {
     .into())
 }
 
-fn invalid_response() -> IcebergErrorResponse {
-    ErrorModel::internal("Arco loopback request failed", "InternalServerError", None).into()
+fn invalid_response(error: reqwest::Error) -> IcebergErrorResponse {
+    ErrorModel::internal(
+        "Arco loopback request failed",
+        "InternalServerError",
+        Some(Box::new(error)),
+    )
+    .into()
 }
 
 struct Adapter;
@@ -74,16 +79,16 @@ impl TablesService<Arco> for Adapter {
         if let Some(token) = AUTHORIZATION.with(Clone::clone) {
             load = load.header(header::AUTHORIZATION, token);
         }
-        let response = load.send().await.map_err(|_| invalid_response())?;
+        let response = load.send().await.map_err(invalid_response)?;
         if !response.status().is_success() {
-            return Err(response.json().await.map_err(|_| invalid_response())?);
+            return Err(response.json().await.map_err(invalid_response)?);
         }
         let etag = response
             .headers()
             .get(header::ETAG)
             .and_then(|value| value.to_str().ok())
             .map(str::to_owned);
-        let mut table: LoadTableResult = response.json().await.map_err(|_| invalid_response())?;
+        let mut table: LoadTableResult = response.json().await.map_err(invalid_response)?;
         table.etag = etag.map(Into::into);
         Ok(LoadTableResultOrNotModified::LoadTableResult(table))
     }
@@ -207,10 +212,11 @@ async fn upstream_load_table_uses_arco_state_and_authentication() {
         .unwrap();
     let response = router.clone().oneshot(request).await.unwrap();
     let status = response.status();
-    assert!(response.headers().contains_key(header::ETAG));
+    let has_etag = response.headers().contains_key(header::ETAG);
     let body: Value =
         serde_json::from_slice(&to_bytes(response.into_body(), 64 * 1024).await.unwrap()).unwrap();
     assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(has_etag);
     assert_eq!(body["metadata-location"], fixture.metadata_location);
     assert_eq!(body["metadata"]["table-uuid"], fixture.table_uuid);
     assert_eq!(body["metadata"]["properties"]["spike"], "arco-owned");

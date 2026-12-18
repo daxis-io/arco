@@ -35,6 +35,9 @@ struct TestStore {
     extra_range_body: Option<Bytes>,
     extra_full_body: Option<Bytes>,
     range_size_override: Option<usize>,
+    range_version_override: Option<String>,
+    range_override: Option<std::ops::Range<usize>>,
+    range_etag_override: Option<String>,
     full_size_override: Option<usize>,
     omit_etag: bool,
 }
@@ -109,6 +112,17 @@ impl ObjectStore for TestStore {
         if !range && let Some(size) = self.full_size_override {
             result.meta.size = size;
             result.range = 0..size;
+        }
+        if range {
+            if let Some(range) = &self.range_override {
+                result.range = range.clone();
+            }
+            if let Some(version) = &self.range_version_override {
+                result.meta.version = Some(version.clone());
+            }
+            if let Some(etag) = &self.range_etag_override {
+                result.meta.e_tag = Some(etag.clone());
+            }
         }
         if self.omit_etag {
             result.meta.e_tag = None;
@@ -497,6 +511,82 @@ async fn generation_preconditions_send_only_tokens_with_a_generation() {
     let (result, sent) = compare_and_swap(&backend, &store, "not-a-backend-version-token").await;
     assert!(lost_to_current(&result), "{result:?}");
     assert_eq!(sent.len(), 1, "{sent:?}");
+}
+
+#[tokio::test]
+async fn conditional_range_uses_if_match_and_rejects_changed_provider_evidence() {
+    for (store, valid) in [
+        (TestStore::default(), true),
+        (
+            TestStore {
+                range_override: Some(1..3),
+                ..TestStore::default()
+            },
+            false,
+        ),
+        (
+            TestStore {
+                range_version_override: Some("new-version".into()),
+                ..TestStore::default()
+            },
+            false,
+        ),
+        (
+            TestStore {
+                range_etag_override: Some("different-etag".into()),
+                ..TestStore::default()
+            },
+            false,
+        ),
+        (
+            TestStore {
+                range_size_override: Some(3),
+                ..TestStore::default()
+            },
+            false,
+        ),
+        (
+            TestStore {
+                extra_range_body: Some(Bytes::from_static(b"extra")),
+                ..TestStore::default()
+            },
+            false,
+        ),
+    ] {
+        let store = Arc::new(store);
+        // Even with ETag-only CAS tokens the read must check the provider version.
+        let backend = ObjectStoreBackend::new_with_conditional_write_store(
+            store.clone(),
+            store.clone(),
+            None,
+        )
+        .with_etag_version_tokens();
+        backend
+            .put(
+                "object",
+                Bytes::from_static(b"abcdef"),
+                WritePrecondition::None,
+            )
+            .await
+            .unwrap();
+        let (_, identity) = backend
+            .get_bounded_for_conditional_range("object", 6)
+            .await
+            .unwrap();
+        let result = backend.get_range_if_match("object", 0..2, &identity).await;
+        if valid {
+            assert_eq!(result.unwrap(), Bytes::from_static(b"ab"));
+        } else {
+            assert!(result.is_err());
+        }
+
+        let reads = store.reads.lock().unwrap();
+        assert_eq!(reads.len(), 2);
+        assert_eq!(reads[1].range, Some(object_store::GetRange::Bounded(0..2)));
+        assert_eq!(reads[1].if_match, identity.etag);
+        assert!(reads[1].version.is_none());
+        drop(reads);
+    }
 }
 
 #[tokio::test]

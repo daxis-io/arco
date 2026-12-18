@@ -80,6 +80,19 @@ pub struct IcebergTablePointer {
     /// visibility. See `PendingPointerUpdate` for details.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending: Option<PendingPointerUpdate>,
+
+    /// Immutable receipt selected by the CAS that advanced this metadata head.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selected_publication: Option<PublicationReceiptRef>,
+}
+
+/// Identifies a table-scoped immutable publication receipt and its exact bytes.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PublicationReceiptRef {
+    /// The marker event that identifies the publication attempt.
+    pub event_id: ulid::Ulid,
+    /// SHA-256 of the encoded receipt.
+    pub sha256: String,
 }
 
 impl IcebergTablePointer {
@@ -112,6 +125,7 @@ impl IcebergTablePointer {
             updated_at: Utc::now(),
             updated_by: UpdateSource::Unknown,
             pending: None,
+            selected_publication: None,
         }
     }
 
@@ -154,6 +168,7 @@ impl IcebergTablePointer {
         if let Some(pending) = self.pending.take() {
             self.previous_metadata_location = Some(self.current_metadata_location);
             self.current_metadata_location = pending.metadata_location;
+            self.selected_publication = None;
             if let Some(snapshot_id) = pending.snapshot_id {
                 self.current_snapshot_id = Some(snapshot_id);
             }
@@ -431,13 +446,23 @@ pub trait PointerStore: Send + Sync {
 /// other coherent read failures return an internal error.
 pub struct PointerStoreImpl<S> {
     storage: Arc<S>,
+    require_coherent_read: bool,
 }
 
 impl<S: StorageBackend> PointerStoreImpl<S> {
     /// Creates a new pointer store.
     #[must_use]
     pub fn new(storage: Arc<S>) -> Self {
-        Self { storage }
+        Self {
+            storage,
+            require_coherent_read: false,
+        }
+    }
+
+    /// Configures reads to require bytes and version from the same GET.
+    pub(crate) fn require_coherent_read(mut self, required: bool) -> Self {
+        self.require_coherent_read = required;
+        self
     }
 
     // Compatibility for the exact unsupported-operation signal. A version from
@@ -493,7 +518,7 @@ impl<S: StorageBackend> PointerStore for PointerStoreImpl<S> {
             Ok((bytes, meta)) => decode_pointer(&bytes, meta.version).map(Some),
             Err(StorageError::UnsupportedOperation {
                 operation: "get_bounded_with_meta",
-            }) => self.load_unbound(&path).await,
+            }) if !self.require_coherent_read => self.load_unbound(&path).await,
             Err(StorageError::NotFound(_)) => Ok(None),
             Err(e) => Err(IcebergError::Internal {
                 message: format!("Failed to read pointer: {e}"),
@@ -656,6 +681,7 @@ mod tests {
                 principal: Some("user@example.com".to_string()),
             },
             pending: None,
+            selected_publication: None,
         };
 
         let json = serde_json::to_string_pretty(&pointer).expect("serialization failed");
@@ -663,6 +689,7 @@ mod tests {
             serde_json::from_str(&json).expect("deserialization failed");
 
         assert_eq!(pointer, parsed);
+        assert!(!json.contains("selected_publication"));
     }
 
     #[test]
@@ -709,6 +736,10 @@ mod tests {
     fn test_finalize_pending() {
         let mut pointer = IcebergTablePointer::new(Uuid::new_v4(), "base.json".to_string());
         pointer.last_sequence_number = 1;
+        pointer.selected_publication = Some(PublicationReceiptRef {
+            event_id: ulid::Ulid::new(),
+            sha256: "digest".to_owned(),
+        });
         pointer.pending = Some(PendingPointerUpdate {
             tx_id: "tx-123".to_string(),
             metadata_location: "new.json".to_string(),
@@ -717,9 +748,17 @@ mod tests {
             prepared_at: Utc::now(),
         });
 
+        let aborted = pointer.clone().without_pending();
+        assert_eq!(aborted.selected_publication, pointer.selected_publication);
+        assert_eq!(
+            aborted.current_metadata_location,
+            pointer.current_metadata_location
+        );
+
         let finalized = pointer.finalize_pending();
 
         assert!(!finalized.has_pending());
+        assert!(finalized.selected_publication.is_none());
         assert_eq!(finalized.current_metadata_location, "new.json");
         assert_eq!(
             finalized.previous_metadata_location,

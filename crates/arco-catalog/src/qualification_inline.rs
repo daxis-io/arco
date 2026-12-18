@@ -30,7 +30,7 @@ pub const HEAD: &str = "control/v1/domains/catalog/head/current.json";
 pub type Objects = BTreeMap<String, Bytes>;
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
-#[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Head {
     /// Outer qualification format.
@@ -83,6 +83,10 @@ pub enum CreateRetry {
     },
 }
 
+/// Returns the digest of the canonical inner pointer.
+///
+/// # Errors
+/// Returns an error if the pointer cannot be canonicalized.
 pub fn pointer_sha256(pointer: &Value) -> crate::Result<String> {
     let bytes = arco_core::canonical_json::to_canonical_bytes(pointer).map_err(|error| {
         CatalogError::InvariantViolation {
@@ -95,6 +99,7 @@ pub fn pointer_sha256(pointer: &Value) -> crate::Result<String> {
 // Exact shapes of the bounded one-reopen protocol. The witness Ready(1) and its spend Spent(2)
 // are undecided. The fence Fenced(3) and the reopened Ready(4) and its spend Spent(5) carry one
 // nonempty decision. Every other (state, generation, decision) tuple is malformed.
+#[must_use]
 pub fn legal_lineage(state: &str, generation: u64, decision: Option<&str>) -> bool {
     let decided = decision.is_some_and(|value| !value.trim().is_empty());
     match (state, generation) {
@@ -112,6 +117,7 @@ pub enum RecoveryAction {
 }
 
 impl RecoveryAction {
+    #[must_use]
     pub fn source(self) -> (&'static str, u64) {
         match self {
             Self::Fence => ("spent", 2),
@@ -121,6 +127,9 @@ impl RecoveryAction {
 }
 
 /// Derives the next state of the bounded one-reopen protocol from its selected record.
+///
+/// # Errors
+/// Refuses an unsupported cut or a mismatch with the selected retry record.
 pub fn next_permit(
     head: &Head,
     action: RecoveryAction,
@@ -214,6 +223,9 @@ pub fn next_permit(
 }
 
 /// Reads the exact bound receipt from the selected cut, without returning its body.
+///
+/// # Errors
+/// Refuses invalid scope, unreadable state, and invalid or expired receipts.
 pub async fn has_create_receipt(
     store: &ScopedStorage,
     head: &Head,
@@ -239,12 +251,20 @@ pub async fn has_create_receipt(
     Ok(true)
 }
 
+/// Reads a required string field.
+///
+/// # Errors
+/// Returns an error for a missing or non-string field.
 pub fn field<'a>(value: &'a Value, name: &str) -> Result<&'a str> {
     value[name]
         .as_str()
         .ok_or_else(|| format!("missing {name}").into())
 }
 
+/// Reads a required immutable object ID.
+///
+/// # Errors
+/// Returns an error for an invalid ID.
 pub fn id<'a>(value: &'a Value, name: &str) -> Result<&'a str> {
     let id = field(value, name)?;
     if id.is_empty() || !id.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-') {
@@ -253,6 +273,10 @@ pub fn id<'a>(value: &'a Value, name: &str) -> Result<&'a str> {
     Ok(id)
 }
 
+/// Reads the logical sequence of a pointer.
+///
+/// # Errors
+/// Returns an error if the sequence is missing or invalid.
 pub fn sequence(pointer: &Value) -> Result<u64> {
     pointer["logical_sequence"]
         .as_u64()
@@ -261,6 +285,10 @@ pub fn sequence(pointer: &Value) -> Result<u64> {
 
 // Derive every address and digest from the pinned pointer and its authenticated children.
 // Unconsumed inline entries are rejected before publishing any immutable.
+/// Reads an immutable object and verifies its length and digest.
+///
+/// # Errors
+/// Returns an error for missing, unreadable or invalid object bytes.
 pub async fn object(
     store: &ScopedStorage,
     inline: &mut BTreeMap<String, String>,
@@ -297,6 +325,10 @@ pub struct Cut {
     pub spill: Objects,
 }
 
+/// Hydrates and validates the bounded qualification cut in private memory.
+///
+/// # Errors
+/// Returns an error for an unsupported cut or an invalid or unreadable object.
 pub async fn open_cut(store: &ScopedStorage, mut head: Head) -> Result<Cut> {
     let scope = StateScope::new(store.tenant_id(), store.workspace_id(), "catalog");
     let seq = sequence(&head.pointer)?;
@@ -380,6 +412,10 @@ pub async fn open_cut(store: &ScopedStorage, mut head: Head) -> Result<Cut> {
     })
 }
 
+/// Checks the additional restrictions of the retention experiment.
+///
+/// # Errors
+/// Returns an error if the manifest requires unsupported state or maintenance.
 pub fn check_retention_manifest(manifest: &Value) -> Result<()> {
     if manifest["format_version"] != 9
         || manifest["base_states"] != json!([])

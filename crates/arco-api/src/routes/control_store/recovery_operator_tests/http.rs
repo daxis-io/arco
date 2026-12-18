@@ -135,7 +135,7 @@ async fn recover(
         &storage,
         ctx.request_id,
         principal,
-        request,
+        &request,
         image.into(),
     )
     .await
@@ -146,7 +146,7 @@ async fn apply(
     storage: &arco_core::ScopedStorage,
     request_id: String,
     principal: String,
-    request: RecoveryRequest,
+    request: &RecoveryRequest,
     image: Bytes,
 ) -> Result<Response, ApiError> {
     let attempt = DecisionAuditRecord::new(

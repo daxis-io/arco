@@ -47,8 +47,7 @@ pub(super) fn check_successor(
     let path = ControlMvpPaths::new("catalog").manifest_object(id(pointer, "manifest_id")?);
     let manifest =
         serde_json::from_slice::<Value>(objects.get(&path).ok_or("missing rendered manifest")?)?;
-    check_manifest(&manifest["payload"])
-        .map_err(|error| -> Box<dyn std::error::Error> { error })?;
+    check_manifest(&manifest["payload"])?;
     if revision(&parent_pointer(pointer, &manifest["payload"])?) != revision(previous) {
         return Err("successor does not displace pinned cut".into());
     }
@@ -115,8 +114,7 @@ async fn live_paths(
         let digest = field(&parent, "manifest_checksum_sha256")?;
         let bytes = object(store, &mut BTreeMap::new(), &path, digest, false).await?;
         let envelope: Value = serde_json::from_slice(&bytes)?;
-        check_manifest(&envelope["payload"])
-            .map_err(|error| -> Box<dyn std::error::Error> { error })?;
+        check_manifest(&envelope["payload"])?;
         live.insert(path);
     }
     Ok(live)

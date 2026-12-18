@@ -374,7 +374,7 @@ fn refused(reason: &str) -> Value {
 async fn selected_receipts(
     memory: ScopedStorage,
     scope: StateScope,
-) -> Result<Vec<(Vec<u8>, Value)>, Box<dyn std::error::Error>> {
+) -> inline::Result<Vec<(Vec<u8>, Value)>> {
     let store = ControlMvpStateStore::new(memory, scope)?;
     let token = store.current_state_token().await?;
     let reader = store.read_at(token).await?;
@@ -384,14 +384,12 @@ async fn selected_receipts(
     }
     page.entries()
         .iter()
-        .map(
-            |entry| -> Result<(Vec<u8>, Value), Box<dyn std::error::Error>> {
-                Ok((
-                    entry.key().to_vec(),
-                    serde_json::from_slice::<Value>(entry.value().bytes())?,
-                ))
-            },
-        )
+        .map(|entry| -> inline::Result<(Vec<u8>, Value)> {
+            Ok((
+                entry.key().to_vec(),
+                serde_json::from_slice::<Value>(entry.value().bytes())?,
+            ))
+        })
         .collect()
 }
 
@@ -420,7 +418,7 @@ pub(super) async fn operator(
     store: &ScopedStorage,
     workspace: &str,
     args: &[String],
-) -> Result<Value, Box<dyn std::error::Error>> {
+) -> inline::Result<Value> {
     let [raw] = args else {
         return Err("expected one operator request".into());
     };

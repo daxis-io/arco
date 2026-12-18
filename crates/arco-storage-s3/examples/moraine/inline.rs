@@ -16,7 +16,6 @@ use arco_catalog::{
 use arco_core::ScopedStorage;
 use arco_core::storage::{ObjectMeta, StorageBackend, WritePrecondition, WriteResult};
 use base64::{Engine, engine::general_purpose::STANDARD};
-use bytes::Bytes;
 use serde_json::{Value, json};
 
 #[path = "retention.rs"]
@@ -41,9 +40,7 @@ async fn open_cut(store: &ScopedStorage, workspace: &str, head: Head) -> Result<
     if store.tenant_id() != TENANT || store.workspace_id() != workspace {
         return Err("inline fixture scope mismatch".into());
     }
-    arco_catalog::qualification_inline::open_cut(store, head)
-        .await
-        .map_err(|error| -> Box<dyn std::error::Error> { error })
+    arco_catalog::qualification_inline::open_cut(store, head).await
 }
 
 async fn pin_image(store: &ScopedStorage) -> Result<(Value, ObjectMeta)> {

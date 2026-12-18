@@ -18,8 +18,13 @@ struct ScheduledStorage {
     path: String,
     a: Bytes,
     b: Bytes,
-    read_error: Mutex<Option<Error>>,
-    state: Mutex<(&'static str, Vec<&'static str>)>,
+    state: Mutex<Schedule>,
+}
+
+struct Schedule {
+    version: &'static str,
+    calls: Vec<&'static str>,
+    read_error: Option<Error>,
 }
 
 impl ScheduledStorage {
@@ -34,7 +39,7 @@ impl ScheduledStorage {
     }
 
     fn assert_calls(&self, expected: &[&str]) {
-        assert_eq!(self.state.lock().expect("schedule").1, expected);
+        assert_eq!(self.state.lock().expect("schedule").calls, expected);
     }
 }
 
@@ -47,34 +52,37 @@ impl StorageBackend for ScheduledStorage {
     ) -> Result<(Bytes, ObjectMeta)> {
         assert_eq!(path, self.path);
         let mut state = self.state.lock().expect("schedule");
-        state.1.push("bounded GET");
-        if let Some(error) = self.read_error.lock().expect("read error").take() {
+        state.calls.push("bounded GET");
+        if let Some(error) = state.read_error.take() {
             return Err(error);
         }
-        assert_eq!(state.0, "A");
+        assert_eq!(state.version, "A");
         assert!(self.b.len() <= max_bytes);
         // B replaces A before the GET snapshot. The response is captured before A is restored.
-        state.0 = "B";
-        let response = (self.b.clone(), self.metadata(state.0, &self.b));
-        state.0 = "A";
+        state.version = "B";
+        let response = (self.b.clone(), self.metadata(state.version, &self.b));
+        state.version = "A";
+        drop(state);
         Ok(response)
     }
 
     async fn head(&self, path: &str) -> Result<Option<ObjectMeta>> {
         assert_eq!(path, self.path);
         let mut state = self.state.lock().expect("schedule");
-        state.1.push("HEAD");
-        assert_eq!(state.0, "A");
-        state.0 = "B";
+        state.calls.push("HEAD");
+        assert_eq!(state.version, "A");
+        state.version = "B";
+        drop(state);
         Ok(Some(self.metadata("A", &self.a)))
     }
 
     async fn get(&self, path: &str) -> Result<Bytes> {
         assert_eq!(path, self.path);
         let mut state = self.state.lock().expect("schedule");
-        state.1.push("GET");
-        assert_eq!(state.0, "B");
-        state.0 = "A";
+        state.calls.push("GET");
+        assert_eq!(state.version, "B");
+        state.version = "A";
+        drop(state);
         Ok(self.b.clone())
     }
 
@@ -86,18 +94,18 @@ impl StorageBackend for ScheduledStorage {
     ) -> Result<WriteResult> {
         assert_eq!(path, self.path);
         let mut state = self.state.lock().expect("schedule");
-        state.1.push("PUT");
+        state.calls.push("PUT");
         let WritePrecondition::MatchesVersion(expected) = precondition else {
             return Err(Error::storage("expected a conditional write"));
         };
-        if expected == state.0 {
-            state.0 = "C";
+        if expected == state.version {
+            state.version = "C";
             Ok(WriteResult::Success {
                 version: "C".into(),
             })
         } else {
             Ok(WriteResult::PreconditionFailed {
-                current_version: state.0.into(),
+                current_version: state.version.into(),
             })
         }
     }
@@ -136,8 +144,11 @@ fn fixture(
         ),
         a: encode("a.metadata.json"),
         b: encode("b.metadata.json"),
-        read_error: Mutex::new(read_error),
-        state: Mutex::new(("A", Vec::new())),
+        state: Mutex::new(Schedule {
+            version: "A",
+            calls: Vec::new(),
+            read_error,
+        }),
     });
     let storage = ScopedStorage::new(backend.clone(), "acme", "analytics").expect("scope");
     (

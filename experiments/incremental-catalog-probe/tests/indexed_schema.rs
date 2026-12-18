@@ -755,3 +755,48 @@ async fn missing_selected_input_and_an_unknown_wire_format_fail_before_publicati
         assert_eq!(backend.counts.snapshot()[4], 0);
     }
 }
+
+#[tokio::test]
+async fn cached_pack_directory_is_shared_but_its_complete_reference_is_checked() {
+    let backend = Arc::new(Backend::default());
+    let storage = backend.storage("workspace");
+    let authority = Authority::new(storage.clone());
+    authority.initialize_fixture("catalog", 100).await.unwrap();
+    let created = authority
+        .create_schema("catalog", "new", "request")
+        .await
+        .unwrap();
+    authority.pack().await.unwrap();
+    let reader = Authority::new(storage.clone());
+    let key = "schema/name/catalog/new";
+    reader.get_at(&created.token, key).await.unwrap();
+    backend.counts.reset();
+    let (_, work) = reader.get_at(&created.token, key).await.unwrap();
+    assert_eq!(work.range_reads, 0);
+    assert_eq!(&backend.counts.snapshot()[..5], &[1, 0, 0, 0, 0]);
+    let mut head: serde_json::Value = serde_json::from_slice(
+        &storage
+            .get_raw("experiments/indexed-journal-v2/head.json")
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let bytes = head["packs"][0]["bytes"].as_u64().unwrap();
+    head["packs"][0]["bytes"] = (bytes + 1).into();
+    storage
+        .put_raw(
+            "experiments/indexed-journal-v2/head.json",
+            serde_json::to_vec(&head).unwrap().into(),
+            WritePrecondition::None,
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        reader.get_at(&created.token, key).await,
+        Err(Error::Invalid(_))
+    ));
+    assert!(matches!(
+        authority.get_at(&created.token, key).await,
+        Err(Error::Invalid(_))
+    ));
+}

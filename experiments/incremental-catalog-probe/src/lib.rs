@@ -6,7 +6,7 @@
 
 mod index;
 mod points;
-pub use points::PointTxn;
+pub use points::{PointTxn, Successor};
 
 use std::collections::BTreeMap;
 use std::ops::Range;
@@ -93,6 +93,8 @@ pub struct Work {
     pub bytes_read: u64,
     /// Attempted PUTs, including failed preconditions.
     pub put_attempts: u64,
+    /// Body bytes submitted by logical PUT attempts; transport retries are traced separately.
+    pub put_bytes: u64,
     /// Pages decoded and authenticated after a cache miss.
     pub nodes_authenticated: u64,
     /// Candidate pages hashed; includes superseded intermediate paths.
@@ -112,6 +114,7 @@ impl Work {
         self.range_reads += other.range_reads;
         self.bytes_read += other.bytes_read;
         self.put_attempts += other.put_attempts;
+        self.put_bytes += other.put_bytes;
         self.nodes_authenticated += other.nodes_authenticated;
         self.nodes_hashed += other.nodes_hashed;
         self.bytes_hashed += other.bytes_hashed;
@@ -179,7 +182,7 @@ pub struct Scan {
     pub work: Work,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct PackRef {
     path: String,
@@ -221,6 +224,21 @@ struct PackIndex {
 struct Cache {
     bytes: usize,
     nodes: BTreeMap<String, (Ref, Arc<Node>, usize)>,
+    indexes: BTreeMap<String, (PackRef, Arc<PackIndex>)>,
+}
+impl Cache {
+    fn reserve(&mut self, charge: usize) -> bool {
+        if charge > CACHE_BYTES {
+            return false;
+        }
+        if self.bytes + charge > CACHE_BYTES {
+            self.nodes.clear();
+            self.indexes.clear();
+            self.bytes = 0;
+        }
+        self.bytes += charge;
+        true
+    }
 }
 struct Context {
     storage: ScopedStorage,
@@ -418,6 +436,7 @@ impl Authority {
         }
         let mut work = Work {
             put_attempts: 1,
+            put_bytes: bytes.len() as u64,
             ..Work::default()
         };
         match self
@@ -563,6 +582,22 @@ impl Authority {
         if let Some(index) = session.indexes.get(&reference.index_digest) {
             return Ok(index.clone());
         }
+        {
+            let cache = self
+                .context
+                .cache
+                .lock()
+                .map_err(|_| invalid("cache lock"))?;
+            if let Some((owner, index)) = cache.indexes.get(&reference.index_digest) {
+                if owner != reference {
+                    return Err(invalid("cached pack owner differs"));
+                }
+                session
+                    .indexes
+                    .insert(reference.index_digest.clone(), index.clone());
+                return Ok(index.clone());
+            }
+        }
         let bytes = self
             .range(&reference.path, 0..reference.index_bytes as u64, session)
             .await?;
@@ -614,6 +649,7 @@ impl Authority {
             return Err(invalid("pack byte coverage"));
         }
         let index = Arc::new(index);
+        self.cache_index(reference, index.clone())?;
         session
             .indexes
             .insert(reference.index_digest.clone(), index.clone());
@@ -685,26 +721,38 @@ impl Authority {
             &bytes,
             &mut session.work,
         )?);
-        let charge = bytes.len() + reference.first.len() + reference.last.len() + 256;
+        self.cache_node(reference, node.clone(), bytes.len())?;
+        Ok(node)
+    }
+
+    fn cache_node(&self, reference: &Ref, node: Arc<Node>, bytes: usize) -> Result<()> {
+        let charge = bytes + reference.first.len() + reference.last.len() + 256;
         let mut cache = self
             .context
             .cache
             .lock()
             .map_err(|_| invalid("cache lock"))?;
-        if charge <= CACHE_BYTES {
-            if cache.bytes + charge > CACHE_BYTES {
-                cache.nodes.clear();
-                cache.bytes = 0;
-            }
-            if !cache.nodes.contains_key(&reference.digest) {
-                cache.bytes += charge;
-                cache.nodes.insert(
-                    reference.digest.clone(),
-                    (reference.clone(), node.clone(), charge),
-                );
-            }
+        if !cache.nodes.contains_key(&reference.digest) && cache.reserve(charge) {
+            cache
+                .nodes
+                .insert(reference.digest.clone(), (reference.clone(), node, charge));
         }
-        Ok(node)
+        Ok(())
+    }
+
+    fn cache_index(&self, reference: &PackRef, index: Arc<PackIndex>) -> Result<()> {
+        let charge = reference.index_bytes + reference.path.len() + 256;
+        let mut cache = self
+            .context
+            .cache
+            .lock()
+            .map_err(|_| invalid("cache lock"))?;
+        if !cache.indexes.contains_key(&reference.index_digest) && cache.reserve(charge) {
+            cache
+                .indexes
+                .insert(reference.index_digest.clone(), (reference.clone(), index));
+        }
+        Ok(())
     }
 
     async fn value(&self, root: &Ref, key: &str, session: &mut Session) -> Result<Option<Vec<u8>>> {
@@ -815,6 +863,8 @@ impl Authority {
             return Ok(());
         };
         let node = index::decode(&self.context.scope, reference, &bytes, &mut session.work)?;
+        // Candidate bytes are reusable by digest; only selected roots grant read authority.
+        self.cache_node(reference, Arc::new(node.clone()), bytes.len())?;
         out.insert(reference.digest.clone(), hex::encode(bytes));
         if let Node::Branch(children) = node {
             for child in children {
@@ -1006,6 +1056,7 @@ impl Authority {
             return Ok(prepared.outcome);
         };
         prepared.outcome.work.put_attempts += 1;
+        prepared.outcome.work.put_bytes += bytes.len() as u64;
         match self
             .context
             .store
@@ -1196,11 +1247,13 @@ impl Authority {
                 .revision,
         };
         session.work.add(&self.immutable(&path, bytes).await?);
+        self.cache_index(&reference, Arc::new(index))?;
         session.head.packs.push(reference.clone());
         session.head.recent.clear();
         session.head.inline.clear();
         let bytes = self.head_bytes(&session.head)?;
         session.work.put_attempts += 1;
+        session.work.put_bytes += bytes.len() as u64;
         match self
             .context
             .store
@@ -1230,7 +1283,7 @@ impl Authority {
         }
     }
 
-    /// Encoded page ownership charged to this authority's cache (not process RSS).
+    /// Encoded page and directory ownership charged to this cache (not process RSS).
     pub fn cached_bytes(&self) -> Result<usize> {
         Ok(self
             .context
@@ -1238,5 +1291,44 @@ impl Authority {
             .lock()
             .map_err(|_| invalid("cache lock"))?
             .bytes)
+    }
+}
+
+#[cfg(test)]
+#[path = "../tests/support/mod.rs"]
+mod cache_test_support;
+
+#[cfg(test)]
+mod cache_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn shared_budget_evicts_pages_and_directories_and_cold_reads_recover() -> Result<()> {
+        let storage = Arc::new(cache_test_support::Backend::default()).storage("cache");
+        let authority = Authority::new(storage);
+        authority.initialize_fixture("catalog", 100).await?;
+        let created = authority.create_schema("catalog", "new", "request").await?;
+        authority.pack().await?;
+        {
+            let mut cache = authority
+                .context
+                .cache
+                .lock()
+                .map_err(|_| invalid("cache lock"))?;
+            assert!(!cache.nodes.is_empty() && !cache.indexes.is_empty());
+            let charged = cache.bytes;
+            assert!(!cache.reserve(CACHE_BYTES + 1));
+            assert_eq!(cache.bytes, charged);
+            assert!(cache.reserve(CACHE_BYTES));
+            assert!(cache.nodes.is_empty() && cache.indexes.is_empty());
+            assert_eq!(cache.bytes, CACHE_BYTES);
+        }
+        let (value, work) = authority
+            .get_at(&created.token, "schema/name/catalog/new")
+            .await?;
+        assert_eq!(value.as_deref(), Some(created.schema.id.as_bytes()));
+        assert!(work.range_reads > 0);
+        assert!(authority.cached_bytes()? <= CACHE_BYTES);
+        Ok(())
     }
 }

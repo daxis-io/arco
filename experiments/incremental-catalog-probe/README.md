@@ -68,7 +68,7 @@ policy are not implemented by this schema-only API.
 | Range result | 128 rows |
 | Cache charged ownership | 2 MiB per authority |
 
-Cache charging includes encoded page bytes and reference overhead; it is not an
+Cache charging includes encoded page/directory bytes and reference overhead; it is not an
 RSS limit. A session reuses authenticated pack directories and pages. It does
 not issue remote metadata HEAD checks for cached immutable bytes. This is safe
 here because there is **no reclamation**: a production cache needs explicit
@@ -246,3 +246,127 @@ A live catalog endpoint, actual policy/revocation decision evidence, class-B aud
 consumer delivery/ack/trim wiring, StateToken admission/migration, checkpoints,
 retention/GC and sustained matched provider performance remain qualification gates.
 The test owner does not activate the new layout or notify a production queue.
+
+
+## Active-marker reuse and bounded regional diagnostic
+
+`SchemaCommitContext` owns the exact backend/root binding and the same active
+format-marker cache used by `ControlCatalogAuthority`. Both call one shared
+loader. Only a successfully admitted active marker is retained; pre-marker roots
+reload until activation. The cache concerns immutable format capability metadata,
+not ACL or revocation decisions. A fresh context still rejects invalid markers.
+An already-admitted marker follows the production writer's cache contract.
+
+The complete-record fixture retains its uncached path as an A/B control. After
+one seed admits the marker, cached warm writes make authority GET + conditional
+PUT, with no marker HEAD/GET. Receipt caller binding and scope checks still run.
+The localhost rehearsal verifies both paths, exact four-record reads, and bound
+replay from a fresh process, which must admit the marker independently.
+
+The `s3_diagnostic` example is opt-in qualification code: it requires temporary
+credentials, the exact regional AWS endpoint, a reserved dated qualification prefix
+and an embedded source SHA. The existing object-store HTTP observer rejects
+requests outside that bucket/prefix or methods beyond GET/HEAD/PUT. It records
+attempts, retries, statuses and response-header times without credentials,
+headers, query strings or bodies. Operation timers include complete responses.
+
+Each run bulk-loads 100 production-codec schemas, performs one untimed seed,
+then six serial complete-record commits, packing after every two. Three packs
+fit within the existing limit. A separate fresh process verifies all four
+records at each exact revision. A floor mode measures 4-KiB and 64-KiB conditional
+replacements using versions returned by PUT, without inserting a GET. This is a
+bounded packing diagnostic, not sustained maintenance, concurrent throughput,
+provider failure recovery or production activation qualification.
+
+Diagnostic `Work.put_bytes` counts bodies submitted by logical PUT attempts.
+Actual retry attempts remain in the HTTP trace; those bytes are not silently
+counted as one transport upload if retries occur.
+
+Build the diagnostic from a clean, committed checkout and verify its embedded
+identity before supplying credentials. The environment variable is a compile-time
+input; an ordinary build without it intentionally produces an ineligible binary.
+For a retained provider run, also record the binary hash, lockfile hash, compiler
+version and exact invocation.
+
+```sh
+test -z "$(git status --porcelain)"
+export ARCO_INDEXED_BUILD_SHA="$(git rev-parse HEAD)"
+cargo build --release --locked \
+  --manifest-path experiments/incremental-catalog-probe/Cargo.toml \
+  --example s3_diagnostic
+probe_target="$(cargo metadata --locked --no-deps --format-version 1 \
+  --manifest-path experiments/incremental-catalog-probe/Cargo.toml |
+  python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')"
+"$probe_target/release/examples/s3_diagnostic" --build-id
+```
+
+The request guard admits the SDK's percent-encoded equals signs in authority
+prefixes. It rejects dot segments, all other percent encoding and unexpected
+path characters before dispatch.
+
+`put-controls` isolates the adapter's scratch-object PUT costs at 4 and 64 KiB:
+unconditional overwrite, create-only and version-conditional replacement, with
+20 samples per mode/size and rotating order. All objects remain inside the
+reserved prefix, away from journal authority. Unconditional scratch writes do not
+relax the journal's conditional publication requirement. This compares adapter
+paths (including their separate normal/conditional clients), not a pure server
+precondition-cost experiment.
+
+
+## Cache continuity across packing
+
+Candidate pages admitted by the existing decoder enter the authority cache while
+rendering reachable pending pages. They remain content-addressed observations:
+a failed CAS cannot select their root, and each read still pins HEAD and admits
+its revision before resolving pages. Caching candidates before publication avoids
+adding a fallible cache operation after a successful durable PUT.
+
+Authenticated pack directories are shared across sessions in the same authority.
+The complete selected pack reference is compared on a shared hit; changed byte
+extents, path or revision bounds fail closed. The packer also retains its generated
+directory after immutable upload. Pages and directories share the existing 2 MiB
+charged budget and are evicted together when full. There is still no reclamation;
+this cache does not establish policy freshness or a production retention lease.
+
+The six-create/three-pack complete-record test checks GET+PUT on every warmed
+create, including successors after packing, and verifies all four historical
+records through a fresh authority. A separate cold reader proves directory reuse
+across requests and rejects changed pack-reference metadata. Existing conflict,
+lost-ACK, corrupted-page, scope and scaling tests continue to apply. The localhost
+cached pair now includes a pack and successor in the same process and asserts its
+actual GET+conditional-PUT shape. These request counts are local evidence; rerun
+the regional diagnostic on the new source before claiming an S3 latency gain.
+
+## Speculative write continuation
+
+A successful point publication can return a consumed `Successor` containing its
+exact HEAD bytes and the version returned by PUT. `begin_successor` accepts it
+only on the originating authority instance, and stages the next mutation without
+an authority GET. The complete-record fixture's `prepare_successor` uses the same
+interpreter, caller binding, marker context and receipt/intent encoders. An eligible
+warm continuation can therefore publish with one conditional PUT and no reads.
+
+All values from this preparation are speculative. Validation errors and receipt
+replay refresh through the regular preparation path before returning an answer.
+A competing writer or packer changes the version and makes publication conflict;
+retry requires a new HEAD read and complete preparation. A transport error yields
+ambiguity and no continuation; recover the receipt through fresh execution.
+The value cannot be cloned, serialized, imported from a different authority or
+used by current-read APIs. No production policy freshness is established.
+
+The localhost `successor-pair` asserts cold preparation followed by a one-PUT
+warm continuation, then packs and verifies the original four records and bound
+receipt from a fresh process. Tests cover independent writers, packing conflicts,
+foreign authority rejection, refreshed replay and lost-ACK recovery. This is an
+opt-in qualification path, not routing, group commit or a WAL protocol. There is
+no regional latency claim for this source. Failed speculative preparation's work
+is visible in backend/HTTP counters; the fallback result's `Work` covers its fresh
+preparation only. Use transport counters for the full failed-attempt bill.
+
+The regional diagnostic accepts `run successor` alongside the cached/uncached
+controls. The untimed seed returns the first continuation. Packing discards it,
+so timed commits 0, 1, 3 and 5 can use PUT only; commits 2 and 4 pin fresh HEAD
+after packing. Each sample records whether it used a continuation. All modes
+retain the same six timed four-record writes, three packs and fresh exact reads.
+The driver must count the refreshes and packing work as well as uninterrupted
+continuation latency; these runs do not represent an unbounded warm service.

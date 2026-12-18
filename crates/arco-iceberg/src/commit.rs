@@ -5,6 +5,7 @@
 use bytes::Bytes;
 use chrono::{Duration, Utc};
 use iceberg::TableRequirement;
+use serde::Deserialize;
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -34,7 +35,7 @@ use crate::types::commit::{
     UpdateRequirement,
 };
 use crate::types::{
-    CommitKey, MetadataLogEntry, ObjectVersion, SnapshotLogEntry, SnapshotRefMetadata,
+    CommitKey, MetadataLogEntry, ObjectVersion, Schema, SnapshotLogEntry, SnapshotRefMetadata,
     TableMetadata, TableUuid,
 };
 
@@ -1759,6 +1760,21 @@ pub(crate) fn apply_updates(
     Ok(())
 }
 
+pub(crate) fn validate_added_schema(schema: &Schema) -> IcebergResult<()> {
+    for field in &schema.fields {
+        iceberg::spec::Type::deserialize(&field.field_type).map_err(|err| {
+            IcebergError::BadRequest {
+                message: format!(
+                    "Invalid Iceberg type for field {} in schema {}: {err}",
+                    field.id, schema.schema_id
+                ),
+                error_type: "BadRequestException",
+            }
+        })?;
+    }
+    Ok(())
+}
+
 /// The `-1` id that `set-current-schema`, `set-default-spec` and
 /// `set-default-sort-order` use to name the schema, spec or sort order added
 /// earlier in the same commit (Iceberg REST spec). `PyIceberg` and the Java
@@ -1816,6 +1832,7 @@ fn apply_update(
             schema,
             last_column_id,
         } => {
+            validate_added_schema(schema)?;
             metadata.schemas.push(schema.clone());
             last_added.schema = Some(schema.schema_id);
             let max_field_id = schema.fields.iter().map(|f| f.id).max();
@@ -2320,19 +2337,28 @@ mod tests {
     }
 
     #[test]
-    fn commit_requirements_classify_other_heads_written_by_arco() {
+    fn upstream_type_decoder_rejects_unknown_field_types() {
+        use serde_json::json;
+
+        let mut list = json!({
+            "type": "list", "element-id": 4, "element-required": false, "element": "string"
+        });
+        assert!(iceberg::spec::Type::deserialize(&list).is_ok());
+        list["element"] = json!("unknown-type");
+        assert!(iceberg::spec::Type::deserialize(&list).is_err());
+        assert!(iceberg::spec::Type::deserialize(&json!("unknown-type")).is_err());
+    }
+
+    #[test]
+    fn commit_requirements_classify_historical_unknown_type_head() {
         let mut local = decode_commit_metadata(include_bytes!(
             "../tests/fixtures/metadata-corpus/create-unpartitioned.metadata.json"
         ))
         .unwrap();
-        let update = serde_json::from_value(serde_json::json!({
-            "action": "add-schema",
-            "schema": {"schema-id": 1, "type": "struct", "fields": [
-                {"id": 3, "name": "example", "required": false, "type": "unknown-type"}
-            ]}
-        }))
-        .unwrap();
-        apply_updates(&mut local, &[update]).unwrap();
+        let mut historical_schema = schema_with_fields(1, &[3]);
+        historical_schema.fields[0].field_type = serde_json::json!("unknown-type");
+        local.schemas.push(historical_schema);
+        local.last_column_id = 3;
         let bytes = serde_json::to_vec(&local).unwrap();
         let local = decode_commit_metadata(&bytes).unwrap();
         assert_eq!(

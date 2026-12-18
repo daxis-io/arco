@@ -13,7 +13,9 @@ use uuid::Uuid;
 use arco_core::ScopedStorage;
 use arco_core::storage::{StorageBackend, WritePrecondition, WriteResult};
 
-use crate::commit::{apply_updates, decode_commit_metadata, validate_commit_requirements};
+use crate::commit::{
+    apply_updates, decode_commit_metadata, validate_added_schema, validate_commit_requirements,
+};
 use crate::error::{IcebergError, IcebergResult};
 use crate::governance::TableLocationGovernance;
 use crate::idempotency::IdempotencyMarker;
@@ -360,6 +362,20 @@ impl<S: StorageBackend, P: PointerStore> MultiTableTransactionCoordinator<S, P> 
         // Sort tables by UUID for deterministic lock ordering
         let mut sorted_tables = tables;
         sorted_tables.sort_by_key(|t| t.table_uuid);
+
+        // Check every member before preparing the first metadata file or pointer.
+        for update in sorted_tables
+            .iter()
+            .flat_map(|table| &table.request.updates)
+        {
+            if let TableUpdate::AddSchema { schema, .. } = update
+                && let Err(err) = validate_added_schema(schema)
+            {
+                self.abort_transaction(&tx_record, &tx_version, &[], &err.to_string())
+                    .await;
+                return Err(err.into());
+            }
+        }
 
         // Step 4: Prepare phase
         let mut prepared: Vec<PreparedTable> = Vec::with_capacity(sorted_tables.len());

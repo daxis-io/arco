@@ -76,6 +76,7 @@ export CARGO_TARGET_DIR="$scratch/lakekeeper-target"
 cd "$lakekeeper"
 rustc --version | tee "$receipts/lakekeeper-rustc.txt"
 cargo test --locked -p lakekeeper --no-default-features --features test-utils --test arco_load -- --nocapture 2>&1 | tee "$receipts/lakekeeper-test.log"
+rustup component add clippy 2>&1 | tee "$receipts/lakekeeper-clippy-install.log"
 cargo clippy --locked -p lakekeeper --no-default-features --features test-utils --test arco_load --no-deps 2>&1 | tee "$receipts/lakekeeper-clippy.log"
 
 export CARGO_TARGET_DIR="$scratch/arco-target"

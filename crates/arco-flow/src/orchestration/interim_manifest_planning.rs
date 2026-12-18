@@ -1817,6 +1817,13 @@ pub enum DependencyRelease<'a> {
 impl DependencyRelease<'static> {
     /// Checks the selected barrier once before an automation activation reads its planning cut.
     /// A remote compactor owns the refresh lock so an older server can refuse without opening a fence.
+    ///
+    /// # Errors
+    /// Returns a refusal if preflight observes a pointer envelope that refuses
+    /// legacy effects (a claimed pointer, a claimed pointer on a store without
+    /// bounded metadata reads, or an invalid pointer envelope). Other barrier
+    /// read or refresh failures keep the legacy rule and return
+    /// `Ok(Self::Preflight(false))`.
     pub async fn preflight(
         storage: &ScopedStorage,
         compactor: &MicroCompactor,

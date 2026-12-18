@@ -77,7 +77,7 @@ impl Fixture {
         authority
             .create_catalog(
                 "private_create_response",
-                Some("private description".into()),
+                Some("private description"),
                 WriteOptions::default()
                     .with_idempotency_key("create-key")
                     .with_caller(caller),
@@ -98,6 +98,7 @@ impl Fixture {
                 })
             })
             .unwrap();
+        let prefix = storage.scope().prefix();
         let mut inline = BTreeMap::new();
         for path in storage.list(&paths.base_prefix()).await.unwrap() {
             if path.as_str() != HEAD && !before.contains(&path) {
@@ -105,10 +106,7 @@ impl Fixture {
                     path.as_str().to_owned(),
                     STANDARD.encode(storage.get_raw(path.as_str()).await.unwrap()),
                 );
-                trace
-                    .delete(&format!("{}/{path}", storage.scope().prefix()))
-                    .await
-                    .unwrap();
+                trace.delete(&format!("{prefix}/{path}")).await.unwrap();
             }
         }
         assert_eq!(inline.len(), 4);
@@ -130,7 +128,7 @@ impl Fixture {
                 decision: None,
             }),
         });
-        let head = format!("{}/{HEAD}", storage.scope().prefix());
+        let head = format!("{prefix}/{HEAD}");
         let version = put_head(&trace, &head, original.clone(), WritePrecondition::None).await;
         trace.clear_operations();
         Self {

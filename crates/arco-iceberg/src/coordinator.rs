@@ -363,7 +363,7 @@ impl<S: StorageBackend, P: PointerStore> MultiTableTransactionCoordinator<S, P> 
         let mut sorted_tables = tables;
         sorted_tables.sort_by_key(|t| t.table_uuid);
 
-        // Preserve prepare-time error ordering while keeping invalid schemas from staging any member.
+        // The preflight only controls staging. Ordered prepare still reports the first error.
         let stage_metadata = !sorted_tables
             .iter()
             .flat_map(|table| &table.request.updates)
@@ -388,6 +388,15 @@ impl<S: StorageBackend, P: PointerStore> MultiTableTransactionCoordinator<S, P> 
                     return Err(e);
                 }
             }
+        }
+
+        if !stage_metadata || prepared.len() != sorted_tables.len() {
+            let error = IcebergError::Internal {
+                message: "Transaction preparation did not stage every table".to_string(),
+            };
+            self.abort_transaction(&tx_record, &tx_version, &prepared, &error.to_string())
+                .await;
+            return Err(error.into());
         }
 
         // Build transaction record with table entries

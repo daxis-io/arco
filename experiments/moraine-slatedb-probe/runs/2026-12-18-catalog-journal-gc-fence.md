@@ -8,7 +8,7 @@ qualification and not a production cutover.
 
 ## Identity
 
-- Source commit: `d43ca88f`
+- Source commit: `96b7d169`
 - Authority format: `journal/v2/head.json`
 - Pack prefix: `journal/v2/packs/`
 - Local deterministic suite: 13 journal-pack tests
@@ -66,19 +66,28 @@ cargo shared test --locked --manifest-path experiments/moraine-slatedb-probe/Car
 The existing opt-in benchmark tests were ignored.
 ```
 
-## Provider boundary still open
+## Real S3 qualification
 
-No real-S3 deletion run was performed in this phase because the AWS SSO device
-authorization was not completed. The following remain provider gates:
+The clean staging campaign passed on source `96b7d169`, with actor SHA-256
+`7ff6d95a6f078e16844034f5ac52341af5158ab698e3119479495f453f82b91f`:
 
-- ambiguous or delayed DELETE behavior, including versioned-bucket historical
-  versions and delete markers;
-- restart and resume against real S3 after zero and partial candidate deletes;
-- stale in-flight publishers and provider-visible request ordering;
-- real inventory pagination and object-count/byte budgets; and
-- a fresh v2 hosted campaign with the actor and trace identity recorded.
+- the normal journal path completed through revision 3;
+- two orphan packs were inventoried and fenced;
+- one candidate was deleted, and release correctly remained blocked;
+- a fresh actor resumed the same fence, deleted the remaining live candidate,
+  and released it; and
+- a fresh exact read at the earlier revision preserved the earlier catalog
+  state after deletion and release.
 
-The lifecycle code therefore establishes a safe prototype contract and passes
-local/provider-shaped tests, but it does not claim that S3 historical versions
-were reclaimed or that a real provider can meet the fence timing and recovery
-budgets. No customer cutover or ADR-043 change follows from this phase.
+Evidence:
+`/Users/ethanurbanski/arco-performance-evidence/20261218-catalog-journal-gc-v2-140ee9e5-r8`
+
+The existing staging role denied `s3:ListBucketVersions`, so version-state
+inspection is recorded as unavailable. This run therefore proves current-key
+delete and restart/recovery behavior on real S3, but does not prove historical
+version reclamation or delete-marker cleanup in a versioned bucket. The failed
+attempts are preserved under the adjacent `r2` through `r7` evidence bundles.
+
+Stale in-flight publisher behavior, longer inventory pagination, and sustained
+object-count/byte budgets remain follow-up gates. No customer cutover or
+ADR-043 change follows from this phase.

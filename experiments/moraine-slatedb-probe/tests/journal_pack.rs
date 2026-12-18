@@ -128,6 +128,69 @@ fn exact_revisions_survive_pack_and_reopen() {
 }
 
 #[test]
+fn retained_tokens_survive_selected_pack_and_orphan_reclamation() {
+    let authority = JournalAuthority::new("root-retention", 4).expect("authority");
+    let first = authority.commit("r1", vec![put("a", "1")]).expect("r1");
+    let second = authority.commit("r2", vec![put("b", "2")]).expect("r2");
+
+    let selected = authority.prepare_pack(2).expect("prepare selected pack");
+    authority
+        .publish_pack(selected)
+        .expect("publish selected pack");
+    let selected_id = authority
+        .head()
+        .expect("head")
+        .selected_pack_ids
+        .into_iter()
+        .next()
+        .expect("selected pack id");
+
+    let third = authority.commit("r3", vec![put("c", "3")]).expect("r3");
+    let stale = authority.prepare_pack(1).expect("prepare stale pack");
+    authority.commit("r4", vec![put("d", "4")]).expect("r4");
+    authority
+        .publish_pack(stale)
+        .expect_err("stale pack must become an orphan");
+    let orphan_id = authority
+        .head()
+        .expect("head")
+        .orphan_pack_ids
+        .into_iter()
+        .next()
+        .expect("orphan pack id");
+
+    assert!(authority.delete_orphan_pack(&selected_id).is_err());
+    assert_eq!(
+        authority.read_at(&first.token).expect("retained r1")["a"],
+        Bytes::from_static(b"1")
+    );
+    assert_eq!(
+        authority.read_at(&second.token).expect("retained r2").len(),
+        2
+    );
+    assert_eq!(
+        authority.read_at(&third.token).expect("retained r3").len(),
+        3
+    );
+
+    authority
+        .delete_orphan_pack(&orphan_id)
+        .expect("reclaim unselected orphan");
+    assert_eq!(authority.head().expect("head").orphan_pack_count, 0);
+    assert_eq!(
+        authority.read_at(&first.token).expect("r1 after reclaim")["a"],
+        Bytes::from_static(b"1")
+    );
+    assert_eq!(
+        authority
+            .read_at(&third.token)
+            .expect("r3 after reclaim")
+            .len(),
+        3
+    );
+}
+
+#[test]
 fn serialized_reopen_preserves_selected_state_and_lost_ack_replay() {
     let authority = JournalAuthority::new("root-serialized", 3).expect("authority");
     let first = authority.commit("r1", vec![put("a", "1")]).expect("r1");

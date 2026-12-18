@@ -175,6 +175,8 @@ pub struct HeadView {
     pub latest_revision: u64,
     /// Number of selected immutable packs.
     pub selected_pack_count: usize,
+    /// IDs of immutable packs currently selected by HEAD.
+    pub selected_pack_ids: Vec<String>,
     /// Number of inline entries remaining in HEAD.
     pub inline_tail_count: usize,
     /// Number of uploaded but unselected pack objects.
@@ -698,6 +700,12 @@ impl JournalAuthority {
             .iter()
             .map(|pack| pack.object_id.as_str())
             .collect();
+        let selected_pack_ids = state
+            .head
+            .packs
+            .iter()
+            .map(|pack| pack.object_id.clone())
+            .collect();
         let orphan_pack_ids: Vec<String> = state
             .packs
             .keys()
@@ -708,6 +716,7 @@ impl JournalAuthority {
             storage_version: state.head_version,
             latest_revision: state.head.latest_revision,
             selected_pack_count: state.head.packs.len(),
+            selected_pack_ids,
             inline_tail_count: state.head.tail.len(),
             orphan_pack_count: orphan_pack_ids.len(),
             orphan_pack_ids,

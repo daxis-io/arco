@@ -19,7 +19,7 @@ use arco_catalog::{
 use arco_core::ScopedStorage;
 use arco_storage_s3::S3StorageBackend;
 use moraine_slatedb_probe::catalog_journal::CatalogJournalAuthority;
-use moraine_slatedb_probe::journal::{ObjectJournalAuthority, RevisionToken};
+use moraine_slatedb_probe::journal::{ObjectJournalAuthority, ObjectJournalGc, RevisionToken};
 use serde_json::{Value, json};
 
 const BUCKET: &str = "moraine-loopback";
@@ -95,7 +95,7 @@ fn check_trace_scope(method: &str, host: &str, path: &str, _prefix: Option<&str>
     let in_scope = TRACE_SCOPE
         .get()
         .is_some_and(|(expected_host, root)| host == expected_host && path.starts_with(root));
-    if !in_scope || !matches!(method, "GET" | "HEAD" | "PUT") {
+    if !in_scope || !matches!(method, "DELETE" | "GET" | "HEAD" | "PUT") {
         let _ = emit(&json!({"error":"request outside admitted scope"}));
         std::process::exit(1);
     }
@@ -417,6 +417,43 @@ async fn run(
             Ok(json!({"status":"consolidated"}))
         }
         ("journal-cleanup-candidates", []) => cleanup_candidates(&storage).await,
+        ("journal-gc-arm", []) => {
+            let gc = ObjectJournalGc::new(storage.clone(), "catalog");
+            let lease = gc.arm(gc.prepare().await?).await?;
+            Ok(json!({
+                "status": "gc_armed",
+                "epoch": lease.epoch(),
+                "candidate_count": lease.candidate_ids().len(),
+            }))
+        }
+        ("journal-gc-delete", [count]) => {
+            let gc = ObjectJournalGc::new(storage.clone(), "catalog");
+            let lease = gc
+                .recover()
+                .await?
+                .ok_or("journal GC fence is not active")?;
+            let candidates = lease.candidate_ids();
+            let requested: usize = count.parse()?;
+            let delete_count = requested.min(candidates.len());
+            for object_id in candidates.iter().take(delete_count) {
+                gc.delete_candidate(&lease, object_id).await?;
+            }
+            Ok(json!({
+                "status": "gc_deleted",
+                "epoch": lease.epoch(),
+                "deleted": delete_count,
+                "remaining": candidates.len() - delete_count,
+            }))
+        }
+        ("journal-gc-release", []) => {
+            let gc = ObjectJournalGc::new(storage.clone(), "catalog");
+            let lease = gc
+                .recover()
+                .await?
+                .ok_or("journal GC fence is not active")?;
+            gc.release(lease).await?;
+            Ok(json!({"status": "gc_released"}))
+        }
         ("stock-init", []) => {
             stock
                 .create_catalog("probe", None, WriteOptions::default())

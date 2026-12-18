@@ -22,7 +22,7 @@ def digest(path):
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
-def make_target(base_path, evidence, prefix):
+def make_target(base_path, evidence, prefix, *, enable_gc=False):
     base = json.loads(base_path.read_text())
     target = {
         key: base[key]
@@ -58,6 +58,15 @@ def make_target(base_path, evidence, prefix):
             },
         ],
     }
+    if enable_gc:
+        policy["Statement"][1]["Action"].append("s3:ListBucketVersions")
+        policy["Statement"].append(
+            {
+                "Effect": "Allow",
+                "Action": ["s3:DeleteObject"],
+                "Resource": f"{base_arn}/{prefix}/journal/v2/packs/*",
+            }
+        )
     save(input_dir / "session-policy.json", policy)
     return input_path
 
@@ -287,6 +296,81 @@ def exercise(run):
     }
 
 
+def exercise_gc(run):
+    workspace = "catalog-journal-gc"
+    run.call("gc-init", "journal-init", workspace=workspace)
+    seed = run.call("gc-seed", "journal-create", "hot", "gc-seed", "gc-seed", workspace=workspace)
+    first = run.call("gc-first", "journal-create", "hot", "gc-first", "gc-first", workspace=workspace)
+    run.call("gc-pack-first", "journal-pack", "2", workspace=workspace)
+    run.call("gc-second", "journal-create", "hot", "gc-second", "gc-second", workspace=workspace)
+    run.call("gc-third", "journal-create", "hot", "gc-third", "gc-third", workspace=workspace)
+    run.call("gc-pack-second", "journal-pack", "2", workspace=workspace)
+    run.call("gc-consolidate", "journal-consolidate", workspace=workspace)
+    candidates = run.call("gc-candidates", "journal-cleanup-candidates", workspace=workspace)
+    require(len(candidates["candidates"]) == 2, "consolidation did not leave two orphan packs")
+
+    armed = run.call("gc-arm", "journal-gc-arm", workspace=workspace)
+    require(armed["status"] == "gc_armed" and armed["candidate_count"] == 2, "GC arm mismatch")
+    partial = run.call("gc-delete-one", "journal-gc-delete", "1", workspace=workspace)
+    require(partial["deleted"] == 1 and partial["remaining"] == 1, "partial GC delete mismatch")
+    blocked = run.call("gc-release-blocked", "journal-gc-release", workspace=workspace, require_success=False)
+    require(blocked["exit"] != 0, "GC released with a candidate still visible")
+    finished = run.call("gc-delete-rest", "journal-gc-delete", "99", workspace=workspace)
+    require(finished["deleted"] == 1 and finished["remaining"] == 0, "GC resume mismatch")
+    released = run.call("gc-release", "journal-gc-release", workspace=workspace)
+    require(released["status"] == "gc_released", "GC release failed")
+    after = run.call(
+        "gc-exact-read",
+        "journal-read",
+        "hot",
+        str(first["revision"]),
+        first["witness"],
+        workspace=workspace,
+    )
+    require(after["value"] == {"gc-seed": seed["table"]["id"], "gc-first": first["table"]["id"]}, "GC changed exact read")
+    return {
+        "status": "passed",
+        "candidate_count": len(candidates["candidates"]),
+        "partial_delete": partial["deleted"],
+    }
+
+
+def list_versions(target):
+    listing = aws(
+        [
+            "s3api",
+            "list-object-versions",
+            "--bucket",
+            target.bucket,
+            "--prefix",
+            target.prefix + "/journal/v2/",
+            "--max-keys",
+            "1000",
+            "--no-paginate",
+        ],
+        target.cli_env(),
+    )
+    return {
+        "versions": [
+            {
+                "key": row["Key"],
+                "version_id": row.get("VersionId"),
+                "is_latest": row.get("IsLatest", False),
+            }
+            for row in listing.get("Versions", [])
+        ],
+        "delete_markers": [
+            {
+                "key": row["Key"],
+                "version_id": row.get("VersionId"),
+                "is_latest": row.get("IsLatest", False),
+            }
+            for row in listing.get("DeleteMarkers", [])
+        ],
+        "is_truncated": listing.get("IsTruncated", False),
+    }
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("actor", type=Path, help="built catalog_journal_s3 actor")
@@ -303,6 +387,7 @@ def main():
         default=180,
         help="maximum seconds for each fresh actor process",
     )
+    parser.add_argument("--gc", action="store_true", help="run the v2 S3 GC exercise")
     args = parser.parse_args()
 
     require(__debug__, "assertions required")
@@ -318,7 +403,9 @@ def main():
     os.umask(0o077)
     evidence.mkdir(mode=0o700, parents=True)
     try:
-        target_input = make_target(args.base_target.resolve(strict=True), evidence, args.prefix)
+        target_input = make_target(
+            args.base_target.resolve(strict=True), evidence, args.prefix, enable_gc=args.gc
+        )
         target = Staging(target_input, evidence)
         target.admit()
         run = Run(
@@ -331,6 +418,9 @@ def main():
             source_head,
         )
         summary = exercise(run)
+        if args.gc:
+            summary["gc"] = exercise_gc(run)
+            summary["version_state"] = list_versions(target)
         summary.update(
             {
                 "actor_sha256": actor_sha256,

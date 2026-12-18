@@ -311,6 +311,20 @@ pub struct ObjectGcLease {
     candidates: BTreeSet<String>,
 }
 
+impl ObjectGcLease {
+    /// Returns the immutable candidate keys captured by the persisted fence.
+    #[must_use]
+    pub fn candidate_ids(&self) -> Vec<String> {
+        self.candidates.iter().cloned().collect()
+    }
+
+    /// Returns the persisted reclamation epoch.
+    #[must_use]
+    pub const fn epoch(&self) -> u64 {
+        self.epoch
+    }
+}
+
 impl ObjectJournalAuthority {
     const HEAD_PATH: &'static str = "journal/v2/head.json";
     const PACK_PREFIX: &'static str = "journal/v2/packs/";

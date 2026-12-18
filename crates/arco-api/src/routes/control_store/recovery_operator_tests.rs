@@ -31,6 +31,7 @@ const FAKE_HEAD: &str = "test-recovery/HEAD";
 struct AuditStorage {
     trace: TracingMemoryBackend,
     lose_attempt_ack: bool,
+    lose_head_ack: bool,
     attempt_ack_gate: Option<Arc<AttemptAckGate>>,
 }
 
@@ -63,6 +64,12 @@ impl StorageBackend for AuditStorage {
                 gate.release.notified().await;
             }
         }
+        if self.lose_head_ack
+            && path.ends_with(arco_catalog::qualification_inline::HEAD)
+            && matches!(result, WriteResult::Success { .. })
+        {
+            return Err(arco_core::Error::storage("lost HEAD acknowledgement"));
+        }
         Ok(result)
     }
 
@@ -72,6 +79,28 @@ impl StorageBackend for AuditStorage {
 
     async fn get_range(&self, path: &str, range: Range<u64>) -> arco_core::Result<Bytes> {
         self.trace.get_range(path, range).await
+    }
+
+    async fn get_bounded_with_meta(
+        &self,
+        path: &str,
+        max_bytes: usize,
+    ) -> arco_core::Result<(Bytes, ObjectMeta)> {
+        let missing = || arco_core::Error::NotFound(path.to_owned());
+        let before = self.trace.head(path).await?.ok_or_else(missing)?;
+        let bytes = self
+            .trace
+            .get_range(path, 0..(max_bytes as u64 + 1))
+            .await?;
+        let after = self.trace.head(path).await?.ok_or_else(missing)?;
+        // The tracing store advances its local version on every PUT to this object.
+        if before.version != after.version
+            || bytes.len() > max_bytes
+            || before.size != bytes.len() as u64
+        {
+            return Err(arco_core::Error::storage("could not pin a bounded HEAD"));
+        }
+        Ok((bytes, before))
     }
 
     async fn delete(&self, path: &str) -> arco_core::Result<()> {
@@ -120,6 +149,7 @@ async fn fixture(lose_attempt_ack: bool) -> (AppState, TracingMemoryBackend, Str
     let storage = Arc::new(AuditStorage {
         trace: trace.clone(),
         lose_attempt_ack,
+        lose_head_ack: false,
         attempt_ack_gate: None,
     });
     let seed = ScopedStorage::new(storage.clone(), TENANT, WORKSPACE).expect("fixture scope");
@@ -140,10 +170,14 @@ async fn fixture(lose_attempt_ack: bool) -> (AppState, TracingMemoryBackend, Str
 }
 
 fn bearer(workspace: &str, group: &str) -> String {
+    bearer_for(workspace, group, "recovery-operator")
+}
+
+fn bearer_for(workspace: &str, group: &str, principal: &str) -> String {
     let token = jsonwebtoken::encode(
         &jsonwebtoken::Header::new(jsonwebtoken::Algorithm::HS256),
         &serde_json::json!({
-            "tenant": TENANT, "workspace": workspace, "sub": "recovery-operator",
+            "tenant": TENANT, "workspace": workspace, "sub": principal,
             "groups": [group],
             "exp": (chrono::Utc::now() + chrono::Duration::hours(1)).timestamp(),
         }),

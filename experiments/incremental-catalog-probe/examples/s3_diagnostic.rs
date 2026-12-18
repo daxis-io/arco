@@ -334,21 +334,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
             }
         }
-        // Physical selection witness is separate from logical token readback.
-        // Keep the same bounded V3 HEAD read used by the authority.
+        // A separate validated HEAD cut, not the snapshot of earlier reads.
         phase("fresh-selection-witness");
-        let (bytes, meta) = storage
-            .get_bounded_with_meta("experiments/indexed-journal-v3/head.json", 256 * 1024)
-            .await?;
-        if bytes.len() != meta.size as usize || meta.version.is_empty() {
-            return Err("selection witness byte/version binding".into());
-        }
-        let selected: Value = serde_json::from_slice(&bytes)?;
-        let packs = selected["packs"]
-            .as_array()
-            .ok_or("selected packs missing")?;
+        let (head_version, packs) = authority.selected_pack_paths().await?;
         emit(
-            json!({"source_sha":built,"mode":mode,"verified_revisions":tokens.len(),"selected_packs":packs,"trace":*TRACE.lock().map_err(|_|"trace lock")?}),
+            json!({"source_sha":built,"mode":mode,"verified_revisions":tokens.len(),"selected_head_version":head_version,"selected_packs":packs,"trace":*TRACE.lock().map_err(|_|"trace lock")?}),
         );
         return Ok(());
     }

@@ -377,7 +377,9 @@ mod tests {
     };
     use super::*;
     use crate::retention_coordination::settled_epoch_version;
-    use crate::workspace_snapshot::{RETENTION_GC_LOCK_PATH, RetentionPinLatest};
+    use crate::workspace_snapshot::{
+        RETENTION_GC_LOCK_PATH, RetentionPinLatest, RetentionPinRevision,
+    };
     use arco_core::WritePrecondition;
     use arco_core::canonical_json::to_canonical_bytes;
     use arco_core::lock::DistributedLock;
@@ -494,6 +496,48 @@ mod tests {
         }
     }
 
+    async fn assert_bad_predecessor_is_retained(
+        storage: &ScopedStorage,
+        reference: &ManagedDeltaSnapshotRef,
+        original: &RetentionPinRevision,
+        hold: &HoldRecords,
+        now: DateTime<Utc>,
+    ) {
+        let pin = original.pin_id();
+        let selector = &hold.paths[0];
+        let release = original.release(2, Utc::now()).unwrap();
+        let mut bad_chain: Value = serde_json::to_value(release).unwrap();
+        bad_chain["predecessor"]["revision_sha256"] = format!("sha256:{}", "0".repeat(64)).into();
+        let bad_chain = to_canonical_bytes(&bad_chain).unwrap();
+        let selected = RetentionPinLatest::new(
+            pin,
+            2,
+            &hold.paths[1],
+            format!("sha256:{}", digest(&bad_chain)),
+        )
+        .unwrap();
+        storage
+            .put_raw(
+                &hold.paths[1],
+                bad_chain.clone().into(),
+                WritePrecondition::DoesNotExist,
+            )
+            .await
+            .unwrap();
+        let selected: Bytes = encode_retention_pin_latest(&selected).unwrap().into();
+        storage
+            .put_raw(selector, selected.clone(), WritePrecondition::None)
+            .await
+            .unwrap();
+        assert!(
+            reclaim_at(storage, PLAN, pin, reference, now)
+                .await
+                .is_err()
+        );
+        assert_eq!(storage.get_raw(selector).await.unwrap(), selected);
+        assert_eq!(storage.get_raw(&hold.paths[1]).await.unwrap(), bad_chain);
+    }
+
     #[tokio::test]
     async fn reclamation_retains_unproven_or_changed_pin_evidence() {
         let (storage, descriptor, _) = fixture().await;
@@ -560,37 +604,7 @@ mod tests {
         );
         assert!(storage.head_raw(&selector).await.unwrap().is_some());
 
-        let release = original.release(2, Utc::now()).unwrap();
-        let mut bad_chain: Value = serde_json::to_value(release).unwrap();
-        bad_chain["predecessor"]["revision_sha256"] = format!("sha256:{}", "0".repeat(64)).into();
-        let bad_chain = to_canonical_bytes(&bad_chain).unwrap();
-        let selected = RetentionPinLatest::new(
-            &pin,
-            2,
-            &hold.paths[1],
-            format!("sha256:{}", digest(&bad_chain)),
-        )
-        .unwrap();
-        storage
-            .put_raw(
-                &hold.paths[1],
-                bad_chain.clone().into(),
-                WritePrecondition::DoesNotExist,
-            )
-            .await
-            .unwrap();
-        let selected: Bytes = encode_retention_pin_latest(&selected).unwrap().into();
-        storage
-            .put_raw(&selector, selected.clone(), WritePrecondition::None)
-            .await
-            .unwrap();
-        assert!(
-            reclaim_at(&storage, PLAN, &pin, &reference, now)
-                .await
-                .is_err()
-        );
-        assert_eq!(storage.get_raw(&selector).await.unwrap(), selected);
-        assert_eq!(storage.get_raw(&hold.paths[1]).await.unwrap(), bad_chain);
+        assert_bad_predecessor_is_retained(&storage, &reference, &original, &hold, now).await;
 
         let (reference, orphan) = retain(&storage, &descriptor, PLAN).await;
         let orphan_selector = retention_pin_latest_path(&orphan).unwrap();

@@ -273,8 +273,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     if mode != "run" {
         return Err("unsupported diagnostic mode".into());
     }
+    let continued = args.get(1).is_some_and(|arg| arg == "successor");
     let cached = match args.get(1).map(String::as_str) {
-        Some("cached") => true,
+        Some("cached" | "successor") => true,
         Some("uncached") => false,
         _ => return Err("cache mode required".into()),
     };
@@ -310,7 +311,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     let seed = freeze_schema_commit(production::command("seed", None), options("seed"))?;
     phase("untimed-seed");
-    if cached {
+    let mut successor = None;
+    if continued {
+        successor = Some(
+            commit::prepare_cached(&authority, &context, &seed)
+                .await?
+                .publish_successor()
+                .await?
+                .1,
+        );
+    } else if cached {
         commit::execute_cached(&authority, &context, &seed).await?;
     } else {
         commit::execute(&authority, &storage, &seed).await?;
@@ -327,30 +337,40 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         let request = freeze_schema_commit(command, options(&name))?;
         phase(&format!("schema-{index:02}"));
         let start = Instant::now();
-        let pending = if cached {
+        let used_successor = successor.is_some();
+        let pending = if let Some(previous) = successor.take() {
+            commit::prepare_successor(&authority, &context, &request, previous).await?
+        } else if cached {
             commit::prepare_cached(&authority, &context, &request).await?
         } else {
             commit::prepare(&authority, &storage, &request).await?
         };
         let rows = pending.records.clone();
-        let result = pending.publish().await?;
+        let result = if continued {
+            let (result, next) = pending.publish_successor().await?;
+            successor = Some(next);
+            result
+        } else {
+            pending.publish().await?
+        };
         let elapsed = start.elapsed().as_nanos();
         let response: Value = serde_json::from_slice(&result.response)?;
         if result.duplicate || response["value"]["name"] != name {
             return Err("unexpected original result".into());
         }
-        samples.push(json!({"name":name,"elapsed_ns":elapsed,"index_work":result.work}));
+        samples.push(json!({"name":name,"elapsed_ns":elapsed,"continued":used_successor,"index_work":result.work}));
         tokens.push(result.token);
         records.push(rows);
         if index % 2 == 1 {
             phase(&format!("pack-{index:02}"));
             let start = Instant::now();
             let work = authority.pack().await?;
+            successor = None;
             packs.push(json!({"elapsed_ns":start.elapsed().as_nanos(),"work":work}));
         }
     }
     emit(
-        json!({"source_sha":built,"mode":mode,"cache":cached,"base_schemas":100,"timed_commits":6,"samples":samples,"packing":packs,"tokens":tokens,"records":records,"trace":*TRACE.lock().map_err(|_|"trace lock")?,"scope":"bounded diagnostic; no sustained maintenance or live policy qualification"}),
+        json!({"source_sha":built,"mode":mode,"cache":cached,"continuation":continued,"base_schemas":100,"timed_commits":6,"samples":samples,"packing":packs,"tokens":tokens,"records":records,"trace":*TRACE.lock().map_err(|_|"trace lock")?,"scope":"bounded diagnostic; no sustained maintenance or live policy qualification"}),
     );
     Ok(())
 }

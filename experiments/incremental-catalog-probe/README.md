@@ -362,3 +362,11 @@ opt-in qualification path, not routing, group commit or a WAL protocol. There is
 no regional latency claim for this source. Failed speculative preparation's work
 is visible in backend/HTTP counters; the fallback result's `Work` covers its fresh
 preparation only. Use transport counters for the full failed-attempt bill.
+
+The regional diagnostic accepts `run successor` alongside the cached/uncached
+controls. The untimed seed returns the first continuation. Packing discards it,
+so timed commits 0, 1, 3 and 5 can use PUT only; commits 2 and 4 pin fresh HEAD
+after packing. Each sample records whether it used a continuation. All modes
+retain the same six timed four-record writes, three packs and fresh exact reads.
+The driver must count the refreshes and packing work as well as uninterrupted
+continuation latency; these runs do not represent an unbounded warm service.

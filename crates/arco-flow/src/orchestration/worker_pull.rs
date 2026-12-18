@@ -373,12 +373,28 @@ impl PullState {
 }
 
 pub(crate) struct PullUpdate<'a> {
+    pub(crate) fence: u64,
     pub(crate) state: PullState,
     pub(crate) events: Vec<OrchestrationEvent>,
     pub(crate) expected_revision: Option<String>,
     pub(crate) preloaded_projection: Option<(&'a OrchestrationManifest, &'a FoldState)>,
     pub(crate) valid_before: Option<DateTime<Utc>>,
     pub(crate) clock: Clock,
+}
+
+impl PullUpdate<'_> {
+    pub(crate) fn trace_stage(&self, stage: &'static str) {
+        trace_publication_stage(self.fence, stage);
+    }
+}
+
+fn trace_publication_stage(fence: u64, stage: &'static str) {
+    tracing::debug!(
+        target: "arco_flow::worker_pull::publication",
+        fence,
+        stage,
+        "worker-pull publication stage"
+    );
 }
 
 enum Readback {
@@ -1130,19 +1146,18 @@ impl WorkerPull {
         let work_deadline = deadline - LOCK_RELEASE_RESERVE;
         for _ in 0..3 {
             let guard = Self::before(work_deadline, lock.acquire(DEFAULT_LOCK_TTL, 8)).await??;
-            let result = Self::before(
+            let fence = guard.fencing_token().sequence();
+            let timed_work = Self::before(
                 work_deadline,
-                Box::pin(self.transact_locked(
-                    sequence,
-                    guard.fencing_token().sequence(),
-                    preloaded.take(),
-                    &mut decide,
-                )),
+                Box::pin(self.transact_locked(sequence, fence, preloaded.take(), &mut decide)),
             )
             .await;
+            if timed_work.is_err() {
+                trace_publication_stage(fence, "work_timeout");
+            }
             // Keep the guard outside the canceled work so one-shot hosts can await release.
             Self::before(deadline, guard.release()).await??;
-            let result = result?;
+            let result = timed_work?;
             if matches!(&result, Err(PullError::Authority(Error::Core(arco_core::Error::PreconditionFailed { message }))) if message == PULL_RECHECK)
             {
                 continue;
@@ -1236,6 +1251,7 @@ impl WorkerPull {
         let preloaded_projection = manifest.uses_worker_pull().then_some((&manifest, &fold));
         let reuse_after_publish = decision.events.is_empty() && preloaded_projection.is_some();
         let update = PullUpdate {
+            fence,
             state: authority,
             events: decision.events,
             expected_revision: manifest
@@ -1249,10 +1265,10 @@ impl WorkerPull {
             .compactor
             .compact_worker_pull(
                 &update,
-                fence,
                 matches!(decision.readback, Readback::CompactedProjection),
             )
             .await?;
+        update.trace_stage("before_selected_readback");
         let selected = self
             .compactor
             .read_worker_pull_manifest(&published)

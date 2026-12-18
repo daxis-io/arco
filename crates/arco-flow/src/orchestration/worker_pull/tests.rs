@@ -481,7 +481,7 @@ impl ManualClock {
 }
 
 #[repr(u8)]
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 enum Fault {
     None,
     Before,
@@ -502,6 +502,10 @@ enum Fault {
     OmitSnapshots,
     PauseSnapshotHold,
     PausePreparedSnapshot,
+    DelayDeletions,
+    FenceBeforeSnapshot,
+    FenceBeforePointer,
+    FailFenceRead,
 }
 
 struct FaultBackend {
@@ -572,6 +576,11 @@ impl FaultBackend {
 #[async_trait::async_trait]
 impl StorageBackend for FaultBackend {
     async fn get(&self, path: &str) -> arco_core::Result<Bytes> {
+        if path == orchestration_compaction_lock_path()
+            && self.move_fault(Fault::FailFenceRead, Fault::None)
+        {
+            return Err(arco_core::Error::storage("fixture: fence read failed"));
+        }
         let l0 = path.contains("/state/orchestration/l0/");
         if l0 || path.contains("/state/orchestration/base/") {
             self.projection_reads.fetch_add(1, Ordering::SeqCst);
@@ -634,9 +643,12 @@ impl StorageBackend for FaultBackend {
         data: Bytes,
         precondition: WritePrecondition,
     ) -> arco_core::Result<WriteResult> {
-        if path.contains("/state/orchestration/manifests/")
-            && self.move_fault(Fault::PausePreparedSnapshot, Fault::None)
-        {
+        let snapshot = path.contains("/state/orchestration/manifests/");
+        let deletions = path.contains("/state/orchestration/l0/") && path.contains("/deletions.");
+        if deletions && self.move_fault(Fault::DelayDeletions, Fault::None) {
+            tokio::time::sleep(OPERATION_TIMEOUT).await;
+        }
+        if snapshot && self.move_fault(Fault::PausePreparedSnapshot, Fault::None) {
             self.arrived.notify_one();
             self.resume.notified().await;
         }
@@ -673,6 +685,12 @@ impl StorageBackend for FaultBackend {
         }
         let pointer_condition = Self::pointer(path).then(|| precondition.clone());
         let result = self.inner.put(path, data, precondition).await?;
+        if deletions {
+            self.move_fault(Fault::FenceBeforeSnapshot, Fault::FailFenceRead);
+        }
+        if snapshot {
+            self.move_fault(Fault::FenceBeforePointer, Fault::FailFenceRead);
+        }
         if let Some(condition) = pointer_condition {
             self.pointer_writes
                 .lock()
@@ -2533,6 +2551,181 @@ async fn timeout_awaits_fenced_release_then_replays_the_selected_grant() {
         host.compactor.load_state().await.unwrap().0.revision_ulid,
         selected.revision_ulid
     );
+}
+
+#[tokio::test(start_paused = true)]
+#[allow(clippy::too_many_lines)]
+async fn started_publication_failures_keep_the_claim_selected_until_authorized_replay() {
+    use crate::orchestration::compactor::format_manifest_id;
+    use crate::paths::{orchestration_manifest_pointer_path, orchestration_manifest_snapshot_path};
+
+    let work_budget = OPERATION_TIMEOUT.checked_sub(LOCK_RELEASE_RESERVE).unwrap();
+    for (fault, has_deletions, has_snapshot) in [
+        (Fault::DelayDeletions, false, false),
+        (Fault::FenceBeforeSnapshot, true, false),
+        (Fault::PausePreparedSnapshot, true, false),
+        (Fault::FenceBeforePointer, true, true),
+        (Fault::Before, true, true),
+    ] {
+        let backend = Arc::new(FaultBackend::new(Arc::new(MemoryBackend::new())));
+        let storage = backend.scope();
+        let clock = ManualClock::new();
+        let (host, mut plan) = snapshot_host(storage.clone(), &clock);
+        let OrchestrationEventData::PlanCreated { tasks, .. } = &mut plan.events[1].data else {
+            panic!("fixture plan missing tasks");
+        };
+        tasks[0].asset_key = Some("analytics.example".into());
+        host.accept_plan(&plan).await.unwrap();
+        snapshot_set_until(&host, (host.clock)() + TimeDelta::minutes(5)).await;
+        let claim = grant(host.claim("left", "first").await.unwrap());
+        let (prior, _) = host.compactor.load_state().await.unwrap();
+        let prior_pointer = storage
+            .get_raw(orchestration_manifest_pointer_path())
+            .await
+            .unwrap();
+        let l0 = "state/orchestration/l0";
+        let prior_artifacts = storage.list(l0).await.unwrap();
+        let lock = DistributedLock::new(
+            storage.backend().clone(),
+            orchestration_compaction_lock_path(),
+        );
+        let claim_fence = lock
+            .read_lock_info()
+            .await
+            .unwrap()
+            .unwrap()
+            .sequence_number;
+        let request = started_request(&claim, "left");
+
+        backend.arm(fault);
+        let invoked_at = TokioInstant::now();
+        let call = callback(&host, &claim, "started", &request);
+        tokio::pin!(call);
+        if matches!(fault, Fault::PausePreparedSnapshot) {
+            tokio::select! {
+                () = backend.arrived.notified() => {}
+                result = &mut call => panic!("start returned before manifest put: {result:?}"),
+            }
+            let held = lock.read_lock_info().await.unwrap().unwrap();
+            assert!(!held.is_expired());
+            assert_eq!(held.sequence_number, claim_fence + 2);
+            tokio::time::advance(work_budget + Duration::from_millis(100)).await;
+        }
+        let (status, body) = call.await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{fault:?}: {body}");
+        if matches!(fault, Fault::DelayDeletions | Fault::PausePreparedSnapshot) {
+            assert_eq!(body["error"], "worker-pull invocation timed out");
+            assert!((work_budget..OPERATION_TIMEOUT).contains(&invoked_at.elapsed()));
+        } else {
+            assert_eq!(body["error"], "worker-pull authority needs retry");
+        }
+        assert_eq!(backend.armed.load(Ordering::SeqCst), Fault::None as u8);
+        let released = lock.read_lock_info().await.unwrap().unwrap();
+        assert!(released.is_expired());
+        assert_eq!(released.sequence_number, claim_fence + 2);
+        assert_eq!(
+            storage
+                .get_raw(orchestration_manifest_pointer_path())
+                .await
+                .unwrap(),
+            prior_pointer
+        );
+
+        let candidate_artifacts = storage.list(l0).await.unwrap();
+        let added: Vec<_> = candidate_artifacts
+            .iter()
+            .filter(|path| !prior_artifacts.contains(path))
+            .map(arco_core::scoped_storage::ScopedPath::as_str)
+            .collect();
+        assert!(
+            added
+                .iter()
+                .any(|path| path.contains("/tasks.") && path.ends_with(".parquet"))
+        );
+        assert!(
+            added
+                .iter()
+                .any(|path| path.contains("/catalog_run_index/") && path.ends_with(".parquet"))
+        );
+        assert_eq!(
+            added.iter().any(|path| path.contains("/deletions.")),
+            has_deletions,
+            "{fault:?}"
+        );
+        let candidate_path =
+            orchestration_manifest_snapshot_path(&format_manifest_id(released.sequence_number));
+        assert_eq!(
+            storage.head_raw(&candidate_path).await.unwrap().is_some(),
+            has_snapshot,
+            "{fault:?}"
+        );
+        if has_snapshot {
+            let candidate: OrchestrationManifest =
+                serde_json::from_slice(&storage.get_raw(&candidate_path).await.unwrap()).unwrap();
+            assert_eq!(candidate.epoch, released.sequence_number);
+            assert!(
+                candidate.worker_pull.unwrap().receipts["first"]
+                    .started_at
+                    .is_some()
+            );
+        }
+
+        let (reopened, _) = snapshot_host(storage, &clock);
+        let (selected, fold) = reopened.compactor.load_state().await.unwrap();
+        assert_eq!(selected.revision_ulid, prior.revision_ulid);
+        assert_eq!(
+            fold.tasks[&("snapshot".into(), "task-000".into())].state,
+            TaskState::Dispatched
+        );
+        let authority = selected.worker_pull.unwrap();
+        let receipt = &authority.receipts["first"];
+        assert_eq!(receipt, &prior.worker_pull.unwrap().receipts["first"]);
+        assert!(receipt.started_at.is_none());
+        assert_eq!(authority.permits, [Some(claim.generation)]);
+        let wrong_worker = started_request(&claim, "right");
+        assert_eq!(
+            callback(&reopened, &claim, "started", &wrong_worker)
+                .await
+                .0,
+            StatusCode::UNAUTHORIZED
+        );
+
+        clock.jump(5);
+        let (status, body) = callback(&reopened, &claim, "started", &request).await;
+        assert_eq!(status, StatusCode::OK, "{fault:?}: {body}");
+        let (started, fold) = reopened.compactor.load_state().await.unwrap();
+        assert!(started.epoch > released.sequence_number);
+        assert_eq!(
+            started.previous_manifest_path,
+            Some(orchestration_manifest_snapshot_path(&prior.manifest_id))
+        );
+        assert_eq!(
+            fold.tasks[&("snapshot".into(), "task-000".into())].state,
+            TaskState::Running
+        );
+        let authority = started.worker_pull.unwrap();
+        assert_eq!(authority.permits, [Some(claim.generation)]);
+        assert!(matches!(authority.events.as_slice(), [event]
+            if matches!(event.data, OrchestrationEventData::TaskStarted { .. })));
+        assert_eq!(
+            body["serverTime"],
+            serde_json::json!(authority.receipts["first"].started_at)
+        );
+        assert_eq!(
+            callback(&reopened, &claim, "started", &request).await,
+            (status, body)
+        );
+        assert_eq!(
+            reopened
+                .compactor
+                .load_state()
+                .await
+                .unwrap()
+                .0
+                .revision_ulid,
+            started.revision_ulid
+        );
+    }
 }
 
 #[tokio::test]

@@ -298,29 +298,57 @@ fn stock_table_value(table: &arco_catalog::Table) -> Value {
 }
 
 async fn cleanup_candidates(storage: &ScopedStorage) -> Result<Value> {
-    let head: Value = serde_json::from_slice(&storage.get_raw("journal/head.json").await?)?;
+    let head_path = "journal/head.json";
+    let before = storage
+        .head_raw(head_path)
+        .await?
+        .ok_or("journal HEAD is missing")?;
+    let head: Value = serde_json::from_slice(&storage.get_raw(head_path).await?)?;
+    let after = storage
+        .head_raw(head_path)
+        .await?
+        .ok_or("journal HEAD disappeared")?;
+    if before.version != after.version || before.size != after.size {
+        return Err("journal HEAD changed while inventory was being read".into());
+    }
     let mut selected = BTreeSet::new();
     for pack in head["packs"]
         .as_array()
         .ok_or("journal HEAD packs must be an array")?
     {
-        selected.insert(
-            pack["object_id"]
-                .as_str()
-                .ok_or("journal pack reference must contain object_id")?
-                .to_owned(),
-        );
-    }
-    let mut candidates = Vec::new();
-    for path in storage.list("journal/packs/").await? {
-        if !selected.contains(path.as_str()) {
-            candidates.push(path.to_string());
+        let object_id = pack["object_id"]
+            .as_str()
+            .ok_or("journal pack reference must contain object_id")?
+            .to_owned();
+        if !object_id.starts_with("journal/packs/") || object_id.contains("..") {
+            return Err("journal pack reference is outside the pack prefix".into());
         }
+        selected.insert(object_id);
+    }
+    let candidates = storage
+        .list_meta("journal/packs/")
+        .await?
+        .into_iter()
+        .filter(|meta| !selected.contains(meta.path.as_str()))
+        .collect::<Vec<_>>();
+    let final_head = storage
+        .head_raw(head_path)
+        .await?
+        .ok_or("journal HEAD disappeared after inventory")?;
+    if before.version != final_head.version || before.size != final_head.size {
+        return Err("journal HEAD changed during pack inventory".into());
     }
     Ok(json!({
         "status": "cleanup_candidates",
+        "head_version": before.version,
         "selected": selected,
-        "candidates": candidates,
+        "candidates": candidates.iter().map(|meta| meta.path.as_str()).collect::<Vec<_>>(),
+        "candidate_metadata": candidates.iter().map(|meta| json!({
+            "path": meta.path.as_str(),
+            "size": meta.size,
+            "version": meta.version,
+            "last_modified": meta.last_modified,
+        })).collect::<Vec<_>>(),
     }))
 }
 

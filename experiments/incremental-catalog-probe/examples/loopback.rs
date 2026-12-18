@@ -65,7 +65,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     )?;
     let authority = Authority::new(storage.clone());
     let value = match command.as_str() {
-        "commit-initialize" | "cached-initialize" => {
+        "commit-initialize" | "cached-initialize" | "successor-initialize" => {
             let marker = FormatCapabilityMarkerV1::new(
                 storage.scope(),
                 MarkerAttestation {
@@ -83,7 +83,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .await?;
             json!({"token":authority.initialize_rows_fixture(production::rows(&schema_fixture_rows(100)?)).await?})
         }
-        "commit-pair" | "cached-pair" => {
+        "commit-pair" | "cached-pair" | "successor-pair" => {
             let caller_scope = ControlPlaneScope::workspace_alias("moraine", &workspace)?;
             let options = |key: &str| {
                 WriteOptions::default()
@@ -93,23 +93,34 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             let frozen =
                 freeze_schema_commit(production::command("first", None), options("commit-first"))?;
             let context = SchemaCommitContext::new(storage.clone());
-            let cached = command.starts_with("cached-");
+            let continued = command.starts_with("successor-");
+            let cached = continued || command.starts_with("cached-");
             let pending = if cached {
                 commit::prepare_cached(&authority, &context, &frozen).await?
             } else {
                 commit::prepare(&authority, &storage, &frozen).await?
             };
             let records = pending.records.clone();
-            let cold = pending.publish().await?;
+            let (cold, successor) = if continued {
+                let (cold, successor) = pending.publish_successor().await?;
+                (cold, Some(successor))
+            } else {
+                (pending.publish().await?, None)
+            };
             let mut command = production::command("second", None);
             command.id = "second-commit-id";
             let next = freeze_schema_commit(command, options("commit-second"))?;
-            let warm = if cached {
+            let warm = if let Some(successor) = successor {
+                commit::prepare_successor(&authority, &context, &next, successor)
+                    .await?
+                    .publish()
+                    .await?
+            } else if cached {
                 commit::execute_cached(&authority, &context, &next).await?
             } else {
                 commit::execute(&authority, &storage, &next).await?
             };
-            let after_pack = if cached {
+            let after_pack = if cached && !continued {
                 authority.pack().await?;
                 let mut command = production::command("after-pack", None);
                 command.id = "after-pack-id";
@@ -127,8 +138,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             };
             json!({"token":cold.token,"response":serde_json::from_slice::<Value>(&cold.response)?,"records":records,"cold":cold.work,"warm":warm.work,"after_pack":after_pack})
         }
-        "commit-pack" | "cached-pack" => json!({"work":authority.pack().await?}),
-        "commit-verify" | "cached-verify" => {
+        "commit-pack" | "cached-pack" | "successor-pack" => json!({"work":authority.pack().await?}),
+        "commit-verify" | "cached-verify" | "successor-verify" => {
             let token: Token = serde_json::from_str(&args.next().ok_or("token required")?)?;
             let records: Vec<(String, Vec<u8>, Option<i64>)> =
                 serde_json::from_str(&args.next().ok_or("records required")?)?;

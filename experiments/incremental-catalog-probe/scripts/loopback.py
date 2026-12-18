@@ -16,12 +16,12 @@ def exercise(executable):
     results = {}
 
     def phase(command, *args):
-        workspace = "cached" if command.startswith("cached-") else "records" if command.startswith("commit-") else ("production" if command.startswith("production-") else "indexed")
+        workspace = "successor" if command.startswith("successor-") else "cached" if command.startswith("cached-") else "records" if command.startswith("commit-") else ("production" if command.startswith("production-") else "indexed")
         with Actor(fixture, executable, command, workspace, command, args) as actor:
             result, rows = actor.collect()
         assert result["status"] == "passed", result
         results[command] = {"result": result["value"], "requests": rows}
-        if not command.startswith(("commit-", "cached-")):
+        if not command.startswith(("commit-", "cached-", "successor-")):
             assert not any(row["method"] == "HEAD" for row in rows), rows
         return result["value"], rows
 
@@ -79,6 +79,17 @@ def exercise(executable):
     verified, rows = phase("cached-verify", json.dumps(cached["token"]), json.dumps(cached["records"]))
     assert verified["replayed"] and verified["exact_four_records"]
     assert not any(row["method"] == "PUT" for row in rows)
+    phase("successor-initialize")
+    continued, rows = phase("successor-pair")
+    cold, warm = continued["cold"], continued["warm"]
+    assert warm["head_reads"] == warm["range_reads"] == 0
+    assert warm["put_attempts"] == 1
+    assert [r["method"] for r in rows] == ["GET", "HEAD", "GET"] + ["GET"] * cold["range_reads"] + ["PUT", "PUT"], rows
+    assert rows[-1]["if_match"] and rows[-1]["applied"]
+    phase("successor-pack")
+    checked, rows = phase("successor-verify", json.dumps(continued["token"]), json.dumps(continued["records"]))
+    assert checked["replayed"] and checked["exact_four_records"]
+    assert not any(r["method"] == "PUT" for r in rows)
     assert all(row["response"] in (200, 206) for row in fixture.trace)
     return {"adapter": "arco-storage-s3", "backend": "localhost fixture", "provider_qualified": False,
             "executable_sha256": hashlib.sha256(executable.read_bytes()).hexdigest(), "phases": results}

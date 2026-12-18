@@ -336,3 +336,29 @@ lost-ACK, corrupted-page, scope and scaling tests continue to apply. The localho
 cached pair now includes a pack and successor in the same process and asserts its
 actual GET+conditional-PUT shape. These request counts are local evidence; rerun
 the regional diagnostic on the new source before claiming an S3 latency gain.
+
+## Speculative write continuation
+
+A successful point publication can return a consumed `Successor` containing its
+exact HEAD bytes and the version returned by PUT. `begin_successor` accepts it
+only on the originating authority instance, and stages the next mutation without
+an authority GET. The complete-record fixture's `prepare_successor` uses the same
+interpreter, caller binding, marker context and receipt/intent encoders. An eligible
+warm continuation can therefore publish with one conditional PUT and no reads.
+
+All values from this preparation are speculative. Validation errors and receipt
+replay refresh through the regular preparation path before returning an answer.
+A competing writer or packer changes the version and makes publication conflict;
+retry requires a new HEAD read and complete preparation. A transport error yields
+ambiguity and no continuation; recover the receipt through fresh execution.
+The value cannot be cloned, serialized, imported from a different authority or
+used by current-read APIs. No production policy freshness is established.
+
+The localhost `successor-pair` asserts cold preparation followed by a one-PUT
+warm continuation, then packs and verifies the original four records and bound
+receipt from a fresh process. Tests cover independent writers, packing conflicts,
+foreign authority rejection, refreshed replay and lost-ACK recovery. This is an
+opt-in qualification path, not routing, group commit or a WAL protocol. There is
+no regional latency claim for this source. Failed speculative preparation's work
+is visible in backend/HTTP counters; the fallback result's `Work` covers its fresh
+preparation only. Use transport counters for the full failed-attempt bill.

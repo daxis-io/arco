@@ -6,7 +6,7 @@
 
 mod index;
 mod points;
-pub use points::PointTxn;
+pub use points::{PointTxn, Successor};
 
 use std::collections::BTreeMap;
 use std::ops::Range;

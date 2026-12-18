@@ -514,3 +514,210 @@ async fn complete_records_stay_warm_across_three_packs_and_fresh_reads_stay_exac
     assert!(backend.counts.snapshot()[1] > 0);
     assert_eq!(backend.counts.snapshot()[4], 0);
 }
+
+fn continuation_request(
+    name: &str,
+    idempotency: &str,
+    principal: Option<&str>,
+) -> FrozenSchemaCommit {
+    let mut command = production::command(name, None);
+    command.id = name;
+    let options = WriteOptions::default()
+        .with_idempotency_key(idempotency)
+        .with_caller(CatalogCaller::new(
+            principal.unwrap_or("alice"),
+            ControlPlaneScope::workspace_alias("tenant", "workspace").unwrap(),
+            None,
+        ));
+    freeze_schema_commit(command, options).unwrap()
+}
+
+#[tokio::test]
+async fn successor_commits_once_without_get_and_conflicts_after_an_independent_write() {
+    use arco_catalog::catalog_authority::commit_records::SchemaCommitContext;
+    let (backend, storage, authority) = fixture(true, 100).await;
+    let context = SchemaCommitContext::new(storage.clone());
+    let first = commit::prepare_cached(
+        &authority,
+        &context,
+        &continuation_request("first", "first", Some("alice")),
+    )
+    .await
+    .unwrap();
+    let (_, successor) = first.publish_successor().await.unwrap();
+    backend.counts.reset();
+    let pending = commit::prepare_successor(
+        &authority,
+        &context,
+        &continuation_request("second", "second", Some("alice")),
+        successor,
+    )
+    .await
+    .unwrap();
+    let rows = pending.records.clone();
+    let (outcome, successor) = pending.publish_successor().await.unwrap();
+    assert_eq!(&backend.counts.snapshot()[..5], &[0, 0, 0, 0, 1]);
+    assert_eq!(outcome.work.head_reads, 0);
+    assert_eq!(outcome.work.put_attempts, 1);
+    let fresh = Authority::new(storage.clone());
+    for (key, bytes, _) in rows {
+        assert_eq!(
+            fresh.get_at(&outcome.token, &key).await.unwrap().0.unwrap(),
+            bytes
+        );
+    }
+    commit::execute_cached(
+        &fresh,
+        &context,
+        &continuation_request("other", "other", Some("alice")),
+    )
+    .await
+    .unwrap();
+    backend.counts.reset();
+    let loser = commit::prepare_successor(
+        &authority,
+        &context,
+        &continuation_request("third", "third", Some("alice")),
+        successor,
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        loser.publish_successor().await,
+        Err(arco_incremental_catalog_probe::Error::Conflict)
+    ));
+    assert_eq!(&backend.counts.snapshot()[..5], &[0, 0, 0, 0, 1]);
+    let recovered = commit::execute_cached(
+        &authority,
+        &context,
+        &continuation_request("third", "third", Some("alice")),
+    )
+    .await
+    .unwrap();
+    assert!(!recovered.duplicate);
+}
+
+#[tokio::test]
+async fn successor_replay_refreshes_and_foreign_authority_is_rejected() {
+    use arco_catalog::catalog_authority::commit_records::SchemaCommitContext;
+    let (backend, storage, authority) = fixture(true, 100).await;
+    let context = SchemaCommitContext::new(storage.clone());
+    let request = continuation_request("first", "first", Some("alice"));
+    let (_, successor) = commit::prepare_cached(&authority, &context, &request)
+        .await
+        .unwrap()
+        .publish_successor()
+        .await
+        .unwrap();
+    backend.counts.reset();
+    let replay = commit::prepare_successor(&authority, &context, &request, successor)
+        .await
+        .unwrap()
+        .publish()
+        .await
+        .unwrap();
+    assert!(replay.duplicate);
+    assert_eq!(backend.counts.snapshot()[0], 1);
+    assert_eq!(backend.counts.snapshot()[4], 0);
+    let (_, successor) = commit::prepare_cached(
+        &authority,
+        &context,
+        &continuation_request("next", "next", Some("alice")),
+    )
+    .await
+    .unwrap()
+    .publish_successor()
+    .await
+    .unwrap();
+    let foreign = Authority::new(storage);
+    backend.counts.reset();
+    assert!(
+        commit::prepare_successor(
+            &foreign,
+            &context,
+            &continuation_request("bad", "bad", Some("alice")),
+            successor
+        )
+        .await
+        .is_err()
+    );
+    assert_eq!(&backend.counts.snapshot()[..5], &[0, 0, 0, 0, 0]);
+}
+
+#[tokio::test]
+async fn successor_is_invalidated_by_packing_and_lost_ack_requires_fresh_recovery() {
+    use arco_catalog::catalog_authority::commit_records::SchemaCommitContext;
+    let (backend, storage, authority) = fixture(true, 100).await;
+    let context = SchemaCommitContext::new(storage.clone());
+    let (_, successor) = commit::prepare_cached(
+        &authority,
+        &context,
+        &continuation_request("seed", "seed", Some("alice")),
+    )
+    .await
+    .unwrap()
+    .publish_successor()
+    .await
+    .unwrap();
+    authority.pack().await.unwrap();
+    let request = continuation_request("after", "after", Some("alice"));
+    let stale = commit::prepare_successor(&authority, &context, &request, successor)
+        .await
+        .unwrap();
+    assert!(matches!(
+        stale.publish_successor().await,
+        Err(arco_incremental_catalog_probe::Error::Conflict)
+    ));
+    let (_, successor) = commit::prepare_cached(&authority, &context, &request)
+        .await
+        .unwrap()
+        .publish_successor()
+        .await
+        .unwrap();
+    let lost = continuation_request("lost", "lost", Some("alice"));
+    let pending = commit::prepare_successor(&authority, &context, &lost, successor)
+        .await
+        .unwrap();
+    let (reached, release) = backend.arm("/head.json", true);
+    let task = tokio::spawn(async move { pending.publish_successor().await });
+    reached.await.unwrap();
+    release.send(()).unwrap();
+    assert!(matches!(
+        task.await.unwrap(),
+        Err(arco_incremental_catalog_probe::Error::Ambiguous)
+    ));
+    backend.counts.reset();
+    let recovered = commit::execute_cached(&authority, &context, &lost)
+        .await
+        .unwrap();
+    assert!(recovered.duplicate);
+    assert_eq!(backend.counts.snapshot()[0], 1);
+    assert_eq!(backend.counts.snapshot()[4], 0);
+}
+
+#[tokio::test]
+async fn successor_validation_error_refreshes_before_returning() {
+    use arco_catalog::catalog_authority::commit_records::SchemaCommitContext;
+    let (backend, storage, authority) = fixture(true, 100).await;
+    let context = SchemaCommitContext::new(storage);
+    let (_, successor) = commit::prepare_cached(
+        &authority,
+        &context,
+        &continuation_request("taken", "first", Some("alice")),
+    )
+    .await
+    .unwrap()
+    .publish_successor()
+    .await
+    .unwrap();
+    backend.counts.reset();
+    let error = commit::prepare_successor(
+        &authority,
+        &context,
+        &continuation_request("taken", "different", Some("alice")),
+        successor,
+    )
+    .await;
+    assert!(matches!(error, Err(CatalogError::AlreadyExists { .. })));
+    assert_eq!(&backend.counts.snapshot()[..5], &[1, 0, 0, 0, 0]);
+}

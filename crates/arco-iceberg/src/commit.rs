@@ -1832,9 +1832,6 @@ fn apply_update(
             schema,
             last_column_id,
         } => {
-            validate_added_schema(schema)?;
-            metadata.schemas.push(schema.clone());
-            last_added.schema = Some(schema.schema_id);
             let max_field_id = schema.fields.iter().map(|f| f.id).max();
             if let Some(max_field_id) = max_field_id
                 && max_field_id > metadata.last_column_id
@@ -1850,6 +1847,9 @@ fn apply_update(
                 }
                 metadata.last_column_id = *last_column_id;
             }
+            validate_added_schema(schema)?;
+            metadata.schemas.push(schema.clone());
+            last_added.schema = Some(schema.schema_id);
         }
         TableUpdate::SetCurrentSchema { schema_id } => {
             let schema_id = resolve_last_added(*schema_id, last_added.schema, "schema")?;

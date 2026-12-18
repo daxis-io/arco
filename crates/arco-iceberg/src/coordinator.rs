@@ -363,28 +363,24 @@ impl<S: StorageBackend, P: PointerStore> MultiTableTransactionCoordinator<S, P> 
         let mut sorted_tables = tables;
         sorted_tables.sort_by_key(|t| t.table_uuid);
 
-        // Check every member before preparing the first metadata file or pointer.
-        for update in sorted_tables
+        // Preserve prepare-time error ordering while keeping invalid schemas from staging any member.
+        let stage_metadata = !sorted_tables
             .iter()
             .flat_map(|table| &table.request.updates)
-        {
-            if let TableUpdate::AddSchema { schema, .. } = update
-                && let Err(err) = validate_added_schema(schema)
-            {
-                self.abort_transaction(&tx_record, &tx_version, &[], &err.to_string())
-                    .await;
-                return Err(err.into());
-            }
-        }
+            .any(|update| {
+                matches!(update, TableUpdate::AddSchema { schema, .. }
+                    if validate_added_schema(schema).is_err())
+            });
 
         // Step 4: Prepare phase
         let mut prepared: Vec<PreparedTable> = Vec::with_capacity(sorted_tables.len());
         for table_input in &sorted_tables {
             match self
-                .prepare_table(table_input, &tx_id, tenant, workspace)
+                .prepare_table(table_input, &tx_id, tenant, workspace, stage_metadata)
                 .await
             {
-                Ok(prep) => prepared.push(prep),
+                Ok(Some(prep)) => prepared.push(prep),
+                Ok(None) => {}
                 Err(e) => {
                     // Prepare failed - abort transaction
                     self.abort_transaction(&tx_record, &tx_version, &prepared, &e.to_string())
@@ -507,7 +503,8 @@ impl<S: StorageBackend, P: PointerStore> MultiTableTransactionCoordinator<S, P> 
         tx_id: &str,
         tenant: &str,
         workspace: &str,
-    ) -> Result<PreparedTable, MultiTableCommitError> {
+        stage_metadata: bool,
+    ) -> Result<Option<PreparedTable>, MultiTableCommitError> {
         // Load pointer
         let (pointer, pointer_version) = self
             .pointer_store
@@ -622,8 +619,12 @@ impl<S: StorageBackend, P: PointerStore> MultiTableTransactionCoordinator<S, P> 
             input.table_uuid,
         );
 
-        // Write new metadata file
         let metadata_path = resolve_metadata_path(&new_metadata_location, tenant, workspace)?;
+        if !stage_metadata {
+            return Ok(None);
+        }
+
+        // Write new metadata file
         let metadata_bytes =
             serde_json::to_vec(&new_metadata).map_err(|e| IcebergError::Internal {
                 message: format!("Failed to serialize metadata: {e}"),
@@ -676,7 +677,7 @@ impl<S: StorageBackend, P: PointerStore> MultiTableTransactionCoordinator<S, P> 
             }
         }
 
-        Ok(PreparedTable {
+        Ok(Some(PreparedTable {
             table_uuid: input.table_uuid,
             namespace: input.namespace.clone(),
             table_name: input.table_name.clone(),
@@ -684,7 +685,7 @@ impl<S: StorageBackend, P: PointerStore> MultiTableTransactionCoordinator<S, P> 
             new_metadata_location,
             new_snapshot_id: new_metadata.current_snapshot_id,
             new_last_sequence_number: new_metadata.last_sequence_number,
-        })
+        }))
     }
 
     async fn verify_commit_barrier(

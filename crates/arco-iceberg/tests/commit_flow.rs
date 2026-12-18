@@ -5607,6 +5607,22 @@ async fn commit_routes_validate_new_schema_types_before_publication() {
         };
         let key = Uuid::now_v7().to_string();
         let scope = format!("tenant={}/workspace={}/", fixture.tenant, fixture.workspace);
+        if table_count == 2 {
+            let mut stale = invalid.clone();
+            stale["table-changes"][1 - invalid_index]["requirements"] = json!([
+                {"type": "assert-last-assigned-field-id", "last-assigned-field-id": 0}
+            ]);
+            let key = Uuid::now_v7().to_string();
+            let path = format!("{scope}{}", TransactionRecord::storage_path(&key));
+            fixture.backend.clear_operations();
+            let rejection = fixture.send_transaction(uri, Some(key), &stale).await;
+            assert_eq!(rejection.status(), StatusCode::CONFLICT);
+            assert!(fixture.backend.operations().iter().all(|op| match op {
+                StorageOp::Put { path: written, .. } => written == &path,
+                StorageOp::Delete { .. } => false,
+                _ => true,
+            }));
+        }
         fixture.backend.clear_operations();
         let rejection = fixture
             .send_transaction(uri, Some(key.clone()), invalid_body)

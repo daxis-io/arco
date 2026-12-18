@@ -13,7 +13,7 @@ use uuid::Uuid;
 use arco_core::ScopedStorage;
 use arco_core::storage::{StorageBackend, WritePrecondition, WriteResult};
 
-use crate::commit::{apply_updates, decode_commit_metadata, validate_requirements};
+use crate::commit::{apply_updates, decode_commit_metadata, validate_commit_requirements};
 use crate::error::{IcebergError, IcebergResult};
 use crate::governance::TableLocationGovernance;
 use crate::idempotency::IdempotencyMarker;
@@ -576,12 +576,13 @@ impl<S: StorageBackend, P: PointerStore> MultiTableTransactionCoordinator<S, P> 
         }
 
         // Load base metadata
-        let base_metadata = self
+        let (base_metadata, base_bytes) = self
             .load_metadata(&pointer.current_metadata_location, tenant, workspace)
             .await?;
 
         // Validate requirements
-        validate_requirements(&base_metadata, &input.request.requirements)?;
+        validate_commit_requirements(&base_metadata, &base_bytes, &input.request.requirements)?;
+        drop(base_bytes);
 
         // Compute new metadata
         let mut new_metadata = base_metadata.clone();
@@ -772,7 +773,7 @@ impl<S: StorageBackend, P: PointerStore> MultiTableTransactionCoordinator<S, P> 
         location: &str,
         tenant: &str,
         workspace: &str,
-    ) -> IcebergResult<TableMetadata> {
+    ) -> IcebergResult<(TableMetadata, Bytes)> {
         let path = resolve_metadata_path(location, tenant, workspace)?;
         let bytes = self
             .storage
@@ -781,9 +782,10 @@ impl<S: StorageBackend, P: PointerStore> MultiTableTransactionCoordinator<S, P> 
             .map_err(|e| IcebergError::Internal {
                 message: format!("Failed to read metadata: {e}"),
             })?;
-        decode_commit_metadata(&bytes).map_err(|e| IcebergError::Internal {
+        let metadata = decode_commit_metadata(&bytes).map_err(|e| IcebergError::Internal {
             message: format!("Failed to parse metadata: {e}"),
-        })
+        })?;
+        Ok((metadata, bytes))
     }
 }
 

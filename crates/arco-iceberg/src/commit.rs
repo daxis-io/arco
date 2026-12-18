@@ -4,6 +4,7 @@
 
 use bytes::Bytes;
 use chrono::{Duration, Utc};
+use iceberg::TableRequirement;
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -65,6 +66,68 @@ pub fn validate_requirements(
 ) -> IcebergResult<()> {
     for requirement in requirements {
         validate_requirement(metadata, requirement)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_commit_requirements(
+    metadata: &TableMetadata,
+    bytes: &[u8],
+    requirements: &[UpdateRequirement],
+) -> IcebergResult<()> {
+    if requirements.is_empty() {
+        return Ok(());
+    }
+    // V1 decoding rebuilds refs, and the upstream decoder normalizes the -1 sentinel.
+    if !matches!(metadata.format_version, 2 | 3) || metadata.current_snapshot_id == Some(-1) {
+        return validate_requirements(metadata, requirements);
+    }
+    let Ok(upstream) = serde_json::from_slice::<iceberg::spec::TableMetadata>(bytes) else {
+        return validate_requirements(metadata, requirements);
+    };
+    for requirement in requirements {
+        let upstream_requirement = match requirement {
+            UpdateRequirement::AssertTableUuid { uuid } => {
+                TableRequirement::UuidMatch { uuid: *uuid }
+            }
+            UpdateRequirement::AssertRefSnapshotId {
+                ref_name,
+                snapshot_id,
+            } => TableRequirement::RefSnapshotIdMatch {
+                r#ref: ref_name.clone(),
+                snapshot_id: *snapshot_id,
+            },
+            UpdateRequirement::AssertCurrentSchemaId { current_schema_id } => {
+                TableRequirement::CurrentSchemaIdMatch {
+                    current_schema_id: *current_schema_id,
+                }
+            }
+            UpdateRequirement::AssertLastAssignedFieldId {
+                last_assigned_field_id,
+            } => TableRequirement::LastAssignedFieldIdMatch {
+                last_assigned_field_id: *last_assigned_field_id,
+            },
+            UpdateRequirement::AssertDefaultSpecId { default_spec_id } => {
+                TableRequirement::DefaultSpecIdMatch {
+                    default_spec_id: *default_spec_id,
+                }
+            }
+            UpdateRequirement::AssertDefaultSortOrderId {
+                default_sort_order_id,
+            } => TableRequirement::DefaultSortOrderIdMatch {
+                default_sort_order_id: i64::from(*default_sort_order_id),
+            },
+            UpdateRequirement::AssertLastAssignedPartitionId {
+                last_assigned_partition_id,
+            } => TableRequirement::LastAssignedPartitionIdMatch {
+                last_assigned_partition_id: *last_assigned_partition_id,
+            },
+        };
+        if let Err(error) = upstream_requirement.check(Some(&upstream)) {
+            // Preserve the REST conflict message for this requirement.
+            validate_requirement(metadata, requirement)?;
+            return Err(IcebergError::commit_conflict(error.to_string()));
+        }
     }
     Ok(())
 }
@@ -455,7 +518,7 @@ impl<S: StorageBackend> CommitService<S> {
                     }
                 }
             }
-            let base_metadata = self
+            let (base_metadata, base_bytes) = self
                 .load_metadata(&pointer.current_metadata_location, tenant, workspace)
                 .await?;
 
@@ -560,7 +623,10 @@ impl<S: StorageBackend> CommitService<S> {
             }
 
             // Step 5: Validate update requirements
-            if let Err(err) = validate_requirements(&base_metadata, &request.requirements) {
+            let validation =
+                validate_commit_requirements(&base_metadata, &base_bytes, &request.requirements);
+            drop(base_bytes);
+            if let Err(err) = validation {
                 self.finalize_failed_marker(&idempotency_store, &marker, &marker_version, &err)
                     .await?;
                 return Err(err.into());
@@ -810,7 +876,7 @@ impl<S: StorageBackend> CommitService<S> {
         location: &str,
         tenant: &str,
         workspace: &str,
-    ) -> IcebergResult<TableMetadata> {
+    ) -> IcebergResult<(TableMetadata, Bytes)> {
         let path = resolve_metadata_path(location, tenant, workspace)?;
         let bytes = self
             .storage
@@ -819,9 +885,10 @@ impl<S: StorageBackend> CommitService<S> {
             .map_err(|err| IcebergError::Internal {
                 message: err.to_string(),
             })?;
-        decode_commit_metadata(&bytes).map_err(|err| IcebergError::Internal {
+        let metadata = decode_commit_metadata(&bytes).map_err(|err| IcebergError::Internal {
             message: format!("Failed to parse table metadata: {err}"),
-        })
+        })?;
+        Ok((metadata, bytes))
     }
 
     async fn response_from_marker(
@@ -1168,7 +1235,7 @@ impl<S: StorageBackend> CommitService<S> {
                 return Err(self.retry());
             }
             // Read only the pointer-anchored predecessor, never walk the log.
-            predecessor = self
+            (predecessor, _) = self
                 .load_metadata(base, tenant, workspace)
                 .await
                 .map_err(|_| self.retry())?;
@@ -1454,7 +1521,7 @@ impl<S: StorageBackend> CommitService<S> {
             return Ok(Cow::Borrowed(base_metadata));
         }
         Ok(Cow::Owned(
-            self.load_metadata(location, tenant, workspace).await?,
+            self.load_metadata(location, tenant, workspace).await?.0,
         ))
     }
 
@@ -2055,6 +2122,41 @@ mod tests {
         }
         metadata.as_object_mut().unwrap().remove("metadata-log");
         assert!(decode_commit_metadata(metadata.to_string().as_bytes()).is_err());
+    }
+
+    #[test]
+    fn commit_requirements_keep_main_sentinel_conflict_on_upstream_readable_v2() {
+        use serde_json::{Value, json};
+
+        let mut raw: Value = serde_json::from_slice(include_bytes!(
+            "../tests/fixtures/metadata-corpus/create-unpartitioned.metadata.json"
+        ))
+        .expect("frozen metadata");
+        raw["current-snapshot-id"] = json!(-1);
+        let bytes = serde_json::to_vec(&raw).expect("metadata bytes");
+        let metadata = decode_commit_metadata(&bytes).expect("Arco metadata");
+        let upstream: iceberg::spec::TableMetadata =
+            serde_json::from_slice(&bytes).expect("upstream reads the same metadata");
+        TableRequirement::RefSnapshotIdMatch {
+            r#ref: "main".to_string(),
+            snapshot_id: None,
+        }
+        .check(Some(&upstream))
+        .expect("upstream normalizes the sentinel to no current snapshot");
+
+        let requirement = UpdateRequirement::AssertRefSnapshotId {
+            ref_name: "main".to_string(),
+            snapshot_id: None,
+        };
+        let error = validate_commit_requirements(&metadata, &bytes, &[requirement])
+            .expect_err("Arco still compares against the stored sentinel");
+        assert!(matches!(
+            error,
+            IcebergError::Conflict {
+                message,
+                error_type: "CommitFailedException",
+            } if message == "Ref 'main' snapshot mismatch: expected None, found Some(-1)"
+        ));
     }
 
     fn test_metadata() -> TableMetadata {

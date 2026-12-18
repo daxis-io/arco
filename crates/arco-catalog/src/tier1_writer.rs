@@ -226,6 +226,22 @@ impl Tier1Writer {
         release
     }
 
+    /// Validates completed initialization without acquiring a mutation lock.
+    pub(crate) async fn validate_initialized(&self) -> Result<bool> {
+        let Some(bytes) = self.get_raw_if_exists(CatalogPaths::BOOTSTRAP).await? else {
+            return Ok(false);
+        };
+        let state: BootstrapState =
+            serde_json::from_slice(&bytes).map_err(|e| CatalogError::Serialization {
+                message: format!("parse JSON at {}: {e}", CatalogPaths::BOOTSTRAP),
+            })?;
+        if !matches!(state, BootstrapState::Initialized) {
+            return Ok(false);
+        }
+        self.read_manifest().await.map_err(recovery_required)?;
+        Ok(true)
+    }
+
     async fn initialize_inner(&self, guard: &LockGuard<dyn StorageBackend>) -> Result<()> {
         let bootstrap_meta = self.storage.head_raw(CatalogPaths::BOOTSTRAP).await?;
         let bootstrap = if bootstrap_meta.is_some() {
@@ -3781,6 +3797,15 @@ mod tests {
                 storage.delete(CatalogPaths::BOOTSTRAP).await?;
             }
 
+            assert!(
+                crate::CatalogAuthority::legacy(
+                    storage.clone(),
+                    Arc::new(Tier1Compactor::new(storage.clone()))
+                )
+                .await
+                .is_err(),
+                "authority must not recreate {path}"
+            );
             let error = writer
                 .initialize()
                 .await
@@ -3884,6 +3909,14 @@ mod tests {
                     .is_err()
             );
             assert!(
+                crate::CatalogAuthority::legacy(
+                    storage.clone(),
+                    Arc::new(Tier1Compactor::new(storage.clone()))
+                )
+                .await
+                .is_err()
+            );
+            assert!(
                 storage
                     .head_raw(CatalogPaths::ROOT_MANIFEST)
                     .await?
@@ -3918,6 +3951,76 @@ mod tests {
                 .await?,
             BootstrapState::Initialized
         ));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_initialized_authority_open_is_read_only_and_revalidates() -> Result<()> {
+        let backend = Arc::new(MemoryBackend::new());
+        let storage = ScopedStorage::new(backend.clone(), "acme", "production")?;
+        let writer = Tier1Writer::new(storage.clone());
+        writer.initialize().await?;
+        let guard = writer.acquire_lock(Duration::from_secs(30), 0).await?;
+        let open = || {
+            crate::CatalogAuthority::legacy(
+                storage.clone(),
+                Arc::new(Tier1Compactor::new(storage.clone())),
+            )
+        };
+        let before = backend.list("").await?;
+        tokio::time::timeout(Duration::from_secs(1), open())
+            .await
+            .expect("completed authority opens without taking the writer lock")?;
+        let after = backend.list("").await?;
+        assert_eq!(
+            before
+                .iter()
+                .map(|o| (&o.path, &o.version))
+                .collect::<Vec<_>>(),
+            after
+                .iter()
+                .map(|o| (&o.path, &o.version))
+                .collect::<Vec<_>>()
+        );
+        let root = storage.get_raw(CatalogPaths::ROOT_MANIFEST).await?;
+        storage.delete(CatalogPaths::ROOT_MANIFEST).await?;
+        assert!(matches!(
+            tokio::time::timeout(Duration::from_secs(1), open())
+                .await
+                .expect("missing state refuses without waiting for the lock"),
+            Err(CatalogError::InvariantViolation { .. })
+        ));
+        assert!(
+            storage
+                .head_raw(CatalogPaths::ROOT_MANIFEST)
+                .await?
+                .is_none()
+        );
+        storage
+            .put_raw(
+                CatalogPaths::ROOT_MANIFEST,
+                root,
+                WritePrecondition::DoesNotExist,
+            )
+            .await?;
+        tokio::time::timeout(Duration::from_secs(1), open())
+            .await
+            .expect("same scope recovers")?;
+        storage
+            .put_raw(
+                CatalogPaths::BOOTSTRAP,
+                json_bytes(&BootstrapState::Provisioning)?,
+                WritePrecondition::None,
+            )
+            .await?;
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), open())
+                .await
+                .is_err(),
+            "incomplete provisioning must still wait for the writer lock"
+        );
+        guard.release().await?;
+        open().await?;
         Ok(())
     }
 

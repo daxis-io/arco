@@ -361,6 +361,41 @@ impl MemoryBackend {
     pub fn new() -> Self {
         Self::default()
     }
+
+    pub(crate) fn delete_if_versions_match(
+        &self,
+        path: &str,
+        version: &str,
+        lease: (&str, &str),
+        witnesses: &[(String, Option<&str>)],
+    ) -> Result<bool> {
+        let mut objects = self.objects.write().map_err(|_| Error::Internal {
+            message: "lock poisoned".into(),
+        })?;
+        let matches = |path: &str, version: Option<&str>| match (objects.get(path), version) {
+            (Some(object), Some(version)) => version == object.version.to_string(),
+            (None, None) => true,
+            _ => false,
+        };
+        if !matches(path, Some(version))
+            || !matches(lease.0, Some(lease.1))
+            || !witnesses
+                .iter()
+                .all(|(path, version)| matches(path, *version))
+        {
+            return Ok(false);
+        }
+        let Some(lock) = objects.get(lease.0) else {
+            return Ok(false);
+        };
+        let lock: crate::lock::LockInfo = serde_json::from_slice(&lock.data).map_err(|error| {
+            Error::InvalidInput(format!("invalid memory delete lease: {error}"))
+        })?;
+        if lock.is_expired() {
+            return Ok(false);
+        }
+        Ok(objects.remove(path).is_some())
+    }
 }
 
 #[async_trait]
@@ -370,16 +405,20 @@ impl StorageBackend for MemoryBackend {
         path: &str,
         max_bytes: usize,
     ) -> Result<(Bytes, ObjectMeta)> {
-        let objects = self.objects.read().map_err(|_| Error::Internal {
-            message: "lock poisoned".into(),
-        })?;
-        let object = objects
+        let object = self
+            .objects
+            .read()
+            .map_err(|_| Error::Internal {
+                message: "lock poisoned".into(),
+            })?
             .get(path)
-            .ok_or_else(|| Error::NotFound(format!("object not found: {path}")))?;
+            .cloned();
+        let object = object.ok_or_else(|| Error::NotFound(format!("object not found: {path}")))?;
         if object.data.len() > max_bytes {
             return Err(Error::storage("object exceeds bounded read limit"));
         }
-        Ok((object.data.clone(), object.metadata(path)))
+        let metadata = object.metadata(path);
+        Ok((object.data, metadata))
     }
 
     async fn get_range_with_ownership(
@@ -612,6 +651,31 @@ mod tests {
         async fn signed_url(&self, path: &str, expiry: Duration) -> Result<String> {
             self.inner.signed_url(path, expiry).await
         }
+    }
+
+    #[tokio::test]
+    async fn memory_bounded_read_returns_the_observed_version() -> Result<()> {
+        let backend = MemoryBackend::new();
+        assert!(matches!(
+            backend.get_bounded_with_meta("head", 3).await,
+            Err(Error::NotFound(_))
+        ));
+        let data = Bytes::from_static(b"new");
+        let WriteResult::Success { version } = backend
+            .put("head", data.clone(), WritePrecondition::DoesNotExist)
+            .await?
+        else {
+            panic!("could not seed an empty store");
+        };
+        assert!(matches!(
+            backend.get_bounded_with_meta("head", 2).await,
+            Err(Error::Storage { .. })
+        ));
+        let (bytes, meta) = backend.get_bounded_with_meta("head", 3).await?;
+        assert_eq!(bytes, data);
+        assert_eq!(meta.size, 3);
+        assert_eq!(meta.version, version);
+        Ok(())
     }
 
     #[tokio::test]

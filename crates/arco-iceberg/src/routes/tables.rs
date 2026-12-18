@@ -1849,6 +1849,139 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn load_table_requires_upstream_validation_when_properties_are_omitted() {
+        use iceberg::spec::TableMetadata as IcebergMetadata;
+        use serde_json::{Value, json};
+
+        let state = build_state();
+        let uuid = seed_table(&state, "sales", "orders").await;
+        let storage = ScopedStorage::new(Arc::clone(&state.storage), "acme", "analytics").unwrap();
+        let path = "warehouse/table/metadata/00000.metadata.json";
+        let mut metadata: Value = serde_json::from_slice(include_bytes!(
+            "../../tests/fixtures/metadata-corpus/create-for-upgrade.metadata.json"
+        ))
+        .unwrap();
+        metadata["table-uuid"] = json!(uuid);
+        metadata["location"] = json!("warehouse/table");
+
+        for valid in [true, false] {
+            if !valid {
+                metadata["current-schema-id"] = json!(999);
+            }
+            assert!(serde_json::from_value::<TableMetadata>(metadata.clone()).is_ok());
+            let mut omitted = metadata.clone();
+            omitted
+                .as_object_mut()
+                .unwrap()
+                .remove("properties")
+                .unwrap();
+            let bytes = Bytes::from(omitted.to_string());
+            assert_eq!(
+                serde_json::from_slice::<IcebergMetadata>(&bytes).is_ok(),
+                valid
+            );
+            storage
+                .put_raw(path, bytes.clone(), WritePrecondition::None)
+                .await
+                .unwrap();
+
+            let (status, payload) = load_orders(&state).await;
+            if valid {
+                assert_eq!(status, StatusCode::OK, "{payload}");
+                assert_eq!(payload["metadata"]["properties"], json!({}));
+            } else {
+                assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{payload}");
+                assert!(payload.get("metadata").is_none());
+            }
+            assert_eq!(storage.get_raw(path).await.unwrap(), bytes);
+        }
+    }
+
+    #[tokio::test]
+    async fn legacy_v3_predecessor_requires_upstream_validation_when_properties_are_omitted() {
+        use iceberg::spec::TableMetadata as IcebergMetadata;
+        use serde_json::{Value, json};
+
+        let state = build_state();
+        let uuid = uuid::Uuid::parse_str(&seed_table(&state, "sales", "orders").await).unwrap();
+        let storage = ScopedStorage::new(Arc::clone(&state.storage), "acme", "analytics").unwrap();
+        let path = "warehouse/table/metadata/1-upgrade.metadata.json";
+        let previous_path = "warehouse/table/metadata/00000.metadata.json";
+        let mut pointer = IcebergTablePointer::new(uuid, path.into());
+        pointer.previous_metadata_location = Some(previous_path.into());
+        pointer.last_sequence_number = 1;
+        let pointer_path = IcebergTablePointer::storage_path(&uuid);
+        let pointer_bytes = Bytes::from(serde_json::to_vec(&pointer).unwrap());
+        storage
+            .put_raw(
+                &pointer_path,
+                pointer_bytes.clone(),
+                WritePrecondition::None,
+            )
+            .await
+            .unwrap();
+
+        let mut previous: Value = serde_json::from_slice(include_bytes!(
+            "../../tests/fixtures/metadata-corpus/create-for-upgrade.metadata.json"
+        ))
+        .unwrap();
+        previous["table-uuid"] = json!(uuid);
+        previous["location"] = json!("warehouse/table");
+        for valid in [true, false] {
+            if !valid {
+                previous["current-schema-id"] = json!(999);
+            }
+            let mut head = previous.clone();
+            head["format-version"] = json!(3);
+            head["last-sequence-number"] = json!(1);
+            head["metadata-log"] = json!([{
+                "metadata-file": previous_path,
+                "timestamp-ms": previous["last-updated-ms"],
+            }]);
+            assert!(serde_json::from_value::<TableMetadata>(previous.clone()).is_ok());
+            let mut omitted = previous.clone();
+            omitted
+                .as_object_mut()
+                .unwrap()
+                .remove("properties")
+                .unwrap();
+            let previous_bytes = Bytes::from(omitted.to_string());
+            assert_eq!(
+                serde_json::from_slice::<IcebergMetadata>(&previous_bytes).is_ok(),
+                valid
+            );
+            let head_bytes = Bytes::from(head.to_string());
+            storage
+                .put_raw(
+                    previous_path,
+                    previous_bytes.clone(),
+                    WritePrecondition::None,
+                )
+                .await
+                .unwrap();
+            storage
+                .put_raw(path, head_bytes.clone(), WritePrecondition::None)
+                .await
+                .unwrap();
+
+            let (status, payload) = load_orders(&state).await;
+            if valid {
+                assert_eq!(status, StatusCode::OK, "{payload}");
+                assert_eq!(payload["metadata"]["next-row-id"], json!(0));
+            } else {
+                assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{payload}");
+                assert!(payload.get("metadata").is_none());
+            }
+            assert_eq!(storage.get_raw(path).await.unwrap(), head_bytes);
+            assert_eq!(
+                storage.get_raw(previous_path).await.unwrap(),
+                previous_bytes
+            );
+            assert_eq!(storage.get_raw(&pointer_path).await.unwrap(), pointer_bytes);
+        }
+    }
+
+    #[tokio::test]
     async fn load_table_serves_verified_v3_upgrade_without_republishing() {
         use crate::pointer::PendingPointerUpdate;
         use crate::transactions::{TransactionRecord, TransactionTableEntry};

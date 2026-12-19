@@ -360,6 +360,11 @@ def main():
     require(checkout == os.environ["SOURCE_HEAD"], "exact head checkout")
     binary = sha256(actor)
     require(binary == os.environ["ACTOR_SHA256"], "tested binary hash")
+    emulator = os.environ["EMULATOR_IMAGE"]
+    require(os.environ["AWS_ENDPOINT"] == "http://127.0.0.1:9000"
+            and os.environ["ARCO_RECOVERY_S3_BUCKET"] == "arco-conformance"
+            and os.environ["AWS_REGION"] == "us-east-1"
+            and emulator.startswith("pgsty/minio:") and "@sha256:" in emulator, "loopback target")
     observations = fault_observations(root, scratch, os.environ["ARCO_RECOVERY_S3_PREFIX"])
     output.mkdir()
     wire = output / "wire-observations.json"
@@ -389,10 +394,6 @@ def main():
                       | {"if_none_match_star": True})
     scope = os.environ["ARCO_RECOVERY_S3_PREFIX"] + "/exact-witness/"
     inventory = verify_inventory(root, load(scratch / "exact-witness.versions.json"), scope)
-    emulator = os.environ["EMULATOR_IMAGE"]
-    require(os.environ["AWS_ENDPOINT"] == "http://127.0.0.1:9000"
-            and os.environ["ARCO_RECOVERY_S3_BUCKET"] == "arco-conformance"
-            and emulator.startswith("pgsty/minio:") and "@sha256:" in emulator, "loopback target")
     cases = verify_actors(root)
     verify_faults(root, observations)
     summary = {
@@ -422,7 +423,8 @@ def write_manifest(output, checkout, tree, binary, files):
         "rustc": subprocess.check_output(["rustc", "-Vv"], text=True).strip(),
         "cargo": subprocess.check_output(["cargo", "-V"], text=True).strip(),
         "target": {"kind": "versioned_loopback_s3_emulator",
-                   "emulator_image_digest": emulator.rsplit("@", 1)[1], "addressing": "path-style"},
+                   "emulator_image_digest": emulator.rsplit("@", 1)[1], "addressing": "path-style",
+                   "transport": "http", "aws_tls_qualified": False},
         "evidence": {path.name: sha256(path) for path in files},
     }
     manifest_path = output / "manifest.json"

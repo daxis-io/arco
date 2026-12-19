@@ -224,9 +224,25 @@ struct PackIndex {
     nodes: BTreeMap<String, Span>,
 }
 
+/// Charged cache occupancy and capacity eviction events; not resident memory.
+#[derive(Clone, Copy, Debug, Default, Serialize)]
+pub struct CacheStats {
+    /// Encoded bytes and reference overhead currently charged.
+    pub charged_bytes: usize,
+    /// Highest observed charge; never exceeds the configured cache budget.
+    pub peak_charged_bytes: usize,
+    /// Admissions that required reclaiming cache capacity.
+    pub eviction_events: u64,
+    /// Entries removed during capacity reclamation.
+    pub evicted_entries: u64,
+    /// Capacity events that discarded the entire cache.
+    pub clear_all_events: u64,
+}
+
 #[derive(Default)]
 struct Cache {
     bytes: usize,
+    stats: CacheStats,
     nodes: BTreeMap<String, (Ref, Arc<Node>, usize)>,
     indexes: BTreeMap<String, (PackRef, Arc<PackIndex>)>,
     checkpoints: checkpoint::CachedPages,
@@ -237,12 +253,17 @@ impl Cache {
             return false;
         }
         if self.bytes + charge > CACHE_BYTES {
+            self.stats.eviction_events += 1;
+            self.stats.clear_all_events += 1;
+            self.stats.evicted_entries +=
+                (self.nodes.len() + self.indexes.len() + self.checkpoints.len()) as u64;
             self.nodes.clear();
             self.indexes.clear();
             self.checkpoints.clear();
             self.bytes = 0;
         }
         self.bytes += charge;
+        self.stats.peak_charged_bytes = self.stats.peak_charged_bytes.max(self.bytes);
         true
     }
 }
@@ -1394,6 +1415,19 @@ impl Authority {
             .add(&self.immutable(&reference.path, bytes).await?);
         self.cache_index(&reference, Arc::new(index))?;
         self.select_pack(session, reference).await
+    }
+
+    /// Observes cache pressure without changing recency, authority or read freshness.
+    pub fn cache_stats(&self) -> Result<CacheStats> {
+        let cache = self
+            .context
+            .cache
+            .lock()
+            .map_err(|_| invalid("cache lock"))?;
+        Ok(CacheStats {
+            charged_bytes: cache.bytes,
+            ..cache.stats
+        })
     }
 
     /// Encoded page and directory ownership charged to this cache (not process RSS).

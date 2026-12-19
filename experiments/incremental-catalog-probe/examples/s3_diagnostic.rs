@@ -466,6 +466,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         command.id = &id;
         let request = freeze_schema_commit(command, options(&name))?;
         phase(&format!("schema-{index:02}"));
+        let cache_before = authority.cache_stats()?;
         let start = Instant::now();
         let pending = if let Some(previous) = successor.take() {
             commit::prepare_successor(&authority, &context, &request, previous).await?
@@ -488,7 +489,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         if result.duplicate || response["value"]["name"] != name {
             return Err("unexpected original result".into());
         }
-        samples.push(json!({"name":name,"elapsed_ns":elapsed,"continued":used_successor,"index_work":result.work}));
+        samples.push(json!({"name":name,"elapsed_ns":elapsed,"continued":used_successor,"index_work":result.work,"cache_before":cache_before,"cache_after":authority.cache_stats()?}));
         responses.push(result.response.clone());
         tokens.push(result.token);
         records.push(rows);
@@ -496,9 +497,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             if maintenance && index >= 9 {
                 if checkpoint {
                     phase(&format!("checkpoint-{index:02}"));
+                    let cache_before = authority.cache_stats()?;
                     let start = Instant::now();
                     let work = authority.checkpoint().await?;
-                    checkpoints.push(json!({"elapsed_ns":start.elapsed().as_nanos(),"work":work}));
+                    checkpoints.push(json!({"elapsed_ns":start.elapsed().as_nanos(),"work":work,"cache_before":cache_before,"cache_after":authority.cache_stats()?}));
                 } else {
                     phase(&format!("consolidate-{index:02}"));
                     let start = Instant::now();
@@ -508,10 +510,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
             }
             phase(&format!("pack-{index:02}"));
+            let cache_before = authority.cache_stats()?;
             let start = Instant::now();
             let work = authority.pack().await?;
             successor = None;
-            packs.push(json!({"elapsed_ns":start.elapsed().as_nanos(),"work":work}));
+            packs.push(json!({"elapsed_ns":start.elapsed().as_nanos(),"work":work,"cache_before":cache_before,"cache_after":authority.cache_stats()?}));
         }
     }
     emit(

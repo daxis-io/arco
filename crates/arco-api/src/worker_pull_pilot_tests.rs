@@ -462,7 +462,7 @@ async fn pilot_submission_cancellation_and_native_control_report_missing_pointer
             RUNS,
             user.as_str(),
             Some("missing"),
-            json!({"selection": ["proof/alpha"], "labels": {"intent": "fixture label"}}),
+            json!({"selection": ["proof/alpha"]}),
         ),
         (
             cancel_path.as_str(),
@@ -1066,7 +1066,7 @@ async fn keyed_acceptance_without_selected_workspace_arm() {
             RUNS,
             &user,
             Some(key),
-            json!({"selection": ["proof/alpha"]}),
+            json!({"selection": ["proof/alpha"], "labels": {"intent": "fixture label"}}),
         )
         .await
     };
@@ -1293,9 +1293,11 @@ fn check_selected_acceptance_schema(selected: &Value) -> Result<(), String> {
         )?;
     }
 
-    let events = pull["events"]
-        .as_array()
-        .ok_or("expected selected events array")?;
+    check_selected_acceptance_events(&pull["events"])
+}
+
+fn check_selected_acceptance_events(events: &Value) -> Result<(), String> {
+    let events = events.as_array().ok_or("expected selected events array")?;
     let [trigger, plan] = events.as_slice() else {
         return Err("expected exactly one selected acceptance event pair".into());
     };

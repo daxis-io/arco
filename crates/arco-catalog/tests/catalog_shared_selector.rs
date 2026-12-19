@@ -1,11 +1,9 @@
 //! Synthetic direct-to-attached drill on the production catalog selector.
 //!
-//! Each root uses isolated in-memory storage. Attached selection reads, slot
-//! publication, route hints, and `RetryableUnavailable` are test-local. Aborting
-//! the operator's Tokio task simulates a process exit. The projection notifier
-//! is a no-op. The test verifies the decision audit as a durable outbox payload.
-//! Audit sink delivery is outside the fixture. Provider storage, credentials,
-//! and live routing are untested.
+//! Regular cases use isolated memory and a Tokio-task interruption. The ignored
+//! gate uses versioned loopback S3 and a real process exit. Attached reads,
+//! slots, route hints and retryable errors are fixture code. The projection
+//! notifier is paused, so the audit is checked inside its durable outbox intent.
 
 #![allow(
     clippy::unwrap_used,
@@ -16,6 +14,9 @@
 
 #[path = "support/shared_selector.rs"]
 mod shared_selector;
+
+#[path = "support/shared_selector_s3.rs"]
+mod s3;
 
 use std::io::Write as _;
 use std::sync::Arc;
@@ -97,7 +98,7 @@ async fn seed(fixture: &Fixture, storage: &ScopedStorage) -> (Mutation, Catalog,
         storage.scope(),
         MarkerAttestation {
             attested_by: "synthetic-operator".into(),
-            drain_attestation: "isolated memory backend".into(),
+            drain_attestation: "isolated synthetic fixture".into(),
             attested_at_ms: 1,
         },
     )
@@ -338,8 +339,11 @@ async fn current_cut(storage: &ScopedStorage) -> Cut {
 
 #[tokio::test]
 async fn direct_wins_then_attachment_revalidates_and_preserves_records() {
-    timeout(Duration::from_secs(30), async {
-        let fixture = Fixture::new("direct-wins");
+    direct_wins(Fixture::new("direct-wins")).await;
+}
+
+async fn direct_wins(fixture: Fixture) {
+    timeout(Duration::from_secs(60), async {
         let stock_pause = Arc::new(Pause::default());
         let claim_pause = Arc::new(Pause::default());
         let stock_storage = fixture.storage(Backend::direct(&fixture, Some(stock_pause.clone())));
@@ -436,8 +440,11 @@ async fn stale_resume_measurement_detects_an_extra_put() {
 
 #[tokio::test]
 async fn attachment_wins_then_stock_refuses_and_exact_claim_appends() {
-    timeout(Duration::from_secs(30), async {
-        let fixture = Fixture::new("attachment-wins");
+    attachment_wins(Fixture::new("attachment-wins")).await;
+}
+
+async fn attachment_wins(fixture: Fixture) {
+    timeout(Duration::from_secs(60), async {
         let stock_pause = Arc::new(Pause::default());
         let claim_pause = Arc::new(Pause::default());
         let stock_storage = fixture.storage(Backend::direct(&fixture, Some(stock_pause.clone())));
@@ -537,7 +544,7 @@ async fn attachment_wins_then_stock_refuses_and_exact_claim_appends() {
     .unwrap();
 }
 
-#[derive(Clone)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 struct RouteHint {
     claim: Selection,
     version: String,

@@ -1,0 +1,107 @@
+name: Catalog Shared Selector S3
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - '.github/workflows/catalog-shared-selector-s3.yml'
+      - '.github/scripts/catalog_shared_selector_s3.py'
+      - 'crates/arco-catalog/**'
+      - 'crates/arco-storage-*/**'
+      - 'vendor/object_store-*/**'
+      - 'docker-compose.yml'
+      - 'Cargo.lock'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.head_ref }}
+  cancel-in-progress: true
+
+jobs:
+  versioned-emulator:
+    name: Versioned loopback S3
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      SOURCE_HEAD: ${{ github.event.pull_request.head.sha }}
+      CARGO_PROFILE_DEV_DEBUG: 0
+      CARGO_PROFILE_TEST_DEBUG: 0
+      CARGO_INCREMENTAL: 0
+      PYTHONDONTWRITEBYTECODE: 1
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+      - uses: dtolnay/rust-toolchain@4be9e76fd7c4901c61fb841f559994984270fce7 # stable
+        with:
+          toolchain: 1.95.0
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          cache-targets: 'false'
+      - run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
+      - name: Qualify stock and fixture selector writes
+        env:
+          AWS_ENDPOINT: http://127.0.0.1:9000
+          AWS_ALLOW_HTTP: 'true'
+          AWS_REGION: us-east-1
+          AWS_ACCESS_KEY_ID: arco-emulator
+          AWS_SECRET_ACCESS_KEY: arco-emulator-password
+          AWS_EC2_METADATA_DISABLED: 'true'
+          AWS_SHARED_CREDENTIALS_FILE: /dev/null
+          ARCO_SELECTOR_EMULATOR_PREFIX: selector-${{ github.run_id }}-${{ github.run_attempt }}
+        run: |
+          set -euo pipefail
+          umask 077
+          test "$(git rev-parse HEAD)" = "$SOURCE_HEAD"
+          test -z "$(git status --porcelain --untracked-files=all)"
+          evidence="$RUNNER_TEMP/selector-evidence"
+          mkdir "$evidence"
+          scratch="$(mktemp -d "$RUNNER_TEMP/selector.XXXXXX")"
+          mkdir "$scratch/actors"
+          export ARCO_SELECTOR_ACTOR_DIRECTORY="$scratch/actors"
+          export AWS_CONFIG_FILE="$scratch/aws-config"
+          printf '[default]\ns3 =\n    addressing_style = path\n' > "$AWS_CONFIG_FILE"
+          build=(cargo test --locked -p arco-catalog --all-features --test catalog_shared_selector --no-run --message-format=json)
+          "${build[@]}" > "$scratch/cargo.jsonl" || {
+            jq -r 'select(.reason == "compiler-message") | .message.rendered' "$scratch/cargo.jsonl"
+            exit 1
+          }
+          actor="$(jq -er 'select(.reason == "compiler-artifact" and .target.name == "catalog_shared_selector" and .executable != null) | .executable' "$scratch/cargo.jsonl")"
+          {
+            git rev-parse HEAD 'HEAD^{tree}'
+            sha256sum Cargo.lock rust-toolchain.toml
+            sha256sum "$actor" | cut -d ' ' -f 1
+            rustc -vV
+            printf '%s\n' "${build[*]}"
+          } > "$evidence/build.txt"
+          docker compose up --detach --wait --wait-timeout 180 minio-init
+          docker compose exec -T minio-init mc version enable emulator/arco-conformance
+          docker inspect "$(docker compose ps -q minio)" --format '{{.Config.Image}}' > "$evidence/emulator.txt"
+          aws_s3=(aws --endpoint-url "$AWS_ENDPOINT" --region "$AWS_REGION" --no-cli-pager --output json s3api)
+          "${aws_s3[@]}" get-bucket-versioning --bucket arco-conformance > "$scratch/versioning.json"
+          inventory=("${aws_s3[@]}" list-object-versions --bucket arco-conformance --no-paginate --prefix "$ARCO_SELECTOR_EMULATOR_PREFIX/")
+          "${inventory[@]}" > "$scratch/before.json"
+          jq -e '.Status == "Enabled"' "$scratch/versioning.json"
+          jq -e '.IsTruncated == false and (.Versions | length) == 0 and (.DeleteMarkers | length) == 0' "$scratch/before.json"
+          offline_status=0
+          "$actor" > "$scratch/offline.log" 2>&1 || offline_status=$?
+          actor_status=0
+          "$actor" --ignored --exact s3::versioned_s3_shared_selector --nocapture > "$scratch/actor.log" 2>&1 || actor_status=$?
+          {
+            printf 'in_memory_exit=%s\nversioned_emulator_exit=%s\n' "$offline_status" "$actor_status"
+            sed -nE '/^test result:/p; s|^thread .* panicked at (crates/[^:]+:[0-9]+:[0-9]+):$|panic_at=\1|p' "$scratch/offline.log" "$scratch/actor.log"
+          } | tee "$evidence/result.txt"
+          "${inventory[@]}" > "$scratch/after.json"
+          test "$offline_status" = 0
+          test "$actor_status" = 0
+          python3 .github/scripts/catalog_shared_selector_s3.py "$scratch" "$evidence"
+      - name: Upload sanitized selector evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: catalog-shared-selector-s3-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/selector-evidence
+          if-no-files-found: warn
+          retention-days: 30

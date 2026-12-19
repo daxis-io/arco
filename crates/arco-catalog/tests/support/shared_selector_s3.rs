@@ -1,0 +1,406 @@
+//! Versioned emulator transport and OS-process actors for the shared selector.
+
+use std::fs;
+use std::ops::Range;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+
+use arco_core::storage::{ListPage, ObjectMeta, StorageBackend};
+use arco_storage_s3::S3StorageBackend;
+use object_store::{QUALIFICATION_HTTP_OBSERVER, QualificationHttpObserver};
+use tokio::process::Command;
+
+use super::*;
+
+const BUCKET: &str = "arco-conformance";
+const ENDPOINT: &str = "http://127.0.0.1:9000";
+const PREFIX: &str = "ARCO_SELECTOR_EMULATOR_PREFIX";
+const DIRECTORY: &str = "ARCO_SELECTOR_ACTOR_DIRECTORY";
+const PHASE: &str = "ARCO_SELECTOR_ACTOR_PHASE";
+const AFTER_ACK: i32 = 73;
+
+struct Target {
+    prefix: String,
+    put: Mutex<WirePut>,
+    serialize_puts: tokio::sync::Mutex<()>,
+}
+
+#[derive(Default)]
+struct WirePut {
+    requests: Vec<(String, bool, bool)>,
+    responses: Vec<(usize, Option<u16>)>,
+    attempts: usize,
+}
+
+static TARGET: OnceLock<Target> = OnceLock::new();
+
+fn target() -> &'static Target {
+    TARGET.get_or_init(|| {
+        assert_eq!(std::env::var("AWS_ENDPOINT").as_deref(), Ok(ENDPOINT));
+        assert_eq!(
+            std::env::var("AWS_ACCESS_KEY_ID").as_deref(),
+            Ok("arco-emulator")
+        );
+        assert_eq!(
+            std::env::var("AWS_SECRET_ACCESS_KEY").as_deref(),
+            Ok("arco-emulator-password")
+        );
+        assert!(std::env::var_os("AWS_SESSION_TOKEN").is_none());
+        assert!(std::env::var_os("AWS_TOKEN").is_none());
+        let prefix = std::env::var(PREFIX).unwrap();
+        let run = prefix.strip_prefix("selector-").unwrap();
+        let (id, attempt) = run.split_once('-').unwrap();
+        assert!(id.parse::<u64>().is_ok() && attempt.parse::<u32>().is_ok());
+        QUALIFICATION_HTTP_OBSERVER
+            .set(QualificationHttpObserver { before, after })
+            .unwrap();
+        Target {
+            prefix,
+            put: Mutex::default(),
+            serialize_puts: tokio::sync::Mutex::const_new(()),
+        }
+    })
+}
+
+fn before(
+    method: &str,
+    host: &str,
+    path: &str,
+    list_prefix: Option<&str>,
+    if_match: bool,
+    if_none_match: bool,
+) {
+    let target = target();
+    assert_eq!(host, "127.0.0.1");
+    assert!(matches!(method, "GET" | "HEAD" | "PUT"));
+    if let Some(prefix) = list_prefix {
+        assert_eq!(method, "GET");
+        assert_eq!(path.trim_end_matches('/'), format!("/{BUCKET}"));
+        assert!(prefix.starts_with(&format!("{}/", target.prefix)));
+        return;
+    }
+    let object = path
+        .strip_prefix(&format!("/{BUCKET}/{}/", target.prefix))
+        .unwrap();
+    if method == "PUT" {
+        let key = object_store::path::Path::from_url_path(object).unwrap();
+        let mut put = target.put.lock().unwrap();
+        put.attempts += 1;
+        put.requests
+            .push((key.to_string(), if_match, if_none_match));
+    }
+}
+
+fn after(method: &str, retry: usize, status: Option<u16>, _: bool) {
+    if method == "PUT" {
+        target().put.lock().unwrap().responses.push((retry, status));
+    }
+}
+
+fn wire_puts() -> usize {
+    target().put.lock().unwrap().attempts
+}
+
+fn emit(kind: &str, data: &Value) {
+    writeln!(std::io::stdout().lock(), "selector-s3-{kind} {data}").unwrap();
+}
+
+fn provider_version(token: &str) -> Value {
+    let version: Value = serde_json::from_str(token).unwrap();
+    assert!(version["e_tag"].as_str().is_some_and(|tag| !tag.is_empty()));
+    assert!(
+        version["version"]
+            .as_str()
+            .is_some_and(|id| !id.is_empty() && id != "null")
+    );
+    version
+}
+
+struct Emulator(S3StorageBackend);
+
+impl Emulator {
+    fn key(path: &str) -> String {
+        format!("{}/{path}", target().prefix)
+    }
+}
+
+#[async_trait::async_trait]
+impl StorageBackend for Emulator {
+    async fn put(
+        &self,
+        path: &str,
+        data: Bytes,
+        condition: WritePrecondition,
+    ) -> arco_core::Result<WriteResult> {
+        let target = target();
+        // The observer's response carries the method only. Serialize physical
+        // PUTs so each status belongs to exactly one request and adapter result.
+        let _write = target.serialize_puts.lock().await;
+        let (expected, if_match, create_only) = match &condition {
+            WritePrecondition::MatchesVersion(token) => {
+                assert!(path.ends_with(shared_selector::HEAD));
+                (Some(provider_version(token)), true, false)
+            }
+            WritePrecondition::DoesNotExist => (None, false, true),
+            WritePrecondition::None => panic!("fixture PUT must be conditional"),
+        };
+        let sha256 = digest(&data);
+        let result = self.0.put(&Self::key(path), data, condition).await;
+        let mut wire = target.put.lock().unwrap();
+        assert_eq!(
+            std::mem::take(&mut wire.requests),
+            [(path.to_owned(), if_match, create_only)]
+        );
+        let (status, version) = match result.as_ref().unwrap() {
+            WriteResult::Success { version } => (200, provider_version(version)),
+            WriteResult::PreconditionFailed { current_version } => {
+                (412, provider_version(current_version))
+            }
+        };
+        assert_eq!(std::mem::take(&mut wire.responses), [(0, Some(status))]);
+        emit(
+            "put",
+            &json!({
+                "key": path, "if_match": if_match, "create_only": create_only,
+                "status": status, "expected": expected, "observed": version, "body_sha256": sha256,
+            }),
+        );
+        result
+    }
+
+    async fn get(&self, path: &str) -> arco_core::Result<Bytes> {
+        self.0.get(&Self::key(path)).await
+    }
+
+    async fn get_bounded_with_meta(
+        &self,
+        path: &str,
+        max: usize,
+    ) -> arco_core::Result<(Bytes, ObjectMeta)> {
+        let (bytes, mut meta) = self.0.get_bounded_with_meta(&Self::key(path), max).await?;
+        meta.path = path.to_owned();
+        Ok((bytes, meta))
+    }
+
+    async fn get_range(&self, path: &str, range: Range<u64>) -> arco_core::Result<Bytes> {
+        self.0.get_range(&Self::key(path), range).await
+    }
+
+    async fn head(&self, path: &str) -> arco_core::Result<Option<ObjectMeta>> {
+        Ok(self.0.head(&Self::key(path)).await?.map(|mut meta| {
+            meta.path = path.to_owned();
+            meta
+        }))
+    }
+
+    async fn list(&self, _: &str) -> arco_core::Result<Vec<ObjectMeta>> {
+        Err(arco_core::Error::storage(
+            "fixture inventory uses the separate runner",
+        ))
+    }
+
+    async fn list_page(&self, _: &str, _: Option<&str>, _: usize) -> arco_core::Result<ListPage> {
+        Err(arco_core::Error::storage(
+            "fixture inventory uses the separate runner",
+        ))
+    }
+
+    async fn delete(&self, _: &str) -> arco_core::Result<()> {
+        Err(arco_core::Error::storage("fixture deletion disabled"))
+    }
+
+    async fn signed_url(&self, _: &str, _: Duration) -> arco_core::Result<String> {
+        Err(arco_core::Error::storage("fixture signing disabled"))
+    }
+}
+
+fn fixture(workspace: &'static str) -> Fixture {
+    target();
+    Fixture::with_backend(
+        workspace,
+        Arc::new(Emulator(S3StorageBackend::new(BUCKET).unwrap())),
+    )
+}
+
+#[tokio::test]
+#[ignore = "requires the versioned loopback emulator"]
+async fn versioned_s3_shared_selector() {
+    direct_wins(fixture("direct-wins")).await;
+    attachment_wins(fixture("attachment-wins")).await;
+    timeout(Duration::from_secs(90), process_gap())
+        .await
+        .unwrap();
+}
+
+fn write_json(path: &Path, value: &impl serde::Serialize) {
+    let mut file = fs::File::create_new(path).unwrap();
+    serde_json::to_writer(&mut file, value).unwrap();
+    file.sync_all().unwrap();
+}
+
+async fn run_actor(dir: &Path, phase: &str, expected_exit: i32) -> u32 {
+    let mut child = Command::new(std::env::current_exe().unwrap())
+        .args(["--ignored", "--exact", "s3::route_actor", "--nocapture"])
+        .env(DIRECTORY, dir)
+        .env(PHASE, phase)
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let pid = child.id().unwrap();
+    assert_eq!(child.wait().await.unwrap().code(), Some(expected_exit));
+    emit(
+        "exit",
+        &json!({"phase": phase, "pid": pid, "code": expected_exit}),
+    );
+    pid
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct ExpectedRoute {
+    claim: Selection,
+    seed_id: String,
+}
+
+async fn process_gap() {
+    let dir = PathBuf::from(std::env::var_os(DIRECTORY).unwrap());
+    let fixture = fixture("process-gap");
+    let (seed_mutation, seed_row, seed_token) = seed(&fixture, &fixture.raw).await;
+    let before = read_cut(&shared_selector::store(fixture.raw.clone()), seed_token).await;
+    let initial = fixture.pin().await;
+    let claim = fixture.prepare(&initial, &before.token).await.unwrap();
+    let wrong = fixture.prepare(&initial, &before.token).await.unwrap();
+    write_json(
+        &dir.join("plan.json"),
+        &ExpectedRoute {
+            claim: claim.clone(),
+            seed_id: seed_row.id.to_string(),
+        },
+    );
+    let mut pids = vec![run_actor(&dir, "attach", AFTER_ACK).await];
+    let selected = fixture.confirm(&claim).await.unwrap();
+    let ack: RouteHint = serde_json::from_slice(&fs::read(dir.join("ack.json")).unwrap()).unwrap();
+    assert_eq!(ack.claim.head.nonce, claim.head.nonce);
+    assert_eq!(ack.version, selected.version);
+    assert!(!dir.join("attach.hint").exists());
+
+    let stale = RouteHint {
+        claim: claim.clone(),
+        version: initial.version.clone(),
+    };
+    let wrong = RouteHint {
+        claim: wrong,
+        version: selected.version.clone(),
+    };
+    write_json(&dir.join("stale.hint"), &stale);
+    write_json(&dir.join("wrong.hint"), &wrong);
+    for phase in ["absent", "stale", "wrong"] {
+        pids.push(run_actor(&dir, phase, 0).await);
+        assert_eq!(fixture.pin().await, selected);
+        assert_eq!(current_cut(&fixture.selected_reader().await).await, before);
+    }
+
+    let fresh = fixture.selected_reader().await;
+    let seed_record = verify_mutation(&fixture, &fresh, &before, &seed_mutation, &seed_row).await;
+    let verified = RouteHint {
+        claim,
+        version: fixture.pin().await.version,
+    };
+    assert_eq!(fixture.confirm(&verified.claim).await.unwrap(), selected);
+    write_json(&dir.join("verified.hint"), &verified);
+    pids.push(run_actor(&dir, "verified", 0).await);
+    pids.sort_unstable();
+    assert!(pids.windows(2).all(|pair| pair[0] != pair[1]));
+    let fresh = fixture.selected_reader().await;
+    let after = current_cut(&fresh).await;
+    assert_eq!(after.token.logical_sequence(), 2);
+    assert_eq!((after.receipts.len(), after.intents.len()), (2, 2));
+    assert_eq!(
+        read_cut(&shared_selector::store(fresh), before.token.clone()).await,
+        before
+    );
+    assert_eq!(fixture.pin().await, selected);
+    emit(
+        "recovery",
+        &json!({
+            "seed": seed_record, "sequence": after.token.logical_sequence(),
+            "selected_sha256": digest(&selected.bytes), "selected": provider_version(&selected.version),
+        }),
+    );
+}
+
+#[tokio::test]
+#[ignore = "invoked as a child of the versioned shared-selector gate"]
+async fn route_actor() {
+    timeout(Duration::from_secs(30), async {
+        let dir = PathBuf::from(std::env::var_os(DIRECTORY).unwrap());
+        let phase = std::env::var(PHASE).unwrap();
+        assert!(matches!(phase.as_str(), "attach" | "absent" | "stale" | "wrong" | "verified"));
+        let plan: ExpectedRoute = serde_json::from_slice(&fs::read(dir.join("plan.json")).unwrap()).unwrap();
+        let fixture = fixture("process-gap");
+        if phase == "attach" {
+            let WriteResult::Success { version } = plan.claim.select(&fixture.raw).await else {
+                panic!("fixture attachment must be acknowledged");
+            };
+            let hint = RouteHint { claim: plan.claim, version };
+            write_json(&dir.join("ack.json"), &hint);
+            // This process owns publication of the hint, after the acknowledged CAS.
+            attach_exit_cut(&phase);
+            write_json(&dir.join("attach.hint"), &hint);
+            return;
+        }
+
+        let initial_puts = wire_puts();
+        let fresh = fixture.selected_reader().await;
+        let cut = current_cut(&fresh).await;
+        assert_eq!(cut.token.logical_sequence(), 1);
+        let row = shared_selector::catalog(fresh).get_catalog("seed").await.unwrap().unwrap();
+        assert_eq!(row.id.to_string(), plan.seed_id);
+        let hint_file = dir.join(format!("{phase}.hint"));
+        let hint = if phase == "absent" {
+            assert!(!hint_file.exists());
+            None
+        } else {
+            Some(serde_json::from_slice::<RouteHint>(&fs::read(hint_file).unwrap()).unwrap())
+        };
+        let mut dispatches = Dispatches::default();
+        let mutation = Mutation::new(&fixture.raw, "process-gap-write");
+        let response = route_mutation(&fixture, hint.as_ref(), &mutation, &mut dispatches)
+            .await.unwrap();
+        let counts = dispatches.observe(&fixture);
+        let wire = wire_puts() - initial_puts;
+        let recovered = match response {
+            RoutedMutation::RetryableUnavailable => {
+                assert_ne!(phase, "verified");
+                assert_eq!(counts, Boundary::default());
+                assert_eq!(wire, 0);
+                None
+            }
+            RoutedMutation::Acknowledged(row) => {
+                assert_eq!(phase, "verified");
+                assert_eq!((counts.attached_dispatches, counts.direct_dispatches), (1, 0));
+                assert_eq!(wire, counts.puts);
+                assert!(wire > 0);
+                let reader = fixture.selected_reader().await;
+                let after = current_cut(&reader).await;
+                assert_eq!(after.token.logical_sequence(), 2);
+                Some(verify_mutation(&fixture, &reader, &after, &mutation, &row).await)
+            }
+        };
+        assert_eq!(wire_puts() - initial_puts, wire);
+        emit("route", &json!({
+            "phase": phase, "pid": std::process::id(), "read_sequence": cut.token.logical_sequence(),
+            "boundary": counts, "wire_puts": wire, "mutation": recovered,
+            "status": if recovered.is_some() { "acknowledged" } else { "retryable_unavailable" },
+        }));
+    }).await.unwrap();
+}
+
+fn attach_exit_cut(phase: &str) {
+    if phase == "attach" {
+        emit(
+            "ack",
+            &json!({"pid": std::process::id(), "cut": "after-attach-before-route"}),
+        );
+        std::process::exit(AFTER_ACK);
+    }
+}

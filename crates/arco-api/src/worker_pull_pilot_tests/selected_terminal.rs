@@ -4,7 +4,6 @@ use arco_flow::orchestration::{
     compactor::{DeltaDeletions, MicroCompactor, RetentionLimits, RunState},
     events::OrchestrationEventData,
     run_key::get_reservation,
-    worker_pull::WorkerPull,
 };
 use chrono::{DateTime, TimeDelta};
 use ulid::Ulid;
@@ -56,7 +55,8 @@ async fn keyed_post(router: &Router, user: &str, intent: Value) -> (StatusCode, 
 async fn assert_keyed_terminal_expiry(capture: bool) {
     let fixture = Fixture::new();
     let user = jwt(WORKSPACE);
-    let router = fixture.router(true);
+    let server = fixture.server(true);
+    let router = server.test_router();
     let intent = json!({"selection": ["proof/alpha"]});
     assert_eq!(
         call(&router, Method::POST, MANIFESTS, &user, None, manifest())
@@ -95,13 +95,13 @@ async fn assert_keyed_terminal_expiry(capture: bool) {
     let (_, before) = compactor.load_state().await.unwrap();
     assert_eq!(before.runs[id].state, RunState::Succeeded);
     let later = frontier_plan(plan, &before.runs[id].row_version);
-    let config: Value =
-        serde_json::from_slice(&std::fs::read(fixture.file.path()).unwrap()).unwrap();
-    let host = WorkerPull::new(
-        storage.clone(),
-        serde_json::from_value(config["host"].clone()).unwrap(),
+    let (_, pilot) = crate::worker_pull_pilot::WorkerPullPilot::load(
+        fixture.file.path(),
+        fixture.backend.clone(),
+        server.config(),
     )
     .unwrap();
+    let host = pilot.host;
     let host = if capture {
         host.with_fixture_selected_terminal_replay()
     } else {
@@ -169,7 +169,7 @@ async fn assert_keyed_terminal_expiry(capture: bool) {
         "RUN_KEY_FINGERPRINT_MISMATCH"
     );
     assert_eq!(
-        keyed_post(&reopened, &jwt_for_other_workspace(), intent)
+        keyed_post(&reopened, &jwt_for_other_workspace(), intent.clone())
             .await
             .0,
         StatusCode::NOT_FOUND
@@ -194,6 +194,15 @@ async fn assert_keyed_terminal_expiry(capture: bool) {
         frozen_version
     );
     assert_eq!(selected_manifest(&fixture).await["worker_pull"], authority);
+    storage.delete(&frozen).await.unwrap();
+    assert_eq!(
+        keyed_post(&reopened, &user, intent).await.0,
+        StatusCode::CONFLICT
+    );
+    assert_eq!(
+        storage.head_raw(pointer).await.unwrap().unwrap().version,
+        pointer_version
+    );
 }
 
 #[tokio::test]

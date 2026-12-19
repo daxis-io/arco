@@ -7,7 +7,9 @@ use std::time::Duration;
 use arco_core::storage::{
     MemoryBackend, ObjectMeta, StorageBackend, WritePrecondition, WriteResult,
 };
-use arco_flow::orchestration::run_key::{RunKeyReservation, reservation_path};
+use arco_flow::orchestration::compactor::MicroCompactor;
+use arco_flow::orchestration::compactor::fold::TaskState;
+use arco_flow::orchestration::run_key::{RunKeyReservation, get_reservation, reservation_path};
 use arco_flow::{orchestration_compaction_lock_path, orchestration_manifest_pointer_path};
 use axum::Router;
 use axum::body::{Body, to_bytes};
@@ -37,6 +39,7 @@ const TASK_KEY: &str = "synthetic-legacy-task-signing-key-32";
 struct PointerFaultBackend {
     inner: MemoryBackend,
     fault: AtomicU8,
+    pointer_reply_dropped: AtomicBool,
     bind_pointer_reads: AtomicBool,
 }
 
@@ -70,7 +73,11 @@ impl StorageBackend for PointerFaultBackend {
         data: Bytes,
         condition: WritePrecondition,
     ) -> arco_core::Result<WriteResult> {
-        let fault = if path.ends_with(orchestration_manifest_pointer_path()) {
+        let pointer_key = format!(
+            "{PREFIX}/tenant={TENANT}/workspace={WORKSPACE}/{}",
+            orchestration_manifest_pointer_path()
+        );
+        let fault = if path == pointer_key {
             self.fault.swap(0, Ordering::SeqCst)
         } else {
             0
@@ -80,6 +87,7 @@ impl StorageBackend for PointerFaultBackend {
         }
         let result = self.inner.put(path, data, condition).await?;
         if fault == 2 && matches!(&result, WriteResult::Success { .. }) {
+            self.pointer_reply_dropped.store(true, Ordering::SeqCst);
             return Err(arco_core::Error::storage(
                 "fixture dropped pointer write reply",
             ));
@@ -1045,6 +1053,362 @@ async fn keyed_recovery_uses_one_bound_plan_across_both_publication_boundaries()
     }
 }
 
+#[tokio::test]
+#[allow(clippy::print_stdout, clippy::too_many_lines)]
+async fn keyed_acceptance_without_selected_workspace_arm() {
+    let fixture = Fixture::new();
+    fixture
+        .backend
+        .bind_pointer_reads
+        .store(true, Ordering::SeqCst);
+    let user = jwt(WORKSPACE);
+    let key = "wake-baseline";
+    let submit = async |router: &Router| {
+        call(
+            router,
+            Method::POST,
+            RUNS,
+            &user,
+            Some(key),
+            json!({"selection": ["proof/alpha"], "labels": {"intent": "fixture label"}}),
+        )
+        .await
+    };
+    let first = fixture.router(true);
+    assert_eq!(
+        call(&first, Method::POST, MANIFESTS, &user, None, manifest())
+            .await
+            .0,
+        StatusCode::CREATED
+    );
+    let storage = fixture.storage();
+    let pointer_path = orchestration_manifest_pointer_path();
+    let pending = storage.get_raw(pointer_path).await.unwrap();
+    let pending_pointer: Value = serde_json::from_slice(&pending).unwrap();
+    assert_eq!(pending_pointer, json!({"bootstrap": "pending-v1"}));
+
+    fixture.backend.fault.store(1, Ordering::SeqCst);
+    let (status, body) = submit(&first).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    drop(first);
+    let reservation = get_reservation(&fixture.storage(), key)
+        .await
+        .unwrap()
+        .unwrap();
+    let scope = format!("{PREFIX}/tenant={TENANT}/workspace={WORKSPACE}");
+    let staged_digest = assert_recovered_plan_storage(&fixture, &scope, &reservation).await;
+    assert_eq!(
+        fixture.storage().get_raw(pointer_path).await.unwrap(),
+        pending
+    );
+    assert!(
+        MicroCompactor::new(fixture.storage())
+            .visible_manifest()
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(!fixture.backend.pointer_reply_dropped.load(Ordering::SeqCst));
+
+    fixture.backend.fault.store(2, Ordering::SeqCst);
+    let second = fixture.router(true);
+    let (status, body) = submit(&second).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    let pointer_reply_dropped = fixture.backend.pointer_reply_dropped.load(Ordering::SeqCst);
+    assert!(pointer_reply_dropped);
+    drop(second);
+    let restarted = fixture.router(true);
+    let selected_pointer_bytes = fixture.storage().get_raw(pointer_path).await.unwrap();
+    assert_ne!(selected_pointer_bytes, pending);
+    let selected_pointer: Value = serde_json::from_slice(&selected_pointer_bytes).unwrap();
+    let path = format!("{RUNS}/{}", reservation.run_id);
+    let (status, run) = call(&restarted, Method::GET, &path, &user, None, Value::Null).await;
+    assert_eq!(status, StatusCode::OK, "{run}");
+    let (manifest, fold) = MicroCompactor::new(fixture.storage())
+        .load_state()
+        .await
+        .unwrap();
+    let selected = selected_manifest(&fixture).await;
+    let digest = assert_recovered_plan_storage(&fixture, &scope, &reservation).await;
+    assert_eq!(digest, staged_digest);
+    assert!(manifest.uses_worker_pull());
+    assert_eq!(selected["revision_ulid"], manifest.revision_ulid);
+    assert_eq!(selected["manifest_id"], manifest.manifest_id);
+    assert_eq!(selected_pointer["manifest_id"], manifest.manifest_id);
+    let pull = &selected["worker_pull"];
+    let accepted = pull["accepted_runs"].as_object().unwrap();
+    assert_eq!(accepted.len(), 1);
+    let identity = &accepted[&reservation.run_id];
+    assert_eq!(identity["plan_id"], reservation.plan_id);
+    assert_eq!(identity["sha256"], digest);
+    let [trigger, plan] = pull["events"].as_array().unwrap().as_slice() else {
+        panic!("expected exactly one selected acceptance event pair");
+    };
+    assert_eq!(trigger["event_id"], reservation.event_id);
+    assert_eq!(trigger["idempotency_key"], format!("run:{key}"));
+    assert_eq!(identity["key"], trigger["idempotency_key"]);
+    assert_eq!(
+        plan["event_id"],
+        reservation.plan_event_id.as_deref().unwrap()
+    );
+    assert_eq!(fold.runs.len(), 1);
+    assert_eq!(fold.runs[&reservation.run_id].run_key.as_deref(), Some(key));
+    assert_eq!(fold.tasks.len(), 1);
+    let task_state = fold.tasks.values().next().unwrap().state;
+    assert_eq!(task_state, TaskState::Ready);
+    assert_eq!(trigger["data"]["labels"]["intent"], "fixture label");
+    let authority = json!({"pointer": &selected_pointer, "manifest": &selected});
+    check_selected_acceptance_schema(&authority).unwrap();
+    // This generation counts worker claims. Advance derives a deadline from leases and retries.
+    assert_eq!(pull["last_generation"], 0);
+    assert_eq!(pull["permits"], json!([null, null]));
+    assert_eq!(pull["receipts"], json!({}));
+    assert!(fold.timers.is_empty());
+    assert!(fold.dispatch_outbox.is_empty());
+
+    let (rejected_intent_paths, rejected_missing_paths) =
+        assert_selected_acceptance_schema_controls(&authority, &reservation.run_id);
+
+    let (status, reply) = submit(&restarted).await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_eq!(reply["runId"], reservation.run_id);
+    assert_eq!(reply["planId"], reservation.plan_id);
+    assert_eq!(reply["created"], false);
+    let (replayed, replayed_fold) = MicroCompactor::new(fixture.storage())
+        .load_state()
+        .await
+        .unwrap();
+    assert_eq!(replayed.revision_ulid, manifest.revision_ulid);
+    assert_eq!(
+        fixture.storage().get_raw(pointer_path).await.unwrap(),
+        selected_pointer_bytes
+    );
+    assert_eq!(selected_manifest(&fixture).await, selected);
+    assert_eq!(replayed_fold, fold);
+    assert_eq!(
+        assert_recovered_plan_storage(&fixture, &scope, &reservation).await,
+        digest
+    );
+    println!(
+        "{}",
+        json!({
+            "beforeSelection": pending_pointer["bootstrap"], "manifestId": manifest.manifest_id,
+            "manifestPath": selected_pointer["manifest_path"], "pointerReplyDroppedAfterWrite": pointer_reply_dropped,
+            "acceptedRevision": manifest.revision_ulid, "replayedRevision": replayed.revision_ulid,
+            "runKey": key, "selectedIdempotencyKey": identity["key"],
+            "requestFingerprint": reservation.request_fingerprint.as_ref().unwrap(),
+            "runId": reservation.run_id, "planId": reservation.plan_id, "planSha256": digest,
+            "taskState": task_state, "rejectedIntentPaths": rejected_intent_paths,
+            "rejectedMissingFieldPaths": rejected_missing_paths,
+            "taskTimers": fold.timers.len(), "dispatches": fold.dispatch_outbox.len()
+        })
+    );
+}
+
+fn assert_selected_acceptance_schema_controls(
+    authority: &Value,
+    run_id: &str,
+) -> (Vec<String>, Vec<String>) {
+    let identity_path = format!("/manifest/worker_pull/accepted_runs/{run_id}");
+    let mut extra_paths = Vec::new();
+    let mut missing_paths = Vec::new();
+    for (object, path, field) in [
+        ("pointer", "/pointer", "updated_at"),
+        ("manifest root", "/manifest", "published_at"),
+        ("worker_pull", "/manifest/worker_pull", "config_id"),
+        ("accepted identity", &identity_path, "snapshot_bound"),
+        (
+            "RunTriggered envelope",
+            "/manifest/worker_pull/events/0",
+            "fold_capabilities",
+        ),
+        (
+            "RunTriggered data",
+            "/manifest/worker_pull/events/0/data",
+            "labels",
+        ),
+        (
+            "manual trigger",
+            "/manifest/worker_pull/events/0/data/trigger",
+            "user_id",
+        ),
+        (
+            "PlanCreated envelope",
+            "/manifest/worker_pull/events/1",
+            "correlation_id",
+        ),
+        (
+            "PlanCreated data",
+            "/manifest/worker_pull/events/1/data",
+            "tasks",
+        ),
+        (
+            "PlanCreated task",
+            "/manifest/worker_pull/events/1/data/tasks/0",
+            "asset_key",
+        ),
+    ] {
+        let mut extra = authority.clone();
+        extra.pointer_mut(path).unwrap()["intent"] = json!({"generation": 1});
+        assert_eq!(
+            check_selected_acceptance_schema(&extra),
+            Err(format!("{object}: unexpected field intent")),
+            "negative witness must reject added structural intent at {path}"
+        );
+        extra_paths.push(path.to_owned());
+
+        let mut missing = authority.clone();
+        let fields = missing.pointer_mut(path).unwrap().as_object_mut().unwrap();
+        assert!(fields.remove(field).is_some());
+        assert_eq!(
+            check_selected_acceptance_schema(&missing),
+            Err(format!("{object}: missing field {field}")),
+            "negative witness must reject missing field at {path}/{field}"
+        );
+        missing_paths.push(format!("{path}/{field}"));
+    }
+    (extra_paths, missing_paths)
+}
+
+fn check_closed_fields(object: &Value, path: &str, fields: &[&str]) -> Result<(), String> {
+    let object = object
+        .as_object()
+        .ok_or_else(|| format!("{path}: expected object"))?;
+    if let Some(extra) = object.keys().find(|key| !fields.contains(&key.as_str())) {
+        return Err(format!("{path}: unexpected field {extra}"));
+    }
+    if let Some(missing) = fields.iter().find(|field| !object.contains_key(**field)) {
+        return Err(format!("{path}: missing field {missing}"));
+    }
+    Ok(())
+}
+
+fn check_selected_acceptance_schema(authority: &Value) -> Result<(), String> {
+    // The first selected revision has no predecessor; the bound plan supplies the fold capability.
+    // These are exact sets for this fixture's raw objects, where serde omits unpopulated fields.
+    check_closed_fields(
+        &authority["pointer"],
+        "pointer",
+        &["manifest_id", "manifest_path", "epoch", "updated_at"],
+    )?;
+    let selected = &authority["manifest"];
+    let manifest_fields = [
+        "manifest_id",
+        "epoch",
+        "schema_version",
+        "fold_capabilities",
+        "fold_capability_base_schema_version",
+        "revision_ulid",
+        "published_at",
+        "watermarks",
+        "base_snapshot",
+        "l0_deltas",
+        "l0_count",
+        "l0_limits",
+        "worker_pull",
+    ];
+    check_closed_fields(selected, "manifest root", &manifest_fields)?;
+    let pull = &selected["worker_pull"];
+    let pull_fields = [
+        "config_id",
+        "permits",
+        "last_generation",
+        "accepted_runs",
+        "receipts",
+        "events",
+    ];
+    check_closed_fields(pull, "worker_pull", &pull_fields)?;
+    let accepted = pull["accepted_runs"]
+        .as_object()
+        .ok_or("expected accepted_runs object")?;
+    for identity in accepted.values() {
+        check_closed_fields(
+            identity,
+            "accepted identity",
+            &[
+                "plan_id",
+                "sha256",
+                "key",
+                "tasks",
+                "retry_policy",
+                "snapshot_bound",
+            ],
+        )?;
+    }
+
+    check_selected_acceptance_events(&pull["events"])
+}
+
+fn check_selected_acceptance_events(events: &Value) -> Result<(), String> {
+    let events = events.as_array().ok_or("expected selected events array")?;
+    let [trigger, plan] = events.as_slice() else {
+        return Err("expected exactly one selected acceptance event pair".into());
+    };
+    // Both events carry a run correlation and a release capability, with no cause or snapshot.
+    let envelope_fields = [
+        "event_id",
+        "event_type",
+        "event_version",
+        "timestamp",
+        "source",
+        "tenant_id",
+        "workspace_id",
+        "idempotency_key",
+        "correlation_id",
+        "fold_capabilities",
+        "data",
+    ];
+    check_closed_fields(trigger, "RunTriggered envelope", &envelope_fields)?;
+    check_closed_fields(plan, "PlanCreated envelope", &envelope_fields)?;
+    let trigger = &trigger["data"];
+    let plan = &plan["data"];
+    if trigger["type"] != "run_triggered"
+        || trigger["trigger"]["type"] != "manual"
+        || plan["type"] != "plan_created"
+    {
+        return Err("expected manual RunTriggered and PlanCreated".into());
+    }
+    check_closed_fields(
+        trigger,
+        "RunTriggered data",
+        &[
+            "type",
+            "run_id",
+            "plan_id",
+            "trigger",
+            "root_assets",
+            "run_key",
+            "labels",
+            "code_version",
+        ],
+    )?;
+    check_closed_fields(&trigger["trigger"], "manual trigger", &["type", "user_id"])?;
+    check_closed_fields(
+        plan,
+        "PlanCreated data",
+        &["type", "run_id", "plan_id", "tasks"],
+    )?;
+    for task in plan["tasks"]
+        .as_array()
+        .ok_or("expected plan tasks array")?
+    {
+        // The fixture plans an asset task without a partition key.
+        check_closed_fields(
+            task,
+            "PlanCreated task",
+            &[
+                "key",
+                "depends_on",
+                "asset_key",
+                "max_attempts",
+                "heartbeat_timeout_sec",
+                "requires_visible_output",
+            ],
+        )?;
+    }
+    Ok(())
+}
+
 async fn assert_reserved_retry_pointer_refusals(
     fixture: &Fixture,
     router: &Router,
@@ -1146,7 +1510,7 @@ async fn assert_recovered_plan_storage(
     fixture: &Fixture,
     scope: &str,
     reservation: &RunKeyReservation,
-) {
+) -> String {
     let plan = fixture
         .backend
         .inner
@@ -1197,6 +1561,7 @@ async fn assert_recovered_plan_storage(
             .iter()
             .any(|meta| meta.path == format!("{PREFIX}/{}", orchestration_compaction_lock_path()))
     );
+    sha
 }
 
 #[tokio::test]

@@ -1,7 +1,7 @@
 //! Synthetic direct-to-attached drill on the production catalog selector.
 //!
 //! Each root uses isolated in-memory storage. Attached selection reads, slot
-//! publication, route hints, and RetryableUnavailable are test-local. Aborting
+//! publication, route hints, and `RetryableUnavailable` are test-local. Aborting
 //! the operator's Tokio task simulates a process exit. Audit sink and projection
 //! delivery are paused. Provider storage, credentials, and live routing are untested.
 
@@ -668,6 +668,37 @@ async fn cancel_before_hint(
     route
 }
 
+async fn probe_stock_paths(
+    fixture: &Fixture,
+    selected: &Pin,
+    cut: &Cut,
+    mutation: &Mutation,
+    dispatches: &mut Dispatches,
+) -> Vec<Value> {
+    let mut direct_probes = Vec::new();
+    for path in [StockPath::Cold, StockPath::Warm] {
+        let before = dispatches.observe(fixture);
+        assert_attached_refusal(dispatches.send_direct(fixture, path, mutation).await);
+        let counts = dispatches.observe(fixture).since(&before);
+        assert_eq!(
+            counts,
+            Boundary {
+                direct_dispatches: 1,
+                ..Boundary::default()
+            }
+        );
+        assert_eq!(&fixture.pin().await, selected);
+        let probed = current_cut(&fixture.selected_reader().await).await;
+        assert_eq!(&probed, cut);
+        direct_probes.push(json!({
+            "path": path, "boundary": counts,
+            "new_receipts": probed.receipts.len() - cut.receipts.len(),
+            "new_intents": probed.intents.len() - cut.intents.len(),
+        }));
+    }
+    direct_probes
+}
+
 #[tokio::test]
 async fn interrupted_operator_leaves_selected_reads_and_retryable_route_gap() {
     timeout(Duration::from_secs(30), async {
@@ -720,27 +751,8 @@ async fn interrupted_operator_leaves_selected_reads_and_retryable_route_gap() {
         assert_eq!((cut.receipts.len(), cut.intents.len()), (1, 1));
         let seed_record = verify_mutation(&fixture, &fresh, &cut, &seed_mutation, &seed_row).await;
 
-        let mut direct_probes = Vec::new();
-        for path in [StockPath::Cold, StockPath::Warm] {
-            let before = dispatches.observe(&fixture);
-            assert_attached_refusal(dispatches.send_direct(&fixture, path, &waiting).await);
-            let counts = dispatches.observe(&fixture).since(&before);
-            assert_eq!(
-                counts,
-                Boundary {
-                    direct_dispatches: 1,
-                    ..Boundary::default()
-                }
-            );
-            assert_eq!(fixture.pin().await, selected);
-            let probed = current_cut(&fixture.selected_reader().await).await;
-            assert_eq!(probed, cut);
-            direct_probes.push(json!({
-                "path": path, "boundary": counts,
-                "new_receipts": probed.receipts.len() - cut.receipts.len(),
-                "new_intents": probed.intents.len() - cut.intents.len(),
-            }));
-        }
+        let direct_probes =
+            probe_stock_paths(&fixture, &selected, &cut, &waiting, &mut dispatches).await;
 
         assert!(route.set(verified).is_ok());
         let before = dispatches.observe(&fixture);

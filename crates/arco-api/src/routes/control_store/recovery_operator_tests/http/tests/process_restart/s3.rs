@@ -148,7 +148,7 @@ impl Target {
                 object_root: format!("/{}/{prefix}/", self.bucket),
                 trace,
                 staged_phase: phase
-                    .filter(|_| std::env::var_os(super::staging::ADMISSION).is_some())
+                    .filter(|_| std::env::var_os(staging::ADMISSION).is_some())
                     .map(str::to_owned),
             })
             .is_ok(),

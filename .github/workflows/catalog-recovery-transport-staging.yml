@@ -45,17 +45,21 @@ jobs:
           set -o pipefail
           test "$(git rev-parse HEAD)" = "$SOURCE_HEAD"
           test -z "$(git status --porcelain --untracked-files=all)"
-          actor="$(cargo test --locked -p arco-api --all-features --lib --no-run --message-format=json |
-            jq -er 'select(.reason == "compiler-artifact" and .target.name == "arco_api" and .executable != null) | .executable')"
           proof="$RUNNER_TEMP/recovery-transport-build.txt"
           {
             git rev-parse HEAD 'HEAD^{tree}'
             rustc -vV
             sha256sum Cargo.lock rust-toolchain.toml
             echo 'cargo test --locked -p arco-api --all-features --lib --no-run --message-format=json'
-            sha256sum "$actor" | cut -d ' ' -f 1
             echo 'offline admission only'
           } > "$proof"
+          messages="$RUNNER_TEMP/recovery-transport-cargo.jsonl"
+          if ! cargo test --locked -p arco-api --all-features --lib --no-run --message-format=json > "$messages"; then
+            jq -r 'select(.reason == "compiler-message") | .message.rendered' "$messages"
+            exit 1
+          fi
+          actor="$(jq -er 'select(.reason == "compiler-artifact" and .target.name == "arco_api" and .executable != null) | .executable' "$messages")"
+          sha256sum "$actor" | cut -d ' ' -f 1 >> "$proof"
           "$actor" staging_offline
           "$actor" recovery_across_os_processes
       - name: Lint the API test target

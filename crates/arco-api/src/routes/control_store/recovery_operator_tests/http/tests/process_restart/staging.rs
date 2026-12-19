@@ -29,6 +29,13 @@ struct Launch {
 
 type Environment = BTreeMap<std::ffi::OsString, std::ffi::OsString>;
 
+fn namespace_segment(part: &str) -> bool {
+    !part.is_empty()
+        && part
+            .bytes()
+            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
+}
+
 fn validate(
     scope: &Launch,
     proof: &Value,
@@ -80,16 +87,10 @@ fn validate(
     {
         return Err("staging requires the admitted regional AWS HTTPS endpoint and verified TLS");
     }
-    let segment = |part: &str| {
-        !part.is_empty()
-            && part
-                .bytes()
-                .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
-    };
     let namespace_ok = scope
         .namespace
         .strip_suffix('/')
-        .is_some_and(|base| base.split('/').all(segment));
+        .is_some_and(|base| base.split('/').all(namespace_segment));
     let prefix_ok = scope
         .prefix
         .strip_prefix(&scope.namespace)
@@ -253,7 +254,7 @@ fn staging_offline_admission() {
     let mut no_denial = proof.clone();
     no_denial["actor_probe_codes"]["head-object-sibling"] = Value::Null;
     assert!(validate(&scope, &no_denial, &inventory, &tls, &env, 1).is_err());
-    let mut occupied = inventory.clone();
+    let mut occupied = inventory;
     occupied["DeleteMarkers"] = json!([{}]);
     assert!(validate(&scope, &proof, &occupied, &tls, &env, 1).is_err());
 }

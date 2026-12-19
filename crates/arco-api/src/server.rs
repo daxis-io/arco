@@ -1656,6 +1656,18 @@ impl Server {
         self.create_router(state, None)
     }
 
+    #[cfg(all(test, feature = "test-utils"))]
+    #[allow(clippy::expect_used, reason = "invalid pilot test fixture")]
+    pub(crate) fn test_router_with_selected_terminal_replay(&self) -> Router {
+        let mut state = self.create_state().expect("valid server fixture");
+        let pilot = Arc::get_mut(&mut state)
+            .and_then(|state| state.worker_pull_pilot.as_mut())
+            .and_then(Arc::get_mut)
+            .expect("uniquely owned pilot fixture");
+        pilot.host = pilot.host.clone().with_fixture_selected_terminal_replay();
+        self.create_router(state, None)
+    }
+
     /// Creates the shared test router with an inline fixture for native creates
     /// on the configured exact control root.
     #[doc(hidden)]

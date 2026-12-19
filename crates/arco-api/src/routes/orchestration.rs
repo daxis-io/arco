@@ -2601,15 +2601,29 @@ async fn load_orchestration_state(
     ctx: &RequestContext,
     state: &AppState,
 ) -> Result<FoldState, ApiError> {
+    load_orchestration_projection(ctx, state)
+        .await
+        .map(|(_, fold)| fold)
+}
+
+async fn load_orchestration_projection(
+    ctx: &RequestContext,
+    state: &AppState,
+) -> Result<
+    (
+        arco_flow::orchestration::compactor::OrchestrationManifest,
+        FoldState,
+    ),
+    ApiError,
+> {
     let backend = state.storage_backend()?;
     let storage = ctx.scoped_storage(backend)?;
     let compactor = MicroCompactor::new(storage);
-    let (_, fold_state) = compactor.load_state().await.map_err(|error| {
+    compactor.load_state().await.map_err(|error| {
         crate::orchestration_compaction::map_flow_state_load_error(error, |error| {
             ApiError::internal(format!("failed to load orchestration state: {error}"))
         })
-    })?;
-    Ok(fold_state)
+    })
 }
 
 struct RunEventOverrides {
@@ -4172,7 +4186,7 @@ async fn recover_reserved_plan(
     ctx: &RequestContext,
     storage: &ScopedStorage,
     reservation: &RunKeyReservation,
-) -> Result<(), ApiError> {
+) -> Result<arco_flow::orchestration::accepted_plan::AcceptedRunPlan, ApiError> {
     let plan = load_reserved_plan(storage, reservation).await?;
     publish_accepted_plan(
         state,
@@ -4184,7 +4198,8 @@ async fn recover_reserved_plan(
             .as_deref()
             .unwrap_or_default(),
     )
-    .await
+    .await?;
+    Ok(plan)
 }
 
 async fn publish_accepted_plan(
@@ -4243,13 +4258,16 @@ async fn reconcile_reserved_plan(
     storage: &ScopedStorage,
     reservation: &RunKeyReservation,
 ) -> Result<RunStateResponse, ApiError> {
-    let pilot = state.worker_pull_pilot().is_some();
-    if pilot {
+    let accepted = if state.worker_pull_pilot().is_some() {
         // Validate the reservation's immutable bytes and exact event IDs even after publication.
-        recover_reserved_plan(state, ctx, storage, reservation).await?;
-    }
-    match load_orchestration_state(ctx, state).await {
-        Ok(folded) => {
+        Some(recover_reserved_plan(state, ctx, storage, reservation).await?)
+    } else {
+        None
+    };
+    match load_orchestration_projection(ctx, state).await {
+        Ok((selected, folded)) => {
+            #[cfg(not(feature = "test-utils"))]
+            let _ = selected;
             if let Some(run) = folded.runs.get(&reservation.run_id) {
                 let tasks: Vec<_> = folded
                     .tasks
@@ -4260,11 +4278,22 @@ async fn reconcile_reserved_plan(
                     return Ok(map_run_row_state(run, &tasks));
                 }
             }
+            #[cfg(feature = "test-utils")]
+            if let (Some(pilot), Some(plan), Some(digest)) = (
+                state.worker_pull_pilot(),
+                accepted.as_ref(),
+                reservation.accepted_plan_sha256.as_deref(),
+            ) && let Some(terminal) = pilot
+                .host
+                .fixture_selected_terminal_state(&selected, &folded, plan, digest)
+            {
+                return Ok(map_run_state(terminal));
+            }
         }
         Err(error) if error.status() == StatusCode::CONFLICT => return Err(error),
         Err(_) => {}
     }
-    if !pilot {
+    if accepted.is_none() {
         recover_reserved_plan(state, ctx, storage, reservation).await?;
     }
     Ok(RunStateResponse::Pending)
@@ -7145,7 +7174,10 @@ pub fn routes() -> Router<Arc<AppState>> {
     Router::new()
         // Runs
         .route("/workspaces/:workspace_id/runs", post(trigger_run))
-        .route("/workspaces/:workspace_id/runs/preview-selection", post(preview_selection))
+        .route(
+            "/workspaces/:workspace_id/runs/preview-selection",
+            post(preview_selection),
+        )
         .route("/workspaces/:workspace_id/runs", get(list_runs))
         .route("/workspaces/:workspace_id/runs/:run_id", get(get_run))
         .route(

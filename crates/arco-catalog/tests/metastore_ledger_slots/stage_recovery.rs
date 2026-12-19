@@ -238,8 +238,7 @@ fn observe(mut state: MetastoreState, watermark: &str) -> Observed {
         ledger_watermark: watermark,
     })
     .expect("legacy compile");
-    let view = PermissionView::new(std::sync::Arc::new(legacy), std::sync::Arc::new(index))
-        .expect("one cut");
+    let view = PermissionView::new(Arc::new(legacy), Arc::new(index)).expect("one cut");
 
     let caller = CatalogCaller::new(PRINCIPAL, scope(), Some(binding()));
     let chain = typed_chain();

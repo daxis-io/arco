@@ -1,6 +1,7 @@
 use super::{
     AcceptedIdentity, FoldState, OrchestrationManifest, Phase, PullError, PullResult, PullState,
     WorkerPull, history_budget::FIXTURE_HISTORY_TASKS,
+    selected_terminal::settled_compute_trigger_millis,
 };
 use crate::{error::Error, orchestration::compactor::RunState};
 use arco_core::{
@@ -57,9 +58,9 @@ impl WorkerPull {
                 .accepted_runs
                 .get(run_id)
                 .ok_or(PullError::Conflict("fixture run is not accepted"))?;
-            if !self
-                .fixture_run_settled(fold, state, run_id, identity)
+            if settled_compute_trigger_millis(&self.storage, fold, state, run_id, identity)
                 .await
+                .is_none()
             {
                 return Err(PullError::Conflict("fixture run is not settled"));
             }

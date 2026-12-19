@@ -32,6 +32,10 @@ const CONTROL: &str = "synthetic-api-pilot-controller-32";
 const SESSION: &str = "synthetic-api-pilot-session-key-32";
 const TASK_KEY: &str = "synthetic-legacy-task-signing-key-32";
 
+#[cfg(feature = "test-utils")]
+#[path = "worker_pull_pilot_tests/selected_terminal.rs"]
+mod selected_terminal;
+
 #[derive(Default)]
 struct PointerFaultBackend {
     inner: MemoryBackend,
@@ -133,6 +137,10 @@ impl Fixture {
     }
 
     fn router(&self, pilot: bool) -> Router {
+        self.server(pilot).test_router()
+    }
+
+    fn server(&self, pilot: bool) -> Server {
         let mut config = Config {
             debug: false,
             ..Config::default()
@@ -151,7 +159,7 @@ impl Fixture {
                 config.worker_pull_pilot_path
             );
         }
-        Server::with_storage_backend(config, self.backend.clone()).test_router()
+        Server::with_storage_backend(config, self.backend.clone())
     }
 }
 

@@ -770,7 +770,7 @@ mod tests {
         let requests = server.await.unwrap();
         assert_eq!(
             request_lines(&requests),
-            ["DELETE /emulated/authority/old.json HTTP/1.1"]
+            ["DELETE /emulated/authority%2Fold%2Ejson HTTP/1.1"]
         );
     }
 

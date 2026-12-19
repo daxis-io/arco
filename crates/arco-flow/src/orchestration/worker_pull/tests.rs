@@ -2634,6 +2634,102 @@ async fn completed_task_history_caps_second_worker_pull_wave_with_a_free_permit(
     assert!(!state.accepted_runs.contains_key("run-129"));
 }
 
+#[tokio::test]
+async fn expired_worker_pull_projection_does_not_release_accepted_task_budget() {
+    use crate::orchestration::{
+        accepted_plan::plan_path,
+        compactor::{RetentionLimits, RunState},
+    };
+
+    let clock = ManualClock::new();
+    let storage = storage();
+    let reopen = || {
+        let mut host = clock.attach(WorkerPull::new(storage.clone(), config()).unwrap());
+        host.compactor = host.compactor.with_retention_limits(RetentionLimits {
+            terminal_run_days: 1,
+        });
+        host
+    };
+    let host = reopen();
+    let victim = plan("victim", 1);
+    let accepted_revision = host.accept_plan(&victim).await.unwrap();
+    let claimed = grant(host.claim("left", "victim").await.unwrap());
+    assert_eq!(claimed.envelope.run_id, "victim");
+    let started = started_request(&claimed, "left");
+    assert_eq!(
+        callback(&host, &claimed, "started", &started).await.0,
+        StatusCode::OK
+    );
+    let request = completed_request(&claimed, "left");
+    let completion = callback(&host, &claimed, "completed", &request).await;
+    assert_eq!(completion.0, StatusCode::OK, "{}", completion.1);
+    clock.jump(1);
+    assert_eq!(
+        callback(&host, &claimed, "completed", &request).await,
+        completion
+    );
+
+    host.accept_plan(&plan("survivor", 127)).await.unwrap();
+    let (before, fold) = host.compactor.load_state().await.unwrap();
+    let before = before.worker_pull.unwrap();
+    let identity = &before.accepted_runs["victim"];
+    assert_eq!(fold.runs["victim"].state, RunState::Succeeded);
+    let victim_task = ("victim".to_owned(), claimed.envelope.task_key.clone());
+    assert_eq!(fold.tasks[&victim_task].state, TaskState::Succeeded);
+    assert_eq!(fold.tasks.len(), 128);
+
+    // Retention advances on the selected event ID from this cancellation.
+    clock.jump(TimeDelta::days(2).num_seconds());
+    host.cancel_run(CancelRunRequest {
+        run_id: "survivor".into(),
+        reason: None,
+        requested_by: "operator".into(),
+    })
+    .await
+    .unwrap();
+    drop(host);
+
+    let host = reopen();
+    let (selected, fold) = host.compactor.load_state().await.unwrap();
+    assert!(!fold.runs.contains_key("victim"));
+    assert!(!fold.tasks.contains_key(&victim_task));
+    assert_eq!(fold.runs["survivor"].state, RunState::Cancelled);
+    assert_eq!(fold.tasks.len(), 127);
+    assert!(fold.tasks.values().all(|task| task.run_id == "survivor"));
+    let authority = selected.worker_pull.unwrap();
+    assert_eq!(authority.permits, [None]);
+    assert_eq!(
+        serde_json::to_value(&authority.accepted_runs["victim"]).unwrap(),
+        serde_json::to_value(identity).unwrap()
+    );
+    let path = plan_path(&identity.plan_id).unwrap();
+    let frozen = arco_core::canonical_json::to_canonical_bytes(&victim).unwrap();
+    assert_eq!(
+        storage.get_raw(&path).await.unwrap().as_ref(),
+        frozen.as_slice()
+    );
+
+    let pointer = crate::paths::orchestration_manifest_pointer_path();
+    let version = storage.head_raw(pointer).await.unwrap().unwrap().version;
+    assert_ne!(selected.revision_ulid, accepted_revision);
+    assert_eq!(
+        host.accept_plan(&victim).await.unwrap(),
+        selected.revision_ulid
+    );
+    assert_eq!(
+        storage.head_raw(pointer).await.unwrap().unwrap().version,
+        version
+    );
+    assert!(matches!(
+        host.accept_plan(&plan("new-run", 1)).await,
+        Err(PullError::Conflict("local workspace task budget exhausted"))
+    ));
+    assert_eq!(
+        storage.head_raw(pointer).await.unwrap().unwrap().version,
+        version
+    );
+}
+
 #[tokio::test(start_paused = true)]
 async fn timeout_awaits_fenced_release_then_replays_the_selected_grant() {
     let backend = Arc::new(FaultBackend::new(Arc::new(MemoryBackend::new())));

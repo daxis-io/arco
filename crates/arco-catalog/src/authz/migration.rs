@@ -11,6 +11,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use arco_core::{BoundScope, IdentityStorage, ScopedStorage};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 use super::decision::IdentityBinding;
 use super::formats::{FORMAT_MARKER_PATH, FormatAccess, FormatGate, load_format_gate};
@@ -32,6 +33,8 @@ use crate::state_store::StateToken;
 use crate::state_store::principal_authority::{IdentityState, PrincipalIdentityStore};
 
 use history::{Failure, History, Objects, Revision, matching_names};
+
+const PLAN_VERSION: u32 = 2;
 
 /// Scope-bound operator assertions. The local file is the approval input, not
 /// an authorization token and not a persisted grant.
@@ -297,6 +300,61 @@ fn invalid(message: impl Into<String>) -> CatalogError {
     }
 }
 
+const fn authority_name(authority: CatalogAuthorityKind) -> &'static str {
+    match authority {
+        CatalogAuthorityKind::Legacy => "legacy",
+        CatalogAuthorityKind::ControlV1 => "control/v1",
+    }
+}
+
+/// Verifies a frozen v2 report against a fresh read-only cut. The caller supplies
+/// the expected planning options, including any approvals, independently of the
+/// report. Success establishes evidence equality for the observed cut.
+#[cfg_attr(
+    not(test),
+    allow(dead_code, reason = "internal preflight awaits a caller")
+)]
+pub(crate) async fn preflight(
+    storage: ScopedStorage,
+    options: PlanOptions,
+    report: &Value,
+) -> Result<()> {
+    let envelope = report
+        .as_object()
+        .filter(|fields| fields.len() == 2)
+        .ok_or_else(|| invalid("invalid authz migration report envelope"))?;
+    let frozen = envelope
+        .get("plan")
+        .ok_or_else(|| invalid("missing authz migration plan"))?;
+    if frozen.get("version").and_then(Value::as_u64) != Some(u64::from(PLAN_VERSION)) {
+        return Err(invalid("unsupported authz migration plan version"));
+    }
+    let digest = canonical::plan_hash(frozen)?;
+    if envelope.get("plan_id").and_then(Value::as_str) != Some(digest.as_str()) {
+        return Err(invalid("authz migration plan digest mismatch"));
+    }
+    let scope = BoundScope::from_authority_scope(storage.scope())?;
+    let scope = serde_json::to_value(scope).map_err(|error| canonical::json_error(&error))?;
+    if frozen.get("scope") != Some(&scope) {
+        return Err(invalid("authz migration plan scope mismatch"));
+    }
+    if frozen.get("authority").and_then(Value::as_str) != Some(authority_name(options.authority)) {
+        return Err(invalid("authz migration plan authority mismatch"));
+    }
+    let current = plan(storage, options).await?;
+    let current =
+        serde_json::to_value(current.plan).map_err(|error| canonical::json_error(&error))?;
+    if frozen.get("pre_state") != current.get("pre_state") {
+        return Err(CatalogError::CasFailed {
+            message: "authz migration plan pre-state differs from the selected cut".into(),
+        });
+    }
+    if frozen != &current {
+        return Err(invalid("authz migration plan evidence mismatch"));
+    }
+    Ok(())
+}
+
 /// Builds a deterministic migration preview without settling or writing storage.
 ///
 /// # Errors
@@ -309,10 +367,7 @@ pub async fn plan(storage: ScopedStorage, mut options: PlanOptions) -> Result<Mi
     if options.clock_skew_ms.is_some_and(|value| value < 1) {
         return Err(invalid("clock-skew bound must be positive"));
     }
-    let authority = match options.authority {
-        CatalogAuthorityKind::Legacy => "legacy",
-        CatalogAuthorityKind::ControlV1 => "control/v1",
-    };
+    let authority = authority_name(options.authority);
     let metastore_id = storage
         .scope()
         .metastore_id()
@@ -328,7 +383,7 @@ pub async fn plan(storage: ScopedStorage, mut options: PlanOptions) -> Result<Mi
     } = read_cut(&storage, &options, &approvals).await?;
     let admission = admissions(&retained.events, &retained.witnesses);
     let mut body = Plan {
-        version: 2,
+        version: PLAN_VERSION,
         scope,
         authority,
         clock_skew_ms: options.clock_skew_ms,

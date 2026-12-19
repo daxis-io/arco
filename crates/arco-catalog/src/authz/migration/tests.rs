@@ -5,6 +5,8 @@
     clippy::panic
 )]
 
+mod frozen_preflight;
+
 use std::ops::Range;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};

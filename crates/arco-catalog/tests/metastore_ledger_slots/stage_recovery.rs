@@ -51,6 +51,8 @@ const METASTORE_ID: &str = "ms";
 const CATALOG_ID: &str = "cat-1";
 const SCHEMA_ID: &str = "sch-1";
 const TABLE_ID: &str = "tbl-x";
+/// Event-write failures armed in the persistent-failure test.
+const ARMED: usize = 4;
 /// The slot after the three setup events.
 const STAGE_SLOT: u64 = 4;
 
@@ -466,7 +468,6 @@ async fn an_unconfirmed_stage_event_is_adopted_by_recovery_and_a_retry_adds_noth
     let fixture = closed_fixture().await;
     let before = observe_ledger(&fixture).await;
     let event = stage_event(STAGE_SLOT);
-    const ARMED: usize = 4;
     for _ in 0..ARMED {
         fixture
             .backend

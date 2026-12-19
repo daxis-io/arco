@@ -2605,8 +2605,17 @@ mod tests {
 
     #[test]
     fn audit_record_files_are_byte_identical_for_identical_rows() {
+        use sha2::{Digest, Sha256};
+
         let rows = [audit_row_v1()];
         let first = write_audit_records(&rows).expect("first write");
+        // SHA-256 of the deterministic audit_row_v1() fixture written by Parquet 54.3.1,
+        // including the created_by footer. On redelivery, the materializer compares the
+        // actual stored bytes and quarantines the intent if they differ.
+        assert_eq!(
+            hex::encode(Sha256::digest(&first)),
+            "e010a232eed59489f995c6388c27e36011d1eb74e741cd0f8984450feb70bba1"
+        );
         let second = write_audit_records(&rows).expect("second write");
         assert_eq!(
             first, second,

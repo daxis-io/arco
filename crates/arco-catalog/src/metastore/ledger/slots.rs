@@ -45,7 +45,6 @@ use arco_core::storage::{WritePrecondition, WriteResult};
 use bytes::Bytes;
 use chrono::Utc;
 
-use crate::authz::formats::{FormatAccess, load_format_gate, require_new_format_writes};
 use crate::error::{CatalogError, Result};
 use crate::metastore::events::{MetastoreEvent, MetastoreMutation};
 use crate::metastore::replay::MetastoreState;
@@ -190,6 +189,8 @@ impl MetastoreLedger {
         event: &MetastoreEvent,
         candidate: &Bytes,
     ) -> Result<MetastoreLedgerWatermark> {
+        use crate::authz::formats::{FormatAccess, load_format_gate, require_new_format_writes};
+
         self.validate_event_scope(event)?;
         if event.sequence == 0 || matches!(event.mutation, MetastoreMutation::AppendAborted) {
             return Err(exact_slot_conflict("invalid target event"));
@@ -316,6 +317,10 @@ impl MetastoreLedger {
     }
 
     /// Exposes exact-slot settlement to the integration fault harness.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the claim or publication cannot be proven, or storage fails.
     #[cfg(feature = "test-utils")]
     #[doc(hidden)]
     pub async fn settle_exact_owned_slot_for_test(

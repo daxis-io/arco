@@ -12,8 +12,10 @@ use arco_core::storage::{WritePrecondition, WriteResult};
 use arco_core::{MemoryBackend, ScopedStorage};
 use bytes::Bytes;
 use moraine_slatedb_probe::ProbeError;
+use moraine_slatedb_probe::attached_writer::AttachedWalWriter;
 use moraine_slatedb_probe::journal::Change;
 use moraine_slatedb_probe::sealed_wal::{SealedWalGc, SealedWalOwner, SealedWalReader};
+use std::time::Duration;
 
 fn put(key: &str, value: &str) -> Change {
     Change::Put {
@@ -127,6 +129,62 @@ async fn batch_append_rejects_duplicate_request_ids_before_writing() {
         .expect_err("duplicate request IDs must fail");
     assert!(matches!(error, ProbeError::Invariant(message) if message.contains("duplicate")));
     assert_eq!(owner.next_slot(), 0);
+}
+
+#[tokio::test]
+async fn attached_writer_flushes_by_count_and_returns_individual_tokens() {
+    let storage = storage();
+    SealedWalOwner::initialize(storage.clone(), "catalog")
+        .await
+        .expect("init");
+    let owner = SealedWalOwner::attach(storage, "catalog", "scheduler-count")
+        .await
+        .expect("attach");
+    let writer = AttachedWalWriter::new(owner, 2, Duration::from_secs(30), 4).expect("scheduler");
+
+    let left = writer.submit("r1".to_string(), vec![put("orders", "table-1")]);
+    let right = writer.submit("r2".to_string(), vec![put("customers", "table-2")]);
+    let (left, right) = tokio::join!(left, right);
+    let left = left.expect("left commit");
+    let right = right.expect("right commit");
+    assert_eq!(left.token.slot, right.token.slot);
+    assert_ne!(left.token.batch_index, right.token.batch_index);
+    assert_eq!(left.token.logical_revision, 1);
+    assert_eq!(right.token.logical_revision, 2);
+    writer.close().await.expect("close");
+}
+
+#[tokio::test]
+async fn attached_writer_flushes_by_age_and_drains_on_close() {
+    let storage = storage();
+    SealedWalOwner::initialize(storage.clone(), "catalog")
+        .await
+        .expect("init");
+    let owner = SealedWalOwner::attach(storage, "catalog", "scheduler-age")
+        .await
+        .expect("attach");
+    let writer = AttachedWalWriter::new(owner, 8, Duration::from_millis(2), 8).expect("scheduler");
+
+    let started = std::time::Instant::now();
+    let commit = writer
+        .submit("r1".to_string(), vec![put("orders", "table-1")])
+        .await
+        .expect("commit");
+    assert!(started.elapsed() >= Duration::from_millis(1));
+    assert_eq!(commit.token.logical_revision, 1);
+    writer.close().await.expect("close");
+}
+
+#[tokio::test]
+async fn attached_writer_rejects_invalid_configuration() {
+    let storage = storage();
+    SealedWalOwner::initialize(storage.clone(), "catalog")
+        .await
+        .expect("init");
+    let owner = SealedWalOwner::attach(storage, "catalog", "scheduler-invalid")
+        .await
+        .expect("attach");
+    assert!(AttachedWalWriter::new(owner, 0, Duration::from_secs(1), 1).is_err());
 }
 
 #[tokio::test]

@@ -84,6 +84,7 @@ async fn run(workspace: &str, command: &str, args: &[String]) -> Result<Value> {
             let writer =
                 SlateWriter::open_with_settings("catalog", object_store, settings()).await?;
             writer.ensure_genesis().await?;
+            let batch_started = Instant::now();
             let mut samples_us = Vec::with_capacity(count);
             let mut revision = 0;
             for index in 0..count {
@@ -101,6 +102,9 @@ async fn run(workspace: &str, command: &str, args: &[String]) -> Result<Value> {
             Ok(json!({
                 "status": "batch_applied",
                 "samples_us": samples_us,
+                "batch_elapsed_us": batch_started.elapsed().as_secs_f64() * 1_000_000.0,
+                "amortized_service_us_per_mutation":
+                    batch_started.elapsed().as_secs_f64() * 1_000_000.0 / count as f64,
                 "revision": revision,
             }))
         }

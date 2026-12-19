@@ -19,6 +19,7 @@ use arco_catalog::{
 use arco_core::ScopedStorage;
 use arco_core::storage::{WritePrecondition, WriteResult};
 use arco_storage_s3::S3StorageBackend;
+use moraine_slatedb_probe::attached_writer::AttachedWalWriter;
 use moraine_slatedb_probe::catalog_journal::CatalogJournalAuthority;
 use moraine_slatedb_probe::journal::{
     Change, ObjectJournalAuthority, ObjectJournalGc, RevisionToken,
@@ -515,6 +516,73 @@ async fn run(
                 "amortized_service_us_per_mutation": batch_elapsed_us / count as f64,
                 "revision": commits.last().map(|commit| commit.token.logical_revision),
                 "commits": commits,
+            }))
+        }
+        ("sealed-scheduled", [claim, count, key_prefix, flush_ms]) => {
+            let count: usize = count.parse()?;
+            let flush_ms: u64 = flush_ms.parse()?;
+            if !(1..=256).contains(&count)
+                || flush_ms == 0
+                || key_prefix.is_empty()
+                || !key_prefix
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+            {
+                return Err("invalid scheduled sealed WAL arguments".into());
+            }
+            let owner = SealedWalOwner::attach(storage, "catalog", claim).await?;
+            let writer = std::sync::Arc::new(AttachedWalWriter::new(
+                owner,
+                count,
+                Duration::from_millis(flush_ms),
+                count,
+            )?);
+            let started = Instant::now();
+            let mut tasks = Vec::with_capacity(count);
+            for index in 0..count {
+                let writer = writer.clone();
+                let request_id = format!("{key_prefix}-request-{index:04}");
+                let key = format!("catalog/{key_prefix}-{index:04}");
+                let value = format!("table-{key_prefix}-{index:04}");
+                tasks.push(tokio::spawn(async move {
+                    let request_started = Instant::now();
+                    let commit = writer
+                        .submit(
+                            request_id,
+                            vec![Change::Put {
+                                key,
+                                value: value.as_bytes().to_vec().into(),
+                            }],
+                        )
+                        .await?;
+                    Ok::<_, String>((
+                        index,
+                        request_started.elapsed().as_secs_f64() * 1_000_000.0,
+                        commit,
+                    ))
+                }));
+            }
+            let mut samples_us = vec![0.0; count];
+            let mut commits = vec![None; count];
+            for task in tasks {
+                let result = task
+                    .await
+                    .map_err(|error| std::io::Error::other(error.to_string()))?;
+                let (index, elapsed_us, commit) = result.map_err(std::io::Error::other)?;
+                samples_us[index] = elapsed_us;
+                commits[index] = Some(commit);
+            }
+            let writer = std::sync::Arc::try_unwrap(writer)
+                .map_err(|_| std::io::Error::other("scheduled WAL tasks still hold writer"))?;
+            writer.close().await.map_err(std::io::Error::other)?;
+            let batch_elapsed_us = started.elapsed().as_secs_f64() * 1_000_000.0;
+            Ok(json!({
+                "status": "scheduled_applied",
+                "samples_us": samples_us,
+                "batch_elapsed_us": batch_elapsed_us,
+                "amortized_service_us_per_mutation": batch_elapsed_us / count as f64,
+                "revision": commits.last().and_then(|commit| commit.as_ref()).map(|commit| commit.token.logical_revision),
+                "commits": commits.into_iter().flatten().collect::<Vec<_>>(),
             }))
         }
         ("sealed-read", [epoch, slot, batch_index, revision, digest]) => {

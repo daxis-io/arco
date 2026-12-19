@@ -6,6 +6,7 @@
 //! This is an experiment, not a product surface. See `README.md` for what it
 //! does and does not show.
 
+pub mod attached_writer;
 pub mod backend;
 pub mod catalog_journal;
 pub mod journal;

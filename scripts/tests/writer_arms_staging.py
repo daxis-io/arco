@@ -95,13 +95,14 @@ def main():
         arco.call("arm-b-init", "sealed-init", workspace="writer-arm-b")
         attached = arco.call(
             "arm-b-batch",
-            "sealed-batch",
+            "sealed-scheduled",
             "arm-b",
             str(args.mutations),
             "arm-b",
+            "1",
             workspace="writer-arm-b",
         )
-        require(attached["status"] == "batch_applied", "attached Arco batch failed")
+        require(attached["status"] == "scheduled_applied", "attached Arco scheduler failed")
 
         slate_100 = slatedb.call(
             "arm-c-batch",
@@ -139,7 +140,8 @@ def main():
                     "http": http_totals(arco.trials[: args.mutations + 1]),
                 },
                 "arco_attached": {
-                    "architecture": "one attached owner, one immutable WAL batch",
+                    "architecture": "one attached owner, bounded queue with 1 ms flush",
+                    "latency": stats(attached["samples_us"]),
                     "batch_service": {
                         "batch_elapsed_us": attached["batch_elapsed_us"],
                         "amortized_service_us_per_mutation": attached[
@@ -149,20 +151,32 @@ def main():
                     "http": http_totals([arco.trials[-1]]),
                 },
                 "slatedb_flush_100ms": {
-                    "architecture": "one SlateDB writer, 100 ms flush",
+                    "architecture": "one SlateDB writer, serial durable mutation calls, 100 ms flush",
                     "latency": stats(slate_100["samples_us"]),
+                    "batch_service": {
+                        "batch_elapsed_us": slate_100["batch_elapsed_us"],
+                        "amortized_service_us_per_mutation": slate_100[
+                            "amortized_service_us_per_mutation"
+                        ],
+                    },
                     "http": "not instrumented: SlateDB uses object_store 0.14",
                 },
                 "slatedb_flush_1ms": {
-                    "architecture": "one SlateDB writer, 1 ms flush",
+                    "architecture": "one SlateDB writer, serial durable mutation calls, 1 ms flush",
                     "latency": stats(slate_1["samples_us"]),
+                    "batch_service": {
+                        "batch_elapsed_us": slate_1["batch_elapsed_us"],
+                        "amortized_service_us_per_mutation": slate_1[
+                            "amortized_service_us_per_mutation"
+                        ],
+                    },
                     "http": "not instrumented: SlateDB uses object_store 0.14",
                 },
             },
             "limitations": [
                 "synthetic key/value mutations, not format-9 catalog commands",
                 "SlateDB request accounting is unavailable through Arco's object_store 0.11 observer",
-                "one serial batch per warm arm; no concurrent hot-root offered load",
+                "one 16-request burst per warm arm; SlateDB calls are serial while Arco submissions are concurrent",
                 "no drained maintenance or pricing result",
             ],
             "trials": len(arco.trials) + len(slatedb.trials),

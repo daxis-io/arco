@@ -109,6 +109,17 @@ impl SlotBackend {
             .push((fault, suffix.to_string()));
     }
 
+    /// Suffixes of injected faults that no PUT has consumed yet. A fault that
+    /// the code under test never reached stays here.
+    fn unconsumed_fault_suffixes(&self) -> Vec<String> {
+        self.faults
+            .lock()
+            .expect("faults")
+            .iter()
+            .map(|(_, suffix)| suffix.clone())
+            .collect()
+    }
+
     /// Pauses the next PUT of a key ending with `suffix`, before its effect.
     fn pause_put(&self, suffix: &str) -> Paused {
         self.pause_matching_put(suffix, "", false)

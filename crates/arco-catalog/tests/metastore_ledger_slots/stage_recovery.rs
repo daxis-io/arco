@@ -13,6 +13,11 @@
 //! evaluators, that access is unchanged and that the event is published once
 //! with its exact bytes.
 //!
+//! The typed evaluator inputs here (grant-service provenance, identity
+//! bindings, and the `USE_CATALOG`/`USE_SCHEMA` gate rows) are synthetic
+//! fixture data supplied through the compiler's reader hooks. No persisted
+//! provenance, checkpoint or lineage format exists, and none is claimed.
+//!
 //! What this module does not prove is listed in the PR description, not
 //! implied here: it does not run `migration::plan`, writes no lineage, and
 //! persists no migration checkpoint, because none exists.
@@ -353,7 +358,9 @@ async fn assert_staged_once(fixture: &Fixture, expected: &MetastoreEvent) {
     assert_eq!(state.grants.len(), 2);
 }
 
-/// No stage event, intent, reservation or row exists for the stage slot.
+/// The stage event is absent: its key is unwritten and no loaded event has the
+/// stage event ID. This checks by event ID only. It says nothing about the
+/// intent or reservation, which the callers assert where it matters.
 async fn assert_nothing_staged(fixture: &Fixture) {
     assert!(
         read(&fixture.storage, &event_key(STAGE_EVENT))
@@ -434,6 +441,13 @@ async fn a_stage_append_with_a_failed_or_lost_write_publishes_the_exact_event_on
             .append_owned(&event)
             .await
             .unwrap_or_else(|error| panic!("{fault:?} {step}: {error}"));
+        // Separate from the end state: the armed fault was reached and consumed,
+        // so a green result below cannot come from a case that never faulted.
+        assert_eq!(
+            fixture.backend.unconsumed_fault_suffixes(),
+            Vec::<String>::new(),
+            "{fault:?} {step}: the injected fault was not consumed"
+        );
         assert_staged_once(&fixture, &event).await;
         assert_eq!(
             fixture.ledger.latest_watermark().await.expect("head"),
@@ -452,7 +466,8 @@ async fn an_unconfirmed_stage_event_is_adopted_by_recovery_and_a_retry_adds_noth
     let fixture = closed_fixture().await;
     let before = observe_ledger(&fixture).await;
     let event = stage_event(STAGE_SLOT);
-    for _ in 0..4 {
+    const ARMED: usize = 4;
+    for _ in 0..ARMED {
         fixture
             .backend
             .inject(Fault::FailPut, &event_key(STAGE_EVENT));
@@ -463,6 +478,13 @@ async fn an_unconfirmed_stage_event_is_adopted_by_recovery_and_a_retry_adds_noth
         .await
         .expect_err("the event write keeps failing");
     assert!(matches!(error, CatalogError::Storage { .. }), "{error:?}");
+    // The intended fault was reached: at least one armed failure was consumed,
+    // and only faults for the event key were armed.
+    let unconsumed = fixture.backend.unconsumed_fault_suffixes();
+    assert!(
+        unconsumed.len() < ARMED && unconsumed.iter().all(|s| *s == event_key(STAGE_EVENT)),
+        "{unconsumed:?}"
+    );
     assert_nothing_staged(&fixture).await;
     // The intent and the reservation landed; the head did not move.
     assert!(
@@ -470,9 +492,10 @@ async fn an_unconfirmed_stage_event_is_adopted_by_recovery_and_a_retry_adds_noth
             .await
             .is_some()
     );
-    // While the slot is unconfirmed, no permission view can be built: the head
-    // read fails closed on the pending watermark instead of serving the old or
-    // the new cut. Access is therefore unobservable, not changed.
+    // Pending evidence is the `latest_watermark()` error, with the stage event
+    // excluded (checked above by event ID) until settlement. No permission
+    // view can be built meanwhile, so access is unobservable here, not shown
+    // unchanged. The evaluator comparison is made after recovery, below.
     assert_message(
         &fixture
             .ledger

@@ -282,7 +282,7 @@ impl TryFrom<u8> for SelectedTerminal {
 
 impl From<SelectedTerminal> for u8 {
     fn from(value: SelectedTerminal) -> Self {
-        value as u8
+        value as Self
     }
 }
 

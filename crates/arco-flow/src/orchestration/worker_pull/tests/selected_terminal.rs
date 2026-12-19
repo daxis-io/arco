@@ -151,11 +151,7 @@ async fn selected_terminal_states_follow_real_expiry_and_survive_later_compactio
     assert!(!fold.runs.contains_key("lost-plan"));
     assert!(authority.accepted_runs["lost-plan"].terminal.is_none());
     storage
-        .put_raw(
-            &lost_path,
-            original,
-            arco_core::WritePrecondition::DoesNotExist,
-        )
+        .put_raw(&lost_path, original, WritePrecondition::DoesNotExist)
         .await
         .unwrap();
 

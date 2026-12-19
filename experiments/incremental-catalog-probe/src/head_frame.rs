@@ -25,7 +25,7 @@ struct Metadata {
 pub(super) fn encode_head(head: &Head) -> Result<Vec<u8>> {
     // Preserve the old logical capacity rather than admitting bigger tails.
     if encode(head)?.len() > MAX_HEAD_BYTES {
-        return Err(Error::Backpressure("logical HEAD byte limit"));
+        return Err(Error::Backpressure("HEAD byte limit; pack before retry"));
     }
     let mut metadata = Metadata {
         head: head.clone(),
@@ -169,6 +169,140 @@ mod tests {
     fn sample() -> Vec<u8> {
         let head: Head = serde_json::from_value(vectors()[2]["head"].clone()).unwrap();
         encode_head(&head).unwrap()
+    }
+
+    // Frozen pre-optimization caller; keep it here to compare identical inputs.
+    fn previous_head_bytes(authority: &Authority, head: &Head) -> Result<bytes::Bytes> {
+        authority.validate_head(head)?;
+        let bytes = encode(head)?;
+        if bytes.len() > MAX_HEAD_BYTES {
+            return Err(Error::Backpressure("HEAD byte limit; pack before retry"));
+        }
+        if authority.context.framed {
+            Ok(bytes::Bytes::from(encode_head(head)?))
+        } else {
+            Ok(bytes::Bytes::from(bytes))
+        }
+    }
+
+    fn publication_fixture(rows: usize, framed: bool) -> (Authority, Head) {
+        use crate::index::{Cell, bulk};
+        use arco_core::{MemoryBackend, ScopedStorage};
+        use std::sync::Arc;
+        let storage = ScopedStorage::new(Arc::new(MemoryBackend::new()), "cpu", "fixture").unwrap();
+        let authority = if framed {
+            Authority::new_framed_fixture(storage)
+        } else {
+            Authority::new(storage)
+        };
+        let (state, pages) = bulk(
+            &authority.context.scope,
+            (0..rows)
+                .map(|i| {
+                    (
+                        format!("key/{i:06}"),
+                        Cell {
+                            generation: 0,
+                            expires_at_ms: None,
+                            value: Some(vec![i as u8; 1024]),
+                        },
+                    )
+                })
+                .collect(),
+        )
+        .unwrap();
+        let token = crate::Token {
+            scope: authority.context.scope.clone(),
+            revision: 0,
+            logical_id: "a".repeat(64),
+            state,
+        };
+        let head = Head {
+            format: crate::FORMAT.into(),
+            scope: authority.context.scope.clone(),
+            current: token.clone(),
+            recent: vec![token],
+            inline: if rows == 0 {
+                BTreeMap::new()
+            } else {
+                pages
+                    .into_iter()
+                    .map(|(key, bytes)| (key, byte_string::encode(&bytes)))
+                    .collect()
+            },
+            packs: Vec::new(),
+            archive: None,
+        };
+        (authority, head)
+    }
+
+    #[test]
+    fn publication_encoding_preserves_bytes_and_rejection_errors() {
+        for framed in [false, true] {
+            for rows in [0, 32, 96] {
+                let (authority, head) = publication_fixture(rows, framed);
+                assert_eq!(
+                    authority.head_bytes(&head).unwrap(),
+                    previous_head_bytes(&authority, &head).unwrap()
+                );
+                let mut invalid = head.clone();
+                invalid.scope = "other".into();
+                let mut oversized = head;
+                oversized
+                    .inline
+                    .insert("f".repeat(64), "A".repeat(MAX_HEAD_BYTES));
+                for rejected in [invalid, oversized] {
+                    assert_eq!(
+                        authority.head_bytes(&rejected).unwrap_err().to_string(),
+                        previous_head_bytes(&authority, &rejected)
+                            .unwrap_err()
+                            .to_string()
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "release CPU diagnostic; run explicitly without storage or ACK timing"]
+    fn framed_publication_cpu() {
+        use std::hint::black_box;
+        use std::time::Instant;
+        let mut report = Vec::new();
+        for rows in [0, 32, 96] {
+            let (authority, head) = publication_fixture(rows, true);
+            let expected = previous_head_bytes(&authority, &head).unwrap();
+            assert_eq!(authority.head_bytes(&head).unwrap(), expected);
+            for _ in 0..100 {
+                black_box(previous_head_bytes(&authority, black_box(&head)).unwrap());
+                black_box(authority.head_bytes(black_box(&head)).unwrap());
+            }
+            let mut blocks = Vec::new();
+            for block in 0..20 {
+                let mut ns = [0_u128; 2];
+                for lane in if block % 2 == 0 { [0, 1] } else { [1, 0] } {
+                    let start = Instant::now();
+                    for _ in 0..250 {
+                        black_box(if lane == 0 {
+                            previous_head_bytes(&authority, black_box(&head)).unwrap()
+                        } else {
+                            authority.head_bytes(black_box(&head)).unwrap()
+                        });
+                    }
+                    ns[lane] = start.elapsed().as_nanos();
+                }
+                blocks.push(json!({"block":block,"baseline_ns":ns[0],"candidate_ns":ns[1],"encodes_each":250}));
+            }
+            report.push(
+                json!({"rows":rows,"logical_head_bytes":encode(&head).unwrap().len(),
+                "physical_bytes":expected.len(),"blocks":blocks}),
+            );
+        }
+        if let Ok(path) = std::env::var("ARCO_HEAD_ENCODE_CPU_REPORT") {
+            std::fs::write(path,encode(&json!({"profile":if cfg!(debug_assertions) {"debug"} else {"release"},
+                "scope":"same-process alternating paired CPU encoding; identical bytes; no storage/ACK/latency qualification",
+                "baseline":"a6e56fdf head_bytes caller using unchanged frame encoder", "samples":report})).unwrap()).unwrap();
+        }
     }
 
     fn split(frame: &[u8]) -> (Value, Vec<u8>) {

@@ -77,7 +77,8 @@ decode. Missing/corrupt required evidence fails through the existing reader.
 
 The first implementation intentionally reconstructs the legacy in-memory
 base64 map eagerly at pin time. Only page decoding/authentication remains lazy.
-Encoding also retains a conservative legacy-size check. This does extra CPU
+Encoding retains one conservative legacy-size serialization inside the frame
+encoder; the publication caller does not repeat it. This still does extra CPU
 and allocation work; it is a physical-body experiment, not a CPU optimization
 or latency result. A raw-page sidecar would be a separate change with source
 precedence, cache, render and accounting requirements.
@@ -111,3 +112,22 @@ ARCO_HEAD_FRAME_REPORT=/tmp/head-frame.json cargo shared test --locked \
 Memory fixtures and localhost transport prove neither S3 performance nor the
 20 ms goal. No page deltas, retention-policy changes, reclamation, indexed
 production StateToken issuance or production traffic are enabled by this codec.
+
+### Encoding CPU diagnostic
+
+The ignored `head_frame::tests::framed_publication_cpu` test compares the frozen
+pre-optimization publication caller with the current caller in one release
+process. Each uses the same frame encoder and validates the same inventory;
+only the redundant full logical-HEAD serialization is removed. A regular test
+checks byte identity and rejection messages for JSON/framed inputs. Existing
+format vectors and logical/physical limits remain mandatory.
+
+The diagnostic uses empty-inline and 32/96-row synthetic HEADs, 100 warmup
+pairs, then 20 blocks of 250 encodes per arm with alternating order. Fixture
+construction, result comparison and report writing are outside the timers.
+`ARCO_HEAD_ENCODE_CPU_REPORT` retains all raw blocks. Hosted runner noise and
+these synthetic inputs limit generalization; no timing threshold is a test
+assertion. This is encoding CPU wall time, not durable ACK latency or a complete
+catalog benchmark. One logical-size serialization, the clone/clear of inline
+metadata, base64 reconstruction and page work remain hardening/performance
+candidates. Measure their share before changing representation or ownership.

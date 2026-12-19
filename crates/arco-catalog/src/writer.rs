@@ -4223,6 +4223,8 @@ impl CatalogWriter {
 
         let outcome = match (idempotency, result) {
             (Some((marker, version)), Ok(schema)) => {
+                #[cfg(feature = "fault-injection")]
+                crate::fault::abort_if_armed("create_schema_after_publish", &marker.idempotency_key);
                 self.finalize_idempotency_success(marker, version, &schema.id, &schema.name)
                     .await?;
                 Ok(schema)

@@ -46,6 +46,8 @@ jobs:
         with:
           ref: ${{ env.PREVIEW_ACTOR_HEAD || github.sha }}
           persist-credentials: false
+      - name: Trust the runner checkout inside the build container
+        run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
       - uses: dtolnay/rust-toolchain@4be9e76fd7c4901c61fb841f559994984270fce7 # stable
         with:
           toolchain: 1.95.0
@@ -100,12 +102,14 @@ jobs:
             --arg rustc "$(rustc -vV)" --arg cargo "$(cargo -V)" \
             --arg run_id "$GITHUB_RUN_ID" --arg attempt "$GITHUB_RUN_ATTEMPT" \
             --arg dev_debug "$CARGO_PROFILE_DEV_DEBUG" --arg test_debug "$CARGO_PROFILE_TEST_DEBUG" \
+            --arg incremental "$CARGO_INCREMENTAL" \
             --arg sha256 "$(sha256sum "$payload/arco-actor" | cut -d' ' -f1)" \
             --slurpfile argv "$RUNNER_TEMP/preview-build-argv.json" '
               {schema_version:1,
                source:{$repository,$commit,$tree,$lock_sha256,$workflow_sha256,$workflow_ref,$workflow_sha,dirty:false},
                build:{argv:$argv[0],$rustc,$cargo,$run_id,$attempt,
-                      env:{CARGO_PROFILE_DEV_DEBUG:$dev_debug,CARGO_PROFILE_TEST_DEBUG:$test_debug}},
+                      env:{CARGO_PROFILE_DEV_DEBUG:$dev_debug,CARGO_PROFILE_TEST_DEBUG:$test_debug,
+                           CARGO_INCREMENTAL:$incremental}},
                runtime:{$machine,$os,$image,$glibc},
                executable:{path:"arco-actor",$sha256}}' > "$payload/provenance.json"
           (
@@ -148,4 +152,4 @@ jobs:
           NOTES
             cat "$RUNNER_TEMP/preview-actor/provenance.json"
             printf '```\n'
-          } >> "$GITHUB_STEP_SUMMARY"
+          } | tee -a "$GITHUB_STEP_SUMMARY"

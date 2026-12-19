@@ -21,6 +21,24 @@ Omit `--serve` for the proof run, including the replacement controls on the fres
 
 Use the control socket to stop a serving fixture. The launcher also handles SIGINT and SIGTERM and terminates only its own children. It gives each child 10 seconds after TERM, then sends KILL and waits up to 5 more seconds. Owner qualification has a 120-second readiness deadline. The serving actor ends at credential expiry and the launcher also bounds its wait to the readiness allowance plus one hour. Killing the launcher itself with SIGKILL prevents its child supervision and credential-file removal. Data, source copies, receipts and logs are retained, including when the owner exits after a failed check.
 
+## Local orders fixture
+
+Use the verified synthetic orders v0 packet retained by the Turntable trial. Pass its Delta directory with `--orders-fixture` in place of `--axon`. The launcher copies the two fixed members with bounded reads. The actor checks the pins before seeding data and passes the exact log bytes through the same native stage and commit handlers.
+
+| Member | Bytes | SHA-256 |
+| --- | ---: | --- |
+| `orders-0.parquet` | 1374 | `41d79b628ad469567b33b3188d4361f25526cd5228b3799b63320b170c48ba94` |
+| `_delta_log/00000000000000000000.json` | 885 | `c1daaf607a4e042c725ff0bb49509dbc948020c7d9a3aa552a3cb6cf75890a9b` |
+
+The Parquet bytes are the Git blob at `628d6ac717efa0aad9a475e67a984bf45023dd99:qualification/axon-browser/negative_paid.parquet` in Turntable. The actor checks the uncompressed Parquet and Delta schema against the five non-null fields `order_id string`, `day date`, `status string`, `currency string` and `amount_cents long`. The two paid USD orders on 2026-01-01 sum to 800 cents. The pinned log uses reader version 1, writer version 2 and an unpartitioned Add with the Parquet content hash.
+
+```sh
+python3 -I -W error crates/arco-api/tests/local_governed_delta_preview.py run \
+  --actor "$actor" --orders-fixture /absolute/verified/delta --serve
+```
+
+Use the serving receipt for the joined orders trial. It has `fixture_profile: "orders"` and `full_name: "preview.analytics.orders"`. Read the per-run `turntable_arco` and `input_identity` fields for the actual table, workspace and snapshot. `manifest` binds the two served members. `parquet.delta_schema` and `log_sha256` record the checked schema and the input, staged, committed and served digests. The Turntable trial supplies its own dataset, promotion and query definition.
+
 ## Turntable handoff
 
 Start with `--serve` and wait for the launcher to print the path to `receipt.json`. Use these values with the pinned Turntable #82 (`628d6ac717efa0aad9a475e67a984bf45023dd99`) and #88 (`35bb69355b40ca2c36ad178d320c4b7f2bf79f53`) configurations.
@@ -30,7 +48,7 @@ Start with `--serve` and wait for the launcher to print the path to `receipt.jso
 | `owner_origin`, `owner_config` | Loopback origin and path to the active owner profile and public issuer settings. The per-run RSA public key is in `issuer.pub.pem`. |
 | `turntable_arco` | `endpoint`, `tenant`, `workspace`, `table_id` and `delta_versions` for the QueryService dataset's `arco` entry. The endpoint includes `/api/2.1/unity-catalog`. |
 | `input_identity` | Use its `table_id`, `delta_version` and `snapshot_id` for the promoted selection and `pinned_table_preview.expected_snapshot_id`. Use the complete identity for any promotion evidence. |
-| `full_name` | Browser logical name `preview.analytics.snappy`. |
+| `full_name` | Browser logical name `preview.analytics.snappy` for Snappy or `preview.analytics.orders` for orders. |
 | `readers.a`, `readers.b` | Map each approved synthetic Turntable caller's exact issuer, subject, backend ID and backend version to the corresponding Arco `principal` and a distinct `credential_ref`. Set `arco_credentials[credential_ref]` to `{"token_file": "<absolute token_file path>"}`. |
 | `token_expires_at_epoch_seconds`, `control_socket` | Reader lifetime and private fixture control. Each token file is mode 0600 with one RS256 bearer and a trailing newline. Keep the files and run directory local. |
 

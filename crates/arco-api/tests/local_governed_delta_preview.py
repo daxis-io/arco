@@ -24,6 +24,7 @@ ARCO_BASE = "dbd357094e4c387f9b076c290b5dd7e0a1f3d8e2"
 AXON = "268c909468cf3e594097d32f063495a4d57db15f"
 ORACLE = "poc/upstream-wasm-fork-stack/fixtures/snappy"
 ORACLE_FILES = ("_delta_log/00000000000000000000.json", "part-00000.snappy.parquet")
+ORDERS_FILES = {"_delta_log/00000000000000000000.json": 885, "orders-0.parquet": 1374}
 TEST = "local_governed_delta_preview::local_governed_delta_preview_minio"
 
 
@@ -93,7 +94,7 @@ def git(repo, *args):
     return subprocess.check_output(["git", "-C", str(repo), *args])
 
 
-def run(actor, axon, serve, storage_parent):
+def run(actor, axon, orders_fixture, serve, storage_parent):
     repo = Path(__file__).resolve().parents[3]
     subprocess.run(["git", "-C", str(repo), "merge-base", "--is-ancestor", ARCO_BASE, "HEAD"],
                    check=True)
@@ -106,10 +107,18 @@ def run(actor, axon, serve, storage_parent):
     data = directory / "data" if storage_parent is None else Path(
         tempfile.mkdtemp(dir=storage_parent.resolve(strict=True), prefix="arco-preview-minio-")
     )
-    for name in ORACLE_FILES:
+    for name in ORACLE_FILES if axon else ORDERS_FILES:
         destination = directory / "oracle" / name
         destination.parent.mkdir(parents=True, exist_ok=True)
-        destination.write_bytes(git(axon, "show", f"{AXON}:{ORACLE}/{name}"))
+        if axon:
+            data_bytes = git(axon, "show", f"{AXON}:{ORACLE}/{name}")
+        else:
+            size = ORDERS_FILES[name]
+            with (orders_fixture / name).open("rb") as member:
+                data_bytes = member.read(size + 1)
+            if len(data_bytes) != size:
+                raise ValueError(f"orders fixture {name} must be {size} bytes")
+        destination.write_bytes(data_bytes)
 
     # Start with an allowlist so inherited proxy, S3 and identity settings cannot route requests.
     env = {"PATH": os.environ["PATH"]}
@@ -138,7 +147,9 @@ def run(actor, axon, serve, storage_parent):
             "checkout_status": git(repo, "status", "--porcelain").decode().splitlines(),
             "actor_path": str(actor),
             "actor_sha256": binary_sha.hexdigest(),
-            "axon_oracle": AXON,
+            "fixture_profile": "snappy" if axon else "orders",
+            "axon_oracle": AXON if axon else None,
+            "orders_fixture": str(orders_fixture) if orders_fixture else None,
             "minio_origin": endpoint,
             "minio_data_directory": str(data),
             "anonymous_bucket_list": 403,
@@ -148,6 +159,8 @@ def run(actor, axon, serve, storage_parent):
                          AWS_ACCESS_KEY_ID=user, AWS_SECRET_ACCESS_KEY=password,
                          ARCO_PREVIEW_RUN=run_id, ARCO_PREVIEW_DIRECTORY=str(directory),
                          ARCO_PREVIEW_PRIVATE_KEY=key.decode())
+        if orders_fixture:
+            actor_env["ARCO_PREVIEW_ORDERS"] = "1"
         if serve:
             actor_env["ARCO_PREVIEW_SERVE"] = "1"
         actor_log = directory / "owner.log"
@@ -193,7 +206,9 @@ def main():
     sub = parser.add_subparsers(dest="mode", required=True)
     launch = sub.add_parser("run")
     launch.add_argument("--actor", required=True, type=Path)
-    launch.add_argument("--axon", required=True, type=Path)
+    fixture = launch.add_mutually_exclusive_group(required=True)
+    fixture.add_argument("--axon", type=Path, help="local Axon clone for the default Snappy fixture")
+    fixture.add_argument("--orders-fixture", type=Path, help="local directory with the pinned orders v0 files")
     launch.add_argument("--serve", action="store_true")
     launch.add_argument("--storage-parent", type=Path, help="filesystem for retained MinIO data")
     command = sub.add_parser("control")
@@ -205,8 +220,9 @@ def main():
             raise SystemExit(143)
 
         signal.signal(signal.SIGTERM, shutdown)
-        run(args.actor.resolve(strict=True), args.axon.resolve(strict=True), args.serve,
-            args.storage_parent)
+        run(args.actor.resolve(strict=True), args.axon.resolve(strict=True) if args.axon else None,
+            args.orders_fixture.resolve(strict=True) if args.orders_fixture else None,
+            args.serve, args.storage_parent)
     else:
         control(args.socket, args.command)
 

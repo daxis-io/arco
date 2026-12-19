@@ -26,6 +26,17 @@ fn rehash(report: &mut Value) {
     report["plan_id"] = json!(canonical::plan_hash(&report["plan"]).unwrap());
 }
 
+fn assert_pre_state_mismatch(error: &CatalogError) {
+    assert!(
+        matches!(
+            error,
+            CatalogError::CasFailed { message }
+                if message == "authz migration plan pre-state differs from the selected cut"
+        ),
+        "{error}"
+    );
+}
+
 #[tokio::test]
 async fn frozen_preflight_accepts_legacy_and_rejects_invalid_reports() {
     let mut fixture = Fixture::default();
@@ -91,15 +102,31 @@ async fn frozen_preflight_requires_independent_operator_approval() {
     fixture.principal("p", PrincipalKind::User, true).await;
     let row = grant("g", "c.s.name", Type::Table, "SELECT", ADMISSION);
     fixture.grant("admit", row.clone(), ADMISSION).await;
+    // Keep the catalog history read identical with and without approval.
+    let without_approval = || PlanOptions {
+        clock_skew_ms: None,
+        ..options()
+    };
     let approved = |target| PlanOptions {
         approvals: Some(approval(&row, "admit", target, "ws")),
-        ..options()
+        ..without_approval()
     };
     let report = serde_json::to_value(fixture.report(approved(X)).await).unwrap();
     let (storage, backend) = fixture.reader(None);
     check(&fixture, storage.clone(), &backend, approved(X), &report)
         .await
         .unwrap();
+    let error = check(
+        &fixture,
+        storage.clone(),
+        &backend,
+        without_approval(),
+        &report,
+    )
+    .await
+    .unwrap_err();
+    assert!(error.to_string().contains("evidence mismatch"), "{error}");
+
     // A self-consistent report for another live object carries its own valid digest.
     let forged = serde_json::to_value(fixture.report(approved(Y)).await).unwrap();
     let error = check(&fixture, storage, &backend, approved(X), &forged)
@@ -135,7 +162,7 @@ async fn frozen_preflight_accepts_control_v1_and_rejects_catalog_movement() {
     let error = check(&fixture, storage, &backend, control(), &report)
         .await
         .unwrap_err();
-    assert!(matches!(error, CatalogError::CasFailed { .. }));
+    assert_pre_state_mismatch(&error);
 }
 
 #[tokio::test]
@@ -148,7 +175,7 @@ async fn frozen_preflight_rejects_ledger_movement() {
     let error = check(&fixture, storage, &backend, options(), &report)
         .await
         .unwrap_err();
-    assert!(matches!(error, CatalogError::CasFailed { .. }));
+    assert_pre_state_mismatch(&error);
 }
 
 #[tokio::test]
@@ -175,7 +202,7 @@ async fn frozen_preflight_rejects_identity_movement() {
     let error = check(&fixture, storage, &backend, options(), &report)
         .await
         .unwrap_err();
-    assert!(matches!(error, CatalogError::CasFailed { .. }));
+    assert_pre_state_mismatch(&error);
 }
 
 #[tokio::test]
@@ -199,7 +226,6 @@ async fn frozen_preflight_leaves_unsettled_slot_and_markers_untouched() {
         Bytes::from_static(b"orphan")
     );
     for path in [
-        "ledger/metastore/orphan.json",
         MIGRATION_WATERMARK_PATHS[0],
         MIGRATION_WATERMARK_PATHS[1],
         FORMAT_MARKER_PATH,

@@ -7,6 +7,8 @@ on:
       - 'crates/arco-api/src/server.rs'
       - 'crates/arco-api/tests/unity_catalog_table_read_production.rs'
       - 'crates/arco-api/tests/support/delta_object_range.rs'
+      - 'crates/arco-api/tests/support/local_governed_delta_preview.rs'
+      - 'crates/arco-api/tests/local_governed_delta_preview*.py'
       - 'crates/arco-uc/src/router.rs'
       - 'crates/arco-uc/src/state.rs'
       - 'crates/arco-uc/src/routes/table_reads/**'
@@ -35,6 +37,6 @@ jobs:
       - run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
       - run: cargo fmt --all --check
       - run: cargo clippy --locked -p arco-uc --lib -- -D warnings
-      - run: cargo clippy --locked -p arco-api --test unity_catalog_table_read_production -- -D warnings
-      - run: cargo test --locked -p arco-api --test unity_catalog_table_read_production delta_object_range
+      - run: cargo clippy --locked -p arco-api --features aws --test unity_catalog_table_read_production -- -D warnings
+      - run: cargo test --locked -p arco-api --features aws --test unity_catalog_table_read_production
       - run: cargo test --locked -p arco-api --lib governed_catalog_config_requires_exact_admission_and_reader_jwt

@@ -470,11 +470,17 @@ async fn an_unconfirmed_stage_event_is_adopted_by_recovery_and_a_retry_adds_noth
             .await
             .is_some()
     );
-    assert_eq!(
-        fixture.ledger.latest_watermark().await.expect("head"),
-        Some(watermark("legacy-g", 3))
+    // While the slot is unconfirmed, no permission view can be built: the head
+    // read fails closed on the pending watermark instead of serving the old or
+    // the new cut. Access is therefore unobservable, not changed.
+    assert_message(
+        &fixture
+            .ledger
+            .latest_watermark()
+            .await
+            .expect_err("pending head fails closed"),
+        "pending",
     );
-    assert_eq!(observe_ledger(&fixture).await, before);
 
     let recovered = fixture.ledger.recover_slots().await.expect("recovery");
     assert_eq!(recovered, Some(watermark(STAGE_EVENT, STAGE_SLOT)));

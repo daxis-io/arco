@@ -6599,7 +6599,12 @@ fn fault_injection_is_never_enabled_by_a_manifest_or_image_build() {
             }
         }
     }
-    for file in ["Dockerfile", "Dockerfile.local-uat", "docker/Dockerfile", "Dockerfile.release"] {
+    for file in [
+        "Dockerfile",
+        "Dockerfile.local-uat",
+        "docker/Dockerfile",
+        "Dockerfile.release",
+    ] {
         if let Ok(text) = fs::read_to_string(repo_root().join(file)) {
             if text.contains(FEATURE) {
                 problems.push(format!("{file} names {FEATURE}"));

@@ -71,7 +71,13 @@ struct ActorStore {
 }
 
 impl ActorStore {
-    fn open(dir: &Path, trace: Option<File>, cut: Option<Cut>, phase: Option<&str>) -> Arc<Self> {
+    fn open(
+        dir: &Path,
+        trace: Option<File>,
+        cut: Option<Cut>,
+        phase: Option<&str>,
+        staged_writes: Option<s3::StagedWrites>,
+    ) -> Arc<Self> {
         let race = phase
             .filter(|phase| phase.starts_with("reconcile-race-"))
             .map(|phase| (dir.to_owned(), phase.to_owned()));
@@ -98,7 +104,7 @@ impl ActorStore {
                 let prefix = target.case_prefix(dir);
                 if let Some(phase) = phase {
                     let http = File::create_new(dir.join(format!("{phase}.http.jsonl"))).unwrap();
-                    target.observe(&prefix, Some(http), Some(phase));
+                    target.observe(&prefix, Some(http), staged_writes);
                 }
                 (Box::new(target.backend()), None, Some(prefix))
             },
@@ -289,7 +295,8 @@ async fn recovery_actor() {
         s3::install_transport_fault(dir, &phase, &request, &endpoint.unwrap(), staged);
     }
     let trace = File::create_new(dir.join(format!("{phase}.jsonl"))).unwrap();
-    let disk = ActorStore::open(dir, Some(trace), cut, Some(&phase));
+    let writes = staged.then(|| s3::StagedWrites::actor(&phase, &request));
+    let disk = ActorStore::open(dir, Some(trace), cut, Some(&phase), writes);
     disk.log(&json!({"pid": process::id(), "phase": phase}));
     let scope = AuthorityScope::workspace(TENANT, WORKSPACE).unwrap();
     let router = operator_router(disk.clone(), &scope, std::slice::from_ref(&request));
@@ -419,7 +426,11 @@ async fn run_process_cases(root: &Path, staged: bool) {
     println!("catalog recovery process traces: {}", root.display());
     let target = s3::Target::from_env();
     if let Some(target) = &target {
-        target.observe(&target.prefix, None, None);
+        target.observe(
+            &target.prefix,
+            None,
+            staged.then_some(s3::StagedWrites::ReadOnly),
+        );
     }
     let s3_enabled = target.is_some();
     let mut pids = std::collections::HashSet::new();
@@ -475,7 +486,7 @@ async fn run_process_cases(root: &Path, staged: bool) {
     for (scenario, phase, cut) in cases {
         let dir = root.join(scenario);
         fs::create_dir_all(dir.join("objects")).unwrap();
-        let seed = ActorStore::open(&dir, None, None, None);
+        let seed = ActorStore::open(&dir, None, None, None, None);
         let Seed {
             storage,
             head,
@@ -485,7 +496,12 @@ async fn run_process_cases(root: &Path, staged: bool) {
         } = if s3_enabled {
             assert!(seed.list("").await.unwrap().is_empty(), "occupied S3 case");
             if cut.loses_reply() {
-                s3::seed_from(seed, matched_seed.as_ref().unwrap()).await
+                s3::seed_from(
+                    seed,
+                    matched_seed.as_ref().unwrap(),
+                    staged.then_some(dir.as_path()),
+                )
+                .await
             } else {
                 s3::seed(seed).await
             }
@@ -527,7 +543,7 @@ async fn run_process_cases(root: &Path, staged: bool) {
 
         let (interrupted_pid, events) = actor(&dir, phase, cut.exit_code()).await;
         assert!(pids.insert(interrupted_pid));
-        let disk = ActorStore::open(&dir, None, None, None);
+        let disk = ActorStore::open(&dir, None, None, None, None);
         let claim_record = selected(&disk, &claim_key).await;
         let claim: ApprovalClaim = serde_json::from_slice(&claim_record.0).unwrap();
         let id = &claim.attempt_id;
@@ -614,6 +630,9 @@ async fn run_process_cases(root: &Path, staged: bool) {
         fs::write(
             dir.join(format!("{phase}.verified.json")),
             json!({
+                "claim_key": claim_key,
+                "attempt_key": attempt_key,
+                "outcome_version": Value::Null,
                 "head_version": selected_head.1,
                 "head_sha256": sha256(&selected_head.0),
                 "original_head_sha256": sha256(&original),
@@ -672,7 +691,7 @@ async fn run_process_cases(root: &Path, staged: bool) {
                 None
             };
 
-            let disk = ActorStore::open(&dir, None, None, None);
+            let disk = ActorStore::open(&dir, None, None, None, None);
             let observed_head = selected(&disk, &head).await;
             assert_eq!(observed_head, selected_head);
             assert_eq!(selected(&disk, &claim_key).await, claim_record);
@@ -740,7 +759,7 @@ async fn run_process_cases(root: &Path, staged: bool) {
                 response["reply"]["message"],
                 "recovery approval was already consumed"
             );
-            let disk = ActorStore::open(&dir, None, None, None);
+            let disk = ActorStore::open(&dir, None, None, None, None);
             assert_eq!(selected(&disk, &claim_key).await, claim_record);
             assert_eq!(selected(&disk, &head).await, selected_head);
             assert!(

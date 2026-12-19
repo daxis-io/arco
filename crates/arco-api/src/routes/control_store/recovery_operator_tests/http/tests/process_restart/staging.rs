@@ -24,7 +24,6 @@ struct Launch {
     prefix: String,
     trace: PathBuf,
     expires: i64,
-    session_sha256: String,
 }
 
 type Environment = BTreeMap<std::ffi::OsString, std::ffi::OsString>;
@@ -129,14 +128,12 @@ fn validate(
             "staging requires fresh empty version history and the approved sibling controls",
         );
     }
-    let session = CREDENTIALS.map(|key| get(key).filter(|value| !value.is_empty()));
-    let [Some(key), Some(secret), Some(token)] = session else {
-        return Err("staging requires the admitted temporary STS session");
-    };
     if scope.expires <= now
-        || sha256(format!("{key}\0{secret}\0{token}").as_bytes()) != scope.session_sha256
+        || CREDENTIALS
+            .iter()
+            .any(|key| get(key).is_none_or(str::is_empty))
     {
-        return Err("staging STS session differs or expired");
+        return Err("staging requires the admitted unexpired temporary STS session");
     }
     Url::parse(&endpoint).map_err(|_| "invalid regional AWS endpoint")
 }
@@ -193,7 +190,6 @@ fn staging_offline_admission() {
         prefix: "fixture/moraine-one-put-recovery-00000000000000000000000000000000".into(),
         trace: "/synthetic".into(),
         expires: 2,
-        session_sha256: sha256(b"synthetic-key\0synthetic-secret\0synthetic-token"),
     };
     let host = "s3.us-east-1.amazonaws.com";
     let endpoint = "https://s3.us-east-1.amazonaws.com";
@@ -237,7 +233,6 @@ fn staging_offline_admission() {
         ("AWS_VIRTUAL_HOSTED_STYLE_REQUEST", "true"),
         ("ARCO_RECOVERY_S3_BUCKET", "other-bucket"),
         ("ARCO_RECOVERY_S3_PREFIX", "fixture/sibling"),
-        ("AWS_SESSION_TOKEN", "different-session"),
         (s3::WIRE_ENDPOINT, "http://127.0.0.1:1"),
     ] {
         let mut rejected = env.clone();

@@ -1,6 +1,7 @@
 //! Versioned S3 mode for the existing recovery process scenarios.
 
-use std::sync::OnceLock;
+use std::collections::HashSet;
+use std::sync::{Mutex, OnceLock};
 
 use arco_storage_s3::S3StorageBackend;
 use object_store::aws::{
@@ -139,7 +140,12 @@ impl Target {
         endpoint
     }
 
-    pub(super) fn observe(&self, prefix: &str, trace: Option<File>, phase: Option<&str>) {
+    pub(super) fn observe(
+        &self,
+        prefix: &str,
+        trace: Option<File>,
+        staged_writes: Option<StagedWrites>,
+    ) {
         assert!(
             HTTP.set(HttpScope {
                 host: self.host.clone(),
@@ -147,9 +153,7 @@ impl Target {
                 prefix: format!("{prefix}/"),
                 object_root: format!("/{}/{prefix}/", self.bucket),
                 trace,
-                staged_phase: phase
-                    .filter(|_| std::env::var_os(staging::ADMISSION).is_some())
-                    .map(str::to_owned),
+                writes: staged_writes.map(Mutex::new),
             })
             .is_ok(),
             "duplicate HTTP scope"
@@ -226,13 +230,80 @@ struct HttpScope {
     prefix: String,
     object_root: String,
     trace: Option<File>,
-    staged_phase: Option<String>,
+    writes: Option<Mutex<StagedWrites>>,
 }
 
 static HTTP: OnceLock<HttpScope> = OnceLock::new();
 
+pub(super) enum StagedWrites {
+    ReadOnly,
+    Seed {
+        remaining: HashSet<String>,
+        trace: File,
+    },
+    Fault {
+        head: String,
+        claim: String,
+        attempts: String,
+        used: [bool; 3],
+    },
+}
+
+impl StagedWrites {
+    pub(super) fn actor(phase: &str, request: &RecoveryRequest) -> Self {
+        if !is_transport_phase(phase) {
+            return Self::ReadOnly;
+        }
+        let scope = AuthorityScope::workspace(TENANT, WORKSPACE).unwrap();
+        let prefix = scope.prefix();
+        Self::Fault {
+            head: format!("{prefix}/{HEAD}"),
+            claim: format!("{prefix}/{}", claim_path(request)),
+            attempts: format!("{prefix}/decision-audit/v1/attempts/"),
+            used: [false; 3],
+        }
+    }
+
+    fn take(&mut self, object: &str, if_match: bool, if_none_match_star: bool) -> bool {
+        match self {
+            Self::ReadOnly => false,
+            Self::Seed { remaining, .. } => {
+                !if_match && if_none_match_star && remaining.remove(object)
+            }
+            Self::Fault {
+                head,
+                claim,
+                attempts,
+                used: [used_claim, used_attempt, used_head],
+            } => {
+                let unused = if object == head.as_str() && if_match && !if_none_match_star {
+                    used_head
+                } else if object == claim.as_str() && !if_match && if_none_match_star {
+                    used_claim
+                } else if !if_match
+                    && if_none_match_star
+                    && object
+                        .strip_prefix(attempts.as_str())
+                        .and_then(|name| name.strip_suffix(".json"))
+                        .is_some_and(|id| !id.is_empty() && !id.contains('/'))
+                {
+                    used_attempt
+                } else {
+                    return false;
+                };
+                !std::mem::replace(unused, true)
+            }
+        }
+    }
+}
+
 fn emit(event: &Value) {
-    if let Some(mut trace) = HTTP.get().unwrap().trace.as_ref() {
+    let scope = HTTP.get().unwrap();
+    if let Some(mut trace) = scope.trace.as_ref() {
+        writeln!(trace, "{event}").unwrap();
+    } else if let Some(writes) = &scope.writes
+        && let StagedWrites::Seed { trace, .. } = &mut *writes.lock().unwrap()
+    {
         writeln!(trace, "{event}").unwrap();
     }
 }
@@ -260,17 +331,14 @@ fn before(
         .expect("request inside admitted S3 prefix");
     let object = object_store::path::Path::from_url_path(object).unwrap();
     if method == "PUT"
-        && let Some(phase) = &scope.staged_phase
+        && let Some(writes) = &scope.writes
     {
-        let object = object.as_ref();
         assert!(
-            is_transport_phase(phase)
-                && ((object.ends_with(HEAD) && if_match && !if_none_match_star)
-                    || (if_none_match_star
-                        && !if_match
-                        && (object.contains("/test-recovery/approvals/")
-                            || object.contains("/decision-audit/v1/attempts/")))),
-            "PUT outside the staged actor budget"
+            writes
+                .lock()
+                .unwrap()
+                .take(object.as_ref(), if_match, if_none_match_star),
+            "PUT outside the staged phase budget"
         );
     }
     emit(&json!({
@@ -297,13 +365,34 @@ pub(super) fn exact_version(token: &str) {
 pub(super) async fn seed(store: Arc<ActorStore>) -> Seed {
     // Construct the existing fixture in memory so its scratch deletes never reach S3.
     let memory = Arc::new(TracingMemoryBackend::new());
-    seed_from(store, &Seed::new(memory).await).await
+    seed_from(store, &Seed::new(memory).await, None).await
 }
 
-pub(super) async fn seed_from(store: Arc<ActorStore>, fixture: &Seed) -> Seed {
+pub(super) async fn seed_from(
+    store: Arc<ActorStore>,
+    fixture: &Seed,
+    staged_dir: Option<&Path>,
+) -> Seed {
     let memory = fixture.storage.backend();
     let prefix = fixture.storage.scope().prefix();
-    for object in memory.list(&prefix).await.unwrap() {
+    let objects = memory.list(&prefix).await.unwrap();
+    let staged = staged_dir.map(|dir| {
+        let case = dir.file_name().unwrap().to_str().unwrap();
+        let keys: HashSet<_> = objects.iter().map(|entry| entry.path.as_str()).collect();
+        assert_eq!(keys.len(), objects.len());
+        assert!(keys.len() <= 64 && keys.contains(fixture.head.as_str()));
+        serde_json::to_writer(File::create_new(dir.join("seed.keys.json")).unwrap(), &keys)
+            .unwrap();
+        let writes = HTTP.get().unwrap().writes.as_ref().unwrap();
+        let mut budget = writes.lock().unwrap();
+        assert!(matches!(*budget, StagedWrites::ReadOnly));
+        *budget = StagedWrites::Seed {
+            remaining: keys.iter().map(|key| format!("{case}/{key}")).collect(),
+            trace: File::create_new(dir.join("seed.http.jsonl")).unwrap(),
+        };
+        writes
+    });
+    for object in objects {
         let path = object.path;
         if path != fixture.head {
             let result = store
@@ -325,6 +414,12 @@ pub(super) async fn seed_from(store: Arc<ActorStore>, fixture: &Seed) -> Seed {
         WritePrecondition::DoesNotExist,
     )
     .await;
+    if let Some(writes) = staged {
+        assert!(
+            matches!(std::mem::replace(&mut *writes.lock().unwrap(), StagedWrites::ReadOnly),
+                         StagedWrites::Seed { remaining, .. } if remaining.is_empty())
+        );
+    }
     exact_version(&fence.expected_version);
     Seed {
         storage: ScopedStorage::new(store, TENANT, WORKSPACE).unwrap(),
@@ -529,4 +624,35 @@ pub(super) async fn race(
     )
     .unwrap();
     (pids, winner.clone())
+}
+
+#[tokio::test]
+async fn staging_offline_write_budget() {
+    let fixture = Seed::new(Arc::new(TracingMemoryBackend::new())).await;
+    let scope = fixture.storage.scope().prefix();
+    let objects = fixture.storage.backend().list(&scope).await.unwrap();
+    let mut seed = StagedWrites::Seed {
+        remaining: objects.iter().map(|entry| entry.path.clone()).collect(),
+        trace: tempfile::tempfile().unwrap(),
+    };
+    assert!(objects.iter().any(|entry| entry.path == fixture.head));
+    assert!(!seed.take(&fixture.head, true, false));
+    assert!(!seed.take("unplanned-object", false, true));
+    for entry in objects {
+        assert!(seed.take(&entry.path, false, true));
+        assert!(!seed.take(&entry.path, false, true));
+    }
+    assert!(matches!(seed, StagedWrites::Seed { remaining, .. } if remaining.is_empty()));
+
+    let mut cut = StagedWrites::actor("transport-applied", &fixture.fence);
+    let claim = format!("{scope}/{}", claim_path(&fixture.fence));
+    let attempt = format!("{scope}/decision-audit/v1/attempts/first.json");
+    assert!(cut.take(&claim, false, true));
+    assert!(cut.take(&attempt, false, true));
+    assert!(!cut.take(&fixture.head, false, true));
+    assert!(cut.take(&fixture.head, true, false));
+    assert!(!cut.take(&fixture.head, true, false));
+    assert!(!cut.take(&claim, false, true));
+    assert!(!cut.take(&attempt, false, true));
+    assert!(!StagedWrites::ReadOnly.take(&fixture.head, true, false));
 }

@@ -8,7 +8,7 @@ on:
       - 'crates/arco-api/src/routes/control_store/recovery_operator_tests/**'
       - 'vendor/object_store-0.11.2/src/aws/qualification_transport.rs'
       - 'vendor/object_store-0.11.2/src/client/retry.rs'
-      - 'scripts/tests/test_catalog_recovery_s3_evidence.py'
+      - 'scripts/tests/test_catalog_recovery_s3_*.py'
   workflow_dispatch:
 
 permissions:
@@ -38,7 +38,7 @@ jobs:
           cache-targets: 'false'
       - run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
       - run: cargo fmt --all -- --check
-      - run: python3 -m unittest discover -s scripts/tests -p test_catalog_recovery_s3_evidence.py
+      - run: python3 -m unittest discover -s scripts/tests -p 'test_catalog_recovery_s3_*.py'
       - name: Build and exercise the exact test actor
         shell: bash
         run: |

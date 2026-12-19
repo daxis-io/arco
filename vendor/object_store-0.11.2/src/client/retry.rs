@@ -30,6 +30,10 @@ use tracing::info;
 /// Retry request error
 #[derive(Debug, Snafu)]
 pub enum Error {
+    #[cfg(all(feature = "aws", feature = "qualification-http-observer"))]
+    #[snafu(display("Injected qualification transport error"))]
+    QualificationTransport,
+
     #[snafu(display("Received redirect without LOCATION, this normally indicates an incorrectly configured region"))]
     BareRedirect,
 
@@ -59,6 +63,8 @@ impl Error {
     /// Returns the status code associated with this error if any
     pub fn status(&self) -> Option<StatusCode> {
         match self {
+            #[cfg(all(feature = "aws", feature = "qualification-http-observer"))]
+            Self::QualificationTransport => None,
             Self::BareRedirect => None,
             Self::Server { status, .. } => Some(*status),
             Self::Client { status, .. } => Some(*status),
@@ -69,6 +75,8 @@ impl Error {
     /// Returns the error body if any
     pub fn body(&self) -> Option<&str> {
         match self {
+            #[cfg(all(feature = "aws", feature = "qualification-http-observer"))]
+            Self::QualificationTransport => None,
             Self::Client { body, .. } => body.as_deref(),
             Self::Server { body, .. } => body.as_deref(),
             Self::BareRedirect => None,
@@ -279,7 +287,10 @@ impl RetryableRequest {
                 let mut query = request.url().query_pairs();
                 let prefix = match (query.next(), query.next(), query.next()) {
                     (Some((k, v)), Some((p, prefix)), None)
-                        if k == "list-type" && v == "2" && p == "prefix" => Some(prefix),
+                        if k == "list-type" && v == "2" && p == "prefix" =>
+                    {
+                        Some(prefix)
+                    }
                     _ => None,
                 };
                 (observer.before)(
@@ -294,15 +305,46 @@ impl RetryableRequest {
                         .is_some_and(|value| value == "*"),
                 );
             }
+            #[cfg(all(feature = "aws", feature = "qualification-http-observer"))]
+            let response = match crate::aws::QUALIFICATION_PUT_FAULT
+                .get()
+                .filter(|fault| fault.matches(&request, self.payload.as_ref()))
+            {
+                Some(fault) => {
+                    assert_eq!(
+                        max_retries, 0,
+                        "qualification CAS must use the single-attempt client"
+                    );
+                    match fault.execute(&self.client, request).await {
+                        Ok(response) => response,
+                        Err(error) => {
+                            if let Some(observer) = crate::QUALIFICATION_HTTP_OBSERVER.get() {
+                                (observer.after)(
+                                    self.request.method().as_str(),
+                                    retries,
+                                    None,
+                                    false,
+                                );
+                            }
+                            return Err(error);
+                        }
+                    }
+                }
+                None => self.client.execute(request).await,
+            };
+            #[cfg(not(all(feature = "aws", feature = "qualification-http-observer")))]
             let response = self.client.execute(request).await;
             #[cfg(feature = "qualification-http-observer")]
             if let Some(observer) = crate::QUALIFICATION_HTTP_OBSERVER.get() {
                 let method = self.request.method().as_str();
                 let delete_marker = response.as_ref().is_ok_and(|r| {
-                    matches!((method, r.status().as_u16()), ("DELETE", 204) | ("HEAD", 404))
-                        && r.headers()
-                            .get("x-amz-delete-marker")
-                            .is_some_and(|value| value == "true")
+                    matches!(
+                        (method, r.status().as_u16()),
+                        ("DELETE", 204) | ("HEAD", 404)
+                    ) && r
+                        .headers()
+                        .get("x-amz-delete-marker")
+                        .is_some_and(|value| value == "true")
                 });
                 (observer.after)(
                     method,

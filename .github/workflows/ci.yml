@@ -224,6 +224,7 @@ jobs:
           ARCO_RECOVERY_S3_BUCKET: arco-conformance
           ARCO_RECOVERY_S3_PREFIX: recovery-${{ github.run_id }}-${{ github.run_attempt }}
           ARCO_RECOVERY_S3_HOST: 127.0.0.1
+          ARCO_RECOVERY_S3_TRANSPORT_FAULT: '1'
           AWS_ENDPOINT: http://127.0.0.1:9000
           AWS_ALLOW_HTTP: 'true'
           AWS_REGION: us-east-1
@@ -254,7 +255,7 @@ jobs:
           printf '[default]\ns3 =\n    addressing_style = path\n' > "$ARCO_RECOVERY_PROCESS_TRACE_DIR/aws-config"
           export AWS_CONFIG_FILE="$ARCO_RECOVERY_PROCESS_TRACE_DIR/aws-config"
           export AWS_SHARED_CREDENTIALS_FILE=/dev/null
-          for case in exact-witness wire-applied wire-unforwarded; do
+          for case in exact-witness wire-applied wire-unforwarded transport-applied transport-unforwarded; do
             aws --endpoint-url "$AWS_ENDPOINT" --region "$AWS_REGION" --no-cli-pager --output json \
               s3api list-object-versions --bucket "$ARCO_RECOVERY_S3_BUCKET" --no-paginate \
               --prefix "$ARCO_RECOVERY_S3_PREFIX/$case/" > "$ARCO_RECOVERY_PROCESS_TRACE_DIR/$case.versions.json"
@@ -270,6 +271,7 @@ jobs:
             ${{ runner.temp }}/recovery-s3-evidence/manifest.json
             ${{ runner.temp }}/recovery-s3-evidence/qualification.json
             ${{ runner.temp }}/recovery-s3-evidence/wire-observations.json
+            ${{ runner.temp }}/recovery-s3-evidence/transport-observations.json
           if-no-files-found: warn
           retention-days: 30
 

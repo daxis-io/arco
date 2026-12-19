@@ -29,6 +29,17 @@ Installing the observer disables redirects and reqwest retries so object_store
 owns retries at the observed boundary. The workspace pins reqwest 0.12.28 for
 this API.
 
+## Qualification-only S3 transport error
+
+The same feature lets an isolated S3 qualification actor install a one-shot
+delegate for a signed, single-attempt PUT. The selector matches the complete
+object URL, original If-Match, absence of If-None-Match, and exact body. The
+delegate can return a transport error before dispatch or call the original
+reqwest client and retain the response status and bounded identity hashes
+before returning the error. Unmatched requests use the ordinary client path.
+The qualification actor uses the configured S3 endpoint and certificate
+verification. This exercises the client's error path before adapter success.
+
 ## Qualification-only S3 conditional rejection
 
 The same `qualification-http-observer` feature exposes the explicit

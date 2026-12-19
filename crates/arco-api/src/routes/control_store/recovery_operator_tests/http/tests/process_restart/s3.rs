@@ -3,11 +3,23 @@
 use std::sync::OnceLock;
 
 use arco_storage_s3::S3StorageBackend;
-use object_store::{QUALIFICATION_HTTP_OBSERVER, QualificationHttpObserver};
+use object_store::aws::{
+    AmazonS3Builder, AmazonS3ConfigKey, QUALIFICATION_PUT_FAULT, QualificationPutFault,
+};
+use object_store::{ClientConfigKey, QUALIFICATION_HTTP_OBSERVER, QualificationHttpObserver};
+use reqwest::Url;
 
 use super::*;
 
 pub(super) const WIRE_ENDPOINT: &str = "ARCO_RECOVERY_WIRE_ENDPOINT";
+
+pub(super) fn transport_enabled() -> bool {
+    std::env::var("ARCO_RECOVERY_S3_TRANSPORT_FAULT").is_ok_and(|value| value == "1")
+}
+
+pub(super) fn is_transport_phase(phase: &str) -> bool {
+    matches!(phase, "transport-applied" | "transport-unforwarded")
+}
 
 pub(super) fn is_wire_phase(phase: &str) -> bool {
     matches!(phase, "wire-applied" | "wire-unforwarded")
@@ -70,6 +82,38 @@ impl Target {
         S3StorageBackend::new(&self.bucket).unwrap()
     }
 
+    pub(super) fn transport_endpoint(&self) -> Url {
+        let builder = AmazonS3Builder::from_env();
+        let endpoint = Url::parse(
+            &builder
+                .get_config_value(&AmazonS3ConfigKey::Endpoint)
+                .expect("explicit admitted S3 endpoint"),
+        )
+        .expect("valid S3 endpoint");
+        assert!(endpoint.host_str() == Some(&self.host));
+        assert!(
+            endpoint.scheme() == "https"
+                || (endpoint.scheme() == "http" && self.host == "127.0.0.1")
+        );
+        assert!(
+            endpoint.path() == "/" && endpoint.query().is_none() && endpoint.fragment().is_none()
+        );
+        assert!(endpoint.username().is_empty() && endpoint.password().is_none());
+        for key in [
+            AmazonS3ConfigKey::Client(ClientConfigKey::AllowInvalidCertificates),
+            AmazonS3ConfigKey::SkipSignature,
+            AmazonS3ConfigKey::VirtualHostedStyleRequest,
+            AmazonS3ConfigKey::S3Express,
+        ] {
+            assert_eq!(
+                builder.get_config_value(&key).as_deref(),
+                Some("false"),
+                "transport fault requires signed path-style S3 and standard certificate verification"
+            );
+        }
+        endpoint
+    }
+
     pub(super) fn observe(&self, prefix: &str, trace: Option<File>) {
         assert!(
             HTTP.set(HttpScope {
@@ -86,6 +130,54 @@ impl Target {
             .set(QualificationHttpObserver { before, after })
             .unwrap();
     }
+}
+
+pub(super) fn install_transport_fault(dir: &Path, phase: &str, request: &RecoveryRequest) {
+    assert!(transport_enabled() && dir.file_name().and_then(|name| name.to_str()) == Some(phase));
+    let target = Target::from_env().expect("admitted S3 target");
+    let endpoint = target.transport_endpoint();
+    let prefix = target.case_prefix(dir);
+    let scope = AuthorityScope::workspace(TENANT, WORKSPACE).unwrap();
+    let path = object_store::path::Path::parse(format!(
+        "{}/{prefix}/{}/{HEAD}",
+        target.bucket,
+        scope.prefix()
+    ))
+    .unwrap();
+    exact_version(&request.expected_version);
+    let original: Value = serde_json::from_str(&request.expected_version).unwrap();
+    let if_match = original["e_tag"].as_str().unwrap().parse().unwrap();
+    let body = fs::read(dir.join("proposed-head")).unwrap();
+    assert!(!body.is_empty() && body.len() <= CAP);
+    QUALIFICATION_PUT_FAULT
+        .set(QualificationPutFault::new(
+            &endpoint,
+            &path,
+            if_match,
+            body.into(),
+            phase == "transport-applied",
+        ))
+        .unwrap();
+}
+
+pub(super) fn retain_transport_receipt(dir: &Path) {
+    let receipt = QUALIFICATION_PUT_FAULT
+        .get()
+        .unwrap()
+        .receipt()
+        .expect("exact conditional PUT matched");
+    serde_json::to_writer(
+        File::create_new(dir.join("transport.receipt.json")).unwrap(),
+        &json!({
+            "precondition_etag_sha256": receipt.precondition_etag_sha256,
+            "request_sha256": receipt.request_sha256,
+            "forwarded": receipt.forwarded,
+            "upstream_status": receipt.upstream_status,
+            "upstream_etag_sha256": receipt.upstream_etag_sha256,
+            "upstream_version_id_sha256": receipt.upstream_version_id_sha256,
+        }),
+    )
+    .unwrap();
 }
 
 struct HttpScope {
@@ -241,22 +333,21 @@ pub(super) fn verify_http(dir: &Path, phase: &str, events: &[Value]) {
         .filter(|row| !(phase == "head-unapplied" && row["put"].as_str().unwrap().ends_with(HEAD)))
         .filter(|row| !(phase == "witness" && row["put"].as_str().unwrap().contains("/outcomes/")))
         .collect();
-    if is_wire_phase(phase) {
+    let loses_reply = is_wire_phase(phase) || is_transport_phase(phase);
+    if loses_reply {
         let (head_attempt, attempts) = attempted.split_last().unwrap();
         let (_, head_exchanges) = sent.split_at(attempts.len());
         assert!(head_attempt["put"].as_str().unwrap().ends_with(HEAD));
-        assert!(!head_exchanges.is_empty());
-        for (retry, (req, res)) in head_exchanges.iter().enumerate() {
-            assert_eq!(req["object"], head_attempt["put"]);
-            assert_eq!(req["if_match"], true);
-            assert_eq!(req["if_none_match_star"], false);
-            assert_eq!(res["retry"], retry);
-            assert!(res["status"].is_null(), "no HEAD PUT received HTTP status");
-        }
-        assert_eq!(
-            head_exchanges.len(),
-            1,
-            "stock conditional SDK PUT is single-attempt"
+        let [(req, res)] = head_exchanges else {
+            panic!("conditional SDK PUT must be single-attempt")
+        };
+        assert_eq!(req["object"], head_attempt["put"]);
+        assert_eq!(req["if_match"], true);
+        assert_eq!(req["if_none_match_star"], false);
+        assert_eq!(res["retry"], 0);
+        assert!(
+            res["status"].is_null(),
+            "no HEAD PUT status reached the SDK"
         );
     } else {
         assert_eq!(sent.len(), attempted.len());
@@ -264,7 +355,7 @@ pub(super) fn verify_http(dir: &Path, phase: &str, events: &[Value]) {
     for ((req, res), attempt) in sent.iter().zip(
         attempted
             .iter()
-            .filter(|row| !(is_wire_phase(phase) && row["put"].as_str().unwrap().ends_with(HEAD))),
+            .filter(|row| !(loses_reply && row["put"].as_str().unwrap().ends_with(HEAD))),
     ) {
         assert_eq!(req["object"], attempt["put"]);
         assert_eq!(res["retry"], 0);

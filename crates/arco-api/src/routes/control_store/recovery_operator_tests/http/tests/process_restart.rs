@@ -420,7 +420,12 @@ async fn run_process_cases(root: &Path) {
         let scope = storage.scope().clone();
         if cut.is_wire() {
             assert_eq!(
-                selected(&seed, &head).await,
+                storage
+                    .backend()
+                    .get_bounded_with_meta(&head, CAP)
+                    .await
+                    .map(|(bytes, meta)| (bytes, meta.version))
+                    .unwrap(),
                 (original.clone(), request.expected_version.clone())
             );
         }

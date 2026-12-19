@@ -285,6 +285,7 @@ def main():
     wire = output / "wire-observations.json"
     wire.write_text(json.dumps(observations, indent=2) + "\n")
     write_manifest(output, checkout, tree, binary, [wire])
+    require(os.environ["RECOVERY_ACTOR_STATUS"] == "0", "recovery process test passed")
     proof = load(root / "exact-witness" / "race.verified.json")
     require(proof["both_ready_before_first_dispatch"] is True, "both actors ready before dispatch")
     actors = []

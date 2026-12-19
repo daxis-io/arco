@@ -79,6 +79,8 @@ def run(actor, scratch):
                     "downstream_response_bytes": 0,
                 }
                 if row["forwarded"]:
+                    require(row["if_match"] and not row["if_none_match_present"],
+                            "authority PUT must carry If-Match")
                     status, headers, _ = self.upstream(data)
                     row.update(upstream_status=status, upstream_etag=headers.get("etag"),
                                upstream_version_id=headers.get("x-amz-version-id"))
@@ -109,7 +111,7 @@ def run(actor, scratch):
                 response = upstream.getresponse()
                 body = response.read(MAX_BYTES + 1)
                 require(len(body) <= MAX_BYTES, "bounded emulator response")
-                return response.status, dict((k.lower(), v) for k, v in response.getheaders()), body
+                return response.status, {k.lower(): v for k, v in response.getheaders()}, body
             finally:
                 upstream.close()
 

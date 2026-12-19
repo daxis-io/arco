@@ -234,6 +234,7 @@ jobs:
           set -o pipefail
           umask 077
           test "$(git rev-parse HEAD)" = "$SOURCE_HEAD"
+          test -z "$(git status --porcelain --untracked-files=all)"
           docker compose up --detach --wait --wait-timeout 180 minio-init
           docker compose exec -T minio-init mc version enable emulator/arco-conformance
           EMULATOR_IMAGE="$(docker inspect "$(docker compose ps -q minio)" --format '{{.Config.Image}}')"
@@ -258,9 +259,8 @@ jobs:
               s3api list-object-versions --bucket "$ARCO_RECOVERY_S3_BUCKET" --no-paginate \
               --prefix "$ARCO_RECOVERY_S3_PREFIX/$case/" > "$ARCO_RECOVERY_PROCESS_TRACE_DIR/$case.versions.json"
           done
-          PYTHONDONTWRITEBYTECODE=1 python3 .github/scripts/catalog_recovery_s3_evidence.py \
+          RECOVERY_ACTOR_STATUS="$actor_status" PYTHONDONTWRITEBYTECODE=1 python3 .github/scripts/catalog_recovery_s3_evidence.py \
             "$ARCO_RECOVERY_PROCESS_TRACE_DIR" "$actor" "$RUNNER_TEMP/recovery-s3-evidence"
-          test "$actor_status" = 0
       - name: Upload catalog recovery evidence
         if: always() && (steps.recovery-s3-proof.outcome == 'success' || steps.recovery-s3-proof.outcome == 'failure')
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

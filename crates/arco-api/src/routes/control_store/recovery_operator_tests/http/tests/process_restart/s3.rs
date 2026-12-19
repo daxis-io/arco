@@ -7,6 +7,26 @@ use object_store::{QUALIFICATION_HTTP_OBSERVER, QualificationHttpObserver};
 
 use super::*;
 
+pub(super) const WIRE_ENDPOINT: &str = "ARCO_RECOVERY_WIRE_ENDPOINT";
+
+pub(super) fn is_wire_phase(phase: &str) -> bool {
+    matches!(phase, "wire-applied" | "wire-unforwarded")
+}
+
+pub(super) fn wire_endpoint() -> String {
+    let endpoint = std::env::var(WIRE_ENDPOINT).unwrap();
+    let port = endpoint
+        .strip_prefix("http://127.0.0.1:")
+        .and_then(|port| port.parse::<u16>().ok())
+        .expect("wire bridge must bind to loopback");
+    assert_ne!(port, 0);
+    assert_ne!(
+        Some(endpoint.as_str()),
+        std::env::var("AWS_ENDPOINT").ok().as_deref()
+    );
+    endpoint
+}
+
 pub(super) struct Target {
     bucket: String,
     pub(super) prefix: String,
@@ -130,11 +150,15 @@ pub(super) fn exact_version(token: &str) {
 pub(super) async fn seed(store: Arc<ActorStore>) -> Seed {
     // Construct the existing fixture in memory so its scratch deletes never reach S3.
     let memory = Arc::new(TracingMemoryBackend::new());
-    let mut seed = Seed::new(memory.clone()).await;
-    let prefix = seed.storage.scope().prefix();
+    seed_from(store, &Seed::new(memory).await).await
+}
+
+pub(super) async fn seed_from(store: Arc<ActorStore>, fixture: &Seed) -> Seed {
+    let memory = fixture.storage.backend();
+    let prefix = fixture.storage.scope().prefix();
     for object in memory.list(&prefix).await.unwrap() {
         let path = object.path;
-        if path != seed.head {
+        if path != fixture.head {
             let result = store
                 .put(
                     &path,
@@ -146,16 +170,22 @@ pub(super) async fn seed(store: Arc<ActorStore>) -> Seed {
             assert!(matches!(result, WriteResult::Success { .. }));
         }
     }
-    seed.fence.expected_version = put_head(
+    let mut fence = fixture.fence.clone();
+    fence.expected_version = put_head(
         store.as_ref(),
-        &seed.head,
-        seed.original.clone(),
+        &fixture.head,
+        fixture.original.clone(),
         WritePrecondition::DoesNotExist,
     )
     .await;
-    exact_version(&seed.fence.expected_version);
-    seed.storage = ScopedStorage::new(store, TENANT, WORKSPACE).unwrap();
-    seed
+    exact_version(&fence.expected_version);
+    Seed {
+        storage: ScopedStorage::new(store, TENANT, WORKSPACE).unwrap(),
+        head: fixture.head.clone(),
+        original: fixture.original.clone(),
+        winner: fixture.winner.clone(),
+        fence,
+    }
 }
 
 const LEFT: &str = "reconcile-race-left";
@@ -211,8 +241,31 @@ pub(super) fn verify_http(dir: &Path, phase: &str, events: &[Value]) {
         .filter(|row| !(phase == "head-unapplied" && row["put"].as_str().unwrap().ends_with(HEAD)))
         .filter(|row| !(phase == "witness" && row["put"].as_str().unwrap().contains("/outcomes/")))
         .collect();
-    assert_eq!(sent.len(), attempted.len());
-    for ((req, res), attempt) in sent.iter().zip(attempted) {
+    if is_wire_phase(phase) {
+        let (head_attempt, attempts) = attempted.split_last().unwrap();
+        let (_, head_exchanges) = sent.split_at(attempts.len());
+        assert!(head_attempt["put"].as_str().unwrap().ends_with(HEAD));
+        assert!(!head_exchanges.is_empty());
+        for (retry, (req, res)) in head_exchanges.iter().enumerate() {
+            assert_eq!(req["object"], head_attempt["put"]);
+            assert_eq!(req["if_match"], true);
+            assert_eq!(req["if_none_match_star"], false);
+            assert_eq!(res["retry"], retry);
+            assert!(res["status"].is_null(), "no HEAD PUT received HTTP status");
+        }
+        assert_eq!(
+            head_exchanges.len(),
+            1,
+            "stock conditional SDK PUT is single-attempt"
+        );
+    } else {
+        assert_eq!(sent.len(), attempted.len());
+    }
+    for ((req, res), attempt) in sent.iter().zip(
+        attempted
+            .iter()
+            .filter(|row| !(is_wire_phase(phase) && row["put"].as_str().unwrap().ends_with(HEAD))),
+    ) {
         assert_eq!(req["object"], attempt["put"]);
         assert_eq!(res["retry"], 0);
         assert_eq!(

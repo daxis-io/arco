@@ -170,9 +170,9 @@ Logs carry `tenant`, `workspace`, `authority`, `sequence`, `reason` and
   failed with `storage_error`, `settle_race` or `integrity_error`. It carries
   the internal error instead of `reason`, `sequence` and `idle_seconds`.
 
-A refusal from reading the activation record, before settlement starts, logs
-neither of the two warn lines above. See
-[Early-path refusals](#early-path-refusals).
+A refusal from reading the activation record, before settlement starts, writes
+neither of the two warn lines above. Its permission denial log still follows.
+See [Early-path refusals](#early-path-refusals).
 
 ### Early-path refusals
 
@@ -181,7 +181,9 @@ head, but only when a pending watermark lies ahead of the latest watermark
 (`crates/arco-catalog/src/metastore/ledger.rs`, `latest_watermark` and
 `settle_for_reader`). If that read fails, the read records one refusal and
 returns. It writes neither `metastore ledger head is blocked` nor
-`metastore ledger head could not be settled`.
+`metastore ledger head could not be settled`. The request's permission denial
+log still follows: `compiled permission view unavailable; denying closed` on
+facade routes, or a native denial log. The triage below uses those logs.
 
 | Cause | Counter `reason` | Unity Catalog denial `reason` | Native `internal_error` starts with |
 |---|---|---|---|
@@ -202,14 +204,15 @@ Triage:
    workspace and `request_id`. Match its `reason` to the table. Its
    `reason=invariant_violation` also covers a blocked or in-flight head, so
    confirm with `internal_error`: the activation-record prefix means this path.
+   This is the only log of the refusal that names the workspace.
 3. On a native route (for example Delta stage and commit, or the
    storage-governance routes), the warn-level log `Delta write permissions
    unavailable` or `storage governance permissions unavailable` carries
-   `request_id` and `internal_error`, but not the workspace. Take the workspace
-   from the path of the same `request_id` in the HTTP access log or audit trail;
-   the native routes name the workspace in their path. If no such record
-   survives, escalate with the `request_id` and the counter reason. Do not infer
-   the workspace from scrape configuration: the counter has no workspace label.
+   `request_id` and `internal_error`, but not the workspace. If your HTTP access
+   log or audit trail retains the request with that `request_id`, its path names
+   the workspace on these routes. If neither record is retained, escalate with
+   the `request_id` and the counter reason. Do not infer the workspace from scrape
+   configuration: the counter has no workspace label.
 4. For `storage_error`, check storage health and the API's read access to
    `ledger/metastore-latest/protocol-activation.json`. For
    `integrity_error`, escalate and leave the record as it is.
@@ -220,7 +223,7 @@ Triage:
 The metrics carry no tenant or workspace label, and each rule sums across
 workspaces and API replicas. The warn-level logs above and the denial log in
 [Symptoms](#symptoms) name the tenant and workspace, except for an
-[early-path refusal](#early-path-refusals), which logs neither warn line; an
+[early-path refusal](#early-path-refusals), which writes neither ledger warning; an
 in-flight append is logged only at debug level.
 
 - `ArcoMetastoreLedgerHeadBlocked` (critical): a read refused with
@@ -254,7 +257,8 @@ in-flight append is logged only at debug level.
   `metastore ledger head is blocked` or `metastore ledger head could not be
   settled` in that workspace. If neither appears, first check the counter for
   `storage_error` or `integrity_error` and follow
-  [Early-path refusals](#early-path-refusals), which logs neither line. If that
+  [Early-path refusals](#early-path-refusals): that refusal writes neither
+  ledger warning, but its facade denial log names the workspace. If that
   does not explain it, the view failed outside head settlement, which records
   no ledger refusal: reading a watermark marker (`storage`), parsing one
   (`serialization`), a latest watermark that names a missing event
@@ -264,20 +268,21 @@ in-flight append is logged only at debug level.
 
 Coverage gaps:
 
-- A head read that fails before settlement starts (a watermark marker that
-  cannot be read or parsed, or a latest watermark that names a missing event)
-  records no ledger refusal. A failure reading the activation record is
-  recorded, as described in [Early-path refusals](#early-path-refusals). Only `ArcoAuthzPermissionViewUnavailable` sees it,
-  on Unity Catalog routes, at warning severity, and only while the denials
-  continue for 15 minutes at most about 4 minutes apart. A rarely read
-  workspace with such a failure raises no alert, even when the failure never
-  clears, such as a watermark marker that does not parse.
-- The native routes deny closed without counting a permission view failure:
-  Delta stage, commit and managed table creation log
-  `Delta write permissions unavailable`, and the managed-root routes log
-  `storage governance permissions unavailable`. Both logs carry `request_id`
-  but not the tenant or workspace. On a deployment without the Unity Catalog
-  facade, no alert fires for a head read that fails before settlement.
+- Uncounted: a watermark marker that cannot be read or parsed, and a latest
+  watermark that names a missing event. These record no ledger refusal, so no
+  ledger alert sees them. On a Unity Catalog (facade) route,
+  `ArcoAuthzPermissionViewUnavailable` sees them, at warning severity and only
+  while the denials continue, about 4 minutes apart, for 15 minutes. A rarely
+  read workspace with such a failure raises no alert, even when the failure
+  never clears, such as a watermark marker that does not parse. On a native
+  route, these rules raise no alert for them at all: the native denial logs
+  (`Delta write permissions unavailable`, `storage governance permissions
+  unavailable`) carry only `request_id`, not the tenant or workspace.
+- Counted: a failure reading the activation record, described in
+  [Early-path refusals](#early-path-refusals). It records `storage_error`, which
+  can drive the stalled warning, or `integrity_error`, which drives the critical
+  page, on both facade and native routes. The facade's denial log names the
+  workspace; on a native route, use the `request_id` route in that section.
 
 #### Confirming recovery
 
@@ -296,8 +301,9 @@ the head.
   [Republish after settlement](#republish-after-settlement) needs. It is not
   read-only: its head read is an ordinary reader settlement, which can roll a
   landed event forward or write the abort of a slot. Each such step is counted
-  in `arco_metastore_ledger_repairs_total` with `trigger="reader"`. The probe
-  does not republish the projection.
+  in `arco_metastore_ledger_repairs_total` with `trigger="reader"`. The
+  permissions GET does not republish the projection; the native replay below
+  does.
 - Without the facade, every native request that checks authorization writes.
   Where managed Delta is enabled, replay the identical managed-root `PUT` from
   [Republish after settlement](#republish-after-settlement), which the repair
@@ -320,7 +326,7 @@ One scrape interval later, check that:
   `metastore ledger head could not be settled` for the workspace since the
   repair, and, on Unity Catalog routes, no `compiled permission view
   unavailable; denying closed` for it either, because an early-path refusal
-  logs only that line; and
+  writes only that line of the three; and
 - this query returns no result:
 
   ```promql
@@ -333,8 +339,8 @@ The query covers every workspace, because the metric has no workspace label,
 but only the last 10 minutes, and it misses a refusal that no scrape recorded.
 The logs name the workspace and record every refusal.
 
-A successful probe shows that the head reads and the permission view compile
-for that workspace. It does not republish the projection. If vending, managed
+A successful permissions GET shows that the head read and the permission view
+compile for that workspace. The GET does not republish the projection. If vending, managed
 Delta allocation or governed table-location checks still return
 `storage_governance_projection_stale`, follow
 [Republish after settlement](#republish-after-settlement).
@@ -348,8 +354,9 @@ resolve, about 90 minutes after the repaired workspace's last refusal. Before
 closing the incident, search the API logs in every workspace, from 90 minutes
 before the page first fired until now, for `metastore ledger head is blocked`
 and `metastore ledger head could not be settled`. On Unity Catalog routes, also
-search for `compiled permission view unavailable; denying closed`, the only log
-of an early-path refusal. For each workspace they name, including the repaired one if it appears after the repair, follow the
+search for `compiled permission view unavailable; denying closed`: an early-path
+refusal writes no ledger warning, so this is the only log that names its
+workspace. For each workspace they name, including the repaired one if it appears after the repair, follow the
 reason's row in
 [Blocked states that need escalation](#blocked-states-that-need-escalation).
 The first log carries `reason`. The second carries `internal_error` instead:
@@ -359,9 +366,9 @@ The first log carries `reason`. The second carries `internal_error` instead:
 evaluation interval after the repair means that a workspace is still refusing:
 another one, or the repaired one again. The pager can show the resolution up
 to Alertmanager's `group_interval` later. If no log names a workspace, the
-refusal was an early-path refusal or a native-route denial: follow
-[Early-path refusals](#early-path-refusals). Scrape configuration does not
-identify a workspace. Vending and managed Delta
+refusal was probably an early-path refusal on a native route, whose denial log
+carries only `request_id`: follow [Early-path refusals](#early-path-refusals).
+Scrape configuration does not identify a workspace. Vending and managed Delta
 checks can still deny as stale until the projection is republished; see
 [Republish after settlement](#republish-after-settlement).
 

@@ -509,7 +509,7 @@ their first refusal.
 |----------|---------|-------|
 | `in_flight` | An append's event is absent and its slot has been idle for less than its abandonment bound: 60 s for the slot the pending watermark names, 300 s for a lower reserved slot. Normal at a low rate, whenever a read overlaps an append. | `ArcoMetastoreLedgerHeadSettlementStalled` (warning) |
 | `settle_race` | A concurrent writer or settler changed a slot or a watermark marker during the read. The next read settles again. | `ArcoMetastoreLedgerHeadSettlementStalled` (warning) |
-| `storage_error` | Storage failed during settlement, or while reading the protocol-activation record before settlement (an early-path refusal, which logs neither warn line; see the runbook's Early-path refusals). Settlement retries on the next read. | `ArcoMetastoreLedgerHeadSettlementStalled` (warning) |
+| `storage_error` | Storage failed during settlement, or while reading the protocol-activation record before settlement (an early-path refusal, which writes neither `metastore ledger head is blocked` nor `metastore ledger head could not be settled`; see the runbook's Early-path refusals). Settlement retries on the next read. | `ArcoMetastoreLedgerHeadSettlementStalled` (warning) |
 | `slot_mismatch` | A reserved slot's event key holds an event for another slot, or bytes that do not parse. | `ArcoMetastoreLedgerHeadBlocked` (critical) |
 | `age_unknown` | Storage reports no modification time for an absent slot, so the slot is never settled automatically. On a backend without modification times every absent slot reads this way, even an append still in flight. | `ArcoMetastoreLedgerHeadBlocked` (critical) |
 | `settle_span_exceeded` | More than 1024 slots lie above the latest watermark, and a read settles at most 1024. | `ArcoMetastoreLedgerHeadBlocked` (critical) |
@@ -607,12 +607,11 @@ see, so that denial does not start the hold. Every blocked or in-flight head
 also shows here as `invariant_violation`, so the alert alone does not say
 whether settlement failed: search the API logs for `metastore ledger head is
 blocked` or `metastore ledger head could not be settled` in the workspace that
-the denial log names. An early-path refusal (`storage_error` or `integrity_error`
-from the activation record) logs neither line, so check the counter and the
-runbook's Early-path refusals first. It is the only alert for a head read that
-fails before settlement starts without recording a ledger refusal (a marker read
-or parse, or a latest watermark that names a missing event), and it covers those
-reads only on Unity Catalog routes,
+the denial log names. An early-path refusal (`storage_error` or `integrity_error` from the
+activation record) writes neither ledger warning, so check the counter and the
+runbook's Early-path refusals first. This alert is the only one that sees the
+uncounted head-read failures (a marker read or parse, or a latest watermark that
+names a missing event), and it covers them only on Unity Catalog routes,
 only at warning severity and only while the denials continue at that rate. A
 rarely read workspace with such a failure raises no alert, even when the
 failure never clears, such as a watermark marker that does not parse

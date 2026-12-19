@@ -617,8 +617,10 @@ groups:
             "metastore ledger head is blocked" and "metastore ledger head could
             not be settled" name the tenant and workspace. Escalate; do not
             edit ledger objects.
-            A refusal from reading the activation record logs neither warn line;
-            see the runbook's Early-path refusals section.
+            A refusal from reading the activation record writes neither
+            "metastore ledger head is blocked" nor "metastore ledger head could not
+            be settled"; the Unity Catalog denial log still names the workspace. See
+            the runbook's Early-path refusals section.
             Refused reads in the last 90 minutes (all workspaces and replicas): {{ $value | printf "%.0f" }}
           runbook_url: "https://docs.arco.dev/runbooks/metastore-ledger-head#blocked-states-that-need-escalation"
 
@@ -655,8 +657,10 @@ groups:
             head could not be settled" or, on Unity Catalog routes, in the denial log
             "compiled permission view unavailable; denying closed". Follow the
             runbook row for {{ $labels.reason }}.
-            A storage_error from reading the activation record logs neither warn line;
-            see the runbook's Early-path refusals section.
+            A storage_error from reading the activation record writes neither
+            "metastore ledger head is blocked" nor "metastore ledger head could not
+            be settled"; on Unity Catalog routes the denial log above still names the
+            workspace. See the runbook's Early-path refusals section.
             Refused reads in the last 5 minutes: {{ $value | printf "%.0f" }}
           runbook_url: "https://docs.arco.dev/runbooks/metastore-ledger-head#blocked-states-that-need-escalation"
 
@@ -689,11 +693,11 @@ groups:
             summed across workspaces and replicas. The API logs "compiled
             permission view unavailable; denying closed" with the tenant and
             workspace. Search that workspace's logs for "metastore ledger head is
-            blocked" or "metastore ledger head could not be settled". Refusals
-            from reading the activation record log neither line: check the
+            blocked" or "metastore ledger head could not be settled". Refusals from
+            reading the activation record write neither of those warnings; check the
             counter for storage_error or integrity_error, and see the runbook's
-            Early-path refusals section, before concluding that the view failed
-            outside head settlement.
+            Early-path refusals section before concluding that the view failed outside
+            head settlement.
             Denied requests in the last 5 minutes: {{ $value | printf "%.0f" }}
           runbook_url: "https://docs.arco.dev/runbooks/metastore-ledger-head#alerts"
 

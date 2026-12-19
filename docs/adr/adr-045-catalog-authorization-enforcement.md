@@ -511,6 +511,28 @@ bootstrap, the grant and principal services, migration and repair.
   certifies a later drain. How the record identifies its deployment is a
   phase criterion.
 
+Exact settlement of an already-claimed owned event can use a legacy prefix with
+an explicit version 2 first activation. While the scope is drained, this
+opt-in requires a clean settled watermark and refuses an outstanding pending
+append or reservation at the next slot. The activation's conditional create
+records the watermark's sequence and event ID, or an explicit empty head, in
+the same object. A retry for the same drain returns the stored record. Exact
+settlement proves the contiguous persisted prefix and its boundary identity,
+validates every retained intent against its event, and requires intents above
+the boundary. The target must be above that boundary. Filler rejection and
+monotonic watermark updates still apply.
+
+The default activation writer continues to emit version 1. The activation-aware
+reader at `692abc2a` rejects version 2 during deserialization with
+an unknown-field error for `legacyBoundary`, reported as
+`ledger_protocol_activation_invalid`. The pre-protocol legacy binary ignores the activation
+object. Enabling version 2 requires a coordinated cutover of activation-aware
+readers, including bootstrap recovery receipt readers. Production activation
+and D12 are deferred. Version 1 records keep strict all-owned proof with no
+backfill. After retirement, a fresh drain writes a new version 1 activation.
+Taking a new legacy cut at reactivation could misclassify previously owned
+slots whose intents are missing.
+
 **Ownership rules.**
 
 - **The owner token.** Slot `N` has exactly one owner token: its reservation.

@@ -233,3 +233,23 @@ async fn frozen_preflight_leaves_unsettled_slot_and_markers_untouched() {
         assert!(writer.head_raw(path).await.unwrap().is_none(), "{path}");
     }
 }
+
+#[tokio::test]
+async fn frozen_preflight_reads_mixed_history_at_a_version_two_activation() {
+    use crate::metastore::ledger::protocol::activate_ledger_protocol_with_legacy_boundary;
+
+    let mut fixture = Fixture::default();
+    fixture.legacy(1, OLD, vec![table(X, "name")], false).await;
+    fixture
+        .principal("legacy", PrincipalKind::User, false)
+        .await;
+    activate_ledger_protocol_with_legacy_boundary(&fixture.writer(), drain())
+        .await
+        .unwrap();
+    fixture.principal("owned", PrincipalKind::User, false).await;
+    let report = serde_json::to_value(fixture.report(options()).await).unwrap();
+    let (storage, backend) = fixture.reader(None);
+    check(&fixture, storage, &backend, options(), &report)
+        .await
+        .unwrap();
+}

@@ -368,6 +368,22 @@ async fn exact_settlement_refuses_intentless_legacy_history_after_reopen() {
     );
 
     let activation = activate(&fixture.storage).await;
+    #[cfg(feature = "format-marker-admin")]
+    {
+        let original = read(&fixture.storage, LEDGER_PROTOCOL_ACTIVATION_PATH).await;
+        assert_eq!(
+            arco_catalog::metastore::ledger::protocol::activate_ledger_protocol_with_legacy_boundary(
+                &fixture.storage, activation.drain.clone(),
+            )
+            .await
+            .expect("historical record retry"),
+            activation
+        );
+        assert_eq!(
+            read(&fixture.storage, LEDGER_PROTOCOL_ACTIVATION_PATH).await,
+            original
+        );
+    }
     let target = principal("target", 2, "bob");
     let bytes = event_bytes(&target);
     claim(&fixture, &target, &bytes).await;
@@ -533,5 +549,318 @@ async fn exact_settlement_preserves_concurrently_advanced_watermark_versions() {
             "{path} was rewritten by the stale attempt"
         );
         assert_staged_once(&fixture, &stage_event(STAGE_SLOT)).await;
+    }
+}
+
+#[cfg(feature = "format-marker-admin")]
+mod legacy_boundary {
+    use super::*;
+    use arco_catalog::metastore::ledger::protocol::{
+        LedgerLegacyBoundary, activate_ledger_protocol,
+        activate_ledger_protocol_with_legacy_boundary, retire_ledger_protocol,
+    };
+
+    async fn activate_boundary(fixture: &Fixture) -> LedgerProtocolActivationV1 {
+        activate_ledger_protocol_with_legacy_boundary(&fixture.storage, drain("release-1/a"))
+            .await
+            .expect("first activation")
+    }
+
+    #[tokio::test]
+    async fn settles_and_reproves_mixed_history_after_reopen() {
+        let mut fixture = fixture();
+        let legacy = principal("legacy", 1, "alice");
+        let target = principal("target", 2, "bob");
+        let bytes = event_bytes(&target);
+        fixture
+            .ledger
+            .append_event(&legacy)
+            .await
+            .expect("legacy append");
+
+        let activation = activate_boundary(&fixture).await;
+        assert_eq!(
+            activation.legacy_boundary,
+            Some(LedgerLegacyBoundary::Settled {
+                sequence: 1,
+                event_id: "legacy".into()
+            })
+        );
+        assert!(
+            read(&fixture.storage, &metastore_slot_intent_path(1))
+                .await
+                .is_none()
+        );
+        claim(&fixture, &target, &bytes).await;
+        assert_eq!(
+            fixture
+                .ledger
+                .settle_exact_owned_slot_for_test(&activation, &target, &bytes)
+                .await
+                .expect("settlement across the legacy head"),
+            watermark("target", 2)
+        );
+        fixture
+            .ledger
+            .append_owned(&principal("later", 3, "carol"))
+            .await
+            .expect("later append");
+
+        fixture.ledger = MetastoreLedger::new(fixture.storage.clone()).expect("reopen");
+        let reopened = require_ledger_protocol(&fixture.storage)
+            .await
+            .expect("reloaded activation");
+        assert_eq!(activation, reopened);
+        let before = write_attempts(&fixture);
+        assert_eq!(
+            fixture
+                .ledger
+                .settle_exact_owned_slot_for_test(&reopened, &target, &bytes)
+                .await
+                .expect("mixed historical proof"),
+            watermark("target", 2)
+        );
+        assert_eq!(write_attempts(&fixture), before);
+        assert_eq!(
+            read(&fixture.storage, &event_key("target")).await,
+            Some(bytes.clone())
+        );
+
+        let later_intent = metastore_slot_intent_path(3);
+        let original_intent = read(&fixture.storage, &later_intent)
+            .await
+            .expect("owned intent");
+        fixture
+            .storage
+            .delete(&later_intent)
+            .await
+            .expect("simulate lost intent");
+        refuse(&fixture, &reopened, &target, &bytes, "missing owned intent").await;
+        put(&fixture, &later_intent, original_intent).await;
+
+        // Validate intents even within the legacy prefix, including exact bytes.
+        let mut altered_encoding = event_bytes(&legacy).to_vec();
+        altered_encoding.push(b' ');
+        claim(&fixture, &legacy, &altered_encoding.into()).await;
+        refuse(
+            &fixture,
+            &reopened,
+            &target,
+            &bytes,
+            "inconsistent intent in settled prefix",
+        )
+        .await;
+        let legacy_bytes = event_bytes(&legacy);
+        claim(&fixture, &legacy, &legacy_bytes).await;
+        refuse(
+            &fixture,
+            &reopened,
+            &legacy,
+            &legacy_bytes,
+            "target is not above the legacy boundary",
+        )
+        .await;
+
+        // A coherent reservation and event at the cut still must match the
+        // event ID captured at activation.
+        let replacement = principal("replacement", 1, "alice");
+        put(&fixture, &reservation_key(1), "replacement").await;
+        put(
+            &fixture,
+            &event_key("replacement"),
+            event_bytes(&replacement),
+        )
+        .await;
+        refuse(
+            &fixture,
+            &reopened,
+            &target,
+            &bytes,
+            "legacy boundary event identity mismatch",
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn capture_refuses_pending_or_reserved_next_slot_without_writes() {
+        for (path, bytes) in [
+            (
+                PENDING.to_string(),
+                serde_json::to_vec(&watermark("next", 2))
+                    .expect("pending")
+                    .into(),
+            ),
+            (reservation_key(2), Bytes::from_static(b"next")),
+        ] {
+            let fixture = fixture();
+            fixture
+                .ledger
+                .append_event(&principal("legacy", 1, "alice"))
+                .await
+                .expect("legacy append");
+            put(&fixture, &path, bytes).await;
+            let before = write_attempts(&fixture);
+            let error = activate_ledger_protocol_with_legacy_boundary(
+                &fixture.storage,
+                drain("release-1/a"),
+            )
+            .await
+            .expect_err("unsettled cut");
+            assert_message(&error, "requires a settled ledger head");
+            assert_eq!(write_attempts(&fixture), before);
+            assert!(
+                read(&fixture.storage, LEDGER_PROTOCOL_ACTIVATION_PATH)
+                    .await
+                    .is_none()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn retry_preserves_activation_bytes_after_crash_or_lost_ack() {
+        for crash in [false, true] {
+            let fixture = fixture();
+            let storage = &fixture.storage;
+            let attestation = drain("release-1/a");
+            if crash {
+                let mut paused =
+                    fixture
+                        .backend
+                        .pause_matching_put(LEDGER_PROTOCOL_ACTIVATION_PATH, "", true);
+                let storage = storage.clone();
+                let attestation = attestation.clone();
+                let writer = tokio::spawn(async move {
+                    activate_ledger_protocol_with_legacy_boundary(&storage, attestation).await
+                });
+                paused.arrived().await;
+                writer.abort();
+                assert!(writer.await.expect_err("crashed").is_cancelled());
+            } else {
+                fixture
+                    .backend
+                    .inject(Fault::LandThenFailPut, LEDGER_PROTOCOL_ACTIVATION_PATH);
+                activate_ledger_protocol_with_legacy_boundary(storage, attestation.clone())
+                    .await
+                    .expect_err("lost acknowledgement");
+            }
+            let original = read(storage, LEDGER_PROTOCOL_ACTIVATION_PATH)
+                .await
+                .expect("saved record");
+            let activation = require_ledger_protocol(storage).await.expect("reload");
+            assert_eq!(
+                activation.legacy_boundary,
+                Some(LedgerLegacyBoundary::Empty)
+            );
+
+            let target = principal("owned", 1, "alice");
+            let bytes = event_bytes(&target);
+            claim(&fixture, &target, &bytes).await;
+            assert_eq!(
+                fixture
+                    .ledger
+                    .settle_exact_owned_slot_for_test(&activation, &target, &bytes)
+                    .await
+                    .expect("settle from explicit empty head"),
+                watermark("owned", 1)
+            );
+            // A retry bypasses capture even when the ledger has an unsettled slot.
+            put(&fixture, &reservation_key(2), "next").await;
+            let before = write_attempts(&fixture);
+            assert_eq!(
+                activate_ledger_protocol_with_legacy_boundary(storage, attestation.clone())
+                    .await
+                    .expect("same-drain retry"),
+                activation
+            );
+            assert_eq!(
+                activate_ledger_protocol(storage, attestation)
+                    .await
+                    .expect("default retry"),
+                activation
+            );
+            assert_eq!(
+                read(storage, LEDGER_PROTOCOL_ACTIVATION_PATH).await,
+                Some(original)
+            );
+            assert_eq!(write_attempts(&fixture), before);
+        }
+    }
+
+    #[tokio::test]
+    async fn reactivation_cannot_relabel_a_lost_owned_intent() {
+        let fixture = fixture();
+        let storage = &fixture.storage;
+        let activation = activate_boundary(&fixture).await;
+        let first = principal("owned", 1, "alice");
+        fixture
+            .ledger
+            .append_owned(&first)
+            .await
+            .expect("owned append");
+        storage
+            .delete(&metastore_slot_intent_path(1))
+            .await
+            .expect("simulate lost intent");
+
+        let target = principal("target", 2, "bob");
+        let bytes = event_bytes(&target);
+        claim(&fixture, &target, &bytes).await;
+        refuse(
+            &fixture,
+            &activation,
+            &target,
+            &bytes,
+            "missing owned intent",
+        )
+        .await;
+        storage
+            .delete(&metastore_slot_intent_path(2))
+            .await
+            .expect("remove synthetic claim");
+
+        let retired =
+            retire_ledger_protocol(storage, &activation.activation_id, "operator", "rollback")
+                .await
+                .expect("retire");
+        assert_eq!(retired.legacy_boundary, activation.legacy_boundary);
+        let LedgerProtocolState::Retired { retired_at_ms, .. } = retired.state else {
+            panic!("expected retirement");
+        };
+        fixture
+            .ledger
+            .append_event(&principal("rollback-legacy", 2, "bob"))
+            .await
+            .expect("legacy append after retirement");
+        let before = write_attempts(&fixture);
+        let error =
+            activate_ledger_protocol_with_legacy_boundary(storage, activation.drain.clone())
+                .await
+                .expect_err("stale activation");
+        assert_message(&error, "ledger_protocol_drain_stale");
+        assert_eq!(write_attempts(&fixture), before);
+        let reactivated = activate_ledger_protocol_with_legacy_boundary(
+            storage,
+            LedgerDrainAttestation {
+                attested_at_ms: retired_at_ms + 1,
+                ..drain("release-1/b")
+            },
+        )
+        .await
+        .expect("new activation");
+        assert_eq!(reactivated.generation, 2);
+        assert_eq!(reactivated.legacy_boundary, None);
+
+        let target = principal("target", 3, "carol");
+        let bytes = event_bytes(&target);
+        claim(&fixture, &target, &bytes).await;
+        refuse(&fixture, &activation, &target, &bytes, "activation changed").await;
+        refuse(
+            &fixture,
+            &reactivated,
+            &target,
+            &bytes,
+            "missing owned intent",
+        )
+        .await;
     }
 }

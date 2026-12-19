@@ -1,7 +1,7 @@
 use std::io::Write as _;
 use std::ops::Range;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::time::Duration;
 
 use arco_core::storage::{
@@ -12,6 +12,7 @@ use arco_flow::{orchestration_compaction_lock_path, orchestration_manifest_point
 use axum::Router;
 use axum::body::{Body, to_bytes};
 use axum::http::{Method, Request, StatusCode};
+use base64::{Engine as _, engine::general_purpose::STANDARD};
 use bytes::Bytes;
 use chrono::Utc;
 use jsonwebtoken::{EncodingKey, Header, encode};
@@ -36,10 +37,25 @@ const TASK_KEY: &str = "synthetic-legacy-task-signing-key-32";
 struct PointerFaultBackend {
     inner: MemoryBackend,
     fault: AtomicU8,
+    bind_pointer_reads: AtomicBool,
 }
 
 #[async_trait::async_trait]
 impl StorageBackend for PointerFaultBackend {
+    async fn get_bounded_with_meta(
+        &self,
+        path: &str,
+        max_bytes: usize,
+    ) -> arco_core::Result<(Bytes, ObjectMeta)> {
+        if self.bind_pointer_reads.load(Ordering::SeqCst) {
+            self.inner.get_bounded_with_meta(path, max_bytes).await
+        } else {
+            Err(arco_core::Error::UnsupportedOperation {
+                operation: "get_bounded_with_meta",
+            })
+        }
+    }
+
     async fn get(&self, path: &str) -> arco_core::Result<Bytes> {
         self.inner.get(path).await
     }
@@ -933,8 +949,12 @@ async fn pilot_cancel_recovers_before_and_after_publication_and_keeps_the_operat
 
 #[tokio::test]
 async fn keyed_recovery_uses_one_bound_plan_across_both_publication_boundaries() {
-    for fault in [1, 2] {
+    for (fault, bound_pointer_reads) in [(1, true), (1, false), (2, true), (2, false)] {
         let fixture = Fixture::new();
+        fixture
+            .backend
+            .bind_pointer_reads
+            .store(bound_pointer_reads, Ordering::SeqCst);
         let first = fixture.router(true);
         let jwt = jwt(WORKSPACE);
         assert_eq!(
@@ -979,6 +999,8 @@ async fn keyed_recovery_uses_one_bound_plan_across_both_publication_boundaries()
                 StatusCode::OK
             }
         );
+        assert_reserved_retry_pointer_refusals(&fixture, &restarted, &jwt, &submission, fault == 1)
+            .await;
         let (status, reply) = call(
             &restarted,
             Method::POST,
@@ -1021,6 +1043,103 @@ async fn keyed_recovery_uses_one_bound_plan_across_both_publication_boundaries()
             );
         }
     }
+}
+
+async fn assert_reserved_retry_pointer_refusals(
+    fixture: &Fixture,
+    router: &Router,
+    user: &str,
+    submission: &Value,
+    expect_pending: bool,
+) {
+    let storage = fixture.storage();
+    let path = orchestration_manifest_pointer_path();
+    let raw = storage.get_raw(path).await.unwrap();
+    if expect_pending {
+        assert_eq!(raw.as_ref(), br#"{"bootstrap":"pending-v1"}"#);
+    } else {
+        let selected: Value = serde_json::from_slice(&raw).expect("valid pointer JSON");
+        assert!(
+            selected
+                .get("manifest_path")
+                .and_then(Value::as_str)
+                .is_some_and(|path| !path.is_empty()),
+            "the lost write reply must leave a selected pointer"
+        );
+    }
+    let retry = || {
+        call(
+            router,
+            Method::POST,
+            RUNS,
+            user,
+            Some("stable-key"),
+            submission.clone(),
+        )
+    };
+    let envelope = json!({
+        "envelope_version": 1,
+        "logical_pointer_base64": STANDARD.encode(&raw),
+        "claim": {"lease_sequence": 1, "acquisition_id": "reserved-plan-recovery"},
+    });
+    assert!(matches!(
+        storage
+            .put_raw(
+                path,
+                Bytes::from(envelope.to_string()),
+                WritePrecondition::None
+            )
+            .await
+            .unwrap(),
+        WriteResult::Success { .. }
+    ));
+    // Include the pilot's compaction lock, which is outside the workspace key prefix.
+    let versions = || async {
+        fixture
+            .backend
+            .inner
+            .list("")
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|meta| (meta.path, meta.version))
+            .collect::<std::collections::BTreeMap<_, _>>()
+    };
+    let before = versions().await;
+    let message = if fixture.backend.bind_pointer_reads.load(Ordering::SeqCst) {
+        "claimed orchestration pointer"
+    } else {
+        "get_bounded_with_meta"
+    };
+    let (status, reply) = retry().await;
+    assert_eq!(status, StatusCode::CONFLICT, "{reply}");
+    assert_eq!(reply["code"], "CONFLICT");
+    assert!(
+        reply["message"].as_str().unwrap().contains(message),
+        "{reply}"
+    );
+    assert_eq!(versions().await, before);
+
+    storage.delete(path).await.unwrap();
+    let refusal = arco_flow::orchestration::state::require_workspace_pointer(&storage)
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        refusal,
+        arco_flow::error::Error::MissingManifestPointer { .. }
+    ));
+    let before = versions().await;
+    let (status, reply) = retry().await;
+    assert_missing_pointer(status, &reply, &refusal.to_string());
+    assert_eq!(versions().await, before);
+
+    assert!(matches!(
+        storage
+            .put_raw(path, raw, WritePrecondition::None)
+            .await
+            .unwrap(),
+        WriteResult::Success { .. }
+    ));
 }
 
 async fn assert_recovered_plan_storage(

@@ -1235,16 +1235,7 @@ impl WorkerPull {
             self.check_fixture_history_admission(&fold, manifest.worker_pull.as_ref(), &authority)
                 .await?;
         }
-        if crate::orchestration::compactor::manifest_supports(
-            &manifest,
-            crate::orchestration::compactor::LEASE_EXPIRY_V1,
-        ) {
-            for event in &mut decision.events {
-                if matches!(event.data, OrchestrationEventData::TaskHeartbeat { .. }) {
-                    event.server_heartbeat_version = Some(2);
-                }
-            }
-        }
+        set_heartbeat_version(&manifest, &mut decision.events);
         if !decision.changed && manifest.uses_worker_pull() {
             return Ok(SelectedPull {
                 value: decision.value,
@@ -1426,6 +1417,19 @@ fn pull_retry_policy(
         (1, None) => Ok(None),
         (2, Some(RIVERS_RETRY_PROFILE)) => Ok(Some(RIVERS_RETRY_PROFILE)),
         _ => Err(PullError::Invalid("unsupported worker-pull retry policy")),
+    }
+}
+
+fn set_heartbeat_version(manifest: &OrchestrationManifest, events: &mut [OrchestrationEvent]) {
+    if crate::orchestration::compactor::manifest_supports(
+        manifest,
+        crate::orchestration::compactor::LEASE_EXPIRY_V1,
+    ) {
+        for event in events {
+            if matches!(event.data, OrchestrationEventData::TaskHeartbeat { .. }) {
+                event.server_heartbeat_version = Some(2);
+            }
+        }
     }
 }
 

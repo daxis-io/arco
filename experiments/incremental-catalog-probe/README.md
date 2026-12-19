@@ -593,3 +593,31 @@ can admit at most two additional seed revisions in its read plan, so it checks
 both newly packed records and archived history. Original48 responses remain the
 retry reference; setup writes and fault work are excluded from successful timed
 write accounting. Cache snapshots are taken outside the ACK timer.
+
+### Preparation after successful maintenance
+
+`pack_with_checkpoint_successor()` returns `(Work, Option<Successor>)`. Only a
+directly acknowledged CAS with a nonempty returned version creates a successor.
+It owns the exact validated selected HEAD and that version, belongs to the same
+authority instance, and is consumed by the existing `begin_successor` path. It
+does not grant current-read or authorization authority. Another writer can make
+it stale immediately; the next exact-version CAS still decides publication.
+Speculative validation errors or duplicate results must refresh before returning.
+
+A no-op, missing returned version or successful lost-response recovery returns
+no successor. Conflicts and unresolved outcomes retain their existing errors.
+Callers fall back to fresh preparation in these cases. The existing
+`pack_with_checkpoint()` API keeps its Work-only result and discards the optional
+continuation. Format, retained history, cache budget and maintenance request counts
+are unchanged.
+
+`run combined-successor` uses the same48-write fixture as `run combined`, while
+passing each maintenance continuation into the next mutation. The regional-shape
+local test records zero foreground HEAD reads rather than23, with the same24
+maintenance HEAD reads and116 total PUTs. Set `ARCO_MAINTENANCE_SUCCESSOR_REPORT`
+when running tests to retain its phase ledger. The actual-adapter localhost
+rehearsal also checks maintenance selection followed by a mutation without another
+authority read, while retaining a necessary immutable cache-miss range read,
+then fresh historical/complete-record verification.
+Provider latency, cold or multi-scope behavior, and production admission require
+their own source-bound qualification.

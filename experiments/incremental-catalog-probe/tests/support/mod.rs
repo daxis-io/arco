@@ -65,6 +65,7 @@ pub struct Backend {
     pause: Mutex<Option<Pause>>,
     pub fail_head: AtomicBool,
     pub unsupported_native: AtomicBool,
+    pub omit_head_version: AtomicBool,
     pub paths: Mutex<Vec<String>>,
     pub ranges: Mutex<Vec<(String, Range<u64>)>>,
 }
@@ -178,6 +179,14 @@ impl StorageBackend for Backend {
             if pause.lose {
                 return Err(arco_core::Error::storage("accepted response lost"));
             }
+        }
+        if path.ends_with("/head.json")
+            && self.omit_head_version.load(Ordering::SeqCst)
+            && let WriteResult::Success { .. } = result
+        {
+            return Ok(WriteResult::Success {
+                version: String::new(),
+            });
         }
         Ok(result)
     }

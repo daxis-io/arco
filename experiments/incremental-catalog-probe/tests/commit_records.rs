@@ -885,16 +885,25 @@ async fn combined_maintenance_preserves_complete_records_and_bound_original_resu
     let (_, storage, authority) = fixture(true, 100).await;
     let context = SchemaCommitContext::new(storage.clone());
     let mut revisions = Vec::new();
+    let mut successor = None;
     for i in 0..48 {
         let name = format!("archive-{i}");
         let request = continuation_request(&name, &name, Some("alice"));
-        let pending = commit::prepare_cached(&authority, &context, &request)
-            .await
-            .unwrap();
+        let pending = if let Some(next) = successor.take() {
+            commit::prepare_successor(&authority, &context, &request, next)
+                .await
+                .unwrap()
+        } else {
+            commit::prepare_cached(&authority, &context, &request)
+                .await
+                .unwrap()
+        };
         let records = pending.records.clone();
         let result = pending.publish().await.unwrap();
+        assert_eq!(result.work.head_reads, u64::from(i == 0));
         revisions.push((result.token, records, request, result.response));
-        authority.pack_with_checkpoint().await.unwrap();
+        successor = authority.pack_with_checkpoint_successor().await.unwrap().1;
+        assert!(successor.is_some());
     }
     let fresh = Authority::new(storage.clone());
     let context = SchemaCommitContext::new(storage);

@@ -14,12 +14,22 @@ pub struct PointTxn {
     operations: usize,
 }
 
-/// Consumed, authority-bound preparation state from a successful point publication.
+/// Consumed, authority-bound preparation state from a versioned publication.
 /// This is speculative write input, never a current-read or authorization capability.
 pub struct Successor {
     owner: Arc<Context>,
     head: Head,
     version: String,
+}
+
+impl Successor {
+    pub(super) fn selected(owner: Arc<Context>, head: Head, version: String) -> Option<Self> {
+        (!version.is_empty()).then_some(Self {
+            owner,
+            head,
+            version,
+        })
+    }
 }
 
 impl Authority {

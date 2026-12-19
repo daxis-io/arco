@@ -449,7 +449,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     if mode != "run" {
         return Err("unsupported diagnostic mode".into());
     }
-    let combined = args.get(1).is_some_and(|arg| arg == "combined");
+    let maintenance_successor = args.get(1).is_some_and(|arg| arg == "combined-successor");
+    let combined = maintenance_successor || args.get(1).is_some_and(|arg| arg == "combined");
     let checkpoint = combined || args.get(1).is_some_and(|arg| arg == "checkpoint");
     let maintenance = checkpoint || args.get(1).is_some_and(|arg| arg == "maintenance");
     let count = if checkpoint {
@@ -461,7 +462,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     let continued = maintenance || args.get(1).is_some_and(|arg| arg == "successor");
     let cached = match args.get(1).map(String::as_str) {
-        Some("cached" | "successor" | "maintenance" | "checkpoint" | "combined") => true,
+        Some(
+            "cached" | "successor" | "maintenance" | "checkpoint" | "combined"
+            | "combined-successor",
+        ) => true,
         Some("uncached") => false,
         _ => return Err("cache mode required".into()),
     };
@@ -571,17 +575,23 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             phase(&format!("pack-{index:02}"));
             let cache_before = authority.cache_stats()?;
             let start = Instant::now();
-            let work = if combined {
+            let work = if maintenance_successor {
+                let (work, next) = authority.pack_with_checkpoint_successor().await?;
+                successor = next;
+                work
+            } else if combined {
                 authority.pack_with_checkpoint().await?
             } else {
                 authority.pack().await?
             };
-            successor = None;
+            if !maintenance_successor {
+                successor = None;
+            }
             packs.push(json!({"elapsed_ns":start.elapsed().as_nanos(),"work":work,"cache_before":cache_before,"cache_after":authority.cache_stats()?}));
         }
     }
     emit(
-        json!({"source_sha":built,"mode":mode,"cache":cached,"continuation":continued,"combined":combined,"base_schemas":100,"timed_commits":count,"samples":samples,"packing":packs,"consolidations":consolidations,"checkpoints":checkpoints,"tokens":tokens,"records":records,"responses":responses,"trace":*TRACE.lock().map_err(|_|"trace lock")?,"scope":"bounded diagnostic; no sustained maintenance or live policy qualification"}),
+        json!({"source_sha":built,"mode":mode,"cache":cached,"continuation":continued,"combined":combined,"maintenance_successor":maintenance_successor,"base_schemas":100,"timed_commits":count,"samples":samples,"packing":packs,"consolidations":consolidations,"checkpoints":checkpoints,"tokens":tokens,"records":records,"responses":responses,"trace":*TRACE.lock().map_err(|_|"trace lock")?,"scope":"bounded diagnostic; no sustained maintenance or live policy qualification"}),
     );
     Ok(())
 }

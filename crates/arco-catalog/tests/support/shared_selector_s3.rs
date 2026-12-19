@@ -109,7 +109,7 @@ fn emit(kind: &str, data: &Value) {
     stdout.flush().unwrap();
 }
 
-pub(super) fn checkpoint(fixture: &Fixture, phase: &str, parked: &[&Cas]) {
+pub fn checkpoint(fixture: &Fixture, phase: &str, parked: &[&Cas]) {
     if let Some(target) = TARGET.get() {
         let wire_puts = {
             let wire = target.put.lock().unwrap();

@@ -50,10 +50,10 @@ can be generic for failures inside its versioned metadata enum.
 | `add-snapshot` | The v2 append preserves the submitted snapshot and advances the data sequence to 3 in both writers. An empty summary is accepted by Arco and refused by upstream update decode. For a valid v3 derivative, both retain counter 10 on a property commit, and upstream advances it to 15 on append. Arco refuses v3 append. |
 | `set-snapshot-ref` | Explicit branch retention agrees. On a same-type ref replacement with omitted retention, Arco preserves those settings and a supplied extension. Upstream drops them. For main updates to a newly added snapshot, Arco uses the commit clock for the log and upstream uses the snapshot time. |
 | `remove-snapshot-ref`, `remove-snapshots` | Both remove the tag and old snapshot and prune history. Removing current snapshot 2 alone succeeds in Arco, which clears current, while upstream build refuses the dangling current ID. |
-| `set-location` | The current writer rejects the action. Upstream applies it. This verifies the writer check. REST reserved-key and effective-location policy parity are separate. |
-| `set-properties`, `remove-properties` | Both emit the same ordinary properties. Arco increments its sequence on metadata-only commits. Upstream leaves that sequence unchanged. |
+| `set-location` | The current writer rejects the action. Upstream applies it. This verifies the writer check. Effective storage-location properties under configured governance are outside this proof. |
+| `set-properties`, `remove-properties` | Both emit the same ordinary properties. Upstream refuses setting or removing the reserved `format-version` property, which Arco allows. Arco’s request guardrail rejects a mixed-case reserved `ArCo.` property that upstream writes. Arco increments its sequence on metadata-only commits. Upstream leaves that sequence unchanged. |
 | `assert-create` (requirement) | Upstream accepts absence and refuses an existing table. Arco's update-requirement enum refuses this wire requirement. |
-| Statistics and partition statistics | Both preserve populated arrays through a property commit. Upstream applies the two set and two remove actions. Arco's update decoder refuses those four actions. |
+| Statistics and partition statistics | Both preserve populated arrays through a property commit. Upstream applies the two set and two remove actions. Arco's update decoder refuses those four actions. The same property commit preserves an unknown metadata extension in Arco and drops it upstream. |
 
 ## Metadata log and GC
 

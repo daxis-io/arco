@@ -28,13 +28,17 @@ jobs:
         with:
           ref: ${{ github.event.pull_request.head.sha }}
           fetch-depth: 0
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@4be9e76fd7c4901c61fb841f559994984270fce7 # stable
         with:
           toolchain: 1.95.0
           components: clippy, rustfmt
       - name: Install protoc
         run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
-      - run: git rev-parse HEAD
+      - name: Verify exact PR head
+        run: test "$(git rev-parse HEAD)" = "$EXPECTED_HEAD"
+        env:
+          EXPECTED_HEAD: ${{ github.event.pull_request.head.sha }}
       - run: git diff --check "${BASE_SHA}...HEAD"
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}

@@ -341,9 +341,41 @@ async fn uuid_properties_and_location_policy() {
         "{error:?}"
     );
     assert_eq!(upstream_json(&base, &location, &req)["location"], moved);
+
+    for action in [
+        json!({"action": "set-properties", "updates": {"format-version": "2"}}),
+        json!({"action": "remove-properties", "removals": ["format-version"]}),
+    ] {
+        let req = request(&base, json!([action]));
+        arco(&base, &location, &req)
+            .await
+            .expect("Arco permits the property action");
+        let error = upstream(&base, &location, &req).expect_err("upstream reserves format-version");
+        assert!(error.to_string().contains("reserved"), "{error}");
+    }
+
+    let req = request(
+        &base,
+        json!([{"action": "set-properties", "updates": {"ArCo.proof": "fixture"}}]),
+    );
+    let decoded: CommitTableRequest = serde_json::from_value(req.clone()).expect("Arco request");
+    assert!(
+        decoded
+            .check_guardrails()
+            .expect("reserved Arco namespace")
+            .contains("ArCo.proof")
+    );
+    assert_eq!(
+        upstream_json(&base, &location, &req)["properties"]["ArCo.proof"],
+        "fixture"
+    );
 }
 
 #[tokio::test]
+#[allow(
+    clippy::too_many_lines,
+    reason = "the snapshot cases share the same append request"
+)]
 async fn snapshot_append_ref_retention_and_removal() {
     let base = frozen("commit-branch-and-tag");
     let location = metadata_path(&base, "base");
@@ -451,7 +483,9 @@ async fn snapshot_append_ref_retention_and_removal() {
     assert!(head["current-snapshot-id"].is_null());
     let error = upstream(&base, &location, &req).expect_err("upstream still points to snapshot 2");
     assert!(
-        error.to_string().contains("current snapshot id 2"),
+        error
+            .to_string()
+            .contains("latest entry is not the current snapshot"),
         "{error}"
     );
 }
@@ -493,6 +527,7 @@ async fn statistics_survive_commits_arco_can_express() {
     let mut seeded = base.clone();
     seeded["statistics"] = json!([statistics]);
     seeded["partition-statistics"] = json!([partition]);
+    seeded["arco-test-extension"] = json!({"kept": true});
     let req = request(&seeded, owner_update());
     let current = arco(&seeded, &location, &req)
         .await
@@ -500,6 +535,11 @@ async fn statistics_survive_commits_arco_can_express() {
     let rebuilt = upstream_json(&seeded, &location, &req);
     let built = upstream_json(&base, &location, &request(&base, added));
     let cleared = upstream_json(&seeded, &location, &request(&seeded, removed));
+    assert_eq!(
+        current["arco-test-extension"],
+        seeded["arco-test-extension"]
+    );
+    assert!(rebuilt.get("arco-test-extension").is_none());
     for field in ["statistics", "partition-statistics"] {
         assert_eq!(current[field], seeded[field]);
         assert_eq!(rebuilt[field], seeded[field]);
@@ -589,6 +629,10 @@ async fn upgrades_and_v3_row_counter() {
 }
 
 #[tokio::test]
+#[allow(
+    clippy::too_many_lines,
+    reason = "retention inputs and their exact keep sets stay together"
+)]
 async fn metadata_log_trimming_changes_gc_keep_sets() {
     // The ranges below reproduce #617. Only the head is needed for a GC plan.
     let default_keep = (2..=102).collect::<Vec<_>>();

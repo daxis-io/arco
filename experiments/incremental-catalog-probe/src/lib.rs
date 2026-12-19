@@ -6,6 +6,7 @@
 
 mod byte_string;
 mod checkpoint;
+pub mod head_frame;
 mod index;
 pub mod journal_bytes;
 mod points;
@@ -305,6 +306,7 @@ struct Context {
     store: ScopedAuthorityStore,
     scope: String,
     cache: Mutex<Cache>,
+    framed: bool,
 }
 
 /// Experimental authority with one independently bounded immutable-page cache.
@@ -391,6 +393,19 @@ fn validate_pack_reference(pack: &PackRef) -> Result<()> {
 impl Authority {
     /// Binds one workspace/metastore root. No process-global backend or cache exists.
     pub fn new(storage: ScopedStorage) -> Self {
+        Self::with_head_codec(storage, false)
+    }
+
+    /// Opts an isolated fixture root into physical HEAD framing.
+    ///
+    /// Never converts an existing JSON root. Every reader/writer must explicitly
+    /// use this constructor; codec mismatches fail closed at the same HEAD key.
+    /// Logical pages, tokens, packs and checkpoint formats remain unchanged.
+    pub fn new_framed_fixture(storage: ScopedStorage) -> Self {
+        Self::with_head_codec(storage, true)
+    }
+
+    fn with_head_codec(storage: ScopedStorage, framed: bool) -> Self {
         let scope = storage.scope().prefix();
         Self {
             context: Arc::new(Context {
@@ -398,6 +413,7 @@ impl Authority {
                 storage,
                 scope,
                 cache: Mutex::default(),
+                framed,
             }),
         }
     }
@@ -614,7 +630,11 @@ impl Authority {
         if bytes.len() > MAX_HEAD_BYTES {
             return Err(Error::Backpressure("HEAD byte limit; pack before retry"));
         }
-        Ok(Bytes::from(bytes))
+        if self.context.framed {
+            Ok(Bytes::from(head_frame::encode_head(head)?))
+        } else {
+            Ok(Bytes::from(bytes))
+        }
     }
 
     async fn pin(&self) -> Result<Session> {
@@ -626,7 +646,11 @@ impl Authority {
         if bytes.len() != meta.size as usize || meta.version.is_empty() {
             return Err(invalid("HEAD byte/version binding"));
         }
-        let head: Head = serde_json::from_slice(&bytes)?;
+        let head: Head = if self.context.framed {
+            head_frame::decode_head(&bytes)?
+        } else {
+            serde_json::from_slice(&bytes)?
+        };
         self.validate_head(&head)?;
         Ok(Session {
             head,

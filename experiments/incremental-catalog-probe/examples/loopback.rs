@@ -56,15 +56,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
     let mut args = std::env::args().skip(1);
-    let command = args.next().ok_or("command required")?;
+    let requested = args.next().ok_or("command required")?;
+    let framed = requested.starts_with("framed-");
+    let command = requested.strip_prefix("framed-").unwrap_or(&requested);
     let workspace = args.next().ok_or("workspace required")?;
     let storage = ScopedStorage::new(
         Arc::new(S3StorageBackend::new("moraine-loopback")?),
         "moraine",
         &workspace,
     )?;
-    let authority = Authority::new(storage.clone());
-    let value = match command.as_str() {
+    let authority = if framed {
+        Authority::new_framed_fixture(storage.clone())
+    } else {
+        Authority::new(storage.clone())
+    };
+    let value = match command {
         "commit-initialize"
         | "cached-initialize"
         | "successor-initialize"

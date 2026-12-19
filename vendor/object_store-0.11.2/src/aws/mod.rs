@@ -55,6 +55,12 @@ static COPY_SOURCE_HEADER: HeaderName = HeaderName::from_static("x-amz-copy-sour
 mod builder;
 mod checksum;
 mod client;
+#[cfg(feature = "qualification-http-observer")]
+pub(crate) mod qualification_transport;
+#[cfg(feature = "qualification-http-observer")]
+pub use qualification_transport::{
+    QualificationPutFault, QualificationPutReceipt, QUALIFICATION_PUT_FAULT,
+};
 mod credential;
 mod dynamo;
 mod precondition;

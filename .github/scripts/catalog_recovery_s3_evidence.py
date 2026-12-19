@@ -3,8 +3,10 @@
 import hashlib
 import json
 import os
+import re
 import subprocess
 import sys
+from copy import deepcopy
 from pathlib import Path
 
 from catalog_recovery_s3_wire import HEAD, WIRE_CASES
@@ -17,6 +19,12 @@ CASES = {
     "superseded-witness": ("witness", 74, "unresolved"),
 }
 RACE = ("reconcile-race-left", "reconcile-race-right")
+WIRE_CUT = "loopback_socket_closed_before_http_response"
+TRANSPORT_CUTS = {
+    "transport-applied": "client_transport_error_injected_after_upstream_http_response_before_adapter_success",
+    "transport-unforwarded": "client_transport_error_injected_before_dispatch",
+}
+TRANSPORT_CASES = tuple(TRANSPORT_CUTS)
 
 
 def require(condition, check):
@@ -37,10 +45,34 @@ def sha256(path):
         return hashlib.file_digest(file, "sha256").hexdigest()
 
 
+def digest(value):
+    return hashlib.sha256(value.encode()).hexdigest() if value is not None else None
+
+
 def outcome_version(token):
     record = json.loads(token)
     require(record["version"] not in ("", "null", None) and record["e_tag"], "exact S3 token")
     return record
+
+
+def validate_transport_receipt(name, receipt):
+    digests = {"precondition_etag_sha256", "request_sha256", "upstream_etag_sha256",
+               "upstream_version_id_sha256"}
+    require(isinstance(receipt, dict) and set(receipt) == digests | {
+        "cut", "injected", "sdk_authorization_present", "if_none_match_present",
+        "forwarded", "upstream_status",
+    }, "transport receipt fields")
+    require(receipt["cut"] == TRANSPORT_CUTS[name] and receipt["injected"] is True,
+            "distinct injected transport cut")
+    require(receipt["sdk_authorization_present"] is True and receipt["if_none_match_present"] is False,
+            "matched request signing and conditional metadata")
+    status = receipt["upstream_status"]
+    require(type(receipt["forwarded"]) is bool and
+            (status is None or (type(status) is int and 100 <= status <= 599)),
+            "transport dispatch metadata")
+    require(all(value is None or (isinstance(value, str) and re.fullmatch(r"[0-9a-f]{64}", value))
+                for value in (receipt[key] for key in digests)), "sanitized transport identity digests")
+    return receipt
 
 
 def verify_actors(root):
@@ -125,11 +157,11 @@ def verify_inventory(root, inventory, scope):
             "delete_markers": 0, "head_history_and_current_outcome_match": True}
 
 
-def wire_observations(root, scratch, prefix):
+def fault_observations(root, scratch, prefix):
     journal = scratch / "wire.jsonl"
     rows = trace(journal) if journal.is_file() else []
     evidence = {}
-    for name in WIRE_CASES:
+    for name in (*WIRE_CASES, *TRANSPORT_CASES):
         case = root / name
         inventory_path = scratch / f"{name}.versions.json"
         inventory = load(inventory_path) if inventory_path.is_file() else {}
@@ -181,8 +213,7 @@ def wire_observations(root, scratch, prefix):
         approval = case / "approval.json"
         evidence[name] = {
             "approved_head_version": json.loads(load(approval)["expectedVersion"]) if approval.is_file() else None,
-            "cut": "before_adapter_http_status",
-            "wire_head_put_attempts": [row for row in rows if row["case"] == name],
+            "cut": WIRE_CUT,
             "direct_s3_version_inventory": {
                 "complete": inventory.get("Prefix") == scope and inventory.get("IsTruncated") is False,
                 "all_rows_scoped": all(row["Key"].startswith(scope) for row in inventory.get("Versions", [])),
@@ -191,42 +222,65 @@ def wire_observations(root, scratch, prefix):
             },
             "phases": phases,
         }
+        if name in TRANSPORT_CASES:
+            receipt = case / "transport.receipt.json"
+            observed = validate_transport_receipt(name, load(receipt)) if receipt.is_file() else None
+            evidence[name]["transport_receipt"] = observed
+            evidence[name]["cut"] = observed["cut"] if observed is not None else None
+        else:
+            evidence[name]["wire_head_put_attempts"] = [row for row in rows if row["case"] == name]
     return evidence
 
 
-def verify_wire(root, observations):
+def verify_faults(root, observations):
     pids = {load(path)["pid"] for name in CASES for path in (root / name).glob("*.exit.json")}
     match = {}
     for name, case in observations.items():
-        applied = name == "wire-applied"
+        applied = name in ("wire-applied", "transport-applied")
         initial = case["phases"][name]["independent_read"]
         original = case["approved_head_version"]
         selected = outcome_version(initial["head_version"])
-        require(case["wire_head_put_attempts"] == [{
-            "case": name,
-            "wire_attempt": 1,
-            "if_match": original["e_tag"],
-            "if_none_match_present": False,
-            "request_sha256": initial["proposed_head_sha256"],
-            "forwarded": applied,
-            "upstream_status": 200 if applied else None,
-            "upstream_etag": selected["e_tag"] if applied else None,
-            "upstream_version_id": selected["version"] if applied else None,
-            "downstream_response_bytes": 0,
-        }], "exact conditional wire PUT and upstream/downstream split")
+        if name in TRANSPORT_CASES:
+            require(case["cut"] == TRANSPORT_CUTS[name], "transport cut agrees with the observed receipt")
+            require(case["transport_receipt"] == {
+                "cut": TRANSPORT_CUTS[name],
+                "injected": True,
+                "sdk_authorization_present": True,
+                "if_none_match_present": False,
+                "precondition_etag_sha256": digest(original["e_tag"]),
+                "request_sha256": initial["proposed_head_sha256"],
+                "forwarded": applied,
+                "upstream_status": 200 if applied else None,
+                "upstream_etag_sha256": digest(selected["e_tag"]) if applied else None,
+                "upstream_version_id_sha256": digest(selected["version"]) if applied else None,
+            }, "exact conditional PUT at the client transport and verified upstream receipt")
+        else:
+            require(case["cut"] == WIRE_CUT, "actual loopback socket cut")
+            require(case["wire_head_put_attempts"] == [{
+                "case": name,
+                "wire_attempt": 1,
+                "if_match": original["e_tag"],
+                "if_none_match_present": False,
+                "request_sha256": initial["proposed_head_sha256"],
+                "forwarded": applied,
+                "upstream_status": 200 if applied else None,
+                "upstream_etag": selected["e_tag"] if applied else None,
+                "upstream_version_id": selected["version"] if applied else None,
+                "downstream_response_bytes": 0,
+            }], "exact conditional wire PUT and upstream/downstream split")
         require((selected["e_tag"] != original["e_tag"]) == applied
                 and (selected["version"] != original["version"]) == applied
                 and initial["head_sha256"] == initial[
                     "proposed_head_sha256" if applied else "original_head_sha256"],
                 "HEAD bytes, ETag and VersionId after the cut")
-        match[name] = initial["original_head_sha256"], initial["proposed_head_sha256"]
+        match[name] = initial["original_head_sha256"], initial["proposed_head_sha256"], original["e_tag"]
         require(initial["claim_version"] and initial["attempt_version"] and initial["witness_version"] is None,
                 "accepted claim/attempt without a durable witness")
         for phase, events in case["phases"].items():
             receipt = events["exit"]
             pid = receipt["pid"]
             require(pid not in pids and pid != receipt["parent_pid"] and receipt["phase"] == phase
-                    and receipt["os_exit"] == 0, "distinct retired wire actors")
+                    and receipt["os_exit"] == 0, "distinct retired fault actors")
             pids.add(pid)
             interrupted = phase == name
             require(events["adapter_success_versions"] == []
@@ -246,7 +300,7 @@ def verify_wire(root, observations):
                         "read-only recovery with unchanged HEAD, claim and attempt and no witness or outcome")
         inventory = case["direct_s3_version_inventory"]
         require(inventory["complete"] and inventory["all_rows_scoped"] and inventory["delete_markers"] == 0,
-                "complete, marker-free wire case inventory")
+                "complete, marker-free fault case inventory")
         versions = inventory["versions"]
         heads = [row for row in versions if row["object_role"] == "authority_head"]
         require(len(heads) == 1 + applied and sum(row["latest"] for row in heads) == 1,
@@ -264,8 +318,34 @@ def verify_wire(root, observations):
                         "version inventory confirms accepted claim and attempt")
             else:
                 require(not stored, "no historical witness or linked outcome")
-    require(match["wire-applied"] == match["wire-unforwarded"], "matched original and proposed HEAD bytes")
-    require(len(pids) == 23, "all legacy and wire actors retired")
+    require(len(set(match.values())) == 1, "matched original and proposed HEAD bytes and If-Match")
+    require(len(pids) == 29, "all legacy, wire and transport actors retired")
+
+
+def sanitize(case):
+    def token_hashes(token):
+        return {"etag_sha256": digest(token["e_tag"]), "version_id_sha256": digest(token["version"])}
+
+    case = deepcopy(case)
+    if case["approved_head_version"] is not None:
+        case["approved_head_version"] = token_hashes(case["approved_head_version"])
+    for row in case.get("wire_head_put_attempts", []):
+        row["precondition_etag_sha256"] = digest(row.pop("if_match"))
+        row["upstream_etag_sha256"] = digest(row.pop("upstream_etag"))
+        row["upstream_version_id_sha256"] = digest(row.pop("upstream_version_id"))
+    for row in case["direct_s3_version_inventory"]["versions"]:
+        row["etag_sha256"] = digest(row.pop("etag"))
+        row["version_id_sha256"] = digest(row.pop("version_id"))
+    for phase in case["phases"].values():
+        if phase["exit"] is not None:
+            phase["exit"] = {"phase": phase["exit"]["phase"], "os_exit": phase["exit"]["os_exit"]}
+        phase["adapter_success_versions"] = [
+            token_hashes(outcome_version(token)) for token in phase["adapter_success_versions"]
+        ]
+        for key, value in phase["independent_read"].items():
+            if key.endswith("_version") and value is not None:
+                phase["independent_read"][key] = token_hashes(outcome_version(value))
+    return case
 
 
 def main():
@@ -280,11 +360,20 @@ def main():
     require(checkout == os.environ["SOURCE_HEAD"], "exact head checkout")
     binary = sha256(actor)
     require(binary == os.environ["ACTOR_SHA256"], "tested binary hash")
-    observations = wire_observations(root, scratch, os.environ["ARCO_RECOVERY_S3_PREFIX"])
+    emulator = os.environ["EMULATOR_IMAGE"]
+    require(os.environ["AWS_ENDPOINT"] == "http://127.0.0.1:9000"
+            and os.environ["ARCO_RECOVERY_S3_BUCKET"] == "arco-conformance"
+            and os.environ["AWS_REGION"] == "us-east-1"
+            and emulator.startswith("pgsty/minio:") and "@sha256:" in emulator, "loopback target")
+    observations = fault_observations(root, scratch, os.environ["ARCO_RECOVERY_S3_PREFIX"])
     output.mkdir()
     wire = output / "wire-observations.json"
-    wire.write_text(json.dumps(observations, indent=2) + "\n")
-    write_manifest(output, checkout, tree, binary, [wire])
+    transport = output / "transport-observations.json"
+    wire_rows = {name: sanitize(observations[name]) for name in WIRE_CASES}
+    transport_rows = {name: sanitize(observations[name]) for name in TRANSPORT_CASES}
+    wire.write_text(json.dumps(wire_rows, indent=2) + "\n")
+    transport.write_text(json.dumps(transport_rows, indent=2) + "\n")
+    write_manifest(output, checkout, tree, binary, [wire, transport])
     require(os.environ["RECOVERY_ACTOR_STATUS"] == "0", "recovery process test passed")
     proof = load(root / "exact-witness" / "race.verified.json")
     require(proof["both_ready_before_first_dispatch"] is True, "both actors ready before dispatch")
@@ -301,26 +390,25 @@ def main():
             "loser_reread_matching_outcome": status == 412,
         }
         require(row == expected, "exact pinned witness and conditional PUT by each actor")
-        actors.append(expected)
+        actors.append({key: value for key, value in expected.items() if key != "if_none_match"}
+                      | {"if_none_match_star": True})
     scope = os.environ["ARCO_RECOVERY_S3_PREFIX"] + "/exact-witness/"
     inventory = verify_inventory(root, load(scratch / "exact-witness.versions.json"), scope)
-    emulator = os.environ["EMULATOR_IMAGE"]
-    require(os.environ["AWS_ENDPOINT"] == "http://127.0.0.1:9000"
-            and os.environ["ARCO_RECOVERY_S3_BUCKET"] == "arco-conformance"
-            and emulator.startswith("pgsty/minio:") and "@sha256:" in emulator, "loopback target")
     cases = verify_actors(root)
-    verify_wire(root, observations)
+    verify_faults(root, observations)
     summary = {
-        "actors_retired": sum(case["processes_retired"] for case in cases.values()) + 6,
+        "actors_retired": sum(case["processes_retired"] for case in cases.values()) + 3 * len(observations),
         "wire_cases": list(WIRE_CASES),
+        "transport_cases": list(TRANSPORT_CASES),
         "cases": cases,
         "race": {"both_ready_before_first_dispatch": True, "actors": actors},
         "version_inventory": inventory,
     }
     evidence = output / "qualification.json"
     evidence.write_text(json.dumps(summary, indent=2) + "\n")
-    write_manifest(output, checkout, tree, binary, [wire, evidence])
-    require(load(evidence) == summary and load(wire) == observations, "export verification")
+    write_manifest(output, checkout, tree, binary, [wire, transport, evidence])
+    require(load(evidence) == summary and load(wire) == wire_rows
+            and load(transport) == transport_rows, "export verification")
 
 
 def write_manifest(output, checkout, tree, binary, files):
@@ -334,8 +422,9 @@ def write_manifest(output, checkout, tree, binary, files):
         "rust_toolchain_file_sha256": sha256(Path("rust-toolchain.toml")),
         "rustc": subprocess.check_output(["rustc", "-Vv"], text=True).strip(),
         "cargo": subprocess.check_output(["cargo", "-V"], text=True).strip(),
-        "target": {"kind": "versioned_loopback_s3_emulator", "container_image": emulator,
-                   "endpoint": "http://127.0.0.1:9000", "addressing": "path-style"},
+        "target": {"kind": "versioned_loopback_s3_emulator",
+                   "emulator_image_digest": emulator.rsplit("@", 1)[1], "addressing": "path-style",
+                   "transport": "http", "aws_tls_qualified": False},
         "evidence": {path.name: sha256(path) for path in files},
     }
     manifest_path = output / "manifest.json"

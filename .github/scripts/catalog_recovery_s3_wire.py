@@ -30,6 +30,7 @@ def run(actor, scratch):
     require(re.fullmatch(r"recovery-[0-9]+-[0-9]+", prefix), "disposable CI prefix")
     require(os.environ["ARCO_RECOVERY_S3_BUCKET"] == BUCKET
             and os.environ["ARCO_RECOVERY_S3_HOST"] == HOST
+            and os.environ["AWS_REGION"] == "us-east-1"
             and os.environ["AWS_ENDPOINT"] == f"http://{HOST}:{PORT}", "loopback S3 target")
     # Pass only the emulator's S3 settings and bypass system proxies for loopback.
     aws = {
@@ -37,7 +38,8 @@ def run(actor, scratch):
         "AWS_SECRET_ACCESS_KEY", "AWS_EC2_METADATA_DISABLED",
     }
     env = {k: v for k, v in os.environ.items()
-           if not k.upper().startswith("AWS_") or k in aws}
+           if (not k.upper().startswith("AWS_") or k in aws)
+           and k.upper() not in {"HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"}}
     env.update(NO_PROXY=HOST, no_proxy=HOST)
     roots = {f"/{BUCKET}/{prefix}/{case}/": case for case in WIRE_CASES}
     counts = dict.fromkeys(WIRE_CASES, 0)

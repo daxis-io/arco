@@ -443,6 +443,39 @@ async fn attachment_wins_then_stock_refuses_and_exact_claim_appends() {
     attachment_wins(Fixture::new("attachment-wins")).await;
 }
 
+async fn probe_stock_after_loss(fixture: &Fixture, mutation: &Mutation, stale_task_puts: usize) {
+    let before = fixture.trace.puts();
+    let warm = fixture.warm_writer.get().unwrap();
+    assert_attached_refusal(
+        warm.create_catalog(mutation.name, None, mutation.audited_options(&fixture.raw))
+            .await,
+    );
+    assert_attached_refusal(mutation.publish(fixture.raw.clone()).await);
+    let next_request_puts = fixture.trace.puts() - before;
+    assert_eq!(next_request_puts, 0);
+    writeln!(
+        std::io::stdout().lock(),
+        "catalog-shared-selector-stock-refusals {}",
+        json!({
+            "stale_resume_additional_puts": stale_task_puts,
+            "next_requests": 2,
+            "next_request_puts": next_request_puts,
+        })
+    )
+    .unwrap();
+    assert_attached_refusal(
+        shared_selector::store(fixture.raw.clone())
+            .at_current_writer_epoch()
+            .await,
+    );
+    assert_attached_refusal(
+        shared_selector::store(fixture.raw.clone())
+            .claim_writer_authority()
+            .await,
+    );
+    assert_eq!(fixture.trace.puts(), before);
+}
+
 async fn attachment_wins(fixture: Fixture) {
     timeout(Duration::from_mins(1), async {
         let stock_pause = Arc::new(Pause::default());
@@ -469,39 +502,7 @@ async fn attachment_wins(fixture: Fixture) {
             "catalog-shared-selector stale task puts_at_resume={before_resume} additional_puts={stale_task_puts}"
         ).unwrap();
 
-        let before = fixture.trace.puts();
-        let warm = fixture.warm_writer.get().unwrap();
-        assert_attached_refusal(
-            warm.create_catalog(
-                mutation.name,
-                None,
-                mutation.audited_options(&stock_storage),
-            )
-            .await,
-        );
-        assert_attached_refusal(mutation.publish(fixture.raw.clone()).await);
-        let next_request_puts = fixture.trace.puts() - before;
-        assert_eq!(next_request_puts, 0);
-        writeln!(
-            std::io::stdout().lock(),
-            "catalog-shared-selector-stock-refusals {}",
-            json!({
-                "stale_resume_additional_puts": stale_task_puts,
-                "next_requests": 2,
-                "next_request_puts": next_request_puts,
-            })
-        ).unwrap();
-        assert_attached_refusal(
-            shared_selector::store(fixture.raw.clone())
-                .at_current_writer_epoch()
-                .await,
-        );
-        assert_attached_refusal(
-            shared_selector::store(fixture.raw.clone())
-                .claim_writer_authority()
-                .await,
-        );
-        assert_eq!(fixture.trace.puts(), before);
+        probe_stock_after_loss(&fixture, &mutation, stale_task_puts).await;
 
         let base = fixture.selected_reader().await;
         let base_cut = current_cut(&base).await;
@@ -509,6 +510,7 @@ async fn attachment_wins(fixture: Fixture) {
         assert_eq!((base_cut.receipts.len(), base_cut.intents.len()), (1, 1));
         let seed_record = verify_mutation(&fixture, &base, &base_cut, &seed_mutation, &seed_row).await;
 
+        let before = fixture.trace.puts();
         let mut foreign = claim.clone();
         foreign.head.nonce = uuid::Uuid::new_v4();
         assert!(fixture.append_storage(&foreign).await.is_none());

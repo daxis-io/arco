@@ -311,6 +311,39 @@ async fn lost_slot_response_adopts_an_unrelated_orphan_before_progress() {
 }
 
 #[tokio::test]
+async fn successor_replays_a_lost_response_from_the_previous_epoch() {
+    let storage = response_loss_storage();
+    SealedWalOwner::initialize(storage.clone(), "catalog")
+        .await
+        .expect("init");
+    let mut first = SealedWalOwner::attach(storage.clone(), "catalog", "lost-ack-owner")
+        .await
+        .expect("first attach");
+    first
+        .append_batch(vec![
+            ("r1".to_string(), vec![put("orders", "table-1")]),
+            ("r2".to_string(), vec![put("customers", "table-2")]),
+        ])
+        .await
+        .expect_err("injected response loss must reach the caller");
+
+    let mut successor = SealedWalOwner::attach(storage.clone(), "catalog", "lost-ack-successor")
+        .await
+        .expect("successor attach");
+    let replay = successor
+        .append("r1", vec![put("orders", "table-1")])
+        .await
+        .expect("successor replay");
+    assert!(replay.duplicate);
+    assert_eq!(replay.token.logical_revision, 1);
+    let state = SealedWalReader::new(storage, "catalog")
+        .read_at(&replay.token)
+        .await
+        .expect("replayed token read");
+    assert_eq!(state.get("orders"), Some(&Bytes::from_static(b"table-1")));
+}
+
+#[tokio::test]
 async fn attached_writer_isolates_an_invalid_request_from_a_valid_batch_peer() {
     let storage = storage();
     SealedWalOwner::initialize(storage.clone(), "catalog")

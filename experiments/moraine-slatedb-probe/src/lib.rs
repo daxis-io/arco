@@ -18,18 +18,31 @@ pub mod writer;
 
 use std::{fmt, time::Duration};
 
+const MAX_ARRIVAL_TRACE_MUTATIONS: usize = 256;
+const MAX_ARRIVAL_OFFSET: Duration = Duration::from_secs(300);
+
 /// Parses a deterministic nondecreasing arrival trace for the opt-in writer
 /// comparison. An omitted trace means all callers are released immediately.
 pub fn parse_arrival_trace(
     count: usize,
     encoded: Option<&str>,
 ) -> Result<Vec<Duration>, ProbeError> {
+    if !(1..=MAX_ARRIVAL_TRACE_MUTATIONS).contains(&count) {
+        return Err(ProbeError::Invariant(format!(
+            "arrival trace mutation count must be between 1 and {MAX_ARRIVAL_TRACE_MUTATIONS}"
+        )));
+    }
     let Some(encoded) = encoded else {
         return Ok(vec![Duration::ZERO; count]);
     };
     let values = encoded
         .split(',')
         .map(|value| {
+            if value.is_empty() || !value.bytes().all(|byte| byte.is_ascii_digit()) {
+                return Err(ProbeError::Invariant(format!(
+                    "arrival offset must be an unsigned decimal integer: {value:?}"
+                )));
+            }
             value.parse::<u64>().map_err(|error| {
                 ProbeError::Invariant(format!("invalid arrival offset {value:?}: {error}"))
             })
@@ -46,7 +59,20 @@ pub fn parse_arrival_trace(
             "arrival trace offsets must be nondecreasing".to_string(),
         ));
     }
-    Ok(values.into_iter().map(Duration::from_micros).collect())
+    let offsets = values
+        .into_iter()
+        .map(Duration::from_micros)
+        .collect::<Vec<_>>();
+    if offsets
+        .last()
+        .is_some_and(|offset| *offset > MAX_ARRIVAL_OFFSET)
+    {
+        return Err(ProbeError::Invariant(format!(
+            "arrival trace must end within {} seconds",
+            MAX_ARRIVAL_OFFSET.as_secs()
+        )));
+    }
+    Ok(offsets)
 }
 
 /// Probe error.
@@ -103,5 +129,44 @@ impl From<arco_core::Error> for ProbeError {
 impl From<slatedb::Error> for ProbeError {
     fn from(error: slatedb::Error) -> Self {
         Self::SlateDb(error)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_arrival_trace;
+
+    #[test]
+    fn arrival_trace_defaults_to_immediate_release() {
+        assert_eq!(
+            parse_arrival_trace(3, None).expect("default trace").len(),
+            3
+        );
+        assert!(
+            parse_arrival_trace(3, None)
+                .expect("default trace")
+                .iter()
+                .all(|offset| offset.is_zero())
+        );
+    }
+
+    #[test]
+    fn arrival_trace_rejects_malformed_or_unbounded_input() {
+        for encoded in ["", "0,", "0,+5", "0,2,1", "0,300000001"] {
+            assert!(
+                parse_arrival_trace(2, Some(encoded)).is_err(),
+                "{encoded:?}"
+            );
+        }
+        assert!(parse_arrival_trace(3, Some("0,1")).is_err());
+        assert!(parse_arrival_trace(0, None).is_err());
+        assert!(parse_arrival_trace(257, None).is_err());
+    }
+
+    #[test]
+    fn arrival_trace_accepts_bounded_nondecreasing_offsets() {
+        let trace = parse_arrival_trace(3, Some("0,1000,300000000")).expect("trace");
+        assert_eq!(trace[1].as_micros(), 1_000);
+        assert_eq!(trace[2].as_secs(), 300);
     }
 }

@@ -55,6 +55,12 @@ def main():
     args = parser.parse_args()
     require(4 <= args.mutations <= 256, "mutations must be between 4 and 256")
     require(args.arrival_spacing_us >= 0, "arrival spacing must be non-negative")
+    require(args.actor_timeout > 1, "actor timeout must be greater than one second")
+    last_offset_us = (args.mutations - 1) * args.arrival_spacing_us
+    require(
+        last_offset_us < (args.actor_timeout - 1) * 1_000_000,
+        "arrival trace must finish at least one second before the actor timeout",
+    )
     require(__debug__, "assertions required")
     arco_actor = args.arco_actor.resolve(strict=True)
     slatedb_actor = args.slatedb_actor.resolve(strict=True)
@@ -151,7 +157,7 @@ def main():
             ],
             "arms": {
                 "arco_independent": {
-                    "architecture": "fresh process and attach per mutation",
+                    "architecture": "fresh process and attach per mutation; untraced sequential control",
                     "latency": stats(independent),
                     "http": http_totals(arco.trials[: args.mutations + 1]),
                 },

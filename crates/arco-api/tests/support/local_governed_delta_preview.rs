@@ -202,13 +202,19 @@ fn orders_oracle(dir: &Path) -> (Bytes, String, Value) {
         .map(|line| serde_json::from_str::<Value>(line).unwrap())
         .find_map(|action| action.get("metaData").cloned())
         .unwrap();
-    let schema: Value = serde_json::from_str(metadata["schemaString"].as_str().unwrap()).unwrap();
+    let schema: Value = serde_json::from_str(
+        metadata
+            .get("schemaString")
+            .and_then(Value::as_str)
+            .unwrap(),
+    )
+    .unwrap();
     let fields = ORDERS_FIELDS
         .iter()
         .map(|(name, ty)| json!({"name":name,"type":ty,"nullable":false,"metadata":{}}))
         .collect::<Vec<_>>();
     assert_eq!(schema, json!({"type":"struct","fields":fields}));
-    assert_eq!(metadata["partitionColumns"], json!([]));
+    assert_eq!(metadata.get("partitionColumns"), Some(&json!([])));
     let reader = ParquetRecordBatchReaderBuilder::try_new(data.clone()).unwrap();
     let parquet = reader.metadata();
     assert_eq!(parquet.file_metadata().num_rows(), 2);

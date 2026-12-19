@@ -17,6 +17,14 @@ spec.loader.exec_module(preview)
 
 
 class BenchmarkPacketTest(unittest.TestCase):
+    def test_actor_flags_are_fixture_specific(self):
+        self.assertEqual(preview.fixture_actor(None, None), (preview.TEST, {}))
+        self.assertEqual(preview.fixture_actor(self.packet / "delta", None),
+                         (preview.TEST, {"ARCO_PREVIEW_ORDERS": "1"}))
+        self.assertEqual(preview.fixture_actor(None, self.packet), (preview.BENCHMARK_TEST, {}))
+        with self.assertRaisesRegex(ValueError, "mutually exclusive"):
+            preview.fixture_actor(self.packet / "delta", self.packet)
+
     def test_reviewed_packet(self):
         members = preview.benchmark_packet_members(self.packet)
         log, data = preview.ORDERS_FILES

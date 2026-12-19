@@ -542,6 +542,61 @@ async fn governed_delta_preview_serves_pinned_manifest_and_exact_ranges_until_re
     assert_eq!(probe.reads.load(Ordering::Relaxed), 0);
 }
 
+#[tokio::test]
+async fn governed_delta_preview_accepts_exactly_one_mib_with_exclusive_end() {
+    let probe = range_probe();
+    let (fixture, owner, paths) =
+        managed_delta_fixture(probe.clone(), STORAGE_ROOT, WORKSPACE).await;
+    let reader = table_read_rs256_jwt(TENANT, WORKSPACE, READER);
+    let amounts: Vec<i64> = (0..200_000).collect();
+    let log = delta_orders_commit(&fixture, &paths, 0, &amounts, None).await;
+    commit_delta(&owner, &fixture.table_id, &reader, 0, &log).await;
+    let original = fixture
+        .storage
+        .get_raw(&format!("{}/orders-0.parquet", paths.table_root()))
+        .await
+        .unwrap();
+    let end = 1 + 1024 * 1024;
+    // Both bounds fit the object, so only the range cap rejects the second request.
+    assert!(end < original.len());
+
+    let config = preview_config(&[&fixture.table_id], &[&fixture.table_id]);
+    let router = preview_router(probe.clone(), config);
+    let (status, prepared) = post_json(
+        &router,
+        &preview_path(&fixture.table_id, "prepare"),
+        &reader,
+        json!({"delta_version": 0}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{prepared}");
+    let objects = preview_path(&fixture.table_id, "objects");
+    let mut body = json!({
+        "preparation_id": prepared["preparation_id"],
+        "delta_version": 0,
+        "expected_snapshot_id": prepared["input_identity"]["snapshot_id"],
+        "request": {"action": "range", "path": "orders-0.parquet", "start": 1, "end": end},
+    });
+
+    probe.reads.store(0, Ordering::Relaxed);
+    let (status, result) = post_json(&router, &objects, &reader, body.clone()).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(result["range"], json!({"start": 1, "end": end}));
+    assert_eq!(
+        base64::engine::general_purpose::STANDARD
+            .decode(result["data_base64"].as_str().unwrap())
+            .unwrap(),
+        original.slice(1..end)
+    );
+    assert_eq!(probe.reads.load(Ordering::Relaxed), 1);
+
+    body["request"]["end"] = json!(end + 1);
+    let (status, result) = post_json(&router, &objects, &reader, body).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(result["error"]["message"], "delta_read_invalid_range");
+    assert_eq!(probe.reads.load(Ordering::Relaxed), 1);
+}
+
 fn preview_config(tables: &[&str], preview: &[&str]) -> Config {
     let mut config = production_rs256_config(STORAGE_ROOT);
     config.governed_catalog_read = Some(

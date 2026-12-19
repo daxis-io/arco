@@ -128,11 +128,19 @@ def git(repo, *args):
     return subprocess.check_output(["git", "-C", str(repo), *args])
 
 
+def fixture_actor(orders_fixture, benchmark_packet):
+    if benchmark_packet:
+        if orders_fixture:
+            raise ValueError("benchmark and legacy orders fixtures are mutually exclusive")
+        return BENCHMARK_TEST, {}
+    return TEST, {"ARCO_PREVIEW_ORDERS": "1"} if orders_fixture else {}
+
+
 def run(actor, axon, orders_fixture, serve, storage_parent, benchmark_packet=None):
     repo = Path(__file__).resolve().parents[3]
     subprocess.run(["git", "-C", str(repo), "merge-base", "--is-ancestor", ARCO_BASE, "HEAD"],
                    check=True)
-    test = BENCHMARK_TEST if benchmark_packet else TEST
+    test, fixture_env = fixture_actor(orders_fixture, benchmark_packet)
     inventory = subprocess.check_output([actor, "--list", "--exact", test], text=True)
     if f"{test}: test" not in inventory.splitlines():
         raise ValueError(f"{actor} does not contain {test}; build the fixture actor with --features aws")
@@ -200,8 +208,7 @@ def run(actor, axon, orders_fixture, serve, storage_parent, benchmark_packet=Non
                          AWS_ACCESS_KEY_ID=user, AWS_SECRET_ACCESS_KEY=password,
                          ARCO_PREVIEW_RUN=run_id, ARCO_PREVIEW_DIRECTORY=str(directory),
                          ARCO_PREVIEW_PRIVATE_KEY=key.decode())
-        if orders_fixture:
-            actor_env["ARCO_PREVIEW_ORDERS"] = "1"
+        actor_env.update(fixture_env)
         if serve:
             actor_env["ARCO_PREVIEW_SERVE"] = "1"
         actor_log = directory / "owner.log"

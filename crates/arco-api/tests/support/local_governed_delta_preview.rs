@@ -924,6 +924,12 @@ async fn run_preview(benchmark: bool) {
             "jwt":{"issuer":JWT_ISSUER,"audience":JWT_AUDIENCE,"public_key_file":directory.join("issuer.pub.pem")}
         }),
     );
+    let staged_log_sha = digest(log.as_bytes());
+    let orders_source_sha = if benchmark {
+        Some(staged_log_sha.as_str())
+    } else {
+        legacy_orders.then_some(ORDERS_LOG_SHA)
+    };
     let mut evidence = json!({
             "owner_origin":origin,"owner_config":config_path,"input_identity":identity,
             "turntable_arco":{"endpoint":endpoint,"table_id":table,"tenant":TENANT,"workspace":workspace,"delta_versions":[0]},
@@ -934,8 +940,8 @@ async fn run_preview(benchmark: bool) {
             "serve":serve,"token_expires_at_epoch_seconds":exp,"control_socket":serve.then_some(control_path),
             "mount":{"ordinary_delta_stage_http":ordinary_stage.as_u16(),"preview_prepare_http":200,"owner_etag_header":null},
             "commit":commit,
-            "log_sha256":{"axon_source":(!orders).then_some(LOG_SHA),"orders_source":orders.then(|| digest(log.as_bytes())),
-                          "staged":digest(log.as_bytes()),"committed":digest(&committed_log),"served":objects[0]["sha256"]},
+            "log_sha256":{"axon_source":(!orders).then_some(LOG_SHA),"orders_source":orders_source_sha,
+                          "staged":staged_log_sha,"committed":digest(&committed_log),"served":objects[0]["sha256"]},
             "parquet":parquet,"manifest":objects,
             "ranges":{"log":log_range,"parquet_before":baseline,"parquet_restored":restored},
             "denials":{"jwt_signed_by_untrusted_key":untrusted_denial,"reader_b_prepare":missing_select,

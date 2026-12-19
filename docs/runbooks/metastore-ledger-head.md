@@ -112,7 +112,9 @@ While a slot above the latest watermark is unsettled:
 - Unity Catalog routes that authorize return 403 with reason
   `permissions_unavailable`, and the API logs
   `compiled permission view unavailable; denying closed` with
-  `reason=invariant_violation` and the request's tenant and workspace.
+  `reason=invariant_violation` and the request's tenant and workspace. An
+  activation-record refusal from [Early-path refusals](#early-path-refusals)
+  logs that line with `reason=storage` or `reason=invariant_violation` instead.
 - Native Delta stage and commit return 403 with their missing-privilege
   reason, such as `delta_modify_required`, because the permission source fails
   closed.
@@ -168,13 +170,58 @@ Logs carry `tenant`, `workspace`, `authority`, `sequence`, `reason` and
   failed with `storage_error`, `settle_race` or `integrity_error`. It carries
   the internal error instead of `reason`, `sequence` and `idle_seconds`.
 
+A refusal from reading the activation record, before settlement starts, logs
+neither of the two warn lines above. See
+[Early-path refusals](#early-path-refusals).
+
+### Early-path refusals
+
+`latest_watermark` reads the protocol-activation record before it settles the
+head, but only when a pending watermark lies ahead of the latest watermark
+(`crates/arco-catalog/src/metastore/ledger.rs`, `latest_watermark` and
+`settle_for_reader`). If that read fails, the read records one refusal and
+returns. It writes neither `metastore ledger head is blocked` nor
+`metastore ledger head could not be settled`.
+
+| Cause | Counter `reason` | Unity Catalog denial `reason` | Native `internal_error` starts with |
+|---|---|---|---|
+| The record cannot be read from storage (`crates/arco-catalog/src/metastore/ledger/protocol.rs`, `read_activation`) | `storage_error` | `storage` | `storage error:` |
+| The record is invalid: its size is outside 1 to 16 KiB, it is not JSON, its version is unsupported, its identity or attestation is inconsistent, or it names another scope | `integrity_error` | `invariant_violation` | `invariant violation: ledger_protocol_activation_invalid:` |
+
+The record lives at `ledger/metastore-latest/protocol-activation.json` in the
+workspace scope. Do not create, retire or replace it by hand.
+
+Triage:
+
+1. The counter identifies the class, not the workspace. Check
+   `arco_metastore_ledger_rejections_total{operation="latest_watermark",reason="storage_error"}`
+   or `reason="integrity_error"`. The first feeds the stalled warning and the
+   second the page.
+2. On a Unity Catalog route, the warn-level log
+   `compiled permission view unavailable; denying closed` names the tenant,
+   workspace and `request_id`. Match its `reason` to the table. Its
+   `reason=invariant_violation` also covers a blocked or in-flight head, so
+   confirm with `internal_error`: the activation-record prefix means this path.
+3. On a native route (for example Delta stage and commit, or the
+   storage-governance routes), the warn-level log `Delta write permissions
+   unavailable` or `storage governance permissions unavailable` carries
+   `request_id` and `internal_error`, but not the workspace. Take the workspace
+   from the path of the same `request_id` in the HTTP access log or audit trail;
+   the native routes name the workspace in their path. If no such record
+   survives, escalate with the `request_id` and the counter reason. Do not infer
+   the workspace from scrape configuration: the counter has no workspace label.
+4. For `storage_error`, check storage health and the API's read access to
+   `ledger/metastore-latest/protocol-activation.json`. For
+   `integrity_error`, escalate and leave the record as it is.
+
 ### Alerts
 
 `monitoring/alerts.yaml` (group `arco.metastore`) alerts on these signals.
 The metrics carry no tenant or workspace label, and each rule sums across
 workspaces and API replicas. The warn-level logs above and the denial log in
-[Symptoms](#symptoms) name the tenant and workspace; an in-flight append is
-logged only at debug level.
+[Symptoms](#symptoms) name the tenant and workspace, except for an
+[early-path refusal](#early-path-refusals), which logs neither warn line; an
+in-flight append is logged only at debug level.
 
 - `ArcoMetastoreLedgerHeadBlocked` (critical): a read refused with
   `slot_mismatch`, `age_unknown`, `settle_span_exceeded`,
@@ -205,19 +252,22 @@ logged only at debug level.
   `invariant_violation`, so this alert alone does not say where the view
   failed. Find the workspace in the denial log, then search the API logs for
   `metastore ledger head is blocked` or `metastore ledger head could not be
-  settled` in that workspace. If neither appears and
-  `arco_metastore_ledger_rejections_total` shows no `in_flight` refusals, the
-  view failed outside head settlement, which records no ledger refusal:
-  reading a watermark marker (`storage`), parsing one (`serialization`), a
-  latest watermark that names a missing event (`invariant_violation`), or
-  replaying or compiling the ledger (`other` for a compile refusal). Check
-  storage for `storage`, and escalate the rest without editing ledger objects.
+  settled` in that workspace. If neither appears, first check the counter for
+  `storage_error` or `integrity_error` and follow
+  [Early-path refusals](#early-path-refusals), which logs neither line. If that
+  does not explain it, the view failed outside head settlement, which records
+  no ledger refusal: reading a watermark marker (`storage`), parsing one
+  (`serialization`), a latest watermark that names a missing event
+  (`invariant_violation`), or replaying or compiling the ledger (`other` for a
+  compile refusal). Check storage for `storage`, and escalate the rest without
+  editing ledger objects.
 
 Coverage gaps:
 
 - A head read that fails before settlement starts (a watermark marker that
   cannot be read or parsed, or a latest watermark that names a missing event)
-  records no ledger refusal. Only `ArcoAuthzPermissionViewUnavailable` sees it,
+  records no ledger refusal. A failure reading the activation record is
+  recorded, as described in [Early-path refusals](#early-path-refusals). Only `ArcoAuthzPermissionViewUnavailable` sees it,
   on Unity Catalog routes, at warning severity, and only while the denials
   continue for 15 minutes at most about 4 minutes apart. A rarely read
   workspace with such a failure raises no alert, even when the failure never
@@ -243,8 +293,11 @@ the head.
   `{mount}` is `ARCO_UNITY_CATALOG_MOUNT_PREFIX` (default
   `/api/2.1/unity-catalog`), as a principal with `MANAGE` on the workspace's
   `METASTORE` securable, the principal that
-  [Republish after settlement](#republish-after-settlement) needs. It has no
-  side effects.
+  [Republish after settlement](#republish-after-settlement) needs. It is not
+  read-only: its head read is an ordinary reader settlement, which can roll a
+  landed event forward or write the abort of a slot. Each such step is counted
+  in `arco_metastore_ledger_repairs_total` with `trigger="reader"`. The probe
+  does not republish the projection.
 - Without the facade, every native request that checks authorization writes.
   Where managed Delta is enabled, replay the identical managed-root `PUT` from
   [Republish after settlement](#republish-after-settlement), which the repair
@@ -265,7 +318,9 @@ One scrape interval later, check that:
   that writes none of these logs comes from a missing grant;
 - the API has logged no `metastore ledger head is blocked` or
   `metastore ledger head could not be settled` for the workspace since the
-  repair; and
+  repair, and, on Unity Catalog routes, no `compiled permission view
+  unavailable; denying closed` for it either, because an early-path refusal
+  logs only that line; and
 - this query returns no result:
 
   ```promql
@@ -278,6 +333,12 @@ The query covers every workspace, because the metric has no workspace label,
 but only the last 10 minutes, and it misses a refusal that no scrape recorded.
 The logs name the workspace and record every refusal.
 
+A successful probe shows that the head reads and the permission view compile
+for that workspace. It does not republish the projection. If vending, managed
+Delta allocation or governed table-location checks still return
+`storage_governance_projection_stale`, follow
+[Republish after settlement](#republish-after-settlement).
+
 These checks confirm the repaired workspace, not the page. The page carries
 only `reason`, so it also stands for every other workspace refused with that
 reason, including one read less often than every 10 minutes, which the query
@@ -286,8 +347,9 @@ wedge with the same reason, until it ends. Acknowledge the page and let it
 resolve, about 90 minutes after the repaired workspace's last refusal. Before
 closing the incident, search the API logs in every workspace, from 90 minutes
 before the page first fired until now, for `metastore ledger head is blocked`
-and `metastore ledger head could not be settled`. For each workspace they
-name, including the repaired one if it appears after the repair, follow the
+and `metastore ledger head could not be settled`. On Unity Catalog routes, also
+search for `compiled permission view unavailable; denying closed`, the only log
+of an early-path refusal. For each workspace they name, including the repaired one if it appears after the repair, follow the
 reason's row in
 [Blocked states that need escalation](#blocked-states-that-need-escalation).
 The first log carries `reason`. The second carries `internal_error` instead:
@@ -296,8 +358,10 @@ The first log carries `reason`. The second carries `internal_error` instead:
 `integrity_error`. A page that still fires more than 90 minutes plus one rule
 evaluation interval after the repair means that a workspace is still refusing:
 another one, or the repaired one again. The pager can show the resolution up
-to Alertmanager's `group_interval` later. If the logs name no workspace, check
-that each replica is scraped as its own target. Vending and managed Delta
+to Alertmanager's `group_interval` later. If no log names a workspace, the
+refusal was an early-path refusal or a native-route denial: follow
+[Early-path refusals](#early-path-refusals). Scrape configuration does not
+identify a workspace. Vending and managed Delta
 checks can still deny as stale until the projection is republished; see
 [Republish after settlement](#republish-after-settlement).
 
@@ -362,9 +426,9 @@ governed table-location checks keep denying with
 | `age_unknown` | Storage reports no modification time for the slot | Escalate. Check the storage adapter's metadata. |
 | `settle_span_exceeded` | More than 1024 slots lie above the latest watermark | Escalate. An append by a writer that chose that sequence settles the span. |
 | `reservation_unresolved` | A slot is reserved with neither a matching intent nor an event, in an activated scope | Escalate. Run the offline repair in [Offline repair in an already active scope](#offline-repair-in-an-already-active-scope); no reader or writer clears it. |
-| `storage_error` | Storage failed during settlement | Check storage health and the API's access to the prefixes below. Settlement retries on the next read. |
+| `storage_error` | Storage failed during settlement, or while reading the activation record ([Early-path refusals](#early-path-refusals)) | Check storage health and the API's access to the prefixes below. Settlement retries on the next read. |
 | `settle_race` | A concurrent writer or settler changed a slot or a watermark marker while a read settled the head | None while it is occasional: the next read settles again. Escalate only if it is sustained for one workspace. |
-| `integrity_error` | A ledger marker does not parse, or the latest watermark conflicts with the settled ledger | Escalate. Do not edit the markers. |
+| `integrity_error` | A ledger marker does not parse, the latest watermark conflicts with the settled ledger, or the activation record is invalid ([Early-path refusals](#early-path-refusals)) | Escalate. Do not edit the markers or the activation record. |
 | `in_flight`, sustained past the bound | The bound has not elapsed by the API host's clock | Check host clock synchronization. |
 
 `MetastoreLedger::inspect_head` reports reserved slots above the latest

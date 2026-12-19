@@ -1354,8 +1354,7 @@ fn router_counts<B: KvBackend>(router: &ReadRouter<B>) -> serde_json::Value {
     })
 }
 
-/// Opt-in matched benchmark. Run with:
-/// `cargo shared test --locked --release --manifest-path experiments/moraine-slatedb-probe/Cargo.toml --test rename_read -- --ignored --nocapture --test-threads=1`
+/// Opt-in matched benchmark. See the README for the command.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "opt-in benchmark; run with --release -- --ignored --nocapture"]
 async fn benchmark_report() {
@@ -1618,7 +1617,7 @@ async fn benchmark_report() {
         "backends": {
             "arco": "ControlCatalogAuthority + ControlMvpStateStore (format 9) on arco_core::MemoryBackend; default per-handle read cache (32 MiB metadata, 128 MiB decoded); no-op projection notifier",
             "btreemap": "std BTreeMap behind tokio RwLock (snapshot = read guard)",
-            "slatedb": "slatedb 0.16.0, default-features = false, Settings::default() (WAL on, flush_interval 100 ms, l0_sst_size_bytes 64 MiB, compactor and GC on, no compression); no block or meta cache (foyer/moka features off); object-store disk cache off; object_store InMemory; reads DurabilityLevel::Memory via one DbSnapshot per lookup",
+            "slatedb": "slatedb 0.17.0, default-features = false, Settings::default() (WAL on, flush_interval 100 ms, l0_sst_size_bytes 64 MiB, compactor and GC on, no compression); no block or meta cache (foyer/moka features off); object-store disk cache off; object_store InMemory; reads DurabilityLevel::Memory via one DbSnapshot per lookup",
         },
         "cold": {
             "arco_first_read_fresh_handle_us": micros(arco_first_read),

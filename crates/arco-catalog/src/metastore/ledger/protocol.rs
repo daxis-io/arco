@@ -4,9 +4,8 @@
 //! writer and settling reader using legacy mode has drained, including their
 //! in-flight storage writes. P3d owns the offline cutover tooling that will
 //! take the operator's attestation and write the scope's
-//! **protocol-activation record**. Old binaries never read the record, and it
-//! changes no existing event or reservation format. The default writer emits
-//! version 1. An explicit admin opt-in can write version 2 at first activation
+//! **protocol-activation record**. Pre-protocol binaries ignore the record.
+//! Event and reservation formats are unchanged. The default writer emits version 1. An explicit admin opt-in can write version 2 at first activation
 //! to record the drained legacy head for exact settlement.
 //!
 //! - **No record, or a retired one:** this binary keeps today's protocol in

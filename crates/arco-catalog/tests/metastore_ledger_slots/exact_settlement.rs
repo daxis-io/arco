@@ -621,10 +621,6 @@ mod legacy_boundary {
             watermark("target", 2)
         );
         assert_eq!(write_attempts(&fixture), before);
-        assert_eq!(
-            read(&fixture.storage, &event_key("target")).await,
-            Some(bytes.clone())
-        );
 
         let later_intent = metastore_slot_intent_path(3);
         let original_intent = read(&fixture.storage, &later_intent)

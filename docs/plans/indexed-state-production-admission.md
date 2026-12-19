@@ -1,7 +1,8 @@
 # Indexed state production admission
 
 Status: proposed integration contract; no indexed production admission or token
-conversion is implemented by this document. Production-contract source pin:
+conversion is implemented. Slice A now has a legacy-only implementation; it does
+not enable indexed issuance or traffic. Production-contract source pin:
 `15ba8b6feb2c8aa5001debfcbead50860de95f04` (`origin/main` when inspected).
 Experiment source pin: `ee00ae2abe1ad8811e78b9d3f6c8b097c9bcfc4f`.
 The two pins must remain distinct in reviews and qualification.
@@ -107,8 +108,15 @@ sources, writer/root generations and the selected lineage throughout.
 | D: delivery and lifecycle | Existing worker/ACK/trim integration, protected-root GC and restore/migration fences | Crash redrain, ACK-before-trim ordering, retained token/receipt safety during reclamation, process death and competing writers through restore/cutover |
 | E: maintained qualification | Matched serial, sustained concurrent, cold/multi-scope and cardinality workloads | All attempted foreground work and drained maintenance charged; exact fresh reads and retries; p50/p95/p99, backlog and request/byte ledgers; no qualification from a warm scratch test alone |
 
-Slice A is the next production code seam after its evidence representation is
-reviewed; it must not enable indexed traffic. Slices B-D depend on explicit
+Slice A uses private optional `ControlManifest` evidence, preserving model tokens
+without a witness and identity-only token equality. A borrowed reader input
+binds the exact backend, physical root, scope and configured format. Manifest
+bytes must match their witness before typed format 8/9 dispatch; indexed and
+unknown layouts fail closed. The existing continuation wire and persisted
+reference schemas are unchanged. There is no indexed evidence variant or issuer.
+See [reader evidence](../../crates/arco-catalog/src/state_store/control_mvp/read_evidence.rs).
+
+Slices B-D depend on explicit
 retention, layout-selection and lifecycle decisions above. They are not passed
 by the current format vectors, schema fixture or S3 successor benchmark.
 

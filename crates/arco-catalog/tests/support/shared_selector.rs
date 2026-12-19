@@ -33,7 +33,8 @@ fn scope(storage: &ScopedStorage) -> StateScope {
 }
 
 pub fn store(storage: ScopedStorage) -> ControlMvpStateStore {
-    ControlMvpStateStore::new(storage.clone(), scope(&storage)).unwrap()
+    let scope = scope(&storage);
+    ControlMvpStateStore::new(storage, scope).unwrap()
 }
 
 struct PauseProjection;
@@ -45,7 +46,8 @@ impl CatalogProjectionNotifier for PauseProjection {
 }
 
 pub fn catalog(storage: ScopedStorage) -> ControlCatalogAuthority {
-    ControlCatalogAuthority::new(storage.clone(), scope(&storage))
+    let scope = scope(&storage);
+    ControlCatalogAuthority::new(storage, scope)
         .unwrap()
         .with_projection_notifier(Arc::new(PauseProjection))
 }
@@ -462,7 +464,7 @@ impl StorageBackend for Backend {
                 let claim: AttachedHead = decode(&exact);
                 let root = path.strip_suffix(HEAD).unwrap();
                 if selector.version != pin.version
-                    || !slot_path.ends_with(&claim.slot_key())
+                    || *slot_path != claim.slot_key()
                     || claim.base.as_slice() != pin.bytes.as_ref()
                     || self
                         .memory

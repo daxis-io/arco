@@ -125,7 +125,7 @@ type ClaimTask = tokio::task::JoinHandle<WriteResult>;
 async fn start_race(
     fixture: &Fixture,
     mutation: &Mutation,
-    stock_pause: &Arc<Pause>,
+    stock_pause: &Pause,
     claim_pause: &Arc<Pause>,
 ) -> (Pin, Selection, StockTask, ClaimTask) {
     let initial = fixture.pin().await;
@@ -245,10 +245,11 @@ async fn verify_mutation(
         )
         .await
         .unwrap_err();
-    assert!(
-        foreign.to_string().contains("idempotency_conflict"),
-        "{foreign}"
-    );
+    assert!(matches!(
+        foreign,
+        CatalogError::PreconditionFailed { message }
+            if message == "idempotency key was already used for a different catalog request"
+    ));
     json!({
         "catalog_id": row.id,
         "receipt_sha256": digest(receipt_bytes),

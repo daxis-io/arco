@@ -19,15 +19,16 @@ jobs:
     runs-on: ubuntu-22.04
     timeout-minutes: 45
     env:
-      ACTOR_SOURCE: 3b0ce392ad81189181b7306ea6c3fa541fcf98c7
+      ACTOR_SOURCE: efc753c1360f97214c5784a1bebbdfd76cc4a344
       CARGO_INCREMENTAL: 0
       CARGO_TERM_COLOR: always
       CARGO_PROFILE_DEV_DEBUG: 0
       CARGO_PROFILE_TEST_DEBUG: 0
+      AWS_EC2_METADATA_DISABLED: true
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: 3b0ce392ad81189181b7306ea6c3fa541fcf98c7
+          ref: efc753c1360f97214c5784a1bebbdfd76cc4a344
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@4be9e76fd7c4901c61fb841f559994984270fce7 # stable
         with:
@@ -72,14 +73,16 @@ jobs:
             'Pinned experimental actors; not a fair matched or production qualification result.' \
             'Verify binary.sha256 and Linux x86_64/runtime dependencies on the campaign host before execution.' \
             'No AWS credentials or provider campaign are used by this build job.' \
-            'The 3b0ce392 SlateDB wrapper still holds its mutex through await_durable; pipelining remains a separate gate.' \
+            'The efc753c1 SlateDB wrapper still holds its mutex through await_durable; pipelining remains a separate gate.' \
             > actor-bundle/BOUNDARIES.txt
+          cat actor-bundle/source-sha.txt actor-bundle/binary.sha256
+          cat actor-bundle/*.file.txt actor-bundle/*.ldd.txt
           tar -czf writer-actors-linux-x86_64.tar.gz actor-bundle
-          sha256sum writer-actors-linux-x86_64.tar.gz > writer-actors-linux-x86_64.tar.gz.sha256
+          sha256sum writer-actors-linux-x86_64.tar.gz | tee writer-actors-linux-x86_64.tar.gz.sha256
       - name: Retain source-bound Linux actor bundle
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: writer-actors-linux-x86_64-3b0ce392-${{ github.run_id }}-${{ github.run_attempt }}
+          name: writer-actors-linux-x86_64-efc753c1-${{ github.run_id }}-${{ github.run_attempt }}
           path: |
             writer-actors-linux-x86_64.tar.gz
             writer-actors-linux-x86_64.tar.gz.sha256

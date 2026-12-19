@@ -84,9 +84,11 @@ struct IntentState {
 ///
 /// [`FoldIntent::release`] closes only for the bound authority, only after the
 /// attempt is `Recorded`, and only on read-only HEAD evidence for that attempt: a
-/// definite `Conflict` after HEAD moved, or a success/ambiguous attempt whose exact
-/// intended output is now selected with its inputs unselected. A fresh attempt needs
-/// a fresh intent and never clears an earlier one. Not a registry: in-process only.
+/// definite `Conflict` after HEAD moved, or an `Ok` (including replay-acknowledged)
+/// attempt whose exact intended output is now selected with its inputs unselected.
+/// An unresolved (`Ambiguous`/failed) attempt has no attempt-specific evidence in
+/// this fixture and never closes. A fresh attempt needs a fresh intent and never
+/// clears an earlier one. Not a registry: in-process only.
 #[derive(Clone)]
 pub struct FoldIntent {
     state: Arc<Mutex<IntentState>>,
@@ -145,7 +147,13 @@ impl FoldIntent {
     /// Closes the intent only on read-only authority evidence for its own attempt.
     pub async fn release(&self, authority: &Authority) -> bool {
         let (base, attempt, bound) = match self.state.lock() {
-            Ok(state) if !state.open => return true,
+            // A closed intent is idempotently true only for its bound authority.
+            Ok(state) if !state.open => {
+                return state
+                    .authority
+                    .as_ref()
+                    .is_some_and(|bound| Arc::ptr_eq(bound, &authority.context));
+            }
             Ok(state) if state.phase != Phase::Recorded => return false,
             Ok(state) => (state.base.clone(), state.attempt, state.authority.clone()),
             Err(_) => return false,
@@ -171,10 +179,13 @@ impl FoldIntent {
             .is_some_and(|out| now.head.packs.iter().any(|pack| &pack.path == out));
         let moved = now.version != base.version;
         let released = match attempt {
+            // Definite results the attempt itself returned, corroborated by HEAD.
             Attempt::Lost => moved,
-            Attempt::Applied | Attempt::Unresolved => {
-                moved && inputs_selected == 0 && output_selected
-            }
+            Attempt::Applied => moved && inputs_selected == 0 && output_selected,
+            // The same content-addressed output can be selected by a different fold;
+            // that shows reachability only, not whether this CAS applied or lost.
+            // Without attempt-specific evidence an unresolved intent never closes.
+            Attempt::Unresolved => false,
         };
         // Evidence is immutable after `Recorded`; closing is the only transition left.
         if released && let Ok(mut state) = self.state.lock() {

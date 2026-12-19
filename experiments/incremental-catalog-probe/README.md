@@ -457,12 +457,16 @@ protected. A `FoldIntent` is single-use across all clones and bound to one
 authority: `FoldIntent::consolidate` atomically claims `Running` before its first
 await and records the pinned HEAD version, input pair, intended output and outcome
 once; overlap and any later call are rejected without storage effects, and a
-cancelled call stays open permanently. `release(&authority)` works only for the
-bound authority after the attempt is recorded and only on read-only HEAD evidence:
-a `Conflict` after HEAD moved, or the exact intended output selected with the
-inputs unselected (also how an `Ambiguous` original is resolved, e.g. after a fresh
-intent's attempt; a fresh attempt never clears the original). Unrelated successes,
-conflicts or no-ops leave it open. Listing must contain HEAD
+cancelled call stays open permanently. `release(&authority)` works only for the bound authority (also for the idempotent
+closed answer), after the attempt is recorded, and only on read-only HEAD evidence
+for an outcome the attempt itself returned: a `Conflict` after HEAD moved, or `Ok`
+(including replay-acknowledged) with the exact intended output selected and the
+inputs unselected. An unresolved (`Ambiguous`/failed) intent never closes: a later,
+distinct fold can select the identical content-addressed output, but that proves
+reachability only, not whether the original CAS applied or lost, and this fixture
+has no attempt-specific evidence. It stays open (the planner refuses whenever it is
+supplied); an independent fresh intent closes only on its own evidence and never
+clears the original. Unrelated successes, conflicts or no-ops leave it open. Listing must contain HEAD
 and every selected pack, uses a bounded number of LIST requests and rejects a
 non-advancing cursor. Output is advisory and makes no latency or provider claim.
 `tests/fold_retention.rs` covers pre-fold tokens resolving exact results/receipts

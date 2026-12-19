@@ -394,6 +394,8 @@ async fn held_cas_overlap_makes_no_candidate_input_eligible() {
 async fn lost_ack_replay_keeps_identity_and_applies_one_head_publication() {
     let f = fixture().await;
     let applied = f.spy.head_applied.load(Ordering::SeqCst);
+    let receipt_before = value(&f.authority, &f.cuts[1].token, "receipt/two").await;
+    assert!(receipt_before.is_some());
     let (reached, release) = f.spy.inner.arm("/head.json", true);
     let intent = FoldIntent::begin();
     let task = tokio::spawn({
@@ -413,9 +415,16 @@ async fn lost_ack_replay_keeps_identity_and_applies_one_head_publication() {
     assert_eq!(again.schema, f.cuts[1].schema);
     // Recovery and replay performed no second applied HEAD publication.
     assert_eq!(f.spy.head_applied.load(Ordering::SeqCst), applied + 1);
-    assert_eq!(selected_packs(&f.storage).await.len(), 1);
+    let output = selected_packs(&f.storage).await;
+    assert_eq!(output.len(), 1);
+    assert!(!f.inputs.contains(&output[0]));
+    assert_eq!(
+        value(&reader, &f.cuts[1].token, "receipt/two").await,
+        receipt_before
+    );
     let plan = guarded(&f.spy, &f.authority, &[], &[intent]).await;
     assert_eq!(keys(&plan), set(&f.inputs));
+    assert!(plan.protected[&output[0]].contains(&Protection::SelectedHead));
 }
 
 #[tokio::test]
@@ -453,19 +462,27 @@ async fn unresolved_fold_stays_protected_against_unrelated_outcomes() {
     ));
     assert!(!intent.release(&f.authority).await && intent.is_open());
 
-    // A fresh attempt needs a fresh intent and does not clear the original.
+    // The original CAS never applied. A later, distinct fold selects the identical
+    // content-addressed output; that equivalence is reachability, not evidence about
+    // the original attempt, so the original stays open permanently.
     let fresh = FoldIntent::begin();
     assert!(fresh.consolidate(&f.authority).await.is_ok());
-    assert!(fresh.release(&f.authority).await);
+    assert!(
+        fresh.release(&f.authority).await,
+        "fresh intent closes on its own evidence"
+    );
+    let other = Authority::new(f.storage.clone());
+    for authority in [&f.authority, &other] {
+        assert!(!intent.release(authority).await);
+    }
     assert!(
         intent.is_open(),
-        "a fresh attempt must not clear the original"
+        "equivalent selection must not clear the original"
     );
-    // Only the same authority, with the exact intended output now selected, closes it.
-    let other = Authority::new(f.storage.clone());
-    assert!(!intent.release(&other).await && intent.is_open());
-    assert!(intent.release(&f.authority).await);
-    let plan = guarded(&f.spy, &f.authority, &[], &[intent, fresh]).await;
+    let plan = guarded(&f.spy, &f.authority, &[], &[intent.clone(), fresh.clone()]).await;
+    assert_no_keys(&plan, Refusal::FoldInFlight);
+    // The fresh intent alone, independently closed, leaves the inputs advisory.
+    let plan = guarded(&f.spy, &f.authority, &[], &[fresh]).await;
     assert_eq!(plan.refusal, None);
     assert_eq!(keys(&plan), set(&f.inputs));
     assert!(plan.unverified.is_empty());
@@ -509,6 +526,10 @@ async fn single_use_intent_rejects_overlap_reuse_wrong_authority_and_cancellatio
         Err(Error::Invalid(_))
     ));
     assert!(intent.release(&f.authority).await);
+    assert!(
+        !intent.release(&other).await,
+        "closed success is bound to the original authority"
+    );
 
     // A cancelled invocation never records evidence and stays open permanently.
     let g = fixture().await;

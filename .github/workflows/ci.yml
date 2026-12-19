@@ -236,6 +236,11 @@ jobs:
           umask 077
           test "$(git rev-parse HEAD)" = "$SOURCE_HEAD"
           test -z "$(git status --porcelain --untracked-files=all)"
+          [[ "$AWS_ENDPOINT" == "http://127.0.0.1:9000" && "$ARCO_RECOVERY_S3_HOST" == "127.0.0.1" &&
+             "$ARCO_RECOVERY_S3_BUCKET" == "arco-conformance" && "$AWS_REGION" == "us-east-1" &&
+             "$ARCO_RECOVERY_S3_PREFIX" =~ ^recovery-[0-9]+-[0-9]+$ ]]
+          unset HTTP_PROXY HTTPS_PROXY ALL_PROXY http_proxy https_proxy all_proxy
+          export NO_PROXY=127.0.0.1 no_proxy=127.0.0.1
           docker compose up --detach --wait --wait-timeout 180 minio-init
           docker compose exec -T minio-init mc version enable emulator/arco-conformance
           EMULATOR_IMAGE="$(docker inspect "$(docker compose ps -q minio)" --format '{{.Config.Image}}')"

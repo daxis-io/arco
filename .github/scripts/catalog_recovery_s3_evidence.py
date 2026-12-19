@@ -3,6 +3,7 @@
 import hashlib
 import json
 import os
+import re
 import subprocess
 import sys
 from copy import deepcopy
@@ -18,7 +19,12 @@ CASES = {
     "superseded-witness": ("witness", 74, "unresolved"),
 }
 RACE = ("reconcile-race-left", "reconcile-race-right")
-TRANSPORT_CASES = ("transport-applied", "transport-unforwarded")
+WIRE_CUT = "loopback_socket_closed_before_http_response"
+TRANSPORT_CUTS = {
+    "transport-applied": "client_transport_error_injected_after_upstream_http_response_before_adapter_success",
+    "transport-unforwarded": "client_transport_error_injected_before_dispatch",
+}
+TRANSPORT_CASES = tuple(TRANSPORT_CUTS)
 
 
 def require(condition, check):
@@ -47,6 +53,26 @@ def outcome_version(token):
     record = json.loads(token)
     require(record["version"] not in ("", "null", None) and record["e_tag"], "exact S3 token")
     return record
+
+
+def validate_transport_receipt(name, receipt):
+    digests = {"precondition_etag_sha256", "request_sha256", "upstream_etag_sha256",
+               "upstream_version_id_sha256"}
+    require(isinstance(receipt, dict) and set(receipt) == digests | {
+        "cut", "injected", "sdk_authorization_present", "if_none_match_present",
+        "forwarded", "upstream_status",
+    }, "transport receipt fields")
+    require(receipt["cut"] == TRANSPORT_CUTS[name] and receipt["injected"] is True,
+            "distinct injected transport cut")
+    require(receipt["sdk_authorization_present"] is True and receipt["if_none_match_present"] is False,
+            "matched request signing and conditional metadata")
+    status = receipt["upstream_status"]
+    require(type(receipt["forwarded"]) is bool and
+            (status is None or (type(status) is int and 100 <= status <= 599)),
+            "transport dispatch metadata")
+    require(all(value is None or (isinstance(value, str) and re.fullmatch(r"[0-9a-f]{64}", value))
+                for value in (receipt[key] for key in digests)), "sanitized transport identity digests")
+    return receipt
 
 
 def verify_actors(root):
@@ -187,8 +213,7 @@ def fault_observations(root, scratch, prefix):
         approval = case / "approval.json"
         evidence[name] = {
             "approved_head_version": json.loads(load(approval)["expectedVersion"]) if approval.is_file() else None,
-            "cut": ("client_transport_error_before_adapter_success" if name in TRANSPORT_CASES
-                    else "loopback_socket_closed_before_http_response"),
+            "cut": WIRE_CUT,
             "direct_s3_version_inventory": {
                 "complete": inventory.get("Prefix") == scope and inventory.get("IsTruncated") is False,
                 "all_rows_scoped": all(row["Key"].startswith(scope) for row in inventory.get("Versions", [])),
@@ -199,7 +224,9 @@ def fault_observations(root, scratch, prefix):
         }
         if name in TRANSPORT_CASES:
             receipt = case / "transport.receipt.json"
-            evidence[name]["transport_receipt"] = load(receipt) if receipt.is_file() else None
+            observed = validate_transport_receipt(name, load(receipt)) if receipt.is_file() else None
+            evidence[name]["transport_receipt"] = observed
+            evidence[name]["cut"] = observed["cut"] if observed is not None else None
         else:
             evidence[name]["wire_head_put_attempts"] = [row for row in rows if row["case"] == name]
     return evidence
@@ -214,7 +241,12 @@ def verify_faults(root, observations):
         original = case["approved_head_version"]
         selected = outcome_version(initial["head_version"])
         if name in TRANSPORT_CASES:
+            require(case["cut"] == TRANSPORT_CUTS[name], "transport cut agrees with the observed receipt")
             require(case["transport_receipt"] == {
+                "cut": TRANSPORT_CUTS[name],
+                "injected": True,
+                "sdk_authorization_present": True,
+                "if_none_match_present": False,
                 "precondition_etag_sha256": digest(original["e_tag"]),
                 "request_sha256": initial["proposed_head_sha256"],
                 "forwarded": applied,
@@ -223,6 +255,7 @@ def verify_faults(root, observations):
                 "upstream_version_id_sha256": digest(selected["version"]) if applied else None,
             }, "exact conditional PUT at the client transport and verified upstream receipt")
         else:
+            require(case["cut"] == WIRE_CUT, "actual loopback socket cut")
             require(case["wire_head_put_attempts"] == [{
                 "case": name,
                 "wire_attempt": 1,

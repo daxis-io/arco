@@ -82,7 +82,7 @@ impl Target {
         S3StorageBackend::new(&self.bucket).unwrap()
     }
 
-    pub(super) fn transport_endpoint(&self) -> Url {
+    pub(super) fn loopback_transport_endpoint(&self) -> Url {
         let builder = AmazonS3Builder::from_env();
         let endpoint = Url::parse(
             &builder
@@ -90,15 +90,25 @@ impl Target {
                 .expect("explicit admitted S3 endpoint"),
         )
         .expect("valid S3 endpoint");
-        assert!(endpoint.host_str() == Some(&self.host));
         assert!(
-            endpoint.scheme() == "https"
-                || (endpoint.scheme() == "http" && self.host == "127.0.0.1")
+            endpoint.as_str() == "http://127.0.0.1:9000/"
+                && self.host == "127.0.0.1"
+                && self.bucket == "arco-conformance"
+                && builder
+                    .get_config_value(&AmazonS3ConfigKey::Region)
+                    .as_deref()
+                    == Some("us-east-1"),
+            "transport cases require the disposable S3 emulator"
         );
         assert!(
-            endpoint.path() == "/" && endpoint.query().is_none() && endpoint.fragment().is_none()
+            self.prefix
+                .strip_prefix("recovery-")
+                .and_then(|prefix| prefix.split_once('-'))
+                .is_some_and(|(run, attempt)| [run, attempt].into_iter().all(|part| {
+                    !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit())
+                })),
+            "transport cases require a disposable CI prefix"
         );
-        assert!(endpoint.username().is_empty() && endpoint.password().is_none());
         for key in [
             AmazonS3ConfigKey::Client(ClientConfigKey::AllowInvalidCertificates),
             AmazonS3ConfigKey::SkipSignature,
@@ -111,6 +121,21 @@ impl Target {
                 "transport fault requires signed path-style S3 and standard certificate verification"
             );
         }
+        assert!(
+            builder
+                .get_config_value(&AmazonS3ConfigKey::Client(ClientConfigKey::ProxyUrl))
+                .is_none()
+                && builder
+                    .get_config_value(&AmazonS3ConfigKey::Client(
+                        ClientConfigKey::ProxyCaCertificate
+                    ))
+                    .is_none()
+                && !std::env::vars_os().any(|(name, _)| matches!(
+                    name.to_ascii_uppercase().to_str(),
+                    Some("HTTP_PROXY" | "HTTPS_PROXY" | "ALL_PROXY")
+                )),
+            "transport cases require direct loopback access"
+        );
         endpoint
     }
 
@@ -135,7 +160,7 @@ impl Target {
 pub(super) fn install_transport_fault(dir: &Path, phase: &str, request: &RecoveryRequest) {
     assert!(transport_enabled() && dir.file_name().and_then(|name| name.to_str()) == Some(phase));
     let target = Target::from_env().expect("admitted S3 target");
-    let endpoint = target.transport_endpoint();
+    let endpoint = target.loopback_transport_endpoint();
     let prefix = target.case_prefix(dir);
     let scope = AuthorityScope::workspace(TENANT, WORKSPACE).unwrap();
     let path = object_store::path::Path::parse(format!(
@@ -165,10 +190,14 @@ pub(super) fn retain_transport_receipt(dir: &Path) {
         .get()
         .unwrap()
         .receipt()
-        .expect("exact conditional PUT matched");
+        .expect("selected PUT must reach the injected cut before dispatch or after upstream HTTP response receipt");
     serde_json::to_writer(
         File::create_new(dir.join("transport.receipt.json")).unwrap(),
         &json!({
+            "cut": receipt.cut,
+            "injected": receipt.injected,
+            "sdk_authorization_present": receipt.sdk_authorization_present,
+            "if_none_match_present": receipt.if_none_match_present,
             "precondition_etag_sha256": receipt.precondition_etag_sha256,
             "request_sha256": receipt.request_sha256,
             "forwarded": receipt.forwarded,

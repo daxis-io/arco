@@ -419,7 +419,7 @@ async fn run_process_cases(root: &Path) {
         target
             .as_ref()
             .expect("transport fault requires an admitted S3 target")
-            .transport_endpoint();
+            .loopback_transport_endpoint();
         cases.extend([
             (
                 "transport-applied",

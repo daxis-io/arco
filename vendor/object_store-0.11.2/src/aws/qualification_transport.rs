@@ -22,7 +22,7 @@ use std::sync::OnceLock;
 
 use bytes::Bytes;
 use percent_encoding::utf8_percent_encode;
-use reqwest::header::{HeaderValue, ETAG, IF_MATCH, IF_NONE_MATCH};
+use reqwest::header::{HeaderValue, AUTHORIZATION, ETAG, IF_MATCH, IF_NONE_MATCH};
 use reqwest::{Client, Method, Request, Response, Url};
 
 use super::STRICT_PATH_ENCODE_SET;
@@ -54,6 +54,14 @@ impl std::fmt::Debug for QualificationPutFault {
 /// Bounded observations from the original reqwest client for the selected PUT.
 #[derive(Debug)]
 pub struct QualificationPutReceipt {
+    /// Where the qualification delegate injected its transport error.
+    pub cut: &'static str,
+    /// Whether the delegate injected the transport error.
+    pub injected: bool,
+    /// Presence of the SDK's Authorization header on the matched request.
+    pub sdk_authorization_present: bool,
+    /// Presence of If-None-Match on the matched request.
+    pub if_none_match_present: bool,
     /// SHA-256 of the matched If-Match value.
     pub precondition_etag_sha256: String,
     /// SHA-256 of the matched PUT body.
@@ -123,6 +131,12 @@ impl QualificationPutFault {
         if self.started.swap(true, Ordering::Relaxed) {
             return Err(Error::QualificationTransport);
         }
+        let sdk_authorization_present = request.headers().contains_key(AUTHORIZATION);
+        assert!(
+            sdk_authorization_present,
+            "matched qualification PUT must carry SDK signing metadata"
+        );
+        let if_none_match_present = request.headers().contains_key(IF_NONE_MATCH);
         let upstream = if self.forward {
             match client.execute(request).await {
                 Ok(response) => Some(response),
@@ -137,6 +151,14 @@ impl QualificationPutFault {
         };
         self.receipt
             .set(QualificationPutReceipt {
+                cut: if upstream.is_some() {
+                    "client_transport_error_injected_after_upstream_http_response_before_adapter_success"
+                } else {
+                    "client_transport_error_injected_before_dispatch"
+                },
+                injected: true,
+                sdk_authorization_present,
+                if_none_match_present,
                 precondition_etag_sha256: hex_digest(self.if_match.as_bytes()),
                 request_sha256: hex_digest(&self.body),
                 forwarded: self.forward,

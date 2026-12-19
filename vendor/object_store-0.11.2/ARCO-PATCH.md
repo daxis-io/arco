@@ -34,11 +34,21 @@ this API.
 The same feature lets an isolated S3 qualification actor install a one-shot
 delegate for a signed, single-attempt PUT. The selector matches the complete
 object URL, original If-Match, absence of If-None-Match, and exact body. The
-delegate can return a transport error before dispatch or call the original
-reqwest client and retain the response status and bounded identity hashes
-before returning the error. Unmatched requests use the ordinary client path.
-The qualification actor uses the configured S3 endpoint and certificate
-verification. This exercises the client's error path before adapter success.
+delegate checks the presence of the SDK's Authorization header on the matched
+reqwest request and records only that boolean. The unforwarded case injects a
+transport error before dispatch. The applied case delegates to the original
+reqwest client, retains the upstream HTTP status and bounded identity hashes
+after response receipt, and injects a transport error before adapter success.
+Unmatched requests use the ordinary client path. The separate #699 relay closes
+the actual loopback socket before writing an HTTP response.
+
+The hosted actor only admits the disposable, versioned loopback S3 emulator.
+Its HTTP evidence leaves AWS TLS unqualified. A later non-loopback run requires
+fresh independent review and a separate qualification-only invocation that
+admits the approved bucket owner, region, exact HTTPS endpoint, and disposable
+prefix before any actor operation. It must use the original signed reqwest
+request, verified TLS, and direct transport without a proxy or insecure
+transport settings.
 
 ## Qualification-only S3 conditional rejection
 

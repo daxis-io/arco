@@ -197,7 +197,7 @@ where
 }
 
 /// Arco deletes GCS objects with one XML API `DELETE` per key, for single keys and
-/// streams alike, as with object_store 0.11. Upstream 0.14 sends streamed deletes
+/// streams alike, as with `object_store` 0.11. Upstream 0.14 sends streamed deletes
 /// through the JSON API batch endpoint unless bulk delete is disabled; its default
 /// stays unchanged for other users of the upstream builder.
 fn per_key_delete(builder: GoogleCloudStorageBuilder) -> GoogleCloudStorageBuilder {

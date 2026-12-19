@@ -14,6 +14,8 @@ use crate::orchestration::events::{
 use arco_core::storage::MemoryBackend;
 use std::sync::Arc;
 
+mod settled_history;
+
 #[test]
 fn worker_pull_credentials_are_redacted_in_diagnostics() {
     let key = *b"worker-pull-claim-key-sentinel!!";

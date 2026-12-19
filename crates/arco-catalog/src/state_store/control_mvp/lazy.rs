@@ -283,6 +283,7 @@ impl ControlMvpStateStore {
     /// Stops phase timing and returns disjoint nanoseconds by existing cost phase.
     #[cfg(feature = "test-utils")]
     #[doc(hidden)]
+    #[must_use]
     pub fn finish_test_phase_timing() -> BTreeMap<&'static str, u128> {
         cost::finish_timing()
     }

@@ -108,15 +108,18 @@ def verify_inventory(root, inventory, scope):
     require(len(heads) == 2 and sum(row["IsLatest"] for row in heads) == 1,
             "one initial and one acknowledged HEAD version")
     head = next(row for row in heads if row["IsLatest"])
-    for row, key, token in (
-        (head, head_key, selected["head_version"]),
-        (outcome, scope + selected["outcome_key"], selected["outcome_version"]),
+    initial = next(row for row in heads if not row["IsLatest"])
+    approved = load(case / "approval.json")
+    for row, key, token, latest in (
+        (initial, head_key, approved["expectedVersion"], False),
+        (head, head_key, selected["head_version"], True),
+        (outcome, scope + selected["outcome_key"], selected["outcome_version"], True),
     ):
         version = outcome_version(token)
-        require(row["IsLatest"] and row["Key"] == key and row["VersionId"] == version["version"]
+        require(row["IsLatest"] is latest and row["Key"] == key and row["VersionId"] == version["version"]
                 and row["ETag"] == version["e_tag"], "inventory agrees with independently read object")
     return {"case": "exact-witness", "linked_outcome_versions": 1, "head_versions": 2,
-            "delete_markers": 0, "current_versions_match": True}
+            "delete_markers": 0, "head_history_and_current_outcome_match": True}
 
 
 def main():

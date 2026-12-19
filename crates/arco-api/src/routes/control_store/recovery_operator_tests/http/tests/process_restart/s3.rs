@@ -51,14 +51,17 @@ impl Target {
     }
 
     pub(super) fn observe(&self, prefix: &str, trace: Option<File>) {
-        HTTP.set(HttpScope {
-            host: self.host.clone(),
-            bucket_path: format!("/{}", self.bucket),
-            prefix: format!("{prefix}/"),
-            object_root: format!("/{}/{prefix}/", self.bucket),
-            trace,
-        })
-        .unwrap();
+        assert!(
+            HTTP.set(HttpScope {
+                host: self.host.clone(),
+                bucket_path: format!("/{}", self.bucket),
+                prefix: format!("{prefix}/"),
+                object_root: format!("/{}/{prefix}/", self.bucket),
+                trace,
+            })
+            .is_ok(),
+            "duplicate HTTP scope"
+        );
         QUALIFICATION_HTTP_OBSERVER
             .set(QualificationHttpObserver { before, after })
             .unwrap();
@@ -295,7 +298,7 @@ pub(super) async fn race(
             })
             .unwrap();
         assert!(absent < witness_read && witness_read < head);
-        assert_eq!(request["if_none_match_star"], true);
+        assert_eq!(request["if_none_match_star"].as_bool(), Some(true));
         assert_eq!(response["status"], expected_status);
         let matching_readback = later
             .iter()

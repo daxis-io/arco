@@ -91,7 +91,7 @@ impl PullState {
         }
     }
 
-    pub(crate) fn retain_tombstoned_terminal(
+    pub(crate) fn retain_expired_terminal(
         &mut self,
         before: &Self,
         deletions: Option<&DeltaDeletions>,

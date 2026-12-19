@@ -52,7 +52,7 @@ async fn keyed_post(router: &Router, user: &str, intent: Value) -> (StatusCode, 
 }
 
 #[allow(clippy::too_many_lines)]
-async fn assert_keyed_terminal_expiry(capture: bool) {
+async fn assert_keyed_terminal_expiry(capture: bool, direct_base: bool) {
     let fixture = Fixture::new();
     let user = jwt(WORKSPACE);
     let server = fixture.server(true);
@@ -69,6 +69,7 @@ async fn assert_keyed_terminal_expiry(capture: bool) {
     assert_eq!(created["created"], true);
     let id = created["runId"].as_str().unwrap();
     let plan_id = created["planId"].as_str().unwrap();
+    assert!(created["createdAt"].is_string());
     let url = format!("{RUNS}/{id}");
 
     let grant = claim(&router, "claim-before-expiry").await;
@@ -92,9 +93,23 @@ async fn assert_keyed_terminal_expiry(capture: bool) {
         .await
         .unwrap();
     let compactor = MicroCompactor::new(storage.clone());
-    let (_, before) = compactor.load_state().await.unwrap();
-    assert_eq!(before.runs[id].state, RunState::Succeeded);
-    let later = frontier_plan(plan, &before.runs[id].row_version);
+    let (mut before, projection) = compactor.load_state().await.unwrap();
+    assert_eq!(projection.runs[id].state, RunState::Succeeded);
+    let later = frontier_plan(plan, &projection.runs[id].row_version);
+    if direct_base {
+        // Leave one L0 slot for the retention frontier to trigger the rollover.
+        for slot in before.l0_count + 1..before.l0_limits.max_count {
+            submit(
+                &router,
+                &user,
+                &format!("before-rollover-{slot}"),
+                &["proof/alpha"],
+            )
+            .await;
+        }
+        before = compactor.load_state().await.unwrap().0;
+        assert_eq!(before.l0_count + 1, before.l0_limits.max_count);
+    }
     let (_, pilot) = crate::worker_pull_pilot::WorkerPullPilot::load(
         fixture.file.path(),
         fixture.backend.clone(),
@@ -112,18 +127,28 @@ async fn assert_keyed_terminal_expiry(capture: bool) {
 
     let (selected, projection) = compactor.load_state().await.unwrap();
     assert_eq!(selected.revision_ulid, cut);
-    let deletions = selected
-        .l0_deltas
-        .last()
-        .unwrap()
-        .deletions
-        .as_ref()
-        .unwrap();
-    let deletions: DeltaDeletions =
-        serde_json::from_slice(&storage.get_raw(deletions.path()).await.unwrap()).unwrap();
-    assert_eq!(deletions.runs, [id]);
-    assert_eq!(deletions.tasks.len(), 1);
-    assert_eq!(deletions.tasks[0].0, id);
+    if direct_base {
+        assert_eq!(selected.l0_count, 0);
+        assert!(selected.l0_deltas.is_empty());
+        assert!(selected.base_snapshot.snapshot_id.is_some());
+        assert_ne!(
+            selected.base_snapshot.snapshot_id,
+            before.base_snapshot.snapshot_id
+        );
+    } else {
+        let deletions = selected
+            .l0_deltas
+            .last()
+            .unwrap()
+            .deletions
+            .as_ref()
+            .unwrap();
+        let deletions: DeltaDeletions =
+            serde_json::from_slice(&storage.get_raw(deletions.path()).await.unwrap()).unwrap();
+        assert_eq!(deletions.runs, [id]);
+        assert_eq!(deletions.tasks.len(), 1);
+        assert_eq!(deletions.tasks[0].0, id);
+    }
     assert!(!projection.runs.contains_key(id));
     assert!(projection.tasks.keys().all(|(run_id, _)| run_id != id));
     let authority = selected_manifest(&fixture).await["worker_pull"].clone();
@@ -136,6 +161,7 @@ async fn assert_keyed_terminal_expiry(capture: bool) {
     assert_eq!(authority["receipts"].as_object().unwrap().len(), 1);
     assert!(projection.dispatch_outbox.is_empty());
 
+    let state_writes = fixture.backend.state_writes.load(Ordering::SeqCst);
     let pointer = orchestration_manifest_pointer_path();
     let frozen = format!("accepted_plans/{plan_id}.json");
     let pointer_version = storage.head_raw(pointer).await.unwrap().unwrap().version;
@@ -183,8 +209,13 @@ async fn assert_keyed_terminal_expiry(capture: bool) {
     let (status, body) = call(&reopened, Method::GET, RUNS, &user, None, Value::Null).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     let runs = body["runs"].as_array().unwrap();
-    assert_eq!(runs.len(), 1);
-    assert_eq!(runs[0]["runId"], FRONTIER);
+    assert_eq!(runs.len(), projection.runs.len());
+    assert!(runs.iter().any(|run| run["runId"] == FRONTIER));
+    assert!(runs.iter().all(|run| run["runId"] != id));
+    assert_eq!(
+        fixture.backend.state_writes.load(Ordering::SeqCst),
+        state_writes
+    );
     assert_eq!(
         storage.head_raw(pointer).await.unwrap().unwrap().version,
         pointer_version
@@ -207,10 +238,20 @@ async fn assert_keyed_terminal_expiry(capture: bool) {
 
 #[tokio::test]
 async fn opted_in_keyed_post_reopens_selected_terminal_summary() {
-    Box::pin(assert_keyed_terminal_expiry(true)).await;
+    Box::pin(assert_keyed_terminal_expiry(true, false)).await;
 }
 
 #[tokio::test]
 async fn opted_in_keyed_post_preserves_legacy_missing_summary_fallback() {
-    Box::pin(assert_keyed_terminal_expiry(false)).await;
+    Box::pin(assert_keyed_terminal_expiry(false, false)).await;
+}
+
+#[tokio::test]
+async fn opted_in_keyed_post_reopens_direct_base_terminal_summary() {
+    Box::pin(assert_keyed_terminal_expiry(true, true)).await;
+}
+
+#[tokio::test]
+async fn opted_in_keyed_post_preserves_direct_base_missing_summary_fallback() {
+    Box::pin(assert_keyed_terminal_expiry(false, true)).await;
 }

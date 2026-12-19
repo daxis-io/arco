@@ -218,6 +218,59 @@ async fn selected_terminal_states_follow_real_expiry_and_survive_later_compactio
 }
 
 #[tokio::test]
+async fn direct_base_expiry_preserves_pending_native_publication() {
+    let clock = ManualClock::new();
+    clock.jump(60);
+    let backend = Arc::new(FaultBackend::new(Arc::new(MemoryBackend::new())));
+    let storage = backend.scope();
+    let table = "9122e377-55dd-4a31-9e54-3e37bb2e5a0b";
+    let host = host(&clock, &storage).with_native_delta_table(table.into());
+    Box::pin(finish(&host, plan("settled", 1), WorkerOutcome::Succeeded)).await;
+    let (_, intent) = Box::pin(select_replacement_native_intent(&host, &clock, table)).await;
+
+    let (before, _) = host.compactor.load_state().await.unwrap();
+    for slot in before.l0_count + 1..before.l0_limits.max_count {
+        host.accept_plan(&plan(&format!("before-rollover-{slot}"), 1))
+            .await
+            .unwrap();
+    }
+    let (before, fold) = host.compactor.load_state().await.unwrap();
+    assert_eq!(before.l0_count + 1, before.l0_limits.max_count);
+    assert_eq!(fold.runs["settled"].state, RunState::Succeeded);
+    assert!(!fold.runs["native"].state.is_terminal());
+    assert_eq!(
+        host.pending_native_delta().await.unwrap(),
+        Some(intent.clone())
+    );
+
+    clock.jump(TimeDelta::days(1).num_seconds() + 1);
+    let predecessor = version(&storage, orchestration_manifest_pointer_path()).await;
+    backend.pointer_writes.lock().unwrap().clear();
+    advance_once(&host).await.unwrap();
+    assert!(matches!(
+        backend.pointer_writes.lock().unwrap().as_slice(),
+        [(WritePrecondition::MatchesVersion(expected), WriteResult::Success { .. })]
+            if expected == &predecessor
+    ));
+    let (selected, fold) = host.compactor.load_state().await.unwrap();
+    assert!(selected.l0_deltas.is_empty());
+    assert!(selected.base_snapshot.snapshot_id.is_some());
+    assert_ne!(
+        selected.base_snapshot.snapshot_id,
+        before.base_snapshot.snapshot_id
+    );
+    assert!(!fold.runs.contains_key("settled"));
+    assert!(!fold.runs["native"].state.is_terminal());
+    let authority = selected.worker_pull.unwrap();
+    assert_eq!(
+        authority.accepted_runs["settled"].terminal,
+        Some(SelectedTerminal::Succeeded)
+    );
+    assert!(authority.accepted_runs["native"].terminal.is_none());
+    assert_eq!(host.pending_native_delta().await.unwrap(), Some(intent));
+}
+
+#[tokio::test]
 async fn selected_terminal_capture_refuses_incomplete_or_pending_evidence() {
     let clock = ManualClock::new();
     clock.jump(60);

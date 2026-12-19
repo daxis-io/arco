@@ -490,9 +490,19 @@ impl Authority {
     /// Explicitly opts into V4 on checkpointing; selects the entire layout in one CAS.
     /// Preflights both outputs before upload and retains all previous data objects.
     pub async fn pack_with_checkpoint(&self) -> Result<Work> {
+        self.pack_with_checkpoint_successor()
+            .await
+            .map(|(work, _)| work)
+    }
+
+    /// Packs/checkpoints and returns speculative preparation state after a versioned CAS.
+    /// The continuation is consumed by `begin_successor` on this authority only.
+    /// A no-op, missing returned version or recovered lost response returns no continuation;
+    /// the next mutation must pin fresh. Validation/replay still requires fresh execution.
+    pub async fn pack_with_checkpoint_successor(&self) -> Result<(Work, Option<Successor>)> {
         let mut session = self.pin().await?;
         if session.head.recent.is_empty() {
-            return Ok(session.work);
+            return Ok((session.work, None));
         }
         let checkpoint = if session.head.packs.len() == MAX_PACKS {
             Some(self.stage_checkpoint(&mut session).await?)

@@ -16,7 +16,38 @@ pub mod projection;
 pub mod sealed_wal;
 pub mod writer;
 
-use std::fmt;
+use std::{fmt, time::Duration};
+
+/// Parses a deterministic nondecreasing arrival trace for the opt-in writer
+/// comparison. An omitted trace means all callers are released immediately.
+pub fn parse_arrival_trace(
+    count: usize,
+    encoded: Option<&str>,
+) -> Result<Vec<Duration>, ProbeError> {
+    let Some(encoded) = encoded else {
+        return Ok(vec![Duration::ZERO; count]);
+    };
+    let values = encoded
+        .split(',')
+        .map(|value| {
+            value.parse::<u64>().map_err(|error| {
+                ProbeError::Invariant(format!("invalid arrival offset {value:?}: {error}"))
+            })
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    if values.len() != count {
+        return Err(ProbeError::Invariant(format!(
+            "arrival trace contains {} offsets for {count} mutations",
+            values.len()
+        )));
+    }
+    if values.windows(2).any(|pair| pair[1] < pair[0]) {
+        return Err(ProbeError::Invariant(
+            "arrival trace offsets must be nondecreasing".to_string(),
+        ));
+    }
+    Ok(values.into_iter().map(Duration::from_micros).collect())
+}
 
 /// Probe error.
 #[derive(Debug)]

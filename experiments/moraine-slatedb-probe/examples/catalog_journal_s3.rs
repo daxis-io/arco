@@ -24,6 +24,7 @@ use moraine_slatedb_probe::catalog_journal::CatalogJournalAuthority;
 use moraine_slatedb_probe::journal::{
     Change, ObjectJournalAuthority, ObjectJournalGc, RevisionToken,
 };
+use moraine_slatedb_probe::parse_arrival_trace;
 use moraine_slatedb_probe::sealed_wal::{
     SealedWalGc, SealedWalOwner, SealedWalReader, WalCommitResult, WalToken,
 };
@@ -518,9 +519,12 @@ async fn run(
                 "commits": commits,
             }))
         }
-        ("sealed-scheduled", [claim, count, key_prefix, flush_ms]) => {
-            let count: usize = count.parse()?;
-            let flush_ms: u64 = flush_ms.parse()?;
+        ("sealed-scheduled", args) if (4..=5).contains(&args.len()) => {
+            let claim = &args[0];
+            let count: usize = args[1].parse()?;
+            let key_prefix = &args[2];
+            let flush_ms: u64 = args[3].parse()?;
+            let arrival_trace = parse_arrival_trace(count, args.get(4).map(String::as_str))?;
             if !(1..=256).contains(&count)
                 || flush_ms == 0
                 || key_prefix.is_empty()
@@ -538,13 +542,16 @@ async fn run(
                 count,
             )?);
             let started = Instant::now();
+            let release_at = tokio::time::Instant::now();
             let mut tasks = Vec::with_capacity(count);
-            for index in 0..count {
+            for (index, offset) in arrival_trace.iter().copied().enumerate() {
                 let writer = writer.clone();
+                let release_at = release_at + offset;
                 let request_id = format!("{key_prefix}-request-{index:04}");
                 let key = format!("catalog/{key_prefix}-{index:04}");
                 let value = format!("table-{key_prefix}-{index:04}");
                 tasks.push(tokio::spawn(async move {
+                    tokio::time::sleep_until(release_at).await;
                     let request_started = Instant::now();
                     let commit = writer
                         .submit(

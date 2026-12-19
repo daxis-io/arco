@@ -11,7 +11,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use moraine_slatedb_probe::writer::SlateWriter;
+use moraine_slatedb_probe::{parse_arrival_trace, writer::SlateWriter};
 use serde_json::{Value, json};
 use slatedb::{config::Settings, object_store::ObjectStore};
 
@@ -108,8 +108,10 @@ async fn run(workspace: &str, command: &str, args: &[String]) -> Result<Value> {
                 "revision": revision,
             }))
         }
-        ("slatedb-scheduled", [count, key_prefix]) => {
-            let count: usize = count.parse()?;
+        ("slatedb-scheduled", args) if (2..=3).contains(&args.len()) => {
+            let count: usize = args[0].parse()?;
+            let key_prefix = &args[1];
+            let arrival_trace = parse_arrival_trace(count, args.get(2).map(String::as_str))?;
             if !(1..=256).contains(&count)
                 || key_prefix.is_empty()
                 || !key_prefix
@@ -123,12 +125,15 @@ async fn run(workspace: &str, command: &str, args: &[String]) -> Result<Value> {
             );
             writer.ensure_genesis().await?;
             let started = Instant::now();
+            let release_at = tokio::time::Instant::now();
             let mut tasks = Vec::with_capacity(count);
-            for index in 0..count {
+            for (index, offset) in arrival_trace.iter().copied().enumerate() {
                 let writer = writer.clone();
+                let release_at = release_at + offset;
                 let request_id = format!("{key_prefix}-request-{index:04}");
                 let table_name = format!("{key_prefix}-{index:04}");
                 tasks.push(tokio::spawn(async move {
+                    tokio::time::sleep_until(release_at).await;
                     let request_started = Instant::now();
                     let receipt = writer
                         .mutate(&request_id, &table_name)

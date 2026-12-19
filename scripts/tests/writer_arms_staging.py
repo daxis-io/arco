@@ -45,9 +45,16 @@ def main():
     parser.add_argument("--prefix", required=True)
     parser.add_argument("--evidence", type=Path, required=True)
     parser.add_argument("--mutations", type=int, default=16)
+    parser.add_argument(
+        "--arrival-spacing-us",
+        type=int,
+        default=0,
+        help="deterministic nondecreasing spacing between concurrent submissions",
+    )
     parser.add_argument("--actor-timeout", type=int, default=180)
     args = parser.parse_args()
     require(4 <= args.mutations <= 256, "mutations must be between 4 and 256")
+    require(args.arrival_spacing_us >= 0, "arrival spacing must be non-negative")
     require(__debug__, "assertions required")
     arco_actor = args.arco_actor.resolve(strict=True)
     slatedb_actor = args.slatedb_actor.resolve(strict=True)
@@ -77,6 +84,9 @@ def main():
         source_head=source_head,
     )
     try:
+        arrival_trace = ",".join(
+            str(index * args.arrival_spacing_us) for index in range(args.mutations)
+        )
         arco.call("arm-a-init", "sealed-init", workspace="writer-arm-a")
         independent = []
         for index in range(args.mutations):
@@ -100,6 +110,7 @@ def main():
             str(args.mutations),
             "arm-b",
             "1",
+            arrival_trace,
             workspace="writer-arm-b",
         )
         require(attached["status"] == "scheduled_applied", "attached Arco scheduler failed")
@@ -109,6 +120,7 @@ def main():
             "slatedb-scheduled",
             str(args.mutations),
             "arm-c",
+            arrival_trace,
             workspace="writer-arm-c",
             extra_env={"SLATEDB_FLUSH_INTERVAL_MS": "100"},
         )
@@ -119,6 +131,7 @@ def main():
             "slatedb-scheduled",
             str(args.mutations),
             "arm-d",
+            arrival_trace,
             workspace="writer-arm-d",
             extra_env={"SLATEDB_FLUSH_INTERVAL_MS": "1"},
         )
@@ -133,6 +146,9 @@ def main():
             "bucket": target.bucket,
             "target_prefix": target.prefix,
             "mutations_per_arm": args.mutations,
+            "arrival_trace_us": [
+                index * args.arrival_spacing_us for index in range(args.mutations)
+            ],
             "arms": {
                 "arco_independent": {
                     "architecture": "fresh process and attach per mutation",
@@ -176,7 +192,7 @@ def main():
             "limitations": [
                 "synthetic key/value mutations, not format-9 catalog commands",
                 "SlateDB request accounting is unavailable through Arco's object_store 0.11 observer",
-                "one 16-request concurrent burst per warm arm; both attached writers serialize durable calls internally",
+                "one deterministic arrival trace per warm arm; both attached writers serialize durable calls internally",
                 "no drained maintenance or pricing result",
             ],
             "trials": len(arco.trials) + len(slatedb.trials),

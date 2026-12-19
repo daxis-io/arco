@@ -58,7 +58,7 @@ use super::head::{
 };
 use super::protocol::{
     LedgerProtocolActivationV1, active_ledger_protocol, ledger_protocol_not_active,
-    require_ledger_protocol,
+    load_ledger_protocol, require_ledger_protocol,
 };
 use super::{
     LatestWatermarkMarker, MAX_AUTOMATIC_SETTLE_SLOTS, METASTORE_LEDGER_LATEST_WATERMARK,
@@ -177,7 +177,44 @@ fn exact_slot_conflict(message: &str) -> CatalogError {
     }
 }
 
+mod exact_slot_legacy {
+    /// A contiguous legacy cut observed before the storage's first activation.
+    pub struct Cut {
+        pub(super) storage: arco_core::ScopedStorage,
+        pub(super) watermark: super::MetastoreLedgerWatermark,
+    }
+}
+
+use exact_slot_legacy::Cut as ExactSlotLegacyCut;
+
 impl MetastoreLedger {
+    /// Observes a persisted legacy cut before the first protocol activation.
+    /// Retiring a deployment leaves an activation record, so a rollback cannot
+    /// issue this witness for formerly owned history. The witness is in memory.
+    #[allow(dead_code, reason = "internal settlement awaits a caller")]
+    pub(crate) async fn capture_exact_slot_legacy_cut(&self) -> Result<Option<ExactSlotLegacyCut>> {
+        if load_ledger_protocol(&self.storage).await?.is_some() {
+            return Err(exact_slot_conflict(
+                "legacy cut requires no activation record",
+            ));
+        }
+        let Some(latest) = self.read_latest_watermark_marker().await? else {
+            return Ok(None);
+        };
+        let watermark = latest.watermark;
+        self.prove_exact_slot_prefix(Some(&watermark), Some(&watermark), None)
+            .await?;
+        if load_ledger_protocol(&self.storage).await?.is_some() {
+            return Err(exact_slot_conflict(
+                "activation appeared during legacy cut capture",
+            ));
+        }
+        Ok(Some(ExactSlotLegacyCut {
+            storage: self.storage.clone(),
+            watermark,
+        }))
+    }
+
     /// Finishes an already claimed event at its fixed sequence, or proves its
     /// exact historical publication. Legitimate replay-neutral events and
     /// mutations copied from predecessors are outside this operation's scope.
@@ -188,21 +225,28 @@ impl MetastoreLedger {
     /// read of the current deployment. Each write is conditional on its own key,
     /// and intents carry no evidence of the deployment that originally wrote them.
     ///
-    /// `legacy_cut`, when supplied, must be the exact persisted watermark retained
-    /// independently by the caller while the scope was drained before its first
-    /// activation. This method verifies the cut against the contiguous prefix.
-    /// The activation record cannot verify when the caller obtained the cut.
-    /// Without that evidence every settled slot must have a matching intent.
+    /// `legacy_cut` is an optional witness from [`Self::capture_exact_slot_legacy_cut`]
+    /// on the same scoped backend. Without it every settled slot must have a
+    /// matching intent. Legacy slots that settled beyond the captured cut are
+    /// outside this operation's scope.
     #[allow(dead_code, reason = "internal settlement awaits a caller")]
     pub(crate) async fn settle_exact_owned_slot(
         &self,
         activation: &LedgerProtocolActivationV1,
-        legacy_cut: Option<&MetastoreLedgerWatermark>,
+        legacy_cut: Option<&ExactSlotLegacyCut>,
         event: &MetastoreEvent,
         candidate: &Bytes,
     ) -> Result<MetastoreLedgerWatermark> {
         use crate::authz::formats::{FormatAccess, load_format_gate, require_new_format_writes};
 
+        if legacy_cut.is_some_and(|cut| {
+            cut.storage.scope() != self.storage.scope()
+                || !std::sync::Arc::ptr_eq(cut.storage.backend(), self.storage.backend())
+        }) {
+            return Err(exact_slot_conflict(
+                "legacy cut came from a different scoped backend",
+            ));
+        }
         self.validate_event_scope(event)?;
         if event.sequence == 0 || matches!(event.mutation, MetastoreMutation::AppendAborted) {
             return Err(exact_slot_conflict("invalid target event"));
@@ -234,7 +278,7 @@ impl MetastoreLedger {
         if published < event.sequence - 1 {
             return Err(exact_slot_conflict("predecessor is unsettled"));
         }
-        self.prove_exact_slot_prefix(head, legacy_cut, event)
+        self.prove_exact_slot_prefix(head, legacy_cut.map(|cut| &cut.watermark), Some(event))
             .await?;
 
         if require_ledger_protocol(&self.storage).await? != *activation {
@@ -289,11 +333,11 @@ impl MetastoreLedger {
         &self,
         head: Option<&MetastoreLedgerWatermark>,
         legacy_cut: Option<&MetastoreLedgerWatermark>,
-        target: &MetastoreEvent,
+        target: Option<&MetastoreEvent>,
     ) -> Result<()> {
         if legacy_cut.is_some_and(|cut| {
             cut.sequence == 0
-                || cut.sequence >= target.sequence
+                || target.is_some_and(|event| cut.sequence >= event.sequence)
                 || head.is_none_or(|head| cut.sequence > head.sequence)
         }) {
             return Err(exact_slot_conflict("invalid legacy cut"));
@@ -335,12 +379,15 @@ impl MetastoreLedger {
                     }
                     _ => return Err(exact_slot_conflict("inconsistent intent in settled prefix")),
                 }
-                if slot < target.sequence {
+                if let Some(target) = target.filter(|target| slot < target.sequence) {
                     copies_predecessor |= event.mutation == target.mutation;
                     before.apply_event(&event);
                 }
             }
         }
+        let Some(target) = target else {
+            return Ok(());
+        };
         let mut after = before.clone();
         after.apply_event(target);
         if replay_neutral(&before, &after) {
@@ -356,6 +403,19 @@ impl MetastoreLedger {
         Ok(())
     }
 
+    /// Exposes legacy cut capture to the integration fault harness.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the scope activated, its cut is inconsistent, or storage fails.
+    #[cfg(feature = "test-utils")]
+    #[doc(hidden)]
+    pub async fn capture_exact_slot_legacy_cut_for_test(
+        &self,
+    ) -> Result<Option<ExactSlotLegacyCut>> {
+        self.capture_exact_slot_legacy_cut().await
+    }
+
     /// Exposes exact-slot settlement to the integration fault harness.
     ///
     /// # Errors
@@ -366,7 +426,7 @@ impl MetastoreLedger {
     pub async fn settle_exact_owned_slot_for_test(
         &self,
         activation: &LedgerProtocolActivationV1,
-        legacy_cut: Option<&MetastoreLedgerWatermark>,
+        legacy_cut: Option<&ExactSlotLegacyCut>,
         event: &MetastoreEvent,
         candidate: &Bytes,
     ) -> Result<MetastoreLedgerWatermark> {

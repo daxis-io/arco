@@ -363,11 +363,10 @@ async fn exact_settlement_requires_owned_evidence_above_the_witnessed_legacy_cut
         .expect("legacy append");
     let legacy_cut = fixture
         .ledger
-        .latest_watermark()
+        .capture_exact_slot_legacy_cut_for_test()
         .await
         .expect("read before activation")
-        .expect("legacy watermark");
-    assert_eq!(legacy_cut, watermark("legacy", 1));
+        .expect("legacy witness");
     assert!(
         read(&fixture.storage, &metastore_slot_intent_path(1))
             .await
@@ -393,22 +392,6 @@ async fn exact_settlement_requires_owned_evidence_above_the_witnessed_legacy_cut
     )
     .await;
 
-    let before = write_attempts(&fixture);
-    for (cut, reason) in [
-        (watermark("wrong-owner", 1), "legacy cut owner mismatch"),
-        (
-            watermark("owned", 2),
-            "inconsistent intent in settled prefix",
-        ),
-    ] {
-        let result = fixture
-            .ledger
-            .settle_exact_owned_slot_for_test(&activation, Some(&cut), &target, &bytes)
-            .await;
-        assert_message(&result.expect_err(reason), reason);
-        assert_eq!(write_attempts(&fixture), before);
-    }
-
     let predecessor_intent = metastore_slot_intent_path(predecessor.sequence);
     let saved_intent = read(&fixture.storage, &predecessor_intent)
         .await
@@ -419,6 +402,14 @@ async fn exact_settlement_requires_owned_evidence_above_the_witnessed_legacy_cut
         .await
         .expect("simulate lost owned evidence");
     let before = write_attempts(&fixture);
+    let capture = fixture
+        .ledger
+        .capture_exact_slot_legacy_cut_for_test()
+        .await;
+    let Err(error) = capture else {
+        panic!("a lost owned intent cannot be relabeled as legacy");
+    };
+    assert_message(&error, "legacy cut requires no activation record");
     let error = fixture
         .ledger
         .settle_exact_owned_slot_for_test(&activation, Some(&legacy_cut), &target, &bytes)

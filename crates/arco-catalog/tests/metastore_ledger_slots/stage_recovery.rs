@@ -24,6 +24,10 @@
 
 use super::*;
 
+#[cfg(feature = "test-utils")]
+#[path = "exact_settlement.rs"]
+mod exact_settlement;
+
 use arco_catalog::authz::access::CatalogOperation;
 use arco_catalog::authz::compiler::{
     CompiledPermissionSet, GrantProvenance, PermissionCompileInput, SecurableObject,

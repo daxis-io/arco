@@ -26,6 +26,40 @@ ORACLE = "poc/upstream-wasm-fork-stack/fixtures/snappy"
 ORACLE_FILES = ("_delta_log/00000000000000000000.json", "part-00000.snappy.parquet")
 ORDERS_FILES = {"_delta_log/00000000000000000000.json": 885, "orders-0.parquet": 1374}
 TEST = "local_governed_delta_preview::local_governed_delta_preview_minio"
+BENCHMARK_TEST = "local_governed_delta_preview::local_governed_delta_preview_benchmark_orders_minio"
+BENCHMARK_MANIFEST_SHA = "38dbd93fc6c6a8c19f0119752188657aad665b4fde77f5ce75d118e1fb225735"
+BENCHMARK_FILES_SHA = "fadf7133121da312d90e7eee4bca18b57837d82f3e9e5509f87e44645c7ca870"
+
+
+def benchmark_packet_members(packet):
+    def pinned(path, size, digest):
+        if path.is_symlink() or not path.is_file():
+            raise ValueError(f"benchmark packet member must be a regular file: {path}")
+        with path.open("rb") as member:
+            blob = member.read(size + 1)
+        if len(blob) != size or sha256(blob).hexdigest() != digest:
+            raise ValueError(f"benchmark packet pin mismatch: {path}")
+        return blob
+
+    delta = packet / "delta"
+    log = delta / "_delta_log"
+    for directory, names in (
+        (packet, {"manifest.json", "delta"}),
+        (delta, {"_delta_log", "orders-0.parquet"}),
+        (log, {"00000000000000000000.json"}),
+    ):
+        if (directory.is_symlink() or not directory.is_dir()
+                or {entry.name for entry in directory.iterdir()} != names):
+            raise ValueError(f"benchmark packet inventory mismatch: {directory}")
+    manifest_bytes = pinned(packet / "manifest.json", 4758, BENCHMARK_MANIFEST_SHA)
+    files = json.loads(manifest_bytes)["files"]
+    canonical = json.dumps(files, sort_keys=True, separators=(",", ":")).encode()
+    if sha256(canonical).hexdigest() != BENCHMARK_FILES_SHA:
+        raise ValueError("benchmark packet canonical file list pin mismatch")
+    return {"manifest.json": manifest_bytes, **{
+        entry["path"]: pinned(delta / entry["path"], entry["byte_size"], entry["sha256"])
+        for entry in files
+    }}
 
 
 @contextmanager
@@ -94,23 +128,27 @@ def git(repo, *args):
     return subprocess.check_output(["git", "-C", str(repo), *args])
 
 
-def run(actor, axon, orders_fixture, serve, storage_parent):
+def run(actor, axon, orders_fixture, serve, storage_parent, benchmark_packet=None):
     repo = Path(__file__).resolve().parents[3]
     subprocess.run(["git", "-C", str(repo), "merge-base", "--is-ancestor", ARCO_BASE, "HEAD"],
                    check=True)
-    inventory = subprocess.check_output([actor, "--list", "--exact", TEST], text=True)
-    if f"{TEST}: test" not in inventory.splitlines():
-        raise ValueError(f"{actor} does not contain {TEST}; compile with --features aws")
+    test = BENCHMARK_TEST if benchmark_packet else TEST
+    inventory = subprocess.check_output([actor, "--list", "--exact", test], text=True)
+    if f"{test}: test" not in inventory.splitlines():
+        raise ValueError(f"{actor} does not contain {test}; build the fixture actor with --features aws")
+    verified = benchmark_packet_members(benchmark_packet) if benchmark_packet else None
     run_id = uuid4().hex
     directory = Path(tempfile.mkdtemp(dir="/tmp", prefix="arco-preview-")).resolve()
     print(directory, flush=True)
     data = directory / "data" if storage_parent is None else Path(
         tempfile.mkdtemp(dir=storage_parent.resolve(strict=True), prefix="arco-preview-minio-")
     )
-    for name in ORACLE_FILES if axon else ORDERS_FILES:
+    for name in verified or (ORACLE_FILES if axon else ORDERS_FILES):
         destination = directory / "oracle" / name
         destination.parent.mkdir(parents=True, exist_ok=True)
-        if axon:
+        if verified:
+            data_bytes = verified[name]
+        elif axon:
             data_bytes = git(axon, "show", f"{AXON}:{ORACLE}/{name}")
         else:
             size = ORDERS_FILES[name]
@@ -141,20 +179,23 @@ def run(actor, axon, orders_fixture, serve, storage_parent):
             binary_sha = sha256()
             for chunk in iter(lambda: binary.read(1024 * 1024), b""):
                 binary_sha.update(chunk)
-        (directory / "source.json").write_text(json.dumps({
+        source = {
             "arco_base": ARCO_BASE,
             "checkout_head": git(repo, "rev-parse", "HEAD").decode().strip(),
             "checkout_status": git(repo, "status", "--porcelain").decode().splitlines(),
             "actor_path": str(actor),
             "actor_sha256": binary_sha.hexdigest(),
-            "fixture_profile": "snappy" if axon else "orders",
+            "fixture_profile": "benchmark-orders" if benchmark_packet else "snappy" if axon else "orders",
             "axon_oracle": AXON if axon else None,
             "orders_fixture": str(orders_fixture) if orders_fixture else None,
             "minio_origin": endpoint,
             "minio_data_directory": str(data),
             "anonymous_bucket_list": 403,
             "bucket_versioning": "Enabled",
-        }, indent=2) + "\n")
+        }
+        if benchmark_packet:
+            source["benchmark_orders_packet"] = str(benchmark_packet)
+        (directory / "source.json").write_text(json.dumps(source, indent=2) + "\n")
         actor_env = dict(env, AWS_ENDPOINT=endpoint, AWS_ALLOW_HTTP="true", AWS_REGION="us-east-1",
                          AWS_ACCESS_KEY_ID=user, AWS_SECRET_ACCESS_KEY=password,
                          ARCO_PREVIEW_RUN=run_id, ARCO_PREVIEW_DIRECTORY=str(directory),
@@ -165,7 +206,7 @@ def run(actor, axon, orders_fixture, serve, storage_parent):
             actor_env["ARCO_PREVIEW_SERVE"] = "1"
         actor_log = directory / "owner.log"
         try:
-            with child([actor, "--ignored", "--exact", TEST], actor_env, actor_log) as owner:
+            with child([actor, "--ignored", "--exact", test], actor_env, actor_log) as owner:
                 receipt = directory / "receipt.json"
                 deadline = time.monotonic() + 120
                 while not receipt.exists() and owner.poll() is None and minio.poll() is None:
@@ -209,6 +250,8 @@ def main():
     fixture = launch.add_mutually_exclusive_group(required=True)
     fixture.add_argument("--axon", type=Path, help="local Axon clone for the default Snappy fixture")
     fixture.add_argument("--orders-fixture", type=Path, help="local directory with the pinned orders v0 files")
+    fixture.add_argument("--benchmark-orders-packet", type=Path,
+                         help="root of the reviewed benchmark packet with manifest.json and delta/")
     launch.add_argument("--serve", action="store_true")
     launch.add_argument("--storage-parent", type=Path, help="filesystem for retained MinIO data")
     command = sub.add_parser("control")
@@ -222,7 +265,7 @@ def main():
         signal.signal(signal.SIGTERM, shutdown)
         run(args.actor.resolve(strict=True), args.axon.resolve(strict=True) if args.axon else None,
             args.orders_fixture.resolve(strict=True) if args.orders_fixture else None,
-            args.serve, args.storage_parent)
+            args.serve, args.storage_parent, args.benchmark_orders_packet)
     else:
         control(args.socket, args.command)
 

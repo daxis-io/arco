@@ -8,9 +8,11 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
+use arco_core::canonical_json::to_canonical_bytes;
 use arco_core::storage::ObjectMeta;
 use arco_storage_object_store::exact_provider_version;
 use arrow::array::Array as _;
+use arrow::datatypes::Date32Type;
 use base64::Engine as _;
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use parquet::basic::Compression;
@@ -27,6 +29,11 @@ const LOG_SHA: &str = "f57e2c0deac64ad9598fcd20de430d2c60f58295efed8edc28687ccf0
 const ORDERS_DATA: &str = "orders-0.parquet";
 const ORDERS_DATA_SHA: &str = "41d79b628ad469567b33b3188d4361f25526cd5228b3799b63320b170c48ba94";
 const ORDERS_LOG_SHA: &str = "c1daaf607a4e042c725ff0bb49509dbc948020c7d9a3aa552a3cb6cf75890a9b";
+const BENCHMARK_MANIFEST_SHA: &str =
+    "38dbd93fc6c6a8c19f0119752188657aad665b4fde77f5ce75d118e1fb225735";
+const BENCHMARK_FILES_SHA: &str =
+    "fadf7133121da312d90e7eee4bca18b57837d82f3e9e5509f87e44645c7ca870";
+const BENCHMARK_TURNTABLE_COMMIT: &str = "4ba15f12621adbd00109b3ba5323424351e70cb3";
 const ORDERS_FIELDS: &[(&str, &str)] = &[
     ("order_id", "string"),
     ("day", "date"),
@@ -197,6 +204,31 @@ fn pinned_member(path: &Path, size: usize, sha: &str) -> Vec<u8> {
 fn orders_oracle(dir: &Path) -> (Bytes, String, Value) {
     let data = Bytes::from(pinned_member(&dir.join(ORDERS_DATA), 1374, ORDERS_DATA_SHA));
     let log = String::from_utf8(pinned_member(&dir.join(LOG), 885, ORDERS_LOG_SHA)).unwrap();
+    let (reader, schema) = orders_reader(&data, &log);
+    assert_eq!(reader.metadata().file_metadata().num_rows(), 2);
+    let expected = RecordBatch::try_new(
+        reader.schema().clone(),
+        vec![
+            Arc::new(StringArray::from(vec!["a", "b"])),
+            Arc::new(Date32Array::from(vec![20_454; 2])),
+            Arc::new(StringArray::from(vec!["paid", "paid"])),
+            Arc::new(StringArray::from(vec!["USD", "USD"])),
+            Arc::new(Int64Array::from(vec![1000, -200])),
+        ],
+    )
+    .unwrap();
+    let mut batches = reader.build().unwrap();
+    assert_eq!(batches.next().unwrap().unwrap(), expected);
+    assert!(batches.next().is_none());
+    (
+        data,
+        log,
+        json!({"compression":"UNCOMPRESSED","rows":2,"delta_schema":schema,
+        "paid_usd_daily":{"day":"2026-01-01","total_cents":800,"order_count":2}}),
+    )
+}
+
+fn orders_reader(data: &Bytes, log: &str) -> (ParquetRecordBatchReaderBuilder<Bytes>, Value) {
     let metadata = log
         .lines()
         .map(|line| serde_json::from_str::<Value>(line).unwrap())
@@ -217,7 +249,6 @@ fn orders_oracle(dir: &Path) -> (Bytes, String, Value) {
     assert_eq!(metadata.get("partitionColumns"), Some(&json!([])));
     let reader = ParquetRecordBatchReaderBuilder::try_new(data.clone()).unwrap();
     let parquet = reader.metadata();
-    assert_eq!(parquet.file_metadata().num_rows(), 2);
     assert_eq!(parquet.file_metadata().schema_descr().num_columns(), 5);
     assert!(
         parquet
@@ -241,26 +272,148 @@ fn orders_oracle(dir: &Path) -> (Bytes, String, Value) {
             .collect::<Vec<_>>(),
     ));
     assert_eq!(reader.schema(), &expected_schema);
-    let expected = RecordBatch::try_new(
-        expected_schema,
-        vec![
-            Arc::new(StringArray::from(vec!["a", "b"])),
-            Arc::new(Date32Array::from(vec![20_454; 2])),
-            Arc::new(StringArray::from(vec!["paid", "paid"])),
-            Arc::new(StringArray::from(vec!["USD", "USD"])),
-            Arc::new(Int64Array::from(vec![1000, -200])),
-        ],
-    )
+    (reader, schema)
+}
+
+#[allow(
+    clippy::indexing_slicing,
+    reason = "reads fixed pinned manifest and Arrow field order"
+)]
+fn benchmark_oracle(dir: &Path) -> ((Bytes, String, Value), Value) {
+    let manifest: Value = serde_json::from_slice(&pinned_member(
+        &dir.join("manifest.json"),
+        4758,
+        BENCHMARK_MANIFEST_SHA,
+    ))
     .unwrap();
-    let mut batches = reader.build().unwrap();
-    assert_eq!(batches.next().unwrap().unwrap(), expected);
-    assert!(batches.next().is_none());
-    (
-        data,
-        log,
-        json!({"compression":"UNCOMPRESSED","rows":2,"delta_schema":schema,
-        "paid_usd_daily":{"day":"2026-01-01","total_cents":800,"order_count":2}}),
-    )
+    let files = &manifest["files"];
+    assert_eq!(
+        digest(&to_canonical_bytes(files).unwrap()),
+        BENCHMARK_FILES_SHA
+    );
+    assert_eq!(manifest["files_sha256"], BENCHMARK_FILES_SHA);
+    let read = |index: usize, path: &str, size: usize| {
+        let pin = &files[index];
+        assert_eq!(pin["path"], path);
+        assert_eq!(pin["byte_size"], size);
+        pinned_member(&dir.join(path), size, pin["sha256"].as_str().unwrap())
+    };
+    let log = String::from_utf8(read(0, LOG, 888)).unwrap();
+    let data = Bytes::from(read(1, ORDERS_DATA, 1_461_653));
+    let (reader, schema) = orders_reader(&data, &log);
+    let parquet = benchmark_parquet(&data, &reader, &schema, &manifest);
+    let pin = json!({
+        "fixture":manifest["fixture"], "manifest_version":manifest["manifest_version"],
+        "manifest_path":"qualification/preview-benchmark-orders/manifest.json",
+        "manifest_sha256":BENCHMARK_MANIFEST_SHA, "files_sha256":BENCHMARK_FILES_SHA,
+        "turntable_commit":BENCHMARK_TURNTABLE_COMMIT,
+        "delta_version":manifest["delta"]["version"], "delta_table_id":manifest["delta"]["table_id"]
+    });
+    ((data, log, parquet), pin)
+}
+#[allow(
+    clippy::indexing_slicing,
+    reason = "reads fixed Arrow and manifest field order"
+)]
+fn benchmark_parquet(
+    data: &Bytes,
+    reader: &ParquetRecordBatchReaderBuilder<Bytes>,
+    schema: &Value,
+    manifest: &Value,
+) -> Value {
+    let parquet = reader.metadata();
+    assert_eq!(parquet.file_metadata().num_rows(), 32_768);
+    assert_eq!(parquet.num_row_groups(), 4);
+    let groups = manifest["parquet"]["row_groups"].as_array().unwrap();
+    assert_eq!(groups.len(), parquet.num_row_groups());
+
+    let params = &manifest["query"]["params"];
+    let date = |value: &Value| {
+        value
+            .as_str()
+            .unwrap()
+            .parse::<chrono::NaiveDate>()
+            .unwrap()
+    };
+    let start = date(&params["start_date"]);
+    let end = date(&params["end_date"]);
+    let status = params["status"].as_str().unwrap();
+    let mut totals = BTreeMap::<_, (i128, u64)>::new();
+    for (index, (group, pin)) in parquet.row_groups().iter().zip(groups).enumerate() {
+        assert_eq!(group.num_rows(), 8_192);
+        assert_eq!(pin["row_count"], group.num_rows());
+        assert_eq!(pin["first_row"], index * 8_192);
+        let spans = || group.columns().iter().map(|column| column.byte_range());
+        assert_eq!(
+            pin["start_byte"],
+            spans().map(|(offset, _)| offset).min().unwrap()
+        );
+        assert_eq!(
+            pin["end_byte_exclusive"],
+            spans().map(|(offset, size)| offset + size).max().unwrap()
+        );
+
+        let day = date(&pin["day"]);
+        let batches = ParquetRecordBatchReaderBuilder::try_new(data.clone())
+            .unwrap()
+            .with_row_groups(vec![index])
+            .build()
+            .unwrap();
+        for batch in batches {
+            let batch = batch.unwrap();
+            let days = batch
+                .column(1)
+                .as_any()
+                .downcast_ref::<Date32Array>()
+                .unwrap();
+            let statuses = batch
+                .column(2)
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .unwrap();
+            let amounts = batch
+                .column(4)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .unwrap();
+            assert!(
+                days.values()
+                    .iter()
+                    .all(|value| Date32Type::to_naive_date(*value) == day)
+            );
+            assert_eq!(
+                days.null_count() + statuses.null_count() + amounts.null_count(),
+                0
+            );
+            if (start..end).contains(&day) {
+                for (row_status, amount) in statuses.iter().flatten().zip(amounts.values()) {
+                    if row_status == status {
+                        let (total, count) = totals.entry(day).or_default();
+                        *total += i128::from(*amount);
+                        *count += 1;
+                    }
+                }
+            }
+        }
+    }
+    let rows: Vec<_> = totals.into_iter().map(|(day, (cents, count))| {
+        json!({"day":day.to_string(),"total_cents":cents.to_string(),"order_count":count})
+    }).collect();
+    assert_eq!(json!(rows), manifest["native_expected"]["rows"]);
+    json!({"compression":"UNCOMPRESSED","rows":32_768,"row_groups":groups,
+        "delta_schema":schema,"query_rows":rows})
+}
+
+fn proof_range_end(byte_size: usize) -> usize {
+    // The owner caps each request at 1 MiB. The proof always starts at byte 1.
+    (byte_size - 1).min(1024 * 1024 + 1)
+}
+
+#[test]
+fn preview_proof_range_respects_owner_limit() {
+    assert_eq!(proof_range_end(888), 887);
+    assert_eq!(proof_range_end(1_374), 1_373);
+    assert_eq!(proof_range_end(1_461_653), 1_048_577);
 }
 
 fn jwt(workspace: &str, sub: &str, exp: u64, key: &jsonwebtoken::EncodingKey) -> String {
@@ -353,7 +506,7 @@ impl Preview {
         meta: &ObjectMeta,
     ) -> Value {
         let file = object["path"].as_str().unwrap();
-        let end = bytes.len() - 1;
+        let end = proof_range_end(bytes.len());
         let mut body = request.clone();
         body["request"] = json!({"action":"range","path":file,"start":1,"end":end});
         let before = [
@@ -493,13 +646,26 @@ fn write_token(path: &Path, token: &str) {
 
 #[tokio::test]
 #[ignore = "run with local_governed_delta_preview.py"]
-#[allow(clippy::too_many_lines, clippy::indexing_slicing)]
 async fn local_governed_delta_preview_minio() {
+    run_preview(false).await;
+}
+
+#[tokio::test]
+#[ignore = "run with local_governed_delta_preview.py --benchmark-orders-packet"]
+async fn local_governed_delta_preview_benchmark_orders_minio() {
+    run_preview(true).await;
+}
+
+#[allow(clippy::too_many_lines, clippy::indexing_slicing)]
+async fn run_preview(benchmark: bool) {
     let (root, workspace) = validate_storage();
     let directory = std::path::PathBuf::from(env::var_os("ARCO_PREVIEW_DIRECTORY").unwrap());
     let serve = env::var_os("ARCO_PREVIEW_SERVE").is_some();
     let source = directory.join("oracle");
-    let orders = env::var_os("ARCO_PREVIEW_ORDERS").is_some();
+    let legacy_orders = env::var_os("ARCO_PREVIEW_ORDERS").is_some();
+    assert!(!(benchmark && legacy_orders));
+    let orders = legacy_orders || benchmark;
+    let mut fixture_pin = None;
     let (name, data_file, description, grain, fields, (data, log, parquet)) = if orders {
         (
             "orders",
@@ -507,7 +673,13 @@ async fn local_governed_delta_preview_minio() {
             "Synthetic paid orders in signed USD cents.",
             "one row per order",
             ORDERS_FIELDS,
-            orders_oracle(&source),
+            if benchmark {
+                let (oracle, pin) = benchmark_oracle(&source);
+                fixture_pin = Some(pin);
+                oracle
+            } else {
+                orders_oracle(&source)
+            },
         )
     } else {
         (
@@ -640,6 +812,11 @@ async fn local_governed_delta_preview_minio() {
     assert_eq!(identity["tenant"], TENANT);
     assert_eq!(identity["workspace"], workspace);
     assert_eq!(identity["delta_version"], 0);
+    if let Some(pin) = &fixture_pin {
+        assert_eq!(identity["delta_table_id"], pin["delta_table_id"]);
+        assert_eq!(identity["delta_version"], pin["delta_version"]);
+        assert_eq!(identity["byte_size"], data.len() + log.len());
+    }
     let activation_pin = preview
         .post("prepare", &activation, &prepare, StatusCode::OK)
         .await;
@@ -674,7 +851,8 @@ async fn local_governed_delta_preview_minio() {
     let baseline = preview
         .range(&reader, &request, &objects[1], &data, &data_meta)
         .await;
-    request["request"] = json!({"action":"range","path":data_file,"start":1,"end":data.len()-1});
+    request["request"] =
+        json!({"action":"range","path":data_file,"start":1,"end":proof_range_end(data.len())});
     let replay_denial = preview
         .denied(
             "objects",
@@ -745,20 +923,17 @@ async fn local_governed_delta_preview_minio() {
             "jwt":{"issuer":JWT_ISSUER,"audience":JWT_AUDIENCE,"public_key_file":directory.join("issuer.pub.pem")}
         }),
     );
-    let receipt = write_proof_json(
-        &directory,
-        "receipt.pending.json",
-        &json!({
+    let mut evidence = json!({
             "owner_origin":origin,"owner_config":config_path,"input_identity":identity,
             "turntable_arco":{"endpoint":endpoint,"table_id":table,"tenant":TENANT,"workspace":workspace,"delta_versions":[0]},
-            "fixture_profile":name,"full_name":format!("preview.analytics.{name}"),
+            "fixture_profile":if benchmark {"benchmark-orders"} else {name},"full_name":format!("preview.analytics.{name}"),
             "readers":{"a":{"principal":READER,"token_file":serve.then_some(token_a)},
                        "b":{"principal":OTHER_READER,"token_file":serve.then_some(token_b)}},
             "activation":{"principal":ACTIVATION,"token_file":serve.then_some(activation_token)},
             "serve":serve,"token_expires_at_epoch_seconds":exp,"control_socket":serve.then_some(control_path),
             "mount":{"ordinary_delta_stage_http":ordinary_stage.as_u16(),"preview_prepare_http":200,"owner_etag_header":null},
             "commit":commit,
-            "log_sha256":{"axon_source":(!orders).then_some(LOG_SHA),"orders_source":orders.then_some(ORDERS_LOG_SHA),
+            "log_sha256":{"axon_source":(!orders).then_some(LOG_SHA),"orders_source":orders.then(|| digest(log.as_bytes())),
                           "staged":digest(log.as_bytes()),"committed":digest(&committed_log),"served":objects[0]["sha256"]},
             "parquet":parquet,"manifest":objects,
             "ranges":{"log":log_range,"parquet_before":baseline,"parquet_restored":restored},
@@ -767,8 +942,11 @@ async fn local_governed_delta_preview_minio() {
             "select_admin":{"delete":delete_status,"put":put_status,"restored_same_preparation":true,
                             "restored_same_manifest":true,"elapsed_ms":elapsed.as_millis()},
             "replacement_control":replacement
-        }),
-    );
+    });
+    if let Some(pin) = fixture_pin {
+        evidence["fixture_pin"] = pin;
+    }
+    let receipt = write_proof_json(&directory, "receipt.pending.json", &evidence);
     fs::rename(receipt, directory.join("receipt.json")).unwrap();
     if let Some(control) = control {
         let expires = UNIX_EPOCH + Duration::from_secs(exp);

@@ -22,7 +22,7 @@ def load(path):
 
 def rows(log, label):
     prefix = label + " "
-    return [json.loads(line[len(prefix):]) for line in log if line.startswith(prefix)]
+    return [json.loads(line[len(prefix):]) for line in log if line.startswith(prefix + "{")]
 
 
 def exact(version):
@@ -42,6 +42,7 @@ def public_version(version):
 
 def verify_inventory(inventory, scope, writes):
     require(inventory["Prefix"] == scope and inventory["IsTruncated"] is False
+            and not inventory.get("NextKeyMarker") and not inventory.get("NextVersionIdMarker")
             and not inventory.get("DeleteMarkers"), "bounded inventory with zero delete markers")
     observed = Counter()
     latest = {}
@@ -70,7 +71,8 @@ def verify_inventory(inventory, scope, writes):
             current[key] = version
             expected[(key, version)] += 1
         else:
-            require(row["status"] == 412 and row["if_match"] and version == current[key],
+            require(row["status"] == 412 and row["if_match"] and version == current[key]
+                    and exact(row["expected"])[0] != version[0],
                     "stale selector refusal and winner readback")
     require(expected == observed and current == latest, "full inventory and latest versions")
 
@@ -102,6 +104,7 @@ def verify_race(case, order, writes, expected):
                 and wire["status"] == status, "stock/fixture CAS bound to wire evidence")
     return {
         "order": order,
+        "selector_key": HEAD[1:],
         "initial": public_version(initial),
         "selected": public_version(selected),
         "selected_sha256": case["selected_sha256"],
@@ -138,13 +141,19 @@ def verify_restart(log, writes):
                 and row["status"] == ("acknowledged" if restored else "retryable_unavailable"),
                 "fresh reads, route admission and wire PUT budget")
     (recovery,) = rows(log, "selector-s3-recovery")
-    process_heads = [row for row in writes
-                     if "/process-gap/" in row["key"] and row["key"].endswith(HEAD)]
+    process_heads = [row for row in writes if row["key"] == recovery["selector_key"]]
     selected = process_heads[-1]
     require(selected["status"] == 200 and selected["observed"] == recovery["selected"]
             and selected["body_sha256"] == recovery["selected_sha256"] and recovery["sequence"] == 2,
             "preserved selected authority after restart and fixture append")
-    return {"operator_exit": exits[0]["code"], "cut": ack["cut"], "routes": routes,
+    public_routes = [
+        {"phase": row["phase"], "pid": row["pid"], "status": row["status"],
+         "read_sequence": row["read_sequence"], "attached_dispatches": row["boundary"]["attached_dispatches"],
+         "direct_dispatches": row["boundary"]["direct_dispatches"], "wire_puts": row["wire_puts"]}
+        for row in routes
+    ]
+    public_routes[-1]["receipt_sha256"] = routes[-1]["mutation"]["receipt_sha256"]
+    return {"operator_exit": exits[0]["code"], "cut": ack["cut"], "routes": public_routes,
             "selected": public_version(recovery["selected"]), "fresh_read_sequence": 2}
 
 
@@ -152,6 +161,9 @@ def main(scratch, evidence):
     log = (scratch / "actor.log").read_text().splitlines()
     puts = rows(log, "selector-s3-put")
     direct, attached = rows(log, "catalog-shared-selector")
+    (refusals,) = rows(log, "catalog-shared-selector-stock-refusals")
+    require(refusals == {"stale_resume_additional_puts": 0, "next_requests": 2,
+                         "next_request_puts": 0}, "stock writer PUT budget after loss")
     require(direct["selector_key"] != attached["selector_key"], "independent race fixtures")
     inventory = load(scratch / "after.json")
     scope = os.environ["ARCO_SELECTOR_EMULATOR_PREFIX"] + "/"
@@ -163,6 +175,7 @@ def main(scratch, evidence):
         "transport": "versioned loopback S3 emulator",
         "ordering": "both contenders prepared before ordered network dispatch",
         "route": "synthetic fixture",
+        "stock_refusal_after_attachment": refusals,
         "races": [
             verify_race(direct, "direct-first", puts, [(9, 200), (10, 412), (10, 200)]),
             verify_race(attached, "attachment-first", puts, [(10, 200), (9, 412)]),
@@ -173,11 +186,6 @@ def main(scratch, evidence):
         "append_versions": [public_version(row["observed"]) for row in slots],
         "build_sha256": sha256((evidence / "build.txt").read_bytes()).hexdigest(),
     }
-    # Keep route boundary counts and receipt digests without actor-supplied IDs.
-    for route in result["process_gap"]["routes"]:
-        mutation = route.pop("mutation")
-        if mutation:
-            route["receipt_sha256"] = mutation["receipt_sha256"]
     output = json.dumps(result, indent=2) + "\n"
     (evidence / "qualification.json").write_text(output)
     print(output, end="")

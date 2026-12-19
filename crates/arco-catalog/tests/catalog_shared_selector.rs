@@ -343,7 +343,7 @@ async fn direct_wins_then_attachment_revalidates_and_preserves_records() {
 }
 
 async fn direct_wins(fixture: Fixture) {
-    timeout(Duration::from_secs(60), async {
+    timeout(Duration::from_mins(1), async {
         let stock_pause = Arc::new(Pause::default());
         let claim_pause = Arc::new(Pause::default());
         let stock_storage = fixture.storage(Backend::direct(&fixture, Some(stock_pause.clone())));
@@ -444,7 +444,7 @@ async fn attachment_wins_then_stock_refuses_and_exact_claim_appends() {
 }
 
 async fn attachment_wins(fixture: Fixture) {
-    timeout(Duration::from_secs(60), async {
+    timeout(Duration::from_mins(1), async {
         let stock_pause = Arc::new(Pause::default());
         let claim_pause = Arc::new(Pause::default());
         let stock_storage = fixture.storage(Backend::direct(&fixture, Some(stock_pause.clone())));
@@ -480,6 +480,17 @@ async fn attachment_wins(fixture: Fixture) {
             .await,
         );
         assert_attached_refusal(mutation.publish(fixture.raw.clone()).await);
+        let next_request_puts = fixture.trace.puts() - before;
+        assert_eq!(next_request_puts, 0);
+        writeln!(
+            std::io::stdout().lock(),
+            "catalog-shared-selector-stock-refusals {}",
+            json!({
+                "stale_resume_additional_puts": stale_task_puts,
+                "next_requests": 2,
+                "next_request_puts": next_request_puts,
+            })
+        ).unwrap();
         assert_attached_refusal(
             shared_selector::store(fixture.raw.clone())
                 .at_current_writer_epoch()

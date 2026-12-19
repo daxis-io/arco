@@ -102,7 +102,9 @@ fn wire_puts() -> usize {
 }
 
 fn emit(kind: &str, data: &Value) {
-    writeln!(std::io::stdout().lock(), "selector-s3-{kind} {data}").unwrap();
+    let mut stdout = std::io::stdout().lock();
+    writeln!(stdout, "selector-s3-{kind} {data}").unwrap();
+    stdout.flush().unwrap();
 }
 
 fn provider_version(token: &str) -> Value {
@@ -158,6 +160,7 @@ impl StorageBackend for Emulator {
             }
         };
         assert_eq!(std::mem::take(&mut wire.responses), [(0, Some(status))]);
+        drop(wire);
         emit(
             "put",
             &json!({
@@ -178,7 +181,7 @@ impl StorageBackend for Emulator {
         max: usize,
     ) -> arco_core::Result<(Bytes, ObjectMeta)> {
         let (bytes, mut meta) = self.0.get_bounded_with_meta(&Self::key(path), max).await?;
-        meta.path = path.to_owned();
+        path.clone_into(&mut meta.path);
         Ok((bytes, meta))
     }
 
@@ -188,7 +191,7 @@ impl StorageBackend for Emulator {
 
     async fn head(&self, path: &str) -> arco_core::Result<Option<ObjectMeta>> {
         Ok(self.0.head(&Self::key(path)).await?.map(|mut meta| {
-            meta.path = path.to_owned();
+            path.clone_into(&mut meta.path);
             meta
         }))
     }
@@ -273,7 +276,7 @@ async fn process_gap() {
         &dir.join("plan.json"),
         &ExpectedRoute {
             claim: claim.clone(),
-            seed_id: seed_row.id.to_string(),
+            seed_id: seed_row.id.clone(),
         },
     );
     let mut pids = vec![run_actor(&dir, "attach", AFTER_ACK).await];
@@ -323,6 +326,7 @@ async fn process_gap() {
         "recovery",
         &json!({
             "seed": seed_record, "sequence": after.token.logical_sequence(),
+            "selector_key": fixture.key,
             "selected_sha256": digest(&selected.bytes), "selected": provider_version(&selected.version),
         }),
     );
@@ -354,7 +358,7 @@ async fn route_actor() {
         let cut = current_cut(&fresh).await;
         assert_eq!(cut.token.logical_sequence(), 1);
         let row = shared_selector::catalog(fresh).get_catalog("seed").await.unwrap().unwrap();
-        assert_eq!(row.id.to_string(), plan.seed_id);
+        assert_eq!(row.id, plan.seed_id);
         let hint_file = dir.join(format!("{phase}.hint"));
         let hint = if phase == "absent" {
             assert!(!hint_file.exists());

@@ -480,6 +480,43 @@ async fn run(
             }
             Ok(output)
         }
+        ("sealed-batch", [claim, count, key_prefix]) => {
+            let count: usize = count.parse()?;
+            if !(1..=256).contains(&count)
+                || key_prefix.is_empty()
+                || !key_prefix
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+            {
+                return Err("invalid sealed WAL batch arguments".into());
+            }
+            let mut owner = SealedWalOwner::attach(storage, "catalog", claim).await?;
+            let mut samples_us = Vec::with_capacity(count);
+            let mut last = None;
+            for index in 0..count {
+                let started = Instant::now();
+                last = Some(
+                    owner
+                        .append(
+                            &format!("{key_prefix}-request-{index:04}"),
+                            vec![Change::Put {
+                                key: format!("catalog/{key_prefix}-{index:04}"),
+                                value: format!("table-{key_prefix}-{index:04}")
+                                    .as_bytes()
+                                    .to_vec()
+                                    .into(),
+                            }],
+                        )
+                        .await?,
+                );
+                samples_us.push(started.elapsed().as_secs_f64() * 1_000_000.0);
+            }
+            Ok(json!({
+                "status": "batch_applied",
+                "samples_us": samples_us,
+                "revision": last.map(|commit| commit.token.logical_revision),
+            }))
+        }
         ("sealed-read", [epoch, slot, revision, digest]) => {
             let digest = hex::decode(digest)?;
             let digest: [u8; 32] = digest

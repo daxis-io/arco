@@ -5,7 +5,11 @@
     reason = "the staging runner reads the actor's JSON outcome"
 )]
 
-use std::{env, sync::Arc, time::Duration};
+use std::{
+    env,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use moraine_slatedb_probe::writer::SlateWriter;
 use serde_json::{Value, json};
@@ -31,22 +35,22 @@ fn settings() -> Settings {
 fn store(workspace: &str) -> Result<Arc<dyn ObjectStore>> {
     let bucket = env::var("MORAINE_BUCKET")?;
     let prefix = env::var("MORAINE_PREFIX")?;
-    let scoped_prefix = format!(
-        "{prefix}/tenant={TENANT}/workspace={workspace}/slatedb-writer"
-    );
+    let scoped_prefix = format!("{prefix}/tenant={TENANT}/workspace={workspace}/slatedb-writer");
     let s3 = slatedb::object_store::aws::AmazonS3Builder::from_env()
         .with_bucket_name(bucket)
         .build()?;
-    Ok(Arc::new(
-        slatedb::object_store::prefix::PrefixStore::new(s3, scoped_prefix),
-    ))
+    Ok(Arc::new(slatedb::object_store::prefix::PrefixStore::new(
+        s3,
+        scoped_prefix,
+    )))
 }
 
 async fn run(workspace: &str, command: &str, args: &[String]) -> Result<Value> {
     let object_store = store(workspace)?;
     match (command, args) {
         ("slatedb-init", []) => {
-            let writer = SlateWriter::open_with_settings("catalog", object_store, settings()).await?;
+            let writer =
+                SlateWriter::open_with_settings("catalog", object_store, settings()).await?;
             writer.ensure_genesis().await?;
             writer.close().await?;
             Ok(json!({"status": "initialized"}))
@@ -67,8 +71,42 @@ async fn run(workspace: &str, command: &str, args: &[String]) -> Result<Value> {
                 "table": {"id": request_id, "name": table},
             }))
         }
+        ("slatedb-batch", [count, key_prefix]) => {
+            let count: usize = count.parse()?;
+            if !(1..=256).contains(&count)
+                || key_prefix.is_empty()
+                || !key_prefix
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+            {
+                return Err("invalid SlateDB batch arguments".into());
+            }
+            let writer =
+                SlateWriter::open_with_settings("catalog", object_store, settings()).await?;
+            writer.ensure_genesis().await?;
+            let mut samples_us = Vec::with_capacity(count);
+            let mut revision = 0;
+            for index in 0..count {
+                let started = Instant::now();
+                let receipt = writer
+                    .mutate(
+                        &format!("{key_prefix}-request-{index:04}"),
+                        &format!("{key_prefix}-{index:04}"),
+                    )
+                    .await?;
+                revision = receipt.revision;
+                samples_us.push(started.elapsed().as_secs_f64() * 1_000_000.0);
+            }
+            writer.close().await?;
+            Ok(json!({
+                "status": "batch_applied",
+                "samples_us": samples_us,
+                "revision": revision,
+            }))
+        }
         ("slatedb-read", [table]) => {
-            let writer = SlateWriter::open_with_settings("catalog", object_store, settings()).await?;
+            let writer =
+                SlateWriter::open_with_settings("catalog", object_store, settings()).await?;
             let head = writer.head().await?;
             let value = writer.table_value(table).await?;
             writer.close().await?;

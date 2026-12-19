@@ -160,6 +160,12 @@ impl ObjectStore for MicrosoftAzure {
                     // Early return the error. We ignore the paths that have already been
                     // collected into the chunk.
                     let locations = locations.map_err(|e| e.1)?;
+                    // Arco: a one-object batch is an ordinary DELETE, as in
+                    // object_store 0.11; larger batches keep the blob batch.
+                    if let [location] = locations.as_slice() {
+                        client.delete_request(location).await?;
+                        return Ok(futures_util::stream::iter(vec![Ok(location.clone())]));
+                    }
                     client
                         .bulk_delete_request(locations)
                         .await

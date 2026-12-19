@@ -890,19 +890,19 @@ impl ClientOptions {
     #[cfg(all(feature = "reqwest", not(target_arch = "wasm32")))]
     fn client_with_policy(&self, single_attempt: bool) -> Result<reqwest::Client> {
         let mut builder = reqwest::ClientBuilder::new();
+        // Installing a qualification hook before construction applies the same
+        // single-attempt transport policy as the exact-version delete: no proxy,
+        // no redirects and no reqwest retries. Clients built by a custom
+        // `HttpConnector` do not pass through here and are not covered.
+        #[cfg(feature = "qualification-http-observer")]
+        let single_attempt = single_attempt
+            || crate::QUALIFICATION_HTTP_OBSERVER.get().is_some()
+            || crate::QUALIFICATION_SIMULATED_CONDITIONAL_CONFLICT
+                .get()
+                .is_some();
         if single_attempt {
             builder = builder
                 .no_proxy()
-                .redirect(reqwest::redirect::Policy::none())
-                .retry(reqwest::retry::never());
-        }
-        #[cfg(feature = "qualification-http-observer")]
-        if crate::QUALIFICATION_HTTP_OBSERVER.get().is_some()
-            || crate::QUALIFICATION_SIMULATED_CONDITIONAL_CONFLICT
-                .get()
-                .is_some()
-        {
-            builder = builder
                 .redirect(reqwest::redirect::Policy::none())
                 .retry(reqwest::retry::never());
         }

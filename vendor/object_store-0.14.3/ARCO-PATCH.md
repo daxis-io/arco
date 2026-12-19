@@ -47,6 +47,27 @@ observer needs the retry loop's attempt index.
    acknowledges only a 204 with the exact version header and no delete marker.
 6. `src/aws/mod.rs`: `#[doc(hidden)] AmazonS3::delete_version_once`.
 
+7. Qualification transport scope: with an observer or the simulated-conflict switch
+   installed before a client is built, `ClientOptions::client()` applies the same
+   single-attempt policy as the exact-version delete (no proxy, no redirects, no
+   reqwest retries). Production clients are unchanged. Clients created by a custom
+   `HttpConnector` do not pass through `ClientOptions::client()` and are not covered.
+8. Single-key deletes: 0.14's `ObjectStoreExt::delete` sends one-element
+   `delete_stream` batches. S3, GCS and Azure `delete_stream` now send a chunk of
+   exactly one location as an ordinary `DELETE` (S3 `DELETE /key`, so the
+   delete-marker observer callback still fires; Azure gained `delete_request` with
+   `x-ms-delete-snapshots: include` as in 0.11). Chunks of two or more keep
+   DeleteObjects, the GCS JSON batch and the Azure blob batch, and a missing key still
+   maps to `NotFound`. `disable_bulk_delete` was not used because it also removes batching.
+9. Create conflicts: 0.14 retries a 409 on `If-None-Match: *` creates. Arco keeps the
+   0.11 behavior: the create's 409 is surfaced once as `AlreadyExists`. Only the
+   `If-Match` update keeps `retry_on_conflict`, so the simulated conditional conflict
+   applies only to that path.
+10. Undecodable terminal bodies: when a non-success response body is not UTF-8,
+    `RequestError::Status { status, body: None }` is returned (0.14 returned
+    `RequestError::Http` with no status), so 404/409/412 keep their typed errors. With
+    no body the simulated conflict classifier fails closed as unconfirmed.
+
 ## Dependencies this version brings
 
 reqwest 0.13 (the workspace's own reqwest stays 0.12.28 for Arco code), rand 0.10,

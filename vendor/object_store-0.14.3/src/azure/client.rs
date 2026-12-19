@@ -101,6 +101,12 @@ pub(crate) enum Error {
         path: String,
     },
 
+    #[error("Error performing delete request {}: {}", path, source)]
+    DeleteRequest {
+        source: crate::client::retry::RetryError,
+        path: String,
+    },
+
     #[error("Error performing bulk delete request: {}", source)]
     BulkDeleteRequest {
         source: crate::client::retry::RetryError,
@@ -174,6 +180,7 @@ impl From<Error> for crate::Error {
         match err {
             Error::GetRequest { source, path }
             | Error::PutRequest { source, path }
+            | Error::DeleteRequest { source, path }
             | Error::ListRequest { source, path } => source.error(STORE, path),
             _ => Self::Generic {
                 store: STORE,
@@ -746,6 +753,28 @@ impl AzureClient {
 
         serialize_end_marker(&mut body_bytes, boundary);
         Ok(body_bytes)
+    }
+
+    /// Delete one blob with a plain `DELETE` request (Arco: used for one-object batches).
+    ///
+    /// <https://learn.microsoft.com/en-us/rest/api/storageservices/delete-blob>
+    pub(crate) async fn delete_request(&self, path: &Path) -> Result<()> {
+        let credential = self.get_credential().await?;
+        let sensitive = self.config.is_sensitive(&credential);
+        let url = self.config.path_url(path);
+        self.client
+            .delete(url.as_str())
+            .header("x-ms-delete-snapshots", "include")
+            .with_azure_authorization(self.crypto(), &credential, &self.config.account)?
+            .retryable(&self.config.retry_config)
+            .sensitive(sensitive)
+            .send()
+            .await
+            .map_err(|source| Error::DeleteRequest {
+                source,
+                path: path.as_ref().into(),
+            })?;
+        Ok(())
     }
 
     pub(crate) async fn bulk_delete_request(&self, paths: Vec<Path>) -> Result<Vec<Result<Path>>> {

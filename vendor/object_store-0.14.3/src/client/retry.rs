@@ -590,6 +590,13 @@ impl RetryableRequest {
                                     status,
                                     body: Some(body),
                                 },
+                                // Arco: keep the status of a terminal response whose body is
+                                // not UTF-8 so 404/409/412 still map to typed errors. The
+                                // body is dropped, so strict conflict classification fails
+                                // closed.
+                                Err(e) if e.kind() == HttpErrorKind::Decode => {
+                                    RequestError::Status { status, body: None }
+                                }
                                 Err(e) => RequestError::Http(e),
                             };
                             return Err(self.err(source, ctx));

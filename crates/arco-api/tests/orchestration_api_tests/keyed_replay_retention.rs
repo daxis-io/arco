@@ -106,19 +106,31 @@ async fn complete(router: &Router, run_id: &str) -> Result<()> {
         StatusCode::OK,
     )
     .await?;
-    assert_eq!(claim["status"], "granted", "{claim}");
-    let envelope = &claim["grant"]["envelope"];
-    assert_eq!(envelope["runId"], run_id);
-    let task_id = envelope["taskId"].as_str().context("task ID")?;
-    let token = envelope["taskToken"].as_str().context("callback token")?;
+    assert_eq!(
+        claim.get("status").and_then(Value::as_str),
+        Some("granted"),
+        "{claim}"
+    );
+    let envelope = claim.pointer("/grant/envelope").context("claim envelope")?;
+    assert_eq!(envelope.get("runId").and_then(Value::as_str), Some(run_id));
+    let task_id = envelope
+        .get("taskId")
+        .and_then(Value::as_str)
+        .context("task ID")?;
+    let token = envelope
+        .get("taskToken")
+        .and_then(Value::as_str)
+        .context("callback token")?;
     let mut body = json!({
-        "attempt": envelope["attempt"],
-        "attemptId": envelope["attemptId"],
+        "attempt": envelope.get("attempt").context("claim attempt")?,
+        "attemptId": envelope.get("attemptId").context("claim attempt ID")?,
         "workerId": "first",
     });
     for action in ["started", "completed"] {
         if action == "completed" {
-            body["outcome"] = json!("SUCCEEDED");
+            body.as_object_mut()
+                .context("callback request object")?
+                .insert("outcome".into(), json!("SUCCEEDED"));
         }
         let result = request(
             router,
@@ -131,7 +143,10 @@ async fn complete(router: &Router, run_id: &str) -> Result<()> {
         )
         .await?;
         if action == "completed" {
-            assert_eq!(result["finalState"], "SUCCEEDED");
+            assert_eq!(
+                result.get("finalState").and_then(Value::as_str),
+                Some("SUCCEEDED")
+            );
         }
     }
     Ok(())

@@ -14,6 +14,13 @@ the full catalog unit suite and the existing `catalog_authority_control_v1`
 and `adr045_writers` integration suites. Ignored tests remain explicitly
 unqualified, rather than being counted as passing.
 
+Opt-in parallel immutable publication has a separate feature gate: run the four
+`parallel_publication` unit tests with `experimental-parallel-publication`.
+They cover waiting for every artifact before selecting HEAD, draining failed
+uploads, cancellation without detached HEAD publication, and optional-anchor
+dependencies. The default unit suite covers serial-default failure ordering;
+journal maintenance tests do not replace these feature-specific checks.
+
 The control integration suite includes stable object IDs, name/column indexes
 and atomic projection intents; catalog/schema/table pagination pinned across
 head advancement; parent renames/recreation; cascades; projection recovery;

@@ -62,6 +62,8 @@ jobs:
           cargo clippy --locked -p arco-catalog --features test-utils --lib --tests -j 2 -- -D warnings
           cargo test --locked -p arco-catalog --features test-utils --lib -j 2 \
             2>&1 | tee receipts/catalog-unit.log
+          cargo test --locked -p arco-catalog --features test-utils,experimental-parallel-publication \
+            --lib parallel_publication -j 2 2>&1 | tee receipts/parallel-publication.log
           cargo test --locked -p arco-core --lib root_storage::tests::same_root -j 2
           cargo test --locked -p arco-catalog --doc StateToken -j 2
           cargo test --locked -p arco-catalog --features test-utils \

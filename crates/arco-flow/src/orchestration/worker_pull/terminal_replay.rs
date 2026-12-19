@@ -117,7 +117,7 @@ impl WorkerPull {
         Ok(reference)
     }
 
-    async fn read_fixture_terminal_wave(
+    pub(super) async fn read_fixture_terminal_wave(
         &self,
         reference: &TerminalRef,
     ) -> PullResult<TerminalWave> {
@@ -169,6 +169,7 @@ impl WorkerPull {
         if !self.fixture_terminal_replay {
             return Err(PullError::Conflict("fixture terminal replay is disabled"));
         }
+        // Fenced fixture transactions require this evidence before deciding, including live work.
         let wave = self.read_fixture_terminal_wave(reference).await?;
         if wave.runs.is_empty()
             || wave.runs.len() > FIXTURE_HISTORY_TASKS

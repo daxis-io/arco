@@ -28,6 +28,12 @@ async fn cut_once(host: &WorkerPull, reference: &TerminalRef) -> PullResult<Orch
         guard.fencing_token().sequence(),
         None,
         &mut |fold, state, now, _| {
+            if let Some(selected) = &state.fixture_terminal_wave {
+                if selected == reference {
+                    return Ok(Decision::unchanged(0));
+                }
+                return Err(PullError::Conflict("fixture terminal cut already selected"));
+            }
             let mut decision = host.prepare_advance(fold, state, now)?;
             assert_eq!(decision.events.len(), MAX_ADVANCE_ITEMS);
             assert!(decision.events.iter().all(|event| matches!(
@@ -225,8 +231,27 @@ async fn fixture_terminal_cut_selects_replay_and_admits_exact_plan_201() {
     assert_candidate_full(&host, &candidate).await;
     assert_budget(&host, 100, 200).await;
 
-    let selected = cut_once(&host, &reference).await.unwrap();
-    let frontier = selected
+    backend.pointer_writes.lock().unwrap().clear();
+    backend.arm(Fault::ReadBack);
+    assert!(matches!(cut_once(&host, &reference).await,
+        Err(PullError::Authority(Error::Core(arco_core::Error::Storage { message, .. })))
+            if message == "fixture: selected pointer read failed"));
+    let selected_version = pointer_version(&storage).await;
+    assert_ne!(selected_version, bumped);
+    assert!(matches!(
+        backend.pointer_writes.lock().unwrap().as_slice(),
+        [(WritePrecondition::MatchesVersion(expected), WriteResult::Success { version })]
+            if expected == &bumped && version == &selected_version
+    ));
+    drop(host);
+    let host = terminal_host(&clock, &storage);
+    let (readback, fold) = host.compactor.load_state().await.unwrap();
+    assert_ne!(readback.revision_ulid, before.revision_ulid);
+    assert_eq!(
+        readback.previous_manifest_path,
+        Some(orchestration_manifest_snapshot_path(&before.manifest_id))
+    );
+    let frontier = readback
         .watermarks
         .last_committed_event_id
         .as_ref()
@@ -236,12 +261,9 @@ async fn fixture_terminal_cut_selects_replay_and_admits_exact_plan_201() {
         frontier.parse::<Ulid>().unwrap().timestamp_ms(),
         u64::try_from((host.clock)().timestamp_millis()).unwrap()
     );
-    drop(host);
-    let host = terminal_host(&clock, &storage);
-    let (readback, fold) = host.compactor.load_state().await.unwrap();
-    assert_eq!(selected.revision_ulid, readback.revision_ulid);
     let state = readback.worker_pull.as_ref().unwrap();
     assert_eq!(state.fixture_terminal_wave.as_ref(), Some(&reference));
+    assert_eq!(storage.get_raw(&reference.path()).await.unwrap(), record);
     assert_eq!(state.receipts, before_state.receipts);
     assert_eq!(state.permits, [Some(live.generation)]);
     assert_eq!(fold.runs[live_id].state, RunState::Running);
@@ -250,6 +272,16 @@ async fn fixture_terminal_cut_selects_replay_and_admits_exact_plan_201() {
         (101..=200).map(|index| format!("run-{index}")).collect()
     );
     assert!(fold.tasks.keys().all(|(id, _)| !older_ids.contains(id)));
+    assert_budget(&host, 100, 100).await;
+    let retry = cut_once(&host, &reference).await.unwrap();
+    assert_eq!(retry.manifest_id, readback.manifest_id);
+    assert_eq!(retry.revision_ulid, readback.revision_ulid);
+    assert!(matches!(
+        cut_once(&host, &changed).await,
+        Err(PullError::Conflict("fixture terminal cut already selected"))
+    ));
+    assert_eq!(pointer_version(&storage).await, selected_version);
+    assert_eq!(backend.pointer_writes.lock().unwrap().len(), 1);
     assert_budget(&host, 100, 100).await;
     assert_eq!(frozen_bytes(&storage, 1..=200).await, accepted_bytes);
     inventory(
@@ -263,7 +295,7 @@ async fn fixture_terminal_cut_selects_replay_and_admits_exact_plan_201() {
     .await;
 
     let rebinding_bytes = Box::pin(assert_terminal_replay(
-        &host, &old, &candidate, &reference, record, &readback,
+        &host, &old, &candidate, &reference, &changed, record, &readback,
     ))
     .await;
     host.accept_plan(&candidate).await.unwrap();
@@ -320,6 +352,7 @@ async fn assert_terminal_replay(
     old: &AcceptedRunPlan,
     candidate: &AcceptedRunPlan,
     reference: &TerminalRef,
+    shorter: &TerminalRef,
     record: Bytes,
     selected: &OrchestrationManifest,
 ) -> usize {
@@ -346,11 +379,52 @@ async fn assert_terminal_replay(
         host.accept_plan(&rebinding).await,
         Err(PullError::Conflict("run has a different accepted plan"))
     ));
-    for corrupt in [
-        None,
-        Some(Bytes::from_static(b"short")),
-        Some(Bytes::from(vec![0; record.len()])),
-    ] {
+    Box::pin(assert_corrupt_terminal_wave(
+        host, old, candidate, reference, shorter, record,
+    ))
+    .await;
+    assert_eq!(host.accept_plan(old).await.unwrap(), selected.revision_ulid);
+    assert_eq!(pointer_version(storage).await, version);
+    storage
+        .get_raw(&plan_path("different-plan").unwrap())
+        .await
+        .unwrap()
+        .len()
+}
+
+async fn assert_corrupt_terminal_wave(
+    host: &WorkerPull,
+    old: &AcceptedRunPlan,
+    candidate: &AcceptedRunPlan,
+    reference: &TerminalRef,
+    shorter: &TerminalRef,
+    record: Bytes,
+) {
+    let storage = &host.storage;
+    let version = pointer_version(storage).await;
+    let mut altered = host.read_fixture_terminal_wave(reference).await.unwrap();
+    altered.runs.get_mut("run-100").unwrap().state = RunState::Cancelled;
+    let same_length: Bytes = arco_core::canonical_json::to_canonical_bytes(&altered)
+        .unwrap()
+        .into();
+    assert_eq!(same_length.len(), record.len());
+    assert_ne!(same_length, record);
+
+    let shorter_bytes = storage.get_raw(&shorter.path()).await.unwrap();
+    assert!(shorter_bytes.len() < record.len());
+    assert_eq!(
+        host.read_fixture_terminal_wave(shorter).await.unwrap().runs["run-100"].state,
+        RunState::Failed
+    );
+    // Keep the shorter wave's exact digest and change only the expected length.
+    let mut wrong_length = shorter.clone();
+    wrong_length.bytes = reference.bytes;
+    assert!(matches!(
+        host.read_fixture_terminal_wave(&wrong_length).await,
+        Err(PullError::Retryable(INVALID_WAVE))
+    ));
+
+    for corrupt in [None, Some(same_length), Some(shorter_bytes)] {
         storage.delete(&reference.path()).await.unwrap();
         if let Some(bytes) = corrupt {
             assert!(matches!(
@@ -367,22 +441,20 @@ async fn assert_terminal_replay(
                 Err(PullError::Retryable(INVALID_WAVE))
             ));
         }
+        assert!(matches!(
+            host.claim("right", "corrupt-terminal").await,
+            Err(PullError::Retryable(INVALID_WAVE))
+        ));
         assert_eq!(pointer_version(storage).await, version);
     }
     assert!(matches!(
         storage
-            .put_raw(&reference.path(), record, WritePrecondition::None)
+            .put_raw(&reference.path(), record.clone(), WritePrecondition::None)
             .await
             .unwrap(),
         WriteResult::Success { .. }
     ));
-    assert_eq!(host.accept_plan(old).await.unwrap(), selected.revision_ulid);
-    assert_eq!(pointer_version(storage).await, version);
-    storage
-        .get_raw(&plan_path("different-plan").unwrap())
-        .await
-        .unwrap()
-        .len()
+    assert_eq!(storage.get_raw(&reference.path()).await.unwrap(), record);
 }
 
 #[tokio::test]

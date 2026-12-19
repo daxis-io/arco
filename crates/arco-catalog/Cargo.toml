@@ -24,6 +24,8 @@ azure = ["arco-core/azure"]
 jwt-aws-lc = ["arco-core/jwt-aws-lc"]
 jwt-rust-crypto = ["jwt-aws-lc"]
 test-utils = ["arco-core/test-utils", "dep:proptest", "dep:tempfile", "dep:allocation-counter"]
+# Qualification only: provider latency must pass before enabling this by default.
+experimental-parallel-publication = []
 # The normal ADR-045 format-capability marker writer, for cutover tooling
 # and tests. P3b orphan recovery has a separate, receipt-bound writer. Only dev-dependencies enable it, and the
 # storage access contract test checks that the binary packages' normal builds

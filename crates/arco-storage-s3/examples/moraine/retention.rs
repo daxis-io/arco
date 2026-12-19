@@ -9,7 +9,8 @@ use super::{
     open_cut, parent_pointer, revision, sequence,
 };
 
-pub(super) const VERSION: u32 = 9002;
+pub(super) use arco_catalog::qualification_inline::RETENTION_VERSION as VERSION;
+use arco_catalog::qualification_inline::check_retention_manifest as check_manifest;
 const DAY: i64 = 86_400;
 const SKEW: i64 = 3_600;
 
@@ -36,20 +37,6 @@ fn age(stamp: Option<DateTime<Utc>>, now: i64) -> Result<i64> {
 
 pub(super) fn protected(head: &ObjectMeta, now: i64) -> Result<bool> {
     Ok(age(head.last_modified, now)? <= 30 * DAY + SKEW)
-}
-
-pub(super) fn check_manifest(manifest: &Value) -> Result<()> {
-    if manifest["format_version"] != 9
-        || manifest["base_states"] != json!([])
-        || manifest["anchor_states"] != json!([])
-        || !manifest["maintenance_intent"].is_null()
-        || !manifest["retention_horizon"].is_null()
-        || !manifest["equivalence"].is_null()
-        || !manifest["age_anchor"].is_null()
-    {
-        return Err("unsupported retention manifest".into());
-    }
-    Ok(())
 }
 
 pub(super) fn check_successor(
@@ -114,6 +101,7 @@ async fn live_paths(
                 format_version: VERSION,
                 pointer: parent,
                 inline: BTreeMap::new(),
+                native_create_retry: None,
             },
         )
         .await?;

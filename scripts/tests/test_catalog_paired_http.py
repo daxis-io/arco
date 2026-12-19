@@ -1,7 +1,15 @@
 import unittest
 from types import SimpleNamespace
 
-from catalog_paired_http import HEAD, ROOT, VersionedFixture, reconcile
+from catalog_paired_http import (
+    CATALOG,
+    HEAD,
+    ROOT,
+    VersionedFixture,
+    family_attempt_deltas,
+    family_attempts,
+    reconcile,
+)
 
 
 class PairedHTTPTests(unittest.TestCase):
@@ -49,3 +57,22 @@ class PairedHTTPTests(unittest.TestCase):
         for mismatch in ({"response_version": None}, {"path": ROOT + "other"}):
             with self.subTest(mismatch=mismatch), self.assertRaises(AssertionError):
                 reconcile(observer, [{**actual, **mismatch}], ["create"])
+
+    def test_family_deltas_keep_signed_changes_and_omit_matches(self):
+        selected = f"{CATALOG}/indexes/seed.idx"
+        other = f"{CATALOG}/indexes/other.idx"
+        marker = "manifests/format-capability-marker.json"
+        base = [
+            {"path": ROOT + path, "method": method}
+            for path, method in ((selected, "HEAD"), (other, "PUT"), (marker, "HEAD"))
+        ]
+        candidate = [*base[:2], {"path": ROOT + HEAD, "method": "GET"}]
+        reference_counts = family_attempts(base, selected)
+        candidate_counts = family_attempts(candidate, selected)
+        self.assertEqual(reference_counts["selected-directory"], {"HEAD": 1})
+        self.assertEqual(reference_counts["indexes"], {"PUT": 1})
+        self.assertEqual(
+            family_attempt_deltas(reference_counts, candidate_counts),
+            {"head": {"GET": 1}, marker: {"HEAD": -1}},
+        )
+        self.assertEqual(family_attempt_deltas(reference_counts, reference_counts), {})

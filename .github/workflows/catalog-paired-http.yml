@@ -12,6 +12,7 @@ on:
       - 'crates/arco-storage-s3/examples/moraine/paired.rs'
       - 'scripts/tests/catalog_paired_http.py'
       - 'scripts/tests/moraine_one_put_loopback.py'
+      - 'scripts/tests/test_catalog_paired_http.py'
 
 permissions:
   contents: read
@@ -39,6 +40,12 @@ jobs:
         with:
           persist-credentials: false
           fetch-depth: 0
+      - name: Test paired HTTP verifier and inherited rehearsal helpers
+        shell: bash
+        run: |
+          for test in test_catalog_paired_http.py test_catalog_inline_warm_s3.py test_moraine_one_put_rehearsal.py; do
+            python3 -B -m unittest discover -s scripts/tests -p "$test" -v
+          done
       - name: Prepare pinned sources and evidence directory
         id: prepare
         shell: bash
@@ -61,14 +68,45 @@ jobs:
           git fetch --no-tags origin refs/pull/647/head refs/pull/629/head
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
           git merge-base --is-ancestor "$MEASUREMENT_BASE" HEAD
-          git cat-file -e "$REVIEWED_HARNESS^{commit}"
           test "$(git merge-base "$REFERENCE" "$CANDIDATE")" = "$REFERENCE"
           test -z "$(git status --porcelain)"
-          git diff --binary "$MEASUREMENT_BASE" HEAD -- \
-            crates/arco-catalog/src/catalog_authority.rs \
-            crates/arco-catalog/src/state_store/control_mvp/read_cache.rs \
-            crates/arco-storage-s3/examples/moraine_one_put_staging.rs \
-            crates/arco-storage-s3/examples/moraine/paired.rs > "$evidence/harness/actor.patch"
+          actor_overlay=(
+            crates/arco-catalog/src/catalog_authority.rs
+            crates/arco-catalog/src/state_store/control_mvp/read_cache.rs
+            crates/arco-storage-s3/examples/moraine_one_put_staging.rs
+            crates/arco-storage-s3/examples/moraine/paired.rs
+          )
+          lineage_paths=(
+            .github/workflows/catalog-paired-http.yml
+            "${actor_overlay[@]}"
+            crates/arco-storage-s3/examples/moraine/
+            crates/arco-storage-s3/examples/moraine_one_put.rs
+            scripts/tests/catalog_inline_successor.py
+            scripts/tests/catalog_inline_warm_s3.py
+            scripts/tests/catalog_paired_http.py
+            scripts/tests/moraine_one_put_loopback.py
+            scripts/tests/moraine_one_put_rehearsal.py
+            scripts/tests/moraine_one_put_staging.py
+            scripts/tests/test_catalog_inline_warm_s3.py
+            scripts/tests/test_catalog_paired_http.py
+            scripts/tests/test_moraine_one_put_rehearsal.py
+          )
+          lineage="$evidence/harness-lineage"
+          mkdir "$lineage"
+          printf '%s\n' "${lineage_paths[@]}" > "$lineage/paths.txt"
+          for name in reviewed workflow; do
+            source="$REVIEWED_HARNESS"
+            if [[ "$name" == workflow ]]; then source="$GITHUB_SHA"; fi
+            {
+              printf 'commit=%s\ntree=%s\n' "$source" "$(git rev-parse "$source^{tree}")"
+              git ls-tree -r "$source" -- "${lineage_paths[@]}"
+            } > "$lineage/$name.txt"
+          done
+          git diff --raw --no-abbrev --no-renames "$REVIEWED_HARNESS" "$GITHUB_SHA" -- "${lineage_paths[@]}" |
+            tee "$lineage/changes.raw"
+          git diff --binary --full-index --no-renames "$REVIEWED_HARNESS" "$GITHUB_SHA" -- "${lineage_paths[@]}" > "$lineage/changes.patch"
+          (cd "$evidence" && sha256sum harness-lineage/*) | tee "$evidence/harness-lineage.sha256"
+          git diff --binary "$MEASUREMENT_BASE" "$GITHUB_SHA" -- "${actor_overlay[@]}" > "$evidence/harness/actor.patch"
           cp scripts/tests/{catalog_paired_http,moraine_one_put_loopback}.py "$evidence/harness/"
           test -s "$evidence/harness/actor.patch"
           (cd "$evidence/harness" && sha256sum actor.patch ./*.py) | tee "$evidence/overlay.sha256"
@@ -90,7 +128,13 @@ jobs:
               cd "$source_dir"
               test "$(git rev-parse HEAD)" = "$pin"
               test -z "$(git status --porcelain)"
+              (cd "$EVIDENCE/harness" && sha256sum --check ../overlay.sha256)
               git apply --index "$EVIDENCE/harness/actor.patch"
+              git ls-tree -r "$(git write-tree)" -- \
+                crates/arco-storage-s3/examples/moraine \
+                crates/arco-storage-s3/examples/moraine_one_put_staging.rs \
+                crates/arco-catalog/src/catalog_authority.rs \
+                crates/arco-catalog/src/state_store/control_mvp/read_cache.rs > "$EVIDENCE/$arm/actor-blobs.txt"
               df -h "$CARGO_TARGET_DIR" "$EVIDENCE"
               available="$(df -Pk "$CARGO_TARGET_DIR" | awk 'NR == 2 {print $4}')"
               test "$available" -ge $(( 12 * 1024 * 1024 ))
@@ -124,13 +168,15 @@ jobs:
           python3 -B "$EVIDENCE/harness/catalog_paired_http.py" "$EVIDENCE"
           (cd "$EVIDENCE" && sha256sum --check {reference,candidate}/binary.sha256)
           (cd "$EVIDENCE" && sha256sum comparison.json) | tee "$EVIDENCE/comparison.sha256"
-          python3 - "$EVIDENCE/comparison.json" <<'PY' >> "$GITHUB_STEP_SUMMARY"
+          python3 - "$EVIDENCE/comparison.json" <<'PY' | tee -a "$GITHUB_STEP_SUMMARY"
           import json
           import sys
 
           with open(sys.argv[1]) as source:
               receipt = json.load(source)
-          print("### Format-9 bound Catalog loopback")
+          print("### Observed format-9 bound Catalog loopback counts")
+          print()
+          print(receipt["observation_scope"])
           print()
           print("| Case | Pin | Phase | Directory HEAD/GET | Total HEAD/GET | Ranges | HTTP attempts | Applied PUTs | Body bytes in/out |")
           print("| --- | --- | --- | --- | --- | ---: | ---: | ---: | --- |")
@@ -140,6 +186,9 @@ jobs:
                       print(f"| {case} | {arm} | {phase} | {counts['directory_head']}/{counts['directory_get']} "
                             f"| {counts['head']}/{counts['get']} | {counts['range_reads']} | {counts['attempts']} "
                             f"| {counts['applied_puts']} | {counts['request_body_bytes']}/{counts['response_body_bytes']} |")
+          print()
+          print("Observed candidate-minus-reference HTTP attempts by object family and method")
+          print(json.dumps(receipt["attempt_deltas_by_family"], sort_keys=True))
           PY
           cat "$EVIDENCE/comparison.sha256" >> "$GITHUB_STEP_SUMMARY"
       - name: Retain synthetic fixtures, binaries and receipts

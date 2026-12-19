@@ -5,7 +5,7 @@ import argparse
 import base64
 import hashlib
 import json
-from collections import Counter
+from collections import Counter, defaultdict
 from pathlib import Path
 
 from moraine_one_put_loopback import BUCKET, TENANT, Actor, Fixture
@@ -183,6 +183,33 @@ def counts(rows, selection):
     }
 
 
+def family_attempts(rows, directory):
+    attempts = defaultdict(Counter)
+    for row in rows:
+        path = row["path"].removeprefix(ROOT)
+        if path == directory:
+            family = "selected-directory"
+        elif path.startswith(f"{CATALOG}/"):
+            family = path.removeprefix(f"{CATALOG}/").split("/", 1)[0]
+        else:
+            family = path
+        attempts[family][row["method"]] += 1
+    return dict(attempts)
+
+
+def family_attempt_deltas(reference, candidate):
+    """Report observed changes by method, including families present on only one side."""
+    changes = {}
+    for family in sorted(reference.keys() | candidate.keys()):
+        delta = Counter(candidate.get(family, {}))
+        delta.subtract(reference.get(family, {}))
+        if nonzero := {
+            method: count for method, count in sorted(delta.items()) if count
+        }:
+            changes[family] = nonzero
+    return changes
+
+
 def publication(rows, selection, previous=None):
     puts = [row for row in rows if row["method"] == "PUT"]
     assert len(puts) == 5 and all(row["applied"] for row in puts)
@@ -248,9 +275,8 @@ def measure(evidence, target, case, seed, seed_value, before):
     assert fixture.snapshot() == snapshot
     assert verification["seed"] == seed_value
     assert verification["readback"] == verification["replayed"] == result["created"]
-    metrics = {
-        phase: counts(rows, before) for phase, rows in (measured | verified).items()
-    }
+    wire_by_phase = measured | verified
+    metrics = {phase: counts(rows, before) for phase, rows in wire_by_phase.items()}
     assert all(
         metrics[phase]["applied_puts"] == 0 for phase in (*phases, "readback", "replay")
     )
@@ -271,6 +297,10 @@ def measure(evidence, target, case, seed, seed_value, before):
         "cache_after": result["cache_after"],
         "statistics_after": result["statistics"],
         "phases": metrics,
+        "attempts_by_family": {
+            phase: family_attempts(rows, before["directory"])
+            for phase, rows in wire_by_phase.items()
+        },
     }
 
 
@@ -308,8 +338,13 @@ def main():
     before = setup["selection"]
     receipt = {
         "status": "verified",
+        "observation_scope": (
+            "Request counts and deltas describe this pinned fixture and run. "
+            "The verifier does not require a particular request delta."
+        ),
         "fixture": setup,
         "pairs": {},
+        "attempt_deltas_by_family": {},
     }
     for case in CASES:
         pair = {
@@ -329,6 +364,13 @@ def main():
                 == pair["candidate"]["phases"][phase]["applied_puts"]
             )
         receipt["pairs"][case] = pair
+        receipt["attempt_deltas_by_family"][case] = {
+            phase: family_attempt_deltas(
+                pair["reference"]["attempts_by_family"][phase],
+                pair["candidate"]["attempts_by_family"][phase],
+            )
+            for phase in pair["reference"]["phases"]
+        }
     save(evidence / "comparison.json", receipt)
 
 

@@ -44,7 +44,7 @@ async fn refuse(
     let before = write_attempts(fixture);
     let error = fixture
         .ledger
-        .settle_exact_owned_slot_for_test(activation, event, bytes)
+        .settle_exact_owned_slot_for_test(activation, None, event, bytes)
         .await
         .expect_err(reason);
     assert_message(&error, reason);
@@ -80,7 +80,7 @@ async fn exact_settlement_resumes_each_crash_point_and_recognizes_history() {
         assert_eq!(
             fixture
                 .ledger
-                .settle_exact_owned_slot_for_test(&activation, &event, &bytes)
+                .settle_exact_owned_slot_for_test(&activation, None, &event, &bytes)
                 .await
                 .expect(&step),
             head
@@ -101,7 +101,7 @@ async fn exact_settlement_resumes_each_crash_point_and_recognizes_history() {
         assert_eq!(
             fixture
                 .ledger
-                .settle_exact_owned_slot_for_test(&activation, &event, &bytes)
+                .settle_exact_owned_slot_for_test(&activation, None, &event, &bytes)
                 .await
                 .expect("retry"),
             head
@@ -117,7 +117,7 @@ async fn exact_settlement_resumes_each_crash_point_and_recognizes_history() {
         assert_eq!(
             fixture
                 .ledger
-                .settle_exact_owned_slot_for_test(&activation, &event, &bytes)
+                .settle_exact_owned_slot_for_test(&activation, None, &event, &bytes)
                 .await
                 .expect("historic retry"),
             head
@@ -147,7 +147,7 @@ async fn exact_settlement_reconciles_failed_and_lost_write_acknowledgements() {
         assert_eq!(
             fixture
                 .ledger
-                .settle_exact_owned_slot_for_test(&activation, &event, &bytes)
+                .settle_exact_owned_slot_for_test(&activation, None, &event, &bytes)
                 .await
                 .expect("settlement"),
             watermark(STAGE_EVENT, STAGE_SLOT)
@@ -292,7 +292,222 @@ async fn exact_settlement_refuses_the_exact_bytes_of_a_compatible_filler() {
         &activation,
         &filler,
         &bytes,
-        "cannot distinguish it from a filler",
+        "replay-neutral target",
     )
     .await;
+}
+
+#[tokio::test]
+async fn exact_settlement_refuses_predecessor_copies_even_when_replay_would_change() {
+    let fixture = fixture();
+    let activation = activate(&fixture.storage).await;
+    let first = principal("first", 1, "alice");
+    fixture
+        .ledger
+        .append_owned(&first)
+        .await
+        .expect("first event");
+
+    let neutral = MetastoreEvent {
+        sequence: 2,
+        event_id: "neutral".into(),
+        ..first.clone()
+    };
+    let bytes = event_bytes(&neutral);
+    claim(&fixture, &neutral, &bytes).await;
+    refuse(
+        &fixture,
+        &activation,
+        &neutral,
+        &bytes,
+        "replay-neutral target",
+    )
+    .await;
+    fixture
+        .ledger
+        .append_owned(&neutral)
+        .await
+        .expect("ordinary append can reassert an unchanged record");
+
+    let intervening = principal("intervening", 3, "alice");
+    fixture
+        .ledger
+        .append_owned(&intervening)
+        .await
+        .expect("intervening update");
+    assert_ne!(intervening.mutation, first.mutation);
+    let restore = MetastoreEvent {
+        sequence: 4,
+        event_id: "restore".into(),
+        ..first
+    };
+    let bytes = event_bytes(&restore);
+    claim(&fixture, &restore, &bytes).await;
+    refuse(
+        &fixture,
+        &activation,
+        &restore,
+        &bytes,
+        "cannot be distinguished from a filler",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn exact_settlement_requires_owned_evidence_above_the_witnessed_legacy_cut() {
+    let fixture = fixture();
+    fixture
+        .ledger
+        .append_event(&principal("legacy", 1, "alice"))
+        .await
+        .expect("legacy append");
+    let legacy_cut = fixture
+        .ledger
+        .latest_watermark()
+        .await
+        .expect("read before activation")
+        .expect("legacy watermark");
+    assert_eq!(legacy_cut, watermark("legacy", 1));
+    assert!(
+        read(&fixture.storage, &metastore_slot_intent_path(1))
+            .await
+            .is_none()
+    );
+
+    let activation = activate(&fixture.storage).await;
+    let predecessor = principal("owned", 2, "bob");
+    fixture
+        .ledger
+        .append_owned(&predecessor)
+        .await
+        .expect("owned predecessor");
+    let target = principal("target", 3, "charlie");
+    let bytes = event_bytes(&target);
+    claim(&fixture, &target, &bytes).await;
+    refuse(
+        &fixture,
+        &activation,
+        &target,
+        &bytes,
+        "missing owned intent",
+    )
+    .await;
+
+    let before = write_attempts(&fixture);
+    for (cut, reason) in [
+        (watermark("wrong-owner", 1), "legacy cut owner mismatch"),
+        (
+            watermark("owned", 2),
+            "inconsistent intent in settled prefix",
+        ),
+    ] {
+        let result = fixture
+            .ledger
+            .settle_exact_owned_slot_for_test(&activation, Some(&cut), &target, &bytes)
+            .await;
+        assert_message(&result.expect_err(reason), reason);
+        assert_eq!(write_attempts(&fixture), before);
+    }
+
+    let predecessor_intent = metastore_slot_intent_path(predecessor.sequence);
+    let saved_intent = read(&fixture.storage, &predecessor_intent)
+        .await
+        .expect("owned intent");
+    fixture
+        .storage
+        .delete(&predecessor_intent)
+        .await
+        .expect("simulate lost owned evidence");
+    let before = write_attempts(&fixture);
+    let error = fixture
+        .ledger
+        .settle_exact_owned_slot_for_test(&activation, Some(&legacy_cut), &target, &bytes)
+        .await
+        .expect_err("missing owned evidence");
+    assert_message(&error, "missing owned intent");
+    assert_eq!(write_attempts(&fixture), before);
+
+    put(&fixture, &predecessor_intent, saved_intent).await;
+    assert_eq!(
+        fixture
+            .ledger
+            .settle_exact_owned_slot_for_test(&activation, Some(&legacy_cut), &target, &bytes)
+            .await
+            .expect("settle above the proved cut"),
+        watermark("target", 3)
+    );
+    assert_eq!(
+        read(&fixture.storage, &event_key("target")).await,
+        Some(bytes)
+    );
+    assert!(
+        read(&fixture.storage, &metastore_slot_intent_path(1))
+            .await
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn exact_settlement_preserves_concurrently_advanced_watermark_versions() {
+    for path in [PENDING, LATEST] {
+        let fixture = closed_fixture().await;
+        let activation = require_ledger_protocol(&fixture.storage)
+            .await
+            .expect("activation");
+        let event = stage_event(STAGE_SLOT);
+        let bytes = event_bytes(&event);
+        claim(&fixture, &event, &bytes).await;
+        let ledger = fixture.ledger.clone();
+        let mut paused = fixture.backend.pause_put(path);
+        let exact = tokio::spawn(async move {
+            ledger
+                .settle_exact_owned_slot_for_test(&activation, None, &event, &bytes)
+                .await
+        });
+        tokio::time::timeout(Duration::from_secs(5), paused.arrived())
+            .await
+            .expect("exact settlement attempts the watermark PUT");
+
+        let later = principal("later", STAGE_SLOT + 1, "later");
+        fixture
+            .ledger
+            .append_owned(&later)
+            .await
+            .expect("recover target and advance both markers");
+        let advanced = Bytes::from(
+            serde_json::to_vec_pretty(&watermark("later", later.sequence)).expect("advanced bytes"),
+        );
+        assert_eq!(
+            read(&fixture.storage, path).await,
+            Some(advanced.clone()),
+            "{path}"
+        );
+        let version = fixture
+            .storage
+            .head_raw(path)
+            .await
+            .expect("head")
+            .expect("marker")
+            .version;
+
+        paused.release();
+        assert_eq!(
+            exact.await.expect("join").expect("exact settlement"),
+            watermark(STAGE_EVENT, STAGE_SLOT),
+            "{path}"
+        );
+        assert_eq!(read(&fixture.storage, path).await, Some(advanced), "{path}");
+        assert_eq!(
+            fixture
+                .storage
+                .head_raw(path)
+                .await
+                .expect("head")
+                .expect("marker")
+                .version,
+            version,
+            "{path} was rewritten by the stale attempt"
+        );
+        assert_staged_once(&fixture, &stage_event(STAGE_SLOT)).await;
+    }
 }

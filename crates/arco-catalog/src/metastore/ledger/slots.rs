@@ -179,13 +179,25 @@ fn exact_slot_conflict(message: &str) -> CatalogError {
 
 impl MetastoreLedger {
     /// Finishes an already claimed event at its fixed sequence, or proves its
-    /// exact historical publication. The activation is the caller's expected
-    /// active deployment. Intents bind scope and bytes, and carry no activation ID.
-    /// As with owned appends, deployment transitions must drain in-flight writes.
+    /// exact historical publication. Legitimate replay-neutral events and
+    /// mutations copied from predecessors are outside this operation's scope.
+    ///
+    /// The caller must participate in the scope's deployment drain and exclude
+    /// activation retirement, replacement and format transitions for the entire
+    /// call, including in-flight storage writes. The activation comparison is a
+    /// read of the current deployment. Each write is conditional on its own key,
+    /// and intents carry no evidence of the deployment that originally wrote them.
+    ///
+    /// `legacy_cut`, when supplied, must be the exact persisted watermark retained
+    /// independently by the caller while the scope was drained before its first
+    /// activation. This method verifies the cut against the contiguous prefix.
+    /// The activation record cannot verify when the caller obtained the cut.
+    /// Without that evidence every settled slot must have a matching intent.
     #[allow(dead_code, reason = "internal settlement awaits a caller")]
     pub(crate) async fn settle_exact_owned_slot(
         &self,
         activation: &LedgerProtocolActivationV1,
+        legacy_cut: Option<&MetastoreLedgerWatermark>,
         event: &MetastoreEvent,
         candidate: &Bytes,
     ) -> Result<MetastoreLedgerWatermark> {
@@ -222,7 +234,8 @@ impl MetastoreLedger {
         if published < event.sequence - 1 {
             return Err(exact_slot_conflict("predecessor is unsettled"));
         }
-        self.prove_exact_slot_prefix(head, event).await?;
+        self.prove_exact_slot_prefix(head, legacy_cut, event)
+            .await?;
 
         if require_ledger_protocol(&self.storage).await? != *activation {
             return Err(exact_slot_conflict("ledger protocol activation changed"));
@@ -275,9 +288,19 @@ impl MetastoreLedger {
     async fn prove_exact_slot_prefix(
         &self,
         head: Option<&MetastoreLedgerWatermark>,
+        legacy_cut: Option<&MetastoreLedgerWatermark>,
         target: &MetastoreEvent,
     ) -> Result<()> {
+        if legacy_cut.is_some_and(|cut| {
+            cut.sequence == 0
+                || cut.sequence >= target.sequence
+                || head.is_none_or(|head| cut.sequence > head.sequence)
+        }) {
+            return Err(exact_slot_conflict("invalid legacy cut"));
+        }
+        let legacy_through = legacy_cut.map_or(0, |cut| cut.sequence);
         let mut before = MetastoreState::empty();
+        let mut copies_predecessor = false;
         if let Some(head) = head {
             if head.sequence == 0 {
                 return Err(exact_slot_conflict("invalid latest watermark"));
@@ -294,23 +317,40 @@ impl MetastoreLedger {
                 if event.sequence != slot
                     || event.event_id != owner
                     || (slot == head.sequence && owner != head.event_id)
-                    || !matches!(self.read_intent(slot).await?, Ok(intent)
-                        if intent.as_ref().is_none_or(|intent| intent.event_json.as_bytes() == bytes.as_ref()))
                 {
                     return Err(exact_slot_conflict("inconsistent settled prefix"));
                 }
+                if legacy_cut.is_some_and(|cut| slot == cut.sequence && owner != cut.event_id) {
+                    return Err(exact_slot_conflict("legacy cut owner mismatch"));
+                }
+                match self.read_intent(slot).await? {
+                    Ok(None) if slot <= legacy_through => {}
+                    Ok(Some(intent))
+                        if slot > legacy_through
+                            && intent.event_json.as_bytes() == bytes.as_ref() => {}
+                    Ok(None) => {
+                        return Err(exact_slot_conflict(
+                            "missing owned intent in settled prefix",
+                        ));
+                    }
+                    _ => return Err(exact_slot_conflict("inconsistent intent in settled prefix")),
+                }
                 if slot < target.sequence {
+                    copies_predecessor |= event.mutation == target.mutation;
                     before.apply_event(&event);
                 }
             }
         }
-        // Pre-marker fillers reuse ordinary event variants and the same intent
-        // format. They are identifiable as possible fillers by neutral replay.
         let mut after = before.clone();
         after.apply_event(target);
         if replay_neutral(&before, &after) {
+            return Err(exact_slot_conflict("replay-neutral target is unsupported"));
+        }
+        // Compatible repair can skip unreserved predecessors, but its filler
+        // must copy an existing predecessor mutation even if replay later changes.
+        if copies_predecessor {
             return Err(exact_slot_conflict(
-                "target replay cannot distinguish it from a filler",
+                "target cannot be distinguished from a filler",
             ));
         }
         Ok(())
@@ -326,10 +366,11 @@ impl MetastoreLedger {
     pub async fn settle_exact_owned_slot_for_test(
         &self,
         activation: &LedgerProtocolActivationV1,
+        legacy_cut: Option<&MetastoreLedgerWatermark>,
         event: &MetastoreEvent,
         candidate: &Bytes,
     ) -> Result<MetastoreLedgerWatermark> {
-        self.settle_exact_owned_slot(activation, event, candidate)
+        self.settle_exact_owned_slot(activation, legacy_cut, event, candidate)
             .await
     }
 

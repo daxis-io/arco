@@ -626,15 +626,15 @@ impl Authority {
 
     fn head_bytes(&self, head: &Head) -> Result<Bytes> {
         self.validate_head(head)?;
-        let bytes = encode(head)?;
+        let bytes = if self.context.framed {
+            head_frame::encode_head(head)?
+        } else {
+            encode(head)?
+        };
         if bytes.len() > MAX_HEAD_BYTES {
             return Err(Error::Backpressure("HEAD byte limit; pack before retry"));
         }
-        if self.context.framed {
-            Ok(Bytes::from(head_frame::encode_head(head)?))
-        } else {
-            Ok(Bytes::from(bytes))
-        }
+        Ok(Bytes::from(bytes))
     }
 
     async fn pin(&self) -> Result<Session> {

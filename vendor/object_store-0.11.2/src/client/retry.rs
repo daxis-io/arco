@@ -288,6 +288,10 @@ impl RetryableRequest {
                     request.url().path(),
                     prefix.as_deref(),
                     request.headers().contains_key(reqwest::header::IF_MATCH),
+                    request
+                        .headers()
+                        .get(reqwest::header::IF_NONE_MATCH)
+                        .is_some_and(|value| value == "*"),
                 );
             }
             let response = self.client.execute(request).await;
@@ -387,19 +391,37 @@ impl RetryableRequest {
                                 || (self.retry_on_conflict && status == StatusCode::CONFLICT))
                         {
                             return Err(match status.is_client_error() {
-                                true => match r.text().await {
-                                    Ok(body) => Error::Client {
-                                        body: Some(body).filter(|b| !b.is_empty()),
-                                        status,
-                                    },
-                                    Err(e) => Error::Reqwest {
-                                        retries,
-                                        max_retries,
-                                        elapsed: now.elapsed(),
-                                        retry_timeout,
-                                        source: e,
-                                    },
-                                },
+                                true => {
+                                    #[cfg(feature = "qualification-http-observer")]
+                                    let body = if self.retry_on_conflict
+                                        && status == StatusCode::CONFLICT
+                                        && crate::QUALIFICATION_SIMULATED_CONDITIONAL_CONFLICT
+                                            .get()
+                                            .is_some()
+                                    {
+                                        // A lossy replacement could hide malformed XML bytes.
+                                        r.bytes()
+                                            .await
+                                            .map(|bytes| String::from_utf8(bytes.to_vec()).ok())
+                                    } else {
+                                        r.text().await.map(Some)
+                                    };
+                                    #[cfg(not(feature = "qualification-http-observer"))]
+                                    let body = r.text().await.map(Some);
+                                    match body {
+                                        Ok(body) => Error::Client {
+                                            body: body.filter(|b| !b.is_empty()),
+                                            status,
+                                        },
+                                        Err(e) => Error::Reqwest {
+                                            retries,
+                                            max_retries,
+                                            elapsed: now.elapsed(),
+                                            retry_timeout,
+                                            source: e,
+                                        },
+                                    }
+                                }
                                 false => Error::Reqwest {
                                     retries,
                                     max_retries,

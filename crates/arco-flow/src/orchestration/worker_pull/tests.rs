@@ -14,6 +14,8 @@ use crate::orchestration::events::{
 use arco_core::storage::MemoryBackend;
 use std::sync::Arc;
 
+mod settled_history;
+
 #[test]
 fn worker_pull_credentials_are_redacted_in_diagnostics() {
     let key = *b"worker-pull-claim-key-sentinel!!";
@@ -502,6 +504,7 @@ enum Fault {
     OmitSnapshots,
     PauseSnapshotHold,
     PausePreparedSnapshot,
+    BumpPointerBeforeCas,
 }
 
 struct FaultBackend {
@@ -670,6 +673,19 @@ impl StorageBackend for FaultBackend {
             return Ok(WriteResult::PreconditionFailed {
                 current_version: "fixture-conflict".into(),
             });
+        }
+        if fault == Fault::BumpPointerBeforeCas as u8 {
+            assert!(matches!(
+                &precondition,
+                WritePrecondition::MatchesVersion(_)
+            ));
+            let unchanged = self.inner.get(path).await?;
+            assert!(matches!(
+                self.inner
+                    .put(path, unchanged, precondition.clone())
+                    .await?,
+                WriteResult::Success { .. }
+            ));
         }
         let pointer_condition = Self::pointer(path).then(|| precondition.clone());
         let result = self.inner.put(path, data, precondition).await?;
@@ -2472,6 +2488,261 @@ async fn assert_selected_completion_replays(fault: Fault) {
             .0
             .revision_ulid,
         selected.revision_ulid
+    );
+}
+
+async fn start_pressure_task(host: &WorkerPull, run: &str) -> Box<ClaimGrant> {
+    host.accept_plan(&plan(run, 1)).await.unwrap();
+    let claimed = grant(host.claim("left", run).await.unwrap());
+    assert_eq!(claimed.envelope.run_id, run);
+    assert_eq!(claimed.permit, 0);
+    assert_eq!(
+        callback(
+            host,
+            &claimed,
+            "started",
+            &started_request(&claimed, "left")
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+    claimed
+}
+
+async fn assert_pressure_inventory(host: &WorkerPull, admitted: usize, completed: usize) {
+    let (selected, fold) = host.compactor.load_state().await.unwrap();
+    let state = selected.worker_pull.unwrap();
+    assert_eq!(state.accepted_runs.len(), admitted);
+    assert_eq!(
+        state
+            .accepted_runs
+            .values()
+            .map(|run| run.tasks)
+            .sum::<usize>(),
+        admitted
+    );
+    assert_eq!(fold.tasks.len(), admitted);
+    assert_eq!(
+        fold.tasks
+            .values()
+            .filter(|task| task.state == TaskState::Succeeded)
+            .count(),
+        completed
+    );
+    assert_eq!(state.permits, [None]);
+    assert_eq!(state.receipts.len(), completed);
+    assert!(state.receipts.values().all(|receipt| {
+        receipt.phase == Phase::Completed && receipt.completion.is_some() && receipt.permit == 0
+    }));
+}
+
+async fn assert_pressure_completion_replay(
+    host: &WorkerPull,
+    claimed: &ClaimGrant,
+    request: &TaskCompletedRequest,
+) {
+    let run = &claimed.envelope.run_id;
+    let (selected, fold) = host.compactor.load_state().await.unwrap();
+    assert_eq!(fold.runs[run].tasks_completed, 1);
+    assert_eq!(fold.runs[run].tasks_succeeded, 1);
+    let state = selected.worker_pull.unwrap();
+    let receipt = &state.receipts[run];
+    assert_eq!(receipt.generation, claimed.generation);
+    let completion = receipt.completion.as_ref().unwrap();
+    assert_eq!(completion.state, "SUCCEEDED");
+    let [event] = state.events.as_slice() else {
+        panic!("expected one selected completion event");
+    };
+    assert!(matches!(
+        &event.data,
+        OrchestrationEventData::TaskCompletionRecorded { run_id, attempt_id, outcome: TaskOutcome::Succeeded, .. }
+            if run_id == run && attempt_id == &claimed.envelope.attempt_id
+    ));
+    assert_eq!(
+        selected.watermarks.last_visible_event_id.as_ref(),
+        Some(&event.event_id)
+    );
+
+    let (status, body) = callback(host, claimed, "completed", request).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        body,
+        serde_json::json!({
+            "acknowledged": true,
+            "finalState": completion.state,
+            "serverTime": completion.accepted_at,
+        })
+    );
+    assert!(matches!(
+        host.claim("left", run).await.unwrap(),
+        ClaimReply::Completed { generation, final_state, accepted_at }
+            if generation == receipt.generation
+                && final_state == completion.state
+                && accepted_at == completion.accepted_at
+    ));
+    let (after, fold) = host.compactor.load_state().await.unwrap();
+    assert_eq!(after.revision_ulid, selected.revision_ulid);
+    assert_eq!(fold.runs[run].tasks_completed, 1);
+}
+
+#[tokio::test]
+async fn completed_task_history_caps_second_worker_pull_wave_with_a_free_permit() {
+    let backend = Arc::new(FaultBackend::new(Arc::new(MemoryBackend::new())));
+    let storage = backend.scope();
+    let clock = ManualClock::new();
+    let host = clock.attach(WorkerPull::new(storage.clone(), config()).unwrap());
+    for index in 1..100 {
+        let claimed = Box::pin(start_pressure_task(&host, &format!("run-{index}"))).await;
+        let request = completed_request(&claimed, "left");
+        assert_eq!(
+            callback(&host, &claimed, "completed", &request).await.0,
+            StatusCode::OK
+        );
+    }
+    let last = Box::pin(start_pressure_task(&host, "run-100")).await;
+    let request = completed_request(&last, "left");
+    backend.arm(Fault::ReadBack);
+    let (status, body) = callback(&host, &last, "completed", &request).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    drop(host);
+
+    // Recreate the coordinator handle over the same process-local store.
+    clock.jump(1);
+    let host = clock.attach(WorkerPull::new(storage.clone(), config()).unwrap());
+    assert_pressure_inventory(&host, 100, 100).await;
+    Box::pin(assert_pressure_completion_replay(&host, &last, &request)).await;
+    let wave_two: Vec<_> = (101..=128).map(|index| format!("run-{index}")).collect();
+    for run in &wave_two {
+        host.accept_plan(&plan(run, 1)).await.unwrap();
+    }
+    assert_pressure_inventory(&host, 128, 100).await;
+
+    let pointer = crate::paths::orchestration_manifest_pointer_path();
+    let before = storage.head_raw(pointer).await.unwrap().unwrap();
+    let refused = plan("run-129", 1);
+    let plan_path = crate::orchestration::accepted_plan::plan_path("plan-run-129").unwrap();
+    assert!(storage.head_raw(&plan_path).await.unwrap().is_none());
+    assert!(matches!(
+        host.accept_plan(&refused).await,
+        Err(PullError::Conflict("local workspace task budget exhausted"))
+    ));
+    // Refusal leaves the selected state unchanged and the candidate bytes present.
+    assert_eq!(
+        storage.head_raw(pointer).await.unwrap().unwrap().version,
+        before.version
+    );
+    assert_eq!(
+        storage.get_raw(&plan_path).await.unwrap().as_ref(),
+        arco_core::canonical_json::to_canonical_bytes(&refused)
+            .unwrap()
+            .as_slice()
+    );
+    assert_pressure_inventory(&host, 128, 100).await;
+    let next = grant(host.claim("left", "wave-two-execution").await.unwrap());
+    assert!(wave_two.contains(&next.envelope.run_id));
+    assert_eq!(next.permit, 0);
+    assert!(next.generation > last.generation);
+    let (selected, _) = host.compactor.load_state().await.unwrap();
+    let state = selected.worker_pull.unwrap();
+    assert_eq!(state.permits, [Some(next.generation)]);
+    assert_eq!(state.receipts.len(), 101);
+    assert!(!state.accepted_runs.contains_key("run-129"));
+}
+
+#[tokio::test]
+async fn expired_worker_pull_projection_does_not_release_accepted_task_budget() {
+    use crate::orchestration::{
+        accepted_plan::plan_path,
+        compactor::{RetentionLimits, RunState},
+    };
+
+    let clock = ManualClock::new();
+    let storage = storage();
+    let reopen = || {
+        let mut host = clock.attach(WorkerPull::new(storage.clone(), config()).unwrap());
+        host.compactor = host.compactor.with_retention_limits(RetentionLimits {
+            terminal_run_days: 1,
+        });
+        host
+    };
+    let host = reopen();
+    let victim = plan("victim", 1);
+    let accepted_revision = host.accept_plan(&victim).await.unwrap();
+    let claimed = grant(host.claim("left", "victim").await.unwrap());
+    assert_eq!(claimed.envelope.run_id, "victim");
+    let started = started_request(&claimed, "left");
+    assert_eq!(
+        callback(&host, &claimed, "started", &started).await.0,
+        StatusCode::OK
+    );
+    let request = completed_request(&claimed, "left");
+    let completion = callback(&host, &claimed, "completed", &request).await;
+    assert_eq!(completion.0, StatusCode::OK, "{}", completion.1);
+    clock.jump(1);
+    assert_eq!(
+        callback(&host, &claimed, "completed", &request).await,
+        completion
+    );
+
+    host.accept_plan(&plan("survivor", 127)).await.unwrap();
+    let (before, fold) = host.compactor.load_state().await.unwrap();
+    let before = before.worker_pull.unwrap();
+    let identity = &before.accepted_runs["victim"];
+    assert_eq!(fold.runs["victim"].state, RunState::Succeeded);
+    let victim_task = ("victim".to_owned(), claimed.envelope.task_key.clone());
+    assert_eq!(fold.tasks[&victim_task].state, TaskState::Succeeded);
+    assert_eq!(fold.tasks.len(), 128);
+
+    // Retention advances on the selected event ID from this cancellation.
+    clock.jump(TimeDelta::days(2).num_seconds());
+    host.cancel_run(CancelRunRequest {
+        run_id: "survivor".into(),
+        reason: None,
+        requested_by: "operator".into(),
+    })
+    .await
+    .unwrap();
+    drop(host);
+
+    let host = reopen();
+    let (selected, fold) = host.compactor.load_state().await.unwrap();
+    assert!(!fold.runs.contains_key("victim"));
+    assert!(!fold.tasks.contains_key(&victim_task));
+    assert_eq!(fold.runs["survivor"].state, RunState::Cancelled);
+    assert_eq!(fold.tasks.len(), 127);
+    assert!(fold.tasks.values().all(|task| task.run_id == "survivor"));
+    let authority = selected.worker_pull.unwrap();
+    assert_eq!(authority.permits, [None]);
+    assert_eq!(
+        serde_json::to_value(&authority.accepted_runs["victim"]).unwrap(),
+        serde_json::to_value(identity).unwrap()
+    );
+    let path = plan_path(&identity.plan_id).unwrap();
+    let frozen = arco_core::canonical_json::to_canonical_bytes(&victim).unwrap();
+    assert_eq!(
+        storage.get_raw(&path).await.unwrap().as_ref(),
+        frozen.as_slice()
+    );
+
+    let pointer = crate::paths::orchestration_manifest_pointer_path();
+    let version = storage.head_raw(pointer).await.unwrap().unwrap().version;
+    assert_ne!(selected.revision_ulid, accepted_revision);
+    assert_eq!(
+        host.accept_plan(&victim).await.unwrap(),
+        selected.revision_ulid
+    );
+    assert_eq!(
+        storage.head_raw(pointer).await.unwrap().unwrap().version,
+        version
+    );
+    assert!(matches!(
+        host.accept_plan(&plan("new-run", 1)).await,
+        Err(PullError::Conflict("local workspace task budget exhausted"))
+    ));
+    assert_eq!(
+        storage.head_raw(pointer).await.unwrap().unwrap().version,
+        version
     );
 }
 

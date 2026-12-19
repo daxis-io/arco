@@ -530,8 +530,9 @@ mod client;
 #[cfg(feature = "qualification-http-observer")]
 #[derive(Clone, Copy, Debug)]
 pub struct QualificationHttpObserver {
-    /// Validate method, host, encoded path, ListObjectsV2 prefix and If-Match presence.
-    pub before: fn(&str, &str, &str, Option<&str>, bool),
+    /// Validate method, host, encoded path, listing prefix, If-Match presence,
+    /// and whether If-None-Match is exactly `*`.
+    pub before: fn(&str, &str, &str, Option<&str>, bool, bool),
     /// Observe method, zero-based retry index, status (None on transport failure),
     /// and whether a DELETE 204 or HEAD 404 carried the S3 delete-marker flag.
     pub after: fn(&str, usize, Option<u16>, bool),
@@ -540,6 +541,12 @@ pub struct QualificationHttpObserver {
 /// Install before creating clients. Disables redirects and lower-level reqwest retries.
 #[cfg(feature = "qualification-http-observer")]
 pub static QUALIFICATION_HTTP_OBSERVER: std::sync::OnceLock<QualificationHttpObserver> =
+    std::sync::OnceLock::new();
+
+/// Restrict qualification S3 compare-and-swap rejections to a 409 with a valid
+/// `ConditionalRequestConflict` error envelope.
+#[cfg(feature = "qualification-http-observer")]
+pub static QUALIFICATION_SIMULATED_CONDITIONAL_CONFLICT: std::sync::OnceLock<()> =
     std::sync::OnceLock::new();
 
 #[cfg(feature = "cloud")]

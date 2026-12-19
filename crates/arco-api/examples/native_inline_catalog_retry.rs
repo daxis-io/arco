@@ -22,10 +22,22 @@ async fn main() -> loopback::Result<()> {
     loopback::require_loopback()?;
     let args = std::env::args().skip(1).collect::<Vec<_>>();
     let [command, workspace] = args.as_slice() else {
-        return Err("usage: native_inline_catalog_retry serve WORKSPACE".into());
+        return Err(
+            "usage: native_inline_catalog_retry serve|serve-durable-rejection WORKSPACE".into(),
+        );
     };
-    if command != "serve" || !workspace.starts_with("inline-proof-rolling-native-") {
+    let durable = match command.as_str() {
+        "serve" => false,
+        "serve-durable-rejection" => true,
+        _ => return Err("expected serve or serve-durable-rejection".into()),
+    };
+    if !workspace.starts_with("inline-proof-rolling-native-") {
         return Err("dedicated native rolling workspace required".into());
+    }
+    if durable {
+        object_store::QUALIFICATION_SIMULATED_CONDITIONAL_CONFLICT
+            .set(())
+            .map_err(|()| "duplicate loopback conflict setting")?;
     }
     let mut config = Config {
         debug: false,
@@ -42,7 +54,7 @@ async fn main() -> loopback::Result<()> {
     let server =
         Server::with_storage_backend(config, Arc::new(S3StorageBackend::new(loopback::BUCKET)?));
     let router = server.test_router_with_inline_catalog_fixture(Arc::new(
-        loopback::inline::rolling::Rolling::native_retry(workspace.clone()),
+        loopback::inline::rolling::Rolling::native_retry(workspace.clone(), durable),
     ));
     let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
     writeln!(io::stdout(), "{}", listener.local_addr()?.port())?;

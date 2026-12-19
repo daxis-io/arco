@@ -816,6 +816,7 @@ async fn run_preview(benchmark: bool) {
         assert_eq!(identity["delta_table_id"], pin["delta_table_id"]);
         assert_eq!(identity["delta_version"], pin["delta_version"]);
         assert_eq!(identity["byte_size"], data.len() + log.len());
+        assert_eq!(identity["manifest_sha256"], pin["files_sha256"]);
     }
     let activation_pin = preview
         .post("prepare", &activation, &prepare, StatusCode::OK)

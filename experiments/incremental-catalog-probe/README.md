@@ -668,3 +668,19 @@ Set `ARCO_JOURNAL_BYTES_REPORT` when running `--test journal_bytes` to retain th
 captures occur after publication and outside mutation Work; there is no ACK timer
 or S3 latency qualification. It reconciles every byte component and each revision's
 four newly written values. The ledger changes no codec, state root or read token.
+
+## Opt-in physical HEAD framing
+
+An isolated fixture can use `Authority::new_framed_fixture` to replace outer
+page-base64 with a versioned metadata/span directory followed by raw page bytes.
+The default constructor remains JSON; readers reject codec mismatches without
+fallback. Logical pages, roots, tokens, packs and checkpoints retain their existing
+formats. This experiment eagerly reconstructs the legacy in-memory base64 map,
+so it makes no CPU or latency improvement claim. See [the wire contract and
+qualification boundaries](HEAD_FRAME.md).
+
+Set `ARCO_HEAD_FRAME_REPORT` when running `--test head_frame` to retain two local
+48-write complete-record lanes with all packing/checkpoint work charged and
+supplemental captures/fresh reads/retries separately reconciled. Comparisons
+include all frame overhead and compare both representations of each same HEAD.
+Six independent Python/Rust vectors pin the physical bytes.

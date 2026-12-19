@@ -16,12 +16,12 @@ def exercise(executable):
     results = {}
 
     def phase(command, *args):
-        workspace = "successor" if command.startswith("successor-") else "cached" if command.startswith("cached-") else "records" if command.startswith("commit-") else ("production" if command.startswith("production-") else "indexed")
+        workspace = "combined" if command.startswith("combined-") else "successor" if command.startswith("successor-") else "cached" if command.startswith("cached-") else "records" if command.startswith("commit-") else ("production" if command.startswith("production-") else "indexed")
         with Actor(fixture, executable, command, workspace, command, args) as actor:
             result, rows = actor.collect()
         assert result["status"] == "passed", result
         results[command] = {"result": result["value"], "requests": rows}
-        if not command.startswith(("commit-", "cached-", "successor-")):
+        if not command.startswith(("commit-", "cached-", "successor-", "combined-")):
             assert not any(row["method"] == "HEAD" for row in rows), rows
         return result["value"], rows
 
@@ -101,6 +101,19 @@ def exercise(executable):
     checked, rows = phase("successor-verify", json.dumps(continued["token"]), json.dumps(continued["records"]))
     assert checked["replayed"] and checked["exact_four_records"]
     assert not any(r["method"] == "PUT" for r in rows)
+    phase("combined-initialize")
+    filled, _ = phase("combined-fill")
+    packed, rows = phase("combined-pack")
+    assert [row["method"] for row in rows] == ["GET", "GET", "PUT", "PUT", "PUT"], rows
+    assert packed["work"]["head_reads"] == packed["work"]["range_reads"] == 1
+    assert packed["work"]["put_attempts"] == 3
+    assert "/checkpoints/" in rows[-3]["path"] and "/packs/" in rows[-2]["path"]
+    assert rows[-3]["if_none_match"] == rows[-2]["if_none_match"] == "*"
+    assert rows[-1]["path"].endswith("/head.json") and rows[-1]["if_match"]
+    checked, rows = phase("combined-verify",json.dumps(filled["token"]),json.dumps(filled["records"]),
+                          json.dumps(filled["pending_token"]),json.dumps(filled["pending_records"]))
+    assert checked["replayed"] and checked["exact_four_records"]
+    assert not any(row["method"] == "PUT" for row in rows)
     assert all(row["response"] in (200, 206) for row in fixture.trace)
     return {"adapter": "arco-storage-s3", "backend": "localhost fixture", "provider_qualified": False,
             "executable_sha256": hashlib.sha256(executable.read_bytes()).hexdigest(), "phases": results}

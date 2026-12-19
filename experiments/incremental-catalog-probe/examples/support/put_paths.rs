@@ -13,13 +13,43 @@ const ORDERS: [[usize; 3]; 6] = [
 ];
 const LABELS: [&str; 3] = ["overwrite", "create-only", "compare-and-swap"];
 
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PayloadPlan {
+    sizes: [usize; 3],
+}
+
+/// Only bounded, distinct sizes enter the transport fixture, before any request.
+pub(super) fn payload_sizes(input: Option<&str>) -> Result<[usize; 3], Box<dyn std::error::Error>> {
+    let sizes = match input {
+        None => [4096, 65536, 262144],
+        Some(input) if input.len() <= 128 => serde_json::from_str::<PayloadPlan>(input)?.sizes,
+        Some(_) => return Err("payload plan exceeds byte bound".into()),
+    };
+    validate_sizes(sizes)
+}
+
+fn validate_sizes(sizes: [usize; 3]) -> Result<[usize; 3], Box<dyn std::error::Error>> {
+    if sizes.iter().any(|size| !(16..=262144).contains(size))
+        || sizes.windows(2).any(|pair| pair[0] >= pair[1])
+    {
+        return Err("three increasing payload sizes in 16..=262144 required".into());
+    }
+    Ok(sizes)
+}
+
 pub(super) async fn run(
     store: &dyn ObjectStore,
     root: &str,
+    sizes: [usize; 3],
 ) -> Result<Value, Box<dyn std::error::Error>> {
+    // Keep this seam safe even when a caller bypasses the CLI parser.
+    let sizes = validate_sizes(sizes)?;
     let mut samples = Vec::new();
-    for size in [4096, 65536, 262144] {
-        for block in 0..6 {
+    for (block, size_order) in ORDERS.iter().enumerate() {
+        // Every payload occupies each ordinal position twice across the six blocks.
+        for (size_position, &size_slot) in size_order.iter().enumerate() {
+            let size = sizes[size_slot];
             let paths = [
                 Path::from(format!("{root}/paired/{size}/{block}/a.bin")),
                 Path::from(format!("{root}/paired/{size}/{block}/b.bin")),
@@ -73,7 +103,7 @@ pub(super) async fn run(
                             version: result.version,
                         };
                     }
-                    samples.push(json!({"bytes":size,"block":block,"trial":trial,"operation":LABELS[operation],"key_slot":if operation==1 {None} else {Some(slot)},"elapsed_ns":elapsed}));
+                    samples.push(json!({"bytes":size,"block":block,"size_position":size_position,"trial":trial,"operation":LABELS[operation],"key_slot":if operation==1 {None} else {Some(slot)},"elapsed_ns":elapsed}));
                     super::phase("paired-readback");
                     if store.get(&path).await?.bytes().await? != body {
                         return Err("scratch readback mismatch".into());
@@ -97,7 +127,7 @@ pub(super) async fn run(
         }
     }
     Ok(
-        json!({"samples":samples,"scope":"scratch objects; one client; paired existing keys; readbacks outside timers; no TLS/upload decomposition"}),
+        json!({"sizes":sizes,"samples":samples,"scope":"scratch objects; one client; paired existing keys; balanced size and operation order; readbacks outside timers; no TLS/upload decomposition"}),
     )
 }
 
@@ -105,9 +135,13 @@ pub(super) async fn run(
 mod tests {
     #[tokio::test]
     async fn paired_controls_cover_sizes_modes_positions_and_real_cas_refusal() {
-        let result = super::run(&object_store::memory::InMemory::new(), "owned")
-            .await
-            .unwrap();
+        let result = super::run(
+            &object_store::memory::InMemory::new(),
+            "owned",
+            [4096, 65536, 262144],
+        )
+        .await
+        .unwrap();
         let rows = result["samples"].as_array().unwrap();
         assert_eq!(rows.len(), 324);
         for bytes in [4096, 65536, 262144] {
@@ -117,6 +151,15 @@ mod tests {
                     .filter(|r| r["bytes"] == bytes && r["operation"] == mode)
                     .collect();
                 assert_eq!(chosen.len(), 36);
+                for position in 0..3 {
+                    assert_eq!(
+                        chosen
+                            .iter()
+                            .filter(|r| r["size_position"] == position)
+                            .count(),
+                        12
+                    );
+                }
                 if mode != "create-only" {
                     for slot in [0, 1] {
                         assert_eq!(chosen.iter().filter(|r| r["key_slot"] == slot).count(), 18);
@@ -124,5 +167,57 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn payload_plans_reject_unbounded_or_ambiguous_inputs() {
+        assert_eq!(super::payload_sizes(None).unwrap(), [4096, 65536, 262144]);
+        assert_eq!(
+            super::payload_sizes(Some(r#"{"sizes":[50785,88383,173587]}"#)).unwrap(),
+            [50785, 88383, 173587]
+        );
+        for bad in [
+            r#"{"sizes":[0,32,64]}"#,
+            r#"{"sizes":[16,32,262145]}"#,
+            r#"{"sizes":[32,16,64]}"#,
+            r#"{"sizes":[16,16,64]}"#,
+            r#"{"sizes":[16,32]}"#,
+            r#"{"sizes":[16,32,64,128]}"#,
+            r#"{"sizes":[16,32,64],"ignored":true}"#,
+        ] {
+            assert!(super::payload_sizes(Some(bad)).is_err());
+        }
+        assert!(super::payload_sizes(Some(&" ".repeat(129))).is_err());
+    }
+
+    #[tokio::test]
+    async fn custom_payloads_retain_readbacks_and_all_size_positions() {
+        let result = super::run(
+            &object_store::memory::InMemory::new(),
+            "custom",
+            [17, 33, 65],
+        )
+        .await
+        .unwrap();
+        assert_eq!(result["sizes"], serde_json::json!([17, 33, 65]));
+        assert_eq!(result["samples"].as_array().unwrap().len(), 324);
+        for size in [17, 33, 65] {
+            for position in 0..3 {
+                assert_eq!(
+                    result["samples"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .filter(|s| s["bytes"] == size && s["size_position"] == position)
+                        .count(),
+                    36
+                );
+            }
+        }
+        assert!(
+            super::run(&object_store::memory::InMemory::new(), "invalid", [1, 2, 3])
+                .await
+                .is_err()
+        );
     }
 }

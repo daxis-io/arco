@@ -26,7 +26,7 @@ Track each change by ID. Update the evidence and state when a fix is measured, i
 | Q01 | Proof recording inside ACK timer | known fixture overhead | Bridge retains read/write copies; diagnostic clones records inside timer; command freezing happens before timer. | Report engine and end-to-end command timing with proof bookkeeping separately |
 | Q02 | Unmatched native obligations | qualification gap | Native Moraine fixture lacks identical caller-bound receipts/audit intents; graceful close precedes fresh readback. | Match obligations and provider kill-after-ACK recovery tests |
 | Q03 | Sustained concurrency/backlog/cold hypertenancy | untested | Six- and twelve-write serial bounded cases do not establish throughput, p99, CAS amplification or idle first-write cost. | Long maintained runs, cold/warm cardinalities, conflict sweeps and drained work |
-| Q04 | Production rollout contracts | unimplemented for new layout | Live policy/revocation, public StateToken admission, delivery/ACK/trim, checkpoint history and retention/GC still gated. | Integration owner and invariants before activation |
+| Q04 | Production rollout contracts | admission design mapped; implementation still gated | Live policy/revocation, opaque StateToken evidence/retained reader, delivery/ACK/trim and retention/GC remain separate contracts. The phase-0 token scaffold does not describe all current code. | Follow the [production admission plan](../plans/indexed-state-production-admission.md); no token casting or format-marker shortcut |
 
 ## Source and evidence anchors
 

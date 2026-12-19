@@ -104,7 +104,7 @@ impl Target {
             self.prefix
                 .strip_prefix("recovery-")
                 .and_then(|prefix| prefix.split_once('-'))
-                .is_some_and(|(run, attempt)| [run, attempt].into_iter().all(|part| {
+                .is_some_and(|parts| <[&str; 2]>::from(parts).into_iter().all(|part| {
                     !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit())
                 })),
             "transport cases require a disposable CI prefix"

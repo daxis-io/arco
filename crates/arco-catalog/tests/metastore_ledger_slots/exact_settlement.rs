@@ -456,14 +456,13 @@ async fn exact_settlement_refuses_a_legacy_witness_from_another_physical_prefix(
 
     let storage = source
         .storage
-        .clone()
         .with_storage_prefix("another-deployment")
         .expect("prefix");
     let ledger = MetastoreLedger::new(storage.clone()).expect("ledger");
     let destination = Fixture {
         ledger,
         storage,
-        backend: source.backend.clone(),
+        backend: source.backend,
     };
     let activation = activate(&destination.storage).await;
     destination

@@ -92,6 +92,7 @@ def main():
             require(receipt["status"] == "applied", "independent Arco mutation failed")
             independent.append(arco.trials[-1]["elapsed_ms"] * 1000.0)
 
+        arco.call("arm-b-init", "sealed-init", workspace="writer-arm-b")
         attached = arco.call(
             "arm-b-batch",
             "sealed-batch",

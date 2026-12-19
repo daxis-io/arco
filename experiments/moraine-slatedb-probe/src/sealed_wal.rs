@@ -1221,7 +1221,30 @@ async fn load_head(
             "sealed WAL HEAD exceeded its byte bound".to_string(),
         ));
     }
+    validate_gc_fence(head.gc_fence.as_ref())?;
     Ok((head, after.version))
+}
+
+fn validate_gc_fence(fence: Option<&WalGcFence>) -> Result<(), ProbeError> {
+    let Some(fence) = fence else {
+        return Ok(());
+    };
+    if fence.candidates.len() > MAX_GC_CANDIDATES
+        || fence.candidates.iter().any(|path| {
+            !path.starts_with(SLOT_PREFIX) || path.contains("..") || path.ends_with('/')
+        })
+    {
+        return Err(ProbeError::Invariant(
+            "sealed WAL GC fence contains an invalid candidate".to_string(),
+        ));
+    }
+    let unique = fence.candidates.iter().collect::<BTreeSet<_>>();
+    if unique.len() != fence.candidates.len() {
+        return Err(ProbeError::Invariant(
+            "sealed WAL GC fence contains duplicate candidates".to_string(),
+        ));
+    }
+    Ok(())
 }
 
 fn slot_path(epoch: &str, slot: u64) -> String {

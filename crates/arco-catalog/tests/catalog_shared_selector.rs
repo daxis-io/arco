@@ -2,6 +2,7 @@
 
 #![allow(
     clippy::unwrap_used,
+    clippy::indexing_slicing,
     clippy::panic,
     reason = "fixture contract assertions"
 )]
@@ -156,20 +157,16 @@ async fn start_race(
 #[derive(Debug, PartialEq, Eq)]
 struct Cut {
     token: StateToken,
+    catalogs: Vec<Bytes>,
     receipts: Vec<Bytes>,
     intents: Vec<(String, Bytes)>,
 }
 
 async fn read_cut(store: &ControlMvpStateStore, token: StateToken) -> Cut {
     let exact = store.read_at(token.clone()).await.unwrap();
-    let receipts = exact
-        .scan(ScanRequest::new(b"\x03"))
-        .await
-        .unwrap()
-        .entries()
-        .iter()
-        .map(|entry| entry.value().bytes().clone())
-        .collect();
+    // The persisted tags identify catalog object rows and idempotency receipts.
+    let catalogs = scan_bytes(exact.as_ref(), b"\x01\x01").await;
+    let receipts = scan_bytes(exact.as_ref(), b"\x03").await;
     let intents = store
         .projection_outbox_at(token.clone())
         .await
@@ -179,9 +176,19 @@ async fn read_cut(store: &ControlMvpStateStore, token: StateToken) -> Cut {
         .collect();
     Cut {
         token,
+        catalogs,
         receipts,
         intents,
     }
+}
+
+async fn scan_bytes(reader: &dyn ArcoStateReader, prefix: &[u8]) -> Vec<Bytes> {
+    let page = reader.scan(ScanRequest::new(prefix)).await.unwrap();
+    assert!(page.continuation().is_none());
+    page.entries()
+        .iter()
+        .map(|entry| entry.value().bytes().clone())
+        .collect()
 }
 
 async fn verify_mutation(
@@ -194,6 +201,11 @@ async fn verify_mutation(
     let row = reader.get_catalog(mutation.name).await.unwrap().unwrap();
     assert_eq!(row.id, original.id);
     assert_eq!(row.owner_principal_id.as_deref(), Some(PRINCIPAL));
+    assert!(cut.catalogs.iter().any(|bytes| {
+        let record: Value = serde_json::from_slice(bytes).unwrap();
+        record["id"] == original.id && record["name"] == mutation.name
+    }));
+
     let (receipt_bytes, receipt) = cut
         .receipts
         .iter()
@@ -397,10 +409,9 @@ async fn attachment_wins_then_stock_refuses_and_exact_claim_appends() {
         assert_eq!(fixture.trace.puts(), before);
 
         let appended = Mutation::new(&stock_storage, "attached-winner");
-        let row = appended
-            .publish(fixture.append_storage(&claim).await.unwrap())
-            .await
-            .unwrap();
+        let owner = fixture.append_storage(&claim).await.unwrap();
+        assert!(fixture.append_storage(&claim).await.is_none());
+        let row = appended.publish(owner).await.unwrap();
         assert!(fixture.append_storage(&claim).await.is_none());
         let fresh = fixture.selected_reader().await;
         let store = shared_selector::store(fresh.clone());
@@ -433,4 +444,127 @@ async fn attachment_wins_then_stock_refuses_and_exact_claim_appends() {
     })
     .await
     .unwrap();
+}
+
+#[derive(Clone)]
+struct RouteHint {
+    claim: Selection,
+    version: String,
+}
+
+enum RoutedMutation {
+    RetryableUnavailable,
+    Acknowledged(Catalog),
+}
+
+async fn route_mutation(
+    fixture: &Fixture,
+    hint: Option<&RouteHint>,
+    mutation: &Mutation,
+    dispatches: &mut usize,
+) -> arco_catalog::Result<RoutedMutation> {
+    let Some(hint) = hint else {
+        return Ok(RoutedMutation::RetryableUnavailable);
+    };
+    if fixture
+        .confirm(&hint.claim)
+        .await
+        .is_none_or(|pin| pin.version != hint.version)
+    {
+        return Ok(RoutedMutation::RetryableUnavailable);
+    }
+    let Some(owner) = fixture.append_storage(&hint.claim).await else {
+        return Ok(RoutedMutation::RetryableUnavailable);
+    };
+    *dispatches += 1;
+    mutation
+        .publish(owner)
+        .await
+        .map(RoutedMutation::Acknowledged)
+}
+
+async fn cancel_before_hint(
+    fixture: &Fixture,
+    claim: &Selection,
+) -> Arc<std::sync::OnceLock<RouteHint>> {
+    let route = Arc::new(std::sync::OnceLock::new());
+    let (resume_operator, wait_to_publish) = tokio::sync::oneshot::channel::<()>();
+    let (committed, observed_commit) = tokio::sync::oneshot::channel();
+    let operator = tokio::spawn({
+        let claim = claim.clone();
+        let route = route.clone();
+        let storage = fixture.raw.clone();
+        async move {
+            let WriteResult::Success { version } = claim.select(&storage).await else {
+                panic!("selection must commit before the simulated interruption");
+            };
+            committed.send(()).unwrap();
+            wait_to_publish.await.unwrap();
+            assert!(route.set(RouteHint { claim, version }).is_ok());
+        }
+    });
+    observed_commit.await.unwrap();
+    operator.abort();
+    assert!(operator.await.unwrap_err().is_cancelled());
+    assert!(resume_operator.send(()).is_err());
+    assert!(route.get().is_none());
+    route
+}
+
+#[tokio::test]
+async fn interrupted_operator_leaves_selected_reads_and_retryable_route_gap() {
+    timeout(Duration::from_secs(30), async {
+        let fixture = Fixture::new("route-gap");
+        let (seed_mutation, seed_row, seed_token) = seed(&fixture, &fixture.raw).await;
+        let initial = fixture.pin().await;
+        let claim = fixture.prepare(&initial, &seed_token).await.unwrap();
+        let route = cancel_before_hint(&fixture, &claim).await;
+
+        let selected = fixture.confirm(&claim).await.unwrap();
+        let before = fixture.trace.puts();
+        let mut dispatches = 0;
+        let waiting = Mutation::new(&fixture.raw, "route-gap-write");
+        assert!(matches!(
+            route_mutation(&fixture, route.get(), &waiting, &mut dispatches).await.unwrap(),
+            RoutedMutation::RetryableUnavailable
+        ));
+        let fresh = fixture.selected_reader().await;
+        let cut = current_cut(&fresh).await;
+        assert_eq!(cut.token, seed_token);
+        assert_eq!((cut.receipts.len(), cut.intents.len()), (1, 1));
+        let seed_record = verify_mutation(&fresh, &cut, &seed_mutation, &seed_row).await;
+
+        let verified = RouteHint { claim, version: selected.version.clone() };
+        let mut stale = verified.clone();
+        stale.version = initial.version.clone();
+        let mut foreign = verified.clone();
+        foreign.claim.head.nonce = uuid::Uuid::new_v4();
+        for hint in [&stale, &foreign] {
+            assert!(matches!(
+                route_mutation(&fixture, Some(hint), &waiting, &mut dispatches).await.unwrap(),
+                RoutedMutation::RetryableUnavailable
+            ));
+        }
+        assert_eq!(dispatches, 0);
+        assert_eq!(fixture.trace.puts(), before);
+        assert_eq!(fixture.pin().await, selected);
+        writeln!(std::io::stdout().lock(),
+            "catalog-shared-selector route-gap cancellation=tokio-task-abort refused=3 dispatches=0 puts=0"
+        ).unwrap();
+
+        assert!(route.set(verified).is_ok());
+        let RoutedMutation::Acknowledged(row) =
+            route_mutation(&fixture, route.get(), &waiting, &mut dispatches).await.unwrap()
+        else {
+            panic!("a verified current claim must restore the route");
+        };
+        assert_eq!(dispatches, 1);
+        let restored = fixture.selected_reader().await;
+        let current = current_cut(&restored).await;
+        assert_eq!((current.receipts.len(), current.intents.len()), (2, 2));
+        let restored_record = verify_mutation(&restored, &current, &waiting, &row).await;
+        assert_eq!(fixture.pin().await, selected);
+        fixture.assert_cas(&[(ATTACHED_FORMAT, true)]);
+        evidence(&fixture, "route-gap", &initial, &selected, &current, &[seed_record, restored_record]);
+    }).await.unwrap();
 }

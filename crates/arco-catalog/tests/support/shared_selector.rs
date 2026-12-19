@@ -120,7 +120,7 @@ struct Slot {
     scope: StateScope,
     epoch: u64,
     nonce: Uuid,
-    slot: u64,
+    index: u64,
     previous_sha256: String,
     candidate: Vec<u8>,
 }
@@ -188,6 +188,7 @@ pub struct Fixture {
     pub trace: Arc<Trace>,
     pub raw: ScopedStorage,
     pub warm_writer: OnceLock<ControlCatalogAuthority>,
+    append_admitted: AtomicBool,
 }
 
 impl Fixture {
@@ -215,6 +216,7 @@ impl Fixture {
             trace,
             raw,
             warm_writer: OnceLock::new(),
+            append_admitted: AtomicBool::new(false),
         }
     }
 
@@ -303,6 +305,10 @@ impl Fixture {
             bytes: Bytes::copy_from_slice(&claim.head.base),
         };
         self.inspect(&base).await;
+        // One fixture owner gets one submission, including if its outcome is unresolved.
+        if self.append_admitted.swap(true, Ordering::SeqCst) {
+            return None;
+        }
         Some(self.view(base, Some(slot)))
     }
 
@@ -325,7 +331,7 @@ impl Fixture {
             Ok(data) => {
                 let slot: Slot = decode(&data);
                 assert_eq!(
-                    (slot.scope, slot.epoch, slot.nonce, slot.slot),
+                    (slot.scope, slot.epoch, slot.nonce, slot.index),
                     (head.scope, head.epoch, head.nonce, 1)
                 );
                 assert_eq!(slot.previous_sha256, digest(&base.bytes));
@@ -478,7 +484,7 @@ impl StorageBackend for Backend {
                     scope: claim.scope,
                     epoch: claim.epoch,
                     nonce: claim.nonce,
-                    slot: 1,
+                    index: 1,
                     previous_sha256: digest(&pin.bytes),
                     candidate: data.to_vec(),
                 };

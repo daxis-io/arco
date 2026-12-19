@@ -621,3 +621,27 @@ authority read, while retaining a necessary immutable cache-miss range read,
 then fresh historical/complete-record verification.
 Provider latency, cold or multi-scope behavior, and production admission require
 their own source-bound qualification.
+
+### Paired transport controls at observed payload lengths
+
+`paired-put-controls` accepts one optional JSON argument, for example
+`'{"sizes":[50785,88383,173587]}'`. These must be three strictly increasing
+lengths in16..=262144 bytes. Unknown fields, extra arguments, oversized plans and
+invalid lengths are rejected before requests. Without the argument the existing
+4/64/256 KiB lengths remain available.
+
+The same single-attempt client performs overwrite, create-only and ETag CAS.
+Each size gets six paired-key blocks, all six operation permutations in each
+block, balanced overwrite/CAS key roles, a full-body readback after every timed
+write, and one real stale-ETag refusal per block. The six payload-size orders
+also each occur once: every size occupies each ordinal position twice. This
+removes the former always-small-to-large time ordering. Each invocation retains
+324 timed writes,324 readbacks,36 priming writes and18 expected refusals.
+
+`result.sizes` and each sample's `size_position` make the requested lengths and
+ordering independently checkable. Select observed lengths from source-bound
+catalog receipts and retain that selection/provenance privately with the run.
+The generated marker bodies match lengths only; they are not catalog records.
+Allocation and readback remain outside PUT timers. These controls isolate
+client/key/size differences; they do not decompose TLS/upload/service time or
+prove catalog crash durability, production readiness or sustained throughput.

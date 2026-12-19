@@ -1394,6 +1394,174 @@ mod tests {
         );
     }
 
+    async fn admit_pressure_holds(
+        storage: &ScopedStorage,
+        descriptor: &Descriptor,
+        snapshot: &ManagedDeltaSnapshotRef,
+        plans: std::ops::RangeInclusive<u128>,
+    ) -> Vec<ReaderHold> {
+        let mut holds = Vec::new();
+        for index in plans {
+            let plan = Ulid::from(index).to_string();
+            let (reference, pin) = retain_fixture_snapshot(storage, descriptor, &plan)
+                .await
+                .unwrap();
+            assert_eq!(&reference, snapshot);
+            let (_, selected) = WorkspaceIoBudget::new()
+                .read_pin(storage, &pin)
+                .await
+                .unwrap();
+            holds.push((plan, pin, selected.retained_until()));
+        }
+        holds
+    }
+
+    async fn assert_pressure_hold_inventory(
+        storage: &ScopedStorage,
+        s1: &ManagedDeltaSnapshotRef,
+        source_paths: &[String],
+        holds: &[ReaderHold],
+        released: Option<&ReaderHold>,
+        at: DateTime<Utc>,
+        active: usize,
+    ) {
+        let descriptor = record_path(&s1.descriptor_sha256);
+        assert_eq!(
+            stored_paths(storage, DESCRIPTOR_PREFIX).await,
+            BTreeSet::from([descriptor.clone()])
+        );
+        let mut pins = BTreeSet::new();
+        for (_, pin, _) in holds {
+            assert!(pins.insert(retention_pin_latest_path(pin).unwrap()));
+            assert!(pins.insert(retention_pin_revision_path(pin, 1).unwrap()));
+        }
+        if let Some((_, pin, _)) = released {
+            assert!(pins.insert(retention_pin_revision_path(pin, 2).unwrap()));
+        }
+        assert_eq!(stored_paths(storage, "retention/pins/").await, pins);
+        let paths = source_paths.iter().cloned().chain([descriptor]).collect();
+        let root = RootStorage::from(storage.clone());
+        assert_eq!(count_exact_protections(&root, at, s1, &paths).await, active);
+    }
+
+    async fn reclaim_pressure_holds(
+        storage: &ScopedStorage,
+        s1: &ManagedDeltaSnapshotRef,
+        eligible: &[ReaderHold],
+        at: DateTime<Utc>,
+    ) {
+        for (index, (plan, pin, until)) in eligible.iter().enumerate() {
+            if index < 2 {
+                // Exercise the boundary for the released hold and a naturally expired hold.
+                assert!(matches!(
+                    reclamation::reclaim_at(storage, plan, pin, s1, *until).await,
+                    Err(CatalogError::Validation { .. })
+                ));
+            }
+            let records = stored_paths(storage, &format!("retention/pins/{pin}/")).await;
+            assert_eq!(records.len(), if index == 0 { 3 } else { 2 });
+            assert_eq!(
+                reclamation::reclaim_at(storage, plan, pin, s1, at)
+                    .await
+                    .unwrap(),
+                records.len()
+            );
+        }
+    }
+
+    async fn assert_surviving_pressure_reader(
+        storage: &ScopedStorage,
+        s1: &ManagedDeltaSnapshotRef,
+        s2: &ManagedDeltaSnapshotRef,
+        (plan, pin, until): &ReaderHold,
+        at: DateTime<Utc>,
+    ) {
+        // Open a fresh Catalog handle over the same process-local store.
+        let fresh =
+            ScopedStorage::new(storage.backend().clone(), &s1.tenant, &s1.workspace).unwrap();
+        let catalog = crate::CatalogWriter::new(fresh);
+        assert_eq!(
+            reader_hold_deadline(catalog.storage(), plan, pin, s1, at, None)
+                .await
+                .unwrap(),
+            Some(*until)
+        );
+        assert!(matches!(
+            reader_hold_deadline(catalog.storage(), plan, pin, s2, at, None).await,
+            Err(CatalogError::Validation { message })
+                if message == "invalid managed Delta snapshot descriptor or reader hold"
+        ));
+    }
+
+    #[tokio::test]
+    async fn reclaimed_reader_hold_metadata_admits_a_second_wave_while_s1_stays_pinned() {
+        let (storage, descriptor, paths) = fixture().await;
+        let s1 = descriptor
+            .reference(&storage, digest(&to_canonical_bytes(&descriptor).unwrap()))
+            .unwrap();
+        assert!(stored_paths(&storage, DESCRIPTOR_PREFIX).await.is_empty());
+        assert!(stored_paths(&storage, "retention/pins/").await.is_empty());
+        let mut first = admit_pressure_holds(&storage, &descriptor, &s1, 1..=99).await;
+        // Give the survivor a later wall-clock admission stamp. Expiry below uses fixture time.
+        tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        first.extend(admit_pressure_holds(&storage, &descriptor, &s1, 100..=100).await);
+        assert_pressure_hold_inventory(&storage, &s1, &paths, &first, None, Utc::now(), 100).await;
+
+        let (survivor, eligible) = first.split_last().unwrap();
+        let released @ (plan, pin, _) = &eligible[0];
+        release_reader_hold(&storage, plan, pin, &s1, None)
+            .await
+            .unwrap();
+        assert_pressure_hold_inventory(
+            &storage,
+            &s1,
+            &paths,
+            &first,
+            Some(released),
+            Utc::now(),
+            99,
+        )
+        .await;
+        let retained_paths: Vec<_> = paths
+            .iter()
+            .cloned()
+            .chain([
+                record_path(&s1.descriptor_sha256),
+                retention_pin_latest_path(&survivor.1).unwrap(),
+                retention_pin_revision_path(&survivor.1, 1).unwrap(),
+            ])
+            .collect();
+        let before = stored_identities(&storage, &retained_paths).await;
+        let s2 = advance_fixture_snapshot(&storage, &descriptor, &s1).await;
+        assert_eq!((s1.delta_version, s2.delta_version), (0, 1));
+        assert_ne!(s1.descriptor_sha256, s2.descriptor_sha256);
+        let reclaim_at =
+            eligible.iter().map(|(_, _, until)| *until).max().unwrap() + TimeDelta::nanoseconds(1);
+        assert!(reclaim_at < survivor.2);
+        assert_pressure_hold_inventory(
+            &storage,
+            &s1,
+            &paths,
+            &first,
+            Some(released),
+            reclaim_at,
+            1,
+        )
+        .await;
+
+        Box::pin(reclaim_pressure_holds(&storage, &s1, eligible, reclaim_at)).await;
+        let live = std::slice::from_ref(survivor);
+        assert_pressure_hold_inventory(&storage, &s1, &paths, live, None, reclaim_at, 1).await;
+        let mut second = admit_pressure_holds(&storage, &descriptor, &s1, 101..=200).await;
+        second.push(survivor.clone());
+        assert_pressure_hold_inventory(&storage, &s1, &paths, &second, None, reclaim_at, 101).await;
+        assert_eq!(stored_identities(&storage, &retained_paths).await, before);
+        Box::pin(assert_surviving_pressure_reader(
+            &storage, &s1, &s2, survivor, reclaim_at,
+        ))
+        .await;
+    }
+
     #[tokio::test]
     async fn source_is_checked_inside_the_retention_epoch_before_selection() {
         let (storage, descriptor, _) = fixture().await;

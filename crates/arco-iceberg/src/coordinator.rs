@@ -13,7 +13,7 @@ use uuid::Uuid;
 use arco_core::ScopedStorage;
 use arco_core::storage::{StorageBackend, WritePrecondition, WriteResult};
 
-use crate::commit::{apply_updates, validate_requirements};
+use crate::commit::{apply_updates, decode_commit_metadata, validate_requirements};
 use crate::error::{IcebergError, IcebergResult};
 use crate::governance::TableLocationGovernance;
 use crate::idempotency::IdempotencyMarker;
@@ -781,7 +781,7 @@ impl<S: StorageBackend, P: PointerStore> MultiTableTransactionCoordinator<S, P> 
             .map_err(|e| IcebergError::Internal {
                 message: format!("Failed to read metadata: {e}"),
             })?;
-        serde_json::from_slice(&bytes).map_err(|e| IcebergError::Internal {
+        decode_commit_metadata(&bytes).map_err(|e| IcebergError::Internal {
             message: format!("Failed to parse metadata: {e}"),
         })
     }

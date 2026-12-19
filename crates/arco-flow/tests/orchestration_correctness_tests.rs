@@ -537,10 +537,14 @@ impl CountingBackend {
         self.ledger_reads.store(0, Ordering::Relaxed);
     }
 
-    fn record_pointer_request(&self, path: &str, method: &'static str) {
+    fn record_pointer_request(&self, path: &str, method: &'static str) -> arco_core::Result<()> {
         if path.ends_with(arco_flow::orchestration_manifest_pointer_path()) {
-            self.pointer_requests.lock().unwrap().push(method);
+            self.pointer_requests
+                .lock()
+                .map_err(|_| arco_core::Error::storage("pointer request lock poisoned"))?
+                .push(method);
         }
+        Ok(())
     }
 
     fn check_pointer_read(&self, path: &str) -> arco_core::Result<()> {
@@ -554,8 +558,11 @@ impl CountingBackend {
         Ok(())
     }
 
-    fn take_pointer_requests(&self) -> Vec<&'static str> {
-        std::mem::take(&mut *self.pointer_requests.lock().unwrap())
+    fn take_pointer_requests(&self) -> Result<Vec<&'static str>> {
+        self.pointer_requests
+            .lock()
+            .map(|mut requests| std::mem::take(&mut *requests))
+            .map_err(|_| arco_core::Error::storage("pointer request lock poisoned").into())
     }
 
     fn record_if_ledger(&self, path: &str) {
@@ -577,14 +584,14 @@ impl StorageBackend for CountingBackend {
                 operation: "get_bounded_with_meta",
             });
         }
-        self.record_pointer_request(path, "GET+metadata");
+        self.record_pointer_request(path, "GET+metadata")?;
         self.check_pointer_read(path)?;
         self.inner.get_bounded_with_meta(path, max_bytes).await
     }
 
     async fn get(&self, path: &str) -> arco_core::error::Result<Bytes> {
         self.record_if_ledger(path);
-        self.record_pointer_request(path, "GET");
+        self.record_pointer_request(path, "GET")?;
         self.check_pointer_read(path)?;
         if path.contains("/state/orchestration/manifests/") {
             self.manifest_reads.fetch_add(1, Ordering::Relaxed);
@@ -628,7 +635,7 @@ impl StorageBackend for CountingBackend {
 
     async fn head(&self, path: &str) -> arco_core::error::Result<Option<ObjectMeta>> {
         self.record_if_ledger(path);
-        self.record_pointer_request(path, "HEAD");
+        self.record_pointer_request(path, "HEAD")?;
         self.inner.head(path).await
     }
 

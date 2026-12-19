@@ -39,6 +39,7 @@ const TASK_KEY: &str = "synthetic-legacy-task-signing-key-32";
 struct PointerFaultBackend {
     inner: MemoryBackend,
     fault: AtomicU8,
+    pointer_reply_dropped: AtomicBool,
     bind_pointer_reads: AtomicBool,
 }
 
@@ -82,6 +83,7 @@ impl StorageBackend for PointerFaultBackend {
         }
         let result = self.inner.put(path, data, condition).await?;
         if fault == 2 && matches!(&result, WriteResult::Success { .. }) {
+            self.pointer_reply_dropped.store(true, Ordering::SeqCst);
             return Err(arco_core::Error::storage(
                 "fixture dropped pointer write reply",
             ));
@@ -460,7 +462,7 @@ async fn pilot_submission_cancellation_and_native_control_report_missing_pointer
             RUNS,
             user.as_str(),
             Some("missing"),
-            json!({"selection": ["proof/alpha"]}),
+            json!({"selection": ["proof/alpha"], "labels": {"intent": "fixture label"}}),
         ),
         (
             cancel_path.as_str(),
@@ -1078,7 +1080,8 @@ async fn keyed_acceptance_without_selected_workspace_arm() {
     let storage = fixture.storage();
     let pointer_path = orchestration_manifest_pointer_path();
     let pending = storage.get_raw(pointer_path).await.unwrap();
-    assert_eq!(pending.as_ref(), br#"{"bootstrap":"pending-v1"}"#);
+    let pending_pointer: Value = serde_json::from_slice(&pending).unwrap();
+    assert_eq!(pending_pointer, json!({"bootstrap": "pending-v1"}));
 
     fixture.backend.fault.store(1, Ordering::SeqCst);
     let (status, body) = submit(&first).await;
@@ -1101,13 +1104,31 @@ async fn keyed_acceptance_without_selected_workspace_arm() {
             .unwrap()
             .is_none()
     );
+    assert!(!fixture.backend.pointer_reply_dropped.load(Ordering::SeqCst));
 
     fixture.backend.fault.store(2, Ordering::SeqCst);
     let second = fixture.router(true);
     let (status, body) = submit(&second).await;
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    let pointer_reply_dropped = fixture.backend.pointer_reply_dropped.load(Ordering::SeqCst);
+    assert!(pointer_reply_dropped);
     drop(second);
     let restarted = fixture.router(true);
+    let selected_pointer_bytes = fixture.storage().get_raw(pointer_path).await.unwrap();
+    assert_ne!(selected_pointer_bytes, pending);
+    let selected_pointer: Value = serde_json::from_slice(&selected_pointer_bytes).unwrap();
+    check_closed_fields(
+        &selected_pointer,
+        "pointer",
+        &[
+            "manifest_id",
+            "manifest_path",
+            "epoch",
+            "parent_pointer_hash",
+            "updated_at",
+        ],
+    )
+    .unwrap();
     let path = format!("{RUNS}/{}", reservation.run_id);
     let (status, run) = call(&restarted, Method::GET, &path, &user, None, Value::Null).await;
     assert_eq!(status, StatusCode::OK, "{run}");
@@ -1121,6 +1142,7 @@ async fn keyed_acceptance_without_selected_workspace_arm() {
     assert!(manifest.uses_worker_pull());
     assert_eq!(selected["revision_ulid"], manifest.revision_ulid);
     assert_eq!(selected["manifest_id"], manifest.manifest_id);
+    assert_eq!(selected_pointer["manifest_id"], manifest.manifest_id);
     let pull = &selected["worker_pull"];
     let accepted = pull["accepted_runs"].as_object().unwrap();
     assert_eq!(accepted.len(), 1);
@@ -1140,10 +1162,43 @@ async fn keyed_acceptance_without_selected_workspace_arm() {
     assert_eq!(fold.runs.len(), 1);
     assert_eq!(fold.runs[&reservation.run_id].run_key.as_deref(), Some(key));
     assert_eq!(fold.tasks.len(), 1);
-    assert_eq!(fold.tasks.values().next().unwrap().state, TaskState::Ready);
-    assert_acceptance_has_no_workspace_arm(&selected);
+    let task_state = fold.tasks.values().next().unwrap().state;
+    assert_eq!(task_state, TaskState::Ready);
+    assert_eq!(trigger["data"]["labels"]["intent"], "fixture label");
+    check_selected_acceptance_schema(&selected).unwrap();
+    // This generation counts worker claims. Advance derives a deadline from leases and retries.
+    assert_eq!(pull["last_generation"], 0);
+    assert_eq!(pull["permits"], json!([null, null]));
+    assert_eq!(pull["receipts"], json!({}));
     assert!(fold.timers.is_empty());
     assert!(fold.dispatch_outbox.is_empty());
+
+    let mut rejected_intent_paths = Vec::new();
+    for (object_path, json_pointer) in [
+        (
+            "accepted identity",
+            format!("/worker_pull/accepted_runs/{}", reservation.run_id),
+        ),
+        ("RunTriggered envelope", "/worker_pull/events/0".into()),
+        ("RunTriggered data", "/worker_pull/events/0/data".into()),
+        (
+            "manual trigger",
+            "/worker_pull/events/0/data/trigger".into(),
+        ),
+        ("PlanCreated envelope", "/worker_pull/events/1".into()),
+        ("PlanCreated data", "/worker_pull/events/1/data".into()),
+        (
+            "PlanCreated task",
+            "/worker_pull/events/1/data/tasks/0".into(),
+        ),
+    ] {
+        let mut mutated = selected.clone();
+        mutated.pointer_mut(&json_pointer).unwrap()["intent"] = json!({"generation": 1});
+        let error = check_selected_acceptance_schema(&mutated)
+            .expect_err("negative witness must reject an added structural intent field");
+        assert_eq!(error, format!("{object_path}: unexpected field intent"));
+        rejected_intent_paths.push(json_pointer);
+    }
 
     let (status, reply) = submit(&restarted).await;
     assert_eq!(status, StatusCode::OK, "{reply}");
@@ -1155,6 +1210,10 @@ async fn keyed_acceptance_without_selected_workspace_arm() {
         .await
         .unwrap();
     assert_eq!(replayed.revision_ulid, manifest.revision_ulid);
+    assert_eq!(
+        fixture.storage().get_raw(pointer_path).await.unwrap(),
+        selected_pointer_bytes
+    );
     assert_eq!(selected_manifest(&fixture).await, selected);
     assert_eq!(replayed_fold, fold);
     assert_eq!(
@@ -1164,19 +1223,31 @@ async fn keyed_acceptance_without_selected_workspace_arm() {
     println!(
         "{}",
         json!({
-            "beforeSelection": "pending-v1", "manifestId": manifest.manifest_id,
+            "beforeSelection": pending_pointer["bootstrap"], "manifestId": manifest.manifest_id,
+            "manifestPath": selected_pointer["manifest_path"], "pointerReplyDroppedAfterWrite": pointer_reply_dropped,
             "acceptedRevision": manifest.revision_ulid, "replayedRevision": replayed.revision_ulid,
             "runKey": key, "selectedIdempotencyKey": identity["key"],
             "requestFingerprint": reservation.request_fingerprint.as_ref().unwrap(),
             "runId": reservation.run_id, "planId": reservation.plan_id, "planSha256": digest,
-            "taskState": "READY", "workspaceArmObligation": false,
+            "taskState": task_state, "rejectedIntentPaths": rejected_intent_paths,
+            "inspectedAuthority": ["raw pointer and manifest root", "inline worker_pull, accepted identity and event envelopes and payloads", "reconstructed task, timer and dispatch rows"],
             "taskTimers": fold.timers.len(), "dispatches": fold.dispatch_outbox.len()
         })
     );
 }
 
-fn assert_acceptance_has_no_workspace_arm(selected: &Value) {
-    // Inspect the persisted fields that carry authority, including any the typed reader ignores.
+fn check_closed_fields(object: &Value, path: &str, fields: &[&str]) -> Result<(), String> {
+    let object = object
+        .as_object()
+        .ok_or_else(|| format!("{path}: expected object"))?;
+    if let Some(extra) = object.keys().find(|key| !fields.contains(&key.as_str())) {
+        return Err(format!("{path}: unexpected field {extra}"));
+    }
+    Ok(())
+}
+
+fn check_selected_acceptance_schema(selected: &Value) -> Result<(), String> {
+    // The typed reader can ignore extra fields; check the raw authority-bearing objects.
     let manifest_fields = [
         "manifest_id",
         "epoch",
@@ -1193,15 +1264,8 @@ fn assert_acceptance_has_no_workspace_arm(selected: &Value) {
         "l0_limits",
         "worker_pull",
     ];
-    assert!(
-        selected
-            .as_object()
-            .unwrap()
-            .keys()
-            .all(|key| manifest_fields.contains(&key.as_str())),
-        "new selected manifest fields require revisiting the wake baseline"
-    );
-    let pull = selected["worker_pull"].as_object().unwrap();
+    check_closed_fields(selected, "manifest root", &manifest_fields)?;
+    let pull = &selected["worker_pull"];
     let pull_fields = [
         "config_id",
         "permits",
@@ -1210,12 +1274,94 @@ fn assert_acceptance_has_no_workspace_arm(selected: &Value) {
         "receipts",
         "events",
     ];
-    assert_eq!(pull.len(), pull_fields.len());
-    assert!(pull_fields.iter().all(|field| pull.contains_key(*field)));
-    // This generation counts worker claims. Pull advance derives a deadline from leases and retries.
-    assert_eq!(pull["last_generation"], 0);
-    assert_eq!(pull["permits"], json!([null, null]));
-    assert_eq!(pull["receipts"], json!({}));
+    check_closed_fields(pull, "worker_pull", &pull_fields)?;
+    let accepted = pull["accepted_runs"]
+        .as_object()
+        .ok_or("expected accepted_runs object")?;
+    for identity in accepted.values() {
+        check_closed_fields(
+            identity,
+            "accepted identity",
+            &[
+                "plan_id",
+                "sha256",
+                "key",
+                "tasks",
+                "retry_policy",
+                "snapshot_bound",
+            ],
+        )?;
+    }
+
+    let events = pull["events"]
+        .as_array()
+        .ok_or("expected selected events array")?;
+    let [trigger, plan] = events.as_slice() else {
+        return Err("expected exactly one selected acceptance event pair".into());
+    };
+    let envelope_fields = [
+        "event_id",
+        "event_type",
+        "event_version",
+        "timestamp",
+        "source",
+        "tenant_id",
+        "workspace_id",
+        "idempotency_key",
+        "correlation_id",
+        "causation_id",
+        "fold_capabilities",
+        "data",
+    ];
+    check_closed_fields(trigger, "RunTriggered envelope", &envelope_fields)?;
+    check_closed_fields(plan, "PlanCreated envelope", &envelope_fields)?;
+    let trigger = &trigger["data"];
+    let plan = &plan["data"];
+    if trigger["type"] != "run_triggered"
+        || trigger["trigger"]["type"] != "manual"
+        || plan["type"] != "plan_created"
+    {
+        return Err("expected manual RunTriggered and PlanCreated".into());
+    }
+    check_closed_fields(
+        trigger,
+        "RunTriggered data",
+        &[
+            "type",
+            "run_id",
+            "plan_id",
+            "trigger",
+            "root_assets",
+            "run_key",
+            "labels",
+            "code_version",
+        ],
+    )?;
+    check_closed_fields(&trigger["trigger"], "manual trigger", &["type", "user_id"])?;
+    check_closed_fields(
+        plan,
+        "PlanCreated data",
+        &["type", "run_id", "plan_id", "tasks"],
+    )?;
+    for task in plan["tasks"]
+        .as_array()
+        .ok_or("expected plan tasks array")?
+    {
+        check_closed_fields(
+            task,
+            "PlanCreated task",
+            &[
+                "key",
+                "depends_on",
+                "asset_key",
+                "partition_key",
+                "max_attempts",
+                "heartbeat_timeout_sec",
+                "requires_visible_output",
+            ],
+        )?;
+    }
+    Ok(())
 }
 
 async fn assert_reserved_retry_pointer_refusals(

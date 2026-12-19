@@ -462,6 +462,53 @@ async fn pilot_submission_cancellation_and_native_control_report_missing_pointer
     }
 }
 
+#[tokio::test]
+async fn fresh_pilot_submission_with_missing_pointer_does_not_stage_effects() {
+    for selected in [false, true] {
+        let fixture = Fixture::new();
+        let router = fixture.router(true);
+        let user = jwt(WORKSPACE);
+        let (status, body) = call(&router, Method::POST, MANIFESTS, &user, None, manifest()).await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        if selected {
+            submit(&router, &user, "selected", &["proof/alpha"]).await;
+        }
+
+        let storage = fixture.storage();
+        storage
+            .delete(orchestration_manifest_pointer_path())
+            .await
+            .unwrap();
+        let refusal = arco_flow::orchestration::state::require_workspace_pointer(&storage)
+            .await
+            .unwrap_err()
+            .to_string();
+        let versions = || async {
+            fixture
+                .backend
+                .inner
+                .list("")
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|meta| (meta.path, meta.version))
+                .collect::<std::collections::BTreeMap<_, _>>()
+        };
+        let before = versions().await;
+        let (status, body) = call(
+            &router,
+            Method::POST,
+            RUNS,
+            &user,
+            Some("fresh"),
+            json!({"selection": ["proof/alpha"]}),
+        )
+        .await;
+        assert_missing_pointer(status, &body, &refusal);
+        assert_eq!(versions().await, before);
+    }
+}
+
 const EMPTY_SCOPE_REFUSAL: &str = "orchestration manifest pointer is missing; bootstrap refused (observed canonical snapshots: [])";
 
 fn assert_missing_pointer(status: StatusCode, body: &Value, message: &str) {

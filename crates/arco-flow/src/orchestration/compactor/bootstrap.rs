@@ -110,7 +110,7 @@ pub(super) async fn read_pointer_if_present(storage: &ScopedStorage) -> Result<O
     }
 }
 
-pub(super) async fn missing_pointer(storage: &ScopedStorage) -> Error {
+pub(in crate::orchestration) async fn missing_pointer(storage: &ScopedStorage) -> Error {
     let reason = match storage.list(MANIFESTS).await {
         Ok(paths) => MissingPointerReason::CanonicalSnapshots(canonical_snapshot_keys(&paths)),
         Err(error) => MissingPointerReason::SnapshotListingFailed(error),

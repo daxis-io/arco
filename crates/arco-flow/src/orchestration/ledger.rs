@@ -42,6 +42,15 @@ pub trait OrchestrationLedgerWriter: Send + Sync {
         event: &OrchestrationEvent,
     ) -> impl Future<Output = std::result::Result<(), String>> + Send;
 
+    /// Writes a callback while preserving absence reported by a compacting writer.
+    fn write_callback_event(
+        &self,
+        event: &OrchestrationEvent,
+    ) -> impl Future<Output = std::result::Result<(), super::callbacks::CallbackStorageError>> + Send
+    {
+        async { self.write_event(event).await.map_err(Into::into) }
+    }
+
     /// Writes a caller-visible batch of related events to the ledger.
     fn write_events(
         &self,

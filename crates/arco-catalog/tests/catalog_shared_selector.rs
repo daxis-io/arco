@@ -2,8 +2,10 @@
 //!
 //! Each root uses isolated in-memory storage. Attached selection reads, slot
 //! publication, route hints, and `RetryableUnavailable` are test-local. Aborting
-//! the operator's Tokio task simulates a process exit. Audit sink and projection
-//! delivery are paused. Provider storage, credentials, and live routing are untested.
+//! the operator's Tokio task simulates a process exit. The projection notifier
+//! is a no-op. The test verifies the decision audit as a durable outbox payload.
+//! Audit sink delivery is outside the fixture. Provider storage, credentials,
+//! and live routing are untested.
 
 #![allow(
     clippy::unwrap_used,

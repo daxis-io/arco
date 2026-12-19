@@ -80,11 +80,24 @@ async fn simulated_conflict_applies_only_to_a_strict_if_match_update() {
     assert!(matches!(error, Error::AlreadyExists { .. }), "{error:?}");
     assert_eq!(server.requests().len(), 1);
 
+    // A 412 on a create is the existing-object answer: AlreadyExists after one request,
+    // sent with If-None-Match: * and without If-Match.
+    let server = loopback::start(vec![loopback::reply("412 Precondition Failed", "", b"")]).await;
+    let error = put(&server, 2, PutMode::Create).await;
+    assert!(matches!(error, Error::AlreadyExists { .. }), "{error:?}");
+    assert_eq!(server.requests().len(), 1);
+    let wire = server.raw_requests()[0].to_ascii_lowercase();
+    assert!(wire.contains("if-none-match: *"), "{wire}");
+    assert!(!wire.contains("if-match:"), "{wire}");
+
     // A strict conflict on an If-Match update is confirmed (typed, after the retry).
     let server = loopback::start(vec![strict]).await;
     let error = put(&server, 1, if_match()).await;
     assert!(matches!(error, Error::AlreadyExists { .. }), "{error:?}");
     assert_eq!(server.requests().len(), 2);
+    let wire = server.raw_requests()[0].to_ascii_lowercase();
+    assert!(wire.contains("if-match: \"etag\""), "{wire}");
+    assert!(!wire.contains("if-none-match:"), "{wire}");
 
     // Another code, or a body that is not UTF-8, is unconfirmed.
     for body in [conflict_body("OperationAborted"), vec![0xff, 0xfe, 0xfd]] {

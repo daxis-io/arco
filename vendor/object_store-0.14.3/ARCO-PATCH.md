@@ -52,13 +52,17 @@ observer needs the retry loop's attempt index.
    single-attempt policy as the exact-version delete (no proxy, no redirects, no
    reqwest retries). Production clients are unchanged. Clients created by a custom
    `HttpConnector` do not pass through `ClientOptions::client()` and are not covered.
-8. Single-key deletes: 0.14's `ObjectStoreExt::delete` sends one-element
-   `delete_stream` batches. S3, GCS and Azure `delete_stream` now send a chunk of
-   exactly one location as an ordinary `DELETE` (S3 `DELETE /key`, so the
-   delete-marker observer callback still fires; Azure gained `delete_request` with
-   `x-ms-delete-snapshots: include` as in 0.11). Chunks of two or more keep
-   DeleteObjects, the GCS JSON batch and the Azure blob batch, and a missing key still
-   maps to `NotFound`. `disable_bulk_delete` was not used because it also removes batching.
+8. Single-key deletes: 0.14's `ObjectStoreExt::delete` sent a one-element `delete_stream`
+   batch. `ObjectStore` gains a provided `delete_one` (default: that one-element
+   stream, so other stores are unchanged) and `ObjectStoreExt::delete` calls it.
+   `Arc`/`Box`, `LimitStore`, `ChunkedStore`, `PrefixStore` and `ThrottledStore` forward
+   it. S3, GCS and Azure override it with an ordinary DELETE (S3 `DELETE /key`, so
+   the delete-marker observer callback fires; Azure `delete_request` sends
+   `x-ms-delete-snapshots: include` as 0.11 did). `delete_stream` is upstream's in every
+   provider: S3 DeleteObjects, the GCS JSON batch and the Azure blob batch even for one
+   key, and `disable_bulk_delete` is untouched. Arco's GCS backend sets
+   `disable_bulk_delete(true)` in `arco-storage-gcs`, so streamed GCS keys are also
+   one XML `DELETE` each, as in 0.11; the vendored default is unchanged.
 9. Create conflicts: 0.14 retries a 409 on `If-None-Match: *` creates. Arco keeps the
    0.11 behavior: the create's 409 is surfaced once as `AlreadyExists`. Only the
    `If-Match` update keeps `retry_on_conflict`, so the simulated conditional conflict
@@ -73,3 +77,21 @@ observer needs the retry loop's attempt index.
 reqwest 0.13 (the workspace's own reqwest stays 0.12.28 for Arco code), rand 0.10,
 base64 0.23, md-5 0.11, itertools 0.15, parking_lot 0.13, crc-fast, and with the
 `fs` feature (test-only, `arco-api` dev-dependency) nix 0.32.
+
+## Evidence status
+
+Closed in CI at the head of the branch that adds this note (see the PR for the exact
+job lines): `crates/arco-storage-s3/tests/object_store_transport_contract.rs`
+(single-key `DELETE`, one-key and two-key `DeleteObjects`, create 409 once, update
+409 retried, non-UTF-8 404/412/409 typed), `qualification_single_attempt.rs`
+(proxy/redirect silence, origin count equals callback counts, callback fields,
+DELETE 204 delete-marker), `qualification_conditional_conflict.rs` (create 409 and
+412 stay `AlreadyExists` once with `If-None-Match: *` on the wire, strict If-Match
+conflict, fail-closed cases) and the `arco-storage-gcs` loopback tests (single and
+streamed keys are XML `DELETE`s). All run in `ci.yml` Core Tests
+(`cargo test --workspace --all-features --exclude arco-flow --exclude arco-api`), where
+`--all-features` enables the `moraine-staging` targets.
+
+Open: Azure and GCS single-key `delete_one` have no loopback test of their own (GCS is
+covered through the Arco backend); the vendored crate's own unit tests are not run in
+CI; no live-provider or `moraine_one_put_staging` run has been made.

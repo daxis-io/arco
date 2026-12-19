@@ -1,6 +1,7 @@
 //! Qualification gate: with the HTTP observer installed before construction, the
 //! built-in client is single attempt (no proxy, no redirect, no reqwest retry), so
-//! the origin's own request count equals the observer's callback counts.
+//! the origin's own request count equals the observer's callback counts, and the
+//! callbacks carry the documented fields.
 //!
 //! Numeric loopback only; the proxy and redirect targets exist to prove they stay
 //! unused. The observer is process-wide, so this file holds a single test.
@@ -9,7 +10,7 @@
 #[path = "support/loopback.rs"]
 mod loopback;
 
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Mutex;
 
 use object_store::aws::{AmazonS3Builder, S3ConditionalPut};
 use object_store::path::Path;
@@ -18,15 +19,27 @@ use object_store::{
     QUALIFICATION_HTTP_OBSERVER, QualificationHttpObserver, RetryConfig,
 };
 
-static BEFORE: AtomicUsize = AtomicUsize::new(0);
-static AFTER: AtomicUsize = AtomicUsize::new(0);
+static BEFORE: Mutex<Vec<String>> = Mutex::new(Vec::new());
+static AFTER: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
-fn before(_: &str, _: &str, _: &str, _: Option<&str>, _: bool, _: bool) {
-    BEFORE.fetch_add(1, Ordering::SeqCst);
+fn before(
+    method: &str,
+    host: &str,
+    path: &str,
+    prefix: Option<&str>,
+    if_match: bool,
+    if_none_match_star: bool,
+) {
+    BEFORE.lock().unwrap().push(format!(
+        "{method} {host} {path} {prefix:?} {if_match} {if_none_match_star}"
+    ));
 }
 
-fn after(_: &str, _: usize, _: Option<u16>, _: bool) {
-    AFTER.fetch_add(1, Ordering::SeqCst);
+fn after(method: &str, retry: usize, status: Option<u16>, delete_marker: bool) {
+    AFTER
+        .lock()
+        .unwrap()
+        .push(format!("{method} {retry} {status:?} {delete_marker}"));
 }
 
 #[tokio::test]
@@ -37,11 +50,11 @@ async fn installed_hooks_make_the_built_in_client_single_attempt() {
     let proxy = loopback::start(vec![loopback::reply("200 OK", "", b"")]).await;
     let target = loopback::start(vec![loopback::reply("200 OK", "", b"")]).await;
     let location = format!("Location: {}/redirected\r\n", target.endpoint);
-    let origin = loopback::start(vec![loopback::reply(
-        "307 Temporary Redirect",
-        &location,
-        b"",
-    )])
+    let origin = loopback::start(vec![
+        loopback::reply("307 Temporary Redirect", &location, b""),
+        loopback::reply("307 Temporary Redirect", &location, b""),
+        loopback::reply("204 No Content", "x-amz-delete-marker: true\r\n", b""),
+    ])
     .await;
     let store = AmazonS3Builder::new()
         .with_bucket_name("bucket")
@@ -72,11 +85,37 @@ async fn installed_hooks_make_the_built_in_client_single_attempt() {
         .await
         .unwrap_err();
     store.get(&Path::from("k")).await.unwrap_err();
+    store.delete(&Path::from("k")).await.unwrap();
 
-    let served = origin.requests().len();
-    assert_eq!(served, 2, "{:?}", origin.requests());
-    assert_eq!(BEFORE.load(Ordering::SeqCst), served);
-    assert_eq!(AFTER.load(Ordering::SeqCst), served);
+    let served = origin.requests();
+    assert_eq!(
+        served,
+        [
+            "PUT /bucket/k HTTP/1.1",
+            "GET /bucket/k HTTP/1.1",
+            "DELETE /bucket/k HTTP/1.1"
+        ]
+    );
+    let host = origin.endpoint.trim_start_matches("http://");
+    let host = host.split(':').next().unwrap();
+    assert_eq!(
+        *BEFORE.lock().unwrap(),
+        [
+            format!("PUT {host} /bucket/k None false true"),
+            format!("GET {host} /bucket/k None false false"),
+            format!("DELETE {host} /bucket/k None false false"),
+        ]
+    );
+    assert_eq!(
+        *AFTER.lock().unwrap(),
+        [
+            "PUT 0 Some(307) false",
+            "GET 0 Some(307) false",
+            "DELETE 0 Some(204) true",
+        ]
+    );
+    // The request goes to the origin once per operation: nothing via the proxy and
+    // no redirect followed.
     assert!(proxy.requests().is_empty(), "{:?}", proxy.requests());
     assert!(target.requests().is_empty(), "{:?}", target.requests());
 }

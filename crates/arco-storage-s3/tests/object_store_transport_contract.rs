@@ -99,6 +99,29 @@ async fn a_two_key_batch_is_one_delete_objects_request() {
 }
 
 #[tokio::test]
+async fn a_one_key_delete_stream_stays_a_delete_objects_request() {
+    let body = br#"<?xml version="1.0" encoding="UTF-8"?><DeleteResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Deleted><Key>a</Key></Deleted></DeleteResult>"#;
+    let server = loopback::start(vec![loopback::reply(
+        "200 OK",
+        "Content-Type: application/xml\r\n",
+        body,
+    )])
+    .await;
+    let results = store(&server.endpoint, 0)
+        .delete_stream(futures::stream::iter(vec![Ok(Path::from("a"))]).boxed())
+        .collect::<Vec<_>>()
+        .await;
+    assert_eq!(results.len(), 1);
+    assert!(results.iter().all(Result::is_ok), "{results:?}");
+    let requests = server.requests();
+    assert_eq!(requests.len(), 1, "{requests:?}");
+    assert!(
+        requests[0].starts_with("POST /bucket?delete"),
+        "{requests:?}"
+    );
+}
+
+#[tokio::test]
 async fn create_conflict_is_not_retried_and_is_already_exists() {
     let server = loopback::start(vec![loopback::reply("409 Conflict", "", b"")]).await;
     let error = store(&server.endpoint, 2)

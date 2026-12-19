@@ -13,10 +13,16 @@ use tokio::task::JoinHandle;
 pub struct Server {
     pub endpoint: String,
     lines: Arc<Mutex<Vec<String>>>,
+    raw: Arc<Mutex<Vec<String>>>,
     task: JoinHandle<()>,
 }
 
 impl Server {
+    /// Full requests (headers and body) served so far, for wire-level assertions.
+    pub fn raw_requests(&self) -> Vec<String> {
+        self.raw.lock().unwrap().clone()
+    }
+
     /// Request lines served so far, e.g. `DELETE /bucket/key HTTP/1.1`.
     pub fn requests(&self) -> Vec<String> {
         self.lines.lock().unwrap().clone()
@@ -45,6 +51,8 @@ pub async fn start(replies: Vec<Vec<u8>>) -> Server {
     let endpoint = format!("http://{}", listener.local_addr().unwrap());
     let lines = Arc::new(Mutex::new(Vec::new()));
     let seen = Arc::clone(&lines);
+    let raw = Arc::new(Mutex::new(Vec::new()));
+    let seen_raw = Arc::clone(&raw);
     let task = tokio::spawn(async move {
         let mut index = 0;
         loop {
@@ -54,6 +62,7 @@ pub async fn start(replies: Vec<Vec<u8>>) -> Server {
             let request = read_request(&mut socket).await;
             let line = request.lines().next().unwrap_or_default().to_owned();
             seen.lock().unwrap().push(line);
+            seen_raw.lock().unwrap().push(request);
             let answer = &replies[index.min(replies.len() - 1)];
             index += 1;
             let _ = socket.write_all(answer).await;
@@ -63,6 +72,7 @@ pub async fn start(replies: Vec<Vec<u8>>) -> Server {
     Server {
         endpoint,
         lines,
+        raw,
         task,
     }
 }

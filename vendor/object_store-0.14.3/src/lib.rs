@@ -1354,6 +1354,31 @@ pub trait ObjectStore: std::fmt::Display + Send + Sync + Debug + 'static {
         locations: BoxStream<'static, Result<Path>>,
     ) -> BoxStream<'static, Result<Path>>;
 
+    /// Delete one object (Arco).
+    ///
+    /// [`ObjectStoreExt::delete`] calls this method. The default sends a one-element
+    /// [`delete_stream`](Self::delete_stream), which is what 0.14's `ObjectStoreExt::delete`
+    /// did. Stores with a direct single-object DELETE override it so a one-key delete is
+    /// an ordinary DELETE request; `delete_stream` keeps its batch behavior for every
+    /// stream, including one with a single key.
+    async fn delete_one(&self, location: &Path) -> Result<()> {
+        let location = location.clone();
+        let mut stream =
+            self.delete_stream(futures_util::stream::once(async move { Ok(location) }).boxed());
+        let _path = stream.try_next().await?.ok_or_else(|| Error::Generic {
+            store: "ext",
+            source: "`delete_stream` with one location should yield once but didn't".into(),
+        })?;
+        if stream.next().await.is_some() {
+            Err(Error::Generic {
+                store: "ext",
+                source: "`delete_stream` with one location expected to yield exactly once, but yielded more than once".into(),
+            })
+        } else {
+            Ok(())
+        }
+    }
+
     /// List all the objects with the given prefix.
     ///
     /// Prefixes are evaluated on a path segment basis, i.e. `foo/bar` is a prefix of `foo/bar/x` but not of
@@ -1458,6 +1483,10 @@ macro_rules! as_ref_impl {
                 locations: BoxStream<'static, Result<Path>>,
             ) -> BoxStream<'static, Result<Path>> {
                 self.as_ref().delete_stream(locations)
+            }
+
+            async fn delete_one(&self, location: &Path) -> Result<()> {
+                self.as_ref().delete_one(location).await
             }
 
             fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, Result<ObjectMeta>> {
@@ -1657,21 +1686,7 @@ where
     }
 
     async fn delete(&self, location: &Path) -> Result<()> {
-        let location = location.clone();
-        let mut stream =
-            self.delete_stream(futures_util::stream::once(async move { Ok(location) }).boxed());
-        let _path = stream.try_next().await?.ok_or_else(|| Error::Generic {
-            store: "ext",
-            source: "`delete_stream` with one location should yield once but didn't".into(),
-        })?;
-        if stream.next().await.is_some() {
-            Err(Error::Generic {
-                store: "ext",
-                source: "`delete_stream` with one location expected to yield exactly once, but yielded more than once".into(),
-            })
-        } else {
-            Ok(())
-        }
+        self.delete_one(location).await
     }
 
     async fn copy(&self, from: &Path, to: &Path) -> Result<()> {

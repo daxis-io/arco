@@ -533,6 +533,7 @@ dependencies = [
  "arco-storage-object-store",
  "async-trait",
  "bytes",
+ "futures",
  "object_store",
  "serde",
  "serde_json",

@@ -146,6 +146,10 @@ impl ObjectStore for ChunkedStore {
         self.inner.delete_stream(locations)
     }
 
+    async fn delete_one(&self, location: &Path) -> Result<()> {
+        self.inner.delete_one(location).await
+    }
+
     fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, Result<ObjectMeta>> {
         self.inner.list(prefix)
     }

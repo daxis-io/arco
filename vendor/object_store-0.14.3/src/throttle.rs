@@ -209,6 +209,11 @@ impl<T: ObjectStore> ObjectStore for ThrottledStore<T> {
         self.inner.delete_stream(locations)
     }
 
+    async fn delete_one(&self, location: &Path) -> Result<()> {
+        sleep(self.config().wait_delete_per_call).await;
+        self.inner.delete_one(location).await
+    }
+
     fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, Result<ObjectMeta>> {
         let stream = self.inner.list(prefix);
         let config = Arc::clone(&self.config);

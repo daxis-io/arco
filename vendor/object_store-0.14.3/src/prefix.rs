@@ -151,6 +151,11 @@ impl<T: ObjectStore> ObjectStore for PrefixStore<T> {
             .boxed()
     }
 
+    async fn delete_one(&self, location: &Path) -> Result<()> {
+        let full_path = self.full_path(location);
+        self.inner.delete_one(&full_path).await
+    }
+
     fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, Result<ObjectMeta>> {
         let prefix = self.full_path(prefix.unwrap_or(&Path::default()));
         let s = self.inner.list(Some(&prefix));

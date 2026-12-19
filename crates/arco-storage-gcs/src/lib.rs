@@ -72,7 +72,7 @@ impl GcsStorageBackend {
         I: IntoIterator<Item = (OsString, OsString)>,
     {
         let bucket = normalize_bucket(bucket)?;
-        let builder = gcs_builder_from_env(&bucket, opt_in, vars)?;
+        let builder = per_key_delete(gcs_builder_from_env(&bucket, opt_in, vars)?);
         let gcs = Arc::new(builder.clone().build().map_err(|error| {
             Error::storage_with_source(format!("failed to configure GCS bucket '{bucket}'"), error)
         })?);
@@ -194,6 +194,14 @@ where
     }
     settings.sort_by(|left, right| left.name.cmp(&right.name));
     Ok(settings)
+}
+
+/// Arco deletes GCS objects with one XML API `DELETE` per key, for single keys and
+/// streams alike, as with object_store 0.11. Upstream 0.14 sends streamed deletes
+/// through the JSON API batch endpoint unless bulk delete is disabled; its default
+/// stays unchanged for other users of the upstream builder.
+fn per_key_delete(builder: GoogleCloudStorageBuilder) -> GoogleCloudStorageBuilder {
+    builder.with_disable_bulk_delete(true)
 }
 
 fn configured_gcs_builder(
@@ -619,7 +627,7 @@ mod tests {
 
     use super::{
         ENV_CONFIG_OPT_IN, GcsEndpoint, GcsStorageBackend, gcs_builder_from_env, normalize_bucket,
-        validate_endpoint,
+        per_key_delete, validate_endpoint,
     };
 
     type Vars = Vec<(OsString, OsString)>;
@@ -713,6 +721,94 @@ mod tests {
                 return String::from_utf8_lossy(&buffer).into_owned();
             }
         }
+    }
+
+    /// Serves `statuses` in order on a numeric loopback port and returns the base URL and
+    /// the raw requests received once all have been answered.
+    async fn delete_loopback(
+        statuses: &'static [&'static str],
+    ) -> (String, JoinHandle<Vec<String>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let mut requests = Vec::new();
+            for status in statuses {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                requests.push(read_request(&mut socket).await);
+                let reply =
+                    format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                socket.write_all(reply.as_bytes()).await.unwrap();
+                socket.shutdown().await.unwrap();
+            }
+            requests
+        });
+        (base_url, server)
+    }
+
+    fn request_lines(requests: &[String]) -> Vec<&str> {
+        requests
+            .iter()
+            .map(|request| request.lines().next().unwrap_or_default())
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn backend_delete_is_one_xml_delete_request() {
+        let (base_url, server) = delete_loopback(&["204 No Content"]).await;
+        let backend = backend(
+            "gs://emulated",
+            opted_in(&[(
+                "GOOGLE_SERVICE_ACCOUNT_KEY",
+                &emulator_service_account_key(&base_url),
+            )]),
+        )
+        .unwrap();
+        timeout(Duration::from_secs(5), backend.delete("authority/old.json"))
+            .await
+            .expect("delete reached the loopback endpoint")
+            .unwrap();
+        let requests = server.await.unwrap();
+        assert_eq!(
+            request_lines(&requests),
+            ["DELETE /emulated/authority/old.json HTTP/1.1"]
+        );
+    }
+
+    #[tokio::test]
+    async fn streamed_deletes_stay_one_xml_delete_per_key() {
+        use futures::StreamExt as _;
+        use object_store::{ObjectStore as _, path::Path};
+
+        let (base_url, server) = delete_loopback(&["204 No Content", "204 No Content"]).await;
+        let store = per_key_delete(
+            builder(opted_in(&[(
+                "GOOGLE_SERVICE_ACCOUNT_KEY",
+                &emulator_service_account_key(&base_url),
+            )]))
+            .unwrap(),
+        )
+        .with_bucket_name("emulated")
+        .build()
+        .unwrap();
+        let keys = vec![Ok(Path::from("a")), Ok(Path::from("b"))];
+        let results = timeout(
+            Duration::from_secs(5),
+            store
+                .delete_stream(futures::stream::iter(keys).boxed())
+                .collect::<Vec<_>>(),
+        )
+        .await
+        .expect("streamed deletes reached the loopback endpoint");
+        assert!(results.iter().all(Result::is_ok), "{results:?}");
+        let mut lines = request_lines(&server.await.unwrap())
+            .into_iter()
+            .map(str::to_owned)
+            .collect::<Vec<_>>();
+        lines.sort();
+        assert_eq!(
+            lines,
+            ["DELETE /emulated/a HTTP/1.1", "DELETE /emulated/b HTTP/1.1"]
+        );
     }
 
     #[test]

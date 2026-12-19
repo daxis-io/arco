@@ -198,6 +198,10 @@ impl ObjectStore for GoogleCloudStorage {
         self.client.get_opts(location, options).await
     }
 
+    async fn delete_one(&self, location: &Path) -> Result<()> {
+        self.client.delete_request(location).await
+    }
+
     fn delete_stream(
         &self,
         locations: BoxStream<'static, Result<Path>>,
@@ -229,12 +233,6 @@ impl ObjectStore for GoogleCloudStorage {
                     // Early return the error. We ignore the paths that have already been
                     // collected into the chunk.
                     let locations = locations.map_err(|e| e.1)?;
-                    // Arco: a one-object batch is an ordinary DELETE, as in
-                    // object_store 0.11; larger batches keep the JSON API batch.
-                    if let [location] = locations.as_slice() {
-                        client.delete_request(location).await?;
-                        return Ok(futures_util::stream::iter(vec![Ok(location.clone())]));
-                    }
                     client
                         .bulk_delete_request(locations)
                         .await

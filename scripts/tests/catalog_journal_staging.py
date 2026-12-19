@@ -66,7 +66,7 @@ def make_target(base_path, evidence, prefix, *, enable_gc=False):
                 "Action": ["s3:DeleteObject"],
                 "Resource": [
                     f"{base_arn}/{prefix}/*/journal/v2/packs/*",
-                    f"{base_arn}/{prefix}/*/sealed-wal/v1/slots/*",
+                    f"{base_arn}/{prefix}/*/sealed-wal/v2/slots/*",
                 ],
             }
         )

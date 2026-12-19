@@ -204,7 +204,7 @@ class Staging:
                     "Action": ["s3:DeleteObject"],
                     "Resource": [
                         f"{base}/{self.prefix}/*/journal/v2/packs/*",
-                        f"{base}/{self.prefix}/*/sealed-wal/v1/slots/*",
+                        f"{base}/{self.prefix}/*/sealed-wal/v2/slots/*",
                     ],
                 }
             )

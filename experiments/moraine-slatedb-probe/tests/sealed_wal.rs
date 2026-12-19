@@ -75,6 +75,61 @@ async fn takeover_seals_stale_owner_and_replays_receipts() {
 }
 
 #[tokio::test]
+async fn batch_append_uses_one_slot_and_preserves_exact_tokens() {
+    let storage = storage();
+    SealedWalOwner::initialize(storage.clone(), "catalog")
+        .await
+        .expect("init");
+    let mut owner = SealedWalOwner::attach(storage.clone(), "catalog", "batch-a")
+        .await
+        .expect("attach");
+
+    let commits = owner
+        .append_batch(vec![
+            ("r1".to_string(), vec![put("orders", "table-1")]),
+            ("r2".to_string(), vec![put("customers", "table-2")]),
+            ("r3".to_string(), vec![put("returns", "table-3")]),
+        ])
+        .await
+        .expect("batch");
+    assert_eq!(commits.len(), 3);
+    assert_eq!(owner.next_slot(), 1);
+    assert_eq!(commits[0].token.slot, commits[1].token.slot);
+    assert_eq!(commits[0].token.batch_index, 0);
+    assert_eq!(commits[1].token.batch_index, 1);
+    assert_eq!(commits[2].token.batch_index, 2);
+    assert_eq!(commits[0].token.logical_revision, 1);
+    assert_eq!(commits[2].token.logical_revision, 3);
+
+    let reader = SealedWalReader::new(storage, "catalog");
+    let state = reader.read_at(&commits[1].token).await.expect("exact read");
+    assert!(state.contains_key("orders"));
+    assert!(state.contains_key("customers"));
+    assert!(!state.contains_key("returns"));
+}
+
+#[tokio::test]
+async fn batch_append_rejects_duplicate_request_ids_before_writing() {
+    let storage = storage();
+    SealedWalOwner::initialize(storage.clone(), "catalog")
+        .await
+        .expect("init");
+    let mut owner = SealedWalOwner::attach(storage, "catalog", "duplicate-a")
+        .await
+        .expect("attach");
+
+    let error = owner
+        .append_batch(vec![
+            ("same-request".to_string(), vec![put("orders", "table-1")]),
+            ("same-request".to_string(), vec![put("orders", "table-2")]),
+        ])
+        .await
+        .expect_err("duplicate request IDs must fail");
+    assert!(matches!(error, ProbeError::Invariant(message) if message.contains("duplicate")));
+    assert_eq!(owner.next_slot(), 0);
+}
+
+#[tokio::test]
 async fn exact_reads_survive_successive_takeovers() {
     let storage = storage();
     SealedWalOwner::initialize(storage.clone(), "catalog")
@@ -189,9 +244,9 @@ async fn sealed_wal_gc_fences_writers_and_reclaims_only_unselected_slots() {
         .await
         .expect("r2");
 
-    let selected_slot = "sealed-wal/v1/slots/1-gc-a/00000000000000000000.json";
-    let orphan_slot = "sealed-wal/v1/slots/orphan/00000000000000000000.json";
-    let second_orphan_slot = "sealed-wal/v1/slots/orphan-2/00000000000000000000.json";
+    let selected_slot = "sealed-wal/v2/slots/1-gc-a/00000000000000000000.json";
+    let orphan_slot = "sealed-wal/v2/slots/orphan/00000000000000000000.json";
+    let second_orphan_slot = "sealed-wal/v2/slots/orphan-2/00000000000000000000.json";
     let selected_bytes = storage.get_raw(selected_slot).await.expect("selected slot");
     assert!(matches!(
         storage

@@ -139,8 +139,13 @@ def main():
                     "http": http_totals(arco.trials[: args.mutations + 1]),
                 },
                 "arco_attached": {
-                    "architecture": "one attached owner, serialized batch",
-                    "latency": stats(attached["samples_us"]),
+                    "architecture": "one attached owner, one immutable WAL batch",
+                    "batch_service": {
+                        "batch_elapsed_us": attached["batch_elapsed_us"],
+                        "amortized_service_us_per_mutation": attached[
+                            "amortized_service_us_per_mutation"
+                        ],
+                    },
                     "http": http_totals([arco.trials[-1]]),
                 },
                 "slatedb_flush_100ms": {

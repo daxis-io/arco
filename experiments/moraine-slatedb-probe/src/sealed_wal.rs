@@ -18,12 +18,13 @@ use sha2::{Digest, Sha256};
 use crate::ProbeError;
 use crate::journal::Change;
 
-const FORMAT_VERSION: u16 = 1;
-const HEAD_PATH: &str = "sealed-wal/v1/head.json";
-const SLOT_PREFIX: &str = "sealed-wal/v1/slots/";
+const FORMAT_VERSION: u16 = 2;
+const HEAD_PATH: &str = "sealed-wal/v2/head.json";
+const SLOT_PREFIX: &str = "sealed-wal/v2/slots/";
 const MAX_HEAD_BYTES: usize = 64 * 1024;
 const MAX_RECORD_BYTES: usize = 256 * 1024;
 const MAX_SLOTS: u64 = 1_024;
+const MAX_DATA_SLOTS: u64 = MAX_SLOTS - 1;
 const MAX_GC_CANDIDATES: usize = 256;
 const MAX_GC_SCAN_OBJECTS: usize = 1_024;
 const GC_LIST_PAGE_SIZE: usize = 64;
@@ -64,6 +65,9 @@ pub struct WalRecord {
     pub epoch: String,
     /// Immutable slot number within the epoch.
     pub slot: u64,
+    /// Position within the immutable batch stored at `slot`.
+    #[serde(default)]
+    pub batch_index: u32,
     /// Digest of the preceding record or selected predecessor epoch.
     pub predecessor_digest: [u8; 32],
     /// Logical catalog revision represented by the mutation.
@@ -113,6 +117,7 @@ struct WalSeal {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 enum WalSlot {
     Data(Box<WalRecord>),
+    Batch(Vec<WalRecord>),
     Seal(WalSeal),
 }
 
@@ -136,7 +141,7 @@ struct WalGcFence {
 }
 
 /// Exact identity returned for one durable WAL record.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct WalToken {
     /// Authority root represented by the token.
     pub root: String,
@@ -144,6 +149,8 @@ pub struct WalToken {
     pub epoch: String,
     /// Immutable slot containing the record.
     pub slot: u64,
+    /// Position within the immutable batch containing the record.
+    pub batch_index: u32,
     /// Logical catalog revision represented by the record.
     pub logical_revision: u64,
     /// Authenticated record digest.
@@ -151,7 +158,7 @@ pub struct WalToken {
 }
 
 /// Result of a WAL append or idempotent replay.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct WalCommitResult {
     /// Exact durable record identity.
     pub token: WalToken,
@@ -632,6 +639,7 @@ impl SealedWalReader {
                     .as_deref()
                     .map_or(0, |link| link.last_revision),
                 Some(token.slot),
+                Some(token.batch_index),
                 &mut records,
             )
             .await?;
@@ -673,6 +681,7 @@ impl SealedWalReader {
                         .as_deref()
                         .map_or(0, |parent| parent.last_revision),
                     last_slot,
+                    (index + 1 == chain.len()).then_some(token.batch_index),
                     &mut records,
                 )
                 .await?;
@@ -680,7 +689,11 @@ impl SealedWalReader {
         }
         let selected = records
             .iter()
-            .find(|record| record.epoch == token.epoch && record.slot == token.slot)
+            .find(|record| {
+                record.epoch == token.epoch
+                    && record.slot == token.slot
+                    && record.batch_index == token.batch_index
+            })
             .ok_or_else(|| ProbeError::Invariant("sealed WAL token is not selected".to_string()))?;
         if selected.logical_revision != token.logical_revision
             || selected.record_digest != token.digest
@@ -752,65 +765,140 @@ impl SealedWalOwner {
         request_id: &str,
         changes: Vec<Change>,
     ) -> Result<WalCommitResult, ProbeError> {
-        validate_mutation(request_id, &changes)?;
-        if let Some(existing) = self.seen.get(request_id) {
-            if existing.changes != changes {
-                return Err(ProbeError::Invariant(format!(
-                    "request {request_id} replay changed its payload"
-                )));
+        let mut results = self
+            .append_batch(vec![(request_id.to_string(), changes)])
+            .await?;
+        results
+            .pop()
+            .ok_or_else(|| ProbeError::Invariant("single append returned no result".to_string()))
+    }
+
+    /// Appends a bounded batch as one immutable object-store write.
+    ///
+    /// Each request still receives its own revision, receipt, digest, and
+    /// exact-read token. The batch is only a physical write-amortization unit;
+    /// it does not merge catalog mutations or weaken their logical identity.
+    pub async fn append_batch(
+        &mut self,
+        requests: Vec<(String, Vec<Change>)>,
+    ) -> Result<Vec<WalCommitResult>, ProbeError> {
+        if requests.is_empty() || requests.len() > 256 {
+            return Err(ProbeError::Backpressure(
+                "sealed WAL batch must contain between 1 and 256 mutations".to_string(),
+            ));
+        }
+
+        let mut results = Vec::with_capacity(requests.len());
+        let mut new_requests = Vec::new();
+        let mut batch_request_ids = BTreeSet::new();
+        for (request_id, changes) in requests {
+            validate_mutation(&request_id, &changes)?;
+            if !batch_request_ids.insert(request_id.clone()) {
+                return Err(ProbeError::Invariant(
+                    "sealed WAL batch contains a duplicate request ID".to_string(),
+                ));
             }
-            return Ok(commit_result(&self.root, existing, true));
+            if let Some(existing) = self.seen.get(&request_id) {
+                if existing.changes != changes {
+                    return Err(ProbeError::Invariant(format!(
+                        "request {request_id} replay changed its payload"
+                    )));
+                }
+                results.push(Some(commit_result(&self.root, existing, true)));
+            } else {
+                results.push(None);
+                new_requests.push((request_id, changes));
+            }
+        }
+        if new_requests.is_empty() {
+            return Ok(results.into_iter().flatten().collect());
         }
         self.ensure_active().await?;
-        if self.next_slot >= MAX_SLOTS {
+        if self.next_slot >= MAX_DATA_SLOTS {
             return Err(ProbeError::Backpressure(
                 "sealed WAL epoch reached its slot bound".to_string(),
             ));
         }
-        let record = make_record(
-            &self.root,
-            &self.epoch,
-            self.next_slot,
-            self.predecessor_digest,
-            self.next_revision,
-            request_id,
-            changes,
-        )?;
+
+        let mut records = Vec::with_capacity(new_requests.len());
+        let mut predecessor_digest = self.predecessor_digest;
+        let mut revision = self.next_revision;
+        for (batch_index, (request_id, changes)) in new_requests.iter().enumerate() {
+            let batch_index = u32::try_from(batch_index).map_err(|_| {
+                ProbeError::Invariant("sealed WAL batch index overflow".to_string())
+            })?;
+            let record = make_record(
+                &self.root,
+                &self.epoch,
+                self.next_slot,
+                batch_index,
+                predecessor_digest,
+                revision,
+                request_id,
+                changes.clone(),
+            )?;
+            predecessor_digest = record.record_digest;
+            revision = record.logical_revision.checked_add(1).ok_or_else(|| {
+                ProbeError::Invariant("sealed WAL logical revision overflow".to_string())
+            })?;
+            records.push(record);
+        }
         let path = slot_path(&self.epoch, self.next_slot);
-        let bytes = encode(&WalSlot::Data(Box::new(record.clone())))?;
+        let bytes = encode(&WalSlot::Batch(records.clone()))?;
         if bytes.len() > MAX_RECORD_BYTES {
             return Err(ProbeError::Backpressure(
-                "sealed WAL record exceeds its byte bound".to_string(),
+                "sealed WAL batch exceeds its byte bound".to_string(),
             ));
         }
-        match self
+        let duplicate_batch = match self
             .store
             .put(&path, bytes, AuthorityWritePrecondition::DoesNotExist)
             .await?
         {
-            WriteResult::Success { .. } => {
-                self.advance(record.clone());
-                Ok(commit_result(&self.root, &record, false))
-            }
+            WriteResult::Success { .. } => false,
             WriteResult::PreconditionFailed { .. } => {
                 let existing = read_slot(&self.store, &path).await?.ok_or_else(|| {
-                    ProbeError::CasConflict("sealed WAL slot disappeared".to_string())
+                    ProbeError::CasConflict("sealed WAL batch disappeared".to_string())
                 })?;
                 match existing {
-                    WalSlot::Data(existing) if *existing == record => {
-                        let existing = *existing;
-                        self.advance(existing.clone());
-                        Ok(commit_result(&self.root, &existing, true))
+                    WalSlot::Batch(existing) if existing == records => true,
+                    WalSlot::Seal(_) => {
+                        return Err(ProbeError::CasConflict(
+                            "sealed WAL writer was fenced during batch append".to_string(),
+                        ));
                     }
-                    WalSlot::Seal(_) => Err(ProbeError::CasConflict(
-                        "sealed WAL writer was fenced during append".to_string(),
-                    )),
-                    WalSlot::Data(_) => Err(ProbeError::CasConflict(
-                        "sealed WAL slot belongs to another mutation".to_string(),
-                    )),
+                    WalSlot::Data(_) | WalSlot::Batch(_) => {
+                        return Err(ProbeError::CasConflict(
+                            "sealed WAL slot belongs to another batch".to_string(),
+                        ));
+                    }
                 }
             }
+        };
+        // A takeover can occur while the immutable batch is being written.
+        // Never acknowledge records from a batch after the owner has lost the
+        // selected epoch, even though the unselected object remains safe for GC.
+        self.ensure_active().await?;
+        for record in &records {
+            self.predecessor_digest = record.record_digest;
+            self.next_revision = record.logical_revision.checked_add(1).ok_or_else(|| {
+                ProbeError::Invariant("sealed WAL logical revision overflow".to_string())
+            })?;
+            self.seen.insert(record.request_id.clone(), record.clone());
         }
+        self.next_slot += 1;
+        let mut new_results = records
+            .iter()
+            .map(|record| commit_result(&self.root, record, duplicate_batch))
+            .collect::<Vec<_>>();
+        let mut new_iter = new_results.drain(..);
+        results
+            .into_iter()
+            .map(|result| result.or_else(|| new_iter.next()))
+            .collect::<Option<Vec<_>>>()
+            .ok_or_else(|| {
+                ProbeError::Invariant("sealed WAL result cardinality mismatch".to_string())
+            })
     }
 
     /// Returns the writer epoch selected at attachment.
@@ -823,13 +911,6 @@ impl SealedWalOwner {
     #[must_use]
     pub const fn next_slot(&self) -> u64 {
         self.next_slot
-    }
-
-    fn advance(&mut self, record: WalRecord) {
-        self.predecessor_digest = record.record_digest;
-        self.next_slot += 1;
-        self.next_revision += 1;
-        self.seen.insert(record.request_id.clone(), record);
     }
 
     async fn ensure_active(&self) -> Result<(), ProbeError> {
@@ -849,10 +930,15 @@ impl SealedWalOwner {
     }
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the authenticated record constructor keeps all bound fields explicit"
+)]
 fn make_record(
     root: &str,
     epoch: &str,
     slot: u64,
+    batch_index: u32,
     predecessor_digest: [u8; 32],
     logical_revision: u64,
     request_id: &str,
@@ -875,6 +961,7 @@ fn make_record(
         root: root.to_string(),
         epoch: epoch.to_string(),
         slot,
+        batch_index,
         predecessor_digest,
         logical_revision,
         request_id: request_id.to_string(),
@@ -893,11 +980,13 @@ fn validate_record(
     root: &str,
     epoch: &str,
     slot: u64,
+    batch_index: u32,
     predecessor_digest: [u8; 32],
 ) -> Result<(), ProbeError> {
     if record.root != root
         || record.epoch != epoch
         || record.slot != slot
+        || record.batch_index != batch_index
         || record.predecessor_digest != predecessor_digest
         || record.request_id.is_empty()
         || record.changes.is_empty()
@@ -986,9 +1075,33 @@ async fn close_epoch(
         };
         match existing {
             WalSlot::Data(record) => {
-                validate_record(&record, &head.root, &epoch, slot, predecessor_digest)?;
+                validate_record(&record, &head.root, &epoch, slot, 0, predecessor_digest)?;
                 predecessor_digest = record.record_digest;
                 last_revision = record.logical_revision;
+                last_slot = Some(slot);
+                slot += 1;
+            }
+            WalSlot::Batch(records) => {
+                if records.is_empty() {
+                    return Err(ProbeError::Invariant(
+                        "sealed WAL batch cannot be empty".to_string(),
+                    ));
+                }
+                for (batch_index, record) in records.iter().enumerate() {
+                    let batch_index = u32::try_from(batch_index).map_err(|_| {
+                        ProbeError::Invariant("sealed WAL batch index overflow".to_string())
+                    })?;
+                    validate_record(
+                        record,
+                        &head.root,
+                        &epoch,
+                        slot,
+                        batch_index,
+                        predecessor_digest,
+                    )?;
+                    predecessor_digest = record.record_digest;
+                    last_revision = record.logical_revision;
+                }
                 last_slot = Some(slot);
                 slot += 1;
             }
@@ -1093,6 +1206,7 @@ async fn load_link_records_in_order(
                 .as_deref()
                 .map_or(0, |parent| parent.last_revision),
             item.last_slot,
+            None,
             output,
         )
         .await?;
@@ -1105,6 +1219,10 @@ async fn load_link_records_in_order(
     Ok(())
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the reader helper carries the exact replay boundary and digest state explicitly"
+)]
 async fn load_epoch_records(
     store: &ScopedAuthorityStore,
     root: &str,
@@ -1112,25 +1230,53 @@ async fn load_epoch_records(
     mut predecessor_digest: [u8; 32],
     mut revision: u64,
     last_slot: Option<u64>,
+    last_batch_index: Option<u32>,
     output: &mut Vec<WalRecord>,
 ) -> Result<([u8; 32], u64), ProbeError> {
     if let Some(last_slot) = last_slot {
         for slot in 0..=last_slot {
             let path = slot_path(epoch, slot);
-            let Some(WalSlot::Data(record)) = read_slot(store, &path).await? else {
+            let Some(slot_value) = read_slot(store, &path).await? else {
                 return Err(ProbeError::Invariant(
                     "sealed WAL data prefix is incomplete".to_string(),
                 ));
             };
-            validate_record(&record, root, epoch, slot, predecessor_digest)?;
-            if record.logical_revision <= revision {
-                return Err(ProbeError::Invariant(
-                    "sealed WAL revisions are not increasing".to_string(),
-                ));
+            let records = match slot_value {
+                WalSlot::Data(record) => vec![*record],
+                WalSlot::Batch(records) if !records.is_empty() => records,
+                WalSlot::Batch(_) => {
+                    return Err(ProbeError::Invariant(
+                        "sealed WAL batch cannot be empty".to_string(),
+                    ));
+                }
+                WalSlot::Seal(_) => {
+                    return Err(ProbeError::Invariant(
+                        "sealed WAL data prefix contains a closure seal".to_string(),
+                    ));
+                }
+            };
+            let max_batch_index = if slot == last_slot {
+                last_batch_index.unwrap_or(u32::MAX)
+            } else {
+                u32::MAX
+            };
+            for (batch_index, record) in records.into_iter().enumerate() {
+                let batch_index = u32::try_from(batch_index).map_err(|_| {
+                    ProbeError::Invariant("sealed WAL batch index overflow".to_string())
+                })?;
+                if batch_index > max_batch_index {
+                    break;
+                }
+                validate_record(&record, root, epoch, slot, batch_index, predecessor_digest)?;
+                if record.logical_revision <= revision {
+                    return Err(ProbeError::Invariant(
+                        "sealed WAL revisions are not increasing".to_string(),
+                    ));
+                }
+                predecessor_digest = record.record_digest;
+                revision = record.logical_revision;
+                output.push(record);
             }
-            predecessor_digest = record.record_digest;
-            revision = record.logical_revision;
-            output.push(*record);
         }
     }
     Ok((predecessor_digest, revision))
@@ -1257,6 +1403,7 @@ fn commit_result(root: &str, record: &WalRecord, duplicate: bool) -> WalCommitRe
             root: root.to_string(),
             epoch: record.epoch.clone(),
             slot: record.slot,
+            batch_index: record.batch_index,
             logical_revision: record.logical_revision,
             digest: record.record_digest,
         },

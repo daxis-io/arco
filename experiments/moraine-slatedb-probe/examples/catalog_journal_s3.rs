@@ -308,6 +308,7 @@ fn sealed_commit_value(status: &str, commit: &WalCommitResult) -> Value {
         "root": commit.token.root,
         "epoch": commit.token.epoch,
         "slot": commit.token.slot,
+        "batch_index": commit.token.batch_index,
         "revision": commit.token.logical_revision,
         "digest": hex::encode(commit.token.digest),
     })
@@ -322,7 +323,7 @@ fn sealed_slot_path(epoch: &str, slot: &str) -> Result<String> {
         return Err("invalid sealed WAL epoch".into());
     }
     let slot: u64 = slot.parse()?;
-    Ok(format!("sealed-wal/v1/slots/{epoch}/{slot:020}.json"))
+    Ok(format!("sealed-wal/v2/slots/{epoch}/{slot:020}.json"))
 }
 
 fn stock_table_request(name: &str) -> RegisterTableInSchemaRequest {
@@ -491,31 +492,53 @@ async fn run(
                 return Err("invalid sealed WAL batch arguments".into());
             }
             let mut owner = SealedWalOwner::attach(storage, "catalog", claim).await?;
-            let mut samples_us = Vec::with_capacity(count);
-            let mut last = None;
-            for index in 0..count {
-                let started = Instant::now();
-                last = Some(
-                    owner
-                        .append(
-                            &format!("{key_prefix}-request-{index:04}"),
-                            vec![Change::Put {
-                                key: format!("catalog/{key_prefix}-{index:04}"),
-                                value: format!("table-{key_prefix}-{index:04}")
-                                    .as_bytes()
-                                    .to_vec()
-                                    .into(),
-                            }],
-                        )
-                        .await?,
-                );
-                samples_us.push(started.elapsed().as_secs_f64() * 1_000_000.0);
-            }
+            let requests = (0..count)
+                .map(|index| {
+                    (
+                        format!("{key_prefix}-request-{index:04}"),
+                        vec![Change::Put {
+                            key: format!("catalog/{key_prefix}-{index:04}"),
+                            value: format!("table-{key_prefix}-{index:04}")
+                                .as_bytes()
+                                .to_vec()
+                                .into(),
+                        }],
+                    )
+                })
+                .collect();
+            let started = Instant::now();
+            let commits = owner.append_batch(requests).await?;
+            let batch_elapsed_us = started.elapsed().as_secs_f64() * 1_000_000.0;
             Ok(json!({
                 "status": "batch_applied",
-                "samples_us": samples_us,
-                "revision": last.map(|commit| commit.token.logical_revision),
+                "batch_elapsed_us": batch_elapsed_us,
+                "amortized_service_us_per_mutation": batch_elapsed_us / count as f64,
+                "revision": commits.last().map(|commit| commit.token.logical_revision),
+                "commits": commits,
             }))
+        }
+        ("sealed-read", [epoch, slot, batch_index, revision, digest]) => {
+            let digest = hex::decode(digest)?;
+            let digest: [u8; 32] = digest
+                .try_into()
+                .map_err(|_| "sealed WAL digest must contain 32 bytes")?;
+            let token = WalToken {
+                root: "catalog".to_string(),
+                epoch: epoch.to_string(),
+                slot: slot.parse()?,
+                batch_index: batch_index.parse()?,
+                logical_revision: revision.parse()?,
+                digest,
+            };
+            let reader = SealedWalReader::new(storage, "catalog");
+            let state = reader.read_at(&token).await?;
+            let value = state
+                .into_iter()
+                .map(|(key, value)| {
+                    Ok::<_, Box<dyn std::error::Error>>((key, String::from_utf8(value.to_vec())?))
+                })
+                .collect::<Result<BTreeMap<_, _>>>()?;
+            Ok(json!({"status":"read", "value":value}))
         }
         ("sealed-read", [epoch, slot, revision, digest]) => {
             let digest = hex::decode(digest)?;
@@ -526,6 +549,7 @@ async fn run(
                 root: "catalog".to_string(),
                 epoch: epoch.to_string(),
                 slot: slot.parse()?,
+                batch_index: 0,
                 logical_revision: revision.parse()?,
                 digest,
             };

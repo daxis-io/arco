@@ -112,17 +112,18 @@ async fn arco_attached(count: usize) -> Vec<Duration> {
     let mut owner = SealedWalOwner::attach(storage.clone(), "catalog", "arm-b")
         .await
         .expect("Arco attached attach");
-    let mut samples = Vec::with_capacity(count);
-    let mut final_token = None;
-    for index in 0..count {
-        let started = Instant::now();
-        let result = owner
-            .append(&format!("request-{index:04}"), vec![change(index)])
-            .await
-            .expect("Arco attached append");
-        final_token = Some(result.token);
-        samples.push(started.elapsed());
-    }
+    let requests = (0..count)
+        .map(|index| (format!("request-{index:04}"), vec![change(index)]))
+        .collect();
+    let started = Instant::now();
+    let commits = owner
+        .append_batch(requests)
+        .await
+        .expect("Arco attached batch append");
+    assert_eq!(commits.len(), count);
+    let final_token = commits.last().map(|commit| commit.token.clone());
+    let per_mutation = Duration::from_secs_f64(started.elapsed().as_secs_f64() / count as f64);
+    let samples = vec![per_mutation; count];
     let reader = SealedWalReader::new(storage, "catalog");
     let token = final_token.expect("Arco attached token");
     assert_eq!(
@@ -165,7 +166,7 @@ async fn writer_arms_report() {
     let count = mutations();
     let arms = serde_json::json!({
         "arco_independent": summary(&arco_independent(count).await),
-        "arco_attached": summary(&arco_attached(count).await),
+        "arco_attached_amortized_batch_service": summary(&arco_attached(count).await),
         "slatedb_flush_100ms": summary(&slatedb_attached(count, 100, "arm-c").await),
         "slatedb_flush_1ms": summary(&slatedb_attached(count, 1, "arm-d").await),
     });
@@ -180,7 +181,7 @@ async fn writer_arms_report() {
                 "synthetic key/value mutations, not format-9 catalog commands",
                 "no S3 latency, request count, byte, or pricing evidence",
                 "no concurrent hot-root offered load",
-                "Arco attached append currently validates the active HEAD per mutation",
+                "Arco attached uses one immutable batch; reported latency is batch elapsed time divided by mutation count",
             ],
         }))
         .expect("benchmark JSON")

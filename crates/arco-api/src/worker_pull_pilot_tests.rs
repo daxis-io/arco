@@ -73,7 +73,11 @@ impl StorageBackend for PointerFaultBackend {
         data: Bytes,
         condition: WritePrecondition,
     ) -> arco_core::Result<WriteResult> {
-        let fault = if path.ends_with(orchestration_manifest_pointer_path()) {
+        let pointer_key = format!(
+            "{PREFIX}/tenant={TENANT}/workspace={WORKSPACE}/{}",
+            orchestration_manifest_pointer_path()
+        );
+        let fault = if path == pointer_key {
             self.fault.swap(0, Ordering::SeqCst)
         } else {
             0
@@ -1117,18 +1121,6 @@ async fn keyed_acceptance_without_selected_workspace_arm() {
     let selected_pointer_bytes = fixture.storage().get_raw(pointer_path).await.unwrap();
     assert_ne!(selected_pointer_bytes, pending);
     let selected_pointer: Value = serde_json::from_slice(&selected_pointer_bytes).unwrap();
-    check_closed_fields(
-        &selected_pointer,
-        "pointer",
-        &[
-            "manifest_id",
-            "manifest_path",
-            "epoch",
-            "parent_pointer_hash",
-            "updated_at",
-        ],
-    )
-    .unwrap();
     let path = format!("{RUNS}/{}", reservation.run_id);
     let (status, run) = call(&restarted, Method::GET, &path, &user, None, Value::Null).await;
     assert_eq!(status, StatusCode::OK, "{run}");
@@ -1165,7 +1157,8 @@ async fn keyed_acceptance_without_selected_workspace_arm() {
     let task_state = fold.tasks.values().next().unwrap().state;
     assert_eq!(task_state, TaskState::Ready);
     assert_eq!(trigger["data"]["labels"]["intent"], "fixture label");
-    check_selected_acceptance_schema(&selected).unwrap();
+    let authority = json!({"pointer": &selected_pointer, "manifest": &selected});
+    check_selected_acceptance_schema(&authority).unwrap();
     // This generation counts worker claims. Advance derives a deadline from leases and retries.
     assert_eq!(pull["last_generation"], 0);
     assert_eq!(pull["permits"], json!([null, null]));
@@ -1173,32 +1166,8 @@ async fn keyed_acceptance_without_selected_workspace_arm() {
     assert!(fold.timers.is_empty());
     assert!(fold.dispatch_outbox.is_empty());
 
-    let mut rejected_intent_paths = Vec::new();
-    for (object_path, json_pointer) in [
-        (
-            "accepted identity",
-            format!("/worker_pull/accepted_runs/{}", reservation.run_id),
-        ),
-        ("RunTriggered envelope", "/worker_pull/events/0".into()),
-        ("RunTriggered data", "/worker_pull/events/0/data".into()),
-        (
-            "manual trigger",
-            "/worker_pull/events/0/data/trigger".into(),
-        ),
-        ("PlanCreated envelope", "/worker_pull/events/1".into()),
-        ("PlanCreated data", "/worker_pull/events/1/data".into()),
-        (
-            "PlanCreated task",
-            "/worker_pull/events/1/data/tasks/0".into(),
-        ),
-    ] {
-        let mut mutated = selected.clone();
-        mutated.pointer_mut(&json_pointer).unwrap()["intent"] = json!({"generation": 1});
-        let error = check_selected_acceptance_schema(&mutated)
-            .expect_err("negative witness must reject an added structural intent field");
-        assert_eq!(error, format!("{object_path}: unexpected field intent"));
-        rejected_intent_paths.push(json_pointer);
-    }
+    let (rejected_intent_paths, rejected_missing_paths) =
+        assert_selected_acceptance_schema_controls(&authority, &reservation.run_id);
 
     let (status, reply) = submit(&restarted).await;
     assert_eq!(status, StatusCode::OK, "{reply}");
@@ -1230,10 +1199,75 @@ async fn keyed_acceptance_without_selected_workspace_arm() {
             "requestFingerprint": reservation.request_fingerprint.as_ref().unwrap(),
             "runId": reservation.run_id, "planId": reservation.plan_id, "planSha256": digest,
             "taskState": task_state, "rejectedIntentPaths": rejected_intent_paths,
-            "inspectedAuthority": ["raw pointer and manifest root", "inline worker_pull, accepted identity and event envelopes and payloads", "reconstructed task, timer and dispatch rows"],
+            "rejectedMissingFieldPaths": rejected_missing_paths,
             "taskTimers": fold.timers.len(), "dispatches": fold.dispatch_outbox.len()
         })
     );
+}
+
+fn assert_selected_acceptance_schema_controls(
+    authority: &Value,
+    run_id: &str,
+) -> (Vec<String>, Vec<String>) {
+    let identity_path = format!("/manifest/worker_pull/accepted_runs/{run_id}");
+    let mut extra_paths = Vec::new();
+    let mut missing_paths = Vec::new();
+    for (object, path, field) in [
+        ("pointer", "/pointer", "updated_at"),
+        ("manifest root", "/manifest", "published_at"),
+        ("worker_pull", "/manifest/worker_pull", "config_id"),
+        ("accepted identity", &identity_path, "snapshot_bound"),
+        (
+            "RunTriggered envelope",
+            "/manifest/worker_pull/events/0",
+            "fold_capabilities",
+        ),
+        (
+            "RunTriggered data",
+            "/manifest/worker_pull/events/0/data",
+            "labels",
+        ),
+        (
+            "manual trigger",
+            "/manifest/worker_pull/events/0/data/trigger",
+            "user_id",
+        ),
+        (
+            "PlanCreated envelope",
+            "/manifest/worker_pull/events/1",
+            "correlation_id",
+        ),
+        (
+            "PlanCreated data",
+            "/manifest/worker_pull/events/1/data",
+            "tasks",
+        ),
+        (
+            "PlanCreated task",
+            "/manifest/worker_pull/events/1/data/tasks/0",
+            "asset_key",
+        ),
+    ] {
+        let mut extra = authority.clone();
+        extra.pointer_mut(path).unwrap()["intent"] = json!({"generation": 1});
+        assert_eq!(
+            check_selected_acceptance_schema(&extra),
+            Err(format!("{object}: unexpected field intent")),
+            "negative witness must reject added structural intent at {path}"
+        );
+        extra_paths.push(path.to_owned());
+
+        let mut missing = authority.clone();
+        let fields = missing.pointer_mut(path).unwrap().as_object_mut().unwrap();
+        assert!(fields.remove(field).is_some());
+        assert_eq!(
+            check_selected_acceptance_schema(&missing),
+            Err(format!("{object}: missing field {field}")),
+            "negative witness must reject missing field at {path}/{field}"
+        );
+        missing_paths.push(format!("{path}/{field}"));
+    }
+    (extra_paths, missing_paths)
 }
 
 fn check_closed_fields(object: &Value, path: &str, fields: &[&str]) -> Result<(), String> {
@@ -1243,15 +1277,24 @@ fn check_closed_fields(object: &Value, path: &str, fields: &[&str]) -> Result<()
     if let Some(extra) = object.keys().find(|key| !fields.contains(&key.as_str())) {
         return Err(format!("{path}: unexpected field {extra}"));
     }
+    if let Some(missing) = fields.iter().find(|field| !object.contains_key(**field)) {
+        return Err(format!("{path}: missing field {missing}"));
+    }
     Ok(())
 }
 
-fn check_selected_acceptance_schema(selected: &Value) -> Result<(), String> {
-    // The typed reader can ignore extra fields; check the raw authority-bearing objects.
+fn check_selected_acceptance_schema(authority: &Value) -> Result<(), String> {
+    // The first selected revision has no predecessor; the bound plan supplies the fold capability.
+    // These are exact sets for this fixture's raw objects, where serde omits unpopulated fields.
+    check_closed_fields(
+        &authority["pointer"],
+        "pointer",
+        &["manifest_id", "manifest_path", "epoch", "updated_at"],
+    )?;
+    let selected = &authority["manifest"];
     let manifest_fields = [
         "manifest_id",
         "epoch",
-        "previous_manifest_path",
         "schema_version",
         "fold_capabilities",
         "fold_capability_base_schema_version",
@@ -1301,6 +1344,7 @@ fn check_selected_acceptance_events(events: &Value) -> Result<(), String> {
     let [trigger, plan] = events.as_slice() else {
         return Err("expected exactly one selected acceptance event pair".into());
     };
+    // Both events carry a run correlation and a release capability, with no cause or snapshot.
     let envelope_fields = [
         "event_id",
         "event_type",
@@ -1311,7 +1355,6 @@ fn check_selected_acceptance_events(events: &Value) -> Result<(), String> {
         "workspace_id",
         "idempotency_key",
         "correlation_id",
-        "causation_id",
         "fold_capabilities",
         "data",
     ];
@@ -1349,6 +1392,7 @@ fn check_selected_acceptance_events(events: &Value) -> Result<(), String> {
         .as_array()
         .ok_or("expected plan tasks array")?
     {
+        // The fixture plans an asset task without a partition key.
         check_closed_fields(
             task,
             "PlanCreated task",
@@ -1356,7 +1400,6 @@ fn check_selected_acceptance_events(events: &Value) -> Result<(), String> {
                 "key",
                 "depends_on",
                 "asset_key",
-                "partition_key",
                 "max_attempts",
                 "heartbeat_timeout_sec",
                 "requires_visible_output",

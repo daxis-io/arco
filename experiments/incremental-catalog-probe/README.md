@@ -537,3 +537,59 @@ provider qualification until their actual run receipts pass.
 `verify-checkpoint` also submits the original first caller-bound request through
 the fresh interpreter and requires the exact original response bytes/token with
 no PUT. The run plan retains those response bytes outside ACK timing.
+
+
+## One selection for packing and checkpointing
+
+`pack_with_checkpoint()` explicitly opts into the checkpoint-capable path. It
+pins HEAD once and, if four active packs are already selected, stages retirement
+of the oldest pack plus packing of the complete recent tail. The final candidate
+HEAD includes both outputs and clears the inline tail. All format, partition and
+byte bounds are checked before either immutable upload. It then writes the
+checkpoint bundle, writes the data pack and selects both with one exact HEAD CAS.
+With fewer than four active packs it uses the ordinary two-PUT pack shape. An
+empty tail is a read-only no-op. The existing `pack()` remains V3-compatible and
+still backpressures when the active-pack limit is full.
+
+Neither immutable upload is an authority change. Conflicts and upload failures
+may leave orphans; previous tokens and input objects remain selected. Lost HEAD
+response recovery requires the exact new pack reference, exact archive root and
+through bound, and absence of the retired active-pack path in a freshly validated
+HEAD. A competing archive advance remains ambiguous even if the new data pack is
+still present. No logical revision/token changes, data-pack copying, deletion,
+policy cache or production admission is introduced.
+
+The normal full-inventory maintenance bill is three PUTs (two immutable and one
+HEAD) rather than four PUTs and two HEAD GETs across separate operations. Each
+immutable output retains its4-MiB limit, for at most8 MiB of output. Existing
+checkpoint metadata read limits apply before uploads. Each existing-output
+collision can add its own4-MiB-plus-one verification read; lost selection can add
+one bounded HEAD read. Count those separately from normal requests.
+
+Authority cache capacity is now reclaimed by evicting the least recently used
+entry across state pages, pack indexes and checkpoint pages, under the same
+shared2-MiB charged budget. Full owner/pointer validation precedes reusable
+content access; recency changes no selection, authorization or freshness rule.
+Session-owned decoded values survive authority-cache eviction. Recency is updated
+on shared-cache hits; eviction scans the bounded cached entries only on capacity
+pressure. Candidate bytes never become authority merely by being cached.
+`cache_stats()` exposes charged/peak bytes, pressure events, entries evicted and
+whole-cache resets, without changing recency. This is not process RSS or a
+sustained-cache guarantee.
+
+The local regional-shape fixture records before/after cache counters around each
+phase. The instrumented clear-all baseline resets during schema30, followed by
+ten immutable reads at schema31. With gradual eviction, both separate and combined
+flows retain warm reads under pressure without raising the charge budget. Local
+combined accounting is48 foreground publications,24 maintenance selections and
+68 maintenance PUTs (four ordinary pairs plus20 combined triples). Regional
+before/after measurements remain separate source-bound receipts.
+
+`run combined` exercises48 writes with the combined maintenance API, alongside
+unchanged `run checkpoint` for isolating the cache-policy change. `fault-seed`
+accepts only `race-seed` or `lost-seed` to prepare an untimed tail. `combined-race`
+and `combined-lost` then exercise the joint selection. Fresh `verify-checkpoint`
+can admit at most two additional seed revisions in its read plan, so it checks
+both newly packed records and archived history. Original48 responses remain the
+retry reference; setup writes and fault work are excluded from successful timed
+write accounting. Cache snapshots are taken outside the ACK timer.

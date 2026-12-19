@@ -3,7 +3,7 @@ name: Incremental Catalog Probe
 on:
   workflow_dispatch:
   pull_request:
-    branches: [main, experiment/incremental-catalog-state, experiment/indexed-production-schema, experiment/indexed-schema-commit-records, perf/indexed-marker-reuse-s3, experiment/put-path-isolation, experiment/compact-indexed-v3, experiment/bounded-pack-consolidation, experiment/consolidation-s3]
+    branches: [main, experiment/incremental-catalog-state, experiment/indexed-production-schema, experiment/indexed-schema-commit-records, perf/indexed-marker-reuse-s3, experiment/put-path-isolation, experiment/compact-indexed-v3, experiment/bounded-pack-consolidation, experiment/consolidation-s3, experiment/indexed-history-checkpoint]
     paths:
       - '.github/workflows/incremental-catalog-probe.yml'
       - 'experiments/incremental-catalog-probe/**'
@@ -64,6 +64,8 @@ jobs:
           cargo test --locked -p arco-catalog --features test-utils \
             --test catalog_authority_control_v1 --test adr045_writers -j 2
           cargo clippy --locked --manifest-path "$MANIFEST" -j 2 --all-targets -- -D warnings
+          ARCO_CACHE_PRESSURE_REPORT="$PWD/receipts/cache-pressure.json" \
+          ARCO_COMBINED_CACHE_PRESSURE_REPORT="$PWD/receipts/combined-cache-pressure.json" \
           ARCO_CHECKPOINT_REPORT="$PWD/receipts/checkpoint.json" \
           ARCO_INCREMENTAL_REPORT="$PWD/receipts/scaling.json" \
           ARCO_PRODUCTION_SCHEMA_REPORT="$PWD/receipts/production-scaling.json" \

@@ -2596,10 +2596,9 @@ async fn completed_task_history_caps_second_worker_pull_wave_with_a_free_permit(
     let host = clock.attach(WorkerPull::new(storage.clone(), config()).unwrap());
     assert_pressure_inventory(&host, 100, 100).await;
     Box::pin(assert_pressure_completion_replay(&host, &last, &request)).await;
-    for index in 101..=128 {
-        host.accept_plan(&plan(&format!("run-{index}"), 1))
-            .await
-            .unwrap();
+    let wave_two: Vec<_> = (101..=128).map(|index| format!("run-{index}")).collect();
+    for run in &wave_two {
+        host.accept_plan(&plan(run, 1)).await.unwrap();
     }
     assert_pressure_inventory(&host, 128, 100).await;
 
@@ -2612,11 +2611,11 @@ async fn completed_task_history_caps_second_worker_pull_wave_with_a_free_permit(
         host.accept_plan(&refused).await,
         Err(PullError::Conflict("local workspace task budget exhausted"))
     ));
+    // Refusal leaves the selected state unchanged and the candidate bytes present.
     assert_eq!(
         storage.head_raw(pointer).await.unwrap().unwrap().version,
         before.version
     );
-    // Admission persists the candidate before it checks the selected task budget.
     assert_eq!(
         storage.get_raw(&plan_path).await.unwrap().as_ref(),
         arco_core::canonical_json::to_canonical_bytes(&refused)
@@ -2625,6 +2624,7 @@ async fn completed_task_history_caps_second_worker_pull_wave_with_a_free_permit(
     );
     assert_pressure_inventory(&host, 128, 100).await;
     let next = grant(host.claim("left", "wave-two-execution").await.unwrap());
+    assert!(wave_two.contains(&next.envelope.run_id));
     assert_eq!(next.permit, 0);
     assert!(next.generation > last.generation);
     let (selected, _) = host.compactor.load_state().await.unwrap();

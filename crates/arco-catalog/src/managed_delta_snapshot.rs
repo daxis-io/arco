@@ -1416,6 +1416,29 @@ mod tests {
         holds
     }
 
+    async fn admit_first_pressure_wave(
+        storage: &ScopedStorage,
+        descriptor: &Descriptor,
+        s1: &ManagedDeltaSnapshotRef,
+    ) -> Vec<ReaderHold> {
+        let mut first = admit_pressure_holds(storage, descriptor, s1, 1..=99).await;
+        // Hold creation uses wall-clock time. Give the survivor a later deadline.
+        tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        first.extend(admit_pressure_holds(storage, descriptor, s1, 100..=100).await);
+        first
+    }
+
+    fn pressure_expiry_observation(
+        eligible: &[ReaderHold],
+        survivor: &ReaderHold,
+    ) -> DateTime<Utc> {
+        // Inject observation time beyond the original deadlines while the survivor is active.
+        let at =
+            eligible.iter().map(|(_, _, until)| *until).max().unwrap() + TimeDelta::nanoseconds(1);
+        assert!(at < survivor.2);
+        at
+    }
+
     async fn assert_pressure_hold_inventory(
         storage: &ScopedStorage,
         s1: &ManagedDeltaSnapshotRef,
@@ -1452,7 +1475,7 @@ mod tests {
     ) {
         for (index, (plan, pin, until)) in eligible.iter().enumerate() {
             if index < 2 {
-                // Exercise the boundary for the released hold and a naturally expired hold.
+                // Reclamation waits past the original deadline even after explicit release.
                 assert!(matches!(
                     reclamation::reclaim_at(storage, plan, pin, s1, *until).await,
                     Err(CatalogError::Validation { .. })
@@ -1476,7 +1499,7 @@ mod tests {
         (plan, pin, until): &ReaderHold,
         at: DateTime<Utc>,
     ) {
-        // Open a fresh Catalog handle over the same process-local store.
+        // Check hold reachability and source identity through a fresh handle on the same memory store.
         let fresh =
             ScopedStorage::new(storage.backend().clone(), &s1.tenant, &s1.workspace).unwrap();
         let catalog = crate::CatalogWriter::new(fresh);
@@ -1501,10 +1524,7 @@ mod tests {
             .unwrap();
         assert!(stored_paths(&storage, DESCRIPTOR_PREFIX).await.is_empty());
         assert!(stored_paths(&storage, "retention/pins/").await.is_empty());
-        let mut first = admit_pressure_holds(&storage, &descriptor, &s1, 1..=99).await;
-        // Give the survivor a later wall-clock admission stamp. Expiry below uses fixture time.
-        tokio::time::sleep(std::time::Duration::from_millis(1)).await;
-        first.extend(admit_pressure_holds(&storage, &descriptor, &s1, 100..=100).await);
+        let first = admit_first_pressure_wave(&storage, &descriptor, &s1).await;
         assert_pressure_hold_inventory(&storage, &s1, &paths, &first, None, Utc::now(), 100).await;
 
         let (survivor, eligible) = first.split_last().unwrap();
@@ -1535,9 +1555,7 @@ mod tests {
         let s2 = advance_fixture_snapshot(&storage, &descriptor, &s1).await;
         assert_eq!((s1.delta_version, s2.delta_version), (0, 1));
         assert_ne!(s1.descriptor_sha256, s2.descriptor_sha256);
-        let reclaim_at =
-            eligible.iter().map(|(_, _, until)| *until).max().unwrap() + TimeDelta::nanoseconds(1);
-        assert!(reclaim_at < survivor.2);
+        let reclaim_at = pressure_expiry_observation(eligible, survivor);
         assert_pressure_hold_inventory(
             &storage,
             &s1,
@@ -1560,6 +1578,34 @@ mod tests {
             &storage, &s1, &s2, survivor, reclaim_at,
         ))
         .await;
+    }
+
+    #[tokio::test]
+    async fn unreclaimed_reader_hold_metadata_caps_the_second_wave_after_observed_expiry() {
+        let (storage, descriptor, paths) = fixture().await;
+        let s1 = descriptor
+            .reference(&storage, digest(&to_canonical_bytes(&descriptor).unwrap()))
+            .unwrap();
+        let mut holds = admit_first_pressure_wave(&storage, &descriptor, &s1).await;
+        let (survivor, eligible) = holds.split_last().unwrap();
+        let released @ (plan, pin, _) = &eligible[0];
+        release_reader_hold(&storage, plan, pin, &s1, None)
+            .await
+            .unwrap();
+        let s2 = advance_fixture_snapshot(&storage, &descriptor, &s1).await;
+        assert_eq!((s1.delta_version, s2.delta_version), (0, 1));
+        let at = pressure_expiry_observation(eligible, survivor);
+        assert_pressure_hold_inventory(&storage, &s1, &paths, &holds, Some(released), at, 1).await;
+
+        holds.extend(admit_pressure_holds(&storage, &descriptor, &s1, 101..=127).await);
+        // The released hold still charges its release revision and selector reservation.
+        let refused = Ulid::from(128_u128).to_string();
+        assert!(matches!(
+            retain_fixture_snapshot(&storage, &descriptor, &refused).await,
+            Err(CatalogError::MaintenanceBackpressure { message })
+                if message == "local managed Delta reader hold metadata budget exhausted"
+        ));
+        assert_pressure_hold_inventory(&storage, &s1, &paths, &holds, holds.first(), at, 28).await;
     }
 
     #[tokio::test]

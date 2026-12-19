@@ -240,7 +240,10 @@ async fn restore_replays_pruning_and_a_nondefault_base_merge_after_aged_repair()
     live.publish_manifest(
         &genesis,
         None,
-        &live.read_manifest_with_version().await?.1,
+        &live
+            .read_manifest_with_version(ReadPointer::Versioned)
+            .await?
+            .1,
         None,
         None,
         None,

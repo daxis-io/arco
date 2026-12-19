@@ -18,7 +18,11 @@ use super::{
     sha256_prefixed,
 };
 use crate::error::{Error, Result};
-use crate::orchestration::compactor::{LEASE_EXPIRY_V1, manifest_supports};
+use crate::orchestration::compactor::bootstrap;
+use crate::orchestration::compactor::pointer::{self, LogicalPointer, ReadPointer};
+use crate::orchestration::compactor::{
+    LEASE_EXPIRY_V1, OrchestrationManifestPointer, manifest_supports,
+};
 use crate::orchestration::events::OrchestrationEvent;
 use crate::orchestration::fold_capabilities::PARTITION_MATERIALIZATION_ORDER_V1;
 use crate::orchestration::ledger::LedgerWriter;
@@ -66,8 +70,10 @@ impl MicroCompactor {
     ///
     /// Fails if selection, genesis, a replay policy or any referenced data is missing.
     pub async fn export_selected_cut(&self) -> Result<Vec<u8>> {
-        let pointer = super::bootstrap::read_pointer(&self.storage).await?;
-        let (chain, objects) = self.cut_inventory(&pointer).await?;
+        let pointer = pointer::read(&self.storage, ReadPointer::Logical)
+            .await?
+            .decoded;
+        let (chain, objects) = self.cut_inventory(pointer.selected()?).await?;
         let head = chain.last().ok_or_else(|| invalid("empty history"))?;
         let projection_sha256 = self.cold_digest(head).await?;
         serde_json::to_vec(&RetainedCut {
@@ -75,7 +81,7 @@ impl MicroCompactor {
             profile: "push".into(),
             tenant_id: self.storage.tenant_id().into(),
             workspace_id: self.storage.workspace_id().into(),
-            pointer: STANDARD.encode(pointer),
+            pointer: STANDARD.encode(pointer.logical_bytes),
             objects: objects
                 .into_iter()
                 .map(|(path, bytes)| (path, STANDARD.encode(bytes)))
@@ -87,7 +93,7 @@ impl MicroCompactor {
 
     async fn cut_inventory(
         &self,
-        pointer: &[u8],
+        pointer: &OrchestrationManifestPointer,
     ) -> Result<(Vec<OrchestrationManifest>, BTreeMap<String, Bytes>)> {
         let mut ancestry = SelectedAncestry::new(&self.storage, pointer)?;
         let mut objects = BTreeMap::new();
@@ -216,14 +222,17 @@ impl MicroCompactor {
             return Err(invalid("unsupported format or wrong scope"));
         }
         let pointer_path = orchestration_manifest_pointer_path();
-        let pointer = Bytes::from(STANDARD.decode(&cut.pointer).map_err(invalid)?);
+        let input = pointer::decode(Bytes::from(STANDARD.decode(&cut.pointer).map_err(invalid)?))?;
+        input.require_unclaimed()?;
+        let input_selection = input.selected()?;
         let originals = self.offline_stage()?;
         let inventory_len = cut.objects.len();
         for (path, encoded) in cut.objects {
             let data = Bytes::from(STANDARD.decode(encoded).map_err(invalid)?);
             put_immutable(&originals.storage, &path, data).await?;
         }
-        let (chain, mut objects) = originals.cut_inventory(&pointer).await?;
+        let (chain, mut objects) = originals.cut_inventory(input_selection).await?;
+        let pointer = input.logical_bytes;
         if objects.len() != inventory_len {
             return Err(invalid("unselected objects in inventory"));
         }
@@ -239,21 +248,23 @@ impl MicroCompactor {
         if originals.cold_digest(head).await? != cut.projection_sha256 {
             return Err(invalid("sealed projection digest mismatch"));
         }
-        let destination = self.storage.head_raw(pointer_path).await?;
-        let physical_version = destination.as_ref().map(|meta| meta.version.as_str());
-        let current = if destination.is_some() {
-            Some(super::bootstrap::read_pointer(&self.storage).await?)
-        } else {
-            None
-        };
-        let selected = current.filter(|bytes| bytes.as_ref() != super::bootstrap::PENDING);
-        let observed = selected.as_ref().and(physical_version);
+        let destination = pointer::read_if_present(&self.storage, ReadPointer::LegacyWrite).await?;
+        let physical_version = destination
+            .as_ref()
+            .and_then(|head| head.physical_version.as_deref());
+        let selected = destination
+            .as_ref()
+            .and_then(|head| match &head.decoded.logical {
+                LogicalPointer::Pending => None,
+                LogicalPointer::Selected(pointer) => Some((pointer, &head.decoded.logical_bytes)),
+            });
+        let observed = selected.and(physical_version);
         let mut replay = self.offline_stage()?;
 
         let mut start = 0;
         let mut installed = false;
-        if let Some(current) = selected {
-            let (prefix_chain, prefix) = self.cut_inventory(&current).await?;
+        if let Some((cursor, current)) = selected {
+            let (prefix_chain, prefix) = self.cut_inventory(cursor).await?;
             let selected = prefix_chain
                 .last()
                 .ok_or_else(|| invalid("missing destination cursor"))?;
@@ -271,7 +282,7 @@ impl MicroCompactor {
                     return Err(invalid("destination prefix diverges from retained cut"));
                 }
             }
-            installed = start == chain.len() && current == pointer;
+            installed = start == chain.len() && current == &pointer;
             if start < chain.len() {
                 for (_, _, artifact) in projection_artifacts(selected)? {
                     let data = objects
@@ -284,7 +295,7 @@ impl MicroCompactor {
                     .get(&path)
                     .ok_or_else(|| invalid("missing prefix manifest"))?;
                 put_immutable(&replay.storage, &path, manifest_bytes.clone()).await?;
-                put_immutable(&replay.storage, pointer_path, current).await?;
+                put_immutable(&replay.storage, pointer_path, current.clone()).await?;
             }
             // Preserve selected prefix objects in place, including the historical receipts.
             objects.retain(|path, _| !prefix.contains_key(path));
@@ -371,14 +382,11 @@ impl MicroCompactor {
         if installed {
             // A reply may have been lost after the CAS. Recheck the observed head
             // after verification before acknowledging the existing publication.
-            if self
-                .storage
-                .head_raw(pointer_path)
-                .await?
-                .as_ref()
-                .map(|m| m.version.as_str())
-                != observed
-            {
+            let current = pointer::read_if_present(&self.storage, ReadPointer::LegacyWrite).await?;
+            if !current.is_some_and(|head| {
+                head.physical_version.as_deref() == observed
+                    && head.decoded.logical_bytes == pointer
+            }) {
                 return Err(Error::from(arco_core::Error::PreconditionFailed {
                     message: "destination head changed".into(),
                 }));
@@ -387,7 +395,7 @@ impl MicroCompactor {
         }
         if destination.is_none() {
             // A verified, fenced cut can restore a lost head even if its permanent reservation survived.
-            super::bootstrap::reserve(&self.storage).await?;
+            bootstrap::reserve(&self.storage).await?;
         }
         for (path, data) in objects {
             put_immutable(&self.storage, &path, data).await?;

@@ -5,8 +5,8 @@
 #![allow(clippy::similar_names, clippy::unnecessary_wraps)]
 
 use std::ops::Range;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use bytes::Bytes;
@@ -509,6 +509,11 @@ async fn test_controller_never_reads_ledger() -> Result<()> {
 struct CountingBackend {
     inner: MemoryBackend,
     ledger_reads: AtomicUsize,
+    manifest_reads: AtomicUsize,
+    pointer_requests: Mutex<Vec<&'static str>>,
+    bound_reads: bool,
+    fail_pointer_reads: AtomicBool,
+    rewrite_pointer_after_get: AtomicBool,
 }
 
 impl CountingBackend {
@@ -516,6 +521,11 @@ impl CountingBackend {
         Self {
             inner: MemoryBackend::new(),
             ledger_reads: AtomicUsize::new(0),
+            manifest_reads: AtomicUsize::new(0),
+            pointer_requests: Mutex::new(Vec::new()),
+            bound_reads: false,
+            fail_pointer_reads: AtomicBool::new(false),
+            rewrite_pointer_after_get: AtomicBool::new(false),
         }
     }
 
@@ -527,6 +537,34 @@ impl CountingBackend {
         self.ledger_reads.store(0, Ordering::Relaxed);
     }
 
+    fn record_pointer_request(&self, path: &str, method: &'static str) -> arco_core::Result<()> {
+        if path.ends_with(arco_flow::orchestration_manifest_pointer_path()) {
+            self.pointer_requests
+                .lock()
+                .map_err(|_| arco_core::Error::storage("pointer request lock poisoned"))?
+                .push(method);
+        }
+        Ok(())
+    }
+
+    fn check_pointer_read(&self, path: &str) -> arco_core::Result<()> {
+        if path.ends_with(arco_flow::orchestration_manifest_pointer_path())
+            && self.fail_pointer_reads.load(Ordering::SeqCst)
+        {
+            return Err(arco_core::Error::storage(
+                "injected transient pointer read failure",
+            ));
+        }
+        Ok(())
+    }
+
+    fn take_pointer_requests(&self) -> Result<Vec<&'static str>> {
+        self.pointer_requests
+            .lock()
+            .map(|mut requests| std::mem::take(&mut *requests))
+            .map_err(|_| arco_core::Error::storage("pointer request lock poisoned").into())
+    }
+
     fn record_if_ledger(&self, path: &str) {
         if path.contains("/ledger/") {
             self.ledger_reads.fetch_add(1, Ordering::Relaxed);
@@ -536,9 +574,40 @@ impl CountingBackend {
 
 #[async_trait]
 impl StorageBackend for CountingBackend {
+    async fn get_bounded_with_meta(
+        &self,
+        path: &str,
+        max_bytes: usize,
+    ) -> arco_core::error::Result<(Bytes, ObjectMeta)> {
+        if !self.bound_reads {
+            return Err(arco_core::Error::UnsupportedOperation {
+                operation: "get_bounded_with_meta",
+            });
+        }
+        self.record_pointer_request(path, "GET+metadata")?;
+        self.check_pointer_read(path)?;
+        self.inner.get_bounded_with_meta(path, max_bytes).await
+    }
+
     async fn get(&self, path: &str) -> arco_core::error::Result<Bytes> {
         self.record_if_ledger(path);
-        self.inner.get(path).await
+        self.record_pointer_request(path, "GET")?;
+        self.check_pointer_read(path)?;
+        if path.contains("/state/orchestration/manifests/") {
+            self.manifest_reads.fetch_add(1, Ordering::Relaxed);
+        }
+        let bytes = self.inner.get(path).await?;
+        if path.ends_with(arco_flow::orchestration_manifest_pointer_path())
+            && self.rewrite_pointer_after_get.load(Ordering::SeqCst)
+        {
+            assert!(matches!(
+                self.inner
+                    .put(path, bytes.clone(), WritePrecondition::None)
+                    .await?,
+                WriteResult::Success { .. }
+            ));
+        }
+        Ok(bytes)
     }
 
     async fn get_range(&self, path: &str, range: Range<u64>) -> arco_core::error::Result<Bytes> {
@@ -566,6 +635,7 @@ impl StorageBackend for CountingBackend {
 
     async fn head(&self, path: &str) -> arco_core::error::Result<Option<ObjectMeta>> {
         self.record_if_ledger(path);
+        self.record_pointer_request(path, "HEAD")?;
         self.inner.head(path).await
     }
 
@@ -788,3 +858,6 @@ fn test_fold_run_requested_is_idempotent_on_same_fingerprint() {
         "same fingerprint should not create conflict"
     );
 }
+
+#[path = "orchestration_correctness_tests/pointer_envelopes.rs"]
+mod pointer_envelopes;

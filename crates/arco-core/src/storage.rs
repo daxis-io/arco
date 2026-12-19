@@ -343,6 +343,18 @@ struct StoredObject {
     last_modified: DateTime<Utc>,
 }
 
+impl StoredObject {
+    fn metadata(&self, path: &str) -> ObjectMeta {
+        ObjectMeta {
+            path: path.to_string(),
+            size: self.data.len() as u64,
+            version: self.version.to_string(),
+            last_modified: Some(self.last_modified),
+            etag: Some(format!("\"{}\"", self.version)),
+        }
+    }
+}
+
 impl MemoryBackend {
     /// Creates a new empty memory backend.
     #[must_use]
@@ -388,6 +400,27 @@ impl MemoryBackend {
 
 #[async_trait]
 impl StorageBackend for MemoryBackend {
+    async fn get_bounded_with_meta(
+        &self,
+        path: &str,
+        max_bytes: usize,
+    ) -> Result<(Bytes, ObjectMeta)> {
+        let object = self
+            .objects
+            .read()
+            .map_err(|_| Error::Internal {
+                message: "lock poisoned".into(),
+            })?
+            .get(path)
+            .cloned();
+        let object = object.ok_or_else(|| Error::NotFound(format!("object not found: {path}")))?;
+        if object.data.len() > max_bytes {
+            return Err(Error::storage("object exceeds bounded read limit"));
+        }
+        let metadata = object.metadata(path);
+        Ok((object.data, metadata))
+    }
+
     async fn get_range_with_ownership(
         &self,
         path: &str,
@@ -559,13 +592,7 @@ impl StorageBackend for MemoryBackend {
             message: "lock poisoned".into(),
         })?;
 
-        Ok(objects.get(path).map(|obj| ObjectMeta {
-            path: path.to_string(),
-            size: obj.data.len() as u64,
-            version: obj.version.to_string(),
-            last_modified: Some(obj.last_modified),
-            etag: Some(format!("\"{}\"", obj.version)),
-        }))
+        Ok(objects.get(path).map(|object| object.metadata(path)))
     }
 
     async fn signed_url(&self, path: &str, expiry: Duration) -> Result<String> {
@@ -624,6 +651,31 @@ mod tests {
         async fn signed_url(&self, path: &str, expiry: Duration) -> Result<String> {
             self.inner.signed_url(path, expiry).await
         }
+    }
+
+    #[tokio::test]
+    async fn memory_bounded_read_returns_the_observed_version() -> Result<()> {
+        let backend = MemoryBackend::new();
+        assert!(matches!(
+            backend.get_bounded_with_meta("head", 3).await,
+            Err(Error::NotFound(_))
+        ));
+        let data = Bytes::from_static(b"new");
+        let WriteResult::Success { version } = backend
+            .put("head", data.clone(), WritePrecondition::DoesNotExist)
+            .await?
+        else {
+            panic!("could not seed an empty store");
+        };
+        assert!(matches!(
+            backend.get_bounded_with_meta("head", 2).await,
+            Err(Error::Storage { .. })
+        ));
+        let (bytes, meta) = backend.get_bounded_with_meta("head", 3).await?;
+        assert_eq!(bytes, data);
+        assert_eq!(meta.size, 3);
+        assert_eq!(meta.version, version);
+        Ok(())
     }
 
     #[tokio::test]

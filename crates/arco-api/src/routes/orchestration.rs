@@ -4266,7 +4266,7 @@ async fn reconcile_reserved_plan(
     };
     match load_orchestration_projection(ctx, state).await {
         Ok((selected, folded)) => {
-            #[cfg(not(feature = "test-utils"))]
+            #[cfg(not(all(test, feature = "test-utils")))]
             let _ = selected;
             if let Some(run) = folded.runs.get(&reservation.run_id) {
                 let tasks: Vec<_> = folded
@@ -4278,7 +4278,7 @@ async fn reconcile_reserved_plan(
                     return Ok(map_run_row_state(run, &tasks));
                 }
             }
-            #[cfg(feature = "test-utils")]
+            #[cfg(all(test, feature = "test-utils"))]
             if let (Some(pilot), Some(plan), Some(digest)) = (
                 state.worker_pull_pilot(),
                 accepted.as_ref(),

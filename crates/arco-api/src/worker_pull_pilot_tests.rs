@@ -7,8 +7,8 @@ use std::time::Duration;
 use arco_core::storage::{
     MemoryBackend, ObjectMeta, StorageBackend, WritePrecondition, WriteResult,
 };
+use arco_flow::orchestration::compactor::MicroCompactor;
 use arco_flow::orchestration::compactor::fold::TaskState;
-use arco_flow::orchestration::compactor::{MicroCompactor, OrchestrationManifestPointer};
 use arco_flow::orchestration::run_key::{RunKeyReservation, get_reservation, reservation_path};
 use arco_flow::{orchestration_compaction_lock_path, orchestration_manifest_pointer_path};
 use axum::Router;
@@ -1422,8 +1422,14 @@ async fn assert_reserved_retry_pointer_refusals(
     if expect_pending {
         assert_eq!(raw.as_ref(), br#"{"bootstrap":"pending-v1"}"#);
     } else {
-        serde_json::from_slice::<OrchestrationManifestPointer>(&raw)
-            .expect("the lost write reply must leave a selected pointer");
+        let selected: Value = serde_json::from_slice(&raw).expect("valid pointer JSON");
+        assert!(
+            selected
+                .get("manifest_path")
+                .and_then(Value::as_str)
+                .is_some_and(|path| !path.is_empty()),
+            "the lost write reply must leave a selected pointer"
+        );
     }
     let retry = || {
         call(

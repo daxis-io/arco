@@ -9,6 +9,7 @@ use arco_catalog::authz::formats::{
     FORMAT_MARKER_PATH, FormatCapabilityMarkerV1, MarkerAttestation,
 };
 use arco_catalog::catalog_authority::schema_point_txn::schema_fixture_rows;
+use arco_catalog::parquet_util::NamespaceRecord;
 use arco_catalog::{
     CatalogProjectionNotifier, ControlCatalogAuthority, DurableAuthorityBinding,
     DurableMaintenanceWorker, ProjectionIntentV1, WriteOptions,
@@ -149,25 +150,28 @@ async fn lane(image: &[(String, Bytes)], schemas: usize, warm: bool) -> serde_js
         let phases = ControlMvpStateStore::finish_test_phase_timing();
         let elapsed_ns = start.elapsed().as_nanos();
         let counts = backend.take();
-        let created = created.unwrap();
+        let created = NamespaceRecord::try_from(&created.unwrap()).unwrap();
         assert_eq!(created.name, name);
         assert!(phases.values().sum::<u128>() <= elapsed_ns);
         assert!(counts.put_attempts >= 5);
         let verify_start = Instant::now();
         let cold_reader = authority(&storage);
         assert_eq!(
-            cold_reader
-                .get_schema("parent", &name)
-                .await
-                .unwrap()
-                .unwrap(),
+            NamespaceRecord::try_from(
+                &cold_reader
+                    .get_schema("parent", &name)
+                    .await
+                    .unwrap()
+                    .unwrap()
+            )
+            .unwrap(),
             created
         );
         let replay = cold_reader
             .create_schema("parent", &name, None, options(&name))
             .await
             .unwrap();
-        assert_eq!(replay, created);
+        assert_eq!(NamespaceRecord::try_from(&replay).unwrap(), created);
         let verification = backend.take();
         assert_eq!(verification.put_attempts, 0);
         originals.push(created);
@@ -196,14 +200,18 @@ async fn lane(image: &[(String, Bytes)], schemas: usize, warm: bool) -> serde_js
     for (ordinal, original) in originals.into_iter().enumerate() {
         let name = format!("created-{ordinal}");
         assert_eq!(
-            fresh.get_schema("parent", &name).await.unwrap().unwrap(),
+            NamespaceRecord::try_from(&fresh.get_schema("parent", &name).await.unwrap().unwrap())
+                .unwrap(),
             original
         );
         assert_eq!(
-            fresh
-                .create_schema("parent", &name, None, options(&name))
-                .await
-                .unwrap(),
+            NamespaceRecord::try_from(
+                &fresh
+                    .create_schema("parent", &name, None, options(&name))
+                    .await
+                    .unwrap()
+            )
+            .unwrap(),
             original
         );
     }

@@ -1,6 +1,7 @@
 //! Versioned emulator transport and OS-process actors for the shared selector.
 
 use std::fs;
+use std::io::Write as _;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
@@ -8,6 +9,7 @@ use std::sync::{Mutex, OnceLock};
 use arco_core::storage::{ListPage, ObjectMeta, StorageBackend};
 use arco_storage_s3::S3StorageBackend;
 use object_store::{QUALIFICATION_HTTP_OBSERVER, QualificationHttpObserver};
+use shared_selector::Cas;
 use tokio::process::Command;
 
 use super::*;
@@ -107,6 +109,23 @@ fn emit(kind: &str, data: &Value) {
     stdout.flush().unwrap();
 }
 
+pub(super) fn checkpoint(fixture: &Fixture, phase: &str, parked: &[&Cas]) {
+    if let Some(target) = TARGET.get() {
+        let wire_puts = {
+            let wire = target.put.lock().unwrap();
+            assert!(wire.requests.is_empty() && wire.responses.is_empty());
+            wire.attempts
+        };
+        emit(
+            "boundary",
+            &json!({
+                "pid": std::process::id(), "key": fixture.key, "phase": phase,
+                "wire_puts": wire_puts, "trace_puts": fixture.trace.puts(), "parked": parked,
+            }),
+        );
+    }
+}
+
 fn provider_version(token: &str) -> Value {
     let version: Value = serde_json::from_str(token).unwrap();
     assert!(version["e_tag"].as_str().is_some_and(|tag| !tag.is_empty()));
@@ -149,21 +168,34 @@ impl StorageBackend for Emulator {
         let sha256 = digest(&data);
         let result = self.0.put(&Self::key(path), data, condition).await;
         let mut wire = target.put.lock().unwrap();
-        assert_eq!(
-            std::mem::take(&mut wire.requests),
-            [(path.to_owned(), if_match, create_only)]
-        );
+        let requests = std::mem::take(&mut wire.requests);
+        let responses = std::mem::take(&mut wire.responses);
+        assert!(!requests.is_empty());
+        assert_eq!(requests.len(), responses.len());
+        let first = wire.attempts - requests.len() + 1;
+        drop(wire);
+        let attempts: Vec<Value> = requests
+            .into_iter()
+            .zip(responses)
+            .enumerate()
+            .map(|(index, ((key, matched, create), (retry, status)))| {
+                assert_eq!(
+                    (key.as_str(), matched, create),
+                    (path, if_match, create_only)
+                );
+                json!({"sequence": first + index, "retry": retry, "status": status})
+            })
+            .collect();
         let (status, version) = match result.as_ref().unwrap() {
             WriteResult::Success { version } => (200, provider_version(version)),
             WriteResult::PreconditionFailed { current_version } => {
                 (412, provider_version(current_version))
             }
         };
-        assert_eq!(std::mem::take(&mut wire.responses), [(0, Some(status))]);
-        drop(wire);
         emit(
             "put",
             &json!({
+                "pid": std::process::id(), "attempts": attempts,
                 "key": path, "if_match": if_match, "create_only": create_only,
                 "status": status, "expected": expected, "observed": version, "body_sha256": sha256,
             }),
@@ -264,6 +296,12 @@ struct ExpectedRoute {
     seed_id: String,
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
+struct AttachAck {
+    nonce: uuid::Uuid,
+    version: String,
+}
+
 async fn process_gap() {
     let dir = PathBuf::from(std::env::var_os(DIRECTORY).unwrap());
     let fixture = fixture("process-gap");
@@ -281,8 +319,8 @@ async fn process_gap() {
     );
     let mut pids = vec![run_actor(&dir, "attach", AFTER_ACK).await];
     let selected = fixture.confirm(&claim).await.unwrap();
-    let ack: RouteHint = serde_json::from_slice(&fs::read(dir.join("ack.json")).unwrap()).unwrap();
-    assert_eq!(ack.claim.head.nonce, claim.head.nonce);
+    let ack: AttachAck = serde_json::from_slice(&fs::read(dir.join("ack.json")).unwrap()).unwrap();
+    assert_eq!(ack.nonce, claim.head.nonce);
     assert_eq!(ack.version, selected.version);
     assert!(!dir.join("attach.hint").exists());
 
@@ -346,9 +384,10 @@ async fn route_actor() {
                 panic!("fixture attachment must be acknowledged");
             };
             let hint = RouteHint { claim: plan.claim, version };
-            write_json(&dir.join("ack.json"), &hint);
+            let ack = AttachAck { nonce: hint.claim.head.nonce, version: hint.version.clone() };
+            write_json(&dir.join("ack.json"), &ack);
             // This process owns publication of the hint, after the acknowledged CAS.
-            attach_exit_cut(&phase);
+            attach_exit_cut(&phase, &ack);
             write_json(&dir.join("attach.hint"), &hint);
             return;
         }
@@ -399,11 +438,14 @@ async fn route_actor() {
     }).await.unwrap();
 }
 
-fn attach_exit_cut(phase: &str) {
+fn attach_exit_cut(phase: &str, ack: &AttachAck) {
     if phase == "attach" {
         emit(
             "ack",
-            &json!({"pid": std::process::id(), "cut": "after-attach-before-route"}),
+            &json!({
+                "pid": std::process::id(), "cut": "after-attach-before-route",
+                "nonce": ack.nonce, "version": provider_version(&ack.version),
+            }),
         );
         std::process::exit(AFTER_ACK);
     }

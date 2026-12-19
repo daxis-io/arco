@@ -159,6 +159,7 @@ async fn start_race(
     assert_eq!(pending_attach.format, ATTACHED_FORMAT);
     assert_eq!(stock_pause.initial_read.get().unwrap(), &initial.bytes);
     assert_eq!(fixture.pin().await, initial);
+    s3::checkpoint(fixture, "prepared", &[pending_direct, pending_attach]);
     (initial, selection, direct, attach)
 }
 
@@ -348,6 +349,7 @@ async fn direct_wins(fixture: Fixture) {
         let claim_pause = Arc::new(Pause::default());
         let stock_storage = fixture.storage(Backend::direct(&fixture, Some(stock_pause.clone())));
         seed(&fixture, &stock_storage).await;
+        s3::checkpoint(&fixture, "seeded", &[]);
         stock_pause.arm();
         claim_pause.arm();
         let mutation = Mutation::new(&stock_storage, "direct-winner");
@@ -355,8 +357,10 @@ async fn direct_wins(fixture: Fixture) {
         stock_pause.resume();
         let original = direct.await.unwrap().unwrap();
         let winning = fixture.pin().await;
+        s3::checkpoint(&fixture, "winner-complete", &[]);
         claim_pause.resume();
         assert!(matches!(attach.await.unwrap(), WriteResult::PreconditionFailed { current_version } if current_version == winning.version));
+        s3::checkpoint(&fixture, "stale-complete", &[]);
         assert!(fixture.confirm(&stale).await.is_none());
         assert_eq!(fixture.pin().await, winning);
         let winning_token = fixture.inspect(&winning).await;
@@ -366,7 +370,9 @@ async fn direct_wins(fixture: Fixture) {
         assert!(fixture.prepare(&initial, &before.token).await.is_none());
         let approved = fixture.prepare(&winning, &before.token).await.unwrap();
         assert_ne!(stale.head.nonce, approved.head.nonce);
+        s3::checkpoint(&fixture, "revalidated", &[]);
         assert!(matches!(approved.select(&fixture.raw).await, WriteResult::Success { .. }));
+        s3::checkpoint(&fixture, "reselected", &[]);
         let selected = fixture.confirm(&approved).await.unwrap();
         let fresh = fixture.selected_reader().await;
         let after = current_cut(&fresh).await;
@@ -450,7 +456,9 @@ async fn probe_stock_after_loss(fixture: &Fixture, mutation: &Mutation, stale_ta
         warm.create_catalog(mutation.name, None, mutation.audited_options(&fixture.raw))
             .await,
     );
+    s3::checkpoint(fixture, "warm-refused", &[]);
     assert_attached_refusal(mutation.publish(fixture.raw.clone()).await);
+    s3::checkpoint(fixture, "cold-refused", &[]);
     let next_request_puts = fixture.trace.puts() - before;
     assert_eq!(next_request_puts, 0);
     writeln!(
@@ -482,6 +490,7 @@ async fn attachment_wins(fixture: Fixture) {
         let claim_pause = Arc::new(Pause::default());
         let stock_storage = fixture.storage(Backend::direct(&fixture, Some(stock_pause.clone())));
         let (seed_mutation, seed_row, seed_token) = seed(&fixture, &stock_storage).await;
+        s3::checkpoint(&fixture, "seeded", &[]);
         stock_pause.arm();
         claim_pause.arm();
         let mutation = Mutation::new(&stock_storage, "stale-direct");
@@ -493,8 +502,10 @@ async fn attachment_wins(fixture: Fixture) {
         let selected = fixture.confirm(&claim).await.unwrap();
         // The paused CAS has already entered the traced PUT boundary.
         let before_resume = fixture.trace.puts();
+        s3::checkpoint(&fixture, "winner-complete", &[]);
         stock_pause.resume();
         let stale_task_puts = stale_completion_puts(&fixture, direct, before_resume).await;
+        s3::checkpoint(&fixture, "stale-complete", &[]);
         assert_eq!(stale_task_puts, 0, "PUTs after resuming stale writer");
         fixture.assert_cas(&[(ATTACHED_FORMAT, true), (STOCK_FORMAT, false)]);
         assert_eq!(fixture.pin().await, selected);

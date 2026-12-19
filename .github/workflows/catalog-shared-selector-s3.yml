@@ -87,8 +87,21 @@ jobs:
             printf '%s\n' "${build[*]}"
           } > "$evidence/build.txt"
           docker compose up --detach --wait --wait-timeout 180 minio-init
+          container="$(docker compose ps -q minio)"
+          docker inspect "$container" | jq -e '.[0] | {
+            reference: .Config.Image, image_id: .Image, bind: .NetworkSettings.Ports["9000/tcp"]
+          } | select((.reference | test("@sha256:[0-9a-f]{64}$"))
+            and (.image_id | test("^sha256:[0-9a-f]{64}$"))
+            and .bind == [{"HostIp":"127.0.0.1","HostPort":"9000"}])' > "$scratch/container.json"
+          image_id="$(jq -er .image_id "$scratch/container.json")"
+          docker image inspect "$image_id" | jq -e --slurpfile c "$scratch/container.json" '
+            .[0] as $image | $c[0] as $container
+            | ($container.reference | split("@") | last) as $digest
+            | select($image.Id == $container.image_id
+                and any($image.RepoDigests[]; endswith("@" + $digest)))
+            | $container + {manifest_digest: $digest, os: $image.Os, architecture: $image.Architecture}
+          ' > "$evidence/emulator.json"
           docker compose exec -T minio-init mc version enable emulator/arco-conformance
-          docker inspect "$(docker compose ps -q minio)" --format '{{.Config.Image}}' > "$evidence/emulator.txt"
           aws_s3=("${emulator_env[@]}" aws --endpoint-url "$AWS_ENDPOINT" --region "$AWS_REGION" --no-cli-pager --output json s3api)
           "${aws_s3[@]}" get-bucket-versioning --bucket arco-conformance > "$scratch/versioning.json"
           inventory=("${aws_s3[@]}" list-object-versions --bucket arco-conformance --no-paginate --prefix "$ARCO_SELECTOR_EMULATOR_PREFIX/")

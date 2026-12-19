@@ -645,3 +645,26 @@ The generated marker bodies match lengths only; they are not catalog records.
 Allocation and readback remain outside PUT timers. These controls isolate
 client/key/size differences; they do not decompose TLS/upload/service time or
 prove catalog crash durability, production readiness or sustained throughput.
+
+### Captured HEAD component ledger
+
+`journal_bytes::inspect(&authority, &captured_bytes)` is pure: it reads neither
+storage nor cache and changes no authority. It requires captured canonical
+V3/V4 bytes under that authority's logical scope. It partitions exact wire bytes
+into fixed metadata, current/recent tokens, pack/archive references, inline base64
+characters and inline framing. The raw JSON field spans reconcile to the captured
+body length; this is submitted-body accounting, not wire/billing accounting.
+
+Canonical inline pages are decoded and checked against their references. Separate
+counts expose raw cell values, inner value-base64 expansion, page metadata and
+framing, and outer inline-base64 expansion. The current root and recent roots are
+traversed only through inline pages. External references are counted as boundaries;
+their object bytes are unknown. `recent_only_observed` and `unclassified_inline`
+describe this partial traversal, not complete reachability or reclaimability.
+Obsolete in-memory staged pages are not observable from a published HEAD.
+
+Set `ARCO_JOURNAL_BYTES_REPORT` when running `--test journal_bytes` to retain the
+48-write complete-record fixture and post-pack accounting. Its 72 explicit HEAD
+captures occur after publication and outside mutation Work; there is no ACK timer
+or S3 latency qualification. It reconciles every byte component and each revision's
+four newly written values. The ledger changes no codec, state root or read token.

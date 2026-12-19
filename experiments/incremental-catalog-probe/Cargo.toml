@@ -15,7 +15,7 @@ arco-core = { path = "../../crates/arco-core" }
 bytes = { version = "1.12", features = ["serde"] }
 hex = "0.4"
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+serde_json = { version = "1", features = ["raw_value"] }
 sha2 = "0.10"
 
 [dev-dependencies]

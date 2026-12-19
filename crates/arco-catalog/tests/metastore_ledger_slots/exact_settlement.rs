@@ -678,6 +678,169 @@ mod legacy_boundary {
     }
 
     #[tokio::test]
+    async fn mixed_prefix_settlement_refuses_retirement_during_proof() {
+        let fixture = fixture();
+        fixture
+            .ledger
+            .append_event(&principal("legacy", 1, "alice"))
+            .await
+            .expect("legacy append");
+        let activation = activate_boundary(&fixture).await;
+        fixture
+            .ledger
+            .append_owned(&principal("owned", 2, "bob"))
+            .await
+            .expect("owned predecessor");
+
+        let target = principal("target", 3, "carol");
+        let bytes = event_bytes(&target);
+        claim(&fixture, &target, &bytes).await;
+        let mut paused = fixture.backend.pause_get(&event_key("legacy"));
+        let ledger = fixture.ledger.clone();
+        let activation_id = activation.activation_id.clone();
+        let attempt = tokio::spawn(async move {
+            ledger
+                .settle_exact_owned_slot_for_test(&activation, &target, &bytes)
+                .await
+        });
+        // Only prefix proof reads this event. The target reads and the initial
+        // activation check have already finished when the GET reaches this gate.
+        tokio::time::timeout(Duration::from_secs(10), paused.arrived())
+            .await
+            .expect("settlement reached the prefix GET");
+        let (puts, deletes) = write_attempts(&fixture);
+        let pending = read(&fixture.storage, PENDING).await;
+        let latest = read(&fixture.storage, LATEST).await;
+        let retired =
+            retire_ledger_protocol(&fixture.storage, &activation_id, "operator", "rollback")
+                .await
+                .expect("retirement during proof");
+        assert!(!retired.is_active());
+        assert_eq!(
+            write_attempts(&fixture),
+            (puts + 1, deletes),
+            "only retirement writes"
+        );
+
+        paused.release();
+        let error = attempt
+            .await
+            .expect("join")
+            .expect_err("retired activation must stop settlement");
+        assert_message(&error, LEDGER_PROTOCOL_NOT_ACTIVE);
+        assert_eq!(
+            write_attempts(&fixture),
+            (puts + 1, deletes),
+            "settlement must be read-only"
+        );
+        assert_eq!(read(&fixture.storage, PENDING).await, pending);
+        assert_eq!(read(&fixture.storage, LATEST).await, latest);
+        assert!(read(&fixture.storage, &reservation_key(3)).await.is_none());
+        assert!(read(&fixture.storage, &event_key("target")).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn late_legacy_append_after_capture_is_outside_the_boundary() {
+        let fixture = fixture();
+        fixture
+            .ledger
+            .append_event(&principal("legacy", 1, "alice"))
+            .await
+            .expect("legacy append");
+        let mut paused = fixture.backend.pause_put(LEDGER_PROTOCOL_ACTIVATION_PATH);
+        let storage = fixture.storage.clone();
+        let writer = tokio::spawn(async move {
+            activate_ledger_protocol_with_legacy_boundary(&storage, drain("release-1/a")).await
+        });
+        // The conditional PUT has reached storage with the captured cut,
+        // but the record is still absent, so this writer takes the legacy path.
+        tokio::time::timeout(Duration::from_secs(10), paused.arrived())
+            .await
+            .expect("activation reached the conditional PUT");
+        assert!(
+            read(&fixture.storage, LEDGER_PROTOCOL_ACTIVATION_PATH)
+                .await
+                .is_none()
+        );
+        let late = principal("late", 2, "bob");
+        fixture
+            .ledger
+            .append_event(&late)
+            .await
+            .expect("late legacy append");
+        assert!(
+            read(&fixture.storage, &metastore_slot_intent_path(2))
+                .await
+                .is_none()
+        );
+        assert_eq!(
+            read(&fixture.storage, &event_key("late")).await,
+            Some(event_bytes(&late))
+        );
+
+        paused.release();
+        let activation = writer.await.expect("join").expect("activation");
+        assert_eq!(
+            activation.legacy_boundary,
+            Some(LedgerLegacyBoundary::Settled {
+                sequence: 1,
+                event_id: "legacy".into(),
+            })
+        );
+
+        let target = principal("target", 3, "carol");
+        let bytes = event_bytes(&target);
+        claim(&fixture, &target, &bytes).await;
+        refuse(
+            &fixture,
+            &activation,
+            &target,
+            &bytes,
+            "missing owned intent in settled prefix",
+        )
+        .await;
+        assert_eq!(
+            read(&fixture.storage, LATEST).await,
+            Some(
+                serde_json::to_vec_pretty(&watermark("late", 2))
+                    .expect("watermark")
+                    .into()
+            )
+        );
+        assert!(read(&fixture.storage, &reservation_key(3)).await.is_none());
+        assert!(read(&fixture.storage, &event_key("target")).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn mixed_prefix_exact_settlement_refuses_compatible_filler() {
+        let fixture = fixture();
+        fixture
+            .ledger
+            .append_event(&principal("legacy", 1, "alice"))
+            .await
+            .expect("legacy append");
+        let activation = activate_boundary(&fixture).await;
+        put(&fixture, &reservation_key(2), "orphan").await;
+        fixture
+            .ledger
+            .repair_slots("operator")
+            .await
+            .expect("compatible repair");
+        let bytes = read(&fixture.storage, &event_key("orphan"))
+            .await
+            .expect("compatible filler");
+        let filler = serde_json::from_slice(&bytes).expect("filler event");
+        refuse(
+            &fixture,
+            &activation,
+            &filler,
+            &bytes,
+            "replay-neutral target",
+        )
+        .await;
+    }
+
+    #[tokio::test]
     async fn capture_refuses_pending_or_reserved_next_slot_without_writes() {
         for (path, bytes) in [
             (

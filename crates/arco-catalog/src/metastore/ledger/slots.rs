@@ -240,22 +240,29 @@ impl MetastoreLedger {
             event_id: event.event_id.clone(),
             sequence: event.sequence,
         };
+        if published < event.sequence {
+            if matches!(
+                event.mutation,
+                MetastoreMutation::PrincipalIdentityBound { .. }
+            ) {
+                require_new_format_writes(&self.storage).await?;
+            }
+            let pending = self
+                .read_watermark_marker(METASTORE_LEDGER_PENDING_WATERMARK)
+                .await?;
+            if pending.as_ref().is_some_and(|marker| {
+                marker.watermark.sequence >= event.sequence && marker.watermark != target
+            }) {
+                return Err(exact_slot_conflict("conflicting pending watermark"));
+            }
+        }
+        // Recheck after the full prefix scan and write preconditions. The
+        // deployment drain still has to exclude transitions across keys.
+        if require_ledger_protocol(&self.storage).await? != *activation {
+            return Err(exact_slot_conflict("ledger protocol activation changed"));
+        }
         if published >= event.sequence {
             return Ok(target);
-        }
-        if matches!(
-            event.mutation,
-            MetastoreMutation::PrincipalIdentityBound { .. }
-        ) {
-            require_new_format_writes(&self.storage).await?;
-        }
-        let pending = self
-            .read_watermark_marker(METASTORE_LEDGER_PENDING_WATERMARK)
-            .await?;
-        if pending.as_ref().is_some_and(|marker| {
-            marker.watermark.sequence >= event.sequence && marker.watermark != target
-        }) {
-            return Err(exact_slot_conflict("conflicting pending watermark"));
         }
         if owner.is_none() {
             self.reserve_owned_slot(event)

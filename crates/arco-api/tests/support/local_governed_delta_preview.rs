@@ -1,0 +1,714 @@
+//! Loopback qualification of the production governed Delta preview router.
+
+use std::env;
+use std::fs;
+use std::os::unix::fs::OpenOptionsExt as _;
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Instant;
+
+use arco_core::storage::ObjectMeta;
+use arco_storage_object_store::exact_provider_version;
+use arrow::array::Array as _;
+use base64::Engine as _;
+use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+use parquet::basic::Compression;
+use parquet::file::metadata::RowGroupMetaData;
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+use tokio::net::{TcpListener, UnixListener};
+
+use super::*;
+
+const DATA: &str = "part-00000.snappy.parquet";
+const LOG: &str = "_delta_log/00000000000000000000.json";
+const DATA_SHA: &str = "55deb795ce237f5eecdc6ba8114f779213cf501775564408593ded80363c6a5d";
+const LOG_SHA: &str = "f57e2c0deac64ad9598fcd20de430d2c60f58295efed8edc28687ccf0033e4d8";
+const OTHER_READER: &str = "user_unrelated";
+const ACTIVATION: &str = "user_activation";
+const SELECT_DENIED: &str = "credential_scope_denied:authz_absence_of_allow";
+const CHANGED_OBJECT: &str = "delta_read_object_identity_mismatch";
+
+static BUCKET_PATH: OnceLock<String> = OnceLock::new();
+static ANALYTICAL: AtomicUsize = AtomicUsize::new(0);
+static CONDITIONAL_GETS: AtomicUsize = AtomicUsize::new(0);
+static PARTIAL_REPLIES: AtomicUsize = AtomicUsize::new(0);
+static PRECONDITION_REPLIES: AtomicUsize = AtomicUsize::new(0);
+
+fn observe_request(method: &str, host: &str, path: &str, prefix: Option<&str>, if_match: bool) {
+    let bucket = BUCKET_PATH.get().unwrap();
+    if host != "127.0.0.1"
+        || !(path == bucket
+            || path
+                .strip_prefix(bucket)
+                .is_some_and(|suffix| suffix.starts_with('/')))
+    {
+        // A panic in a request task would leave the server listening.
+        std::process::abort();
+    }
+    // An unclassified bucket listing could also touch analytical objects.
+    if path.contains("/tables/")
+        || (method == "GET"
+            && path.trim_end_matches('/') == bucket
+            && prefix.is_none_or(|p| p.contains("/tables/")))
+    {
+        ANALYTICAL.fetch_add(1, Ordering::Relaxed);
+        if method == "GET" && if_match {
+            CONDITIONAL_GETS.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
+fn observe_response(method: &str, _: usize, status: Option<u16>, _: bool) {
+    if method == "GET" {
+        match status {
+            Some(206) => PARTIAL_REPLIES.fetch_add(1, Ordering::Relaxed),
+            Some(412) => PRECONDITION_REPLIES.fetch_add(1, Ordering::Relaxed),
+            _ => 0,
+        };
+    }
+}
+
+fn validate_storage() -> (String, String) {
+    for (name, _) in env::vars_os() {
+        let name = name.to_string_lossy().to_ascii_uppercase();
+        assert!(!matches!(
+            name.as_str(),
+            "HTTP_PROXY" | "HTTPS_PROXY" | "ALL_PROXY"
+        ));
+        assert!(
+            !name.starts_with("AWS_")
+                || matches!(
+                    name.as_str(),
+                    "AWS_ENDPOINT"
+                        | "AWS_ALLOW_HTTP"
+                        | "AWS_REGION"
+                        | "AWS_ACCESS_KEY_ID"
+                        | "AWS_SECRET_ACCESS_KEY"
+                )
+        );
+    }
+    let run = env::var("ARCO_PREVIEW_RUN").unwrap();
+    assert_eq!(Uuid::parse_str(&run).unwrap().simple().to_string(), run);
+    let endpoint = env::var("AWS_ENDPOINT").unwrap();
+    let url = reqwest::Url::parse(&endpoint).unwrap();
+    let port = url.port().unwrap();
+    assert!(port > 1024);
+    assert_eq!(endpoint, format!("http://127.0.0.1:{port}"));
+    let bucket = format!("arco-preview-{run}");
+    BUCKET_PATH.set(format!("/{bucket}")).unwrap();
+    object_store::QUALIFICATION_HTTP_OBSERVER
+        .set(object_store::QualificationHttpObserver {
+            before: observe_request,
+            after: observe_response,
+        })
+        .unwrap();
+    (format!("s3://{bucket}"), format!("preview-{run}"))
+}
+
+fn digest(bytes: &[u8]) -> String {
+    hex::encode(Sha256::digest(bytes))
+}
+
+fn oracle(dir: &Path) -> (Bytes, String, Value) {
+    let data = Bytes::from(fs::read(dir.join(DATA)).unwrap());
+    let log = fs::read_to_string(dir.join(LOG)).unwrap();
+    assert_eq!(digest(&data), DATA_SHA);
+    assert_eq!(digest(log.as_bytes()), LOG_SHA);
+    let reader = ParquetRecordBatchReaderBuilder::try_new(data.clone()).unwrap();
+    let metadata = reader.metadata();
+    assert_eq!(metadata.file_metadata().num_rows(), 4);
+    assert_eq!(metadata.file_metadata().schema_descr().num_columns(), 2);
+    assert!(
+        metadata
+            .row_groups()
+            .iter()
+            .flat_map(RowGroupMetaData::columns)
+            .all(|column| column.compression() == Compression::SNAPPY
+                && column.column_path().parts().len() == 1)
+    );
+    let mut sums = BTreeMap::<String, i64>::new();
+    for batch in reader.build().unwrap() {
+        let batch = batch.unwrap();
+        assert_eq!(batch.schema().field(0).name(), "category");
+        assert_eq!(batch.schema().field(1).name(), "value");
+        let categories = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
+        let values = batch
+            .column(1)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap();
+        assert_eq!(categories.null_count() + values.null_count(), 0);
+        for (category, value) in categories.iter().flatten().zip(values.values()) {
+            *sums.entry(category.into()).or_default() += value;
+        }
+    }
+    assert_eq!(
+        sums,
+        BTreeMap::from([("alpha".into(), 7), ("beta".into(), 10)])
+    );
+    let mut committed = String::new();
+    for line in log.lines() {
+        let mut action: Value = serde_json::from_str(line).unwrap();
+        if let Some(add) = action.get_mut("add") {
+            assert_eq!(add["path"], DATA);
+            assert_eq!(add["size"], data.len());
+            // The governed reader admits a bounded Add shape and requires a content digest.
+            add.as_object_mut().unwrap().remove("stats");
+            add["tags"] = json!({"arco.content.sha256": DATA_SHA});
+            writeln!(committed, "{action}").unwrap();
+        } else {
+            writeln!(committed, "{line}").unwrap();
+        }
+    }
+    (
+        data,
+        committed,
+        json!({"compression":"SNAPPY","rows":4,"grouped_sums":sums}),
+    )
+}
+
+fn jwt(workspace: &str, sub: &str, exp: u64, key: &jsonwebtoken::EncodingKey) -> String {
+    jsonwebtoken::encode(
+        &jsonwebtoken::Header::new(jsonwebtoken::Algorithm::RS256),
+        &json!({"tenant":TENANT,"workspace":workspace,"sub":sub,
+                "iss":JWT_ISSUER,"aud":JWT_AUDIENCE,"exp":exp}),
+        key,
+    )
+    .unwrap()
+}
+
+fn router(config: Config, backend: Arc<dyn StorageBackend>) -> Router {
+    ServerBuilder::new()
+        .config(config)
+        .storage_backend(backend)
+        .build()
+        .test_router()
+}
+
+struct Preview {
+    client: reqwest::Client,
+    url: String,
+}
+
+impl Preview {
+    async fn post(
+        &self,
+        operation: &str,
+        token: &str,
+        body: &Value,
+        expected: StatusCode,
+    ) -> Value {
+        let response = self
+            .client
+            .post(format!("{}/{operation}", self.url))
+            .bearer_auth(token)
+            .json(body)
+            .send()
+            .await
+            .unwrap();
+        let status = response.status();
+        if status.is_success() {
+            assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+            assert!(!response.headers().contains_key(header::ETAG));
+        }
+        let body: Value = response.json().await.unwrap();
+        assert_eq!(
+            status,
+            expected,
+            "{operation} ({})",
+            body.pointer("/error/message")
+                .and_then(Value::as_str)
+                .unwrap_or("no typed error")
+        );
+        if !status.is_success() {
+            assert!(body.get("data_base64").is_none());
+        }
+        body
+    }
+
+    async fn denied(
+        &self,
+        operation: &str,
+        token: &str,
+        body: &Value,
+        status: StatusCode,
+        code: &str,
+        message: &str,
+    ) -> Value {
+        let before = ANALYTICAL.load(Ordering::Relaxed);
+        let result = self.post(operation, token, body, status).await;
+        assert_error(&result, code, message);
+        let attempts = ANALYTICAL.load(Ordering::Relaxed) - before;
+        assert_eq!(attempts, 0, "{operation}");
+        json!({"operation":operation,"status":status.as_u16(),"error":result.get("error"),
+               "analytical_s3_attempts":attempts})
+    }
+
+    #[allow(
+        clippy::indexing_slicing,
+        reason = "checks the fixed wire shape and fixture interval"
+    )]
+    async fn range(
+        &self,
+        token: &str,
+        request: &Value,
+        object: &Value,
+        bytes: &[u8],
+        meta: &ObjectMeta,
+    ) -> Value {
+        let file = object["path"].as_str().unwrap();
+        let end = bytes.len() - 1;
+        let mut body = request.clone();
+        body["request"] = json!({"action":"range","path":file,"start":1,"end":end});
+        let before = [
+            ANALYTICAL.load(Ordering::Relaxed),
+            CONDITIONAL_GETS.load(Ordering::Relaxed),
+            PARTIAL_REPLIES.load(Ordering::Relaxed),
+        ];
+        let result = self.post("objects", token, &body, StatusCode::OK).await;
+        assert_eq!(ANALYTICAL.load(Ordering::Relaxed), before[0] + 1);
+        assert_eq!(CONDITIONAL_GETS.load(Ordering::Relaxed), before[1] + 1);
+        assert_eq!(PARTIAL_REPLIES.load(Ordering::Relaxed), before[2] + 1);
+        assert_eq!(result["object"], *object);
+        assert_eq!(
+            result["input_identity"]["snapshot_id"],
+            request["expected_snapshot_id"]
+        );
+        assert_eq!(result["range"], json!({"start":1,"end":end}));
+        assert_eq!(
+            result["object_version_sha256"],
+            digest(meta.version.as_bytes())
+        );
+        let actual = base64::engine::general_purpose::STANDARD
+            .decode(result["data_base64"].as_str().unwrap())
+            .unwrap();
+        assert_eq!(actual, bytes[1..end]);
+        json!({"owner_input_identity":result["input_identity"],"owner_object":result["object"],
+               "owner_range":result["range"],"range_sha256":digest(&actual),
+               "owner_object_version_sha256":result["object_version_sha256"],
+               "provider_head":provider_evidence(meta),
+               "minio_status":206,"if_match_gets":1})
+    }
+}
+
+fn assert_error(result: &Value, code: &str, message: &str) {
+    assert_eq!(
+        result.get("error"),
+        Some(&json!({"error_code":code,"message":message}))
+    );
+}
+
+fn provider_evidence(meta: &ObjectMeta) -> Value {
+    let etag = meta.etag.as_deref().unwrap();
+    assert!(etag.starts_with('"') && etag.ends_with('"') && etag.len() > 2);
+    let version_id = exact_provider_version(&meta.version).expect("non-null MinIO version ID");
+    json!({"etag":etag,"version_id":version_id,"adapter_version_token_sha256":digest(meta.version.as_bytes())})
+}
+
+// This run retains the original and both replacements in its fresh versioned bucket.
+async fn replacement_control(
+    preview: &Preview,
+    token: &str,
+    request: &Value,
+    storage: &ScopedStorage,
+    path: &str,
+    original: &Bytes,
+    original_meta: &ObjectMeta,
+) -> Value {
+    let mut changed = original.to_vec();
+    *changed.first_mut().unwrap() ^= 1;
+    let mut results = Vec::new();
+    for (bytes, same_content, provider_status, replies) in [
+        (original.clone(), true, 206, &PARTIAL_REPLIES),
+        (changed.into(), false, 412, &PRECONDITION_REPLIES),
+    ] {
+        assert!(matches!(
+            storage
+                .put_raw(path, bytes, WritePrecondition::None)
+                .await
+                .unwrap(),
+            WriteResult::Success { .. }
+        ));
+        let current = storage.head_raw(path).await.unwrap().unwrap();
+        assert_eq!(current.etag == original_meta.etag, same_content);
+        assert_ne!(
+            exact_provider_version(&current.version),
+            exact_provider_version(&original_meta.version)
+        );
+        let before = (
+            ANALYTICAL.load(Ordering::Relaxed),
+            CONDITIONAL_GETS.load(Ordering::Relaxed),
+            replies.load(Ordering::Relaxed),
+        );
+        let result = preview
+            .post("objects", token, request, StatusCode::CONFLICT)
+            .await;
+        assert_error(&result, "CONFLICT", CHANGED_OBJECT);
+        assert_eq!(
+            (
+                ANALYTICAL.load(Ordering::Relaxed),
+                CONDITIONAL_GETS.load(Ordering::Relaxed),
+                replies.load(Ordering::Relaxed)
+            ),
+            (before.0 + 1, before.1 + 1, before.2 + 1)
+        );
+        results.push(json!({"replacement_has_same_content":same_content,"provider_head":provider_evidence(&current),
+                            "minio_status":provider_status,"if_match_gets":1,
+                            "owner_status":409,"owner_error":result.get("error")}));
+    }
+    json!(results)
+}
+
+struct SelectAdmin<'a> {
+    router: &'a Router,
+    path: String,
+    token: String,
+}
+
+impl SelectAdmin<'_> {
+    async fn set(&self, allowed: bool) -> u16 {
+        let response = self
+            .router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(if allowed { "PUT" } else { "DELETE" })
+                    .uri(&self.path)
+                    .header(header::AUTHORIZATION, format!("Bearer {}", self.token))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NO_CONTENT);
+        response.status().as_u16()
+    }
+}
+
+fn write_token(path: &Path, token: &str) {
+    let mut file = fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .mode(0o600)
+        .open(path)
+        .unwrap();
+    std::io::Write::write_all(&mut file, format!("{token}\n").as_bytes()).unwrap();
+}
+
+#[tokio::test]
+#[ignore = "run with local_governed_delta_preview.py"]
+#[allow(clippy::too_many_lines, clippy::indexing_slicing)]
+async fn local_governed_delta_preview_minio() {
+    let (root, workspace) = validate_storage();
+    let directory = std::path::PathBuf::from(env::var_os("ARCO_PREVIEW_DIRECTORY").unwrap());
+    let serve = env::var_os("ARCO_PREVIEW_SERVE").is_some();
+    let source = directory.join("oracle");
+    let (data, log, parquet) = oracle(&source);
+    let key = jsonwebtoken::EncodingKey::from_rsa_pem(
+        env::var("ARCO_PREVIEW_PRIVATE_KEY").unwrap().as_bytes(),
+    )
+    .unwrap();
+    let public_pem = fs::read_to_string(directory.join("issuer.pub.pem")).unwrap();
+    let exp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+        + 3600;
+    let reader = jwt(&workspace, READER, exp, &key);
+    let other = jwt(&workspace, OTHER_READER, exp, &key);
+    let activation = jwt(&workspace, ACTIVATION, exp, &key);
+    let wrong_key =
+        jsonwebtoken::EncodingKey::from_rsa_pem(TEST_RSA_PRIVATE_KEY_PEM.as_bytes()).unwrap();
+    let untrusted = jwt(&workspace, READER, exp, &wrong_key);
+    let backend = arco_storage::from_bucket(&root).unwrap();
+    let (fixture, paths) = managed_delta_fixture_with_columns(
+        backend.clone(),
+        &root,
+        &workspace,
+        "snappy",
+        "Synthetic category values for the Snappy preview.",
+        BTreeMap::from([(
+            "arco.dataset.grain".into(),
+            "one row per observation".into(),
+        )]),
+        &[("category", "string"), ("value", "long")],
+    )
+    .await;
+    let table = &fixture.table_id;
+    let data_key = format!("{}/{DATA}", paths.table_root());
+    assert!(matches!(
+        fixture
+            .storage
+            .put_raw(&data_key, data.clone(), WritePrecondition::DoesNotExist)
+            .await
+            .unwrap(),
+        WriteResult::Success { .. }
+    ));
+    let mut config = production_rs256_config(&root);
+    config.jwt.rs256_public_key_pem = Some(public_pem.into());
+    let admin_router = router(config.clone(), backend.clone());
+    let commit = commit_delta(&admin_router, table, &reader, 0, &log).await;
+    let log_key = paths.delta_log_json(0).unwrap();
+    assert_eq!(commit["delta_log_path"], log_key);
+    assert_eq!(
+        fixture.storage.get_raw(&log_key).await.unwrap(),
+        log.as_bytes()
+    );
+    assert_eq!(fixture.storage.get_raw(&data_key).await.unwrap(), data);
+    set_fixture_modify(&fixture, LifecycleState::Deleted).await;
+    append_unrelated_principal(&fixture).await;
+    table_select_admin::seed_owner(&fixture.storage).await;
+    governed_catalog_read::append_grant(&fixture.storage, table, ACTIVATION, "SELECT").await;
+    let admin = SelectAdmin {
+        router: &admin_router,
+        path: format!("{}/{READER}", extension_path("table-select-grants", table)),
+        token: jwt(&workspace, table_select_admin::OWNER, exp, &key),
+    };
+    let data_meta = fixture.storage.head_raw(&data_key).await.unwrap().unwrap();
+    let log_meta = fixture.storage.head_raw(&log_key).await.unwrap().unwrap();
+
+    config.governed_catalog_read = Some(serde_json::from_value(json!({
+        "tenant_id":TENANT,"workspace_id":workspace,"table_ids":[table],"delta_preview_table_ids":[table]
+    })).unwrap());
+    let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let owner = router(config.clone(), backend);
+    let server = tokio::spawn(async move { axum::serve(listener, owner).await.unwrap() });
+    let endpoint = format!("{origin}/api/2.1/unity-catalog");
+    let preview = Preview {
+        client: reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(Duration::from_secs(15))
+            .build()
+            .unwrap(),
+        url: format!("{endpoint}/extensions/delta-preview/{table}"),
+    };
+
+    let ordinary_stage = preview
+        .client
+        .post(format!(
+            "{origin}/api/v1/delta/tables/{table}/commits/stage"
+        ))
+        .bearer_auth(&reader)
+        .json(&json!({"payload":log}))
+        .send()
+        .await
+        .unwrap()
+        .status();
+    assert_eq!(ordinary_stage, StatusCode::NOT_FOUND);
+    let prepare = json!({"delta_version":0});
+    let untrusted_denial = preview
+        .denied(
+            "prepare",
+            &untrusted,
+            &prepare,
+            StatusCode::UNAUTHORIZED,
+            "UNAUTHORIZED",
+            "Invalid bearer token",
+        )
+        .await;
+    let missing_select = preview
+        .denied(
+            "prepare",
+            &other,
+            &prepare,
+            StatusCode::FORBIDDEN,
+            "FORBIDDEN",
+            SELECT_DENIED,
+        )
+        .await;
+    let started = Instant::now();
+    let prepared = preview
+        .post("prepare", &reader, &prepare, StatusCode::OK)
+        .await;
+    assert_eq!(prepared["expires_in_seconds"], 60);
+    let identity = &prepared["input_identity"];
+    assert_eq!(identity["table_id"], *table);
+    assert_eq!(identity["tenant"], TENANT);
+    assert_eq!(identity["workspace"], workspace);
+    assert_eq!(identity["delta_version"], 0);
+    let activation_pin = preview
+        .post("prepare", &activation, &prepare, StatusCode::OK)
+        .await;
+    assert_eq!(activation_pin["input_identity"], *identity);
+    let mut request = json!({"preparation_id":prepared["preparation_id"], "delta_version":0,
+        "expected_snapshot_id":identity["snapshot_id"],"request":{"action":"list"}});
+    let manifest = preview
+        .post("objects", &reader, &request, StatusCode::OK)
+        .await;
+    assert_eq!(manifest["input_identity"], *identity);
+    let objects = manifest["objects"].as_array().unwrap();
+    assert_eq!(objects.len(), 2);
+    for (object, path, bytes) in [
+        (&objects[0], LOG, log.as_bytes()),
+        (&objects[1], DATA, data.as_ref()),
+    ] {
+        assert_eq!(object["path"], path);
+        assert_eq!(object["sha256"], digest(bytes));
+        assert_eq!(object["byte_size"], bytes.len());
+    }
+    request["request"] = json!({"action":"head","path":DATA});
+    let head = preview
+        .post("objects", &reader, &request, StatusCode::OK)
+        .await;
+    assert_eq!(
+        head,
+        json!({"input_identity":identity,"objects":[objects[1]]})
+    );
+    let log_range = preview
+        .range(&reader, &request, &objects[0], log.as_bytes(), &log_meta)
+        .await;
+    let baseline = preview
+        .range(&reader, &request, &objects[1], &data, &data_meta)
+        .await;
+    request["request"] = json!({"action":"range","path":DATA,"start":1,"end":data.len()-1});
+    let replay_denial = preview
+        .denied(
+            "objects",
+            &other,
+            &request,
+            StatusCode::FORBIDDEN,
+            "FORBIDDEN",
+            "delta_read_binding_scope_denied",
+        )
+        .await;
+    let delete_status = admin.set(false).await;
+    let withdrawn = preview
+        .denied(
+            "objects",
+            &reader,
+            &request,
+            StatusCode::FORBIDDEN,
+            "FORBIDDEN",
+            SELECT_DENIED,
+        )
+        .await;
+    let put_status = admin.set(true).await;
+    let mut list_request = request.clone();
+    list_request["request"] = json!({"action":"list"});
+    let restored_manifest = preview
+        .post("objects", &reader, &list_request, StatusCode::OK)
+        .await;
+    assert_eq!(restored_manifest, manifest);
+    let restored_meta = fixture.storage.head_raw(&data_key).await.unwrap().unwrap();
+    let restored = preview
+        .range(&reader, &request, &objects[1], &data, &restored_meta)
+        .await;
+    assert_eq!(restored, baseline);
+    let elapsed = started.elapsed();
+    assert!(elapsed < Duration::from_mins(1));
+
+    let replacement = if serve {
+        Value::Null
+    } else {
+        replacement_control(
+            &preview,
+            &reader,
+            &request,
+            &fixture.storage,
+            &data_key,
+            &data,
+            &data_meta,
+        )
+        .await
+    };
+    let token_a = directory.join("reader-a.jwt");
+    let token_b = directory.join("reader-b.jwt");
+    let activation_token = directory.join("activation.jwt");
+    if serve {
+        write_token(&token_a, &reader);
+        write_token(&token_b, &other);
+        write_token(&activation_token, &activation);
+    }
+    let control_path = directory.join("control.sock");
+    let control = serve.then(|| UnixListener::bind(&control_path).unwrap());
+    let config_path = write_proof_json(
+        &directory,
+        "owner-config.json",
+        &json!({
+            "posture":config.posture,"debug":config.debug,"storage_bucket":root,
+            "unity_catalog_table_reads_enabled":config.unity_catalog.table_reads_enabled,
+            "governed_catalog_read":config.governed_catalog_read,
+            "jwt":{"issuer":JWT_ISSUER,"audience":JWT_AUDIENCE,"public_key_file":directory.join("issuer.pub.pem")}
+        }),
+    );
+    let receipt = write_proof_json(
+        &directory,
+        "receipt.pending.json",
+        &json!({
+            "owner_origin":origin,"owner_config":config_path,"input_identity":identity,
+            "turntable_arco":{"endpoint":endpoint,"table_id":table,"tenant":TENANT,"workspace":workspace,"delta_versions":[0]},
+            "full_name":"preview.analytics.snappy",
+            "readers":{"a":{"principal":READER,"token_file":serve.then_some(token_a)},
+                       "b":{"principal":OTHER_READER,"token_file":serve.then_some(token_b)}},
+            "activation":{"principal":ACTIVATION,"token_file":serve.then_some(activation_token)},
+            "serve":serve,"token_expires_at_epoch_seconds":exp,"control_socket":serve.then_some(control_path),
+            "mount":{"ordinary_delta_stage_http":ordinary_stage.as_u16(),"preview_prepare_http":200,"owner_etag_header":null},
+            "commit":commit,
+            "log_sha256":{"axon_source":LOG_SHA,"staged":digest(log.as_bytes()),"served":objects[0]["sha256"]},
+            "parquet":parquet,"manifest":objects,
+            "ranges":{"log":log_range,"parquet_before":baseline,"parquet_restored":restored},
+            "denials":{"jwt_signed_by_untrusted_key":untrusted_denial,"reader_b_prepare":missing_select,
+                       "reader_b_replays_a_preparation":replay_denial,"reader_a_after_select_delete":withdrawn},
+            "select_admin":{"delete":delete_status,"put":put_status,"restored_same_preparation":true,
+                            "restored_same_manifest":true,"elapsed_ms":elapsed.as_millis()},
+            "replacement_control":replacement
+        }),
+    );
+    fs::rename(receipt, directory.join("receipt.json")).unwrap();
+    if let Some(control) = control {
+        let expires = UNIX_EPOCH + Duration::from_secs(exp);
+        tokio::time::timeout(
+            expires.duration_since(SystemTime::now()).unwrap(),
+            serve_control(control, &admin),
+        )
+        .await
+        .ok();
+    }
+    server.abort();
+}
+
+async fn serve_control(listener: UnixListener, admin: &SelectAdmin<'_>) {
+    loop {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut command = Vec::new();
+        if !matches!(
+            tokio::time::timeout(
+                Duration::from_secs(2),
+                (&mut stream).take(16).read_to_end(&mut command)
+            )
+            .await,
+            Ok(Ok(_))
+        ) {
+            continue;
+        }
+        let reply = match command.as_slice() {
+            b"revoke\n" => {
+                assert_eq!(admin.set(false).await, 204);
+                "204\n"
+            }
+            b"restore\n" => {
+                assert_eq!(admin.set(true).await, 204);
+                "204\n"
+            }
+            b"count\n" => {
+                let count = format!("{}\n", ANALYTICAL.load(Ordering::Relaxed));
+                let _ = stream.write_all(count.as_bytes()).await;
+                continue;
+            }
+            b"stop\n" => {
+                let _ = stream.write_all(b"stopped\n").await;
+                break;
+            }
+            _ => "unknown command\n",
+        };
+        let _ = stream.write_all(reply.as_bytes()).await;
+    }
+}

@@ -1,0 +1,87 @@
+[
+  {
+    "scope": "tenant=tenant/workspace=vector",
+    "node": {
+      "Leaf": [
+        [
+          "k",
+          {
+            "generation": 7,
+            "expires_at_ms": null,
+            "value": [
+              0,
+              255
+            ]
+          }
+        ]
+      ]
+    },
+    "wire": "{\"Leaf\":[[\"k\",{\"generation\":7,\"expires_at_ms\":null,\"value\":[0,255]}]]}",
+    "digest": "0651068df3510667ffedf1f9da01edf002181faa0f254ad250fd0fa59492a130"
+  },
+  {
+    "scope": "tenant=tenant/workspace=vector",
+    "node": {
+      "Leaf": [
+        [
+          "k",
+          {
+            "generation": 8,
+            "expires_at_ms": null,
+            "value": null
+          }
+        ]
+      ]
+    },
+    "wire": "{\"Leaf\":[[\"k\",{\"generation\":8,\"expires_at_ms\":null,\"value\":null}]]}",
+    "digest": "4485fa97cade2e0eafbddb4b63ca26e5e3052eb8305c9e78827d0da867561489"
+  },
+  {
+    "scope": "tenant=tenant/workspace=vector",
+    "node": {
+      "Leaf": [
+        [
+          "k",
+          {
+            "generation": 7,
+            "expires_at_ms": -1,
+            "value": [
+              0,
+              255
+            ]
+          }
+        ]
+      ]
+    },
+    "wire": "{\"Leaf\":[[\"k\",{\"generation\":7,\"expires_at_ms\":-1,\"value\":[0,255]}]]}",
+    "digest": "a6e1c3b5aa03d0911218d78b1077276403c1b797e4df8982fb450e9915a2d58f"
+  },
+  {
+    "scope": "tenant=other/workspace=vector",
+    "node": {
+      "Leaf": [
+        [
+          "k",
+          {
+            "generation": 7,
+            "expires_at_ms": null,
+            "value": [
+              0,
+              255
+            ]
+          }
+        ]
+      ]
+    },
+    "wire": "{\"Leaf\":[[\"k\",{\"generation\":7,\"expires_at_ms\":null,\"value\":[0,255]}]]}",
+    "digest": "b4e16f04113182378bfb00635c67418d85402c397c0e9a9314b3f9fe4fe7f20b"
+  },
+  {
+    "scope": "tenant=tenant/workspace=vector",
+    "node": {
+      "Leaf": []
+    },
+    "wire": "{\"Leaf\":[]}",
+    "digest": "a8a36132c61b1b836fc66f32270d0e9d86400d92d62bbc5165cafe13ee262879"
+  }
+]

@@ -1,0 +1,70 @@
+name: Incremental Catalog Probe
+
+on:
+  workflow_dispatch:
+  pull_request:
+    branches: [main]
+    paths:
+      - '.github/workflows/incremental-catalog-probe.yml'
+      - 'experiments/incremental-catalog-probe/**'
+      - 'crates/arco-core/**'
+      - 'crates/arco-storage-object-store/**'
+      - 'crates/arco-storage-s3/**'
+      - 'vendor/object_store-0.11.2/**'
+      - 'scripts/tests/moraine_one_put_loopback.py'
+      - 'Cargo.toml'
+      - 'rust-toolchain.toml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  indexed-protocol:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      CARGO_PROFILE_DEV_DEBUG: 0
+      CARGO_INCREMENTAL: 0
+      CARGO_TERM_COLOR: always
+      MANIFEST: experiments/incremental-catalog-probe/Cargo.toml
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@4be9e76fd7c4901c61fb841f559994984270fce7 # stable
+        with:
+          toolchain: 1.95.0
+          components: rustfmt, clippy
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.11'
+      - name: Check the experimental protocol and actual HTTP shape
+        run: |
+          set -euo pipefail
+          export CARGO_TARGET_DIR="$RUNNER_TEMP/indexed-catalog-target"
+          mkdir -p receipts
+          git rev-parse HEAD | tee receipts/source-sha.txt
+          cargo fmt --manifest-path "$MANIFEST" -- --check
+          cargo clippy --locked --manifest-path "$MANIFEST" -j 2 --all-targets -- -D warnings
+          ARCO_INCREMENTAL_REPORT="$PWD/receipts/scaling.json" \
+            cargo test --locked --manifest-path "$MANIFEST" -j 2
+          cargo build --locked --manifest-path "$MANIFEST" -j 2 --example loopback
+          target="$(cargo metadata --locked --manifest-path "$MANIFEST" --no-deps --format-version 1 |
+            python3 -c 'import json, sys; print(json.load(sys.stdin)["target_directory"])')"
+          sha256sum "$target/debug/examples/loopback" | tee receipts/binary.sha256
+          python3 -B experiments/incremental-catalog-probe/scripts/loopback.py \
+            --executable "$target/debug/examples/loopback" > receipts/loopback.json
+          sha256sum --check receipts/binary.sha256
+          git diff --exit-code
+      - name: Retain synthetic protocol receipts
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: incremental-catalog-probe-${{ github.run_id }}-${{ github.run_attempt }}
+          path: receipts/
+          retention-days: 30

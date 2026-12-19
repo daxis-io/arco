@@ -270,6 +270,22 @@ impl ControlMvpStateStore {
     pub fn test_cost_phase() -> &'static str {
         cost::current()
     }
+
+    /// Starts optional exclusive phase wall-time accounting on this thread.
+    /// Use one request on a current-thread runtime; unlabelled work and suspended
+    /// time are charged to `request`. This is instrumented diagnostic timing.
+    #[cfg(feature = "test-utils")]
+    #[doc(hidden)]
+    pub fn start_test_phase_timing() {
+        cost::start_timing();
+    }
+
+    /// Stops phase timing and returns disjoint nanoseconds by existing cost phase.
+    #[cfg(feature = "test-utils")]
+    #[doc(hidden)]
+    pub fn finish_test_phase_timing() -> BTreeMap<&'static str, u128> {
+        cost::finish_timing()
+    }
     /// Drains local work counters partitioned by phase. Nested counts are
     /// already included in request totals.
     #[cfg(feature = "test-utils")]

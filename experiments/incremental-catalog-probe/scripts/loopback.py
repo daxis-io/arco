@@ -114,6 +114,20 @@ def exercise(executable):
                           json.dumps(filled["pending_token"]),json.dumps(filled["pending_records"]))
     assert checked["replayed"] and checked["exact_four_records"]
     assert not any(row["method"] == "PUT" for row in rows)
+    continued, rows = phase("combined-successor")
+    assert continued["maintenance"]["put_attempts"] == 3
+    assert continued["work"]["head_reads"] == 0
+    assert continued["work"]["range_reads"] == 1
+    assert continued["work"]["put_attempts"] == 1
+    assert [row["method"] for row in rows[-5:]] == ["PUT", "PUT", "PUT", "GET", "PUT"], rows
+    assert "/checkpoints/" in rows[-5]["path"] and "/packs/" in rows[-4]["path"]
+    assert rows[-3]["path"].endswith("/head.json") and rows[-3]["applied"]
+    assert "/packs/" in rows[-2]["path"] and rows[-2]["response"] == 206
+    assert rows[-1]["path"].endswith("/head.json") and rows[-1]["if_match"] and rows[-1]["applied"]
+    checked, rows = phase("combined-verify", json.dumps(filled["token"]), json.dumps(filled["records"]),
+                          json.dumps(continued["token"]), json.dumps(continued["records"]))
+    assert checked["replayed"] and checked["exact_four_records"]
+    assert not any(row["method"] == "PUT" for row in rows)
     assert all(row["response"] in (200, 206) for row in fixture.trace)
     return {"adapter": "arco-storage-s3", "backend": "localhost fixture", "provider_qualified": False,
             "executable_sha256": hashlib.sha256(executable.read_bytes()).hexdigest(), "phases": results}

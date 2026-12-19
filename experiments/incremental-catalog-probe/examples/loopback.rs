@@ -184,6 +184,40 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             json!({"token":first.token,"records":records,"pending_token":last.token,"pending_records":pending_records})
         }
         "combined-pack" => json!({"work":authority.pack_with_checkpoint().await?}),
+        "combined-successor" => {
+            let context = SchemaCommitContext::new(storage.clone());
+            let options = |name: &str| {
+                WriteOptions::default()
+                    .with_idempotency_key(name)
+                    .with_caller(CatalogCaller::new(
+                        "alice",
+                        ControlPlaneScope::workspace_alias("moraine", &workspace)
+                            .unwrap_or_else(|_| std::process::exit(2)),
+                        None,
+                    ))
+            };
+            let mut command = production::command("before-maintenance", None);
+            command.id = "before-maintenance";
+            commit::execute_cached(
+                &authority,
+                &context,
+                &freeze_schema_commit(command, options("before-maintenance"))?,
+            )
+            .await?;
+            let (maintenance, next) = authority.pack_with_checkpoint_successor().await?;
+            let mut command = production::command("after-maintenance", None);
+            command.id = "after-maintenance";
+            let pending = commit::prepare_successor(
+                &authority,
+                &context,
+                &freeze_schema_commit(command, options("after-maintenance"))?,
+                next.ok_or("maintenance continuation missing")?,
+            )
+            .await?;
+            let records = pending.records.clone();
+            let result = pending.publish().await?;
+            json!({"maintenance":maintenance,"work":result.work,"token":result.token,"records":records})
+        }
         "cached-checkpoint" => json!({"work":authority.checkpoint().await?}),
         "cached-consolidate" => json!({"work":authority.consolidate().await?}),
         "commit-pack" | "cached-pack" | "successor-pack" => json!({"work":authority.pack().await?}),

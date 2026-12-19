@@ -539,8 +539,7 @@ fn s3_error_code(body: &str) -> Option<String> {
                 {
                     return None;
                 }
-                let start =
-                    xml_events::BytesStart::from_content(&*decl, 3);
+                let start = xml_events::BytesStart::from_content(&*decl, 3);
                 let mut attrs = start.attributes().peekable();
                 let version = attrs.next()?.ok()?;
                 if version.key.as_ref() != "version" || version.value.as_ref() != "1.0" {

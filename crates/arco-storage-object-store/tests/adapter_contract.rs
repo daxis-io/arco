@@ -20,8 +20,7 @@ use object_store::memory::InMemory;
 use object_store::path::Path as ObjectStorePath;
 use object_store::{
     CopyOptions, DynObjectStore, GetOptions, GetResult, ListResult, MultipartUpload, ObjectStore,
-    ObjectStoreExt, PutMode, PutMultipartOptions, PutOptions, PutPayload, PutResult,
-    UpdateVersion,
+    ObjectStoreExt, PutMode, PutMultipartOptions, PutOptions, PutPayload, PutResult, UpdateVersion,
 };
 
 #[derive(Debug, Default)]
@@ -706,8 +705,7 @@ async fn bounded_read_rejects_a_body_longer_than_its_metadata() {
 
 #[tokio::test]
 async fn bounded_read_rejects_short_body_oversize_metadata_and_missing_etag() {
-    for (full_size_override, omit_etag) in
-        [(Some(8), false), (Some(u64::MAX), false), (None, true)]
+    for (full_size_override, omit_etag) in [(Some(8), false), (Some(u64::MAX), false), (None, true)]
     {
         let store = Arc::new(TestStore {
             full_size_override,

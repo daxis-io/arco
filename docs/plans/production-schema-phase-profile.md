@@ -8,7 +8,8 @@ supplies an explicitly synthetic caller for bound receipts. It does not invoke
 the HTTP authorizer, connect to a provider, or deliver projection intents.
 
 The first bounded run seeds 100, 1,000 and 10,000 unrelated schemas through
-ordinary control transactions, then drives existing durable layout maintenance.
+ordinary control transactions, pads setup to 16 commits at every size, then
+requires successful existing durable layout maintenance.
 Setup is reported separately. Both lane backends receive byte-identical seed
 objects (new backend versions); this is a test fixture copy, not restore proof.
 One lane constructs a fresh authority for each of three creates. The other
@@ -29,7 +30,9 @@ times, not CPU hardware counters or uninstrumented service latency.
 
 Fresh authority readback and idempotent original-result replay follow each
 sample and after drained layout maintenance. Both must match the committed
-result and submit zero PUTs. Their reads are reported separately. The quiet
+result and submit zero PUTs. Their reads are reported separately. The final maintenance probe records whether
+a job was selected; three measured creates may remain below its threshold, and
+a no-op probe is not a compaction result. The quiet
 notifier preserves the durable projection intent but intentionally pauses its
 delivery. Layout work is charged; projection/GC drain is not claimed. Three
 samples are useful operation traces, not p99 or sustained-throughput evidence.

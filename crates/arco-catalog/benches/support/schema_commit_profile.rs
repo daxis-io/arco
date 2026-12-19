@@ -47,13 +47,15 @@ async fn image(schemas: usize) -> (Vec<(String, Bytes)>, BackendCounts) {
     let storage = storage(backend.clone());
     let store = ControlMvpStateStore::new(storage.clone(), scope()).unwrap();
     let rows: Vec<_> = schema_fixture_rows(schemas).unwrap().into_iter().collect();
+    assert!(rows.len() <= 32_000);
     // Bound each transaction's JSON below the existing 4-MiB upload limit.
-    for batch in rows.chunks(2000) {
+    // Pad with empty commits to trigger the same production maintenance threshold.
+    for ordinal in 0..16 {
         let mut txn = store
             .begin_control_txn(TxnOptions::default())
             .await
             .unwrap();
-        for (key, value) in batch {
+        for (key, value) in rows.chunks(2000).nth(ordinal).unwrap_or_default() {
             txn.put(key, value.clone()).await.unwrap();
         }
         txn.commit().await.unwrap();
@@ -66,7 +68,8 @@ async fn image(schemas: usize) -> (Vec<(String, Bytes)>, BackendCounts) {
     .unwrap();
     Box::pin(durable_maintenance::consolidate_pending(&worker))
         .await
-        .unwrap();
+        .unwrap()
+        .expect("16 setup commits must admit layout consolidation");
     let marker = FormatCapabilityMarkerV1::new(
         storage.scope(),
         MarkerAttestation {
@@ -179,9 +182,10 @@ async fn lane(image: &[(String, Bytes)], schemas: usize, warm: bool) -> serde_js
     .unwrap();
     backend.take();
     let start = Instant::now();
-    Box::pin(durable_maintenance::consolidate_pending(&worker))
+    let maintenance_selected = Box::pin(durable_maintenance::consolidate_pending(&worker))
         .await
-        .unwrap();
+        .unwrap()
+        .is_some();
     let maintenance_ns = start.elapsed().as_nanos();
     let maintenance = backend.take();
     let fresh = authority(&storage);
@@ -202,7 +206,7 @@ async fn lane(image: &[(String, Bytes)], schemas: usize, warm: bool) -> serde_js
     let post_maintenance_verification = backend.take();
     assert_eq!(post_maintenance_verification.put_attempts, 0);
     json!({"schemas":schemas,"warm":warm,"prewarm":prewarm,"samples":samples,
-        "maintenance_ns":maintenance_ns,"maintenance":maintenance,
+        "maintenance_ns":maintenance_ns,"maintenance":maintenance,"maintenance_selected":maintenance_selected,
         "post_maintenance_verification":post_maintenance_verification})
 }
 

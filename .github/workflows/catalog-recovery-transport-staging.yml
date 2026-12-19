@@ -1,0 +1,73 @@
+name: Catalog Recovery Transport Admission
+
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/catalog-recovery-transport-staging.yml'
+      - '.github/scripts/catalog_recovery_s3_*.py'
+      - 'crates/arco-api/src/routes/control_store/recovery_operator_tests/**'
+      - 'vendor/object_store-0.11.2/src/aws/qualification_transport.rs'
+      - 'vendor/object_store-0.11.2/src/client/retry.rs'
+      - 'scripts/tests/test_catalog_recovery_s3_*.py'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  offline:
+    name: Offline admission at exact source
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      CARGO_PROFILE_DEV_DEBUG: 0
+      CARGO_PROFILE_TEST_DEBUG: 0
+      CARGO_INCREMENTAL: 0
+      PYTHONDONTWRITEBYTECODE: 1
+      SOURCE_HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ env.SOURCE_HEAD }}
+      - uses: dtolnay/rust-toolchain@4be9e76fd7c4901c61fb841f559994984270fce7 # stable
+        with:
+          toolchain: 1.95.0
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          cache-targets: 'false'
+      - run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
+      - run: cargo fmt --all -- --check
+      - run: python3 -m unittest discover -s scripts/tests -p 'test_catalog_recovery_s3_*.py'
+      - name: Build and exercise the exact test actor
+        shell: bash
+        run: |
+          set -o pipefail
+          test "$(git rev-parse HEAD)" = "$SOURCE_HEAD"
+          test -z "$(git status --porcelain --untracked-files=all)"
+          proof="$RUNNER_TEMP/recovery-transport-build.txt"
+          {
+            git rev-parse HEAD 'HEAD^{tree}'
+            rustc -vV
+            sha256sum Cargo.lock rust-toolchain.toml
+            echo 'cargo test --locked -p arco-api --all-features --lib --no-run --message-format=json'
+            echo 'offline admission only'
+          } > "$proof"
+          messages="$RUNNER_TEMP/recovery-transport-cargo.jsonl"
+          if ! cargo test --locked -p arco-api --all-features --lib --no-run --message-format=json > "$messages"; then
+            jq -r 'select(.reason == "compiler-message") | .message.rendered' "$messages"
+            exit 1
+          fi
+          actor="$(jq -er 'select(.reason == "compiler-artifact" and .target.name == "arco_api" and .executable != null) | .executable' "$messages")"
+          sha256sum "$actor" | cut -d ' ' -f 1 >> "$proof"
+          "$actor" staging_offline
+          "$actor" recovery_across_os_processes
+      - name: Lint the API test target
+        run: cargo clippy --locked -p arco-api --all-features --tests -- -D warnings
+      - name: Retain offline build identity
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: recovery-transport-offline-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/recovery-transport-build.txt
+          if-no-files-found: ignore

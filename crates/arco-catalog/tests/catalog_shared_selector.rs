@@ -1,4 +1,9 @@
 //! Synthetic direct-to-attached drill on the production catalog selector.
+//!
+//! Each root uses isolated in-memory storage. Attached selection reads, slot
+//! publication, route hints, and RetryableUnavailable are test-local. Aborting
+//! the operator's Tokio task simulates a process exit. Audit sink and projection
+//! delivery are paused. Provider storage, credentials, and live routing are untested.
 
 #![allow(
     clippy::unwrap_used,
@@ -110,7 +115,7 @@ async fn seed(fixture: &Fixture, storage: &ScopedStorage) -> (Mutation, Catalog,
         .create_catalog(seed.name, None, seed.audited_options(storage))
         .await
         .unwrap();
-    // Reuse this instance in the race so the active marker is already cached.
+    // Reuse the instance that successfully wrote the caller-bound seed.
     fixture.warm_writer.set(stock).ok().unwrap();
     let token = shared_selector::store(storage.clone())
         .current_state_token()
@@ -192,6 +197,7 @@ async fn scan_bytes(reader: &dyn ArcoStateReader, prefix: &[u8]) -> Vec<Bytes> {
 }
 
 async fn verify_mutation(
+    fixture: &Fixture,
     storage: &ScopedStorage,
     cut: &Cut,
     mutation: &Mutation,
@@ -213,6 +219,11 @@ async fn verify_mutation(
         .find(|(_, receipt)| receipt["response"]["value"]["id"] == original.id)
         .unwrap();
     assert_eq!(receipt["version"], 3);
+    assert_eq!(
+        receipt["authorityManifestId"],
+        cut.token.authority_manifest_id()
+    );
+    assert_eq!(receipt["logicalSequence"], cut.token.logical_sequence());
     let binding: ReplayBinding = serde_json::from_value(receipt["binding"].clone()).unwrap();
     assert!(binding.scope.is(storage.scope()));
     assert_eq!(binding.principal_id, PRINCIPAL);
@@ -227,7 +238,10 @@ async fn verify_mutation(
                 serde_json::from_slice::<ProjectionIntentV1>(bytes).unwrap(),
             )
         })
-        .find(|(_, intent)| intent.source_authority_manifest_id() == receipt["authorityManifestId"])
+        .find(|(_, intent)| {
+            intent.source_authority_manifest_id() == cut.token.authority_manifest_id()
+                && intent.source_logical_sequence() == cut.token.logical_sequence()
+        })
         .unwrap();
     assert_eq!(intent.intent_id(), intent_id);
     assert_eq!(intent.source_scope(), cut.token.scope());
@@ -238,17 +252,25 @@ async fn verify_mutation(
     assert_eq!(receipt["logicalSequence"], intent.source_logical_sequence());
     let audit: Value = serde_json::from_slice(intent.payload()).unwrap();
     assert_eq!(audit["requestDigest"], receipt["requestDigest"]);
-    assert_eq!(audit["authorityManifestId"], receipt["authorityManifestId"]);
+    assert_eq!(
+        audit["authorityManifestId"],
+        cut.token.authority_manifest_id()
+    );
+    assert_eq!(audit["logicalSequence"], cut.token.logical_sequence());
     assert_eq!(audit["actor"], PRINCIPAL);
     assert_eq!(
         audit["decisionAudit"],
         serde_json::to_value(&mutation.decision).unwrap()
     );
+    let before_replay = fixture.trace.puts();
     let replay = reader
         .create_catalog(mutation.name, None, mutation.options(storage, PRINCIPAL))
         .await
         .unwrap();
     assert_eq!(replay.id, original.id);
+    let matching_replay_puts = fixture.trace.puts() - before_replay;
+    assert_eq!(matching_replay_puts, 0, "matching replay PUTs");
+    let before_foreign = fixture.trace.puts();
     let foreign = reader
         .create_catalog(
             mutation.name,
@@ -262,8 +284,13 @@ async fn verify_mutation(
         CatalogError::PreconditionFailed { message }
             if message == "idempotency key was already used for a different catalog request"
     ));
+    let different_caller_puts = fixture.trace.puts() - before_foreign;
+    assert_eq!(different_caller_puts, 0, "different caller PUTs");
     json!({
         "catalog_id": row.id,
+        "receipt_sequence": cut.token.logical_sequence(),
+        "matching_replay_puts": matching_replay_puts,
+        "different_caller_puts": different_caller_puts,
         "receipt_sha256": digest(receipt_bytes),
         "receipt_manifest": receipt["authorityManifestId"],
         "intent_id": intent_id,
@@ -326,8 +353,9 @@ async fn direct_wins_then_attachment_revalidates_and_preserves_records() {
         assert!(matches!(attach.await.unwrap(), WriteResult::PreconditionFailed { current_version } if current_version == winning.version));
         assert!(fixture.confirm(&stale).await.is_none());
         assert_eq!(fixture.pin().await, winning);
-        let before = current_cut(&fixture.raw).await;
-        let before_mutation = verify_mutation(&fixture.raw, &before, &mutation, &original).await;
+        let winning_token = fixture.inspect(&winning).await;
+        let before = read_cut(&shared_selector::store(fixture.raw.clone()), winning_token).await;
+        let before_mutation = verify_mutation(&fixture, &fixture.raw, &before, &mutation, &original).await;
 
         assert!(fixture.prepare(&initial, &before.token).await.is_none());
         let approved = fixture.prepare(&winning, &before.token).await.unwrap();
@@ -338,8 +366,9 @@ async fn direct_wins_then_attachment_revalidates_and_preserves_records() {
         let after = current_cut(&fresh).await;
         assert_eq!(after, before);
         assert_eq!((after.receipts.len(), after.intents.len()), (2, 2));
-        let recovered = verify_mutation(&fresh, &after, &mutation, &original).await;
+        let recovered = verify_mutation(&fixture, &fresh, &after, &mutation, &original).await;
         assert_eq!(recovered, before_mutation);
+        assert_eq!(fixture.pin().await, selected);
         fixture.assert_cas(&[(STOCK_FORMAT, true), (ATTACHED_FORMAT, false), (ATTACHED_FORMAT, true)]);
         evidence(&fixture, "direct-first", &initial, &selected, &after, &[recovered]);
     }).await.unwrap();
@@ -350,6 +379,57 @@ fn assert_attached_refusal<T>(result: arco_catalog::Result<T>) {
         matches!(result, Err(CatalogError::UnsupportedAuthorityFormat { message })
         if message.contains("control MVP HEAD: unsupported format Some(10), expected 9"))
     );
+}
+
+async fn stale_completion_puts(fixture: &Fixture, direct: StockTask, parked_puts: usize) -> usize {
+    assert_attached_refusal(direct.await.unwrap());
+    fixture.trace.puts() - parked_puts
+}
+
+#[tokio::test]
+async fn stale_resume_measurement_detects_an_extra_put() {
+    timeout(Duration::from_secs(30), async {
+        let fixture = Fixture::new("stale-resume-sensitivity");
+        let stock_pause = Arc::new(Pause::default());
+        let claim_pause = Arc::new(Pause::default());
+        let stock_storage = fixture.storage(Backend::direct(&fixture, Some(stock_pause.clone())));
+        seed(&fixture, &stock_storage).await;
+        stock_pause.arm();
+        claim_pause.arm();
+        let mutation = Mutation::new(&stock_storage, "stale-direct");
+        let (_, claim, direct, attach) =
+            start_race(&fixture, &mutation, &stock_pause, &claim_pause).await;
+        claim_pause.resume();
+        assert!(matches!(attach.await.unwrap(), WriteResult::Success { .. }));
+        let selected = fixture.confirm(&claim).await.unwrap();
+
+        let parked_puts = fixture.trace.puts();
+        stock_pause.resume();
+        // Inject one fixture PUT inside the measured window without editing the stock writer.
+        assert!(matches!(
+            fixture
+                .raw
+                .put_raw(
+                    "synthetic-sensitivity/extra-put",
+                    Bytes::from_static(b"extra"),
+                    WritePrecondition::DoesNotExist,
+                )
+                .await
+                .unwrap(),
+            WriteResult::Success { .. }
+        ));
+        let additional_puts = stale_completion_puts(&fixture, direct, parked_puts).await;
+        assert_eq!(additional_puts, 1);
+        fixture.assert_cas(&[(ATTACHED_FORMAT, true), (STOCK_FORMAT, false)]);
+        assert_eq!(fixture.pin().await, selected);
+        writeln!(
+            std::io::stdout().lock(),
+            "catalog-shared-selector stale-resume-sensitivity additional_puts={additional_puts}"
+        )
+        .unwrap();
+    })
+    .await
+    .unwrap();
 }
 
 #[tokio::test]
@@ -369,10 +449,16 @@ async fn attachment_wins_then_stock_refuses_and_exact_claim_appends() {
         claim_pause.resume();
         assert!(matches!(attach.await.unwrap(), WriteResult::Success { .. }));
         let selected = fixture.confirm(&claim).await.unwrap();
+        // The paused CAS has already entered the traced PUT boundary.
+        let before_resume = fixture.trace.puts();
         stock_pause.resume();
-        assert_attached_refusal(direct.await.unwrap());
+        let stale_task_puts = stale_completion_puts(&fixture, direct, before_resume).await;
+        assert_eq!(stale_task_puts, 0, "PUTs after resuming stale writer");
         fixture.assert_cas(&[(ATTACHED_FORMAT, true), (STOCK_FORMAT, false)]);
         assert_eq!(fixture.pin().await, selected);
+        writeln!(std::io::stdout().lock(),
+            "catalog-shared-selector stale task puts_at_resume={before_resume} additional_puts={stale_task_puts}"
+        ).unwrap();
 
         let before = fixture.trace.puts();
         let warm = fixture.warm_writer.get().unwrap();
@@ -401,7 +487,7 @@ async fn attachment_wins_then_stock_refuses_and_exact_claim_appends() {
         let base_cut = current_cut(&base).await;
         assert_eq!(base_cut.token, seed_token);
         assert_eq!((base_cut.receipts.len(), base_cut.intents.len()), (1, 1));
-        let seed_record = verify_mutation(&base, &base_cut, &seed_mutation, &seed_row).await;
+        let seed_record = verify_mutation(&fixture, &base, &base_cut, &seed_mutation, &seed_row).await;
 
         let mut foreign = claim.clone();
         foreign.head.nonce = uuid::Uuid::new_v4();
@@ -418,7 +504,10 @@ async fn attachment_wins_then_stock_refuses_and_exact_claim_appends() {
         let current = current_cut(&fresh).await;
         assert_eq!(current.token.logical_sequence(), 2);
         assert_eq!((current.receipts.len(), current.intents.len()), (2, 2));
-        assert_eq!(read_cut(&store, seed_token).await, base_cut);
+        let historical = read_cut(&store, seed_token).await;
+        assert_eq!(historical, base_cut);
+        assert!(historical.receipts.iter().all(|receipt| current.receipts.contains(receipt)));
+        assert!(historical.intents.iter().all(|intent| current.intents.contains(intent)));
         assert!(
             shared_selector::catalog(fresh.clone())
                 .get_catalog(mutation.name)
@@ -427,10 +516,10 @@ async fn attachment_wins_then_stock_refuses_and_exact_claim_appends() {
                 .is_none()
         );
         assert_eq!(
-            verify_mutation(&fresh, &current, &seed_mutation, &seed_row).await,
+            verify_mutation(&fixture, &fresh, &historical, &seed_mutation, &seed_row).await,
             seed_record
         );
-        let appended_record = verify_mutation(&fresh, &current, &appended, &row).await;
+        let appended_record = verify_mutation(&fixture, &fresh, &current, &appended, &row).await;
         assert_eq!(fixture.pin().await, selected);
         fixture.assert_cas(&[(ATTACHED_FORMAT, true), (STOCK_FORMAT, false)]);
         evidence(
@@ -457,11 +546,80 @@ enum RoutedMutation {
     Acknowledged(Catalog),
 }
 
+#[derive(Default)]
+struct Dispatches {
+    attached: usize,
+    direct: usize,
+}
+
+#[derive(Debug, Default, PartialEq, Eq, serde::Serialize)]
+struct Boundary {
+    attached_dispatches: usize,
+    direct_dispatches: usize,
+    puts: usize,
+}
+
+impl Boundary {
+    fn since(&self, before: &Self) -> Self {
+        Self {
+            attached_dispatches: self.attached_dispatches - before.attached_dispatches,
+            direct_dispatches: self.direct_dispatches - before.direct_dispatches,
+            puts: self.puts - before.puts,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, serde::Serialize)]
+#[serde(rename_all = "kebab-case")]
+enum StockPath {
+    Cold,
+    Warm,
+}
+
+impl Dispatches {
+    fn observe(&self, fixture: &Fixture) -> Boundary {
+        Boundary {
+            attached_dispatches: self.attached,
+            direct_dispatches: self.direct,
+            puts: fixture.trace.puts(),
+        }
+    }
+
+    async fn send_attached(
+        &mut self,
+        owner: ScopedStorage,
+        mutation: &Mutation,
+    ) -> arco_catalog::Result<Catalog> {
+        self.attached += 1;
+        mutation.publish(owner).await
+    }
+
+    async fn send_direct(
+        &mut self,
+        fixture: &Fixture,
+        path: StockPath,
+        mutation: &Mutation,
+    ) -> arco_catalog::Result<Catalog> {
+        self.direct += 1;
+        match path {
+            StockPath::Cold => mutation.publish(fixture.raw.clone()).await,
+            StockPath::Warm => {
+                fixture
+                    .warm_writer
+                    .get()
+                    .unwrap()
+                    .create_catalog(mutation.name, None, mutation.audited_options(&fixture.raw))
+                    .await
+            }
+        }
+    }
+}
+
 async fn route_mutation(
     fixture: &Fixture,
     hint: Option<&RouteHint>,
     mutation: &Mutation,
-    dispatches: &mut usize,
+    dispatches: &mut Dispatches,
 ) -> arco_catalog::Result<RoutedMutation> {
     let Some(hint) = hint else {
         return Ok(RoutedMutation::RetryableUnavailable);
@@ -476,9 +634,8 @@ async fn route_mutation(
     let Some(owner) = fixture.append_storage(&hint.claim).await else {
         return Ok(RoutedMutation::RetryableUnavailable);
     };
-    *dispatches += 1;
-    mutation
-        .publish(owner)
+    dispatches
+        .send_attached(owner, mutation)
         .await
         .map(RoutedMutation::Acknowledged)
 }
@@ -518,53 +675,111 @@ async fn interrupted_operator_leaves_selected_reads_and_retryable_route_gap() {
         let (seed_mutation, seed_row, seed_token) = seed(&fixture, &fixture.raw).await;
         let initial = fixture.pin().await;
         let claim = fixture.prepare(&initial, &seed_token).await.unwrap();
+        let unselected = fixture.prepare(&initial, &seed_token).await.unwrap();
         let route = cancel_before_hint(&fixture, &claim).await;
 
         let selected = fixture.confirm(&claim).await.unwrap();
-        let before = fixture.trace.puts();
-        let mut dispatches = 0;
+        assert!(fixture.confirm(&unselected).await.is_none());
         let waiting = Mutation::new(&fixture.raw, "route-gap-write");
-        assert!(matches!(
-            route_mutation(&fixture, route.get(), &waiting, &mut dispatches).await.unwrap(),
-            RoutedMutation::RetryableUnavailable
-        ));
+        let verified = RouteHint {
+            claim,
+            version: selected.version.clone(),
+        };
+        let stale = RouteHint {
+            version: initial.version.clone(),
+            ..verified.clone()
+        };
+        let wrong_claim = RouteHint {
+            claim: unselected,
+            version: selected.version.clone(),
+        };
+        let mut dispatches = Dispatches::default();
+        let mut refusals = Vec::new();
+        for (case, hint) in [
+            ("missing-hint", route.get()),
+            ("stale-version", Some(&stale)),
+            ("wrong-claim", Some(&wrong_claim)),
+        ] {
+            let before = dispatches.observe(&fixture);
+            let response = route_mutation(&fixture, hint, &waiting, &mut dispatches)
+                .await
+                .unwrap();
+            assert!(
+                matches!(response, RoutedMutation::RetryableUnavailable),
+                "{case}"
+            );
+            let counts = dispatches.observe(&fixture).since(&before);
+            assert_eq!(counts, Boundary::default(), "{case}");
+            assert_eq!(fixture.pin().await, selected);
+            refusals.push(json!({"case": case, "boundary": counts}));
+        }
+
         let fresh = fixture.selected_reader().await;
         let cut = current_cut(&fresh).await;
         assert_eq!(cut.token, seed_token);
         assert_eq!((cut.receipts.len(), cut.intents.len()), (1, 1));
-        let seed_record = verify_mutation(&fresh, &cut, &seed_mutation, &seed_row).await;
+        let seed_record = verify_mutation(&fixture, &fresh, &cut, &seed_mutation, &seed_row).await;
 
-        let verified = RouteHint { claim, version: selected.version.clone() };
-        let mut stale = verified.clone();
-        stale.version = initial.version.clone();
-        let mut foreign = verified.clone();
-        foreign.claim.head.nonce = uuid::Uuid::new_v4();
-        for hint in [&stale, &foreign] {
-            assert!(matches!(
-                route_mutation(&fixture, Some(hint), &waiting, &mut dispatches).await.unwrap(),
-                RoutedMutation::RetryableUnavailable
-            ));
+        let mut direct_probes = Vec::new();
+        for path in [StockPath::Cold, StockPath::Warm] {
+            let before = dispatches.observe(&fixture);
+            assert_attached_refusal(dispatches.send_direct(&fixture, path, &waiting).await);
+            let counts = dispatches.observe(&fixture).since(&before);
+            assert_eq!(
+                counts,
+                Boundary {
+                    direct_dispatches: 1,
+                    ..Boundary::default()
+                }
+            );
+            assert_eq!(fixture.pin().await, selected);
+            let probed = current_cut(&fixture.selected_reader().await).await;
+            assert_eq!(probed, cut);
+            direct_probes.push(json!({
+                "path": path, "boundary": counts,
+                "new_receipts": probed.receipts.len() - cut.receipts.len(),
+                "new_intents": probed.intents.len() - cut.intents.len(),
+            }));
         }
-        assert_eq!(dispatches, 0);
-        assert_eq!(fixture.trace.puts(), before);
-        assert_eq!(fixture.pin().await, selected);
-        writeln!(std::io::stdout().lock(),
-            "catalog-shared-selector route-gap cancellation=tokio-task-abort refused=3 dispatches=0 puts=0"
-        ).unwrap();
 
         assert!(route.set(verified).is_ok());
+        let before = dispatches.observe(&fixture);
         let RoutedMutation::Acknowledged(row) =
-            route_mutation(&fixture, route.get(), &waiting, &mut dispatches).await.unwrap()
+            route_mutation(&fixture, route.get(), &waiting, &mut dispatches)
+                .await
+                .unwrap()
         else {
             panic!("a verified current claim must restore the route");
         };
-        assert_eq!(dispatches, 1);
+        let restored_counts = dispatches.observe(&fixture).since(&before);
+        assert_eq!(restored_counts.attached_dispatches, 1);
+        assert_eq!(restored_counts.direct_dispatches, 0);
         let restored = fixture.selected_reader().await;
         let current = current_cut(&restored).await;
         assert_eq!((current.receipts.len(), current.intents.len()), (2, 2));
-        let restored_record = verify_mutation(&restored, &current, &waiting, &row).await;
+        let restored_record = verify_mutation(&fixture, &restored, &current, &waiting, &row).await;
+        writeln!(
+            std::io::stdout().lock(),
+            "catalog-shared-selector route-boundaries {}",
+            json!({
+                "cancellation": "tokio-task-abort",
+                "refusals": refusals,
+                "direct_probes": direct_probes,
+                "restored": restored_counts,
+            })
+        )
+        .unwrap();
         assert_eq!(fixture.pin().await, selected);
         fixture.assert_cas(&[(ATTACHED_FORMAT, true)]);
-        evidence(&fixture, "route-gap", &initial, &selected, &current, &[seed_record, restored_record]);
-    }).await.unwrap();
+        evidence(
+            &fixture,
+            "route-gap",
+            &initial,
+            &selected,
+            &current,
+            &[seed_record, restored_record],
+        );
+    })
+    .await
+    .unwrap();
 }

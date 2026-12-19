@@ -251,8 +251,16 @@ impl Fixture {
         let stock: StockHead = decode(&pin.bytes);
         assert_eq!(stock.format_version, STOCK_FORMAT);
         assert_eq!(stock.scope, scope(&self.raw));
+        let manifest = self
+            .raw
+            .get_raw(&ControlMvpPaths::new("catalog").manifest_object(&stock.manifest_id))
+            .await
+            .unwrap();
+        assert_eq!(digest(&manifest), stock.manifest_checksum_sha256);
         let store = store(self.view(pin.clone(), None));
         let token = store.current_state_token().await.unwrap();
+        assert_eq!(token.authority_manifest_id(), stock.manifest_id);
+        assert_eq!(token.logical_sequence(), stock.logical_sequence);
         // Exercise persisted state and intents before minting an attempt.
         store.scan(ScanRequest::new([])).await.unwrap();
         store.projection_outbox_at(token.clone()).await.unwrap();

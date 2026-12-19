@@ -788,117 +788,143 @@ impl SealedWalOwner {
             ));
         }
 
-        let mut results = Vec::with_capacity(requests.len());
-        let mut new_requests = Vec::new();
-        let mut batch_request_ids = BTreeSet::new();
+        let mut ordered_request_ids = Vec::with_capacity(requests.len());
+        let mut resolved = BTreeMap::new();
+        let mut new_requests = BTreeMap::new();
         for (request_id, changes) in requests {
             validate_mutation(&request_id, &changes)?;
-            if !batch_request_ids.insert(request_id.clone()) {
-                return Err(ProbeError::Invariant(
-                    "sealed WAL batch contains a duplicate request ID".to_string(),
-                ));
-            }
+            ordered_request_ids.push(request_id.clone());
             if let Some(existing) = self.seen.get(&request_id) {
                 if existing.changes != changes {
                     return Err(ProbeError::Invariant(format!(
                         "request {request_id} replay changed its payload"
                     )));
                 }
-                results.push(Some(commit_result(&self.root, existing, true)));
+                resolved.insert(request_id, commit_result(&self.root, existing, true));
             } else {
-                results.push(None);
-                new_requests.push((request_id, changes));
+                match new_requests.entry(request_id) {
+                    std::collections::btree_map::Entry::Vacant(entry) => {
+                        entry.insert(changes);
+                    }
+                    std::collections::btree_map::Entry::Occupied(entry) => {
+                        if entry.get() != &changes {
+                            return Err(ProbeError::Invariant(
+                                "sealed WAL batch repeats a request ID with a different payload"
+                                    .to_string(),
+                            ));
+                        }
+                    }
+                }
             }
         }
-        if new_requests.is_empty() {
-            return Ok(results.into_iter().flatten().collect());
-        }
-        self.ensure_active().await?;
-        if self.next_slot >= MAX_DATA_SLOTS {
-            return Err(ProbeError::Backpressure(
-                "sealed WAL epoch reached its slot bound".to_string(),
-            ));
-        }
+        while !new_requests.is_empty() {
+            self.ensure_active().await?;
+            if self.next_slot >= MAX_DATA_SLOTS {
+                return Err(ProbeError::Backpressure(
+                    "sealed WAL epoch reached its slot bound".to_string(),
+                ));
+            }
 
-        let mut records = Vec::with_capacity(new_requests.len());
-        let mut predecessor_digest = self.predecessor_digest;
-        let mut revision = self.next_revision;
-        for (batch_index, (request_id, changes)) in new_requests.iter().enumerate() {
-            let batch_index = u32::try_from(batch_index).map_err(|_| {
-                ProbeError::Invariant("sealed WAL batch index overflow".to_string())
-            })?;
-            let record = make_record(
-                &self.root,
-                &self.epoch,
-                self.next_slot,
-                batch_index,
-                predecessor_digest,
-                revision,
-                request_id,
-                changes.clone(),
-            )?;
-            predecessor_digest = record.record_digest;
-            revision = record.logical_revision.checked_add(1).ok_or_else(|| {
-                ProbeError::Invariant("sealed WAL logical revision overflow".to_string())
-            })?;
-            records.push(record);
-        }
-        let path = slot_path(&self.epoch, self.next_slot);
-        let bytes = encode(&WalSlot::Batch(records.clone()))?;
-        if bytes.len() > MAX_RECORD_BYTES {
-            return Err(ProbeError::Backpressure(
-                "sealed WAL batch exceeds its byte bound".to_string(),
-            ));
-        }
-        let duplicate_batch = match self
-            .store
-            .put(&path, bytes, AuthorityWritePrecondition::DoesNotExist)
-            .await?
-        {
-            WriteResult::Success { .. } => false,
-            WriteResult::PreconditionFailed { .. } => {
-                let existing = read_slot(&self.store, &path).await?.ok_or_else(|| {
-                    ProbeError::CasConflict("sealed WAL batch disappeared".to_string())
+            let requests = new_requests.iter().collect::<Vec<_>>();
+            let mut records = Vec::with_capacity(requests.len());
+            let mut predecessor_digest = self.predecessor_digest;
+            let mut revision = self.next_revision;
+            for (batch_index, (request_id, changes)) in requests.iter().enumerate() {
+                let batch_index = u32::try_from(batch_index).map_err(|_| {
+                    ProbeError::Invariant("sealed WAL batch index overflow".to_string())
                 })?;
-                match existing {
-                    WalSlot::Batch(existing) if existing == records => true,
-                    WalSlot::Seal(_) => {
+                let record = make_record(
+                    &self.root,
+                    &self.epoch,
+                    self.next_slot,
+                    batch_index,
+                    predecessor_digest,
+                    revision,
+                    request_id,
+                    (*changes).clone(),
+                )?;
+                predecessor_digest = record.record_digest;
+                revision = record.logical_revision.checked_add(1).ok_or_else(|| {
+                    ProbeError::Invariant("sealed WAL logical revision overflow".to_string())
+                })?;
+                records.push(record);
+            }
+            let path = slot_path(&self.epoch, self.next_slot);
+            let bytes = encode(&WalSlot::Batch(records.clone()))?;
+            if bytes.len() > MAX_RECORD_BYTES {
+                return Err(ProbeError::Backpressure(
+                    "sealed WAL batch exceeds its byte bound".to_string(),
+                ));
+            }
+            match self
+                .store
+                .put(&path, bytes, AuthorityWritePrecondition::DoesNotExist)
+                .await?
+            {
+                WriteResult::Success { .. } => {
+                    self.advance_records(&records)?;
+                    for record in records {
+                        resolved.insert(
+                            record.request_id.clone(),
+                            commit_result(&self.root, &record, false),
+                        );
+                    }
+                    new_requests.clear();
+                }
+                WriteResult::PreconditionFailed { .. } => {
+                    let existing = read_slot(&self.store, &path).await?.ok_or_else(|| {
+                        ProbeError::CasConflict("sealed WAL batch disappeared".to_string())
+                    })?;
+                    let WalSlot::Batch(existing) = existing else {
                         return Err(ProbeError::CasConflict(
                             "sealed WAL writer was fenced during batch append".to_string(),
                         ));
+                    };
+                    validate_batch(
+                        &existing,
+                        &self.root,
+                        &self.epoch,
+                        self.next_slot,
+                        self.predecessor_digest,
+                    )?;
+                    let mut matched = false;
+                    for record in &existing {
+                        let Some(changes) = new_requests.get(&record.request_id) else {
+                            continue;
+                        };
+                        if changes != &record.changes {
+                            return Err(ProbeError::Invariant(format!(
+                                "request {} replay changed its payload",
+                                record.request_id
+                            )));
+                        }
+                        matched = true;
                     }
-                    WalSlot::Data(_) | WalSlot::Batch(_) => {
+                    if !matched {
                         return Err(ProbeError::CasConflict(
                             "sealed WAL slot belongs to another batch".to_string(),
                         ));
                     }
+                    self.advance_records(&existing)?;
+                    for record in existing {
+                        if new_requests.remove(&record.request_id).is_some() {
+                            resolved.insert(
+                                record.request_id.clone(),
+                                commit_result(&self.root, &record, true),
+                            );
+                        }
+                    }
                 }
             }
-        };
-        // A takeover can occur while the immutable batch is being written.
-        // Never acknowledge records from a batch after the owner has lost the
-        // selected epoch, even though the unselected object remains safe for GC.
-        self.ensure_active().await?;
-        for record in &records {
-            self.predecessor_digest = record.record_digest;
-            self.next_revision = record.logical_revision.checked_add(1).ok_or_else(|| {
-                ProbeError::Invariant("sealed WAL logical revision overflow".to_string())
-            })?;
-            self.seen.insert(record.request_id.clone(), record.clone());
         }
-        self.next_slot += 1;
-        let mut new_results = records
-            .iter()
-            .map(|record| commit_result(&self.root, record, duplicate_batch))
-            .collect::<Vec<_>>();
-        let mut new_iter = new_results.drain(..);
-        results
+        ordered_request_ids
             .into_iter()
-            .map(|result| result.or_else(|| new_iter.next()))
-            .collect::<Option<Vec<_>>>()
-            .ok_or_else(|| {
-                ProbeError::Invariant("sealed WAL result cardinality mismatch".to_string())
+            .map(|request_id| {
+                resolved.get(&request_id).cloned().ok_or_else(|| {
+                    ProbeError::Invariant("sealed WAL result cardinality mismatch".to_string())
+                })
             })
+            .collect()
     }
 
     /// Returns the writer epoch selected at attachment.
@@ -913,8 +939,24 @@ impl SealedWalOwner {
         self.next_slot
     }
 
+    fn advance_records(&mut self, records: &[WalRecord]) -> Result<(), ProbeError> {
+        for record in records {
+            self.predecessor_digest = record.record_digest;
+            self.next_revision = record.logical_revision.checked_add(1).ok_or_else(|| {
+                ProbeError::Invariant("sealed WAL logical revision overflow".to_string())
+            })?;
+            self.seen.insert(record.request_id.clone(), record.clone());
+        }
+        self.next_slot += 1;
+        Ok(())
+    }
+
     async fn ensure_active(&self) -> Result<(), ProbeError> {
-        let (head, _) = load_head(&self.store, &self.root).await?;
+        // The immutable next-slot create-only PUT is the takeover fence. This
+        // check only needs the current mode and GC fence; it does not need a
+        // versioned HEAD snapshot because the post-PUT check closes the GC
+        // race and a takeover must seal this exact slot before it can publish.
+        let head = load_active_head(&self.store, &self.root).await?;
         if head.gc_fence.is_some() {
             return Err(ProbeError::Backpressure(
                 "sealed WAL reclamation fence is active".to_string(),
@@ -1023,6 +1065,28 @@ fn validate_record(
         return Err(ProbeError::Invariant(
             "sealed WAL record digest mismatch".to_string(),
         ));
+    }
+    Ok(())
+}
+
+fn validate_batch(
+    records: &[WalRecord],
+    root: &str,
+    epoch: &str,
+    slot: u64,
+    predecessor_digest: [u8; 32],
+) -> Result<(), ProbeError> {
+    if records.is_empty() || records.len() > 256 {
+        return Err(ProbeError::Invariant(
+            "sealed WAL batch has an invalid record count".to_string(),
+        ));
+    }
+    let mut predecessor_digest = predecessor_digest;
+    for (batch_index, record) in records.iter().enumerate() {
+        let batch_index = u32::try_from(batch_index)
+            .map_err(|_| ProbeError::Invariant("sealed WAL batch index overflow".to_string()))?;
+        validate_record(record, root, epoch, slot, batch_index, predecessor_digest)?;
+        predecessor_digest = record.record_digest;
     }
     Ok(())
 }
@@ -1354,7 +1418,17 @@ async fn load_head(
             "sealed WAL HEAD changed while reading".to_string(),
         ));
     }
-    let head: WalHead = serde_json::from_slice(&bytes).map_err(|error| {
+    let head = decode_head(&bytes, root)?;
+    Ok((head, after.version))
+}
+
+async fn load_active_head(store: &ScopedAuthorityStore, root: &str) -> Result<WalHead, ProbeError> {
+    let bytes = store.get(HEAD_PATH).await?;
+    decode_head(&bytes, root)
+}
+
+fn decode_head(bytes: &[u8], root: &str) -> Result<WalHead, ProbeError> {
+    let head: WalHead = serde_json::from_slice(bytes).map_err(|error| {
         ProbeError::Invariant(format!("sealed WAL HEAD decode failed: {error}"))
     })?;
     if head.format_version != FORMAT_VERSION || head.root != root {
@@ -1368,7 +1442,7 @@ async fn load_head(
         ));
     }
     validate_gc_fence(head.gc_fence.as_ref())?;
-    Ok((head, after.version))
+    Ok(head)
 }
 
 fn validate_gc_fence(fence: Option<&WalGcFence>) -> Result<(), ProbeError> {

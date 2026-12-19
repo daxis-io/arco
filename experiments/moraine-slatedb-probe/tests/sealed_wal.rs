@@ -6,16 +6,100 @@
     reason = "small deterministic protocol tests"
 )]
 
-use std::sync::Arc;
+use std::{
+    ops::Range,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
 
-use arco_core::storage::{WritePrecondition, WriteResult};
-use arco_core::{MemoryBackend, ScopedStorage};
+use arco_core::storage::{
+    ClassifiedBytes, ListPage, ObjectMeta, StorageBackend, WritePrecondition, WriteResult,
+};
+use arco_core::{Error, MemoryBackend, Result as ArcoResult, ScopedStorage};
+use async_trait::async_trait;
 use bytes::Bytes;
 use moraine_slatedb_probe::ProbeError;
 use moraine_slatedb_probe::attached_writer::AttachedWalWriter;
 use moraine_slatedb_probe::journal::Change;
 use moraine_slatedb_probe::sealed_wal::{SealedWalGc, SealedWalOwner, SealedWalReader};
-use std::time::Duration;
+
+#[derive(Debug)]
+struct FailAfterSlotPutBackend {
+    inner: Arc<MemoryBackend>,
+    fail_once: AtomicBool,
+}
+
+impl FailAfterSlotPutBackend {
+    fn new() -> Self {
+        Self {
+            inner: Arc::new(MemoryBackend::new()),
+            fail_once: AtomicBool::new(true),
+        }
+    }
+}
+
+#[async_trait]
+impl StorageBackend for FailAfterSlotPutBackend {
+    async fn get(&self, path: &str) -> ArcoResult<Bytes> {
+        self.inner.get(path).await
+    }
+
+    async fn get_range(&self, path: &str, range: Range<u64>) -> ArcoResult<Bytes> {
+        self.inner.get_range(path, range).await
+    }
+
+    async fn get_range_with_ownership(
+        &self,
+        path: &str,
+        range: Range<u64>,
+    ) -> ArcoResult<ClassifiedBytes> {
+        self.inner.get_range_with_ownership(path, range).await
+    }
+
+    async fn put(
+        &self,
+        path: &str,
+        data: Bytes,
+        precondition: WritePrecondition,
+    ) -> ArcoResult<WriteResult> {
+        let result = self.inner.put(path, data, precondition).await?;
+        if path.contains("sealed-wal/v2/slots/")
+            && self.fail_once.swap(false, Ordering::AcqRel)
+            && matches!(result, WriteResult::Success { .. })
+        {
+            return Err(Error::storage("injected response loss after slot PUT"));
+        }
+        Ok(result)
+    }
+
+    async fn delete(&self, path: &str) -> ArcoResult<()> {
+        self.inner.delete(path).await
+    }
+
+    async fn list(&self, prefix: &str) -> ArcoResult<Vec<ObjectMeta>> {
+        self.inner.list(prefix).await
+    }
+
+    async fn list_page(
+        &self,
+        prefix: &str,
+        start_after: Option<&str>,
+        limit: usize,
+    ) -> ArcoResult<ListPage> {
+        self.inner.list_page(prefix, start_after, limit).await
+    }
+
+    async fn head(&self, path: &str) -> ArcoResult<Option<ObjectMeta>> {
+        self.inner.head(path).await
+    }
+
+    async fn signed_url(&self, path: &str, expiry: Duration) -> ArcoResult<String> {
+        self.inner.signed_url(path, expiry).await
+    }
+}
 
 fn put(key: &str, value: &str) -> Change {
     Change::Put {
@@ -29,6 +113,15 @@ fn storage() -> ScopedStorage {
         Arc::new(MemoryBackend::new()),
         "sealed-wal-tenant",
         "sealed-wal-workspace",
+    )
+    .expect("scoped storage")
+}
+
+fn response_loss_storage() -> ScopedStorage {
+    ScopedStorage::new(
+        Arc::new(FailAfterSlotPutBackend::new()),
+        "sealed-wal-tenant",
+        "sealed-wal-response-loss",
     )
     .expect("scoped storage")
 }
@@ -111,12 +204,34 @@ async fn batch_append_uses_one_slot_and_preserves_exact_tokens() {
 }
 
 #[tokio::test]
-async fn batch_append_rejects_duplicate_request_ids_before_writing() {
+async fn batch_append_coalesces_identical_request_ids() {
     let storage = storage();
     SealedWalOwner::initialize(storage.clone(), "catalog")
         .await
         .expect("init");
     let mut owner = SealedWalOwner::attach(storage, "catalog", "duplicate-a")
+        .await
+        .expect("attach");
+
+    let commits = owner
+        .append_batch(vec![
+            ("same-request".to_string(), vec![put("orders", "table-1")]),
+            ("same-request".to_string(), vec![put("orders", "table-1")]),
+        ])
+        .await
+        .expect("identical duplicate request IDs must coalesce");
+    assert_eq!(commits.len(), 2);
+    assert_eq!(commits[0].token, commits[1].token);
+    assert_eq!(owner.next_slot(), 1);
+}
+
+#[tokio::test]
+async fn batch_append_rejects_duplicate_request_ids_with_changed_payload() {
+    let storage = storage();
+    SealedWalOwner::initialize(storage.clone(), "catalog")
+        .await
+        .expect("init");
+    let mut owner = SealedWalOwner::attach(storage, "catalog", "duplicate-conflict")
         .await
         .expect("attach");
 
@@ -126,9 +241,48 @@ async fn batch_append_rejects_duplicate_request_ids_before_writing() {
             ("same-request".to_string(), vec![put("orders", "table-2")]),
         ])
         .await
-        .expect_err("duplicate request IDs must fail");
-    assert!(matches!(error, ProbeError::Invariant(message) if message.contains("duplicate")));
+        .expect_err("changed duplicate request IDs must fail");
+    assert!(
+        matches!(error, ProbeError::Invariant(message) if message.contains("different payload"))
+    );
     assert_eq!(owner.next_slot(), 0);
+}
+
+#[tokio::test]
+async fn lost_slot_response_recovers_reordered_requests_and_allows_progress() {
+    let storage = response_loss_storage();
+    SealedWalOwner::initialize(storage.clone(), "catalog")
+        .await
+        .expect("init");
+    let mut owner = SealedWalOwner::attach(storage, "catalog", "response-loss")
+        .await
+        .expect("attach");
+    let error = owner
+        .append_batch(vec![
+            ("r1".to_string(), vec![put("orders", "table-1")]),
+            ("r2".to_string(), vec![put("customers", "table-2")]),
+        ])
+        .await
+        .expect_err("injected response loss must reach the caller");
+    assert!(matches!(error, ProbeError::Core(_)));
+
+    let recovered = owner
+        .append_batch(vec![
+            ("r2".to_string(), vec![put("customers", "table-2")]),
+            ("r1".to_string(), vec![put("orders", "table-1")]),
+        ])
+        .await
+        .expect("reordered retry must recover the occupied slot");
+    assert!(recovered.iter().all(|commit| commit.duplicate));
+    assert_eq!(recovered[0].token.logical_revision, 2);
+    assert_eq!(recovered[1].token.logical_revision, 1);
+    assert_eq!(owner.next_slot(), 1);
+
+    let later = owner
+        .append("r3", vec![put("returns", "table-3")])
+        .await
+        .expect("owner must progress after recovery");
+    assert_eq!(later.token.logical_revision, 3);
 }
 
 #[tokio::test]
@@ -185,6 +339,32 @@ async fn attached_writer_rejects_invalid_configuration() {
         .await
         .expect("attach");
     assert!(AttachedWalWriter::new(owner, 0, Duration::from_secs(1), 1).is_err());
+}
+
+#[tokio::test]
+async fn attached_writer_rejects_oversized_mutations_before_admission() {
+    let storage = storage();
+    SealedWalOwner::initialize(storage.clone(), "catalog")
+        .await
+        .expect("init");
+    let owner = SealedWalOwner::attach(storage, "catalog", "scheduler-bytes")
+        .await
+        .expect("attach");
+    let writer = AttachedWalWriter::new_with_limits(owner, 2, Duration::from_secs(1), 2, 64, 128)
+        .expect("scheduler");
+
+    let error = writer
+        .submit(
+            "large".to_string(),
+            vec![Change::Put {
+                key: "orders".to_string(),
+                value: Bytes::from(vec![b'x'; 128]),
+            }],
+        )
+        .await
+        .expect_err("oversized mutation must be rejected before queue admission");
+    assert!(error.contains("byte bound"));
+    writer.close().await.expect("close");
 }
 
 #[tokio::test]

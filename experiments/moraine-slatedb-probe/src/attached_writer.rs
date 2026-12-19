@@ -6,7 +6,13 @@
 //! receives the durable result for its own request. The queue is an
 //! optimization around [`SealedWalOwner`], not a new commit protocol.
 
-use std::time::Duration;
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
 
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
@@ -17,10 +23,13 @@ use crate::journal::Change;
 use crate::sealed_wal::{SealedWalOwner, WalCommitResult};
 
 const MAX_BATCH: usize = 256;
+const MAX_BATCH_BYTES: usize = 256 * 1024;
+const DEFAULT_MAX_QUEUED_BYTES: usize = 1024 * 1024;
 
 struct PendingMutation {
     request_id: String,
     changes: Vec<Change>,
+    bytes: usize,
     result: oneshot::Sender<Result<WalCommitResult, String>>,
 }
 
@@ -28,6 +37,9 @@ struct PendingMutation {
 pub struct AttachedWalWriter {
     sender: mpsc::Sender<PendingMutation>,
     task: JoinHandle<()>,
+    queued_bytes: Arc<AtomicUsize>,
+    max_batch_bytes: usize,
+    max_queued_bytes: usize,
 }
 
 impl AttachedWalWriter {
@@ -42,6 +54,25 @@ impl AttachedWalWriter {
         max_batch: usize,
         flush_interval: Duration,
         queue_capacity: usize,
+    ) -> Result<Self, ProbeError> {
+        Self::new_with_limits(
+            owner,
+            max_batch,
+            flush_interval,
+            queue_capacity,
+            MAX_BATCH_BYTES,
+            DEFAULT_MAX_QUEUED_BYTES,
+        )
+    }
+
+    /// Starts a scheduler with explicit encoded-byte limits.
+    pub fn new_with_limits(
+        owner: SealedWalOwner,
+        max_batch: usize,
+        flush_interval: Duration,
+        queue_capacity: usize,
+        max_batch_bytes: usize,
+        max_queued_bytes: usize,
     ) -> Result<Self, ProbeError> {
         if !(1..=MAX_BATCH).contains(&max_batch) {
             return Err(ProbeError::Invariant(format!(
@@ -58,9 +89,28 @@ impl AttachedWalWriter {
                 "attached WAL queue capacity must cover one max batch".to_string(),
             ));
         }
+        if !(1..=MAX_BATCH_BYTES).contains(&max_batch_bytes) || max_queued_bytes < max_batch_bytes {
+            return Err(ProbeError::Invariant(
+                "attached WAL byte limits are invalid".to_string(),
+            ));
+        }
         let (sender, receiver) = mpsc::channel(queue_capacity);
-        let task = tokio::spawn(run(owner, receiver, max_batch, flush_interval));
-        Ok(Self { sender, task })
+        let queued_bytes = Arc::new(AtomicUsize::new(0));
+        let task = tokio::spawn(run(
+            owner,
+            receiver,
+            max_batch,
+            flush_interval,
+            max_batch_bytes,
+            Arc::clone(&queued_bytes),
+        ));
+        Ok(Self {
+            sender,
+            task,
+            queued_bytes,
+            max_batch_bytes,
+            max_queued_bytes,
+        })
     }
 
     /// Enqueues one logical mutation and waits for its durable WAL result.
@@ -69,15 +119,44 @@ impl AttachedWalWriter {
         request_id: String,
         changes: Vec<Change>,
     ) -> Result<WalCommitResult, String> {
+        let bytes = serde_json::to_vec(&(request_id.as_str(), &changes))
+            .map_err(|error| format!("attached WAL mutation encoding failed: {error}"))?
+            .len();
+        if bytes > self.max_batch_bytes {
+            return Err("attached WAL mutation exceeds its byte bound".to_string());
+        }
+        loop {
+            let current = self.queued_bytes.load(Ordering::Acquire);
+            let next = current
+                .checked_add(bytes)
+                .ok_or_else(|| "attached WAL queue byte limit overflowed".to_string())?;
+            if next > self.max_queued_bytes {
+                return Err("attached WAL queue byte limit exceeded".to_string());
+            }
+            if self
+                .queued_bytes
+                .compare_exchange(current, next, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                break;
+            }
+        }
         let (result, receiver) = oneshot::channel();
-        self.sender
+        if let Err(error) = self
+            .sender
             .send(PendingMutation {
                 request_id,
                 changes,
+                bytes,
                 result,
             })
             .await
-            .map_err(|_| "attached WAL scheduler stopped before admission".to_string())?;
+        {
+            self.queued_bytes.fetch_sub(bytes, Ordering::AcqRel);
+            return Err(format!(
+                "attached WAL scheduler stopped before admission: {error}"
+            ));
+        }
         receiver
             .await
             .map_err(|_| "attached WAL scheduler stopped before acknowledgment".to_string())?
@@ -97,14 +176,34 @@ async fn run(
     mut receiver: mpsc::Receiver<PendingMutation>,
     max_batch: usize,
     flush_interval: Duration,
+    max_batch_bytes: usize,
+    queued_bytes: Arc<AtomicUsize>,
 ) {
-    while let Some(first) = receiver.recv().await {
+    let mut carry = None;
+    loop {
+        let first = match carry.take() {
+            Some(first) => first,
+            None => match receiver.recv().await {
+                Some(first) => first,
+                None => break,
+            },
+        };
+        queued_bytes.fetch_sub(first.bytes, Ordering::AcqRel);
         let deadline = Instant::now() + flush_interval;
         let mut pending = vec![first];
+        let mut pending_bytes = pending[0].bytes;
         while pending.len() < max_batch {
             tokio::select! {
                 next = receiver.recv() => match next {
-                    Some(next) => pending.push(next),
+                    Some(next) => {
+                        queued_bytes.fetch_sub(next.bytes, Ordering::AcqRel);
+                        if pending_bytes.saturating_add(next.bytes) > max_batch_bytes {
+                            carry = Some(next);
+                            break;
+                        }
+                        pending_bytes += next.bytes;
+                        pending.push(next);
+                    },
                     None => break,
                 },
                 () = sleep_until(deadline) => break,

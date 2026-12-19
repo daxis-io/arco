@@ -1686,3 +1686,6 @@ async fn a_landed_event_with_different_bytes_cannot_settle_an_intent() {
 
 #[path = "metastore_ledger_slots/bootstrap.rs"]
 mod bootstrap;
+
+#[path = "metastore_ledger_slots/stage_recovery.rs"]
+mod stage_recovery;

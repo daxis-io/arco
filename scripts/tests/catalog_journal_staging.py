@@ -64,7 +64,10 @@ def make_target(base_path, evidence, prefix, *, enable_gc=False):
             {
                 "Effect": "Allow",
                 "Action": ["s3:DeleteObject"],
-                "Resource": f"{base_arn}/{prefix}/*/journal/v2/packs/*",
+                "Resource": [
+                    f"{base_arn}/{prefix}/*/journal/v2/packs/*",
+                    f"{base_arn}/{prefix}/*/sealed-wal/v1/slots/*",
+                ],
             }
         )
     save(input_dir / "session-policy.json", policy)

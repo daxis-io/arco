@@ -13,6 +13,102 @@ from catalog_journal_staging import ROOT, Run, Staging, digest, make_target, req
 WORKSPACE = "sealed-wal-staging"
 
 
+def exercise_gc(run, first):
+    orphan_a = run.call(
+        "sealed-gc-seed-a",
+        "sealed-gc-seed-orphan",
+        first["epoch"],
+        str(first["slot"]),
+        "orphan-a",
+        workspace=WORKSPACE,
+    )
+    orphan_b = run.call(
+        "sealed-gc-seed-b",
+        "sealed-gc-seed-orphan",
+        first["epoch"],
+        str(first["slot"]),
+        "orphan-b",
+        workspace=WORKSPACE,
+    )
+    require(
+        orphan_a["status"] == orphan_b["status"] == "orphan_seeded",
+        "sealed WAL orphan seed failed",
+    )
+    armed = run.call("sealed-gc-arm", "sealed-gc-arm", workspace=WORKSPACE)
+    require(
+        armed["status"] == "gc_armed" and armed["candidate_count"] == 2,
+        "sealed WAL GC arm mismatch",
+    )
+    blocked = run.call(
+        "sealed-gc-blocked-append",
+        "sealed-append",
+        "blocked-claim",
+        "blocked-request",
+        "catalog/blocked",
+        "table-blocked",
+        workspace=WORKSPACE,
+        require_success=False,
+    )
+    require(
+        blocked["exit"] != 0 and "reclamation fence" in blocked["stderr"],
+        "sealed WAL GC did not block a new writer",
+    )
+    partial = run.call(
+        "sealed-gc-delete-one", "sealed-gc-delete", "1", workspace=WORKSPACE
+    )
+    require(
+        partial["deleted"] == 1 and partial["remaining"] == 1,
+        "sealed WAL partial GC delete mismatch",
+    )
+    blocked_release = run.call(
+        "sealed-gc-release-blocked",
+        "sealed-gc-release",
+        workspace=WORKSPACE,
+        require_success=False,
+    )
+    require(
+        blocked_release["exit"] != 0 and "candidate remains" in blocked_release["stderr"],
+        "sealed WAL GC released with a candidate remaining",
+    )
+    finished = run.call(
+        "sealed-gc-delete-rest", "sealed-gc-delete", "99", workspace=WORKSPACE
+    )
+    require(
+        finished["deleted"] == 1 and finished["remaining"] == 0,
+        "sealed WAL GC resume mismatch",
+    )
+    released = run.call("sealed-gc-release", "sealed-gc-release", workspace=WORKSPACE)
+    require(released["status"] == "gc_released", "sealed WAL GC release failed")
+    after = run.call(
+        "sealed-gc-exact-read",
+        "sealed-read",
+        first["epoch"],
+        str(first["slot"]),
+        str(first["revision"]),
+        first["digest"],
+        workspace=WORKSPACE,
+    )
+    require(
+        after["value"] == {"catalog/orders": "table-1"},
+        "sealed WAL GC changed exact history",
+    )
+    resumed = run.call(
+        "sealed-gc-resumed-write",
+        "sealed-append",
+        "post-gc-claim",
+        "post-gc-request",
+        "catalog/post-gc",
+        "table-post-gc",
+        workspace=WORKSPACE,
+    )
+    require(resumed["status"] == "applied", "sealed WAL writer did not resume after GC")
+    return {
+        "status": "passed",
+        "candidate_count": armed["candidate_count"],
+        "partial_delete": partial["deleted"],
+    }
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("actor", type=Path)
@@ -20,6 +116,7 @@ def main():
     parser.add_argument("--prefix", required=True)
     parser.add_argument("--evidence", type=Path, required=True)
     parser.add_argument("--actor-timeout", type=int, default=90)
+    parser.add_argument("--gc", action="store_true", help="run the sealed WAL GC exercise")
     args = parser.parse_args()
     require(__debug__, "assertions required")
     require(5 <= args.actor_timeout <= 300, "actor timeout must be between 5 and 300 seconds")
@@ -31,7 +128,9 @@ def main():
     evidence.mkdir(mode=0o700, parents=True)
     source_head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
     actor_sha256 = digest(actor)
-    target_input = make_target(args.base_target.resolve(strict=True), evidence, args.prefix)
+    target_input = make_target(
+        args.base_target.resolve(strict=True), evidence, args.prefix, enable_gc=args.gc
+    )
     target = Staging(target_input, evidence)
     target.admit()
     run = Run(
@@ -160,6 +259,8 @@ def main():
             "lost-ack historical read mismatch",
         )
 
+        gc_summary = exercise_gc(run, first) if args.gc else None
+
         summary = {
             "status": "passed",
             "campaign": "sealed-wal-real-s3-owner",
@@ -175,9 +276,12 @@ def main():
                 "stale_owner_fencing": True,
                 "same_head_single_winner": True,
                 "exact_historical_reads": True,
+                "gc_fence_and_orphan_reclamation": args.gc,
             },
             "trials": len(run.trials),
         }
+        if gc_summary is not None:
+            summary["gc"] = gc_summary
         save(evidence / "summary.json", summary)
         print(json.dumps(summary, indent=2))
     except Exception as exc:

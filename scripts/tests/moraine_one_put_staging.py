@@ -202,7 +202,10 @@ class Staging:
                 {
                     "Effect": "Allow",
                     "Action": ["s3:DeleteObject"],
-                    "Resource": f"{base}/{self.prefix}/*/journal/v2/packs/*",
+                    "Resource": [
+                        f"{base}/{self.prefix}/*/journal/v2/packs/*",
+                        f"{base}/{self.prefix}/*/sealed-wal/v1/slots/*",
+                    ],
                 }
             )
         require(

@@ -6,11 +6,11 @@
 //! versioned HEAD claim. It does not change format 9, public `StateToken`
 //! resolution, retention, or GC.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use arco_core::ScopedStorage;
 use arco_core::authority_storage::{AuthorityWritePrecondition, ScopedAuthorityStore};
-use arco_core::storage::WriteResult;
+use arco_core::storage::{WritePrecondition, WriteResult};
 use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -24,6 +24,9 @@ const SLOT_PREFIX: &str = "sealed-wal/v1/slots/";
 const MAX_HEAD_BYTES: usize = 64 * 1024;
 const MAX_RECORD_BYTES: usize = 256 * 1024;
 const MAX_SLOTS: u64 = 1_024;
+const MAX_GC_CANDIDATES: usize = 256;
+const MAX_GC_SCAN_OBJECTS: usize = 1_024;
+const GC_LIST_PAGE_SIZE: usize = 64;
 const ZERO_DIGEST: [u8; 32] = [0; 32];
 
 /// The receipt durably associated with one WAL mutation.
@@ -120,6 +123,16 @@ struct WalHead {
     active_epoch: u64,
     active_claim: String,
     predecessor: Option<Box<EpochLink>>,
+    #[serde(default)]
+    gc_epoch: u64,
+    #[serde(default)]
+    gc_fence: Option<WalGcFence>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct WalGcFence {
+    epoch: u64,
+    candidates: Vec<String>,
 }
 
 /// Exact identity returned for one durable WAL record.
@@ -171,6 +184,46 @@ pub struct PreparedWalClaim {
     next_head: WalHead,
 }
 
+/// Separate lifecycle capability for sealed-WAL orphan inventory and cleanup.
+pub struct SealedWalGc {
+    storage: ScopedStorage,
+    root: String,
+}
+
+/// A reclamation plan prepared from one stable sealed-WAL HEAD.
+#[derive(Debug)]
+pub struct SealedWalGcPlan {
+    root: String,
+    expected_version: String,
+    expected_active_epoch: u64,
+    expected_active_claim: String,
+    expected_predecessor_digest: [u8; 32],
+    expected_gc_epoch: u64,
+    candidates: BTreeSet<String>,
+}
+
+/// A persisted reclamation lease held by the sealed-WAL GC owner.
+#[derive(Debug)]
+pub struct SealedWalGcLease {
+    root: String,
+    epoch: u64,
+    candidates: BTreeSet<String>,
+}
+
+impl SealedWalGcLease {
+    /// Returns the immutable candidate keys captured by the persisted fence.
+    #[must_use]
+    pub fn candidate_ids(&self) -> Vec<String> {
+        self.candidates.iter().cloned().collect()
+    }
+
+    /// Returns the persisted reclamation epoch.
+    #[must_use]
+    pub const fn epoch(&self) -> u64 {
+        self.epoch
+    }
+}
+
 impl SealedWalOwner {
     /// Creates the empty authority HEAD if it does not already exist.
     pub async fn initialize(storage: ScopedStorage, root: &str) -> Result<(), ProbeError> {
@@ -181,6 +234,8 @@ impl SealedWalOwner {
             active_epoch: 0,
             active_claim: String::new(),
             predecessor: None,
+            gc_epoch: 0,
+            gc_fence: None,
         };
         let bytes = encode(&head)?;
         match store
@@ -237,6 +292,11 @@ impl SealedWalOwner {
         }
         let store = ScopedAuthorityStore::new(storage.into());
         let (head, version) = load_head(&store, root).await?;
+        if head.gc_fence.is_some() {
+            return Err(ProbeError::Backpressure(
+                "sealed WAL reclamation fence is active".to_string(),
+            ));
+        }
         let predecessor = if head.active_epoch == 0 {
             head.predecessor.clone()
         } else {
@@ -252,6 +312,8 @@ impl SealedWalOwner {
             active_epoch,
             active_claim: claim.to_string(),
             predecessor,
+            gc_epoch: head.gc_epoch,
+            gc_fence: None,
         };
         let bytes = encode(&next_head)?;
         if bytes.len() > MAX_HEAD_BYTES {
@@ -265,6 +327,273 @@ impl SealedWalOwner {
             expected_version: version,
             next_head,
         })
+    }
+}
+
+impl SealedWalGc {
+    /// Creates a lifecycle owner for one sealed-WAL root.
+    #[must_use]
+    pub fn new(storage: ScopedStorage, root: impl Into<String>) -> Self {
+        Self {
+            storage,
+            root: root.into(),
+        }
+    }
+
+    /// Inventories unselected slot objects from one stable, validated HEAD.
+    pub async fn prepare(&self) -> Result<SealedWalGcPlan, ProbeError> {
+        let store = ScopedAuthorityStore::new(self.storage.clone().into());
+        let (head, version) = load_head(&store, &self.root).await?;
+        if head.gc_fence.is_some() {
+            return Err(ProbeError::Backpressure(
+                "sealed WAL reclamation fence is already active".to_string(),
+            ));
+        }
+        let metadata = self.list_slot_metadata_bounded().await?;
+        let selected = self.validate_selected_slots(&head, &metadata).await?;
+        let candidates: BTreeSet<String> = metadata
+            .into_iter()
+            .map(|meta| meta.path.to_string())
+            .filter(|path| !selected.contains(path))
+            .collect();
+        if candidates.len() > MAX_GC_CANDIDATES {
+            return Err(ProbeError::Backpressure(format!(
+                "sealed WAL GC candidate set exceeds {MAX_GC_CANDIDATES} objects"
+            )));
+        }
+        Ok(SealedWalGcPlan {
+            root: self.root.clone(),
+            expected_version: version,
+            expected_active_epoch: head.active_epoch,
+            expected_active_claim: head.active_claim,
+            expected_predecessor_digest: head
+                .predecessor
+                .as_deref()
+                .map_or(ZERO_DIGEST, |link| link.last_digest),
+            expected_gc_epoch: head.gc_epoch,
+            candidates,
+        })
+    }
+
+    /// Arms the persisted fence if the prepared HEAD is still current.
+    pub async fn arm(&self, plan: SealedWalGcPlan) -> Result<SealedWalGcLease, ProbeError> {
+        if plan.root != self.root {
+            return Err(ProbeError::Invariant(
+                "sealed WAL GC plan belongs to another root".to_string(),
+            ));
+        }
+        let store = ScopedAuthorityStore::new(self.storage.clone().into());
+        let (mut head, version) = load_head(&store, &self.root).await?;
+        let metadata = self.list_slot_metadata_bounded().await?;
+        let selected = self.validate_selected_slots(&head, &metadata).await?;
+        let current_candidates: BTreeSet<String> = metadata
+            .iter()
+            .map(|meta| meta.path.to_string())
+            .filter(|path| !selected.contains(path))
+            .collect();
+        if head.gc_fence.is_some() {
+            return Err(ProbeError::Backpressure(
+                "sealed WAL reclamation fence is already active".to_string(),
+            ));
+        }
+        let predecessor_digest = head
+            .predecessor
+            .as_deref()
+            .map_or(ZERO_DIGEST, |link| link.last_digest);
+        if version != plan.expected_version
+            || head.active_epoch != plan.expected_active_epoch
+            || head.active_claim != plan.expected_active_claim
+            || predecessor_digest != plan.expected_predecessor_digest
+            || head.gc_epoch != plan.expected_gc_epoch
+        {
+            return Err(ProbeError::CasConflict(
+                "HEAD changed before sealed WAL reclamation fence".to_string(),
+            ));
+        }
+        if current_candidates != plan.candidates {
+            return Err(ProbeError::CasConflict(
+                "sealed WAL GC inventory changed before reclamation fence".to_string(),
+            ));
+        }
+        let epoch = head
+            .gc_epoch
+            .checked_add(1)
+            .ok_or_else(|| ProbeError::Invariant("sealed WAL GC epoch exhausted".to_string()))?;
+        head.gc_epoch = epoch;
+        head.gc_fence = Some(WalGcFence {
+            epoch,
+            candidates: plan.candidates.iter().cloned().collect(),
+        });
+        let bytes = encode(&head)?;
+        if bytes.len() > MAX_HEAD_BYTES {
+            return Err(ProbeError::Backpressure(
+                "sealed WAL HEAD exceeded its byte bound".to_string(),
+            ));
+        }
+        match self
+            .storage
+            .put_raw(HEAD_PATH, bytes, WritePrecondition::MatchesVersion(version))
+            .await?
+        {
+            WriteResult::Success { .. } => Ok(SealedWalGcLease {
+                root: self.root.clone(),
+                epoch,
+                candidates: plan.candidates,
+            }),
+            WriteResult::PreconditionFailed { .. } => Err(ProbeError::CasConflict(
+                "HEAD changed while arming sealed WAL reclamation fence".to_string(),
+            )),
+        }
+    }
+
+    /// Reconstructs a lease after a GC owner restart, if a fence is selected.
+    pub async fn recover(&self) -> Result<Option<SealedWalGcLease>, ProbeError> {
+        let store = ScopedAuthorityStore::new(self.storage.clone().into());
+        let (head, _) = load_head(&store, &self.root).await?;
+        let Some(fence) = head.gc_fence else {
+            return Ok(None);
+        };
+        Ok(Some(SealedWalGcLease {
+            root: self.root.clone(),
+            epoch: fence.epoch,
+            candidates: fence.candidates.into_iter().collect(),
+        }))
+    }
+
+    /// Deletes one candidate while its persisted fence remains selected.
+    pub async fn delete_candidate(
+        &self,
+        lease: &SealedWalGcLease,
+        object_id: &str,
+    ) -> Result<(), ProbeError> {
+        if lease.root != self.root {
+            return Err(ProbeError::Invariant(
+                "sealed WAL GC lease belongs to another root".to_string(),
+            ));
+        }
+        let store = ScopedAuthorityStore::new(self.storage.clone().into());
+        let (head, _) = load_head(&store, &self.root).await?;
+        if head
+            .gc_fence
+            .as_ref()
+            .is_none_or(|fence| fence.epoch != lease.epoch)
+        {
+            return Err(ProbeError::CasConflict(
+                "sealed WAL reclamation fence is no longer active".to_string(),
+            ));
+        }
+        if !lease.candidates.contains(object_id) {
+            return Err(ProbeError::Invariant(
+                "object was not in the sealed WAL GC plan".to_string(),
+            ));
+        }
+        let metadata = self.list_slot_metadata_bounded().await?;
+        let selected = self.validate_selected_slots(&head, &metadata).await?;
+        if selected.contains(object_id) {
+            return Err(ProbeError::Invariant(
+                "sealed WAL GC tried to delete a selected slot".to_string(),
+            ));
+        }
+        self.storage
+            .delete(object_id)
+            .await
+            .map_err(ProbeError::from)
+    }
+
+    /// Clears the persisted fence after all candidates have been removed.
+    pub async fn release(&self, lease: SealedWalGcLease) -> Result<(), ProbeError> {
+        if lease.root != self.root {
+            return Err(ProbeError::Invariant(
+                "sealed WAL GC lease belongs to another root".to_string(),
+            ));
+        }
+        for object_id in &lease.candidates {
+            if self.storage.head_raw(object_id).await?.is_some() {
+                return Err(ProbeError::Backpressure(
+                    "cannot release sealed WAL GC while a candidate remains".to_string(),
+                ));
+            }
+        }
+        let store = ScopedAuthorityStore::new(self.storage.clone().into());
+        let (mut head, version) = load_head(&store, &self.root).await?;
+        if head
+            .gc_fence
+            .as_ref()
+            .is_none_or(|fence| fence.epoch != lease.epoch)
+        {
+            return Err(ProbeError::CasConflict(
+                "sealed WAL reclamation fence is no longer active".to_string(),
+            ));
+        }
+        head.gc_fence = None;
+        let bytes = encode(&head)?;
+        match self
+            .storage
+            .put_raw(HEAD_PATH, bytes, WritePrecondition::MatchesVersion(version))
+            .await?
+        {
+            WriteResult::Success { .. } => Ok(()),
+            WriteResult::PreconditionFailed { .. } => Err(ProbeError::CasConflict(
+                "HEAD changed while releasing sealed WAL reclamation fence".to_string(),
+            )),
+        }
+    }
+
+    async fn list_slot_metadata_bounded(
+        &self,
+    ) -> Result<Vec<arco_core::scoped_storage::ScopedObjectMeta>, ProbeError> {
+        let mut cursor = None;
+        let mut objects = Vec::new();
+        loop {
+            let page = self
+                .storage
+                .list_page_meta(SLOT_PREFIX, cursor.as_deref(), GC_LIST_PAGE_SIZE)
+                .await?;
+            objects.extend(page.objects);
+            if objects.len() > MAX_GC_SCAN_OBJECTS {
+                return Err(ProbeError::Backpressure(format!(
+                    "sealed WAL GC inventory exceeds {MAX_GC_SCAN_OBJECTS} objects"
+                )));
+            }
+            match page.next_start_after {
+                Some(next) => cursor = Some(next),
+                None => return Ok(objects),
+            }
+        }
+    }
+
+    async fn validate_selected_slots(
+        &self,
+        head: &WalHead,
+        metadata: &[arco_core::scoped_storage::ScopedObjectMeta],
+    ) -> Result<BTreeSet<String>, ProbeError> {
+        let available: BTreeSet<String> =
+            metadata.iter().map(|meta| meta.path.to_string()).collect();
+        let mut selected = BTreeSet::new();
+        let active_epoch = format!("{}-{}", head.active_epoch, head.active_claim);
+        let active_prefix = format!("{SLOT_PREFIX}{active_epoch}/");
+        selected.extend(
+            available
+                .iter()
+                .filter(|path| path.starts_with(&active_prefix))
+                .cloned(),
+        );
+        let mut current = head.predecessor.as_deref();
+        while let Some(link) = current {
+            if let Some(last_slot) = link.last_slot {
+                for slot in 0..=last_slot {
+                    selected.insert(slot_path(&link.epoch, slot));
+                }
+            }
+            selected.insert(slot_path(&link.epoch, link.seal_slot));
+            current = link.parent.as_deref();
+        }
+        if let Some(missing) = selected.iter().find(|path| !available.contains(*path)) {
+            return Err(ProbeError::Invariant(format!(
+                "selected sealed WAL slot is missing: {missing}"
+            )));
+        }
+        Ok(selected)
     }
 }
 
@@ -432,6 +761,7 @@ impl SealedWalOwner {
             }
             return Ok(commit_result(&self.root, existing, true));
         }
+        self.ensure_active().await?;
         if self.next_slot >= MAX_SLOTS {
             return Err(ProbeError::Backpressure(
                 "sealed WAL epoch reached its slot bound".to_string(),
@@ -500,6 +830,22 @@ impl SealedWalOwner {
         self.next_slot += 1;
         self.next_revision += 1;
         self.seen.insert(record.request_id.clone(), record);
+    }
+
+    async fn ensure_active(&self) -> Result<(), ProbeError> {
+        let (head, _) = load_head(&self.store, &self.root).await?;
+        if head.gc_fence.is_some() {
+            return Err(ProbeError::Backpressure(
+                "sealed WAL reclamation fence is active".to_string(),
+            ));
+        }
+        let active_epoch = format!("{}-{}", head.active_epoch, head.active_claim);
+        if active_epoch != self.epoch {
+            return Err(ProbeError::CasConflict(
+                "sealed WAL writer was fenced during append".to_string(),
+            ));
+        }
+        Ok(())
     }
 }
 

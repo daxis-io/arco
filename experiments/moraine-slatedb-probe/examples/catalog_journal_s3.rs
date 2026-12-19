@@ -17,13 +17,14 @@ use arco_catalog::{
     ControlCatalogAuthority, RegisterTableInSchemaRequest, StateScope, WriteOptions,
 };
 use arco_core::ScopedStorage;
+use arco_core::storage::{WritePrecondition, WriteResult};
 use arco_storage_s3::S3StorageBackend;
 use moraine_slatedb_probe::catalog_journal::CatalogJournalAuthority;
 use moraine_slatedb_probe::journal::{
     Change, ObjectJournalAuthority, ObjectJournalGc, RevisionToken,
 };
 use moraine_slatedb_probe::sealed_wal::{
-    SealedWalOwner, SealedWalReader, WalCommitResult, WalToken,
+    SealedWalGc, SealedWalOwner, SealedWalReader, WalCommitResult, WalToken,
 };
 use serde_json::{Value, json};
 
@@ -312,6 +313,18 @@ fn sealed_commit_value(status: &str, commit: &WalCommitResult) -> Value {
     })
 }
 
+fn sealed_slot_path(epoch: &str, slot: &str) -> Result<String> {
+    if epoch.is_empty()
+        || !epoch
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+    {
+        return Err("invalid sealed WAL epoch".into());
+    }
+    let slot: u64 = slot.parse()?;
+    Ok(format!("sealed-wal/v1/slots/{epoch}/{slot:020}.json"))
+}
+
 fn stock_table_request(name: &str) -> RegisterTableInSchemaRequest {
     RegisterTableInSchemaRequest {
         name: name.to_string(),
@@ -532,6 +545,69 @@ async fn run(
                 }
                 (Err(left), Ok(_)) | (Ok(_), Err(left)) => Err(left.into()),
             }
+        }
+        ("sealed-gc-seed-orphan", [source_epoch, source_slot, orphan_epoch]) => {
+            let source = sealed_slot_path(source_epoch, source_slot)?;
+            let orphan = sealed_slot_path(orphan_epoch, "0")?;
+            let bytes = storage.get_raw(&source).await?;
+            match storage
+                .put_raw(&orphan, bytes, WritePrecondition::DoesNotExist)
+                .await?
+            {
+                WriteResult::Success { .. } => Ok(json!({"status":"orphan_seeded", "path":orphan})),
+                WriteResult::PreconditionFailed { .. } => {
+                    Err("sealed WAL orphan already exists".into())
+                }
+            }
+        }
+        ("sealed-gc-arm", []) => {
+            let gc = SealedWalGc::new(storage.clone(), "catalog");
+            let lease = gc.arm(gc.prepare().await?).await?;
+            Ok(json!({
+                "status": "gc_armed",
+                "epoch": lease.epoch(),
+                "candidate_count": lease.candidate_ids().len(),
+            }))
+        }
+        ("sealed-gc-delete", [count]) => {
+            let gc = SealedWalGc::new(storage.clone(), "catalog");
+            let lease = gc
+                .recover()
+                .await?
+                .ok_or("sealed WAL GC fence is not active")?;
+            let candidates = lease.candidate_ids();
+            let requested: usize = count.parse()?;
+            let mut deleted = 0;
+            for object_id in &candidates {
+                if deleted >= requested {
+                    break;
+                }
+                if storage.head_raw(object_id).await?.is_some() {
+                    gc.delete_candidate(&lease, object_id).await?;
+                    deleted += 1;
+                }
+            }
+            let mut remaining = 0;
+            for object_id in &candidates {
+                if storage.head_raw(object_id).await?.is_some() {
+                    remaining += 1;
+                }
+            }
+            Ok(json!({
+                "status": "gc_deleted",
+                "epoch": lease.epoch(),
+                "deleted": deleted,
+                "remaining": remaining,
+            }))
+        }
+        ("sealed-gc-release", []) => {
+            let gc = SealedWalGc::new(storage, "catalog");
+            let lease = gc
+                .recover()
+                .await?
+                .ok_or("sealed WAL GC fence is not active")?;
+            gc.release(lease).await?;
+            Ok(json!({"status":"gc_released"}))
         }
         ("journal-pack", [count]) => {
             journal.pack(count.parse()?).await?;

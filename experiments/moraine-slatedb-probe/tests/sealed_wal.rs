@@ -8,11 +8,12 @@
 
 use std::sync::Arc;
 
+use arco_core::storage::{WritePrecondition, WriteResult};
 use arco_core::{MemoryBackend, ScopedStorage};
 use bytes::Bytes;
 use moraine_slatedb_probe::ProbeError;
 use moraine_slatedb_probe::journal::Change;
-use moraine_slatedb_probe::sealed_wal::{SealedWalOwner, SealedWalReader};
+use moraine_slatedb_probe::sealed_wal::{SealedWalGc, SealedWalOwner, SealedWalReader};
 
 fn put(key: &str, value: &str) -> Change {
     Change::Put {
@@ -165,4 +166,102 @@ async fn claim_nonce_cannot_escape_slot_namespace() {
         Ok(_) => panic!("unsafe claim must fail"),
     };
     assert!(matches!(error, ProbeError::Invariant(_)));
+}
+
+#[tokio::test]
+async fn sealed_wal_gc_fences_writers_and_reclaims_only_unselected_slots() {
+    let storage = storage();
+    SealedWalOwner::initialize(storage.clone(), "catalog")
+        .await
+        .expect("init");
+    let mut first_owner = SealedWalOwner::attach(storage.clone(), "catalog", "gc-a")
+        .await
+        .expect("first attach");
+    first_owner
+        .append("r1", vec![put("orders", "table-1")])
+        .await
+        .expect("r1");
+    let mut second_owner = SealedWalOwner::attach(storage.clone(), "catalog", "gc-b")
+        .await
+        .expect("second attach");
+    second_owner
+        .append("r2", vec![put("customers", "table-2")])
+        .await
+        .expect("r2");
+
+    let selected_slot = "sealed-wal/v1/slots/1-gc-a/00000000000000000000.json";
+    let orphan_slot = "sealed-wal/v1/slots/orphan/00000000000000000000.json";
+    let second_orphan_slot = "sealed-wal/v1/slots/orphan-2/00000000000000000000.json";
+    let selected_bytes = storage.get_raw(selected_slot).await.expect("selected slot");
+    assert!(matches!(
+        storage
+            .put_raw(orphan_slot, selected_bytes, WritePrecondition::DoesNotExist,)
+            .await
+            .expect("orphan slot upload"),
+        WriteResult::Success { .. }
+    ));
+
+    let gc = SealedWalGc::new(storage.clone(), "catalog");
+    let stale_plan = gc.prepare().await.expect("prepare stale GC");
+    let second_bytes = storage.get_raw(selected_slot).await.expect("selected slot");
+    assert!(matches!(
+        storage
+            .put_raw(
+                second_orphan_slot,
+                second_bytes,
+                WritePrecondition::DoesNotExist,
+            )
+            .await
+            .expect("second orphan slot upload"),
+        WriteResult::Success { .. }
+    ));
+    let error = gc
+        .arm(stale_plan)
+        .await
+        .expect_err("stale GC plan must lose the HEAD race");
+    assert!(error.to_string().contains("inventory changed"));
+
+    gc.arm(gc.prepare().await.expect("prepare GC"))
+        .await
+        .expect("arm GC");
+    let restarted_gc = SealedWalGc::new(storage.clone(), "catalog");
+    let lease = restarted_gc
+        .recover()
+        .await
+        .expect("recover GC")
+        .expect("persisted fence");
+    let error = second_owner
+        .append("r4", vec![put("refunds", "table-4")])
+        .await
+        .expect_err("fenced writer must be blocked");
+    assert!(error.to_string().contains("reclamation fence"));
+
+    restarted_gc
+        .delete_candidate(&lease, orphan_slot)
+        .await
+        .expect("delete orphan slot");
+    restarted_gc
+        .delete_candidate(&lease, second_orphan_slot)
+        .await
+        .expect("delete second orphan slot");
+    restarted_gc.release(lease).await.expect("release GC");
+    assert!(
+        storage
+            .head_raw(orphan_slot)
+            .await
+            .expect("orphan HEAD")
+            .is_none()
+    );
+    assert!(
+        storage
+            .head_raw(selected_slot)
+            .await
+            .expect("selected HEAD")
+            .is_some()
+    );
+
+    let after_gc = second_owner
+        .append("r3", vec![put("returns", "table-3")])
+        .await;
+    assert!(after_gc.is_ok(), "write after GC failed: {after_gc:?}");
 }

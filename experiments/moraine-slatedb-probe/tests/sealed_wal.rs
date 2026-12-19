@@ -114,6 +114,9 @@ async fn exact_reads_survive_successive_takeovers() {
         .append("r3", vec![put("returns", "table-3")])
         .await
         .expect("r3");
+    let _empty_owner = SealedWalOwner::attach(storage.clone(), "catalog", "reader-empty")
+        .await
+        .expect("empty takeover");
     let retained_state = reader
         .read_at(&second.token)
         .await

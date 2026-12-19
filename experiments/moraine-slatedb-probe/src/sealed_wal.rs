@@ -313,12 +313,26 @@ impl SealedWalReader {
             let chain = link_chain_to(latest, &token.epoch)?;
             for (index, link) in chain.iter().enumerate() {
                 let last_slot = if index + 1 == chain.len() {
-                    token.slot
+                    Some(token.slot)
                 } else {
-                    link.last_slot.ok_or_else(|| {
-                        ProbeError::Invariant("sealed WAL epoch has no data prefix".to_string())
-                    })?
+                    link.last_slot
                 };
+                if last_slot.is_none() {
+                    let parent_digest = link
+                        .parent
+                        .as_deref()
+                        .map_or(ZERO_DIGEST, |parent| parent.last_digest);
+                    let parent_revision = link
+                        .parent
+                        .as_deref()
+                        .map_or(0, |parent| parent.last_revision);
+                    if link.last_digest != parent_digest || link.last_revision != parent_revision {
+                        return Err(ProbeError::Invariant(
+                            "sealed WAL empty epoch does not match its predecessor".to_string(),
+                        ));
+                    }
+                    continue;
+                }
                 load_epoch_records(
                     &self.store,
                     &self.root,
@@ -329,7 +343,7 @@ impl SealedWalReader {
                     link.parent
                         .as_deref()
                         .map_or(0, |parent| parent.last_revision),
-                    Some(last_slot),
+                    last_slot,
                     &mut records,
                 )
                 .await?;
@@ -780,19 +794,28 @@ fn link_chain_to<'a>(
     latest: &'a EpochLink,
     target: &str,
 ) -> Result<Vec<&'a EpochLink>, ProbeError> {
-    let mut chain = Vec::new();
+    let mut target_link = None;
     let mut current = Some(latest);
     while let Some(item) = current {
-        chain.push(item);
         if item.epoch == target {
-            chain.reverse();
-            return Ok(chain);
+            target_link = Some(item);
+            break;
         }
         current = item.parent.as_deref();
     }
-    Err(ProbeError::Invariant(
-        "sealed WAL token epoch is not retained by HEAD".to_string(),
-    ))
+    let Some(target_link) = target_link else {
+        return Err(ProbeError::Invariant(
+            "sealed WAL token epoch is not retained by HEAD".to_string(),
+        ));
+    };
+    let mut chain = Vec::new();
+    let mut current = Some(target_link);
+    while let Some(item) = current {
+        chain.push(item);
+        current = item.parent.as_deref();
+    }
+    chain.reverse();
+    Ok(chain)
 }
 
 fn apply_changes(state: &mut BTreeMap<String, Bytes>, changes: &[Change]) {

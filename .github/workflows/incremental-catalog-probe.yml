@@ -3,7 +3,7 @@ name: Incremental Catalog Probe
 on:
   workflow_dispatch:
   pull_request:
-    branches: [main, experiment/incremental-catalog-state, experiment/indexed-production-schema, experiment/indexed-schema-commit-records, perf/indexed-marker-reuse-s3, experiment/put-path-isolation, experiment/compact-indexed-v3, experiment/bounded-pack-consolidation, experiment/consolidation-s3, experiment/indexed-history-checkpoint, perf/combined-maintenance-cache, perf/maintenance-successor]
+    branches: [main, experiment/incremental-catalog-state, experiment/indexed-production-schema, experiment/indexed-schema-commit-records, perf/indexed-marker-reuse-s3, experiment/put-path-isolation, experiment/compact-indexed-v3, experiment/bounded-pack-consolidation, experiment/consolidation-s3, experiment/indexed-history-checkpoint, perf/combined-maintenance-cache, perf/maintenance-successor, perf/payload-matched-put-controls]
     paths:
       - '.github/workflows/incremental-catalog-probe.yml'
       - 'experiments/incremental-catalog-probe/**'
@@ -61,12 +61,18 @@ jobs:
           cargo clippy --locked -p arco-catalog --features test-utils --lib --tests -j 2 -- -D warnings
           cargo test --locked -p arco-catalog --features test-utils --lib \
             every_unsupported_option_is_rejected_before_freezing_or_side_effects -j 2
+          cargo test --locked -p arco-core --lib root_storage::tests::same_root -j 2
+          cargo test --locked -p arco-catalog --features test-utils --lib token_evidence -j 2
+          cargo test --locked -p arco-catalog --features test-utils --lib state_store::tests -j 2
+          cargo test --locked -p arco-catalog --features test-utils --lib state_store::model::tests -j 2
+          cargo test --locked -p arco-catalog --doc StateToken -j 2
           cargo test --locked -p arco-catalog --features test-utils \
             --test catalog_authority_control_v1 --test adr045_writers -j 2
           cargo clippy --locked --manifest-path "$MANIFEST" -j 2 --all-targets -- -D warnings
           ARCO_CACHE_PRESSURE_REPORT="$PWD/receipts/cache-pressure.json" \
           ARCO_COMBINED_CACHE_PRESSURE_REPORT="$PWD/receipts/combined-cache-pressure.json" \
           ARCO_MAINTENANCE_SUCCESSOR_REPORT="$PWD/receipts/maintenance-successor.json" \
+          ARCO_JOURNAL_BYTES_REPORT="$PWD/receipts/journal-bytes.json" \
           ARCO_CHECKPOINT_REPORT="$PWD/receipts/checkpoint.json" \
           ARCO_INCREMENTAL_REPORT="$PWD/receipts/scaling.json" \
           ARCO_PRODUCTION_SCHEMA_REPORT="$PWD/receipts/production-scaling.json" \

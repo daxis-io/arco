@@ -7,6 +7,7 @@
 mod byte_string;
 mod checkpoint;
 mod index;
+pub mod journal_bytes;
 mod points;
 pub use points::{PointTxn, Successor};
 

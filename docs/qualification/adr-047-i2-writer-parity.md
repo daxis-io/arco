@@ -8,10 +8,18 @@ Arco publishes to scoped memory and the test checks the bytes it stored.
 
 ## Frozen metadata decode
 
-The original bytes reach both readers. Arco's column requires a successful
-property-only commit through its current decoder. The four reasons describe
-the input shapes. The test prints the upstream decoder's actual error, which
-can be generic for failures inside its versioned metadata enum.
+The 21 unchanged files in
+`crates/arco-iceberg/tests/fixtures/metadata-corpus/` preserve metadata emitted
+by Arco's routes at `b6a71f36`, before the interim field-preservation fix
+(#566). The schemaless register file was captured later from equivalent
+production source. [Corpus provenance](../../crates/arco-iceberg/tests/fixtures/metadata-corpus/README.md)
+
+The columns record acceptance of the original file bytes. On Arco's side
+the test confirms decode by completing a single-property commit through
+`CommitService`. On the iceberg-rust side it calls metadata deserialization
+only. An accept entry makes no claim about output parity. The refusal
+descriptions name properties of the input shapes. The test prints the
+actual upstream error, which can be generic for versioned metadata.
 
 | Frozen input (suffix `.metadata.json` omitted) | Arco | iceberg-rust |
 | --- | --- | --- |
@@ -39,28 +47,36 @@ can be generic for failures inside its versioned metadata enum.
 
 ## Update and requirement evidence
 
+The v3 property and append cases use an in-memory copy of frozen
+`register-v3` with `next-row-id: 10`, `first-row-id: 0` and
+`added-rows: 10` on the existing snapshot. The append request supplies
+`first-row-id: 10` and `added-rows: 5` for its new snapshot. The separate
+v2 → v3 upgrade case starts from frozen `create-for-upgrade`.
+
 | Arco update or requirement | Result |
 | --- | --- |
 | `assign-uuid` | Both emit the requested metadata UUID. Pointer ownership is outside this comparison. |
-| `upgrade-format-version` | Both upgrade v1 → v2, but upstream has already discarded the v1 `audit` ref and normalized the v1 sequence to 0. Arco keeps the ref and emits commit sequence 2. Upstream upgrades v2 → v3 and initializes `next-row-id` to 0. Arco refuses that upgrade. |
-| `add-schema`, `set-current-schema` | Nested field IDs and docs, added field, and identifier field IDs agree. Arco preserves requested schema ID 17 and explicit `last-column-id: 40`. Upstream assigns schema ID 1 and derives counter 12. The upstream action has no slot for the explicit counter and silently ignores it. |
+| `upgrade-format-version` | Both outputs have format v2 after the v1 upgrade. Arco emits the `audit` ref and sequence 2. Upstream emits sequence 0 with no `audit` ref. The upstream v2 → v3 output has `next-row-id: 0`. Arco refuses that upgrade. |
+| `add-schema`, `set-current-schema` | Nested field IDs and docs, the added field, and identifier field IDs agree. With requested schema ID 17 and `last-column-id: 40`, Arco emits schema ID 17 and counter 40. Upstream emits schema ID 1 and counter 12. |
 | `add-spec`, `set-default-spec` | The partition field, field ID 1002 and counter agree. Arco preserves spec ID 17 and reads the `add-partition-spec` alias. Upstream assigns spec ID 1 and refuses the alias at decode. |
 | `add-sort-order`, `set-default-sort-order` | Sort fields and order agree. Arco preserves order ID 17. Upstream assigns order ID 2. |
 | All three selectors | Both resolve `-1` to the last added entity. Upstream refuses each explicit selector for ID 17 after reassigning it. |
-| `add-snapshot` | The v2 append preserves the submitted snapshot and advances the data sequence to 3 in both writers. An empty summary is accepted by Arco and refused by upstream update decode. For a valid v3 derivative, both retain counter 10 on a property commit, and upstream advances it to 15 on append. Arco refuses v3 append. |
-| `set-snapshot-ref` | Explicit branch retention agrees. On a same-type ref replacement with omitted retention, Arco preserves those settings and a supplied extension. Upstream drops them. For main updates to a newly added snapshot, Arco uses the commit clock for the log and upstream uses the snapshot time. |
-| `remove-snapshot-ref`, `remove-snapshots` | Both remove the tag and old snapshot and prune history. Removing current snapshot 2 alone succeeds in Arco, which clears current, while upstream build refuses the dangling current ID. |
+| `add-snapshot` | The v2 append preserves the submitted snapshot and emits sequence 3 in both writers. Arco accepts the empty summary and upstream update decode refuses it. On the v3 derivative, both outputs have counter 10 after the property commit. The upstream append output has counter 15. Arco refuses v3 append. |
+| `set-snapshot-ref` | Both emit the supplied branch retention fields. A second `audit` update in the same request changes its snapshot to 3, omits retention fields, and supplies an extension. Arco's output includes the earlier retention fields and the extension. The upstream ref contains only its type and snapshot ID. |
+| `remove-snapshot-ref`, `remove-snapshots` | Both remove the tag and old snapshot and prune history. For a request that only removes current snapshot 2, Arco emits no current snapshot ID. Upstream build returns an error that the latest log entry is not the current snapshot. |
 | `set-location` | The current writer rejects the action. Upstream applies it. This verifies the writer check. Effective storage-location properties under configured governance are outside this proof. |
-| `set-properties`, `remove-properties` | Both emit the same ordinary properties. Upstream refuses setting or removing the reserved `format-version` property, which Arco allows. Arco’s request guardrail rejects a mixed-case reserved `ArCo.` property that upstream writes. Arco increments its sequence on metadata-only commits. Upstream leaves that sequence unchanged. |
+| `set-properties`, `remove-properties` | Both emit the same ordinary properties. Upstream refuses setting or removing the reserved `format-version` property, which Arco allows. The Arco single-table commit route returns HTTP 400 naming reserved key `ArCo.proof`. Scoped object paths and versions, including the seeded pointer and metadata, are unchanged. Upstream emits that key. On a separate request that only changes `owner` on frozen `commit-branch-and-tag`, the base sequence is 2. Arco emits 3 and upstream emits 2. Both retain the same current snapshot ID. |
 | `assert-create` (requirement) | Upstream accepts absence and refuses an existing table. Arco's update-requirement enum refuses this wire requirement. |
 | Statistics and partition statistics | Both preserve populated arrays through a property commit. Upstream applies the two set and two remove actions. Arco's update decoder refuses those four actions. The same property commit preserves an unknown metadata extension in Arco and drops it upstream. |
 
 ## Metadata log and GC
 
-The test drives the actual Arco GC planner on each writer's output, with a
-stable pointer and the same predecessor root. Version numbers below identify
-the same logical files on both sides, including the new head. The zero-limit row
-also exercises a candidate pointer without a predecessor. The shapes follow
+The keep sets come from Arco's GC planner run on each writer's output, with a
+stable pointer and the same predecessor root. Every row sets the Arco-only
+deletion policy `metadata.delete-after-commit: "true"`. The builder comparison
+covers its retained and expired log entries. Version numbers identify the same
+logical files on both sides, including the new head. The zero-limit row also
+exercises a candidate pointer without a predecessor. The shapes follow
 [#617](https://github.com/daxis-io/arco/pull/617).
 
 | Retention input | Arco log | Builder retained / expired | GC keep on Arco / builder output |

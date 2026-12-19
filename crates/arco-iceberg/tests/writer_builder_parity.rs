@@ -18,12 +18,17 @@ use arco_iceberg::idempotency::canonical_request_hash;
 use arco_iceberg::pointer::{
     CasResult, IcebergTablePointer, PointerStore, PointerStoreImpl, UpdateSource,
 };
+use arco_iceberg::router::iceberg_router;
+use arco_iceberg::state::{IcebergConfig, IcebergState};
 use arco_iceberg::types::{CommitTableRequest, CommitTableResponse, UpdateRequirement};
+use axum::body::{Body, to_bytes};
+use axum::http::{Request, StatusCode};
 use bytes::Bytes;
 use chrono::Utc;
 use iceberg::spec::{TableMetadata, TableMetadataBuildResult};
 use iceberg::{TableRequirement, TableUpdate};
 use serde_json::{Value, json};
+use tower::ServiceExt;
 use uuid::Uuid;
 
 const TENANT: &str = "acme";
@@ -124,6 +129,16 @@ impl Published {
             .await
             .expect("production GC plan")
             .allowlist
+    }
+
+    async fn object_versions(&self) -> HashSet<(String, String)> {
+        self.storage
+            .list_meta("")
+            .await
+            .expect("fixture scope objects")
+            .into_iter()
+            .map(|object| (object.path.to_string(), object.version))
+            .collect()
     }
 }
 
@@ -353,22 +368,75 @@ async fn uuid_properties_and_location_policy() {
         let error = upstream(&base, &location, &req).expect_err("upstream reserves format-version");
         assert!(error.to_string().contains("reserved"), "{error}");
     }
+}
 
+#[tokio::test]
+async fn commit_route_refuses_reserved_property_without_publication() {
+    let base = frozen("commit-branch-and-tag");
+    let location = metadata_path(&base, "base");
+    let table = Published::seed(&base, as_bytes(&base), &location, None).await;
+    let before = table.object_versions().await;
+    assert_eq!(before.len(), 2, "base metadata and table pointer");
+    let app = iceberg_router(IcebergState::with_config(
+        Arc::clone(table.storage.backend()),
+        IcebergConfig {
+            allow_write: true,
+            ..Default::default()
+        },
+    ));
     let req = request(
         &base,
         json!([{"action": "set-properties", "updates": {"ArCo.proof": "fixture"}}]),
     );
-    let decoded: CommitTableRequest = serde_json::from_value(req.clone()).expect("Arco request");
+    let response = app
+        .oneshot(
+            Request::post("/v1/arco/namespaces/sales/tables/orders")
+                .header("Content-Type", "application/json")
+                .header("X-Tenant-Id", TENANT)
+                .header("X-Workspace-Id", WORKSPACE)
+                .header("Idempotency-Key", KEY)
+                .body(Body::from(req.to_string()))
+                .expect("commit request"),
+        )
+        .await
+        .expect("commit response");
+    let status = response.status();
+    let body = to_bytes(response.into_body(), 8192)
+        .await
+        .expect("error body");
+    let error: Value = serde_json::from_slice(&body).expect("Iceberg error");
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{error}");
+    assert_eq!(error["error"]["type"], "BadRequestException");
     assert!(
-        decoded
-            .check_guardrails()
-            .expect("reserved Arco namespace")
-            .contains("ArCo.proof")
+        error["error"]["message"]
+            .as_str()
+            .expect("error message")
+            .contains("reserved key 'ArCo.proof'"),
+        "{error}"
     );
+    assert_eq!(table.object_versions().await, before);
     assert_eq!(
         upstream_json(&base, &location, &req)["properties"]["ArCo.proof"],
         "fixture"
     );
+}
+
+#[tokio::test]
+async fn property_only_commit_sequence() {
+    let base = frozen("commit-branch-and-tag");
+    let location = metadata_path(&base, "base");
+    let req = request(&base, owner_update());
+    let current = arco(&base, &location, &req)
+        .await
+        .expect("Arco property-only commit");
+    let built = upstream_json(&base, &location, &req);
+    assert_eq!(base["last-sequence-number"], 2);
+    assert_eq!(current["last-sequence-number"], 3);
+    assert_eq!(built["last-sequence-number"], 2);
+    for head in [&current, &built] {
+        assert_eq!(head["properties"]["owner"], "parity");
+        assert_eq!(head["current-snapshot-id"], base["current-snapshot-id"]);
+    }
 }
 
 #[tokio::test]

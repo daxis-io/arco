@@ -34,6 +34,7 @@ ulid = { workspace = true, optional = true }
 
 [dev-dependencies]
 base64.workspace = true
+reqwest.workspace = true
 tokio = { workspace = true }
 ulid = { workspace = true }
 

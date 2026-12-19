@@ -19,7 +19,7 @@ use crate::Tier1Writer;
 pub const ALLOCATION_RECORD: &str = "admin/catalog-storage-allocation.json";
 /// Scope-relative claim in the catalog backend, owned by the provisioner.
 pub const IDENTITY_CLAIM: &str = "manifests/storage-identity.json";
-const MAX_RECORD_BYTES: u64 = 4096;
+const MAX_RECORD_BYTES: usize = 4096;
 
 /// One explicit operation, retained unchanged across retries.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -49,22 +49,49 @@ fn refusal() -> Error {
     Error::storage("catalog allocation requires recovery; refusing storage access")
 }
 
+// Offline provisioning and startup retain a source chain for operator diagnosis.
+// Live checked-backend operations keep their existing refusal behavior.
+fn failure(stage: &str, source: impl std::error::Error + Send + Sync + 'static) -> Error {
+    Error::storage_with_source(
+        format!("catalog allocation requires recovery during {stage}; refusing storage access"),
+        source,
+    )
+}
+
 fn encode(record: &Record) -> Result<Bytes> {
     let bytes = serde_json::to_vec(record).map_err(|_| refusal())?;
-    if bytes.len() as u64 > MAX_RECORD_BYTES {
+    if bytes.len() > MAX_RECORD_BYTES {
         return Err(refusal());
     }
     Ok(Bytes::from(bytes))
 }
 
 async fn read(storage: &ScopedStorage, path: &str) -> Result<(Record, String)> {
-    let meta = storage.head_raw(path).await?.ok_or_else(refusal)?;
-    if meta.size == 0 || meta.size > MAX_RECORD_BYTES {
-        return Err(refusal());
-    }
-    let bytes = storage.get_range(path, 0..meta.size).await?;
-    let after = storage.head_raw(path).await?.ok_or_else(refusal)?;
-    if after.version != meta.version || bytes.len() as u64 != meta.size {
+    // Snapshot-capable adapters (including S3) bind bytes and version in one
+    // response. Keep every check fresh without three serial requests per record.
+    let (bytes, meta) = match storage.get_bounded_with_meta(path, MAX_RECORD_BYTES).await {
+        Ok(snapshot) => snapshot,
+        Err(Error::UnsupportedOperation {
+            operation: "get_bounded_with_meta",
+        }) => {
+            // Preserve compatibility for adapters without snapshot reads. A
+            // permission, transport, or size error must never select this path.
+            let meta = storage.head_raw(path).await?.ok_or_else(refusal)?;
+            if meta.size == 0 || meta.size > MAX_RECORD_BYTES as u64 {
+                return Err(refusal());
+            }
+            let bytes = storage.get_range(path, 0..meta.size).await?;
+            let after = storage.head_raw(path).await?.ok_or_else(refusal)?;
+            if after.version != meta.version {
+                return Err(refusal());
+            }
+            (bytes, meta)
+        }
+        // Missing authority evidence is not absence of the caller's data object.
+        Err(Error::NotFound(_)) => return Err(refusal()),
+        Err(error) => return Err(error),
+    };
+    if meta.size == 0 || meta.size > MAX_RECORD_BYTES as u64 || bytes.len() as u64 != meta.size {
         return Err(refusal());
     }
     let record: Record = serde_json::from_slice(&bytes).map_err(|_| refusal())?;
@@ -118,45 +145,74 @@ impl CatalogStorageProvisioner {
     ///
     /// # Errors
     /// Refuses conflicting operations, incomplete enrollment, or missing ready state.
+    // Keep the ordered, resumable enrollment protocol together; stage context
+    // accounts for much of the length without adding storage operations.
+    #[allow(clippy::too_many_lines)]
     pub async fn provision(&self) -> Result<()> {
         let pending = Record {
             version: 1,
             allocation: self.allocation.clone(),
             ready: false,
         };
-        if self.registry.head_raw(ALLOCATION_RECORD).await?.is_none() {
-            if self.catalog.head_raw(IDENTITY_CLAIM).await?.is_some() {
-                return Err(refusal());
+        if self
+            .registry
+            .head_raw(ALLOCATION_RECORD)
+            .await
+            .map_err(|error| failure("inspect_allocation", error))?
+            .is_none()
+        {
+            if self
+                .catalog
+                .head_raw(IDENTITY_CLAIM)
+                .await
+                .map_err(|error| failure("inspect_identity_claim", error))?
+                .is_some()
+            {
+                return Err(failure(
+                    "inspect_identity_claim",
+                    Error::storage("claim exists without an allocation"),
+                ));
             }
             if self.allocation.adopt_existing {
                 Tier1Writer::new(self.catalog.clone())
                     .read_manifest()
                     .await
-                    .map_err(|_| refusal())?;
+                    .map_err(|error| failure("validate_existing_catalog", error))?;
             } else if self
                 .catalog
                 .head_raw(CatalogPaths::ROOT_MANIFEST)
-                .await?
+                .await
+                .map_err(|error| failure("inspect_catalog_root", error))?
                 .is_some()
                 || self
                     .catalog
                     .head_raw(CatalogPaths::BOOTSTRAP)
-                    .await?
+                    .await
+                    .map_err(|error| failure("inspect_catalog_bootstrap", error))?
                     .is_some()
             {
-                return Err(refusal());
+                return Err(failure(
+                    "inspect_unused_catalog",
+                    Error::storage("catalog state already exists"),
+                ));
             }
             self.registry
                 .put_raw(
                     ALLOCATION_RECORD,
-                    encode(&pending)?,
+                    encode(&pending).map_err(|error| failure("reserve_allocation", error))?,
                     WritePrecondition::DoesNotExist,
                 )
-                .await?;
+                .await
+                .map_err(|error| failure("reserve_allocation", error))?;
         }
-        let (record, version) = read(&self.registry, ALLOCATION_RECORD).await?;
+        let (record, version) = read(&self.registry, ALLOCATION_RECORD)
+            .await
+            .map_err(|error| failure("read_allocation", error))?;
         if record.allocation != self.allocation {
-            return Err(refusal());
+            return Err(failure(
+                "validate_allocation",
+                Error::storage("allocation differs from the configured operation"),
+            ));
         }
         if record.ready {
             return self.validate_ready(&record).await;
@@ -166,24 +222,30 @@ impl CatalogStorageProvisioner {
             Tier1Writer::new(self.catalog.clone())
                 .read_manifest()
                 .await
-                .map_err(|_| refusal())?;
+                .map_err(|error| failure("validate_pending_adoption", error))?;
         }
         // The claim binds the operation, not completion; only the external record opens serving.
         self.catalog
             .put_raw(
                 IDENTITY_CLAIM,
-                encode(&pending)?,
+                encode(&pending).map_err(|error| failure("write_identity_claim", error))?,
                 WritePrecondition::DoesNotExist,
             )
-            .await?;
-        let (claim, _) = read(&self.catalog, IDENTITY_CLAIM).await?;
+            .await
+            .map_err(|error| failure("write_identity_claim", error))?;
+        let (claim, _) = read(&self.catalog, IDENTITY_CLAIM)
+            .await
+            .map_err(|error| failure("read_identity_claim", error))?;
         if claim != pending {
-            return Err(refusal());
+            return Err(failure(
+                "validate_identity_claim",
+                Error::storage("claim differs from the pending allocation"),
+            ));
         }
         Tier1Writer::new(self.catalog.clone())
             .initialize()
             .await
-            .map_err(|_| refusal())?;
+            .map_err(|error| failure("initialize_catalog", error))?;
         let ready = Record {
             ready: true,
             ..pending
@@ -192,16 +254,22 @@ impl CatalogStorageProvisioner {
             .registry
             .put_raw(
                 ALLOCATION_RECORD,
-                encode(&ready)?,
+                encode(&ready).map_err(|error| failure("publish_ready_allocation", error))?,
                 WritePrecondition::MatchesVersion(version),
             )
-            .await?
+            .await
+            .map_err(|error| failure("publish_ready_allocation", error))?
         {
             WriteResult::Success { .. } => Ok(()),
             WriteResult::PreconditionFailed { .. } => {
-                let (current, _) = read(&self.registry, ALLOCATION_RECORD).await?;
+                let (current, _) = read(&self.registry, ALLOCATION_RECORD)
+                    .await
+                    .map_err(|error| failure("reconcile_ready_allocation", error))?;
                 if current != ready {
-                    return Err(refusal());
+                    return Err(failure(
+                        "reconcile_ready_allocation",
+                        Error::storage("allocation does not match the completed operation"),
+                    ));
                 }
                 self.validate_ready(&current).await
             }
@@ -210,30 +278,42 @@ impl CatalogStorageProvisioner {
 
     async fn validate_ready(&self, record: &Record) -> Result<()> {
         if !record.ready || record.allocation != self.allocation {
-            return Err(refusal());
+            return Err(failure(
+                "validate_ready_allocation",
+                Error::storage("allocation is pending or differs from the configured operation"),
+            ));
         }
-        let (claim, _) = read(&self.catalog, IDENTITY_CLAIM).await?;
+        let (claim, _) = read(&self.catalog, IDENTITY_CLAIM)
+            .await
+            .map_err(|error| failure("read_ready_identity_claim", error))?;
         if claim
             != (Record {
                 ready: false,
                 ..record.clone()
             })
         {
-            return Err(refusal());
+            return Err(failure(
+                "validate_ready_identity_claim",
+                Error::storage("claim differs from the ready allocation"),
+            ));
         }
         if self
             .catalog
             .get_range(CatalogPaths::BOOTSTRAP, 0..32)
-            .await?
+            .await
+            .map_err(|error| failure("read_ready_bootstrap", error))?
             .as_ref()
             != b"\"initialized\""
         {
-            return Err(refusal());
+            return Err(failure(
+                "validate_ready_bootstrap",
+                Error::storage("catalog bootstrap is not initialized"),
+            ));
         }
         Tier1Writer::new(self.catalog.clone())
             .read_manifest()
             .await
-            .map_err(|_| refusal())?;
+            .map_err(|error| failure("validate_ready_catalog", error))?;
         Ok(())
     }
 
@@ -246,7 +326,9 @@ impl CatalogStorageProvisioner {
     /// # Errors
     /// Refuses missing, pending, conflicting, or incomplete allocation state.
     pub async fn open(self) -> Result<Arc<dyn StorageBackend>> {
-        let (record, _) = read(&self.registry, ALLOCATION_RECORD).await?;
+        let (record, _) = read(&self.registry, ALLOCATION_RECORD)
+            .await
+            .map_err(|error| failure("read_ready_allocation", error))?;
         self.validate_ready(&record).await?;
         Ok(Arc::new(CheckedCatalogBackend {
             owner: self,
@@ -273,7 +355,15 @@ impl CheckedCatalogBackend {
         if current != self.expected {
             return Err(refusal());
         }
-        let (claim, _) = read(&self.owner.catalog, IDENTITY_CLAIM).await?;
+        // Keep registry validation first, then overlap independent local reads.
+        // Joining (rather than spawning or short-circuiting) keeps cancellation
+        // scoped to this operation and preserves error precedence below.
+        let (claim, bootstrap, root) = tokio::join!(
+            read(&self.owner.catalog, IDENTITY_CLAIM),
+            self.owner.catalog.get_range(CatalogPaths::BOOTSTRAP, 0..32),
+            self.owner.catalog.head_raw(CatalogPaths::ROOT_MANIFEST),
+        );
+        let (claim, _) = claim?;
         if claim
             != (Record {
                 ready: false,
@@ -282,20 +372,7 @@ impl CheckedCatalogBackend {
         {
             return Err(refusal());
         }
-        if self
-            .owner
-            .catalog
-            .get_range(CatalogPaths::BOOTSTRAP, 0..32)
-            .await?
-            .as_ref()
-            != b"\"initialized\""
-            || self
-                .owner
-                .catalog
-                .head_raw(CatalogPaths::ROOT_MANIFEST)
-                .await?
-                .is_none()
-        {
+        if bootstrap?.as_ref() != b"\"initialized\"" || root?.is_none() {
             return Err(refusal());
         }
         Ok(())

@@ -573,6 +573,7 @@ dependencies = [
  "futures",
  "http",
  "object_store",
+ "reqwest",
  "serde",
  "serde_json",
  "sha2",

@@ -162,6 +162,25 @@ impl RetentionMutationEpoch {
             .ok_or_else(|| validation("bounded workspace epoch requires scoped storage"))
     }
 
+    pub(crate) async fn last_reader_hold_reclamation(
+        storage: &ScopedStorage,
+        pin: &str,
+        budget: &mut WorkspaceIoBudget,
+    ) -> Result<Option<String>> {
+        Ok(read_epoch(storage, budget).await?.and_then(|(record, _)| {
+            (record.operation_kind == RetentionMutationKind::ManagedDeltaReaderHoldReclamation
+                && record
+                    .operation_id
+                    .split_once('.')
+                    .is_some_and(|(id, _)| id == pin))
+            .then_some(record.operation_id)
+        }))
+    }
+
+    pub(crate) fn claimed_version(&self) -> &str {
+        &self.claimed_version
+    }
+
     pub(crate) async fn terminal_match_is_in_flight_bounded(
         storage: &ScopedStorage,
         operation_kind: RetentionMutationKind,

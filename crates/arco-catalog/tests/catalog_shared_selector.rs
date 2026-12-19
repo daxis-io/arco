@@ -94,6 +94,7 @@ impl Mutation {
 }
 
 async fn seed(fixture: &Fixture, storage: &ScopedStorage) -> (Mutation, Catalog, StateToken) {
+    s3::checkpoint(fixture, "seed-start", &[]);
     let marker = FormatCapabilityMarkerV1::new(
         storage.scope(),
         MarkerAttestation {
@@ -125,6 +126,7 @@ async fn seed(fixture: &Fixture, storage: &ScopedStorage) -> (Mutation, Catalog,
         .await
         .unwrap();
     assert_eq!(token.logical_sequence(), 1);
+    s3::checkpoint(fixture, "seeded", &[]);
     (seed, row, token)
 }
 
@@ -310,6 +312,7 @@ fn evidence(
     cut: &Cut,
     mutations: &[Value],
 ) {
+    s3::checkpoint(fixture, "finished", &[]);
     // Write to the runner log even with libtest capture enabled.
     writeln!(
         std::io::stdout().lock(),
@@ -349,7 +352,6 @@ async fn direct_wins(fixture: Fixture) {
         let claim_pause = Arc::new(Pause::default());
         let stock_storage = fixture.storage(Backend::direct(&fixture, Some(stock_pause.clone())));
         seed(&fixture, &stock_storage).await;
-        s3::checkpoint(&fixture, "seeded", &[]);
         stock_pause.arm();
         claim_pause.arm();
         let mutation = Mutation::new(&stock_storage, "direct-winner");
@@ -476,11 +478,13 @@ async fn probe_stock_after_loss(fixture: &Fixture, mutation: &Mutation, stale_ta
             .at_current_writer_epoch()
             .await,
     );
+    s3::checkpoint(fixture, "epoch-refused", &[]);
     assert_attached_refusal(
         shared_selector::store(fixture.raw.clone())
             .claim_writer_authority()
             .await,
     );
+    s3::checkpoint(fixture, "claim-refused", &[]);
     assert_eq!(fixture.trace.puts(), before);
 }
 
@@ -490,7 +494,6 @@ async fn attachment_wins(fixture: Fixture) {
         let claim_pause = Arc::new(Pause::default());
         let stock_storage = fixture.storage(Backend::direct(&fixture, Some(stock_pause.clone())));
         let (seed_mutation, seed_row, seed_token) = seed(&fixture, &stock_storage).await;
-        s3::checkpoint(&fixture, "seeded", &[]);
         stock_pause.arm();
         claim_pause.arm();
         let mutation = Mutation::new(&stock_storage, "stale-direct");
@@ -530,7 +533,9 @@ async fn attachment_wins(fixture: Fixture) {
         let appended = Mutation::new(&stock_storage, "attached-winner");
         let owner = fixture.append_storage(&claim).await.unwrap();
         assert!(fixture.append_storage(&claim).await.is_none());
+        s3::checkpoint(&fixture, "owner-start", &[]);
         let row = appended.publish(owner).await.unwrap();
+        s3::checkpoint(&fixture, "owner-appended", &[]);
         assert!(fixture.append_storage(&claim).await.is_none());
         let fresh = fixture.selected_reader().await;
         let store = shared_selector::store(fresh.clone());

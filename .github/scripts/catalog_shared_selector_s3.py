@@ -5,6 +5,7 @@ from hashlib import sha256
 import json
 import os
 from pathlib import Path
+import re
 import sys
 
 
@@ -48,7 +49,7 @@ def wire_journal(log):
         if line.startswith("selector-s3-put {"):
             row = json.loads(line.removeprefix("selector-s3-put "))
             attempts = row["attempts"]
-            require(attempts and attempts[-1]["status"] == row["status"],
+            require(attempts and row["status"] in (200, 412) and attempts[-1]["status"] == row["status"],
                     "last wire response matches adapter disposition")
             for retry, attempt in enumerate(attempts):
                 cursor[row["pid"]] += 1
@@ -62,12 +63,71 @@ def wire_journal(log):
     return writes, boundaries
 
 
-def bounded_writes(writes, begin, end, wire_count, trace_count):
-    require(end["wire_puts"] - begin["wire_puts"] == wire_count
-            and end["trace_puts"] - begin["trace_puts"] == trace_count,
-            f'{begin["phase"]} to {end["phase"]} PUT budget')
-    return [row for row in writes if row["pid"] == begin["pid"]
-            and begin["wire_puts"] < row["attempts"][0]["sequence"] <= end["wire_puts"]]
+MUTATION = ("transaction", "l0_segment", "l0_index", "manifest")
+SEED = ("format_marker", *MUTATION, "selector_create")
+APPEND = (*MUTATION, "slot")
+CLAIM_PATH = "synthetic-attachment/attempts/"
+SLOT_PATH = "synthetic-attachment/wal/"
+UUID = r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}"
+ID = r"[a-zA-Z0-9_-]+"
+OBJECT_CLASSES = {
+    "transaction": rf"transactions/{ID}\.json",
+    "l0_segment": rf"segments/l0/{ID}\.arrow",
+    "l0_index": rf"indexes/{ID}\.idx",
+    "manifest": rf"manifests/{ID}\.json",
+    "claim": rf"{CLAIM_PATH}{UUID}\.json",
+    "slot": rf"{SLOT_PATH}1-{UUID}/00000000000000000001",
+}
+
+
+def catalog_prefix(selector):
+    return selector.removesuffix("/head/current.json") + "/"
+
+
+def put_class(selector, row):
+    key = row["key"]
+    if key == selector and row["if_match"] and not row["create_only"]:
+        require(row["expected"] is not None and row["status"] in (200, 412), "selector CAS predicate")
+        return "selector_cas"
+    require(row["create_only"] and not row["if_match"]
+            and row["expected"] is None and row["status"] == 200, "immutable create-only PUT")
+    if key == selector:
+        return "selector_create"
+    if key == selector.removesuffix(HEAD) + "/manifests/format-capability-marker.json":
+        return "format_marker"
+    prefix = catalog_prefix(selector)
+    return next((name for name, pattern in OBJECT_CLASSES.items()
+                 if key.startswith(prefix) and re.fullmatch(pattern, key[len(prefix):])), None)
+
+
+def bounded_writes(writes, begin, end, classes=(), parked_delta=0):
+    phase = f'{begin["phase"]} to {end["phase"]}'
+    require(begin["pid"] == end["pid"] and begin["key"] == end["key"], f"{phase} scope")
+    window = [row for row in writes if row["pid"] == begin["pid"]
+              and begin["wire_puts"] < row["attempts"][0]["sequence"] <= end["wire_puts"]]
+    require(end["wire_puts"] - begin["wire_puts"] == len(window) == len(classes)
+            and end["trace_puts"] - begin["trace_puts"] == len(classes) + parked_delta,
+            f"{phase} adapter, wire and fixture PUT budget")
+    require(Counter(put_class(begin["key"], row) for row in window) == Counter(classes),
+            f"{phase} PUT key classes")
+    return window
+
+
+def verify_append(writes, begin, end, claim, receipt):
+    append = bounded_writes(writes, begin, end, APPEND)
+    nonce = claim["key"].rsplit("/", 1)[1].removesuffix(".json")
+    slot = catalog_prefix(begin["key"]) + f"{SLOT_PATH}1-{nonce}/00000000000000000001"
+    require(append[-1]["key"] == slot, "append publishes the selected claim's slot")
+    require(any(row["key"] == catalog_prefix(begin["key"])
+                + f'manifests/{receipt["receipt_manifest"]}.json' for row in append),
+            "append manifest matches its durable receipt")
+    return append[-1]
+
+
+def verify_receipts(mutations, sequences):
+    require([row["receipt_sequence"] for row in mutations] == sequences
+            and all(row["matching_replay_puts"] == row["different_caller_puts"] == 0
+                    for row in mutations), "receipt sequences and replay PUT counts")
 
 
 def verify_inventory(inventory, scope, writes):
@@ -112,38 +172,54 @@ def verify_race(case, order, writes, boundaries, expected):
     require(key.endswith(HEAD), "explicit authority selector key")
     heads = [row for row in writes if row["key"] == key]
     direct_first = order == "direct-first"
-    phases = ["seeded", "prepared", "winner-complete", "stale-complete"]
-    phases += ["revalidated", "reselected"] if direct_first else ["warm-refused", "cold-refused"]
-    require([row["phase"] for row in boundaries] == phases
+    phases = ["seed-start", "seeded", "prepared", "winner-complete", "stale-complete"]
+    phases += (["revalidated", "reselected"] if direct_first else [
+        "warm-refused", "cold-refused", "epoch-refused", "claim-refused", "owner-start", "owner-appended",
+    ])
+    require([row["phase"] for row in boundaries] == [*phases, "finished"]
             and len({row["pid"] for row in boundaries}) == 1
             and all(not row["parked"] for row in boundaries if row["phase"] != "prepared"),
             "complete ordered race boundaries in one process")
-    seeded, prepared, winner, stale, first_after, second_after = boundaries
-    require(prepared["trace_puts"] - seeded["trace_puts"]
-            == prepared["wire_puts"] - seeded["wire_puts"] + 2, "two parked fixture PUTs")
+    start, seeded, prepared, winner, stale, *post, finished = boundaries
     initial = json.loads(case["initial_version"])
     selected = json.loads(case["selected_version"])
-    seed_candidates = [row for row in heads if row["attempts"][-1]["sequence"] <= seeded["wire_puts"]
-                       and row["pid"] == seeded["pid"]]
-    require(len(seed_candidates) == 1, "exactly one selector seed PUT")
-    seed = seed_candidates[0]
-    require(seed["status"] == 200 and seed["create_only"] and seed["observed"] == initial
+    seed = bounded_writes(writes, start, seeded, SEED)[-1]
+    require(seed["key"] == key and seed["observed"] == initial
             and seed["body_sha256"] == case["initial_sha256"], "seed selected the shared pin")
-    attempts = bounded_writes(writes, prepared, winner, 1, 0)
-    attempts += bounded_writes(writes, winner, stale, 1, 0)
+    prepare = bounded_writes(writes, seeded, prepared, (*MUTATION, "claim"), parked_delta=2)
+    claim = next(row for row in prepare if put_class(key, row) == "claim")
+    attempts = bounded_writes(writes, prepared, winner, ("selector_cas",), parked_delta=-1)
+    attempts += bounded_writes(writes, winner, stale, ("selector_cas",), parked_delta=-1)
+    require(claim["body_sha256"] == attempts[int(direct_first)]["body_sha256"],
+            "prepared claim matches the attachment contender")
+    verify_receipts(case["mutations"], [2] if direct_first else [1, 2])
+    result = {}
     if direct_first:
-        claim = bounded_writes(writes, stale, first_after, 1, 1)
-        require(len(claim) == 1 and claim[0]["create_only"] and claim[0]["status"] == 200
-                and claim[0]["key"].startswith(key.removesuffix(HEAD)
-                                               + "/control/v1/domains/catalog/synthetic-attachment/attempts/"),
-                "revalidation creates exactly one immutable fixture claim")
-        reselected = bounded_writes(writes, first_after, second_after, 1, 1)
-        require(len(reselected) == 1 and reselected[0]["body_sha256"] == claim[0]["body_sha256"],
+        revalidated, reselected = post
+        (new_claim,) = bounded_writes(writes, stale, revalidated, ("claim",))
+        require(new_claim["key"] != claim["key"], "revalidation prepared a new immutable claim")
+        (selection,) = bounded_writes(writes, revalidated, reselected, ("selector_cas",))
+        require(selection["body_sha256"] == new_claim["body_sha256"],
                 "reselection publishes the revalidated claim")
-        attempts += reselected
+        attempts.append(selection)
+        bounded_writes(writes, reselected, finished)
     else:
-        bounded_writes(writes, stale, first_after, 0, 0)
-        bounded_writes(writes, first_after, second_after, 0, 0)
+        warm, cold, epoch, authority, owner, appended = post
+        for begin, end in zip([stale, warm, cold, epoch, authority], post[:5], strict=True):
+            bounded_writes(writes, begin, end)
+        slot = verify_append(writes, owner, appended, claim, case["mutations"][-1])
+        bounded_writes(writes, appended, finished)
+        result["append_version"] = public_version(slot["observed"])
+        result["stock_refusal_after_attachment"] = {
+            "stale_cas_wire_puts": stale["wire_puts"] - winner["wire_puts"],
+            "stale_resume_additional_puts": stale["wire_puts"] - winner["wire_puts"] - 1,
+            "next_requests": 2,
+            "next_request_puts": cold["wire_puts"] - stale["wire_puts"],
+            "warm_puts": warm["wire_puts"] - stale["wire_puts"],
+            "cold_puts": cold["wire_puts"] - warm["wire_puts"],
+            "at_current_writer_epoch_puts": epoch["wire_puts"] - cold["wire_puts"],
+            "claim_writer_authority_puts": authority["wire_puts"] - epoch["wire_puts"],
+        }
     require(heads == [seed, *attempts], "every selector PUT belongs to seed or an admitted window")
     require(len(case["selector_attempts"]) == len(expected), "fixture CAS count")
     require(len(attempts) == len(expected), "wire CAS count")
@@ -161,14 +237,15 @@ def verify_race(case, order, writes, boundaries, expected):
     if order == "direct-first":
         require(attempts[2]["expected"] == attempts[0]["observed"], "attach revalidated winner")
     for (fmt, status), layer, wire in zip(expected, case["selector_attempts"], attempts, strict=True):
-        result = "accepted:" if status == 200 else "rejected:"
+        disposition = "accepted:" if status == 200 else "rejected:"
         require(layer["key"] == wire["key"] and layer["format"] == fmt
                 and layer["candidate_sha256"] == wire["body_sha256"]
                 and json.loads(layer["version"]) == wire["expected"]
-                and layer["outcome"].startswith(result)
-                and json.loads(layer["outcome"][len(result):]) == wire["observed"]
+                and layer["outcome"].startswith(disposition)
+                and json.loads(layer["outcome"][len(disposition):]) == wire["observed"]
                 and wire["status"] == status, "stock/fixture CAS bound to wire evidence")
     return {
+        **result,
         "order": order,
         "selector_key": HEAD[1:],
         "initial": public_version(initial),
@@ -197,47 +274,80 @@ def verify_race(case, order, writes, boundaries, expected):
     }
 
 
-def verify_restart(log, writes):
+def verify_restart(log, writes, boundaries, recovery):
     exits = rows(log, "selector-s3-exit")
     (ack,) = rows(log, "selector-s3-ack")
     phases = ["absent", "stale", "wrong", "verified"]
     require([(row["phase"], row["code"]) for row in exits]
             == [("attach", 73), *((phase, 0) for phase in phases)]
-            and len({row["pid"] for row in exits}) == 5 and ack["pid"] == exits[0]["pid"],
-            "acknowledged selector and five distinct OS exits")
+            and len({row["pid"] for row in exits}) == 5 and ack["pid"] == exits[0]["pid"]
+            and ack["cut"] == "after-attach-before-route", "acknowledged selector and five distinct OS exits")
     routes = rows(log, "selector-s3-route")
     require([(row["phase"], row["pid"]) for row in routes]
             == [(row["phase"], row["pid"]) for row in exits[1:]], "restart route receipts")
-    for row in routes:
-        restored = row["phase"] == "verified"
-        require(row["read_sequence"] == 1 and row["boundary"]["direct_dispatches"] == 0
-                and row["boundary"]["attached_dispatches"] == int(restored)
-                and row["boundary"]["puts"] == row["wire_puts"]
-                and (row["wire_puts"] > 0 if restored else row["wire_puts"] == 0)
-                and row["status"] == ("acknowledged" if restored else "retryable_unavailable"),
-                "fresh reads, route admission and wire PUT budget")
-    (recovery,) = rows(log, "selector-s3-recovery")
-    process_heads = [row for row in writes if row["key"] == recovery["selector_key"]]
-    require(len(process_heads) == 2, "one process-gap seed and one acknowledged attachment")
-    _, selected = process_heads
-    claim_key = (recovery["selector_key"].removesuffix(HEAD)
-                 + f'/control/v1/domains/catalog/synthetic-attachment/attempts/{ack["nonce"]}.json')
-    claims = [row for row in writes if row["key"] == claim_key]
-    require(len(claims) == 1 and claims[0]["body_sha256"] == selected["body_sha256"],
+    route_boundaries = ["route-start", "route-complete", "route-finished"]
+    require([row["phase"] for row in boundaries] == [
+        "seed-start", "seeded", "process-prepared", "attach-start", "attach-complete",
+        *(route_boundaries * len(phases)), "process-complete",
+    ] and all(not row["parked"] for row in boundaries), "complete ordered process boundaries")
+    start, seeded, prepared, attach_start, attach_end, *route_marks, finish = boundaries
+    require(start["pid"] not in {row["pid"] for row in exits}
+            and attach_start["pid"] == ack["pid"] and attach_start["wire_puts"] == 0,
+            "attach begins in a fresh child")
+    seed = bounded_writes(writes, start, seeded, SEED)[-1]
+    claims = bounded_writes(writes, seeded, prepared, ("claim", "claim"))
+    bounded_writes(writes, prepared, finish)
+    (selected,) = bounded_writes(writes, attach_start, attach_end, ("selector_cas",))
+
+    key = recovery["selector_key"]
+    require(seed["key"] == key and seed["observed"] == selected["expected"]
+            and [row for row in writes if row["key"] == key] == [seed, selected],
+            "one process-gap seed and one acknowledged attachment")
+    claim_key = catalog_prefix(key) + f'{CLAIM_PATH}{ack["nonce"]}.json'
+    matching = [row for row in claims if row["key"] == claim_key]
+    require(len(matching) == 1 and len({row["key"] for row in claims}) == 2
+            and matching[0]["body_sha256"] == selected["body_sha256"],
             "acknowledged nonce belongs to the selected fixture claim")
+    (claim,) = matching
     require(selected["status"] == 200 and selected["pid"] == ack["pid"]
             and selected["observed"] == ack["version"] == recovery["selected"]
             and selected["body_sha256"] == recovery["selected_sha256"] and recovery["sequence"] == 2,
             "preserved selected authority after restart and fixture append")
-    public_routes = [
-        {"phase": row["phase"], "pid": row["pid"], "status": row["status"],
-         "read_sequence": row["read_sequence"], "attached_dispatches": row["boundary"]["attached_dispatches"],
-         "direct_dispatches": row["boundary"]["direct_dispatches"], "wire_puts": row["wire_puts"]}
-        for row in routes
-    ]
+
+    public_routes = []
+    actor_puts = attach_end["wire_puts"]
+    route_windows = zip(route_marks[::3], route_marks[1::3], route_marks[2::3], strict=True)
+    for row, (begin, end, final) in zip(routes, route_windows, strict=True):
+        restored = row["phase"] == "verified"
+        require(begin["pid"] == row["pid"] and begin["wire_puts"] == 0 and begin["trace_puts"] == 0,
+                "each restart begins the route with zero PUTs")
+        require((row["mutation"] is not None) == restored, "only verified route acknowledges a mutation")
+        if restored:
+            verify_receipts([recovery["seed"], row["mutation"]], [1, 2])
+            slot = verify_append(writes, begin, end, claim, row["mutation"])
+        else:
+            bounded_writes(writes, begin, end)
+        bounded_writes(writes, end, final)
+        wire_count = end["wire_puts"] - begin["wire_puts"]
+        actor_puts += final["wire_puts"]
+        require(row["read_sequence"] == 1 and row["boundary"]["direct_dispatches"] == 0
+                and row["boundary"]["attached_dispatches"] == int(restored)
+                and row["boundary"]["puts"] == row["wire_puts"] == wire_count
+                and row["status"] == ("acknowledged" if restored else "retryable_unavailable"),
+                "fresh reads, route admission and wire PUT budget")
+        public_routes.append({
+            "phase": row["phase"], "pid": row["pid"], "status": row["status"],
+            "read_sequence": row["read_sequence"],
+            "attached_dispatches": row["boundary"]["attached_dispatches"],
+            "direct_dispatches": row["boundary"]["direct_dispatches"], "wire_puts": wire_count,
+        })
+    child_pids = {actor["pid"] for actor in exits}
+    require(sum(len(row["attempts"]) for row in writes if row["pid"] in child_pids)
+            == actor_puts, "all child PUTs fit the admitted phase windows")
     public_routes[-1]["receipt_sha256"] = routes[-1]["mutation"]["receipt_sha256"]
     return {"operator_exit": exits[0]["code"], "cut": ack["cut"], "routes": public_routes,
-            "selected": public_version(recovery["selected"]), "fresh_read_sequence": 2}
+            "selected": public_version(recovery["selected"]), "fresh_read_sequence": 2,
+            "actor_wire_puts": actor_puts, "append_version": public_version(slot["observed"])}
 
 
 def main(scratch, evidence):
@@ -245,38 +355,50 @@ def main(scratch, evidence):
     puts, boundaries = wire_journal(log)
     direct, attached = rows(log, "catalog-shared-selector")
     (refusals,) = rows(log, "catalog-shared-selector-stock-refusals")
-    require(refusals == {"stale_resume_additional_puts": 0, "next_requests": 2,
-                         "next_request_puts": 0}, "stock writer PUT budget after loss")
-    require(direct["selector_key"] != attached["selector_key"], "independent race fixtures")
-    require(set(boundaries) == {direct["selector_key"], attached["selector_key"]},
-            "only the two race selectors have race boundaries")
+    (recovery,) = rows(log, "selector-s3-recovery")
+    keys = [row["selector_key"] for row in (direct, attached, recovery)]
+    require(len(set(keys)) == 3 and set(boundaries) == set(keys), "three independent selector fixtures")
+    direct_marks, attached_marks, process_marks = (boundaries[key] for key in keys)
+    first = verify_race(direct, "direct-first", puts, direct_marks, [(9, 200), (10, 412), (10, 200)])
+    second = verify_race(attached, "attachment-first", puts, attached_marks, [(10, 200), (9, 412)])
+    restart = verify_restart(log, puts, process_marks, recovery)
+    starts = [marks[0] for marks in (direct_marks, attached_marks, process_marks)]
+    ends = [marks[-1] for marks in (direct_marks, attached_marks, process_marks)]
+    require(len({mark["pid"] for mark in starts + ends}) == 1 and starts[0]["wire_puts"] == 0
+            and [mark["wire_puts"] for mark in starts[1:]] == [mark["wire_puts"] for mark in ends[:2]]
+            and len(puts) == ends[-1]["wire_puts"] + restart["actor_wire_puts"]
+            and all(len(row["attempts"]) == 1 for row in puts), "complete single-attempt PUT accounting")
+    stock_refusal = second.pop("stock_refusal_after_attachment")
+    require(refusals == {key: stock_refusal[key] for key in (
+        "stale_resume_additional_puts", "next_requests", "next_request_puts",
+    )}, "stock refusal summary agrees with wire counters")
     inventory = load(scratch / "after.json")
     scope = os.environ["ARCO_SELECTOR_EMULATOR_PREFIX"] + "/"
     verify_inventory(inventory, scope, puts)
-    slots = [row for row in puts if "/synthetic-attachment/wal/" in row["key"]]
-    require(len(slots) == 2 and all(row["status"] == 200 and row["create_only"] for row in slots),
-            "one immutable append in each selected-owner case")
+    for key, summary in zip(keys, [first, second, restart], strict=True):
+        summary["selector_key_sha256"] = sha256((scope + key).encode()).hexdigest()
     result = {
         "transport": "versioned loopback S3 emulator",
         "ordering": "both contenders prepared before ordered network dispatch",
         "route": "synthetic fixture",
-        "stock_refusal_after_attachment": refusals,
-        "races": [
-            verify_race(direct, "direct-first", puts, boundaries[direct["selector_key"]],
-                        [(9, 200), (10, 412), (10, 200)]),
-            verify_race(attached, "attachment-first", puts, boundaries[attached["selector_key"]],
-                        [(10, 200), (9, 412)]),
-        ],
-        "process_gap": verify_restart(log, puts),
+        "stock_refusal_after_attachment": stock_refusal,
+        "put_class_budgets": {
+            "seed": SEED,
+            "race_prepare": (*MUTATION, "claim"),
+            "process_prepare": ("claim", "claim"),
+            "attach_child": ("selector_cas",),
+            "owner_append": APPEND,
+        },
+        "races": [first, second],
+        "process_gap": restart,
         "inventory_versions": len(inventory["Versions"]),
         "inventory_delete_markers": 0,
         "adapter_puts": len(puts),
         "wire_put_attempts": sum(len(row["attempts"]) for row in puts),
-        "append_versions": [public_version(row["observed"]) for row in slots],
+        "append_versions": [second["append_version"], restart["append_version"]],
         "build_sha256": sha256((evidence / "build.txt").read_bytes()).hexdigest(),
         "emulator_sha256": sha256((evidence / "emulator.json").read_bytes()).hexdigest(),
     }
-    require(all(len(row["attempts"]) == 1 for row in puts), "single wire attempt per adapter PUT")
     output = json.dumps(result, indent=2) + "\n"
     (evidence / "qualification.json").write_text(output)
     print(output, end="")

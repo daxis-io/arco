@@ -310,6 +310,7 @@ async fn process_gap() {
     let initial = fixture.pin().await;
     let claim = fixture.prepare(&initial, &before.token).await.unwrap();
     let wrong = fixture.prepare(&initial, &before.token).await.unwrap();
+    checkpoint(&fixture, "process-prepared", &[]);
     write_json(
         &dir.join("plan.json"),
         &ExpectedRoute {
@@ -360,6 +361,7 @@ async fn process_gap() {
         before
     );
     assert_eq!(fixture.pin().await, selected);
+    checkpoint(&fixture, "process-complete", &[]);
     emit(
         "recovery",
         &json!({
@@ -380,9 +382,11 @@ async fn route_actor() {
         let plan: ExpectedRoute = serde_json::from_slice(&fs::read(dir.join("plan.json")).unwrap()).unwrap();
         let fixture = fixture("process-gap");
         if phase == "attach" {
+            checkpoint(&fixture, "attach-start", &[]);
             let WriteResult::Success { version } = plan.claim.select(&fixture.raw).await else {
                 panic!("fixture attachment must be acknowledged");
             };
+            checkpoint(&fixture, "attach-complete", &[]);
             let hint = RouteHint { claim: plan.claim, version };
             let ack = AttachAck { nonce: hint.claim.head.nonce, version: hint.version.clone() };
             write_json(&dir.join("ack.json"), &ack);
@@ -407,8 +411,10 @@ async fn route_actor() {
         };
         let mut dispatches = Dispatches::default();
         let mutation = Mutation::new(&fixture.raw, "process-gap-write");
+        checkpoint(&fixture, "route-start", &[]);
         let response = route_mutation(&fixture, hint.as_ref(), &mutation, &mut dispatches)
             .await.unwrap();
+        checkpoint(&fixture, "route-complete", &[]);
         let counts = dispatches.observe(&fixture);
         let wire = wire_puts() - initial_puts;
         let recovered = match response {
@@ -430,6 +436,7 @@ async fn route_actor() {
             }
         };
         assert_eq!(wire_puts() - initial_puts, wire);
+        checkpoint(&fixture, "route-finished", &[]);
         emit("route", &json!({
             "phase": phase, "pid": std::process::id(), "read_sequence": cut.token.logical_sequence(),
             "boundary": counts, "wire_puts": wire, "mutation": recovered,

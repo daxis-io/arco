@@ -439,6 +439,58 @@ async fn exact_settlement_requires_owned_evidence_above_the_witnessed_legacy_cut
 }
 
 #[tokio::test]
+async fn exact_settlement_refuses_a_legacy_witness_from_another_physical_prefix() {
+    let source = fixture();
+    let first = principal("first", 1, "alice");
+    source
+        .ledger
+        .append_event(&first)
+        .await
+        .expect("legacy event");
+    let witness = source
+        .ledger
+        .capture_exact_slot_legacy_cut_for_test()
+        .await
+        .expect("capture")
+        .expect("legacy witness");
+
+    let storage = source
+        .storage
+        .clone()
+        .with_storage_prefix("another-deployment")
+        .expect("prefix");
+    let ledger = MetastoreLedger::new(storage.clone()).expect("ledger");
+    let destination = Fixture {
+        ledger,
+        storage,
+        backend: source.backend.clone(),
+    };
+    let activation = activate(&destination.storage).await;
+    destination
+        .ledger
+        .append_owned(&first)
+        .await
+        .expect("owned event at identical logical slot");
+    destination
+        .storage
+        .delete(&metastore_slot_intent_path(1))
+        .await
+        .expect("simulate lost owned evidence");
+    let target = principal("target", 2, "bob");
+    let bytes = event_bytes(&target);
+    claim(&destination, &target, &bytes).await;
+
+    let before = write_attempts(&destination);
+    let error = destination
+        .ledger
+        .settle_exact_owned_slot_for_test(&activation, Some(&witness), &target, &bytes)
+        .await
+        .expect_err("foreign storage root");
+    assert_message(&error, "legacy cut came from a different storage root");
+    assert_eq!(write_attempts(&destination), before);
+}
+
+#[tokio::test]
 async fn exact_settlement_preserves_concurrently_advanced_watermark_versions() {
     for path in [PENDING, LATEST] {
         let fixture = closed_fixture().await;

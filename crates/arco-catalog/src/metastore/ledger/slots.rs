@@ -239,12 +239,9 @@ impl MetastoreLedger {
     ) -> Result<MetastoreLedgerWatermark> {
         use crate::authz::formats::{FormatAccess, load_format_gate, require_new_format_writes};
 
-        if legacy_cut.is_some_and(|cut| {
-            cut.storage.scope() != self.storage.scope()
-                || !std::sync::Arc::ptr_eq(cut.storage.backend(), self.storage.backend())
-        }) {
+        if legacy_cut.is_some_and(|cut| !cut.storage.same_root(&self.storage)) {
             return Err(exact_slot_conflict(
-                "legacy cut came from a different scoped backend",
+                "legacy cut came from a different storage root",
             ));
         }
         self.validate_event_scope(event)?;

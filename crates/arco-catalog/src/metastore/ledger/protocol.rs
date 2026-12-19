@@ -411,9 +411,10 @@ pub async fn activate_ledger_protocol(
 }
 
 /// Activates the protocol and, on the first activation only, records the
-/// settled legacy head in the same conditional write. The attested drain must
-/// cover writers, settling readers, repair and their in-flight writes through
-/// the activation. All activation-aware consumers must support version 2.
+/// settled legacy head in the same conditional write.
+///
+/// The attested drain must cover writers, settling readers, repair and their
+/// in-flight writes through the activation. All activation-aware consumers must support version 2.
 /// Existing records are returned unchanged on a same-drain retry. Reactivation
 /// writes version 1 so that prior owned history can never become legacy.
 ///

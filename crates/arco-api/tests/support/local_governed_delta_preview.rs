@@ -16,7 +16,7 @@ use arrow::datatypes::Date32Type;
 use base64::Engine as _;
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use parquet::basic::Compression;
-use parquet::file::metadata::RowGroupMetaData;
+use parquet::file::metadata::{ColumnChunkMetaData, RowGroupMetaData};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::{TcpListener, UnixListener};
 
@@ -328,22 +328,22 @@ fn benchmark_parquet(
     assert_eq!(groups.len(), parquet.num_row_groups());
 
     let params = &manifest["query"]["params"];
-    let date = |value: &Value| {
+    let parse_day = |value: &Value| {
         value
             .as_str()
             .unwrap()
             .parse::<chrono::NaiveDate>()
             .unwrap()
     };
-    let start = date(&params["start_date"]);
-    let end = date(&params["end_date"]);
+    let start = parse_day(&params["start_date"]);
+    let end = parse_day(&params["end_date"]);
     let status = params["status"].as_str().unwrap();
     let mut totals = BTreeMap::<_, (i128, u64)>::new();
     for (index, (group, pin)) in parquet.row_groups().iter().zip(groups).enumerate() {
         assert_eq!(group.num_rows(), 8_192);
         assert_eq!(pin["row_count"], group.num_rows());
         assert_eq!(pin["first_row"], index * 8_192);
-        let spans = || group.columns().iter().map(|column| column.byte_range());
+        let spans = || group.columns().iter().map(ColumnChunkMetaData::byte_range);
         assert_eq!(
             pin["start_byte"],
             spans().map(|(offset, _)| offset).min().unwrap()
@@ -353,7 +353,7 @@ fn benchmark_parquet(
             spans().map(|(offset, size)| offset + size).max().unwrap()
         );
 
-        let day = date(&pin["day"]);
+        let day = parse_day(&pin["day"]);
         let batches = ParquetRecordBatchReaderBuilder::try_new(data.clone())
             .unwrap()
             .with_row_groups(vec![index])

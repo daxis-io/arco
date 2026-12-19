@@ -109,6 +109,17 @@ impl SlotBackend {
             .push((fault, suffix.to_string()));
     }
 
+    /// Suffixes of injected faults that no PUT has consumed yet. A fault that
+    /// the code under test never reached stays here.
+    fn unconsumed_fault_suffixes(&self) -> Vec<String> {
+        self.faults
+            .lock()
+            .expect("faults")
+            .iter()
+            .map(|(_, suffix)| suffix.clone())
+            .collect()
+    }
+
     /// Pauses the next PUT of a key ending with `suffix`, before its effect.
     fn pause_put(&self, suffix: &str) -> Paused {
         self.pause_matching_put(suffix, "", false)
@@ -1686,3 +1697,6 @@ async fn a_landed_event_with_different_bytes_cannot_settle_an_intent() {
 
 #[path = "metastore_ledger_slots/bootstrap.rs"]
 mod bootstrap;
+
+#[path = "metastore_ledger_slots/stage_recovery.rs"]
+mod stage_recovery;

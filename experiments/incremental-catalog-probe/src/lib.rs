@@ -224,25 +224,78 @@ struct PackIndex {
     nodes: BTreeMap<String, Span>,
 }
 
+/// Charged cache occupancy and capacity eviction events; not resident memory.
+#[derive(Clone, Copy, Debug, Default, Serialize)]
+pub struct CacheStats {
+    /// Encoded bytes and reference overhead currently charged.
+    pub charged_bytes: usize,
+    /// Highest observed charge; never exceeds the configured cache budget.
+    pub peak_charged_bytes: usize,
+    /// Admissions that required reclaiming cache capacity.
+    pub eviction_events: u64,
+    /// Entries removed during capacity reclamation.
+    pub evicted_entries: u64,
+    /// Whole-cache resets performed by the eviction policy.
+    pub clear_all_events: u64,
+}
+
 #[derive(Default)]
 struct Cache {
     bytes: usize,
-    nodes: BTreeMap<String, (Ref, Arc<Node>, usize)>,
-    indexes: BTreeMap<String, (PackRef, Arc<PackIndex>)>,
+    stats: CacheStats,
+    clock: u64,
+    nodes: BTreeMap<String, (Ref, Arc<Node>, usize, u64)>,
+    indexes: BTreeMap<String, (PackRef, Arc<PackIndex>, usize, u64)>,
     checkpoints: checkpoint::CachedPages,
 }
 impl Cache {
+    fn tick(&mut self) -> u64 {
+        self.clock += 1;
+        self.clock
+    }
     fn reserve(&mut self, charge: usize) -> bool {
         if charge > CACHE_BYTES {
             return false;
         }
         if self.bytes + charge > CACHE_BYTES {
-            self.nodes.clear();
-            self.indexes.clear();
-            self.checkpoints.clear();
-            self.bytes = 0;
+            self.stats.eviction_events += 1;
+            while self.bytes + charge > CACHE_BYTES {
+                let oldest = self
+                    .nodes
+                    .iter()
+                    .map(|(key, (_, _, _, stamp))| (*stamp, 0, key.as_str()))
+                    .chain(
+                        self.indexes
+                            .iter()
+                            .map(|(key, (_, _, _, stamp))| (*stamp, 1, key.as_str())),
+                    )
+                    .chain(
+                        self.checkpoints
+                            .iter()
+                            .map(|(key, (_, _, _, stamp))| (*stamp, 2, key.as_str())),
+                    )
+                    .min()
+                    .map(|(_, kind, key)| (kind, key.to_owned()));
+                let Some((kind, key)) = oldest else {
+                    return false;
+                };
+                let removed = match kind {
+                    0 => self.nodes.remove(&key).map(|(_, _, charge, _)| charge),
+                    1 => self.indexes.remove(&key).map(|(_, _, charge, _)| charge),
+                    _ => self
+                        .checkpoints
+                        .remove(&key)
+                        .map(|(_, _, charge, _)| charge),
+                };
+                let Some(removed) = removed else {
+                    return false;
+                };
+                self.bytes -= removed;
+                self.stats.evicted_entries += 1;
+            }
         }
         self.bytes += charge;
+        self.stats.peak_charged_bytes = self.stats.peak_charged_bytes.max(self.bytes);
         true
     }
 }
@@ -613,15 +666,18 @@ impl Authority {
             return Ok(index.clone());
         }
         {
-            let cache = self
+            let mut cache = self
                 .context
                 .cache
                 .lock()
                 .map_err(|_| invalid("cache lock"))?;
-            if let Some((owner, index)) = cache.indexes.get(&reference.index_digest) {
+            let stamp = cache.tick();
+            if let Some((owner, index, _, touched)) = cache.indexes.get_mut(&reference.index_digest)
+            {
                 if owner != reference {
                     return Err(invalid("cached pack owner differs"));
                 }
+                *touched = stamp;
                 session
                     .indexes
                     .insert(reference.index_digest.clone(), index.clone());
@@ -701,15 +757,17 @@ impl Authority {
             )?));
         }
         {
-            let cache = self
+            let mut cache = self
                 .context
                 .cache
                 .lock()
                 .map_err(|_| invalid("cache lock"))?;
-            if let Some((owner, node, _)) = cache.nodes.get(&reference.digest) {
+            let stamp = cache.tick();
+            if let Some((owner, node, _, touched)) = cache.nodes.get_mut(&reference.digest) {
                 if owner != reference {
                     return Err(invalid("cached page owner differs"));
                 }
+                *touched = stamp;
                 session.work.cache_hits += 1;
                 return Ok(node.clone());
             }
@@ -771,9 +829,11 @@ impl Authority {
             .lock()
             .map_err(|_| invalid("cache lock"))?;
         if !cache.nodes.contains_key(&reference.digest) && cache.reserve(charge) {
-            cache
-                .nodes
-                .insert(reference.digest.clone(), (reference.clone(), node, charge));
+            let stamp = cache.tick();
+            cache.nodes.insert(
+                reference.digest.clone(),
+                (reference.clone(), node, charge, stamp),
+            );
         }
         Ok(())
     }
@@ -786,9 +846,11 @@ impl Authority {
             .lock()
             .map_err(|_| invalid("cache lock"))?;
         if !cache.indexes.contains_key(&reference.index_digest) && cache.reserve(charge) {
-            cache
-                .indexes
-                .insert(reference.index_digest.clone(), (reference.clone(), index));
+            let stamp = cache.tick();
+            cache.indexes.insert(
+                reference.index_digest.clone(),
+                (reference.clone(), index, charge, stamp),
+            );
         }
         Ok(())
     }
@@ -1206,8 +1268,8 @@ impl Authority {
     }
 
     /// Relocates the bounded journal into one indexed immutable pack and selects it.
-    /// No page becomes a separate per-mutation PUT. At four packs, this experiment
-    /// backpressures; unbounded service, checkpoints and GC are later gates.
+    /// Requires a checkpoint first when four active packs are selected; the explicit
+    /// `pack_with_checkpoint` operation can stage both under one selection CAS.
     pub async fn pack(&self) -> Result<Work> {
         let mut session = self.pin().await?;
         if session.head.recent.is_empty() {
@@ -1215,22 +1277,28 @@ impl Authority {
         }
         if session.head.packs.len() >= MAX_PACKS {
             return Err(Error::Backpressure(
-                "selected pack limit; checkpoint not implemented",
+                "selected pack limit; checkpoint first or use pack_with_checkpoint",
             ));
         }
-        let mut pages = BTreeMap::new();
-        for (digest, value) in &session.head.inline {
-            pages.insert(digest.clone(), byte_string::decode(value, MAX_NODE_BYTES)?);
-        }
-        let (reference, bytes, index) = self.render_pack(session.head.recent.clone(), pages)?;
+        let (reference, bytes, index) = self.stage_pack(&mut session.head)?;
+        self.head_bytes(&session.head)?;
         session
             .work
             .add(&self.immutable(&reference.path, bytes).await?);
         self.cache_index(&reference, Arc::new(index))?;
-        session.head.packs.push(reference.clone());
-        session.head.recent.clear();
-        session.head.inline.clear();
-        self.select_pack(session, reference).await
+        self.select_pack(session, reference, None).await
+    }
+
+    fn stage_pack(&self, head: &mut Head) -> Result<(PackRef, Vec<u8>, PackIndex)> {
+        let mut pages = BTreeMap::new();
+        for (digest, value) in &head.inline {
+            pages.insert(digest.clone(), byte_string::decode(value, MAX_NODE_BYTES)?);
+        }
+        let candidate = self.render_pack(head.recent.clone(), pages)?;
+        head.packs.push(candidate.0.clone());
+        head.recent.clear();
+        head.inline.clear();
+        Ok(candidate)
     }
 
     fn render_pack(
@@ -1298,7 +1366,12 @@ impl Authority {
         Ok((reference, bytes, index))
     }
 
-    async fn select_pack(&self, mut session: Session, reference: PackRef) -> Result<Work> {
+    async fn select_pack(
+        &self,
+        mut session: Session,
+        reference: PackRef,
+        checkpoint: Option<(checkpoint::Archive, String)>,
+    ) -> Result<Work> {
         let bytes = self.head_bytes(&session.head)?;
         session.work.put_attempts += 1;
         session.work.put_bytes += bytes.len() as u64;
@@ -1317,11 +1390,11 @@ impl Authority {
             Err(_) => {
                 let current = self.pin().await?;
                 session.work.add(&current.work);
-                if current
-                    .head
-                    .packs
-                    .iter()
-                    .any(|p| p.path == reference.path && p.index_digest == reference.index_digest)
+                if current.head.packs.iter().any(|p| p == &reference)
+                    && checkpoint.as_ref().is_none_or(|(archive, retired)| {
+                        current.head.archive.as_ref() == Some(archive)
+                            && current.head.packs.iter().all(|pack| &pack.path != retired)
+                    })
                 {
                     Ok(session.work)
                 } else {
@@ -1393,7 +1466,20 @@ impl Authority {
             .work
             .add(&self.immutable(&reference.path, bytes).await?);
         self.cache_index(&reference, Arc::new(index))?;
-        self.select_pack(session, reference).await
+        self.select_pack(session, reference, None).await
+    }
+
+    /// Observes cache pressure without changing recency, authority or read freshness.
+    pub fn cache_stats(&self) -> Result<CacheStats> {
+        let cache = self
+            .context
+            .cache
+            .lock()
+            .map_err(|_| invalid("cache lock"))?;
+        Ok(CacheStats {
+            charged_bytes: cache.bytes,
+            ..cache.stats
+        })
     }
 
     /// Encoded page and directory ownership charged to this cache (not process RSS).

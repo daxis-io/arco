@@ -65,7 +65,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     )?;
     let authority = Authority::new(storage.clone());
     let value = match command.as_str() {
-        "commit-initialize" | "cached-initialize" | "successor-initialize" => {
+        "commit-initialize"
+        | "cached-initialize"
+        | "successor-initialize"
+        | "combined-initialize" => {
             let marker = FormatCapabilityMarkerV1::new(
                 storage.scope(),
                 MarkerAttestation {
@@ -138,10 +141,53 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             };
             json!({"token":cold.token,"response":serde_json::from_slice::<Value>(&cold.response)?,"records":records,"cold":cold.work,"warm":warm.work,"after_pack":after_pack})
         }
+        "combined-fill" => {
+            let context = SchemaCommitContext::new(storage.clone());
+            let options = |key: &str| {
+                WriteOptions::default()
+                    .with_idempotency_key(key)
+                    .with_caller(CatalogCaller::new(
+                        "alice",
+                        ControlPlaneScope::workspace_alias("moraine", &workspace)
+                            .unwrap_or_else(|_| std::process::exit(2)),
+                        None,
+                    ))
+            };
+            let first =
+                freeze_schema_commit(production::command("first", None), options("commit-first"))?;
+            let pending = commit::prepare_cached(&authority, &context, &first).await?;
+            let records = pending.records.clone();
+            let first = pending.publish().await?;
+            authority.pack().await?;
+            for i in 1..4 {
+                let name = format!("filler-{i}");
+                let mut command = production::command(&name, None);
+                command.id = &name;
+                commit::execute_cached(
+                    &authority,
+                    &context,
+                    &freeze_schema_commit(command, options(&name))?,
+                )
+                .await?;
+                authority.pack().await?;
+            }
+            let mut command = production::command("second", None);
+            command.id = "second-commit-id";
+            let pending = commit::prepare_cached(
+                &authority,
+                &context,
+                &freeze_schema_commit(command, options("commit-second"))?,
+            )
+            .await?;
+            let pending_records = pending.records.clone();
+            let last = pending.publish().await?;
+            json!({"token":first.token,"records":records,"pending_token":last.token,"pending_records":pending_records})
+        }
+        "combined-pack" => json!({"work":authority.pack_with_checkpoint().await?}),
         "cached-checkpoint" => json!({"work":authority.checkpoint().await?}),
         "cached-consolidate" => json!({"work":authority.consolidate().await?}),
         "commit-pack" | "cached-pack" | "successor-pack" => json!({"work":authority.pack().await?}),
-        "commit-verify" | "cached-verify" | "successor-verify" => {
+        "commit-verify" | "cached-verify" | "successor-verify" | "combined-verify" => {
             let token: Token = serde_json::from_str(&args.next().ok_or("token required")?)?;
             let records: Vec<(String, Vec<u8>, Option<i64>)> =
                 serde_json::from_str(&args.next().ok_or("records required")?)?;
@@ -153,6 +199,22 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     return Err("atomic record mismatch".into());
                 }
             }
+            if command == "combined-verify" {
+                let token: Token =
+                    serde_json::from_str(&args.next().ok_or("pending token required")?)?;
+                let rows: Vec<(String, Vec<u8>, Option<i64>)> =
+                    serde_json::from_str(&args.next().ok_or("pending rows required")?)?;
+                if rows.len() != 4 {
+                    return Err("four pending records required".into());
+                }
+                for (key, expected, _) in rows {
+                    if authority.get_at(&token, &key).await?.0.as_deref()
+                        != Some(expected.as_slice())
+                    {
+                        return Err("pending record mismatch".into());
+                    }
+                }
+            }
             let options = WriteOptions::default()
                 .with_idempotency_key("commit-first")
                 .with_caller(CatalogCaller::new(
@@ -161,7 +223,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     None,
                 ));
             let frozen = freeze_schema_commit(production::command("first", None), options)?;
-            let replay = if command.starts_with("cached-") {
+            let replay = if command.starts_with("cached-") || command == "combined-verify" {
                 commit::execute_cached(
                     &authority,
                     &SchemaCommitContext::new(storage.clone()),

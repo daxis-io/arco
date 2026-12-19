@@ -14,6 +14,9 @@ use arco_api::server::ServerBuilder;
 #[path = "support/flow_workspace.rs"]
 mod flow_workspace;
 
+#[path = "orchestration_api_tests/keyed_replay_retention.rs"]
+mod keyed_replay_retention;
+
 fn test_router() -> axum::Router {
     let backend = Arc::new(arco_core::MemoryBackend::new());
     flow_workspace::provision(backend.clone());

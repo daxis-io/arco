@@ -11,13 +11,14 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "scripts/tests"))
 from moraine_one_put_loopback import Actor, Fixture  # noqa: E402
 
 
-def exercise(executable):
+def exercise(executable, framed=False):
     fixture = Fixture()
     results = {}
 
     def phase(command, *args):
         workspace = "combined" if command.startswith("combined-") else "successor" if command.startswith("successor-") else "cached" if command.startswith("cached-") else "records" if command.startswith("commit-") else ("production" if command.startswith("production-") else "indexed")
-        with Actor(fixture, executable, command, workspace, command, args) as actor:
+        actor_command = f"framed-{command}" if framed else command
+        with Actor(fixture, executable, command, workspace, actor_command, args) as actor:
             result, rows = actor.collect()
         assert result["status"] == "passed", result
         results[command] = {"result": result["value"], "requests": rows}
@@ -130,11 +131,13 @@ def exercise(executable):
     assert not any(row["method"] == "PUT" for row in rows)
     assert all(row["response"] in (200, 206) for row in fixture.trace)
     return {"adapter": "arco-storage-s3", "backend": "localhost fixture", "provider_qualified": False,
+            "head_codec": "framed-v1" if framed else "json",
             "executable_sha256": hashlib.sha256(executable.read_bytes()).hexdigest(), "phases": results}
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--executable", type=Path, required=True)
+    parser.add_argument("--framed", action="store_true", help="Use the explicit fixture-only HEAD codec")
     args = parser.parse_args()
-    print(json.dumps(exercise(args.executable.resolve()), indent=2))
+    print(json.dumps(exercise(args.executable.resolve(), args.framed), indent=2))

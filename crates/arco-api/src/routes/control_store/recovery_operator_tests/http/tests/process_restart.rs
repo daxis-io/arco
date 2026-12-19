@@ -26,16 +26,23 @@ enum Cut {
     Claim,
     HeadUnapplied,
     HeadAdapterSucceeded,
+    WireApplied,
+    WireUnforwarded,
     Witness,
 }
 
 impl Cut {
+    const fn is_wire(self) -> bool {
+        matches!(self, Self::WireApplied | Self::WireUnforwarded)
+    }
+
     const fn exit_code(self) -> i32 {
         match self {
             Self::Claim => 71,
             Self::HeadUnapplied => 72,
             Self::HeadAdapterSucceeded => 73,
             Self::Witness => 74,
+            Self::WireApplied | Self::WireUnforwarded => 0,
         }
     }
 }
@@ -149,15 +156,24 @@ impl StorageBackend for ActorStore {
             }
             other => other,
         };
-        let result = self.inner.put(&key, data, condition).await?;
+        let result = self.inner.put(&key, data, condition).await;
+        if head && self.cut.is_some_and(Cut::is_wire) && result.is_err() {
+            self.log(&json!({"adapter_storage_error": true}));
+        }
+        let result = result?;
         if let Some((dir, phase)) = &self.race {
             s3::retain_race_result(dir, phase, &result);
         }
         if let WriteResult::Success { version } = &result {
             if head {
-                // The adapter returned success. Retire before the handler can observe it.
-                if self.cut == Some(Cut::HeadAdapterSucceeded) {
+                if self
+                    .cut
+                    .is_some_and(|cut| cut == Cut::HeadAdapterSucceeded || cut.is_wire())
+                {
                     self.log(&json!({"adapter_success_version": version}));
+                }
+                if self.cut == Some(Cut::HeadAdapterSucceeded) {
+                    // Retire before the handler can observe adapter success.
                     self.cut_at(Cut::HeadAdapterSucceeded, path);
                 }
             } else if path.contains("/test-recovery/approvals/") {
@@ -226,6 +242,8 @@ async fn recovery_actor() {
         "head-unapplied" => Some(Cut::HeadUnapplied),
         "head-handler-interrupted" => Some(Cut::HeadAdapterSucceeded),
         "witness" => Some(Cut::Witness),
+        "wire-applied" => Some(Cut::WireApplied),
+        "wire-unforwarded" => Some(Cut::WireUnforwarded),
         "reconcile"
         | "reconcile-replay"
         | "reconcile-race-left"
@@ -260,7 +278,11 @@ async fn recovery_actor() {
 
 async fn actor(dir: &Path, phase: &str, exit_code: i32) -> (u32, Vec<Value>) {
     let module = module_path!().split_once("::").unwrap().1;
-    let child = Command::new(std::env::current_exe().unwrap())
+    let mut command = Command::new(std::env::current_exe().unwrap());
+    if s3::is_wire_phase(phase) {
+        command.env("AWS_ENDPOINT", s3::wire_endpoint());
+    }
+    let child = command
         .args(["--ignored", "--exact", &format!("{module}::recovery_actor")])
         .env(ACTOR_DIR, dir)
         .env(ACTOR_PHASE, phase)
@@ -354,7 +376,7 @@ async fn run_process_cases(root: &Path) {
     }
     let s3_enabled = target.is_some();
     let mut pids = std::collections::HashSet::new();
-    for (scenario, phase, cut) in [
+    let mut cases = vec![
         ("claim-only", "claim", Cut::Claim),
         ("unapplied-cas", "head-unapplied", Cut::HeadUnapplied),
         (
@@ -364,7 +386,18 @@ async fn run_process_cases(root: &Path) {
         ),
         ("exact-witness", "witness", Cut::Witness),
         ("superseded-witness", "witness", Cut::Witness),
-    ] {
+    ];
+    let wire_seed = if std::env::var_os(s3::WIRE_ENDPOINT).is_some() {
+        assert!(s3_enabled, "wire cuts require versioned loopback S3");
+        cases.extend([
+            ("wire-applied", "wire-applied", Cut::WireApplied),
+            ("wire-unforwarded", "wire-unforwarded", Cut::WireUnforwarded),
+        ]);
+        Some(Seed::new(Arc::new(TracingMemoryBackend::new())).await)
+    } else {
+        None
+    };
+    for (scenario, phase, cut) in cases {
         let dir = root.join(scenario);
         fs::create_dir_all(dir.join("objects")).unwrap();
         let seed = ActorStore::open(&dir, None, None, None);
@@ -376,11 +409,21 @@ async fn run_process_cases(root: &Path) {
             fence: request,
         } = if s3_enabled {
             assert!(seed.list("").await.unwrap().is_empty(), "occupied S3 case");
-            s3::seed(seed).await
+            if cut.is_wire() {
+                s3::seed_from(seed, wire_seed.as_ref().unwrap()).await
+            } else {
+                s3::seed(seed).await
+            }
         } else {
             Seed::new(seed).await
         };
         let scope = storage.scope().clone();
+        if cut.is_wire() {
+            assert_eq!(
+                selected(&seed, &head).await,
+                (original.clone(), request.expected_version.clone())
+            );
+        }
         drop(storage);
         let prefix = scope.prefix();
         let audit_scope = DecisionAuditScope::new(&scope);
@@ -417,29 +460,43 @@ async fn run_process_cases(root: &Path) {
             expected.push(json!({"fault": "outcome_append_failed", "path": outcome_key}));
             expected.push(put_event(&witness_key, &WritePrecondition::DoesNotExist));
         }
-        let cut_key = match cut {
-            Cut::Claim => &claim_key,
-            Cut::HeadUnapplied | Cut::HeadAdapterSucceeded => &head,
-            Cut::Witness => &witness_key,
-        };
         let selected_head = selected(&disk, &head).await;
-        if cut == Cut::HeadAdapterSucceeded {
-            expected.push(json!({"adapter_success_version": selected_head.1}));
+        if cut.is_wire() {
+            expected.push(json!({"adapter_storage_error": true}));
+            expected.push(
+                json!({"status": 503, "reply": {"disposition": "unresolved", "attemptId": id}}),
+            );
+        } else {
+            let cut_key = match cut {
+                Cut::Claim => &claim_key,
+                Cut::HeadUnapplied | Cut::HeadAdapterSucceeded => &head,
+                Cut::Witness => &witness_key,
+                Cut::WireApplied | Cut::WireUnforwarded => unreachable!(),
+            };
+            if cut == Cut::HeadAdapterSucceeded {
+                expected.push(json!({"adapter_success_version": selected_head.1}));
+            }
+            expected.push(json!({"cut": cut.exit_code(), "path": cut_key}));
         }
-        expected.push(json!({"cut": cut.exit_code(), "path": cut_key}));
         assert_eq!(events, expected, "{scenario}");
-        if matches!(cut, Cut::HeadAdapterSucceeded | Cut::Witness) {
-            let mut effect: Head = serde_json::from_slice(&original).unwrap();
-            effect.native_create_retry = Some(CreateRetry::Fenced {
-                pointer_sha256: request.pointer_sha256.clone(),
-                request: request.create.clone(),
-                generation: 3,
-                decision: request.decision.clone(),
-            });
-            assert_eq!(selected_head.0, encode(&effect));
+
+        let mut effect: Head = serde_json::from_slice(&original).unwrap();
+        effect.native_create_retry = Some(CreateRetry::Fenced {
+            pointer_sha256: request.pointer_sha256.clone(),
+            request: request.create.clone(),
+            generation: 3,
+            decision: request.decision.clone(),
+        });
+        let effect = encode(&effect);
+        if matches!(
+            cut,
+            Cut::HeadAdapterSucceeded | Cut::Witness | Cut::WireApplied
+        ) {
+            assert_eq!(selected_head.0, effect);
             assert_ne!(selected_head.1, request.expected_version);
         } else {
-            assert_eq!(selected_head, (original, request.expected_version.clone()));
+            assert_eq!(selected_head.0, original);
+            assert_eq!(selected_head.1, request.expected_version);
         }
         let attempt_record = if cut == Cut::Claim {
             assert!(disk.head(&attempt_key).await.unwrap().is_none());
@@ -473,6 +530,8 @@ async fn run_process_cases(root: &Path) {
             json!({
                 "head_version": selected_head.1,
                 "head_sha256": sha256(&selected_head.0),
+                "original_head_sha256": sha256(&original),
+                "proposed_head_sha256": sha256(&effect),
                 "claim_version": claim_record.1,
                 "attempt_version": attempt_record.as_ref().map(|(_, version)| version),
                 "witness_version": witness_record.as_ref().map(|(_, version)| version),

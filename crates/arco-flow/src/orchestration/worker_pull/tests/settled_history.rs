@@ -1,4 +1,6 @@
 use super::*;
+
+mod terminal_cut;
 use crate::orchestration::{
     accepted_plan::plan_path,
     compactor::{OrchestrationManifestPointer, RetentionLimits},

@@ -53,7 +53,7 @@ impl WorkerPull {
         settled
     }
 
-    async fn fixture_run_settled(
+    pub(super) async fn fixture_run_settled(
         &self,
         fold: &FoldState,
         state: &PullState,

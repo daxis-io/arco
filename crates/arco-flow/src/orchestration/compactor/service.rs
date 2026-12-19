@@ -1120,6 +1120,17 @@ impl MicroCompactor {
             }
             state.partition_materialization_order = false;
 
+            #[cfg(test)]
+            if let (Some(update), Some(before)) = (pull, manifest.worker_pull.as_ref())
+                && !update
+                    .state
+                    .fixture_terminal_cut_matches(before, &base_state, &state)
+            {
+                return Err(Error::configuration(
+                    "fixture terminal cut differs from the retention fold",
+                ));
+            }
+
             // Compute delta state (rows changed by this batch) and the
             // tombstones for rows deleted by this batch.
             let delta_state = delta_from_states(&base_state, &state);

@@ -504,6 +504,7 @@ enum Fault {
     OmitSnapshots,
     PauseSnapshotHold,
     PausePreparedSnapshot,
+    BumpPointerBeforeCas,
 }
 
 struct FaultBackend {
@@ -672,6 +673,19 @@ impl StorageBackend for FaultBackend {
             return Ok(WriteResult::PreconditionFailed {
                 current_version: "fixture-conflict".into(),
             });
+        }
+        if fault == Fault::BumpPointerBeforeCas as u8 {
+            assert!(matches!(
+                &precondition,
+                WritePrecondition::MatchesVersion(_)
+            ));
+            let unchanged = self.inner.get(path).await?;
+            assert!(matches!(
+                self.inner
+                    .put(path, unchanged, precondition.clone())
+                    .await?,
+                WriteResult::Success { .. }
+            ));
         }
         let pointer_condition = Self::pointer(path).then(|| precondition.clone());
         let result = self.inner.put(path, data, precondition).await?;

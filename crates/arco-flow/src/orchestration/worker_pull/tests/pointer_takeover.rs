@@ -625,17 +625,47 @@ async fn pointer_takeover_stale_advance_loses_to_a_winning_claim_publication() {
         // with a claimed receipt and advanced watermarks.
         lock(&second.storage).force_break().await.unwrap();
         second.accept_plan(&plan("winner", 1)).await.unwrap();
-        grant(second.claim("right", "winner").await.unwrap());
+        // "winner" is only the request ID. The claim's recovery publication dispatches every
+        // admitted ready task, then grants the oldest eligible row, which may be the original
+        // "ready" dispatch. The receipt must bind to whichever row the grant names.
+        let granted = grant(second.claim("right", "winner").await.unwrap());
         let (winning, winning_fold) = second.compactor.load_state().await.unwrap();
         let (_, winning_pointer_version) = current(&second.storage).await;
         assert_ne!(winning.revision_ulid, before_state.revision_ulid);
         let winning_watermarks = serde_json::to_value(&winning.watermarks).unwrap();
         assert_ne!(winning_watermarks, before_watermarks);
         let winning_authority = winning.worker_pull.as_ref().unwrap();
-        assert!(winning_authority.receipts.contains_key("winner"));
-        let winning_receipts = winning_authority.receipts.len();
-        let winning_dispatch = winning_fold.dispatch_outbox.len();
+        assert!(winning_authority.accepted_runs.contains_key("winner"));
+        let winning_receipt = winning_authority.receipts.get("winner").unwrap();
+        assert_eq!(winning_receipt.dispatch.run_id, granted.envelope.run_id);
+        assert!(matches!(
+            granted.envelope.run_id.as_str(),
+            "ready" | "winner"
+        ));
+        // The newly admitted run's own dispatch is selected before the stale write resumes.
+        // A selected outbox that held only the original ready dispatch fails the exact-one check.
+        let admitted: Vec<_> = winning_fold
+            .dispatch_outbox
+            .values()
+            .filter(|row| row.run_id == "winner" && row.task_key == "task-000")
+            .collect();
+        assert_eq!(admitted.len(), 1);
+        let ready: Vec<_> = winning_fold
+            .dispatch_outbox
+            .values()
+            .filter(|row| row.run_id == "ready" && row.task_key == "task-000")
+            .collect();
+        assert_eq!(ready.len(), 1);
+        assert_ne!(admitted[0].dispatch_id, ready[0].dispatch_id);
+        // Full selected rows and receipts, keyed for deterministic ordering, not just counts.
+        let winning_outbox: BTreeMap<String, Value> = winning_fold
+            .dispatch_outbox
+            .iter()
+            .map(|(id, row)| (id.clone(), serde_json::to_value(row).unwrap()))
+            .collect();
+        let winning_receipts = serde_json::to_value(&winning_authority.receipts).unwrap();
         let winning_revision = winning.revision_ulid.clone();
+        let granted_run = granted.envelope.run_id.clone();
         // Discard the winner's lock traffic so the post-resume count isolates the stale writer.
         backend.take_lock_acquisitions();
 
@@ -646,7 +676,8 @@ async fn pointer_takeover_stale_advance_loses_to_a_winning_claim_publication() {
             winning_pointer_version,
             winning_watermarks,
             winning_receipts,
-            winning_dispatch,
+            winning_outbox,
+            granted_run,
         )
     });
     let (
@@ -655,7 +686,8 @@ async fn pointer_takeover_stale_advance_loses_to_a_winning_claim_publication() {
         winning_pointer_version,
         winning_watermarks,
         winning_receipts,
-        winning_dispatch,
+        winning_outbox,
+        granted_run,
     ) = winner;
 
     // The stale advance fails closed with PULL_RECHECK and does not re-decide or reacquire.
@@ -671,7 +703,8 @@ async fn pointer_takeover_stale_advance_loses_to_a_winning_claim_publication() {
     ));
     assert_eq!(backend.take_lock_acquisitions(), 0);
 
-    // The winning pointer, revision, receipts, watermarks, and dispatch survive the stale write.
+    // The winning pointer, revision, receipt map, watermarks, and full selected outbox survive
+    // the stale write unchanged.
     let (visible, fold) = second.compactor.load_state().await.unwrap();
     assert_eq!(current(&second.storage).await.1, winning_pointer_version);
     assert_eq!(visible.revision_ulid, winning_revision);
@@ -680,7 +713,23 @@ async fn pointer_takeover_stale_advance_loses_to_a_winning_claim_publication() {
         winning_watermarks
     );
     let authority = visible.worker_pull.as_ref().unwrap();
-    assert_eq!(authority.receipts.len(), winning_receipts);
-    assert!(authority.receipts.contains_key("winner"));
-    assert_eq!(fold.dispatch_outbox.len(), winning_dispatch);
+    assert_eq!(
+        serde_json::to_value(&authority.receipts).unwrap(),
+        winning_receipts
+    );
+    assert_eq!(
+        authority.receipts.get("winner").unwrap().dispatch.run_id,
+        granted_run
+    );
+    let visible_outbox: BTreeMap<String, Value> = fold
+        .dispatch_outbox
+        .iter()
+        .map(|(id, row)| (id.clone(), serde_json::to_value(row).unwrap()))
+        .collect();
+    assert_eq!(visible_outbox, winning_outbox);
+    assert!(
+        visible_outbox
+            .values()
+            .any(|row| row["run_id"] == "winner" && row["task_key"] == "task-000")
+    );
 }

@@ -1263,15 +1263,8 @@ impl WorkerPull {
         let now = (self.clock)();
         let mut decision = decide(&fold, &mut authority, now, fence)?;
         #[cfg(test)]
-        if let Some(reference) = decision.fixture_terminal_cut.take() {
-            self.apply_fixture_terminal_cut(&manifest, &fold, &mut authority, reference)
-                .await?;
-        }
-        #[cfg(test)]
-        if self.fixture_split_history {
-            self.check_fixture_history_admission(&fold, manifest.worker_pull.as_ref(), &authority)
-                .await?;
-        }
+        self.check_fixture_update(&manifest, &fold, &mut authority, &mut decision)
+            .await?;
         set_heartbeat_version(&manifest, &mut decision.events);
         if !decision.changed && manifest.uses_worker_pull() {
             return Ok(SelectedPull {

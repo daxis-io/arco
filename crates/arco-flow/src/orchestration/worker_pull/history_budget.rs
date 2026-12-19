@@ -1,6 +1,6 @@
 use super::{
-    AcceptedIdentity, MAX_TASKS, Phase, PullError, PullResult, PullState, WorkerPull,
-    validate_pull_plan,
+    AcceptedIdentity, Decision, MAX_TASKS, OrchestrationManifest, Phase, PullError, PullResult,
+    PullState, WorkerPull, validate_pull_plan,
 };
 use crate::orchestration::{
     accepted_plan::{accepted_delta_snapshot, load_accepted_run_plan},
@@ -13,7 +13,25 @@ pub(super) const HISTORY_FULL: &str = "fixture retained worker-pull task budget 
 pub(super) const ACTIVE_FULL: &str = "fixture active worker-pull task budget exhausted";
 
 impl WorkerPull {
-    pub(super) async fn check_fixture_history_admission(
+    pub(super) async fn check_fixture_update<T>(
+        &self,
+        manifest: &OrchestrationManifest,
+        fold: &FoldState,
+        authority: &mut PullState,
+        decision: &mut Decision<T>,
+    ) -> PullResult<()> {
+        if let Some(reference) = decision.fixture_terminal_cut.take() {
+            self.apply_fixture_terminal_cut(manifest, fold, authority, reference)
+                .await?;
+        }
+        if self.fixture_split_history {
+            self.check_fixture_history_admission(fold, manifest.worker_pull.as_ref(), authority)
+                .await?;
+        }
+        Ok(())
+    }
+
+    async fn check_fixture_history_admission(
         &self,
         fold: &FoldState,
         before: Option<&PullState>,

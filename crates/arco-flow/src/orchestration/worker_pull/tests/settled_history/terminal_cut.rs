@@ -337,7 +337,7 @@ async fn assert_terminal_replay(
         match &mut event.data {
             OrchestrationEventData::RunTriggered { plan_id, .. }
             | OrchestrationEventData::PlanCreated { plan_id, .. } => {
-                *plan_id = "different-plan".into()
+                *plan_id = "different-plan".into();
             }
             _ => unreachable!(),
         }

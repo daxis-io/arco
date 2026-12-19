@@ -1,0 +1,295 @@
+use super::*;
+use crate::orchestration::{
+    accepted_plan::plan_path,
+    compactor::{DeltaDeletions, RetentionLimits, RunState},
+};
+use crate::paths::orchestration_manifest_pointer_path;
+
+fn host(clock: &ManualClock, storage: &ScopedStorage) -> WorkerPull {
+    let mut host = clock.attach(WorkerPull::new(storage.clone(), config()).unwrap());
+    host.compactor = host.compactor.with_retention_limits(RetentionLimits {
+        terminal_run_days: 1,
+    });
+    host.with_fixture_selected_terminal_replay()
+}
+
+async fn finish(
+    host: &WorkerPull,
+    mut accepted: AcceptedRunPlan,
+    outcome: WorkerOutcome,
+) -> (AcceptedRunPlan, Box<ClaimGrant>) {
+    let OrchestrationEventData::PlanCreated { tasks, .. } = &mut accepted.events[1].data else {
+        panic!("expected plan");
+    };
+    tasks[0].max_attempts = 1;
+    let run_id = validate_pull_plan(&accepted).unwrap().run_id;
+    host.accept_plan(&accepted).await.unwrap();
+    let claim = grant(host.claim("left", run_id).await.unwrap());
+    assert_eq!(claim.envelope.run_id, run_id);
+    assert_eq!(
+        callback(host, &claim, "started", &started_request(&claim, "left"))
+            .await
+            .0,
+        StatusCode::OK
+    );
+    let mut request = completed_request(&claim, "left");
+    request.outcome = outcome;
+    assert_eq!(
+        callback(host, &claim, "completed", &request).await.0,
+        StatusCode::OK
+    );
+    (accepted, claim)
+}
+
+async fn advance_once(host: &WorkerPull) -> PullResult<()> {
+    let lock = DistributedLock::new(
+        host.storage.backend().clone(),
+        orchestration_compaction_lock_path(),
+    );
+    let guard = lock.acquire(DEFAULT_LOCK_TTL, 1).await.unwrap();
+    let result = Box::pin(host.transact_locked(
+        true,
+        guard.fencing_token().sequence(),
+        None,
+        &mut |fold, state, now, _| host.prepare_advance(fold, state, now),
+    ))
+    .await;
+    guard.release().await.unwrap();
+    result.map(|_| ())
+}
+
+async fn version(storage: &ScopedStorage, path: &str) -> String {
+    storage.head_raw(path).await.unwrap().unwrap().version
+}
+
+#[allow(clippy::too_many_lines)]
+#[tokio::test]
+async fn selected_terminal_states_follow_real_expiry_and_survive_later_compaction() {
+    let backend = Arc::new(FaultBackend::new(Arc::new(MemoryBackend::new())));
+    let storage = backend.scope();
+    let clock = ManualClock::new();
+    clock.jump(60);
+    let opted_in = host(&clock, &storage);
+    let mut cases = Vec::new();
+    for (id, outcome, expected) in [
+        ("succeeded", WorkerOutcome::Succeeded, RunState::Succeeded),
+        ("failed", WorkerOutcome::Failed, RunState::Failed),
+        ("cancelled", WorkerOutcome::Cancelled, RunState::Cancelled),
+    ] {
+        let (plan, claim) = Box::pin(finish(&opted_in, plan(id, 1), outcome)).await;
+        let path = plan_path(&format!("plan-{id}")).unwrap();
+        let frozen_version = version(&storage, &path).await;
+        cases.push((id, plan, path, frozen_version, expected, claim));
+    }
+    let (lost, _) = Box::pin(finish(
+        &opted_in,
+        plan("lost-plan", 1),
+        WorkerOutcome::Succeeded,
+    ))
+    .await;
+    let lost_path = plan_path("plan-lost-plan").unwrap();
+    let original = storage.get_raw(&lost_path).await.unwrap();
+    storage.delete(&lost_path).await.unwrap();
+
+    // An unrelated ready task moves the real retention frontier in a fenced transaction.
+    opted_in.accept_plan(&plan("frontier", 1)).await.unwrap();
+    let (before, fold) = opted_in.compactor.load_state().await.unwrap();
+    let before_state = before.worker_pull.as_ref().unwrap();
+    assert_eq!(before_state.receipts.len(), 4);
+    for (id, _, _, _, expected, _) in &cases {
+        assert_eq!(fold.runs[*id].state, *expected);
+        assert!(before_state.accepted_runs[*id].terminal.is_none());
+    }
+
+    clock.jump(TimeDelta::days(1).num_seconds() + 1);
+    let pointer = orchestration_manifest_pointer_path();
+    let pointer_bytes = storage.get_raw(pointer).await.unwrap();
+    let predecessor_version = version(&storage, pointer).await;
+    backend.pointer_writes.lock().unwrap().clear();
+    backend.arm(Fault::BumpPointerBeforeCas);
+    assert!(matches!(
+        advance_once(&opted_in).await,
+        Err(PullError::Authority(Error::Core(arco_core::Error::PreconditionFailed { message })))
+        if message == PULL_RECHECK
+    ));
+    assert_eq!(storage.get_raw(pointer).await.unwrap(), pointer_bytes);
+    let bumped_version = version(&storage, pointer).await;
+    assert!(matches!(
+        backend.pointer_writes.lock().unwrap().as_slice(),
+        [(WritePrecondition::MatchesVersion(expected), WriteResult::PreconditionFailed { current_version })]
+            if expected == &predecessor_version && current_version == &bumped_version
+    ));
+    let (still_selected, still_visible) = opted_in.compactor.load_state().await.unwrap();
+    assert_eq!(still_selected.manifest_id, before.manifest_id);
+    assert_eq!(still_visible.runs.len(), fold.runs.len());
+    assert!(
+        still_selected
+            .worker_pull
+            .unwrap()
+            .accepted_runs
+            .values()
+            .all(|id| id.terminal.is_none())
+    );
+
+    advance_once(&opted_in).await.unwrap();
+    drop(opted_in);
+    let reopened = host(&clock, &storage);
+    let (selected, fold) = reopened.compactor.load_state().await.unwrap();
+    let del = selected
+        .l0_deltas
+        .last()
+        .unwrap()
+        .deletions
+        .as_ref()
+        .unwrap();
+    let deletions: DeltaDeletions =
+        serde_json::from_slice(&storage.get_raw(del.path()).await.unwrap()).unwrap();
+    let authority = selected.worker_pull.as_ref().unwrap();
+    assert!(authority.receipts.is_empty());
+    assert_eq!(authority.permits, [None]);
+    assert_eq!(authority.last_generation, before_state.last_generation);
+    assert_eq!(
+        authority.accepted_runs.len(),
+        before_state.accepted_runs.len()
+    );
+    assert_eq!(fold.dispatch_outbox.len(), 1);
+    assert!(!fold.runs.contains_key("lost-plan"));
+    assert!(authority.accepted_runs["lost-plan"].terminal.is_none());
+    storage
+        .put_raw(&lost_path, original, WritePrecondition::DoesNotExist)
+        .await
+        .unwrap();
+
+    let selected_version = version(&storage, pointer).await;
+    for (id, plan, path, frozen_version, expected, claim) in &cases {
+        assert!(deletions.runs.iter().any(|deleted| deleted == id));
+        assert!(
+            deletions
+                .tasks
+                .contains(&(id.to_string(), "task-000".into()))
+        );
+        let identity = &authority.accepted_runs[*id];
+        let verified = load_accepted_run_plan(&storage, id, &identity.plan_id, &identity.sha256)
+            .await
+            .unwrap();
+        assert_eq!(verified.events[0].event_id, plan.events[0].event_id);
+        assert_eq!(
+            reopened.fixture_selected_terminal_state(&selected, &fold, &verified, &identity.sha256),
+            Some(*expected)
+        );
+        assert_eq!(
+            reopened.accept_plan(&verified).await.unwrap(),
+            selected.revision_ulid
+        );
+        assert_eq!(&version(&storage, path).await, frozen_version);
+        assert_eq!(
+            callback(
+                &reopened,
+                claim,
+                "completed",
+                &completed_request(claim, "left")
+            )
+            .await
+            .0,
+            StatusCode::UNAUTHORIZED
+        );
+    }
+    assert_eq!(version(&storage, pointer).await, selected_version);
+
+    reopened.accept_plan(&plan("later", 1)).await.unwrap();
+    let (later, fold) = reopened.compactor.load_state().await.unwrap();
+    assert_ne!(later.revision_ulid, selected.revision_ulid);
+    for (id, plan, _, _, expected, _) in &cases {
+        let digest = &authority.accepted_runs[*id].sha256;
+        assert_eq!(
+            reopened.fixture_selected_terminal_state(&later, &fold, plan, digest),
+            Some(*expected)
+        );
+        assert_eq!(
+            reopened.fixture_selected_terminal_state(&later, &fold, plan, "wrong"),
+            None
+        );
+    }
+    let digest = &authority.accepted_runs["lost-plan"].sha256;
+    assert_eq!(
+        reopened.fixture_selected_terminal_state(&later, &fold, &lost, digest),
+        None
+    );
+}
+
+#[tokio::test]
+async fn selected_terminal_capture_refuses_incomplete_or_pending_evidence() {
+    let clock = ManualClock::new();
+    clock.jump(60);
+    let storage = storage();
+    let host = host(&clock, &storage);
+    Box::pin(finish(&host, plan("settled", 1), WorkerOutcome::Succeeded)).await;
+    host.accept_plan(&plan("queued", 1)).await.unwrap();
+    host.advance().await.unwrap();
+    let (selected, fold) = host.compactor.load_state().await.unwrap();
+    let before = selected.worker_pull.unwrap();
+    let expired = BTreeSet::from(["settled".to_string()]);
+    for bad_fold in [
+        {
+            let mut missing = fold.clone();
+            missing.tasks.remove(&("settled".into(), "task-000".into()));
+            missing
+        },
+        {
+            let mut disagreeing = fold.clone();
+            disagreeing.runs.get_mut("settled").unwrap().tasks_succeeded = 0;
+            disagreeing
+        },
+        {
+            let mut pending = fold.clone();
+            let dispatch = pending.dispatch_outbox.values_mut().next().unwrap();
+            dispatch.run_id = "settled".into();
+            pending
+        },
+    ] {
+        let mut next = before.clone();
+        next.capture_expiring_terminal(&storage, &before, &bad_fold, &expired)
+            .await;
+        assert!(next.accepted_runs["settled"].terminal.is_none());
+    }
+}
+
+#[tokio::test]
+async fn fixture_budget_credits_settlement_without_selected_capture_binding() {
+    let clock = ManualClock::new();
+    clock.jump(60);
+    let storage = storage();
+    let host = host(&clock, &storage);
+    let mut unkeyed = plan("unkeyed", 1);
+    let trigger = &mut unkeyed.events[0];
+    let OrchestrationEventData::RunTriggered { run_key, .. } = &mut trigger.data else {
+        panic!("expected trigger");
+    };
+    *run_key = None;
+    trigger.idempotency_key = trigger.data.idempotency_key();
+    Box::pin(finish(&host, unkeyed, WorkerOutcome::Succeeded)).await;
+    Box::pin(finish(&host, plan("keyed", 1), WorkerOutcome::Succeeded)).await;
+
+    let (selected, mut fold) = host.compactor.load_state().await.unwrap();
+    let before = selected.worker_pull.unwrap();
+    let expired = BTreeSet::from(["keyed".to_string(), "unkeyed".to_string()]);
+    let mut next = before.clone();
+    next.capture_expiring_terminal(&storage, &before, &fold, &expired)
+        .await;
+    assert_eq!(
+        next.accepted_runs["keyed"].terminal,
+        Some(SelectedTerminal::Succeeded)
+    );
+    assert!(next.accepted_runs["unkeyed"].terminal.is_none());
+
+    fold.runs.get_mut("keyed").unwrap().triggered_at += TimeDelta::milliseconds(1);
+    assert_eq!(host.fixture_settled_tasks(&fold, Some(&before)).await, 2);
+    let mut next = before.clone();
+    next.capture_expiring_terminal(&storage, &before, &fold, &expired)
+        .await;
+    assert!(
+        next.accepted_runs
+            .values()
+            .all(|identity| identity.terminal.is_none())
+    );
+}

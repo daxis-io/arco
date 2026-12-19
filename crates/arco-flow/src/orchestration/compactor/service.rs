@@ -1093,14 +1093,33 @@ impl MicroCompactor {
                 .last_committed_event_id
                 .as_deref()
                 .and_then(event_id_reference_time);
+            #[cfg(any(test, feature = "test-utils"))]
+            let mut fixture_terminal_authority = pull
+                .filter(|update| update.fixture_selected_terminal_replay)
+                .map(|update| Box::new(update.state.clone()));
             for (_, event) in &events {
-                if self.tombstone_mode.emits() {
-                    advance_retention_frontier(
+                if self.tombstone_mode.emits()
+                    && let Some(reference) = advance_retention_frontier(
                         &mut state,
                         &mut retention_frontier,
                         &event.event_id,
-                        &self.retention_limits,
-                    );
+                    )
+                {
+                    let expired = expired_terminal_runs(&state, reference, &self.retention_limits);
+                    #[cfg(any(test, feature = "test-utils"))]
+                    if let (Some(before), Some(authority)) = (
+                        manifest.worker_pull.as_ref(),
+                        fixture_terminal_authority.as_mut(),
+                    ) {
+                        Box::pin(authority.capture_expiring_terminal(
+                            &self.storage,
+                            before,
+                            &state,
+                            &expired,
+                        ))
+                        .await;
+                    }
+                    prune_terminal_runs(&mut state, &expired);
                 }
                 let rivers_retry = match (&event.data, pull) {
                     (
@@ -1294,6 +1313,16 @@ impl MicroCompactor {
                 false
             };
 
+            #[cfg(any(test, feature = "test-utils"))]
+            if let (Some(before), Some(authority)) = (
+                manifest.worker_pull.as_ref(),
+                fixture_terminal_authority.as_mut(),
+            ) {
+                // A base rewrite can expire rows without emitting a tombstone artifact.
+                authority
+                    .retain_tombstoned_terminal(before, delta_id.is_some().then_some(&deletions));
+            }
+
             // Declare the delete channel only once every artifact the marker
             // promises is actually present. A workspace flipped to emission
             // while it still holds understand-only deltas keeps declaring the
@@ -1325,6 +1354,10 @@ impl MicroCompactor {
                 || (event_paths.is_empty() && (fencing_token.is_some() || replay.is_some()));
             if let Some(update) = pull {
                 manifest.promote_base_schema(super::manifest::MANIFEST_SCHEMA_VERSION_WORKER_PULL);
+                #[cfg(any(test, feature = "test-utils"))]
+                let mut authority = fixture_terminal_authority
+                    .map_or_else(|| update.state.clone(), |authority| *authority);
+                #[cfg(not(any(test, feature = "test-utils")))]
                 let mut authority = update.state.clone();
                 // Only the pointer-selected manifest admits inline facts. Raw ledger listings
                 // cannot discover, replay, or grant authority from an abandoned proposal.
@@ -2999,18 +3032,15 @@ fn advance_retention_frontier(
     state: &mut FoldState,
     frontier: &mut Option<DateTime<Utc>>,
     event_id: &str,
-    limits: &RetentionLimits,
-) {
-    let Some(reference) = event_id_reference_time(event_id) else {
-        return;
-    };
+) -> Option<DateTime<Utc>> {
+    let reference = event_id_reference_time(event_id)?;
     if frontier.is_some_and(|current| reference <= current) {
-        return;
+        return None;
     }
     *frontier = Some(reference);
     prune_sensor_evals(state, reference);
     prune_idempotency_keys(state, reference);
-    prune_terminal_runs(state, reference, limits);
+    Some(reference)
 }
 
 /// Expires sensor evaluations older than the retention window.
@@ -3090,25 +3120,27 @@ fn terminal_run_age_reference(run: &super::fold::RunRow) -> DateTime<Utc> {
 /// equal to the retention window: without it a later `RunRequested` reusing
 /// the key would be idempotently swallowed into a run that no longer exists,
 /// handing the client a `run_id` that can never be found.
-fn prune_terminal_runs(
-    state: &mut FoldState,
+fn expired_terminal_runs(
+    state: &FoldState,
     retention_now: DateTime<Utc>,
     limits: &RetentionLimits,
-) {
+) -> BTreeSet<String> {
     if limits.terminal_run_days == 0 {
-        return;
+        return BTreeSet::new();
     }
     let window = chrono::Duration::days(i64::from(limits.terminal_run_days));
     let Some(cutoff) = retention_now.checked_sub_signed(window) else {
-        return;
+        return BTreeSet::new();
     };
-
-    let expired: BTreeSet<String> = state
+    state
         .runs
         .values()
         .filter(|run| run.state.is_terminal() && terminal_run_age_reference(run) < cutoff)
         .map(|run| run.run_id.clone())
-        .collect();
+        .collect()
+}
+
+fn prune_terminal_runs(state: &mut FoldState, expired: &BTreeSet<String>) {
     if expired.is_empty() {
         return;
     }
@@ -7234,7 +7266,8 @@ mod tests {
         let limits = RetentionLimits {
             terminal_run_days: 30,
         };
-        prune_terminal_runs(&mut state, now, &limits);
+        let expired = expired_terminal_runs(&state, now, &limits);
+        prune_terminal_runs(&mut state, &expired);
 
         assert!(!state.runs.contains_key("run_expired"));
         assert!(!state.runs.contains_key("run_no_completion"));
@@ -7285,13 +7318,14 @@ mod tests {
                 Some(now - chrono::Duration::days(400)),
             ),
         );
-        prune_terminal_runs(
-            &mut disabled_state,
+        let expired = expired_terminal_runs(
+            &disabled_state,
             now,
             &RetentionLimits {
                 terminal_run_days: 0,
             },
         );
+        prune_terminal_runs(&mut disabled_state, &expired);
         assert!(disabled_state.runs.contains_key("run_expired"));
     }
 

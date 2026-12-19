@@ -157,6 +157,12 @@ pub struct SealedWalOwner {
     seen: BTreeMap<String, WalRecord>,
 }
 
+/// Read-only exact-revision reader for the selected sealed-WAL history.
+pub struct SealedWalReader {
+    store: ScopedAuthorityStore,
+    root: String,
+}
+
 /// A writer claim prepared against one exact HEAD version.
 pub struct PreparedWalClaim {
     store: ScopedAuthorityStore,
@@ -259,6 +265,92 @@ impl SealedWalOwner {
             expected_version: version,
             next_head,
         })
+    }
+}
+
+impl SealedWalReader {
+    /// Creates a reader rooted at one metastore authority scope.
+    #[must_use]
+    pub fn new(storage: ScopedStorage, root: &str) -> Self {
+        Self {
+            store: ScopedAuthorityStore::new(storage.into()),
+            root: root.to_string(),
+        }
+    }
+
+    /// Reads the exact catalog key/value state selected by `token`.
+    pub async fn read_at(&self, token: &WalToken) -> Result<BTreeMap<String, Bytes>, ProbeError> {
+        if token.root != self.root {
+            return Err(ProbeError::Invariant(
+                "sealed WAL token belongs to another root".to_string(),
+            ));
+        }
+        let (head, _) = load_head(&self.store, &self.root).await?;
+        let active_epoch = format!("{}-{}", head.active_epoch, head.active_claim);
+        let mut records = Vec::new();
+        if token.epoch == active_epoch {
+            if let Some(parent) = head.predecessor.as_deref() {
+                load_link_records_in_order(&self.store, &self.root, parent, &mut records).await?;
+            }
+            load_epoch_records(
+                &self.store,
+                &self.root,
+                &active_epoch,
+                head.predecessor
+                    .as_deref()
+                    .map_or(ZERO_DIGEST, |link| link.last_digest),
+                head.predecessor
+                    .as_deref()
+                    .map_or(0, |link| link.last_revision),
+                Some(token.slot),
+                &mut records,
+            )
+            .await?;
+        } else {
+            let latest = head.predecessor.as_deref().ok_or_else(|| {
+                ProbeError::Invariant("sealed WAL token epoch is not selected".to_string())
+            })?;
+            let chain = link_chain_to(latest, &token.epoch)?;
+            for (index, link) in chain.iter().enumerate() {
+                let last_slot = if index + 1 == chain.len() {
+                    token.slot
+                } else {
+                    link.last_slot.ok_or_else(|| {
+                        ProbeError::Invariant("sealed WAL epoch has no data prefix".to_string())
+                    })?
+                };
+                load_epoch_records(
+                    &self.store,
+                    &self.root,
+                    &link.epoch,
+                    link.parent
+                        .as_deref()
+                        .map_or(ZERO_DIGEST, |parent| parent.last_digest),
+                    link.parent
+                        .as_deref()
+                        .map_or(0, |parent| parent.last_revision),
+                    Some(last_slot),
+                    &mut records,
+                )
+                .await?;
+            }
+        }
+        let selected = records
+            .iter()
+            .find(|record| record.epoch == token.epoch && record.slot == token.slot)
+            .ok_or_else(|| ProbeError::Invariant("sealed WAL token is not selected".to_string()))?;
+        if selected.logical_revision != token.logical_revision
+            || selected.record_digest != token.digest
+        {
+            return Err(ProbeError::Invariant(
+                "sealed WAL token witness does not match selected record".to_string(),
+            ));
+        }
+        let mut state = BTreeMap::new();
+        for record in records {
+            apply_changes(&mut state, &record.changes);
+        }
+        Ok(state)
     }
 }
 
@@ -609,6 +701,20 @@ async fn load_link_records(
     link: &EpochLink,
     output: &mut BTreeMap<String, WalRecord>,
 ) -> Result<(), ProbeError> {
+    let mut records = Vec::new();
+    load_link_records_in_order(store, root, link, &mut records).await?;
+    for record in records {
+        output.insert(record.request_id.clone(), record);
+    }
+    Ok(())
+}
+
+async fn load_link_records_in_order(
+    store: &ScopedAuthorityStore,
+    root: &str,
+    link: &EpochLink,
+    output: &mut Vec<WalRecord>,
+) -> Result<(), ProbeError> {
     let mut chain = Vec::new();
     let mut current = Some(link);
     while let Some(item) = current {
@@ -616,40 +722,90 @@ async fn load_link_records(
         current = item.parent.as_deref();
     }
     for item in chain.into_iter().rev() {
-        let mut predecessor_digest = item
-            .parent
-            .as_deref()
-            .map_or(ZERO_DIGEST, |parent| parent.last_digest);
-        let mut revision = item
-            .parent
-            .as_deref()
-            .map_or(0, |parent| parent.last_revision);
-        if let Some(last_slot) = item.last_slot {
-            for slot in 0..=last_slot {
-                let path = slot_path(&item.epoch, slot);
-                let Some(WalSlot::Data(record)) = read_slot(store, &path).await? else {
-                    return Err(ProbeError::Invariant(
-                        "sealed WAL data prefix is incomplete".to_string(),
-                    ));
-                };
-                validate_record(&record, root, &item.epoch, slot, predecessor_digest)?;
-                if record.logical_revision <= revision {
-                    return Err(ProbeError::Invariant(
-                        "sealed WAL revisions are not increasing".to_string(),
-                    ));
-                }
-                predecessor_digest = record.record_digest;
-                revision = record.logical_revision;
-                output.insert(record.request_id.clone(), *record);
-            }
-        }
-        if predecessor_digest != item.last_digest || revision != item.last_revision {
+        let (last_digest, last_revision) = load_epoch_records(
+            store,
+            root,
+            &item.epoch,
+            item.parent
+                .as_deref()
+                .map_or(ZERO_DIGEST, |parent| parent.last_digest),
+            item.parent
+                .as_deref()
+                .map_or(0, |parent| parent.last_revision),
+            item.last_slot,
+            output,
+        )
+        .await?;
+        if last_digest != item.last_digest || last_revision != item.last_revision {
             return Err(ProbeError::Invariant(
                 "sealed WAL epoch link does not match its records".to_string(),
             ));
         }
     }
     Ok(())
+}
+
+async fn load_epoch_records(
+    store: &ScopedAuthorityStore,
+    root: &str,
+    epoch: &str,
+    mut predecessor_digest: [u8; 32],
+    mut revision: u64,
+    last_slot: Option<u64>,
+    output: &mut Vec<WalRecord>,
+) -> Result<([u8; 32], u64), ProbeError> {
+    if let Some(last_slot) = last_slot {
+        for slot in 0..=last_slot {
+            let path = slot_path(epoch, slot);
+            let Some(WalSlot::Data(record)) = read_slot(store, &path).await? else {
+                return Err(ProbeError::Invariant(
+                    "sealed WAL data prefix is incomplete".to_string(),
+                ));
+            };
+            validate_record(&record, root, epoch, slot, predecessor_digest)?;
+            if record.logical_revision <= revision {
+                return Err(ProbeError::Invariant(
+                    "sealed WAL revisions are not increasing".to_string(),
+                ));
+            }
+            predecessor_digest = record.record_digest;
+            revision = record.logical_revision;
+            output.push(*record);
+        }
+    }
+    Ok((predecessor_digest, revision))
+}
+
+fn link_chain_to<'a>(
+    latest: &'a EpochLink,
+    target: &str,
+) -> Result<Vec<&'a EpochLink>, ProbeError> {
+    let mut chain = Vec::new();
+    let mut current = Some(latest);
+    while let Some(item) = current {
+        chain.push(item);
+        if item.epoch == target {
+            chain.reverse();
+            return Ok(chain);
+        }
+        current = item.parent.as_deref();
+    }
+    Err(ProbeError::Invariant(
+        "sealed WAL token epoch is not retained by HEAD".to_string(),
+    ))
+}
+
+fn apply_changes(state: &mut BTreeMap<String, Bytes>, changes: &[Change]) {
+    for change in changes {
+        match change {
+            Change::Put { key, value } => {
+                state.insert(key.clone(), value.clone());
+            }
+            Change::Delete { key } => {
+                state.remove(key);
+            }
+        }
+    }
 }
 
 async fn read_slot(

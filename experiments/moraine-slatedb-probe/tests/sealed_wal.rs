@@ -12,7 +12,7 @@ use arco_core::{MemoryBackend, ScopedStorage};
 use bytes::Bytes;
 use moraine_slatedb_probe::ProbeError;
 use moraine_slatedb_probe::journal::Change;
-use moraine_slatedb_probe::sealed_wal::SealedWalOwner;
+use moraine_slatedb_probe::sealed_wal::{SealedWalOwner, SealedWalReader};
 
 fn put(key: &str, value: &str) -> Change {
     Change::Put {
@@ -71,6 +71,54 @@ async fn takeover_seals_stale_owner_and_replays_receipts() {
     assert!(!third.duplicate);
     assert_eq!(third.token.logical_revision, 3);
     assert_eq!(first_result.token.logical_revision, 1);
+}
+
+#[tokio::test]
+async fn exact_reads_survive_successive_takeovers() {
+    let storage = storage();
+    SealedWalOwner::initialize(storage.clone(), "catalog")
+        .await
+        .expect("init");
+    let mut first_owner = SealedWalOwner::attach(storage.clone(), "catalog", "reader-a")
+        .await
+        .expect("first attach");
+    let first = first_owner
+        .append("r1", vec![put("orders", "table-1")])
+        .await
+        .expect("r1");
+    let mut second_owner = SealedWalOwner::attach(storage.clone(), "catalog", "reader-b")
+        .await
+        .expect("second attach");
+    let second = second_owner
+        .append("r2", vec![put("customers", "table-2")])
+        .await
+        .expect("r2");
+    let reader = SealedWalReader::new(storage.clone(), "catalog");
+
+    let first_state = reader.read_at(&first.token).await.expect("read r1");
+    assert_eq!(first_state.len(), 1);
+    assert_eq!(
+        first_state.get("orders"),
+        Some(&Bytes::from_static(b"table-1"))
+    );
+    assert!(!first_state.contains_key("customers"));
+
+    let second_state = reader.read_at(&second.token).await.expect("read r2");
+    assert_eq!(second_state.len(), 2);
+    assert_eq!(
+        second_state.get("customers"),
+        Some(&Bytes::from_static(b"table-2"))
+    );
+
+    second_owner
+        .append("r3", vec![put("returns", "table-3")])
+        .await
+        .expect("r3");
+    let retained_state = reader
+        .read_at(&second.token)
+        .await
+        .expect("read retained r2");
+    assert_eq!(retained_state, second_state);
 }
 
 #[tokio::test]

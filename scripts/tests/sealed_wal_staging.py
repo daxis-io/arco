@@ -114,6 +114,52 @@ def main():
         race = run.call("sealed-same-head-race", "sealed-same-head-race", workspace=WORKSPACE)
         require(race == {"status": "one_claim_won"}, "same-HEAD race did not have one winner")
 
+        first_read = run.call(
+            "sealed-read-first",
+            "sealed-read",
+            first["epoch"],
+            str(first["slot"]),
+            str(first["revision"]),
+            first["digest"],
+            workspace=WORKSPACE,
+        )
+        require(
+            first_read["value"] == {"catalog/orders": "table-1"},
+            "historical revision 1 read mismatch",
+        )
+        second_read = run.call(
+            "sealed-read-second",
+            "sealed-read",
+            second["epoch"],
+            str(second["slot"]),
+            str(second["revision"]),
+            second["digest"],
+            workspace=WORKSPACE,
+        )
+        require(
+            second_read["value"]
+            == {"catalog/customers": "table-2", "catalog/orders": "table-1"},
+            "historical revision 2 read mismatch",
+        )
+        lost_read = run.call(
+            "sealed-read-lost",
+            "sealed-read",
+            lost_replay["epoch"],
+            str(lost_replay["slot"]),
+            str(lost_replay["revision"]),
+            lost_replay["digest"],
+            workspace=WORKSPACE,
+        )
+        require(
+            lost_read["value"]
+            == {
+                "catalog/customers": "table-2",
+                "catalog/lost": "table-lost",
+                "catalog/orders": "table-1",
+            },
+            "lost-ack historical read mismatch",
+        )
+
         summary = {
             "status": "passed",
             "campaign": "sealed-wal-real-s3-owner",
@@ -128,6 +174,7 @@ def main():
                 "lost_ack_recovery": True,
                 "stale_owner_fencing": True,
                 "same_head_single_winner": True,
+                "exact_historical_reads": True,
             },
             "trials": len(run.trials),
         }

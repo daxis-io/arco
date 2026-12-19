@@ -1,7 +1,7 @@
 //! Loopback/staging actor for the catalog-shaped bounded journal arm.
 
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     fs::{self, OpenOptions},
     io::{self, Write},
     path::PathBuf,
@@ -22,7 +22,9 @@ use moraine_slatedb_probe::catalog_journal::CatalogJournalAuthority;
 use moraine_slatedb_probe::journal::{
     Change, ObjectJournalAuthority, ObjectJournalGc, RevisionToken,
 };
-use moraine_slatedb_probe::sealed_wal::{SealedWalOwner, WalCommitResult};
+use moraine_slatedb_probe::sealed_wal::{
+    SealedWalOwner, SealedWalReader, WalCommitResult, WalToken,
+};
 use serde_json::{Value, json};
 
 const BUCKET: &str = "moraine-loopback";
@@ -464,6 +466,28 @@ async fn run(
                 std::process::exit(97);
             }
             Ok(output)
+        }
+        ("sealed-read", [epoch, slot, revision, digest]) => {
+            let digest = hex::decode(digest)?;
+            let digest: [u8; 32] = digest
+                .try_into()
+                .map_err(|_| "sealed WAL digest must contain 32 bytes")?;
+            let token = WalToken {
+                root: "catalog".to_string(),
+                epoch: epoch.to_string(),
+                slot: slot.parse()?,
+                logical_revision: revision.parse()?,
+                digest,
+            };
+            let reader = SealedWalReader::new(storage, "catalog");
+            let state = reader.read_at(&token).await?;
+            let value = state
+                .into_iter()
+                .map(|(key, value)| {
+                    Ok::<_, Box<dyn std::error::Error>>((key, String::from_utf8(value.to_vec())?))
+                })
+                .collect::<Result<BTreeMap<_, _>>>()?;
+            Ok(json!({"status":"read", "value":value}))
         }
         ("sealed-stale-fence", []) => {
             let mut old = SealedWalOwner::attach(storage.clone(), "catalog", "stale-a").await?;

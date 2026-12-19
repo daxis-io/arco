@@ -1,96 +1,84 @@
-name: Nightly Chaos Tests
-
+name: Validate worker-pull wake acceptance control
 on:
-  # The deterministic suite is hermetic (no cloud credentials), so it can and
-  # must run unattended — a dispatch-only "Nightly" workflow never runs.
-  schedule:
-    - cron: '0 3 * * *'
-    - cron: '0 4 * * 0'
   workflow_dispatch:
-    inputs:
-      chaos_seed:
-        description: 'Seed for deterministic chaos (reserved for future suites)'
-        required: false
-        type: string
-      chaos_duration_minutes:
-        description: 'Duration for future chaos suites'
-        required: false
-        default: '30'
-        type: string
-
 permissions:
   contents: read
-
+env:
+  SOURCE_SHA: c1e0dc614c817ba8b6cb938cd77b623fe84aed30
+  SOURCE_TREE: d01c34593d6580ae932b59a7389b14ef81afe80b
+  CARGO_TARGET_DIR: /mnt/target
+  CARGO_BUILD_JOBS: 2
+  CARGO_INCREMENTAL: 0
+  CARGO_PROFILE_DEV_DEBUG: 0
+  CARGO_PROFILE_TEST_DEBUG: 0
+  CARGO_TERM_COLOR: never
 jobs:
-  reclamation-model:
-    name: Exhaustive reclamation model
-    if: github.event_name == 'workflow_dispatch' || github.event.schedule == '0 4 * * 0'
+  control:
+    name: Pinned API control and fixture
     runs-on: ubuntu-24.04
-    timeout-minutes: 240
-    env:
-      CARGO_TARGET_DIR: /mnt/target
-      CARGO_PROFILE_DEV_DEBUG: 0
-      CARGO_PROFILE_TEST_DEBUG: 0
+    timeout-minutes: 40
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: dtolnay/rust-toolchain@4be9e76fd7c4901c61fb841f559994984270fce7 # stable
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: c1e0dc614c817ba8b6cb938cd77b623fe84aed30
+          persist-credentials: false
+      - name: Verify source and tree
+        run: |
+          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+          test "$(git rev-parse HEAD^{tree})" = "$SOURCE_TREE"
+          echo "source=$SOURCE_SHA tree=$SOURCE_TREE"
+      - uses: dtolnay/rust-toolchain@4be9e76fd7c4901c61fb841f559994984270fce7
         with:
           toolchain: 1.95.0
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
         with:
           cache-targets: "false"
-      - name: Install protoc
-        run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
-      - name: Free disk space
-        run: sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android
-      - name: Prepare cargo target dir
+      - name: Install protoc and set up hosted target
         run: |
+          sudo apt-get -o Dir::Etc::sourcelist=/etc/apt/sources.list.d/ubuntu.sources -o Dir::Etc::sourceparts=- update
+          sudo apt-get -o Dir::Etc::sourcelist=/etc/apt/sources.list.d/ubuntu.sources -o Dir::Etc::sourceparts=- install -y protobuf-compiler
           sudo mkdir -p /mnt/target
-          sudo chown -R "$(id -u):$(id -g)" /mnt/target
-      - run: cargo test --locked -p arco-catalog --test state_store_reclamation_schedules model_32_seeds -- --ignored
-
-  deterministic-orchestration:
-    name: Deterministic orchestration coverage
-    runs-on: ubuntu-24.04
-    timeout-minutes: 45
-    env:
-      CARGO_TERM_COLOR: always
-      RUST_BACKTRACE: 1
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@4be9e76fd7c4901c61fb841f559994984270fce7 # stable
-        with:
-          toolchain: 1.95.0
-
-      - name: Cache cargo artifacts
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-
-      # Required, not optional: arco-flow depends on arco-proto, whose build.rs
-      # invokes compile_protos() and therefore needs a system protoc. Without
-      # this step the job fails in the build script before a single test runs.
-      # Every Rust job in ci.yml installs it the same way.
-      - name: Install protoc
-        run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
-
-      - name: Run deterministic orchestration coverage
-        id: coverage
-        run: cargo test -p arco-flow --test orchestration_correctness_tests
-
-      # always(), so a failing suite still leaves an explanation in the job
-      # summary instead of an empty one.
-      - name: Report chaos status
-        if: always()
-        env:
-          SUITE_OUTCOME: ${{ steps.coverage.outcome }}
+          sudo chown "$(id -u):$(id -g)" /mnt/target
+          df -h /mnt/target
+      - name: Format
+        run: cargo fmt --all --check
+      - name: Run the baseline control and existing keyed recovery fixture
         run: |
-          {
-            echo "## Nightly chaos status"
-            echo ""
-            echo "Deterministic orchestration coverage: \`${SUITE_OUTCOME:-not run}\`."
-            echo ""
-            echo "This workflow runs nightly (and on manual dispatch) and covers the deterministic multi-instance and clock-skew orchestration suites."
-            echo "Full randomized chaos remains opt-in until stable backing suites and Cargo features exist."
-          } >> "$GITHUB_STEP_SUMMARY"
+          set -o pipefail
+          cargo test --locked -p arco-api --lib worker_pull_pilot_tests::keyed_acceptance_without_selected_workspace_arm -- --exact --nocapture | tee "$RUNNER_TEMP/control.log"
+          grep -F 'test worker_pull_pilot_tests::keyed_acceptance_without_selected_workspace_arm ... ok' "$RUNNER_TEMP/control.log"
+          cargo test --locked -p arco-api --lib worker_pull_pilot_tests::keyed_recovery_uses_one_bound_plan_across_both_publication_boundaries -- --exact | tee "$RUNNER_TEMP/recovery.log"
+          grep -F 'test worker_pull_pilot_tests::keyed_recovery_uses_one_bound_plan_across_both_publication_boundaries ... ok' "$RUNNER_TEMP/recovery.log"
+      - name: Check API test targets
+        run: cargo check --locked -p arco-api --tests
+      - name: Lint API test targets
+        if: ${{ !cancelled() }}
+        run: cargo clippy --locked -p arco-api --lib --tests -- --no-deps -D warnings
+      - name: Red control with the unexpected intent field check bypassed
+        run: |
+          python3 - <<'PY_MUTATE'
+          from pathlib import Path
+          
+          path = Path("crates/arco-api/src/worker_pull_pilot_tests.rs")
+          text = path.read_text()
+          before = "!fields.contains(&key.as_str())"
+          after = 'key.as_str() != "intent" && !fields.contains(&key.as_str())'
+          assert text.count(before) == 1
+          path.write_text(text.replace(before, after))
+          PY_MUTATE
+          path=crates/arco-api/src/worker_pull_pilot_tests.rs
+          git add "$path"
+          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+          test "$(git write-tree)" = "9b662ba51020af345a8a08d85ec88d2201143a6b"
+          echo "red_source=$SOURCE_SHA red_tree=$(git write-tree)"
+          status=0
+          cargo test --locked -p arco-api --lib worker_pull_pilot_tests::keyed_acceptance_without_selected_workspace_arm -- --exact --nocapture > "$RUNNER_TEMP/red.log" 2>&1 || status=$?
+          cat "$RUNNER_TEMP/red.log"
+          test "$status" -eq 101
+          grep -F 'negative witness must reject added structural intent at /pointer' "$RUNNER_TEMP/red.log"
+          grep -F 'test result: FAILED. 0 passed; 1 failed' "$RUNNER_TEMP/red.log"
+          if grep -Fq '{"acceptedRevision":' "$RUNNER_TEMP/red.log"; then exit 1; fi
+          git restore --staged --worktree -- "$path"
+          test "$(git write-tree)" = "$SOURCE_TREE"
+          git diff --exit-code

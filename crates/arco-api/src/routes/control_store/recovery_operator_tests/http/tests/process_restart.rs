@@ -16,6 +16,7 @@ use tokio::process::Command;
 use super::*;
 
 mod s3;
+mod staging;
 
 const ACTOR_DIR: &str = "ARCO_RECOVERY_PROCESS_ACTOR_DIR";
 const ACTOR_PHASE: &str = "ARCO_RECOVERY_PROCESS_ACTOR_PHASE";
@@ -97,7 +98,7 @@ impl ActorStore {
                 let prefix = target.case_prefix(dir);
                 if let Some(phase) = phase {
                     let http = File::create_new(dir.join(format!("{phase}.http.jsonl"))).unwrap();
-                    target.observe(&prefix, Some(http));
+                    target.observe(&prefix, Some(http), Some(phase));
                 }
                 (Box::new(target.backend()), None, Some(prefix))
             },
@@ -248,6 +249,24 @@ async fn recovery_actor() {
     let dir = std::env::var_os(ACTOR_DIR).expect("actor fixture directory");
     let dir = Path::new(&dir);
     let phase = std::env::var(ACTOR_PHASE).unwrap();
+    let staged = std::env::var_os(staging::ADMISSION).is_some();
+    let endpoint = if staged {
+        Some(staging::admit(Some((dir, &phase))).1)
+    } else if dir
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(s3::is_transport_phase)
+        || s3::is_transport_phase(&phase)
+    {
+        assert!(s3::transport_enabled());
+        Some(
+            s3::Target::from_env()
+                .expect("admitted emulator")
+                .loopback_transport_endpoint(),
+        )
+    } else {
+        None
+    };
     let cut = match phase.as_str() {
         "claim" => Some(Cut::Claim),
         "head-unapplied" => Some(Cut::HeadUnapplied),
@@ -267,7 +286,7 @@ async fn recovery_actor() {
     let request: RecoveryRequest =
         serde_json::from_slice(&fs::read(dir.join("approval.json")).unwrap()).unwrap();
     if s3::is_transport_phase(&phase) {
-        s3::install_transport_fault(dir, &phase, &request);
+        s3::install_transport_fault(dir, &phase, &request, &endpoint.unwrap(), staged);
     }
     let trace = File::create_new(dir.join(format!("{phase}.jsonl"))).unwrap();
     let disk = ActorStore::open(dir, Some(trace), cut, Some(&phase));
@@ -364,6 +383,7 @@ async fn selected(disk: &ActorStore, key: &str) -> (Bytes, String) {
 
 #[tokio::test]
 async fn recovery_across_os_processes() {
+    assert!(std::env::var_os(staging::ADMISSION).is_none());
     let retained = std::env::var_os(TRACE_DIR);
     if s3::Target::from_env().is_some() {
         assert!(
@@ -376,10 +396,18 @@ async fn recovery_across_os_processes() {
         .map_or_else(tempfile::tempdir, tempfile::tempdir_in)
         .unwrap();
     if retained.is_some() {
-        run_process_cases(&temp.keep()).await;
+        run_process_cases(&temp.keep(), false).await;
     } else {
-        run_process_cases(temp.path()).await;
+        run_process_cases(temp.path(), false).await;
     }
+}
+
+#[tokio::test]
+#[ignore = "requires the private versioned S3 staging admission and verified actor"]
+async fn recovery_transport_staging() {
+    let (trace, _) = staging::admit(None);
+    let root = tempfile::tempdir_in(trace).unwrap().keep();
+    run_process_cases(&root, true).await;
 }
 
 #[allow(
@@ -387,25 +415,29 @@ async fn recovery_across_os_processes() {
     clippy::too_many_lines,
     reason = "retain the evidence path and keep each scenario’s cut and replay assertions together"
 )]
-async fn run_process_cases(root: &Path) {
+async fn run_process_cases(root: &Path, staged: bool) {
     println!("catalog recovery process traces: {}", root.display());
     let target = s3::Target::from_env();
     if let Some(target) = &target {
-        target.observe(&target.prefix, None);
+        target.observe(&target.prefix, None, None);
     }
     let s3_enabled = target.is_some();
     let mut pids = std::collections::HashSet::new();
-    let mut cases = vec![
-        ("claim-only", "claim", Cut::Claim),
-        ("unapplied-cas", "head-unapplied", Cut::HeadUnapplied),
-        (
-            "applied-handler-interrupted",
-            "head-handler-interrupted",
-            Cut::HeadAdapterSucceeded,
-        ),
-        ("exact-witness", "witness", Cut::Witness),
-        ("superseded-witness", "witness", Cut::Witness),
-    ];
+    let mut cases = if staged {
+        Vec::new()
+    } else {
+        vec![
+            ("claim-only", "claim", Cut::Claim),
+            ("unapplied-cas", "head-unapplied", Cut::HeadUnapplied),
+            (
+                "applied-handler-interrupted",
+                "head-handler-interrupted",
+                Cut::HeadAdapterSucceeded,
+            ),
+            ("exact-witness", "witness", Cut::Witness),
+            ("superseded-witness", "witness", Cut::Witness),
+        ]
+    };
     let wire_enabled = std::env::var_os(s3::WIRE_ENDPOINT).is_some();
     let transport_enabled = s3::transport_enabled();
     if wire_enabled {
@@ -420,6 +452,8 @@ async fn run_process_cases(root: &Path) {
             .as_ref()
             .expect("transport fault requires an admitted S3 target")
             .loopback_transport_endpoint();
+    }
+    if transport_enabled || staged {
         cases.extend([
             (
                 "transport-applied",
@@ -433,7 +467,7 @@ async fn run_process_cases(root: &Path) {
             ),
         ]);
     }
-    let matched_seed = if wire_enabled || transport_enabled {
+    let matched_seed = if wire_enabled || transport_enabled || staged {
         Some(Seed::new(Arc::new(TracingMemoryBackend::new())).await)
     } else {
         None

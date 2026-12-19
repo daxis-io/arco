@@ -139,7 +139,7 @@ impl Target {
         endpoint
     }
 
-    pub(super) fn observe(&self, prefix: &str, trace: Option<File>) {
+    pub(super) fn observe(&self, prefix: &str, trace: Option<File>, phase: Option<&str>) {
         assert!(
             HTTP.set(HttpScope {
                 host: self.host.clone(),
@@ -147,6 +147,9 @@ impl Target {
                 prefix: format!("{prefix}/"),
                 object_root: format!("/{}/{prefix}/", self.bucket),
                 trace,
+                staged_phase: phase
+                    .filter(|_| std::env::var_os(super::staging::ADMISSION).is_some())
+                    .map(str::to_owned),
             })
             .is_ok(),
             "duplicate HTTP scope"
@@ -157,10 +160,15 @@ impl Target {
     }
 }
 
-pub(super) fn install_transport_fault(dir: &Path, phase: &str, request: &RecoveryRequest) {
-    assert!(transport_enabled() && dir.file_name().and_then(|name| name.to_str()) == Some(phase));
+pub(super) fn install_transport_fault(
+    dir: &Path,
+    phase: &str,
+    request: &RecoveryRequest,
+    endpoint: &Url,
+    staged: bool,
+) {
+    assert!(dir.file_name().and_then(|name| name.to_str()) == Some(phase));
     let target = Target::from_env().expect("admitted S3 target");
-    let endpoint = target.loopback_transport_endpoint();
     let prefix = target.case_prefix(dir);
     let scope = AuthorityScope::workspace(TENANT, WORKSPACE).unwrap();
     let path = object_store::path::Path::parse(format!(
@@ -175,13 +183,16 @@ pub(super) fn install_transport_fault(dir: &Path, phase: &str, request: &Recover
     let body = fs::read(dir.join("proposed-head")).unwrap();
     assert!(!body.is_empty() && body.len() <= CAP);
     QUALIFICATION_PUT_FAULT
-        .set(QualificationPutFault::new(
-            &endpoint,
-            &path,
-            if_match,
-            body.into(),
-            phase == "transport-applied",
-        ))
+        .set(
+            QualificationPutFault::new(
+                endpoint,
+                &path,
+                if_match,
+                body.into(),
+                phase == "transport-applied",
+            )
+            .require_exact_request(staged),
+        )
         .unwrap();
 }
 
@@ -215,6 +226,7 @@ struct HttpScope {
     prefix: String,
     object_root: String,
     trace: Option<File>,
+    staged_phase: Option<String>,
 }
 
 static HTTP: OnceLock<HttpScope> = OnceLock::new();
@@ -247,6 +259,20 @@ fn before(
         .strip_prefix(&scope.object_root)
         .expect("request inside admitted S3 prefix");
     let object = object_store::path::Path::from_url_path(object).unwrap();
+    if method == "PUT"
+        && let Some(phase) = &scope.staged_phase
+    {
+        let object = object.as_ref();
+        assert!(
+            is_transport_phase(phase)
+                && ((object.ends_with(HEAD) && if_match && !if_none_match_star)
+                    || (if_none_match_star
+                        && !if_match
+                        && (object.contains("/test-recovery/approvals/")
+                            || object.contains("/decision-audit/v1/attempts/")))),
+            "PUT outside the staged actor budget"
+        );
+    }
     emit(&json!({
         "send": method, "object": object.as_ref(), "if_match": if_match,
         "if_none_match_star": if_none_match_star,

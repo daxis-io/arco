@@ -157,11 +157,11 @@ def verify_inventory(root, inventory, scope):
             "delete_markers": 0, "head_history_and_current_outcome_match": True}
 
 
-def fault_observations(root, scratch, prefix):
+def fault_observations(root, scratch, prefix, names=(*WIRE_CASES, *TRANSPORT_CASES)):
     journal = scratch / "wire.jsonl"
     rows = trace(journal) if journal.is_file() else []
     evidence = {}
-    for name in (*WIRE_CASES, *TRANSPORT_CASES):
+    for name in names:
         case = root / name
         inventory_path = scratch / f"{name}.versions.json"
         inventory = load(inventory_path) if inventory_path.is_file() else {}
@@ -234,6 +234,11 @@ def fault_observations(root, scratch, prefix):
 
 def verify_faults(root, observations):
     pids = {load(path)["pid"] for name in CASES for path in (root / name).glob("*.exit.json")}
+    verify_fault_cases(observations, pids)
+    require(len(pids) == 29, "all legacy, wire and transport actors retired")
+
+
+def verify_fault_cases(observations, pids):
     match = {}
     for name, case in observations.items():
         applied = name in ("wire-applied", "transport-applied")
@@ -319,7 +324,6 @@ def verify_faults(root, observations):
             else:
                 require(not stored, "no historical witness or linked outcome")
     require(len(set(match.values())) == 1, "matched original and proposed HEAD bytes and If-Match")
-    require(len(pids) == 29, "all legacy, wire and transport actors retired")
 
 
 def sanitize(case):

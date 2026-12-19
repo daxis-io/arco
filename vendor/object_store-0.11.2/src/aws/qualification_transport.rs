@@ -40,6 +40,7 @@ pub struct QualificationPutFault {
     if_match: HeaderValue,
     body: Bytes,
     forward: bool,
+    require_exact_request: bool,
     started: AtomicBool,
     receipt: OnceLock<QualificationPutReceipt>,
 }
@@ -94,9 +95,16 @@ impl QualificationPutFault {
             if_match,
             body,
             forward,
+            require_exact_request: false,
             started: AtomicBool::new(false),
             receipt: OnceLock::new(),
         }
+    }
+
+    /// Allow If-Match only on the exact selected request in a staged actor.
+    pub fn require_exact_request(mut self, required: bool) -> Self {
+        self.require_exact_request = required;
+        self
     }
 
     /// Read the receipt after the delegate has returned its injected error.
@@ -105,7 +113,7 @@ impl QualificationPutFault {
     }
 
     pub(crate) fn matches(&self, request: &Request, payload: Option<&PutPayload>) -> bool {
-        request.method() == Method::PUT
+        let matches = request.method() == Method::PUT
             && request.url() == &self.url
             && request
                 .headers()
@@ -119,7 +127,17 @@ impl QualificationPutFault {
                         .iter()
                         .flat_map(|chunk| chunk.iter())
                         .eq(self.body.iter())
-            })
+            });
+        if self.require_exact_request
+            && request.method() == Method::PUT
+            && (request.url().path() == self.url.path() || request.headers().contains_key(IF_MATCH))
+        {
+            assert!(
+                matches,
+                "selected qualification PUT differs from the admitted request"
+            );
+        }
+        matches
     }
 
     pub(crate) async fn execute(

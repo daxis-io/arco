@@ -3274,16 +3274,22 @@ fn fixture_parquet(schema: Arc<Schema>, arrays: Vec<ArrayRef>) -> Bytes {
     Bytes::from(writer.into_inner().unwrap())
 }
 
-async fn commit_delta(router: &Router, table_id: &str, token: &str, version: i64, log: &str) {
+async fn commit_delta(
+    router: &Router,
+    table_id: &str,
+    token: &str,
+    version: i64,
+    log: &str,
+) -> Value {
     let path = format!("/api/v1/delta/tables/{table_id}/commits");
-    let (status, staged) = post_json(
+    let (stage_status, staged) = post_json(
         router,
         &format!("{path}/stage"),
         token,
         json!({"payload": log}),
     )
     .await;
-    assert_eq!(status, StatusCode::OK, "{staged}");
+    assert_eq!(stage_status, StatusCode::OK, "{staged}");
     let (status, committed) = post_json(
         router,
         &path,
@@ -3300,6 +3306,8 @@ async fn commit_delta(router: &Router, table_id: &str, token: &str, version: i64
         committed.get("version").and_then(Value::as_i64),
         Some(version)
     );
+    json!({"stage_http":stage_status.as_u16(),"commit_http":status.as_u16(),
+           "version":committed.get("version"),"delta_log_path":committed.get("delta_log_path")})
 }
 
 fn extension_path(extension: &str, table_id: &str) -> String {

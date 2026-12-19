@@ -1,8 +1,9 @@
 """Qualify and optionally serve the pinned #690 owner against fresh private MinIO."""
 
 import argparse
+from base64 import b64encode
 from contextlib import contextmanager
-from hashlib import sha256
+from hashlib import md5, sha256
 import json
 import os
 from pathlib import Path
@@ -16,6 +17,7 @@ import time
 from urllib.error import HTTPError, URLError
 from urllib.request import ProxyHandler, build_opener
 from uuid import uuid4
+from xml.etree import ElementTree
 
 
 ARCO_BASE = "dbd357094e4c387f9b076c290b5dd7e0a1f3d8e2"
@@ -39,7 +41,7 @@ def child(command, env, log):
                     process.wait(timeout=10)
                 except subprocess.TimeoutExpired:
                     process.kill()
-                    process.wait()
+                    process.wait(timeout=5)
 
 
 def minio_endpoint(process, log):
@@ -63,12 +65,20 @@ def minio_endpoint(process, log):
 
 
 def create_private_bucket(endpoint, bucket, user, password, env):
-    subprocess.run(
-        ["curl", "-q", "--config", "-", "--noproxy", "*", "--proto", "=http",
-         "--aws-sigv4", "aws:amz:us-east-1:s3", "--request", "PUT",
-         "--fail", "--silent", "--show-error", "--max-time", "10", f"{endpoint}/{bucket}"],
-        input=f'user = "{user}:{password}"\n'.encode(), env=env, check=True,
-    )
+    signed = ["curl", "-q", "--config", "-", "--noproxy", "*", "--proto", "=http",
+              "--aws-sigv4", "aws:amz:us-east-1:s3", "--fail", "--silent", "--show-error",
+              "--max-time", "10"]
+    credentials = f'user = "{user}:{password}"\n'.encode()
+    url = f"{endpoint}/{bucket}"
+    subprocess.run([*signed, "--request", "PUT", url], input=credentials, env=env, check=True)
+    xml = b'<VersioningConfiguration xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Status>Enabled</Status></VersioningConfiguration>'
+    checksum = b64encode(md5(xml, usedforsecurity=False).digest()).decode()
+    subprocess.run([*signed, "--request", "PUT", "--header", f"Content-MD5: {checksum}",
+                    "--data-binary", xml.decode(), url + "?versioning"],
+                   input=credentials, env=env, check=True)
+    versioning = subprocess.check_output([*signed, url + "?versioning"], input=credentials, env=env)
+    if ElementTree.fromstring(versioning).findtext("{*}Status") != "Enabled":
+        raise RuntimeError("fixture bucket versioning is not enabled")
     opener = build_opener(ProxyHandler({}))
     try:
         with opener.open(f"{endpoint}/{bucket}?list-type=2", timeout=3):
@@ -132,6 +142,7 @@ def run(actor, axon, serve, storage_parent):
             "minio_origin": endpoint,
             "minio_data_directory": str(data),
             "anonymous_bucket_list": 403,
+            "bucket_versioning": "Enabled",
         }, indent=2) + "\n")
         actor_env = dict(env, AWS_ENDPOINT=endpoint, AWS_ALLOW_HTTP="true", AWS_REGION="us-east-1",
                          AWS_ACCESS_KEY_ID=user, AWS_SECRET_ACCESS_KEY=password,
@@ -140,20 +151,28 @@ def run(actor, axon, serve, storage_parent):
         if serve:
             actor_env["ARCO_PREVIEW_SERVE"] = "1"
         actor_log = directory / "owner.log"
-        with child([actor, "--ignored", "--exact", TEST], actor_env, actor_log) as owner:
-            receipt = directory / "receipt.json"
-            deadline = time.monotonic() + 120
-            while not receipt.exists() and owner.poll() is None and minio.poll() is None:
-                if time.monotonic() >= deadline:
-                    raise RuntimeError(f"owner qualification timed out; see {actor_log}")
-                time.sleep(0.05)
-            if not receipt.exists():
-                raise RuntimeError(f"owner qualification failed; see {actor_log}")
-            print(receipt, flush=True)
-            while owner.poll() is None and minio.poll() is None:
-                time.sleep(0.2)
-            if owner.poll() != 0:
-                raise RuntimeError(f"fixture process failed; see {actor_log} and {log}")
+        try:
+            with child([actor, "--ignored", "--exact", TEST], actor_env, actor_log) as owner:
+                receipt = directory / "receipt.json"
+                deadline = time.monotonic() + 120
+                while not receipt.exists() and owner.poll() is None and minio.poll() is None:
+                    if time.monotonic() >= deadline:
+                        raise RuntimeError(f"owner qualification timed out; see {actor_log}")
+                    time.sleep(0.05)
+                if not receipt.exists():
+                    raise RuntimeError(f"owner qualification failed; see {actor_log}")
+                print(receipt, flush=True)
+                shutdown_deadline = deadline + (3600 if serve else 0)
+                while owner.poll() is None and minio.poll() is None:
+                    if time.monotonic() >= shutdown_deadline:
+                        raise RuntimeError(f"fixture did not shut down on time; see {actor_log}")
+                    time.sleep(0.2)
+                if owner.poll() != 0:
+                    raise RuntimeError(f"fixture process failed; see {actor_log} and {log}")
+        finally:
+            if serve:
+                for name in ("reader-a.jwt", "reader-b.jwt", "activation.jwt"):
+                    (directory / name).unlink(missing_ok=True)
 
 
 def control(path, command):

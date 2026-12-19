@@ -7,6 +7,8 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
+use arco_core::storage::ObjectMeta;
+use arco_storage_object_store::exact_provider_version;
 use arrow::array::Array as _;
 use base64::Engine as _;
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
@@ -23,11 +25,14 @@ const DATA_SHA: &str = "55deb795ce237f5eecdc6ba8114f779213cf501775564408593ded80
 const LOG_SHA: &str = "f57e2c0deac64ad9598fcd20de430d2c60f58295efed8edc28687ccf0033e4d8";
 const OTHER_READER: &str = "user_unrelated";
 const ACTIVATION: &str = "user_activation";
+const SELECT_DENIED: &str = "credential_scope_denied:authz_absence_of_allow";
+const CHANGED_OBJECT: &str = "delta_read_object_identity_mismatch";
 
 static BUCKET_PATH: OnceLock<String> = OnceLock::new();
 static ANALYTICAL: AtomicUsize = AtomicUsize::new(0);
 static CONDITIONAL_GETS: AtomicUsize = AtomicUsize::new(0);
 static PARTIAL_REPLIES: AtomicUsize = AtomicUsize::new(0);
+static PRECONDITION_REPLIES: AtomicUsize = AtomicUsize::new(0);
 
 fn observe_request(method: &str, host: &str, path: &str, prefix: Option<&str>, if_match: bool) {
     let bucket = BUCKET_PATH.get().unwrap();
@@ -54,8 +59,12 @@ fn observe_request(method: &str, host: &str, path: &str, prefix: Option<&str>, i
 }
 
 fn observe_response(method: &str, _: usize, status: Option<u16>, _: bool) {
-    if method == "GET" && status == Some(206) {
-        PARTIAL_REPLIES.fetch_add(1, Ordering::Relaxed);
+    if method == "GET" {
+        match status {
+            Some(206) => PARTIAL_REPLIES.fetch_add(1, Ordering::Relaxed),
+            Some(412) => PRECONDITION_REPLIES.fetch_add(1, Ordering::Relaxed),
+            _ => 0,
+        };
     }
 }
 
@@ -204,6 +213,7 @@ impl Preview {
         let status = response.status();
         if status.is_success() {
             assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+            assert!(!response.headers().contains_key(header::ETAG));
         }
         let body: Value = response.json().await.unwrap();
         assert_eq!(
@@ -220,10 +230,22 @@ impl Preview {
         body
     }
 
-    async fn denied(&self, operation: &str, token: &str, body: &Value, status: StatusCode) {
+    async fn denied(
+        &self,
+        operation: &str,
+        token: &str,
+        body: &Value,
+        status: StatusCode,
+        code: &str,
+        message: &str,
+    ) -> Value {
         let before = ANALYTICAL.load(Ordering::Relaxed);
-        self.post(operation, token, body, status).await;
-        assert_eq!(ANALYTICAL.load(Ordering::Relaxed), before, "{operation}");
+        let result = self.post(operation, token, body, status).await;
+        assert_error(&result, code, message);
+        let attempts = ANALYTICAL.load(Ordering::Relaxed) - before;
+        assert_eq!(attempts, 0, "{operation}");
+        json!({"operation":operation,"status":status.as_u16(),"error":result.get("error"),
+               "analytical_s3_attempts":attempts})
     }
 
     #[allow(
@@ -236,7 +258,7 @@ impl Preview {
         request: &Value,
         object: &Value,
         bytes: &[u8],
-        meta: &arco_core::storage::ObjectMeta,
+        meta: &ObjectMeta,
     ) -> Value {
         let file = object["path"].as_str().unwrap();
         let end = bytes.len() - 1;
@@ -261,17 +283,84 @@ impl Preview {
             result["object_version_sha256"],
             digest(meta.version.as_bytes())
         );
-        let etag = meta.etag.as_deref().unwrap();
-        assert!(etag.starts_with('"') && etag.ends_with('"') && etag.len() > 2);
         let actual = base64::engine::general_purpose::STANDARD
             .decode(result["data_base64"].as_str().unwrap())
             .unwrap();
         assert_eq!(actual, bytes[1..end]);
-        json!({"object":object,"range":result["range"],"range_sha256":digest(&actual),
-               "object_version_sha256": result["object_version_sha256"],
-               "content_etag":format!("\"{}\"", object["sha256"].as_str().unwrap()),
-               "minio_status":206,"conditional_gets":1})
+        json!({"owner_input_identity":result["input_identity"],"owner_object":result["object"],
+               "owner_range":result["range"],"range_sha256":digest(&actual),
+               "owner_object_version_sha256":result["object_version_sha256"],
+               "provider_head":provider_evidence(meta),
+               "minio_status":206,"if_match_gets":1})
     }
+}
+
+fn assert_error(result: &Value, code: &str, message: &str) {
+    assert_eq!(
+        result.get("error"),
+        Some(&json!({"error_code":code,"message":message}))
+    );
+}
+
+fn provider_evidence(meta: &ObjectMeta) -> Value {
+    let etag = meta.etag.as_deref().unwrap();
+    assert!(etag.starts_with('"') && etag.ends_with('"') && etag.len() > 2);
+    let version_id = exact_provider_version(&meta.version).expect("non-null MinIO version ID");
+    json!({"etag":etag,"version_id":version_id,"adapter_version_token_sha256":digest(meta.version.as_bytes())})
+}
+
+// This run retains the original and both replacements in its fresh versioned bucket.
+async fn replacement_control(
+    preview: &Preview,
+    token: &str,
+    request: &Value,
+    storage: &ScopedStorage,
+    path: &str,
+    original: &Bytes,
+    original_meta: &ObjectMeta,
+) -> Value {
+    let mut changed = original.to_vec();
+    *changed.first_mut().unwrap() ^= 1;
+    let mut results = Vec::new();
+    for (bytes, same_content, provider_status, replies) in [
+        (original.clone(), true, 206, &PARTIAL_REPLIES),
+        (changed.into(), false, 412, &PRECONDITION_REPLIES),
+    ] {
+        assert!(matches!(
+            storage
+                .put_raw(path, bytes, WritePrecondition::None)
+                .await
+                .unwrap(),
+            WriteResult::Success { .. }
+        ));
+        let current = storage.head_raw(path).await.unwrap().unwrap();
+        assert_eq!(current.etag == original_meta.etag, same_content);
+        assert_ne!(
+            exact_provider_version(&current.version),
+            exact_provider_version(&original_meta.version)
+        );
+        let before = (
+            ANALYTICAL.load(Ordering::Relaxed),
+            CONDITIONAL_GETS.load(Ordering::Relaxed),
+            replies.load(Ordering::Relaxed),
+        );
+        let result = preview
+            .post("objects", token, request, StatusCode::CONFLICT)
+            .await;
+        assert_error(&result, "CONFLICT", CHANGED_OBJECT);
+        assert_eq!(
+            (
+                ANALYTICAL.load(Ordering::Relaxed),
+                CONDITIONAL_GETS.load(Ordering::Relaxed),
+                replies.load(Ordering::Relaxed)
+            ),
+            (before.0 + 1, before.1 + 1, before.2 + 1)
+        );
+        results.push(json!({"replacement_has_same_content":same_content,"provider_head":provider_evidence(&current),
+                            "minio_status":provider_status,"if_match_gets":1,
+                            "owner_status":409,"owner_error":result.get("error")}));
+    }
+    json!(results)
 }
 
 struct SelectAdmin<'a> {
@@ -281,7 +370,7 @@ struct SelectAdmin<'a> {
 }
 
 impl SelectAdmin<'_> {
-    async fn set(&self, allowed: bool) {
+    async fn set(&self, allowed: bool) -> u16 {
         let response = self
             .router
             .clone()
@@ -296,6 +385,7 @@ impl SelectAdmin<'_> {
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::NO_CONTENT);
+        response.status().as_u16()
     }
 }
 
@@ -315,6 +405,7 @@ fn write_token(path: &Path, token: &str) {
 async fn local_governed_delta_preview_minio() {
     let (root, workspace) = validate_storage();
     let directory = std::path::PathBuf::from(env::var_os("ARCO_PREVIEW_DIRECTORY").unwrap());
+    let serve = env::var_os("ARCO_PREVIEW_SERVE").is_some();
     let source = directory.join("oracle");
     let (data, log, parquet) = oracle(&source);
     let key = jsonwebtoken::EncodingKey::from_rsa_pem(
@@ -360,8 +451,9 @@ async fn local_governed_delta_preview_minio() {
     let mut config = production_rs256_config(&root);
     config.jwt.rs256_public_key_pem = Some(public_pem.into());
     let admin_router = router(config.clone(), backend.clone());
-    commit_delta(&admin_router, table, &reader, 0, &log).await;
+    let commit = commit_delta(&admin_router, table, &reader, 0, &log).await;
     let log_key = paths.delta_log_json(0).unwrap();
+    assert_eq!(commit["delta_log_path"], log_key);
     assert_eq!(
         fixture.storage.get_raw(&log_key).await.unwrap(),
         log.as_bytes()
@@ -399,12 +491,38 @@ async fn local_governed_delta_preview_minio() {
         url: format!("{endpoint}/extensions/delta-preview/{table}"),
     };
 
+    let ordinary_stage = preview
+        .client
+        .post(format!(
+            "{origin}/api/v1/delta/tables/{table}/commits/stage"
+        ))
+        .bearer_auth(&reader)
+        .json(&json!({"payload":log}))
+        .send()
+        .await
+        .unwrap()
+        .status();
+    assert_eq!(ordinary_stage, StatusCode::NOT_FOUND);
     let prepare = json!({"delta_version":0});
-    preview
-        .denied("prepare", &untrusted, &prepare, StatusCode::UNAUTHORIZED)
+    let untrusted_denial = preview
+        .denied(
+            "prepare",
+            &untrusted,
+            &prepare,
+            StatusCode::UNAUTHORIZED,
+            "UNAUTHORIZED",
+            "Invalid bearer token",
+        )
         .await;
-    preview
-        .denied("prepare", &other, &prepare, StatusCode::FORBIDDEN)
+    let missing_select = preview
+        .denied(
+            "prepare",
+            &other,
+            &prepare,
+            StatusCode::FORBIDDEN,
+            "FORBIDDEN",
+            SELECT_DENIED,
+        )
         .await;
     let started = Instant::now();
     let prepared = preview
@@ -451,28 +569,65 @@ async fn local_governed_delta_preview_minio() {
         .range(&reader, &request, &objects[1], &data, &data_meta)
         .await;
     request["request"] = json!({"action":"range","path":DATA,"start":1,"end":data.len()-1});
-    preview
-        .denied("objects", &other, &request, StatusCode::FORBIDDEN)
+    let replay_denial = preview
+        .denied(
+            "objects",
+            &other,
+            &request,
+            StatusCode::FORBIDDEN,
+            "FORBIDDEN",
+            "delta_read_binding_scope_denied",
+        )
         .await;
-    admin.set(false).await;
-    preview
-        .denied("objects", &reader, &request, StatusCode::FORBIDDEN)
+    let delete_status = admin.set(false).await;
+    let withdrawn = preview
+        .denied(
+            "objects",
+            &reader,
+            &request,
+            StatusCode::FORBIDDEN,
+            "FORBIDDEN",
+            SELECT_DENIED,
+        )
         .await;
-    admin.set(true).await;
+    let put_status = admin.set(true).await;
+    let mut list_request = request.clone();
+    list_request["request"] = json!({"action":"list"});
+    let restored_manifest = preview
+        .post("objects", &reader, &list_request, StatusCode::OK)
+        .await;
+    assert_eq!(restored_manifest, manifest);
+    let restored_meta = fixture.storage.head_raw(&data_key).await.unwrap().unwrap();
     let restored = preview
-        .range(&reader, &request, &objects[1], &data, &data_meta)
+        .range(&reader, &request, &objects[1], &data, &restored_meta)
         .await;
     assert_eq!(restored, baseline);
-    assert!(started.elapsed() < Duration::from_mins(1));
+    let elapsed = started.elapsed();
+    assert!(elapsed < Duration::from_mins(1));
 
+    let replacement = if serve {
+        Value::Null
+    } else {
+        replacement_control(
+            &preview,
+            &reader,
+            &request,
+            &fixture.storage,
+            &data_key,
+            &data,
+            &data_meta,
+        )
+        .await
+    };
     let token_a = directory.join("reader-a.jwt");
     let token_b = directory.join("reader-b.jwt");
     let activation_token = directory.join("activation.jwt");
-    write_token(&token_a, &reader);
-    write_token(&token_b, &other);
-    write_token(&activation_token, &activation);
+    if serve {
+        write_token(&token_a, &reader);
+        write_token(&token_b, &other);
+        write_token(&activation_token, &activation);
+    }
     let control_path = directory.join("control.sock");
-    let serve = env::var_os("ARCO_PREVIEW_SERVE").is_some();
     let control = serve.then(|| UnixListener::bind(&control_path).unwrap());
     let config_path = write_proof_json(
         &directory,
@@ -491,15 +646,20 @@ async fn local_governed_delta_preview_minio() {
             "owner_origin":origin,"owner_config":config_path,"input_identity":identity,
             "turntable_arco":{"endpoint":endpoint,"table_id":table,"tenant":TENANT,"workspace":workspace,"delta_versions":[0]},
             "full_name":"preview.analytics.snappy",
-            "readers":{"a":{"principal":READER,"token_file":token_a},"b":{"principal":OTHER_READER,"token_file":token_b}},
-        "activation":{"principal":ACTIVATION,"token_file":activation_token},
-            "token_expires_at_epoch_seconds":exp,"control_socket":serve.then_some(control_path),
-            "stage_http":200,"commit_http":200,"committed_version":0,
-            "oracle_log_sha256":LOG_SHA,"parquet":parquet,"manifest":objects,
+            "readers":{"a":{"principal":READER,"token_file":serve.then_some(token_a)},
+                       "b":{"principal":OTHER_READER,"token_file":serve.then_some(token_b)}},
+            "activation":{"principal":ACTIVATION,"token_file":serve.then_some(activation_token)},
+            "serve":serve,"token_expires_at_epoch_seconds":exp,"control_socket":serve.then_some(control_path),
+            "mount":{"ordinary_delta_stage_http":ordinary_stage.as_u16(),"preview_prepare_http":200,"owner_etag_header":null},
+            "commit":commit,
+            "log_sha256":{"axon_source":LOG_SHA,"staged":digest(log.as_bytes()),"served":objects[0]["sha256"]},
+            "parquet":parquet,"manifest":objects,
             "ranges":{"log":log_range,"parquet_before":baseline,"parquet_restored":restored},
-            "denials":{"jwt_signed_by_untrusted_key":401,"reader_b_prepare":403,"reader_b_replay":403,"reader_a_revoked":403,
-                       "analytical_s3_requests_each":0},
-            "select_admin":{"delete":204,"put":204,"restored_same_preparation":true,"elapsed_ms":started.elapsed().as_millis()}
+            "denials":{"jwt_signed_by_untrusted_key":untrusted_denial,"reader_b_prepare":missing_select,
+                       "reader_b_replays_a_preparation":replay_denial,"reader_a_after_select_delete":withdrawn},
+            "select_admin":{"delete":delete_status,"put":put_status,"restored_same_preparation":true,
+                            "restored_same_manifest":true,"elapsed_ms":elapsed.as_millis()},
+            "replacement_control":replacement
         }),
     );
     fs::rename(receipt, directory.join("receipt.json")).unwrap();
@@ -531,11 +691,11 @@ async fn serve_control(listener: UnixListener, admin: &SelectAdmin<'_>) {
         }
         let reply = match command.as_slice() {
             b"revoke\n" => {
-                admin.set(false).await;
+                assert_eq!(admin.set(false).await, 204);
                 "204\n"
             }
             b"restore\n" => {
-                admin.set(true).await;
+                assert_eq!(admin.set(true).await, 204);
                 "204\n"
             }
             b"count\n" => {

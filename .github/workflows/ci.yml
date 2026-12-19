@@ -184,6 +184,8 @@ jobs:
       CARGO_PROFILE_TEST_DEBUG: 0
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
       - uses: dtolnay/rust-toolchain@4be9e76fd7c4901c61fb841f559994984270fce7 # stable
         with:
           toolchain: 1.95.0
@@ -203,7 +205,9 @@ jobs:
         run: cargo test --locked -p arco-api --all-features --test storage_allocation_http_io -- --nocapture
       - run: cargo test -p arco-api --all-features --lib
       - name: Rehearse catalog reconciliation against versioned loopback S3
+        id: recovery-s3-proof
         env:
+          SOURCE_HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
           ARCO_RECOVERY_S3_BUCKET: arco-conformance
           ARCO_RECOVERY_S3_PREFIX: recovery-${{ github.run_id }}-${{ github.run_attempt }}
           ARCO_RECOVERY_S3_HOST: 127.0.0.1
@@ -214,29 +218,40 @@ jobs:
           AWS_SECRET_ACCESS_KEY: arco-emulator-password
           AWS_EC2_METADATA_DISABLED: 'true'
         run: |
+          set -o pipefail
           umask 077
+          test "$(git rev-parse HEAD)" = "$SOURCE_HEAD"
           docker compose up --detach --wait --wait-timeout 180 minio-init
           docker compose exec -T minio-init mc version enable emulator/arco-conformance
+          EMULATOR_IMAGE="$(docker inspect "$(docker compose ps -q minio)" --format '{{.Config.Image}}')"
+          export EMULATOR_IMAGE
           ARCO_RECOVERY_PROCESS_TRACE_DIR="$(mktemp -d "$RUNNER_TEMP/recovery-s3.XXXXXX")"
           export ARCO_RECOVERY_PROCESS_TRACE_DIR
           actor="$(cargo test --locked -p arco-api --all-features --lib --no-run --message-format=json |
             jq -er 'select(.reason == "compiler-artifact" and .target.name == "arco_api" and .executable != null) | .executable')"
-          git rev-parse HEAD 'HEAD^{tree}'
-          sha256sum "$actor" Cargo.lock rust-toolchain.toml
+          ACTOR_SHA256="$(sha256sum "$actor" | cut -d ' ' -f 1)"
+          export ACTOR_SHA256
           if ! "$actor" recovery_across_os_processes --nocapture > "$ARCO_RECOVERY_PROCESS_TRACE_DIR/log" 2>&1; then
-            sed -nE 's/^thread .* panicked at (crates\/[^:]+:[0-9]+:[0-9]+):$/\1/p' "$ARCO_RECOVERY_PROCESS_TRACE_DIR/log"
+            sed -nE 's|^thread .* panicked at (crates/[^:]+:[0-9]+:[0-9]+):$|\1|p' "$ARCO_RECOVERY_PROCESS_TRACE_DIR/log"
             exit 1
           fi
-          grep -E '^(versioned S3 reconciliation passed:|test result: ok[.] 1 passed;)' "$ARCO_RECOVERY_PROCESS_TRACE_DIR/log"
-          grep -q '^test result: ok[.] 1 passed;' "$ARCO_RECOVERY_PROCESS_TRACE_DIR/log"
-          docker compose exec -T minio-init mc ls --versions --recursive --json \
-            "emulator/arco-conformance/$ARCO_RECOVERY_S3_PREFIX/" > "$ARCO_RECOVERY_PROCESS_TRACE_DIR/versions.jsonl"
-          version="$(find "$ARCO_RECOVERY_PROCESS_TRACE_DIR" -path '*/exact-witness/reconcile.verified.json' \
-            -exec jq -er '.outcome_version | fromjson | .version' {} +)"
-          jq -es --arg version "$version" 'map(select(.key | contains("/decision-audit/v1/outcomes/"))) |
-            length == 1 and all(.[]; .versionId == $version)' \
-            "$ARCO_RECOVERY_PROCESS_TRACE_DIR/versions.jsonl" > /dev/null
-          echo 'Loopback inventory confirmed one immutable outcome version.'
+          printf '[default]\ns3 =\n    addressing_style = path\n' > "$ARCO_RECOVERY_PROCESS_TRACE_DIR/aws-config"
+          AWS_CONFIG_FILE="$ARCO_RECOVERY_PROCESS_TRACE_DIR/aws-config" AWS_SHARED_CREDENTIALS_FILE=/dev/null \
+            aws --endpoint-url "$AWS_ENDPOINT" --region "$AWS_REGION" --no-cli-pager --output json \
+            s3api list-object-versions --bucket "$ARCO_RECOVERY_S3_BUCKET" --no-paginate \
+            --prefix "$ARCO_RECOVERY_S3_PREFIX/exact-witness/" > "$ARCO_RECOVERY_PROCESS_TRACE_DIR/versions.json"
+          python3 .github/scripts/catalog_recovery_s3_evidence.py \
+            "$ARCO_RECOVERY_PROCESS_TRACE_DIR" "$actor" "$RUNNER_TEMP/recovery-s3-evidence"
+      - name: Upload verified catalog recovery evidence
+        if: steps.recovery-s3-proof.outcome == 'success'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: catalog-recovery-s3-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/recovery-s3-evidence/manifest.json
+            ${{ runner.temp }}/recovery-s3-evidence/qualification.json
+          if-no-files-found: error
+          retention-days: 30
       - run: cargo test -p arco-api --all-features --test orchestration_parity_gates_m1
       - run: cargo test -p arco-flow --features test-utils --lib
       - run: cargo test -p arco-flow --features "test-utils,legacy-scheduler" --lib

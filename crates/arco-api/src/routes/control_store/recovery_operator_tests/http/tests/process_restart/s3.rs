@@ -9,7 +9,7 @@ use super::*;
 
 pub(super) struct Target {
     bucket: String,
-    prefix: String,
+    pub(super) prefix: String,
     host: String,
 }
 
@@ -18,7 +18,13 @@ impl Target {
         let bucket = std::env::var("ARCO_RECOVERY_S3_BUCKET").ok()?;
         let prefix = std::env::var("ARCO_RECOVERY_S3_PREFIX").unwrap();
         let host = std::env::var("ARCO_RECOVERY_S3_HOST").unwrap();
-        assert!(!bucket.is_empty() && !host.is_empty());
+        assert!((3..=63).contains(&bucket.len()));
+        assert!(
+            bucket
+                .bytes()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, b'.' | b'-'))
+        );
+        assert!(!host.is_empty());
         assert!(prefix.split('/').all(|segment| {
             !segment.is_empty()
                 && segment
@@ -44,13 +50,14 @@ impl Target {
         S3StorageBackend::new(&self.bucket).unwrap()
     }
 
-    pub(super) fn observe(&self, dir: &Path, phase: &str, prefix: &str) {
-        let trace = File::create_new(dir.join(format!("{phase}.http.jsonl"))).unwrap();
-        HTTP.set((
-            self.host.clone(),
-            format!("/{}/{prefix}/", self.bucket),
+    pub(super) fn observe(&self, prefix: &str, trace: Option<File>) {
+        HTTP.set(HttpScope {
+            host: self.host.clone(),
+            bucket_path: format!("/{}", self.bucket),
+            prefix: format!("{prefix}/"),
+            object_root: format!("/{}/{prefix}/", self.bucket),
             trace,
-        ))
+        })
         .unwrap();
         QUALIFICATION_HTTP_OBSERVER
             .set(QualificationHttpObserver { before, after })
@@ -58,26 +65,57 @@ impl Target {
     }
 }
 
-static HTTP: OnceLock<(String, String, File)> = OnceLock::new();
-
-fn emit(event: &Value) {
-    let mut trace = &HTTP.get().unwrap().2;
-    writeln!(trace, "{event}").unwrap();
+struct HttpScope {
+    host: String,
+    bucket_path: String,
+    prefix: String,
+    object_root: String,
+    trace: Option<File>,
 }
 
-fn before(method: &str, host: &str, path: &str, _: Option<&str>, if_match: bool) {
-    let (expected, root, _) = HTTP.get().unwrap();
-    assert_eq!(host, expected);
+static HTTP: OnceLock<HttpScope> = OnceLock::new();
+
+fn emit(event: &Value) {
+    if let Some(mut trace) = HTTP.get().unwrap().trace.as_ref() {
+        writeln!(trace, "{event}").unwrap();
+    }
+}
+
+fn before(
+    method: &str,
+    host: &str,
+    path: &str,
+    list_prefix: Option<&str>,
+    if_match: bool,
+    if_none_match_star: bool,
+) {
+    let scope = HTTP.get().unwrap();
+    assert_eq!(host, scope.host);
     assert!(matches!(method, "GET" | "HEAD" | "PUT"));
+    if let Some(prefix) = list_prefix {
+        assert_eq!(method, "GET");
+        assert_eq!(path.trim_end_matches('/'), scope.bucket_path);
+        assert!(prefix.starts_with(&scope.prefix));
+        assert!(scope.trace.is_none(), "actor must only address objects");
+        return;
+    }
     let object = path
-        .strip_prefix(root)
-        .expect("request inside admitted S3 case");
+        .strip_prefix(&scope.object_root)
+        .expect("request inside admitted S3 prefix");
     let object = object_store::path::Path::from_url_path(object).unwrap();
-    emit(&json!({"send": method, "object": object.as_ref(), "if_match": if_match}));
+    emit(&json!({
+        "send": method, "object": object.as_ref(), "if_match": if_match,
+        "if_none_match_star": if_none_match_star,
+    }));
 }
 
 fn after(method: &str, retry: usize, status: Option<u16>, _: bool) {
     emit(&json!({"method": method, "retry": retry, "status": status}));
+}
+
+pub(super) fn witness_read(path: &str, bytes: &[u8], version: &str) -> Value {
+    exact_version(version);
+    json!({"read_witness": path, "version": version, "sha256": sha256(bytes)})
 }
 
 pub(super) fn exact_version(token: &str) {
@@ -121,7 +159,7 @@ const LEFT: &str = "reconcile-race-left";
 const RIGHT: &str = "reconcile-race-right";
 
 pub(super) async fn park_at_outcome(dir: &Path, phase: &str) {
-    // Reaching this point means the handler read absence and validated the witness.
+    // The handler reached its append, so its absence and exact witness reads have finished.
     let peer = if phase == LEFT { RIGHT } else { LEFT };
     File::create_new(dir.join(format!("{phase}.ready"))).unwrap();
     // Both decisions are stale together. Order dispatch to get a deterministic
@@ -181,6 +219,10 @@ pub(super) fn verify_http(dir: &Path, phase: &str, events: &[Value]) {
                 .unwrap()
                 .starts_with("MatchesVersion(")
         );
+        assert_eq!(
+            req["if_none_match_star"],
+            attempt["condition"] == "DoesNotExist"
+        );
         if !phase.starts_with("reconcile-race-") {
             assert_eq!(
                 res["status"],
@@ -203,51 +245,86 @@ pub(super) fn retain_race_result(dir: &Path, phase: &str, result: &WriteResult) 
     .unwrap();
 }
 
-pub(super) async fn race(dir: &Path, key: &str, reply: &Value) -> ([u32; 2], String) {
+pub(super) async fn race(
+    dir: &Path,
+    key: &str,
+    reply: &Value,
+    witness: &Value,
+) -> ([u32; 2], String) {
     let (left, right) = tokio::join!(actor(dir, LEFT, 0), actor(dir, RIGHT, 0));
-    let mut dispositions = Vec::new();
     let pids = [left.0, right.0];
     let mut versions = Vec::new();
-    for (phase, (_, events)) in [(LEFT, left), (RIGHT, right)] {
+    let mut proof = Vec::new();
+    for (phase, (_, events), expected_status) in [(LEFT, left, 200), (RIGHT, right, 412)] {
         assert_eq!(
             events,
             [
+                witness.clone(),
                 put_event(key, &WritePrecondition::DoesNotExist),
                 json!({"status": 200, "reply": reply}),
             ],
         );
+        assert!(dir.join(format!("{phase}.ready")).is_file());
         let exchanges = exchanges(dir, phase);
         let put = exchanges
             .iter()
             .position(|(req, _)| req["send"] == "PUT")
             .unwrap();
         let (reads, writes) = exchanges.split_at(put);
-        let ((_, response), later) = writes.split_first().unwrap();
-        assert!(reads.iter().any(|(req, res)| {
-            req["send"] == "GET" && req["object"] == key && res["status"] == 404
-        }));
-        assert!(reads.iter().any(|(req, res)| {
-            req["send"] == "GET"
-                && req["object"].as_str().unwrap().ends_with(HEAD)
-                && matches!(res["status"].as_u64(), Some(200 | 206))
-        }));
-        let disposition = response["status"].as_u64().unwrap();
-        if disposition != 200 {
-            assert!(later.iter().any(|(req, res)| {
-                req["send"] == "GET" && req["object"] == key && res["status"] == 200
-            }));
-        }
+        let ((request, response), later) = writes.split_first().unwrap();
+        let absent = reads
+            .iter()
+            .position(|(req, res)| {
+                req["send"] == "GET" && req["object"] == key && res["status"] == 404
+            })
+            .unwrap();
+        let witness_read = reads
+            .iter()
+            .position(|(req, res)| {
+                req["send"] == "GET"
+                    && req["object"] == witness["read_witness"]
+                    && res["status"] == 200
+            })
+            .unwrap();
+        let head = reads
+            .iter()
+            .position(|(req, res)| {
+                req["send"] == "GET"
+                    && req["object"].as_str().unwrap().ends_with(HEAD)
+                    && matches!(res["status"].as_u64(), Some(200 | 206))
+            })
+            .unwrap();
+        assert!(absent < witness_read && witness_read < head);
+        assert_eq!(request["if_none_match_star"], true);
+        assert_eq!(response["status"], expected_status);
+        let matching_readback = later
+            .iter()
+            .any(|(req, res)| req["send"] == "GET" && req["object"] == key && res["status"] == 200);
+        assert_eq!(matching_readback, expected_status == 412);
         let result: Value =
             serde_json::from_slice(&fs::read(dir.join(format!("{phase}.result.json"))).unwrap())
                 .unwrap();
-        assert_eq!(result["applied"], disposition == 200);
+        assert_eq!(result["applied"], expected_status == 200);
         versions.push(result["version"].as_str().unwrap().to_owned());
-        dispositions.push(disposition);
+        proof.push(json!({
+            "phase": phase,
+            "outcome_get_status": 404,
+            "witness_get_status": 200,
+            "witness_bytes_match": true,
+            "witness_version_matches": true,
+            "if_none_match": "*",
+            "put_status": expected_status,
+            "loser_reread_matching_outcome": matching_readback,
+        }));
     }
-    assert_eq!(dispositions, [200, 412]);
     let [winner, loser] = versions.as_slice() else {
         unreachable!("two race result versions");
     };
     assert_eq!(winner, loser);
+    fs::write(
+        dir.join("race.verified.json"),
+        json!({"both_ready_before_first_dispatch": true, "actors": proof}).to_string(),
+    )
+    .unwrap();
     (pids, winner.clone())
 }

@@ -25,7 +25,7 @@ const TRACE_DIR: &str = "ARCO_RECOVERY_PROCESS_TRACE_DIR";
 enum Cut {
     Claim,
     HeadUnapplied,
-    HeadApplied,
+    HeadAdapterSucceeded,
     Witness,
 }
 
@@ -34,7 +34,7 @@ impl Cut {
         match self {
             Self::Claim => 71,
             Self::HeadUnapplied => 72,
-            Self::HeadApplied => 73,
+            Self::HeadAdapterSucceeded => 73,
             Self::Witness => 74,
         }
     }
@@ -78,7 +78,8 @@ impl ActorStore {
             |target| {
                 let prefix = target.case_prefix(dir);
                 if let Some(phase) = phase {
-                    target.observe(dir, phase, &prefix);
+                    let http = File::create_new(dir.join(format!("{phase}.http.jsonl"))).unwrap();
+                    target.observe(&prefix, Some(http));
                 }
                 (Box::new(target.backend()), None, Some(prefix))
             },
@@ -152,9 +153,13 @@ impl StorageBackend for ActorStore {
         if let Some((dir, phase)) = &self.race {
             s3::retain_race_result(dir, phase, &result);
         }
-        if matches!(result, WriteResult::Success { .. }) {
+        if let WriteResult::Success { version } = &result {
             if head {
-                self.cut_at(Cut::HeadApplied, path);
+                // The adapter returned success. Retire before the handler can observe it.
+                if self.cut == Some(Cut::HeadAdapterSucceeded) {
+                    self.log(&json!({"adapter_success_version": version}));
+                    self.cut_at(Cut::HeadAdapterSucceeded, path);
+                }
             } else if path.contains("/test-recovery/approvals/") {
                 self.cut_at(Cut::Claim, path);
             } else if path.contains("/test-recovery/acknowledged-effects/") {
@@ -173,7 +178,14 @@ impl StorageBackend for ActorStore {
         path: &str,
         max: usize,
     ) -> arco_core::Result<(Bytes, ObjectMeta)> {
-        self.inner.get_bounded_with_meta(&self.key(path), max).await
+        let (bytes, meta) = self
+            .inner
+            .get_bounded_with_meta(&self.key(path), max)
+            .await?;
+        if self.race.is_some() && path.contains("/test-recovery/acknowledged-effects/") {
+            self.log(&s3::witness_read(path, &bytes, &meta.version));
+        }
+        Ok((bytes, meta))
     }
 
     async fn get_range(&self, path: &str, range: Range<u64>) -> arco_core::Result<Bytes> {
@@ -212,7 +224,7 @@ async fn recovery_actor() {
     let cut = match phase.as_str() {
         "claim" => Some(Cut::Claim),
         "head-unapplied" => Some(Cut::HeadUnapplied),
-        "head-applied" => Some(Cut::HeadApplied),
+        "head-handler-interrupted" => Some(Cut::HeadAdapterSucceeded),
         "witness" => Some(Cut::Witness),
         "reconcile"
         | "reconcile-replay"
@@ -336,12 +348,20 @@ async fn recovery_across_os_processes() {
 )]
 async fn run_process_cases(root: &Path) {
     println!("catalog recovery process traces: {}", root.display());
-    let s3_enabled = s3::Target::from_env().is_some();
+    let target = s3::Target::from_env();
+    if let Some(target) = &target {
+        target.observe(&target.prefix, None);
+    }
+    let s3_enabled = target.is_some();
     let mut pids = std::collections::HashSet::new();
     for (scenario, phase, cut) in [
         ("claim-only", "claim", Cut::Claim),
         ("unapplied-cas", "head-unapplied", Cut::HeadUnapplied),
-        ("lost-ack", "head-applied", Cut::HeadApplied),
+        (
+            "applied-handler-interrupted",
+            "head-handler-interrupted",
+            Cut::HeadAdapterSucceeded,
+        ),
         ("exact-witness", "witness", Cut::Witness),
         ("superseded-witness", "witness", Cut::Witness),
     ] {
@@ -399,14 +419,16 @@ async fn run_process_cases(root: &Path) {
         }
         let cut_key = match cut {
             Cut::Claim => &claim_key,
-            Cut::HeadUnapplied | Cut::HeadApplied => &head,
+            Cut::HeadUnapplied | Cut::HeadAdapterSucceeded => &head,
             Cut::Witness => &witness_key,
         };
+        let selected_head = selected(&disk, &head).await;
+        if cut == Cut::HeadAdapterSucceeded {
+            expected.push(json!({"adapter_success_version": selected_head.1}));
+        }
         expected.push(json!({"cut": cut.exit_code(), "path": cut_key}));
         assert_eq!(events, expected, "{scenario}");
-
-        let selected_head = selected(&disk, &head).await;
-        if matches!(cut, Cut::HeadApplied | Cut::Witness) {
+        if matches!(cut, Cut::HeadAdapterSucceeded | Cut::Witness) {
             let mut effect: Head = serde_json::from_slice(&original).unwrap();
             effect.native_create_retry = Some(CreateRetry::Fenced {
                 pointer_sha256: request.pointer_sha256.clone(),
@@ -486,7 +508,9 @@ async fn run_process_cases(root: &Path) {
         drop(disk);
         for phase in ["reconcile", "reconcile-replay"] {
             let race_version = if s3_enabled && status == 200 && phase == "reconcile" {
-                let (pids_in_race, version) = s3::race(&dir, &outcome_key, &reply).await;
+                let (bytes, version) = witness_record.as_ref().unwrap();
+                let witness = s3::witness_read(&witness_key, bytes, version);
+                let (pids_in_race, version) = s3::race(&dir, &outcome_key, &reply, &witness).await;
                 for pid in pids_in_race {
                     assert!(pids.insert(pid));
                 }
@@ -504,7 +528,8 @@ async fn run_process_cases(root: &Path) {
             };
 
             let disk = ActorStore::open(&dir, None, None, None);
-            assert_eq!(selected(&disk, &head).await, selected_head);
+            let observed_head = selected(&disk, &head).await;
+            assert_eq!(observed_head, selected_head);
             assert_eq!(selected(&disk, &claim_key).await, claim_record);
             for (key, record) in [
                 (&attempt_key, &attempt_record),
@@ -535,8 +560,12 @@ async fn run_process_cases(root: &Path) {
                 assert!(disk.head(&outcome_key).await.unwrap().is_none());
             }
             let evidence = json!({
-                "head_version": selected_head.1,
-                "head_sha256": sha256(&selected_head.0),
+                "head_key": head,
+                "outcome_key": outcome_key,
+                "head_before_version": selected_head.1,
+                "head_before_sha256": sha256(&selected_head.0),
+                "head_version": observed_head.1,
+                "head_sha256": sha256(&observed_head.0),
                 "claim_version": claim_record.1,
                 "attempt_version": attempt_record.as_ref().map(|(_, version)| version),
                 "witness_version": witness_record.as_ref().map(|(_, version)| version),

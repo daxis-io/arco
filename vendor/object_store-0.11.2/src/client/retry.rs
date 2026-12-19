@@ -288,6 +288,10 @@ impl RetryableRequest {
                     request.url().path(),
                     prefix.as_deref(),
                     request.headers().contains_key(reqwest::header::IF_MATCH),
+                    request
+                        .headers()
+                        .get(reqwest::header::IF_NONE_MATCH)
+                        .is_some_and(|value| value == "*"),
                 );
             }
             let response = self.client.execute(request).await;

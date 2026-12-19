@@ -7,6 +7,8 @@
 
 mod advance;
 mod callbacks;
+#[cfg(test)]
+mod history_budget;
 mod http;
 mod native_delta;
 mod snapshot_read;
@@ -466,6 +468,8 @@ pub struct WorkerPull {
     clock: Clock,
     native_delta_table: Option<String>,
     snapshot_hold: Option<(SnapshotWorkspaceScope, CheckSnapshotHold)>,
+    #[cfg(test)]
+    fixture_split_history: bool,
 }
 
 impl WorkerPull {
@@ -515,6 +519,8 @@ impl WorkerPull {
             clock: Arc::new(Utc::now),
             native_delta_table: None,
             snapshot_hold: None,
+            #[cfg(test)]
+            fixture_split_history: false,
         })
     }
 
@@ -635,7 +641,11 @@ impl WorkerPull {
                     return Err(PullError::Conflict("run key has a different accepted plan"));
                 }
                 let admitted: usize = state.accepted_runs.values().map(|run| run.tasks).sum();
-                if admitted + task_count > MAX_TASKS {
+                #[cfg(test)]
+                let enforce_existing_budget = !self.fixture_split_history;
+                #[cfg(not(test))]
+                let enforce_existing_budget = true;
+                if enforce_existing_budget && admitted + task_count > MAX_TASKS {
                     return Err(PullError::Conflict("local workspace task budget exhausted"));
                 }
                 state.accepted_runs.insert(
@@ -1160,10 +1170,17 @@ impl WorkerPull {
                 "worker-pull host configuration changed",
             ));
         }
-        if fold.tasks.len() > MAX_TASKS
+        let history_scan_budget = MAX_TASKS;
+        #[cfg(test)]
+        let history_scan_budget = if self.fixture_split_history {
+            history_budget::FIXTURE_HISTORY_TASKS
+        } else {
+            history_scan_budget
+        };
+        if fold.tasks.len() > history_scan_budget
             || authority.receipts.len() > MAX_RECEIPTS
-            || authority.accepted_runs.len() > MAX_TASKS
-            || fold.dispatch_outbox.len() > MAX_TASKS
+            || authority.accepted_runs.len() > history_scan_budget
+            || fold.dispatch_outbox.len() > history_scan_budget
         {
             return Err(PullError::Retryable(
                 "worker-pull authority exceeded its scan budget",
@@ -1213,16 +1230,12 @@ impl WorkerPull {
         self.validate_authority(&fold, &authority)?;
         let now = (self.clock)();
         let mut decision = decide(&fold, &mut authority, now, fence)?;
-        if crate::orchestration::compactor::manifest_supports(
-            &manifest,
-            crate::orchestration::compactor::LEASE_EXPIRY_V1,
-        ) {
-            for event in &mut decision.events {
-                if matches!(event.data, OrchestrationEventData::TaskHeartbeat { .. }) {
-                    event.server_heartbeat_version = Some(2);
-                }
-            }
+        #[cfg(test)]
+        if self.fixture_split_history {
+            self.check_fixture_history_admission(&fold, manifest.worker_pull.as_ref(), &authority)
+                .await?;
         }
+        set_heartbeat_version(&manifest, &mut decision.events);
         if !decision.changed && manifest.uses_worker_pull() {
             return Ok(SelectedPull {
                 value: decision.value,
@@ -1404,6 +1417,19 @@ fn pull_retry_policy(
         (1, None) => Ok(None),
         (2, Some(RIVERS_RETRY_PROFILE)) => Ok(Some(RIVERS_RETRY_PROFILE)),
         _ => Err(PullError::Invalid("unsupported worker-pull retry policy")),
+    }
+}
+
+fn set_heartbeat_version(manifest: &OrchestrationManifest, events: &mut [OrchestrationEvent]) {
+    if crate::orchestration::compactor::manifest_supports(
+        manifest,
+        crate::orchestration::compactor::LEASE_EXPIRY_V1,
+    ) {
+        for event in events {
+            if matches!(event.data, OrchestrationEventData::TaskHeartbeat { .. }) {
+                event.server_heartbeat_version = Some(2);
+            }
+        }
     }
 }
 

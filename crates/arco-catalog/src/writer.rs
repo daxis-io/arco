@@ -1720,12 +1720,18 @@ impl CatalogWriter {
         {
             crate::idempotency::FinalizeResult::Success { .. } => Ok(()),
             crate::idempotency::FinalizeResult::Conflict { current_version } => {
-                Err(CatalogError::InvariantViolation {
-                    message: format!(
-                        "idempotency marker finalize conflict after successful operation: {}",
-                        current_version.as_str()
-                    ),
-                })
+                // The operation is durable and only its replay record is stale.
+                // A retry with the same key recovers it, so report that instead
+                // of an integrity failure.
+                tracing::warn!(
+                    current_version = current_version.as_str(),
+                    "idempotency marker finalize conflict after successful operation"
+                );
+                Err(Self::idempotency_request_failed(
+                    409,
+                    "the request was applied but its idempotency record could not be \
+                     finalized; retry with the same Idempotency-Key",
+                ))
             }
         }
     }
@@ -7753,6 +7759,39 @@ mod tests {
         .expect("marker");
         marker.minimum = minimum;
         marker
+    }
+
+    #[tokio::test]
+    async fn finalize_conflict_after_success_is_a_retryable_conflict() {
+        let writer = setup();
+        let marker = CatalogIdempotencyMarker::new_in_progress(
+            "01924a7c-8d9f-7000-8000-000000000001".to_string(),
+            CatalogOperation::CreateSchema,
+            "request-hash".to_string(),
+        );
+        let crate::idempotency::ClaimResult::Success { version } = writer
+            .idempotency_store()
+            .claim(&marker)
+            .await
+            .expect("claim")
+        else {
+            panic!("fresh marker must be claimed");
+        };
+
+        writer
+            .finalize_idempotency_success(marker.clone(), version.clone(), "ns-id", "ns")
+            .await
+            .expect("first finalize");
+        let error = writer
+            .finalize_idempotency_success(marker, version, "ns-id", "ns")
+            .await
+            .expect_err("a stale version must conflict");
+
+        assert!(
+            matches!(&error, CatalogError::RequestFailed { http_status: 409, message }
+                if message.contains("retry with the same Idempotency-Key")),
+            "unexpected error: {error:?}"
+        );
     }
 
     async fn ledger_event_count(writer: &CatalogWriter) -> usize {

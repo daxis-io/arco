@@ -5,6 +5,7 @@ import json
 import os
 import subprocess
 import sys
+from copy import deepcopy
 from pathlib import Path
 
 from catalog_recovery_s3_wire import HEAD, WIRE_CASES
@@ -197,7 +198,8 @@ def fault_observations(root, scratch, prefix):
             "phases": phases,
         }
         if name in TRANSPORT_CASES:
-            evidence[name]["transport_receipt"] = load(case / "transport.receipt.json")
+            receipt = case / "transport.receipt.json"
+            evidence[name]["transport_receipt"] = load(receipt) if receipt.is_file() else None
         else:
             evidence[name]["wire_head_put_attempts"] = [row for row in rows if row["case"] == name]
     return evidence
@@ -291,7 +293,9 @@ def sanitize(case):
     def token_hashes(token):
         return {"etag_sha256": digest(token["e_tag"]), "version_id_sha256": digest(token["version"])}
 
-    case["approved_head_version"] = token_hashes(case["approved_head_version"])
+    case = deepcopy(case)
+    if case["approved_head_version"] is not None:
+        case["approved_head_version"] = token_hashes(case["approved_head_version"])
     for row in case.get("wire_head_put_attempts", []):
         row["precondition_etag_sha256"] = digest(row.pop("if_match"))
         row["upstream_etag_sha256"] = digest(row.pop("upstream_etag"))
@@ -300,7 +304,11 @@ def sanitize(case):
         row["etag_sha256"] = digest(row.pop("etag"))
         row["version_id_sha256"] = digest(row.pop("version_id"))
     for phase in case["phases"].values():
-        phase["exit"] = {"phase": phase["exit"]["phase"], "os_exit": phase["exit"]["os_exit"]}
+        if phase["exit"] is not None:
+            phase["exit"] = {"phase": phase["exit"]["phase"], "os_exit": phase["exit"]["os_exit"]}
+        phase["adapter_success_versions"] = [
+            token_hashes(outcome_version(token)) for token in phase["adapter_success_versions"]
+        ]
         for key, value in phase["independent_read"].items():
             if key.endswith("_version") and value is not None:
                 phase["independent_read"][key] = token_hashes(outcome_version(value))
@@ -319,8 +327,16 @@ def main():
     require(checkout == os.environ["SOURCE_HEAD"], "exact head checkout")
     binary = sha256(actor)
     require(binary == os.environ["ACTOR_SHA256"], "tested binary hash")
-    require(os.environ["RECOVERY_ACTOR_STATUS"] == "0", "recovery process test passed")
     observations = fault_observations(root, scratch, os.environ["ARCO_RECOVERY_S3_PREFIX"])
+    output.mkdir()
+    wire = output / "wire-observations.json"
+    transport = output / "transport-observations.json"
+    wire_rows = {name: sanitize(observations[name]) for name in WIRE_CASES}
+    transport_rows = {name: sanitize(observations[name]) for name in TRANSPORT_CASES}
+    wire.write_text(json.dumps(wire_rows, indent=2) + "\n")
+    transport.write_text(json.dumps(transport_rows, indent=2) + "\n")
+    write_manifest(output, checkout, tree, binary, [wire, transport])
+    require(os.environ["RECOVERY_ACTOR_STATUS"] == "0", "recovery process test passed")
     proof = load(root / "exact-witness" / "race.verified.json")
     require(proof["both_ready_before_first_dispatch"] is True, "both actors ready before dispatch")
     actors = []
@@ -354,14 +370,7 @@ def main():
         "race": {"both_ready_before_first_dispatch": True, "actors": actors},
         "version_inventory": inventory,
     }
-    output.mkdir()
-    wire = output / "wire-observations.json"
-    transport = output / "transport-observations.json"
     evidence = output / "qualification.json"
-    wire_rows = {name: sanitize(observations[name]) for name in WIRE_CASES}
-    transport_rows = {name: sanitize(observations[name]) for name in TRANSPORT_CASES}
-    wire.write_text(json.dumps(wire_rows, indent=2) + "\n")
-    transport.write_text(json.dumps(transport_rows, indent=2) + "\n")
     evidence.write_text(json.dumps(summary, indent=2) + "\n")
     write_manifest(output, checkout, tree, binary, [wire, transport, evidence])
     require(load(evidence) == summary and load(wire) == wire_rows

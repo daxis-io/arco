@@ -476,7 +476,47 @@ impl RetryableRequest {
                 *request.body_mut() = payload.clone().into();
             }
 
-            match self.client.execute(request).await {
+            #[cfg(feature = "qualification-http-observer")]
+            if let Some(observer) = crate::QUALIFICATION_HTTP_OBSERVER.get() {
+                let mut query = form_urlencoded::parse(request.uri().query().unwrap_or("").as_bytes());
+                let prefix = match (query.next(), query.next(), query.next()) {
+                    (Some((k, v)), Some((p, prefix)), None)
+                        if k == "list-type" && v == "2" && p == "prefix" =>
+                    {
+                        Some(prefix)
+                    }
+                    _ => None,
+                };
+                (observer.before)(
+                    request.method().as_str(),
+                    request.uri().host().unwrap_or_default(),
+                    request.uri().path(),
+                    prefix.as_deref(),
+                    request.headers().contains_key(http::header::IF_MATCH),
+                    request
+                        .headers()
+                        .get(http::header::IF_NONE_MATCH)
+                        .is_some_and(|value| value == "*"),
+                );
+            }
+            let response = self.client.execute(request).await;
+            #[cfg(feature = "qualification-http-observer")]
+            if let Some(observer) = crate::QUALIFICATION_HTTP_OBSERVER.get() {
+                let method = http.method().as_str();
+                let delete_marker = response.as_ref().is_ok_and(|r| {
+                    matches!((method, r.status().as_u16()), ("DELETE", 204) | ("HEAD", 404))
+                        && r.headers()
+                            .get("x-amz-delete-marker")
+                            .is_some_and(|value| value == "true")
+                });
+                (observer.after)(
+                    method,
+                    ctx.retries,
+                    response.as_ref().ok().map(|r| r.status().as_u16()),
+                    delete_marker,
+                );
+            }
+            match response {
                 Ok(r) => {
                     let status = r.status();
                     if status.is_success() {

@@ -344,6 +344,7 @@ impl Certificate {
 /// HTTP client configuration for remote object stores
 #[derive(Debug, Clone)]
 pub struct ClientOptions {
+    no_redirects: bool,
     user_agent: Option<ConfigValue<HeaderValue>>,
     #[cfg(all(feature = "reqwest", not(target_arch = "wasm32")))]
     root_certificates: Vec<Certificate>,
@@ -382,6 +383,7 @@ impl Default for ClientOptions {
         // As object store requests may involve the transfer of non-trivial volumes of data
         // we opt for a slightly higher default timeout of 30 seconds
         Self {
+            no_redirects: false,
             user_agent: None,
             #[cfg(all(feature = "reqwest", not(target_arch = "wasm32")))]
             root_certificates: Default::default(),
@@ -543,6 +545,14 @@ impl ClientOptions {
         mime: impl Into<String>,
     ) -> Self {
         self.content_type_map.insert(extension.into(), mime.into());
+        self
+    }
+
+    /// Disable automatic HTTP redirects without changing retry configuration.
+    ///
+    /// Gate 7 qualification uses this to preserve single-attempt conditional writes.
+    pub fn with_no_redirects(mut self) -> Self {
+        self.no_redirects = true;
         self
     }
 
@@ -868,7 +878,37 @@ impl ClientOptions {
 
     #[cfg(all(feature = "reqwest", not(target_arch = "wasm32")))]
     pub(crate) fn client(&self) -> Result<reqwest::Client> {
+        self.client_with_policy(false)
+    }
+
+    /// A fresh client without redirects, reqwest protocol retries, or proxies.
+    #[cfg(all(feature = "aws-core", feature = "reqwest", not(target_arch = "wasm32")))]
+    pub(crate) fn single_attempt_client(&self) -> Result<reqwest::Client> {
+        self.client_with_policy(true)
+    }
+
+    #[cfg(all(feature = "reqwest", not(target_arch = "wasm32")))]
+    fn client_with_policy(&self, single_attempt: bool) -> Result<reqwest::Client> {
         let mut builder = reqwest::ClientBuilder::new();
+        if single_attempt {
+            builder = builder
+                .no_proxy()
+                .redirect(reqwest::redirect::Policy::none())
+                .retry(reqwest::retry::never());
+        }
+        #[cfg(feature = "qualification-http-observer")]
+        if crate::QUALIFICATION_HTTP_OBSERVER.get().is_some()
+            || crate::QUALIFICATION_SIMULATED_CONDITIONAL_CONFLICT
+                .get()
+                .is_some()
+        {
+            builder = builder
+                .redirect(reqwest::redirect::Policy::none())
+                .retry(reqwest::retry::never());
+        }
+        if self.no_redirects {
+            builder = builder.redirect(reqwest::redirect::Policy::none());
+        }
 
         match &self.user_agent {
             Some(user_agent) => builder = builder.user_agent(user_agent.get()?),
@@ -879,7 +919,7 @@ impl ClientOptions {
             builder = builder.default_headers(headers.clone())
         }
 
-        if let Some(proxy) = &self.proxy_url {
+        if let Some(proxy) = self.proxy_url.as_ref().filter(|_| !single_attempt) {
             let mut proxy = Proxy::all(proxy).map_err(map_client_error)?;
 
             if let Some(certificate) = &self.proxy_ca_certificate {

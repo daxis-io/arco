@@ -81,11 +81,11 @@ and the `TEST_ONLY` entry in `.github/scripts/check_locked_bans.py`. The older
 copies came only from the iceberg 0.8.0 REST client in
 `arco-integration-tests`, through reqsign 0.16.5 (quick-xml 0.37.5) and opendal
 0.55.0 (quick-xml 0.38.4). That client moved to iceberg 0.11, which depends on
-neither, so the lock now holds quick-xml 0.41.0 only, the release RustSec lists
-as patched for both.
+neither, so the lock now holds quick-xml 0.42.0 only (object_store 0.14.3 requires it),
+a release after 0.41.0, the release RustSec lists as patched for both.
 
 Production storage paths reach that parser through the vendored object_store
-0.11.2, which parses the XML that S3, R2, Azure, GCS and HTTP storage endpoints
+0.14.3, which parses the XML that S3, R2, Azure, GCS and HTTP storage endpoints
 return. Its per-element namespace cap bounds RUSTSEC-2026-0195. Its
 duplicate-attribute check is much cheaper than before, but it is not resistant
 to attribute names crafted to collide, so a hostile or compromised provider

@@ -99,6 +99,18 @@ impl AmazonS3 {
         &self.client.config.credentials
     }
 
+    /// Sends one signed DeleteObject request for a specific non-null version.
+    ///
+    /// The caller must establish that this client targets a versioned general-purpose
+    /// AWS S3 bucket and that this key and version belong to that authority.
+    /// Returns true for an acknowledgement of the data version, false for an
+    /// unconfirmed outcome, or an error if preparation failed before the send.
+    #[doc(hidden)]
+    #[cfg(all(feature = "reqwest", not(target_arch = "wasm32")))]
+    pub async fn delete_version_once(&self, path: &Path, version: &str) -> Result<bool> {
+        self.client.delete_version_once(path, version).await
+    }
+
     /// Create a full URL to the resource specified by `path` with this instance's configuration.
     fn path_url(&self, path: &Path) -> String {
         self.client.config.path_url(path)

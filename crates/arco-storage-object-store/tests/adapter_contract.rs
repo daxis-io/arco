@@ -19,8 +19,9 @@ use futures::{FutureExt as _, stream::BoxStream};
 use object_store::memory::InMemory;
 use object_store::path::Path as ObjectStorePath;
 use object_store::{
-    DynObjectStore, GetOptions, GetResult, ListResult, MultipartUpload, ObjectStore, PutMode,
-    PutMultipartOpts, PutOptions, PutPayload, PutResult, UpdateVersion,
+    CopyOptions, DynObjectStore, GetOptions, GetResult, ListResult, MultipartUpload, ObjectStore,
+    ObjectStoreExt, PutMode, PutMultipartOptions, PutOptions, PutPayload, PutResult,
+    UpdateVersion,
 };
 
 #[derive(Debug, Default)]
@@ -34,8 +35,8 @@ struct TestStore {
     reads: Mutex<Vec<GetOptions>>,
     extra_range_body: Option<Bytes>,
     extra_full_body: Option<Bytes>,
-    range_size_override: Option<usize>,
-    full_size_override: Option<usize>,
+    range_size_override: Option<u64>,
+    full_size_override: Option<u64>,
     omit_etag: bool,
 }
 
@@ -72,7 +73,7 @@ impl ObjectStore for TestStore {
     async fn put_multipart_opts(
         &self,
         location: &ObjectStorePath,
-        options: PutMultipartOpts,
+        options: PutMultipartOptions,
     ) -> object_store::Result<Box<dyn MultipartUpload>> {
         self.inner.put_multipart_opts(location, options).await
     }
@@ -93,7 +94,7 @@ impl ObjectStore for TestStore {
         } {
             let bytes = result.bytes().await?;
             result = self.inner.get_opts(location, GetOptions::default()).await?;
-            result.range = 0..bytes.len();
+            result.range = 0..bytes.len() as u64;
             result.payload =
                 object_store::GetResultPayload::Stream(Box::pin(futures::stream::iter([
                     Ok(bytes),
@@ -116,14 +117,17 @@ impl ObjectStore for TestStore {
         Ok(result)
     }
 
-    async fn delete(&self, location: &ObjectStorePath) -> object_store::Result<()> {
-        self.inner.delete(location).await
+    fn delete_stream(
+        &self,
+        locations: BoxStream<'static, object_store::Result<ObjectStorePath>>,
+    ) -> BoxStream<'static, object_store::Result<ObjectStorePath>> {
+        self.inner.delete_stream(locations)
     }
 
     fn list(
         &self,
         prefix: Option<&ObjectStorePath>,
-    ) -> BoxStream<'_, object_store::Result<object_store::ObjectMeta>> {
+    ) -> BoxStream<'static, object_store::Result<object_store::ObjectMeta>> {
         self.inner.list(prefix)
     }
 
@@ -134,16 +138,13 @@ impl ObjectStore for TestStore {
         self.inner.list_with_delimiter(prefix).await
     }
 
-    async fn copy(&self, from: &ObjectStorePath, to: &ObjectStorePath) -> object_store::Result<()> {
-        self.inner.copy(from, to).await
-    }
-
-    async fn copy_if_not_exists(
+    async fn copy_opts(
         &self,
         from: &ObjectStorePath,
         to: &ObjectStorePath,
+        options: CopyOptions,
     ) -> object_store::Result<()> {
-        self.inner.copy_if_not_exists(from, to).await
+        self.inner.copy_opts(from, to, options).await
     }
 }
 
@@ -586,7 +587,7 @@ async fn bounded_ranges_preserve_arco_eof_and_invalid_input_contract() {
 
 #[tokio::test]
 async fn bounded_ranges_do_not_allocate_from_untrusted_reported_size() {
-    for reported in [Some(usize::MAX), None] {
+    for reported in [Some(u64::MAX), None] {
         let store = Arc::new(TestStore {
             range_size_override: reported,
             ..Default::default()
@@ -706,7 +707,7 @@ async fn bounded_read_rejects_a_body_longer_than_its_metadata() {
 #[tokio::test]
 async fn bounded_read_rejects_short_body_oversize_metadata_and_missing_etag() {
     for (full_size_override, omit_etag) in
-        [(Some(8), false), (Some(usize::MAX), false), (None, true)]
+        [(Some(8), false), (Some(u64::MAX), false), (None, true)]
     {
         let store = Arc::new(TestStore {
             full_size_override,

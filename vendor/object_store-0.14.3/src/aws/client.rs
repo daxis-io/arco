@@ -484,11 +484,126 @@ impl Request<'_> {
     }
 
     pub(crate) async fn do_put(self) -> Result<PutResult> {
-        let response = self.send().await?;
+        #[cfg(feature = "qualification-http-observer")]
+        let simulated_conflict = self.retry_on_conflict
+            && crate::QUALIFICATION_SIMULATED_CONDITIONAL_CONFLICT
+                .get()
+                .is_some();
+        let response = self.send().await;
+        #[cfg(feature = "qualification-http-observer")]
+        if simulated_conflict
+            && matches!(&response, Err(RequestError::Retry { source, .. })
+                if source.status() != Some(http::StatusCode::CONFLICT)
+                    || source.body().and_then(s3_error_code).as_deref() != Some("ConditionalRequestConflict"))
+        {
+            return Err(crate::Error::Generic {
+                store: STORE,
+                source: "loopback conditional PUT outcome unconfirmed".into(),
+            });
+        }
+        let response = response?;
         Ok(
             get_put_result(response, VERSION_HEADER)
                 .map_err(|source| Error::Metadata { source })?,
         )
+    }
+}
+
+// The qualification fixture uses S3's flat Error envelope with scalar fields.
+#[cfg(feature = "qualification-http-observer")]
+fn s3_error_code(body: &str) -> Option<String> {
+    fn xml_char(c: char) -> bool {
+        matches!(c, '\t' | '\n' | '\r' | ' '..='\u{d7ff}' | '\u{e000}'..='\u{fffd}' | '\u{10000}'..='\u{10ffff}')
+    }
+
+    if !body.chars().all(xml_char) {
+        return None;
+    }
+    let mut reader = quick_xml::Reader::from_str(body);
+    reader.config_mut().expand_empty_elements = true;
+    reader.config_mut().check_comments = true;
+    let mut saw_root = false;
+    let mut root_open = false;
+    let mut code = None;
+    loop {
+        let position = reader.buffer_position();
+        match reader.read_event().ok()? {
+            xml_events::Event::Decl(decl) if position == 0 => {
+                // The attribute iterator accepts adjacent quoted attributes.
+                if decl
+                    .as_bytes()
+                    .split(|byte| matches!(byte, b'"' | b'\''))
+                    .skip(2)
+                    .step_by(2)
+                    .any(|tail| tail.first().is_some_and(|byte| !byte.is_ascii_whitespace()))
+                {
+                    return None;
+                }
+                let start =
+                    xml_events::BytesStart::from_content(&*decl, 3);
+                let mut attrs = start.attributes().peekable();
+                let version = attrs.next()?.ok()?;
+                if version.key.as_ref() != "version" || version.value.as_ref() != "1.0" {
+                    return None;
+                }
+                if matches!(attrs.peek(), Some(Ok(attr)) if attr.key.as_ref() == "encoding") {
+                    let encoding = attrs.next()?.ok()?;
+                    if !encoding.value.eq_ignore_ascii_case("UTF-8") {
+                        return None;
+                    }
+                }
+                if let Some(attr) = attrs.next() {
+                    let standalone = attr.ok()?;
+                    if standalone.key.as_ref() != "standalone"
+                        || !matches!(standalone.value.as_ref(), "yes" | "no")
+                        || attrs.next().is_some()
+                    {
+                        return None;
+                    }
+                }
+            }
+            xml_events::Event::Comment(_) => {}
+            xml_events::Event::Text(text)
+                if text
+                    .bytes()
+                    .all(|byte| matches!(byte, b' ' | b'\r' | b'\n' | b'\t')) => {}
+            xml_events::Event::Start(tag)
+                if !saw_root
+                    && tag.name().as_ref() == "Error"
+                    && tag.attributes().next().is_none() =>
+            {
+                saw_root = true;
+                root_open = true;
+            }
+            xml_events::Event::Start(tag) if root_open && tag.attributes().next().is_none() => {
+                let name = tag.name();
+                let name_str: &str = name.as_ref();
+                if !name_str
+                    .bytes()
+                    .next()
+                    .is_some_and(|byte| byte.is_ascii_alphabetic())
+                    || !name_str.bytes().all(|byte| byte.is_ascii_alphanumeric())
+                {
+                    return None;
+                }
+                let raw = reader.read_text(name).ok()?;
+                let raw: &str = &raw;
+                if raw.contains('<') || raw.contains("]]>") {
+                    return None;
+                }
+                let text =
+                    quick_xml::escape::unescape_with(&raw, quick_xml::escape::resolve_xml_entity)
+                        .ok()?;
+                if !text.chars().all(xml_char)
+                    || (name_str == "Code" && code.replace(text.into_owned()).is_some())
+                {
+                    return None;
+                }
+            }
+            xml_events::Event::End(_) if root_open => root_open = false,
+            xml_events::Event::Eof if !root_open => return code,
+            _ => return None,
+        }
     }
 }
 
@@ -501,6 +616,50 @@ pub(crate) struct S3Client {
 impl S3Client {
     pub(crate) fn new(config: S3Config, client: HttpClient) -> Self {
         Self { config, client }
+    }
+
+    #[cfg(all(feature = "reqwest", not(target_arch = "wasm32")))]
+    pub(super) async fn delete_version_once(&self, path: &Path, version: &str) -> Result<bool> {
+        if self.config.skip_signature
+            || self.config.is_s3_express()
+            || path.as_ref().is_empty()
+            || matches!(version.trim(), "" | "null")
+        {
+            return Err(crate::Error::NotSupported {
+                source: "exact S3 deletion requires a signed object key and non-null version"
+                    .into(),
+            });
+        }
+
+        let credential = self.config.get_session_credential().await?;
+        let authorizer = credential.as_ref().map(|x| x.authorizer()).transpose()?;
+        // Use a fresh client and bypass RetryExt, redirects, protocol retries, and proxies.
+        let client = HttpClient::new(self.config.client_options.single_attempt_client()?);
+        let request = client
+            .delete(self.config.path_url(path))
+            .query(&[("versionId", version)])
+            .with_aws_sigv4(authorizer, None)?
+            .into_parts();
+        let request = match request {
+            (_, Ok(request)) => request,
+            (_, Err(_)) => return Ok(false),
+        };
+
+        Ok(match client.execute(request).await {
+            Ok(response) => {
+                let headers = response.headers();
+                let version_headers = headers.get_all(VERSION_HEADER);
+                let mut versions = version_headers.iter();
+                response.status() == http::StatusCode::NO_CONTENT
+                    && matches!(versions.next(), Some(header) if header.as_bytes() == version.as_bytes())
+                    && versions.next().is_none()
+                    && headers
+                        .get_all("x-amz-delete-marker")
+                        .iter()
+                        .all(|header| header.as_bytes() == b"false")
+            }
+            Err(_) => false,
+        })
     }
 
     pub(crate) fn request<'a>(&'a self, method: Method, path: &'a Path) -> Request<'a> {

@@ -224,6 +224,8 @@ async fn assert_keyed_terminal_expiry(capture: bool, direct_base: bool) {
         storage.head_raw(&frozen).await.unwrap().unwrap().version,
         frozen_version
     );
+    let (_, replayed) = compactor.load_state().await.unwrap();
+    assert!(replayed.dispatch_outbox.is_empty());
     assert_eq!(selected_manifest(&fixture).await["worker_pull"], authority);
     storage.delete(&frozen).await.unwrap();
     assert_eq!(

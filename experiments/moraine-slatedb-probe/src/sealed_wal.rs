@@ -887,7 +887,6 @@ impl SealedWalOwner {
                         self.next_slot,
                         self.predecessor_digest,
                     )?;
-                    let mut matched = false;
                     for record in &existing {
                         let Some(changes) = new_requests.get(&record.request_id) else {
                             continue;
@@ -898,13 +897,12 @@ impl SealedWalOwner {
                                 record.request_id
                             )));
                         }
-                        matched = true;
                     }
-                    if !matched {
-                        return Err(ProbeError::CasConflict(
-                            "sealed WAL slot belongs to another batch".to_string(),
-                        ));
-                    }
+                    // A valid slot in this epoch and at this exact frontier is
+                    // authoritative even when the caller lost the response
+                    // before learning its request IDs. Adopt it before
+                    // continuing with the new request. A different writer
+                    // cannot pass `validate_batch` with this epoch/frontier.
                     self.advance_records(&existing)?;
                     for record in existing {
                         if new_requests.remove(&record.request_id).is_some() {
@@ -953,9 +951,9 @@ impl SealedWalOwner {
 
     async fn ensure_active(&self) -> Result<(), ProbeError> {
         // The immutable next-slot create-only PUT is the takeover fence. This
-        // check only needs the current mode and GC fence; it does not need a
-        // versioned HEAD snapshot because the post-PUT check closes the GC
-        // race and a takeover must seal this exact slot before it can publish.
+        // check only needs the current mode and GC fence; the create-only slot
+        // PUT remains the takeover fence and a takeover must seal this exact
+        // slot before it can publish.
         let head = load_active_head(&self.store, &self.root).await?;
         if head.gc_fence.is_some() {
             return Err(ProbeError::Backpressure(

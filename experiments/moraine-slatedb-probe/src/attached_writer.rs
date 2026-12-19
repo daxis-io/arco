@@ -29,8 +29,29 @@ const DEFAULT_MAX_QUEUED_BYTES: usize = 1024 * 1024;
 struct PendingMutation {
     request_id: String,
     changes: Vec<Change>,
-    bytes: usize,
+    reservation: ByteReservation,
     result: oneshot::Sender<Result<WalCommitResult, String>>,
+}
+
+struct ByteReservation {
+    queued_bytes: Arc<AtomicUsize>,
+    bytes: usize,
+    armed: bool,
+}
+
+impl ByteReservation {
+    fn release(&mut self) {
+        self.armed = false;
+        self.queued_bytes.fetch_sub(self.bytes, Ordering::AcqRel);
+    }
+}
+
+impl Drop for ByteReservation {
+    fn drop(&mut self) {
+        if self.armed {
+            self.queued_bytes.fetch_sub(self.bytes, Ordering::AcqRel);
+        }
+    }
 }
 
 /// A bounded, on-demand writer attachment for one metastore root.
@@ -102,7 +123,6 @@ impl AttachedWalWriter {
             max_batch,
             flush_interval,
             max_batch_bytes,
-            Arc::clone(&queued_bytes),
         ));
         Ok(Self {
             sender,
@@ -141,18 +161,22 @@ impl AttachedWalWriter {
                 break;
             }
         }
+        let reservation = ByteReservation {
+            queued_bytes: Arc::clone(&self.queued_bytes),
+            bytes,
+            armed: true,
+        };
         let (result, receiver) = oneshot::channel();
         if let Err(error) = self
             .sender
             .send(PendingMutation {
                 request_id,
                 changes,
-                bytes,
+                reservation,
                 result,
             })
             .await
         {
-            self.queued_bytes.fetch_sub(bytes, Ordering::AcqRel);
             return Err(format!(
                 "attached WAL scheduler stopped before admission: {error}"
             ));
@@ -177,31 +201,32 @@ async fn run(
     max_batch: usize,
     flush_interval: Duration,
     max_batch_bytes: usize,
-    queued_bytes: Arc<AtomicUsize>,
 ) {
     let mut carry = None;
     loop {
-        let first = match carry.take() {
+        let mut first = match carry.take() {
             Some(first) => first,
             None => match receiver.recv().await {
                 Some(first) => first,
                 None => break,
             },
         };
-        queued_bytes.fetch_sub(first.bytes, Ordering::AcqRel);
+        let first_bytes = first.reservation.bytes;
+        first.reservation.release();
         let deadline = Instant::now() + flush_interval;
         let mut pending = vec![first];
-        let mut pending_bytes = pending[0].bytes;
+        let mut pending_bytes = first_bytes;
         while pending.len() < max_batch {
             tokio::select! {
                 next = receiver.recv() => match next {
-                    Some(next) => {
-                        queued_bytes.fetch_sub(next.bytes, Ordering::AcqRel);
-                        if pending_bytes.saturating_add(next.bytes) > max_batch_bytes {
+                    Some(mut next) => {
+                        let next_bytes = next.reservation.bytes;
+                        next.reservation.release();
+                        if pending_bytes.saturating_add(next_bytes) > max_batch_bytes {
                             carry = Some(next);
                             break;
                         }
-                        pending_bytes += next.bytes;
+                        pending_bytes += next_bytes;
                         pending.push(next);
                     },
                     None => break,
@@ -223,14 +248,25 @@ async fn run(
             }
             Err(error) => {
                 let message = error.to_string();
-                for mutation in pending {
-                    let _ = mutation.result.send(Err(message.clone()));
-                }
-                if matches!(
-                    error,
-                    ProbeError::CasConflict(_) | ProbeError::Backpressure(_)
-                ) {
-                    continue;
+                if matches!(error, ProbeError::Invariant(_)) {
+                    // A malformed or conflicting request must not poison
+                    // unrelated callers admitted in the same physical batch.
+                    // Replaying one at a time preserves the durable WAL
+                    // contract while isolating the request-specific failure.
+                    for mutation in pending {
+                        let result = owner
+                            .append(&mutation.request_id, mutation.changes)
+                            .await
+                            .map_err(|error| error.to_string());
+                        let _ = mutation.result.send(result);
+                    }
+                } else {
+                    for mutation in pending {
+                        let _ = mutation.result.send(Err(message.clone()));
+                    }
+                    if matches!(error, ProbeError::CasConflict(_)) {
+                        break;
+                    }
                 }
             }
         }

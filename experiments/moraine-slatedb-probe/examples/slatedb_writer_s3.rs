@@ -108,6 +108,61 @@ async fn run(workspace: &str, command: &str, args: &[String]) -> Result<Value> {
                 "revision": revision,
             }))
         }
+        ("slatedb-scheduled", [count, key_prefix]) => {
+            let count: usize = count.parse()?;
+            if !(1..=256).contains(&count)
+                || key_prefix.is_empty()
+                || !key_prefix
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+            {
+                return Err("invalid scheduled SlateDB arguments".into());
+            }
+            let writer = Arc::new(
+                SlateWriter::open_with_settings("catalog", object_store, settings()).await?,
+            );
+            writer.ensure_genesis().await?;
+            let started = Instant::now();
+            let mut tasks = Vec::with_capacity(count);
+            for index in 0..count {
+                let writer = writer.clone();
+                let request_id = format!("{key_prefix}-request-{index:04}");
+                let table_name = format!("{key_prefix}-{index:04}");
+                tasks.push(tokio::spawn(async move {
+                    let request_started = Instant::now();
+                    let receipt = writer
+                        .mutate(&request_id, &table_name)
+                        .await
+                        .map_err(|error| error.to_string())?;
+                    Ok::<_, String>((
+                        index,
+                        request_started.elapsed().as_secs_f64() * 1_000_000.0,
+                        receipt,
+                    ))
+                }));
+            }
+            let mut samples_us = vec![0.0; count];
+            let mut revisions = vec![0_u64; count];
+            for task in tasks {
+                let (index, elapsed_us, receipt) = task
+                    .await
+                    .map_err(|error| std::io::Error::other(error.to_string()))?
+                    .map_err(std::io::Error::other)?;
+                samples_us[index] = elapsed_us;
+                revisions[index] = receipt.revision;
+            }
+            let writer = Arc::try_unwrap(writer)
+                .map_err(|_| std::io::Error::other("scheduled SlateDB tasks still hold writer"))?;
+            writer.close().await?;
+            let batch_elapsed_us = started.elapsed().as_secs_f64() * 1_000_000.0;
+            Ok(json!({
+                "status": "scheduled_applied",
+                "samples_us": samples_us,
+                "batch_elapsed_us": batch_elapsed_us,
+                "amortized_service_us_per_mutation": batch_elapsed_us / count as f64,
+                "revisions": revisions,
+            }))
+        }
         ("slatedb-read", [table]) => {
             let writer =
                 SlateWriter::open_with_settings("catalog", object_store, settings()).await?;

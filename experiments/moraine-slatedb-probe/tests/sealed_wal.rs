@@ -286,6 +286,56 @@ async fn lost_slot_response_recovers_reordered_requests_and_allows_progress() {
 }
 
 #[tokio::test]
+async fn lost_slot_response_adopts_an_unrelated_orphan_before_progress() {
+    let storage = response_loss_storage();
+    SealedWalOwner::initialize(storage.clone(), "catalog")
+        .await
+        .expect("init");
+    let mut owner = SealedWalOwner::attach(storage, "catalog", "response-loss-unrelated")
+        .await
+        .expect("attach");
+    owner
+        .append_batch(vec![
+            ("r1".to_string(), vec![put("orders", "table-1")]),
+            ("r2".to_string(), vec![put("customers", "table-2")]),
+        ])
+        .await
+        .expect_err("injected response loss must reach the caller");
+
+    let later = owner
+        .append("r3", vec![put("returns", "table-3")])
+        .await
+        .expect("unrelated request must adopt the valid orphan and progress");
+    assert_eq!(later.token.logical_revision, 3);
+    assert_eq!(owner.next_slot(), 2);
+}
+
+#[tokio::test]
+async fn attached_writer_isolates_an_invalid_request_from_a_valid_batch_peer() {
+    let storage = storage();
+    SealedWalOwner::initialize(storage.clone(), "catalog")
+        .await
+        .expect("init");
+    let owner = SealedWalOwner::attach(storage, "catalog", "scheduler-poison")
+        .await
+        .expect("attach");
+    let writer = AttachedWalWriter::new(owner, 2, Duration::from_secs(30), 2).expect("scheduler");
+
+    let invalid = writer.submit("".to_string(), vec![put("bad", "bad")]);
+    let valid = writer.submit("r1".to_string(), vec![put("orders", "table-1")]);
+    let (invalid, valid) = tokio::join!(invalid, valid);
+    assert!(invalid.is_err(), "invalid request must remain rejected");
+    assert_eq!(
+        valid
+            .expect("valid peer must not be poisoned")
+            .token
+            .logical_revision,
+        1
+    );
+    writer.close().await.expect("close");
+}
+
+#[tokio::test]
 async fn attached_writer_flushes_by_count_and_returns_individual_tokens() {
     let storage = storage();
     SealedWalOwner::initialize(storage.clone(), "catalog")

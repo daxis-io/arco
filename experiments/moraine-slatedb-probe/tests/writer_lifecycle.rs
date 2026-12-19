@@ -231,6 +231,37 @@ async fn slatedb_submitted_handle_can_be_awaited_for_durability() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn slatedb_concurrent_submitters_share_one_durable_writer() {
+    let writer = SlateWriter::open("writer-lifecycle/concurrent", memory_store())
+        .await
+        .expect("open");
+    writer.ensure_genesis().await.expect("genesis");
+    let count = 8;
+    let mut tasks = Vec::with_capacity(count);
+    for index in 0..count {
+        let writer = writer.clone();
+        tasks.push(tokio::spawn(async move {
+            writer
+                .mutate(
+                    &format!("concurrent-request-{index:04}"),
+                    &format!("concurrent-table-{index:04}"),
+                )
+                .await
+                .expect("durable concurrent mutation")
+                .revision
+        }));
+    }
+    let mut revisions = Vec::with_capacity(count);
+    for task in tasks {
+        revisions.push(task.await.expect("concurrent task"));
+    }
+    revisions.sort_unstable();
+    assert_eq!(revisions, (1..=count as u64).collect::<Vec<_>>());
+    assert_eq!(writer.head().await.expect("head"), count as u64);
+    writer.close().await.expect("close");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn arco_fresh_handle_retry_does_not_create_a_new_commit() {
     let fixture = CatalogFixture::new(TENANT, "arco-idempotency")
         .await

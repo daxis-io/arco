@@ -114,11 +114,11 @@ metrics-exporter-prometheus = { workspace = true }
 [dev-dependencies]
 # Tests publish ADR-045 format-capability markers; runtime builds never
 # enable the marker writer.
-arco-catalog = { path = "../arco-catalog", default-features = false, features = ["format-marker-admin"] }
+arco-catalog = { path = "../arco-catalog", default-features = false, features = ["format-marker-admin", "test-utils"] }
 arco-storage-object-store = { path = "../arco-storage-object-store" }
 arco-storage-s3 = { path = "../arco-storage-s3" }
 arco-test-utils = { path = "../arco-test-utils", default-features = false }
-object_store = { workspace = true }
+object_store = { workspace = true, features = ["qualification-http-observer"] }
 tempfile = { workspace = true }
 tokio-test = { workspace = true }
 

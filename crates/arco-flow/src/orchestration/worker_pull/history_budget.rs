@@ -1,4 +1,4 @@
-use super::selected_terminal::settled_compute_run;
+use super::selected_terminal::settled_compute_trigger_millis;
 use super::{
     Decision, MAX_TASKS, OrchestrationManifest, PullError, PullResult, PullState, WorkerPull,
 };
@@ -57,7 +57,10 @@ impl WorkerPull {
         let Some(state) = state else { return 0 };
         let mut settled = 0;
         for (run_id, identity) in &state.accepted_runs {
-            if settled_compute_run(&self.storage, fold, state, run_id, identity).await {
+            if settled_compute_trigger_millis(&self.storage, fold, state, run_id, identity)
+                .await
+                .is_some()
+            {
                 settled += identity.tasks;
             }
         }

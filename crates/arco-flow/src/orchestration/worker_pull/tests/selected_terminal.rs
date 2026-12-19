@@ -15,14 +15,14 @@ fn host(clock: &ManualClock, storage: &ScopedStorage) -> WorkerPull {
 
 async fn finish(
     host: &WorkerPull,
-    run_id: &str,
+    mut accepted: AcceptedRunPlan,
     outcome: WorkerOutcome,
 ) -> (AcceptedRunPlan, Box<ClaimGrant>) {
-    let mut accepted = plan(run_id, 1);
     let OrchestrationEventData::PlanCreated { tasks, .. } = &mut accepted.events[1].data else {
         panic!("expected plan");
     };
     tasks[0].max_attempts = 1;
+    let run_id = validate_pull_plan(&accepted).unwrap().run_id;
     host.accept_plan(&accepted).await.unwrap();
     let claim = grant(host.claim("left", run_id).await.unwrap());
     assert_eq!(claim.envelope.run_id, run_id);
@@ -76,12 +76,17 @@ async fn selected_terminal_states_follow_real_expiry_and_survive_later_compactio
         ("failed", WorkerOutcome::Failed, RunState::Failed),
         ("cancelled", WorkerOutcome::Cancelled, RunState::Cancelled),
     ] {
-        let (plan, claim) = Box::pin(finish(&opted_in, id, outcome)).await;
+        let (plan, claim) = Box::pin(finish(&opted_in, plan(id, 1), outcome)).await;
         let path = plan_path(&format!("plan-{id}")).unwrap();
         let frozen_version = version(&storage, &path).await;
         cases.push((id, plan, path, frozen_version, expected, claim));
     }
-    let (lost, _) = Box::pin(finish(&opted_in, "lost-plan", WorkerOutcome::Succeeded)).await;
+    let (lost, _) = Box::pin(finish(
+        &opted_in,
+        plan("lost-plan", 1),
+        WorkerOutcome::Succeeded,
+    ))
+    .await;
     let lost_path = plan_path("plan-lost-plan").unwrap();
     let original = storage.get_raw(&lost_path).await.unwrap();
     storage.delete(&lost_path).await.unwrap();
@@ -218,7 +223,7 @@ async fn selected_terminal_capture_refuses_incomplete_or_pending_evidence() {
     clock.jump(60);
     let storage = storage();
     let host = host(&clock, &storage);
-    Box::pin(finish(&host, "settled", WorkerOutcome::Succeeded)).await;
+    Box::pin(finish(&host, plan("settled", 1), WorkerOutcome::Succeeded)).await;
     host.accept_plan(&plan("queued", 1)).await.unwrap();
     host.advance().await.unwrap();
     let (selected, fold) = host.compactor.load_state().await.unwrap();
@@ -247,4 +252,44 @@ async fn selected_terminal_capture_refuses_incomplete_or_pending_evidence() {
             .await;
         assert!(next.accepted_runs["settled"].terminal.is_none());
     }
+}
+
+#[tokio::test]
+async fn fixture_budget_credits_settlement_without_selected_capture_binding() {
+    let clock = ManualClock::new();
+    clock.jump(60);
+    let storage = storage();
+    let host = host(&clock, &storage);
+    let mut unkeyed = plan("unkeyed", 1);
+    let trigger = &mut unkeyed.events[0];
+    let OrchestrationEventData::RunTriggered { run_key, .. } = &mut trigger.data else {
+        panic!("expected trigger");
+    };
+    *run_key = None;
+    trigger.idempotency_key = trigger.data.idempotency_key();
+    Box::pin(finish(&host, unkeyed, WorkerOutcome::Succeeded)).await;
+    Box::pin(finish(&host, plan("keyed", 1), WorkerOutcome::Succeeded)).await;
+
+    let (selected, mut fold) = host.compactor.load_state().await.unwrap();
+    let before = selected.worker_pull.unwrap();
+    let expired = BTreeSet::from(["keyed".to_string(), "unkeyed".to_string()]);
+    let mut next = before.clone();
+    next.capture_expiring_terminal(&storage, &before, &fold, &expired)
+        .await;
+    assert_eq!(
+        next.accepted_runs["keyed"].terminal,
+        Some(SelectedTerminal::Succeeded)
+    );
+    assert!(next.accepted_runs["unkeyed"].terminal.is_none());
+
+    fold.runs.get_mut("keyed").unwrap().triggered_at += TimeDelta::milliseconds(1);
+    assert_eq!(host.fixture_settled_tasks(&fold, Some(&before)).await, 2);
+    let mut next = before.clone();
+    next.capture_expiring_terminal(&storage, &before, &fold, &expired)
+        .await;
+    assert!(
+        next.accepted_runs
+            .values()
+            .all(|identity| identity.terminal.is_none())
+    );
 }

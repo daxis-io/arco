@@ -62,6 +62,9 @@ impl PullState {
         expired: &BTreeSet<String>,
     ) {
         for run_id in expired {
+            let Some(run) = fold.runs.get(run_id).filter(|run| run.run_key.is_some()) else {
+                continue;
+            };
             let Some(identity) = before.accepted_runs.get(run_id) else {
                 continue;
             };
@@ -71,14 +74,15 @@ impl PullState {
             if identity != next
                 || next.terminal.is_some()
                 || has_pending_work(fold, self, run_id)
-                || !settled_compute_run(storage, fold, before, run_id, identity).await
+                || settled_compute_trigger_millis(storage, fold, before, run_id, identity).await
+                    != Some(run.triggered_at.timestamp_millis())
             {
                 continue;
             }
-            let terminal = match fold.runs.get(run_id).map(|run| run.state) {
-                Some(RunState::Succeeded) => Some(super::SelectedTerminal::Succeeded),
-                Some(RunState::Failed) => Some(super::SelectedTerminal::Failed),
-                Some(RunState::Cancelled) => Some(super::SelectedTerminal::Cancelled),
+            let terminal = match run.state {
+                RunState::Succeeded => Some(super::SelectedTerminal::Succeeded),
+                RunState::Failed => Some(super::SelectedTerminal::Failed),
+                RunState::Cancelled => Some(super::SelectedTerminal::Cancelled),
                 _ => None,
             };
             if let Some(next) = self.accepted_runs.get_mut(run_id) {
@@ -132,16 +136,14 @@ fn has_pending_work(fold: &FoldState, state: &PullState, run_id: &str) -> bool {
         })
 }
 
-pub(super) async fn settled_compute_run(
+pub(super) async fn settled_compute_trigger_millis(
     storage: &ScopedStorage,
     fold: &FoldState,
     state: &PullState,
     run_id: &str,
     identity: &AcceptedIdentity,
-) -> bool {
-    let Some(run) = fold.runs.get(run_id) else {
-        return false;
-    };
+) -> Option<i64> {
+    let run = fold.runs.get(run_id)?;
     if run.run_id != run_id
         || !run.state.is_terminal()
         || run.completed_at.is_none()
@@ -152,30 +154,24 @@ pub(super) async fn settled_compute_run(
         || identity.native_delta.is_some()
         || has_pending_work(fold, state, run_id)
     {
-        return false;
+        return None;
     }
 
-    let Ok(plan) =
-        load_accepted_run_plan(storage, run_id, &identity.plan_id, &identity.sha256).await
-    else {
-        return false;
-    };
-    let Ok(frozen) = validate_pull_plan(&plan) else {
-        return false;
-    };
+    let plan = load_accepted_run_plan(storage, run_id, &identity.plan_id, &identity.sha256)
+        .await
+        .ok()?;
+    let frozen = validate_pull_plan(&plan).ok()?;
     let [trigger, created] = plan.events.as_slice() else {
-        return false;
+        return None;
     };
     let OrchestrationEventData::RunTriggered { run_key, .. } = &trigger.data else {
-        return false;
+        return None;
     };
     let OrchestrationEventData::PlanCreated { tasks, .. } = &created.data else {
-        return false;
+        return None;
     };
     if frozen.key != identity.key
         || run.run_key != *run_key
-        || run_key.is_none()
-        || run.triggered_at.timestamp_millis() != trigger.timestamp.timestamp_millis()
         || frozen.retry_policy != identity.retry_policy.as_deref()
         || run.labels.get(super::RETRY_POLICY_LABEL) != identity.retry_policy.as_ref()
         || run.fold_capabilities != trigger.fold_capabilities
@@ -186,7 +182,7 @@ pub(super) async fn settled_compute_run(
             .values()
             .any(|payload| !matches!(accepted_delta_snapshot(payload), Ok(None)))
     {
-        return false;
+        return None;
     }
 
     let (mut succeeded, mut failed, mut skipped, mut cancelled) = (0, 0, 0, 0);
@@ -201,14 +197,14 @@ pub(super) async fn settled_compute_run(
             || !tasks.iter().any(|def| def.key == *key)
             || !settled_computation(task)
         {
-            return false;
+            return None;
         }
         match task.state {
             TaskState::Succeeded => succeeded += 1,
             TaskState::Failed => failed += 1,
             TaskState::Skipped => skipped += 1,
             TaskState::Cancelled => cancelled += 1,
-            _ => return false,
+            _ => return None,
         }
     }
     let expected_state = if cancelled > 0 {
@@ -218,7 +214,7 @@ pub(super) async fn settled_compute_run(
     } else {
         RunState::Succeeded
     };
-    succeeded + failed + skipped + cancelled == run.tasks_total
+    (succeeded + failed + skipped + cancelled == run.tasks_total
         && (succeeded, failed, skipped, cancelled)
             == (
                 run.tasks_succeeded,
@@ -226,7 +222,8 @@ pub(super) async fn settled_compute_run(
                 run.tasks_skipped,
                 run.tasks_cancelled,
             )
-        && run.state == expected_state
+        && run.state == expected_state)
+        .then_some(trigger.timestamp.timestamp_millis())
 }
 
 fn settled_computation(task: &TaskRow) -> bool {

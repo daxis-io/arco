@@ -9,6 +9,8 @@
 
 use std::collections::BTreeMap;
 use std::ops::Range;
+#[cfg(feature = "test-utils")]
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -93,6 +95,8 @@ struct SlotBackend {
     aged: Mutex<Vec<String>>,
     creates: Mutex<Vec<String>>,
     deletes: Mutex<Vec<String>>,
+    #[cfg(feature = "test-utils")]
+    put_attempts: AtomicUsize,
 }
 
 impl std::fmt::Debug for SlotBackend {
@@ -228,6 +232,8 @@ impl StorageBackend for SlotBackend {
         data: Bytes,
         precondition: WritePrecondition,
     ) -> arco_core::Result<WriteResult> {
+        #[cfg(feature = "test-utils")]
+        self.put_attempts.fetch_add(1, Ordering::Relaxed);
         if let Some(mut pause) = self.take_pause(path, &data) {
             let result = if pause.after {
                 let result = self

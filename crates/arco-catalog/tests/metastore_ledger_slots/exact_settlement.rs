@@ -1,0 +1,298 @@
+use super::*;
+use arco_catalog::metastore::ledger::protocol::require_ledger_protocol;
+
+async fn put(fixture: &Fixture, path: &str, bytes: impl Into<Bytes>) {
+    assert!(matches!(
+        fixture
+            .storage
+            .put_raw(path, bytes.into(), WritePrecondition::None)
+            .await
+            .expect("fixture PUT"),
+        WriteResult::Success { .. }
+    ));
+}
+
+async fn claim(fixture: &Fixture, event: &MetastoreEvent, bytes: &Bytes) {
+    let intent = MetastoreSlotIntentV1::new(
+        fixture.storage.scope(),
+        event,
+        std::str::from_utf8(bytes).expect("UTF-8").to_string(),
+    )
+    .expect("intent");
+    put(
+        fixture,
+        &metastore_slot_intent_path(event.sequence),
+        serde_json::to_vec(&intent).expect("intent bytes"),
+    )
+    .await;
+}
+
+fn write_attempts(fixture: &Fixture) -> (usize, usize) {
+    (
+        fixture.backend.put_attempts.load(Ordering::Relaxed),
+        fixture.backend.deletes.lock().expect("deletes").len(),
+    )
+}
+
+async fn refuse(
+    fixture: &Fixture,
+    activation: &LedgerProtocolActivationV1,
+    event: &MetastoreEvent,
+    bytes: &Bytes,
+    reason: &str,
+) {
+    let before = write_attempts(fixture);
+    let error = fixture
+        .ledger
+        .settle_exact_owned_slot_for_test(activation, event, bytes)
+        .await
+        .expect_err(reason);
+    assert_message(&error, reason);
+    assert_eq!(write_attempts(fixture), before, "{reason}");
+}
+
+#[tokio::test]
+async fn exact_settlement_resumes_each_crash_point_and_recognizes_history() {
+    for step in [
+        reservation_key(STAGE_SLOT),
+        PENDING.into(),
+        event_key(STAGE_EVENT),
+        LATEST.into(),
+    ] {
+        let fixture = closed_fixture().await;
+        let activation = require_ledger_protocol(&fixture.storage)
+            .await
+            .expect("activation");
+        let event = stage_event(STAGE_SLOT);
+        let bytes = event_bytes(&event);
+        let mut paused = fixture.backend.pause_put(&step);
+        let ledger = fixture.ledger.clone();
+        let append = event.clone();
+        let writer = tokio::spawn(async move { ledger.append_owned(&append).await });
+        paused.arrived().await;
+        writer.abort();
+        assert!(writer.await.expect_err("aborted").is_cancelled());
+        drop(paused);
+
+        let head = watermark(STAGE_EVENT, STAGE_SLOT);
+        let later = principal("later", STAGE_SLOT + 1, "later");
+        claim(&fixture, &later, &event_bytes(&later)).await;
+        assert_eq!(
+            fixture
+                .ledger
+                .settle_exact_owned_slot_for_test(&activation, &event, &bytes)
+                .await
+                .expect(&step),
+            head
+        );
+        assert_staged_once(&fixture, &event).await;
+        assert!(read(&fixture.storage, &event_key("later")).await.is_none());
+        assert!(
+            read(&fixture.storage, &reservation_key(later.sequence))
+                .await
+                .is_none()
+        );
+        assert_eq!(
+            read(&fixture.storage, LATEST).await,
+            Some(serde_json::to_vec_pretty(&head).expect("watermark").into())
+        );
+
+        let before = write_attempts(&fixture);
+        assert_eq!(
+            fixture
+                .ledger
+                .settle_exact_owned_slot_for_test(&activation, &event, &bytes)
+                .await
+                .expect("retry"),
+            head
+        );
+        assert_eq!(write_attempts(&fixture), before);
+
+        fixture
+            .ledger
+            .append_owned(&later)
+            .await
+            .expect("later append");
+        let before = write_attempts(&fixture);
+        assert_eq!(
+            fixture
+                .ledger
+                .settle_exact_owned_slot_for_test(&activation, &event, &bytes)
+                .await
+                .expect("historic retry"),
+            head
+        );
+        assert_eq!(write_attempts(&fixture), before);
+    }
+}
+
+#[tokio::test]
+async fn exact_settlement_reconciles_failed_and_lost_write_acknowledgements() {
+    for fault in [Fault::FailPut, Fault::LandThenFailPut] {
+        let fixture = closed_fixture().await;
+        let activation = require_ledger_protocol(&fixture.storage)
+            .await
+            .expect("activation");
+        let event = stage_event(STAGE_SLOT);
+        let bytes = event_bytes(&event);
+        claim(&fixture, &event, &bytes).await;
+        for step in [
+            reservation_key(STAGE_SLOT),
+            PENDING.into(),
+            event_key(STAGE_EVENT),
+            LATEST.into(),
+        ] {
+            fixture.backend.inject(fault, &step);
+        }
+        assert_eq!(
+            fixture
+                .ledger
+                .settle_exact_owned_slot_for_test(&activation, &event, &bytes)
+                .await
+                .expect("settlement"),
+            watermark(STAGE_EVENT, STAGE_SLOT)
+        );
+        assert!(fixture.backend.unconsumed_fault_suffixes().is_empty());
+        assert_staged_once(&fixture, &event).await;
+    }
+}
+
+#[tokio::test]
+async fn exact_settlement_refuses_missing_and_conflicting_claims_without_writes() {
+    let fixture = closed_fixture().await;
+    let activation = require_ledger_protocol(&fixture.storage)
+        .await
+        .expect("activation");
+    let event = stage_event(STAGE_SLOT);
+    let bytes = event_bytes(&event);
+    let reservation = reservation_key(STAGE_SLOT);
+    let missing = "missing or mismatched intent";
+    let conflict = "conflicting reservation or event bytes";
+    refuse(&fixture, &activation, &event, &bytes, missing).await;
+    put(&fixture, &reservation, "foreign").await;
+    refuse(&fixture, &activation, &event, &bytes, missing).await;
+
+    let foreign = principal("foreign", STAGE_SLOT, "foreign");
+    claim(&fixture, &foreign, &event_bytes(&foreign)).await;
+    refuse(&fixture, &activation, &event, &bytes, missing).await;
+
+    let mut other_encoding = bytes.to_vec();
+    other_encoding.push(b' ');
+    let other_encoding = Bytes::from(other_encoding);
+    claim(&fixture, &event, &other_encoding).await;
+    refuse(&fixture, &activation, &event, &bytes, missing).await;
+
+    claim(&fixture, &event, &bytes).await;
+    refuse(&fixture, &activation, &event, &bytes, conflict).await;
+    put(&fixture, &reservation, STAGE_EVENT).await;
+    put(&fixture, &event_key(STAGE_EVENT), other_encoding).await;
+    refuse(&fixture, &activation, &event, &bytes, conflict).await;
+
+    let filler = MetastoreEvent {
+        mutation: MetastoreMutation::AppendAborted,
+        ..event.clone()
+    };
+    put(&fixture, &event_key(STAGE_EVENT), event_bytes(&filler)).await;
+    refuse(&fixture, &activation, &event, &bytes, conflict).await;
+    claim(&fixture, &filler, &event_bytes(&filler)).await;
+    refuse(
+        &fixture,
+        &activation,
+        &filler,
+        &event_bytes(&filler),
+        "invalid target event",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn exact_settlement_requires_a_contiguous_cut_and_the_expected_activation() {
+    let fixture = closed_fixture().await;
+    let activation = require_ledger_protocol(&fixture.storage)
+        .await
+        .expect("activation");
+    let later = stage_event(STAGE_SLOT + 1);
+    let event = stage_event(STAGE_SLOT);
+    let bytes = event_bytes(&event);
+    claim(&fixture, &later, &event_bytes(&later)).await;
+    refuse(
+        &fixture,
+        &activation,
+        &later,
+        &event_bytes(&later),
+        "predecessor is unsettled",
+    )
+    .await;
+
+    claim(&fixture, &event, &bytes).await;
+    let other = LedgerProtocolActivationV1::first(fixture.storage.scope(), drain("release-1/b"))
+        .expect("other activation");
+    refuse(&fixture, &other, &event, &bytes, "activation changed").await;
+    put(
+        &fixture,
+        PENDING,
+        serde_json::to_vec(&watermark("foreign", STAGE_SLOT)).expect("pending"),
+    )
+    .await;
+    refuse(&fixture, &activation, &event, &bytes, "conflicting pending").await;
+
+    put(
+        &fixture,
+        LATEST,
+        serde_json::to_vec(&watermark(STAGE_EVENT, STAGE_SLOT)).expect("latest"),
+    )
+    .await;
+    put(&fixture, &reservation_key(STAGE_SLOT), STAGE_EVENT).await;
+    refuse(
+        &fixture,
+        &activation,
+        &event,
+        &bytes,
+        "missing settled effect",
+    )
+    .await;
+    put(&fixture, &event_key(STAGE_EVENT), bytes.clone()).await;
+    put(
+        &fixture,
+        LATEST,
+        serde_json::to_vec(&watermark("foreign", STAGE_SLOT + 1)).expect("latest"),
+    )
+    .await;
+    refuse(
+        &fixture,
+        &activation,
+        &event,
+        &bytes,
+        "gap in settled prefix",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn exact_settlement_refuses_the_exact_bytes_of_a_compatible_filler() {
+    let fixture = fixture();
+    let activation = activate(&fixture.storage).await;
+    fixture
+        .ledger
+        .append_owned(&principal("first", 1, "alice"))
+        .await
+        .expect("first event");
+    put(&fixture, &reservation_key(2), "orphan").await;
+    fixture
+        .ledger
+        .repair_slots("operator")
+        .await
+        .expect("repair");
+    let bytes = read(&fixture.storage, &event_key("orphan"))
+        .await
+        .expect("compatible filler");
+    let filler = serde_json::from_slice(&bytes).expect("filler event");
+    refuse(
+        &fixture,
+        &activation,
+        &filler,
+        &bytes,
+        "cannot distinguish it from a filler",
+    )
+    .await;
+}

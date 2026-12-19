@@ -103,6 +103,7 @@ async fn image(schemas: usize) -> (Vec<(String, Bytes)>, BackendCounts) {
     (image, setup)
 }
 
+#[allow(clippy::too_many_lines)] // Keep counted and supplemental boundaries visible together.
 async fn lane(image: &[(String, Bytes)], schemas: usize, warm: bool) -> serde_json::Value {
     let backend = Arc::new(CountingBackend::new(1));
     for (path, bytes) in image {

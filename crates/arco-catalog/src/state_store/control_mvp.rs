@@ -6742,10 +6742,11 @@ impl ControlMvpTxn {
             sequence: next_sequence,
             checksum_sha256: tx_checksum.clone(),
         };
-        let mut candidate_state = base.state.clone();
+        let age_anchor = age_anchor_for_child(committed_at_ms, base.anchor_parent());
+        let mut candidate_state = base.state;
         candidate_state.apply_tx(&tx)?;
 
-        let mut tx_refs = base.tx_refs.clone();
+        let mut tx_refs = base.tx_refs;
         tx_refs.push(candidate_tx_ref.clone());
         crate::metrics::record_state_store_l0_segments(
             self.store.scope.domain(),
@@ -6793,7 +6794,6 @@ impl ControlMvpTxn {
             tx_refs.len(),
         )?;
 
-        let age_anchor = age_anchor_for_child(committed_at_ms, base.anchor_parent());
         let mut manifest = ControlMvpManifest {
             history_anchor: base.history_anchor.clone(),
             history_root: candidate_state.history_root.clone(),

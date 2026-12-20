@@ -18,8 +18,11 @@ permissions:
 
 jobs:
   preview:
-    # The main-branch CI already runs the integration target and workspace lint.
-    if: github.base_ref != 'main'
+    # Main CI does not seal the source-pinned benchmark actor.
+    if: >-
+      github.base_ref != 'main' ||
+      (github.event.pull_request.head.repo.full_name == github.repository &&
+       github.head_ref == 'polly/local-preview-benchmark-orders')
     runs-on: ubuntu-24.04
     container:
       # Same AL2023 image as Turntable #101's paired Linux inputs.

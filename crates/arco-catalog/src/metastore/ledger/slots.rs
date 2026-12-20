@@ -51,14 +51,19 @@ use crate::metastore::replay::MetastoreState;
 use crate::metastore::slot_intent::{MetastoreSlotIntentV1, metastore_slot_intent_path};
 use crate::metrics;
 
+use super::filler::replay_neutral;
 use super::head::{
     self, BlockedSlot, MetastoreLedgerBlockReason, MetastoreLedgerRepairAction,
     MetastoreLedgerRepairKind, Protocol, Reservation, SlotEvent, SlotStep, Trigger, Walk,
 };
-use super::protocol::{active_ledger_protocol, ledger_protocol_not_active};
+use super::protocol::{
+    LedgerLegacyBoundary, LedgerProtocolActivationV1, active_ledger_protocol,
+    ledger_protocol_not_active, require_ledger_protocol,
+};
 use super::{
-    LatestWatermarkMarker, MAX_AUTOMATIC_SETTLE_SLOTS, METASTORE_LEDGER_PENDING_WATERMARK,
-    MetastoreLedger, MetastoreLedgerWatermark, event_path, sequence_path, watermark_pending,
+    LatestWatermarkMarker, MAX_AUTOMATIC_SETTLE_SLOTS, METASTORE_LEDGER_LATEST_WATERMARK,
+    METASTORE_LEDGER_PENDING_WATERMARK, MetastoreLedger, MetastoreLedgerWatermark, event_path,
+    sequence_path, watermark_pending,
 };
 
 /// In-band refusal of a slot whose reservation has neither an intent nor an
@@ -166,7 +171,246 @@ async fn retry_watermark<F: Future<Output = Result<()>>>(
     }
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum ExactSlotMode {
+    Settle,
+    RecoverStage,
+    ProveStage,
+}
+
+fn exact_slot_conflict(message: &str) -> CatalogError {
+    CatalogError::PreconditionFailed {
+        message: format!("exact metastore slot settlement: {message}"),
+    }
+}
+
 impl MetastoreLedger {
+    /// Finishes an already claimed event at its fixed sequence, or proves its
+    /// exact historical publication. The settled prefix must be contiguous from
+    /// slot 1 through latest. Only slots at or below a verified activation
+    /// boundary may lack intents. Replay-neutral targets and mutations copied
+    /// from predecessors are outside this operation's scope.
+    ///
+    /// The caller must participate in the scope's deployment drain and exclude
+    /// activation retirement, replacement and format transitions for the entire
+    /// call, including in-flight storage writes. The activation comparison is a
+    /// read of the current deployment. Each write is conditional on its own key,
+    /// and intents carry no evidence of the deployment that originally wrote them.
+    #[allow(dead_code, reason = "internal settlement awaits a caller")]
+    pub(crate) async fn settle_exact_owned_slot(
+        &self,
+        activation: &LedgerProtocolActivationV1,
+        event: &MetastoreEvent,
+        candidate: &Bytes,
+    ) -> Result<MetastoreLedgerWatermark> {
+        self.settle_exact_slot(activation, event, candidate, ExactSlotMode::Settle)
+            .await
+    }
+
+    pub(super) async fn settle_exact_slot(
+        &self,
+        activation: &LedgerProtocolActivationV1,
+        event: &MetastoreEvent,
+        candidate: &Bytes,
+        mode: ExactSlotMode,
+    ) -> Result<MetastoreLedgerWatermark> {
+        use crate::authz::formats::{FormatAccess, load_format_gate, require_new_format_writes};
+
+        self.validate_event_scope(event)?;
+        if event.sequence == 0 || matches!(event.mutation, MetastoreMutation::AppendAborted) {
+            return Err(exact_slot_conflict("invalid target event"));
+        }
+        if !matches!(self.read_intent(event.sequence).await?, Ok(Some(intent))
+            if intent.event_json.as_bytes() == candidate.as_ref() && intent.event()? == *event)
+        {
+            return Err(exact_slot_conflict("missing or mismatched intent"));
+        }
+
+        let path = event_path(&event.event_id);
+        let owner = self.read_reservation(event.sequence).await?;
+        let existing = self.read_event_object(&path).await?;
+        if owner.as_ref().is_some_and(|owner| owner != &event.event_id)
+            || existing.as_ref().is_some_and(|bytes| bytes != candidate)
+        {
+            return Err(exact_slot_conflict(
+                "conflicting reservation or event bytes",
+            ));
+        }
+        let latest = self.read_latest_watermark_marker().await?;
+        let head = latest.as_ref().map(|marker| &marker.watermark);
+        let published = head.map_or(0, |mark| mark.sequence);
+        if (published >= event.sequence && existing.is_none())
+            || (existing.is_some() && owner.is_none())
+        {
+            return Err(exact_slot_conflict("missing settled effect or reservation"));
+        }
+        if published < event.sequence - 1 {
+            return Err(exact_slot_conflict("predecessor is unsettled"));
+        }
+        if require_ledger_protocol(&self.storage).await? != *activation {
+            return Err(exact_slot_conflict("ledger protocol activation changed"));
+        }
+        if matches!(mode, ExactSlotMode::ProveStage) && published < event.sequence {
+            return Err(exact_slot_conflict("target watermark is not settled"));
+        }
+        self.prove_exact_slot_prefix(head, event, activation.legacy_boundary.as_ref(), mode)
+            .await?;
+
+        load_format_gate(&self.storage, FormatAccess::Write).await?;
+        let target = MetastoreLedgerWatermark {
+            event_id: event.event_id.clone(),
+            sequence: event.sequence,
+        };
+        if published < event.sequence {
+            if matches!(
+                event.mutation,
+                MetastoreMutation::PrincipalIdentityBound { .. }
+            ) {
+                require_new_format_writes(&self.storage).await?;
+            }
+            let pending = self
+                .read_watermark_marker(METASTORE_LEDGER_PENDING_WATERMARK)
+                .await?;
+            if pending.as_ref().is_some_and(|marker| {
+                marker.watermark.sequence >= event.sequence && marker.watermark != target
+            }) {
+                return Err(exact_slot_conflict("conflicting pending watermark"));
+            }
+        }
+        // Recheck after the full prefix scan and write preconditions. The
+        // deployment drain still has to exclude transitions across keys.
+        if require_ledger_protocol(&self.storage).await? != *activation {
+            return Err(exact_slot_conflict("ledger protocol activation changed"));
+        }
+        if published >= event.sequence {
+            return Ok(target);
+        }
+        if owner.is_none() {
+            self.reserve_owned_slot(event)
+                .await
+                .map_err(OwnedFailure::into_error)?;
+        }
+        if existing.is_none() {
+            retry_watermark(|| {
+                self.update_watermark_marker(METASTORE_LEDGER_PENDING_WATERMARK, target.clone())
+            })
+            .await?;
+            self.publish_owned_event(event, &path, candidate)
+                .await
+                .map_err(OwnedFailure::into_error)?;
+        }
+        retry_watermark(|| {
+            self.update_watermark_marker(METASTORE_LEDGER_LATEST_WATERMARK, target.clone())
+        })
+        .await?;
+        Ok(target)
+    }
+
+    /// Read the persisted cut by slot. The generic walker permits gaps, so a
+    /// latest watermark alone cannot certify a contiguous prefix.
+    async fn prove_exact_slot_prefix(
+        &self,
+        head: Option<&MetastoreLedgerWatermark>,
+        target: &MetastoreEvent,
+        boundary: Option<&LedgerLegacyBoundary>,
+        mode: ExactSlotMode,
+    ) -> Result<()> {
+        let legacy_end = boundary.map_or(0, LedgerLegacyBoundary::sequence);
+        if legacy_end > head.map_or(0, |mark| mark.sequence) {
+            return Err(exact_slot_conflict(
+                "legacy boundary is beyond the settled head",
+            ));
+        }
+        if target.sequence <= legacy_end {
+            return Err(exact_slot_conflict(
+                "target is not above the legacy boundary",
+            ));
+        }
+        let mut before = MetastoreState::empty();
+        let mut copies_predecessor = false;
+        if let Some(head) = head {
+            if head.sequence == 0 {
+                return Err(exact_slot_conflict("invalid latest watermark"));
+            }
+            for slot in 1..=head.sequence {
+                let owner = self
+                    .read_reservation(slot)
+                    .await?
+                    .ok_or_else(|| exact_slot_conflict("gap in settled prefix"))?;
+                let bytes = self.storage.get_raw(&event_path(&owner)).await?;
+                let event: MetastoreEvent = serde_json::from_slice(&bytes)
+                    .map_err(|_| exact_slot_conflict("invalid event in settled prefix"))?;
+                self.validate_event_scope(&event)?;
+                if event.sequence != slot
+                    || event.event_id != owner
+                    || (slot == head.sequence && owner != head.event_id)
+                {
+                    return Err(exact_slot_conflict("inconsistent settled prefix"));
+                }
+                if let Some(LedgerLegacyBoundary::Settled { sequence, event_id }) = boundary
+                    && slot == *sequence
+                    && owner != *event_id
+                {
+                    return Err(exact_slot_conflict(
+                        "legacy boundary event identity mismatch",
+                    ));
+                }
+                match self.read_intent(slot).await? {
+                    Ok(Some(intent)) if intent.event_json.as_bytes() == bytes.as_ref() => {}
+                    Ok(None) if slot <= legacy_end => {}
+                    Ok(None) => {
+                        return Err(exact_slot_conflict(
+                            "missing owned intent in settled prefix",
+                        ));
+                    }
+                    _ => return Err(exact_slot_conflict("inconsistent intent in settled prefix")),
+                }
+                if slot < target.sequence {
+                    copies_predecessor |= event.mutation == target.mutation;
+                    before.apply_event(&event);
+                }
+            }
+        }
+        if !matches!(mode, ExactSlotMode::Settle)
+            && let MetastoreMutation::GrantUpserted(grant) = &target.mutation
+            && before.grants.contains_key(&grant.grant_id)
+        {
+            return Err(exact_slot_conflict(
+                "stage would overwrite an existing grant",
+            ));
+        }
+        let mut after = before.clone();
+        after.apply_event(target);
+        if replay_neutral(&before, &after) {
+            return Err(exact_slot_conflict("replay-neutral target is unsupported"));
+        }
+        // Compatible repair can skip unreserved predecessors, but its filler
+        // must copy an existing predecessor mutation even if replay later changes.
+        if copies_predecessor {
+            return Err(exact_slot_conflict(
+                "target cannot be distinguished from a filler",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Exposes exact-slot settlement to the integration fault harness.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the claim or publication cannot be proven, or storage fails.
+    #[cfg(feature = "test-utils")]
+    #[doc(hidden)]
+    pub async fn settle_exact_owned_slot_for_test(
+        &self,
+        activation: &LedgerProtocolActivationV1,
+        event: &MetastoreEvent,
+        candidate: &Bytes,
+    ) -> Result<MetastoreLedgerWatermark> {
+        self.settle_exact_owned_slot(activation, event, candidate)
+            .await
+    }
+
     /// Appends `event` through the slot-ownership protocol.
     ///
     /// This is the entry point of the writers that exist only under the

@@ -20,7 +20,7 @@ from uuid import uuid4
 from xml.etree import ElementTree
 
 
-ARCO_BASE = "dbd357094e4c387f9b076c290b5dd7e0a1f3d8e2"
+ARCO_BASE = "d6e2bd0af58ffc015b2925b5343a328dfacb297e"
 AXON = "268c909468cf3e594097d32f063495a4d57db15f"
 ORACLE = "poc/upstream-wasm-fork-stack/fixtures/snappy"
 ORACLE_FILES = ("_delta_log/00000000000000000000.json", "part-00000.snappy.parquet")

@@ -94,6 +94,14 @@ pub(crate) fn map_catalog_error(err: CatalogError) -> UnityCatalogError {
                 retry_after_seconds: 5,
             }
         }
+        CatalogError::LockContended { message } => {
+            tracing::warn!(internal_error = %message, "UC catalog write lock busy");
+            UnityCatalogError::CatalogAuthorityUnavailable {
+                error_code: "CATALOG_WRITE_BUSY",
+                message: "Another catalog write holds the lock; retry shortly".to_string(),
+                retry_after_seconds: 5,
+            }
+        }
         CatalogError::UnsupportedAuthorityFormat { message } => {
             tracing::warn!(internal_error = %message, "unsupported UC catalog authority format");
             UnityCatalogError::CatalogAuthorityUnavailable {

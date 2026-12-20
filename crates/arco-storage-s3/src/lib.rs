@@ -774,32 +774,42 @@ mod tests {
 
     #[tokio::test]
     async fn r2_put_and_head_use_the_same_etag_version() {
+        const GET_RESPONSE: &str = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nETag: \"r2-v1\"\r\nx-amz-version-id: r2-internal-id\r\nLast-Modified: Wed, 21 Oct 2015 07:28:00 GMT\r\nConnection: close\r\n\r\nv1";
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let endpoint = format!("http://{}", listener.local_addr().unwrap());
         let server = tokio::spawn(async move {
-            for (method, response) in [
+            for (method, condition, response) in [
                 (
                     "PUT",
+                    Some("if-none-match: *"),
                     "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nETag: \"r2-v1\"\r\nx-amz-version-id: r2-internal-id\r\nConnection: close\r\n\r\n",
                 ),
                 (
                     "PUT",
+                    Some("if-none-match: *"),
                     "HTTP/1.1 412 Precondition Failed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
                 ),
                 (
                     "HEAD",
+                    None,
                     "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nETag: \"r2-v1\"\r\nLast-Modified: Wed, 21 Oct 2015 07:28:00 GMT\r\nConnection: close\r\n\r\n",
                 ),
+                ("GET", None, GET_RESPONSE),
+                ("GET", None, GET_RESPONSE),
                 (
-                    "GET",
-                    "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nETag: \"r2-v1\"\r\nx-amz-version-id: r2-internal-id\r\nLast-Modified: Wed, 21 Oct 2015 07:28:00 GMT\r\nConnection: close\r\n\r\nv1",
+                    "PUT",
+                    Some("if-match: \"r2-v1\""),
+                    "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nETag: \"r2-v2\"\r\nConnection: close\r\n\r\n",
                 ),
             ] {
                 let (mut socket, _) = listener.accept().await.unwrap();
                 let request = read_request(&mut socket).await.unwrap();
                 assert!(request.starts_with(method));
-                if method == "PUT" {
-                    assert!(request.to_ascii_lowercase().contains("if-none-match: *"));
+                if let Some(condition) = condition {
+                    assert!(request.to_ascii_lowercase().contains(condition));
+                }
+                if method == "GET" {
+                    assert!(!request.to_ascii_lowercase().contains("\r\nrange:"));
                 }
                 socket.write_all(response.as_bytes()).await.unwrap();
                 socket.shutdown().await.unwrap();
@@ -840,10 +850,25 @@ mod tests {
         );
         let (bytes, meta) = backend.get_bounded_with_meta("head.json", 2).await.unwrap();
         assert_eq!(bytes, Bytes::from_static(b"v1"));
+        assert_eq!(meta.version, version);
+        let (bytes, meta) = backend
+            .get_bounded_with_meta("head.json", usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!(bytes, Bytes::from_static(b"v1"));
         assert_eq!(
             meta.version, version,
             "GET must use the same CAS token policy as HEAD and PUT"
         );
+        let updated = backend
+            .put(
+                "head.json",
+                Bytes::from_static(b"v2"),
+                WritePrecondition::MatchesVersion(meta.version),
+            )
+            .await
+            .unwrap();
+        assert!(matches!(updated, WriteResult::Success { .. }));
         server.await.unwrap();
     }
 
@@ -1003,7 +1028,8 @@ mod tests {
         );
 
         // A hostile or compromised endpoint can declare any number of
-        // namespaces on one start tag; quick-xml 0.41 caps them at 256.
+        // namespaces on one start tag; quick-xml 0.42 caps them at 128 and reports
+        // `TooManyBindings` (0.41 capped at 256 as `TooManyDeclarations`).
         let mut flood = String::new();
         for index in 0..300 {
             write!(flood, " xmlns:p{index}=\"urn:arco:flood:{index}\"").unwrap();
@@ -1012,7 +1038,7 @@ mod tests {
         let error =
             listed.expect_err("300 namespace declarations on one start tag must be rejected");
         assert!(
-            format!("{error:?}").contains("TooManyDeclarations"),
+            format!("{error:?}").contains("TooManyBindings"),
             "list failed for another reason: {error:?}"
         );
         assert_eq!(served, 1, "a rejected list response must not be retried");

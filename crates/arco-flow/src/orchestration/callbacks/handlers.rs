@@ -11,9 +11,9 @@ use chrono::{DateTime, Utc};
 use arco_worker_contract::{PublicationDescriptor, callback_task_id};
 
 use super::types::{
-    CallbackError, CallbackResult, HeartbeatRequest, HeartbeatResponse, LeaseLostReason,
-    TaskCompletedRequest, TaskCompletedResponse, TaskOutputVisibilityState, TaskStartedRequest,
-    TaskStartedResponse, WorkerOutcome,
+    CallbackError, CallbackResult, CallbackStorageError, HeartbeatRequest, HeartbeatResponse,
+    LeaseLostReason, TaskCompletedRequest, TaskCompletedResponse, TaskOutputVisibilityState,
+    TaskStartedRequest, TaskStartedResponse, WorkerOutcome,
 };
 use crate::metrics::{labels as metrics_labels, names as metrics_names};
 use crate::orchestration::OrchestrationLedgerWriter;
@@ -202,12 +202,12 @@ async fn write_minted<L: OrchestrationLedgerWriter>(
     ledger: &L,
     event: &mut OrchestrationEvent,
     after: &[String],
-) -> Result<(), String> {
+) -> Result<(), CallbackStorageError> {
     mint_after(event, after);
     let mut attempt = 1;
     loop {
-        match ledger.write_event(event).await {
-            Err(error)
+        match ledger.write_callback_event(event).await {
+            Err(CallbackStorageError::Other(error))
                 if attempt < MINT_ATTEMPTS
                     && error.contains(crate::orchestration::ledger::EVENT_ID_TAKEN) =>
             {
@@ -247,7 +247,7 @@ pub trait TaskStateLookup: Send + Sync {
         _task_id: &str,
         _event: &OrchestrationEvent,
         _reload: bool,
-    ) -> impl Future<Output = Result<CallbackReceipt, String>> + Send {
+    ) -> impl Future<Output = Result<CallbackReceipt, CallbackStorageError>> + Send {
         async { Ok(CallbackReceipt::Untracked) }
     }
 
@@ -274,7 +274,7 @@ pub trait TaskStateLookup: Send + Sync {
     fn current_task_publication(
         &self,
         _task_id: &str,
-    ) -> impl Future<Output = Result<BoundPublication, String>> + Send {
+    ) -> impl Future<Output = Result<BoundPublication, CallbackStorageError>> + Send {
         async { Ok(BoundPublication::Untracked) }
     }
 
@@ -360,15 +360,22 @@ pub(super) fn finish_callback<T>(handler: &str, result: CallbackResult<T>) -> Ca
     result
 }
 
-pub(super) fn lookup_error<T>(handler: &str, task_id: &str, error: String) -> CallbackResult<T> {
+fn lookup_failure<T>(task_id: &str, error: String) -> CallbackResult<T> {
     if error.starts_with("task_id_ambiguous:") {
-        finish_callback(
-            handler,
-            CallbackResult::BadRequest(CallbackError::task_id_ambiguous(task_id)),
-        )
+        CallbackResult::BadRequest(CallbackError::task_id_ambiguous(task_id))
     } else {
-        finish_callback(handler, CallbackResult::InternalError(error))
+        CallbackResult::InternalError(error)
     }
+}
+
+pub(super) fn lookup_error<T>(handler: &str, task_id: &str, error: String) -> CallbackResult<T> {
+    finish_callback(handler, lookup_failure(task_id, error))
+}
+
+fn callback_write_failure<T>(error: CallbackStorageError) -> CallbackResult<T> {
+    CallbackResult::from_storage_error(error, |message| {
+        CallbackResult::InternalError(format!("Failed to write event: {message}"))
+    })
 }
 
 pub(super) async fn validate_task_token_for_attempt<T, V>(
@@ -514,7 +521,7 @@ async fn inactive_lifecycle_callback<T, L: TaskStateLookup>(
             lease_rejection(handler, state.as_deref(), identity, expired).unwrap_or(refusal)
         }
         Ok(_) => refusal,
-        Err(error) => CallbackResult::InternalError(error),
+        Err(error) => CallbackResult::from_storage_error(error, CallbackResult::InternalError),
     };
     Some(finish_callback(handler, refusal))
 }
@@ -529,11 +536,8 @@ async fn write_callback<T, W: OrchestrationLedgerWriter, L: TaskStateLookup>(
     identity: (u32, &str),
     event: &OrchestrationEvent,
 ) -> Option<CallbackResult<T>> {
-    if let Err(error) = writer.write_event(event).await {
-        return Some(finish_callback(
-            handler,
-            CallbackResult::InternalError(format!("Failed to write event: {error}")),
-        ));
+    if let Err(error) = writer.write_callback_event(event).await {
+        return Some(finish_callback(handler, callback_write_failure(error)));
     }
     let failure = match lookup.callback_receipt(task_id, event, true).await {
         Ok(CallbackReceipt::Applied | CallbackReceipt::Untracked) => return None,
@@ -546,7 +550,7 @@ async fn write_callback<T, W: OrchestrationLedgerWriter, L: TaskStateLookup>(
         Ok(CallbackReceipt::PublicationOnly) => {
             CallbackResult::InternalError("callback acceptance is unconfirmed".into())
         }
-        Err(error) => CallbackResult::InternalError(error),
+        Err(error) => CallbackResult::from_storage_error(error, CallbackResult::InternalError),
     };
     Some(finish_callback(handler, failure))
 }
@@ -580,7 +584,10 @@ async fn confirm_bound_claim<L: TaskStateLookup>(
                 "the publication binding is not visible yet; replay this completion".to_string(),
             ),
         )),
-        Err(error) => Some(lookup_error("task_completed", task_id, error)),
+        Err(error) => Some(finish_callback(
+            "task_completed",
+            CallbackResult::from_storage_error(error, |message| lookup_failure(task_id, message)),
+        )),
     }
 }
 
@@ -970,10 +977,7 @@ async fn reconcile_publication<
             },
         );
         if let Err(error) = write_minted(ctx.ledger.as_ref(), &mut pending, &after).await {
-            return finish_callback(
-                "task_completed",
-                CallbackResult::InternalError(format!("Failed to write event: {error}")),
-            );
+            return finish_callback("task_completed", callback_write_failure(error));
         }
         after.push(pending.event_id.clone());
         // A concurrent late publication may have bound another claim
@@ -997,10 +1001,7 @@ async fn reconcile_publication<
     };
     let mut event = OrchestrationEvent::new(&ctx.tenant_id, &ctx.workspace_id, verdict);
     if let Err(error) = write_minted(ctx.ledger.as_ref(), &mut event, &after).await {
-        return finish_callback(
-            "task_completed",
-            CallbackResult::InternalError(format!("Failed to write event: {error}")),
-        );
+        return finish_callback("task_completed", callback_write_failure(error));
     }
     completed_response(WorkerOutcome::Succeeded)
 }
@@ -1231,7 +1232,14 @@ where
     if let Some(rejection) = lease_rejection("task_completed", Some(&state), identity, false) {
         let receipt = match lookup.callback_receipt(task_id, &event, false).await {
             Ok(receipt) => receipt,
-            Err(error) => return lookup_error("task_completed", task_id, error),
+            Err(error) => {
+                return finish_callback(
+                    "task_completed",
+                    CallbackResult::from_storage_error(error, |message| {
+                        lookup_failure(task_id, message)
+                    }),
+                );
+            }
         };
         match receipt {
             CallbackReceipt::Applied => return completed_response(worker_outcome),
@@ -1299,10 +1307,7 @@ where
         let mut after = floor.into_iter().collect::<Vec<_>>();
         after.push(event.event_id.clone());
         if let Err(error) = write_minted(ctx.ledger.as_ref(), &mut visibility_event, &after).await {
-            return finish_callback(
-                "task_completed",
-                CallbackResult::InternalError(format!("Failed to write event: {error}")),
-            );
+            return finish_callback("task_completed", callback_write_failure(error));
         }
     }
 
@@ -1332,7 +1337,7 @@ mod tests {
             _: &str,
             _: &OrchestrationEvent,
             reload: bool,
-        ) -> Result<CallbackReceipt, String> {
+        ) -> Result<CallbackReceipt, CallbackStorageError> {
             assert!(reload, "an active attempt needs its post-write projection");
             Ok(CallbackReceipt::Unapplied {
                 state: Some(Box::new(upload_task_state(self.after_append))),
@@ -1640,7 +1645,7 @@ mod tests {
         async fn current_task_publication(
             &self,
             task_id: &str,
-        ) -> Result<BoundPublication, String> {
+        ) -> Result<BoundPublication, CallbackStorageError> {
             Ok(self
                 .current
                 .get(task_id)

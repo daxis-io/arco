@@ -21,7 +21,7 @@ async-trait = { workspace = true }
 bytes = { workspace = true }
 futures = { workspace = true }
 http = { workspace = true }
-object_store = { workspace = true, features = ["cloud"] }
+object_store = { workspace = true, features = ["cloud-base"] }
 serde = { workspace = true }
 serde_json = { workspace = true }
 tracing = { workspace = true }

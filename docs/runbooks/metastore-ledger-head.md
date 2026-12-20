@@ -104,6 +104,11 @@ same sequence it must name the same event as the latest watermark. A pending
 watermark ahead of the head, or unreadable or inconsistent evidence, blocks
 retirement.
 
+When the first activation captured a settled legacy boundary, the latest
+watermark must reach that slot. At the boundary slot it must also name the
+captured legacy event. A missing or older watermark blocks retirement even
+when the ledger listings are empty.
+
 When the latest watermark is absent, the retirement API probes the slot-1
 intent and reservation by exact key and checks listings for ledger intents,
 reservations, and events. Evidence of history blocks retirement without a

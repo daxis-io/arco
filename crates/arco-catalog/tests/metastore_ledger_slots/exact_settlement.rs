@@ -568,6 +568,88 @@ mod legacy_boundary {
     }
 
     #[tokio::test]
+    async fn retirement_requires_latest_to_cover_the_captured_legacy_boundary() {
+        let fixture = fixture();
+        for event in [
+            principal("first", 1, "alice"),
+            principal("legacy", 2, "bob"),
+        ] {
+            fixture
+                .ledger
+                .append_event(&event)
+                .await
+                .expect("legacy append");
+        }
+        let activation = activate_boundary(&fixture).await;
+        assert_eq!(
+            activation.legacy_boundary,
+            Some(LedgerLegacyBoundary::Settled {
+                sequence: 2,
+                event_id: "legacy".into()
+            })
+        );
+        let original = read(&fixture.storage, LEDGER_PROTOCOL_ACTIVATION_PATH).await;
+        fixture
+            .storage
+            .delete(PENDING)
+            .await
+            .expect("clear pending watermark");
+        fixture
+            .storage
+            .delete(LATEST)
+            .await
+            .expect("clear latest watermark");
+
+        for latest in [
+            None,
+            Some(watermark("first", 1)),
+            Some(watermark("wrong", 2)),
+        ] {
+            if let Some(latest) = latest {
+                put(
+                    &fixture,
+                    LATEST,
+                    serde_json::to_vec(&latest).expect("encode latest"),
+                )
+                .await;
+            }
+            let before = write_attempts(&fixture);
+            let error = retire_ledger_protocol(
+                &fixture.storage,
+                &activation.activation_id,
+                "operator",
+                "rollback",
+            )
+            .await
+            .expect_err("latest must cover the legacy boundary");
+            assert_message(
+                &error,
+                "requires a latest watermark covering the legacy boundary",
+            );
+            assert_eq!(write_attempts(&fixture), before);
+            assert_eq!(
+                read(&fixture.storage, LEDGER_PROTOCOL_ACTIVATION_PATH).await,
+                original
+            );
+        }
+
+        put(
+            &fixture,
+            LATEST,
+            serde_json::to_vec(&watermark("legacy", 2)).expect("encode latest"),
+        )
+        .await;
+        retire_ledger_protocol(
+            &fixture.storage,
+            &activation.activation_id,
+            "operator",
+            "rollback",
+        )
+        .await
+        .expect("latest covers the legacy boundary");
+    }
+
+    #[tokio::test]
     async fn settles_and_reproves_mixed_history_after_reopen() {
         let mut fixture = fixture();
         let legacy = principal("legacy", 1, "alice");

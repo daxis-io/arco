@@ -536,7 +536,7 @@ pub async fn retire_ledger_protocol(
     if !stored.record.is_active() {
         return Ok(stored.record);
     }
-    require_settled_retirement_slot(storage).await?;
+    require_settled_retirement_slot(storage, stored.record.legacy_boundary.as_ref()).await?;
 
     let mut retired = stored.record.clone();
     retired.state = LedgerProtocolState::Retired {
@@ -570,9 +570,23 @@ pub async fn retire_ledger_protocol(
 }
 
 #[cfg(any(test, feature = "format-marker-admin"))]
-async fn require_settled_retirement_slot(storage: &ScopedStorage) -> Result<()> {
+async fn require_settled_retirement_slot(
+    storage: &ScopedStorage,
+    legacy_boundary: Option<&LedgerLegacyBoundary>,
+) -> Result<()> {
     let ledger = MetastoreLedger::new(storage.clone())?;
     let latest = read_retirement_watermark(storage, METASTORE_LEDGER_LATEST_WATERMARK).await?;
+    if let Some(LedgerLegacyBoundary::Settled { sequence, event_id }) = legacy_boundary
+        && latest.as_ref().is_none_or(|watermark| {
+            watermark.sequence < *sequence
+                || (watermark.sequence == *sequence && &watermark.event_id != event_id)
+        })
+    {
+        return Err(CatalogError::PreconditionFailed {
+            message: "ledger protocol retirement requires a latest watermark covering the legacy boundary"
+                .into(),
+        });
+    }
     let head = latest.as_ref().map_or(0, |watermark| watermark.sequence);
     let next = head
         .checked_add(1)

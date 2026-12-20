@@ -350,8 +350,46 @@ def verify_restart(log, writes, boundaries, recovery):
             "actor_wire_puts": actor_puts, "append_version": public_version(slot["observed"])}
 
 
-def main(scratch, evidence):
-    log = (scratch / "actor.log").read_text().splitlines()
+def verify_http(log, puts, pids):
+    pending, counts, wire_puts, initialized = {}, Counter(), [], set()
+    for line in log:
+        if line.startswith("selector-s3-http-send "):
+            row = json.loads(line.removeprefix("selector-s3-http-send "))
+            pid, method, key = row["pid"], row["method"], row["key"]
+            require(pid in pids and pid not in pending and method in ("GET", "HEAD", "PUT")
+                    and re.fullmatch(r"tenant=synthetic-tenant/workspace=(?:direct-wins|attachment-wins|process-gap)/.+", key),
+                    "every wire send has an admitted process, method and object")
+            require(method == "PUT" or not key.endswith(HEAD) or key in initialized,
+                    "selector read preceded its create-only setup write")
+            match, create = row["if_match_sha256"], row["if_none_match_star"]
+            require((match is None or re.fullmatch(r"[0-9a-f]{64}", match))
+                    and type(create) is bool and (match is not None or create) == (method == "PUT")
+                    and not (match is not None and create), "admitted wire conditions")
+            pending[pid] = (method, key, match, create)
+        elif line.startswith("selector-s3-http-response "):
+            row = json.loads(line.removeprefix("selector-s3-http-response "))
+            pid, method, status = row["pid"], row["method"], row["status"]
+            sent_method, key, match, create = pending.pop(pid, (None, None, None, None))
+            require(sent_method == method and row["retry"] == 0
+                    and status in ((200, 412) if method == "PUT" else (200, 206, 404)),
+                    "one response and zero retries for every observed send")
+            counts[method] += 1
+            if method == "PUT":
+                wire_puts.append((pid, key, status, match, create))
+                if status == 200 and create and key.endswith(HEAD):
+                    initialized.add(key)
+    expected = [
+        (row["pid"], row["key"], row["status"],
+         sha256(exact(row["expected"])[0].encode()).hexdigest() if row["if_match"] else None,
+         row["create_only"])
+        for row in puts
+    ]
+    require(not pending and counts["GET"] > 0 and counts["HEAD"] > 0 and wire_puts == expected,
+            "complete HTTP journal and exact wire If-Match aligned to adapter pin")
+    return dict(counts)
+
+
+def verify(log, inventory, scope, parent_pid=None):
     puts, boundaries = wire_journal(log)
     direct, attached = rows(log, "catalog-shared-selector")
     (refusals,) = rows(log, "catalog-shared-selector-stock-refusals")
@@ -372,13 +410,16 @@ def main(scratch, evidence):
     require(refusals == {key: stock_refusal[key] for key in (
         "stale_resume_additional_puts", "next_requests", "next_request_puts",
     )}, "stock refusal summary agrees with wire counters")
-    inventory = load(scratch / "after.json")
-    scope = os.environ["ARCO_SELECTOR_EMULATOR_PREFIX"] + "/"
+    parent = starts[0]["pid"]
+    require(parent_pid is None or parent == parent_pid, "receipts belong to launched parent")
+    pids = {parent, *(row["pid"] for row in rows(log, "selector-s3-exit"))}
+    http = verify_http(log, puts, pids)
     verify_inventory(inventory, scope, puts)
     for key, summary in zip(keys, [first, second, restart], strict=True):
         summary["selector_key_sha256"] = sha256((scope + key).encode()).hexdigest()
-    result = {
-        "transport": "versioned loopback S3 emulator",
+    return {
+        "wire_attempts_by_method": http,
+        "verified_if_match_attempts": sum(row["if_match"] for row in puts),
         "ordering": "both contenders prepared before ordered network dispatch",
         "route": "synthetic fixture",
         "stock_refusal_after_attachment": stock_refusal,
@@ -396,9 +437,15 @@ def main(scratch, evidence):
         "adapter_puts": len(puts),
         "wire_put_attempts": sum(len(row["attempts"]) for row in puts),
         "append_versions": [second["append_version"], restart["append_version"]],
-        "build_sha256": sha256((evidence / "build.txt").read_bytes()).hexdigest(),
-        "emulator_sha256": sha256((evidence / "emulator.json").read_bytes()).hexdigest(),
     }
+
+
+def main(scratch, evidence):
+    result = verify((scratch / "actor.log").read_text().splitlines(), load(scratch / "after.json"),
+                    os.environ["ARCO_SELECTOR_EMULATOR_PREFIX"] + "/")
+    result.update(transport="versioned loopback S3 emulator",
+                  build_sha256=sha256((evidence / "build.txt").read_bytes()).hexdigest(),
+                  emulator_sha256=sha256((evidence / "emulator.json").read_bytes()).hexdigest())
     output = json.dumps(result, indent=2) + "\n"
     (evidence / "qualification.json").write_text(output)
     print(output, end="")

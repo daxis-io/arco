@@ -7858,6 +7858,131 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn table_replay_after_drop_or_recreate_is_a_conflict_not_another_entity() {
+        let writer = setup();
+        writer.initialize().await.expect("initialize");
+        writer
+            .create_namespace("ns", None, WriteOptions::default())
+            .await
+            .expect("namespace");
+        let key = "01924a7c-8d9f-7000-8000-0000000000b1";
+        let request = || RegisterTableInSchemaRequest {
+            name: "events".to_string(),
+            description: None,
+            location: None,
+            format: Some("delta".to_string()),
+            table_type: None,
+            properties: None,
+            columns: vec![],
+        };
+        let options = || WriteOptions::default().with_idempotency_key(key);
+        let created = writer
+            .register_table_in_schema("default", "ns", request(), options())
+            .await
+            .expect("register");
+        let replayed = writer
+            .register_table_in_schema("default", "ns", request(), options())
+            .await
+            .expect("an unchanged table replays");
+        assert_eq!(replayed.id, created.id);
+
+        writer
+            .drop_table("ns", "events", WriteOptions::default())
+            .await
+            .expect("drop");
+        let dropped = writer
+            .register_table_in_schema("default", "ns", request(), options())
+            .await
+            .expect_err("a dropped table must not replay");
+        assert!(
+            matches!(&dropped, CatalogError::RequestFailed { http_status: 409, message }
+                if message.contains("use a new Idempotency-Key")),
+            "unexpected error: {dropped:?}"
+        );
+        let recreated = writer
+            .register_table_in_schema(
+                "default",
+                "ns",
+                request(),
+                WriteOptions::default()
+                    .with_idempotency_key("01924a7c-8d9f-7000-8000-0000000000b2"),
+            )
+            .await
+            .expect("recreate");
+        assert_ne!(recreated.id, created.id);
+        let stale_replay = writer
+            .register_table_in_schema("default", "ns", request(), options())
+            .await
+            .expect_err("a replaced table must not replay as another entity");
+        assert!(
+            matches!(
+                &stale_replay,
+                CatalogError::RequestFailed {
+                    http_status: 409,
+                    ..
+                }
+            ),
+            "unexpected error: {stale_replay:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn catalog_replay_after_delete_or_recreate_is_a_conflict_not_another_entity() {
+        let writer = setup();
+        writer.initialize().await.expect("initialize");
+        let key = "01924a7c-8d9f-7000-8000-0000000000c1";
+        let options = || WriteOptions::default().with_idempotency_key(key);
+        let created = writer
+            .create_catalog("cat", None, options())
+            .await
+            .expect("create");
+        let replayed = writer
+            .create_catalog("cat", None, options())
+            .await
+            .expect("an unchanged catalog replays");
+        assert_eq!(replayed.id, created.id);
+
+        writer
+            .delete_catalog("cat", false, WriteOptions::default())
+            .await
+            .expect("delete");
+        let deleted = writer
+            .create_catalog("cat", None, options())
+            .await
+            .expect_err("a deleted catalog must not replay");
+        assert!(
+            matches!(&deleted, CatalogError::RequestFailed { http_status: 409, message }
+                if message.contains("use a new Idempotency-Key")),
+            "unexpected error: {deleted:?}"
+        );
+
+        let recreated = writer
+            .create_catalog(
+                "cat",
+                None,
+                WriteOptions::default()
+                    .with_idempotency_key("01924a7c-8d9f-7000-8000-0000000000c2"),
+            )
+            .await
+            .expect("recreate");
+        assert_ne!(recreated.id, created.id);
+        let stale_replay = writer
+            .create_catalog("cat", None, options())
+            .await
+            .expect_err("a replaced catalog must not replay as another entity");
+        assert!(
+            matches!(
+                &stale_replay,
+                CatalogError::RequestFailed {
+                    http_status: 409,
+                    ..
+                }
+            ),
+            "unexpected error: {stale_replay:?}"
+        );
+    }
+
+    #[tokio::test]
     async fn reservation_conflict_is_a_retryable_conflict() {
         let writer = setup();
         let marker = CatalogIdempotencyMarker::new_in_progress(

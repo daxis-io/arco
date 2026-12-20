@@ -421,7 +421,7 @@ const fn is_test_noop(_mutation: &MetastoreMutation) -> bool {
 /// Whether replaying a filler left every governance record and name index
 /// as it was. Only the ledger bookkeeping that every event moves (the replay
 /// watermark and the event scope index) may differ.
-fn replay_neutral(before: &MetastoreState, after: &MetastoreState) -> bool {
+pub(super) fn replay_neutral(before: &MetastoreState, after: &MetastoreState) -> bool {
     let mut records = after.clone();
     records
         .ledger_watermark

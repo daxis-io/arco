@@ -16,8 +16,8 @@ use http::Method;
 use object_store::path::Path as ObjectStorePath;
 use object_store::signer::Signer as ObjectStoreSigner;
 use object_store::{
-    DynObjectStore, GetOptions, GetRange, GetResult, PutMode, PutOptions, RetryConfig,
-    UpdateVersion,
+    DynObjectStore, GetOptions, GetRange, GetResult, ObjectStoreExt, PutMode, PutOptions,
+    RetryConfig, UpdateVersion,
 };
 
 /// Returns an upstream request policy with automatic retries disabled.
@@ -289,7 +289,7 @@ fn object_store_meta_to_meta(
     .encode();
     ObjectMeta {
         path: meta.location.to_string(),
-        size: u64::try_from(meta.size).unwrap_or(u64::MAX),
+        size: meta.size,
         version,
         last_modified: Some(meta.last_modified),
         etag: meta.e_tag,
@@ -354,12 +354,13 @@ fn next_start_after(objects: &[ObjectMeta], limit: usize) -> Option<String> {
 }
 
 /// Bound allocation and body collection even if an upstream stream ignores Range.
-async fn collect_range(result: GetResult, requested: Range<usize>) -> Result<Bytes> {
+async fn collect_range(result: GetResult, requested: Range<u64>) -> Result<Bytes> {
     let expected = requested.start..requested.end.min(result.meta.size);
     if expected.end < expected.start || result.range != expected {
         return Err(Error::storage("upstream returned a different byte range"));
     }
-    let length = expected.end - expected.start;
+    let length = usize::try_from(expected.end - expected.start)
+        .map_err(|_| Error::storage("upstream byte range exceeds addressable memory"))?;
     let mut bytes = Vec::new();
     let mut stream = result.into_stream();
     while let Some(chunk) = stream.try_next().await.map_err(map_object_store_error)? {
@@ -400,6 +401,7 @@ impl StorageBackend for ObjectStoreBackend {
             .get(&ObjectStorePath::from(path))
             .await
             .map_err(map_object_store_error)?;
+        let max_bytes = u64::try_from(max_bytes).unwrap_or(u64::MAX);
         if result.meta.size > max_bytes {
             return Err(Error::storage("object exceeds bounded read limit"));
         }
@@ -422,12 +424,9 @@ impl StorageBackend for ObjectStoreBackend {
     }
 
     async fn get_range(&self, path: &str, range: Range<u64>) -> Result<Bytes> {
-        if range.start < range.end
-            && let Ok(start) = usize::try_from(range.start)
-        {
-            let end = usize::try_from(range.end).unwrap_or(usize::MAX);
+        if range.start < range.end {
             let options = GetOptions {
-                range: Some(GetRange::Bounded(start..end)),
+                range: Some(GetRange::Bounded(range.clone())),
                 ..Default::default()
             };
             match self
@@ -435,7 +434,7 @@ impl StorageBackend for ObjectStoreBackend {
                 .get_opts(&ObjectStorePath::from(path), options)
                 .await
             {
-                Ok(result) => return collect_range(result, start..end).await,
+                Ok(result) => return collect_range(result, range).await,
                 Err(error @ object_store::Error::NotFound { .. }) => {
                     return Err(map_object_store_error(error));
                 }

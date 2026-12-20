@@ -9,6 +9,8 @@
 
 use std::collections::BTreeMap;
 use std::ops::Range;
+#[cfg(feature = "test-utils")]
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -48,7 +50,7 @@ const LATEST: &str = "ledger/metastore-latest/watermark.json";
 // Storage harness
 // ============================================================================
 
-/// A one-shot fault on the next PUT or GET of a key ending with a suffix.
+/// A one-shot fault on the next PUT of a key ending with a suffix.
 #[derive(Clone, Copy, Debug)]
 enum Fault {
     /// The PUT fails without writing.
@@ -59,31 +61,44 @@ enum Fault {
 
 struct Pause {
     suffix: String,
-    contains: String,
+    put_contains: Option<String>,
     after: bool,
     arrived: Option<oneshot::Sender<()>>,
     release: Option<oneshot::Receiver<()>>,
 }
 
-/// Handle on a paused PUT.
+impl Pause {
+    async fn wait(mut self) {
+        if let Some(arrived) = self.arrived.take() {
+            let _ = arrived.send(());
+        }
+        if let Some(release) = self.release.take() {
+            let _ = release.await;
+        }
+    }
+}
+
+/// Handle on a paused storage operation.
 struct Paused {
     arrived: oneshot::Receiver<()>,
     release: oneshot::Sender<()>,
 }
 
 impl Paused {
-    /// Waits until the paused PUT reaches its gate (before its effect).
+    /// Waits until the selected operation reaches its gate.
     async fn arrived(&mut self) {
-        (&mut self.arrived).await.expect("the paused write arrives");
+        (&mut self.arrived)
+            .await
+            .expect("the paused operation arrives");
     }
 
-    /// Lets the paused PUT proceed.
+    /// Lets the paused operation proceed.
     fn release(self) {
         let _ = self.release.send(());
     }
 }
 
-/// Memory storage with one-shot faults, paused PUTs, idle-time reporting and
+/// Memory storage with one-shot faults, paused operations, idle-time reporting and
 /// a log of every successful create and every delete.
 #[derive(Default)]
 struct SlotBackend {
@@ -93,6 +108,8 @@ struct SlotBackend {
     aged: Mutex<Vec<String>>,
     creates: Mutex<Vec<String>>,
     deletes: Mutex<Vec<String>>,
+    #[cfg(feature = "test-utils")]
+    put_attempts: AtomicUsize,
 }
 
 impl std::fmt::Debug for SlotBackend {
@@ -126,11 +143,20 @@ impl SlotBackend {
     }
 
     fn pause_matching_put(&self, suffix: &str, contains: &str, after: bool) -> Paused {
+        self.pause_operation(suffix, Some(contains), after)
+    }
+
+    #[cfg(all(feature = "test-utils", feature = "format-marker-admin"))]
+    fn pause_get(&self, suffix: &str) -> Paused {
+        self.pause_operation(suffix, None, false)
+    }
+
+    fn pause_operation(&self, suffix: &str, put_contains: Option<&str>, after: bool) -> Paused {
         let (arrived_tx, arrived_rx) = oneshot::channel();
         let (release_tx, release_rx) = oneshot::channel();
         self.pauses.lock().expect("pauses").push(Pause {
             suffix: suffix.to_string(),
-            contains: contains.to_string(),
+            put_contains: put_contains.map(str::to_string),
             after,
             arrived: Some(arrived_tx),
             release: Some(release_rx),
@@ -188,12 +214,17 @@ impl SlotBackend {
         Some(faults.remove(index).0)
     }
 
-    fn take_pause(&self, path: &str, data: &Bytes) -> Option<Pause> {
+    fn take_pause(&self, path: &str, data: Option<&Bytes>) -> Option<Pause> {
         let mut pauses = self.pauses.lock().expect("pauses");
         let index = pauses.iter().position(|pause| {
             path.ends_with(pause.suffix.as_str())
-                && (pause.contains.is_empty()
-                    || String::from_utf8_lossy(data).contains(&pause.contains))
+                && match (&pause.put_contains, data) {
+                    (None, None) => true,
+                    (Some(contains), Some(data)) => {
+                        contains.is_empty() || String::from_utf8_lossy(data).contains(contains)
+                    }
+                    _ => false,
+                }
         })?;
         Some(pauses.remove(index))
     }
@@ -215,6 +246,9 @@ impl SlotBackend {
 #[async_trait]
 impl StorageBackend for SlotBackend {
     async fn get(&self, path: &str) -> arco_core::Result<Bytes> {
+        if let Some(pause) = self.take_pause(path, None) {
+            pause.wait().await;
+        }
         self.inner.get(path).await
     }
 
@@ -228,7 +262,9 @@ impl StorageBackend for SlotBackend {
         data: Bytes,
         precondition: WritePrecondition,
     ) -> arco_core::Result<WriteResult> {
-        if let Some(mut pause) = self.take_pause(path, &data) {
+        #[cfg(feature = "test-utils")]
+        self.put_attempts.fetch_add(1, Ordering::Relaxed);
+        if let Some(pause) = self.take_pause(path, Some(&data)) {
             let result = if pause.after {
                 let result = self
                     .inner
@@ -239,12 +275,7 @@ impl StorageBackend for SlotBackend {
             } else {
                 None
             };
-            if let Some(arrived) = pause.arrived.take() {
-                let _ = arrived.send(());
-            }
-            if let Some(release) = pause.release.take() {
-                let _ = release.await;
-            }
+            pause.wait().await;
             if let Some(result) = result {
                 return Ok(result);
             }

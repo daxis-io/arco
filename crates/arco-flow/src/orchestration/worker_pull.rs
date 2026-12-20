@@ -11,6 +11,7 @@ mod callbacks;
 mod history_budget;
 mod http;
 mod native_delta;
+mod selected_terminal;
 mod snapshot_read;
 #[cfg(test)]
 mod terminal_replay;
@@ -256,8 +257,35 @@ impl Receipt {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[cfg_attr(test, derive(PartialEq, Eq))]
+// A single numeric discriminator in the existing identity, absent in legacy wire state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "u8", into = "u8")]
+enum SelectedTerminal {
+    Succeeded = 1,
+    Failed = 2,
+    Cancelled = 3,
+}
+
+impl TryFrom<u8> for SelectedTerminal {
+    type Error = &'static str;
+
+    fn try_from(value: u8) -> Result<Self, Self::Error> {
+        match value {
+            1 => Ok(Self::Succeeded),
+            2 => Ok(Self::Failed),
+            3 => Ok(Self::Cancelled),
+            _ => Err("invalid selected terminal state"),
+        }
+    }
+}
+
+impl From<SelectedTerminal> for u8 {
+    fn from(value: SelectedTerminal) -> Self {
+        value as Self
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct AcceptedIdentity {
     plan_id: String,
     sha256: String,
@@ -269,6 +297,8 @@ struct AcceptedIdentity {
     snapshot_bound: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     native_delta: Option<NativeDeltaTarget>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    terminal: Option<SelectedTerminal>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -390,6 +420,7 @@ pub(crate) struct PullUpdate<'a> {
     pub(crate) preloaded_projection: Option<(&'a OrchestrationManifest, &'a FoldState)>,
     pub(crate) valid_before: Option<DateTime<Utc>>,
     pub(crate) clock: Clock,
+    pub(crate) selected_terminal_replay: bool,
 }
 
 enum Readback {
@@ -489,6 +520,7 @@ pub struct WorkerPull {
     fixture_split_history: bool,
     #[cfg(test)]
     fixture_terminal_replay: bool,
+    selected_terminal_replay: bool,
 }
 
 impl WorkerPull {
@@ -542,6 +574,7 @@ impl WorkerPull {
             fixture_split_history: false,
             #[cfg(test)]
             fixture_terminal_replay: false,
+            selected_terminal_replay: false,
         })
     }
 
@@ -654,7 +687,8 @@ impl WorkerPull {
                     return Ok(Decision::unchanged(()));
                 }
                 if let Some(existing) = state.accepted_runs.get(run_id) {
-                    if existing.plan_id == plan_id && existing.sha256 == hash {
+                    if existing.plan_id == plan_id && existing.sha256 == hash && existing.key == key
+                    {
                         return Ok(Decision::unchanged(()));
                     }
                     return Err(PullError::Conflict("run has a different accepted plan"));
@@ -687,6 +721,7 @@ impl WorkerPull {
                         retry_policy: retry_policy.map(str::to_owned),
                         snapshot_bound: Some(snapshot_bound),
                         native_delta: plan.native_delta.clone(),
+                        terminal: None,
                     },
                 );
                 Ok(Decision::changed((), events.clone(), None))
@@ -1287,6 +1322,7 @@ impl WorkerPull {
             preloaded_projection,
             valid_before: decision.valid_before,
             clock: self.clock.clone(),
+            selected_terminal_replay: self.selected_terminal_replay,
         };
         let (published, compacted_projection) = self
             .compactor

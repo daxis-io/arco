@@ -9,9 +9,11 @@ from catalog_inline_warm_s3 import (
     HEAD,
     MARKER,
     canonical_debt,
+    check_replay,
     marker_heads,
     median_pair_delta_ms,
     publication_pipeline,
+    request_counts,
 )
 from moraine_one_put_staging import build, source_build_id, verify_actor_build
 
@@ -171,6 +173,109 @@ class EvidenceTests(unittest.TestCase):
         inline = [[0, 0, ms * 1_000_000] for ms in (1, 35, 70)]
         # Within-block deltas are 9, -15 and 20, unlike the median difference -15.
         self.assertEqual(median_pair_delta_ms(stock, inline), 9)
+
+    def test_canonical_replay_requires_the_selected_layout_receipt_and_full_read_set(
+        self,
+    ):
+        base = HEAD.removesuffix("head/current.json")
+
+        def artifacts(revision):
+            return [f"{base}{family}/{revision}.json" for family in FAMILIES]
+
+        receipt = {"logicalSequence": 2, "requestDigest": "first-key-digest"}
+        value = {
+            "id": "catalog",
+            "name": "first",
+            "description": "description of first",
+        }
+        latest = [{"workspace_id": "canonical-root"}, 3, "second", "digest"]
+        verified = {"second": {"receipts": [receipt]}, "revisions": [latest]}
+        replay = {
+            "status": "replayed",
+            "value": value,
+            "receipt": receipt,
+            "selected_revision": latest,
+            "slot_objects": 0,
+        }
+        writes = {
+            "seed": artifacts("seed"),
+            "second": artifacts("first") + artifacts("second"),
+        }
+        paths = [HEAD, f"{base}manifests/second.json"]
+        paths.extend(
+            path
+            for paths in writes.values()
+            for path in paths
+            if "/manifests/" not in path
+        )
+        reads = [{"dispatch": "GET", "object": path} for path in paths]
+        check_replay("canonical", replay, {"value": value}, verified, reads, writes)
+        for changed, events in (
+            ({"slot_objects": 4}, reads),
+            (
+                {"selected_revision": [{"workspace_id": "inline-root"}, *latest[1:]]},
+                reads,
+            ),
+            ({"value": {**value, "description": "description of second"}}, reads),
+            ({"receipt": {**receipt, "requestDigest": "other-key-digest"}}, reads),
+            ({}, reads[:-1]),
+            ({}, [*reads, {"dispatch": "PUT", "object": HEAD}]),
+        ):
+            with (
+                self.subTest(changed=changed, attempts=len(events)),
+                self.assertRaises(AssertionError),
+            ):
+                check_replay(
+                    "canonical",
+                    {**replay, **changed},
+                    {"value": value},
+                    verified,
+                    events,
+                    writes,
+                )
+
+    def test_fixture_accounting_requires_matching_requests_and_applied_conditions(self):
+        path = "control/v1/domains/catalog/transactions/sample"
+        reads = [
+            {
+                "method": "GET",
+                "object": path,
+                "status": status,
+                "applied": False,
+                "if_match": False,
+                "if_none_match": None,
+                "range": "bytes=0-500",
+            }
+            for status in (503, 206, 206)
+        ]
+        cas = {
+            "method": "PUT",
+            "object": HEAD,
+            "status": 200,
+            "applied": True,
+            "if_match": True,
+            "if_none_match": None,
+        }
+        requests = [*reads, cas]
+        dispatches = [
+            {"dispatch": r["method"], "object": r["object"]} for r in requests
+        ]
+        counts = request_counts("second", dispatches, requests, requests)
+        self.assertEqual(counts["GET transactions requested"], 3)
+        self.assertEqual(counts["GET transactions served"], 2)
+        self.assertEqual(counts["GET transactions repeats after first success"], 1)
+        self.assertEqual(counts["PUT applied"], 1)
+        self.assertEqual(counts["PUT If-Match"], 1)
+        for changed in (
+            {"status": 412},
+            {"applied": False},
+            {"if_match": False},
+            {"object": path},
+        ):
+            with self.subTest(changed=changed), self.assertRaises(AssertionError):
+                request_counts(
+                    "second", dispatches, requests, [*reads, {**cas, **changed}]
+                )
 
 
 if __name__ == "__main__":

@@ -685,3 +685,7 @@ async fn an_unresolved_foreign_reservation_blocks_the_stage_without_changing_acc
     assert_eq!(observe_ledger(&fixture).await, before);
     fixture.backend.assert_no_reservation_deletes();
 }
+
+#[cfg(feature = "format-marker-admin")]
+#[path = "stage_intent_adoption.rs"]
+mod stage_intent_adoption;

@@ -3,8 +3,7 @@
 //! These handlers expose UC-shaped table operations over Arco's authoritative
 //! catalog ledger and manifest-published snapshot path.
 
-use arco_catalog::authz::privileges::Privilege;
-use arco_catalog::{ColumnDefinition, RegisterTableInSchemaRequest};
+use arco_catalog::{CatalogError, ColumnDefinition, RegisterTableInSchemaRequest};
 use arco_core::IcebergPaths;
 use axum::Json;
 use axum::Router;
@@ -16,6 +15,7 @@ use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use uuid::Uuid;
 
+use crate::catalog_access::{CatalogAccess, TableVisibility};
 use crate::context::UnityCatalogRequestContext;
 use crate::error::{UnityCatalogError, UnityCatalogErrorResponse, UnityCatalogResult};
 use crate::routes::{common, preview};
@@ -254,6 +254,19 @@ pub(crate) async fn get_tables(
         50,
     )?;
 
+    // Authorization runs before any listing: a hidden schema answers the same
+    // not-found as a missing one, and each item is filtered by visibility on
+    // every page, so a revoke takes effect on the next page request.
+    let (permissions, principal_id) = common::table_read_permissions(&state, &ctx).await?;
+    let scope = common::control_plane_scope(&ctx)?;
+    let visibility = TableVisibility::new(
+        &permissions,
+        &principal_id,
+        scope.metastore_id(),
+        &ctx.request_id,
+    );
+    let schema_visible = visibility.may_list(&catalog_name, &schema_name);
+
     let reader = common::authoritative_catalog_reader(&state, &ctx)
         .await?
         .ok_or_else(|| UnityCatalogError::NotFound {
@@ -263,10 +276,14 @@ pub(crate) async fn get_tables(
         .list_tables_page(&catalog_name, &schema_name, pagination)
         .await
         .map_err(common::map_catalog_error)?;
+    if !schema_visible {
+        return Err(schema_not_found(&catalog_name, &schema_name));
+    }
     let next_page_token = page.next_page_token().map(str::to_string);
     let tables = page
         .into_items()
         .into_iter()
+        .filter(|table| visibility.table_visible(&catalog_name, &schema_name, &table.id))
         .map(|table| table_info_base(&catalog_name, &schema_name, table))
         .collect::<Vec<_>>();
     tracing::debug!(
@@ -356,12 +373,12 @@ pub(crate) async fn post_tables(
     // layout. An unauthorized principal now receives the same 403 for governed
     // and ungoverned candidates alike, with no catalog, metadata, pointer, or
     // idempotency mutation.
-    common::require_authz(
+    // UC semantics also require parent usage: USE_CATALOG on the catalog and
+    // USE_SCHEMA on the schema, in addition to CREATE_TABLE on the schema.
+    common::require_catalog_access(
         &state,
         &ctx,
-        &format!("{catalog_name}.{schema_name}"),
-        "SCHEMA",
-        Privilege::CreateTable,
+        &CatalogAccess::create_table(&catalog_name, &schema_name),
         "create_table_denied",
     )
     .await?;
@@ -466,18 +483,26 @@ pub(crate) async fn get_table(
         "unity catalog get table from authoritative catalog state"
     );
 
+    let (permissions, principal_id) = common::table_read_permissions(&state, &ctx).await?;
+    let scope = common::control_plane_scope(&ctx)?;
+    let visibility = TableVisibility::new(
+        &permissions,
+        &principal_id,
+        scope.metastore_id(),
+        &ctx.request_id,
+    );
     let reader = common::authoritative_catalog_reader(&state, &ctx)
         .await?
-        .ok_or_else(|| UnityCatalogError::NotFound {
-            message: format!("table not found: {catalog_name}.{schema_name}.{table_name}"),
-        })?;
+        .ok_or_else(|| table_not_found(&catalog_name, &schema_name, &table_name))?;
     let (table, columns) = reader
         .get_table_with_columns(&catalog_name, &schema_name, &table_name)
         .await
         .map_err(common::map_catalog_error)?
-        .ok_or_else(|| UnityCatalogError::NotFound {
-            message: format!("table not found: {catalog_name}.{schema_name}.{table_name}"),
-        })?;
+        .ok_or_else(|| table_not_found(&catalog_name, &schema_name, &table_name))?;
+    // A hidden table answers the same not-found as a missing one.
+    if !visibility.table_visible(&catalog_name, &schema_name, &table.id) {
+        return Err(table_not_found(&catalog_name, &schema_name, &table_name));
+    }
     let mut info = table_info_base(&catalog_name, &schema_name, table);
     info.columns = Some(columns.into_iter().map(column_value).collect());
     Ok(Json(info))
@@ -517,14 +542,30 @@ pub(crate) async fn delete_table(
         "unity catalog delete table from authoritative catalog state"
     );
 
+    // Resolve the table read-only so its stable ID is authorized before any
+    // authority is opened for mutation. A table that does not resolve (absent,
+    // or already dropped by an earlier attempt) is authorized at its schema, so
+    // the not-found below is reachable only by a principal that could manage
+    // the schema.
+    let table = match common::authoritative_catalog_reader(&state, &ctx).await? {
+        Some(reader) => match reader
+            .get_table(&catalog_name, &schema_name, &table_name)
+            .await
+        {
+            Ok(table) => table,
+            Err(CatalogError::NotFound { .. }) => None,
+            Err(error) => return Err(common::map_catalog_error(error)),
+        },
+        None => None,
+    };
+    let access = table.as_ref().map_or_else(
+        || CatalogAccess::manage_schema(&catalog_name, &schema_name),
+        |table| CatalogAccess::manage_table(&catalog_name, &schema_name, &table.id),
+    );
+    common::require_catalog_access(&state, &ctx, &access, "delete_table_denied").await?;
+    let table = table.ok_or_else(|| table_not_found(&catalog_name, &schema_name, &table_name))?;
+
     let authority = common::catalog_authority(&state, &ctx).await?;
-    let table = authority
-        .get_table(&catalog_name, &schema_name, &table_name)
-        .await
-        .map_err(common::map_catalog_error)?
-        .ok_or_else(|| UnityCatalogError::NotFound {
-            message: format!("table not found: {catalog_name}.{schema_name}.{table_name}"),
-        })?;
     authority
         .drop_table(
             &catalog_name,
@@ -551,6 +592,21 @@ pub(crate) async fn delete_table(
     }
 
     Ok((StatusCode::OK, Json(json!({}))))
+}
+
+fn table_not_found(catalog_name: &str, schema_name: &str, table_name: &str) -> UnityCatalogError {
+    UnityCatalogError::NotFound {
+        message: format!("table not found: {catalog_name}.{schema_name}.{table_name}"),
+    }
+}
+
+/// The not-found answer for a listing whose schema is hidden. It matches the
+/// authority's own not-found for an absent schema.
+fn schema_not_found(catalog_name: &str, schema_name: &str) -> UnityCatalogError {
+    common::map_catalog_error(CatalogError::NotFound {
+        entity: "schema".to_string(),
+        name: format!("{catalog_name}.{schema_name}"),
+    })
 }
 
 fn validate_enum_value(
@@ -678,19 +734,62 @@ mod tests {
                 .is_some()
         );
 
-        let app = unity_catalog_router(UnityCatalogState::new(storage_backend));
-        let response = app
-            .oneshot(
-                Request::builder()
-                    .method("DELETE")
-                    .uri("/tables/main.sales.orders")
-                    .header("X-Tenant-Id", "acme")
-                    .header("X-Workspace-Id", "analytics")
-                    .body(Body::empty())
-                    .expect("request"),
-            )
-            .await
-            .expect("response");
+        // The dropping principal owns the table and holds its parents' usage.
+        let owned = |object_id: &str, object_type: &str, privilege| {
+            arco_catalog::authz::compiler::CompiledPermissionRow {
+                principal_id: "user_owner".to_string(),
+                object_id: object_id.to_string(),
+                object_type: object_type.to_string(),
+                privilege,
+                source: "owner".to_string(),
+                source_grant_id: None,
+                source_principal_id: "user_owner".to_string(),
+                source_object_id: object_id.to_string(),
+                inheritance_path: object_id.to_string(),
+                grant_option: true,
+                group_snapshot_version: "groups".to_string(),
+            }
+        };
+        let permissions = arco_catalog::authz::compiler::CompiledPermissionSet::new(
+            "event_1",
+            "groups",
+            true,
+            vec![
+                owned(
+                    "main",
+                    "CATALOG",
+                    arco_catalog::authz::privileges::Privilege::UseCatalog,
+                ),
+                owned(
+                    "main.sales",
+                    "SCHEMA",
+                    arco_catalog::authz::privileges::Privilege::UseSchema,
+                ),
+                owned(
+                    &table.id,
+                    "TABLE",
+                    arco_catalog::authz::privileges::Privilege::Manage,
+                ),
+            ],
+        );
+        let app = unity_catalog_router(
+            UnityCatalogState::new(storage_backend).with_compiled_permissions(permissions),
+        );
+        let mut request = Request::builder()
+            .method("DELETE")
+            .uri("/tables/main.sales.orders")
+            .header("X-Tenant-Id", "acme")
+            .header("X-Workspace-Id", "analytics")
+            .body(Body::empty())
+            .expect("request");
+        request.extensions_mut().insert(UnityCatalogRequestContext {
+            tenant: "acme".to_string(),
+            workspace: "analytics".to_string(),
+            request_id: "req_delete".to_string(),
+            user_id: Some("user_owner".to_string()),
+            idempotency_key: None,
+        });
+        let response = app.oneshot(request).await.expect("response");
 
         assert_eq!(response.status(), StatusCode::OK);
         assert!(

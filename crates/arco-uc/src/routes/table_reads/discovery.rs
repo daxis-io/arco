@@ -4,7 +4,6 @@ use std::sync::Arc;
 
 use arco_catalog::CatalogError;
 use arco_catalog::authz::compiler::CompiledPermissionSet;
-use arco_catalog::authz::privileges::Privilege;
 use arco_core::TableFormat;
 use axum::Router;
 use axum::extract::{Extension, Query, State};
@@ -14,11 +13,12 @@ use serde::{Deserialize, Serialize};
 
 use super::json_response;
 use crate::audit;
+use crate::catalog_access::TableVisibility;
 use crate::context::UnityCatalogRequestContext;
 use crate::error::{UnityCatalogError, UnityCatalogResult};
 use crate::routes::common::{
-    authoritative_catalog_reader, authz_context_denial_reason_for_watermark,
-    authz_denial_reason_for_watermark, resolve_compiled_permissions, scoped_storage,
+    authoritative_catalog_reader, authz_context_denial_reason_for_watermark, control_plane_scope,
+    resolve_compiled_permissions, scoped_storage,
 };
 use crate::routes::credentials::revalidate_disclosure_authority;
 use crate::state::{GovernedCatalogReadConfig, UnityCatalogState};
@@ -71,11 +71,26 @@ async fn list_visible_tables(
         audit::emit_permissions_deny(&state, &ctx, "TABLE", "discovery");
         return Err(discovery_unavailable());
     }
+    // The denial check above admitted a principal and a fresh view on the
+    // expected watermark; both are present here.
+    let (Some(permissions), Some(principal_id)) = (permissions, ctx.user_id.as_deref()) else {
+        return Err(discovery_unavailable());
+    };
+    let scope = control_plane_scope(&ctx)?;
+    let visibility = TableVisibility::new(
+        &permissions,
+        principal_id,
+        scope.metastore_id(),
+        &ctx.request_id,
+    );
 
     let mut visible = Vec::new();
-    if let Some(reader) = authoritative_catalog_reader(&state, &ctx)
-        .await
-        .map_err(|_| discovery_unavailable())?
+    // A schema the caller cannot list is not listed: the result is the same as
+    // an absent schema.
+    if visibility.may_list(&catalog, &schema)
+        && let Some(reader) = authoritative_catalog_reader(&state, &ctx)
+            .await
+            .map_err(|_| discovery_unavailable())?
     {
         let tables = match reader.list_tables(&catalog, &schema).await {
             Ok(tables) => tables,
@@ -83,20 +98,7 @@ async fn list_visible_tables(
             Err(_) => return Err(discovery_unavailable()),
         };
         visible.extend(tables.into_iter().filter_map(|table| {
-            if !profile.admits(&table.id)
-                || ![Privilege::Browse, Privilege::Select]
-                    .into_iter()
-                    .any(|privilege| {
-                        authz_denial_reason_for_watermark(
-                            permissions.as_deref(),
-                            &ctx,
-                            &table.id,
-                            "TABLE",
-                            privilege,
-                            watermark,
-                        )
-                        .is_none()
-                    })
+            if !profile.admits(&table.id) || !visibility.discoverable(&catalog, &schema, &table.id)
             {
                 return None;
             }
@@ -112,9 +114,7 @@ async fn list_visible_tables(
         }));
     }
     visible.sort_unstable_by(|left, right| left.name.cmp(&right.name));
-    let tenant_identity_cut = permissions
-        .as_deref()
-        .and_then(CompiledPermissionSet::tenant_identity_cut);
+    let tenant_identity_cut = CompiledPermissionSet::tenant_identity_cut(&permissions);
     revalidate_disclosure_authority(&state, &ctx, &observed, tenant_identity_cut)
         .await
         .map_err(|_| discovery_unavailable())?;

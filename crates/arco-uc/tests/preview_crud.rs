@@ -63,7 +63,33 @@ fn create_table_permissions() -> CompiledPermissionSet {
             });
         }
     }
+    rows.push(metastore_admin_row("tenant_a", "workspace_a"));
+    rows.push(metastore_admin_row("tenant_b", "workspace_b"));
     CompiledPermissionSet::new("event_test", "groups-test", true, rows)
+}
+
+/// The trusted principal administers the metastore of `tenant`/`workspace`, so
+/// table DDL and reads on the tables these tests create are authorized (ADR-045
+/// section 3.5). Table IDs are generated per test, so a static view cannot list
+/// them; metastore administration is the grant that covers them all.
+fn metastore_admin_row(tenant: &str, workspace: &str) -> CompiledPermissionRow {
+    let object_id = arco_core::ControlPlaneScope::workspace_alias(tenant, workspace)
+        .expect("scope")
+        .metastore_id()
+        .to_string();
+    CompiledPermissionRow {
+        principal_id: TEST_PRINCIPAL.to_string(),
+        object_id: object_id.clone(),
+        object_type: "METASTORE".to_string(),
+        privilege: Privilege::Manage,
+        source: "grant".to_string(),
+        source_grant_id: Some(format!("grant_admin_{tenant}_{workspace}")),
+        source_principal_id: TEST_PRINCIPAL.to_string(),
+        source_object_id: object_id.clone(),
+        inheritance_path: object_id,
+        grant_option: false,
+        group_snapshot_version: "groups-test".to_string(),
+    }
 }
 
 fn trusted_context(

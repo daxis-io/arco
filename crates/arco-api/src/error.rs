@@ -294,6 +294,19 @@ impl ApiError {
         .with_retry_after(5)
     }
 
+    /// Table authorization could not be evaluated for this scope: the permission
+    /// view is unavailable, stale, or not admitted. Fail-closed, and independent
+    /// of whether any table exists.
+    #[must_use]
+    pub fn table_authorization_unavailable() -> Self {
+        Self::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "TABLE_AUTHORIZATION_UNAVAILABLE",
+            "Table authorization is not available for this scope",
+        )
+        .with_retry_after(5)
+    }
+
     /// Returns an unprocessable entity error response.
     pub fn unprocessable_entity(code: &'static str, message: impl Into<String>) -> Self {
         Self::new_with_error(

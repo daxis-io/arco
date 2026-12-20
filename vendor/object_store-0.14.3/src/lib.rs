@@ -829,6 +829,26 @@ pub struct QualificationHttpObserver {
 pub static QUALIFICATION_HTTP_OBSERVER: std::sync::OnceLock<QualificationHttpObserver> =
     std::sync::OnceLock::new();
 
+/// Conditional request metadata for an opted-in qualification observer.
+#[cfg(feature = "qualification-http-observer")]
+#[derive(Clone, Copy, Debug)]
+pub struct QualificationHttpConditions {
+    /// SHA-256 of the exact If-Match header bytes, including any quotes.
+    pub if_match_sha256: Option<[u8; 32]>,
+    /// Whether exactly one If-None-Match header was set to `*`.
+    pub if_none_match_star: bool,
+    /// Whether any other or repeated conditional header was sent.
+    pub other: bool,
+}
+
+/// Alternate qualification request callback. Install with the HTTP observer
+/// to replace its before callback and keep the same response callback.
+/// This exposes no raw headers or signing material.
+#[cfg(feature = "qualification-http-observer")]
+pub static QUALIFICATION_HTTP_CONDITIONS: std::sync::OnceLock<
+    fn(&str, &str, &str, Option<&str>, QualificationHttpConditions),
+> = std::sync::OnceLock::new();
+
 /// Restrict qualification S3 compare-and-swap rejections to a 409 with a valid
 /// `ConditionalRequestConflict` error envelope.
 #[cfg(feature = "qualification-http-observer")]

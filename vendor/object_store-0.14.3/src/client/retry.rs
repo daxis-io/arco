@@ -488,17 +488,53 @@ impl RetryableRequest {
                     }
                     _ => None,
                 };
-                (observer.before)(
-                    request.method().as_str(),
-                    request.uri().host().unwrap_or_default(),
-                    request.uri().path(),
-                    prefix.as_deref(),
-                    request.headers().contains_key(http::header::IF_MATCH),
-                    request
-                        .headers()
-                        .get(http::header::IF_NONE_MATCH)
-                        .is_some_and(|value| value == "*"),
-                );
+                let method = request.method().as_str();
+                let host = request.uri().host().unwrap_or_default();
+                let path = request.uri().path();
+                let headers = request.headers();
+                let matches = headers.get_all(http::header::IF_MATCH);
+                let mut matches = matches.iter();
+                let if_match = matches.next();
+                let none = headers.get_all(http::header::IF_NONE_MATCH);
+                let mut none = none.iter();
+                let if_none = none.next();
+                let repeated = none.next().is_some();
+                let if_none_star = !repeated && if_none.is_some_and(|value| value == "*");
+                if let Some(before) = crate::QUALIFICATION_HTTP_CONDITIONS.get() {
+                    let if_match_sha256 = if_match.map(|value| {
+                        let digest =
+                            aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, value.as_bytes());
+                        digest.as_ref().try_into().expect("SHA-256 has 32 bytes")
+                    });
+                    before(
+                        method,
+                        host,
+                        path,
+                        prefix.as_deref(),
+                        crate::QualificationHttpConditions {
+                            if_match_sha256,
+                            if_none_match_star: if_none_star,
+                            other: matches.next().is_some()
+                                || (if_none.is_some() && !if_none_star)
+                                || [
+                                    http::header::IF_MODIFIED_SINCE,
+                                    http::header::IF_UNMODIFIED_SINCE,
+                                    http::header::IF_RANGE,
+                                ]
+                                .iter()
+                                .any(|name| headers.contains_key(name)),
+                        },
+                    );
+                } else {
+                    (observer.before)(
+                        method,
+                        host,
+                        path,
+                        prefix.as_deref(),
+                        if_match.is_some(),
+                        if_none.is_some_and(|value| value == "*"),
+                    );
+                }
             }
             let response = self.client.execute(request).await;
             #[cfg(feature = "qualification-http-observer")]

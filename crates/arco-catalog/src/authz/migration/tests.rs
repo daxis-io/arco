@@ -1211,17 +1211,26 @@ async fn metastore_scope_reads_its_own_tenants_principals_without_writes() {
         "direct_id_kind_unsupported",
         Some("admin")
     ));
+    assert!(report.has_blockers());
     let impact = serde_json::to_value(report.plan.impact).unwrap();
+    assert_eq!(impact["status"], "incomplete");
+    let manage_loss = |row: &Value| {
+        row["principal_id"] == principal.principal_id
+            && row["object"]["object_type"] == "METASTORE"
+            && row["object"]["object_id"] == "metastore"
+            && row["capability"] == "MANAGE"
+    };
+    assert!(impact["removals"].as_array().unwrap().iter().any(|row| {
+        manage_loss(row)
+            && row["reason"] == "unbound_principal"
+            && row["legacy_matching_grant_ids"] == json!(["admin"])
+    }));
     assert!(
-        impact["conditional_removals"]
+        !impact["conditional_removals"]
             .as_array()
             .unwrap()
             .iter()
-            .any(|row| {
-                row["principal_id"] == principal.principal_id
-                    && row["capability"] == "MANAGE"
-                    && row["reason"] == "unbound_principal"
-            })
+            .any(manage_loss)
     );
 }
 

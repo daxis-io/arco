@@ -11,7 +11,10 @@ fn authz_migrate_plan_dispatches_before_server_configuration_and_rejects_mutatio
         .env_remove("ARCO_STORAGE_BUCKET")
         .output()?;
     assert!(help.status.success());
-    assert!(String::from_utf8_lossy(&help.stdout).contains("authz-migrate --plan"));
+    let usage = String::from_utf8_lossy(&help.stdout);
+    assert!(usage.contains("authz-migrate --plan"));
+    assert!(usage.contains("no default bound"));
+    assert!(usage.contains("Synthetic METASTORE targets require reconciliation"));
     let plan = Command::new(binary)
         .args([
             "authz-migrate",
@@ -63,15 +66,30 @@ async fn authz_migrate_binary_reports_unproven_storage_address_read_only() -> an
         PrincipalKind, PrincipalRecord,
     };
     use arco_catalog::metastore::ledger::MetastoreLedger;
-    use arco_core::storage::{MemoryBackend, WritePrecondition};
+    use arco_core::storage::{MemoryBackend, StorageBackend, WritePrecondition};
     use arco_core::{CatalogDomain, CatalogPaths, ControlPlaneScope, ScopedStorage};
-    use axum::extract::{Path, State};
+    use axum::body::Body;
+    use axum::extract::{Path, Request, State};
     use axum::http::{Method, StatusCode, header};
+    use axum::middleware::{self, Next};
     use axum::response::IntoResponse;
     use axum::routing::any;
+    use tower::ServiceExt;
+
+    async fn inventory(
+        backend: &MemoryBackend,
+    ) -> anyhow::Result<BTreeMap<String, (String, bytes::Bytes)>> {
+        let mut objects = BTreeMap::new();
+        for object in backend.list("").await? {
+            let content = backend.get(&object.path).await?;
+            objects.insert(object.path, (object.version, content));
+        }
+        Ok(objects)
+    }
 
     let scope = ControlPlaneScope::new("fixture", "ws", "ws")?;
-    let storage = ScopedStorage::new(Arc::new(MemoryBackend::new()), "fixture", "ws")?;
+    let backend = Arc::new(MemoryBackend::new());
+    let storage = ScopedStorage::new(backend.clone(), "fixture", "ws")?;
     let pointer = DomainManifestPointer::new(CatalogDomain::Catalog);
     for (path, payload) in [
         (
@@ -139,7 +157,9 @@ async fn authz_migrate_binary_reports_unproven_storage_address_read_only() -> an
     }
 
     // Serve only the list and object reads the binary needs from its S3 adapter.
+    let before = inventory(&backend).await?;
     let writes = Arc::new(AtomicUsize::new(0));
+    let write_attempts = writes.clone();
     let mut listing = String::from("<ListBucketResult><IsTruncated>false</IsTruncated>");
     for key in storage.list("ledger/metastore/").await? {
         let size = storage.get_raw(key.as_str()).await?.len();
@@ -150,47 +170,70 @@ async fn authz_migrate_binary_reports_unproven_storage_address_read_only() -> an
         )?;
     }
     listing.push_str("</ListBucketResult>");
-    let app = axum::Router::new()
-        .route(
-            "/fixture",
-            axum::routing::get(move || async move { listing }),
-        )
-        .route(
-            "/fixture/*key",
-            any(
-                |State((storage, writes)): State<(ScopedStorage, Arc<AtomicUsize>)>,
-                 method: Method,
-                 Path(key): Path<String>| async move {
-                    if method != Method::GET && method != Method::HEAD {
-                        writes.fetch_add(1, Ordering::Relaxed);
+    let app =
+        axum::Router::new()
+            .route(
+                "/fixture",
+                axum::routing::get(move || async move { listing }),
+            )
+            .route(
+                "/fixture/*key",
+                any(
+                    |State(storage): State<ScopedStorage>,
+                     method: Method,
+                     Path(key): Path<String>| async move {
+                        let Some(path) = key
+                            .strip_prefix(storage.scope().prefix().as_str())
+                            .and_then(|tail| tail.strip_prefix('/'))
+                        else {
+                            return StatusCode::NOT_FOUND.into_response();
+                        };
+                        let Ok(bytes) = storage.get_raw(path).await else {
+                            return StatusCode::NOT_FOUND.into_response();
+                        };
+                        let headers = [
+                            (header::CONTENT_LENGTH, bytes.len().to_string()),
+                            (header::ETAG, "\"fixture\"".into()),
+                            (
+                                header::LAST_MODIFIED,
+                                "Thu, 01 Jan 2026 00:00:00 GMT".into(),
+                            ),
+                        ];
+                        if method == Method::HEAD {
+                            headers.into_response()
+                        } else {
+                            (headers, bytes).into_response()
+                        }
+                    },
+                ),
+            )
+            .layer(middleware::from_fn(move |request: Request, next: Next| {
+                let write_attempts = write_attempts.clone();
+                async move {
+                    if request.method() != Method::GET && request.method() != Method::HEAD {
+                        write_attempts.fetch_add(1, Ordering::Relaxed);
                         return StatusCode::METHOD_NOT_ALLOWED.into_response();
                     }
-                    let Some(path) = key
-                        .strip_prefix(storage.scope().prefix().as_str())
-                        .and_then(|tail| tail.strip_prefix('/'))
-                    else {
-                        return StatusCode::NOT_FOUND.into_response();
-                    };
-                    let Ok(bytes) = storage.get_raw(path).await else {
-                        return StatusCode::NOT_FOUND.into_response();
-                    };
-                    let headers = [
-                        (header::CONTENT_LENGTH, bytes.len().to_string()),
-                        (header::ETAG, "\"fixture\"".into()),
-                        (
-                            header::LAST_MODIFIED,
-                            "Thu, 01 Jan 2026 00:00:00 GMT".into(),
-                        ),
-                    ];
-                    if method == Method::HEAD {
-                        headers.into_response()
-                    } else {
-                        (headers, bytes).into_response()
-                    }
-                },
-            ),
-        )
-        .with_state((storage, writes.clone()));
+                    next.run(request).await
+                }
+            }))
+            .with_state(storage);
+    for (method, path) in [
+        (Method::POST, "/fixture?delete"),
+        (Method::PUT, "/fixture/probe"),
+    ] {
+        let control = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(method)
+                    .uri(path)
+                    .body(Body::empty())?,
+            )
+            .await?;
+        assert_eq!(control.status(), StatusCode::METHOD_NOT_ALLOWED);
+        assert_eq!(writes.swap(0, Ordering::Relaxed), 1, "{path}");
+    }
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let endpoint = format!("http://{}", listener.local_addr()?);
     let server = tokio::spawn(async move { axum::serve(listener, app).await });
@@ -222,6 +265,7 @@ async fn authz_migrate_binary_reports_unproven_storage_address_read_only() -> an
         String::from_utf8_lossy(&output.stderr)
     );
     assert_eq!(writes.load(Ordering::Relaxed), 0);
+    assert_eq!(inventory(&backend).await?, before);
     let report: serde_json::Value = serde_json::from_slice(&output.stdout)?;
     assert_eq!(report.pointer("/plan/version"), Some(&serde_json::json!(2)));
     assert_eq!(

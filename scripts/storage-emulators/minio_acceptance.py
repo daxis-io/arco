@@ -17,6 +17,8 @@ EXCLUSIONS = (
      "Performance measurement, not a correctness proof."),
     ("event_streams::production_event_stream_replays_legacy_logfood_minio",
      "Requires a pre-event-stream Logfood snapshot and its recorded table and event IDs."),
+    ("local_governed_delta_preview::local_governed_delta_preview_minio",
+     "The local_governed_delta_preview.py launcher supplies the issuer and Axon oracle fixture."),
     ("packaged_logfood::packaged_logfood_put_output",
      "The Independent Integration Profile provisions the packaged worker and run ID."),
     ("packaged_logfood::packaged_logfood_seed",

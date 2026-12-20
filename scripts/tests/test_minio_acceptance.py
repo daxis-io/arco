@@ -23,6 +23,7 @@ class MinioAcceptanceTest(unittest.TestCase):
 
     def test_discovery_leaves_other_harnesses_their_exact_cases(self):
         other_harness_cases = (
+            "local_governed_delta_preview::local_governed_delta_preview_minio",
             "packaged_logfood::packaged_logfood_put_output",
             "packaged_logfood::packaged_logfood_seed",
             "worker_pull_freezes_the_exact_managed_delta_snapshot_on_r2_profile_minio",
@@ -34,7 +35,7 @@ class MinioAcceptanceTest(unittest.TestCase):
             "event_streams::production_event_stream_replays_legacy_logfood_minio: test",
             f"{eligible}: test",
             "",
-            "6 tests, 0 benchmarks",
+            "7 tests, 0 benchmarks",
         ]))
         excluded = acceptance.select(names, acceptance.EXCLUSIONS)
         self.assertEqual(set(names) - excluded.keys(), {eligible})

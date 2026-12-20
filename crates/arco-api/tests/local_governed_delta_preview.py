@@ -1,0 +1,215 @@
+"""Qualify and optionally serve the pinned #690 owner against fresh private MinIO."""
+
+import argparse
+from base64 import b64encode
+from contextlib import contextmanager
+from hashlib import md5, sha256
+import json
+import os
+from pathlib import Path
+import re
+import secrets
+import signal
+import socket
+import subprocess
+import tempfile
+import time
+from urllib.error import HTTPError, URLError
+from urllib.request import ProxyHandler, build_opener
+from uuid import uuid4
+from xml.etree import ElementTree
+
+
+ARCO_BASE = "d6e2bd0af58ffc015b2925b5343a328dfacb297e"
+AXON = "268c909468cf3e594097d32f063495a4d57db15f"
+ORACLE = "poc/upstream-wasm-fork-stack/fixtures/snappy"
+ORACLE_FILES = ("_delta_log/00000000000000000000.json", "part-00000.snappy.parquet")
+TEST = "local_governed_delta_preview::local_governed_delta_preview_minio"
+
+
+@contextmanager
+def child(command, env, log):
+    with log.open("wb") as output, subprocess.Popen(
+        command, env=env, stdin=subprocess.DEVNULL, stdout=output, stderr=subprocess.STDOUT,
+    ) as process:
+        try:
+            yield process
+        finally:
+            if process.poll() is None:
+                process.terminate()
+                try:
+                    process.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.wait(timeout=5)
+
+
+def minio_endpoint(process, log):
+    # MinIO binds port zero itself. Only use the address announced by our child.
+    opener = build_opener(ProxyHandler({}))
+    for _ in range(200):
+        if process.poll() is not None:
+            break
+        match = re.search(r"^API: (http://127\.0\.0\.1:([0-9]+)) *$", log.read_text(), re.M)
+        if match and 1024 < int(match[2]) <= 65535:
+            try:
+                with opener.open(match[1] + "/minio/health/ready", timeout=0.5) as reply:
+                    if reply.status == 200:
+                        return match[1]
+            except HTTPError as error:
+                error.close()
+            except URLError:
+                pass
+        time.sleep(0.05)
+    raise RuntimeError(f"loopback MinIO did not become ready; see {log}")
+
+
+def create_private_bucket(endpoint, bucket, user, password, env):
+    signed = ["curl", "-q", "--config", "-", "--noproxy", "*", "--proto", "=http",
+              "--aws-sigv4", "aws:amz:us-east-1:s3", "--fail", "--silent", "--show-error",
+              "--max-time", "10"]
+    credentials = f'user = "{user}:{password}"\n'.encode()
+    url = f"{endpoint}/{bucket}"
+    subprocess.run([*signed, "--request", "PUT", url], input=credentials, env=env, check=True)
+    xml = b'<VersioningConfiguration xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Status>Enabled</Status></VersioningConfiguration>'
+    checksum = b64encode(md5(xml, usedforsecurity=False).digest()).decode()
+    subprocess.run([*signed, "--request", "PUT", "--header", f"Content-MD5: {checksum}",
+                    "--data-binary", xml.decode(), url + "?versioning"],
+                   input=credentials, env=env, check=True)
+    versioning = subprocess.check_output([*signed, url + "?versioning"], input=credentials, env=env)
+    if ElementTree.fromstring(versioning).findtext("{*}Status") != "Enabled":
+        raise RuntimeError("fixture bucket versioning is not enabled")
+    opener = build_opener(ProxyHandler({}))
+    try:
+        with opener.open(f"{endpoint}/{bucket}?list-type=2", timeout=3):
+            raise RuntimeError("fixture bucket permits anonymous listing")
+    except HTTPError as error:
+        error.close()
+        if error.code != 403:
+            raise
+
+
+def git(repo, *args):
+    return subprocess.check_output(["git", "-C", str(repo), *args])
+
+
+def run(actor, axon, serve, storage_parent):
+    repo = Path(__file__).resolve().parents[3]
+    subprocess.run(["git", "-C", str(repo), "merge-base", "--is-ancestor", ARCO_BASE, "HEAD"],
+                   check=True)
+    inventory = subprocess.check_output([actor, "--list", "--exact", TEST], text=True)
+    if f"{TEST}: test" not in inventory.splitlines():
+        raise ValueError(f"{actor} does not contain {TEST}; compile with --features aws")
+    run_id = uuid4().hex
+    directory = Path(tempfile.mkdtemp(dir="/tmp", prefix="arco-preview-")).resolve()
+    print(directory, flush=True)
+    data = directory / "data" if storage_parent is None else Path(
+        tempfile.mkdtemp(dir=storage_parent.resolve(strict=True), prefix="arco-preview-minio-")
+    )
+    for name in ORACLE_FILES:
+        destination = directory / "oracle" / name
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        destination.write_bytes(git(axon, "show", f"{AXON}:{ORACLE}/{name}"))
+
+    # Start with an allowlist so inherited proxy, S3 and identity settings cannot route requests.
+    env = {"PATH": os.environ["PATH"]}
+    key = subprocess.run(["openssl", "genpkey", "-algorithm", "RSA", "-pkeyopt", "rsa_keygen_bits:2048"],
+                         env=env, capture_output=True, check=True).stdout
+    public = subprocess.check_output(["openssl", "pkey", "-pubout"], input=key, env=env)
+    (directory / "issuer.pub.pem").write_bytes(public)
+    user, password = "preview-" + run_id, secrets.token_hex(32)
+    bucket = "arco-preview-" + run_id
+    log = directory / "minio.log"
+    certs = directory / "certs"
+    certs.mkdir()
+    with child(["minio", "server", "--address", "127.0.0.1:0", "--console-address", "127.0.0.1:0",
+                "--certs-dir", str(certs), str(data)],
+               dict(env, MINIO_ROOT_USER=user, MINIO_ROOT_PASSWORD=password,
+                    MINIO_UPDATE="off", MINIO_BROWSER="off"), log) as minio:
+        endpoint = minio_endpoint(minio, log)
+        create_private_bucket(endpoint, bucket, user, password, env)
+        with actor.open("rb") as binary:
+            binary_sha = sha256()
+            for chunk in iter(lambda: binary.read(1024 * 1024), b""):
+                binary_sha.update(chunk)
+        (directory / "source.json").write_text(json.dumps({
+            "arco_base": ARCO_BASE,
+            "checkout_head": git(repo, "rev-parse", "HEAD").decode().strip(),
+            "checkout_status": git(repo, "status", "--porcelain").decode().splitlines(),
+            "actor_path": str(actor),
+            "actor_sha256": binary_sha.hexdigest(),
+            "axon_oracle": AXON,
+            "minio_origin": endpoint,
+            "minio_data_directory": str(data),
+            "anonymous_bucket_list": 403,
+            "bucket_versioning": "Enabled",
+        }, indent=2) + "\n")
+        actor_env = dict(env, AWS_ENDPOINT=endpoint, AWS_ALLOW_HTTP="true", AWS_REGION="us-east-1",
+                         AWS_ACCESS_KEY_ID=user, AWS_SECRET_ACCESS_KEY=password,
+                         ARCO_PREVIEW_RUN=run_id, ARCO_PREVIEW_DIRECTORY=str(directory),
+                         ARCO_PREVIEW_PRIVATE_KEY=key.decode())
+        if serve:
+            actor_env["ARCO_PREVIEW_SERVE"] = "1"
+        actor_log = directory / "owner.log"
+        try:
+            with child([actor, "--ignored", "--exact", TEST], actor_env, actor_log) as owner:
+                receipt = directory / "receipt.json"
+                deadline = time.monotonic() + 120
+                while not receipt.exists() and owner.poll() is None and minio.poll() is None:
+                    if time.monotonic() >= deadline:
+                        raise RuntimeError(f"owner qualification timed out; see {actor_log}")
+                    time.sleep(0.05)
+                if not receipt.exists():
+                    raise RuntimeError(f"owner qualification failed; see {actor_log}")
+                print(receipt, flush=True)
+                shutdown_deadline = deadline + (3600 if serve else 0)
+                while owner.poll() is None and minio.poll() is None:
+                    if time.monotonic() >= shutdown_deadline:
+                        raise RuntimeError(f"fixture did not shut down on time; see {actor_log}")
+                    time.sleep(0.2)
+                if owner.poll() != 0:
+                    raise RuntimeError(f"fixture process failed; see {actor_log} and {log}")
+        finally:
+            if serve:
+                for name in ("reader-a.jwt", "reader-b.jwt", "activation.jwt"):
+                    (directory / name).unlink(missing_ok=True)
+
+
+def control(path, command):
+    with socket.socket(socket.AF_UNIX) as connection:
+        connection.settimeout(20)
+        connection.connect(str(path))
+        connection.sendall((command + "\n").encode())
+        connection.shutdown(socket.SHUT_WR)
+        with connection.makefile() as reply:
+            result = reply.readline().strip()
+        if result not in {"204", "stopped"} and not result.isdecimal():
+            raise RuntimeError("fixture control failed")
+        print(result)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    sub = parser.add_subparsers(dest="mode", required=True)
+    launch = sub.add_parser("run")
+    launch.add_argument("--actor", required=True, type=Path)
+    launch.add_argument("--axon", required=True, type=Path)
+    launch.add_argument("--serve", action="store_true")
+    launch.add_argument("--storage-parent", type=Path, help="filesystem for retained MinIO data")
+    command = sub.add_parser("control")
+    command.add_argument("socket", type=Path)
+    command.add_argument("command", choices=("revoke", "restore", "count", "stop"))
+    args = parser.parse_args()
+    if args.mode == "run":
+        def shutdown(_signal, _frame):
+            raise SystemExit(143)
+
+        signal.signal(signal.SIGTERM, shutdown)
+        run(args.actor.resolve(strict=True), args.axon.resolve(strict=True), args.serve,
+            args.storage_parent)
+    else:
+        control(args.socket, args.command)
+
+
+if __name__ == "__main__":
+    main()

@@ -4,8 +4,9 @@
 //! writer and settling reader using legacy mode has drained, including their
 //! in-flight storage writes. P3d owns the offline cutover tooling that will
 //! take the operator's attestation and write the scope's
-//! **protocol-activation record**. Old binaries never read the record, and it
-//! changes no existing format.
+//! **protocol-activation record**. The default writer emits version 1. An
+//! explicit admin opt-in can write version 2 at first activation to record
+//! the drained legacy head for exact settlement.
 //!
 //! - **No record, or a retired one:** this binary keeps today's protocol in
 //!   the scope (no reservation is ever deleted), and refuses new-protocol
@@ -43,12 +44,22 @@ use arco_core::{AuthorityScope, BoundScope, ScopedStorage};
 
 use crate::error::{CatalogError, Result};
 
+#[cfg(any(test, feature = "format-marker-admin"))]
+use super::{
+    METASTORE_LEDGER_LATEST_WATERMARK, METASTORE_LEDGER_PENDING_WATERMARK, METASTORE_LEDGER_PREFIX,
+    METASTORE_LEDGER_SEQUENCE_PREFIX, MetastoreLedger, MetastoreLedgerWatermark,
+};
+#[cfg(any(test, feature = "format-marker-admin"))]
+use crate::metastore::slot_intent::METASTORE_SLOT_INTENT_PREFIX;
+
 /// Scope-relative path of the protocol-activation record.
 pub const LEDGER_PROTOCOL_ACTIVATION_PATH: &str =
     "ledger/metastore-latest/protocol-activation.json";
 
-/// The persisted version of [`LedgerProtocolActivationV1`].
+/// The default persisted activation version.
 pub const LEDGER_PROTOCOL_ACTIVATION_VERSION: u32 = 1;
+
+const LEDGER_PROTOCOL_LEGACY_BOUNDARY_VERSION: u32 = 2;
 
 /// Refusal of a new-protocol reservation or adoption in a scope without an
 /// active protocol-activation record (the mixed-writer rejection).
@@ -107,11 +118,48 @@ pub enum LedgerProtocolState {
     },
 }
 
-/// The persisted protocol-activation record (version 1).
+/// The settled legacy head recorded by the first activation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum LedgerLegacyBoundary {
+    /// The ledger had no settled head.
+    Empty,
+    /// The ledger had a settled head at this slot and event.
+    Settled {
+        /// The last legacy slot.
+        sequence: u64,
+        /// The event named by the settled watermark.
+        #[serde(rename = "eventId")]
+        event_id: String,
+    },
+}
+
+impl LedgerLegacyBoundary {
+    pub(super) const fn sequence(&self) -> u64 {
+        match self {
+            Self::Empty => 0,
+            Self::Settled { sequence, .. } => *sequence,
+        }
+    }
+
+    fn validate(&self) -> Result<()> {
+        if let Self::Settled { sequence, event_id } = self
+            && (*sequence == 0 || event_id.is_empty())
+        {
+            return Err(CatalogError::InvariantViolation {
+                message: "ledger_protocol_activation_invalid: invalid settled legacy head".into(),
+            });
+        }
+        Ok(())
+    }
+}
+
+/// The persisted protocol-activation record. Also reads the opt-in version 2
+/// with a legacy boundary.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct LedgerProtocolActivationV1 {
-    /// Always [`LEDGER_PROTOCOL_ACTIVATION_VERSION`].
+    /// The wire version, 1 by default or 2 with a legacy boundary.
     pub version: u32,
     /// Server-issued activation ID.
     pub activation_id: String,
@@ -130,6 +178,9 @@ pub struct LedgerProtocolActivationV1 {
     pub activated_at_ms: i64,
     /// Whether the record is in force.
     pub state: LedgerProtocolState,
+    /// Present only on a version 2 first activation, including after retirement.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub legacy_boundary: Option<LedgerLegacyBoundary>,
 }
 
 impl LedgerProtocolActivationV1 {
@@ -151,6 +202,7 @@ impl LedgerProtocolActivationV1 {
             supersedes: None,
             activated_at_ms: chrono::Utc::now().timestamp_millis(),
             state: LedgerProtocolState::Active,
+            legacy_boundary: None,
         })
     }
 
@@ -196,6 +248,7 @@ impl LedgerProtocolActivationV1 {
             supersedes: Some(retired.activation_id.clone()),
             activated_at_ms: chrono::Utc::now().timestamp_millis(),
             state: LedgerProtocolState::Active,
+            legacy_boundary: None,
         })
     }
 
@@ -209,15 +262,22 @@ impl LedgerProtocolActivationV1 {
     ///
     /// # Errors
     ///
-    /// Returns an invariant violation when the bytes are not a valid version
-    /// 1 record for exactly `scope`.
+    /// Returns an invariant violation when the bytes are not a supported
+    /// activation record for exactly `scope`.
     pub fn decode(bytes: &[u8], scope: &AuthorityScope) -> Result<Self> {
         let invalid = |message: String| CatalogError::InvariantViolation {
             message: format!("ledger_protocol_activation_invalid: {message}"),
         };
         let record: Self = serde_json::from_slice(bytes).map_err(|err| invalid(err.to_string()))?;
-        if record.version != LEDGER_PROTOCOL_ACTIVATION_VERSION {
-            return Err(invalid(format!("unsupported version {}", record.version)));
+        match (record.version, &record.legacy_boundary) {
+            (LEDGER_PROTOCOL_ACTIVATION_VERSION, None) => {}
+            (LEDGER_PROTOCOL_LEGACY_BOUNDARY_VERSION, Some(boundary)) if record.generation == 1 => {
+                boundary.validate()?;
+            }
+            (LEDGER_PROTOCOL_ACTIVATION_VERSION | LEDGER_PROTOCOL_LEGACY_BOUNDARY_VERSION, _) => {
+                return Err(invalid("inconsistent version or legacy boundary".into()));
+            }
+            (version, _) => return Err(invalid(format!("unsupported version {version}"))),
         }
         if record.activation_id.parse::<ulid::Ulid>().is_err()
             || record.generation == 0
@@ -351,12 +411,56 @@ pub async fn activate_ledger_protocol(
     storage: &ScopedStorage,
     drain: LedgerDrainAttestation,
 ) -> Result<LedgerProtocolActivationV1> {
+    activate_ledger_protocol_inner(storage, drain, false).await
+}
+
+/// Activates the protocol and, on the first activation only, records the
+/// settled legacy head in the same conditional write.
+///
+/// The attested drain must cover writers, settling readers, repair and their
+/// in-flight writes through activation. Every activation-aware reader,
+/// including readers of bootstrap recovery receipts, must support version 2.
+/// A same-drain retry returns the stored record, including version 1.
+/// Reactivation writes version 1 and requires all-owned exact proof, which
+/// can fail on a prefix containing intent-less legacy slots.
+///
+/// # Errors
+///
+/// Also returns an error if the first activation cannot read a clean ledger head.
+#[cfg(any(test, feature = "format-marker-admin"))]
+pub async fn activate_ledger_protocol_with_legacy_boundary(
+    storage: &ScopedStorage,
+    drain: LedgerDrainAttestation,
+) -> Result<LedgerProtocolActivationV1> {
+    activate_ledger_protocol_inner(storage, drain, true).await
+}
+
+#[cfg(any(test, feature = "format-marker-admin"))]
+async fn activate_ledger_protocol_inner(
+    storage: &ScopedStorage,
+    drain: LedgerDrainAttestation,
+    capture_legacy_boundary: bool,
+) -> Result<LedgerProtocolActivationV1> {
     let current = read_activation(storage).await?;
     let (record, precondition) = match current {
-        None => (
-            LedgerProtocolActivationV1::first(storage.scope(), drain.clone())?,
-            WritePrecondition::DoesNotExist,
-        ),
+        None => {
+            let mut record = LedgerProtocolActivationV1::first(storage.scope(), drain.clone())?;
+            if capture_legacy_boundary {
+                let head = MetastoreLedger::new(storage.clone())?
+                    .migration_head()
+                    .await?;
+                let boundary = head.watermark.map_or(LedgerLegacyBoundary::Empty, |head| {
+                    LedgerLegacyBoundary::Settled {
+                        sequence: head.sequence,
+                        event_id: head.event_id,
+                    }
+                });
+                boundary.validate()?;
+                record.version = LEDGER_PROTOCOL_LEGACY_BOUNDARY_VERSION;
+                record.legacy_boundary = Some(boundary);
+            }
+            (record, WritePrecondition::DoesNotExist)
+        }
         Some(stored) if stored.record.is_active() => {
             return if stored.record.drain == drain {
                 Ok(stored.record)
@@ -395,13 +499,18 @@ pub async fn activate_ledger_protocol(
 ///
 /// The P3d offline cutover owner must drain writers, settling readers and repair,
 /// reconcile outstanding intents and verify pre-marker rollback eligibility
-/// before retirement. P3a ships no retirement command.
+/// before retirement. The read-only settled-slot check requires that drain
+/// to remain in force through the activation write. The activation CAS only
+/// protects its own key and does not fence ledger writes. P3a ships no
+/// retirement command. A nonempty ledger requires a durable latest watermark
+/// because historical sequence listings cannot certify a settled cut.
 /// A retry for the same retired activation returns its record.
 ///
 /// # Errors
 ///
-/// Returns a precondition error when the scope has no record or it changed
-/// concurrently, and a storage error when the write fails.
+/// Returns an error when the activation is absent or changed, the next
+/// slot is not free, the watermarks do not establish a settled head, or a
+/// storage operation fails.
 #[cfg(any(test, feature = "format-marker-admin"))]
 pub async fn retire_ledger_protocol(
     storage: &ScopedStorage,
@@ -427,6 +536,8 @@ pub async fn retire_ledger_protocol(
     if !stored.record.is_active() {
         return Ok(stored.record);
     }
+    require_settled_retirement_slot(storage, stored.record.legacy_boundary.as_ref()).await?;
+
     let mut retired = stored.record.clone();
     retired.state = LedgerProtocolState::Retired {
         retired_by: retired_by.to_string(),
@@ -458,6 +569,92 @@ pub async fn retire_ledger_protocol(
     }
 }
 
+#[cfg(any(test, feature = "format-marker-admin"))]
+async fn require_settled_retirement_slot(
+    storage: &ScopedStorage,
+    legacy_boundary: Option<&LedgerLegacyBoundary>,
+) -> Result<()> {
+    let ledger = MetastoreLedger::new(storage.clone())?;
+    let latest = read_retirement_watermark(storage, METASTORE_LEDGER_LATEST_WATERMARK).await?;
+    if let Some(LedgerLegacyBoundary::Settled { sequence, event_id }) = legacy_boundary
+        && latest.as_ref().is_none_or(|watermark| {
+            watermark.sequence < *sequence
+                || (watermark.sequence == *sequence && &watermark.event_id != event_id)
+        })
+    {
+        return Err(CatalogError::PreconditionFailed {
+            message: "ledger protocol retirement requires a latest watermark covering the legacy boundary"
+                .into(),
+        });
+    }
+    let head = latest.as_ref().map_or(0, |watermark| watermark.sequence);
+    let next = head
+        .checked_add(1)
+        .ok_or_else(|| CatalogError::PreconditionFailed {
+            message: "ledger protocol retirement cannot check the next slot: sequence exhausted"
+                .into(),
+        })?;
+    let pending = read_retirement_watermark(storage, METASTORE_LEDGER_PENDING_WATERMARK).await?;
+    if pending.is_some_and(|pending| {
+        pending.sequence == 0
+            || pending.event_id.is_empty()
+            || pending.sequence > head
+            || (pending.sequence == head && latest.as_ref() != Some(&pending))
+    }) {
+        return Err(CatalogError::PreconditionFailed {
+            message: "ledger protocol retirement requires a settled pending watermark".into(),
+        });
+    }
+    let markerless = latest.is_none();
+    if let Some(latest) = latest {
+        if latest.sequence == 0 || latest.event_id.is_empty() {
+            return Err(CatalogError::PreconditionFailed {
+                message: "ledger protocol retirement requires a valid latest watermark".into(),
+            });
+        }
+        let _ = ledger.verified_latest_watermark(latest).await?;
+    }
+    let occupied = ledger.read_reservation(next).await?.is_some()
+        || !matches!(ledger.read_intent(next).await?, Ok(None));
+    if markerless {
+        // LIST can expose unexpected history, but cannot certify a nonempty cut.
+        if occupied
+            || !storage
+                .list(METASTORE_LEDGER_SEQUENCE_PREFIX)
+                .await?
+                .is_empty()
+            || !storage.list(METASTORE_LEDGER_PREFIX).await?.is_empty()
+            || !storage.list(METASTORE_SLOT_INTENT_PREFIX).await?.is_empty()
+        {
+            return Err(CatalogError::PreconditionFailed {
+                message: "ledger protocol retirement requires a durable latest watermark for a nonempty ledger".into(),
+            });
+        }
+    } else if occupied {
+        return Err(CatalogError::PreconditionFailed {
+            message: format!("ledger protocol retirement requires slot {next} to be free"),
+        });
+    }
+    Ok(())
+}
+
+#[cfg(any(test, feature = "format-marker-admin"))]
+async fn read_retirement_watermark(
+    storage: &ScopedStorage,
+    path: &str,
+) -> Result<Option<MetastoreLedgerWatermark>> {
+    if storage.head_raw(path).await?.is_none() {
+        return Ok(None);
+    }
+    // A marker that HEAD found but GET could not read is not absent.
+    let bytes = storage.get_raw(path).await?;
+    serde_json::from_slice(&bytes)
+        .map(Some)
+        .map_err(|err| CatalogError::Serialization {
+            message: format!("failed to deserialize metastore watermark marker: {err}"),
+        })
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
@@ -465,6 +662,77 @@ mod tests {
     use arco_core::storage::{MemoryBackend, WritePrecondition};
 
     use super::*;
+
+    // Frozen activation reader fields and serde policy from 692abc2a.
+    #[derive(Debug, Deserialize)]
+    #[serde(rename_all = "camelCase", deny_unknown_fields)]
+    #[allow(dead_code)]
+    struct PinnedActivationReader {
+        version: u32,
+        activation_id: String,
+        generation: u64,
+        scope: BoundScope,
+        deployment_id: String,
+        drain: LedgerDrainAttestation,
+        supersedes: Option<String>,
+        activated_at_ms: i64,
+        state: LedgerProtocolState,
+    }
+
+    #[tokio::test]
+    async fn legacy_boundary_wire_version_is_explicit_and_default_off() {
+        let storage_v1 = storage();
+        let storage_v2 = storage();
+        let drain = drain("release-1/a", 10);
+        let v1 = activate_ledger_protocol(&storage_v1, drain.clone())
+            .await
+            .unwrap();
+        let v2 = activate_ledger_protocol_with_legacy_boundary(&storage_v2, drain)
+            .await
+            .unwrap();
+        let v1_bytes = storage_v1
+            .get_raw(LEDGER_PROTOCOL_ACTIVATION_PATH)
+            .await
+            .unwrap();
+        let v2_bytes = storage_v2
+            .get_raw(LEDGER_PROTOCOL_ACTIVATION_PATH)
+            .await
+            .unwrap();
+        assert_eq!(
+            serde_json::from_slice::<PinnedActivationReader>(&v1_bytes)
+                .unwrap()
+                .version,
+            1
+        );
+        let error = serde_json::from_slice::<PinnedActivationReader>(&v2_bytes).unwrap_err();
+        assert!(
+            error.to_string().contains("unknown field `legacyBoundary`"),
+            "{error}"
+        );
+        assert_eq!(v1.legacy_boundary, None);
+        assert_eq!(v2.legacy_boundary, Some(LedgerLegacyBoundary::Empty));
+
+        let raw: serde_json::Value = serde_json::from_slice(&v2_bytes).unwrap();
+        for bad in [
+            serde_json::json!({"version": 1}),
+            serde_json::json!({"legacyBoundary": null}),
+            serde_json::json!({"legacyBoundary": {"kind": "settled", "sequence": 0, "eventId": "event"}}),
+            serde_json::json!({"generation": 2, "supersedes": v1.activation_id}),
+        ] {
+            let mut record = raw.clone();
+            record
+                .as_object_mut()
+                .unwrap()
+                .extend(bad.as_object().unwrap().clone());
+            assert!(
+                LedgerProtocolActivationV1::decode(
+                    &serde_json::to_vec(&record).unwrap(),
+                    storage_v2.scope()
+                )
+                .is_err()
+            );
+        }
+    }
 
     fn storage() -> ScopedStorage {
         ScopedStorage::new(Arc::new(MemoryBackend::new()), "acme", "analytics").expect("storage")

@@ -59,3 +59,29 @@ misses, tail work, transferred bytes and sequential request depth. Repeat and
 interleave uninstrumented controls before latency claims, then qualify matched
 S3 workloads with all retries and drained maintenance charged. Keep the
 existing end-to-end correctness gate alongside each optimization.
+
+## Performance milestones and current implementation
+
+Performance tuning is unfinished. The indexed selective/journal engine remains
+experimental; it has not replaced production format-9 commit preparation.
+Retained-reader/capture/dependency work supplies correctness integration for that
+change, not a measured latency improvement. Fixed-memory checksum serialization
+is a compatible near-term optimization and does not satisfy bounded commits.
+
+| Milestone | Required result |
+|---|---|
+| Diagnose current command | Separate replay, render, reads, allocation and publication costs |
+| Reduce compatible overhead | Consume owned candidate state and stream the identical checksum encoding |
+| Admit indexed retained reads | Bind exact evidence, protected roots and GC/restore semantics |
+| Integrate selective commands | Existing CatalogAuthority/authorizer, receipt and intent owners; no unrelated-row reconstruction |
+| Qualify scaling and transport | Full command at 100/1,000/100,000 schemas; then matched maintained S3 |
+| Meet competitive targets | Matched latency, throughput, tail, visibility and maintenance criteria |
+
+The streaming checksum serializer borrows entries/outbox values in the existing
+field and key order, emitting the same JSON bytes into SHA-256 through a 64 KiB
+buffer. It avoids both cloned digest records and the complete JSON allocation.
+Binary arrays, tombstones, empty values, expiry omission and outbox provenance
+remain byte-identical to the legacy codec. The checksum-call and serialized-byte
+counters remain comparable. Every row is still serialized and hashed; CPU work
+remains linear. Require byte equivalence and bounded scratch allocation tests,
+existing regression checks and complete command measurements before latency claims.

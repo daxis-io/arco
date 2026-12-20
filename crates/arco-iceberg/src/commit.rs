@@ -4,6 +4,7 @@
 
 use bytes::Bytes;
 use chrono::{Duration, Utc};
+use iceberg::TableRequirement;
 use sha2::{Digest, Sha256};
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
@@ -69,6 +70,101 @@ pub fn validate_requirements(
         validate_requirement(metadata, requirement)?;
     }
     Ok(())
+}
+
+pub(crate) fn validate_commit_requirements(
+    metadata: &TableMetadata,
+    bytes: &[u8],
+    requirements: &[UpdateRequirement],
+) -> IcebergResult<()> {
+    if requirements.is_empty() {
+        return Ok(());
+    }
+    let upstream = match requirement_metadata(metadata, bytes) {
+        Ok(upstream) => upstream,
+        Err(reason) => {
+            metrics::record_commit_requirement_fallback(reason);
+            return validate_requirements(metadata, requirements);
+        }
+    };
+    for requirement in requirements {
+        let upstream_requirement = match requirement {
+            UpdateRequirement::AssertTableUuid { uuid } => {
+                TableRequirement::UuidMatch { uuid: *uuid }
+            }
+            UpdateRequirement::AssertRefSnapshotId {
+                ref_name,
+                snapshot_id,
+            } => TableRequirement::RefSnapshotIdMatch {
+                r#ref: ref_name.clone(),
+                snapshot_id: *snapshot_id,
+            },
+            UpdateRequirement::AssertCurrentSchemaId { current_schema_id } => {
+                TableRequirement::CurrentSchemaIdMatch {
+                    current_schema_id: *current_schema_id,
+                }
+            }
+            UpdateRequirement::AssertLastAssignedFieldId {
+                last_assigned_field_id,
+            } => TableRequirement::LastAssignedFieldIdMatch {
+                last_assigned_field_id: *last_assigned_field_id,
+            },
+            UpdateRequirement::AssertDefaultSpecId { default_spec_id } => {
+                TableRequirement::DefaultSpecIdMatch {
+                    default_spec_id: *default_spec_id,
+                }
+            }
+            UpdateRequirement::AssertDefaultSortOrderId {
+                default_sort_order_id,
+            } => TableRequirement::DefaultSortOrderIdMatch {
+                default_sort_order_id: i64::from(*default_sort_order_id),
+            },
+            UpdateRequirement::AssertLastAssignedPartitionId {
+                last_assigned_partition_id,
+            } => TableRequirement::LastAssignedPartitionIdMatch {
+                last_assigned_partition_id: *last_assigned_partition_id,
+            },
+        };
+        if let Err(error) = upstream_requirement.check(Some(&upstream)) {
+            // Reuse the REST conflict wording. An upstream rejection is final.
+            validate_requirement(metadata, requirement)?;
+            return Err(IcebergError::commit_conflict(error.to_string()));
+        }
+    }
+    Ok(())
+}
+
+fn requirement_metadata(
+    metadata: &TableMetadata,
+    bytes: &[u8],
+) -> Result<iceberg::spec::TableMetadata, &'static str> {
+    match metadata.format_version {
+        // Upstream v1 decoding rebuilds refs and can discard stored branch and tag IDs.
+        1 => return Err("v1"),
+        2 | 3 => {}
+        _ => return Err("unsupported_format"),
+    }
+    // Upstream treats -1 as no snapshot. Arco's implicit main ref still uses -1.
+    if metadata.current_snapshot_id == Some(-1) {
+        return Err("snapshot_sentinel");
+    }
+    // The writer admits more than the frozen corpus, such as arbitrary field types in add-schema.
+    // Retire the remaining fallback after these heads and their rollback readers are qualified.
+    serde_json::from_slice(bytes).map_err(|_| {
+        if metadata.schemas.is_empty() {
+            "schemaless"
+        } else if metadata.format_version == 3 && !metadata.extra.contains_key("next-row-id") {
+            "v3_missing_next_row_id"
+        } else if metadata
+            .snapshots
+            .iter()
+            .any(|snapshot| !snapshot.summary.contains_key("operation"))
+        {
+            "snapshot_missing_operation"
+        } else {
+            "other_decode_rejection"
+        }
+    })
 }
 
 fn validate_requirement(
@@ -492,7 +588,7 @@ impl<S: StorageBackend> CommitService<S> {
                     }
                 }
             }
-            let base_metadata = self
+            let (base_metadata, base_bytes) = self
                 .load_metadata(&pointer.current_metadata_location, tenant, workspace)
                 .await?;
 
@@ -606,7 +702,10 @@ impl<S: StorageBackend> CommitService<S> {
             }
 
             // Step 5: Validate update requirements
-            if let Err(err) = validate_requirements(&base_metadata, &request.requirements) {
+            let validation =
+                validate_commit_requirements(&base_metadata, &base_bytes, &request.requirements);
+            drop(base_bytes);
+            if let Err(err) = validation {
                 self.finalize_failed_marker(&idempotency_store, &marker, &marker_version, &err)
                     .await?;
                 return Err(err.into());
@@ -870,7 +969,7 @@ impl<S: StorageBackend> CommitService<S> {
         location: &str,
         tenant: &str,
         workspace: &str,
-    ) -> IcebergResult<TableMetadata> {
+    ) -> IcebergResult<(TableMetadata, Bytes)> {
         let path = resolve_metadata_path(location, tenant, workspace)?;
         let bytes = self
             .storage
@@ -879,9 +978,10 @@ impl<S: StorageBackend> CommitService<S> {
             .map_err(|err| IcebergError::Internal {
                 message: err.to_string(),
             })?;
-        decode_commit_metadata(&bytes).map_err(|err| IcebergError::Internal {
+        let metadata = decode_commit_metadata(&bytes).map_err(|err| IcebergError::Internal {
             message: format!("Failed to parse table metadata: {err}"),
-        })
+        })?;
+        Ok((metadata, bytes))
     }
 
     async fn response_from_marker(
@@ -1405,7 +1505,7 @@ impl<S: StorageBackend> CommitService<S> {
                 return Err(self.retry());
             }
             // Read only the pointer-anchored predecessor, never walk the log.
-            predecessor = self
+            (predecessor, _) = self
                 .load_metadata(base, tenant, workspace)
                 .await
                 .map_err(|_| self.retry())?;
@@ -1693,7 +1793,7 @@ impl<S: StorageBackend> CommitService<S> {
             return Ok(Cow::Borrowed(base_metadata));
         }
         Ok(Cow::Owned(
-            self.load_metadata(location, tenant, workspace).await?,
+            self.load_metadata(location, tenant, workspace).await?.0,
         ))
     }
 
@@ -2295,6 +2395,234 @@ mod tests {
         }
         metadata.as_object_mut().unwrap().remove("metadata-log");
         assert!(decode_commit_metadata(metadata.to_string().as_bytes()).is_err());
+    }
+
+    #[test]
+    fn compatible_v2_and_v3_commit_requirements_follow_upstream_in_both_directions() {
+        use serde_json::{Value, json};
+
+        let mut raw: Value = serde_json::from_slice(include_bytes!(
+            "../tests/fixtures/metadata-corpus/commit-branch-and-tag.metadata.json"
+        ))
+        .unwrap();
+        for version in [2, 3] {
+            raw["format-version"] = json!(version);
+            if version == 3 {
+                raw["next-row-id"] = json!(0);
+            }
+            let bytes = serde_json::to_vec(&raw).unwrap();
+            let mut local = decode_commit_metadata(&bytes).unwrap();
+            let uuid = *local.table_uuid.as_uuid();
+            let other_uuid = Uuid::nil();
+            // Deliberately disagree with the selected bytes so a local-only evaluator fails.
+            local.table_uuid = TableUuid::new(other_uuid);
+            local.refs.remove("audit");
+            local.current_schema_id = 10;
+            local.last_column_id = 20;
+            local.default_spec_id = 30;
+            local.default_sort_order_id = 40;
+            local.last_partition_id = 50;
+
+            for (kind, field, matching, stale) in [
+                ("assert-table-uuid", "uuid", json!(uuid), json!(other_uuid)),
+                (
+                    "assert-ref-snapshot-id",
+                    "snapshot-id",
+                    json!(1),
+                    Value::Null,
+                ),
+                (
+                    "assert-current-schema-id",
+                    "current-schema-id",
+                    json!(0),
+                    json!(10),
+                ),
+                (
+                    "assert-last-assigned-field-id",
+                    "last-assigned-field-id",
+                    json!(6),
+                    json!(20),
+                ),
+                (
+                    "assert-default-spec-id",
+                    "default-spec-id",
+                    json!(0),
+                    json!(30),
+                ),
+                (
+                    "assert-default-sort-order-id",
+                    "default-sort-order-id",
+                    json!(1),
+                    json!(40),
+                ),
+                (
+                    "assert-last-assigned-partition-id",
+                    "last-assigned-partition-id",
+                    json!(0),
+                    json!(50),
+                ),
+            ] {
+                let make_requirement = |value| {
+                    let mut wire = json!({"type": kind});
+                    if kind == "assert-ref-snapshot-id" {
+                        wire["ref"] = json!("audit");
+                    }
+                    wire[field] = value;
+                    serde_json::from_value::<UpdateRequirement>(wire).unwrap()
+                };
+                let matching = [make_requirement(matching)];
+                let stale = [make_requirement(stale)];
+                assert!(validate_requirements(&local, &matching).is_err(), "{kind}");
+                assert!(validate_requirements(&local, &stale).is_ok(), "{kind}");
+                assert!(
+                    validate_commit_requirements(&local, &bytes, &matching).is_ok(),
+                    "v{version} {kind}"
+                );
+                assert!(
+                    matches!(
+                        validate_commit_requirements(&local, &bytes, &stale),
+                        Err(IcebergError::Conflict {
+                            error_type: "CommitFailedException",
+                            ..
+                        })
+                    ),
+                    "v{version} {kind}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn commit_requirements_classify_known_legacy_heads() {
+        let v1 = include_bytes!(
+            "../tests/fixtures/metadata-corpus/commit-v1-append-and-branch.metadata.json"
+        );
+        let audit = UpdateRequirement::AssertRefSnapshotId {
+            ref_name: "audit".to_string(),
+            snapshot_id: Some(3),
+        };
+        let upstream: iceberg::spec::TableMetadata = serde_json::from_slice(v1).unwrap();
+        assert!(
+            TableRequirement::RefSnapshotIdMatch {
+                r#ref: "audit".to_string(),
+                snapshot_id: Some(3),
+            }
+            .check(Some(&upstream))
+            .is_err()
+        );
+        let local = decode_commit_metadata(v1).unwrap();
+        assert!(validate_commit_requirements(&local, v1, &[audit]).is_ok());
+
+        for (bytes, reason) in [
+            (v1.as_slice(), "v1"),
+            (
+                include_bytes!(
+                    "../tests/fixtures/metadata-corpus/register-schemaless.metadata.json"
+                )
+                .as_slice(),
+                "schemaless",
+            ),
+            (
+                include_bytes!("../tests/fixtures/metadata-corpus/register-v3.metadata.json")
+                    .as_slice(),
+                "v3_missing_next_row_id",
+            ),
+            (
+                include_bytes!(
+                    "../tests/fixtures/metadata-corpus/commit-upgrade-to-v3.metadata.json"
+                )
+                .as_slice(),
+                "v3_missing_next_row_id",
+            ),
+            (
+                include_bytes!(
+                    "../tests/fixtures/metadata-corpus/commit-empty-summary.metadata.json"
+                )
+                .as_slice(),
+                "snapshot_missing_operation",
+            ),
+        ] {
+            let local = decode_commit_metadata(bytes).unwrap();
+            assert_eq!(requirement_metadata(&local, bytes).unwrap_err(), reason);
+            let matching = UpdateRequirement::AssertTableUuid {
+                uuid: *local.table_uuid.as_uuid(),
+            };
+            let stale = UpdateRequirement::AssertTableUuid { uuid: Uuid::nil() };
+            assert!(
+                validate_commit_requirements(&local, bytes, &[matching]).is_ok(),
+                "{reason}"
+            );
+            assert!(
+                validate_commit_requirements(&local, bytes, &[stale]).is_err(),
+                "{reason}"
+            );
+        }
+    }
+
+    #[test]
+    fn commit_requirements_classify_other_heads_written_by_arco() {
+        let mut local = decode_commit_metadata(include_bytes!(
+            "../tests/fixtures/metadata-corpus/create-unpartitioned.metadata.json"
+        ))
+        .unwrap();
+        let update = serde_json::from_value(serde_json::json!({
+            "action": "add-schema",
+            "schema": {"schema-id": 1, "type": "struct", "fields": [
+                {"id": 3, "name": "example", "required": false, "type": "unknown-type"}
+            ]}
+        }))
+        .unwrap();
+        apply_updates(&mut local, &[update]).unwrap();
+        let bytes = serde_json::to_vec(&local).unwrap();
+        let local = decode_commit_metadata(&bytes).unwrap();
+        assert_eq!(
+            requirement_metadata(&local, &bytes).unwrap_err(),
+            "other_decode_rejection"
+        );
+        assert!(validate_commit_requirements(&local, &bytes, &[]).is_ok());
+        let requirement = UpdateRequirement::AssertLastAssignedFieldId {
+            last_assigned_field_id: 3,
+        };
+        assert!(validate_commit_requirements(&local, &bytes, &[requirement]).is_ok());
+    }
+
+    #[test]
+    fn commit_requirements_keep_main_sentinel_conflict_on_upstream_readable_v2() {
+        use serde_json::{Value, json};
+
+        let mut raw: Value = serde_json::from_slice(include_bytes!(
+            "../tests/fixtures/metadata-corpus/create-unpartitioned.metadata.json"
+        ))
+        .expect("frozen metadata");
+        raw["current-snapshot-id"] = json!(-1);
+        let bytes = serde_json::to_vec(&raw).expect("metadata bytes");
+        let metadata = decode_commit_metadata(&bytes).expect("Arco metadata");
+        assert_eq!(
+            requirement_metadata(&metadata, &bytes).unwrap_err(),
+            "snapshot_sentinel"
+        );
+        let upstream: iceberg::spec::TableMetadata =
+            serde_json::from_slice(&bytes).expect("upstream reads the same metadata");
+        TableRequirement::RefSnapshotIdMatch {
+            r#ref: "main".to_string(),
+            snapshot_id: None,
+        }
+        .check(Some(&upstream))
+        .expect("upstream normalizes the sentinel to no current snapshot");
+
+        let requirement = UpdateRequirement::AssertRefSnapshotId {
+            ref_name: "main".to_string(),
+            snapshot_id: None,
+        };
+        let error = validate_commit_requirements(&metadata, &bytes, &[requirement])
+            .expect_err("Arco still compares against the stored sentinel");
+        assert!(matches!(
+            error,
+            IcebergError::Conflict {
+                message,
+                error_type: "CommitFailedException",
+            } if message == "Ref 'main' snapshot mismatch: expected None, found Some(-1)"
+        ));
     }
 
     fn test_metadata() -> TableMetadata {

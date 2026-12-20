@@ -333,12 +333,13 @@ fn proves_direct_admission(
 }
 
 fn names_live_id(objects: &Objects, key: &ObjectRef) -> bool {
+    let id = key.id.as_str();
     objects.contains_key(key)
-        && matching_names(objects, key.kind, &key.id).is_empty()
+        && matching_names(objects, key.kind, id).is_empty()
         && !(key.kind.is_storage_governance()
-            && objects.iter().any(|(other, object)| {
-                other.kind == key.kind && other != key && object.name == key.id
-            }))
+            && objects
+                .iter()
+                .any(|(other, object)| other.kind == key.kind && other != key && object.name == id))
 }
 
 fn reconcile(reason: impl std::fmt::Display) -> CatalogError {

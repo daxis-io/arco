@@ -1556,7 +1556,7 @@ impl ControlMvpMaintenanceWorker {
                     checkpoint.min_retention_seconds,
                     object.last_modified,
                     now,
-                )? {
+                ) {
                     continue;
                 }
                 let source = store

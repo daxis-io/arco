@@ -397,15 +397,7 @@ impl ControlMvpStateStore {
         let created = meta
             .last_modified
             .ok_or_else(|| validation_failed("checkpoint protection has no creation timestamp"))?;
-        let floor = u64::try_from(CONTROL_MVP_TOKEN_RETENTION_DAYS * 24 * 60 * 60)
-            .map_err(|_| invariant_violation("invalid checkpoint retention floor"))?;
-        let seconds = i64::try_from(checkpoint.min_retention_seconds.unwrap_or(floor).max(floor))
-            .map_err(|_| validation_failed("checkpoint retention interval overflow"))?;
-        if created
-            .checked_add_signed(ChronoDuration::seconds(seconds))
-            .ok_or_else(|| validation_failed("checkpoint retention deadline overflow"))?
-            <= now
-        {
+        if checkpoint_retention_deadline(checkpoint.min_retention_seconds, created)? <= now {
             return Err(validation_failed("bounded checkpoint protection expired"));
         }
         let manifest_path = self.paths.manifest_object(reference.manifest_id());
@@ -2574,15 +2566,7 @@ impl ControlMvpStateStore {
         let created = meta
             .last_modified
             .ok_or_else(|| validation_failed("checkpoint protection has no creation timestamp"))?;
-        let floor = u64::try_from(CONTROL_MVP_TOKEN_RETENTION_DAYS * 24 * 60 * 60)
-            .map_err(|_| invariant_violation("invalid checkpoint retention floor"))?;
-        let seconds = i64::try_from(checkpoint.min_retention_seconds.unwrap_or(floor).max(floor))
-            .map_err(|_| validation_failed("checkpoint retention interval overflow"))?;
-        if created
-            .checked_add_signed(ChronoDuration::seconds(seconds))
-            .ok_or_else(|| validation_failed("checkpoint retention deadline overflow"))?
-            <= now
-        {
+        if checkpoint_retention_deadline(checkpoint.min_retention_seconds, created)? <= now {
             return Err(validation_failed("bounded checkpoint protection expired"));
         }
         let manifest_path = self.paths.manifest_object(&checkpoint.manifest_id);
@@ -2817,13 +2801,7 @@ impl ControlMvpStateStore {
         let created = meta
             .last_modified
             .ok_or_else(|| validation_failed("checkpoint protection has no creation timestamp"))?;
-        let floor = u64::try_from(CONTROL_MVP_TOKEN_RETENTION_DAYS * 24 * 60 * 60)
-            .map_err(|_| invariant_violation("invalid checkpoint retention floor"))?;
-        let seconds = i64::try_from(checkpoint.min_retention_seconds.unwrap_or(floor).max(floor))
-            .map_err(|_| validation_failed("checkpoint retention interval overflow"))?;
-        let deadline = created
-            .checked_add_signed(ChronoDuration::seconds(seconds))
-            .ok_or_else(|| validation_failed("checkpoint retention deadline overflow"))?;
+        let deadline = checkpoint_retention_deadline(checkpoint.min_retention_seconds, created)?;
         if deadline <= now {
             let checkpoint_path = self.paths.checkpoint_object(&checkpoint.checkpoint_id);
             let checksum = prefixed_sha256(
@@ -3878,6 +3856,21 @@ fn state_segment_id_for_manifest(manifest_id: &str, ordinal: usize) -> String {
     }
 }
 
+fn checkpoint_retention_deadline(
+    min_retention_seconds: Option<u64>,
+    created: DateTime<Utc>,
+) -> Result<DateTime<Utc>> {
+    let floor = u64::try_from(CONTROL_MVP_TOKEN_RETENTION_DAYS * 24 * 60 * 60)
+        .map_err(|_| invariant_violation("invalid checkpoint retention floor"))?;
+    let seconds = i64::try_from(min_retention_seconds.unwrap_or(floor).max(floor))
+        .map_err(|_| validation_failed("checkpoint retention interval overflow"))?;
+    let duration = ChronoDuration::try_seconds(seconds)
+        .ok_or_else(|| validation_failed("checkpoint retention interval overflow"))?;
+    created
+        .checked_add_signed(duration)
+        .ok_or_else(|| validation_failed("checkpoint retention deadline overflow"))
+}
+
 /// The checkpoint retention rule GC and the retention horizon share: a
 /// checkpoint is retained while its object age is within
 /// `max(min_retention_seconds, token floor)`, and an object without a
@@ -3886,19 +3879,12 @@ fn checkpoint_retained_at(
     min_retention_seconds: Option<u64>,
     last_modified: Option<DateTime<Utc>>,
     now: DateTime<Utc>,
-) -> Result<bool> {
-    let minimum_seconds =
-        u64::try_from(ChronoDuration::days(CONTROL_MVP_TOKEN_RETENTION_DAYS).num_seconds())
-            .map_err(|error| {
-                invariant_violation(format!("convert checkpoint retention floor: {error}"))
-            })?;
-    let retention_seconds = min_retention_seconds.unwrap_or(0).max(minimum_seconds);
-    let retention_seconds = i64::try_from(retention_seconds).unwrap_or(i64::MAX);
-    Ok(last_modified.is_none_or(|last_modified| {
-        last_modified
-            .checked_add_signed(ChronoDuration::seconds(retention_seconds))
-            .is_none_or(|deadline| deadline >= now)
-    }))
+) -> bool {
+    last_modified.is_none_or(|last_modified| {
+        // An unrepresentable deadline cannot establish that collection is safe.
+        checkpoint_retention_deadline(min_retention_seconds, last_modified)
+            .map_or(true, |deadline| deadline >= now)
+    })
 }
 
 fn layout_maintenance_intent_for_manifest(
@@ -4846,7 +4832,7 @@ impl ControlMvpMaintenanceWorker {
                         checkpoint.min_retention_seconds,
                         object.last_modified,
                         now,
-                    )?;
+                    );
                     if retained_checkpoint {
                         let source = self
                             .store
@@ -11651,6 +11637,89 @@ mod tests {
     use tokio::sync::oneshot;
 
     use super::*;
+    #[test]
+    fn checkpoint_retention_extreme_intervals_do_not_panic_or_allow_gc() {
+        let created = DateTime::from_timestamp(1_700_000_000, 0).unwrap();
+        for seconds in [u64::try_from(i64::MAX).unwrap(), u64::MAX] {
+            assert!(checkpoint_retained_at(
+                Some(seconds),
+                Some(created),
+                created
+            ));
+            assert!(matches!(
+                checkpoint_retention_deadline(Some(seconds), created),
+                Err(CatalogError::Validation { .. })
+            ));
+        }
+    }
+
+    #[test]
+    fn checkpoint_retention_preserves_floor_extension_and_collection_boundary() {
+        let created = DateTime::from_timestamp(1_700_000_000, 0).unwrap();
+        let floor = created + ChronoDuration::days(CONTROL_MVP_TOKEN_RETENTION_DAYS);
+        for requested in [None, Some(0), Some(1)] {
+            assert_eq!(
+                checkpoint_retention_deadline(requested, created).unwrap(),
+                floor
+            );
+        }
+        let requested = Some(60 * 24 * 60 * 60);
+        let deadline = created + ChronoDuration::days(60);
+        assert_eq!(
+            checkpoint_retention_deadline(requested, created).unwrap(),
+            deadline
+        );
+        assert!(checkpoint_retained_at(requested, Some(created), deadline));
+        assert!(!checkpoint_retained_at(
+            requested,
+            Some(created),
+            deadline + ChronoDuration::nanoseconds(1)
+        ));
+        assert!(checkpoint_retained_at(
+            requested,
+            None,
+            deadline + ChronoDuration::days(1)
+        ));
+        assert!(checkpoint_retained_at(
+            None,
+            Some(DateTime::<Utc>::MAX_UTC),
+            created
+        ));
+        assert!(matches!(
+            checkpoint_retention_deadline(None, DateTime::<Utc>::MAX_UTC),
+            Err(CatalogError::Validation { .. })
+        ));
+    }
+
+    #[tokio::test]
+    async fn checkpoint_retention_overflow_is_rejected_by_persisted_capture() {
+        let storage =
+            ScopedStorage::new(Arc::new(MemoryBackend::new()), "tenant", "workspace").unwrap();
+        let store =
+            ControlMvpStateStore::new(storage, StateScope::new("tenant", "workspace", "catalog"))
+                .unwrap();
+        store
+            .begin_control_txn(TxnOptions::default())
+            .await
+            .unwrap()
+            .commit()
+            .await
+            .unwrap();
+        for seconds in [u64::try_from(i64::MAX).unwrap(), u64::MAX] {
+            let checkpoint = store
+                .checkpoint(CheckpointOptions::default().with_min_retention_seconds(seconds))
+                .await
+                .unwrap();
+            // An exact read does not establish durable source protection.
+            assert!(store.read_checkpoint(checkpoint.clone()).await.is_ok());
+            assert!(matches!(
+                store
+                    .persist_checkpoint_reference(&checkpoint, Utc::now() + ChronoDuration::days(1))
+                    .await,
+                Err(CatalogError::Validation { .. })
+            ));
+        }
+    }
 
     type ArtifactPutGate = (oneshot::Sender<()>, oneshot::Receiver<()>);
 

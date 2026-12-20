@@ -2016,9 +2016,14 @@ async fn control_writer_chronology_preserves_recent_proof_across_budget_and_trun
 
     let (mut fixture, catalog_id, manifest_ids) = long_control_history().await;
     fixture.principal("p", PrincipalKind::User, true).await;
-    for (id, stamp) in [("old", OLD + 3_000), ("recent", OLD + 263_000)] {
+    for (id, target, stamp) in [
+        ("old", "name", OLD + 3_000),
+        ("recent", "name", OLD + 263_000),
+        ("old-direct", catalog_id.as_str(), OLD + 3_000),
+        ("recent-direct", catalog_id.as_str(), OLD + 263_000),
+    ] {
         fixture
-            .grant(id, grant(id, "name", Type::Catalog, "SELECT", stamp), stamp)
+            .grant(id, grant(id, target, Type::Catalog, "SELECT", stamp), stamp)
             .await;
     }
     for boundary in [
@@ -2049,6 +2054,11 @@ async fn control_writer_chronology_preserves_recent_proof_across_budget_and_trun
             "direct_id_admission_unproven",
             Some("old-direct")
         ));
+        let [direct] = report.plan.direct_immutable_id_grants.as_slice() else {
+            panic!("recent direct proof should survive {boundary}");
+        };
+        assert_eq!(direct.pre_state.legacy_grant.grant_id, "recent-direct");
+        assert_eq!(direct.target.id, catalog_id);
         assert!(!finding(&report, boundary, None));
         assert_eq!(
             report.plan.pre_state.catalog_history_boundary,

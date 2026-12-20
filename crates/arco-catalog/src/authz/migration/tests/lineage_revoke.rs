@@ -381,13 +381,14 @@ async fn uuid_shaped_opaque_row_blocks_revoke_until_its_lineage_is_proven() {
         "direct_id_admission_unproven",
         Some("opaque")
     ));
-    assert_eq!(refreshed.plan.direct_immutable_id_grants.len(), 1);
     assert_eq!(
-        refreshed.plan.direct_immutable_id_grants[0]
-            .pre_state
-            .legacy_grant
-            .grant_id,
-        "typed"
+        refreshed
+            .plan
+            .direct_immutable_id_grants
+            .iter()
+            .map(|grant| grant.pre_state.legacy_grant.grant_id.as_str())
+            .collect::<Vec<_>>(),
+        ["different-live-id", "typed"]
     );
     for report in [&with_opaque, &refreshed] {
         assert_reconciliation(

@@ -4,6 +4,7 @@
 mod canonical;
 mod history;
 mod impact;
+pub(crate) mod revoke;
 #[cfg(test)]
 mod tests;
 

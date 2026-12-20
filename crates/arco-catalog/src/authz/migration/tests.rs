@@ -6,6 +6,7 @@
 )]
 
 mod frozen_preflight;
+mod lineage_revoke;
 
 use std::ops::Range;
 use std::sync::Arc;

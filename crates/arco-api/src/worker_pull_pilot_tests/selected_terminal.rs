@@ -67,6 +67,7 @@ async fn assert_keyed_terminal_expiry(capture: bool, direct_base: bool) {
     let (status, created) = keyed_post(&router, &user, intent.clone()).await;
     assert_eq!(status, StatusCode::CREATED, "{created}");
     assert_eq!(created["created"], true);
+    assert!(created.get("stateUnavailable").is_none());
     let id = created["runId"].as_str().unwrap();
     let plan_id = created["planId"].as_str().unwrap();
     assert!(created["createdAt"].is_string());
@@ -169,18 +170,25 @@ async fn assert_keyed_terminal_expiry(capture: bool, direct_base: bool) {
     let reopened = fixture
         .server(true)
         .test_router_with_selected_terminal_replay();
-    if !capture {
-        expected["state"] = json!("PENDING");
-    }
+    let mut unavailable = expected.clone();
+    unavailable["state"] = json!("PENDING");
+    unavailable["stateUnavailable"] = json!(true);
     assert_eq!(
         keyed_post(&reopened, &user, intent.clone()).await,
-        (StatusCode::OK, expected.clone())
+        (
+            StatusCode::OK,
+            if capture {
+                expected
+            } else {
+                unavailable.clone()
+            }
+        )
     );
 
-    expected["state"] = json!("PENDING");
+    let production = fixture.router(true);
     assert_eq!(
-        keyed_post(&fixture.router(true), &user, intent.clone()).await,
-        (StatusCode::OK, expected)
+        keyed_post(&production, &user, intent.clone()).await,
+        (StatusCode::OK, unavailable.clone())
     );
     assert_eq!(callback(&reopened, &grant, "completed").await, completed);
     let (status, body) = keyed_post(
@@ -194,6 +202,7 @@ async fn assert_keyed_terminal_expiry(capture: bool, direct_base: bool) {
         body["details"]["conflictType"],
         "RUN_KEY_FINGERPRINT_MISMATCH"
     );
+    assert_eq!(body["details"]["existingRunId"], id);
     assert_eq!(
         keyed_post(&reopened, &jwt_for_other_workspace(), intent.clone())
             .await
@@ -227,6 +236,20 @@ async fn assert_keyed_terminal_expiry(capture: bool, direct_base: bool) {
     let (_, replayed) = compactor.load_state().await.unwrap();
     assert!(replayed.dispatch_outbox.is_empty());
     assert_eq!(selected_manifest(&fixture).await["worker_pull"], authority);
+    if !capture && !direct_base {
+        // Simulate a winner appearing after the preflight reservation read.
+        let miss = &fixture.backend.miss_next_reservation_read;
+        miss.store(true, Ordering::SeqCst);
+        assert_eq!(
+            keyed_post(&production, &user, intent.clone()).await,
+            (StatusCode::OK, unavailable)
+        );
+        assert!(!miss.load(Ordering::SeqCst));
+        assert_eq!(
+            storage.head_raw(pointer).await.unwrap().unwrap().version,
+            pointer_version
+        );
+    }
     storage.delete(&frozen).await.unwrap();
     assert_eq!(
         keyed_post(&reopened, &user, intent).await.0,
@@ -236,6 +259,51 @@ async fn assert_keyed_terminal_expiry(capture: bool, direct_base: bool) {
         storage.head_raw(pointer).await.unwrap().unwrap().version,
         pointer_version
     );
+}
+
+#[tokio::test]
+async fn keyed_post_marks_projection_read_failure_only_after_acceptance() {
+    let fixture = Fixture::new();
+    let backend = &fixture.backend;
+    let router = fixture.router(true);
+    let user = jwt(WORKSPACE);
+    let intent = json!({"selection": ["proof/alpha"]});
+    assert_eq!(
+        call(&router, Method::POST, MANIFESTS, &user, None, manifest())
+            .await
+            .0,
+        StatusCode::CREATED
+    );
+    let (status, mut expected) = keyed_post(&router, &user, intent.clone()).await;
+    assert_eq!(status, StatusCode::CREATED, "{expected}");
+    assert_eq!(expected["state"], "PENDING");
+    assert!(expected.get("stateUnavailable").is_none());
+    let state_writes = backend.state_writes.load(Ordering::SeqCst);
+
+    backend.fail_next_pointer_read.store(true, Ordering::SeqCst);
+    let (status, body) = keyed_post(&router, &user, intent.clone()).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    assert!(body.get("stateUnavailable").is_none());
+    assert!(!backend.fail_next_pointer_read.load(Ordering::SeqCst));
+
+    backend
+        .fail_next_replay_status_read
+        .store(true, Ordering::SeqCst);
+    expected["created"] = json!(false);
+    expected["stateUnavailable"] = json!(true);
+    assert_eq!(
+        keyed_post(&router, &user, intent.clone()).await,
+        (StatusCode::OK, expected.clone())
+    );
+    assert!(!backend.fail_next_replay_status_read.load(Ordering::SeqCst));
+
+    expected.as_object_mut().unwrap().remove("stateUnavailable");
+    expected["state"] = json!("RUNNING");
+    assert_eq!(
+        keyed_post(&router, &user, intent).await,
+        (StatusCode::OK, expected)
+    );
+    assert_eq!(backend.state_writes.load(Ordering::SeqCst), state_writes);
 }
 
 #[tokio::test]

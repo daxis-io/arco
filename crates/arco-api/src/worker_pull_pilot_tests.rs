@@ -1,7 +1,7 @@
 use std::io::Write as _;
 use std::ops::Range;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use arco_core::storage::{
@@ -36,16 +36,33 @@ const TASK_KEY: &str = "synthetic-legacy-task-signing-key-32";
 #[path = "worker_pull_pilot_tests/selected_terminal.rs"]
 mod selected_terminal;
 
+#[cfg(feature = "test-utils")]
+tokio::task_local! {
+    pub(crate) static REPLAY_STATUS_LOOKUP: ();
+}
+
 #[derive(Default)]
 struct PointerFaultBackend {
     inner: MemoryBackend,
     fault: AtomicU8,
+    miss_next_reservation_read: AtomicBool,
+    #[cfg(feature = "test-utils")]
+    fail_next_pointer_read: AtomicBool,
+    #[cfg(feature = "test-utils")]
+    fail_next_replay_status_read: AtomicBool,
     state_writes: AtomicUsize,
 }
 
 #[async_trait::async_trait]
 impl StorageBackend for PointerFaultBackend {
     async fn get(&self, path: &str) -> arco_core::Result<Bytes> {
+        if path.contains("/run_keys/")
+            && self
+                .miss_next_reservation_read
+                .swap(false, Ordering::SeqCst)
+        {
+            return Err(arco_core::Error::NotFound(path.to_owned()));
+        }
         self.inner.get(path).await
     }
 
@@ -92,6 +109,16 @@ impl StorageBackend for PointerFaultBackend {
     }
 
     async fn head(&self, path: &str) -> arco_core::Result<Option<ObjectMeta>> {
+        #[cfg(feature = "test-utils")]
+        if path.ends_with(orchestration_manifest_pointer_path())
+            && (self.fail_next_pointer_read.swap(false, Ordering::SeqCst)
+                || (REPLAY_STATUS_LOOKUP.try_with(|()| ()).is_ok()
+                    && self
+                        .fail_next_replay_status_read
+                        .swap(false, Ordering::SeqCst)))
+        {
+            return Err(arco_core::Error::storage("fixture rejected pointer read"));
+        }
         self.inner.head(path).await
     }
 
@@ -1071,6 +1098,7 @@ async fn pilot_rejects_unkeyed_and_legacy_writes_before_creating_objects() {
     )
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert!(body.get("stateUnavailable").is_none());
     let mut native = manifest();
     native["assets"][0]["io"] = json!({"output": "managed-table"});
     assert_eq!(

@@ -88,6 +88,14 @@ the orphan described by §5.5. The normal format-marker step later requires a
 resolved head (§14.3). An activated deployment must keep runtime identities
 off the activation key.
 
+The admin API can opt into a version 2 record at first activation when the
+legacy head is clean and settled. The default remains version 1. Same-drain retries
+return the stored record, so retrying version 1 through the opt-in path does not
+upgrade it or add a boundary. Before enabling version 2, upgrade every
+activation-aware reader, including bootstrap recovery receipt readers. The
+pinned version 1 reader rejects the `legacyBoundary` field. Keep any legacy
+rollback binary subject to the release qualification in ADR-045 §14.3.
+
 For a pre-marker rollback, close the scope again, drain owned writers,
 settling readers and repair, and reconcile outstanding intents, reservations
 and pending writes before retirement. Intent keys are per sequence and
@@ -96,9 +104,12 @@ intent at the next slot. After retirement, restore scoped reservation-delete
 access **only to the old writer role** if its release uses delete-on-error,
 before restarting it. On re-upgrade, verify another full drain and prevent
 restart before withdrawing the legacy delete grant. Then activate the new
-deployment with a fresh attestation. D12 still requires the owner's decision
-on release 0. The format marker remains the forward-only boundary unless the
-owner selects a qualifying rollback floor.
+deployment with a fresh attestation. Reactivation uses version 1 and never
+takes another legacy cut. Exact settlement then requires intents throughout
+the prefix and may be unavailable if the first activation admitted legacy
+history. D12 still requires the owner's decision on release 0. The format marker
+remains the forward-only boundary unless the owner selects a qualifying rollback
+floor.
 
 ## Legacy settlement
 

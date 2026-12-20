@@ -57,8 +57,8 @@ use super::head::{
     MetastoreLedgerRepairKind, Protocol, Reservation, SlotEvent, SlotStep, Trigger, Walk,
 };
 use super::protocol::{
-    LedgerProtocolActivationV1, active_ledger_protocol, ledger_protocol_not_active,
-    require_ledger_protocol,
+    LedgerLegacyBoundary, LedgerProtocolActivationV1, active_ledger_protocol,
+    ledger_protocol_not_active, require_ledger_protocol,
 };
 use super::{
     LatestWatermarkMarker, MAX_AUTOMATIC_SETTLE_SLOTS, METASTORE_LEDGER_LATEST_WATERMARK,
@@ -180,9 +180,9 @@ fn exact_slot_conflict(message: &str) -> CatalogError {
 impl MetastoreLedger {
     /// Finishes an already claimed event at its fixed sequence, or proves its
     /// exact historical publication. The settled prefix must be contiguous from
-    /// slot 1 through latest, with a matching intent at every slot. Intent-less
-    /// legacy history, replay-neutral targets, and mutations copied from
-    /// predecessors are outside this operation's scope.
+    /// slot 1 through latest. Only slots at or below a verified activation
+    /// boundary may lack intents. Replay-neutral targets and mutations copied
+    /// from predecessors are outside this operation's scope.
     ///
     /// The caller must participate in the scope's deployment drain and exclude
     /// activation retirement, replacement and format transitions for the entire
@@ -229,32 +229,40 @@ impl MetastoreLedger {
         if published < event.sequence - 1 {
             return Err(exact_slot_conflict("predecessor is unsettled"));
         }
-        self.prove_exact_slot_prefix(head, event).await?;
-
         if require_ledger_protocol(&self.storage).await? != *activation {
             return Err(exact_slot_conflict("ledger protocol activation changed"));
         }
+        self.prove_exact_slot_prefix(head, event, activation.legacy_boundary.as_ref())
+            .await?;
+
         load_format_gate(&self.storage, FormatAccess::Write).await?;
         let target = MetastoreLedgerWatermark {
             event_id: event.event_id.clone(),
             sequence: event.sequence,
         };
+        if published < event.sequence {
+            if matches!(
+                event.mutation,
+                MetastoreMutation::PrincipalIdentityBound { .. }
+            ) {
+                require_new_format_writes(&self.storage).await?;
+            }
+            let pending = self
+                .read_watermark_marker(METASTORE_LEDGER_PENDING_WATERMARK)
+                .await?;
+            if pending.as_ref().is_some_and(|marker| {
+                marker.watermark.sequence >= event.sequence && marker.watermark != target
+            }) {
+                return Err(exact_slot_conflict("conflicting pending watermark"));
+            }
+        }
+        // Recheck after the full prefix scan and write preconditions. The
+        // deployment drain still has to exclude transitions across keys.
+        if require_ledger_protocol(&self.storage).await? != *activation {
+            return Err(exact_slot_conflict("ledger protocol activation changed"));
+        }
         if published >= event.sequence {
             return Ok(target);
-        }
-        if matches!(
-            event.mutation,
-            MetastoreMutation::PrincipalIdentityBound { .. }
-        ) {
-            require_new_format_writes(&self.storage).await?;
-        }
-        let pending = self
-            .read_watermark_marker(METASTORE_LEDGER_PENDING_WATERMARK)
-            .await?;
-        if pending.as_ref().is_some_and(|marker| {
-            marker.watermark.sequence >= event.sequence && marker.watermark != target
-        }) {
-            return Err(exact_slot_conflict("conflicting pending watermark"));
         }
         if owner.is_none() {
             self.reserve_owned_slot(event)
@@ -283,7 +291,19 @@ impl MetastoreLedger {
         &self,
         head: Option<&MetastoreLedgerWatermark>,
         target: &MetastoreEvent,
+        boundary: Option<&LedgerLegacyBoundary>,
     ) -> Result<()> {
+        let legacy_end = boundary.map_or(0, LedgerLegacyBoundary::sequence);
+        if legacy_end > head.map_or(0, |mark| mark.sequence) {
+            return Err(exact_slot_conflict(
+                "legacy boundary is beyond the settled head",
+            ));
+        }
+        if target.sequence <= legacy_end {
+            return Err(exact_slot_conflict(
+                "target is not above the legacy boundary",
+            ));
+        }
         let mut before = MetastoreState::empty();
         let mut copies_predecessor = false;
         if let Some(head) = head {
@@ -305,8 +325,17 @@ impl MetastoreLedger {
                 {
                     return Err(exact_slot_conflict("inconsistent settled prefix"));
                 }
+                if let Some(LedgerLegacyBoundary::Settled { sequence, event_id }) = boundary
+                    && slot == *sequence
+                    && owner != *event_id
+                {
+                    return Err(exact_slot_conflict(
+                        "legacy boundary event identity mismatch",
+                    ));
+                }
                 match self.read_intent(slot).await? {
                     Ok(Some(intent)) if intent.event_json.as_bytes() == bytes.as_ref() => {}
+                    Ok(None) if slot <= legacy_end => {}
                     Ok(None) => {
                         return Err(exact_slot_conflict(
                             "missing owned intent in settled prefix",

@@ -91,7 +91,7 @@ impl AttachedHead {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct Selection {
     pub head: AttachedHead,
 }
@@ -183,7 +183,7 @@ impl Trace {
 
 pub struct Fixture {
     workspace: &'static str,
-    memory: Arc<MemoryBackend>,
+    inner: Arc<dyn StorageBackend>,
     pub key: String,
     pub trace: Arc<Trace>,
     pub raw: ScopedStorage,
@@ -193,14 +193,17 @@ pub struct Fixture {
 
 impl Fixture {
     pub fn new(workspace: &'static str) -> Self {
-        let memory = Arc::new(MemoryBackend::new());
+        Self::with_backend(workspace, Arc::new(MemoryBackend::new()))
+    }
+
+    pub fn with_backend(workspace: &'static str, inner: Arc<dyn StorageBackend>) -> Self {
         let trace = Arc::new(Trace::default());
-        let root = ScopedStorage::new(memory.clone(), TENANT, workspace).unwrap();
+        let root = ScopedStorage::new(inner.clone(), TENANT, workspace).unwrap();
         assert_eq!(ControlMvpPaths::new("catalog").current_pointer(), HEAD);
         let key = format!("{}/{HEAD}", root.scope().prefix());
         let raw = ScopedStorage::new(
             Arc::new(Backend {
-                memory: memory.clone(),
+                inner: inner.clone(),
                 trace: trace.clone(),
                 key: key.clone(),
                 view: View::Direct(None),
@@ -211,7 +214,7 @@ impl Fixture {
         .unwrap();
         Self {
             workspace,
-            memory,
+            inner,
             key,
             trace,
             raw,
@@ -225,11 +228,28 @@ impl Fixture {
     }
 
     pub async fn pin(&self) -> Pin {
+        match self
+            .inner
+            .get_bounded_with_meta(&self.key, MAX_FIXTURE_RECORD)
+            .await
+        {
+            Ok((bytes, meta)) => {
+                assert_eq!(meta.size, bytes.len() as u64);
+                return Pin {
+                    version: meta.version,
+                    bytes,
+                };
+            }
+            Err(Error::UnsupportedOperation {
+                operation: "get_bounded_with_meta",
+            }) => {}
+            Err(error) => panic!("pin selector: {error}"),
+        }
         // MemoryBackend versions are monotonic. The two metadata observations
         // bind the exact bytes on this backend, like the stock pin path.
-        let before = self.memory.head(&self.key).await.unwrap().unwrap();
-        let bytes = self.memory.get(&self.key).await.unwrap();
-        let after = self.memory.head(&self.key).await.unwrap().unwrap();
+        let before = self.inner.head(&self.key).await.unwrap().unwrap();
+        let bytes = self.inner.get(&self.key).await.unwrap();
+        let after = self.inner.head(&self.key).await.unwrap().unwrap();
         assert_eq!(before.version, after.version);
         assert_eq!(before.size, bytes.len() as u64);
         Pin {
@@ -240,7 +260,7 @@ impl Fixture {
 
     fn view(&self, pin: Pin, slot: Option<String>) -> ScopedStorage {
         self.storage(Backend {
-            memory: self.memory.clone(),
+            inner: self.inner.clone(),
             trace: self.trace.clone(),
             key: self.key.clone(),
             view: View::Pinned { pin, slot },
@@ -390,7 +410,7 @@ impl Fixture {
 }
 
 pub struct Backend {
-    memory: Arc<MemoryBackend>,
+    inner: Arc<dyn StorageBackend>,
     trace: Arc<Trace>,
     key: String,
     view: View,
@@ -404,9 +424,18 @@ enum View {
 }
 
 impl Backend {
+    fn observe_read(&self, path: &str, bytes: &Bytes) {
+        if path == self.key
+            && let View::Direct(Some(pause)) = &self.view
+            && pause.armed.load(Ordering::SeqCst)
+        {
+            let _ = pause.initial_read.set(bytes.clone());
+        }
+    }
+
     pub fn direct(fixture: &Fixture, pause: Option<Arc<Pause>>) -> Self {
         Self {
-            memory: fixture.memory.clone(),
+            inner: fixture.inner.clone(),
             trace: fixture.trace.clone(),
             key: fixture.key.clone(),
             view: View::Direct(pause),
@@ -416,17 +445,32 @@ impl Backend {
 
 #[async_trait]
 impl StorageBackend for Backend {
+    async fn get_bounded_with_meta(
+        &self,
+        path: &str,
+        max: usize,
+    ) -> arco_core::Result<(Bytes, ObjectMeta)> {
+        if path == self.key && matches!(self.view, View::Pinned { .. }) {
+            return Err(Error::UnsupportedOperation {
+                operation: "get_bounded_with_meta",
+            });
+        }
+        let (bytes, meta) = self.inner.get_bounded_with_meta(path, max).await?;
+        self.observe_read(path, &bytes);
+        Ok((bytes, meta))
+    }
+
     async fn get(&self, path: &str) -> arco_core::Result<Bytes> {
         if path == self.key
             && let View::Pinned { pin, .. } = &self.view
         {
             return Ok(pin.bytes.clone());
         }
-        self.memory.get(path).await
+        self.inner.get(path).await
     }
 
     async fn head(&self, path: &str) -> arco_core::Result<Option<ObjectMeta>> {
-        let mut meta = self.memory.head(path).await?;
+        let mut meta = self.inner.head(path).await?;
         if path == self.key
             && let (View::Pinned { pin, .. }, Some(meta)) = (&self.view, &mut meta)
         {
@@ -446,13 +490,8 @@ impl StorageBackend for Backend {
                 .map(Bytes::copy_from_slice)
                 .ok_or_else(|| Error::storage("invalid pinned HEAD range"));
         }
-        let bytes = self.memory.get_range(path, range).await?;
-        if path == self.key
-            && let View::Direct(Some(pause)) = &self.view
-            && pause.armed.load(Ordering::SeqCst)
-        {
-            let _ = pause.initial_read.set(bytes.clone());
-        }
+        let bytes = self.inner.get_range(path, range).await?;
+        self.observe_read(path, &bytes);
         Ok(bytes)
     }
 
@@ -473,15 +512,15 @@ impl StorageBackend for Backend {
                     return Err(Error::storage("attached append requires a pinned base"));
                 };
                 assert_eq!(version, &pin.version);
-                let selector = self.memory.head(path).await?.unwrap();
-                let exact = self.memory.get(path).await?;
+                let selector = self.inner.head(path).await?.unwrap();
+                let exact = self.inner.get(path).await?;
                 let claim: AttachedHead = decode(&exact);
                 let root = path.strip_suffix(HEAD).unwrap();
                 if selector.version != pin.version
                     || *slot_path != claim.slot_key()
                     || claim.base.as_slice() != pin.bytes.as_ref()
                     || self
-                        .memory
+                        .inner
                         .get(&format!("{root}{}", claim.attempt_key()))
                         .await?
                         != exact
@@ -496,7 +535,7 @@ impl StorageBackend for Backend {
                     previous_sha256: digest(&pin.bytes),
                     candidate: data.to_vec(),
                 };
-                self.memory
+                self.inner
                     .put(
                         &format!("{root}{slot_path}"),
                         encode(&slot),
@@ -514,7 +553,7 @@ impl StorageBackend for Backend {
                 let version = match &condition {
                     WritePrecondition::MatchesVersion(version) => version.clone(),
                     WritePrecondition::DoesNotExist => {
-                        return self.memory.put(path, data, condition).await;
+                        return self.inner.put(path, data, condition).await;
                     }
                     WritePrecondition::None => {
                         return Err(Error::storage("unconditional selector PUT"));
@@ -534,7 +573,7 @@ impl StorageBackend for Backend {
                     pause.reached.notify_one();
                     pause.release.notified().await;
                 }
-                let result = self.memory.put(path, data, condition).await?;
+                let result = self.inner.put(path, data, condition).await?;
                 cas.outcome = Some(match &result {
                     WriteResult::Success { version } => format!("accepted:{version}"),
                     WriteResult::PreconditionFailed { current_version } => {
@@ -544,12 +583,12 @@ impl StorageBackend for Backend {
                 self.trace.cas.lock().unwrap().push(cas);
                 Ok(result)
             }
-            _ => self.memory.put(path, data, condition).await,
+            _ => self.inner.put(path, data, condition).await,
         }
     }
 
     async fn list(&self, prefix: &str) -> arco_core::Result<Vec<ObjectMeta>> {
-        self.memory.list(prefix).await
+        self.inner.list(prefix).await
     }
 
     async fn list_page(
@@ -558,7 +597,7 @@ impl StorageBackend for Backend {
         after: Option<&str>,
         limit: usize,
     ) -> arco_core::Result<ListPage> {
-        self.memory.list_page(prefix, after, limit).await
+        self.inner.list_page(prefix, after, limit).await
     }
 
     async fn delete(&self, _: &str) -> arco_core::Result<()> {

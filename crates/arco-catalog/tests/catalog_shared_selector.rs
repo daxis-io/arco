@@ -1,11 +1,9 @@
 //! Synthetic direct-to-attached drill on the production catalog selector.
 //!
-//! Each root uses isolated in-memory storage. Attached selection reads, slot
-//! publication, route hints, and `RetryableUnavailable` are test-local. Aborting
-//! the operator's Tokio task simulates a process exit. The projection notifier
-//! is a no-op. The test verifies the decision audit as a durable outbox payload.
-//! Audit sink delivery is outside the fixture. Provider storage, credentials,
-//! and live routing are untested.
+//! Regular cases use isolated memory and a Tokio-task interruption. The ignored
+//! gate uses versioned loopback S3 and a real process exit. Attached reads,
+//! slots, route hints and retryable errors are fixture code. The projection
+//! notifier is paused, so the audit is checked inside its durable outbox intent.
 
 #![allow(
     clippy::unwrap_used,
@@ -16,6 +14,9 @@
 
 #[path = "support/shared_selector.rs"]
 mod shared_selector;
+
+#[path = "support/shared_selector_s3.rs"]
+mod s3;
 
 use std::io::Write as _;
 use std::sync::Arc;
@@ -93,11 +94,12 @@ impl Mutation {
 }
 
 async fn seed(fixture: &Fixture, storage: &ScopedStorage) -> (Mutation, Catalog, StateToken) {
+    s3::checkpoint(fixture, "seed-start", &[]);
     let marker = FormatCapabilityMarkerV1::new(
         storage.scope(),
         MarkerAttestation {
             attested_by: "synthetic-operator".into(),
-            drain_attestation: "isolated memory backend".into(),
+            drain_attestation: "isolated synthetic fixture".into(),
             attested_at_ms: 1,
         },
     )
@@ -124,6 +126,7 @@ async fn seed(fixture: &Fixture, storage: &ScopedStorage) -> (Mutation, Catalog,
         .await
         .unwrap();
     assert_eq!(token.logical_sequence(), 1);
+    s3::checkpoint(fixture, "seeded", &[]);
     (seed, row, token)
 }
 
@@ -158,6 +161,7 @@ async fn start_race(
     assert_eq!(pending_attach.format, ATTACHED_FORMAT);
     assert_eq!(stock_pause.initial_read.get().unwrap(), &initial.bytes);
     assert_eq!(fixture.pin().await, initial);
+    s3::checkpoint(fixture, "prepared", &[pending_direct, pending_attach]);
     (initial, selection, direct, attach)
 }
 
@@ -308,6 +312,7 @@ fn evidence(
     cut: &Cut,
     mutations: &[Value],
 ) {
+    s3::checkpoint(fixture, "finished", &[]);
     // Write to the runner log even with libtest capture enabled.
     writeln!(
         std::io::stdout().lock(),
@@ -338,8 +343,11 @@ async fn current_cut(storage: &ScopedStorage) -> Cut {
 
 #[tokio::test]
 async fn direct_wins_then_attachment_revalidates_and_preserves_records() {
-    timeout(Duration::from_secs(30), async {
-        let fixture = Fixture::new("direct-wins");
+    direct_wins(Fixture::new("direct-wins")).await;
+}
+
+async fn direct_wins(fixture: Fixture) {
+    timeout(Duration::from_mins(1), async {
         let stock_pause = Arc::new(Pause::default());
         let claim_pause = Arc::new(Pause::default());
         let stock_storage = fixture.storage(Backend::direct(&fixture, Some(stock_pause.clone())));
@@ -351,8 +359,10 @@ async fn direct_wins_then_attachment_revalidates_and_preserves_records() {
         stock_pause.resume();
         let original = direct.await.unwrap().unwrap();
         let winning = fixture.pin().await;
+        s3::checkpoint(&fixture, "winner-complete", &[]);
         claim_pause.resume();
         assert!(matches!(attach.await.unwrap(), WriteResult::PreconditionFailed { current_version } if current_version == winning.version));
+        s3::checkpoint(&fixture, "stale-complete", &[]);
         assert!(fixture.confirm(&stale).await.is_none());
         assert_eq!(fixture.pin().await, winning);
         let winning_token = fixture.inspect(&winning).await;
@@ -362,7 +372,9 @@ async fn direct_wins_then_attachment_revalidates_and_preserves_records() {
         assert!(fixture.prepare(&initial, &before.token).await.is_none());
         let approved = fixture.prepare(&winning, &before.token).await.unwrap();
         assert_ne!(stale.head.nonce, approved.head.nonce);
+        s3::checkpoint(&fixture, "revalidated", &[]);
         assert!(matches!(approved.select(&fixture.raw).await, WriteResult::Success { .. }));
+        s3::checkpoint(&fixture, "reselected", &[]);
         let selected = fixture.confirm(&approved).await.unwrap();
         let fresh = fixture.selected_reader().await;
         let after = current_cut(&fresh).await;
@@ -436,8 +448,48 @@ async fn stale_resume_measurement_detects_an_extra_put() {
 
 #[tokio::test]
 async fn attachment_wins_then_stock_refuses_and_exact_claim_appends() {
-    timeout(Duration::from_secs(30), async {
-        let fixture = Fixture::new("attachment-wins");
+    attachment_wins(Fixture::new("attachment-wins")).await;
+}
+
+async fn probe_stock_after_loss(fixture: &Fixture, mutation: &Mutation, stale_task_puts: usize) {
+    let before = fixture.trace.puts();
+    let warm = fixture.warm_writer.get().unwrap();
+    assert_attached_refusal(
+        warm.create_catalog(mutation.name, None, mutation.audited_options(&fixture.raw))
+            .await,
+    );
+    s3::checkpoint(fixture, "warm-refused", &[]);
+    assert_attached_refusal(mutation.publish(fixture.raw.clone()).await);
+    s3::checkpoint(fixture, "cold-refused", &[]);
+    let next_request_puts = fixture.trace.puts() - before;
+    assert_eq!(next_request_puts, 0);
+    writeln!(
+        std::io::stdout().lock(),
+        "catalog-shared-selector-stock-refusals {}",
+        json!({
+            "stale_resume_additional_puts": stale_task_puts,
+            "next_requests": 2,
+            "next_request_puts": next_request_puts,
+        })
+    )
+    .unwrap();
+    assert_attached_refusal(
+        shared_selector::store(fixture.raw.clone())
+            .at_current_writer_epoch()
+            .await,
+    );
+    s3::checkpoint(fixture, "epoch-refused", &[]);
+    assert_attached_refusal(
+        shared_selector::store(fixture.raw.clone())
+            .claim_writer_authority()
+            .await,
+    );
+    s3::checkpoint(fixture, "claim-refused", &[]);
+    assert_eq!(fixture.trace.puts(), before);
+}
+
+async fn attachment_wins(fixture: Fixture) {
+    timeout(Duration::from_mins(1), async {
         let stock_pause = Arc::new(Pause::default());
         let claim_pause = Arc::new(Pause::default());
         let stock_storage = fixture.storage(Backend::direct(&fixture, Some(stock_pause.clone())));
@@ -453,8 +505,10 @@ async fn attachment_wins_then_stock_refuses_and_exact_claim_appends() {
         let selected = fixture.confirm(&claim).await.unwrap();
         // The paused CAS has already entered the traced PUT boundary.
         let before_resume = fixture.trace.puts();
+        s3::checkpoint(&fixture, "winner-complete", &[]);
         stock_pause.resume();
         let stale_task_puts = stale_completion_puts(&fixture, direct, before_resume).await;
+        s3::checkpoint(&fixture, "stale-complete", &[]);
         assert_eq!(stale_task_puts, 0, "PUTs after resuming stale writer");
         fixture.assert_cas(&[(ATTACHED_FORMAT, true), (STOCK_FORMAT, false)]);
         assert_eq!(fixture.pin().await, selected);
@@ -462,28 +516,7 @@ async fn attachment_wins_then_stock_refuses_and_exact_claim_appends() {
             "catalog-shared-selector stale task puts_at_resume={before_resume} additional_puts={stale_task_puts}"
         ).unwrap();
 
-        let before = fixture.trace.puts();
-        let warm = fixture.warm_writer.get().unwrap();
-        assert_attached_refusal(
-            warm.create_catalog(
-                mutation.name,
-                None,
-                mutation.audited_options(&stock_storage),
-            )
-            .await,
-        );
-        assert_attached_refusal(mutation.publish(fixture.raw.clone()).await);
-        assert_attached_refusal(
-            shared_selector::store(fixture.raw.clone())
-                .at_current_writer_epoch()
-                .await,
-        );
-        assert_attached_refusal(
-            shared_selector::store(fixture.raw.clone())
-                .claim_writer_authority()
-                .await,
-        );
-        assert_eq!(fixture.trace.puts(), before);
+        probe_stock_after_loss(&fixture, &mutation, stale_task_puts).await;
 
         let base = fixture.selected_reader().await;
         let base_cut = current_cut(&base).await;
@@ -491,6 +524,7 @@ async fn attachment_wins_then_stock_refuses_and_exact_claim_appends() {
         assert_eq!((base_cut.receipts.len(), base_cut.intents.len()), (1, 1));
         let seed_record = verify_mutation(&fixture, &base, &base_cut, &seed_mutation, &seed_row).await;
 
+        let before = fixture.trace.puts();
         let mut foreign = claim.clone();
         foreign.head.nonce = uuid::Uuid::new_v4();
         assert!(fixture.append_storage(&foreign).await.is_none());
@@ -499,7 +533,9 @@ async fn attachment_wins_then_stock_refuses_and_exact_claim_appends() {
         let appended = Mutation::new(&stock_storage, "attached-winner");
         let owner = fixture.append_storage(&claim).await.unwrap();
         assert!(fixture.append_storage(&claim).await.is_none());
+        s3::checkpoint(&fixture, "owner-start", &[]);
         let row = appended.publish(owner).await.unwrap();
+        s3::checkpoint(&fixture, "owner-appended", &[]);
         assert!(fixture.append_storage(&claim).await.is_none());
         let fresh = fixture.selected_reader().await;
         let store = shared_selector::store(fresh.clone());
@@ -537,7 +573,7 @@ async fn attachment_wins_then_stock_refuses_and_exact_claim_appends() {
     .unwrap();
 }
 
-#[derive(Clone)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 struct RouteHint {
     claim: Selection,
     version: String,

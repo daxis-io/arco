@@ -5,6 +5,7 @@
     clippy::panic
 )]
 
+mod durable_checkpoint;
 mod frozen_preflight;
 mod lineage_revoke;
 

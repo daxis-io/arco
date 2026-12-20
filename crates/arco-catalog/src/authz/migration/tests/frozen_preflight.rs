@@ -19,7 +19,7 @@ async fn check(
     backend.assert_read_only();
     // Includes reservations, intents, watermarks and both marker objects.
     assert_eq!(before, inventory(fixture.backend.list("").await.unwrap()));
-    result
+    result.map(|_| ())
 }
 
 fn rehash(report: &mut Value) {

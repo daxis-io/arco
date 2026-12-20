@@ -26,7 +26,7 @@ jwt-rust-crypto = ["jwt-aws-lc"]
 test-utils = ["arco-core/test-utils", "dep:proptest", "dep:tempfile", "dep:allocation-counter"]
 # Qualification only: provider latency must pass before enabling this by default.
 experimental-parallel-publication = []
-# Experimental capture records only; no production token or retained-root admission.
+# Experimental captures and GC protection; no production token or layout admission.
 experimental-indexed-capture = ["dep:arco-indexed-state"]
 # The normal ADR-045 format-capability marker writer, for cutover tooling
 # and tests. P3b orphan recovery has a separate, receipt-bound writer. Only dev-dependencies enable it, and the

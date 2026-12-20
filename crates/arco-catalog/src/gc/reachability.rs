@@ -247,6 +247,9 @@ pub enum RetainedRootKind {
     Maintenance,
     /// A managed Delta descriptor and its exact table objects.
     ManagedDeltaSnapshot,
+    /// Experimental indexed current-revision closure, without token admission.
+    #[cfg(feature = "experimental-indexed-capture")]
+    ExperimentalIndexedCapture,
 }
 
 /// One active retained root, including provider objects outside its authority closure.
@@ -322,6 +325,21 @@ impl<'a> RetainedAuthorityRoots<'a> {
                         Some(selected),
                     )
                 };
+                #[cfg(feature = "experimental-indexed-capture")]
+                if let RetentionTarget::ExperimentalIndexedCapture(_) = latest.target() {
+                    if latest.status_at(self.now)? != RetentionStatus::Active {
+                        continue;
+                    }
+                    let selected = selected.ok_or_else(|| CatalogError::UnsupportedOperation {
+                        message: "bounded GC indexed protection is not admitted".into(),
+                    })?;
+                    return crate::state_store::indexed_capture::protection::retention_root(
+                        self.storage,
+                        &selected,
+                    )
+                    .await
+                    .map(Some);
+                }
                 if let RetentionTarget::Maintenance(id) = latest.target() {
                     if latest.status_at(self.now)? != RetentionStatus::Active {
                         continue;
@@ -441,6 +459,10 @@ impl<'a> RetainedAuthorityRoots<'a> {
                                 )
                                 .collect(),
                         )
+                    }
+                    #[cfg(feature = "experimental-indexed-capture")]
+                    RetentionTarget::ExperimentalIndexedCapture(_) => {
+                        return Err(validation("indexed retention target dispatch mismatch"));
                     }
                     RetentionTarget::Maintenance(_)
                     | RetentionTarget::ManagedDeltaSnapshot { .. } => {
@@ -607,6 +629,8 @@ pub(super) fn build_protection_set(
                 validate_export_pin_binding(selected, export)?;
                 protect_export(&mut protection, export)?;
             }
+            #[cfg(feature = "experimental-indexed-capture")]
+            RetentionTarget::ExperimentalIndexedCapture(_) => {}
             // The inventory loader has authenticated and discarded the closure.
             // These objects are outside generic GC and Full repair namespaces.
             RetentionTarget::Maintenance(_) | RetentionTarget::ManagedDeltaSnapshot { .. } => {}

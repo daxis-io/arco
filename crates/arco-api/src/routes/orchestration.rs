@@ -5121,7 +5121,7 @@ async fn rerun_after_write_check(
         task_payloads,
         events: build_run_events(
             &ctx.tenant,
-            &workspace_id,
+            &ctx.workspace,
             user_id_for_events(&ctx),
             &run_id,
             &plan_id,

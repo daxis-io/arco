@@ -1,7 +1,7 @@
 use std::io::Write as _;
 use std::ops::Range;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use arco_core::storage::{
@@ -40,12 +40,23 @@ mod selected_terminal;
 struct PointerFaultBackend {
     inner: MemoryBackend,
     fault: AtomicU8,
+    miss_next_reservation_read: AtomicBool,
+    pointer_heads_until_fault: AtomicUsize,
+    plan_create_attempts: AtomicUsize,
+    lock_writes: AtomicUsize,
     state_writes: AtomicUsize,
 }
 
 #[async_trait::async_trait]
 impl StorageBackend for PointerFaultBackend {
     async fn get(&self, path: &str) -> arco_core::Result<Bytes> {
+        if path.contains("/run_keys/")
+            && self
+                .miss_next_reservation_read
+                .swap(false, Ordering::SeqCst)
+        {
+            return Err(arco_core::Error::NotFound(path.to_owned()));
+        }
         self.inner.get(path).await
     }
 
@@ -67,11 +78,18 @@ impl StorageBackend for PointerFaultBackend {
         if fault == 1 {
             return Err(arco_core::Error::storage("fixture rejected pointer write"));
         }
-        let result = self.inner.put(path, data, condition).await?;
-        if matches!(&result, WriteResult::Success { .. })
-            && !path.ends_with(orchestration_compaction_lock_path())
+        if path.contains("/accepted_plans/")
+            && matches!(&condition, WritePrecondition::DoesNotExist)
         {
-            self.state_writes.fetch_add(1, Ordering::SeqCst);
+            self.plan_create_attempts.fetch_add(1, Ordering::SeqCst);
+        }
+        let result = self.inner.put(path, data, condition).await?;
+        if matches!(&result, WriteResult::Success { .. }) {
+            if path.ends_with(orchestration_compaction_lock_path()) {
+                self.lock_writes.fetch_add(1, Ordering::SeqCst);
+            } else {
+                self.state_writes.fetch_add(1, Ordering::SeqCst);
+            }
         }
         if fault == 2 && matches!(&result, WriteResult::Success { .. }) {
             return Err(arco_core::Error::storage(
@@ -92,6 +110,15 @@ impl StorageBackend for PointerFaultBackend {
     }
 
     async fn head(&self, path: &str) -> arco_core::Result<Option<ObjectMeta>> {
+        if path.ends_with(orchestration_manifest_pointer_path())
+            && self.pointer_heads_until_fault.fetch_update(
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+                |remaining| remaining.checked_sub(1),
+            ) == Ok(1)
+        {
+            return Err(arco_core::Error::storage("fixture rejected pointer read"));
+        }
         self.inner.head(path).await
     }
 
@@ -1071,6 +1098,7 @@ async fn pilot_rejects_unkeyed_and_legacy_writes_before_creating_objects() {
     )
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert!(body.get("stateUnavailable").is_none());
     let mut native = manifest();
     native["assets"][0]["io"] = json!({"output": "managed-table"});
     assert_eq!(

@@ -338,10 +338,26 @@ pub struct TriggerRunResponse {
     pub plan_id: String,
     /// Current run state.
     pub state: RunStateResponse,
+    /// True when an accepted keyed worker-pull replay could not observe run state and returned the legacy PENDING fallback.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub state_unavailable: bool,
     /// Whether this is a new run or an existing one (`run_key` deduplication).
     pub created: bool,
     /// Run creation timestamp.
     pub created_at: DateTime<Utc>,
+}
+
+impl TriggerRunResponse {
+    fn replayed(reservation: RunKeyReservation, state: Option<RunStateResponse>) -> Self {
+        Self {
+            run_id: reservation.run_id,
+            plan_id: reservation.plan_id,
+            state: state.unwrap_or(RunStateResponse::Pending),
+            state_unavailable: state.is_none(),
+            created: false,
+            created_at: reservation.created_at,
+        }
+    }
 }
 
 /// Response after backfilling a `run_key` reservation.
@@ -4252,12 +4268,13 @@ pub(crate) fn pilot_acceptance_error(
     }
 }
 
+// None denotes the PENDING fallback after successful worker-pull acceptance.
 async fn reconcile_reserved_plan(
     state: &AppState,
     ctx: &RequestContext,
     storage: &ScopedStorage,
     reservation: &RunKeyReservation,
-) -> Result<RunStateResponse, ApiError> {
+) -> Result<Option<RunStateResponse>, ApiError> {
     let accepted = if state.worker_pull_pilot().is_some() {
         // Validate the reservation's immutable bytes and exact event IDs even after publication.
         Some(recover_reserved_plan(state, ctx, storage, reservation).await?)
@@ -4275,7 +4292,7 @@ async fn reconcile_reserved_plan(
                     .filter(|task| task.run_id == reservation.run_id)
                     .collect();
                 if !tasks.is_empty() {
-                    return Ok(map_run_row_state(run, &tasks));
+                    return Ok(Some(map_run_row_state(run, &tasks)));
                 }
             }
             #[cfg(all(test, feature = "test-utils"))]
@@ -4287,7 +4304,7 @@ async fn reconcile_reserved_plan(
                 .host
                 .fixture_selected_terminal_state(&selected, &folded, plan, digest)
             {
-                return Ok(map_run_state(terminal));
+                return Ok(Some(map_run_state(terminal)));
             }
         }
         Err(error) if error.status() == StatusCode::CONFLICT => return Err(error),
@@ -4295,8 +4312,9 @@ async fn reconcile_reserved_plan(
     }
     if accepted.is_none() {
         recover_reserved_plan(state, ctx, storage, reservation).await?;
+        return Ok(Some(RunStateResponse::Pending));
     }
-    Ok(RunStateResponse::Pending)
+    Ok(None)
 }
 
 /// Preview the direct upstreams omitted by a fresh manual selection.
@@ -4383,7 +4401,7 @@ pub(crate) async fn preview_selection(
     request_body = TriggerRunRequestOpenApi,
     responses(
         (status = 201, description = "Run created", body = TriggerRunResponse),
-        (status = 200, description = "Existing run returned (run_key match)", body = TriggerRunResponse),
+        (status = 200, description = "Existing run returned (run_key match). A worker-pull replay with unavailable run state returns PENDING with stateUnavailable true.", body = TriggerRunResponse),
         (status = 400, description = "Invalid request", body = ApiErrorBody),
         (status = 409, description = "run_key conflict (payload mismatch)", body = ApiErrorBody),
         (status = 404, description = "Workspace not found", body = ApiErrorBody),
@@ -4540,13 +4558,7 @@ pub(crate) async fn trigger_run(
 
             return Ok((
                 StatusCode::OK,
-                Json(TriggerRunResponse {
-                    run_id: existing.run_id,
-                    plan_id: existing.plan_id,
-                    state: run_state,
-                    created: false,
-                    created_at: existing.created_at,
-                }),
+                Json(TriggerRunResponse::replayed(existing, run_state)),
             ));
         }
     }
@@ -4764,13 +4776,7 @@ pub(crate) async fn trigger_run(
                 let run_state = reconcile_reserved_plan(&state, &ctx, &storage, &existing).await?;
                 return Ok((
                     StatusCode::OK,
-                    Json(TriggerRunResponse {
-                        run_id: existing.run_id,
-                        plan_id: existing.plan_id,
-                        state: run_state,
-                        created: false,
-                        created_at: existing.created_at,
-                    }),
+                    Json(TriggerRunResponse::replayed(existing, run_state)),
                 ));
             }
             ReservationResult::FingerprintMismatch {
@@ -4792,6 +4798,7 @@ pub(crate) async fn trigger_run(
             run_id,
             plan_id,
             state: RunStateResponse::Pending,
+            state_unavailable: false,
             created: true,
             created_at: now,
         }),
@@ -5004,7 +5011,7 @@ pub(crate) async fn rerun_run(
             Json(RerunRunResponse {
                 run_id: existing.run_id,
                 plan_id: existing.plan_id,
-                state: run_state,
+                state: run_state.unwrap_or(RunStateResponse::Pending),
                 created: false,
                 created_at: existing.created_at,
                 parent_run_id,
@@ -5132,7 +5139,7 @@ pub(crate) async fn rerun_run(
                 Json(RerunRunResponse {
                     run_id: existing.run_id,
                     plan_id: existing.plan_id,
-                    state: run_state,
+                    state: run_state.unwrap_or(RunStateResponse::Pending),
                     created: false,
                     created_at: existing.created_at,
                     parent_run_id,
@@ -7288,6 +7295,26 @@ mod tests {
     use std::ops::Range;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::time::Duration as StdDuration;
+
+    #[test]
+    fn observed_pending_keyed_replay_omits_state_unavailable() -> Result<()> {
+        let reservation = RunKeyReservation {
+            run_key: "key".into(),
+            run_id: "run".into(),
+            plan_id: "plan".into(),
+            event_id: "event".into(),
+            plan_event_id: None,
+            request_fingerprint: None,
+            accepted_plan_sha256: None,
+            created_at: Utc::now(),
+        };
+        let response =
+            TriggerRunResponse::replayed(reservation, Some(map_run_state(FoldRunState::Triggered)));
+        let body = serde_json::to_value(response)?;
+        assert_eq!(body["state"], "PENDING");
+        assert!(body.get("stateUnavailable").is_none());
+        Ok(())
+    }
 
     #[test]
     fn backfill_manifest_storage_failures_are_retryable() {
@@ -10321,6 +10348,8 @@ mod tests {
         assert_eq!(second.status(), StatusCode::OK);
 
         let second_body = axum::body::to_bytes(second.into_body(), 1024).await?;
+        let wire: serde_json::Value = serde_json::from_slice(&second_body)?;
+        assert!(wire.get("stateUnavailable").is_none());
         let second_payload: TriggerRunResponse = serde_json::from_slice(&second_body)?;
 
         assert_eq!(second_payload.run_id, first_payload.run_id);

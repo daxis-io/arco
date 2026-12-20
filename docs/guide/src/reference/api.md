@@ -129,6 +129,15 @@ Changing an existing route family from snake_case to camelCase is a breaking API
 
 Trigger-run accepts `runKey` first and falls back to `Idempotency-Key` when the request body omits `runKey`. The effective run key is validated before any reservation is written.
 
+An exact replay of an accepted worker-pull trigger returns `200 OK` with the
+original `runId`, `planId`, and `createdAt`, and `created: false`. If the
+API cannot observe the selected run state (for example, after projection
+expiry), the response preserves the legacy `state: "PENDING"` and includes
+`stateUnavailable: true`. Clients that interpret the state should treat it as
+unknown when this flag is present. An observed `PENDING` state omits the flag,
+as do other observed states, fresh submissions, and push responses. Replaying
+an expired accepted run does not recreate or dispatch work.
+
 Backfill creation accepts `clientRequestId` first and falls back to `Idempotency-Key`. One of those values is required, and the chosen value owns the backfill replay/conflict record.
 
 Manifest deployment uses `Idempotency-Key` when present. Matching manifest payloads replay the existing manifest response; mismatched payloads return `409 CONFLICT`. Omitting the header keeps the existing non-idempotent deploy behavior.

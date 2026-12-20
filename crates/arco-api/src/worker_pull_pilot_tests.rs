@@ -1,7 +1,7 @@
 use std::io::Write as _;
 use std::ops::Range;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use arco_core::storage::{
@@ -40,6 +40,7 @@ mod selected_terminal;
 struct PointerFaultBackend {
     inner: MemoryBackend,
     fault: AtomicU8,
+    state_writes: AtomicUsize,
 }
 
 #[async_trait::async_trait]
@@ -67,6 +68,11 @@ impl StorageBackend for PointerFaultBackend {
             return Err(arco_core::Error::storage("fixture rejected pointer write"));
         }
         let result = self.inner.put(path, data, condition).await?;
+        if matches!(&result, WriteResult::Success { .. })
+            && !path.ends_with(orchestration_compaction_lock_path())
+        {
+            self.state_writes.fetch_add(1, Ordering::SeqCst);
+        }
         if fault == 2 && matches!(&result, WriteResult::Success { .. }) {
             return Err(arco_core::Error::storage(
                 "fixture dropped pointer write reply",
@@ -76,7 +82,9 @@ impl StorageBackend for PointerFaultBackend {
     }
 
     async fn delete(&self, path: &str) -> arco_core::Result<()> {
-        self.inner.delete(path).await
+        self.inner.delete(path).await?;
+        self.state_writes.fetch_add(1, Ordering::SeqCst);
+        Ok(())
     }
 
     async fn list(&self, prefix: &str) -> arco_core::Result<Vec<ObjectMeta>> {

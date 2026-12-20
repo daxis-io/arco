@@ -1318,9 +1318,8 @@ impl MicroCompactor {
                 manifest.worker_pull.as_ref(),
                 fixture_terminal_authority.as_mut(),
             ) {
-                // A base rewrite can expire rows without emitting a tombstone artifact.
-                authority
-                    .retain_tombstoned_terminal(before, delta_id.is_some().then_some(&deletions));
+                // The same deletion diff proves expiry in an L0 delta or a direct base rewrite.
+                authority.retain_expired_terminal(before, storage_changed.then_some(&deletions));
             }
 
             // Declare the delete channel only once every artifact the marker

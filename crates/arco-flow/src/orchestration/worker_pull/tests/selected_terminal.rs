@@ -217,6 +217,162 @@ async fn selected_terminal_states_follow_real_expiry_and_survive_later_compactio
     );
 }
 
+async fn fill_l0_before_rollover(host: &WorkerPull) {
+    let (before, _) = host.compactor.load_state().await.unwrap();
+    for slot in before.l0_count + 1..before.l0_limits.max_count {
+        host.accept_plan(&plan(&format!("before-rollover-{slot}"), 1))
+            .await
+            .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn direct_base_expiry_refuses_pending_receipt_or_missing_frozen_plan() {
+    let clock = ManualClock::new();
+    clock.jump(60);
+    let backend = Arc::new(FaultBackend::new(Arc::new(MemoryBackend::new())));
+    let storage = backend.scope();
+    let host = host(&clock, &storage);
+    for id in ["control", "pending", "missing"] {
+        Box::pin(finish(&host, plan(id, 1), WorkerOutcome::Succeeded)).await;
+    }
+    fill_l0_before_rollover(&host).await;
+    let (settled, fold) = host.compactor.load_state().await.unwrap();
+    let settled = settled.worker_pull.unwrap();
+    assert_eq!(host.fixture_settled_tasks(&fold, Some(&settled)).await, 3);
+
+    // Seed stale publication evidence on the compute receipt without changing its plan binding.
+    let target = native_plan("fixture-target", "fixture-table")
+        .native_delta
+        .unwrap();
+    Box::pin(host.transact(
+        WorkerPull::invocation_deadline(),
+        false,
+        None,
+        |_, authority, now, _| {
+            let receipt = authority.receipts.get_mut("pending").unwrap();
+            assert_eq!(receipt.phase, Phase::Completed);
+            receipt.native_delta_intent = Some(NativeDeltaIntent {
+                target: target.clone(),
+                stage: NativeDeltaStage {
+                    object_version: "fixture-stage".into(),
+                    sha256: "a".repeat(64),
+                    byte_size: 50,
+                },
+                commit_key: "fixture-owner-key".into(),
+                generation: receipt.generation,
+                authorized_at: now,
+            });
+            Ok(Decision::changed((), Vec::new(), None))
+        },
+    ))
+    .await
+    .unwrap();
+    storage
+        .delete(&plan_path("plan-missing").unwrap())
+        .await
+        .unwrap();
+
+    let (before, fold) = host.compactor.load_state().await.unwrap();
+    assert_eq!(before.l0_count + 1, before.l0_limits.max_count);
+    let authority = before.worker_pull.as_ref().unwrap();
+    assert_eq!(authority.accepted_runs, settled.accepted_runs);
+    assert_eq!(host.fixture_settled_tasks(&fold, Some(authority)).await, 1);
+    let pending_receipt = &authority.receipts["pending"];
+    assert_eq!(pending_receipt.dispatch.run_id, "pending");
+    assert!(pending_receipt.publishing_native_delta());
+
+    // Advance the event frontier while the claim receipt is still within its dedup window.
+    let mut frontier = plan("expiry-frontier", 1);
+    let timestamp = (host.clock)() + TimeDelta::days(1) + TimeDelta::seconds(1);
+    let millis = u64::try_from(timestamp.timestamp_millis()).unwrap();
+    for (sequence, event) in (0_u128..).zip(&mut frontier.events) {
+        event.event_id = Ulid::from_parts(millis, sequence).to_string();
+        event.timestamp = timestamp;
+    }
+    let pointer = orchestration_manifest_pointer_path();
+    let predecessor = version(&storage, pointer).await;
+    backend.pointer_writes.lock().unwrap().clear();
+    let revision = host.accept_plan(&frontier).await.unwrap();
+    assert!(matches!(
+        backend.pointer_writes.lock().unwrap().as_slice(),
+        [(WritePrecondition::MatchesVersion(expected), WriteResult::Success { .. })]
+            if expected == &predecessor
+    ));
+
+    let (selected, expired) = host.compactor.load_state().await.unwrap();
+    assert_eq!(selected.revision_ulid, revision);
+    assert_eq!(selected.l0_count, 0);
+    assert!(selected.l0_deltas.is_empty());
+    assert!(selected.base_snapshot.snapshot_id.is_some());
+    assert_ne!(
+        selected.base_snapshot.snapshot_id,
+        before.base_snapshot.snapshot_id
+    );
+    let selected = selected.worker_pull.unwrap();
+    for (id, summary) in [
+        ("control", Some(SelectedTerminal::Succeeded)),
+        ("pending", None),
+        ("missing", None),
+    ] {
+        assert_eq!(fold.runs[id].state, RunState::Succeeded);
+        assert!(fold.tasks.keys().any(|(run, _)| run == id));
+        assert!(authority.accepted_runs[id].terminal.is_none());
+        assert!(!expired.runs.contains_key(id));
+        assert!(expired.tasks.keys().all(|(run, _)| run != id));
+        assert_eq!(selected.accepted_runs[id].terminal, summary, "{id}");
+    }
+    assert_eq!(&selected.receipts["pending"], pending_receipt);
+}
+
+#[tokio::test]
+async fn direct_base_expiry_preserves_unrelated_live_native_publication() {
+    let clock = ManualClock::new();
+    clock.jump(60);
+    let backend = Arc::new(FaultBackend::new(Arc::new(MemoryBackend::new())));
+    let storage = backend.scope();
+    let table = "9122e377-55dd-4a31-9e54-3e37bb2e5a0b";
+    let host = host(&clock, &storage).with_native_delta_table(table.into());
+    Box::pin(finish(&host, plan("settled", 1), WorkerOutcome::Succeeded)).await;
+    let (_, intent) = Box::pin(select_replacement_native_intent(&host, &clock, table)).await;
+
+    fill_l0_before_rollover(&host).await;
+    let (before, fold) = host.compactor.load_state().await.unwrap();
+    assert_eq!(before.l0_count + 1, before.l0_limits.max_count);
+    assert_eq!(fold.runs["settled"].state, RunState::Succeeded);
+    assert!(!fold.runs["native"].state.is_terminal());
+    assert_eq!(
+        host.pending_native_delta().await.unwrap(),
+        Some(intent.clone())
+    );
+
+    clock.jump(TimeDelta::days(1).num_seconds() + 1);
+    let predecessor = version(&storage, orchestration_manifest_pointer_path()).await;
+    backend.pointer_writes.lock().unwrap().clear();
+    advance_once(&host).await.unwrap();
+    assert!(matches!(
+        backend.pointer_writes.lock().unwrap().as_slice(),
+        [(WritePrecondition::MatchesVersion(expected), WriteResult::Success { .. })]
+            if expected == &predecessor
+    ));
+    let (selected, fold) = host.compactor.load_state().await.unwrap();
+    assert!(selected.l0_deltas.is_empty());
+    assert!(selected.base_snapshot.snapshot_id.is_some());
+    assert_ne!(
+        selected.base_snapshot.snapshot_id,
+        before.base_snapshot.snapshot_id
+    );
+    assert!(!fold.runs.contains_key("settled"));
+    assert!(!fold.runs["native"].state.is_terminal());
+    let authority = selected.worker_pull.unwrap();
+    assert_eq!(
+        authority.accepted_runs["settled"].terminal,
+        Some(SelectedTerminal::Succeeded)
+    );
+    assert!(authority.accepted_runs["native"].terminal.is_none());
+    assert_eq!(host.pending_native_delta().await.unwrap(), Some(intent));
+}
+
 #[tokio::test]
 async fn selected_terminal_capture_refuses_incomplete_or_pending_evidence() {
     let clock = ManualClock::new();

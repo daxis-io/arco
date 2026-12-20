@@ -341,3 +341,10 @@ Run the focused synthetic tests with:
 cargo test --locked -p arco-catalog \
   --features test-utils,experimental-indexed-capture --lib indexed_capture
 ```
+
+The experimental capture adapter's `dependency_paths` operation returns a
+conservative, sorted inventory for reads of the captured current revision.
+It uses a fresh cache, fails on missing dependencies or exhausted budgets, and
+creates no protection. Its 32-range/512-KiB and 256-page limits deliberately reject
+larger inventories until resumable protection is implemented. Do not use this
+read-only list to authorize production deletion or infer retention admission.

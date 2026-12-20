@@ -118,6 +118,30 @@ impl IndexedCaptureStore {
         Ok(selected)
     }
 
+    /// Inventories the capture record and dependencies for its exact current revision.
+    ///
+    /// Uses a cold engine traversal, returns sorted scope-relative object paths,
+    /// and never publishes a root or authorizes deletion. The caller must hold
+    /// retention coordination and bind these observations before protecting objects.
+    ///
+    /// # Errors
+    /// Rejects expired/malformed records, missing dependencies or exhausted budgets.
+    pub async fn dependency_paths(
+        &self,
+        id: &str,
+    ) -> Result<(Vec<String>, arco_indexed_state::Work)> {
+        let record = self.read_record(id, Utc::now()).await?;
+        let selected = self.decode(&record)?;
+        let (mut paths, work) = selected.dependency_paths().await.map_err(engine_error)?;
+        if record.deadline <= Utc::now() {
+            return Err(invalid("capture expired during inventory"));
+        }
+        paths.push(path(id)?);
+        paths.sort();
+        paths.dedup();
+        Ok((paths, work))
+    }
+
     /// Captures one exact source under the existing durable retention epoch.
     /// Reusing an ID returns its original source and requires the same deadline.
     /// This publishes a capture record, not GC protection or a production token.
@@ -220,6 +244,113 @@ mod tests {
     use crate::retention_coordination::RETENTION_MUTATION_EPOCH_PATH;
     use arco_core::storage::WritePrecondition;
     use test_support::Backend;
+
+    #[tokio::test]
+    async fn inventory_keeps_cold_exact_reads_after_unlisted_objects_are_removed() {
+        for framed in [false, true] {
+            let (backend, storage, authority, store) = fixture(framed).await;
+            for i in 0..4 {
+                authority
+                    .create_schema("catalog", &format!("n{i}"), &format!("r{i}"))
+                    .await
+                    .unwrap();
+                authority.pack().await.unwrap();
+            }
+            authority.checkpoint().await.unwrap();
+            let expected = store
+                .capture("closure", Utc::now() + Duration::hours(1))
+                .await
+                .unwrap()
+                .token()
+                .clone();
+            // Warm the original authority; inventory must still observe dependencies cold.
+            store
+                .resolve("closure")
+                .await
+                .unwrap()
+                .get_many(&["catalog/catalog"])
+                .await
+                .unwrap();
+            backend.counts.reset();
+            let (paths, work) = store.dependency_paths("closure").await.unwrap();
+            assert!(paths.windows(2).all(|p| p[0] < p[1]));
+            assert!(paths.contains(&path("closure").unwrap()));
+            assert!(paths.iter().any(|p| p.contains("/checkpoints/")));
+            assert!(paths.iter().any(|p| p.contains("/packs/")));
+            assert!(work.range_reads > 0 && work.range_reads <= 32);
+            assert_eq!(work.head_reads, 0);
+            assert_eq!(backend.counts.snapshot()[0], 1);
+            assert_eq!(backend.counts.snapshot()[4], 0);
+            // This is destructive only inside the isolated in-memory fixture.
+            for object in storage
+                .list("experiments/indexed-journal-v3/")
+                .await
+                .unwrap()
+            {
+                if !paths.iter().any(|p| p == object.as_str()) {
+                    storage.delete(object.as_str()).await.unwrap();
+                }
+            }
+            let cold = if framed {
+                Authority::new_framed_fixture(storage.clone())
+            } else {
+                Authority::new(storage.clone())
+            };
+            let reader = IndexedCaptureStore::new(storage, cold).unwrap();
+            let mut exact = reader.resolve("closure").await.unwrap();
+            assert_eq!(exact.token(), &expected);
+            let mut keys: Vec<String> = (0..100)
+                .map(|i| format!("schema/name/catalog/existing_{i:06}"))
+                .collect();
+            keys.extend((0..4).map(|i| format!("schema/name/catalog/n{i}")));
+            keys.push("missing".into());
+            let refs: Vec<_> = keys.iter().map(String::as_str).collect();
+            let values = exact.get_many(&refs).await.unwrap();
+            for (i, value) in values[..100].iter().enumerate() {
+                assert_eq!(value.as_deref(), Some(format!("seed_{i:06}").as_bytes()));
+            }
+            assert!(values[100..104].iter().all(Option::is_some));
+            assert!(values[104].is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn inventory_fails_for_missing_dependencies_even_with_a_warm_reader() {
+        let (_, storage, authority, store) = fixture(false).await;
+        authority.pack().await.unwrap();
+        store
+            .capture("lost", Utc::now() + Duration::hours(1))
+            .await
+            .unwrap();
+        let warm = store.resolve("lost").await.unwrap();
+        let (paths, _) = warm.dependency_paths().await.unwrap();
+        assert!(!paths.is_empty());
+        for object in paths {
+            storage.delete(&object).await.unwrap();
+        }
+        assert!(warm.dependency_paths().await.is_err());
+        assert!(store.dependency_paths("lost").await.is_err());
+    }
+
+    #[tokio::test]
+    async fn inventory_rejects_large_sources_instead_of_returning_partial_paths() {
+        let backend = Arc::new(Backend::default());
+        let storage = backend.storage("large");
+        let authority = Authority::new(storage.clone());
+        authority
+            .initialize_fixture("catalog", 10_000)
+            .await
+            .unwrap();
+        let store = IndexedCaptureStore::new(storage, authority).unwrap();
+        store
+            .capture("large", Utc::now() + Duration::hours(1))
+            .await
+            .unwrap();
+        backend.counts.reset();
+        assert!(store.dependency_paths("large").await.is_err());
+        assert!(backend.counts.snapshot()[1] <= 32);
+        assert_eq!(backend.counts.snapshot()[4], 0);
+    }
 
     async fn fixture(
         framed: bool,

@@ -45,3 +45,25 @@ Fresh authorization and original-result receipt/intent ownership remain with
 CatalogAuthority. This feature has no HTTP route and supplies no authorization
 decision. Reading an available frozen source after live HEAD is removed proves
 snapshot resolution, not a restore, safe cutover or GC qualification.
+
+## Bounded dependency inventory
+
+The capture adapter can inventory the immutable object paths required by the
+captured current revision. It rereads the bounded capture record and traverses
+the state with a fresh engine cache. All external node and selected-directory
+reads contribute paths, including metadata searched during resolution. Inline
+pages are protected by retaining the capture record. No live HEAD is required.
+
+The inventory is conservative at object granularity: it may retain a pack or
+metadata directory containing unrelated records. It covers reads of the current
+captured revision only, not every historical token encoded in its HEAD.
+The existing 32-range/512-KiB session budget and a 256-page traversal limit apply.
+Missing/corrupt dependencies, exhausted budgets or expiry return an error and
+no partial inventory. Engine work excludes capture-record I/O.
+
+This is a preparatory, read-only observation, not root registration or deletion
+authority. The future publisher must bind exact capture bytes, logical revision,
+backend/scope/domain/layout and dependency evidence while holding retention
+coordination; a path list alone cannot prove liveness through concurrent GC.
+Large sources require a resumable inventory before admission. This traversal
+belongs to explicit retained-source preparation, never foreground schema commits.

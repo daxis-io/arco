@@ -120,6 +120,16 @@ Slices B-D depend on explicit
 retention, layout-selection and lifecycle decisions above. They are not passed
 by the current format vectors, schema fixture or S3 successor benchmark.
 
+The experimental `get_many_at` reader resolves up to 128 keys under one fresh
+HEAD selection and one exact-token membership check, sharing request-local pack
+indexes and checkpoint pages. Complete schema/name/receipt/intent readback uses
+that path. Tests cover packing, checkpointing, reopening, input bounds, forged
+membership and missing history on a cold reader. This is an experimental reader
+optimization, not slice B admission: it creates no production StateToken,
+persisted reference or retention protection. Immutable cache hits do not prove
+that the underlying objects remain present. Coordinated root protection and
+production reclamation integration remain necessary before production issuance.
+
 ## Performance interpretation
 
 The experimental write and maintenance changes have bounded provider evidence,

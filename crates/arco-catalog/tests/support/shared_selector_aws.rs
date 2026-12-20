@@ -5,8 +5,8 @@ use super::*;
 const MUTATION: [&str; 4] = ["transaction", "segment", "index", "manifest"];
 
 fn launch_record() -> Value {
-    let path =
-        std::env::var_os(ADMISSION).expect("use the independently approved staging launcher");
+    let path = std::env::var_os(ADMISSION)
+        .unwrap_or_else(|| panic!("use the independently approved staging launcher"));
     serde_json::from_slice(&fs::read(path).unwrap()).unwrap()
 }
 

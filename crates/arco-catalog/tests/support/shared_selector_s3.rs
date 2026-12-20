@@ -26,6 +26,7 @@ const WORKSPACES: [&str; 3] = ["direct-wins", "attachment-wins", "process-gap"];
 #[path = "shared_selector_aws.rs"]
 mod aws;
 
+#[derive(Clone, Copy)]
 enum Mode {
     Loopback,
     Aws,
@@ -118,13 +119,14 @@ fn before(
         let key_in_scope = key
             .as_ref()
             .strip_prefix(&put.write_scope)
-            .expect("PUT workspace");
-        let class = aws::write_class(key_in_scope, if_match, if_none_match).expect("PUT key class");
+            .unwrap_or_else(|| panic!("PUT workspace"));
+        let class = aws::write_class(key_in_scope, if_match, if_none_match)
+            .unwrap_or_else(|| panic!("PUT key class"));
         let index = put
             .budget
             .iter()
             .position(|item| *item == class)
-            .expect("PUT outside phase budget");
+            .unwrap_or_else(|| panic!("PUT outside phase budget"));
         put.budget.swap_remove(index);
         put.attempts += 1;
         put.requests

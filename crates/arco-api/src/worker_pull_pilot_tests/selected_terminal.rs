@@ -4,7 +4,6 @@ use arco_flow::orchestration::{
     compactor::{DeltaDeletions, MicroCompactor, RetentionLimits, RunState},
     events::OrchestrationEventData,
     run_key::get_reservation,
-    worker_pull::WorkerPull,
 };
 use chrono::{DateTime, TimeDelta};
 use ulid::Ulid;
@@ -90,7 +89,7 @@ async fn complete_keyed_run(router: &Router, user: &str) -> (Value, Value, (Stat
 }
 
 #[allow(clippy::too_many_lines)]
-async fn assert_keyed_terminal_expiry(capture: bool, direct_base: bool) {
+async fn assert_keyed_terminal_expiry(retain_summary: bool, direct_base: bool) {
     let fixture = Fixture::new();
     let user = jwt(WORKSPACE);
     let server = fixture.server(true);
@@ -127,26 +126,13 @@ async fn assert_keyed_terminal_expiry(capture: bool, direct_base: bool) {
     }
     let before_identity =
         selected_manifest(&fixture).await["worker_pull"]["accepted_runs"][id].clone();
-    let host = if capture {
-        crate::worker_pull_pilot::WorkerPullPilot::load(
-            fixture.file.path(),
-            fixture.backend.clone(),
-            server.config(),
-        )
-        .unwrap()
-        .1
-        .host
-    } else {
-        // Model a writer that expires the projection without producing a summary.
-        let config: Value =
-            serde_json::from_slice(&std::fs::read(fixture.file.path()).unwrap()).unwrap();
-        WorkerPull::new(
-            storage.clone(),
-            serde_json::from_value(config["host"].clone()).unwrap(),
-        )
-        .unwrap()
-    };
-    let cut = host.accept_plan(&later).await.unwrap();
+    let (_, pilot) = crate::worker_pull_pilot::WorkerPullPilot::load(
+        fixture.file.path(),
+        fixture.backend.clone(),
+        server.config(),
+    )
+    .unwrap();
+    let cut = pilot.host.accept_plan(&later).await.unwrap();
     drop(router);
 
     let (selected, projection) = compactor.load_state().await.unwrap();
@@ -175,14 +161,27 @@ async fn assert_keyed_terminal_expiry(capture: bool, direct_base: bool) {
     }
     assert!(!projection.runs.contains_key(id));
     assert!(projection.tasks.keys().all(|(run_id, _)| run_id != id));
-    let authority = selected_manifest(&fixture).await["worker_pull"].clone();
-    let mut identity = authority["accepted_runs"][id].clone();
+    let mut manifest = selected_manifest(&fixture).await;
+    let identity = &mut manifest["worker_pull"]["accepted_runs"][id];
     assert_eq!(identity["sha256"], digest);
     assert_eq!(
         identity.as_object_mut().unwrap().remove("terminal"),
-        capture.then_some(json!(1))
+        Some(json!(1))
     );
-    assert_eq!(identity, before_identity);
+    assert_eq!(*identity, before_identity);
+    if !retain_summary {
+        // Model an older writer preserving the accepted identity but dropping the summary.
+        let path = selected_manifest_path(&storage).await;
+        storage
+            .put_raw(
+                &path,
+                serde_json::to_vec(&manifest).unwrap().into(),
+                WritePrecondition::None,
+            )
+            .await
+            .unwrap();
+    }
+    let authority = selected_manifest(&fixture).await["worker_pull"].clone();
     assert_eq!(authority["permits"], json!([null, null]));
     assert_eq!(authority["receipts"].as_object().unwrap().len(), 1);
     assert!(projection.dispatch_outbox.is_empty());
@@ -202,7 +201,7 @@ async fn assert_keyed_terminal_expiry(capture: bool, direct_base: bool) {
         keyed_post(&reopened, &user, intent.clone()).await,
         (
             StatusCode::OK,
-            if capture {
+            if retain_summary {
                 expected.clone()
             } else {
                 unavailable.clone()
@@ -260,7 +259,7 @@ async fn assert_keyed_terminal_expiry(capture: bool, direct_base: bool) {
     let (_, replayed) = compactor.load_state().await.unwrap();
     assert!(replayed.dispatch_outbox.is_empty());
     assert_eq!(selected_manifest(&fixture).await["worker_pull"], authority);
-    if !capture && !direct_base {
+    if !retain_summary && !direct_base {
         // Simulate a winner appearing after the preflight reservation read.
         let miss = &fixture.backend.miss_next_reservation_read;
         miss.store(true, Ordering::SeqCst);
@@ -274,7 +273,7 @@ async fn assert_keyed_terminal_expiry(capture: bool, direct_base: bool) {
             pointer_version
         );
     }
-    if capture && !direct_base {
+    if retain_summary && !direct_base {
         assert_selected_evidence_rejected(&storage, &reopened, &user, id).await;
     }
     storage.delete(&frozen).await.unwrap();
@@ -288,12 +287,7 @@ async fn assert_keyed_terminal_expiry(capture: bool, direct_base: bool) {
     );
 }
 
-async fn assert_selected_evidence_rejected(
-    storage: &arco_core::ScopedStorage,
-    router: &Router,
-    user: &str,
-    run_id: &str,
-) {
+async fn selected_manifest_path(storage: &arco_core::ScopedStorage) -> String {
     let pointer: Value = serde_json::from_slice(
         &storage
             .get_raw(orchestration_manifest_pointer_path())
@@ -301,8 +295,17 @@ async fn assert_selected_evidence_rejected(
             .unwrap(),
     )
     .unwrap();
-    let path = pointer["manifest_path"].as_str().unwrap();
-    let original = storage.get_raw(path).await.unwrap();
+    pointer["manifest_path"].as_str().unwrap().to_owned()
+}
+
+async fn assert_selected_evidence_rejected(
+    storage: &arco_core::ScopedStorage,
+    router: &Router,
+    user: &str,
+    run_id: &str,
+) {
+    let path = selected_manifest_path(storage).await;
+    let original = storage.get_raw(&path).await.unwrap();
     for (field, value, expected) in [
         ("key", json!("different-key"), StatusCode::CONFLICT),
         ("plan_id", json!("different-plan"), StatusCode::CONFLICT),
@@ -313,7 +316,7 @@ async fn assert_selected_evidence_rejected(
         invalid["worker_pull"]["accepted_runs"][run_id][field] = value;
         storage
             .put_raw(
-                path,
+                &path,
                 serde_json::to_vec(&invalid).unwrap().into(),
                 WritePrecondition::None,
             )
@@ -326,7 +329,7 @@ async fn assert_selected_evidence_rejected(
         assert_eq!(state_versions(storage.backend().as_ref()).await, before);
     }
     storage
-        .put_raw(path, original, WritePrecondition::None)
+        .put_raw(&path, original, WritePrecondition::None)
         .await
         .unwrap();
 }

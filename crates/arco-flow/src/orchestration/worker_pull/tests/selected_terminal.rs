@@ -1,7 +1,10 @@
 use super::*;
 use crate::orchestration::{
     accepted_plan::plan_path,
-    compactor::{DeltaDeletions, RetentionLimits, RunState},
+    compactor::{
+        DeltaDeletions, RetentionLimits, RunState,
+        fold::{TimerRow, TimerState, TimerType},
+    },
 };
 use crate::paths::orchestration_manifest_pointer_path;
 
@@ -226,8 +229,8 @@ async fn fill_l0_before_rollover(host: &WorkerPull) {
     }
 }
 
-#[tokio::test]
-async fn direct_base_expiry_refuses_pending_receipt_or_missing_frozen_plan() {
+#[allow(clippy::too_many_lines)]
+async fn assert_expiry_refuses_pending_receipt_or_missing_frozen_plan(direct_base: bool) {
     let clock = ManualClock::new();
     clock.jump(60);
     let backend = Arc::new(FaultBackend::new(Arc::new(MemoryBackend::new())));
@@ -236,7 +239,9 @@ async fn direct_base_expiry_refuses_pending_receipt_or_missing_frozen_plan() {
     for id in ["control", "pending", "missing"] {
         Box::pin(finish(&host, plan(id, 1), WorkerOutcome::Succeeded)).await;
     }
-    fill_l0_before_rollover(&host).await;
+    if direct_base {
+        fill_l0_before_rollover(&host).await;
+    }
     let (settled, fold) = host.compactor.load_state().await.unwrap();
     let settled = settled.worker_pull.unwrap();
     assert_eq!(host.fixture_settled_tasks(&fold, Some(&settled)).await, 3);
@@ -274,7 +279,10 @@ async fn direct_base_expiry_refuses_pending_receipt_or_missing_frozen_plan() {
         .unwrap();
 
     let (before, fold) = host.compactor.load_state().await.unwrap();
-    assert_eq!(before.l0_count + 1, before.l0_limits.max_count);
+    assert_eq!(
+        before.l0_count + 1 == before.l0_limits.max_count,
+        direct_base
+    );
     let authority = before.worker_pull.as_ref().unwrap();
     assert_eq!(authority.accepted_runs, settled.accepted_runs);
     assert_eq!(host.fixture_settled_tasks(&fold, Some(authority)).await, 1);
@@ -302,13 +310,22 @@ async fn direct_base_expiry_refuses_pending_receipt_or_missing_frozen_plan() {
 
     let (selected, expired) = host.compactor.load_state().await.unwrap();
     assert_eq!(selected.revision_ulid, revision);
-    assert_eq!(selected.l0_count, 0);
-    assert!(selected.l0_deltas.is_empty());
-    assert!(selected.base_snapshot.snapshot_id.is_some());
-    assert_ne!(
-        selected.base_snapshot.snapshot_id,
-        before.base_snapshot.snapshot_id
-    );
+    if direct_base {
+        assert_eq!(selected.l0_count, 0);
+        assert!(selected.l0_deltas.is_empty());
+        assert!(selected.base_snapshot.snapshot_id.is_some());
+        assert_ne!(
+            selected.base_snapshot.snapshot_id,
+            before.base_snapshot.snapshot_id
+        );
+    } else {
+        assert_eq!(selected.l0_count, before.l0_count + 1);
+        assert_eq!(
+            selected.base_snapshot.snapshot_id,
+            before.base_snapshot.snapshot_id
+        );
+        assert!(selected.l0_deltas.last().unwrap().deletions.is_some());
+    }
     let selected = selected.worker_pull.unwrap();
     for (id, summary) in [
         ("control", Some(SelectedTerminal::Succeeded)),
@@ -323,6 +340,16 @@ async fn direct_base_expiry_refuses_pending_receipt_or_missing_frozen_plan() {
         assert_eq!(selected.accepted_runs[id].terminal, summary, "{id}");
     }
     assert_eq!(&selected.receipts["pending"], pending_receipt);
+}
+
+#[tokio::test]
+async fn direct_base_expiry_refuses_pending_receipt_or_missing_frozen_plan() {
+    Box::pin(assert_expiry_refuses_pending_receipt_or_missing_frozen_plan(true)).await;
+}
+
+#[tokio::test]
+async fn incremental_expiry_refuses_pending_receipt_or_missing_frozen_plan() {
+    Box::pin(assert_expiry_refuses_pending_receipt_or_missing_frozen_plan(false)).await;
 }
 
 #[tokio::test]
@@ -442,6 +469,45 @@ async fn selected_terminal_capture_refuses_incomplete_or_pending_evidence() {
         next.capture_expiring_terminal(&storage, &ineligible, &fold, &expired)
             .await;
         assert!(next.accepted_runs["settled"].terminal.is_none());
+    }
+}
+
+#[tokio::test]
+async fn selected_terminal_capture_only_checks_timers_for_the_expiring_run() {
+    let clock = ManualClock::new();
+    clock.jump(60);
+    let storage = storage();
+    let host = host(&clock, &storage);
+    Box::pin(finish(&host, plan("settled", 1), WorkerOutcome::Succeeded)).await;
+    let (manifest, mut fold) = host.compactor.load_state().await.unwrap();
+    let before = manifest.worker_pull.unwrap();
+    let expired = BTreeSet::from(["settled".to_string()]);
+
+    for (run_id, timer_type) in [
+        (None, TimerType::Cron),
+        (Some("unrelated"), TimerType::Retry),
+        (Some("settled"), TimerType::Retry),
+    ] {
+        let timer = TimerRow {
+            timer_id: "fixture-timer".into(),
+            cloud_task_id: None,
+            timer_type,
+            run_id: run_id.map(str::to_owned),
+            task_key: run_id.map(|_| "task-000".into()),
+            attempt: run_id.map(|_| 1),
+            fire_at: (host.clock)(),
+            state: TimerState::Scheduled,
+            payload: None,
+            row_version: fold.runs["settled"].row_version.clone(),
+        };
+        fold.timers.insert(timer.timer_id.clone(), timer);
+        let mut next = before.clone();
+        next.capture_expiring_terminal(&storage, &before, &fold, &expired)
+            .await;
+        assert_eq!(
+            next.accepted_runs["settled"].terminal,
+            (run_id != Some("settled")).then_some(SelectedTerminal::Succeeded)
+        );
     }
 }
 

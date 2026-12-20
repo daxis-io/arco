@@ -12,6 +12,7 @@ use std::collections::BTreeSet;
 
 impl WorkerPull {
     /// Enables capture and keyed replay of settled compute outcomes on projection expiry.
+    #[doc(hidden)]
     #[must_use]
     pub fn with_selected_terminal_replay(mut self) -> Self {
         self.selected_terminal_replay = true;
@@ -20,6 +21,7 @@ impl WorkerPull {
 
     /// Reads a terminal summary from the same selected revision as the folded projection.
     /// The caller must authorize the exact keyed POST and verify its frozen plan first.
+    #[doc(hidden)]
     #[must_use]
     pub fn selected_terminal_state(
         &self,
@@ -129,10 +131,10 @@ fn has_pending_work(fold: &FoldState, state: &PullState, run_id: &str) -> bool {
     fold.dispatch_outbox
         .values()
         .any(|row| row.run_id == run_id)
-        || fold.timers.values().any(|row| {
-            row.state == TimerState::Scheduled
-                && row.run_id.as_deref().is_none_or(|id| id == run_id)
-        })
+        || fold
+            .timers
+            .values()
+            .any(|row| row.state == TimerState::Scheduled && row.run_id.as_deref() == Some(run_id))
         || state.receipts.values().any(|receipt| {
             receipt.dispatch.run_id == run_id
                 && (receipt.phase == Phase::Active

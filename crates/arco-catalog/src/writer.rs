@@ -1758,12 +1758,15 @@ impl CatalogWriter {
         {
             crate::idempotency::FinalizeResult::Success { .. } => Ok(()),
             crate::idempotency::FinalizeResult::Conflict { current_version } => {
-                Err(CatalogError::InvariantViolation {
-                    message: format!(
-                        "idempotency marker finalize conflict after failed operation: {}",
-                        current_version.as_str()
-                    ),
-                })
+                // The operation already failed and nothing was applied. Only the
+                // failure replay record is stale, so keep the caller's real error
+                // instead of reporting an integrity failure. A later retry with the
+                // same key recovers the record once it is stale.
+                tracing::warn!(
+                    current_version = current_version.as_str(),
+                    "idempotency marker finalize conflict after failed operation"
+                );
+                Ok(())
             }
         }
     }
@@ -1802,12 +1805,18 @@ impl CatalogWriter {
                         Ok((reserved, version))
                     }
                     crate::idempotency::FinalizeResult::Conflict { current_version } => {
-                        Err(CatalogError::InvariantViolation {
-                            message: format!(
-                                "idempotency marker reservation conflict: {}",
-                                current_version.as_str()
-                            ),
-                        })
+                        // Nothing has been applied yet: another actor changed the
+                        // marker between claim and reservation. Retrying with the
+                        // same key re-reads it, so this is not an integrity failure.
+                        tracing::warn!(
+                            current_version = current_version.as_str(),
+                            "idempotency marker reservation conflict"
+                        );
+                        Err(Self::idempotency_request_failed(
+                            409,
+                            "the idempotency record changed while the request was \
+                             being reserved; retry with the same Idempotency-Key",
+                        ))
                     }
                 }
             }
@@ -7764,6 +7773,70 @@ mod tests {
         .expect("marker");
         marker.minimum = minimum;
         marker
+    }
+
+    #[tokio::test]
+    async fn reservation_conflict_is_a_retryable_conflict() {
+        let writer = setup();
+        let marker = CatalogIdempotencyMarker::new_in_progress(
+            "01924a7c-8d9f-7000-8000-000000000002".to_string(),
+            CatalogOperation::CreateSchema,
+            "request-hash".to_string(),
+        );
+        let crate::idempotency::ClaimResult::Success { version } = writer
+            .idempotency_store()
+            .claim(&marker)
+            .await
+            .expect("claim")
+        else {
+            panic!("fresh marker must be claimed");
+        };
+
+        writer
+            .reserve_idempotency_entity(marker.clone(), version.clone(), "ns-id", "ns")
+            .await
+            .expect("first reservation");
+        let error = writer
+            .reserve_idempotency_entity(marker, version, "ns-id", "ns")
+            .await
+            .expect_err("a stale version must conflict");
+
+        assert!(
+            matches!(&error, CatalogError::RequestFailed { http_status: 409, message }
+                if message.contains("retry with the same Idempotency-Key")),
+            "unexpected error: {error:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn failure_finalize_conflict_keeps_the_original_error() {
+        let writer = setup();
+        let marker = CatalogIdempotencyMarker::new_in_progress(
+            "01924a7c-8d9f-7000-8000-000000000003".to_string(),
+            CatalogOperation::CreateSchema,
+            "request-hash".to_string(),
+        );
+        let crate::idempotency::ClaimResult::Success { version } = writer
+            .idempotency_store()
+            .claim(&marker)
+            .await
+            .expect("claim")
+        else {
+            panic!("fresh marker must be claimed");
+        };
+        let failure = CatalogError::NotFound {
+            entity: "schema".to_string(),
+            name: "missing".to_string(),
+        };
+
+        writer
+            .finalize_idempotency_failure(marker.clone(), version.clone(), &failure)
+            .await
+            .expect("first failure finalize");
+        writer
+            .finalize_idempotency_failure(marker, version, &failure)
+            .await
+            .expect("a stale failure record must not replace the caller's error");
     }
 
     #[tokio::test]

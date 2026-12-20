@@ -374,10 +374,10 @@ async fn a_denied_key_stays_denied_after_root_reapproval() {
         .await
         .unwrap();
     let intent = intent();
-    let allocate = |intent| {
-        writer.allocate_managed_delta_in_schema(target(), &root, intent, WriteOptions::default())
+    let allocate = || {
+        writer.allocate_managed_delta_in_schema(target(), &root, &intent, WriteOptions::default())
     };
-    let error = allocate(&intent).await.unwrap_err();
+    let error = allocate().await.unwrap_err();
     assert_eq!(error.http_status_code(), Some(403), "{error}");
     assert_eq!(
         marker(&writer, &intent).await.status,
@@ -385,13 +385,16 @@ async fn a_denied_key_stays_denied_after_root_reapproval() {
     );
 
     approve(&writer, &root).await;
-    let error = allocate(&intent).await.unwrap_err();
+    let error = allocate().await.unwrap_err();
     assert_eq!(error.http_status_code(), Some(403), "{error}");
     let fresh = ManagedDeltaAllocation {
         operation_id: Uuid::now_v7(),
         ..intent.clone()
     };
-    allocate(&fresh).await.unwrap();
+    writer
+        .allocate_managed_delta_in_schema(target(), &root, &fresh, WriteOptions::default())
+        .await
+        .unwrap();
 }
 
 #[tokio::test]

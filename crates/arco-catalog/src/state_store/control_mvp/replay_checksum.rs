@@ -232,6 +232,19 @@ mod tests {
                 |state: &ReplayState| sha256_hex(&serde_json::to_vec(&legacy(state)).unwrap());
             let expected = previous(&state);
             assert_eq!(checksum(&state).unwrap(), expected);
+            let legacy_capture = super::super::cost::NativeCapture::begin();
+            assert_eq!(previous(&state), expected);
+            let legacy_work = legacy_capture.finish();
+            let streamed_capture = super::super::cost::NativeCapture::begin();
+            assert_eq!(checksum(&state).unwrap(), expected);
+            let streamed_work = streamed_capture.finish();
+            let serialized_bytes = serde_json::to_vec(&legacy(&state)).unwrap().len();
+            assert!(!legacy_work.overflow && !streamed_work.overflow);
+            assert_eq!(
+                &legacy_work.slots[..2],
+                &[1, u64::try_from(serialized_bytes).unwrap()]
+            );
+            assert_eq!(&legacy_work.slots[..2], &streamed_work.slots[..2]);
             for _ in 0..10 {
                 black_box(previous(black_box(&state)));
                 black_box(checksum(black_box(&state)).unwrap());
@@ -254,10 +267,10 @@ mod tests {
                 blocks.push(serde_json::json!({"block":block,"legacy_ns":ns[0],"streamed_ns":ns[1],"iterations":iterations}));
             }
             assert_eq!(checksum(&state).unwrap(), expected);
-            samples.push(serde_json::json!({"rows":rows,"serialized_bytes":serde_json::to_vec(&legacy(&state)).unwrap().len(),"blocks":blocks}));
+            samples.push(serde_json::json!({"rows":rows,"serialized_bytes":serialized_bytes,"legacy_hash_work":&legacy_work.slots[..2],"streamed_hash_work":&streamed_work.slots[..2],"blocks":blocks}));
         }
         let report = serde_json::json!({"profile":if cfg!(debug_assertions) {"debug"} else {"release"},
-            "scope":"same-process alternating checksum construction/serialization/hash; no provider or complete-command latency claim",
+            "test_utils":cfg!(feature = "test-utils"),"scope":"same-process alternating checksum construction/serialization/hash; no provider or complete-command latency claim",
             "baseline":"legacy owned digest and full JSON buffer", "candidate":"borrowed digest and 64KiB streaming buffer",
             "samples":samples});
         if let Ok(path) = std::env::var("ARCO_CHECKSUM_CPU_REPORT") {

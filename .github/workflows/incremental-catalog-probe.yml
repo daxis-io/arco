@@ -174,7 +174,7 @@ jobs:
           "${binaries[0]}" --schema-commits > receipts/schema-profile.json
           sha256sum --check receipts/binary.sha256
           ARCO_CHECKSUM_CPU_REPORT="$PWD/receipts/checksum-cpu.json" \
-            cargo test --locked --release -p arco-catalog --features test-utils \
+            cargo test --locked --release -p arco-catalog \
               --lib state_store::control_mvp::replay_checksum::tests::paired_checksum_cpu \
               -j 2 -- --ignored --exact --nocapture 2>&1 | tee receipts/checksum-cpu.log
           test -s receipts/checksum-cpu.json

@@ -94,3 +94,7 @@ Fixture construction and output checking stay outside timers; both lanes receive
 ten warmups, then twenty paired blocks with alternating order at each cardinality.
 Raw block timings and compiler/CPU/source receipts are retained. This isolates
 checksum cost; it does not establish complete-command or provider latency.
+
+Hosted paired timing runs without `test-utils` to avoid asymmetric counters.
+Untimed native captures assert one hash call and identical serialized-byte work
+for each lane; timing blocks run without active native captures.

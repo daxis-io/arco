@@ -129,8 +129,10 @@ mod tests {
 
     #[test]
     fn streaming_preserves_legacy_json_and_checksum_for_every_byte_and_hint() {
-        let mut state = ReplayState::default();
-        state.logical_sequence = u64::MAX;
+        let mut state = ReplayState {
+            logical_sequence: u64::MAX,
+            ..Default::default()
+        };
         for i in 0..256_u16 {
             state.kv.insert(
                 i.to_be_bytes().to_vec(),

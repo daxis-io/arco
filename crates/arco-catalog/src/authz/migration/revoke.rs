@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use super::{
     Admission, Cut, GrantHistory, Mapping, MigrationPlan, ObjectRef, Objects, Plan, PlanOptions,
     PreState, Proof, admission_window, admissions, all_objects, authority_name, grant_admissions,
-    matching_names, read_cut, same_tuple,
+    is_canonical_uuid, matching_names, read_cut, same_tuple,
 };
 use crate::authz::privileges::Privilege;
 use crate::authz::securable::SecurableRef;
@@ -73,9 +73,11 @@ impl GrantTuple<'_> {
 /// Catalogs, schemas, and tables use the retained admission window. External
 /// locations, managed roots, and storage credentials use the ledger predecessor.
 /// Dropped IDs, other direct kinds, and missing proof require reconciliation.
-/// A frozen approval and a competing live ID also require reconciliation for
-/// either target. These revoke checks use the settled cut independently of the
-/// CLI report's classification.
+/// For approved catalog, schema, and table mappings, a canonical UUID-shaped
+/// address that differs from its approved ID requires reconciliation for either
+/// target, even when the address has never been live or has since been dropped.
+/// A competing live ID also requires reconciliation. These checks are specific
+/// to revoke planning and preserve the CLI report's classification.
 pub async fn plan_lineage_revoke(
     storage: &ScopedStorage,
     authority: CatalogAuthorityKind,
@@ -253,11 +255,12 @@ fn validate_source(
     }
     if matches!(mapping.proof, Proof::OperatorApproval { .. })
         && mapping.target.id != row.object_id
-        && objects.contains_key(&ObjectRef::new(mapping.target.kind, &row.object_id))
+        && (is_canonical_uuid(&row.object_id)
+            || objects.contains_key(&ObjectRef::new(mapping.target.kind, &row.object_id)))
     {
         return Err(grant_reconciliation(
             id,
-            "frozen operator approval conflicts with a current live ID",
+            "frozen operator approval redirects a canonical UUID or live ID",
         ));
     }
     if let Proof::RetainedCatalogHistory {

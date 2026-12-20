@@ -945,8 +945,11 @@ fn same_tuple(a: &GrantRecord, b: &GrantRecord) -> bool {
 }
 
 fn is_catalog_name_candidate(kind: Type, id: &str) -> bool {
-    matches!(kind, Type::Catalog | Type::Schema | Type::Table)
-        && !uuid::Uuid::parse_str(id).is_ok_and(|uuid| uuid.to_string() == id)
+    matches!(kind, Type::Catalog | Type::Schema | Type::Table) && !is_canonical_uuid(id)
+}
+
+fn is_canonical_uuid(id: &str) -> bool {
+    uuid::Uuid::parse_str(id).is_ok_and(|uuid| uuid.to_string() == id)
 }
 
 // This current-name lookup models legacy behavior for comparison only. It

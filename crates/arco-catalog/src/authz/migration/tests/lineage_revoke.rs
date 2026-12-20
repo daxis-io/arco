@@ -640,7 +640,7 @@ async fn external_location_created_after_admission_cannot_prove_a_direct_row() {
 }
 
 #[tokio::test]
-async fn frozen_approval_conflicting_with_live_id_blocks_both_targets() {
+async fn frozen_approval_cannot_redirect_canonical_uuid_at_any_liveness() {
     let mut fixture = catalog(vec![table(Y, "approved")]).await;
     let source = grant("opaque", X, Type::Table, "SELECT", ADMISSION);
     fixture.grant("admit", source.clone(), ADMISSION).await;
@@ -650,39 +650,29 @@ async fn frozen_approval_conflicting_with_live_id_blocks_both_targets() {
             ..options()
         })
         .await;
-    assert_eq!(
-        revoke_on(
-            &fixture,
-            &frozen,
-            &SecurableRef::table(Y),
-            Privilege::Select
-        )
-        .await
-        .unwrap()
-        .grant_ids,
-        ["opaque"],
-    );
+    assert_eq!(frozen.plan.operator_approved_mappings.len(), 1);
 
-    fixture
-        .legacy(
-            2,
-            RENAME,
-            vec![table(X, "created"), table(Y, "approved")],
-            false,
-        )
-        .await;
-    for target in [X, Y] {
-        assert_reconciliation(
-            &revoke_on(
-                &fixture,
-                &frozen,
-                &SecurableRef::table(target),
-                Privilege::Select,
-            )
-            .await
-            .unwrap_err(),
-            "grant opaque: frozen operator approval conflicts with a current live ID",
-        );
+    for revision in [
+        None,
+        Some((2, RENAME, vec![table(X, "created"), table(Y, "approved")])),
+        Some((3, REUSE, vec![table(Y, "approved")])),
+    ] {
+        if let Some((sequence, at_ms, tables)) = revision {
+            fixture.legacy(sequence, at_ms, tables, false).await;
+        }
+        for target in [X, Y] {
+            assert_reconciliation(
+                &revoke_on(
+                    &fixture,
+                    &frozen,
+                    &SecurableRef::table(target),
+                    Privilege::Select,
+                )
+                .await
+                .unwrap_err(),
+                "grant opaque: frozen operator approval redirects a canonical UUID or live ID",
+            );
+        }
     }
 }
 

@@ -330,15 +330,21 @@ impl<'a> RetainedAuthorityRoots<'a> {
                     if latest.status_at(self.now)? != RetentionStatus::Active {
                         continue;
                     }
-                    let selected = selected.ok_or_else(|| CatalogError::UnsupportedOperation {
-                        message: "bounded GC indexed protection is not admitted".into(),
-                    })?;
-                    return crate::state_store::indexed_capture::protection::retention_root(
-                        self.storage,
-                        &selected,
-                    )
-                    .await
-                    .map(Some);
+                    let mut local_budget = crate::workspace_io_budget::WorkspaceIoBudget::new();
+                    let bounded = budget.is_some();
+                    let io = budget.as_deref_mut().unwrap_or(&mut local_budget);
+                    let (root, versions) =
+                        crate::state_store::indexed_capture::protection::retention_root_bounded(
+                            self.storage,
+                            &initial,
+                            &latest,
+                            io,
+                        )
+                        .await?;
+                    if bounded {
+                        self.record_versions.extend(versions);
+                    }
+                    return Ok(Some(root));
                 }
                 if let RetentionTarget::Maintenance(id) = latest.target() {
                     if latest.status_at(self.now)? != RetentionStatus::Active {

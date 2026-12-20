@@ -3,6 +3,7 @@ use super::*;
 use crate::gc::reachability::{
     RetainedAuthorityRoot, RetainedRootKind, SelectedRetentionPin, load_selected_retention_pin,
 };
+use crate::workspace_io_budget::WorkspaceIoBudget;
 use crate::workspace_snapshot::decode_retention_pin_revision;
 use crate::workspace_snapshot::{
     RetentionPinLatest, RetentionPinRevision, RetentionTarget, encode_retention_pin_latest,
@@ -45,21 +46,39 @@ async fn read_root(
     storage: &RootStorage,
     selected: &SelectedRetentionPin,
 ) -> Result<(Descriptor, BTreeSet<String>)> {
-    let initial = selected.initial_revision()?;
-    let latest = selected.latest_revision()?;
+    let (descriptor, paths, _) = load_root(
+        storage,
+        selected.initial_revision()?,
+        selected.latest_revision()?,
+        &mut WorkspaceIoBudget::new(),
+    )
+    .await?;
+    Ok((descriptor, paths))
+}
+
+type ObjectVersions = Vec<(String, String, u64)>;
+
+async fn load_root(
+    storage: &RootStorage,
+    initial: &RetentionPinRevision,
+    latest: &RetentionPinRevision,
+    budget: &mut WorkspaceIoBudget,
+) -> Result<(Descriptor, BTreeSet<String>, ObjectVersions)> {
     let RetentionTarget::ExperimentalIndexedCapture(id) = latest.target() else {
         return Err(invalid("indexed root target differs"));
     };
     if initial != latest || latest.revision() != 1 || latest.released_at().is_some() {
         return Err(invalid("indexed protection pins are immutable"));
     }
-    let store = ScopedAuthorityStore::new(storage.clone());
-    let (bytes, meta) = store
-        .get_bounded_with_meta(&descriptor_path(id), LIMIT)
+    let descriptor_key = descriptor_path(id);
+    let (bytes, version) = budget
+        .read_exact_stable_record(storage, &descriptor_key, LIMIT)
         .await?;
-    if bytes.len() as u64 != meta.size || meta.version.is_empty() || digest(&bytes) != *id {
+    if digest(&bytes) != *id {
         return Err(invalid("indexed descriptor byte/version binding"));
     }
+    budget.reserve_bytes(descriptor_key.len() + version.len() + 128)?;
+    let mut versions = vec![(descriptor_key, version, bytes.len() as u64)];
     let descriptor: Descriptor =
         serde_json::from_slice(&bytes).map_err(|e| invalid(e.to_string()))?;
     if descriptor.version != 1
@@ -84,29 +103,28 @@ async fn read_root(
         {
             return Err(invalid("indexed descriptor object identity"));
         }
-        let current = storage
-            .head_raw(&object.path)
+        let current = budget
+            .head(storage, &object.path)
             .await?
             .ok_or_else(|| invalid("indexed dependency missing"))?;
         if current.version != object.version || current.size != object.size {
             return Err(invalid("indexed dependency changed"));
         }
+        budget.reserve_bytes(object.path.len() + current.version.len() + 128)?;
+        versions.push((object.path.clone(), current.version, current.size));
     }
     if !paths.contains(&capture_path) {
         return Err(invalid("indexed closure omits its capture"));
     }
-    let (bytes, capture_meta) = store
-        .get_bounded_with_meta(&capture_path, RECORD_LIMIT)
+    let (bytes, capture_version) = budget
+        .read_exact_stable_record(storage, &capture_path, RECORD_LIMIT)
         .await?;
     let expected_capture = descriptor
         .objects
         .iter()
         .find(|object| object.path == capture_path)
         .ok_or_else(|| invalid("indexed closure omits its capture"))?;
-    if capture_meta.version != expected_capture.version
-        || capture_meta.size != expected_capture.size
-        || bytes.len() as u64 != capture_meta.size
-    {
+    if capture_version != expected_capture.version || bytes.len() as u64 != expected_capture.size {
         return Err(invalid("indexed capture changed during root validation"));
     }
     let record: Record = serde_json::from_slice(&bytes).map_err(|e| invalid(e.to_string()))?;
@@ -122,21 +140,41 @@ async fn read_root(
     paths.insert(descriptor_path(id));
     paths.insert(retention_pin_latest_path(initial.pin_id())?);
     paths.insert(retention_pin_revision_path(initial.pin_id(), 1)?);
-    Ok((descriptor, paths))
+    Ok((descriptor, paths, versions))
 }
 
 pub(crate) async fn retention_root(
     storage: &RootStorage,
     selected: &SelectedRetentionPin,
 ) -> Result<RetainedAuthorityRoot> {
-    let (descriptor, required_paths) = read_root(storage, selected).await?;
-    Ok(RetainedAuthorityRoot {
-        kind: RetainedRootKind::ExperimentalIndexedCapture,
-        id: descriptor.capture_id,
-        authorities: Vec::new(),
-        required_paths,
-        protected_prefixes: Vec::new(),
-    })
+    retention_root_bounded(
+        storage,
+        selected.initial_revision()?,
+        selected.latest_revision()?,
+        &mut WorkspaceIoBudget::new(),
+    )
+    .await
+    .map(|(root, _)| root)
+}
+
+pub(crate) async fn retention_root_bounded(
+    storage: &RootStorage,
+    initial: &RetentionPinRevision,
+    latest: &RetentionPinRevision,
+    budget: &mut WorkspaceIoBudget,
+) -> Result<(RetainedAuthorityRoot, ObjectVersions)> {
+    let (descriptor, required_paths, versions) =
+        load_root(storage, initial, latest, budget).await?;
+    Ok((
+        RetainedAuthorityRoot {
+            kind: RetainedRootKind::ExperimentalIndexedCapture,
+            id: descriptor.capture_id,
+            authorities: Vec::new(),
+            required_paths,
+            protected_prefixes: Vec::new(),
+        },
+        versions,
+    ))
 }
 
 impl IndexedCaptureStore {
@@ -376,6 +414,37 @@ mod tests {
             let mut roots = RetainedAuthorityRoots::new(&root, Utc::now());
             assert_eq!(roots.next().await.unwrap().unwrap().required_paths, paths);
             assert!(roots.next().await.unwrap().is_none());
+            let mut bounded = RetainedAuthorityRoots::new(&root, Utc::now());
+            let mut budget = WorkspaceIoBudget::new();
+            assert_eq!(
+                bounded
+                    .next_bounded(&mut budget)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .required_paths,
+                paths
+            );
+            let versions = bounded.take_record_versions();
+            assert!(descriptor.objects.iter().all(|object| versions.iter().any(
+                |(path, version, size)| path == &object.path
+                    && version == &object.version
+                    && size == &object.size
+            )));
+            let mut exhausted = WorkspaceIoBudget::new();
+            exhausted
+                .charge_operations(crate::workspace_io_budget::OPERATIONS)
+                .unwrap();
+            assert!(
+                retention_root_bounded(
+                    &root,
+                    selected.initial_revision().unwrap(),
+                    selected.latest_revision().unwrap(),
+                    &mut exhausted
+                )
+                .await
+                .is_err()
+            );
             let selector_path = retention_pin_latest_path(PIN).unwrap();
             let original = storage.get_raw(&selector_path).await.unwrap();
             store

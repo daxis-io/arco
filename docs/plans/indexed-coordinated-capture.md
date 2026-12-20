@@ -102,7 +102,8 @@ to explicit source preparation, never a schema commit.
 
 Generic GC and unbounded streamed root enumeration validate the immutable pin,
 descriptor, source capture and dependency metadata, then retain their exact
-paths. Unsupported bounded control-GC requests fail closed. A lost selector ACK
+paths. Bounded control GC uses the existing workspace I/O budget and records
+object versions for final revalidation. Exhausted budgets fail closed. A lost selector ACK
 is reconciled through exact bytes. A completed immutable revision without a
 selector is retried against its original descriptor and deadline. Unresolved
 publication/cancellation leaves the existing epoch in flight and requires its

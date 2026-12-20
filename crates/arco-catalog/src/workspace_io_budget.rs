@@ -95,6 +95,7 @@ pub fn catalog_error_string_capacity(error: &CatalogError) -> Option<usize> {
         | CatalogError::StaleWriterEpoch { message }
         | CatalogError::AmbiguousAuthorityOutcome { message }
         | CatalogError::MaintenanceBackpressure { message }
+        | CatalogError::LockContended { message }
         | CatalogError::UnsupportedAuthorityFormat { message }
         | CatalogError::RequestFailed { message, .. }
         | CatalogError::InvariantViolation { message }

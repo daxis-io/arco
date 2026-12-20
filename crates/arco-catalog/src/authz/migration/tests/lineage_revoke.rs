@@ -534,26 +534,30 @@ async fn direct_rows_need_retained_admission_evidence_and_live_modeled_targets()
     );
 }
 
+async fn external_location(fixture: &mut Fixture, id: &str, name: &str, landed: i64) {
+    fixture
+        .event(
+            name,
+            MetastoreMutation::ExternalLocationUpserted(ExternalLocationRecord {
+                location_id: id.into(),
+                name: name.into(),
+                url: format!("s3://fixture-bucket/{name}"),
+                credential_id: "fixture-credential".into(),
+                owner: "operator".into(),
+                lifecycle_state: LifecycleState::Active,
+                updated_at_ms: OLD,
+                properties: BTreeMap::new(),
+            }),
+            landed,
+        )
+        .await;
+}
+
 #[tokio::test]
 async fn external_location_revoke_requires_evidence_for_opaque_rows() {
     let mut fixture = catalog(Vec::new()).await;
     for (id, name) in [(X, "warehouse"), (Y, "other")] {
-        fixture
-            .event(
-                name,
-                MetastoreMutation::ExternalLocationUpserted(ExternalLocationRecord {
-                    location_id: id.into(),
-                    name: name.into(),
-                    url: format!("s3://fixture-bucket/{name}"),
-                    credential_id: "fixture-credential".into(),
-                    owner: "operator".into(),
-                    lifecycle_state: LifecycleState::Active,
-                    updated_at_ms: OLD,
-                    properties: BTreeMap::new(),
-                }),
-                OLD,
-            )
-            .await;
+        external_location(&mut fixture, id, name, OLD).await;
         fixture
             .grant(
                 id,
@@ -597,6 +601,89 @@ async fn external_location_revoke_requires_evidence_for_opaque_rows() {
             .unwrap_err(),
         "grant opaque: legacy source mapping is unproven",
     );
+}
+
+#[tokio::test]
+async fn external_location_created_after_admission_cannot_prove_a_direct_row() {
+    let mut fixture = catalog(Vec::new()).await;
+    external_location(&mut fixture, Y, "original", OLD).await;
+    fixture
+        .grant(
+            "late-address",
+            grant(
+                "late-address",
+                X,
+                Type::ExternalLocation,
+                "READ_FILES",
+                ADMISSION,
+            ),
+            ADMISSION,
+        )
+        .await;
+    // The payload predates the grant, but the location's event follows it in the ledger.
+    external_location(&mut fixture, X, "late", RENAME).await;
+    let frozen = fixture.report(options()).await;
+    assert_eq!(frozen.plan.direct_immutable_id_grants.len(), 1);
+    for target in [X, Y] {
+        assert_reconciliation(
+            &revoke_on(
+                &fixture,
+                &frozen,
+                &SecurableRef::new(Type::ExternalLocation, target),
+                Privilege::ReadFiles,
+            )
+            .await
+            .unwrap_err(),
+            "grant late-address: legacy source mapping is unproven",
+        );
+    }
+}
+
+#[tokio::test]
+async fn frozen_approval_conflicting_with_live_id_blocks_both_targets() {
+    let mut fixture = catalog(vec![table(Y, "approved")]).await;
+    let source = grant("opaque", X, Type::Table, "SELECT", ADMISSION);
+    fixture.grant("admit", source.clone(), ADMISSION).await;
+    let frozen = fixture
+        .report(PlanOptions {
+            approvals: Some(approval(&source, "admit", Y, "ws")),
+            ..options()
+        })
+        .await;
+    assert_eq!(
+        revoke_on(
+            &fixture,
+            &frozen,
+            &SecurableRef::table(Y),
+            Privilege::Select
+        )
+        .await
+        .unwrap()
+        .grant_ids,
+        ["opaque"],
+    );
+
+    fixture
+        .legacy(
+            2,
+            RENAME,
+            vec![table(X, "created"), table(Y, "approved")],
+            false,
+        )
+        .await;
+    for target in [X, Y] {
+        assert_reconciliation(
+            &revoke_on(
+                &fixture,
+                &frozen,
+                &SecurableRef::table(target),
+                Privilege::Select,
+            )
+            .await
+            .unwrap_err(),
+            "grant opaque: frozen operator approval conflicts with a current live ID",
+        );
+    }
 }
 
 #[tokio::test]

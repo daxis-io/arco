@@ -70,8 +70,12 @@ impl GrantTuple<'_> {
 /// A later cut can use that report for lineage if it still contains its exact
 /// prefix. The report does not admit a fresh migration stage at a later cut.
 /// Direct rows need a live object and unambiguous address evidence at admission.
-/// Catalog IDs use the retained admission window and storage IDs use the ledger
-/// predecessor. Dropped, unmodeled, or otherwise unproved addresses require reconciliation.
+/// Catalogs, schemas, and tables use the retained admission window. External
+/// locations, managed roots, and storage credentials use the ledger predecessor.
+/// Dropped IDs, other direct kinds, and missing proof require reconciliation.
+/// A frozen approval and a competing live ID also require reconciliation for
+/// either target. These revoke checks use the settled cut independently of the
+/// CLI report's classification.
 pub async fn plan_lineage_revoke(
     storage: &ScopedStorage,
     authority: CatalogAuthorityKind,
@@ -147,6 +151,7 @@ pub async fn plan_lineage_revoke(
                 target.is_named_by(mapping.target.kind.as_str(), &mapping.target.id);
             validate_source(
                 &cut,
+                &objects,
                 row,
                 mapping,
                 admitted.get(id).copied(),
@@ -216,6 +221,7 @@ fn unresolved_addresses(frozen: &Plan) -> BTreeMap<&str, &GrantRecord> {
 
 fn validate_source(
     cut: &Cut,
+    objects: &Objects,
     row: &GrantRecord,
     mapping: &Mapping,
     admission: Option<Admission<'_>>,
@@ -243,6 +249,15 @@ fn validate_source(
         return Err(grant_reconciliation(
             id,
             "frozen source incarnation differs",
+        ));
+    }
+    if matches!(mapping.proof, Proof::OperatorApproval { .. })
+        && mapping.target.id != row.object_id
+        && objects.contains_key(&ObjectRef::new(mapping.target.kind, &row.object_id))
+    {
+        return Err(grant_reconciliation(
+            id,
+            "frozen operator approval conflicts with a current live ID",
         ));
     }
     if let Proof::RetainedCatalogHistory {

@@ -6,9 +6,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::{
-    Admission, Cut, GrantHistory, Mapping, MigrationPlan, ObjectRef, Objects, Plan, PlanOptions,
-    PreState, Proof, admission_window, admissions, all_objects, authority_name, grant_admissions,
-    is_canonical_uuid, names_live_id, proves_direct_admission, read_cut, same_tuple,
+    Admission, Cut, GrantHistory, Mapping, MigrationPlan, ObjectRef, Objects, PLAN_VERSION, Plan,
+    PlanOptions, PreState, Proof, admission_window, admissions, all_objects, authority_name,
+    canonical, grant_admissions, is_canonical_uuid, names_live_id, proves_direct_admission,
+    read_cut, same_tuple,
 };
 use crate::authz::privileges::Privilege;
 use crate::authz::securable::SecurableRef;
@@ -20,7 +21,8 @@ use crate::metastore::events::{
 };
 use crate::metastore::ledger::MetastoreLedgerWatermark;
 use crate::metastore::ledger::migration::MigrationLedgerHistory;
-use arco_core::ScopedStorage;
+use arco_core::{BoundScope, ScopedStorage};
+use serde::Serialize;
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct LineageRevokePlan {
@@ -28,6 +30,22 @@ pub struct LineageRevokePlan {
     pub predecessor: Option<MetastoreLedgerWatermark>,
     /// Exact grant IDs that still need tombstones, sorted by ID.
     pub grant_ids: Vec<String>,
+    /// Versioned evidence digest for a candidate checkpoint identity.
+    pub binding: String,
+}
+
+#[derive(Serialize)]
+struct RevokeEvidence<'a> {
+    domain: &'static str,
+    scope: &'a BoundScope,
+    authority: &'static str,
+    frozen_plan_id: &'a str,
+    target: ObjectRef,
+    principal_id: &'a str,
+    privilege: &'static str,
+    // The settled predecessor is part of pre-state, and each selected row carries its ID.
+    pre_state: &'a PreState,
+    selected_rows: &'a [&'a GrantRecord],
 }
 
 pub(super) struct GrantTuple<'a> {
@@ -68,6 +86,8 @@ impl GrantTuple<'_> {
 /// authority ID and `frozen` is the in-memory report produced by migration planning.
 /// A later cut can use that report for lineage if it still contains its exact
 /// prefix. The report does not admit a fresh migration stage at a later cut.
+/// The caller supplies the trusted planner report. Its digest verifies content
+/// identity, while provenance and approvals remain the caller's responsibility.
 /// Direct rows need a live object and unambiguous address evidence at admission.
 /// Catalogs, schemas, and tables use the retained admission window. External
 /// locations, managed roots, and storage credentials use the ledger predecessor.
@@ -85,13 +105,19 @@ pub async fn plan_lineage_revoke(
     principal_id: &str,
     privilege: Privilege,
 ) -> Result<LineageRevokePlan> {
-    let frozen = &frozen.plan;
-    if !frozen.scope.is(storage.scope()) || frozen.authority != authority_name(authority) {
+    let MigrationPlan { plan_id, plan } = frozen;
+    if !plan.scope.is(storage.scope()) || plan.authority != authority_name(authority) {
         return Err(reconcile("frozen report scope or authority differs"));
+    }
+    if plan.version != PLAN_VERSION {
+        return Err(reconcile("unsupported frozen plan version"));
+    }
+    if canonical::plan_hash(plan)? != *plan_id {
+        return Err(reconcile("frozen plan digest mismatch"));
     }
     let options = PlanOptions {
         authority,
-        clock_skew_ms: frozen.clock_skew_ms,
+        clock_skew_ms: plan.clock_skew_ms,
         approvals: None,
         identity_binding: None,
     };
@@ -108,20 +134,66 @@ pub async fn plan_lineage_revoke(
             }
             other => other,
         })?;
-    check_prefix(&cut, &frozen.pre_state)?;
+    check_prefix(&cut, &plan.pre_state)?;
 
-    let mappings = frozen_mappings(frozen);
-    let unresolved = unresolved_addresses(frozen);
     let metastore_id = storage
         .scope()
         .metastore_id()
         .unwrap_or_else(|| storage.workspace_id());
+    let rows = select_rows(&cut, plan, target, &tuple, metastore_id)?;
+    let binding = canonical::plan_hash(&RevokeEvidence {
+        domain: "adr-045-lineage-revoke/v1",
+        scope: &plan.scope,
+        authority: plan.authority,
+        frozen_plan_id: plan_id,
+        target: ObjectRef::new(tuple.kind, target.id()),
+        principal_id,
+        privilege: privilege.as_str(),
+        pre_state: &cut.pre_state,
+        selected_rows: &rows,
+    })?;
+    Ok(LineageRevokePlan {
+        predecessor: cut.pre_state.metastore_head,
+        grant_ids: rows.iter().map(|row| row.grant_id.clone()).collect(),
+        binding,
+    })
+}
+
+/// Replan against a fresh read-only cut and require the expected evidence binding.
+/// Even unrelated changes to bound state invalidate it. A match identifies only
+/// the observed cut. Callers still need separate authorization and a write fence.
+pub async fn verify_lineage_revoke(
+    storage: &ScopedStorage,
+    authority: CatalogAuthorityKind,
+    frozen: &MigrationPlan,
+    target: &SecurableRef,
+    principal_id: &str,
+    privilege: Privilege,
+    expected_binding: &str,
+) -> Result<LineageRevokePlan> {
+    let plan =
+        plan_lineage_revoke(storage, authority, frozen, target, principal_id, privilege).await?;
+    if plan.binding != expected_binding {
+        return Err(reconcile("revoke evidence binding differs"));
+    }
+    Ok(plan)
+}
+
+fn select_rows<'a>(
+    cut: &'a Cut,
+    frozen: &Plan,
+    target: &SecurableRef,
+    tuple: &GrantTuple<'_>,
+    metastore_id: &str,
+) -> Result<Vec<&'a GrantRecord>> {
+    let mappings = frozen_mappings(frozen);
+    let unresolved = unresolved_addresses(frozen);
     let objects = all_objects(&cut.history.current, metastore_id, &cut.state);
     let admitted = admissions(&cut.retained.events, &cut.retained.witnesses);
     // Disabling a row keeps its original address evidence, rather than resetting its time window.
     // This evidence never substitutes for an active legacy mapping admission.
     let addresses = grant_admissions(&cut.retained.events, &cut.retained.witnesses, true);
-    let mut grant_ids = Vec::new();
+    let mut rows = Vec::new();
     for row in cut.state.grants.values().filter(|row| tuple.matches(row)) {
         let id = row.grant_id.as_str();
         let exact_target = target.is_named_by(&row.object_type, &row.object_id);
@@ -139,7 +211,7 @@ pub async fn plan_lineage_revoke(
                 &cut.retained.events,
                 &key,
                 addresses.get(id).copied(),
-                options.clock_skew_ms,
+                frozen.clock_skew_ms,
             )
         };
         if let Some(mapping) = mappings.get(id) {
@@ -151,7 +223,7 @@ pub async fn plan_lineage_revoke(
             let selects_source =
                 target.is_named_by(mapping.target.kind.as_str(), &mapping.target.id);
             validate_source(
-                &cut,
+                cut,
                 &objects,
                 row,
                 mapping,
@@ -159,7 +231,7 @@ pub async fn plan_lineage_revoke(
                 selects_source,
             )?;
             if selects_source {
-                grant_ids.push(row.grant_id.clone());
+                rows.push(row);
             }
         } else if !direct()? {
             return Err(grant_reconciliation(
@@ -168,13 +240,10 @@ pub async fn plan_lineage_revoke(
             ));
         } else if exact_target {
             // A disabled direct row still names this tuple. Legacy selection needs admission evidence.
-            grant_ids.push(row.grant_id.clone());
+            rows.push(row);
         }
     }
-    Ok(LineageRevokePlan {
-        predecessor: cut.pre_state.metastore_head,
-        grant_ids,
-    })
+    Ok(rows)
 }
 
 fn frozen_mappings(frozen: &Plan) -> BTreeMap<&str, Option<&Mapping>> {

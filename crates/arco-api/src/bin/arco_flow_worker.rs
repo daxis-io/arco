@@ -48,6 +48,7 @@ use arco_core::ScopedStorage;
 use arco_core::lifecycle::Lifecycle;
 use arco_core::observability::{LogFormat, init_logging};
 use arco_core::storage::WritePrecondition;
+use arco_flow::error::Error as FlowError;
 use arco_flow::orchestration::worker_contract::WorkerDispatchEnvelope;
 use arco_flow::service::{FlowService, arm_process_exit, lifecycle_from_env, serve};
 use arco_storage::from_bucket;
@@ -105,6 +106,13 @@ impl WorkerError {
 
 impl IntoResponse for WorkerError {
     fn into_response(self) -> Response {
+        if let Some(message) = self
+            .error
+            .downcast_ref::<FlowError>()
+            .and_then(FlowError::missing_manifest_pointer_message)
+        {
+            return arco_flow::service::flow_conflict_response(&message);
+        }
         if self.status == StatusCode::SERVICE_UNAVAILABLE {
             tracing::warn!(error = %self.error, "flow worker refused a dispatch");
         } else {
@@ -826,6 +834,18 @@ async fn post_json(
         .with_context(|| format!("failed to read response body from POST {url}"))?;
 
     if !accepted.contains(&status) {
+        if status == StatusCode::CONFLICT
+            && let Ok(body) = serde_json::from_slice::<Value>(&bytes)
+            && body.get("code").and_then(Value::as_str) == Some("CONFLICT")
+            && let Some(message) = body.get("message").and_then(Value::as_str)
+        {
+            let error = FlowError::from(arco_core::Error::PreconditionFailed {
+                message: message.to_owned(),
+            });
+            if error.missing_manifest_pointer_message().is_some() {
+                return Err(error.into());
+            }
+        }
         let body = String::from_utf8_lossy(&bytes);
         bail!("POST {url} returned {status}: {body}");
     }
@@ -1317,6 +1337,7 @@ mod tests {
     /// is notified.
     #[derive(Clone, Default)]
     struct FakeApi {
+        started_conflict: Option<&'static str>,
         started_entered: Arc<tokio::sync::Notify>,
         release: Arc<tokio::sync::Notify>,
         callbacks: Arc<std::sync::Mutex<Vec<(String, Value)>>>,
@@ -1332,6 +1353,9 @@ mod tests {
         let body: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
         if path.ends_with("/started") {
             api.callbacks.lock().expect("callbacks").push((path, body));
+            if let Some(message) = api.started_conflict {
+                return arco_flow::service::flow_conflict_response(message);
+            }
             // TaskStarted is now durable on the API side; hold the response.
             api.started_entered.notify_one();
             api.release.notified().await;
@@ -1524,6 +1548,49 @@ mod tests {
             .collect();
         assert_eq!(completed.len(), 1, "{callbacks:?}");
         assert_eq!(completed[0].1["outcome"], "SUCCEEDED");
+    }
+
+    #[tokio::test]
+    async fn dispatch_preserves_only_the_upstream_pointer_conflict() {
+        let missing = "orchestration manifest pointer is missing; bootstrap refused (observed canonical snapshots: [])";
+        for (message, expected) in [
+            (missing, StatusCode::CONFLICT),
+            (
+                "attempt_already_completed",
+                StatusCode::INTERNAL_SERVER_ERROR,
+            ),
+        ] {
+            let api = FakeApi {
+                started_conflict: Some(message),
+                ..FakeApi::default()
+            };
+            let api_url = spawn_fake_api(api.clone()).await;
+            let lifecycle = test_lifecycle(Duration::from_secs(5), Duration::from_secs(5));
+            let router = worker_router(worker_state(&api_url, &lifecycle));
+            let mut envelope = envelope_fixture(Some("task-2".into()));
+            envelope.callback_base_url = api_url;
+            let response = tower::ServiceExt::oneshot(
+                router,
+                axum::http::Request::post("/dispatch")
+                    .header("content-type", "application/json")
+                    .body(axum::body::Body::from(
+                        serde_json::to_vec(&envelope).expect("envelope"),
+                    ))
+                    .expect("request"),
+            )
+            .await
+            .expect("response");
+            assert_eq!(response.status(), expected);
+            let bytes = axum::body::to_bytes(response.into_body(), 4096)
+                .await
+                .expect("body");
+            let body: Value = serde_json::from_slice(&bytes).expect("JSON");
+            if expected == StatusCode::CONFLICT {
+                assert_eq!(body["code"], "CONFLICT");
+                assert_eq!(body["message"], missing);
+            }
+            assert_eq!(api.callbacks.lock().expect("callbacks").len(), 1);
+        }
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

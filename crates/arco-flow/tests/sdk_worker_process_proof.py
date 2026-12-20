@@ -291,7 +291,7 @@ try:
         with socket.socket() as sock:
             sock.bind(('127.0.0.1', port))
     ROOT.mkdir(mode=0o700, parents=True, exist_ok=False)
-    for name in ('arco-api', 'arco_flow_dispatcher'):
+    for name in ('arco-api', 'arco_flow_dispatcher', 'arco_flow_compactor'):
         receipt.setdefault('binaries', {})[name] = hashlib.sha256((BIN / name).read_bytes()).hexdigest()
     receipt['sourceCommit'] = subprocess.check_output(['git', '-C', str(SOURCE), 'rev-parse', 'HEAD'], text=True).strip()
     receipt['sourceDiffSha256'] = hashlib.sha256(subprocess.check_output(['git', '-C', str(SOURCE), 'diff', 'HEAD'])).hexdigest()
@@ -337,6 +337,9 @@ try:
     s3 = boto3.client('s3', endpoint_url=S3, aws_access_key_id='local-test', aws_secret_access_key='local-test',
                       region_name='us-east-1', config=Config(proxies={}))
     s3.create_bucket(Bucket=BUCKET)
+    subprocess.run([str(BIN / 'arco_flow_compactor'), 'provision-workspace'],
+                   env={**base_env, **storage_env, 'ARCO_TENANT_ID': TENANT,
+                        'ARCO_WORKSPACE_ID': WORKSPACE}, check=True, timeout=30)
 
     ingress = ThreadingHTTPServer(('127.0.0.1', INGRESS_PORT), Ingress)
     threading.Thread(target=ingress.serve_forever, daemon=True).start()

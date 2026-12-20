@@ -1030,6 +1030,39 @@ impl DurableAuditSink {
         Ok(records.into_values().collect())
     }
 
+    /// Reads one previously acknowledged class A attempt by exact scoped ID.
+    ///
+    /// # Errors
+    /// Returns an error for a missing, malformed or foreign attempt.
+    pub async fn load_attempt(
+        &self,
+        scope: &DecisionAuditScope,
+        id: &str,
+    ) -> crate::Result<DecisionAuditRecord> {
+        if id.parse::<ulid::Ulid>().is_err() {
+            return Err(crate::Error::InvalidInput(
+                "invalid audit attempt ID".into(),
+            ));
+        }
+        let storage = self.scoped_storage(scope)?;
+        let bytes = storage
+            .get(&format!("decision-audit/v1/attempts/{id}.json"))
+            .await?;
+        let records = decode_audit_batch(&bytes).map_err(|error| crate::Error::Serialization {
+            message: error.to_string(),
+        })?;
+        let mut records = records.into_iter();
+        let record = records.next().filter(|record| {
+            record.id == id
+                && record.fields.scope == *scope
+                && record.kind == DecisionAuditKind::Attempt
+        });
+        match (record, records.next()) {
+            (Some(record), None) => Ok(record),
+            _ => Err(crate::Error::storage("invalid durable audit attempt")),
+        }
+    }
+
     /// Returns the proven result of an attempt, or `None` for unknown.
     ///
     /// # Errors

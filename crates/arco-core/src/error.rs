@@ -44,6 +44,13 @@ pub enum Error {
         source: Option<Box<dyn std::error::Error + Send + Sync>>,
     },
 
+    /// The backend does not implement the requested optional operation.
+    #[error("unsupported storage operation: {operation}")]
+    UnsupportedOperation {
+        /// Name of the unsupported operation.
+        operation: &'static str,
+    },
+
     /// A serialization or deserialization error occurred.
     #[error("serialization error: {message}")]
     Serialization {
@@ -79,6 +86,19 @@ pub enum Error {
     PreconditionFailed {
         /// Description of the failed precondition.
         message: String,
+    },
+
+    /// Another holder kept the distributed lock for the whole bounded wait.
+    ///
+    /// Nothing was applied, and retrying later can succeed. It is distinct from
+    /// [`Error::PreconditionFailed`], which reports a stale version or a
+    /// failed compare-and-set.
+    #[error("lock held by {holder} after {retries} retries")]
+    LockContended {
+        /// The current lock holder, as recorded on the lock object.
+        holder: String,
+        /// How many acquisition attempts were made before giving up.
+        retries: u32,
     },
 
     /// An internal error occurred that should not happen in normal operation.

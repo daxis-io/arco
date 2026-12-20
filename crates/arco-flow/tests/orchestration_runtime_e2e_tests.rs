@@ -52,6 +52,7 @@ async fn operator_pause_survives_l0_reload_after_newer_chunk_progress() {
         "workspace-prod",
     )
     .unwrap();
+    MicroCompactor::provision_workspace(&storage).await.unwrap();
     let ledger = LedgerWriter::new(storage.clone());
     let compactor = MicroCompactor::new(storage);
     let timestamp = ulid::Ulid::new().timestamp_ms();
@@ -297,6 +298,7 @@ async fn manifest_storage() -> ScopedStorage {
         "workspace-prod",
     )
     .unwrap();
+    MicroCompactor::provision_workspace(&storage).await.unwrap();
     storage
         .put_raw(
             ApiPaths::manifest_latest_index_path(),

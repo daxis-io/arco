@@ -45,6 +45,9 @@
     reason = "corpus harness: owns and indexes JSON fixtures, fails fast on setup errors and prints its findings report"
 )]
 
+#[path = "support/metadata_reader.rs"]
+mod metadata_reader;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::io::Write as _;
@@ -64,9 +67,9 @@ use axum::body::{Body, to_bytes};
 use axum::http::{Request, StatusCode};
 use iceberg::TableRequirement;
 use iceberg::spec::{
-    FormatVersion, PartitionSpec, Schema as IcebergSchema, SnapshotReference, SortOrder, Summary,
-    TableMetadata as IcebergMetadata, TableMetadataBuilder,
+    FormatVersion, SnapshotReference, TableMetadata as IcebergMetadata, TableMetadataBuilder,
 };
+use metadata_reader::{array, read_metadata};
 use serde_json::{Value, json};
 use tower::ServiceExt;
 
@@ -141,8 +144,8 @@ const V1_EMPTY_TABLE_OMITS: &[&str] = &[
     "snapshots",
 ];
 
-/// Arco's create writes `"partition-specs": []` and `"sort-orders": []` when
-/// the request has none. iceberg-rust reads them as the unpartitioned spec 0
+/// Older Arco versions wrote `"partition-specs": []` and `"sort-orders": []` when
+/// the create request omitted them. iceberg-rust reads them as the unpartitioned spec 0
 /// and the unsorted order 0, which the spec says they mean.
 const DEFAULT_SPEC_AND_ORDER: &[&str] = &[
     "partition-specs/0",
@@ -203,12 +206,18 @@ const EXPECTATIONS: &[Expectation] = &[
         ..expect("fixture-schemaless")
     },
     // Create.
-    empty_spec_and_order("create-unpartitioned", EMPTY_TABLE_OMITS),
+    Expectation {
+        iceberg_output_omits: EMPTY_TABLE_OMITS,
+        ..expect("create-unpartitioned")
+    },
     Expectation {
         iceberg_output_omits: EMPTY_LOGS_OMITS,
         ..expect("create-partitioned-sorted")
     },
-    empty_spec_and_order("create-for-upgrade", EMPTY_TABLE_OMITS),
+    Expectation {
+        iceberg_output_omits: EMPTY_TABLE_OMITS,
+        ..expect("create-for-upgrade")
+    },
     // Single-table commits on a partitioned, sorted table.
     expect("commit-append"),
     expect("commit-branch-and-tag"),
@@ -296,15 +305,30 @@ const EXPECTATIONS: &[Expectation] = &[
     },
     // The multi-table coordinator and the one-table transaction route, on
     // tables created without a spec or order.
-    empty_spec_and_order("transaction-two-tables-a", EMPTY_PROPERTIES_OMITS),
-    empty_spec_and_order("transaction-two-tables-b", EMPTY_PROPERTIES_OMITS),
-    empty_spec_and_order("transaction-one-table", EMPTY_PROPERTIES_OMITS),
+    Expectation {
+        iceberg_output_omits: EMPTY_PROPERTIES_OMITS,
+        ..expect("transaction-two-tables-a")
+    },
+    Expectation {
+        iceberg_output_omits: EMPTY_PROPERTIES_OMITS,
+        ..expect("transaction-two-tables-b")
+    },
+    Expectation {
+        iceberg_output_omits: EMPTY_PROPERTIES_OMITS,
+        ..expect("transaction-one-table")
+    },
 ];
 
 /// Frozen files whose findings differ from what Arco writes now. Before the
 /// interim stopgap (#566), Arco's commit and register paths kept only modeled
 /// fields and accepted an upgrade to v3. These files are still in storage.
 const PRE_STOPGAP_EXPECTATIONS: &[Expectation] = &[
+    // These tables predate explicit unpartitioned and unsorted defaults on create.
+    empty_spec_and_order("create-unpartitioned", EMPTY_TABLE_OMITS),
+    empty_spec_and_order("create-for-upgrade", EMPTY_TABLE_OMITS),
+    empty_spec_and_order("transaction-two-tables-a", EMPTY_PROPERTIES_OMITS),
+    empty_spec_and_order("transaction-two-tables-b", EMPTY_PROPERTIES_OMITS),
+    empty_spec_and_order("transaction-one-table", EMPTY_PROPERTIES_OMITS),
     // Arco accepted `upgrade-format-version` to 3 and kept only its modeled
     // fields, so it wrote v3 without the required `next-row-id`.
     Expectation {
@@ -376,7 +400,6 @@ type View = BTreeMap<String, Value>;
 /// Runs checks (a), (b) and (c) on one entry.
 fn check(entry: &Entry) -> Outcome {
     let mut outcome = Outcome::default();
-    let raw: Value = serde_json::from_slice(&entry.bytes).expect("corpus entry is JSON");
 
     let arco = match serde_json::from_slice::<ArcoMetadata>(&entry.bytes) {
         Ok(arco) => Some(arco),
@@ -387,10 +410,10 @@ fn check(entry: &Entry) -> Outcome {
     };
 
     // (a) iceberg-rust parses the entry.
-    let iceberg = match serde_json::from_slice::<IcebergMetadata>(&entry.bytes) {
+    let iceberg = match read_metadata(&entry.bytes) {
         Ok(iceberg) => iceberg,
         Err(err) => {
-            outcome.iceberg_rejected = Some(diagnose_rejection(&raw, &err));
+            outcome.iceberg_rejected = Some(err);
             return outcome;
         }
     };
@@ -500,70 +523,6 @@ fn arco_required_keys() -> BTreeSet<String> {
 
 fn show(value: Option<&Value>) -> String {
     value.map_or_else(|| "<absent>".to_string(), ToString::to_string)
-}
-
-/// Names the cause when iceberg-rust rejects an entry.
-///
-/// iceberg-rust deserializes metadata through an untagged enum, so a
-/// structural mismatch only reports "did not match any variant". Parsing the
-/// components on their own names the cause.
-fn diagnose_rejection(raw: &Value, err: &serde_json::Error) -> String {
-    let message = err.to_string();
-    if !message.contains("did not match any variant") {
-        return message;
-    }
-    let format_version = raw["format-version"].as_i64();
-    if format_version == Some(3) && raw.get("next-row-id").is_none() {
-        // Name every cause, not just the first: retry with a `next-row-id`.
-        let mut with_next_row_id = raw.clone();
-        with_next_row_id["next-row-id"] = json!(0);
-        return match serde_json::from_value::<IcebergMetadata>(with_next_row_id.clone()) {
-            Ok(_) => "v3 metadata has no next-row-id; it parses once one is added".to_string(),
-            Err(err) => format!(
-                "v3 metadata has no next-row-id; with one added: {}",
-                diagnose_rejection(&with_next_row_id, &err)
-            ),
-        };
-    }
-    for schema in array(raw, "schemas") {
-        if let Err(err) = serde_json::from_value::<IcebergSchema>(schema.clone()) {
-            return format!("schema {}: {err}", schema["schema-id"]);
-        }
-    }
-    for spec in array(raw, "partition-specs") {
-        if let Err(err) = serde_json::from_value::<PartitionSpec>(spec.clone()) {
-            return format!("partition spec {}: {err}", spec["spec-id"]);
-        }
-    }
-    for order in array(raw, "sort-orders") {
-        if let Err(err) = serde_json::from_value::<SortOrder>(order.clone()) {
-            return format!("sort order {}: {err}", order["order-id"]);
-        }
-    }
-    if format_version.is_some_and(|version| version >= 2) {
-        for snapshot in array(raw, "snapshots") {
-            let summary = snapshot.get("summary").cloned().unwrap_or(Value::Null);
-            if let Err(err) = serde_json::from_value::<Summary>(summary) {
-                return format!("snapshot {} summary: {err}", snapshot["snapshot-id"]);
-            }
-        }
-    }
-    if let Some(refs) = raw.get("refs").and_then(Value::as_object) {
-        for (name, reference) in refs {
-            if let Err(err) = serde_json::from_value::<SnapshotReference>(reference.clone()) {
-                return format!("ref {name}: {err}");
-            }
-        }
-    }
-    message
-}
-
-fn array<'a>(value: &'a Value, key: &str) -> impl Iterator<Item = &'a Value> {
-    value
-        .get(key)
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
 }
 
 fn insert(view: &mut View, path: String, value: Option<&Value>) {
@@ -1650,7 +1609,7 @@ async fn live_corpus() -> LiveCorpus {
 /// Create, then single-table commits, including the shapes iceberg-rust
 /// rejects.
 async fn create_and_commit_scenarios(h: &mut Harness) {
-    // Create: no spec or order (empty lists), then partitioned and sorted with
+    // Create: no spec or order (explicit defaults), then partitioned and sorted with
     // nested types (last-partition-id 0, last-column-id from top level only).
     h.create(
         "create-unpartitioned",

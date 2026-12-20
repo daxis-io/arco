@@ -46,7 +46,9 @@ another service (`arco-compactor` has its own `healthcheck` subcommand).
 `arco-api` refuses to start until it is configured. Without
 `ARCO_ENVIRONMENT` it exits with `ARCO_ENVIRONMENT is required`. Outside the
 debug dev posture it also needs a storage bucket and JWT settings. See
-[Deploying Arco](../operations/deploying.md) for the required settings.
+[Deploying Arco](../operations/deploying.md) for the required settings, and
+the [Quick Start](quickstart.md) for a local stack built from this image's
+Dockerfile.
 
 ### Verify the signature and attestations
 
@@ -153,3 +155,32 @@ cd docs/guide && mdbook build
 ```
 
 If these commands pass, your local environment is ready for development and documentation changes.
+
+### Run the Tests and Gates
+
+```bash
+cargo test --workspace --all-features --exclude arco-flow --exclude arco-api
+cargo xtask repo-hygiene-check
+```
+
+The OpenAPI contract is tracked at `crates/arco-api/openapi.json`; use it as
+the canonical REST contract snapshot in review and CI.
+
+### Run the Local Pipeline UAT
+
+```bash
+bash scripts/run_local_pipeline_uat.sh
+```
+
+This no-cloud UAT writes sample Parquet data, registers and reads catalog
+metadata, stages and commits a Delta table log, deploys a manifest, dispatches
+a task, completes the callback, and verifies the final run and task state. It
+uses no cloud services and executes no SQL; SQL execution belongs in a
+client-supplied engine.
+
+To run the same UAT inside a Linux container, as an unprivileged user, with a
+running Docker daemon:
+
+```bash
+bash scripts/run_local_pipeline_uat_container.sh
+```

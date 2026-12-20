@@ -19,8 +19,8 @@ use futures::{FutureExt as _, stream::BoxStream};
 use object_store::memory::InMemory;
 use object_store::path::Path as ObjectStorePath;
 use object_store::{
-    DynObjectStore, GetOptions, GetResult, ListResult, MultipartUpload, ObjectStore, PutMode,
-    PutMultipartOpts, PutOptions, PutPayload, PutResult, UpdateVersion,
+    CopyOptions, DynObjectStore, GetOptions, GetResult, ListResult, MultipartUpload, ObjectStore,
+    ObjectStoreExt, PutMode, PutMultipartOptions, PutOptions, PutPayload, PutResult, UpdateVersion,
 };
 
 #[derive(Debug, Default)]
@@ -33,7 +33,10 @@ struct TestStore {
     writes: Mutex<Vec<PutMode>>,
     reads: Mutex<Vec<GetOptions>>,
     extra_range_body: Option<Bytes>,
-    range_size_override: Option<usize>,
+    extra_full_body: Option<Bytes>,
+    range_size_override: Option<u64>,
+    full_size_override: Option<u64>,
+    omit_etag: bool,
 }
 
 impl fmt::Display for TestStore {
@@ -69,7 +72,7 @@ impl ObjectStore for TestStore {
     async fn put_multipart_opts(
         &self,
         location: &ObjectStorePath,
-        options: PutMultipartOpts,
+        options: PutMultipartOptions,
     ) -> object_store::Result<Box<dyn MultipartUpload>> {
         self.inner.put_multipart_opts(location, options).await
     }
@@ -83,10 +86,14 @@ impl ObjectStore for TestStore {
         let requested = options.range.clone();
         let range = requested.is_some();
         let mut result = self.inner.get_opts(location, options).await?;
-        if range && let Some(extra) = &self.extra_range_body {
+        if let Some(extra) = if range {
+            &self.extra_range_body
+        } else {
+            &self.extra_full_body
+        } {
             let bytes = result.bytes().await?;
             result = self.inner.get_opts(location, GetOptions::default()).await?;
-            result.range = 0..bytes.len();
+            result.range = 0..bytes.len() as u64;
             result.payload =
                 object_store::GetResultPayload::Stream(Box::pin(futures::stream::iter([
                     Ok(bytes),
@@ -99,17 +106,27 @@ impl ObjectStore for TestStore {
             result.meta.size = size;
             result.range = range.start..range.end.min(size);
         }
+        if !range && let Some(size) = self.full_size_override {
+            result.meta.size = size;
+            result.range = 0..size;
+        }
+        if self.omit_etag {
+            result.meta.e_tag = None;
+        }
         Ok(result)
     }
 
-    async fn delete(&self, location: &ObjectStorePath) -> object_store::Result<()> {
-        self.inner.delete(location).await
+    fn delete_stream(
+        &self,
+        locations: BoxStream<'static, object_store::Result<ObjectStorePath>>,
+    ) -> BoxStream<'static, object_store::Result<ObjectStorePath>> {
+        self.inner.delete_stream(locations)
     }
 
     fn list(
         &self,
         prefix: Option<&ObjectStorePath>,
-    ) -> BoxStream<'_, object_store::Result<object_store::ObjectMeta>> {
+    ) -> BoxStream<'static, object_store::Result<object_store::ObjectMeta>> {
         self.inner.list(prefix)
     }
 
@@ -120,16 +137,13 @@ impl ObjectStore for TestStore {
         self.inner.list_with_delimiter(prefix).await
     }
 
-    async fn copy(&self, from: &ObjectStorePath, to: &ObjectStorePath) -> object_store::Result<()> {
-        self.inner.copy(from, to).await
-    }
-
-    async fn copy_if_not_exists(
+    async fn copy_opts(
         &self,
         from: &ObjectStorePath,
         to: &ObjectStorePath,
+        options: CopyOptions,
     ) -> object_store::Result<()> {
-        self.inner.copy_if_not_exists(from, to).await
+        self.inner.copy_opts(from, to, options).await
     }
 }
 
@@ -572,7 +586,7 @@ async fn bounded_ranges_preserve_arco_eof_and_invalid_input_contract() {
 
 #[tokio::test]
 async fn bounded_ranges_do_not_allocate_from_untrusted_reported_size() {
-    for reported in [Some(usize::MAX), None] {
+    for reported in [Some(u64::MAX), None] {
         let store = Arc::new(TestStore {
             range_size_override: reported,
             ..Default::default()
@@ -601,4 +615,154 @@ async fn bounded_ranges_do_not_allocate_from_untrusted_reported_size() {
             assert_eq!(result.unwrap(), Bytes::from_static(b"abcd"));
         }
     }
+}
+
+#[tokio::test]
+async fn bounded_read_returns_the_gets_bytes_and_cas_version_without_heads() {
+    let store = Arc::new(TestStore::default());
+    let backend =
+        ObjectStoreBackend::new_with_conditional_write_store(store.clone(), store.clone(), None);
+    backend
+        .put(
+            "head",
+            Bytes::from_static(b"first"),
+            WritePrecondition::DoesNotExist,
+        )
+        .await
+        .unwrap();
+    let (bytes, meta) = backend.get_bounded_with_meta("head", 5).await.unwrap();
+    assert_eq!(bytes, Bytes::from_static(b"first"));
+    assert_eq!(meta.size, 5);
+    assert_eq!(meta.path, "head");
+    let reads = store.reads.lock().unwrap().clone();
+    assert_eq!(reads.len(), 1, "a bounded versioned read is one GET");
+    assert!(!reads[0].head);
+    backend
+        .put(
+            "head",
+            Bytes::from_static(b"other"),
+            WritePrecondition::None,
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        backend
+            .put(
+                "head",
+                Bytes::from_static(b"stale"),
+                WritePrecondition::MatchesVersion(meta.version)
+            )
+            .await
+            .unwrap(),
+        WriteResult::PreconditionFailed { .. }
+    ));
+    assert_eq!(bytes, Bytes::from_static(b"first"));
+}
+
+#[tokio::test]
+async fn bounded_read_rejects_oversize_and_preserves_empty_and_missing_objects() {
+    let backend = ordered_memory_adapter();
+    backend
+        .put(
+            "head",
+            Bytes::from_static(b"first"),
+            WritePrecondition::DoesNotExist,
+        )
+        .await
+        .unwrap();
+    assert!(backend.get_bounded_with_meta("head", 4).await.is_err());
+    assert!(backend.get_bounded_with_meta("head", 0).await.is_err());
+    backend
+        .put("empty", Bytes::new(), WritePrecondition::DoesNotExist)
+        .await
+        .unwrap();
+    let (bytes, meta) = backend.get_bounded_with_meta("empty", 0).await.unwrap();
+    assert!(bytes.is_empty());
+    assert_eq!(meta.size, 0);
+    assert!(matches!(
+        backend.get_bounded_with_meta("missing", 5).await,
+        Err(arco_core::Error::NotFound(_))
+    ));
+}
+
+#[tokio::test]
+async fn bounded_read_rejects_a_body_longer_than_its_metadata() {
+    let store = Arc::new(TestStore {
+        extra_full_body: Some(Bytes::from_static(b"overflow")),
+        ..Default::default()
+    });
+    store
+        .inner
+        .put(
+            &ObjectStorePath::from("head"),
+            Bytes::from_static(b"body").into(),
+        )
+        .await
+        .unwrap();
+    let backend = ObjectStoreBackend::new_with_conditional_write_store(store.clone(), store, None);
+    assert!(backend.get_bounded_with_meta("head", 32).await.is_err());
+}
+
+#[tokio::test]
+async fn bounded_read_rejects_short_body_oversize_metadata_and_missing_etag() {
+    for (full_size_override, omit_etag) in [(Some(8), false), (Some(u64::MAX), false), (None, true)]
+    {
+        let store = Arc::new(TestStore {
+            full_size_override,
+            omit_etag,
+            ..Default::default()
+        });
+        store
+            .inner
+            .put(
+                &ObjectStorePath::from("head"),
+                Bytes::from_static(b"body").into(),
+            )
+            .await
+            .unwrap();
+        let backend =
+            ObjectStoreBackend::new_with_conditional_write_store(store.clone(), store, None);
+        assert!(backend.get_bounded_with_meta("head", 16).await.is_err());
+    }
+}
+
+#[tokio::test]
+async fn scoped_bounded_read_preserves_path_isolation_and_native_get() {
+    let store = Arc::new(TestStore::default());
+    let backend = Arc::new(ObjectStoreBackend::new_with_conditional_write_store(
+        store.clone(),
+        store.clone(),
+        None,
+    ));
+    let scope = arco_core::ScopedStorage::new(backend, "tenant", "workspace").unwrap();
+    scope
+        .put_raw(
+            "head",
+            Bytes::from_static(b"body"),
+            WritePrecondition::DoesNotExist,
+        )
+        .await
+        .unwrap();
+    let (bytes, meta) = scope.get_bounded_with_meta("head", 4).await.unwrap();
+    assert_eq!(bytes, Bytes::from_static(b"body"));
+    assert_eq!(meta.path, "tenant=tenant/workspace=workspace/head");
+    assert_eq!(store.reads.lock().unwrap().len(), 1);
+    let root = arco_core::RootStorage::from(scope.clone());
+    assert_eq!(
+        root.get_bounded_with_meta("head", 4).await.unwrap().0,
+        bytes
+    );
+    let authority = arco_core::ScopedAuthorityStore::new(root);
+    assert_eq!(
+        authority.get_bounded_with_meta("head", 4).await.unwrap().0,
+        bytes
+    );
+    assert_eq!(store.reads.lock().unwrap().len(), 3);
+    assert!(
+        scope
+            .get_bounded_with_meta("../other/head", 4)
+            .await
+            .is_err()
+    );
+    assert_eq!(store.reads.lock().unwrap().len(), 3);
 }

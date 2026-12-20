@@ -1482,7 +1482,7 @@ impl ControlMvpMaintenanceWorker {
                 RetainedRootKind::Snapshot => "snapshot",
                 RetainedRootKind::Export => "export",
                 // A job's own source protection is not a reader pin.
-                RetainedRootKind::Maintenance => continue,
+                RetainedRootKind::Maintenance | RetainedRootKind::ManagedDeltaSnapshot => continue,
             };
             for reference in root.authorities {
                 if reference.scope() != &store.scope {

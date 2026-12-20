@@ -284,6 +284,13 @@ pub enum MetastoreMutation {
     CatalogObjectUpserted(CatalogObjectRecord),
     /// Upsert a principal by stable ID.
     PrincipalUpserted(PrincipalRecord),
+    /// Bind a bootstrap principal to the post-marker identity configuration.
+    PrincipalIdentityBound {
+        /// Stable workspace or tenant principal ID.
+        principal_id: String,
+        /// Exact issuer and principal claim.
+        binding: crate::authz::decision::IdentityBinding,
+    },
     /// Upsert a grant by stable ID.
     GrantUpserted(GrantRecord),
     /// Occupy a prepared grant's immutable native event slot after a failed append.

@@ -70,6 +70,7 @@ impl HttpTaskEnqueuer for DispatchQueue {
 async fn seed_dispatches(task_count: usize) -> ScopedStorage {
     let storage =
         ScopedStorage::new(Arc::new(MemoryBackend::new()), "tenant", "workspace").unwrap();
+    MicroCompactor::provision_workspace(&storage).await.unwrap();
     let event = |data| OrchestrationEvent::new("tenant", "workspace", data);
     let mut events = vec![event(OrchestrationEventData::RunTriggered {
         run_id: "run".into(),
@@ -271,4 +272,13 @@ fn dispatcher_rejects_attempt_cap_below_burst_cap() {
         .err()
         .unwrap();
     assert!(error.to_string().contains("ARCO_FLOW_DISPATCH_ATTEMPT_CAP"));
+}
+
+#[test]
+fn dispatcher_maps_missing_pointer_to_conflict() {
+    let response = ApiError::from(Error::MissingManifestPointer {
+        reason: crate::error::MissingPointerReason::CanonicalSnapshots(Vec::new()),
+    })
+    .into_response();
+    assert_eq!(response.status(), StatusCode::CONFLICT);
 }

@@ -13,8 +13,13 @@ from moraine_one_put_loopback import BUCKET, Fixture, error
 
 
 @contextmanager
-def rehearsal(evidence):
-    fixture = Fixture()
+def rehearsal(evidence, *, gc_workspace=None):
+    if gc_workspace:
+        from catalog_inline_retention import DiskFixture
+
+        fixture = DiskFixture(evidence / "fixture.sqlite", delete_markers=True)
+    else:
+        fixture = Fixture()
     root = "local/moraine-one-put-" + uuid.uuid4().hex
     observed = Counter()
     failures = []
@@ -29,26 +34,50 @@ def rehearsal(evidence):
             try:
                 url = urlsplit(self.path)
                 key = unquote(url.path).removeprefix(f"/{BUCKET}/")
-                assert not url.query and key.startswith(
-                    f"{root}/tenant=moraine/workspace="
-                )
+                actor = SimpleNamespace(label="rehearsal", workspace=gc_workspace)
+                if url.query:
+                    assert (
+                        gc_workspace
+                        and self.command == "GET"
+                        and url.path.rstrip("/") == f"/{BUCKET}"
+                    )
+                else:
+                    assert key.startswith(f"{root}/tenant=moraine/workspace=")
+                    if gc_workspace:
+                        assert key.startswith(
+                            f"{root}/tenant=moraine/workspace={gc_workspace}/"
+                        )
+                if self.command == "DELETE":
+                    assert (
+                        gc_workspace
+                        and key
+                        == f"{root}/tenant=moraine/workspace={gc_workspace}/control/v1/domains/catalog/indexes/qualification-orphan.idx"
+                    )
+                    actor.argv = ["actor", "inline-collect"]
                 size = int(self.headers.get("Content-Length", 0))
                 assert 0 <= size <= 8 * 1024**2
                 body = self.rfile.read(size)
                 row = {
                     "method": self.command,
+                    "applied": False,
                     "path": key,
                     "if_match": self.headers.get("If-Match"),
                     "if_none_match": self.headers.get("If-None-Match"),
                     "range": self.headers.get("Range"),
                 }
-                if retry_once and self.command == "GET":
+                # Keep retry injection on a present-object read when cold probes use GET.
+                if (
+                    retry_once
+                    and self.command == "GET"
+                    and (url.query or fixture.objects.get(key) is not None)
+                ):
                     retry_once = False
                     status, headers, data = error(503, "ServiceUnavailable")
+                elif url.query:
+                    row["query"] = url.query
+                    status, headers, data = fixture.list_objects(actor, row, root + "/")
                 else:
-                    status, headers, data = fixture.dispatch(
-                        SimpleNamespace(label="rehearsal"), row, body
-                    )
+                    status, headers, data = fixture.dispatch(actor, row, body)
                 with fixture.lock:
                     observed[self.command, status] += 1
                 self.send_response(status)
@@ -62,7 +91,7 @@ def rehearsal(evidence):
                 failures.append(repr(exc))
                 raise
 
-        do_HEAD = do_GET = do_PUT = dispatch
+        do_HEAD = do_GET = do_PUT = do_DELETE = dispatch
 
     with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
         thread = threading.Thread(target=server.serve_forever)
@@ -87,6 +116,12 @@ def rehearsal(evidence):
             server.shutdown()
             thread.join()
     assert not failures, failures
+    if gc_workspace:
+        [(key,)] = fixture.db.execute("SELECT key FROM markers")
+        assert fixture.get(key) is None
+        assert fixture.db.execute(
+            "SELECT body FROM objects WHERE key=?", (key,)
+        ).fetchone() == (b"disposable qualification orphan",)
     rows = [
         json.loads(line)
         for path in evidence.glob("*.jsonl")

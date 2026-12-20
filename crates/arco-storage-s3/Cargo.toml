@@ -34,6 +34,8 @@ ulid = { workspace = true, optional = true }
 
 [dev-dependencies]
 base64.workspace = true
+futures = { workspace = true }
+reqwest.workspace = true
 tokio = { workspace = true }
 ulid = { workspace = true }
 
@@ -49,7 +51,16 @@ required-features = ["qualification"]
 [[example]]
 name = "moraine_one_put"
 required-features = ["qualification"]
+test = true
 
 [[example]]
 name = "moraine_one_put_staging"
+required-features = ["moraine-staging"]
+
+[[test]]
+name = "qualification_single_attempt"
+required-features = ["moraine-staging"]
+
+[[test]]
+name = "qualification_conditional_conflict"
 required-features = ["moraine-staging"]

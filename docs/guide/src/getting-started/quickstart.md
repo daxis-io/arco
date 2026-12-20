@@ -1,35 +1,127 @@
 # Quick Start
 
-This quickstart validates the repository, then runs the main quality gates used by contributors.
+Run Arco's Iceberg REST catalog on your machine and query a table with
+PyIceberg in three commands.
 
-## 1. Build and Test
+> **LOCAL ONLY.** This stack is for trying Arco on one machine. It is not a
+> production deployment, and Arco has no object authorization yet: any token
+> it accepts can read and write every table in its workspace. See
+> [What the quickstart is not](#what-the-quickstart-is-not).
 
-```bash
-cargo check --workspace --all-features
-cargo test --workspace --all-features --exclude arco-flow --exclude arco-api
-```
+## Run it
 
-## 2. Run Local Pipeline UAT
-
-```bash
-bash scripts/run_local_pipeline_uat.sh
-```
-
-This no-cloud UAT writes sample Parquet data, registers and reads catalog
-metadata, stages and commits a Delta table log, deploys a manifest, dispatches
-a task, completes the callback, and verifies the final run and task state. It
-does not execute SQL or use GCP, Cloud Run, Cloud Scheduler, Cloud Tasks, or
-GCS. SQL execution belongs in a client-supplied engine.
-
-To run the same no-cloud UAT inside a Linux container:
+You need Docker with Compose v2 and about 10 GB of free disk, plus about
+3 GB for the Spark and Trino images.
 
 ```bash
-bash scripts/run_local_pipeline_uat_container.sh
+git clone https://github.com/daxis-io/arco.git && cd arco/examples/quickstart
+docker compose up --detach --wait
+docker compose run --rm pyiceberg
 ```
 
-This requires a running Docker daemon.
+The first `up` compiles `arco-api` from your checkout with the repository
+`Dockerfile`, which takes several minutes; later runs reuse the image. The last
+command:
 
-## 3. Run a Flow DAG Locally (Dogfood Stack)
+1. creates the namespace `quickstart` and the table `quickstart.events`;
+2. appends three rows and scans them back;
+3. adds a `note` column;
+4. appends two more rows and prints all five.
+
+Run it again to start over with a fresh table. To stop the stack and delete
+its data and keys, run `docker compose --profile '*' down --volumes`.
+
+## What runs
+
+| Service | Role |
+|---|---|
+| `s3` | S3-compatible object store: the pinned MinIO fork from the repository's emulator CI. It is not published to the host. |
+| `s3-init` | Creates the `arco-quickstart` bucket, then exits. |
+| `arco-secrets` | Generates the token signing key and the task-token key on first start, then exits. |
+| `arco-api` | The Arco API with the Iceberg REST catalog and its write flags on, at `http://127.0.0.1:8181/iceberg`. It runs as a non-root user on a read-only root filesystem. |
+| `arco-token` | Mints a one-hour token for the engines before each engine run (profiles `pyiceberg`, `spark`, `trino`). |
+| `pyiceberg`, `spark`, `trino` | Query engines, each under its own Compose profile. |
+
+Engine versions are pinned: PyIceberg 0.12.0, Spark 3.5.9 with Iceberg
+1.12.0, and Trino 484.
+
+## Authentication
+
+The quickstart uses Arco's production authentication path. `arco-api` runs
+with `ARCO_DEBUG=false` and accepts only bearer JWTs; it ignores the debug
+`X-Tenant-Id` and `X-Workspace-Id` headers.
+
+- On first start, `arco-secrets` writes a random HS256 key into the
+  `arco-secrets` volume. Only the `arco-api` user can read it, through
+  `ARCO_JWT_SECRET_FILE`. No secret is committed to the repository.
+- `arco-token` signs a token for user `quickstart-user` in tenant `local` and
+  workspace `quickstart`, valid for one hour, and writes it to the `arco-token`
+  volume, which the engines mount read-only.
+- Arco serves no token endpoint, so the engines must not refresh the token.
+  Spark sets `token-refresh-enabled=false` and Trino sets
+  `iceberg.rest-catalog.oauth2.token-refresh-enabled=false`. PyIceberg, given
+  only a `token`, never asks for a new one.
+
+To call the API yourself, mint a token and read it back:
+
+```bash
+docker compose run --rm arco-token
+TOKEN="$(docker compose run --rm --no-deps -T --entrypoint cat pyiceberg /run/arco-token/arco.jwt)"
+curl -H "Authorization: Bearer $TOKEN" http://127.0.0.1:8181/iceberg/v1/arco/namespaces
+```
+
+## More engines
+
+Spark creates and evolves its own table, `quickstart.spark_events`:
+
+```bash
+docker compose run --rm spark
+```
+
+Trino works on the table the PyIceberg run wrote. Run `pyiceberg` first, then:
+
+```bash
+docker compose --profile trino up --detach --wait trino
+docker compose run --rm trino-smoke
+docker compose exec trino trino --catalog arco --schema quickstart
+```
+
+The `trino-smoke` script appends rows, adds a column and checks the results.
+The last command opens an interactive Trino shell.
+
+The engine configuration files under `examples/quickstart` show the client
+settings each engine needs. CI runs these steps on every pull request that
+touches Arco's code or the quickstart; see
+[Iceberg engine compatibility](https://github.com/daxis-io/arco/blob/main/docs/iceberg-engine-compatibility.md).
+
+## What the quickstart is not
+
+- **Not for production.** One process, plaintext HTTP, a key generated on
+  your machine, and a local S3 emulator with fixed, public credentials. For a
+  deployment, see [Deploying Arco](../operations/deploying.md).
+- **No object authorization yet.** Arco checks the token's signature,
+  issuer, audience and expiry, and takes the tenant and workspace from it.
+  Within that workspace, every principal can create, read, write and drop
+  every namespace and table. Per-object grants arrive with ADR-045.
+- **Explicit table locations.** Arco gives new Iceberg tables a
+  storage-relative default location that engines cannot write to, so the
+  examples pass an `s3://` location inside the workspace prefix. Staged
+  creates are unsupported, which rules out Trino `CREATE TABLE` and
+  `CREATE TABLE AS SELECT` in any engine.
+
+## Planned: metastore bootstrap
+
+ADR-045 adds object authorization and an offline `arco-api
+bootstrap-metastore` command that seeds the first administrator. The
+quickstart is laid out for it. Every setup step is a one-shot service that
+`arco-api` waits for, so the bootstrap becomes one more init service in
+`compose.yaml`, run from the same image with `arco-api`'s storage settings.
+The engine steps stay the same.
+
+## Run a Flow DAG locally
+
+The Flow dogfood stack is separate from the Iceberg Compose stack. From the
+repository root, run:
 
 ```bash
 uv run scripts/flow_dogfood_stack.py --run-dag
@@ -37,33 +129,15 @@ uv run scripts/flow_dogfood_stack.py --run-dag
 
 This starts a Moto S3 emulator, the orchestration compactor, `arco-api`, the
 Flow automation reconciler, sweeper and dispatcher, a local operator HTTP
-ingress, the Python SDK worker and a resident local driver. It then deploys
-and runs an example two-step DAG with no external cron. The driver is
-**local only, not zero-idle and not a durable wake**: it polls the controllers
+ingress, the Python SDK worker and a resident local driver. It deploys and
+runs an example two-step DAG with no external cron. The driver is
+**local only, not zero-idle and not a durable wake**. It polls the controllers
 while it runs. Production wake-up belongs to the stage 2 and 3 activation
 design (durable wake obligations, managed delivery and an independent repair
-sweep), not to this driver. See
-the [local dogfood runbook](../../../runbooks/local-dogfood.md).
+sweep). See the [local dogfood runbook](https://github.com/daxis-io/arco/blob/main/docs/runbooks/local-dogfood.md)
+for prerequisites and options.
 
-## 4. Run Repository Gates
+## Contributing to Arco
 
-```bash
-cargo xtask adr-check
-cargo xtask parity-matrix-check
-cargo xtask repo-hygiene-check
-```
-
-## 5. Build Documentation
-
-```bash
-cd docs/guide
-mdbook build
-```
-
-## 6. Inspect API Contract
-
-The OpenAPI contract is tracked at:
-
-- `crates/arco-api/openapi.json`
-
-Use this file as the canonical REST contract snapshot in review and CI workflows.
+To build from source and run the repository gates, see
+[Installation](installation.md#build-from-source).

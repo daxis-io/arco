@@ -1,0 +1,192 @@
+//! Offline ADR-045 bootstrap command. Storage credentials authorize the operator.
+
+use std::io::{self, Write};
+use std::process::ExitCode;
+
+use anyhow::{Context, Result, bail, ensure};
+use arco_catalog::authz::decision::IdentityBinding;
+use arco_catalog::metastore::ledger::MetastoreLedger;
+use arco_catalog::metastore::ledger::bootstrap::{BootstrapSpec, NamedIdentityCut, OrphanRecovery};
+use arco_core::{ControlPlaneScope, ScopedStorage};
+use serde::Deserialize;
+
+const USAGE: &str = "arco-api bootstrap-metastore TENANT WORKSPACE OPERATOR --principal ID
+  [--metastore ID --identity-manifest ID --identity-sequence N]
+  [--issuer ISSUER --principal-claim CLAIM] [--recover]
+arco-api bootstrap-metastore --config FILE [--recover]
+arco-api bootstrap-metastore --config FILE --recover-orphaned-slot --accept-forward-only";
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Config {
+    tenant: String,
+    workspace: String,
+    operator: String,
+    metastore: Option<String>,
+    bootstrap: BootstrapSpec,
+    orphan_recovery: Option<OrphanRecovery>,
+}
+
+#[derive(Default)]
+struct Options {
+    recover: bool,
+    orphan: bool,
+    accept_forward_only: bool,
+}
+
+impl Config {
+    fn from_args(args: &[String]) -> Result<(Self, Options)> {
+        let (mut config, flags) = if let [flag, path, flags @ ..] = args
+            && flag == "--config"
+        {
+            let file = std::fs::File::open(path).context("open bootstrap configuration")?;
+            (
+                Some(serde_json::from_reader(file).context("decode bootstrap configuration")?),
+                flags,
+            )
+        } else {
+            (None, args)
+        };
+        let mut options = Options::default();
+        let (scope, mut flags) = if config.is_some() {
+            (None, flags.iter())
+        } else if let [tenant, workspace, operator, flags @ ..] = flags
+            && [tenant, workspace, operator]
+                .iter()
+                .all(|arg| !arg.starts_with('-'))
+        {
+            (Some((tenant, workspace, operator)), flags.iter())
+        } else {
+            bail!("usage: {USAGE}");
+        };
+        let mut fields = std::collections::BTreeMap::new();
+        while let Some(flag) = flags.next() {
+            let flag = flag.as_str();
+            match flag {
+                "--recover" if !options.recover => options.recover = true,
+                "--recover-orphaned-slot" if !options.orphan => options.orphan = true,
+                "--accept-forward-only" if !options.accept_forward_only => {
+                    options.accept_forward_only = true;
+                }
+                "--principal"
+                | "--metastore"
+                | "--identity-manifest"
+                | "--identity-sequence"
+                | "--issuer"
+                | "--principal-claim"
+                    if config.is_none() && !fields.contains_key(flag) =>
+                {
+                    let value = flags
+                        .next()
+                        .filter(|value| !value.starts_with("--"))
+                        .with_context(|| format!("missing value for {flag}"))?;
+                    fields.insert(flag, value.clone());
+                }
+                _ => bail!("unknown or duplicate option {flag}\nusage: {USAGE}"),
+            }
+        }
+        if let Some((tenant, workspace, operator)) = scope {
+            let cut = match (
+                fields.remove("--identity-manifest"),
+                fields.remove("--identity-sequence"),
+            ) {
+                (Some(manifest_id), Some(sequence)) => Some(NamedIdentityCut {
+                    manifest_id,
+                    sequence: sequence.parse()?,
+                }),
+                (None, None) => None,
+                _ => bail!("both --identity-manifest and --identity-sequence are required"),
+            };
+            let binding = match (
+                fields.remove("--issuer"),
+                fields.remove("--principal-claim"),
+            ) {
+                (Some(issuer), Some(claim)) => Some(IdentityBinding::new(issuer, claim)),
+                (None, None) => None,
+                _ => bail!("both --issuer and --principal-claim are required"),
+            };
+            config = Some(Self {
+                tenant: tenant.clone(),
+                workspace: workspace.clone(),
+                operator: operator.clone(),
+                metastore: fields.remove("--metastore"),
+                bootstrap: BootstrapSpec {
+                    principal: fields
+                        .remove("--principal")
+                        .context("--principal is required")?,
+                    break_glass: Vec::new(),
+                    probe_principals: Vec::new(),
+                    starter_grants: Vec::new(),
+                    identity_cut: cut,
+                    binding,
+                },
+                orphan_recovery: None,
+            });
+        }
+        let config = config.context("bootstrap configuration is required")?;
+        options.validate(&config)?;
+        Ok((config, options))
+    }
+}
+
+impl Options {
+    fn validate(&self, config: &Config) -> Result<()> {
+        ensure!(
+            !(self.recover && self.orphan),
+            "--recover and --recover-orphaned-slot are mutually exclusive"
+        );
+        ensure!(
+            self.orphan == self.accept_forward_only,
+            "--recover-orphaned-slot requires --accept-forward-only"
+        );
+        ensure!(
+            self.orphan == config.orphan_recovery.is_some(),
+            "orphan recovery requires --config with a dedicated recovery attestation"
+        );
+        Ok(())
+    }
+}
+
+/// Executes bootstrap without starting the HTTP server.
+pub async fn run(args: impl Iterator<Item = String>) -> Result<ExitCode> {
+    let args = args.collect::<Vec<_>>();
+    if args.as_slice() == ["--help"] {
+        writeln!(
+            io::stdout().lock(),
+            "{USAGE}\n\nRequires an active slot protocol and offline operator storage credentials. Recovery is forward-only below release 1 and does not open the scope."
+        )?;
+        return Ok(ExitCode::SUCCESS);
+    }
+    let (config, options) = Config::from_args(&args)?;
+    let bucket =
+        std::env::var("ARCO_STORAGE_BUCKET").context("bootstrap requires ARCO_STORAGE_BUCKET")?;
+    let backend = arco_storage::from_bucket(&bucket)?;
+    let storage = if let Some(id) = config.metastore.as_deref() {
+        let scope = ControlPlaneScope::new(&config.tenant, &config.workspace, id)?;
+        ScopedStorage::new_metastore_scoped(backend, &scope)?
+    } else {
+        ScopedStorage::new(backend, &config.tenant, &config.workspace)?
+    };
+    let ledger = MetastoreLedger::new(storage)?;
+    let report = if let Some(mut approval) = config.orphan_recovery {
+        approval.accept_forward_only = options.accept_forward_only;
+        writeln!(
+            io::stderr().lock(),
+            "Recovery mode is forward-only below release 1. The scope must stay closed."
+        )?;
+        serde_json::to_value(
+            ledger
+                .recover_orphaned_metastore(&config.bootstrap, &config.operator, &approval)
+                .await?,
+        )?
+    } else {
+        serde_json::to_value(
+            ledger
+                .bootstrap_metastore(&config.bootstrap, &config.operator, options.recover)
+                .await?,
+        )?
+    };
+    serde_json::to_writer_pretty(io::stdout().lock(), &report)?;
+    writeln!(io::stdout().lock())?;
+    Ok(ExitCode::SUCCESS)
+}

@@ -17,8 +17,9 @@ import time
 import traceback
 from collections import OrderedDict
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from enum import Enum
+from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from socketserver import ThreadingMixIn
@@ -162,6 +163,7 @@ MIN_HEARTBEAT_TIMEOUT_SECONDS = 30
 UPLOAD_BUSY_STATUSES = frozenset({429, 503})
 UPLOAD_BUSY_ATTEMPTS = 5
 UPLOAD_BUSY_MAX_DELAY_SECONDS = 10.0
+COMPLETION_ATTEMPTS = 5
 
 # Bounded memory for dispatch deduplication (issue #328).
 RECENT_DISPATCH_LIMIT = 1024
@@ -173,7 +175,7 @@ RECENT_DISPATCH_LIMIT = 1024
 # with an empty set and would re-execute the asset on redelivery. Only the
 # control plane knows the attempt already reported a terminal result, and it
 # says so on `task_started`.
-TERMINAL_ATTEMPT_CONFLICT_STATUS = 409
+LEASE_LOSS_REASONS = frozenset({"lease_expired", "attempt_superseded", "not_running"})
 TERMINAL_ATTEMPT_ERROR_CODES = frozenset(
     {
         "task_already_terminal",
@@ -197,6 +199,10 @@ class DispatchClaim(Enum):
     """A previous delivery reported a terminal result for it."""
 
 
+class LeaseLostError(Exception):
+    """Stops execution at a cooperative SDK boundary after lease loss."""
+
+
 class DispatchOutcome(Enum):
     """What the HTTP transport must do after a dispatch delivery."""
 
@@ -208,6 +214,9 @@ class DispatchOutcome(Enum):
 
     RETRY_LATER = "retry_later"
     """The owner's outcome is not known yet; the delivery must be retried."""
+
+    LEASE_LOST = "lease_lost"
+    """The control plane fenced this attempt; acknowledge without another callback."""
 
 
 def heartbeat_interval_seconds(heartbeat_timeout_sec: int | None) -> float:
@@ -243,21 +252,23 @@ def heartbeat_interval_seconds(heartbeat_timeout_sec: int | None) -> float:
 
 
 class HeartbeatSender:
-    """Posts periodic task heartbeats on a daemon thread while an asset runs.
+    """Posts periodic heartbeats and fences work when the lease is lost."""
 
-    Heartbeats are advisory: any error is logged and swallowed so a heartbeat
-    failure can never fail the task itself.
-    """
-
-    def __init__(self, post: Callable[[], None], interval_seconds: float) -> None:
-        """Initialize the sender.
-
-        Args:
-            post: Callable that sends one heartbeat.
-            interval_seconds: Seconds between heartbeats.
-        """
+    def __init__(
+        self,
+        post: Callable[[], object],
+        interval_seconds: float,
+        heartbeat_timeout_seconds: int | None = None,
+        *,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
         self._post = post
         self._interval_seconds = interval_seconds
+        timeout = heartbeat_timeout_seconds or DEFAULT_HEARTBEAT_TIMEOUT_SECONDS
+        self._clock = clock
+        self._deadline_seconds = timeout * 2 / 3
+        self._deadline = clock() + self._deadline_seconds
+        self._lost = threading.Event()
         self._stop = threading.Event()
         self._thread = threading.Thread(
             target=self._run,
@@ -265,48 +276,92 @@ class HeartbeatSender:
             name="arco-task-heartbeat",
         )
 
+    @property
+    def lost(self) -> bool:
+        """Whether cancellation, lease loss, or a local deadline fenced the attempt."""
+        if self._lost.is_set():
+            return True
+        if self._clock() >= self._deadline:
+            self._lost.set()
+        return self._lost.is_set()
+
     def start(self) -> None:
-        """Start heartbeating in the background."""
+        """Start sending periodic heartbeats."""
         self._thread.start()
 
-    def stop(self, timeout_seconds: float = 5.0) -> None:
-        """Stop heartbeating and wait briefly for the thread to exit.
+    def fence(self) -> None:
+        """Fence the attempt before a cooperative SDK boundary."""
+        self._lost.set()
 
-        Args:
-            timeout_seconds: Maximum time to wait for the thread.
-        """
+    def stop(self, timeout_seconds: float = 5.0) -> None:
+        """Stop the sender and bound the wait for an in-flight heartbeat."""
         self._stop.set()
         if self._thread.is_alive():
             self._thread.join(timeout=timeout_seconds)
 
     def _run(self) -> None:
         while not self._stop.wait(self._interval_seconds):
+            if self.lost:
+                self.fence()
+                return
             try:
-                self._post()
-            except Exception as exc:  # heartbeats are advisory; never fail the task
+                response = self._post()
+                payload = getattr(response, "payload", response)
+                if isinstance(payload, dict) and payload.get("shouldCancel"):
+                    self.fence()
+                    return
+                if not isinstance(payload, dict) or payload.get("acknowledged") is not True:
+                    continue
+                now = self._clock()
+                if now >= self._deadline:
+                    self.fence()
+                    return
+                self._deadline = now + self._deadline_seconds
+            except ApiError as exc:
+                if _is_lease_lost(exc):
+                    self.fence()
+                    return
+                err_console.print(f"[yellow]![/yellow] Task heartbeat failed: {exc}")
+            except Exception as exc:
                 err_console.print(f"[yellow]![/yellow] Task heartbeat failed: {exc}")
 
 
 def _now_iso() -> str:
-    return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+    return datetime.now(UTC).isoformat().replace("+00:00", "Z")
+
+
+def _error_code(error: ApiError) -> str | None:
+    body = error.body or {}
+    code = body.get("error")
+    return code if isinstance(code, str) else None
+
+
+def _is_lease_lost(error: ApiError) -> bool:
+    """Whether an authenticated callback has been fenced by the control plane."""
+    code = _error_code(error)
+    if error.status_code == HTTPStatus.NOT_FOUND:
+        return code == "task_not_found"
+    if error.status_code not in (HTTPStatus.CONFLICT, HTTPStatus.GONE):
+        return False
+    reason = (error.body or {}).get("reason")
+    if reason is not None:
+        return isinstance(reason, str) and reason in LEASE_LOSS_REASONS
+    return error.status_code == HTTPStatus.GONE and code in {
+        "task_expired",
+        "attempt_not_found",
+        "attempt_not_active",
+    }
 
 
 def _is_terminal_attempt_conflict(error: ApiError) -> bool:
-    """Whether the control plane says this attempt already finished.
-
-    Args:
-        error: The failure raised by a `task_started` callback.
-
-    Returns:
-        True when the response is a 409 whose error code names a durable
-        terminal or superseded attempt. The worker must then skip execution:
-        the asset already ran, and re-running it would duplicate side effects
-        that the control plane has already recorded as complete.
-    """
-    if error.status_code != TERMINAL_ATTEMPT_CONFLICT_STATUS:
+    """Whether task_started says the dispatched attempt must not execute."""
+    if _is_lease_lost(error):
+        return True
+    if error.status_code != HTTPStatus.CONFLICT:
         return False
-    message = str(error)
-    return any(code in message for code in TERMINAL_ATTEMPT_ERROR_CODES)
+    if error.body is None:
+        return str(error).removeprefix("409: ") in TERMINAL_ATTEMPT_ERROR_CODES
+    return error.body.get("reason") is None and _error_code(error) in TERMINAL_ATTEMPT_ERROR_CODES
 
 
 def _get_field(payload: dict[str, Any], snake: str, camel: str) -> Any:
@@ -613,13 +668,7 @@ class DispatchWorker:
             self._inflight_dispatch_ids.discard(dispatch_id)
 
     def _record_dispatch_completed(self, dispatch_id: str) -> None:
-        """Record a dispatch_id whose terminal report was delivered.
-
-        Called from `_run_dispatch` immediately after `task_completed`
-        returns (success or failure outcome alike). Only from this point on
-        may a redelivery of the same dispatch_id be acknowledged without
-        re-execution.
-        """
+        """Remember dispatches closed by an acknowledged completion or a lease fence."""
         with self._dedup_lock:
             self._recent_dispatch_ids[dispatch_id] = None
             self._recent_dispatch_ids.move_to_end(dispatch_id)
@@ -665,79 +714,129 @@ class DispatchWorker:
         outcome = "SUCCEEDED"
 
         try:
-            with _capture_task_output(stdout_buffer, stderr_buffer):
-                result = self._execute_asset(payload)
-            output_payload = self._task_output(payload, result, task_token)
-        except TaskOutputError as exc:
-            # Deterministic contract violation: a new attempt cannot fix it.
-            outcome = "FAILED"
-            error_payload = {"category": "USER_CODE", "message": str(exc), "retryable": False}
-            err_console.print(f"[red]✗[/red] {exc}")
-        except (TaskOutputUploadError, TaskInputError) as exc:
-            outcome = "FAILED"
-            error_payload = {
-                "category": exc.category,
-                "message": str(exc),
-                "retryable": exc.retryable,
-            }
-            err_console.print(f"[red]✗[/red] {exc}")
-        except Exception as exc:  # noqa: BLE001
-            outcome = "FAILED"
-            error_payload = {
-                "category": "USER_CODE",
-                "message": str(exc),
-                "stackTrace": traceback.format_exc(),
-            }
-        finally:
             try:
-                self._client.upload_task_logs(
+                with _capture_task_output(stdout_buffer, stderr_buffer):
+                    result = self._execute_asset(payload, heartbeat)
+                if not heartbeat.lost:
+                    output_payload = self._task_output(payload, result, task_token, heartbeat)
+            except LeaseLostError:
+                heartbeat.fence()
+            except TaskOutputError as exc:
+                # Deterministic contract violation: a new attempt cannot fix it.
+                outcome = "FAILED"
+                error_payload = {"category": "USER_CODE", "message": str(exc), "retryable": False}
+                err_console.print(f"[red]✗[/red] {exc}")
+            except (TaskOutputUploadError, TaskInputError) as exc:
+                outcome = "FAILED"
+                error_payload = {
+                    "category": exc.category,
+                    "message": str(exc),
+                    "retryable": exc.retryable,
+                }
+                err_console.print(f"[red]✗[/red] {exc}")
+            except Exception as exc:
+                outcome = "FAILED"
+                error_payload = {
+                    "category": "USER_CODE",
+                    "message": str(exc),
+                    "stackTrace": traceback.format_exc(),
+                }
+            if not heartbeat.lost:
+                try:
+                    self._client.upload_task_logs(
+                        task_id=payload.callback_task_id,
+                        attempt=payload.attempt,
+                        attempt_id=payload.attempt_id,
+                        stdout=stdout_buffer.getvalue(),
+                        stderr=stderr_buffer.getvalue(),
+                        task_token=task_token,
+                        callback_base_url=payload.callback_base_url,
+                    )
+                except Exception as err:
+                    logger.warning(
+                        "worker_log_upload_failed",
+                        tenant_id=payload.tenant_id,
+                        workspace_id=payload.workspace_id,
+                        run_id=payload.run_id,
+                        task_key=payload.task_key,
+                        attempt=payload.attempt,
+                        error=str(err),
+                    )
+                    err_console.print(f"[yellow]![/yellow] Log upload failed: {err}")
+        finally:
+            heartbeat.stop()
+
+        completed_at = _now_iso()
+        if not self._complete_task(
+            payload=payload,
+            task_token=task_token,
+            outcome=outcome,
+            completed_at=completed_at,
+            output=output_payload,
+            error=error_payload,
+            heartbeat=heartbeat,
+        ):
+            return self._lease_lost(payload)
+        self._record_dispatch_completed(payload.dispatch_id)
+        return DispatchOutcome.EXECUTED
+
+    def _lease_lost(self, payload: WorkerDispatchEnvelope) -> DispatchOutcome:
+        self._record_dispatch_completed(payload.dispatch_id)
+        return DispatchOutcome.LEASE_LOST
+
+    def _complete_task(
+        self,
+        *,
+        payload: WorkerDispatchEnvelope,
+        task_token: str,
+        outcome: str,
+        completed_at: str,
+        output: dict[str, Any] | None,
+        error: dict[str, Any] | None,
+        heartbeat: HeartbeatSender,
+    ) -> bool:
+        last_error: Exception | None = None
+        for retry in range(COMPLETION_ATTEMPTS):
+            if heartbeat.lost:
+                return False
+            try:
+                self._client.task_completed(
                     task_id=payload.callback_task_id,
+                    task_key=payload.task_key,
                     attempt=payload.attempt,
                     attempt_id=payload.attempt_id,
-                    stdout=stdout_buffer.getvalue(),
-                    stderr=stderr_buffer.getvalue(),
+                    worker_id=self.worker_id,
+                    traceparent=payload.traceparent,
+                    outcome=outcome,
+                    completed_at=completed_at,
+                    output=output,
+                    error=error,
                     task_token=task_token,
                     callback_base_url=payload.callback_base_url,
                 )
-            except Exception as err:
-                logger.warning(
-                    "worker_log_upload_failed",
-                    tenant_id=payload.tenant_id,
-                    workspace_id=payload.workspace_id,
-                    run_id=payload.run_id,
-                    task_key=payload.task_key,
-                    attempt=payload.attempt,
-                    error=str(err),
-                )
-                err_console.print(f"[yellow]![/yellow] Log upload failed: {err}")
-            finally:
-                heartbeat.stop()
-
-            completed_at = _now_iso()
-            self._client.task_completed(
-                task_id=payload.callback_task_id,
-                task_key=payload.task_key,
-                attempt=payload.attempt,
-                attempt_id=payload.attempt_id,
-                worker_id=self.worker_id,
-                traceparent=payload.traceparent,
-                outcome=outcome,
-                completed_at=completed_at,
-                output=output_payload,
-                error=error_payload,
-                task_token=task_token,
-                callback_base_url=payload.callback_base_url,
-            )
-            # Only now — after the terminal report reached the control plane —
-            # is it safe to duplicate-ack redeliveries of this dispatch_id.
-            self._record_dispatch_completed(payload.dispatch_id)
-        return DispatchOutcome.EXECUTED
+                return True
+            except ApiError as exc:
+                if _is_lease_lost(exc):
+                    return False
+                if (
+                    exc.status_code not in UPLOAD_BUSY_STATUSES
+                    and exc.status_code < HTTPStatus.INTERNAL_SERVER_ERROR
+                ):
+                    raise
+                last_error = exc
+            except (httpx.HTTPError, json.JSONDecodeError) as exc:
+                last_error = exc
+            if retry < COMPLETION_ATTEMPTS - 1:
+                time.sleep(float(2**retry))
+        assert last_error is not None
+        raise last_error
 
     def _task_output(
         self,
         payload: WorkerDispatchEnvelope,
         result: object,
         task_token: str,
+        heartbeat: HeartbeatSender,
     ) -> dict[str, Any] | None:
         """Build the completion output, publishing tabular data through Arco.
 
@@ -779,7 +878,9 @@ class DispatchWorker:
 
         try:
             serialized = serialize_parquet(data, asset_key=payload.task_key)
-            publication = self._upload_output(payload, serialized.data, task_token)
+            if heartbeat.lost:
+                raise LeaseLostError
+            publication = self._upload_output(payload, serialized.data, task_token, heartbeat)
         except (TaskOutputError, TaskOutputUploadError) as err:
             if required:
                 raise
@@ -806,6 +907,7 @@ class DispatchWorker:
         payload: WorkerDispatchEnvelope,
         data: bytes,
         task_token: str,
+        heartbeat: HeartbeatSender,
     ) -> dict[str, Any]:
         """Upload one Parquet file and return Arco's publication descriptor.
 
@@ -814,9 +916,19 @@ class DispatchWorker:
         before the attempt fails.
         """
         try:
-            response = self._send_output(payload, data, task_token)
+            response = self._send_output(payload, data, task_token, heartbeat)
         except ApiError as err:
             body = err.body or {}
+            if (
+                err.status_code == HTTPStatus.GONE
+                or (
+                    err.status_code == HTTPStatus.NOT_FOUND
+                    and body.get("error") == "task_not_found"
+                )
+                or isinstance(body.get("reason"), str)
+            ):
+                heartbeat.fence()
+                raise LeaseLostError from err
             limit = body.get("limitBytes")
             code = body.get("error")
             raise TaskOutputUploadError.from_status(
@@ -844,8 +956,11 @@ class DispatchWorker:
         payload: WorkerDispatchEnvelope,
         data: bytes,
         task_token: str,
+        heartbeat: HeartbeatSender,
     ) -> ApiResponse:
         for upload_attempt in range(1, UPLOAD_BUSY_ATTEMPTS + 1):
+            if heartbeat.lost:
+                raise LeaseLostError
             try:
                 return self._client.upload_task_output(
                     task_id=payload.callback_task_id,
@@ -884,8 +999,8 @@ class DispatchWorker:
         task.
         """
 
-        def post_heartbeat() -> None:
-            self._client.task_heartbeat(
+        def post_heartbeat() -> object:
+            return self._client.task_heartbeat(
                 task_id=payload.callback_task_id,
                 task_key=payload.task_key,
                 attempt=payload.attempt,
@@ -900,11 +1015,12 @@ class DispatchWorker:
         heartbeat = HeartbeatSender(
             post=post_heartbeat,
             interval_seconds=heartbeat_interval_seconds(payload.heartbeat_timeout_sec),
+            heartbeat_timeout_seconds=payload.heartbeat_timeout_sec,
         )
         heartbeat.start()
         return heartbeat
 
-    def _execute_asset(self, payload: WorkerDispatchEnvelope) -> object:
+    def _execute_asset(self, payload: WorkerDispatchEnvelope, heartbeat: HeartbeatSender) -> object:
         asset_func = self._assets.get(payload.task_key)
         if asset_func is None:
             msg = f"asset not found: {payload.task_key}"
@@ -918,7 +1034,7 @@ class DispatchWorker:
             workspace_id=self.config.workspace_id,
         )
 
-        arguments = self._asset_arguments(payload, asset_func, ctx)
+        arguments = self._asset_arguments(payload, asset_func, ctx, heartbeat)
         result = asset_func(*arguments.args, **arguments.kwargs)
         if asyncio.iscoroutine(result):
             result = asyncio.run(result)
@@ -930,6 +1046,7 @@ class DispatchWorker:
         payload: WorkerDispatchEnvelope,
         asset_func: Callable[..., object],
         ctx: AssetContext,
+        heartbeat: HeartbeatSender,
     ) -> inspect.BoundArguments:
         """Bind one lazy input per ``AssetIn[...]`` parameter of the asset.
 
@@ -971,9 +1088,15 @@ class DispatchWorker:
             callback_base_url=payload.callback_base_url,
             inputs=payload.inputs,
         )
+        def checked_input(upstream: str) -> object:
+            if heartbeat.lost:
+                heartbeat.fence()
+                raise LeaseLostError
+            return read_input(self._client, scope, upstream)
+
         inputs = {
             parameter: AssetIn.__class_getitem__(upstream).bind(
-                functools.partial(read_input, self._client, scope, upstream)
+                functools.partial(checked_input, upstream)
             )
             for parameter, upstream in upstream_by_parameter.items()
         }
@@ -1036,13 +1159,13 @@ class DispatchHTTPServer(ThreadingMixIn, HTTPServer):
         server_address: tuple[str, int],
         handler: type[BaseHTTPRequestHandler],
         worker: DispatchWorker,
-    ) -> None:  # noqa: D401
+    ) -> None:
         self.worker = worker
         super().__init__(server_address, handler)
 
 
 class DispatchHandler(BaseHTTPRequestHandler):
-    def do_GET(self) -> None:  # noqa: N802
+    def do_GET(self) -> None:
         if self.path == "/health":
             self.send_response(200)
             self.end_headers()
@@ -1051,7 +1174,7 @@ class DispatchHandler(BaseHTTPRequestHandler):
         self.send_response(404)
         self.end_headers()
 
-    def do_POST(self) -> None:  # noqa: N802
+    def do_POST(self) -> None:
         if self.path != "/dispatch":
             self.send_response(404)
             self.end_headers()
@@ -1072,7 +1195,7 @@ class DispatchHandler(BaseHTTPRequestHandler):
         try:
             payload = json.loads(body.decode("utf-8"))
             dispatch = WorkerDispatchEnvelope.from_dict(payload)
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:
             self.send_response(400)
             self.end_headers()
             self.wfile.write(str(exc).encode("utf-8"))
@@ -1085,7 +1208,7 @@ class DispatchHandler(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(str(exc).encode("utf-8"))
             return
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:
             self.send_response(500)
             self.end_headers()
             self.wfile.write(str(exc).encode("utf-8"))
@@ -1107,7 +1230,7 @@ class DispatchHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(b"ok")
 
-    def log_message(self, format: str, *args: object) -> None:  # noqa: A003
+    def log_message(self, format: str, *args: object) -> None:
         return
 
 

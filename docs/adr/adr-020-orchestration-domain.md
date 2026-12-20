@@ -168,7 +168,8 @@ fold-capability barrier described in ADR-046 ("Fold capability barrier"):
   released and no materialization is recorded before verification in any fold
   order. The two events carry the identical binding, both bound or both
   unbound: a plan bound on only one of them is refused when it is frozen and
-  fails closed when it is recovered. Unbound plans fold exactly as before. A
+  fails closed when it is recovered. Unbound plans fold exactly as before,
+  except for the partition ordering described below. A
   deferred materialization records the code version the task's successful
   completion reported, kept on the task row until verification, and is
   versioned by that completion's event ID rather than the verdict's. A bound
@@ -182,16 +183,27 @@ fold-capability barrier described in ADR-046 ("Fold capability barrier"):
   create-only ledger, and re-mints if the ledger reports the ID as taken. The
   fold holds a verdict or claim that still arrives before its attempt's
   completion until that completion folds, for the attempt in flight and the
-  next one only. The partition row orders attempts and materializations
-  independently for facts of bound runs and on rows that already record a
-  `last_materialization_version`: every materialization is ordered against
-  the latest materialization and records its version, and an attempt that
-  moves the row's version past a materialization first records that
-  materialization's version. Rows touched only by unbound runs keep the single
-  ordering, so their replay is unchanged. Partition rows, task rows, edges and run state do
-  not depend on fold order.
-  Before the first bound plan in a workspace, the writer establishes the barrier
-  for the capability and checks that the selected manifest supports it. If it
+  next one only.
+- Under `dependency_release.verified_output.v1`, bound facts and rows with
+  a recorded materialization version order attempts and materializations
+  independently. Unbound facts on unversioned rows keep the single ordering.
+  The separate `partition_status.materialization_order.v1` marker extends
+  independent ordering to every partition fact in its publication and successors.
+  Upgrade all manifest readers and compactors before setting
+  `ARCO_FLOW_PARTITION_MATERIALIZATION_ORDER_READY=true`. A ready compactor
+  publishes the marker on a verified-output workspace or in the publication
+  establishing its verified-output barrier. Turning readiness off stops new
+  activation. Readers and compactors continue to honor a selected marker.
+  Replay uses each selected publication's marker, including empty publications.
+- A row folded before the partition ordering marker can already have lost a
+  materialization's completion ID, including in a verified-output v1 workspace.
+  If P materialized at 10 and an unbound failure moved the row to 50 without
+  recording P's ID, continuation uses 50 as a conservative upper bound.
+  A completion at 40 or 45 cannot replace P. An attempt that advances the
+  row preserves 50 in `last_materialization_version`. A materialization
+  at or above the bound can establish its own version.
+- For dependency release, the writer establishes the verified-output barrier
+  before the first bound plan in a workspace and checks that the selected manifest supports it. If it
   cannot, the plan keeps the legacy rule. Once the capability is enabled, every
   projection delta keeps acceptance order (ADR-046), so a bound claim survives
   a reload whatever its event ID.

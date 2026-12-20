@@ -115,6 +115,8 @@ pub mod names {
     pub const RUN_REQUESTS_REJECTED_TOTAL: &str = "arco_flow_run_requests_rejected_total";
     /// Counter: legacy backfills rejected by shape.
     pub const BACKFILL_LEGACY_REJECTIONS_TOTAL: &str = "arco_flow_backfill_legacy_rejections_total";
+    /// Counter: backfill conditional publications, stale-cut outcomes, and exhausted budgets.
+    pub const BACKFILL_CAS_TOTAL: &str = "arco_flow_backfill_cas_total";
     /// Counter: non-legacy backfill planning failures.
     pub const BACKFILL_PLANNING_FAILURES_TOTAL: &str = "arco_flow_backfill_planning_failures_total";
     /// Counter: Sensor evaluations by type and status.
@@ -305,6 +307,10 @@ pub fn register_metrics() {
     describe_counter!(
         names::ORCH_SLO_BREACHES_TOTAL,
         "Runtime SLO breaches detected"
+    );
+    describe_counter!(
+        names::BACKFILL_CAS_TOTAL,
+        "Backfill conditional publication attempts, repairs and exhausted budgets by outcome"
     );
     describe_counter!(names::SCHEDULE_TICKS_TOTAL, "Schedule ticks by outcome");
     describe_counter!(names::RUN_REQUESTS_TOTAL, "Run requests by source");

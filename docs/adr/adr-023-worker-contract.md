@@ -295,7 +295,7 @@ Content-Type: application/json
 }
 ```
 
-Late results (wrong attempt) are logged but ignored.
+An already accepted completion can be replayed under its original attempt identity.
 
 **Payload flexibility:** The control plane records whatever fields the worker sends for observability.
 Conventions (not enforced):
@@ -306,23 +306,11 @@ Conventions (not enforced):
 
 ### 5. Heartbeat Protocol
 
-**Timing:**
-- `heartbeat_interval_ms`: How often worker sends heartbeats (default: 30000)
-- `heartbeat_timeout_ms`: How long before control plane marks task as zombie (default: 90000)
-
-**Invariant:** `heartbeat_timeout_ms >= 2 * heartbeat_interval_ms`
-
-**Worker behavior:**
-1. Send heartbeat every `heartbeat_interval_ms`
-2. If heartbeat fails with network error, retry with exponential backoff
-3. If heartbeat returns 410 (Gone), abort immediately
-4. If heartbeat returns `shouldCancel: true`, initiate graceful shutdown
-
-**Control plane behavior:**
-1. Track `last_heartbeat_at` per task
-2. If `now() - last_heartbeat_at > heartbeat_timeout_ms`, mark task as ZOMBIE
-3. ZOMBIE tasks transition to FAILED with reason `HEARTBEAT_TIMEOUT`
-4. Zombie detection runs every `heartbeat_interval_ms / 2`
+The Python push worker derives its interval from the dispatched heartbeat
+timeout. It targets one heartbeat per fifth of the timeout, caps long intervals
+at 60 seconds and uses at most one third of a short timeout. It keeps a local
+monotonic deadline of two thirds of the timeout. Only an acknowledged heartbeat
+can extend the deadline. Transport errors leave the existing deadline in force.
 
 ### 6. Cancellation Protocol
 
@@ -337,7 +325,9 @@ how to respond.
 1. Stop accepting new work
 2. Complete in-flight operations if safe (or abort)
 3. Clean up resources
-4. Send `/completed` with outcome `CANCELLED`
+4. The Python push worker acknowledges the dispatch locally and omits output and
+   completion callbacks after observing cancellation. A worker reporting its own
+   cancellation while it still has authority can send the following payload.
 
 **Grace period:**
 - `cancel_grace_period_ms`: Time allowed for graceful shutdown (default: 30000)
@@ -374,34 +364,40 @@ Workers MUST categorize errors to enable correct retry behavior:
 
 ### 7. Attempt Guard
 
-Every callback includes `attempt` number and `attemptId`. Control plane MUST verify:
+The started, heartbeat and completed routes authenticate the task, run, attempt
+number and attempt ID submitted by the caller. Invalid credentials receive 401.
+Heartbeat preserves the 409 body conflict when the signed token matches the
+current attempt and the body disagrees. That response includes the identity
+already in the token and omits the lease-loss reason. A token for an earlier
+attempt cannot authenticate a callback submitted for a different attempt.
 
-```rust
-fn handle_callback(
-    request: CallbackRequest,
-    stored_attempt: u32,
-    stored_attempt_id: &str,
-) -> Result<Response> {
-    if request.attempt != stored_attempt {
-        // Late result from previous attempt - ignore
-        log::warn!(
-            "Ignoring late result: received attempt {} but current is {}",
-            request.attempt, stored_attempt
-        );
-        return Ok(Response::conflict("attempt_mismatch"));
-    }
-    if request.attempt_id != stored_attempt_id {
-        log::warn!(
-            "Ignoring late result: received attempt_id {} but current is {}",
-            request.attempt_id, stored_attempt_id
-        );
-        return Ok(Response::conflict("attempt_id_mismatch"));
-    }
-    // Process callback...
-}
-```
+An authenticated worker can distinguish the following outcomes. A dash means
+the error omits `reason`.
 
-This prevents stale workers from corrupting state after retries.
+| Attempt in selected state | Started or completed | Heartbeat | `reason` |
+| --- | --- | --- | --- |
+| Closed by an applied expiry | 409 | 410 | `lease_expired` |
+| Superseded by another attempt | 409 | 409 | `attempt_superseded` |
+| Finished, including retry wait | 409 | 410 | Started/completed — · heartbeat `not_running` |
+| Attempt number newer than the task has recorded | 410 | 410 | `not_running` |
+
+Once another attempt is selected, a fresh callback for the earlier attempt
+receives `attempt_superseded`. A replay can still recover a completion receipt.
+
+After an uncertain delivery the worker may resend its identical completion.
+The API acknowledges the attempt's accepted normalized report even after the
+task advances. It checks the fold's completion receipt and the event it names.
+Worker clock and trace observations are outside that report. A durable ledger
+append alone cannot prove acceptance because expiry may have won the fold.
+The computation receipt must reference a worker `TaskCompletionRecorded`
+event. Older `TaskFinished` records can also originate from a control-plane
+timeout and do not establish that the worker submitted a report.
+A successful attempt can still reconcile an outstanding publication claim.
+
+After lease loss the worker abandons uncommitted output. Python user code can
+continue until it reaches an SDK boundary or returns. A replacement attempt
+can overlap it, so external side effects need operation-level idempotency across
+attempts.
 
 ### 8. TaskEnvelope Extension
 

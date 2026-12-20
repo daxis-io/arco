@@ -26,7 +26,11 @@
 //!    carry `required_fold_capabilities`) and checks the result is visible;
 //!    the worker-pull pilot publishes the requirement atomically with the
 //!    plan. If the barrier cannot be established, the work keeps the legacy
-//!    rule.
+//!    rule. [`PARTITION_MATERIALIZATION_ORDER_V1`] changes only the fold, so
+//!    no writer depends on it: compactors configured as ready publish it on a
+//!    manifest that carries, or is enabling,
+//!    [`DEPENDENCY_RELEASE_VERIFIED_OUTPUT_V1`], and every fact a publication
+//!    folds after that follows it.
 //! 4. **Server-authored binding.** Bound work names the capability in a
 //!    server-authored field of its event envelope, never in client input. For
 //!    dependency release that is [`OrchestrationEvent::fold_capabilities`] on
@@ -54,9 +58,23 @@ use super::compactor::{MicroCompactor, OrchestrationManifest};
 /// Downstream tasks wait for owner-verified upstream output.
 pub const DEPENDENCY_RELEASE_VERIFIED_OUTPUT_V1: &str = "dependency_release.verified_output.v1";
 
+/// Partition status orders attempts and materializations independently for
+/// every fact a publication folds, whether or not its run is bound, and
+/// records each materialization's version.
+///
+/// Under [`DEPENDENCY_RELEASE_VERIFIED_OUTPUT_V1`] alone only bound facts and already-versioned
+/// rows use independent ordering, so an unbound attempt that folds before a bound run's verified
+/// materialization can move the row past an earlier materialization without
+/// recording its version. Publications folded without this capability keep
+/// that rule, so their replay is unchanged.
+pub const PARTITION_MATERIALIZATION_ORDER_V1: &str = "partition_status.materialization_order.v1";
+
 /// Every fold capability this build implements, sorted.
-pub const SUPPORTED_FOLD_CAPABILITIES: &[&str] =
-    &[DEPENDENCY_RELEASE_VERIFIED_OUTPUT_V1, LEASE_EXPIRY_V1];
+pub const SUPPORTED_FOLD_CAPABILITIES: &[&str] = &[
+    DEPENDENCY_RELEASE_VERIFIED_OUTPUT_V1,
+    LEASE_EXPIRY_V1,
+    PARTITION_MATERIALIZATION_ORDER_V1,
+];
 
 /// Returns whether this build implements `capability`.
 #[must_use]
@@ -120,6 +138,7 @@ mod tests {
         assert_eq!(sorted, SUPPORTED_FOLD_CAPABILITIES);
         assert!(is_supported(LEASE_EXPIRY_V1));
         assert!(is_supported(DEPENDENCY_RELEASE_VERIFIED_OUTPUT_V1));
+        assert!(is_supported(PARTITION_MATERIALIZATION_ORDER_V1));
         assert!(!is_supported("future_area.feature.v9"));
     }
 }

@@ -1,0 +1,233 @@
+# Arco quickstart. LOCAL ONLY: not for production, and no object authorization.
+#
+# From a clone of the repository, three commands reach a queried table:
+#
+#   git clone https://github.com/daxis-io/arco.git && cd arco/examples/quickstart
+#   docker compose up --detach --wait
+#   docker compose run --rm pyiceberg
+#
+# The first `up` compiles arco-api from this checkout with the repository
+# Dockerfile. Spark and Trino run under their profiles:
+#
+#   docker compose run --rm spark
+#   docker compose --profile trino up --detach --wait trino
+#   docker compose run --rm trino-smoke
+#
+# `docker compose --profile '*' down --volumes` deletes the stack, its data and its keys.
+#
+# LOCAL ONLY posture:
+# - Authentication takes the production path: arco-api runs with
+#   ARCO_DEBUG=false and accepts only HS256 bearer JWTs, never debug headers.
+# - arco-secrets generates a random signing key and task-token key into the
+#   arco-secrets volume on first start. No secret is in this file or the
+#   repository.
+# - arco-token mints a one-hour token for the engines each time one starts.
+# - Every valid token can read and write every table: Arco has no object
+#   authorization yet (ADR-045 adds it).
+# - Only arco-api is published, and only on 127.0.0.1. The S3 emulator is
+#   reachable only inside this compose network. Its credentials are fixed,
+#   public local values, like those in the repository's root
+#   docker-compose.yml, and are not secrets.
+
+name: arco-quickstart
+
+x-quickstart-identity: &quickstart-identity
+  ARCO_JWT_ISSUER: arco-quickstart-local
+  ARCO_JWT_AUDIENCE: arco-quickstart-local
+
+x-s3-client: &s3-client
+  S3_ENDPOINT: http://s3:9000
+  AWS_ACCESS_KEY_ID: arco-quickstart
+  AWS_SECRET_ACCESS_KEY: arco-quickstart-local-only
+  AWS_REGION: us-east-1
+
+x-engine-environment: &engine-environment
+  <<: *s3-client
+  ARCO_CATALOG_URI: http://arco-api:8080/iceberg
+  ARCO_TOKEN_FILE: /run/arco-token/arco.jwt
+  # The bucket prefix Arco uses for the token's tenant and workspace.
+  ARCO_WAREHOUSE_ROOT: s3://arco-quickstart/tenant=local/workspace=quickstart/warehouse
+
+services:
+  # S3-compatible object store: the pinned Silo MinIO fork from the root
+  # docker-compose.yml, which passes Arco's conditional-write conformance.
+  s3:
+    image: pgsty/minio:RELEASE.2026-08-04T00-00-00Z@sha256:b6bfe7239bfc83fb90d31612d9704d86039dd714f7904b3f1ad68f211e602372
+    command: ["server", "/data", "--address", ":9000"]
+    environment:
+      MINIO_ROOT_USER: arco-quickstart
+      MINIO_ROOT_PASSWORD: arco-quickstart-local-only
+    volumes:
+      - s3-data:/data
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:9000/minio/health/ready"]
+      interval: 2s
+      timeout: 2s
+      retries: 30
+
+  # Creates the quickstart bucket, then exits.
+  s3-init:
+    image: pgsty/minio:RELEASE.2026-08-04T00-00-00Z@sha256:b6bfe7239bfc83fb90d31612d9704d86039dd714f7904b3f1ad68f211e602372
+    depends_on:
+      s3:
+        condition: service_healthy
+    environment:
+      MINIO_ROOT_USER: arco-quickstart
+      MINIO_ROOT_PASSWORD: arco-quickstart-local-only
+    entrypoint:
+      - sh
+      - -ec
+      - |
+        mc alias set quickstart http://s3:9000 "$$MINIO_ROOT_USER" "$$MINIO_ROOT_PASSWORD" >/dev/null
+        mc mb --ignore-existing quickstart/arco-quickstart
+
+  # Generates the HS256 user-token key and the task-token key once per volume,
+  # readable only by the arco-api user. LOCAL ONLY.
+  arco-secrets:
+    image: python:3.12-slim-bookworm@sha256:44cf1793efa7c7a476bb0f2cff81443f4a072c90c1cb127e2924933daa3e8c64
+    command: ["python", "/quickstart/auth/arco_quickstart_auth.py", "init-secrets"]
+    network_mode: none
+    volumes:
+      - ./auth:/quickstart/auth:ro
+      - arco-secrets:/run/arco-secrets
+
+  # Each one-shot service above prepares state before arco-api starts. When
+  # ADR-045 ships its offline `bootstrap-metastore` command, the metastore
+  # bootstrap becomes one more service here, run from the arco-api image with
+  # arco-api's storage settings, and arco-api waits for it to complete.
+
+  arco-api:
+    build:
+      context: ../..
+      dockerfile: Dockerfile
+      args:
+        ARCO_BINARIES: arco-api
+    image: arco-quickstart/arco:local
+    depends_on:
+      s3-init:
+        condition: service_completed_successfully
+      arco-secrets:
+        condition: service_completed_successfully
+    environment:
+      <<: *quickstart-identity
+      ARCO_ENVIRONMENT: dev
+      ARCO_API_PUBLIC: "false"
+      ARCO_DEBUG: "false"
+      ARCO_JWT_SECRET_FILE: /run/arco-secrets/jwt-hs256.key
+      ARCO_TASK_TOKEN_SECRET_FILE: /run/arco-secrets/task-token.key
+      ARCO_TASK_TOKEN_ISSUER: arco-quickstart-local
+      ARCO_TASK_TOKEN_AUDIENCE: arco-quickstart-local-tasks
+      ARCO_STORAGE_BUCKET: s3://arco-quickstart
+      AWS_ENDPOINT: http://s3:9000
+      AWS_ALLOW_HTTP: "true"
+      AWS_ACCESS_KEY_ID: arco-quickstart
+      AWS_SECRET_ACCESS_KEY: arco-quickstart-local-only
+      AWS_REGION: us-east-1
+      AWS_EC2_METADATA_DISABLED: "true"
+      ARCO_ICEBERG_ENABLED: "true"
+      ARCO_ICEBERG_ALLOW_NAMESPACE_CRUD: "true"
+      ARCO_ICEBERG_ALLOW_TABLE_CRUD: "true"
+      ARCO_ICEBERG_ALLOW_WRITE: "true"
+    volumes:
+      - arco-secrets:/run/arco-secrets:ro
+    ports:
+      - "127.0.0.1:8181:8080"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/arco-api", "healthcheck"]
+      interval: 2s
+      timeout: 5s
+      retries: 60
+      start_period: 10s
+
+  # Mints a one-hour HS256 token for the engines. It runs again before each
+  # engine run, so a fresh token is always on hand. LOCAL ONLY.
+  arco-token:
+    image: python:3.12-slim-bookworm@sha256:44cf1793efa7c7a476bb0f2cff81443f4a072c90c1cb127e2924933daa3e8c64
+    profiles: [pyiceberg, spark, trino]
+    command: ["python", "/quickstart/auth/arco_quickstart_auth.py", "mint-token"]
+    network_mode: none
+    depends_on:
+      arco-secrets:
+        condition: service_completed_successfully
+    environment:
+      <<: *quickstart-identity
+      ARCO_QUICKSTART_USER: quickstart-user
+      ARCO_QUICKSTART_TENANT: local
+      ARCO_QUICKSTART_WORKSPACE: quickstart
+      ARCO_TOKEN_TTL_SECONDS: "3600"
+    volumes:
+      - ./auth:/quickstart/auth:ro
+      - arco-secrets:/run/arco-secrets:ro
+      - arco-token:/run/arco-token
+
+  # PyIceberg 0.12.0: the default engine and the first query.
+  pyiceberg:
+    build: ./pyiceberg
+    image: arco-quickstart/pyiceberg:local
+    profiles: [pyiceberg]
+    depends_on:
+      arco-api:
+        condition: service_healthy
+      arco-token:
+        condition: service_completed_successfully
+    environment:
+      <<: *engine-environment
+    volumes:
+      - arco-token:/run/arco-token:ro
+
+  # Spark 3.5.9 with Iceberg 1.12.0.
+  spark:
+    build: ./spark
+    image: arco-quickstart/spark:local
+    profiles: [spark]
+    depends_on:
+      arco-api:
+        condition: service_healthy
+      arco-token:
+        condition: service_completed_successfully
+    environment:
+      <<: *engine-environment
+    volumes:
+      - arco-token:/run/arco-token:ro
+
+  # Trino 484. Use it with `docker compose exec trino trino --catalog arco`.
+  trino:
+    image: trinodb/trino:484@sha256:2704eb53935af5e582d63d6033e9bf99d20c325e9b0e30b1016ef59a4773979f
+    profiles: [trino]
+    depends_on:
+      arco-api:
+        condition: service_healthy
+      arco-token:
+        condition: service_completed_successfully
+    entrypoint: ["bash", "/quickstart/trino/run-trino.sh"]
+    environment:
+      <<: *engine-environment
+    volumes:
+      - ./trino/run-trino.sh:/quickstart/trino/run-trino.sh:ro
+      - ./trino/catalog/arco.properties:/etc/trino/catalog/arco.properties:ro
+      - arco-token:/run/arco-token:ro
+    healthcheck:
+      test: ["CMD", "/usr/lib/trino/bin/health-check"]
+      interval: 5s
+      timeout: 5s
+      retries: 60
+      start_period: 20s
+
+  # Runs trino/smoke.sql against the table the PyIceberg smoke wrote.
+  trino-smoke:
+    image: trinodb/trino:484@sha256:2704eb53935af5e582d63d6033e9bf99d20c325e9b0e30b1016ef59a4773979f
+    profiles: [trino]
+    depends_on:
+      trino:
+        condition: service_healthy
+    entrypoint: ["trino", "--server", "http://trino:8080", "--file", "/quickstart/trino/smoke.sql"]
+    volumes:
+      - ./trino/smoke.sql:/quickstart/trino/smoke.sql:ro
+
+volumes:
+  s3-data:
+  arco-secrets:
+  arco-token:

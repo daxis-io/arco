@@ -42,6 +42,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         std::env::var("ARCO_WORKSPACE_ID").ok().as_deref(),
     )?;
     let storage = ScopedStorage::new(backend, tenant.clone(), workspace.clone())?;
+    if run_id == "provision-workspace" {
+        arco_flow::orchestration::compactor::MicroCompactor::provision_workspace(&storage).await?;
+        return Ok(());
+    }
     if run_id == "output" {
         let output_run = std::env::args().nth(2).ok_or("output run ID required")?;
         let value: i64 = std::env::args()

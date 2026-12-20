@@ -20,6 +20,7 @@ use super::{
 use crate::error::{Error, Result};
 use crate::orchestration::compactor::{LEASE_EXPIRY_V1, manifest_supports};
 use crate::orchestration::events::OrchestrationEvent;
+use crate::orchestration::fold_capabilities::PARTITION_MATERIALIZATION_ORDER_V1;
 use crate::orchestration::ledger::LedgerWriter;
 use crate::orchestration::state::{OrchestrationPublicationWitness, SelectedAncestry};
 use crate::paths::{
@@ -65,10 +66,7 @@ impl MicroCompactor {
     ///
     /// Fails if selection, genesis, a replay policy or any referenced data is missing.
     pub async fn export_selected_cut(&self) -> Result<Vec<u8>> {
-        let pointer = self
-            .storage
-            .get_raw(orchestration_manifest_pointer_path())
-            .await?;
+        let pointer = super::bootstrap::read_pointer(&self.storage).await?;
         let (chain, objects) = self.cut_inventory(&pointer).await?;
         let head = chain.last().ok_or_else(|| invalid("empty history"))?;
         let projection_sha256 = self.cold_digest(head).await?;
@@ -242,12 +240,19 @@ impl MicroCompactor {
             return Err(invalid("sealed projection digest mismatch"));
         }
         let destination = self.storage.head_raw(pointer_path).await?;
-        let observed = destination.as_ref().map(|meta| meta.version.as_str());
+        let physical_version = destination.as_ref().map(|meta| meta.version.as_str());
+        let current = if destination.is_some() {
+            Some(super::bootstrap::read_pointer(&self.storage).await?)
+        } else {
+            None
+        };
+        let selected = current.filter(|bytes| bytes.as_ref() != super::bootstrap::PENDING);
+        let observed = selected.as_ref().and(physical_version);
         let mut replay = self.offline_stage()?;
+
         let mut start = 0;
         let mut installed = false;
-        if destination.is_some() {
-            let current = self.storage.get_raw(pointer_path).await?;
+        if let Some(current) = selected {
             let (prefix_chain, prefix) = self.cut_inventory(&current).await?;
             let selected = prefix_chain
                 .last()
@@ -296,6 +301,9 @@ impl MicroCompactor {
                 message: "destination head changed".into(),
             }));
         }
+        if start == 0 {
+            Self::provision_workspace(&replay.storage).await?;
+        }
         let current_key = sha256_prefixed(self.tenant_secret.expose());
         let mut events_processed = 0u32;
         for selected in chain.iter().skip(start) {
@@ -320,6 +328,8 @@ impl MicroCompactor {
                 terminal_run_days: inputs.terminal_run_days,
             };
             replay.lease_expiry_fold_supported = manifest_supports(selected, LEASE_EXPIRY_V1);
+            replay.partition_materialization_order_ready =
+                manifest_supports(selected, PARTITION_MATERIALIZATION_ORDER_V1);
             replay.durability_mode = if inputs.visible_durability {
                 DurabilityMode::Visible
             } else {
@@ -375,12 +385,16 @@ impl MicroCompactor {
             }
             return Ok(restored(head, observed.unwrap_or_default().into(), 0));
         }
+        if destination.is_none() {
+            // A verified, fenced cut can restore a lost head even if its permanent reservation survived.
+            super::bootstrap::reserve(&self.storage).await?;
+        }
         for (path, data) in objects {
             put_immutable(&self.storage, &path, data).await?;
         }
         self.validate_fencing_lock(Some(fence), Some(lock_path))
             .await?;
-        let condition = observed.map_or(WritePrecondition::DoesNotExist, |v| {
+        let condition = physical_version.map_or(WritePrecondition::DoesNotExist, |v| {
             WritePrecondition::MatchesVersion(v.into())
         });
         match self

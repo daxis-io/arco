@@ -6,6 +6,7 @@ import base64
 import hashlib
 import hmac
 import json
+import os
 import signal
 import stat
 import sys
@@ -211,14 +212,34 @@ class HelperTests(unittest.TestCase):
                 "PATH": "/bin",
                 "HOME": "/home/x",
                 "AWS_PROFILE": "prod",
+                "AWS_CONFIG_FILE": "/live/config",
+                "AWS_SHARED_CREDENTIALS_FILE": "/live/credentials",
+                "AWS_EC2_METADATA_DISABLED": "false",
+                "aws_proxy_url": "http://proxy",
+                "BOTO_CONFIG": "/live/boto",
+                "MOTO_PROXY_ENDPOINT": "http://proxy",
                 "GOOGLE_APPLICATION_CREDENTIALS": "/k.json",
                 "ARCO_STORAGE_BUCKET": "s3://real",
                 "AZURE_CLIENT_ID": "id",
                 "HTTPS_PROXY": "http://proxy",
+                "http_proxy": "http://proxy",
+                "no_proxy": "unrelated",
                 "PORT": "80",
             }
         )
-        self.assertEqual(cleaned, {"PATH": "/bin", "HOME": "/home/x", "NO_COLOR": "1"})
+        self.assertEqual(
+            cleaned,
+            {
+                "PATH": "/bin",
+                "HOME": "/home/x",
+                "NO_COLOR": "1",
+                "NO_PROXY": "*",
+                "AWS_CONFIG_FILE": os.devnull,
+                "AWS_SHARED_CREDENTIALS_FILE": os.devnull,
+                "AWS_EC2_METADATA_DISABLED": "true",
+                "BOTO_CONFIG": os.devnull,
+            },
+        )
 
     def test_default_ports_match_the_driver_defaults(self) -> None:
         ports = stack.Ports.from_base(stack.DEFAULT_PORT_BASE)

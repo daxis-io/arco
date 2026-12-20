@@ -101,9 +101,10 @@ LOCAL_ONLY_BANNER = (
     "LOCAL ONLY dogfood stack: the resident driver polls the controllers; this is "
     "not zero-idle, not a durable wake and not a production deployment."
 )
-STRIPPED_ENV_PREFIXES = ("ARCO_", "AWS_", "GOOGLE_", "GCP_", "AZURE_", "CLOUDSDK_")
-STRIPPED_ENV_NAMES = frozenset({"PORT", "PYTHONOPTIMIZE"})
-PROXY_ENV_NAMES = frozenset({"http_proxy", "https_proxy", "all_proxy"})
+STRIPPED_ENV_PREFIXES = ("ARCO_", "AWS_", "GOOGLE_", "GCP_", "AZURE_", "CLOUDSDK_", "MOTO_")
+STRIPPED_ENV_NAMES = frozenset(
+    {"PORT", "PYTHONOPTIMIZE", "BOTO_CONFIG", "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY"}
+)
 HTTP_ACCEPTED = 202
 HTTP_CONFLICT = 409
 HTTP_TOO_MANY_REQUESTS = 429
@@ -140,15 +141,21 @@ def hs256_jwt(secret: str, claims: Mapping[str, object]) -> str:
 
 def clean_environment(source: Mapping[str, str] | None = None) -> dict[str, str]:
     """Build a color-free child environment without ambient service credentials."""
-    env = dict(os.environ if source is None else source)
-    env["NO_COLOR"] = "1"
-    return {
+    source = os.environ if source is None else source
+    env = {
         key: value
-        for key, value in env.items()
-        if not key.startswith(STRIPPED_ENV_PREFIXES)
-        and key not in STRIPPED_ENV_NAMES
-        and key.lower() not in PROXY_ENV_NAMES
+        for key, value in source.items()
+        if not key.upper().startswith(STRIPPED_ENV_PREFIXES) and key.upper() not in STRIPPED_ENV_NAMES
     }
+    env.update(
+        AWS_CONFIG_FILE=os.devnull,
+        AWS_SHARED_CREDENTIALS_FILE=os.devnull,
+        BOTO_CONFIG=os.devnull,
+        AWS_EC2_METADATA_DISABLED="true",
+        NO_PROXY="*",
+        NO_COLOR="1",
+    )
+    return env
 
 
 class _RejectRedirect(HTTPRedirectHandler):
@@ -448,9 +455,9 @@ class LocalIngress:
                 {"at": datetime.now(UTC).isoformat(), "status": status, "detail": detail}
             )
             if status is not None and HTTP_OK <= status < HTTP_MULTIPLE_CHOICES:
-                self.stats.delivered += 1
                 self._move(digest, record, "delivered")
                 LOG.info("ingress: delivered task %s (attempt %d)", task_id, attempt)
+                self.stats.delivered += 1
                 return
             retryable = status is None or status in (
                 HTTP_TOO_MANY_REQUESTS,
@@ -472,7 +479,6 @@ class LocalIngress:
             if self._stop.wait(wait):
                 LOG.warning("ingress: task %s stays pending for shutdown", task_id)
                 return
-        self.stats.dead += 1
         self._move(digest, record, "dead")
         LOG.error(
             "ingress: task %s dead-lettered after %d attempts: %s",
@@ -480,6 +486,7 @@ class LocalIngress:
             len(record["attempts"]),
             record["attempts"][-1]["detail"],
         )
+        self.stats.dead += 1
 
     def _post(self, record: Mapping[str, Any]) -> tuple[int | None, str]:
         headers = {"Content-Type": "application/json"}
@@ -892,8 +899,8 @@ class Stack:
             msg = f"bucket {self.config.s3_bucket} at {self.s3_url} is not usable: {error}"
             raise StackError(msg) from error
 
-    def start(self) -> None:
-        """Start every component in dependency order and wait for readiness."""
+    def start(self, *, run_driver: bool = True) -> None:
+        """Start the stack, optionally leaving controller activations to the caller."""
         missing = [name for name in BINARIES if not (self.config.bin_dir / name).is_file()]
         if missing:
             msg = f"missing binaries in {self.config.bin_dir}: {', '.join(missing)}"
@@ -926,6 +933,13 @@ class Stack:
             )
             self._wait_ready("s3", self.s3_url)
         self._ensure_bucket()
+        if self.config.s3_endpoint is None:
+            # This invocation allocated the private, empty Moto process.
+            subprocess.run(  # noqa: S603 - fixed binary and subcommand
+                [str(bin_dir / "arco_flow_compactor"), "provision-workspace"],
+                env={**self._scope_env(), **self._storage_env()},
+                check=True,
+            )
 
         compactor_url = self._compactor_client_url(self._internal_token())
         self._start(
@@ -990,7 +1004,14 @@ class Stack:
             self._start(name, [str(bin_dir / binary)], env)
             self._wait_ready(name, self.controller_url(name) + "/health")
 
-        self._start(
+        self.start_worker()
+        if run_driver:
+            self.start_driver()
+        self._write_coordinates()
+
+    def start_worker(self) -> ManagedProcess:
+        """Start a worker against the existing stack and wait for readiness."""
+        worker = self._start(
             "worker",
             [
                 str(self.executable("arco-flow")),
@@ -1010,8 +1031,7 @@ class Stack:
             cwd=self.project_dir,
         )
         self._wait_ready("worker", f"http://127.0.0.1:{self.ports.worker}/health")
-        self.start_driver()
-        self._write_coordinates()
+        return worker
 
     def driver_argv(self, *extra: str) -> list[str]:
         """The driver command line for this stack's controllers."""

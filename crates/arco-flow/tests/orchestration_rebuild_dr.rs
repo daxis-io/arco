@@ -35,14 +35,14 @@ const POINTER_PATH: &str = "state/orchestration/manifest.pointer.json";
 
 #[derive(Debug)]
 struct ListTrackingBackend {
-    inner: MemoryBackend,
+    inner: Arc<MemoryBackend>,
     list_calls: AtomicUsize,
 }
 
 impl ListTrackingBackend {
     fn new() -> Self {
         Self {
-            inner: MemoryBackend::new(),
+            inner: Arc::new(MemoryBackend::new()),
             list_calls: AtomicUsize::new(0),
         }
     }
@@ -248,10 +248,12 @@ async fn write_raw_event_json(
 async fn salvage_from_ledger_manifest_reproduces_equivalent_projection_state() -> Result<()> {
     let baseline_backend = Arc::new(MemoryBackend::new());
     let baseline_storage = ScopedStorage::new(baseline_backend, TENANT, WORKSPACE)?;
+    MicroCompactor::provision_workspace(&baseline_storage).await?;
     let baseline_compactor = MicroCompactor::new(baseline_storage.clone());
 
     let rebuild_backend = Arc::new(MemoryBackend::new());
     let rebuild_storage = ScopedStorage::new(rebuild_backend, TENANT, WORKSPACE)?;
+    MicroCompactor::provision_workspace(&rebuild_storage).await?;
     let rebuild_compactor = MicroCompactor::new(rebuild_storage.clone());
 
     let run_id = "run-dr-equivalence";
@@ -314,6 +316,7 @@ async fn salvage_from_ledger_manifest_reproduces_equivalent_projection_state() -
 async fn exact_restore_replays_selected_batches_and_preserves_every_fold_row() -> Result<()> {
     let source_backend = Arc::new(MemoryBackend::new());
     let source_storage = ScopedStorage::new(source_backend, TENANT, WORKSPACE)?;
+    MicroCompactor::provision_workspace(&source_storage).await?;
     let source = MicroCompactor::new(source_storage.clone());
 
     let run_id = "run-exact-selected-history";
@@ -381,6 +384,7 @@ async fn exact_restore_replays_selected_batches_and_preserves_every_fold_row() -
     // establish the accepted publication order.
     let salvage_backend = Arc::new(MemoryBackend::new());
     let salvage_storage = ScopedStorage::new(salvage_backend, TENANT, WORKSPACE)?;
+    MicroCompactor::provision_workspace(&salvage_storage).await?;
     let salvage = MicroCompactor::new(salvage_storage.clone());
     let salvage_paths = futures::future::try_join_all(
         events
@@ -483,6 +487,7 @@ async fn check_generated_history(
 ) -> Result<()> {
     let source_backend = Arc::new(MemoryBackend::new());
     let source_storage = ScopedStorage::new(source_backend.clone(), TENANT, WORKSPACE)?;
+    MicroCompactor::provision_workspace(&source_storage).await?;
     let source = MicroCompactor::new(source_storage.clone()).with_lease_expiry_fold_support(false);
     let events = generated_events(id_seeds, clock_skew);
     let mut write_order = (0..events.len()).collect::<Vec<_>>();
@@ -599,6 +604,7 @@ proptest! {
 async fn rebuild_orders_replay_by_event_id_when_event_timestamps_are_skewed() -> Result<()> {
     let backend = Arc::new(MemoryBackend::new());
     let storage = ScopedStorage::new(backend, TENANT, WORKSPACE)?;
+    MicroCompactor::provision_workspace(&storage).await?;
     let compactor = MicroCompactor::new(storage.clone());
 
     let run_id = "run-dr-skewed-order";
@@ -637,10 +643,12 @@ async fn rebuild_accepts_legacy_task_finished_json_with_internal_partial_progres
 -> Result<()> {
     let baseline_backend = Arc::new(MemoryBackend::new());
     let baseline_storage = ScopedStorage::new(baseline_backend, TENANT, WORKSPACE)?;
+    MicroCompactor::provision_workspace(&baseline_storage).await?;
     let baseline_compactor = MicroCompactor::new(baseline_storage.clone());
 
     let rebuild_backend = Arc::new(MemoryBackend::new());
     let rebuild_storage = ScopedStorage::new(rebuild_backend, TENANT, WORKSPACE)?;
+    MicroCompactor::provision_workspace(&rebuild_storage).await?;
     let rebuild_compactor = MicroCompactor::new(rebuild_storage.clone());
 
     let run_id = "run-dr-legacy-json";
@@ -734,6 +742,12 @@ async fn rebuild_accepts_legacy_task_finished_json_with_internal_partial_progres
 async fn rebuild_remains_correct_with_stale_watermark_and_without_ledger_listing() -> Result<()> {
     let backend = Arc::new(ListTrackingBackend::new());
     let storage = ScopedStorage::new(backend.clone(), TENANT, WORKSPACE)?;
+    MicroCompactor::provision_workspace(&ScopedStorage::new(
+        backend.inner.clone(),
+        TENANT,
+        WORKSPACE,
+    )?)
+    .await?;
     let compactor = MicroCompactor::new(storage.clone());
 
     let run_id = "run-dr-stale";
@@ -801,6 +815,9 @@ async fn rebuild_remains_correct_with_stale_watermark_and_without_ledger_listing
 async fn rebuild_rejects_invalid_event_paths_as_invalid_input() {
     let backend = Arc::new(MemoryBackend::new());
     let storage = ScopedStorage::new(backend, TENANT, WORKSPACE).expect("scoped storage");
+    MicroCompactor::provision_workspace(&storage)
+        .await
+        .expect("new fixture workspace");
     let compactor = MicroCompactor::new(storage);
 
     let error = compactor

@@ -148,11 +148,39 @@ pub struct ClassifiedBytes {
 /// All storage backends (GCS, S3, memory) implement this trait.
 /// The contract is designed for cloud object storage semantics.
 #[async_trait]
-pub trait StorageBackend: Send + Sync + 'static {
+pub trait StorageBackend: Send + Sync + std::any::Any {
+    /// Matches an effective signed, path-style R2 endpoint and bucket with bounded listing.
+    /// This identifies adapter configuration only. It supplies no bucket policy evidence.
+    fn matches_r2_authority(&self, _endpoint: &str, _bucket: &str) -> bool {
+        false
+    }
+
     /// Reads entire object.
     ///
     /// Returns `Error::NotFound` if object doesn't exist.
     async fn get(&self, path: &str) -> Result<Bytes>;
+
+    /// Reads a complete bounded object and the metadata identifying those bytes.
+    ///
+    /// Adapters must bind content and metadata from one response or snapshot.
+    /// The default fails closed: separate HEAD and GET calls cannot establish
+    /// this on stores that reuse opaque version tokens, such as content `ETags`.
+    /// Adapters declining this operation must return [`Error::UnsupportedOperation`]
+    /// with operation `get_bounded_with_meta`; other read errors are not fallbacks.
+    /// A later CAS must still match the returned opaque version; this read does
+    /// not promise that the object remains current after it returns.
+    ///
+    /// Returns unsupported-backend, not-found, size-bound, or storage errors.
+    async fn get_bounded_with_meta(
+        &self,
+        path: &str,
+        max_bytes: usize,
+    ) -> Result<(Bytes, ObjectMeta)> {
+        let _ = (path, max_bytes);
+        Err(Error::UnsupportedOperation {
+            operation: "get_bounded_with_meta",
+        })
+    }
 
     /// Reads a byte range from an object.
     ///
@@ -320,6 +348,41 @@ impl MemoryBackend {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub(crate) fn delete_if_versions_match(
+        &self,
+        path: &str,
+        version: &str,
+        lease: (&str, &str),
+        witnesses: &[(String, Option<&str>)],
+    ) -> Result<bool> {
+        let mut objects = self.objects.write().map_err(|_| Error::Internal {
+            message: "lock poisoned".into(),
+        })?;
+        let matches = |path: &str, version: Option<&str>| match (objects.get(path), version) {
+            (Some(object), Some(version)) => version == object.version.to_string(),
+            (None, None) => true,
+            _ => false,
+        };
+        if !matches(path, Some(version))
+            || !matches(lease.0, Some(lease.1))
+            || !witnesses
+                .iter()
+                .all(|(path, version)| matches(path, *version))
+        {
+            return Ok(false);
+        }
+        let Some(lock) = objects.get(lease.0) else {
+            return Ok(false);
+        };
+        let lock: crate::lock::LockInfo = serde_json::from_slice(&lock.data).map_err(|error| {
+            Error::InvalidInput(format!("invalid memory delete lease: {error}"))
+        })?;
+        if lock.is_expired() {
+            return Ok(false);
+        }
+        Ok(objects.remove(path).is_some())
     }
 }
 
@@ -561,6 +624,25 @@ mod tests {
         async fn signed_url(&self, path: &str, expiry: Duration) -> Result<String> {
             self.inner.signed_url(path, expiry).await
         }
+    }
+
+    #[tokio::test]
+    async fn bounded_read_default_does_not_invent_atomic_metadata() -> Result<()> {
+        let backend = UnclassifiedBackend {
+            inner: MemoryBackend::new(),
+            range_calls: std::sync::atomic::AtomicUsize::new(0),
+        };
+        backend
+            .put("head", Bytes::from_static(b"old"), WritePrecondition::None)
+            .await?;
+        assert!(matches!(
+            backend.get_bounded_with_meta("head", 3).await,
+            Err(Error::UnsupportedOperation {
+                operation: "get_bounded_with_meta"
+            })
+        ));
+        assert_eq!(backend.range_calls.load(Ordering::Relaxed), 0);
+        Ok(())
     }
 
     #[tokio::test]

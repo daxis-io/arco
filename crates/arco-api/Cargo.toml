@@ -18,6 +18,8 @@ workspace = true
 [features]
 default = ["jwt-aws-lc"]
 test-utils = ["arco-catalog/test-utils"]
+# Qualification only: crash points for recovery trials. Never in a release build.
+fault-injection = ["arco-catalog/fault-injection"]
 full = ["gcp", "aws", "azure", "jsonwebtoken/use_pem"]
 gcp = [
     "arco-core/gcp",
@@ -114,9 +116,15 @@ metrics-exporter-prometheus = { workspace = true }
 [dev-dependencies]
 # Tests publish ADR-045 format-capability markers; runtime builds never
 # enable the marker writer.
-arco-catalog = { path = "../arco-catalog", default-features = false, features = ["format-marker-admin"] }
+arco-catalog = { path = "../arco-catalog", default-features = false, features = ["format-marker-admin", "test-utils"] }
+arco-flow = { path = "../arco-flow", default-features = false, features = ["test-utils"] }
 arco-storage-object-store = { path = "../arco-storage-object-store" }
+arco-storage-s3 = { path = "../arco-storage-s3" }
 arco-test-utils = { path = "../arco-test-utils", default-features = false }
-object_store = { workspace = true }
+object_store = { workspace = true, features = ["fs", "qualification-http-observer"] }
 tempfile = { workspace = true }
 tokio-test = { workspace = true }
+
+[[example]]
+name = "native_inline_catalog_retry"
+required-features = ["test-utils", "jwt-aws-lc"]

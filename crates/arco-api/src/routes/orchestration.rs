@@ -338,10 +338,26 @@ pub struct TriggerRunResponse {
     pub plan_id: String,
     /// Current run state.
     pub state: RunStateResponse,
+    /// True when an accepted keyed worker-pull replay could not observe run state and returned the legacy PENDING fallback.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub state_unavailable: bool,
     /// Whether this is a new run or an existing one (`run_key` deduplication).
     pub created: bool,
     /// Run creation timestamp.
     pub created_at: DateTime<Utc>,
+}
+
+impl TriggerRunResponse {
+    fn replayed(reservation: RunKeyReservation, state: Option<RunStateResponse>) -> Self {
+        Self {
+            run_id: reservation.run_id,
+            plan_id: reservation.plan_id,
+            state: state.unwrap_or(RunStateResponse::Pending),
+            state_unavailable: state.is_none(),
+            created: false,
+            created_at: reservation.created_at,
+        }
+    }
 }
 
 /// Response after backfilling a `run_key` reservation.
@@ -2145,10 +2161,12 @@ async fn backfill_record_is_visible(
     record: &BackfillIdempotencyRecord,
 ) -> Result<bool, ApiError> {
     let compactor = MicroCompactor::new(storage.clone());
-    let (_manifest, fold_state) = compactor.load_state().await.map_err(|e| {
-        ApiError::internal(format!(
-            "failed to verify backfill idempotency visibility: {e}"
-        ))
+    let (_manifest, fold_state) = compactor.load_state().await.map_err(|error| {
+        crate::orchestration_compaction::map_flow_state_load_error(error, |error| {
+            ApiError::internal(format!(
+                "failed to verify backfill idempotency visibility: {error}"
+            ))
+        })
     })?;
     Ok(fold_state
         .backfills
@@ -2590,21 +2608,38 @@ async fn append_backfill_created_event(
 }
 
 fn user_id_for_events(ctx: &RequestContext) -> String {
-    ctx.user_id.clone().unwrap_or_else(|| "api".to_string())
+    ctx.user_id.clone().unwrap_or_else(|| {
+        arco_flow::orchestration::events::MANUAL_TRIGGER_FALLBACK_USER_ID.to_string()
+    })
 }
 
 async fn load_orchestration_state(
     ctx: &RequestContext,
     state: &AppState,
 ) -> Result<FoldState, ApiError> {
+    load_orchestration_projection(ctx, state)
+        .await
+        .map(|(_, fold)| fold)
+}
+
+async fn load_orchestration_projection(
+    ctx: &RequestContext,
+    state: &AppState,
+) -> Result<
+    (
+        arco_flow::orchestration::compactor::OrchestrationManifest,
+        FoldState,
+    ),
+    ApiError,
+> {
     let backend = state.storage_backend()?;
     let storage = ctx.scoped_storage(backend)?;
     let compactor = MicroCompactor::new(storage);
-    let (_, fold_state) = compactor
-        .load_state()
-        .await
-        .map_err(|e| ApiError::internal(format!("failed to load orchestration state: {e}")))?;
-    Ok(fold_state)
+    compactor.load_state().await.map_err(|error| {
+        crate::orchestration_compaction::map_flow_state_load_error(error, |error| {
+            ApiError::internal(format!("failed to load orchestration state: {error}"))
+        })
+    })
 }
 
 struct RunEventOverrides {
@@ -2969,7 +3004,8 @@ fn api_error_from_flow_error(error: FlowError) -> ApiError {
         FlowError::TaskNotFound { task_id } => {
             ApiError::not_found(format!("task not found: {task_id}"))
         }
-        FlowError::StaleFencingToken { .. }
+        FlowError::MissingManifestPointer { .. }
+        | FlowError::StaleFencingToken { .. }
         | FlowError::FencingLockUnavailable { .. }
         | FlowError::Core(CoreError::PreconditionFailed { .. }) => {
             ApiError::conflict(error.to_string())
@@ -3951,8 +3987,7 @@ fn backfill_failure_reason(state: &FoldState, backfill_id: &str) -> Option<Strin
             chunks.sort_by_key(|chunk| chunk.chunk_index);
             chunks
                 .into_iter()
-                .flat_map(BackfillChunkRow::run_keys)
-                .find_map(|key| partition_rejection_reason(state, &key))
+                .find_map(|chunk| chunk_failure_reason(chunk, state))
         })
 }
 
@@ -3968,6 +4003,22 @@ fn map_chunk_state(state: ChunkState) -> ChunkStateResponse {
         ChunkState::Succeeded => ChunkStateResponse::Succeeded,
         ChunkState::Failed => ChunkStateResponse::Failed,
     }
+}
+
+fn chunk_failure_reason(row: &BackfillChunkRow, state: &FoldState) -> Option<String> {
+    let reason = row
+        .run_keys()
+        .iter()
+        .find_map(|key| partition_rejection_reason(state, key))?;
+    if reason == "legacy_shape_unsupported"
+        && !state
+            .backfills
+            .get(&row.backfill_id)
+            .is_some_and(|parent| parent.state == BackfillState::Failed)
+    {
+        return None;
+    }
+    Some(reason)
 }
 
 fn map_backfill_chunk(row: &BackfillChunkRow, state: &FoldState) -> BackfillChunkResponse {
@@ -3998,10 +4049,7 @@ fn map_backfill_chunk(row: &BackfillChunkRow, state: &FoldState) -> BackfillChun
         } else {
             Vec::new()
         },
-        failure_reason: row
-            .run_keys()
-            .iter()
-            .find_map(|key| partition_rejection_reason(state, key)),
+        failure_reason: chunk_failure_reason(row, state),
         state: map_chunk_state(row.state),
     }
 }
@@ -4154,7 +4202,7 @@ async fn recover_reserved_plan(
     ctx: &RequestContext,
     storage: &ScopedStorage,
     reservation: &RunKeyReservation,
-) -> Result<(), ApiError> {
+) -> Result<arco_flow::orchestration::accepted_plan::AcceptedRunPlan, ApiError> {
     let plan = load_reserved_plan(storage, reservation).await?;
     publish_accepted_plan(
         state,
@@ -4166,7 +4214,8 @@ async fn recover_reserved_plan(
             .as_deref()
             .unwrap_or_default(),
     )
-    .await
+    .await?;
+    Ok(plan)
 }
 
 async fn publish_accepted_plan(
@@ -4201,6 +4250,9 @@ pub(crate) fn pilot_acceptance_error(
     error: &arco_flow::orchestration::worker_pull::PullError,
 ) -> ApiError {
     use arco_flow::orchestration::worker_pull::PullError;
+    if let Some(message) = error.missing_manifest_pointer_message() {
+        return ApiError::conflict(message);
+    }
     match error {
         PullError::Invalid(message) => ApiError::bad_request(*message),
         PullError::RunNotFound => ApiError::not_found("run not found"),
@@ -4216,33 +4268,53 @@ pub(crate) fn pilot_acceptance_error(
     }
 }
 
+// None denotes the PENDING fallback after successful worker-pull acceptance.
 async fn reconcile_reserved_plan(
     state: &AppState,
     ctx: &RequestContext,
     storage: &ScopedStorage,
     reservation: &RunKeyReservation,
-) -> Result<RunStateResponse, ApiError> {
-    let pilot = state.worker_pull_pilot().is_some();
-    if pilot {
+) -> Result<Option<RunStateResponse>, ApiError> {
+    let accepted = if state.worker_pull_pilot().is_some() {
         // Validate the reservation's immutable bytes and exact event IDs even after publication.
-        recover_reserved_plan(state, ctx, storage, reservation).await?;
-    }
-    if let Ok(folded) = load_orchestration_state(ctx, state).await
-        && let Some(run) = folded.runs.get(&reservation.run_id)
-    {
-        let tasks: Vec<_> = folded
-            .tasks
-            .values()
-            .filter(|task| task.run_id == reservation.run_id)
-            .collect();
-        if !tasks.is_empty() {
-            return Ok(map_run_row_state(run, &tasks));
+        Some(recover_reserved_plan(state, ctx, storage, reservation).await?)
+    } else {
+        None
+    };
+    let projection = load_orchestration_projection(ctx, state);
+    #[cfg(all(test, feature = "test-utils"))]
+    let projection = crate::worker_pull_pilot_tests::REPLAY_STATUS_LOOKUP.scope((), projection);
+    match projection.await {
+        Ok((selected, folded)) => {
+            if let Some(run) = folded.runs.get(&reservation.run_id) {
+                let tasks: Vec<_> = folded
+                    .tasks
+                    .values()
+                    .filter(|task| task.run_id == reservation.run_id)
+                    .collect();
+                if !tasks.is_empty() {
+                    return Ok(Some(map_run_row_state(run, &tasks)));
+                }
+            }
+            if let (Some(pilot), Some(plan), Some(digest)) = (
+                state.worker_pull_pilot(),
+                accepted.as_ref(),
+                reservation.accepted_plan_sha256.as_deref(),
+            ) && let Some(terminal) = pilot
+                .host
+                .selected_terminal_state(&selected, &folded, plan, digest)
+            {
+                return Ok(Some(map_run_state(terminal)));
+            }
         }
+        Err(error) if error.status() == StatusCode::CONFLICT => return Err(error),
+        Err(_) => {}
     }
-    if !pilot {
+    if accepted.is_none() {
         recover_reserved_plan(state, ctx, storage, reservation).await?;
+        return Ok(Some(RunStateResponse::Pending));
     }
-    Ok(RunStateResponse::Pending)
+    Ok(None)
 }
 
 /// Preview the direct upstreams omitted by a fresh manual selection.
@@ -4329,7 +4401,7 @@ pub(crate) async fn preview_selection(
     request_body = TriggerRunRequestOpenApi,
     responses(
         (status = 201, description = "Run created", body = TriggerRunResponse),
-        (status = 200, description = "Existing run returned (run_key match)", body = TriggerRunResponse),
+        (status = 200, description = "Existing run returned (run_key match). A worker-pull replay with unavailable run state returns PENDING with stateUnavailable true.", body = TriggerRunResponse),
         (status = 400, description = "Invalid request", body = ApiErrorBody),
         (status = 409, description = "run_key conflict (payload mismatch)", body = ApiErrorBody),
         (status = 404, description = "Workspace not found", body = ApiErrorBody),
@@ -4486,13 +4558,7 @@ pub(crate) async fn trigger_run(
 
             return Ok((
                 StatusCode::OK,
-                Json(TriggerRunResponse {
-                    run_id: existing.run_id,
-                    plan_id: existing.plan_id,
-                    state: run_state,
-                    created: false,
-                    created_at: existing.created_at,
-                }),
+                Json(TriggerRunResponse::replayed(existing, run_state)),
             ));
         }
     }
@@ -4510,7 +4576,8 @@ pub(crate) async fn trigger_run(
         state.config.partition_time_string_cutoff,
     )?;
     let mut native_table = None;
-    let task_payloads = tasks
+    let mut snapshot_input = None;
+    let mut task_payloads = tasks
         .iter_mut()
         .map(|task| {
             let payload = context
@@ -4522,12 +4589,27 @@ pub(crate) async fn trigger_run(
                 let asset = payload
                     .get("asset")
                     .ok_or_else(|| ApiError::internal("accepted task lacks asset declaration"))?;
-                let output = crate::worker_pull_pilot::validate_pilot_output(
-                    asset.get("io").unwrap_or(&serde_json::Value::Null),
-                    pull.native_delta_table_id,
-                    task.requires_visible_output,
-                )?;
-                native_table = output.or(native_table);
+                let io = asset.get("io").unwrap_or(&serde_json::Value::Null);
+                if let Some(snapshot) = crate::worker_pull_pilot::snapshot::declaration(
+                    io,
+                    !task.requires_visible_output,
+                )? {
+                    if snapshot_input
+                        .replace((task.key.clone(), snapshot))
+                        .is_some()
+                    {
+                        return Err(ApiError::bad_request(
+                            "accept exactly one managed Delta read task",
+                        ));
+                    }
+                } else {
+                    let output = crate::worker_pull_pilot::validate_pilot_output(
+                        io,
+                        pull.native_delta_table_id,
+                        task.requires_visible_output,
+                    )?;
+                    native_table = output.or(native_table);
+                }
                 crate::worker_pull_pilot::ExecutionLimits::parse(
                     asset.get("execution").unwrap_or(&serde_json::Value::Null),
                 )?
@@ -4536,6 +4618,36 @@ pub(crate) async fn trigger_run(
             Ok((task.key.clone(), payload))
         })
         .collect::<Result<BTreeMap<_, _>, ApiError>>()?;
+    let snapshot_binding = if let Some((task_key, input)) = snapshot_input {
+        if !matches!(tasks.as_slice(), [task] if task.depends_on.is_empty())
+            || request.run_key.is_none()
+        {
+            return Err(ApiError::bad_request(
+                "managed Delta input requires a keyed run with one dependency-free task",
+            ));
+        }
+        let binding =
+            crate::worker_pull_pilot::snapshot::bind(&state, &ctx, &plan_id, input).await?;
+        let payload = task_payloads
+            .get_mut(&task_key)
+            .ok_or_else(|| ApiError::internal("missing Delta task payload"))?;
+        *payload
+            .pointer_mut("/asset/io")
+            .ok_or_else(|| ApiError::internal("missing Delta task declaration"))? =
+            serde_json::Value::Null;
+        let frozen_binding = serde_json::to_value(&binding)
+            .map_err(|error| ApiError::internal(error.to_string()))?;
+        payload
+            .as_object_mut()
+            .ok_or_else(|| ApiError::internal("invalid Delta task payload"))?
+            .insert(
+                arco_core::managed_delta_snapshot::MANAGED_DELTA_SNAPSHOT_PAYLOAD.into(),
+                frozen_binding,
+            );
+        Some(binding)
+    } else {
+        None
+    };
     let native_delta = if let Some(table_id) = native_table {
         if tasks
             .iter()
@@ -4568,7 +4680,7 @@ pub(crate) async fn trigger_run(
     };
     let run_event_id = Ulid::new().to_string();
     let plan_event_id = Ulid::new().to_string();
-    let accepted = arco_flow::orchestration::accepted_plan::AcceptedRunPlan {
+    let mut accepted = arco_flow::orchestration::accepted_plan::AcceptedRunPlan {
         version: 1,
         manifest: Some(context.accepted_manifest.clone()),
         native_delta,
@@ -4591,6 +4703,13 @@ pub(crate) async fn trigger_run(
             }),
         ),
     };
+    if snapshot_binding.is_some()
+        && let Some(event) = accepted.events.first_mut()
+    {
+        event
+            .server_managed_snapshot_submitter
+            .clone_from(&ctx.user_id);
+    }
     let mut accepted = if pilot {
         let plan = accepted
             .with_rivers_retry_policy()
@@ -4635,20 +4754,29 @@ pub(crate) async fn trigger_run(
         let result = reserve_run_key(&storage, &reservation, fingerprint_policy)
             .await
             .map_err(|e| ApiError::internal(format!("failed to reserve run_key: {e}")))?;
-        match normalize_trigger_run_reservation_result(result, &request_fingerprint_variants) {
+        let result =
+            normalize_trigger_run_reservation_result(result, &request_fingerprint_variants);
+        if let Some(binding) = &snapshot_binding
+            && let ReservationResult::AlreadyExists(existing)
+            | ReservationResult::FingerprintMismatch { existing, .. } = &result
+            && existing.plan_id != plan_id
+        {
+            let retention = state
+                .worker_pull_pilot()
+                .and_then(|pilot| pilot.snapshot_retention_r2.as_deref());
+            crate::worker_pull_pilot::snapshot::release_unselected(
+                &storage, &plan_id, binding, retention,
+            )
+            .await;
+        }
+        match result {
             ReservationResult::Reserved => {}
             ReservationResult::AlreadyExists(existing) => {
                 // The concurrent winner's immutable plan owns this identity.
                 let run_state = reconcile_reserved_plan(&state, &ctx, &storage, &existing).await?;
                 return Ok((
                     StatusCode::OK,
-                    Json(TriggerRunResponse {
-                        run_id: existing.run_id,
-                        plan_id: existing.plan_id,
-                        state: run_state,
-                        created: false,
-                        created_at: existing.created_at,
-                    }),
+                    Json(TriggerRunResponse::replayed(existing, run_state)),
                 ));
             }
             ReservationResult::FingerprintMismatch {
@@ -4670,6 +4798,7 @@ pub(crate) async fn trigger_run(
             run_id,
             plan_id,
             state: RunStateResponse::Pending,
+            state_unavailable: false,
             created: true,
             created_at: now,
         }),
@@ -4704,6 +4833,17 @@ pub(crate) async fn rerun_run(
     Json(request): Json<RerunRunRequest>,
 ) -> Result<impl IntoResponse, ApiError> {
     ensure_workspace(&ctx, &workspace_id)?;
+    if state.worker_pull_pilot().is_some() {
+        // Pilot reruns still require the legacy writer, but report pointer loss first.
+        let storage = ctx.scoped_storage(state.storage_backend()?)?;
+        if let Err(error) = MicroCompactor::new(storage)
+            .load_current_manifest_only()
+            .await
+            && let Some(message) = error.missing_manifest_pointer_message()
+        {
+            return Err(ApiError::conflict(message));
+        }
+    }
     require_legacy_flow_writes(&state.config)?;
 
     validate_labels_limits(&request.labels)?;
@@ -4871,7 +5011,7 @@ pub(crate) async fn rerun_run(
             Json(RerunRunResponse {
                 run_id: existing.run_id,
                 plan_id: existing.plan_id,
-                state: run_state,
+                state: run_state.unwrap_or(RunStateResponse::Pending),
                 created: false,
                 created_at: existing.created_at,
                 parent_run_id,
@@ -4999,7 +5139,7 @@ pub(crate) async fn rerun_run(
                 Json(RerunRunResponse {
                     run_id: existing.run_id,
                     plan_id: existing.plan_id,
-                    state: run_state,
+                    state: run_state.unwrap_or(RunStateResponse::Pending),
                     created: false,
                     created_at: existing.created_at,
                     parent_run_id,
@@ -5085,6 +5225,7 @@ pub(crate) async fn manual_evaluate_sensor(
                     }
                 })
         }
+        Err(err) if err.status() == StatusCode::CONFLICT => return Err(err),
         Err(err) => {
             tracing::warn!(
                 sensor_id = %sensor_id,
@@ -5317,6 +5458,7 @@ pub(crate) async fn backfill_run_key(
     responses(
         (status = 200, description = "Run details", body = RunResponse),
         (status = 404, description = "Run not found", body = ApiErrorBody),
+        (status = 409, description = "Orchestration manifest pointer is missing", body = ApiErrorBody),
         (status = 500, description = "Internal error", body = ApiErrorBody),
     ),
     tag = "Orchestration",
@@ -5453,6 +5595,9 @@ pub(crate) async fn cancel_run(
                 PullError::RunNotFound => ApiError::not_found("run not found"),
                 PullError::Conflict(message) => ApiError::conflict(message),
                 error => {
+                    if let Some(message) = error.missing_manifest_pointer_message() {
+                        return ApiError::conflict(message);
+                    }
                     tracing::warn!(%error, "worker-pull cancellation needs a retry");
                     ApiError::from_status_and_message(
                         StatusCode::SERVICE_UNAVAILABLE.as_u16(),
@@ -6294,6 +6439,7 @@ pub(crate) async fn list_sensor_evals(
 
 fn backfill_manifest_load_error(error: FlowError) -> ApiError {
     match error {
+        error @ FlowError::MissingManifestPointer { .. } => ApiError::conflict(error.to_string()),
         FlowError::Configuration { message } | FlowError::Serialization { message } => {
             ApiError::bad_request(format!("cannot use deployed manifest: {message}"))
         }
@@ -7035,7 +7181,10 @@ pub fn routes() -> Router<Arc<AppState>> {
     Router::new()
         // Runs
         .route("/workspaces/:workspace_id/runs", post(trigger_run))
-        .route("/workspaces/:workspace_id/runs/preview-selection", post(preview_selection))
+        .route(
+            "/workspaces/:workspace_id/runs/preview-selection",
+            post(preview_selection),
+        )
         .route("/workspaces/:workspace_id/runs", get(list_runs))
         .route("/workspaces/:workspace_id/runs/:run_id", get(get_run))
         .route(
@@ -7148,6 +7297,26 @@ mod tests {
     use std::time::Duration as StdDuration;
 
     #[test]
+    fn observed_pending_keyed_replay_omits_state_unavailable() -> Result<()> {
+        let reservation = RunKeyReservation {
+            run_key: "key".into(),
+            run_id: "run".into(),
+            plan_id: "plan".into(),
+            event_id: "event".into(),
+            plan_event_id: None,
+            request_fingerprint: None,
+            accepted_plan_sha256: None,
+            created_at: Utc::now(),
+        };
+        let response =
+            TriggerRunResponse::replayed(reservation, Some(map_run_state(FoldRunState::Triggered)));
+        let body = serde_json::to_value(response)?;
+        assert_eq!(body["state"], "PENDING");
+        assert!(body.get("stateUnavailable").is_none());
+        Ok(())
+    }
+
+    #[test]
     fn backfill_manifest_storage_failures_are_retryable() {
         let unavailable = backfill_manifest_load_error(arco_core::Error::storage("offline").into());
         let response = unavailable.into_response();
@@ -7166,6 +7335,7 @@ mod tests {
             .build()
             .test_router();
         let storage = ScopedStorage::new(backend.clone(), "tenant", "workspace")?;
+        MicroCompactor::provision_workspace(&storage).await?;
         let compactor = MicroCompactor::new(storage.clone());
         let event = |data| OrchestrationEvent::new("tenant", "workspace", data);
         let keys = vec!["a".to_string(), "b".to_string()];
@@ -7302,6 +7472,53 @@ mod tests {
         assert_eq!(response.partition_runs[0].run_id.as_deref(), Some("run-a"));
         assert_eq!(response.partition_runs[1].partition_key, "b");
         assert!(response.partition_runs[1].run_id.is_none());
+    }
+
+    #[test]
+    fn legacy_chunk_reports_rejection_only_after_parent_fails() {
+        let mut state = FoldState::new();
+        let event = |data| OrchestrationEvent::new("tenant", "workspace", data);
+        state.fold_event(&event(OrchestrationEventData::BackfillCreated {
+            backfill_id: "bf".into(),
+            client_request_id: "req".into(),
+            asset_selection: vec!["a.x".into()],
+            code_version: None,
+            partition_selector: PartitionSelector::Explicit {
+                partition_keys: vec!["a".into()],
+            },
+            total_partitions: 1,
+            chunk_size: 1,
+            max_concurrent_runs: 1,
+            parent_backfill_id: None,
+        }));
+        let chunk = BackfillChunkRow {
+            tenant_id: "tenant".into(),
+            workspace_id: "workspace".into(),
+            chunk_id: "bf:0".into(),
+            backfill_id: "bf".into(),
+            chunk_index: 0,
+            partition_keys: vec!["a".into()],
+            run_key: "legacy".into(),
+            run_id: None,
+            state: ChunkState::Planned,
+            row_version: "event".into(),
+        };
+        state.fold_event(&event(OrchestrationEventData::RunRequestRejected {
+            run_key: "legacy".into(),
+            reason: "legacy_shape_unsupported".into(),
+            message: "recreate".into(),
+            manifest_sha256: None,
+            planner_version: 1,
+        }));
+        assert_eq!(map_backfill_chunk(&chunk, &state).failure_reason, None);
+        state.fold_event(&event(OrchestrationEventData::BackfillLegacyRejected {
+            backfill_id: "bf".into(),
+            reason: "legacy_shape_unsupported/legacy_chunk_started".into(),
+        }));
+        assert_eq!(
+            map_backfill_chunk(&chunk, &state).failure_reason.as_deref(),
+            Some("legacy_shape_unsupported")
+        );
     }
 
     struct FailLedgerPutsBackend {
@@ -8866,6 +9083,7 @@ mod tests {
             ..Default::default()
         };
         let state = Arc::new(AppState::with_memory_storage(config));
+        provision_flow_fixture(&state).await;
 
         let ctx = RequestContext {
             tenant: "tenant".to_string(),
@@ -8925,6 +9143,12 @@ mod tests {
         Ok(())
     }
 
+    async fn provision_flow_fixture(state: &AppState) {
+        let storage =
+            ScopedStorage::new(state.storage_backend().unwrap(), "tenant", "workspace").unwrap();
+        MicroCompactor::provision_workspace(&storage).await.unwrap();
+    }
+
     async fn seed_daily_backfill_manifest(state: &AppState, ctx: &RequestContext) -> Result<()> {
         let storage = ctx
             .scoped_storage(
@@ -8967,6 +9191,7 @@ mod tests {
             ..Default::default()
         };
         let state = Arc::new(AppState::with_memory_storage(config));
+        provision_flow_fixture(&state).await;
 
         let ctx = RequestContext {
             tenant: "tenant".to_string(),
@@ -9009,6 +9234,7 @@ mod tests {
             ..Default::default()
         };
         let state = Arc::new(AppState::with_memory_storage(config));
+        provision_flow_fixture(&state).await;
 
         let ctx = RequestContext {
             tenant: "tenant".to_string(),
@@ -9052,6 +9278,7 @@ mod tests {
             ..Default::default()
         };
         let state = Arc::new(AppState::with_memory_storage(config));
+        provision_flow_fixture(&state).await;
 
         let ctx = RequestContext {
             tenant: "tenant".to_string(),
@@ -9136,6 +9363,7 @@ mod tests {
         let backend = Arc::new(FailLedgerPutsBackend::new());
         let storage_backend: Arc<dyn StorageBackend> = backend.clone();
         let state = Arc::new(AppState::new(config, storage_backend));
+        provision_flow_fixture(&state).await;
 
         let ctx = RequestContext {
             tenant: "tenant".to_string(),
@@ -9521,6 +9749,7 @@ mod tests {
             ..Default::default()
         };
         let state = Arc::new(AppState::new(config, backend.clone()));
+        provision_flow_fixture(&state).await;
         let ctx = RequestContext {
             tenant: "tenant".into(),
             workspace: "workspace".into(),
@@ -9834,6 +10063,7 @@ mod tests {
             ..Default::default()
         };
         let state = Arc::new(AppState::with_memory_storage(config));
+        provision_flow_fixture(&state).await;
 
         let ctx = RequestContext {
             tenant: "tenant".to_string(),
@@ -10064,6 +10294,7 @@ mod tests {
             ..Default::default()
         };
         let state = Arc::new(AppState::with_memory_storage(config));
+        provision_flow_fixture(&state).await;
 
         let ctx = RequestContext {
             tenant: "tenant".to_string(),
@@ -10117,6 +10348,8 @@ mod tests {
         assert_eq!(second.status(), StatusCode::OK);
 
         let second_body = axum::body::to_bytes(second.into_body(), 1024).await?;
+        let wire: serde_json::Value = serde_json::from_slice(&second_body)?;
+        assert!(wire.get("stateUnavailable").is_none());
         let second_payload: TriggerRunResponse = serde_json::from_slice(&second_body)?;
 
         assert_eq!(second_payload.run_id, first_payload.run_id);
@@ -10139,6 +10372,7 @@ mod tests {
             ..Default::default()
         };
         let state = Arc::new(AppState::with_memory_storage(config));
+        provision_flow_fixture(&state).await;
         let overlong_key = "x".repeat(MAX_RUN_KEY_LEN + 1);
 
         let ctx = RequestContext {
@@ -10191,6 +10425,7 @@ mod tests {
             ..Default::default()
         };
         let state = Arc::new(AppState::with_memory_storage(config));
+        provision_flow_fixture(&state).await;
 
         let ctx = RequestContext {
             tenant: "tenant".to_string(),
@@ -10288,6 +10523,7 @@ mod tests {
             ..Default::default()
         };
         let state = Arc::new(AppState::with_memory_storage(config));
+        provision_flow_fixture(&state).await;
 
         let ctx = RequestContext {
             tenant: "tenant".to_string(),
@@ -10366,6 +10602,7 @@ mod tests {
             ..Default::default()
         };
         let state = Arc::new(AppState::with_memory_storage(config));
+        provision_flow_fixture(&state).await;
 
         let ctx = RequestContext {
             tenant: "tenant".to_string(),
@@ -10466,6 +10703,7 @@ mod tests {
             ..Default::default()
         };
         let state = Arc::new(AppState::with_memory_storage(config));
+        provision_flow_fixture(&state).await;
 
         let ctx = RequestContext {
             tenant: "tenant".to_string(),
@@ -10548,6 +10786,7 @@ mod tests {
             ..Default::default()
         };
         let state = Arc::new(AppState::with_memory_storage(config));
+        provision_flow_fixture(&state).await;
 
         let ctx = RequestContext {
             tenant: "tenant".to_string(),
@@ -10737,6 +10976,7 @@ mod tests {
             ..Default::default()
         };
         let state = Arc::new(AppState::with_memory_storage(config));
+        provision_flow_fixture(&state).await;
         let ctx = RequestContext {
             tenant: "tenant".to_string(),
             workspace: "workspace".to_string(),
@@ -10923,6 +11163,32 @@ mod tests {
         let status = response.status();
         let body = axum::body::to_bytes(response.into_body(), 16 * 1024).await?;
         Ok((status, serde_json::from_slice(&body)?))
+    }
+
+    #[tokio::test]
+    async fn rerun_reports_a_missing_manifest_pointer_as_conflict() -> Result<()> {
+        let config = crate::config::Config {
+            debug: true,
+            ..Default::default()
+        };
+        let state = Arc::new(AppState::with_memory_storage(config));
+        let ctx = RequestContext {
+            tenant: "tenant".to_string(),
+            workspace: "workspace".to_string(),
+            user_id: Some("user@example.com".to_string()),
+            groups: vec![],
+            request_id: "req_missing_pointer".to_string(),
+            idempotency_key: None,
+        };
+
+        let (status, body) = rerun_from_failure(&state, &ctx, "run-missing", None).await?;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert_eq!(body["code"], "CONFLICT");
+        assert_eq!(
+            body["message"],
+            "orchestration manifest pointer is missing; bootstrap refused (observed canonical snapshots: [])"
+        );
+        Ok(())
     }
 
     // G0-PROPOSED-UPSTREAM-PARTITION: a rerun never freezes a key its asset's

@@ -39,6 +39,8 @@ enum Fault {
     LosePointerReply,
     RejectPointerCas,
     FailSecondEvent,
+    /// Injects nothing; only records mutations for inventory assertions.
+    Observe,
 }
 
 #[derive(Debug)]
@@ -46,6 +48,8 @@ struct FaultBackend {
     inner: MemoryBackend,
     fault: Fault,
     matching_puts: AtomicUsize,
+    /// Every attempted `put` and `delete`, in order, including short-lived lock objects.
+    mutations: std::sync::Mutex<Vec<String>>,
 }
 
 impl FaultBackend {
@@ -54,7 +58,20 @@ impl FaultBackend {
             inner: MemoryBackend::new(),
             fault,
             matching_puts: AtomicUsize::new(0),
+            mutations: std::sync::Mutex::new(Vec::new()),
         }
+    }
+
+    fn record(&self, mutation: String) {
+        self.mutations.lock().expect("mutation log").push(mutation);
+    }
+
+    fn mutations(&self) -> Vec<String> {
+        self.mutations.lock().expect("mutation log").clone()
+    }
+
+    fn clear_mutations(&self) {
+        self.mutations.lock().expect("mutation log").clear();
     }
 }
 
@@ -72,6 +89,12 @@ impl StorageBackend for FaultBackend {
         data: Bytes,
         condition: WritePrecondition,
     ) -> arco_core::Result<WriteResult> {
+        let kind = match &condition {
+            WritePrecondition::DoesNotExist => "does-not-exist",
+            WritePrecondition::MatchesVersion(_) => "matches-version",
+            WritePrecondition::None => "unconditional",
+        };
+        self.record(format!("put {path} {kind}"));
         match self.fault {
             Fault::FailSecondEvent
                 if path.contains("ledger/orchestration")
@@ -83,6 +106,10 @@ impl StorageBackend for FaultBackend {
             }
             Fault::RejectPointerCas
                 if path.ends_with(POINTER_PATH)
+                    && serde_json::from_slice::<
+                        arco_flow::orchestration::compactor::OrchestrationManifestPointer,
+                    >(&data)
+                    .is_ok()
                     && self.matching_puts.fetch_add(1, Ordering::SeqCst) == 0 =>
             {
                 Ok(WriteResult::PreconditionFailed {
@@ -91,6 +118,10 @@ impl StorageBackend for FaultBackend {
             }
             Fault::LosePointerReply
                 if path.ends_with(POINTER_PATH)
+                    && serde_json::from_slice::<
+                        arco_flow::orchestration::compactor::OrchestrationManifestPointer,
+                    >(&data)
+                    .is_ok()
                     && self.matching_puts.fetch_add(1, Ordering::SeqCst) == 0 =>
             {
                 assert!(matches!(
@@ -105,6 +136,7 @@ impl StorageBackend for FaultBackend {
         }
     }
     async fn delete(&self, path: &str) -> arco_core::Result<()> {
+        self.record(format!("delete {path}"));
         self.inner.delete(path).await
     }
 
@@ -141,7 +173,14 @@ fn source_event() -> OrchestrationEvent {
 }
 
 async fn populated_source() -> Result<(MicroCompactor, ScopedStorage, Vec<u8>)> {
-    let storage = ScopedStorage::new(Arc::new(MemoryBackend::new()), TENANT, WORKSPACE)?;
+    populated_source_on(Arc::new(MemoryBackend::new())).await
+}
+
+async fn populated_source_on(
+    backend: Arc<dyn StorageBackend>,
+) -> Result<(MicroCompactor, ScopedStorage, Vec<u8>)> {
+    let storage = ScopedStorage::new(backend, TENANT, WORKSPACE)?;
+    MicroCompactor::provision_workspace(&storage).await?;
     let compactor = MicroCompactor::new(storage.clone());
     let event = source_event();
     let path = LedgerWriter::event_path(&event);
@@ -183,6 +222,7 @@ fn cas_loser_destination() -> Result<(MicroCompactor, ScopedStorage)> {
 async fn worker_pull_compactor() -> (MicroCompactor, ScopedStorage) {
     let storage = ScopedStorage::new(Arc::new(MemoryBackend::new()), TENANT, WORKSPACE)
         .expect("worker-pull scope is valid");
+    MicroCompactor::provision_workspace(&storage).await.unwrap();
     let pull = WorkerPull::new(
         storage.clone(),
         WorkerPullConfig {
@@ -304,12 +344,39 @@ fn replace_head_manifest(cut: &mut serde_json::Value, manifest: &serde_json::Val
 }
 
 #[tokio::test]
+async fn selected_publication_witness_refuses_a_missing_pointer() -> Result<()> {
+    use arco_flow::error::{Error, MissingPointerReason};
+
+    let (compactor, storage, _) = populated_source().await?;
+    let manifest = compactor.load_current_manifest_only().await?;
+    storage.delete(POINTER_PATH).await?;
+    let error = validate_selected_orchestration_publication(
+        &storage,
+        &manifest.manifest_id,
+        &manifest.revision_ulid,
+        manifest.epoch,
+        None,
+        manifest
+            .publication_witness
+            .as_ref()
+            .expect("selected witness"),
+    )
+    .await
+    .expect_err("missing selected authority");
+    assert!(matches!(error, Error::MissingManifestPointer {
+        reason: MissingPointerReason::CanonicalSnapshots(keys)
+    } if keys == [format!("state/orchestration/manifests/{}.json", manifest.manifest_id)]));
+    Ok(())
+}
+
+#[tokio::test]
 async fn restore_replays_selected_capability_barriers_across_readiness_changes() -> Result<()> {
     use arco_flow::orchestration::fold_capabilities::{
         DEPENDENCY_RELEASE_VERIFIED_OUTPUT_V1, LEASE_EXPIRY_V1,
     };
 
     let (source, source_storage) = empty_destination()?;
+    MicroCompactor::provision_workspace(&source_storage).await?;
     let source = source.with_lease_expiry_fold_support(false);
     let event = source_event();
     let path = LedgerWriter::event_path(&event);
@@ -366,22 +433,210 @@ async fn restore_replays_selected_capability_barriers_across_readiness_changes()
         .expect("recorded capabilities")
         .push("future.fold.v9".into());
     replace_head_manifest(&mut unknown, &head, &path);
-    let (destination, storage) = empty_destination()?;
-    let error = restore_fenced(
-        &destination.with_lease_expiry_fold_support(true),
-        &storage,
-        &serde_json::to_vec(&unknown).expect("cut serializes"),
-        None,
-    )
-    .await
-    .expect_err("unimplemented recorded capability must reject the cut");
-    assert!(
-        error
-            .to_string()
-            .contains("unsupported fold capability 'future.fold.v9'"),
-        "{error}"
+    let unknown = serde_json::to_vec(&unknown).expect("cut serializes");
+    for install_prefix in [false, true] {
+        let (destination, storage) = empty_destination()?;
+        if install_prefix {
+            restore_fenced(&destination, &storage, &prefix, None).await?;
+        }
+        let before = scoped_object_versions(&storage).await?;
+        let error = restore_fenced(
+            &destination.with_partition_materialization_order_ready(true),
+            &storage,
+            &unknown,
+            before.get(POINTER_PATH).map(String::as_str),
+        )
+        .await
+        .expect_err("unimplemented recorded capability must reject the cut");
+        assert!(
+            error
+                .to_string()
+                .contains("unsupported fold capability 'future.fold.v9'"),
+            "{error}"
+        );
+        assert_eq!(scoped_object_versions(&storage).await?, before);
+    }
+    Ok(())
+}
+
+async fn scoped_object_versions(storage: &ScopedStorage) -> Result<BTreeMap<String, String>> {
+    Ok(storage
+        .list_meta("")
+        .await?
+        .into_iter()
+        .map(|object| (object.path.to_string(), object.version))
+        .collect())
+}
+
+#[tokio::test]
+async fn fenced_cut_restores_lost_pointer_with_surviving_reservation() -> Result<()> {
+    let (compactor, storage, cut) = populated_source().await?;
+    let selected = storage.get_raw(POINTER_PATH).await?;
+    let reservation_path = "state/orchestration/bootstrap-reservation.v1";
+    let reservation = storage
+        .head_raw(reservation_path)
+        .await?
+        .expect("provisioned scope");
+    storage.delete(POINTER_PATH).await?;
+    assert!(matches!(
+        compactor.compact_events(vec![]).await,
+        Err(arco_flow::error::Error::MissingManifestPointer { .. })
+    ));
+
+    restore_fenced(&compactor, &storage, &cut, None).await?;
+    assert_eq!(storage.get_raw(POINTER_PATH).await?, selected);
+    assert_eq!(
+        storage
+            .head_raw(reservation_path)
+            .await?
+            .expect("retained reservation")
+            .version,
+        reservation.version
     );
-    assert!(storage.head_raw(POINTER_PATH).await?.is_none());
+    assert!(
+        compactor
+            .load_state()
+            .await?
+            .1
+            .runs
+            .contains_key("restore-failure-run")
+    );
+    Ok(())
+}
+
+/// Checks the restore's non-lock PUT attempts: reservation, one ledger event, two distinct L0
+/// paths, the selected manifest, then the exact pointer last. Deletes and duplicate L0 keys fail.
+fn assert_replay_shape(replayed: &[String], scope: &str, selected_manifest: &str, pointer: &str) {
+    assert_eq!(replayed.len(), 6, "unexpected data writes: {replayed:?}");
+    assert!(
+        replayed.iter().all(|m| m.starts_with("put ")),
+        "non-PUT data write: {replayed:?}"
+    );
+    let paths: Vec<String> = replayed
+        .iter()
+        .filter_map(|m| m.split(' ').nth(1).map(str::to_owned))
+        .collect();
+    let reservation = format!("{scope}state/orchestration/bootstrap-reservation.v1");
+    let l0_prefix = format!("{scope}state/orchestration/l0/");
+    let l0: BTreeSet<&String> = paths.iter().filter(|p| p.starts_with(&l0_prefix)).collect();
+    assert_eq!(paths.iter().filter(|p| **p == reservation).count(), 1);
+    assert_eq!(
+        paths
+            .iter()
+            .filter(|p| p.starts_with(&format!("{scope}ledger/orchestration/")))
+            .count(),
+        1
+    );
+    assert_eq!(
+        paths.iter().filter(|p| p.starts_with(&l0_prefix)).count(),
+        2
+    );
+    assert_eq!(l0.len(), 2, "duplicate L0 key: {paths:?}");
+    assert_eq!(paths.iter().filter(|p| **p == selected_manifest).count(), 1);
+    assert_eq!(paths.last().map(String::as_str), Some(pointer));
+}
+
+#[tokio::test]
+async fn lost_selected_pointer_refuses_bootstrap_and_live_fenced_publication_then_restores_versions()
+-> Result<()> {
+    let backend = Arc::new(FaultBackend::new(Fault::Observe));
+    let (compactor, storage, cut) = populated_source_on(backend.clone()).await?;
+    // ScopedStorage prefixes logical keys; the backend records physical keys. The lock is raw.
+    let lock = orchestration_compaction_lock_path();
+    let scope = format!("tenant={TENANT}/workspace={WORKSPACE}/");
+    let physical_pointer = format!("{scope}{POINTER_PATH}");
+    let deleted = [format!("delete {physical_pointer}")];
+    let acquire = format!("put {lock} does-not-exist");
+    let release = format!("put {lock} matches-version");
+
+    // Pre-loss witness: the selected pointer names the head manifest, and the state loaded through
+    // it contains the run that the sealed cut must reproduce.
+    let selected = storage.get_raw(POINTER_PATH).await?;
+    let pointer: serde_json::Value = serde_json::from_slice(&selected).expect("pointer is JSON");
+    let (manifest, state) = compactor.load_state().await?;
+    let manifest_path = pointer["manifest_path"].as_str().expect("manifest path");
+    assert_eq!(
+        manifest_path,
+        format!(
+            "state/orchestration/manifests/{}.json",
+            manifest.manifest_id
+        )
+    );
+    let selected_manifest = format!("{scope}{manifest_path}");
+    assert!(state.runs.contains_key("restore-failure-run"));
+    let before = scoped_object_versions(&storage).await?;
+    assert!(before.contains_key(POINTER_PATH));
+    let mut without_pointer = before.clone();
+    without_pointer.remove(POINTER_PATH);
+
+    // Loss: the recorder shows exactly the selection delete, and the inventory lacks the pointer.
+    backend.clear_mutations();
+    storage.delete(POINTER_PATH).await?;
+    assert_eq!(backend.mutations(), deleted);
+    assert_eq!(scoped_object_versions(&storage).await?, without_pointer);
+
+    // Unfenced bootstrap (`compact_events`, no lock) refuses on the selected-pointer load. Its own
+    // slice is empty: no data writes and no lock writes.
+    backend.clear_mutations();
+    let bootstrap = compactor
+        .compact_events(vec![])
+        .await
+        .expect_err("bootstrap must refuse a missing selected pointer");
+    assert!(matches!(
+        bootstrap,
+        arco_flow::error::Error::MissingManifestPointer { .. }
+    ));
+    assert!(bootstrap.to_string().contains("bootstrap refused"));
+    assert!(backend.mutations().is_empty(), "bootstrap wrote");
+    assert_eq!(scoped_object_versions(&storage).await?, without_pointer);
+
+    // Live fenced publication (`compact_events_fenced`; not a worker claim) acquires the lock, refuses
+    // on the same load, and releases. Its slice is exactly the acquire PUT then the release PUT.
+    backend.clear_mutations();
+    let publication = publish_empty_boundary(&compactor, &storage)
+        .await
+        .expect_err("fenced publication must refuse a missing selected pointer");
+    assert!(matches!(
+        publication,
+        arco_flow::error::Error::MissingManifestPointer { .. }
+    ));
+    assert!(publication.to_string().contains("bootstrap refused"));
+    assert_eq!(backend.mutations(), [acquire, release]);
+    assert_eq!(scoped_object_versions(&storage).await?, without_pointer);
+
+    // The sealed push cut restores under the fence. Its PUT attempts (reservation, ledger event, two
+    // L0 files, selected manifest, pointer) are checked by identity and kind. Lock writes are
+    // excluded here, and the version assertions below prove existing objects did not change.
+    backend.clear_mutations();
+    restore_fenced(&compactor, &storage, &cut, None).await?;
+    let log = backend.mutations();
+    let data_writes: Vec<String> = log
+        .iter()
+        .filter(|m| m.split(' ').nth(1) != Some(lock))
+        .cloned()
+        .collect();
+    assert_replay_shape(&data_writes, &scope, &selected_manifest, &physical_pointer);
+    assert_eq!(storage.get_raw(POINTER_PATH).await?, selected);
+    let after = scoped_object_versions(&storage).await?;
+    assert!(
+        after.keys().eq(before.keys()),
+        "restore changed the inventory"
+    );
+    for (path, version) in &without_pointer {
+        assert_eq!(
+            after.get(path),
+            Some(version),
+            "authoritative object {path} changed version during restore"
+        );
+    }
+    assert!(
+        compactor
+            .load_state()
+            .await?
+            .1
+            .runs
+            .contains_key("restore-failure-run")
+    );
     Ok(())
 }
 
@@ -568,6 +823,7 @@ async fn restore_same_fence_retry_succeeds_after_lost_pointer_reply() -> Result<
 async fn export_refuses_salvage_ancestors_from_both_entry_points() -> Result<()> {
     for fenced in [false, true] {
         let (source, storage) = empty_destination()?;
+        MicroCompactor::provision_workspace(&storage).await?;
         let event = source_event();
         let salvage = LedgerRebuildManifest {
             event_paths: vec![LedgerWriter::event_path(&event)],
@@ -615,6 +871,7 @@ async fn export_refuses_salvage_ancestors_from_both_entry_points() -> Result<()>
 #[tokio::test]
 async fn persisted_cas_loser_has_no_selected_cut_to_restore() -> Result<()> {
     let (source, storage) = cas_loser_destination()?;
+    MicroCompactor::provision_workspace(&storage).await?;
     let source = source.with_durability_mode(DurabilityMode::Persisted);
     let event = source_event();
     let path = LedgerWriter::event_path(&event);
@@ -624,7 +881,7 @@ async fn persisted_cas_loser_has_no_selected_cut_to_restore() -> Result<()> {
         result.visibility_status,
         CompactionVisibility::PersistedNotVisible
     );
-    assert!(storage.head_raw(POINTER_PATH).await?.is_none());
+    assert!(source.visible_manifest().await?.is_none());
     source
         .export_selected_cut()
         .await
@@ -651,6 +908,7 @@ async fn crash_after_all_event_puts_and_snapshot_before_cas_stays_unselected() -
         TENANT,
         WORKSPACE,
     )?;
+    MicroCompactor::provision_workspace(&storage).await?;
     let compactor = MicroCompactor::new(storage.clone());
     let event = source_event();
     let path = LedgerWriter::event_path(&event);
@@ -666,7 +924,7 @@ async fn crash_after_all_event_puts_and_snapshot_before_cas_stays_unselected() -
         .compact_events(vec![path])
         .await
         .expect_err("injected CAS loss must fail after the immutable snapshot write");
-    assert!(storage.head_raw(POINTER_PATH).await?.is_none());
+    assert!(compactor.visible_manifest().await?.is_none());
     assert!(
         storage
             .head_raw("state/orchestration/manifests/00000000000000000001.json")
@@ -706,6 +964,7 @@ async fn empty_repair_skips_occupied_id_and_restores_only_linked_ancestors() -> 
 #[tokio::test]
 async fn selected_source_survives_lost_publication_reply() -> Result<()> {
     let (source, storage) = lost_reply_destination()?;
+    MicroCompactor::provision_workspace(&storage).await?;
     let ledger = LedgerWriter::new(storage.clone());
     let event = source_event();
     let path = LedgerWriter::event_path(&event);
@@ -767,6 +1026,7 @@ async fn failure_after_first_of_two_event_puts_creates_no_selected_history() -> 
     assert!(storage.head_raw(&second_path).await?.is_none());
     assert!(storage.head_raw(POINTER_PATH).await?.is_none());
     let source = MicroCompactor::new(storage.clone());
+    MicroCompactor::provision_workspace(&storage).await?;
     publish_empty_boundary(&source, &storage).await?;
     let (destination, target) = empty_destination()?;
     restore_fenced(
@@ -785,6 +1045,7 @@ async fn failure_after_first_of_two_event_puts_creates_no_selected_history() -> 
 async fn crash_after_both_event_puts_before_compaction_keeps_them_out_of_empty_repair() -> Result<()>
 {
     let storage = ScopedStorage::new(Arc::new(MemoryBackend::new()), TENANT, WORKSPACE)?;
+    MicroCompactor::provision_workspace(&storage).await?;
     let compactor = MicroCompactor::new(storage.clone());
     let first = source_event();
     let mut second = source_event();
@@ -807,7 +1068,7 @@ async fn crash_after_both_event_puts_before_compaction_keeps_them_out_of_empty_r
             )
             .await?;
     }
-    assert!(storage.head_raw(POINTER_PATH).await?.is_none());
+    assert!(compactor.visible_manifest().await?.is_none());
     publish_empty_boundary(&compactor, &storage).await?;
     let sealed_cut = compactor.export_selected_cut().await?;
     let (destination, destination_storage) = empty_destination()?;
@@ -1046,6 +1307,7 @@ async fn restore_accepts_an_ancestor_prefix_and_refuses_a_sibling_cursor() -> Re
     .await?;
 
     let (sibling, sibling_storage) = empty_destination()?;
+    MicroCompactor::provision_workspace(&sibling_storage).await?;
     let sibling_event = source_event();
     let sibling_path = LedgerWriter::event_path(&sibling_event);
     sibling_storage

@@ -18,7 +18,7 @@ use crate::orchestration::events::{
 };
 use crate::orchestration::ledger::LedgerWriter;
 use crate::orchestration_compaction_lock_path;
-use crate::paths::{orchestration_manifest_pointer_path, orchestration_manifest_snapshot_path};
+use crate::paths::orchestration_manifest_snapshot_path;
 
 pub use crate::orchestration::compactor::OrchestrationPublicationWitness;
 
@@ -31,7 +31,7 @@ const LABEL_RERUN_KIND: &str = "arco.rerun.kind";
 /// currently selected immutable manifest lineage.
 ///
 /// The target may be historical. Validation follows only exact predecessor
-/// paths from the current pointer and never lists storage.
+/// paths from the current pointer. Listing is used only to diagnose pointer loss.
 ///
 /// # Errors
 ///
@@ -53,9 +53,7 @@ pub async fn validate_selected_orchestration_publication(
         ));
     }
 
-    let pointer_bytes = storage
-        .get_raw(orchestration_manifest_pointer_path())
-        .await?;
+    let pointer_bytes = crate::orchestration::compactor::bootstrap::read_pointer(storage).await?;
     let mut ancestry = SelectedAncestry::new(storage, &pointer_bytes)?;
     let target_path = orchestration_manifest_snapshot_path(target_manifest_id);
     let mut target_published_at = None;
@@ -3089,7 +3087,9 @@ mod tests {
 
     fn test_storage() -> ScopedStorage {
         let backend = Arc::new(MemoryBackend::new());
-        ScopedStorage::new(backend, "tenant", "workspace").expect("scoped storage")
+        let storage = ScopedStorage::new(backend, "tenant", "workspace").expect("scoped storage");
+        futures::executor::block_on(MicroCompactor::provision_workspace(&storage)).unwrap();
+        storage
     }
 
     async fn seed_events(

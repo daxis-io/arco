@@ -38,6 +38,20 @@ use crate::error::{Error, Result};
 
 static PROMETHEUS_HANDLE: OnceLock<PrometheusHandle> = OnceLock::new();
 
+/// Renders a Flow HTTP conflict, preserving the service error field.
+#[must_use]
+pub fn flow_conflict_response(message: &str) -> Response {
+    (
+        StatusCode::CONFLICT,
+        Json(serde_json::json!({
+            "code": "CONFLICT",
+            "message": message,
+            "error": message,
+        })),
+    )
+        .into_response()
+}
+
 /// Readiness body shared by the Flow services.
 #[derive(Debug, Serialize)]
 struct ReadyBody {

@@ -7,8 +7,14 @@
 
 mod advance;
 mod callbacks;
+#[cfg(test)]
+mod history_budget;
 mod http;
 mod native_delta;
+mod selected_terminal;
+mod snapshot_read;
+#[cfg(test)]
+mod terminal_replay;
 #[cfg(test)]
 mod tests;
 
@@ -16,12 +22,15 @@ pub use native_delta::{
     DeltaLogIdentity, NativeDeltaClaim, NativeDeltaIntent, NativeDeltaReceipt, NativeDeltaStage,
 };
 
+pub use snapshot_read::{ManagedSnapshotRead, SnapshotReadRequest};
+
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::Arc,
     time::Duration,
 };
 
+use arco_core::managed_delta_snapshot::{ManagedDeltaSnapshotBinding, SnapshotWorkspaceScope};
 use arco_core::{DistributedLock, Redacted, ScopedStorage, lock::DEFAULT_LOCK_TTL};
 use arco_worker_contract::WorkerDispatchEnvelope;
 use chrono::{DateTime, TimeDelta, Utc};
@@ -34,13 +43,14 @@ use ulid::Ulid;
 use super::{
     accepted_plan::{
         ACCEPTED_PLAN_SHA256_LABEL, AcceptedRunPlan, NativeDeltaTarget, RETRY_POLICY_LABEL,
-        RIVERS_RETRY_PROFILE, load_accepted_run_plan, populate_accepted_payload,
+        RIVERS_RETRY_PROFILE, accepted_delta_snapshot, load_accepted_run_plan,
+        populate_accepted_payload,
     },
     compactor::{
         DispatchOutboxRow, DispatchStatus, FoldState, MicroCompactor, OrchestrationManifest,
         TaskRow, TaskState, service::DeltaTombstoneMode,
     },
-    events::{OrchestrationEvent, OrchestrationEventData},
+    events::{OrchestrationEvent, OrchestrationEventData, TaskOutcome},
     state::{CancelRunDisposition, CancelRunOutcome, CancelRunRequest, run_detail_from_state},
     worker_contract::{DispatchEnvelopeSpec, dispatch_envelope_for_attempt},
 };
@@ -58,6 +68,16 @@ const LOCK_RELEASE_RESERVE: Duration = Duration::from_millis(500);
 pub(crate) const PULL_RECHECK: &str = "worker-pull proposal must be re-evaluated";
 
 type Clock = Arc<dyn Fn() -> DateTime<Utc> + Send + Sync>;
+type CheckSnapshotHold = Arc<
+    dyn for<'a> Fn(
+            &'a ScopedStorage,
+            &'a str,
+            &'a ManagedDeltaSnapshotBinding,
+            DateTime<Utc>,
+        ) -> futures::future::BoxFuture<'a, PullResult<Option<DateTime<Utc>>>>
+        + Send
+        + Sync,
+>;
 type PullResult<T> = Result<T, PullError>;
 
 /// Configuration for an explicitly scoped, operator-owned pull host.
@@ -97,6 +117,17 @@ pub enum PullError {
     /// The selected authority could not be read or updated.
     #[error(transparent)]
     Authority(#[from] Error),
+}
+
+impl PullError {
+    /// Returns the pointer-loss diagnostic when selected authority is missing.
+    #[must_use]
+    pub fn missing_manifest_pointer_message(&self) -> Option<String> {
+        match self {
+            Self::Authority(error) => error.missing_manifest_pointer_message(),
+            _ => None,
+        }
+    }
 }
 
 impl From<arco_core::Error> for PullError {
@@ -195,6 +226,8 @@ struct Receipt {
     start_before: DateTime<Utc>,
     deadline: DateTime<Utc>,
     started_at: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    snapshot_deadline: Option<DateTime<Utc>>,
     completion: Option<Completion>,
     ended_at: Option<DateTime<Utc>>,
     phase: Phase,
@@ -224,7 +257,35 @@ impl Receipt {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+// A single numeric discriminator in the existing identity, absent in legacy wire state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "u8", into = "u8")]
+enum SelectedTerminal {
+    Succeeded = 1,
+    Failed = 2,
+    Cancelled = 3,
+}
+
+impl TryFrom<u8> for SelectedTerminal {
+    type Error = &'static str;
+
+    fn try_from(value: u8) -> Result<Self, Self::Error> {
+        match value {
+            1 => Ok(Self::Succeeded),
+            2 => Ok(Self::Failed),
+            3 => Ok(Self::Cancelled),
+            _ => Err("invalid selected terminal state"),
+        }
+    }
+}
+
+impl From<SelectedTerminal> for u8 {
+    fn from(value: SelectedTerminal) -> Self {
+        value as Self
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct AcceptedIdentity {
     plan_id: String,
     sha256: String,
@@ -233,7 +294,11 @@ struct AcceptedIdentity {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     retry_policy: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    snapshot_bound: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     native_delta: Option<NativeDeltaTarget>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    terminal: Option<SelectedTerminal>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -245,6 +310,12 @@ pub(crate) struct PullState {
     receipts: BTreeMap<String, Receipt>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     native_delta_admission_closed: bool,
+    #[cfg(test)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    fixture_terminal_wave: Option<terminal_replay::TerminalRef>,
+    #[cfg(test)]
+    #[serde(skip)]
+    fixture_terminal_runs: BTreeMap<String, terminal_replay::TerminalRun>,
     // Exact events accepted by this immutable successor.
     pub(crate) events: Vec<OrchestrationEvent>,
 }
@@ -254,6 +325,21 @@ impl PullState {
         self.accepted_runs
             .get(run_id)
             .is_some_and(|plan| plan.retry_policy.as_deref() == Some(RIVERS_RETRY_PROFILE))
+    }
+
+    fn accepted_identity(
+        &self,
+        run: &crate::orchestration::compactor::fold::RunRow,
+    ) -> PullResult<&AcceptedIdentity> {
+        self.accepted_runs
+            .get(&run.run_id)
+            .filter(|plan| {
+                plan.plan_id == run.plan_id
+                    && run.labels.get(ACCEPTED_PLAN_SHA256_LABEL) == Some(&plan.sha256)
+            })
+            .ok_or(PullError::Retryable(
+                "selected worker-pull accepted identity is missing or changed",
+            ))
     }
 
     fn validate(&self, fold: &FoldState) -> PullResult<()> {
@@ -276,6 +362,9 @@ impl PullState {
                     }
             });
             if run.is_none()
+                || receipt
+                    .snapshot_deadline
+                    .is_some_and(|until| receipt.deadline > until)
                 || !matches_task
                 || !assigned.insert(receipt.generation)
                 || receipt.generation > self.last_generation
@@ -331,6 +420,7 @@ pub(crate) struct PullUpdate<'a> {
     pub(crate) preloaded_projection: Option<(&'a OrchestrationManifest, &'a FoldState)>,
     pub(crate) valid_before: Option<DateTime<Utc>>,
     pub(crate) clock: Clock,
+    pub(crate) selected_terminal_replay: bool,
 }
 
 enum Readback {
@@ -345,6 +435,8 @@ struct Decision<T> {
     changed: bool,
     valid_before: Option<DateTime<Utc>>,
     readback: Readback,
+    #[cfg(test)]
+    fixture_terminal_cut: Option<terminal_replay::TerminalRef>,
 }
 
 impl<T> Decision<T> {
@@ -355,6 +447,8 @@ impl<T> Decision<T> {
             changed: false,
             valid_before: None,
             readback: Readback::Projection,
+            #[cfg(test)]
+            fixture_terminal_cut: None,
         }
     }
 
@@ -369,6 +463,8 @@ impl<T> Decision<T> {
             changed: true,
             valid_before,
             readback: Readback::Projection,
+            #[cfg(test)]
+            fixture_terminal_cut: None,
         }
     }
 
@@ -379,6 +475,8 @@ impl<T> Decision<T> {
             changed: self.changed,
             valid_before: self.valid_before,
             readback: self.readback,
+            #[cfg(test)]
+            fixture_terminal_cut: self.fixture_terminal_cut,
         }
     }
 
@@ -417,6 +515,12 @@ pub struct WorkerPull {
     config_id: String,
     clock: Clock,
     native_delta_table: Option<String>,
+    snapshot_hold: Option<(SnapshotWorkspaceScope, CheckSnapshotHold)>,
+    #[cfg(test)]
+    fixture_split_history: bool,
+    #[cfg(test)]
+    fixture_terminal_replay: bool,
+    selected_terminal_replay: bool,
 }
 
 impl WorkerPull {
@@ -465,6 +569,12 @@ impl WorkerPull {
             config_id: hex::encode(mac.finalize().into_bytes()),
             clock: Arc::new(Utc::now),
             native_delta_table: None,
+            snapshot_hold: None,
+            #[cfg(test)]
+            fixture_split_history: false,
+            #[cfg(test)]
+            fixture_terminal_replay: false,
+            selected_terminal_replay: false,
         })
     }
 
@@ -480,6 +590,28 @@ impl WorkerPull {
         self
     }
 
+    /// Installs the data owner's hold check for an accepted managed Delta input.
+    /// Return `Ok(None)` only for a definitively ended hold. Unavailable or
+    /// uncertain evidence must return an error. This check grants no data access.
+    #[must_use]
+    pub fn with_snapshot_hold_check(
+        mut self,
+        workspace: SnapshotWorkspaceScope,
+        check: impl for<'a> Fn(
+            &'a ScopedStorage,
+            &'a str,
+            &'a ManagedDeltaSnapshotBinding,
+            DateTime<Utc>,
+        )
+            -> futures::future::BoxFuture<'a, PullResult<Option<DateTime<Utc>>>>
+        + Send
+        + Sync
+        + 'static,
+    ) -> Self {
+        self.snapshot_hold = Some((workspace, Arc::new(check)));
+        self
+    }
+
     fn initial_state(&self) -> PullState {
         PullState {
             config_id: self.config_id.clone(),
@@ -488,6 +620,10 @@ impl WorkerPull {
             accepted_runs: BTreeMap::new(),
             receipts: BTreeMap::new(),
             native_delta_admission_closed: false,
+            #[cfg(test)]
+            fixture_terminal_wave: None,
+            #[cfg(test)]
+            fixture_terminal_runs: BTreeMap::new(),
             events: Vec::new(),
         }
     }
@@ -522,6 +658,21 @@ impl WorkerPull {
                 "native Delta table is outside this pilot",
             ));
         }
+        let mut snapshot_bound = false;
+        for payload in plan.task_payloads.values() {
+            if let Some(input) = accepted_delta_snapshot(payload)? {
+                if !self
+                    .snapshot_hold
+                    .as_ref()
+                    .is_some_and(|(scope, _)| scope == &input.key.workspace)
+                {
+                    return Err(PullError::Invalid(
+                        "managed Delta reader hold workspace mapping unavailable",
+                    ));
+                }
+                snapshot_bound = true;
+            }
+        }
         let hash = Self::before(deadline, plan.persist(&self.storage, run_id, plan_id)).await??;
         Self::before(
             deadline,
@@ -531,8 +682,13 @@ impl WorkerPull {
         let events = plan.publication_events(&hash);
         let selected = self
             .transact(deadline, false, None, |fold, state, _, _| {
+                #[cfg(test)]
+                if state.fixture_terminal_replay(run_id, plan_id, &hash, key)? {
+                    return Ok(Decision::unchanged(()));
+                }
                 if let Some(existing) = state.accepted_runs.get(run_id) {
-                    if existing.plan_id == plan_id && existing.sha256 == hash {
+                    if existing.plan_id == plan_id && existing.sha256 == hash && existing.key == key
+                    {
                         return Ok(Decision::unchanged(()));
                     }
                     return Err(PullError::Conflict("run has a different accepted plan"));
@@ -548,7 +704,11 @@ impl WorkerPull {
                     return Err(PullError::Conflict("run key has a different accepted plan"));
                 }
                 let admitted: usize = state.accepted_runs.values().map(|run| run.tasks).sum();
-                if admitted + task_count > MAX_TASKS {
+                #[cfg(test)]
+                let enforce_existing_budget = !self.fixture_split_history;
+                #[cfg(not(test))]
+                let enforce_existing_budget = true;
+                if enforce_existing_budget && admitted + task_count > MAX_TASKS {
                     return Err(PullError::Conflict("local workspace task budget exhausted"));
                 }
                 state.accepted_runs.insert(
@@ -559,7 +719,9 @@ impl WorkerPull {
                         key: key.to_owned(),
                         tasks: task_count,
                         retry_policy: retry_policy.map(str::to_owned),
+                        snapshot_bound: Some(snapshot_bound),
                         native_delta: plan.native_delta.clone(),
+                        terminal: None,
                     },
                 );
                 Ok(Decision::changed((), events.clone(), None))
@@ -674,7 +836,12 @@ impl WorkerPull {
             "worker-pull authority did not become visible",
         ))?;
         if let Some(receipt) = authority.receipts.get(request) {
-            return Self::before(deadline, self.read_grant(authority, receipt, &fold)).await?;
+            if let Some(reply) =
+                Self::before(deadline, self.read_grant(authority, receipt, &fold)).await??
+            {
+                return Ok(reply);
+            }
+            return Box::pin(self.settle_ended_snapshot_claim(deadline, request, receipt)).await;
         }
         Ok(if busy {
             ClaimReply::Busy
@@ -758,6 +925,7 @@ impl WorkerPull {
                 start_before,
                 deadline: start_before,
                 started_at: None,
+                snapshot_deadline: None,
                 completion: None,
                 ended_at: None,
                 phase: Phase::Active,
@@ -785,30 +953,37 @@ impl WorkerPull {
                 })
     }
 
+    fn settled_claim_reply(receipt: &Receipt) -> PullResult<Option<ClaimReply>> {
+        Ok(Some(match receipt.phase {
+            Phase::Expired => ClaimReply::Expired,
+            Phase::Superseded => ClaimReply::Superseded,
+            Phase::Completed => {
+                let completion = receipt.completion.as_ref().ok_or(PullError::Retryable(
+                    "selected completion receipt is missing",
+                ))?;
+                ClaimReply::Completed {
+                    generation: receipt.generation,
+                    final_state: completion.state.clone(),
+                    accepted_at: completion.accepted_at,
+                }
+            }
+            Phase::Cancelled => ClaimReply::Cancelled,
+            Phase::Active => return Ok(None),
+        }))
+    }
+
+    // None identifies an ended reader hold that needs a selected Flow transition.
     async fn read_grant(
         &self,
         state: &PullState,
         receipt: &Receipt,
         fold: &FoldState,
-    ) -> PullResult<ClaimReply> {
-        match receipt.phase {
-            Phase::Expired => return Ok(ClaimReply::Expired),
-            Phase::Superseded => return Ok(ClaimReply::Superseded),
-            Phase::Completed => {
-                let completion = receipt.completion.as_ref().ok_or(PullError::Retryable(
-                    "selected completion receipt is missing",
-                ))?;
-                return Ok(ClaimReply::Completed {
-                    generation: receipt.generation,
-                    final_state: completion.state.clone(),
-                    accepted_at: completion.accepted_at,
-                });
-            }
-            Phase::Cancelled => return Ok(ClaimReply::Cancelled),
-            Phase::Active => {}
+    ) -> PullResult<Option<ClaimReply>> {
+        if let Some(reply) = Self::settled_claim_reply(receipt)? {
+            return Ok(Some(reply));
         }
         if receipt.deadline <= (self.clock)() {
-            return Ok(ClaimReply::Expired);
+            return Ok(Some(ClaimReply::Expired));
         }
         if state.permits.get(receipt.permit) != Some(&Some(receipt.generation)) {
             return Err(PullError::Retryable(
@@ -827,8 +1002,9 @@ impl WorkerPull {
             .get(&row.run_id)
             .ok_or(PullError::Retryable("selected run is missing"))?;
         if run.cancel_requested {
-            return Ok(ClaimReply::Cancelled);
+            return Ok(Some(ClaimReply::Cancelled));
         }
+        state.accepted_identity(run)?;
         let token_expires_at = receipt.granted_at + CALLBACK_TOKEN_TTL;
         let mut envelope = dispatch_envelope_for_attempt(
             DispatchEnvelopeSpec {
@@ -847,18 +1023,116 @@ impl WorkerPull {
             Some(task),
         );
         populate_accepted_payload(&self.storage, run, &mut envelope).await?;
-        if receipt.deadline <= (self.clock)() {
-            return Ok(ClaimReply::Expired);
+        let mut deadline = receipt.deadline;
+        let mut start_before = receipt.start_before;
+        if let Some(snapshot) = accepted_delta_snapshot(&envelope.payload)? {
+            let Some(until) = self.snapshot_hold_deadline(&run.plan_id, &snapshot).await? else {
+                return Ok(None);
+            };
+            deadline = deadline.min(until);
+            start_before = start_before.min(until);
+            if until <= (self.clock)() {
+                return Ok(None);
+            }
         }
-        Ok(ClaimReply::Granted {
+        if deadline <= (self.clock)() {
+            return Ok(Some(ClaimReply::Expired));
+        }
+        Ok(Some(ClaimReply::Granted {
             grant: Box::new(ClaimGrant {
                 generation: receipt.generation,
                 permit: receipt.permit,
-                start_before: receipt.start_before,
-                lease_expires_at: receipt.deadline,
+                start_before,
+                lease_expires_at: deadline,
                 envelope,
             }),
+        }))
+    }
+
+    async fn snapshot_hold_deadline(
+        &self,
+        plan_id: &str,
+        snapshot: &ManagedDeltaSnapshotBinding,
+    ) -> PullResult<Option<DateTime<Utc>>> {
+        let (scope, check) = self.snapshot_hold.as_ref().ok_or(PullError::Retryable(
+            "managed Delta reader hold owner unavailable",
+        ))?;
+        if scope != &snapshot.key.workspace {
+            return Err(PullError::Conflict(
+                "managed Delta reader hold workspace mapping changed",
+            ));
+        }
+        check(&self.storage, plan_id, snapshot, (self.clock)()).await
+    }
+
+    async fn settle_ended_snapshot_claim(
+        &self,
+        deadline: TokioInstant,
+        request: &str,
+        observed: &Receipt,
+    ) -> PullResult<ClaimReply> {
+        self.transact(deadline, true, None, |fold, state, now, _| {
+            let receipt = state
+                .receipts
+                .get(request)
+                .ok_or(PullError::Retryable("selected claim disappeared"))?;
+            if receipt.session != observed.session || receipt.generation != observed.generation {
+                return Err(PullError::Conflict("selected claim ownership changed"));
+            }
+            if let Some(reply) = Self::settled_claim_reply(receipt)? {
+                return Ok(Decision::unchanged(reply));
+            }
+            let (phase, events) = self.ended_snapshot_facts(fold, receipt, now)?;
+            let reply = if phase == Phase::Cancelled {
+                ClaimReply::Cancelled
+            } else {
+                ClaimReply::Expired
+            };
+            state.release(request, phase, now)?;
+            Ok(Decision::changed(reply, events, None).with_callback_receipt(request.into()))
         })
+        .await
+        .map(|selected| selected.value)
+    }
+
+    fn ended_snapshot_facts(
+        &self,
+        fold: &FoldState,
+        receipt: &Receipt,
+        now: DateTime<Utc>,
+    ) -> PullResult<(Phase, Vec<OrchestrationEvent>)> {
+        const REASON: &str = "managed Delta reader hold ended";
+        let run_id = &receipt.dispatch.run_id;
+        let run = fold.runs.get(run_id).ok_or(PullError::RunNotFound)?;
+        let mut events = Vec::new();
+        if !run.cancel_requested && !run.state.is_terminal() {
+            events.push(self.event(
+                OrchestrationEventData::RunCancelRequested {
+                    run_id: run_id.clone(),
+                    reason: Some(REASON.into()),
+                    requested_by: "flow/managed-delta-reader-hold".into(),
+                },
+                now,
+            ));
+        }
+        if receipt.started_at.is_some() {
+            let task = receipt
+                .task(fold)
+                .ok_or(PullError::Retryable("selected attempt is missing"))?;
+            let mut finish = Self::finish_fact(fold, task, receipt, TaskOutcome::Cancelled, None)?;
+            if let OrchestrationEventData::TaskCompletionRecorded { error_message, .. } =
+                &mut finish
+            {
+                *error_message = Some(REASON.into());
+            }
+            events.push(self.event(finish, now));
+        }
+        let phase = if run.cancel_requested {
+            Phase::Cancelled
+        } else {
+            Phase::Expired
+        };
+        Ok((phase, events))
     }
 
     fn capability_mac(&self, receipt: &Receipt) -> Hmac<Sha256> {
@@ -960,10 +1234,17 @@ impl WorkerPull {
                 "worker-pull host configuration changed",
             ));
         }
-        if fold.tasks.len() > MAX_TASKS
+        let history_scan_budget = MAX_TASKS;
+        #[cfg(test)]
+        let history_scan_budget = if self.fixture_split_history {
+            history_budget::FIXTURE_HISTORY_TASKS
+        } else {
+            history_scan_budget
+        };
+        if fold.tasks.len() > history_scan_budget
             || authority.receipts.len() > MAX_RECEIPTS
-            || authority.accepted_runs.len() > MAX_TASKS
-            || fold.dispatch_outbox.len() > MAX_TASKS
+            || authority.accepted_runs.len() > history_scan_budget
+            || fold.dispatch_outbox.len() > history_scan_budget
         {
             return Err(PullError::Retryable(
                 "worker-pull authority exceeded its scan budget",
@@ -1011,18 +1292,15 @@ impl WorkerPull {
             .clone()
             .unwrap_or_else(|| self.initial_state());
         self.validate_authority(&fold, &authority)?;
+        #[cfg(test)]
+        self.load_fixture_terminal_runs(&fold, &mut authority)
+            .await?;
         let now = (self.clock)();
         let mut decision = decide(&fold, &mut authority, now, fence)?;
-        if crate::orchestration::compactor::manifest_supports(
-            &manifest,
-            crate::orchestration::compactor::LEASE_EXPIRY_V1,
-        ) {
-            for event in &mut decision.events {
-                if matches!(event.data, OrchestrationEventData::TaskHeartbeat { .. }) {
-                    event.server_heartbeat_version = Some(2);
-                }
-            }
-        }
+        #[cfg(test)]
+        self.check_fixture_update(&manifest, &fold, &mut authority, &mut decision)
+            .await?;
+        set_heartbeat_version(&manifest, &mut decision.events);
         if !decision.changed && manifest.uses_worker_pull() {
             return Ok(SelectedPull {
                 value: decision.value,
@@ -1044,6 +1322,7 @@ impl WorkerPull {
             preloaded_projection,
             valid_before: decision.valid_before,
             clock: self.clock.clone(),
+            selected_terminal_replay: self.selected_terminal_replay,
         };
         let (published, compacted_projection) = self
             .compactor
@@ -1204,6 +1483,19 @@ fn pull_retry_policy(
         (1, None) => Ok(None),
         (2, Some(RIVERS_RETRY_PROFILE)) => Ok(Some(RIVERS_RETRY_PROFILE)),
         _ => Err(PullError::Invalid("unsupported worker-pull retry policy")),
+    }
+}
+
+fn set_heartbeat_version(manifest: &OrchestrationManifest, events: &mut [OrchestrationEvent]) {
+    if crate::orchestration::compactor::manifest_supports(
+        manifest,
+        crate::orchestration::compactor::LEASE_EXPIRY_V1,
+    ) {
+        for event in events {
+            if matches!(event.data, OrchestrationEventData::TaskHeartbeat { .. }) {
+                event.server_heartbeat_version = Some(2);
+            }
+        }
     }
 }
 

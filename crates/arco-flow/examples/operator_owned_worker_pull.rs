@@ -46,7 +46,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
         .collect::<Vec<_>>()
         .try_into()
         .map_err(
-            |_| "usage: operator_owned_worker_pull CONFIG FIXTURE accept|accept-rivers|ROUTE",
+            |_| "usage: operator_owned_worker_pull CONFIG FIXTURE provision-workspace|accept|accept-rivers|ROUTE",
         )?;
     let scope: Scope = serde_json::from_reader(std::fs::File::open(config)?)
         .map_err(|_| "invalid worker-pull fixture configuration")?;
@@ -107,6 +107,10 @@ async fn run(
     action: &str,
     s3: bool,
 ) -> Result<Value, Box<dyn Error>> {
+    if action == "provision-workspace" {
+        MicroCompactor::provision_workspace(&storage).await?;
+        return Ok(json!({"provisioned": true}));
+    }
     if action == "inspect" {
         return inspect(storage).await;
     }

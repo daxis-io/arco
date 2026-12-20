@@ -7982,6 +7982,68 @@ mod tests {
         );
     }
 
+    #[test]
+    fn lock_contention_is_never_cached_as_an_idempotent_failure() {
+        let contended = CatalogError::LockContended {
+            message: "lock held by 01HOLDER after 10 retries".to_string(),
+        };
+        assert!(!CatalogWriter::should_cache_idempotency_failure(&contended));
+        let missing = CatalogError::NotFound {
+            entity: "schema".to_string(),
+            name: "missing".to_string(),
+        };
+        assert!(CatalogWriter::should_cache_idempotency_failure(&missing));
+    }
+
+    #[tokio::test]
+    async fn keyed_create_refused_for_lock_contention_applies_nothing() {
+        let backend = Arc::new(MemoryBackend::new());
+        let storage = ScopedStorage::new(backend, "acme", "production").expect("valid storage");
+        let compactor = Arc::new(Tier1Compactor::new(storage.clone()));
+        let holder = CatalogWriter::new(storage.clone()).with_sync_compactor(compactor.clone());
+        holder.initialize().await.expect("initialize");
+        holder
+            .create_catalog("cat", None, WriteOptions::default())
+            .await
+            .expect("catalog");
+        let contender = CatalogWriter::new(storage)
+            .with_sync_compactor(compactor)
+            .with_lock_policy(Duration::from_secs(30), 1);
+
+        let guard = holder
+            .tier1
+            .acquire_lock(Duration::from_secs(30), 1)
+            .await
+            .expect("hold the catalog lock");
+        let refused = contender
+            .create_schema(
+                "cat",
+                "ns",
+                None,
+                WriteOptions::default()
+                    .with_idempotency_key("01924a7c-8d9f-7000-8000-0000000000d1"),
+            )
+            .await
+            .expect_err("a held lock must refuse the keyed create");
+        assert!(
+            matches!(&refused, CatalogError::LockContended { .. }),
+            "unexpected error: {refused:?}"
+        );
+        guard.release().await.expect("release");
+
+        // Nothing was applied: a request under a new key creates the schema.
+        contender
+            .create_schema(
+                "cat",
+                "ns",
+                None,
+                WriteOptions::default()
+                    .with_idempotency_key("01924a7c-8d9f-7000-8000-0000000000d2"),
+            )
+            .await
+            .expect("the refused create applied nothing");
+    }
+
     #[tokio::test]
     async fn reservation_conflict_is_a_retryable_conflict() {
         let writer = setup();

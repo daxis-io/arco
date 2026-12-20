@@ -1961,24 +1961,36 @@ impl CatalogWriter {
         Ok(Some(table))
     }
 
-    async fn replay_catalog_by_name(&self, name: &str) -> Result<Catalog> {
+    fn idempotency_target_changed(kind: &str) -> CatalogError {
+        Self::idempotency_request_failed(
+            409,
+            format!(
+                "the {kind} created by this request was deleted or replaced since it was \
+                 created; use a new Idempotency-Key to create it again"
+            ),
+        )
+    }
+
+    async fn replay_catalog_by_name(&self, name: &str, entity_id: &str) -> Result<Catalog> {
         crate::reader::CatalogReader::new_with_scope(self.storage.clone(), self.scope.clone())
             .get_catalog(name)
             .await?
-            .ok_or_else(|| CatalogError::InvariantViolation {
-                message: format!("idempotency replay target missing: catalog {name}"),
-            })
+            .filter(|catalog| catalog.id == entity_id)
+            .ok_or_else(|| Self::idempotency_target_changed("catalog"))
     }
 
-    async fn replay_schema_by_name(&self, catalog: &str, schema: &str) -> Result<Schema> {
+    async fn replay_schema_by_name(
+        &self,
+        catalog: &str,
+        schema: &str,
+        entity_id: &str,
+    ) -> Result<Schema> {
         crate::reader::CatalogReader::new_with_scope(self.storage.clone(), self.scope.clone())
             .list_schemas(catalog)
             .await?
             .into_iter()
-            .find(|candidate| candidate.name == schema)
-            .ok_or_else(|| CatalogError::InvariantViolation {
-                message: format!("idempotency replay target missing: schema {catalog}.{schema}"),
-            })
+            .find(|candidate| candidate.name == schema && candidate.id == entity_id)
+            .ok_or_else(|| Self::idempotency_target_changed("schema"))
     }
 
     async fn replay_table_by_name(
@@ -1986,15 +1998,13 @@ impl CatalogWriter {
         catalog: &str,
         schema: &str,
         table: &str,
+        entity_id: &str,
     ) -> Result<Table> {
         crate::reader::CatalogReader::new_with_scope(self.storage.clone(), self.scope.clone())
             .get_table_in_schema(catalog, schema, table)
             .await?
-            .ok_or_else(|| CatalogError::InvariantViolation {
-                message: format!(
-                    "idempotency replay target missing: table {catalog}.{schema}.{table}"
-                ),
-            })
+            .filter(|candidate| candidate.id == entity_id)
+            .ok_or_else(|| Self::idempotency_target_changed("table"))
     }
 
     fn single_event_sync_compact_request(
@@ -3411,8 +3421,11 @@ impl CatalogWriter {
                     .await?,
                 )
             }
-            IdempotencyCheck::Replay { entity_name, .. } => {
-                return self.replay_catalog_by_name(&entity_name).await;
+            IdempotencyCheck::Replay {
+                entity_id,
+                entity_name,
+            } => {
+                return self.replay_catalog_by_name(&entity_name, &entity_id).await;
             }
             IdempotencyCheck::Conflict => return Err(Self::idempotency_conflict_error()),
             IdempotencyCheck::PreviousFailed {
@@ -4103,8 +4116,13 @@ impl CatalogWriter {
                     .await?,
                 )
             }
-            IdempotencyCheck::Replay { entity_name, .. } => {
-                return self.replay_schema_by_name(catalog, &entity_name).await;
+            IdempotencyCheck::Replay {
+                entity_id,
+                entity_name,
+            } => {
+                return self
+                    .replay_schema_by_name(catalog, &entity_name, &entity_id)
+                    .await;
             }
             IdempotencyCheck::Conflict => return Err(Self::idempotency_conflict_error()),
             IdempotencyCheck::PreviousFailed {
@@ -5733,9 +5751,12 @@ impl CatalogWriter {
                     message: "managed_delta_allocation_incarnation_changed".to_string(),
                 });
             }
-            IdempotencyCheck::Replay { entity_name, .. } => {
+            IdempotencyCheck::Replay {
+                entity_id,
+                entity_name,
+            } => {
                 return self
-                    .replay_table_by_name(catalog, schema, &entity_name)
+                    .replay_table_by_name(catalog, schema, &entity_name, &entity_id)
                     .await;
             }
             IdempotencyCheck::Conflict => return Err(Self::idempotency_conflict_error()),
@@ -7773,6 +7794,67 @@ mod tests {
         .expect("marker");
         marker.minimum = minimum;
         marker
+    }
+
+    #[tokio::test]
+    async fn replay_after_delete_or_recreate_is_a_conflict_not_another_entity() {
+        let writer = setup();
+        writer.initialize().await.expect("initialize");
+        writer
+            .create_catalog("cat", None, WriteOptions::default())
+            .await
+            .expect("catalog");
+        let key = "01924a7c-8d9f-7000-8000-0000000000a1";
+        let options = || WriteOptions::default().with_idempotency_key(key);
+        let created = writer
+            .create_schema("cat", "ns", None, options())
+            .await
+            .expect("create");
+        let replayed = writer
+            .create_schema("cat", "ns", None, options())
+            .await
+            .expect("an unchanged schema replays");
+        assert_eq!(replayed.id, created.id);
+
+        writer
+            .delete_schema_in_catalog("cat", "ns", false, WriteOptions::default())
+            .await
+            .expect("delete");
+        let deleted = writer
+            .create_schema("cat", "ns", None, options())
+            .await
+            .expect_err("a deleted schema must not replay");
+        assert!(
+            matches!(&deleted, CatalogError::RequestFailed { http_status: 409, message }
+                if message.contains("use a new Idempotency-Key")),
+            "unexpected error: {deleted:?}"
+        );
+
+        let recreated = writer
+            .create_schema(
+                "cat",
+                "ns",
+                None,
+                WriteOptions::default()
+                    .with_idempotency_key("01924a7c-8d9f-7000-8000-0000000000a2"),
+            )
+            .await
+            .expect("recreate");
+        assert_ne!(recreated.id, created.id);
+        let stale_replay = writer
+            .create_schema("cat", "ns", None, options())
+            .await
+            .expect_err("a replaced schema must not replay as another entity");
+        assert!(
+            matches!(
+                &stale_replay,
+                CatalogError::RequestFailed {
+                    http_status: 409,
+                    ..
+                }
+            ),
+            "unexpected error: {stale_replay:?}"
+        );
     }
 
     #[tokio::test]

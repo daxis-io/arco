@@ -3005,7 +3005,7 @@ mod tests {
         );
         let repair_error = repair.expect_err("checked above");
         assert!(
-            matches!(&repair_error, Error::MissingManifestPointer { reason: MissingPointerReason::CanonicalSnapshots(paths) } if paths == &[first.0.clone()]),
+            matches!(&repair_error, Error::MissingManifestPointer { reason: MissingPointerReason::CanonicalSnapshots(paths) } if paths.as_slice() == std::slice::from_ref(&first.0)),
             "{repair_error}"
         );
         assert!(storage.head_raw(&first.0).await?.is_some());
@@ -3077,7 +3077,7 @@ mod tests {
         );
         let repair_error = repair.expect_err("checked above");
         assert!(
-            matches!(&repair_error, Error::MissingManifestPointer { reason: MissingPointerReason::CanonicalSnapshots(paths) } if paths == &[first.0.clone()]),
+            matches!(&repair_error, Error::MissingManifestPointer { reason: MissingPointerReason::CanonicalSnapshots(paths) } if paths.as_slice() == std::slice::from_ref(&first.0)),
             "{repair_error}"
         );
         assert!(
@@ -3130,7 +3130,7 @@ mod tests {
             .await
             .expect_err("an aged repair without a pointer must not delete while a snapshot exists");
         assert!(
-            matches!(&repair_error, Error::MissingManifestPointer { reason: MissingPointerReason::CanonicalSnapshots(paths) } if paths == &[first.0.clone()]),
+            matches!(&repair_error, Error::MissingManifestPointer { reason: MissingPointerReason::CanonicalSnapshots(paths) } if paths.as_slice() == std::slice::from_ref(&first.0)),
             "{repair_error}"
         );
         assert!(!storage.list_meta(&orphan_l0_dir).await?.is_empty());
@@ -3178,7 +3178,7 @@ mod tests {
             .await
             .expect_err("an aged repair without a pointer must not delete what a report lists");
         assert!(
-            matches!(&repair_error, Error::MissingManifestPointer { reason: MissingPointerReason::CanonicalSnapshots(paths) } if paths == &[first.0.clone()]),
+            matches!(&repair_error, Error::MissingManifestPointer { reason: MissingPointerReason::CanonicalSnapshots(paths) } if paths.as_slice() == std::slice::from_ref(&first.0)),
             "{repair_error}"
         );
         assert!(!storage.list_meta(&first.1).await?.is_empty());

@@ -5,20 +5,18 @@
 use std::pin::pin;
 use std::sync::Arc;
 
-use arco_catalog::authz::formats::{
-    FORMAT_MARKER_PATH, FormatCapabilityMarkerV1, MarkerAttestation,
-};
-use arco_catalog::authz::ownership::workspace_request_caller;
-use arco_catalog::idempotency::{
+use crate::authz::formats::{FORMAT_MARKER_PATH, FormatCapabilityMarkerV1, MarkerAttestation};
+use crate::authz::ownership::workspace_request_caller;
+use crate::idempotency::{
     CatalogIdempotencyMarker, CatalogOperation, DEFAULT_STALE_TIMEOUT, IdempotencyStatus,
 };
-use arco_catalog::managed_delta::{
+use crate::managed_delta::{
     CATALOG, ManagedDeltaAllocation, ManagedDeltaStorage, ManagedDeltaTarget, PLACEMENT_PROPERTY,
     SCHEMA, TABLE, has_placement, resolve_analytical_storage,
 };
-use arco_catalog::storage_governance::managed_roots::{create_managed_root, revoke_managed_root};
-use arco_catalog::sync_compactor::SyncCompactor;
-use arco_catalog::{
+use crate::storage_governance::managed_roots::{create_managed_root, revoke_managed_root};
+use crate::sync_compactor::SyncCompactor;
+use crate::{
     CatalogError, CatalogReader, CatalogWriter, RegisterTableInSchemaRequest, Tier1Compactor,
     WriteOptions,
 };
@@ -144,7 +142,7 @@ impl SyncCompactor for LoseCompactionResponse {
     async fn sync_compact(
         &self,
         request: SyncCompactRequest,
-    ) -> arco_catalog::Result<SyncCompactResponse> {
+    ) -> crate::Result<SyncCompactResponse> {
         SyncCompactor::sync_compact(&self.compactor, request).await?;
         self.published.notify_one();
         self.retry_observed.notified().await;
@@ -252,6 +250,55 @@ async fn concurrent_retries_settle_one_receipt_and_old_key_cannot_adopt_replacem
 }
 
 #[tokio::test]
+async fn stale_reservation_cannot_recreate_a_dropped_table_at_a_vacant_name() {
+    let writer = writer(Arc::new(MemoryBackend::new()), "acme", "prod").await;
+    create_schema(&writer, TARGET.0, TARGET.1).await;
+    let root = root("s3://analytics/managed");
+    approve(&writer, &root).await;
+    let intent = intent();
+    let allocate = || {
+        writer.allocate_managed_delta_in_schema(target(), &root, &intent, WriteOptions::default())
+    };
+    let first = allocate().await.unwrap();
+    // Model a lost finalization before the drop and a retry after the claim becomes stale.
+    leave_stale_reservation(&writer, &intent).await;
+    writer
+        .drop_table_in_schema_transaction(TARGET.0, TARGET.1, TARGET.2, WriteOptions::default())
+        .await
+        .unwrap();
+
+    let error = allocate().await.unwrap_err();
+    assert!(
+        matches!(error, CatalogError::RequestFailed { http_status: 409, ref message }
+        if message == "managed_delta_allocation_incarnation_changed"),
+        "{error}"
+    );
+    let reader = CatalogReader::new(writer.storage().clone());
+    assert!(
+        reader
+            .get_table_in_schema(TARGET.0, TARGET.1, TARGET.2)
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    let replacement = writer
+        .allocate_managed_delta_in_schema(
+            target(),
+            &root,
+            &ManagedDeltaAllocation {
+                operation_id: Uuid::now_v7(),
+                ..intent.clone()
+            },
+            WriteOptions::default(),
+        )
+        .await
+        .unwrap();
+    assert_ne!(replacement.table_id, first.table_id);
+    assert_ne!(replacement.location, first.location);
+}
+
+#[tokio::test]
 async fn allocation_requires_the_active_root_of_its_own_tenant_and_workspace() {
     let backend = Arc::new(MemoryBackend::new());
     let approved = root("s3://analytics/managed");
@@ -315,6 +362,36 @@ async fn allocation_requires_the_active_root_of_its_own_tenant_and_workspace() {
         .await
         .unwrap_err();
     assert_eq!(error.http_status_code(), Some(403), "{error}");
+}
+
+#[tokio::test]
+async fn a_denied_key_stays_denied_after_root_reapproval() {
+    let writer = writer(Arc::new(MemoryBackend::new()), "acme", "prod").await;
+    create_schema(&writer, TARGET.0, TARGET.1).await;
+    let root = root("s3://analytics/managed");
+    let root_id = approve(&writer, &root).await;
+    revoke_managed_root(writer.storage(), &root_id, None)
+        .await
+        .unwrap();
+    let intent = intent();
+    let allocate = |intent| {
+        writer.allocate_managed_delta_in_schema(target(), &root, intent, WriteOptions::default())
+    };
+    let error = allocate(&intent).await.unwrap_err();
+    assert_eq!(error.http_status_code(), Some(403), "{error}");
+    assert_eq!(
+        marker(&writer, &intent).await.status,
+        IdempotencyStatus::Failed
+    );
+
+    approve(&writer, &root).await;
+    let error = allocate(&intent).await.unwrap_err();
+    assert_eq!(error.http_status_code(), Some(403), "{error}");
+    let fresh = ManagedDeltaAllocation {
+        operation_id: Uuid::now_v7(),
+        ..intent.clone()
+    };
+    allocate(&fresh).await.unwrap();
 }
 
 #[tokio::test]
@@ -399,6 +476,26 @@ async fn fixture_keeps_its_v1_marker_and_replay_fingerprint() {
         .await
         .unwrap_err();
     assert_eq!(error.http_status_code(), Some(409), "{error}");
+    let changed_owner = ManagedDeltaAllocation {
+        owner: "other".into(),
+        ..intent.clone()
+    };
+    let error = writer
+        .allocate_managed_delta(&root, &changed_owner, options("reader"))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error, CatalogError::RequestFailed { http_status: 409, ref message }
+        if message == "Idempotency-Key already used with different request body"),
+        "{error}"
+    );
+    assert_eq!(
+        writer
+            .allocate_managed_delta(&root, &intent, options("reader"))
+            .await
+            .unwrap(),
+        receipt
+    );
     let marker = marker(&writer, &intent).await;
     assert_eq!(
         marker.request_hash,

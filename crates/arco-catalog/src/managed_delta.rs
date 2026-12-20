@@ -29,25 +29,19 @@ const MAX_PLACEMENT_BYTES: u64 = 4096;
 
 /// Validated catalog, schema, and table names for a managed Delta allocation.
 #[derive(Debug, Clone, Copy)]
-pub struct ManagedDeltaTarget<'a> {
+pub(crate) struct ManagedDeltaTarget<'a> {
     pub(crate) catalog: &'a str,
     pub(crate) schema: &'a str,
     pub(crate) table: &'a str,
 }
 
 impl<'a> ManagedDeltaTarget<'a> {
-    pub(crate) const FIXTURE: Self = Self {
-        catalog: CATALOG,
-        schema: SCHEMA,
-        table: TABLE,
-    };
-
     /// Validates each component without changing its spelling.
     ///
     /// # Errors
     /// Returns a validation error for a blank name, a name longer than 255 bytes,
     /// or a name containing control characters.
-    pub fn new(catalog: &'a str, schema: &'a str, table: &'a str) -> Result<Self> {
+    pub(crate) fn new(catalog: &'a str, schema: &'a str, table: &'a str) -> Result<Self> {
         for (kind, name) in [("catalog", catalog), ("schema", schema), ("table", table)] {
             if name.trim().is_empty() || name.len() > 255 || name.chars().any(char::is_control) {
                 return Err(CatalogError::Validation {

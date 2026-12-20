@@ -5621,17 +5621,22 @@ impl CatalogWriter {
         allocation: &ManagedDeltaAllocation,
         opts: WriteOptions,
     ) -> Result<ManagedDeltaPlacement> {
-        self.allocate_managed_delta_in_schema(ManagedDeltaTarget::FIXTURE, root, allocation, opts)
+        let target = ManagedDeltaTarget::new(
+            managed_delta::CATALOG,
+            managed_delta::SCHEMA,
+            managed_delta::TABLE,
+        )?;
+        self.allocate_managed_delta_in_schema(target, root, allocation, opts)
             .await
     }
 
     /// Allocates a managed Delta table with the fixed `id` and `amount` schema.
-    /// The caller admits the target and owner before invoking the writer.
+    /// Kept inside the catalog crate until an authority admits named targets.
     /// The allocation's operation ID is the idempotency key.
     ///
     /// # Errors
     /// Returns catalog write errors, denied governance, or conflicting allocation intent.
-    pub async fn allocate_managed_delta_in_schema(
+    pub(crate) async fn allocate_managed_delta_in_schema(
         &self,
         target: ManagedDeltaTarget<'_>,
         root: &ManagedDeltaStorage,
@@ -5785,10 +5790,11 @@ impl CatalogWriter {
                 return Err(Self::idempotency_in_progress_error());
             }
         };
-        let table_id = idempotency
+        let reserved_id = idempotency
             .as_ref()
-            .and_then(|(marker, _)| marker.entity_id.clone())
-            .unwrap_or_else(|| Uuid::now_v7().to_string());
+            .and_then(|(marker, _)| marker.entity_id.clone());
+        let recovering_managed_reservation = placement.is_some() && reserved_id.is_some();
+        let table_id = reserved_id.unwrap_or_else(|| Uuid::now_v7().to_string());
         if let Some((marker, version)) = idempotency.take() {
             idempotency = Some(
                 self.reserve_idempotency_entity(marker, version, &table_id, &req.name)
@@ -5833,6 +5839,23 @@ impl CatalogWriter {
             let state =
                 tier1_state::load_catalog_state(&self.storage, &manifest.catalog.snapshot_path)
                     .await?;
+
+            // Published history keeps an absent incarnation from being allocated again.
+            if recovering_managed_reservation
+                && state.commits.iter().any(|commit| {
+                    commit.object_id.as_deref() == Some(table_id.as_str())
+                        && matches!(
+                            commit.operation.as_deref(),
+                            Some("table_registered" | "table_dropped")
+                        )
+                })
+            {
+                guard.release().await?;
+                return Err(CatalogError::RequestFailed {
+                    http_status: 409,
+                    message: "managed_delta_allocation_incarnation_changed".to_string(),
+                });
+            }
 
             let target_catalog = if catalog == "default" {
                 match self
@@ -7778,6 +7801,9 @@ fn validate_storage_scope(storage: &ScopedStorage, scope: &ControlPlaneScope) ->
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod managed_delta_allocation_tests;
 
 #[cfg(test)]
 mod tests {

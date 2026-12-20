@@ -300,7 +300,7 @@ mod tests {
     #[tokio::test]
     async fn packed_capture_survives_checkpoint_and_cold_reopen() {
         for framed in [false, true] {
-            let (_, storage, authority, store) = fixture(framed).await;
+            let (backend, storage, authority, store) = fixture(framed).await;
             let first = authority
                 .create_schema("catalog", "first", "first")
                 .await
@@ -318,6 +318,11 @@ mod tests {
                 authority.pack().await.unwrap();
             }
             authority.checkpoint().await.unwrap();
+            let archived = store
+                .capture("archived", Utc::now() + Duration::hours(1))
+                .await
+                .unwrap();
+            let archived_token = archived.token().clone();
             storage
                 .delete("experiments/indexed-journal-v3/head.json")
                 .await
@@ -340,6 +345,25 @@ mod tests {
             assert!(resolved.work().range_reads > 0);
             assert!(resolved.work().nodes_authenticated > 0);
             assert_eq!(resolved.work().head_reads, 0);
+            backend.paths.lock().unwrap().clear();
+            let mut archived = reopened.resolve("archived").await.unwrap();
+            assert_eq!(archived.token(), &archived_token);
+            assert_eq!(
+                archived
+                    .get_many(&["schema/name/catalog/existing_000050"])
+                    .await
+                    .unwrap(),
+                vec![Some(b"seed_000050".to_vec())]
+            );
+            assert_eq!(archived.work().head_reads, 0);
+            assert!(
+                backend
+                    .paths
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|p| p.contains("/checkpoints/"))
+            );
         }
     }
 

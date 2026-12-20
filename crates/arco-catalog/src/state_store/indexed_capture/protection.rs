@@ -416,15 +416,8 @@ mod tests {
             assert!(roots.next().await.unwrap().is_none());
             let mut bounded = RetainedAuthorityRoots::new(&root, Utc::now());
             let mut budget = WorkspaceIoBudget::new();
-            assert_eq!(
-                bounded
-                    .next_bounded(&mut budget)
-                    .await
-                    .unwrap()
-                    .unwrap()
-                    .required_paths,
-                paths
-            );
+            let bounded_root = bounded.next_bounded(&mut budget).await.unwrap().unwrap();
+            assert_eq!(bounded_root.required_paths, paths);
             let versions = bounded.take_record_versions();
             assert!(descriptor.objects.iter().all(|object| versions.iter().any(
                 |(path, version, size)| path == &object.path

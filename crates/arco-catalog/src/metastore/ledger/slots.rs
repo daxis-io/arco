@@ -308,7 +308,7 @@ impl MetastoreLedger {
 
     /// Read the persisted cut by slot. The generic walker permits gaps, so a
     /// latest watermark alone cannot certify a contiguous prefix.
-    async fn prove_exact_slot_prefix(
+    pub(super) async fn prove_exact_slot_prefix(
         &self,
         head: Option<&MetastoreLedgerWatermark>,
         target: &MetastoreEvent,

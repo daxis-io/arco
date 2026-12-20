@@ -12,6 +12,7 @@ struct Stage {
     // exclusive fence across preparation, the synthetic claim, and recovery.
     fence: OwnedMutexGuard<Fixture>,
     plan: ValidatedPlan,
+    report: Value,
     id: String,
     activation: LedgerProtocolActivationV1,
     event: MetastoreEvent,
@@ -61,6 +62,7 @@ impl Stage {
             fence,
             plan: validated,
             id: report["plan_id"].as_str().unwrap().into(),
+            report,
             activation,
             event,
             json,
@@ -83,6 +85,33 @@ impl Stage {
     async fn prepare(&self, ledger: &MetastoreLedger) -> Result<()> {
         ledger
             .prepare_migration_stage(&self.plan, &self.activation, self.json.clone())
+            .await
+    }
+
+    async fn validate_candidate(
+        &self,
+        opts: PlanOptions,
+        report: &Value,
+        source: &str,
+        event: &MetastoreEvent,
+    ) -> Result<()> {
+        let (reader, readonly) = self.fence.reader(None);
+        let result = MetastoreLedger::new(reader)
+            .unwrap()
+            .validate_fresh_migration_stage(
+                opts,
+                report,
+                &self.activation,
+                source,
+                &serde_json::to_string_pretty(event).unwrap(),
+            )
+            .await;
+        readonly.assert_read_only();
+        result
+    }
+
+    async fn validate(&self, source: &str, event: &MetastoreEvent) -> Result<()> {
+        self.validate_candidate(options(), &self.report, source, event)
             .await
     }
 
@@ -172,6 +201,7 @@ fn encode(value: &impl Serialize) -> Bytes {
 async fn restart_requires_a_claim_and_retries_the_exact_stage() {
     let stage = Stage::new().await;
     let ledger = stage.ledger();
+    stage.validate("g", &stage.event).await.unwrap();
     assert!(
         ledger
             .recover_migration_stage(&stage.id)
@@ -202,6 +232,7 @@ async fn restart_requires_a_claim_and_retries_the_exact_stage() {
             .is_none()
     );
     stage.claim(&stage.event, stage.json.clone()).await;
+    assert!(stage.validate("g", &stage.event).await.is_err());
     let first = restarted.recover_migration_stage(&stage.id).await.unwrap();
     stage.assert_published_once().await;
     let storage = stage.storage();
@@ -210,6 +241,7 @@ async fn restart_requires_a_claim_and_retries_the_exact_stage() {
     let receipt: Value = serde_json::from_slice(&storage.get_raw(&path).await.unwrap()).unwrap();
     assert_eq!(receipt["successor"], serde_json::to_value(&first).unwrap());
     stage.prepare(&stage.ledger()).await.unwrap();
+    assert!(stage.validate("g", &stage.event).await.is_err());
     assert_eq!(
         stage
             .ledger()
@@ -433,6 +465,212 @@ async fn recovery_requires_the_expected_predecessor() {
     assert!(storage.head_raw(STAGE_EVENT_PATH).await.unwrap().is_none());
     stage.assert_incomplete().await;
     drop(stage);
+}
+
+#[tokio::test]
+async fn fresh_stage_binds_the_selected_mapping_and_event() {
+    let stage = Stage::new().await;
+    stage.validate("g", &stage.event).await.unwrap();
+    assert!(
+        stage
+            .validate("invented-source", &stage.event)
+            .await
+            .is_err()
+    );
+
+    for (field, wrong) in [
+        ("object_type", json!("SCHEMA")),
+        ("object_id", json!(Y)),
+        ("principal_id", json!("other")),
+        ("privilege", json!("MODIFY")),
+        ("lifecycle_state", json!("active")),
+        ("lifecycle_state", json!("deleted")),
+        ("grant_id", json!("")),
+        ("owner", json!("other")),
+        ("properties", json!({"unexpected": "value"})),
+    ] {
+        let mut event = stage.event.clone();
+        let MetastoreMutation::GrantUpserted(row) = &mut event.mutation else {
+            panic!("expected stage grant");
+        };
+        let mut payload = serde_json::to_value(&*row).unwrap();
+        payload[field] = wrong;
+        *row = serde_json::from_value(payload).unwrap();
+        assert!(stage.validate("g", &event).await.is_err(), "{field}");
+    }
+
+    let mut event = stage.event.clone();
+    event.scope.as_mut().unwrap().workspace_id = "other".into();
+    assert!(stage.validate("g", &event).await.is_err());
+    event.scope.clone_from(&stage.event.scope);
+    event.sequence += 1;
+    assert!(stage.validate("g", &event).await.is_err());
+    drop(stage);
+}
+
+#[tokio::test]
+async fn fresh_stage_requires_independent_mapping_evidence() {
+    let stage = Stage::new().await;
+    let source = grant("g", "c.s.name", Type::Table, "SELECT", ADMISSION);
+    let without_approval = || PlanOptions {
+        clock_skew_ms: None,
+        ..options()
+    };
+    let approved = || PlanOptions {
+        approvals: Some(approval(&source, "admit", X, "ws")),
+        ..without_approval()
+    };
+    let report = serde_json::to_value(stage.fence.report(approved()).await).unwrap();
+    stage
+        .validate_candidate(approved(), &report, "g", &stage.event)
+        .await
+        .unwrap();
+    let error = stage
+        .validate_candidate(without_approval(), &report, "g", &stage.event)
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("evidence mismatch"), "{error}");
+
+    let mut forged = report;
+    forged["plan"]["operator_approved_mappings"][0]["legacy_row_sha256"] = json!("sha256:forged");
+    forged["plan_id"] = json!(canonical::plan_hash(&forged["plan"]).unwrap());
+    let error = stage
+        .validate_candidate(approved(), &forged, "g", &stage.event)
+        .await
+        .unwrap_err();
+    drop(stage);
+    assert!(error.to_string().contains("evidence mismatch"), "{error}");
+}
+
+#[tokio::test]
+async fn fresh_stage_refuses_occupied_grants_and_duplicate_mappings() {
+    for (id, target, lifecycle, error) in [
+        (
+            "staged-g",
+            Y,
+            LifecycleState::Disabled,
+            "overwrite an existing grant",
+        ),
+        ("staged-g", X, LifecycleState::Disabled, "destination tuple"),
+        ("other-id", X, LifecycleState::Deleted, "destination tuple"),
+        (
+            "other-id",
+            "c.s.name",
+            LifecycleState::Active,
+            "destination tuple",
+        ),
+    ] {
+        let mut stage = Stage::new().await;
+        stage
+            .fence
+            .grant(
+                "occupancy",
+                GrantRecord {
+                    lifecycle_state: lifecycle,
+                    ..grant(id, target, Type::Table, "SELECT", ADMISSION + 1)
+                },
+                ADMISSION + 1,
+            )
+            .await;
+        stage.event.sequence += 1;
+        let report = serde_json::to_value(stage.fence.report(options()).await).unwrap();
+        let refusal = stage
+            .validate_candidate(options(), &report, "g", &stage.event)
+            .await
+            .unwrap_err();
+        drop(stage);
+        assert!(refusal.to_string().contains(error), "{refusal}");
+    }
+}
+
+#[tokio::test]
+async fn fresh_stage_refuses_occupied_slot_and_event_keys() {
+    let stage = Stage::new().await;
+    let mut event = stage.event.clone();
+    event.event_id = "admit".into();
+    let refusal = stage.validate("g", &event).await.unwrap_err();
+    assert!(
+        refusal.to_string().contains("event key is occupied"),
+        "{refusal}"
+    );
+
+    let storage = stage.storage();
+    let reservation = "ledger/metastore-sequences/00000000000000000004.event_id";
+    storage
+        .put_raw(
+            reservation,
+            "competitor".into(),
+            WritePrecondition::DoesNotExist,
+        )
+        .await
+        .unwrap();
+    let error = stage.validate("g", &stage.event).await.unwrap_err();
+    assert!(
+        error.to_string().contains("requires a settled ledger head"),
+        "{error}"
+    );
+    storage.delete(reservation).await.unwrap();
+
+    let mut competitor = stage.event.clone();
+    competitor.event_id = "competitor".into();
+    let intent = MetastoreSlotIntentV1::new(
+        storage.scope(),
+        &competitor,
+        serde_json::to_string(&competitor).unwrap(),
+    )
+    .unwrap();
+    storage
+        .put_raw(
+            &metastore_slot_intent_path(competitor.sequence),
+            encode(&intent),
+            WritePrecondition::DoesNotExist,
+        )
+        .await
+        .unwrap();
+    let error = stage.validate("g", &stage.event).await.unwrap_err();
+    drop(stage);
+    assert!(
+        error.to_string().contains("requires a settled ledger head"),
+        "{error}"
+    );
+    assert!(storage.head_raw(reservation).await.unwrap().is_none());
+    assert!(storage.head_raw(STAGE_EVENT_PATH).await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn fresh_stage_refuses_stale_and_incomplete_predecessor_evidence() {
+    let stage = Stage::new().await;
+    stage
+        .fence
+        .legacy(2, RENAME, vec![table(X, "name")], false)
+        .await;
+    let error = stage.validate("g", &stage.event).await.unwrap_err();
+    assert!(matches!(error, CatalogError::CasFailed { .. }), "{error}");
+
+    // A freshly frozen planning report can describe a missing intent. That
+    // does not establish the owned prefix required for a fresh candidate.
+    stage.fence.delete(&metastore_slot_intent_path(3)).await;
+    let report = serde_json::to_value(stage.fence.report(options()).await).unwrap();
+    let error = stage
+        .validate_candidate(options(), &report, "g", &stage.event)
+        .await
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("missing owned intent"),
+        "{error}"
+    );
+
+    stage.fence.delete("ledger/metastore/admit.json").await;
+    let report = serde_json::to_value(stage.fence.report(options()).await).unwrap();
+    let error = stage
+        .validate_candidate(options(), &report, "g", &stage.event)
+        .await
+        .unwrap_err();
+    drop(stage);
+    assert!(
+        error.to_string().contains("complete ledger history"),
+        "{error}"
+    );
 }
 
 struct InterruptedWrite {

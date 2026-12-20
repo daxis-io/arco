@@ -71,9 +71,7 @@ impl IndexedCaptureInventory {
                     .read_record_bound(id, Utc::now())
                     .await
                     .map_err(admission_error)?;
-                if &bytes != expected_bytes
-                    || &version != expected_version
-                    || deadline <= Utc::now()
+                if bytes != expected_bytes || &version != expected_version || deadline <= Utc::now()
                 {
                     return Err(arco_indexed_state::Error::Invalid(
                         "capture changed or expired during inventory",

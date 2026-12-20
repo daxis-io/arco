@@ -5,11 +5,13 @@
 //! This crate intentionally does not implement production authorization or GC.
 
 mod byte_string;
+mod capture;
 mod checkpoint;
 pub mod head_frame;
 mod index;
 pub mod journal_bytes;
 mod points;
+pub use capture::CapturedRevision;
 pub use points::{PointTxn, Successor};
 
 use std::collections::BTreeMap;

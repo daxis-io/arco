@@ -85,26 +85,136 @@ To check that the safety config can catch an early retry, copy the module to a
 scratch directory, replace the line tagged `DEADLINE-GUARD` in `BeginWake` with
 `/\ TRUE`, and run the safety config there. The expected result is
 `Invariant NoEarlyRetry is violated`, with a counterexample in which a wake
-commits at the completion time, before the persisted deadline.
+commits at the completion time, before the persisted deadline. Set `ROOT` to the
+repository root (`ROOT=$(git rev-parse --show-toplevel)`), with `JAVA`,
+`TLA2TOOLS` and `COMMUNITY` set as in "Running". Each block starts from `ROOT`:
+
+```bash
+cd "$ROOT"
+MODEL=crates/arco-flow/formal/worker_pull_retry
+NC=$(mktemp -d)                              # scratch directory outside the repository
+sed '/DEADLINE-GUARD/s/.*/    \/\\ TRUE/' "$MODEL"/WorkerPullRetry.tla > "$NC"/WorkerPullRetry.tla
+cp "$MODEL"/WorkerPullRetry.cfg "$NC"/
+cd "$NC"
+"$JAVA" -Xmx4g -cp "$TLA2TOOLS:$COMMUNITY" tlc2.TLC -workers 1 \
+  -metadir ./meta-early -config WorkerPullRetry.cfg \
+  -dumptrace json ./early.trace.json WorkerPullRetry.tla > early.log 2>&1
+echo "exit $?"   # expect 12: Invariant NoEarlyRetry is violated
+```
+
+### Duplicate-dispatch negative control
+
+`AtMostOnce` has to be able to see a second committed attempt-2 dispatch. This
+control checks that it can. The scratch copy below lets a stale wake proposal
+commit, so two wake proposals built on the same snapshot can both be selected.
+Only the guard of `CommitOK` changes, and only for `wake`. Completion and claim
+proposals still need the snapshot. Set `ROOT` to the repository root
+(`ROOT=$(git rev-parse --show-toplevel)`), with `JAVA`, `TLA2TOOLS` and
+`COMMUNITY` set as in "Running". Each block starts from `ROOT`.
+
+Altered copy and safety config:
+
+```bash
+cd "$ROOT"
+MODEL=crates/arco-flow/formal/worker_pull_retry
+NC=$(mktemp -d)                              # altered scratch copy
+cp "$MODEL"/WorkerPullRetry.tla "$MODEL"/WorkerPullRetry.cfg "$NC"/
+python3 - "$NC/WorkerPullRetry.tla" <<'PY'
+import sys
+p = sys.argv[1]
+text = open(p).read()
+old = 'CommitOK(s) ==\n    /\\ pc[s] = "pending"\n    /\\ ver = snap[s]\n'
+new = 'CommitOK(s) ==\n    /\\ pc[s] = "pending"\n    /\\ (ver = snap[s] \\/ op[s] = "wake")\n'
+assert text.count(old) == 1, text.count(old)     # exactly one CommitOK guard
+open(p, "w").write(text.replace(old, new))
+PY
+cd "$NC"
+"$JAVA" -Xmx4g -cp "$TLA2TOOLS:$COMMUNITY" tlc2.TLC -workers 1 \
+  -metadir ./meta-a -config WorkerPullRetry.cfg \
+  -dumptrace json ./neg-a.trace.json WorkerPullRetry.tla > neg-a.log 2>&1
+echo "exit $?"   # expect 12: Invariant AtMostOnce is violated
+```
+
+The counterexample in `neg-a.log` has nine states. The actions are
+`BeginComplete(1)`, `Tick`, `Tick`, `CommitOK(1)` (attempt-1 failure, deadline
+2), `BeginWake(1)` and `BeginWake(2)` (both on snapshot version 2),
+`CommitOK(1)` (`nDisp2 = 1`, version 3), and `CommitOK(2)`, the stale second
+selection (`nDisp2 = 2`, version 4).
+
+Confirm that no other invariant or property is the cause. Remove only the
+`AtMostOnce` line from the config and rerun the same altered module. Every other
+invariant and property holds on the whole altered graph:
+
+```bash
+grep -v '^    AtMostOnce$' WorkerPullRetry.cfg > WorkerPullRetry.noAtMostOnce.cfg
+"$JAVA" -Xmx4g -cp "$TLA2TOOLS:$COMMUNITY" tlc2.TLC -workers 1 \
+  -metadir ./meta-b -config WorkerPullRetry.noAtMostOnce.cfg \
+  -dumptrace json ./neg-b.trace.json WorkerPullRetry.tla > neg-b.log 2>&1
+echo "exit $?"   # expect 0: 2937188 generated, 512445 distinct, depth 29
+```
+
+Masking control: the same mutation on the module as merged in #748, which
+counts each attempt-2 dispatch when its proposal is built. Both committed wakes
+record `nDisp2 = 1`, so `AtMostOnce` does not fire. Run it (it starts from `ROOT`):
+
+```bash
+cd "$ROOT"
+OLD=$(mktemp -d)
+git show 15c4aa74e57f8be934cb58f5215aff61d1dee0f1:"$MODEL"/WorkerPullRetry.tla > "$OLD"/WorkerPullRetry.tla
+cp "$MODEL"/WorkerPullRetry.cfg "$OLD"/
+python3 - "$OLD/WorkerPullRetry.tla" <<'PY'
+import sys
+p = sys.argv[1]
+text = open(p).read()
+old = 'CommitOK(s) ==\n    /\\ pc[s] = "pending"\n    /\\ ver = snap[s]\n'
+new = 'CommitOK(s) ==\n    /\\ pc[s] = "pending"\n    /\\ (ver = snap[s] \\/ op[s] = "wake")\n'
+assert text.count(old) == 1, text.count(old)
+open(p, "w").write(text.replace(old, new))
+PY
+cd "$OLD"
+"$JAVA" -Xmx4g -cp "$TLA2TOOLS:$COMMUNITY" tlc2.TLC -workers 1 \
+  -metadir ./meta-c -config WorkerPullRetry.cfg \
+  -dumptrace json ./neg-c.trace.json WorkerPullRetry.tla > neg-c.log 2>&1
+echo "exit $?"   # expect 0: the duplicate selection is masked
+```
+
+The masking run explores the same 2937188 states and 512445 distinct states as
+the run above. The two graphs differ only in the counter values recorded on
+stale-selected states, and `ver` and `pc` keep those states distinct in both
+runs. The state count therefore does not show the masking. The invariant does:
+only the counting rule differs between the two runs, and only the revised rule
+records a second dispatch.
+
+`TypeOK` gives each counter the range `0..2`, so a second dispatch is reported
+by `AtMostOnce` and not as a type error. No precondition restricts the
+selection rule in the altered copy.
 
 ## Results (final configuration, bounded)
 
 Configuration `MaxTime = 4, Backoff = 2, FaultBudget = 2, ReopenBudget = 2`.
-Counts come from one TLC run per configuration with one worker.
+Counts come from one TLC run per configuration with one worker. These rows are
+from the module revised for the duplicate-dispatch count (counters bumped at
+commit). The safety, larger-bounds, liveness and early-retry counts equal the
+#748 counts, because legal runs visit the same states.
 
 | Run | Result | States generated / distinct | Depth |
 |---|---|---|---|
 | Safety (`WorkerPullRetry.cfg`) | No error; invariants `TypeOK`, `PermitConsistent`, `StateShape`, `NoEarlyRetry`, `AtMostOnce`, `ReceiptIdentity` and properties `RetryDeadlinePersistent`, `ReplayNoOp` hold on the complete graph | 1,223,240 / 219,513 | 27 |
 | Larger bounds (`MaxTime = 6, FaultBudget = 3, ReopenBudget = 3`) | No error, same properties | 19,012,137 / 3,209,696 | 33 |
 | Liveness (`WorkerPullRetryLive.cfg`, `FairSpec`) | `EventualDispatch`, `EventualClaim` hold on the complete graph (temporal check over 439,026 distinct states, tableau-expanded) | 1,223,240 / 219,513 | 27 |
-| Control: liveness without fairness | `EventualDispatch` violated (stuttering behavior) | 549,684 / 117,475 before violation (the count before a violation varies between runs) | - |
+| Control: liveness without fairness | `EventualDispatch` violated (stuttering behavior) | 520,339 / 112,390 before violation (the count before a violation varies between runs; #748 recorded 549,684 / 117,475) | - |
 | Mutation: retry wake without the deadline guard | `NoEarlyRetry` violated after four steps (`BeginComplete(1)`, `CommitOK(1)`, `BeginWake(1)`, `CommitOK(1)`, all at time 0, deadline 2) | 180 / 123 | - |
-| Mutation: pointer CAS ignores snapshot | `RetryDeadlinePersistent` violated: a stale second completion (`BeginComplete(2)` built at time 1) overwrote the persisted deadline from 2 to 3 while in `RetryWait` | 511 / 270 | - |
+| Mutation: pointer CAS ignores snapshot | `RetryDeadlinePersistent` violated: a stale second completion (`BeginComplete(2)` built at time 1) overwrote the persisted deadline from 2 to 3 while in `RetryWait` | 511 / 270 (#748 run, not rerun for the revision) | - |
+| Negative control A: stale wake selected (altered copy, safety config) | `AtMostOnce` violated (exit 12); two wake selections, `nDisp2` 1 then 2 | 6,416 / 2,412 before violation; trace depth 9 | - |
+| Negative control B: as A, `AtMostOnce` removed | Every other invariant and property holds (exit 0) | 2,937,188 / 512,445 | 29 |
+| Negative control C: as A, counting at proposal time (#748 module) | `AtMostOnce` holds (exit 0): duplicate masked | 2,937,188 / 512,445 | 29 |
 
 ### Reachability witnesses
 
 Each witness asserts that a state is impossible. The violation is the evidence
-that the state is reachable. Each counterexample ends in the named state.
+that the state is reachable. Each counterexample ends in the named state. All eight witness configs were
+rerun on the revised module, and each reports its named invariant violated
+(exit 12).
 
 | Witness | Reached? | Shortest path shown |
 |---|---|---|
@@ -129,9 +239,11 @@ that the state is reachable. Each counterexample ends in the named state.
   when the task enters `RetryWait` and does not change while it waits.
 - **No early attempt-2 dispatch or claim** (`NoEarlyRetry`): `disAt` and
   `claimAt` are at or after `retryNB`.
-- **At most one logical attempt-2 dispatch** (`AtMostOnce`): counted per
-  committed event, not per set membership, so a second committed dispatch is
-  visible.
+- **At most one logical attempt-2 dispatch** (`AtMostOnce`): each count is
+  bumped when a commit takes effect (`Bump`), from the selected state at that
+  moment. A proposal's snapshot cannot supply the count, so a second committed
+  dispatch is visible. The duplicate-dispatch negative control below checks
+  this.
 - **Stale proposals**: a CAS is accepted only when the pointer version still
   equals the snapshot the proposal was built on. The stale-commit mutation shows
   this guard is load-bearing.

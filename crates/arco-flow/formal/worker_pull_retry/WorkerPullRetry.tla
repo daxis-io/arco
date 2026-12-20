@@ -158,6 +158,17 @@ Reset(s) ==
     /\ snap' = [snap EXCEPT ![s] = NoSnap]
     /\ prop' = [prop EXCEPT ![s] = NoProp]
 
+\* The authority a commit installs. Each counter is bumped here, when the commit
+\* takes effect, from the selected state the commit finds (auth), not from the
+\* snapshot the proposal was built on. A proposal built on an older snapshot
+\* therefore cannot record the same count as another proposal from that snapshot:
+\* two committed attempt-2 dispatches are counted as 1 then 2.
+Bump(s) ==
+    [prop[s] EXCEPT
+        !.nComp   = auth.nComp   + (IF op[s] = "complete" THEN 1 ELSE 0),
+        !.nDisp2  = auth.nDisp2  + (IF op[s] = "wake" THEN 1 ELSE 0),
+        !.nClaim2 = auth.nClaim2 + (IF op[s] = "claim" THEN 1 ELSE 0)]
+
 \* ---- Begin: a slot builds a proposal from the selected state it sees now ----
 
 \* Attempt 1 fails with a retryable error. The retry deadline is recorded at
@@ -173,8 +184,7 @@ BeginComplete(s) ==
     /\ prop' = [prop EXCEPT ![s] =
                   [auth EXCEPT !.st = "RetryWait", !.permit = 0,
                                !.retryNB = now + Backoff,
-                               !.done1 = TRUE, !.compAt = now,
-                               !.nComp = auth.nComp + 1]]
+                               !.done1 = TRUE, !.compAt = now]]
     /\ UNCHANGED <<ver, auth, now, faults, reopens, lastReply, uncKinds, staleCnt>>
 
 \* Retry wake: dispatch attempt 2 once the persisted deadline has passed.
@@ -187,8 +197,7 @@ BeginWake(s) ==
     /\ snap' = [snap EXCEPT ![s] = ver]
     /\ prop' = [prop EXCEPT ![s] =
                   [auth EXCEPT !.st = "Dispatched2", !.out2 = TRUE,
-                               !.disAt = now,
-                               !.nDisp2 = auth.nDisp2 + 1]]
+                               !.disAt = now]]
     /\ UNCHANGED <<ver, auth, now, faults, reopens, lastReply, uncKinds, staleCnt>>
 
 \* Attempt-2 claim: a worker takes the single permit for the dispatched attempt.
@@ -200,8 +209,7 @@ BeginClaim(s) ==
     /\ snap' = [snap EXCEPT ![s] = ver]
     /\ prop' = [prop EXCEPT ![s] =
                   [auth EXCEPT !.st = "Claimed2", !.permit = 2,
-                               !.claimed2 = TRUE, !.claimAt = now,
-                               !.nClaim2 = auth.nClaim2 + 1]]
+                               !.claimed2 = TRUE, !.claimAt = now]]
     /\ UNCHANGED <<ver, auth, now, faults, reopens, lastReply, uncKinds, staleCnt>>
 
 \* ---- Replays: answered from the selected state without a CAS ----
@@ -235,7 +243,7 @@ CommitOK(s) ==
     /\ pc[s] = "pending"
     /\ ver = snap[s]
     /\ ver' = ver + 1
-    /\ auth' = prop[s]
+    /\ auth' = Bump(s)
     /\ Reset(s)
     /\ UNCHANGED <<now, faults, reopens, lastReply, uncKinds, staleCnt>>
 
@@ -245,7 +253,7 @@ CommitLostResp(s) ==
     /\ ver = snap[s]
     /\ faults < FaultBudget
     /\ ver' = ver + 1
-    /\ auth' = prop[s]
+    /\ auth' = Bump(s)
     /\ faults' = faults + 1
     /\ uncKinds' = uncKinds \cup {<<op[s], "lostResp">>}
     /\ Reset(s)
@@ -257,7 +265,7 @@ CommitReadbackFail(s) ==
     /\ ver = snap[s]
     /\ faults < FaultBudget
     /\ ver' = ver + 1
-    /\ auth' = prop[s]
+    /\ auth' = Bump(s)
     /\ faults' = faults + 1
     /\ uncKinds' = uncKinds \cup {<<op[s], "readbackFail">>}
     /\ Reset(s)
@@ -336,6 +344,9 @@ NoEarlyRetry ==
     /\ auth.claimed2 => (auth.retryNB /= NoTime /\ auth.claimAt >= auth.retryNB)
 
 \* At most one logical completion, attempt-2 dispatch and attempt-2 claim.
+\* Each count is bumped by a committed event (Bump), so a duplicate committed
+\* event makes the count 2 and this invariant fails. The counter range in TypeOK
+\* admits 2 so that a duplicate is reported here, not as a type error.
 AtMostOnce ==
     /\ auth.nComp <= 1
     /\ auth.nDisp2 <= 1

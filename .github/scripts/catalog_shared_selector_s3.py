@@ -359,20 +359,29 @@ def verify_http(log, puts, pids):
             require(pid in pids and pid not in pending and method in ("GET", "HEAD", "PUT")
                     and re.fullmatch(r"tenant=synthetic-tenant/workspace=(?:direct-wins|attachment-wins|process-gap)/.+", key),
                     "every wire send has an admitted process, method and object")
-            pending[pid] = (method, key)
+            match, create = row["if_match_sha256"], row["if_none_match_star"]
+            require((match is None or re.fullmatch(r"[0-9a-f]{64}", match))
+                    and type(create) is bool and (match is not None or create) == (method == "PUT")
+                    and not (match is not None and create), "admitted wire conditions")
+            pending[pid] = (method, key, match, create)
         elif line.startswith("selector-s3-http-response "):
             row = json.loads(line.removeprefix("selector-s3-http-response "))
             pid, method, status = row["pid"], row["method"], row["status"]
-            sent_method, key = pending.pop(pid, (None, None))
+            sent_method, key, match, create = pending.pop(pid, (None, None, None, None))
             require(sent_method == method and row["retry"] == 0
                     and status in ((200, 412) if method == "PUT" else (200, 206, 404)),
                     "one response and zero retries for every observed send")
             counts[method] += 1
             if method == "PUT":
-                wire_puts.append((pid, key, status))
-    require(not pending and counts["GET"] > 0 and counts["HEAD"] > 0
-            and wire_puts == [(row["pid"], row["key"], row["status"]) for row in puts],
-            "complete HTTP journal and independent PUT accounting")
+                wire_puts.append((pid, key, status, match, create))
+    expected = [
+        (row["pid"], row["key"], row["status"],
+         sha256(exact(row["expected"])[0].encode()).hexdigest() if row["if_match"] else None,
+         row["create_only"])
+        for row in puts
+    ]
+    require(not pending and counts["GET"] > 0 and counts["HEAD"] > 0 and wire_puts == expected,
+            "complete HTTP journal and exact wire If-Match aligned to adapter pin")
     return dict(counts)
 
 
@@ -406,6 +415,7 @@ def verify(log, inventory, scope, parent_pid=None):
         summary["selector_key_sha256"] = sha256((scope + key).encode()).hexdigest()
     return {
         "wire_attempts_by_method": http,
+        "verified_if_match_attempts": sum(row["if_match"] for row in puts),
         "ordering": "both contenders prepared before ordered network dispatch",
         "route": "synthetic fixture",
         "stock_refusal_after_attachment": stock_refusal,

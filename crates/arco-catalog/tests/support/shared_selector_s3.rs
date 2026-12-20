@@ -8,7 +8,10 @@ use std::sync::{Mutex, OnceLock};
 
 use arco_core::storage::{ListPage, ObjectMeta, StorageBackend};
 use arco_storage_s3::S3StorageBackend;
-use object_store::{QUALIFICATION_HTTP_OBSERVER, QualificationHttpObserver};
+use object_store::{
+    QUALIFICATION_HTTP_CONDITIONS, QUALIFICATION_HTTP_OBSERVER, QualificationHttpConditions,
+    QualificationHttpObserver,
+};
 use shared_selector::Cas;
 use tokio::process::Command;
 
@@ -91,8 +94,12 @@ fn init(mode: Mode) {
             })
             .is_ok()
     );
+    QUALIFICATION_HTTP_CONDITIONS.set(before).unwrap();
     QUALIFICATION_HTTP_OBSERVER
-        .set(QualificationHttpObserver { before, after })
+        .set(QualificationHttpObserver {
+            before: |_, _, _, _, _, _| {},
+            after,
+        })
         .unwrap();
 }
 
@@ -101,9 +108,9 @@ fn before(
     host: &str,
     path: &str,
     list_prefix: Option<&str>,
-    if_match: bool,
-    if_none_match: bool,
+    conditions: QualificationHttpConditions,
 ) {
+    let (if_match, if_none_match) = validate_conditions(method, conditions);
     let target = target();
     assert_eq!(host, target.host);
     assert!(matches!(method, "GET" | "HEAD" | "PUT"));
@@ -134,8 +141,50 @@ fn before(
     }
     emit(
         "http-send",
-        &json!({"pid": std::process::id(), "method": method, "key": key.as_ref()}),
+        &json!({"pid": std::process::id(), "method": method, "key": key.as_ref(),
+                "if_match_sha256": conditions.if_match_sha256.map(hex::encode),
+                "if_none_match_star": if_none_match}),
     );
+}
+
+fn validate_conditions(method: &str, conditions: QualificationHttpConditions) -> (bool, bool) {
+    let matched = conditions.if_match_sha256.is_some();
+    let create = conditions.if_none_match_star;
+    assert!(!conditions.other, "unexpected conditional request header");
+    assert_eq!(
+        matched || create,
+        method == "PUT",
+        "conditions are permitted only on PUT"
+    );
+    (matched, create)
+}
+
+#[test]
+fn conditional_reads_are_rejected_before_transport() {
+    let plain = QualificationHttpConditions {
+        if_match_sha256: None,
+        if_none_match_star: false,
+        other: false,
+    };
+    for method in ["GET", "HEAD"] {
+        assert_eq!(validate_conditions(method, plain), (false, false));
+        for conditions in [
+            QualificationHttpConditions {
+                if_match_sha256: Some([0; 32]),
+                ..plain
+            },
+            QualificationHttpConditions {
+                if_none_match_star: true,
+                ..plain
+            },
+            QualificationHttpConditions {
+                other: true,
+                ..plain
+            },
+        ] {
+            assert!(std::panic::catch_unwind(|| validate_conditions(method, conditions)).is_err());
+        }
+    }
 }
 
 fn after(method: &str, retry: usize, status: Option<u16>, _: bool) {

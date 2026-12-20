@@ -7,9 +7,13 @@ on:
       - 'crates/arco-api/src/server.rs'
       - 'crates/arco-api/tests/unity_catalog_table_read_production.rs'
       - 'crates/arco-api/tests/support/delta_object_range.rs'
+      - 'crates/arco-api/tests/support/datafusion_delta_read.rs'
       - 'crates/arco-uc/src/router.rs'
       - 'crates/arco-uc/src/state.rs'
       - 'crates/arco-uc/src/routes/table_reads/**'
+      - 'scripts/governed_delta_datafusion_read.py'
+      - 'scripts/tests/test_governed_delta_datafusion_read.py'
+      - 'scripts/storage-emulators/datafusion-delta-reader-requirements.txt'
 
 permissions:
   contents: read
@@ -37,4 +41,41 @@ jobs:
       - run: cargo clippy --locked -p arco-uc --lib -- -D warnings
       - run: cargo clippy --locked -p arco-api --test unity_catalog_table_read_production -- -D warnings
       - run: cargo test --locked -p arco-api --test unity_catalog_table_read_production delta_object_range
+      - run: cargo test --locked -p arco-api --test unity_catalog_table_read_production datafusion_delta_read
       - run: cargo test --locked -p arco-api --lib governed_catalog_config_requires_exact_admission_and_reader_jwt
+
+  datafusion-read:
+    name: External DataFusion governed Delta read
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    env:
+      CARGO_PROFILE_DEV_DEBUG: 0
+      CARGO_PROFILE_TEST_DEBUG: 0
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@4be9e76fd7c4901c61fb841f559994984270fce7 # stable
+        with:
+          toolchain: 1.95.0
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12.13'
+      - name: Set up the pinned external DataFusion Delta reader
+        run: |
+          python -m venv "$RUNNER_TEMP/datafusion-delta-reader"
+          "$RUNNER_TEMP/datafusion-delta-reader/bin/python" -m pip install --only-binary=:all: --no-deps \
+            -r scripts/storage-emulators/datafusion-delta-reader-requirements.txt
+          "$RUNNER_TEMP/datafusion-delta-reader/bin/python" -m pip check
+      - name: Run external DataFusion reader unit tests
+        run: python -m unittest discover -s scripts/tests -p 'test_governed_delta_datafusion_read.py' -v
+      - name: Run external DataFusion loopback proof against real Arco router
+        env:
+          ARCO_DATAFUSION_PROOF_PYTHON: ${{ runner.temp }}/datafusion-delta-reader/bin/python
+        run: |
+          cargo test --locked -p arco-api --test unity_catalog_table_read_production \
+            datafusion_delta_read::external_datafusion_guard_and_revocation_flows_fail_closed_over_loopback_http -- --exact
+          cargo test --locked -p arco-api --test unity_catalog_table_read_production \
+            datafusion_delta_read::external_datafusion_reads_pinned_delta_and_resumes_over_loopback_http -- --ignored --exact

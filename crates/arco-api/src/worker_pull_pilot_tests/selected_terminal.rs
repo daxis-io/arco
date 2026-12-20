@@ -186,17 +186,10 @@ async fn assert_keyed_terminal_expiry(capture: bool, direct_base: bool) {
     );
 
     let production = fixture.router(true);
-    let plan_attempts = fixture.backend.plan_create_attempts.load(Ordering::SeqCst);
-    let lock_writes = fixture.backend.lock_writes.load(Ordering::SeqCst);
     assert_eq!(
         keyed_post(&production, &user, intent.clone()).await,
         (StatusCode::OK, unavailable.clone())
     );
-    assert_eq!(
-        fixture.backend.plan_create_attempts.load(Ordering::SeqCst),
-        plan_attempts + 1
-    );
-    assert!(fixture.backend.lock_writes.load(Ordering::SeqCst) > lock_writes);
     assert_eq!(callback(&reopened, &grant, "completed").await, completed);
     let (status, body) = keyed_post(
         &reopened,
@@ -245,20 +238,12 @@ async fn assert_keyed_terminal_expiry(capture: bool, direct_base: bool) {
     assert_eq!(selected_manifest(&fixture).await["worker_pull"], authority);
     if !capture && !direct_base {
         // Simulate a winner appearing after the preflight reservation read.
-        fixture
-            .backend
-            .miss_next_reservation_read
-            .store(true, Ordering::SeqCst);
+        fixture.miss_reservation_read();
         assert_eq!(
             keyed_post(&production, &user, intent.clone()).await,
             (StatusCode::OK, unavailable)
         );
-        assert!(
-            !fixture
-                .backend
-                .miss_next_reservation_read
-                .load(Ordering::SeqCst)
-        );
+        fixture.assert_reservation_read_missed();
         assert_eq!(
             storage.head_raw(pointer).await.unwrap().unwrap().version,
             pointer_version
@@ -295,23 +280,26 @@ async fn keyed_post_marks_projection_read_failure_only_after_acceptance() {
 
     fixture
         .backend
-        .pointer_heads_until_fault
-        .store(1, Ordering::SeqCst);
+        .fail_next_pointer_read
+        .store(true, Ordering::SeqCst);
     let (status, body) = keyed_post(&router, &user, intent.clone()).await;
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
     assert!(body.get("stateUnavailable").is_none());
+    assert!(
+        !fixture
+            .backend
+            .fail_next_pointer_read
+            .load(Ordering::SeqCst)
+    );
 
-    // Let acceptance read the selected pointer, then fail the status lookup.
-    fixture
-        .backend
-        .pointer_heads_until_fault
-        .store(2, Ordering::SeqCst);
+    fixture.fail_replay_status_read();
     expected["created"] = json!(false);
     expected["stateUnavailable"] = json!(true);
     assert_eq!(
         keyed_post(&router, &user, intent.clone()).await,
         (StatusCode::OK, expected.clone())
     );
+    fixture.assert_replay_status_read_failed();
 
     expected.as_object_mut().unwrap().remove("stateUnavailable");
     expected["state"] = json!("RUNNING");

@@ -129,14 +129,22 @@ Changing an existing route family from snake_case to camelCase is a breaking API
 
 Trigger-run accepts `runKey` first and falls back to `Idempotency-Key` when the request body omits `runKey`. The effective run key is validated before any reservation is written.
 
-An exact replay of an accepted worker-pull trigger returns `200 OK` with the
-original `runId`, `planId`, and `createdAt`, and `created: false`. If the
-API cannot observe the selected run state (for example, after projection
-expiry), the response preserves the legacy `state: "PENDING"` and includes
-`stateUnavailable: true`. Clients that interpret the state should treat it as
-unknown when this flag is present. An observed `PENDING` state omits the flag,
-as do other observed states, fresh submissions, and push responses. Replaying
-an expired accepted run does not recreate or dispatch work.
+The response contract for both `POST /api/v1/workspaces/{workspace_id}/runs`
+and `POST /api/v1/workspaces/{workspace_id}/runs/{run_id}/rerun` preserves
+`200 OK`, `created: false`, and the original `runId`, `planId`, and
+`createdAt` on an exact accepted replay. Rerun responses also preserve their
+parent and rerun metadata.
+
+When accepted worker-pull replay falls back to the legacy `state: "PENDING"`,
+the response includes `stateUnavailable: true`. The replay lookup requires a
+selected run row with task rows to report a visible status. A run row alone
+is insufficient, as is expired projection history. A status lookup failure
+can also take this fallback after acceptance succeeds. Clients should treat
+the state as unknown when the flag is present. Observed states, including
+`PENDING`, fresh submissions, and push responses omit the flag. Replaying an
+expired accepted run does not recreate or dispatch work. The worker-pull
+pilot's public rerun admission still requires the legacy writer and returns
+`409 CONFLICT` in pilot mode.
 
 Backfill creation accepts `clientRequestId` first and falls back to `Idempotency-Key`. One of those values is required, and the chosen value owns the backfill replay/conflict record.
 

@@ -279,6 +279,9 @@ pub struct RerunRunResponse {
     pub plan_id: String,
     /// Current run state.
     pub state: RunStateResponse,
+    /// True when an accepted keyed worker-pull replay could not observe run state and returned the legacy PENDING fallback.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub state_unavailable: bool,
     /// Whether this is a new run or an existing one (`run_key` deduplication).
     pub created: bool,
     /// Run creation timestamp.
@@ -289,6 +292,27 @@ pub struct RerunRunResponse {
     pub rerun_kind: RerunKindResponse,
     /// Deterministic operator-facing reason for this rerun.
     pub rerun_reason: String,
+}
+
+impl RerunRunResponse {
+    fn replayed(
+        reservation: RunKeyReservation,
+        state: Option<RunStateResponse>,
+        parent_run_id: String,
+        rerun_kind: RerunKindResponse,
+    ) -> Self {
+        Self {
+            run_id: reservation.run_id,
+            plan_id: reservation.plan_id,
+            state: state.unwrap_or(RunStateResponse::Pending),
+            state_unavailable: state.is_none(),
+            created: false,
+            created_at: reservation.created_at,
+            parent_run_id,
+            rerun_kind,
+            rerun_reason: rerun_reason_for_kind(rerun_kind).to_string(),
+        }
+    }
 }
 
 /// Request to backfill a `run_key` reservation fingerprint.
@@ -4281,7 +4305,10 @@ async fn reconcile_reserved_plan(
     } else {
         None
     };
-    match load_orchestration_projection(ctx, state).await {
+    let projection = load_orchestration_projection(ctx, state);
+    #[cfg(all(test, feature = "test-utils"))]
+    let projection = crate::worker_pull_pilot_tests::REPLAY_STATUS_LOOKUP.scope((), projection);
+    match projection.await {
         Ok((selected, folded)) => {
             #[cfg(not(all(test, feature = "test-utils")))]
             let _ = selected;
@@ -4815,7 +4842,7 @@ pub(crate) async fn trigger_run(
     request_body = RerunRunRequest,
     responses(
         (status = 201, description = "Rerun created", body = RerunRunResponse),
-        (status = 200, description = "Existing rerun returned (run_key match)", body = RerunRunResponse),
+        (status = 200, description = "Existing rerun returned (run_key match). An accepted worker-pull replay with unavailable run state returns PENDING with stateUnavailable true.", body = RerunRunResponse),
         (status = 400, description = "Invalid request", body = ApiErrorBody),
         (status = 409, description = "Conflict", body = ApiErrorBody),
         (status = 404, description = "Run not found", body = ApiErrorBody),
@@ -4825,7 +4852,6 @@ pub(crate) async fn trigger_run(
         ("bearerAuth" = [])
     )
 )]
-#[allow(clippy::too_many_lines)]
 pub(crate) async fn rerun_run(
     State(state): State<Arc<AppState>>,
     ctx: RequestContext,
@@ -4845,7 +4871,16 @@ pub(crate) async fn rerun_run(
         }
     }
     require_legacy_flow_writes(&state.config)?;
+    rerun_after_write_check(state, ctx, parent_run_id, request).await
+}
 
+#[allow(clippy::too_many_lines)]
+async fn rerun_after_write_check(
+    state: Arc<AppState>,
+    ctx: RequestContext,
+    parent_run_id: String,
+    request: RerunRunRequest,
+) -> Result<(StatusCode, Json<RerunRunResponse>), ApiError> {
     validate_labels_limits(&request.labels)?;
     validate_selection_limits(&request.selection)?;
     if let Some(run_key) = request.run_key.as_deref()
@@ -5008,16 +5043,12 @@ pub(crate) async fn rerun_run(
         let run_state = reconcile_reserved_plan(&state, &ctx, &storage, &existing).await?;
         return Ok((
             StatusCode::OK,
-            Json(RerunRunResponse {
-                run_id: existing.run_id,
-                plan_id: existing.plan_id,
-                state: run_state.unwrap_or(RunStateResponse::Pending),
-                created: false,
-                created_at: existing.created_at,
+            Json(RerunRunResponse::replayed(
+                existing,
+                run_state,
                 parent_run_id,
                 rerun_kind,
-                rerun_reason: rerun_reason_for_kind(rerun_kind).to_string(),
-            }),
+            )),
         ));
     }
 
@@ -5136,16 +5167,12 @@ pub(crate) async fn rerun_run(
             let run_state = reconcile_reserved_plan(&state, &ctx, &storage, &existing).await?;
             return Ok((
                 StatusCode::OK,
-                Json(RerunRunResponse {
-                    run_id: existing.run_id,
-                    plan_id: existing.plan_id,
-                    state: run_state.unwrap_or(RunStateResponse::Pending),
-                    created: false,
-                    created_at: existing.created_at,
+                Json(RerunRunResponse::replayed(
+                    existing,
+                    run_state,
                     parent_run_id,
                     rerun_kind,
-                    rerun_reason: rerun_reason_for_kind(rerun_kind).to_string(),
-                }),
+                )),
             ));
         }
         ReservationResult::FingerprintMismatch {
@@ -5173,6 +5200,7 @@ pub(crate) async fn rerun_run(
             run_id,
             plan_id,
             state: RunStateResponse::Pending,
+            state_unavailable: false,
             created: true,
             created_at: now,
             parent_run_id,
@@ -7308,11 +7336,175 @@ mod tests {
             accepted_plan_sha256: None,
             created_at: Utc::now(),
         };
-        let response =
-            TriggerRunResponse::replayed(reservation, Some(map_run_state(FoldRunState::Triggered)));
-        let body = serde_json::to_value(response)?;
-        assert_eq!(body["state"], "PENDING");
-        assert!(body.get("stateUnavailable").is_none());
+        let observed = Some(map_run_state(FoldRunState::Triggered));
+        let trigger = TriggerRunResponse::replayed(reservation.clone(), observed);
+        let rerun = RerunRunResponse::replayed(
+            reservation,
+            observed,
+            "parent".into(),
+            RerunKindResponse::Subset,
+        );
+        for body in [serde_json::to_value(trigger)?, serde_json::to_value(rerun)?] {
+            assert_eq!(body["state"], "PENDING");
+            assert!(body.get("stateUnavailable").is_none());
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "test-utils")]
+    #[tokio::test]
+    async fn keyed_rerun_reports_unavailable_state_at_both_reservation_sites() -> Result<()> {
+        use arco_flow::orchestration::interim_manifest_planning::DependencyRelease;
+        use arco_flow::orchestration_manifest_pointer_path;
+
+        let parent_key = "parent-for-rerun";
+        let (fixture, state, ctx, parent) =
+            crate::worker_pull_pilot_tests::Fixture::with_keyed_parent(parent_key).await;
+        let storage = ctx.scoped_storage(state.storage_backend()?)?;
+        let parent_reservation = get_reservation(&storage, parent_key).await?.unwrap();
+        let mut plan = load_reserved_plan(&storage, &parent_reservation)
+            .await
+            .map_err(|e| anyhow!("{e:?}"))?;
+        let [_, event] = plan.events.as_slice() else {
+            panic!("expected an accepted trigger and plan");
+        };
+        let OrchestrationEventData::PlanCreated { tasks, .. } = &event.data else {
+            panic!("expected an accepted task plan");
+        };
+        let roots = vec![tasks[0].key.clone()];
+        let labels = HashMap::from([
+            (LABEL_PARENT_RUN_ID.to_owned(), parent.clone()),
+            (LABEL_RERUN_KIND.to_owned(), "SUBSET".into()),
+        ]);
+        let fingerprint = compute_rerun_request_fingerprint(
+            &parent,
+            RerunKindResponse::Subset,
+            &roots,
+            false,
+            false,
+            &roots.iter().cloned().collect(),
+            &BTreeSet::new(),
+            &labels,
+        )
+        .map_err(|e| anyhow!("{e:?}"))?;
+        let run_key = "accepted-rerun";
+        let run_id = Ulid::new().to_string();
+        let plan_id = Ulid::new().to_string();
+        let created_at = Utc::now();
+        plan.version = 1;
+        plan.events = build_run_events(
+            &ctx.tenant,
+            &ctx.workspace,
+            user_id_for_events(&ctx),
+            &run_id,
+            &plan_id,
+            Some(run_key.into()),
+            labels,
+            Some("pilot-fixture-v1".into()),
+            roots.clone(),
+            tasks.clone(),
+            Some(&RunEventOverrides {
+                run_event_id: Ulid::new().to_string(),
+                plan_event_id: Ulid::new().to_string(),
+                created_at,
+            }),
+        );
+        let mut plan = plan.with_rivers_retry_policy()?;
+        let digest = arco_flow::orchestration::interim_manifest_planning::persist_plan(
+            &storage,
+            &run_id,
+            &plan_id,
+            &mut plan,
+            DependencyRelease::Atomic,
+        )
+        .await?;
+        let reservation = RunKeyReservation {
+            run_key: run_key.into(),
+            run_id: run_id.clone(),
+            plan_id: plan_id.clone(),
+            event_id: plan.events[0].event_id.clone(),
+            plan_event_id: Some(plan.events[1].event_id.clone()),
+            request_fingerprint: Some(fingerprint),
+            accepted_plan_sha256: Some(digest),
+            created_at,
+        };
+        assert!(matches!(
+            reserve_run_key(&storage, &reservation, FingerprintPolicy::lenient()).await?,
+            ReservationResult::Reserved
+        ));
+        Box::pin(state.worker_pull_pilot().unwrap().host.accept_plan(&plan)).await?;
+        let compactor = MicroCompactor::new(storage.clone());
+        let (_, selected_before) = compactor.load_state().await?;
+        let pointer = orchestration_manifest_pointer_path();
+        let pointer_version = storage.head_raw(pointer).await?.unwrap().version;
+        let frozen_path = format!("accepted_plans/{plan_id}.json");
+        let frozen_version = storage.head_raw(&frozen_path).await?.unwrap().version;
+        let request = RerunRunRequest {
+            mode: RerunMode::Subset,
+            selection: roots,
+            include_upstream: false,
+            include_downstream: false,
+            run_key: Some(run_key.into()),
+            labels: HashMap::new(),
+        };
+        let guarded = rerun_run(
+            State(state.clone()),
+            ctx.clone(),
+            Path((ctx.workspace.clone(), parent.clone())),
+            Json(request.clone()),
+        )
+        .await;
+        assert_eq!(guarded.err().unwrap().status(), StatusCode::CONFLICT);
+        let observed = json!({
+            "runId": run_id, "planId": plan_id, "parentRunId": parent,
+            "createdAt": created_at, "created": false, "state": "RUNNING",
+            "rerunKind": "SUBSET", "rerunReason": "subset_selection",
+        });
+        let mut unavailable = observed.clone();
+        unavailable["state"] = json!("PENDING");
+        unavailable["stateUnavailable"] = json!(true);
+
+        // Exercise the same reservation logic after the production write guard.
+        for (status_available, miss_reservation) in [(true, false), (false, false), (false, true)] {
+            if !status_available {
+                fixture.fail_replay_status_read();
+            }
+            if miss_reservation {
+                fixture.miss_reservation_read();
+            }
+            let (status, Json(reply)) = rerun_after_write_check(
+                state.clone(),
+                ctx.clone(),
+                parent.clone(),
+                request.clone(),
+            )
+            .await
+            .map_err(|e| anyhow!("{e:?}"))?;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(
+                &serde_json::to_value(reply)?,
+                if status_available {
+                    &observed
+                } else {
+                    &unavailable
+                },
+            );
+            if !status_available {
+                fixture.assert_replay_status_read_failed();
+            }
+            if miss_reservation {
+                fixture.assert_reservation_read_missed();
+            }
+            assert_eq!(
+                storage.head_raw(pointer).await?.unwrap().version,
+                pointer_version
+            );
+            assert_eq!(
+                storage.head_raw(&frozen_path).await?.unwrap().version,
+                frozen_version
+            );
+            assert_eq!(compactor.load_state().await?.1, selected_before);
+        }
         Ok(())
     }
 
@@ -11666,6 +11858,8 @@ mod tests {
         .into_response();
         assert_eq!(response.status(), StatusCode::CREATED);
         let body = axum::body::to_bytes(response.into_body(), 4096).await?;
+        let wire: serde_json::Value = serde_json::from_slice(&body)?;
+        assert!(wire.get("stateUnavailable").is_none());
         let rerun: RerunRunResponse = serde_json::from_slice(&body)?;
         let (_, folded) = MicroCompactor::new(storage.clone()).load_state().await?;
         assert_eq!(keys_of(&folded, &rerun.run_id), scoped);

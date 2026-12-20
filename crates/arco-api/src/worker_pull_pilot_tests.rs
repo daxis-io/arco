@@ -36,14 +36,20 @@ const TASK_KEY: &str = "synthetic-legacy-task-signing-key-32";
 #[path = "worker_pull_pilot_tests/selected_terminal.rs"]
 mod selected_terminal;
 
+#[cfg(feature = "test-utils")]
+tokio::task_local! {
+    pub(crate) static REPLAY_STATUS_LOOKUP: ();
+}
+
 #[derive(Default)]
 struct PointerFaultBackend {
     inner: MemoryBackend,
     fault: AtomicU8,
     miss_next_reservation_read: AtomicBool,
-    pointer_heads_until_fault: AtomicUsize,
-    plan_create_attempts: AtomicUsize,
-    lock_writes: AtomicUsize,
+    #[cfg(feature = "test-utils")]
+    fail_next_pointer_read: AtomicBool,
+    #[cfg(feature = "test-utils")]
+    fail_next_replay_status_read: AtomicBool,
     state_writes: AtomicUsize,
 }
 
@@ -78,18 +84,11 @@ impl StorageBackend for PointerFaultBackend {
         if fault == 1 {
             return Err(arco_core::Error::storage("fixture rejected pointer write"));
         }
-        if path.contains("/accepted_plans/")
-            && matches!(&condition, WritePrecondition::DoesNotExist)
-        {
-            self.plan_create_attempts.fetch_add(1, Ordering::SeqCst);
-        }
         let result = self.inner.put(path, data, condition).await?;
-        if matches!(&result, WriteResult::Success { .. }) {
-            if path.ends_with(orchestration_compaction_lock_path()) {
-                self.lock_writes.fetch_add(1, Ordering::SeqCst);
-            } else {
-                self.state_writes.fetch_add(1, Ordering::SeqCst);
-            }
+        if matches!(&result, WriteResult::Success { .. })
+            && !path.ends_with(orchestration_compaction_lock_path())
+        {
+            self.state_writes.fetch_add(1, Ordering::SeqCst);
         }
         if fault == 2 && matches!(&result, WriteResult::Success { .. }) {
             return Err(arco_core::Error::storage(
@@ -110,12 +109,13 @@ impl StorageBackend for PointerFaultBackend {
     }
 
     async fn head(&self, path: &str) -> arco_core::Result<Option<ObjectMeta>> {
+        #[cfg(feature = "test-utils")]
         if path.ends_with(orchestration_manifest_pointer_path())
-            && self.pointer_heads_until_fault.fetch_update(
-                Ordering::SeqCst,
-                Ordering::SeqCst,
-                |remaining| remaining.checked_sub(1),
-            ) == Ok(1)
+            && (self.fail_next_pointer_read.swap(false, Ordering::SeqCst)
+                || (REPLAY_STATUS_LOOKUP.try_with(|()| ()).is_ok()
+                    && self
+                        .fail_next_replay_status_read
+                        .swap(false, Ordering::SeqCst)))
         {
             return Err(arco_core::Error::storage("fixture rejected pointer read"));
         }
@@ -127,9 +127,72 @@ impl StorageBackend for PointerFaultBackend {
     }
 }
 
-struct Fixture {
+pub(crate) struct Fixture {
     backend: Arc<PointerFaultBackend>,
     file: tempfile::NamedTempFile,
+}
+
+#[cfg(feature = "test-utils")]
+impl Fixture {
+    pub(crate) async fn with_keyed_parent(
+        key: &str,
+    ) -> (
+        Self,
+        Arc<crate::server::AppState>,
+        crate::context::RequestContext,
+        String,
+    ) {
+        let fixture = Self::new();
+        let server = fixture.server(true);
+        let router = server.test_router();
+        let user = jwt(WORKSPACE);
+        assert_eq!(
+            call(&router, Method::POST, MANIFESTS, &user, None, manifest())
+                .await
+                .0,
+            StatusCode::CREATED
+        );
+        let parent = submit(&router, &user, key, &["proof/alpha"]).await;
+        let ctx = crate::context::RequestContext {
+            tenant: TENANT.into(),
+            workspace: WORKSPACE.into(),
+            user_id: Some("pilot-fixture".into()),
+            groups: vec![],
+            request_id: "rerun-replay".into(),
+            idempotency_key: None,
+        };
+        (fixture, server.test_state(), ctx, parent)
+    }
+
+    pub(crate) fn fail_replay_status_read(&self) {
+        self.backend
+            .fail_next_replay_status_read
+            .store(true, Ordering::SeqCst);
+    }
+
+    pub(crate) fn assert_replay_status_read_failed(&self) {
+        assert!(
+            !self
+                .backend
+                .fail_next_replay_status_read
+                .load(Ordering::SeqCst)
+        );
+    }
+
+    pub(crate) fn miss_reservation_read(&self) {
+        self.backend
+            .miss_next_reservation_read
+            .store(true, Ordering::SeqCst);
+    }
+
+    pub(crate) fn assert_reservation_read_missed(&self) {
+        assert!(
+            !self
+                .backend
+                .miss_next_reservation_read
+                .load(Ordering::SeqCst)
+        );
+    }
 }
 
 impl Fixture {

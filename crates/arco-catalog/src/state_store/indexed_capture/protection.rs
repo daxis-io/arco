@@ -192,7 +192,7 @@ impl IndexedCaptureStore {
                 if descriptor.capture_id != id || descriptor.deadline <= Utc::now() {
                     return Err(invalid("indexed pin retry source or deadline differs"));
                 }
-                return Ok(());
+                return Ok(descriptor.deadline);
             }
             let revision_path = retention_pin_revision_path(pin_id, 1)?;
             if root.head_raw(&revision_path).await?.is_some() {
@@ -221,7 +221,7 @@ impl IndexedCaptureStore {
                         encode_retention_pin_latest(&selector)?.into(),
                     )
                     .await?;
-                return Ok(());
+                return Ok(descriptor.deadline);
             }
             let (record, bytes, version) = self.read_record_bound(id, Utc::now()).await?;
             let mut inventory = self.inventory(id).await?;
@@ -306,13 +306,14 @@ impl IndexedCaptureStore {
             if record.deadline <= Utc::now() {
                 return Err(invalid("capture expired during protection publication"));
             }
-            Ok(())
+            Ok(record.deadline)
         }
         .await;
         let settlement = epoch.settle().await;
         let release = guard.release().await.map_err(CatalogError::from);
         match (result, settlement, release) {
-            (Ok(()), Ok(()), Ok(())) => Ok(()),
+            (Ok(deadline), Ok(()), Ok(())) if deadline > Utc::now() => Ok(()),
+            (Ok(_), Ok(()), Ok(())) => Err(invalid("capture expired during protection settlement")),
             (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => Err(e),
         }
     }
@@ -454,6 +455,38 @@ mod tests {
                 assert!(store.protect("saved", PIN).await.is_err());
             }
         }
+    }
+
+    #[tokio::test]
+    async fn expiry_during_settlement_is_not_acknowledged_as_protection() {
+        let (backend, storage, store) = fixture(true).await;
+        store
+            .capture("short", Utc::now() + Duration::seconds(2))
+            .await
+            .unwrap();
+        let (selected, release_selector) = backend.arm("/latest.json", false);
+        let mut publication = Box::pin(store.protect("short", PIN));
+        tokio::select! {
+            result = &mut publication => panic!("selector did not pause: {result:?}"),
+            _ = selected => {}
+        }
+        let (settling, release_settlement) = backend.arm("mutation-epoch.json", false);
+        release_selector.send(()).unwrap();
+        tokio::select! {
+            result = &mut publication => panic!("settlement did not pause: {result:?}"),
+            _ = settling => {}
+        }
+        tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+        release_settlement.send(()).unwrap();
+        assert!(publication.await.is_err());
+        let root: RootStorage = storage.into();
+        assert!(
+            RetainedAuthorityRoots::new(&root, Utc::now())
+                .next()
+                .await
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[tokio::test]

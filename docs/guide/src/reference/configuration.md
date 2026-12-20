@@ -373,3 +373,13 @@ explicitly rejects active indexed pins until its own budgeted root integration
 is implemented. Binaries without the feature reject the unknown target rather
 than collecting through it. No production token, authority-layout selection,
 permission decision, indexed reclamation policy or restore cutover is enabled.
+
+Migration note for opt-in consumers: enabling this feature adds
+`RetentionTarget::ExperimentalIndexedCapture(String)` to the public exhaustive
+Rust enum and the `experimental_indexed_capture` JSON target kind. Existing
+exhaustive matches must handle the new variant explicitly, usually by rejecting
+it outside the experimental owner. Feature-disabled wire decoding continues to
+reject it. Keep capable GC/readers deployed while any experimental pin metadata
+exists, including expired selectors; disabling the feature is not a rollback or
+a metadata migration. Retire that metadata under retention coordination before
+removing the reader capability. Default feature consumers gain no new variant.

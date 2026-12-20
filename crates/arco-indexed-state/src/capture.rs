@@ -226,8 +226,7 @@ impl CapturedRevision {
 }
 
 #[cfg(test)]
-#[path = "../tests/support/mod.rs"]
-mod support;
+use crate::cache_test_support as support;
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
@@ -313,8 +312,7 @@ mod tests {
         );
         assert!(inventory.seen.is_empty() && inventory.paths.is_empty());
         let pending = inventory.pending.clone();
-        let mut blocked_admission =
-            Box::pin(inventory.advance(|| std::future::pending::<Result<()>>()));
+        let mut blocked_admission = Box::pin(inventory.advance(std::future::pending::<Result<()>>));
         tokio::select! {
             biased;
             _ = &mut blocked_admission => panic!("admission unexpectedly completed"),

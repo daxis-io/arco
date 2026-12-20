@@ -310,3 +310,34 @@ Service mode and one-shot mode both support environment-based defaults for tenan
 ## Repository Automation
 
 - `tools/xtask/src/main.rs` contains repository checks, ADR/parity validation, and hygiene gates.
+
+## Experimental indexed capture (Rust library only)
+
+The default-off `arco-catalog/experimental-indexed-capture` Cargo feature exposes
+`state_store::indexed_capture::IndexedCaptureStore`. It saves and reopens exact
+experimental indexed selections using the existing retention lock and durable
+mutation epoch. Enabling it adds no HTTP route, catalog routing switch or
+production `StateToken` issuer.
+
+`capture` accepts an identifier and deadline. Reusing the identifier requires
+the original deadline and returns the original source. The current prototype
+supports future deadlines within the existing 30-day bounded source window;
+longer requests fail instead of being truncated. It adds no minimum retention
+window and does not replace configured production checkpoint retention.
+`resolve` rejects expired, corrupt, wrong-scope or incompatible records. Reads
+never renew a deadline or pin the referenced objects.
+
+A saved record is **not a registered GC root or production retained reference**.
+The prototype does not implement complete dependency protection or production
+restore/cutover. Callers must continue using the existing production authority
+for those guarantees, and must not convert experimental tokens into production
+tokens. Fresh authorization remains the catalog command owner's responsibility.
+An unresolved publication or cancellation leaves the durable epoch in flight;
+lease expiry alone does not permit automatic recovery.
+
+Run the focused synthetic tests with:
+
+```sh
+cargo test --locked -p arco-catalog \
+  --features test-utils,experimental-indexed-capture --lib indexed_capture
+```

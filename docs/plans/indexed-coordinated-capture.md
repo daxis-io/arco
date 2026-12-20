@@ -14,6 +14,8 @@ workspace scope, epoch, deadline and encoded frozen HEAD. Repeating the same ID
 and deadline returns the original source, even after HEAD advances. Changed or
 expired deadlines fail; reads never renew them. The maximum capture window
 reuses the existing control source window, without adding a minimum duration.
+Longer requests fail explicitly; support for longer configured lifetimes needs
+the later protected checkpoint/closure integration.
 
 Resolution reads the bounded record, validates its identity/scope/deadline and
 uses the explicitly configured codec. The engine authenticates selected token

@@ -148,7 +148,7 @@ async fn install_stock_genesis(
 ) -> (Mutation, Catalog, StateToken) {
     let model = fixture.empty_memory();
     let (seed, row, token) = write_stock_genesis(&model, &model.raw).await;
-    let expected = current_cut(&shared_selector::store(model.raw.clone())).await;
+    let expected = current_cut(&model.raw).await;
     fixture.install_genesis(&model).await;
     let before = fixture.trace.puts();
     let stock = shared_selector::catalog(storage.clone()).enable_class_b_for_release2();
@@ -157,7 +157,7 @@ async fn install_stock_genesis(
         .await
         .unwrap();
     assert_eq!(replayed.id, row.id);
-    let observed = current_cut(&shared_selector::store(storage.clone())).await;
+    let observed = current_cut(storage).await;
     assert_eq!(observed, expected);
     verify_mutation(fixture, storage, &observed, &seed, &row).await;
     assert_eq!(fixture.trace.puts(), before);

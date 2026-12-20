@@ -1,4 +1,4 @@
-//! Versioned emulator transport and OS-process actors for the shared selector.
+//! Versioned S3 transport and OS-process actors for the shared selector.
 
 use std::fs;
 use std::io::Write as _;
@@ -20,11 +20,24 @@ const PREFIX: &str = "ARCO_SELECTOR_EMULATOR_PREFIX";
 const DIRECTORY: &str = "ARCO_SELECTOR_ACTOR_DIRECTORY";
 const PHASE: &str = "ARCO_SELECTOR_ACTOR_PHASE";
 const AFTER_ACK: i32 = 73;
+const ADMISSION: &str = "ARCO_SELECTOR_AWS_ADMISSION";
+const WORKSPACES: [&str; 3] = ["direct-wins", "attachment-wins", "process-gap"];
+
+#[path = "shared_selector_aws.rs"]
+mod aws;
+
+enum Mode {
+    Loopback,
+    Aws,
+}
 
 struct Target {
+    host: String,
+    bucket: String,
     prefix: String,
+    staged: bool,
     put: Mutex<WirePut>,
-    serialize_puts: tokio::sync::Mutex<()>,
+    serialize_http: tokio::sync::Mutex<()>,
 }
 
 #[derive(Default)]
@@ -32,36 +45,54 @@ struct WirePut {
     requests: Vec<(String, bool, bool)>,
     responses: Vec<(usize, Option<u16>)>,
     attempts: usize,
+    budget: Vec<&'static str>,
+    write_scope: String,
 }
 
 static TARGET: OnceLock<Target> = OnceLock::new();
 
 fn target() -> &'static Target {
-    TARGET.get_or_init(|| {
-        assert_eq!(std::env::var("AWS_ENDPOINT").as_deref(), Ok(ENDPOINT));
-        assert_eq!(
-            std::env::var("AWS_ACCESS_KEY_ID").as_deref(),
-            Ok("arco-emulator")
-        );
-        assert_eq!(
-            std::env::var("AWS_SECRET_ACCESS_KEY").as_deref(),
-            Ok("arco-emulator-password")
-        );
-        assert!(std::env::var_os("AWS_SESSION_TOKEN").is_none());
-        assert!(std::env::var_os("AWS_TOKEN").is_none());
-        let prefix = std::env::var(PREFIX).unwrap();
-        let run = prefix.strip_prefix("selector-").unwrap();
-        let (id, attempt) = run.split_once('-').unwrap();
-        assert!(id.parse::<u64>().is_ok() && attempt.parse::<u32>().is_ok());
-        QUALIFICATION_HTTP_OBSERVER
-            .set(QualificationHttpObserver { before, after })
-            .unwrap();
-        Target {
-            prefix,
-            put: Mutex::default(),
-            serialize_puts: tokio::sync::Mutex::const_new(()),
+    TARGET.get().unwrap()
+}
+
+fn init(mode: Mode) {
+    let staged = matches!(mode, Mode::Aws);
+    let (host, bucket, prefix) = match mode {
+        Mode::Aws => aws::admit(),
+        Mode::Loopback => {
+            assert_eq!(std::env::var("AWS_ENDPOINT").as_deref(), Ok(ENDPOINT));
+            assert_eq!(
+                std::env::var("AWS_ACCESS_KEY_ID").as_deref(),
+                Ok("arco-emulator")
+            );
+            assert_eq!(
+                std::env::var("AWS_SECRET_ACCESS_KEY").as_deref(),
+                Ok("arco-emulator-password")
+            );
+            assert!(std::env::var_os("AWS_SESSION_TOKEN").is_none());
+            assert!(std::env::var_os("AWS_TOKEN").is_none());
+            let prefix = std::env::var(PREFIX).unwrap();
+            let run = prefix.strip_prefix("selector-").unwrap();
+            let (id, attempt) = run.split_once('-').unwrap();
+            assert!(id.parse::<u64>().is_ok() && attempt.parse::<u32>().is_ok());
+            ("127.0.0.1".into(), BUCKET.into(), prefix)
         }
-    })
+    };
+    assert!(
+        TARGET
+            .set(Target {
+                host,
+                bucket,
+                prefix,
+                staged,
+                put: Mutex::default(),
+                serialize_http: tokio::sync::Mutex::const_new(()),
+            })
+            .is_ok()
+    );
+    QUALIFICATION_HTTP_OBSERVER
+        .set(QualificationHttpObserver { before, after })
+        .unwrap();
 }
 
 fn before(
@@ -73,27 +104,43 @@ fn before(
     if_none_match: bool,
 ) {
     let target = target();
-    assert_eq!(host, "127.0.0.1");
+    assert_eq!(host, target.host);
     assert!(matches!(method, "GET" | "HEAD" | "PUT"));
-    if let Some(prefix) = list_prefix {
-        assert_eq!(method, "GET");
-        assert_eq!(path.trim_end_matches('/'), format!("/{BUCKET}"));
-        assert!(prefix.starts_with(&format!("{}/", target.prefix)));
-        return;
-    }
+    assert!(list_prefix.is_none(), "fixture does not use SDK LIST");
     let object = path
-        .strip_prefix(&format!("/{BUCKET}/{}/", target.prefix))
+        .strip_prefix(&format!("/{}/{}/", target.bucket, target.prefix))
         .unwrap();
+    let key = object_store::path::Path::from_url_path(object).unwrap();
+    let phase = std::env::var(PHASE).ok();
+    assert!(aws::scoped_key(key.as_ref(), phase.as_deref()));
     if method == "PUT" {
-        let key = object_store::path::Path::from_url_path(object).unwrap();
         let mut put = target.put.lock().unwrap();
+        let key_in_scope = key
+            .as_ref()
+            .strip_prefix(&put.write_scope)
+            .expect("PUT workspace");
+        let class = aws::write_class(key_in_scope, if_match, if_none_match).expect("PUT key class");
+        let index = put
+            .budget
+            .iter()
+            .position(|item| *item == class)
+            .expect("PUT outside phase budget");
+        put.budget.swap_remove(index);
         put.attempts += 1;
         put.requests
             .push((key.to_string(), if_match, if_none_match));
     }
+    emit(
+        "http-send",
+        &json!({"pid": std::process::id(), "method": method, "key": key.as_ref()}),
+    );
 }
 
 fn after(method: &str, retry: usize, status: Option<u16>, _: bool) {
+    emit(
+        "http-response",
+        &json!({"pid": std::process::id(), "method": method, "retry": retry, "status": status}),
+    );
     if method == "PUT" {
         target().put.lock().unwrap().responses.push((retry, status));
     }
@@ -112,8 +159,18 @@ fn emit(kind: &str, data: &Value) {
 pub fn checkpoint(fixture: &Fixture, phase: &str, parked: &[&Cas]) {
     if let Some(target) = TARGET.get() {
         let wire_puts = {
-            let wire = target.put.lock().unwrap();
+            let mut wire = target.put.lock().unwrap();
             assert!(wire.requests.is_empty() && wire.responses.is_empty());
+            assert!(
+                wire.budget.is_empty(),
+                "phase did not spend its planned PUTs"
+            );
+            wire.write_scope = fixture
+                .key
+                .strip_suffix(shared_selector::HEAD)
+                .unwrap()
+                .into();
+            wire.budget = aws::budget(&fixture.key, phase, std::env::var(PHASE).ok().as_deref());
             wire.attempts
         };
         emit(
@@ -137,16 +194,16 @@ fn provider_version(token: &str) -> Value {
     version
 }
 
-struct Emulator(S3StorageBackend);
+struct ObservedS3(S3StorageBackend);
 
-impl Emulator {
+impl ObservedS3 {
     fn key(path: &str) -> String {
         format!("{}/{path}", target().prefix)
     }
 }
 
 #[async_trait::async_trait]
-impl StorageBackend for Emulator {
+impl StorageBackend for ObservedS3 {
     async fn put(
         &self,
         path: &str,
@@ -156,7 +213,7 @@ impl StorageBackend for Emulator {
         let target = target();
         // The observer's response carries the method only. Serialize physical
         // PUTs so each status belongs to exactly one request and adapter result.
-        let _write = target.serialize_puts.lock().await;
+        let _write = target.serialize_http.lock().await;
         let (expected, if_match, create_only) = match &condition {
             WritePrecondition::MatchesVersion(token) => {
                 assert!(path.ends_with(shared_selector::HEAD));
@@ -204,6 +261,7 @@ impl StorageBackend for Emulator {
     }
 
     async fn get(&self, path: &str) -> arco_core::Result<Bytes> {
+        let _request = target().serialize_http.lock().await;
         self.0.get(&Self::key(path)).await
     }
 
@@ -212,16 +270,19 @@ impl StorageBackend for Emulator {
         path: &str,
         max: usize,
     ) -> arco_core::Result<(Bytes, ObjectMeta)> {
+        let _request = target().serialize_http.lock().await;
         let (bytes, mut meta) = self.0.get_bounded_with_meta(&Self::key(path), max).await?;
         path.clone_into(&mut meta.path);
         Ok((bytes, meta))
     }
 
     async fn get_range(&self, path: &str, range: Range<u64>) -> arco_core::Result<Bytes> {
+        let _request = target().serialize_http.lock().await;
         self.0.get_range(&Self::key(path), range).await
     }
 
     async fn head(&self, path: &str) -> arco_core::Result<Option<ObjectMeta>> {
+        let _request = target().serialize_http.lock().await;
         Ok(self.0.head(&Self::key(path)).await?.map(|mut meta| {
             path.clone_into(&mut meta.path);
             meta
@@ -250,16 +311,28 @@ impl StorageBackend for Emulator {
 }
 
 fn fixture(workspace: &'static str) -> Fixture {
-    target();
     Fixture::with_backend(
         workspace,
-        Arc::new(Emulator(S3StorageBackend::new(BUCKET).unwrap())),
+        Arc::new(ObservedS3(S3StorageBackend::new(&target().bucket).unwrap())),
     )
 }
 
 #[tokio::test]
 #[ignore = "requires the versioned loopback emulator"]
 async fn versioned_s3_shared_selector() {
+    init(Mode::Loopback);
+    run_selector().await;
+}
+
+#[tokio::test]
+#[ignore = "requires the independently admitted AWS staging launcher"]
+async fn aws_staging_shared_selector() {
+    assert!(std::env::var_os(PHASE).is_none());
+    init(Mode::Aws);
+    run_selector().await;
+}
+
+async fn run_selector() {
     direct_wins(fixture("direct-wins")).await;
     attachment_wins(fixture("attachment-wins")).await;
     timeout(Duration::from_secs(90), process_gap())
@@ -274,8 +347,17 @@ fn write_json(path: &Path, value: &impl serde::Serialize) {
 }
 
 async fn run_actor(dir: &Path, phase: &str, expected_exit: i32) -> u32 {
-    let mut child = Command::new(std::env::current_exe().unwrap())
-        .args(["--ignored", "--exact", "s3::route_actor", "--nocapture"])
+    let test = if target().staged {
+        "s3::aws_route_actor"
+    } else {
+        "s3::route_actor"
+    };
+    let actor = std::env::current_exe().unwrap();
+    if target().staged {
+        aws::verify_binary(&actor);
+    }
+    let mut child = Command::new(actor)
+        .args(["--ignored", "--exact", test, "--nocapture"])
         .env(DIRECTORY, dir)
         .env(PHASE, phase)
         .kill_on_drop(true)
@@ -375,6 +457,18 @@ async fn process_gap() {
 #[tokio::test]
 #[ignore = "invoked as a child of the versioned shared-selector gate"]
 async fn route_actor() {
+    init(Mode::Loopback);
+    run_route_actor().await;
+}
+
+#[tokio::test]
+#[ignore = "invoked as a child of the admitted AWS staging launcher"]
+async fn aws_route_actor() {
+    init(Mode::Aws);
+    run_route_actor().await;
+}
+
+async fn run_route_actor() {
     timeout(Duration::from_secs(30), async {
         let dir = PathBuf::from(std::env::var_os(DIRECTORY).unwrap());
         let phase = std::env::var(PHASE).unwrap();

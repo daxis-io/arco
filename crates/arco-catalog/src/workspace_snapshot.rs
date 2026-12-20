@@ -1948,3 +1948,14 @@ pub fn decode_retention_pin_latest(bytes: &[u8]) -> Result<RetentionPinLatest> {
     selector.validate()?;
     Ok(selector)
 }
+
+#[cfg(all(test, not(feature = "experimental-indexed-capture")))]
+#[test]
+fn rejects_unrecognized_indexed_protection_target() {
+    assert!(
+        serde_json::from_value::<RetentionTarget>(serde_json::json!({
+            "kind": "experimental_indexed_capture", "id": "0".repeat(64)
+        }))
+        .is_err()
+    );
+}

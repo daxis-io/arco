@@ -67,6 +67,8 @@ jobs:
             2>&1 | tee receipts/catalog-unit.log
           cargo test --locked -p arco-catalog --features test-utils,experimental-parallel-publication \
             --lib parallel_publication -j 2 2>&1 | tee receipts/parallel-publication.log
+          cargo test --locked -p arco-catalog --features test-utils --lib \
+            rejects_unrecognized_indexed_protection_target -j 2
           cargo test --locked -p arco-core --lib root_storage::tests::same_root -j 2
           cargo test --locked -p arco-catalog --doc StateToken -j 2
           cargo test --locked -p arco-catalog --features test-utils \

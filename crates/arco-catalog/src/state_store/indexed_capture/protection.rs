@@ -429,6 +429,34 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn lost_selector_response_reconciles_but_cancellation_keeps_epoch_in_flight() {
+        for lose in [false, true] {
+            let (backend, storage, store) = fixture(true).await;
+            let (reached, release) = backend.arm("/latest.json", lose);
+            let mut publication = Box::pin(store.protect("saved", PIN));
+            tokio::select! {
+                result = &mut publication => panic!("publication did not pause: {result:?}"),
+                _ = reached => {}
+            }
+            if lose {
+                release.send(()).unwrap();
+                publication.await.unwrap();
+                store.protect("saved", PIN).await.unwrap();
+            } else {
+                drop(publication);
+                drop(release);
+                let bytes = storage
+                    .get_raw(crate::retention_coordination::RETENTION_MUTATION_EPOCH_PATH)
+                    .await
+                    .unwrap();
+                let epoch: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                assert_eq!(epoch["state"], "IN_FLIGHT");
+                assert!(store.protect("saved", PIN).await.is_err());
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn partial_revision_reselects_original_descriptor_and_deadline() {
         let (_, storage, store) = fixture(true).await;
         store.protect("saved", PIN).await.unwrap();
@@ -455,11 +483,20 @@ mod tests {
             &target
         );
         let drift = ScopedStorage::new(storage.backend().clone(), "tenant", "other").unwrap();
-        assert!(
-            crate::gc::load_protection_set(&drift, Utc::now())
-                .await
-                .is_ok()
-        );
+        let RetentionTarget::ExperimentalIndexedCapture(id) = &target else {
+            unreachable!()
+        };
+        let descriptor_key = descriptor_path(id);
+        drift
+            .put_raw(
+                &descriptor_key,
+                storage.get_raw(&descriptor_key).await.unwrap(),
+                WritePrecondition::DoesNotExist,
+            )
+            .await
+            .unwrap();
+        let drift_root: RootStorage = drift.into();
+        assert!(read_root(&drift_root, &selected).await.is_err());
         // Unsupported source and malformed operation IDs never select another root.
         assert!(store.protect("missing", OTHER_PIN).await.is_err());
         assert!(store.protect("saved", "invalid").await.is_err());

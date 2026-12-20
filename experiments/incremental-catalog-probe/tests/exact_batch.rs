@@ -98,6 +98,28 @@ async fn exact_batch_rejects_invalid_requests_before_io() {
     let backend = Arc::new(Backend::default());
     let authority = open(&backend, false);
     let token = authority.initialize_fixture("catalog", 0).await.unwrap();
+    let boundary_key = "x".repeat(1024);
+    let keys: Vec<_> = (0..128)
+        .map(|i| {
+            if i % 2 == 0 {
+                "catalog/catalog"
+            } else {
+                boundary_key.as_str()
+            }
+        })
+        .collect();
+    backend.counts.reset();
+    let (values, work) = authority.get_many_at(&token, &keys).await.unwrap();
+    assert_eq!(values.len(), 128);
+    for (i, value) in values.iter().enumerate() {
+        assert_eq!(
+            value.as_deref(),
+            (i % 2 == 0).then_some(b"catalog".as_slice())
+        );
+    }
+    assert_eq!(work.head_reads, 1);
+    assert_eq!(backend.counts.snapshot()[0], 1);
+    assert_eq!(backend.counts.snapshot()[4], 0);
     backend.counts.reset();
     let oversized = "x".repeat(1025);
     for keys in [vec![], vec!["key"; 129], vec!["valid", &oversized]] {

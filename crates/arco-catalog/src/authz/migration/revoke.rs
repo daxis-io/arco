@@ -6,8 +6,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::{
-    Cut, Mapping, MigrationPlan, PlanOptions, PreState, admissions, authority_name,
-    is_catalog_name_candidate, matching_names, read_cut,
+    Admission, Cut, Mapping, MigrationPlan, PlanOptions, PreState, Proof, admissions,
+    authority_name, is_catalog_name_candidate, matching_names, read_cut,
 };
 use crate::authz::privileges::Privilege;
 use crate::authz::securable::SecurableRef;
@@ -19,17 +19,18 @@ use crate::metastore::ledger::MetastoreLedgerWatermark;
 use arco_core::ScopedStorage;
 
 #[derive(Debug, PartialEq, Eq)]
-pub(crate) struct LineageRevokePlan {
+pub struct LineageRevokePlan {
     /// Settled predecessor for these IDs. A future writer must fence this cut.
-    pub(crate) predecessor: Option<MetastoreLedgerWatermark>,
-    pub(crate) grant_ids: Vec<String>,
+    pub predecessor: Option<MetastoreLedgerWatermark>,
+    /// Exact grant IDs that still need tombstones, sorted by ID.
+    pub grant_ids: Vec<String>,
 }
 
 /// Select the remaining rows for one revoke. `target` is an already resolved
 /// authority ID and `frozen` is the in-memory report produced by migration planning.
 /// A later cut can use that report for lineage if it still contains its exact
 /// prefix. The report does not admit a fresh migration stage at a later cut.
-pub(crate) async fn plan_lineage_revoke(
+pub async fn plan_lineage_revoke(
     storage: &ScopedStorage,
     authority: CatalogAuthorityKind,
     frozen: &MigrationPlan,
@@ -43,7 +44,7 @@ pub(crate) async fn plan_lineage_revoke(
     }
     let options = PlanOptions {
         authority,
-        clock_skew_ms: None,
+        clock_skew_ms: frozen.clock_skew_ms,
         approvals: None,
         identity_binding: None,
     };
@@ -87,24 +88,7 @@ pub(crate) async fn plan_lineage_revoke(
         if let Some(mapping) = mappings.get(id) {
             let mapping =
                 mapping.ok_or_else(|| grant_reconciliation(id, "conflicting frozen mappings"))?;
-            let source = &mapping.pre_state;
-            let current_identity = cut
-                .identity_evidence
-                .get(id)
-                .map(std::result::Result::as_ref)
-                .transpose();
-            if &source.legacy_grant != row
-                || !admitted.get(id).is_some_and(|(event, _)| {
-                    source.admission_event_id.as_deref() == Some(event.event_id.as_str())
-                        && source.admission_sequence == Some(event.sequence)
-                })
-                || current_identity.ok() != Some(source.identity_admission_manifest_sha256.as_ref())
-            {
-                return Err(grant_reconciliation(
-                    id,
-                    "frozen source incarnation differs",
-                ));
-            }
+            validate_source(&cut, row, mapping, admitted.get(id).copied())?;
             if mapping.target.kind == kind && mapping.target.id == target.id() {
                 grant_ids.push(row.grant_id.clone());
             }
@@ -114,6 +98,7 @@ pub(crate) async fn plan_lineage_revoke(
                 "legacy source mapping is unproven",
             ));
         } else if target.is_named_by(&row.object_type, &row.object_id) {
+            // Direct immutable-ID rows already name the typed tuple, regardless of provenance.
             grant_ids.push(row.grant_id.clone());
         }
     }
@@ -121,6 +106,54 @@ pub(crate) async fn plan_lineage_revoke(
         predecessor: cut.pre_state.metastore_head,
         grant_ids,
     })
+}
+
+fn validate_source(
+    cut: &Cut,
+    row: &GrantRecord,
+    mapping: &Mapping,
+    admission: Option<Admission<'_>>,
+) -> Result<()> {
+    let source = &mapping.pre_state;
+    let id = row.grant_id.as_str();
+    let identity = cut
+        .identity_evidence
+        .get(id)
+        .map(std::result::Result::as_ref)
+        .transpose();
+    if &source.legacy_grant != row
+        || !admission.is_some_and(|(event, _)| {
+            source.admission_event_id.as_deref() == Some(event.event_id.as_str())
+                && source.admission_sequence == Some(event.sequence)
+        })
+        || identity.ok() != Some(source.identity_admission_manifest_sha256.as_ref())
+    {
+        return Err(grant_reconciliation(
+            id,
+            "frozen source incarnation differs",
+        ));
+    }
+    if let Proof::RetainedCatalogHistory {
+        lower_bound_ms,
+        upper_bound_ms,
+        ..
+    } = mapping.proof
+        && !cut
+            .history
+            .prove(
+                mapping.target.kind,
+                &row.object_id,
+                lower_bound_ms,
+                upper_bound_ms,
+            )
+            .is_ok_and(|(target, _)| target == mapping.target)
+    {
+        return Err(grant_reconciliation(
+            id,
+            "frozen target mapping no longer proven",
+        ));
+    }
+    Ok(())
 }
 
 fn check_prefix(cut: &Cut, frozen: &PreState) -> Result<()> {

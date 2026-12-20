@@ -13,6 +13,16 @@ async fn catalog(tables: Vec<TableRecord>) -> Fixture {
     fixture
 }
 
+async fn reuse_name(fixture: &mut Fixture, at_ms: i64) {
+    let manifest = fixture
+        .legacy(2, at_ms, vec![table(X, "renamed"), table(Y, "name")], false)
+        .await;
+    fixture.stamps.insert(
+        format!("{}/{manifest}", fixture.writer().scope().prefix()),
+        at_ms,
+    );
+}
+
 async fn revoke(fixture: &Fixture, frozen: &MigrationPlan) -> Result<LineageRevokePlan> {
     let (storage, backend) = fixture.reader(None);
     let result = plan_lineage_revoke(
@@ -65,14 +75,7 @@ async fn plans_before_stage_and_converges_through_partial_revoke() {
         revoke(&fixture, &frozen).await.unwrap().grant_ids,
         ["legacy", "second-legacy"]
     );
-    fixture
-        .legacy(
-            2,
-            RENAME,
-            vec![table(X, "renamed"), table(Y, "name")],
-            false,
-        )
-        .await;
+    reuse_name(&mut fixture, RENAME).await;
 
     let mut staged = grant("a-stage", X, Type::Table, "SELECT", RENAME);
     staged.lifecycle_state = LifecycleState::Disabled;
@@ -293,5 +296,23 @@ async fn refuses_mismatched_or_incomplete_frozen_prefix() {
     assert_reconciliation(
         &revoke(&fixture, &frozen).await.unwrap_err(),
         "metastore history is incomplete",
+    );
+}
+
+#[tokio::test]
+async fn reconciles_when_the_current_history_no_longer_proves_the_frozen_target() {
+    let mut fixture = catalog(vec![table(X, "name")]).await;
+    let source = grant("legacy", "c.s.name", Type::Table, "SELECT", ADMISSION);
+    fixture.grant("admit", source, ADMISSION).await;
+    let frozen = fixture.report(options()).await;
+    assert_eq!(
+        revoke(&fixture, &frozen).await.unwrap().grant_ids,
+        ["legacy"]
+    );
+
+    reuse_name(&mut fixture, ADMISSION).await;
+    assert_reconciliation(
+        &revoke(&fixture, &frozen).await.unwrap_err(),
+        "frozen target mapping no longer proven",
     );
 }

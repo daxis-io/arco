@@ -212,7 +212,7 @@ impl IndexedCaptureStore {
             root.clone(),
             &mut guard,
             RetentionMutationKind::CatalogCheckpointPublish,
-            pin_id.into(),
+            pin_id,
         )
         .await
         {

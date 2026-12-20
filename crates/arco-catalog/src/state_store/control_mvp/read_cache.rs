@@ -810,6 +810,9 @@ fn copy_error_direct(error: &CatalogError) -> CatalogError {
                 message: message.clone(),
             }
         }
+        CatalogError::LockContended { message } => CatalogError::LockContended {
+            message: message.clone(),
+        },
         CatalogError::UnsupportedAuthorityFormat { message } => {
             CatalogError::UnsupportedAuthorityFormat {
                 message: message.clone(),

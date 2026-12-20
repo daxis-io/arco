@@ -50,6 +50,18 @@ async fn exact_batch_shares_selection_through_pack_checkpoint_and_restart() {
                 assert_eq!(backend.counts.snapshot()[1], work.range_reads);
                 assert_eq!(backend.counts.snapshot()[4], 0);
                 assert_eq!(work.put_attempts, 0);
+                let (single, single_work) = open(&backend, framed)
+                    .get_many_at(&token, &[keys[0]])
+                    .await
+                    .unwrap();
+                let (duplicate, duplicate_work) = open(&backend, framed)
+                    .get_many_at(&token, &[keys[0], keys[0]])
+                    .await
+                    .unwrap();
+                assert_eq!(duplicate, vec![single[0].clone(); 2]);
+                assert_eq!(duplicate_work.head_reads, 1);
+                assert_eq!(duplicate_work.range_reads, single_work.range_reads);
+                assert_eq!(duplicate_work.bytes_read, single_work.bytes_read);
             }
         };
         assert_read(

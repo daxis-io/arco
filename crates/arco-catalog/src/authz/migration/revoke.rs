@@ -6,16 +6,21 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::{
-    Admission, Cut, Mapping, MigrationPlan, ObjectRef, Objects, Plan, PlanOptions, PreState, Proof,
-    admissions, all_objects, authority_name, matching_names, read_cut, same_tuple,
+    Admission, Cut, GrantHistory, Mapping, MigrationPlan, ObjectRef, Objects, Plan, PlanOptions,
+    PreState, Proof, admission_window, admissions, all_objects, authority_name, grant_admissions,
+    matching_names, read_cut, same_tuple,
 };
 use crate::authz::privileges::Privilege;
 use crate::authz::securable::SecurableRef;
 use crate::authz::securable::SecurableType as Type;
 use crate::catalog_authority::CatalogAuthorityKind;
 use crate::error::{CatalogError, Result};
-use crate::metastore::events::{GrantRecord, LifecycleState, deterministic_hash};
+use crate::metastore::events::{
+    GrantRecord, LifecycleState, MetastoreMutation, deterministic_hash,
+};
 use crate::metastore::ledger::MetastoreLedgerWatermark;
+use crate::metastore::ledger::migration::MigrationLedgerHistory;
+use crate::metastore::replay::replay_events;
 use arco_core::ScopedStorage;
 
 #[derive(Debug, PartialEq, Eq)]
@@ -26,10 +31,47 @@ pub struct LineageRevokePlan {
     pub grant_ids: Vec<String>,
 }
 
+pub(super) struct GrantTuple<'a> {
+    kind: Type,
+    principal_id: &'a str,
+    privilege: Privilege,
+}
+
+impl GrantTuple<'_> {
+    fn matches(&self, row: &GrantRecord) -> bool {
+        row.lifecycle_state != LifecycleState::Deleted
+            && Type::parse(&row.object_type) == Some(self.kind)
+            && row.principal_id == self.principal_id
+            && row.privilege.parse::<Privilege>() == Ok(self.privilege)
+    }
+
+    pub(super) fn oldest_catalog_admission(
+        &self,
+        retained: &MigrationLedgerHistory,
+        margin: i64,
+    ) -> Option<i64> {
+        if !matches!(self.kind, Type::Catalog | Type::Schema | Type::Table) {
+            return None;
+        }
+        grant_admissions(&retained.events, &retained.witnesses, true)
+            .into_values()
+            .filter_map(|(event, witness)| match &event.mutation {
+                MetastoreMutation::GrantUpserted(row) if self.matches(row) => {
+                    admission_window(row, witness, margin).map(|(lower, _)| lower)
+                }
+                _ => None,
+            })
+            .min()
+    }
+}
+
 /// Select the remaining rows for one revoke. `target` is an already resolved
 /// authority ID and `frozen` is the in-memory report produced by migration planning.
 /// A later cut can use that report for lineage if it still contains its exact
 /// prefix. The report does not admit a fresh migration stage at a later cut.
+/// Direct rows need a live object and unambiguous address evidence at admission.
+/// Catalog IDs use the retained admission window and storage IDs use the ledger
+/// predecessor. Dropped, unmodeled, or otherwise unproved addresses require reconciliation.
 pub async fn plan_lineage_revoke(
     storage: &ScopedStorage,
     authority: CatalogAuthorityKind,
@@ -48,7 +90,12 @@ pub async fn plan_lineage_revoke(
         approvals: None,
         identity_binding: None,
     };
-    let cut = read_cut(storage, &options, &BTreeMap::new())
+    let tuple = GrantTuple {
+        kind: target.securable_type(),
+        principal_id,
+        privilege,
+    };
+    let cut = read_cut(storage, &options, GrantHistory::Revoke(&tuple))
         .await
         .map_err(|error| match error {
             CatalogError::PreconditionFailed { message } | CatalogError::CasFailed { message } => {
@@ -58,17 +105,7 @@ pub async fn plan_lineage_revoke(
         })?;
     check_prefix(&cut, &frozen.pre_state)?;
 
-    let mut mappings = BTreeMap::<&str, Option<&Mapping>>::new();
-    for mapping in frozen
-        .history_derived_mappings
-        .iter()
-        .chain(&frozen.operator_approved_mappings)
-    {
-        mappings
-            .entry(&mapping.pre_state.legacy_grant.grant_id)
-            .and_modify(|entry| *entry = None)
-            .or_insert(Some(mapping));
-    }
+    let mappings = frozen_mappings(frozen);
     let unresolved = unresolved_addresses(frozen);
     let metastore_id = storage
         .scope()
@@ -76,24 +113,34 @@ pub async fn plan_lineage_revoke(
         .unwrap_or_else(|| storage.workspace_id());
     let objects = all_objects(&cut.history.current, metastore_id, &cut.state);
     let admitted = admissions(&cut.retained.events, &cut.retained.witnesses);
-    let kind = target.securable_type();
+    // Disabling a row keeps its original address evidence, rather than resetting its time window.
+    // This evidence never substitutes for an active legacy mapping admission.
+    let addresses = grant_admissions(&cut.retained.events, &cut.retained.witnesses, true);
     let mut grant_ids = Vec::new();
-    for row in cut.state.grants.values().filter(|row| {
-        row.lifecycle_state != LifecycleState::Deleted
-            && Type::parse(&row.object_type) == Some(kind)
-            && row.principal_id == principal_id
-            && row.privilege.parse::<Privilege>() == Ok(privilege)
-    }) {
+    for row in cut.state.grants.values().filter(|row| tuple.matches(row)) {
         let id = row.grant_id.as_str();
         let exact_target = target.is_named_by(&row.object_type, &row.object_id);
-        let direct = !unresolved
-            .get(id)
-            .is_some_and(|prior| same_tuple(prior, row))
-            && names_live_id(&objects, kind, &row.object_id);
+        let direct = || {
+            let key = ObjectRef::new(tuple.kind, &row.object_id);
+            if unresolved
+                .get(id)
+                .is_some_and(|prior| same_tuple(prior, row))
+                || !names_live_id(&objects, &key)
+            {
+                return Ok(false);
+            }
+            proves_direct_admission(
+                &cut,
+                &key,
+                addresses.get(id).copied(),
+                options.clock_skew_ms,
+                metastore_id,
+            )
+        };
         if let Some(mapping) = mappings.get(id) {
             let mapping =
                 mapping.ok_or_else(|| grant_reconciliation(id, "conflicting frozen mappings"))?;
-            if direct && !exact_target && !same_tuple(&mapping.pre_state.legacy_grant, row) {
+            if !exact_target && !same_tuple(&mapping.pre_state.legacy_grant, row) && direct()? {
                 continue;
             }
             let selects_source =
@@ -108,7 +155,7 @@ pub async fn plan_lineage_revoke(
             if selects_source {
                 grant_ids.push(row.grant_id.clone());
             }
-        } else if !direct {
+        } else if !direct()? {
             return Err(grant_reconciliation(
                 id,
                 "legacy source mapping is unproven",
@@ -122,6 +169,21 @@ pub async fn plan_lineage_revoke(
         predecessor: cut.pre_state.metastore_head,
         grant_ids,
     })
+}
+
+fn frozen_mappings(frozen: &Plan) -> BTreeMap<&str, Option<&Mapping>> {
+    let mut mappings = BTreeMap::<&str, Option<&Mapping>>::new();
+    for mapping in frozen
+        .history_derived_mappings
+        .iter()
+        .chain(&frozen.operator_approved_mappings)
+    {
+        mappings
+            .entry(&mapping.pre_state.legacy_grant.grant_id)
+            .and_modify(|entry| *entry = None)
+            .or_insert(Some(mapping));
+    }
+    mappings
 }
 
 fn unresolved_addresses(frozen: &Plan) -> BTreeMap<&str, &GrantRecord> {
@@ -236,13 +298,47 @@ fn check_prefix(cut: &Cut, frozen: &PreState) -> Result<()> {
     Ok(())
 }
 
-fn names_live_id(objects: &Objects, kind: Type, id: &str) -> bool {
-    objects.contains_key(&ObjectRef::new(kind, id))
-        && matching_names(objects, kind, id).is_empty()
-        && !(kind.is_storage_governance()
-            && objects
-                .iter()
-                .any(|(key, object)| key.kind == kind && key.id != id && object.name == id))
+fn proves_direct_admission(
+    cut: &Cut,
+    key: &ObjectRef,
+    admission: Option<Admission<'_>>,
+    clock_skew_ms: Option<i64>,
+    metastore_id: &str,
+) -> Result<bool> {
+    let Some((event, witness)) = admission else {
+        return Ok(false);
+    };
+    match key.kind {
+        Type::Catalog | Type::Schema | Type::Table => {
+            let MetastoreMutation::GrantUpserted(row) = &event.mutation else {
+                return Ok(false);
+            };
+            Ok(clock_skew_ms
+                .and_then(|margin| admission_window(row, witness, margin))
+                .is_some_and(|(lower, upper)| cut.history.proves_direct_id(key, lower, upper)))
+        }
+        kind if kind.is_storage_governance() => {
+            // Storage metadata and grants share the same settled event order.
+            let predecessor = replay_events(
+                cut.retained
+                    .events
+                    .iter()
+                    .take_while(|prior| prior.sequence < event.sequence),
+            )?;
+            let objects = all_objects(&Objects::new(), metastore_id, &predecessor);
+            Ok(names_live_id(&objects, key))
+        }
+        _ => Ok(false),
+    }
+}
+
+fn names_live_id(objects: &Objects, key: &ObjectRef) -> bool {
+    objects.contains_key(key)
+        && matching_names(objects, key.kind, &key.id).is_empty()
+        && !(key.kind.is_storage_governance()
+            && objects.iter().any(|(other, object)| {
+                other.kind == key.kind && other != key && object.name == key.id
+            }))
 }
 
 fn reconcile(reason: impl std::fmt::Display) -> CatalogError {

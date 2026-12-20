@@ -375,9 +375,162 @@ async fn uuid_shaped_opaque_row_blocks_revoke_until_its_lineage_is_proven() {
             false,
         )
         .await;
+    let refreshed = fixture.report(options()).await;
+    assert!(
+        refreshed
+            .plan
+            .direct_immutable_id_grants
+            .iter()
+            .any(|direct| direct.pre_state.legacy_grant.grant_id == "opaque")
+    );
+    for report in [&with_opaque, &refreshed] {
+        assert_reconciliation(
+            &revoke(&fixture, report).await.unwrap_err(),
+            "grant opaque: legacy source mapping is unproven",
+        );
+    }
+}
+
+#[tokio::test]
+async fn historical_uuid_alias_blocks_both_direct_selection_and_exclusion() {
+    let mut fixture = Fixture::default();
+    let catalog_record = |id: &str, name: &str| CatalogRecord {
+        id: id.into(),
+        name: name.into(),
+        description: None,
+        created_at: OLD,
+        updated_at: OLD,
+        properties_json: None,
+        storage_root: None,
+        owner_principal_id: None,
+    };
+    let mut state = CatalogState {
+        catalogs: vec![catalog_record(CAT, X), catalog_record(X, "other")],
+        ..CatalogState::empty()
+    };
+    let manifest = fixture.legacy_state(1, OLD, &state).await;
+    fixture.stamps.insert(
+        format!("{}/{manifest}", fixture.writer().scope().prefix()),
+        OLD,
+    );
+    fixture.principal("p", PrincipalKind::User, true).await;
+    let mut source = grant("alias", X, Type::Catalog, "SELECT", ADMISSION);
+    fixture.grant("admit", source.clone(), ADMISSION).await;
+
+    state.catalogs[0].name = "renamed".into();
+    let manifest = fixture.legacy_state(2, RENAME, &state).await;
+    fixture.stamps.insert(
+        format!("{}/{manifest}", fixture.writer().scope().prefix()),
+        RENAME,
+    );
+    let frozen = fixture.report(options()).await;
+    assert_eq!(frozen.plan.direct_immutable_id_grants.len(), 1);
+    for target in [CAT, X] {
+        assert_reconciliation(
+            &revoke_on(
+                &fixture,
+                &frozen,
+                &SecurableRef::catalog(target),
+                Privilege::Select,
+            )
+            .await
+            .unwrap_err(),
+            "grant alias: legacy source mapping is unproven",
+        );
+    }
+
+    // Disabling the old row after the rename does not replace its ambiguous admission.
+    source.lifecycle_state = LifecycleState::Disabled;
+    source.updated_at_ms = REUSE;
+    fixture.grant("disable", source.clone(), REUSE).await;
+    let disabled = fixture.report(options()).await;
     assert_reconciliation(
-        &revoke(&fixture, &with_opaque).await.unwrap_err(),
-        "grant opaque: legacy source mapping is unproven",
+        &revoke_on(
+            &fixture,
+            &disabled,
+            &SecurableRef::catalog(X),
+            Privilege::Select,
+        )
+        .await
+        .unwrap_err(),
+        "grant alias: legacy source mapping is unproven",
+    );
+
+    // A new admission after the alias disappears can prove the same bytes name the ID.
+    source.lifecycle_state = LifecycleState::Active;
+    fixture.grant("readmit", source, REUSE + 1).await;
+    let active = fixture.report(options()).await;
+    for (target, expected) in [(CAT, Vec::new()), (X, vec!["alias"])] {
+        assert_eq!(
+            revoke_on(
+                &fixture,
+                &active,
+                &SecurableRef::catalog(target),
+                Privilege::Select
+            )
+            .await
+            .unwrap()
+            .grant_ids,
+            expected,
+        );
+    }
+}
+
+#[tokio::test]
+async fn direct_rows_need_retained_admission_evidence_and_live_modeled_targets() {
+    let mut fixture = catalog(vec![table(X, "name"), table(Y, "other")]).await;
+    fixture
+        .grant(
+            "direct",
+            grant("direct", Y, Type::Table, "SELECT", ADMISSION),
+            ADMISSION,
+        )
+        .await;
+    let proven = fixture.report(options()).await;
+    assert!(
+        revoke(&fixture, &proven)
+            .await
+            .unwrap()
+            .grant_ids
+            .is_empty()
+    );
+    let untimed = fixture
+        .report(PlanOptions {
+            clock_skew_ms: None,
+            ..options()
+        })
+        .await;
+    assert_reconciliation(
+        &revoke(&fixture, &untimed).await.unwrap_err(),
+        "grant direct: legacy source mapping is unproven",
+    );
+
+    fixture
+        .legacy(2, RENAME, vec![table(X, "name")], false)
+        .await;
+    assert_reconciliation(
+        &revoke(&fixture, &proven).await.unwrap_err(),
+        "grant direct: legacy source mapping is unproven",
+    );
+
+    fixture
+        .grant(
+            "unmodeled",
+            grant("unmodeled", X, Type::View, "SELECT", REUSE),
+            REUSE,
+        )
+        .await;
+    let frozen = fixture.report(options()).await;
+    assert_reconciliation(
+        &revoke_on(
+            &fixture,
+            &frozen,
+            &SecurableRef::new(Type::View, X),
+            Privilege::Select,
+        )
+        .await
+        .unwrap_err(),
+        "grant unmodeled: legacy source mapping is unproven",
     );
 }
 

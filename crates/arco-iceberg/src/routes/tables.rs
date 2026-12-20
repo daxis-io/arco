@@ -785,7 +785,8 @@ async fn commit_table(
         principal: None,
     };
 
-    let commit_service = CommitService::new(Arc::new(storage));
+    let commit_service = CommitService::new(Arc::new(storage))
+        .with_selected_publication_receipts(state.selected_publication_receipts);
 
     let result = commit_service
         .commit_table(

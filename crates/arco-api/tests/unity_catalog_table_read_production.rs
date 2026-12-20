@@ -44,6 +44,9 @@ use sha2::{Digest, Sha256};
 use tower::ServiceExt;
 use uuid::Uuid;
 
+#[path = "support/delta_object_range.rs"]
+mod delta_object_range;
+
 #[path = "support/event_streams.rs"]
 mod event_streams;
 #[path = "support/governed_catalog_read.rs"]

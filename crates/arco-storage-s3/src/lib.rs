@@ -393,6 +393,25 @@ impl StorageBackend for S3StorageBackend {
         self.inner.get_range(path, range).await
     }
 
+    async fn get_bounded_for_conditional_range(
+        &self,
+        path: &str,
+        max_bytes: usize,
+    ) -> Result<(Bytes, ObjectMeta)> {
+        self.inner
+            .get_bounded_for_conditional_range(path, max_bytes)
+            .await
+    }
+
+    async fn get_range_if_match(
+        &self,
+        path: &str,
+        range: Range<u64>,
+        expected: &ObjectMeta,
+    ) -> Result<Bytes> {
+        self.inner.get_range_if_match(path, range, expected).await
+    }
+
     async fn put(
         &self,
         path: &str,

@@ -166,7 +166,7 @@ async fn authz_migrate_binary_reports_unproven_storage_address_read_only() -> an
                         return StatusCode::METHOD_NOT_ALLOWED.into_response();
                     }
                     let Some(path) = key
-                        .strip_prefix(storage.scope().prefix())
+                        .strip_prefix(storage.scope().prefix().as_str())
                         .and_then(|tail| tail.strip_prefix('/'))
                     else {
                         return StatusCode::NOT_FOUND.into_response();

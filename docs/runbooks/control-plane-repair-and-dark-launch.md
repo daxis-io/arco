@@ -342,7 +342,8 @@ orchestration manifest pointer state/orchestration/manifest.pointer.json is miss
 The error includes the eight newest observed snapshots and the legacy root, when present.
 A check can report a younger snapshot during its quarantine window. An aged repair
 refuses deletion if the report or live listing contains a snapshot and the pointer
-has not selected one. Follow [the missing-pointer recovery procedure](#missing-pointer-or-uncertain-provisioning)
+has not selected one. Repair retains the typed missing-pointer conflict and includes snapshots
+known to the report or current listing. Follow [the missing-pointer recovery procedure](#missing-pointer-or-uncertain-provisioning)
 to establish the last selected head from independent evidence before restoring.
 
 **The legacy root ends the chain above older snapshots:**

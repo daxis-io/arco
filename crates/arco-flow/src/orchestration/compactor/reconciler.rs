@@ -67,7 +67,7 @@ use serde::{Deserialize, Serialize};
 
 use arco_core::{FlowPaths, ScopedStorage};
 
-use crate::error::{Error, Result};
+use crate::error::{Error, MissingPointerReason, Result};
 use crate::metrics::{labels as metric_labels, names as metric_names};
 use crate::paths::{
     orchestration_base_snapshot_dir, orchestration_l0_dir, orchestration_manifest_pointer_path,
@@ -545,12 +545,12 @@ impl ProtectedReferences {
     /// why. Each entry pairs a path with whether it counts: the check counts
     /// a snapshot that has settled past the delete quarantine, and an aged
     /// repair counts every one.
-    fn ensure_pointer_selects_a_snapshot<'a>(
+    fn missing_selected_snapshot<'a>(
         &self,
         snapshots: impl IntoIterator<Item = (&'a str, bool)>,
-    ) -> Result<()> {
+    ) -> Option<OrchestrationManifestPointerMissing> {
         if !self.pointer_missing {
-            return Ok(());
+            return None;
         }
         let mut settled = false;
         let mut listed: Vec<(u64, &str)> = Vec::new();
@@ -561,11 +561,11 @@ impl ProtectedReferences {
             }
         }
         if !settled {
-            return Ok(());
+            return None;
         }
         listed.sort_unstable_by_key(|&entry| std::cmp::Reverse(entry));
         listed.dedup();
-        let error = OrchestrationManifestPointerMissing {
+        Some(OrchestrationManifestPointerMissing {
             legacy_root: self
                 .legacy_root
                 .as_ref()
@@ -574,8 +574,7 @@ impl ProtectedReferences {
                 .into_iter()
                 .map(|(_, path)| path.to_string())
                 .collect(),
-        };
-        Err(Error::storage_with_source(error.to_string(), error))
+        })
     }
 
     /// Fails when the walk ended at the legacy root and `snapshot_paths`
@@ -675,11 +674,13 @@ impl OrchestrationReconciler {
         let protected = self.current_references().await?;
         let manifest_paths = self.list_paths(ORCHESTRATION_MANIFEST_PREFIX).await?;
         let settled_before = self.settled_before();
-        protected.ensure_pointer_selects_a_snapshot(
+        if let Some(error) = protected.missing_selected_snapshot(
             manifest_paths
                 .iter()
                 .map(|object| (object.path.as_str(), object.settled_by(settled_before))),
-        )?;
+        ) {
+            return Err(Error::storage_with_source(error.to_string(), error));
+        }
         protected.ensure_legacy_root_ends_the_chain(
             manifest_paths.iter().map(|object| object.path.as_str()),
         )?;
@@ -772,22 +773,25 @@ impl OrchestrationReconciler {
         // A report inside the quarantine, or a scope without generic cleanup,
         // deletes nothing, so a first publish whose pointer has not landed
         // yet does not fail it.
-        if report_ready_for_delete
-            && scope.allows_generic_cleanup()
-            && protected.current_manifest_path.is_none()
-        {
+        if report_ready_for_delete && scope.allows_generic_cleanup() && protected.pointer_missing {
             // A snapshot published after the report was made is not in it.
             // Every snapshot storage lists counts, settled or not: a younger
             // one can be a first publish whose L0 directory, written before
             // the snapshot, the report lists as an orphan.
             let manifest_paths = self.list_paths(ORCHESTRATION_MANIFEST_PREFIX).await?;
-            protected.ensure_pointer_selects_a_snapshot(
+            if let Some(missing) = protected.missing_selected_snapshot(
                 report
                     .orphan_manifest_snapshots
                     .iter()
                     .chain(manifest_paths.iter().map(|object| &object.path))
                     .map(|path| (path.as_str(), true)),
-            )?;
+            ) {
+                return Err(Error::MissingManifestPointer {
+                    reason: MissingPointerReason::CanonicalSnapshots(
+                        missing.snapshot_paths.into_iter().rev().collect(),
+                    ),
+                });
+            }
         }
         let report_paths = report.orphan_manifest_snapshots.iter().map(String::as_str);
         if report_ready_for_delete
@@ -2932,9 +2936,8 @@ mod tests {
                  pointer must not delete the snapshots: {repair:?}"
             );
             let repair_error = repair.expect_err("checked above");
-            assert_eq!(
-                OrchestrationManifestPointerMissing::from_error(&repair_error),
-                Some(missing),
+            assert!(
+                matches!(&repair_error, Error::MissingManifestPointer { reason: MissingPointerReason::CanonicalSnapshots(paths) } if paths == &[first.0.clone(), second.0.clone(), third.0.clone()]),
                 "{repair_error}"
             );
 
@@ -3001,10 +3004,8 @@ mod tests {
             "an aged repair without a pointer must not delete the snapshot: {repair:?}"
         );
         let repair_error = repair.expect_err("checked above");
-        assert_eq!(
-            OrchestrationManifestPointerMissing::from_error(&repair_error)
-                .map(|missing| missing.snapshot_paths.clone()),
-            Some(vec![first.0.clone()]),
+        assert!(
+            matches!(&repair_error, Error::MissingManifestPointer { reason: MissingPointerReason::CanonicalSnapshots(paths) } if paths == &[first.0.clone()]),
             "{repair_error}"
         );
         assert!(storage.head_raw(&first.0).await?.is_some());
@@ -3075,11 +3076,9 @@ mod tests {
              references: {repair:?}"
         );
         let repair_error = repair.expect_err("checked above");
-        assert_eq!(
-            OrchestrationManifestPointerMissing::from_error(&repair_error)
-                .map(|missing| missing.snapshot_paths.clone()),
-            Some(vec![first.0.clone()]),
-            "settled={settled}: {repair_error}"
+        assert!(
+            matches!(&repair_error, Error::MissingManifestPointer { reason: MissingPointerReason::CanonicalSnapshots(paths) } if paths == &[first.0.clone()]),
+            "{repair_error}"
         );
         assert!(
             !storage.list_meta(&l0_dir).await?.is_empty(),
@@ -3130,10 +3129,8 @@ mod tests {
             .repair(&report)
             .await
             .expect_err("an aged repair without a pointer must not delete while a snapshot exists");
-        assert_eq!(
-            OrchestrationManifestPointerMissing::from_error(&repair_error)
-                .map(|missing| missing.snapshot_paths.clone()),
-            Some(vec![first.0.clone()]),
+        assert!(
+            matches!(&repair_error, Error::MissingManifestPointer { reason: MissingPointerReason::CanonicalSnapshots(paths) } if paths == &[first.0.clone()]),
             "{repair_error}"
         );
         assert!(!storage.list_meta(&orphan_l0_dir).await?.is_empty());
@@ -3180,10 +3177,8 @@ mod tests {
             .repair(&report)
             .await
             .expect_err("an aged repair without a pointer must not delete what a report lists");
-        assert_eq!(
-            OrchestrationManifestPointerMissing::from_error(&repair_error)
-                .map(|missing| missing.snapshot_paths.clone()),
-            Some(vec![first.0.clone()]),
+        assert!(
+            matches!(&repair_error, Error::MissingManifestPointer { reason: MissingPointerReason::CanonicalSnapshots(paths) } if paths == &[first.0.clone()]),
             "{repair_error}"
         );
         assert!(!storage.list_meta(&first.1).await?.is_empty());

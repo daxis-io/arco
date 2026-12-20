@@ -207,6 +207,10 @@ fn emit(kind: &str, data: &Value) {
     stdout.flush().unwrap();
 }
 
+pub fn active() -> bool {
+    TARGET.get().is_some()
+}
+
 pub fn checkpoint(fixture: &Fixture, phase: &str, parked: &[&Cas]) {
     if let Some(target) = TARGET.get() {
         let wire_puts = {

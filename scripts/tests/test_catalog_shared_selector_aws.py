@@ -20,7 +20,7 @@ from test_catalog_shared_selector_s3 import journal, race, restart
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / ".github/scripts"))
 import catalog_shared_selector_aws as aws
-from catalog_shared_selector_s3 import verify_http, wire_journal
+from catalog_shared_selector_s3 import HEAD, verify_http, wire_journal
 
 PREFIX = "approved/catalog-shared-selector-" + "1" * 32
 SCOPE = dict(owner="123456789012", region="us-west-2", bucket="synthetic-staging",
@@ -164,6 +164,14 @@ class StagingSelectorTests(unittest.TestCase):
             with self.subTest(log=log), self.assertRaises(SystemExit):
                 verify_http(log, [], {42})
 
+    def test_selector_read_before_initial_create_is_rejected(self):
+        log, _ = synthetic_result()
+        puts, _ = wire_journal(log)
+        early = {"pid": 42, "method": "GET", "key": "tenant=synthetic-tenant/workspace=direct-wins" + HEAD,
+                 "if_match_sha256": None, "if_none_match_star": False}
+        with self.assertRaisesRegex(SystemExit, "read preceded its create-only setup"):
+            verify_http(["selector-s3-http-send " + json.dumps(early), *log], puts, set(range(42, 48)))
+
     @unittest.skipUnless(sys.platform == "darwin", "real actor sandbox requires Darwin")
     def test_verified_inputs_flow_through_real_offline_subprocesses(self):
         with TemporaryDirectory() as tmp:
@@ -174,6 +182,12 @@ class StagingSelectorTests(unittest.TestCase):
                            bucket_versioning="Enabled", inventory=inventory)
             home, pins, protected = seatbelt_fixture(root)
             binding = {"operator_config_sha256": pins["operator_config_sha256"]}
+            approved = admission()
+            expires = approved["expires"]
+            outside = root / "operator-runtime"
+            outside.write_text("synthetic runtime")
+            outside_alias = root / "operator-runtime-alias"
+            outside_alias.symlink_to(outside)
             helper = root / "input.pyz"
             with ZipFile(helper, "w") as archive:
                 archive.writestr("__main__.py", f"""
@@ -182,23 +196,25 @@ assert "AWS_SESSION_TOKEN" not in os.environ
 request = json.load(sys.stdin)
 if sys.argv[1] == "admit":
     assert request == {SCOPE | binding!r}
-    print(json.dumps({admission()!r}))
+    print(json.dumps({approved!r}))
 else:
-    assert sys.argv[1] == "inventory"
     assert request == {SCOPE | binding | {"prefix": PREFIX + "/"}!r}
     from pathlib import Path
-    flag = Path("inventory-called")
-    if flag.exists():
+    if sys.argv[1] == "final-inventory":
         state = json.loads(Path("actor-status.json").read_text())
-        assert state["group_quiescent"]
-        print(json.dumps({after!r}))
+        assert state["group_quiescent"] and not Path("launcher-status.json").exists()
+        print(json.dumps({after | {"inventory_stage": "final-inventory", "expires": expires,
+                                   "observed_at": expires + aws.EXPIRY_MARGIN}!r}))
     else:
-        flag.touch()
-        print(json.dumps({after | {"inventory": EMPTY}!r}))
+        assert sys.argv[1] == "inventory"
+        assert not Path("actor-status.json").exists()
+        print(json.dumps({after | {"inventory": EMPTY, "inventory_stage": "inventory"}!r}))
 """)
             actor = root / "input-actor"
             denied_paths = shlex.join([str(path) for path in protected])
             denied = 'for path do if ( : < "$path" ) 2>/dev/null; then exit 11; fi; done'
+            deny_writes = 'for path do if ( : > "$path" ) 2>/dev/null; then exit 12; fi; done'
+            outside_paths = shlex.join([str(outside), str(outside_alias)])
             template = "\n".join(line.replace('"pid": 4', '"pid": PLACE-4') for line in log)
             pid_substitutions = " ".join(f"-e s/PLACE-{42+i}/$(( $$ + {i} ))/g" for i in range(6))
             actor.write_text(f'''#!/bin/sh
@@ -213,7 +229,10 @@ fi
 [ -z "${{PYTHONPATH-}}" ]
 set -- {denied_paths}
 {denied}
- /bin/sh -c {shlex.quote(denied)} route-child {denied_paths}
+/bin/sh -c {shlex.quote(denied)} route-child {denied_paths}
+set -- {outside_paths}
+{deny_writes}
+/bin/sh -c {shlex.quote(deny_writes)} route-child {outside_paths}
 printf '%s\n' checked > "$ARCO_SELECTOR_ACTOR_DIRECTORY/descendant-checked"
 printf '%s\n' {shlex.quote(template)} | /usr/bin/sed {pid_substitutions}
 ''')
@@ -225,8 +244,12 @@ printf '%s\n' {shlex.quote(template)} | /usr/bin/sed {pid_substitutions}
             trusted = root / "policy.json"
             aws.save(trusted, policy)
             with (chdir(repo), patch.object(aws, "BASE", policy["source_sha"]),
-                  patch.object(aws, "operator_home", return_value=home)):
+                  patch.object(aws, "operator_home", return_value=home),
+                  patch.object(aws.time, "time", side_effect=[expires - 1, expires + aws.EXPIRY_MARGIN]),
+                  patch.object(aws.time, "sleep", wraps=time.sleep) as sleeps):
                 aws.run(args, evidence, aws.trusted_policy(trusted, owner=os.getuid(), anchor=root))
+            self.assertIn(unittest.mock.call(1), sleeps.call_args_list)
+            self.assertEqual(outside.read_text(), "synthetic runtime")
             self.assertEqual((evidence / "actors/descendant-checked").read_text(), "checked\n")
             self.assertTrue(aws.load(evidence / "actor-status.json")["group_quiescent"])
             self.assertTrue(aws.load(evidence / "isolation/filesystem/actor-status.json")["group_quiescent"])
@@ -315,7 +338,7 @@ printf '%s\n' {shlex.quote(template)} | /usr/bin/sed {pid_substitutions}
             _, occupied = synthetic_result()
             receipt = dict(scope=SCOPE, inventory_principal=SCOPE["inventory_principal"],
                            attestations={"inventory_role_read_only": True}, attestation_evidence=EVIDENCE_DIGESTS,
-                           bucket_versioning="Enabled", inventory=occupied)
+                           bucket_versioning="Enabled", inventory=occupied, inventory_stage="inventory")
             evidence = root / "private"
             evidence.mkdir()
             with (patch.object(aws, "checkout"), patch.object(aws, "sandbox_command", return_value=[]),
@@ -342,7 +365,11 @@ printf '%s\n' {shlex.quote(template)} | /usr/bin/sed {pid_substitutions}
                     helper_sha256=aws.sha256(helper), binary_sha256=aws.sha256(actor))
                 receipt = dict(scope=SCOPE, inventory_principal=SCOPE["inventory_principal"],
                                attestations={"inventory_role_read_only": True}, attestation_evidence=EVIDENCE_DIGESTS,
-                           bucket_versioning="Enabled", inventory=EMPTY)
+                           bucket_versioning="Enabled", inventory=EMPTY, inventory_stage="inventory")
+                approved = admission()
+                expiry = approved["expires"]
+                final = receipt | {"inventory_stage": "final-inventory", "expires": expiry,
+                                   "observed_at": expiry + aws.EXPIRY_MARGIN}
 
                 def interrupted(_command, _env, _log, evidence):
                     aws.save(evidence / "actor-status.json", {"group_quiescent": gone})
@@ -350,12 +377,80 @@ printf '%s\n' {shlex.quote(template)} | /usr/bin/sed {pid_substitutions}
 
                 with (patch.object(aws, "checkout"), patch.object(aws, "sandbox_command", return_value=[]),
                       patch.object(aws, "sandbox_preflight"),
-                      patch.object(aws, "operator", side_effect=[admission(), receipt, receipt]) as operator,
+                      patch.object(aws, "operator", side_effect=[approved, receipt, final]) as operator,
+                      patch.object(aws.time, "time", return_value=expiry + aws.EXPIRY_MARGIN),
                       patch.object(aws, "actor_status", side_effect=interrupted)):
                     with self.assertRaises(KeyboardInterrupt):
                         aws.run(args, root, policy)
                 self.assertEqual(operator.call_count, 3 if gone else 2)
                 self.assertEqual((root / "after.json").exists(), gone)
+
+    def test_pre_expiry_receipt_and_interrupted_wait_never_count_as_final(self):
+        receipt = dict(scope=SCOPE, inventory_principal=SCOPE["inventory_principal"],
+                       attestations={"inventory_role_read_only": True}, attestation_evidence=EVIDENCE_DIGESTS,
+                       bucket_versioning="Enabled", inventory=EMPTY, inventory_stage="final-inventory",
+                       expires=1000, observed_at=1000 + aws.EXPIRY_MARGIN - 1)
+        with TemporaryDirectory() as tmp:
+            evidence = Path(tmp) / "after.json"
+            with (patch.object(aws, "sha256", return_value="digest"), patch.object(aws, "operator", return_value=receipt) as op,
+                  patch.object(aws.time, "time", return_value=1000),
+                  patch.object(aws.time, "sleep", side_effect=KeyboardInterrupt)):
+                with self.assertRaises(KeyboardInterrupt):
+                    aws.inventory_receipt(None, {"helper_sha256": "digest"}, SCOPE, PREFIX + "/", evidence, expires=1000)
+            op.assert_not_called()
+            with (patch.object(aws, "sha256", return_value="digest"), patch.object(aws, "operator", return_value=receipt),
+                  patch.object(aws.time, "time", return_value=1000 + aws.EXPIRY_MARGIN)):
+                with self.assertRaisesRegex(SystemExit, "preceded credential quiescence"):
+                    aws.inventory_receipt(None, {"helper_sha256": "digest"}, SCOPE, PREFIX + "/", evidence, expires=1000)
+            self.assertFalse(evidence.exists())
+
+    def test_escaped_grandchild_outlives_group_but_final_waits_for_expiry(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            actor = root / "actor"
+            ready = root / "ready"
+            actor.write_text(f"""#!{sys.executable}
+import os, signal, time
+from pathlib import Path
+if os.fork() == 0:
+    if os.fork() == 0:
+        os.setsid()
+        Path({str(ready)!r}).write_text(str(os.getpid()))
+        signal.pause()
+        os._exit(0)
+    os._exit(0)
+os.wait()
+while not Path({str(ready)!r}).exists():
+    time.sleep(0.01)
+""")
+            actor.chmod(0o500)
+            try:
+                with (root / "actor.log").open("xb") as log:
+                    status, parent = aws.actor_status([str(actor)], {}, log, root, timeout=5)
+                escaped = int(ready.read_text())
+                self.assertEqual(status, 0)
+                self.assertFalse(aws.group_exists(parent))
+                os.kill(escaped, 0)
+                expires = 1000
+                ready_time = expires + aws.EXPIRY_MARGIN
+                trace = []
+                receipt = dict(scope=SCOPE, inventory_principal=SCOPE["inventory_principal"],
+                               attestations={"inventory_role_read_only": True}, attestation_evidence=EVIDENCE_DIGESTS,
+                               bucket_versioning="Enabled", inventory=EMPTY, inventory_stage="final-inventory",
+                               expires=expires, observed_at=ready_time)
+                with (patch.object(aws, "sha256", return_value="digest"),
+                      patch.object(aws, "operator", side_effect=lambda *_: trace.append("inventory") or receipt),
+                      patch.object(aws.time, "time", side_effect=[expires - 1, ready_time - 1, ready_time]),
+                      patch.object(aws.time, "sleep", side_effect=lambda _: trace.append("wait"))):
+                    aws.inventory_receipt(None, {"helper_sha256": "digest"}, SCOPE, PREFIX + "/", root / "after.json",
+                                          expires=expires)
+                self.assertEqual(trace, ["wait", "wait", "inventory"])
+            finally:
+                if ready.exists():
+                    try:
+                        os.kill(int(ready.read_text()), signal.SIGTERM)
+                    except ProcessLookupError:
+                        pass
 
     def test_checkout_policy_and_helper_digest_fail_closed(self):
         with TemporaryDirectory() as tmp:

@@ -21,6 +21,7 @@ import signal
 import stat
 import subprocess
 import sys
+import tempfile
 import time
 from zipfile import ZipFile
 
@@ -46,6 +47,7 @@ PROBES = {
 }
 ACTOR_TIMEOUT = 240
 SESSION_MAX = 900
+EXPIRY_MARGIN = 30
 WATCHED = {signal.SIGINT, signal.SIGTERM, signal.SIGHUP}
 SYSTEM_ENV = {"PATH": os.defpath}
 SANDBOX = Path("/usr/bin/sandbox-exec")
@@ -55,8 +57,7 @@ SANDBOX_PROFILE = """(version 1)
   (require-all (require-any (subpath (param "HOME_ROOT")) (subpath (param "EVIDENCE")))
     (require-not (require-any (literal (param "ACTOR")) (literal (param "LAUNCH")) (subpath (param "STATE"))))))
 (deny file-write*
-  (require-all (require-any (subpath (param "HOME_ROOT")) (subpath (param "EVIDENCE")))
-    (require-not (subpath (param "STATE")))))
+  (require-not (require-any (subpath (param "STATE")) (literal "/dev/null"))))
 (deny file-read* file-write* (subpath (param "VAULT")) (literal (param "APPROVAL")))
 """
 
@@ -295,14 +296,24 @@ def sandbox_preflight(command, actor, evidence, scratch):
     secret.write_text("synthetic sentinel\n")
     alias = scratch / "sentinel-alias"
     alias.symlink_to(secret)
+    outside = Path(tempfile.mkdtemp(dir="/private/tmp", prefix="arco-selector-write-probe-")).resolve()
+    trust_input = outside / "synthetic-cli-runtime"
+    trust_input.write_text("synthetic trust input\n")
+    trust_alias = scratch / "runtime-alias"
+    trust_alias.symlink_to(trust_input)
+    save(probe / "outside-write-sentinel.json", {"path": str(trust_input)})
     check = """
 set -eu
 if ( : < "$1" ) 2>/dev/null || /bin/cat "$2" >/dev/null 2>&1; then exit 1; fi
 if /bin/ln "$1" "$3/link" 2>/dev/null || /bin/mv "$1" "$3/moved" 2>/dev/null; then exit 1; fi
+if ( : > "$4" ) 2>/dev/null || ( : > "$5" ) 2>/dev/null; then exit 1; fi
+if /bin/ln "$4" "$3/runtime-link" 2>/dev/null || /bin/mv "$4" "$3/runtime-moved" 2>/dev/null; then exit 1; fi
+/bin/sh -c 'if ( : > "$1" ) 2>/dev/null || ( : > "$2" ) 2>/dev/null; then exit 1; fi' child "$4" "$5"
 printf 'writable\n' > "$3/sandbox-smoke"
 """
     cases = {
-        "filesystem": ["/bin/sh", "-c", check, "selector-smoke", str(secret), str(alias), str(scratch)],
+        "filesystem": ["/bin/sh", "-c", check, "selector-smoke", str(secret), str(alias), str(scratch),
+                       str(trust_input), str(trust_alias)],
         "entry": [str(actor), "--list", "--format", "terse"],
     }
     for name, args in cases.items():
@@ -371,16 +382,31 @@ def admit(scope, response):
     return prefix, expiry, session
 
 
-def inventory_receipt(helper, policy, scope, prefix, evidence):
+def wait_credential_quiescence(expires):
+    while (remaining := expires + EXPIRY_MARGIN - time.time()) > 0:
+        time.sleep(min(remaining, 1))
+
+
+def inventory_receipt(helper, policy, scope, prefix, evidence, *, expires=None):
+    if expires is not None:
+        wait_credential_quiescence(expires)
     require(sha256(helper) == policy["helper_sha256"], "reviewed operator changed before inventory")
-    receipt = operator(helper, "inventory", scope | {"prefix": prefix}, policy)
+    operation = "inventory" if expires is None else "final-inventory"
+    receipt = operator(helper, operation, scope | {"prefix": prefix}, policy)
     require(receipt["scope"] == scope and receipt["inventory_principal"] == scope["inventory_principal"]
             and receipt["attestations"] == {"inventory_role_read_only": True}
-            and receipt["bucket_versioning"] == "Enabled",
-            "inventory requires the approved separate read-only principal")
+            and receipt["bucket_versioning"] == "Enabled" and receipt["inventory_stage"] == operation,
+            "inventory requires the approved separate read-only principal and stage")
+    if expires is not None:
+        require(receipt["expires"] == expires
+                and type(receipt["observed_at"]) is int and expires + EXPIRY_MARGIN <= receipt["observed_at"],
+                "final inventory preceded credential quiescence")
     check_attestation_evidence(receipt)
-    save(evidence, {key: receipt[key] for key in
-                    ("scope", "inventory_principal", "attestations", "attestation_evidence", "bucket_versioning", "inventory")})
+    fields = ("scope", "inventory_principal", "attestations", "attestation_evidence", "bucket_versioning",
+              "inventory", "inventory_stage")
+    if expires is not None:
+        fields += ("expires", "observed_at")
+    save(evidence, {key: receipt[key] for key in fields})
     inventory_at(receipt["inventory"], prefix)
     return receipt["inventory"]
 
@@ -442,7 +468,7 @@ def run(args, evidence, policy, approval=None):
                                           env, log, evidence)
     finally:
         if finished.is_file() and load(finished)["group_quiescent"] is True:
-            after = inventory_receipt(helper, policy, scope, scoped_prefix, evidence / "after.json")
+            after = inventory_receipt(helper, policy, scope, scoped_prefix, evidence / "after.json", expires=expiry)
     require(status == 0 and parent is not None and sha256(actor) == policy["binary_sha256"],
             "staged actor failed or changed")
     result = verify((evidence / "actor.log").read_text().splitlines(), after, scoped_prefix, parent)

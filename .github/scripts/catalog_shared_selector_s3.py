@@ -351,7 +351,7 @@ def verify_restart(log, writes, boundaries, recovery):
 
 
 def verify_http(log, puts, pids):
-    pending, counts, wire_puts = {}, Counter(), []
+    pending, counts, wire_puts, initialized = {}, Counter(), [], set()
     for line in log:
         if line.startswith("selector-s3-http-send "):
             row = json.loads(line.removeprefix("selector-s3-http-send "))
@@ -359,6 +359,8 @@ def verify_http(log, puts, pids):
             require(pid in pids and pid not in pending and method in ("GET", "HEAD", "PUT")
                     and re.fullmatch(r"tenant=synthetic-tenant/workspace=(?:direct-wins|attachment-wins|process-gap)/.+", key),
                     "every wire send has an admitted process, method and object")
+            require(method == "PUT" or not key.endswith(HEAD) or key in initialized,
+                    "selector read preceded its create-only setup write")
             match, create = row["if_match_sha256"], row["if_none_match_star"]
             require((match is None or re.fullmatch(r"[0-9a-f]{64}", match))
                     and type(create) is bool and (match is not None or create) == (method == "PUT")
@@ -374,6 +376,8 @@ def verify_http(log, puts, pids):
             counts[method] += 1
             if method == "PUT":
                 wire_puts.append((pid, key, status, match, create))
+                if status == 200 and create and key.endswith(HEAD):
+                    initialized.add(key)
     expected = [
         (row["pid"], row["key"], row["status"],
          sha256(exact(row["expected"])[0].encode()).hexdigest() if row["if_match"] else None,

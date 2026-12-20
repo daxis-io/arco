@@ -519,6 +519,10 @@ while not Path({str(ready)!r}).exists():
         with self.assertRaisesRegex(SystemExit, "exact wire If-Match"):
             verify_http(log, puts, pids)
 
+    def test_group_probe_permission_denial_is_not_retirement(self):
+        with patch.object(aws.os, "killpg", side_effect=PermissionError):
+            self.assertTrue(aws.group_exists(42))
+
     def test_process_group_retirement_with_real_descendants(self):
         for case, signum in (("orphan", None), ("timeout", None), ("interrupt", signal.SIGINT),
                              ("interrupt", signal.SIGTERM), ("interrupt", signal.SIGHUP)):

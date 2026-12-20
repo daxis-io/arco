@@ -141,6 +141,9 @@ def group_exists(pid):
         os.killpg(pid, 0)
     except ProcessLookupError:
         return False
+    except PermissionError:
+        # Darwin can report EPERM while a signaled group is retiring.
+        return True
     return True
 
 
@@ -204,7 +207,8 @@ def actor_status(command, env, log, evidence, timeout=ACTOR_TIMEOUT):
                 if present:
                     try:
                         os.killpg(pid, signal.SIGKILL)
-                    except ProcessLookupError:
+                    except (ProcessLookupError, PermissionError):
+                        # Only a subsequent ESRCH establishes retirement.
                         pass
                 deadline = time.monotonic() + 5
                 if status is None:

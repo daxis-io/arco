@@ -6,7 +6,7 @@ The catalog writer registers the managed table and the fixture publishes storage
 
 ## Build and run
 
-Run from the stacked Arco checkout. You need Rust, Python 3, OpenSSL, MinIO, curl with SigV4 support, and an Axon clone that has commit `268c909468cf3e594097d32f063495a4d57db15f`. The runner uses Git blobs from that commit, so the Axon checkout can stay on its current branch.
+Run from an Arco checkout containing the HTTP adapter merged in #690. You need Rust, Python 3, OpenSSL, MinIO, curl with SigV4 support, and an Axon clone that has commit `268c909468cf3e594097d32f063495a4d57db15f`. The runner uses Git blobs from that commit, so the Axon checkout can stay on its current branch.
 
 ```sh
 build_receipt=$(mktemp /tmp/arco-preview-build.XXXXXXXX)

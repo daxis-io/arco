@@ -1,7 +1,7 @@
 use super::*;
 use arco_flow::orchestration::{
     accepted_plan::{AcceptedRunPlan, load_accepted_run_plan},
-    compactor::{DeltaDeletions, MicroCompactor, RetentionLimits, RunState},
+    compactor::{DeltaDeletions, MicroCompactor, OrchestrationManifest, RetentionLimits, RunState},
     events::OrchestrationEventData,
     run_key::get_reservation,
 };
@@ -88,6 +88,13 @@ async fn complete_keyed_run(router: &Router, user: &str) -> (Value, Value, (Stat
     (expected, grant, completed)
 }
 
+async fn fill_before_base_rewrite(router: &Router, user: &str, before: &OrchestrationManifest) {
+    // Leave one L0 slot for expiry to trigger the rollover.
+    for slot in before.l0_count + 1..before.l0_limits.max_count {
+        submit(router, user, &format!("before-rollover-{slot}"), &[INTENT]).await;
+    }
+}
+
 #[allow(clippy::too_many_lines)]
 async fn assert_keyed_terminal_expiry(retain_summary: bool, direct_base: bool) {
     let fixture = Fixture::new();
@@ -111,16 +118,7 @@ async fn assert_keyed_terminal_expiry(retain_summary: bool, direct_base: bool) {
     assert_eq!(projection.runs[id].state, RunState::Succeeded);
     let later = frontier_plan(plan, &projection.runs[id].row_version);
     if direct_base {
-        // Leave one L0 slot for the retention frontier to trigger the rollover.
-        for slot in before.l0_count + 1..before.l0_limits.max_count {
-            submit(
-                &router,
-                &user,
-                &format!("before-rollover-{slot}"),
-                &["proof/alpha"],
-            )
-            .await;
-        }
+        fill_before_base_rewrite(&router, &user, &before).await;
         before = compactor.load_state().await.unwrap().0;
         assert_eq!(before.l0_count + 1, before.l0_limits.max_count);
     }
@@ -209,6 +207,23 @@ async fn assert_keyed_terminal_expiry(retain_summary: bool, direct_base: bool) {
         )
     );
 
+    if retain_summary {
+        let (status, body) = call(
+            &reopened,
+            Method::POST,
+            &format!("{url}/rerun"),
+            &user,
+            None,
+            json!({"mode": "subset", "selection": [INTENT], "runKey": KEY}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert_eq!(body["code"], "CONFLICT");
+        assert_eq!(
+            body["message"],
+            "legacy orchestration writes are disabled for the worker-pull pilot"
+        );
+    }
     assert_eq!(callback(&reopened, &grant, "completed").await, completed);
     let (status, body) = keyed_post(
         &reopened,
@@ -265,7 +280,7 @@ async fn assert_keyed_terminal_expiry(retain_summary: bool, direct_base: bool) {
         miss.store(true, Ordering::SeqCst);
         assert_eq!(
             keyed_post(&reopened, &user, intent.clone()).await,
-            (StatusCode::OK, unavailable)
+            (StatusCode::OK, unavailable.clone())
         );
         assert!(!miss.load(Ordering::SeqCst));
         assert_eq!(
@@ -273,8 +288,8 @@ async fn assert_keyed_terminal_expiry(retain_summary: bool, direct_base: bool) {
             pointer_version
         );
     }
-    if retain_summary && !direct_base {
-        assert_selected_evidence_rejected(&storage, &reopened, &user, id).await;
+    if retain_summary {
+        assert_selected_evidence_rejected(&storage, &reopened, &user, id, &unavailable).await;
     }
     storage.delete(&frozen).await.unwrap();
     assert_eq!(
@@ -303,6 +318,7 @@ async fn assert_selected_evidence_rejected(
     router: &Router,
     user: &str,
     run_id: &str,
+    unavailable: &Value,
 ) {
     let path = selected_manifest_path(storage).await;
     let original = storage.get_raw(&path).await.unwrap();
@@ -311,6 +327,7 @@ async fn assert_selected_evidence_rejected(
         ("plan_id", json!("different-plan"), StatusCode::CONFLICT),
         ("sha256", json!("a".repeat(64)), StatusCode::CONFLICT),
         ("terminal", json!(255), StatusCode::SERVICE_UNAVAILABLE),
+        ("tasks", json!(2), StatusCode::OK),
     ] {
         let mut invalid: Value = serde_json::from_slice(&original).unwrap();
         invalid["worker_pull"]["accepted_runs"][run_id][field] = value;
@@ -325,7 +342,12 @@ async fn assert_selected_evidence_rejected(
         let before = state_versions(storage.backend().as_ref()).await;
         let (status, body) = keyed_post(router, user, json!({"selection": [INTENT]})).await;
         assert_eq!(status, expected, "{body}");
-        assert!(body.get("stateUnavailable").is_none());
+        if status == StatusCode::OK {
+            // Acceptance still matches; this summary's task count does not bind to its plan.
+            assert_eq!(&body, unavailable);
+        } else {
+            assert!(body.get("stateUnavailable").is_none());
+        }
         assert_eq!(state_versions(storage.backend().as_ref()).await, before);
     }
     storage
@@ -401,9 +423,19 @@ async fn opted_in_keyed_post_preserves_direct_base_missing_summary_fallback() {
 
 const ACTOR_DIR: &str = "ARCO_TERMINAL_REPLAY_ACTOR_DIR";
 const ACTOR_PHASE: &str = "ARCO_TERMINAL_REPLAY_ACTOR_PHASE";
+const ACTOR_DIRECT_BASE: &str = "ARCO_TERMINAL_REPLAY_ACTOR_DIRECT_BASE";
 
 #[tokio::test]
 async fn keyed_terminal_replay_survives_process_restart() {
+    assert_terminal_replay_survives_process_restart(false).await;
+}
+
+#[tokio::test]
+async fn keyed_terminal_replay_survives_direct_base_process_restart() {
+    assert_terminal_replay_survives_process_restart(true).await;
+}
+
+async fn assert_terminal_replay_survives_process_restart(direct_base: bool) {
     let dir = tempfile::tempdir().unwrap();
     let module = module_path!().split_once("::").unwrap().1;
     let actor = format!("{module}::terminal_replay_actor");
@@ -415,6 +447,7 @@ async fn keyed_terminal_replay_survives_process_restart() {
                 .args(["--ignored", "--exact", &actor])
                 .env(ACTOR_DIR, dir.path())
                 .env(ACTOR_PHASE, phase)
+                .env(ACTOR_DIRECT_BASE, if direct_base { "1" } else { "0" })
                 .kill_on_drop(true)
                 .output(),
         )
@@ -465,7 +498,13 @@ async fn terminal_replay_actor() {
             )
             .await
             .unwrap();
-            let (_, projection) = compactor.load_state().await.unwrap();
+            let (mut before, projection) = compactor.load_state().await.unwrap();
+            let direct_base = std::env::var(ACTOR_DIRECT_BASE).unwrap() == "1";
+            if direct_base {
+                fill_before_base_rewrite(&router, &user, &before).await;
+                before = compactor.load_state().await.unwrap().0;
+                assert_eq!(before.l0_count + 1, before.l0_limits.max_count);
+            }
             let frontier = frontier_plan(plan, &projection.runs[id].row_version);
             let (_, pilot) = crate::worker_pull_pilot::WorkerPullPilot::load(
                 file.path(),
@@ -474,7 +513,17 @@ async fn terminal_replay_actor() {
             )
             .unwrap();
             pilot.host.accept_plan(&frontier).await.unwrap();
-            let (_, projection) = compactor.load_state().await.unwrap();
+            let (selected, projection) = compactor.load_state().await.unwrap();
+            if direct_base {
+                assert_eq!(selected.l0_count, 0);
+                assert!(selected.base_snapshot.snapshot_id.is_some());
+                assert_ne!(
+                    selected.base_snapshot.snapshot_id,
+                    before.base_snapshot.snapshot_id
+                );
+            } else {
+                assert!(selected.l0_deltas.last().unwrap().deletions.is_some());
+            }
             assert!(!projection.runs.contains_key(id));
             json!({"pid": std::process::id(), "response": expected})
         }
@@ -496,6 +545,7 @@ async fn terminal_replay_actor() {
 }
 
 async fn state_versions(backend: &dyn StorageBackend) -> Vec<(String, String)> {
+    // Replay may acquire and release the scoped lock. Compare the durable state objects.
     backend
         .list("")
         .await

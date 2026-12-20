@@ -1,5 +1,10 @@
 //! Experimental current-revision roots selected by the existing retention owner.
-use super::*;
+use super::{
+    Arc, CatalogError, DateTime, Deserialize, Digest, DistributedLock, Duration,
+    IndexedCaptureStore, RECORD_LIMIT, RETENTION_GC_LOCK_MAX_RETRIES, RETENTION_GC_LOCK_PATH,
+    RETENTION_GC_LOCK_TTL, Record, Result, RetentionMutationEpoch, RetentionMutationKind,
+    RootStorage, ScopedStorage, Serialize, Sha256, Utc, invalid, path,
+};
 use crate::gc::reachability::{
     RetainedAuthorityRoot, RetainedRootKind, SelectedRetentionPin, load_selected_retention_pin,
 };
@@ -143,7 +148,8 @@ async fn load_root(
     Ok((descriptor, paths, versions))
 }
 
-pub(crate) async fn retention_root(
+/// Validates a selected indexed pin for background root enumeration.
+pub async fn retention_root(
     storage: &RootStorage,
     selected: &SelectedRetentionPin,
 ) -> Result<RetainedAuthorityRoot> {
@@ -157,7 +163,8 @@ pub(crate) async fn retention_root(
     .map(|(root, _)| root)
 }
 
-pub(crate) async fn retention_root_bounded(
+/// Validates a selected indexed pin within the caller's GC budget.
+pub async fn retention_root_bounded(
     storage: &RootStorage,
     initial: &RetentionPinRevision,
     latest: &RetentionPinRevision,
@@ -363,6 +370,7 @@ mod tests {
     use crate::gc::reachability::RetainedAuthorityRoots;
     use crate::state_store::indexed_capture::test_support::Backend;
     use arco_core::WritePrecondition;
+    use arco_indexed_state::Authority;
 
     const PIN: &str = "pin_01ARZ3NDEKTSV4RRFFQ69G5FAV";
     const OTHER_PIN: &str = "pin_01ARZ3NDEKTSV4RRFFQ69G5FAW";

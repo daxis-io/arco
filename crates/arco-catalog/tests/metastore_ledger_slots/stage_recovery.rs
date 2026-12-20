@@ -397,19 +397,22 @@ async fn a_disabled_typed_row_changes_no_access_on_any_evaluator_path() {
     let after = observe_ledger(&fixture).await;
     assert_eq!(before, after);
 
-    // Control: the evaluators do see the row once it is active, so the equality
-    // above is not vacuous.
-    let mut state = fixture.ledger.replay().await.expect("replay");
-    state
-        .grants
-        .insert(STAGE_GRANT.into(), stage_row(LifecycleState::Active));
+    let state = fixture.ledger.replay().await.expect("replay");
     let head = fixture
         .ledger
         .latest_watermark()
         .await
         .expect("head")
         .expect("a head");
-    let activated = observe(state, &head.event_id);
+    assert_active_stage_changes_access(state, &head.event_id);
+}
+
+/// Evaluator control using an Active row in the in-memory replay.
+fn assert_active_stage_changes_access(mut state: MetastoreState, watermark: &str) {
+    state
+        .grants
+        .insert(STAGE_GRANT.into(), stage_row(LifecycleState::Active));
+    let activated = observe(state, watermark);
     assert_eq!(activated.release_1, Some(AllowVia::Legacy));
     assert_eq!(activated.typed_a1, Some(AllowVia::Typed));
     assert!(activated.new_rule_allowed);
@@ -682,3 +685,7 @@ async fn an_unresolved_foreign_reservation_blocks_the_stage_without_changing_acc
     assert_eq!(observe_ledger(&fixture).await, before);
     fixture.backend.assert_no_reservation_deletes();
 }
+
+#[cfg(feature = "format-marker-admin")]
+#[path = "stage_intent_adoption.rs"]
+mod stage_intent_adoption;

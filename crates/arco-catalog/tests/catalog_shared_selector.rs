@@ -95,6 +95,19 @@ impl Mutation {
 
 async fn seed(fixture: &Fixture, storage: &ScopedStorage) -> (Mutation, Catalog, StateToken) {
     s3::checkpoint(fixture, "seed-start", &[]);
+    let seeded = if s3::active() {
+        install_stock_genesis(fixture, storage).await
+    } else {
+        write_stock_genesis(fixture, storage).await
+    };
+    s3::checkpoint(fixture, "seeded", &[]);
+    seeded
+}
+
+async fn write_stock_genesis(
+    fixture: &Fixture,
+    storage: &ScopedStorage,
+) -> (Mutation, Catalog, StateToken) {
     let marker = FormatCapabilityMarkerV1::new(
         storage.scope(),
         MarkerAttestation {
@@ -126,8 +139,39 @@ async fn seed(fixture: &Fixture, storage: &ScopedStorage) -> (Mutation, Catalog,
         .await
         .unwrap();
     assert_eq!(token.logical_sequence(), 1);
-    s3::checkpoint(fixture, "seeded", &[]);
     (seed, row, token)
+}
+
+async fn install_stock_genesis(
+    fixture: &Fixture,
+    storage: &ScopedStorage,
+) -> (Mutation, Catalog, StateToken) {
+    let model = fixture.empty_memory();
+    let (seed, row, token) = write_stock_genesis(&model, &model.raw).await;
+    let expected = current_cut(&model.raw).await;
+    fixture.install_genesis(&model).await;
+    let before = fixture.trace.puts();
+    let stock = shared_selector::catalog(storage.clone()).enable_class_b_for_release2();
+    let replayed = stock
+        .create_catalog(seed.name, None, seed.audited_options(storage))
+        .await
+        .unwrap();
+    assert_eq!(replayed.id, row.id);
+    let observed = current_cut(storage).await;
+    assert_eq!(observed, expected);
+    verify_mutation(fixture, storage, &observed, &seed, &row).await;
+    assert_eq!(fixture.trace.puts(), before);
+    fixture.warm_writer.set(stock).ok().unwrap();
+    (seed, row, token)
+}
+
+#[tokio::test]
+async fn installed_genesis_replays_stock_format_nine_without_writes() {
+    let fixture = Fixture::new("genesis-parity");
+    let (_, _, token) = install_stock_genesis(&fixture, &fixture.raw).await;
+    assert_eq!(token.logical_sequence(), 1);
+    assert_eq!(fixture.trace.puts(), 6);
+    fixture.assert_cas(&[]);
 }
 
 type StockTask = tokio::task::JoinHandle<arco_catalog::Result<Catalog>>;

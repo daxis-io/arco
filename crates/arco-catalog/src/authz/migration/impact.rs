@@ -6,7 +6,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::Serialize;
 
 use super::super::compiler::{TypedIndexInput, compile_typed_index};
-use super::super::decision::{AdmissionArm, Basis, ChainRule, IdentityBinding, admit_principal};
+use super::super::decision::{
+    AdmissionArm, Basis, ChainRule, IdentityBinding, PrincipalDenial, admit_principal,
+};
 use super::super::privileges::Privilege;
 use super::super::securable::{ChainElement, SecurableChain, SecurableRef};
 use super::super::visibility::Visibility;
@@ -159,11 +161,13 @@ impl Report {
                     .ok()
                     .and_then(|p| ChainRule::new(&index, p, Basis::Full).ok());
                 let visibility = rule.map(Visibility::new);
-                let conditional = incomplete_scope
-                    || self.incomplete.iter().any(|gap| {
-                        gap.principal_id.as_deref() == Some(id)
-                            || gap.object.as_ref() == Some(object)
-                    });
+                // Missing grant evidence cannot restore admission for a known unbound principal.
+                let conditional = !matches!(admitted, Err(PrincipalDenial::IdentityUnbound))
+                    && (incomplete_scope
+                        || self.incomplete.iter().any(|gap| {
+                            gap.principal_id.as_deref() == Some(id)
+                                || gap.object.as_ref() == Some(object)
+                        }));
                 let key = (id, object.clone());
                 let old = legacy.get(&key);
                 let maybe_old = possible.get(&key);

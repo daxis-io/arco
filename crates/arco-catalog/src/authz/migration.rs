@@ -3,6 +3,7 @@
 mod canonical;
 mod history;
 mod impact;
+pub(crate) mod revoke;
 #[cfg(test)]
 mod tests;
 
@@ -414,7 +415,7 @@ pub async fn plan(storage: ScopedStorage, mut options: PlanOptions) -> Result<Mi
         pre_state,
         history,
         identity_evidence,
-    } = read_cut(&storage, &options, &approvals).await?;
+    } = read_cut(&storage, &options, GrantHistory::Migration(&approvals)).await?;
     let admission = admissions(&retained.events, &retained.witnesses);
     let mut body = Plan {
         version: PLAN_VERSION,
@@ -517,6 +518,7 @@ pub async fn plan(storage: ScopedStorage, mut options: PlanOptions) -> Result<Mi
             &state,
             &objects,
             &history,
+            &retained.events,
             identity_digest,
         )? {
             release2.insert(row.grant_id.clone(), target);
@@ -585,11 +587,16 @@ struct Cut {
     identity_evidence: IdentityEvidence,
 }
 
+enum GrantHistory<'a> {
+    Migration(&'a BTreeMap<String, Approval>),
+    Revoke(&'a revoke::GrantTuple<'a>),
+}
+
 #[allow(clippy::too_many_lines)] // Keep the read-only fencing and evidence collection together.
 async fn read_cut(
     storage: &ScopedStorage,
     options: &PlanOptions,
-    approvals: &BTreeMap<String, Approval>,
+    history_for: GrantHistory<'_>,
 ) -> Result<Cut> {
     let ledger = MetastoreLedger::new(storage.clone())?;
     let legacy_path = history::pointer_path(CatalogAuthorityKind::Legacy);
@@ -653,22 +660,46 @@ async fn read_cut(
     if identity_reader.is_some() {
         materialize_identity(&mut state, current);
     }
-    let oldest_needed = options.clock_skew_ms.and_then(|margin| {
-        admission
+    let oldest_needed = options.clock_skew_ms.and_then(|margin| match history_for {
+        GrantHistory::Migration(approvals) => admission
             .values()
             .filter_map(|(event, witness)| {
                 let MetastoreMutation::GrantUpserted(row) = &event.mutation else {
                     return None;
                 };
                 let kind = Type::parse(&row.object_type)?;
-                if !is_catalog_name_candidate(kind, &row.object_id)
+                if !matches!(kind, Type::Catalog | Type::Schema | Type::Table)
                     || approvals.contains_key(&row.grant_id)
+                {
+                    return None;
+                }
+                // Keep legacy-name reads as before. Only eligible direct grants need new history.
+                if is_canonical_uuid(&row.object_id)
+                    && (!retained.complete
+                        || identity_evidence
+                            .get(&row.grant_id)
+                            .is_some_and(std::result::Result::is_err)
+                        || !row
+                            .privilege
+                            .parse::<Privilege>()
+                            .is_ok_and(|p| p.grantable_on(kind))
+                        || !state
+                            .principals
+                            .get(&row.principal_id)
+                            .is_some_and(|principal| {
+                                principal.lifecycle_state == LifecycleState::Active
+                                    && !matches!(
+                                        principal.principal_kind,
+                                        PrincipalKind::Group | PrincipalKind::ExternalSubject
+                                    )
+                            }))
                 {
                     return None;
                 }
                 admission_window(row, witness, margin).map(|(lower, _)| lower)
             })
-            .min()
+            .min(),
+        GrantHistory::Revoke(tuple) => tuple.oldest_catalog_admission(&retained, margin),
     });
     let history = history::read(
         storage,
@@ -908,6 +939,14 @@ fn admissions<'a>(
     events: &'a [MetastoreEvent],
     witnesses: &'a [MigrationEventWitness],
 ) -> BTreeMap<&'a str, Admission<'a>> {
+    grant_admissions(events, witnesses, false)
+}
+
+fn grant_admissions<'a>(
+    events: &'a [MetastoreEvent],
+    witnesses: &'a [MigrationEventWitness],
+    include_disabled: bool,
+) -> BTreeMap<&'a str, Admission<'a>> {
     let mut current = BTreeMap::<&str, &GrantRecord>::new();
     let mut admitted = BTreeMap::new();
     for (event, witness) in events.iter().zip(witnesses) {
@@ -916,10 +955,15 @@ fn admissions<'a>(
         };
         let id = row.grant_id.as_str();
         let previous = current.insert(id, row);
-        if row.lifecycle_state != LifecycleState::Active {
+        if row.lifecycle_state == LifecycleState::Deleted
+            || (!include_disabled && row.lifecycle_state == LifecycleState::Disabled)
+        {
             admitted.remove(id);
         } else if previous.is_none_or(|previous| {
-            previous.lifecycle_state != LifecycleState::Active || !same_tuple(previous, row)
+            previous.lifecycle_state == LifecycleState::Deleted
+                || (row.lifecycle_state == LifecycleState::Active
+                    && previous.lifecycle_state == LifecycleState::Disabled)
+                || !same_tuple(previous, row)
         }) {
             admitted.insert(id, (event, witness));
         }
@@ -959,8 +1003,11 @@ fn same_tuple(a: &GrantRecord, b: &GrantRecord) -> bool {
 }
 
 fn is_catalog_name_candidate(kind: Type, id: &str) -> bool {
-    matches!(kind, Type::Catalog | Type::Schema | Type::Table)
-        && !uuid::Uuid::parse_str(id).is_ok_and(|uuid| uuid.to_string() == id)
+    matches!(kind, Type::Catalog | Type::Schema | Type::Table) && !is_canonical_uuid(id)
+}
+
+fn is_canonical_uuid(id: &str) -> bool {
+    uuid::Uuid::parse_str(id).is_ok_and(|uuid| uuid.to_string() == id)
 }
 
 // This current-name lookup models legacy behavior for comparison only. It
@@ -989,7 +1036,8 @@ fn legacy_baseline_target(row: &GrantRecord, objects: &Objects) -> (LegacyTarget
 }
 
 fn all_objects(current: &Objects, metastore_id: &str, state: &MetastoreState) -> Objects {
-    let mut objects = current.clone();
+    let mut objects = storage_objects(state);
+    objects.extend(current.clone());
     // The synthetic typed root has no catalog owner record in either format.
     objects.insert(
         ObjectRef::new(Type::Metastore, metastore_id),
@@ -999,6 +1047,11 @@ fn all_objects(current: &Objects, metastore_id: &str, state: &MetastoreState) ->
             owner: None,
         },
     );
+    objects
+}
+
+fn storage_objects(state: &MetastoreState) -> Objects {
+    let mut objects = Objects::new();
     for (kind, id, name, owner, lifecycle) in state
         .external_locations
         .values()
@@ -1042,6 +1095,48 @@ fn all_objects(current: &Objects, metastore_id: &str, state: &MetastoreState) ->
         }
     }
     objects
+}
+
+fn proves_direct_admission(
+    history: &History,
+    events: &[MetastoreEvent],
+    key: &ObjectRef,
+    admission: Option<Admission<'_>>,
+    clock_skew_ms: Option<i64>,
+) -> Result<bool> {
+    let Some((event, witness)) = admission else {
+        return Ok(false);
+    };
+    match key.kind {
+        Type::Catalog | Type::Schema | Type::Table => {
+            let MetastoreMutation::GrantUpserted(row) = &event.mutation else {
+                return Ok(false);
+            };
+            Ok(clock_skew_ms
+                .and_then(|margin| admission_window(row, witness, margin))
+                .is_some_and(|(lower, upper)| history.proves_direct_id(key, lower, upper)))
+        }
+        kind if kind.is_storage_governance() => {
+            // Storage metadata and grants share the same settled event order.
+            let predecessor = replay_events(
+                events
+                    .iter()
+                    .take_while(|prior| prior.sequence < event.sequence),
+            )?;
+            Ok(names_live_id(&storage_objects(&predecessor), key))
+        }
+        _ => Ok(false),
+    }
+}
+
+fn names_live_id(objects: &Objects, key: &ObjectRef) -> bool {
+    let id = key.id.as_str();
+    objects.contains_key(key)
+        && matching_names(objects, key.kind, id).is_empty()
+        && !(key.kind.is_storage_governance()
+            && objects
+                .iter()
+                .any(|(other, object)| other.kind == key.kind && other != key && object.name == id))
 }
 
 impl Plan {
@@ -1133,6 +1228,7 @@ impl Plan {
         state: &MetastoreState,
         objects: &Objects,
         history: &History,
+        events: &[MetastoreEvent],
         identity_digest: Option<String>,
     ) -> Result<Option<ObjectRef>> {
         let ordinary = || {
@@ -1219,15 +1315,28 @@ impl Plan {
             }
             if let Some(target) = direct.filter(|target| objects.contains_key(target)) {
                 if inert.is_none() && privilege.grantable_on(kind) {
-                    if let Some(effective) = effective {
+                    let reason = if effective.is_none() {
+                        "effective_admission_unproven"
+                    } else if kind == Type::Metastore {
+                        "direct_id_kind_unsupported"
+                    } else if names_live_id(objects, &target)
+                        && proves_direct_admission(
+                            history,
+                            events,
+                            &target,
+                            effective,
+                            self.clock_skew_ms,
+                        )?
+                    {
                         self.direct_immutable_id_grants.push(DirectGrant {
-                            pre_state: GrantPreState::new(row, Some(effective), identity_digest)?,
+                            pre_state: GrantPreState::new(row, effective, identity_digest)?,
                             target: target.clone(),
                         });
                         return Ok(Some(target));
-                    }
-                    self.blockers
-                        .insert(Finding::grant("effective_admission_unproven", row));
+                    } else {
+                        "direct_id_admission_unproven"
+                    };
+                    self.blockers.insert(Finding::grant(reason, row));
                 }
                 if !browse && !privilege.grantable_on(kind) {
                     let reason = "privilege_not_applicable";

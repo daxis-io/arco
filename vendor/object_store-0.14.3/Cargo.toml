@@ -41,7 +41,7 @@ repository = "https://github.com/apache/arrow-rs-object-store"
 all-features = true
 
 [features]
-qualification-http-observer = ["cloud-base"]
+qualification-http-observer = ["cloud-base", "dep:aws-lc-rs"]
 aws = [
     "aws-base",
     "reqwest",

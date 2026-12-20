@@ -11,7 +11,6 @@ mod callbacks;
 mod history_budget;
 mod http;
 mod native_delta;
-#[cfg(any(test, feature = "test-utils"))]
 mod selected_terminal;
 mod snapshot_read;
 #[cfg(test)]
@@ -286,8 +285,7 @@ impl From<SelectedTerminal> for u8 {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[cfg_attr(any(test, feature = "test-utils"), derive(PartialEq, Eq))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct AcceptedIdentity {
     plan_id: String,
     sha256: String,
@@ -422,8 +420,7 @@ pub(crate) struct PullUpdate<'a> {
     pub(crate) preloaded_projection: Option<(&'a OrchestrationManifest, &'a FoldState)>,
     pub(crate) valid_before: Option<DateTime<Utc>>,
     pub(crate) clock: Clock,
-    #[cfg(any(test, feature = "test-utils"))]
-    pub(crate) fixture_selected_terminal_replay: bool,
+    pub(crate) selected_terminal_replay: bool,
 }
 
 enum Readback {
@@ -523,8 +520,7 @@ pub struct WorkerPull {
     fixture_split_history: bool,
     #[cfg(test)]
     fixture_terminal_replay: bool,
-    #[cfg(any(test, feature = "test-utils"))]
-    fixture_selected_terminal_replay: bool,
+    selected_terminal_replay: bool,
 }
 
 impl WorkerPull {
@@ -578,8 +574,7 @@ impl WorkerPull {
             fixture_split_history: false,
             #[cfg(test)]
             fixture_terminal_replay: false,
-            #[cfg(any(test, feature = "test-utils"))]
-            fixture_selected_terminal_replay: false,
+            selected_terminal_replay: false,
         })
     }
 
@@ -692,7 +687,8 @@ impl WorkerPull {
                     return Ok(Decision::unchanged(()));
                 }
                 if let Some(existing) = state.accepted_runs.get(run_id) {
-                    if existing.plan_id == plan_id && existing.sha256 == hash {
+                    if existing.plan_id == plan_id && existing.sha256 == hash && existing.key == key
+                    {
                         return Ok(Decision::unchanged(()));
                     }
                     return Err(PullError::Conflict("run has a different accepted plan"));
@@ -1326,8 +1322,7 @@ impl WorkerPull {
             preloaded_projection,
             valid_before: decision.valid_before,
             clock: self.clock.clone(),
-            #[cfg(any(test, feature = "test-utils"))]
-            fixture_selected_terminal_replay: self.fixture_selected_terminal_replay,
+            selected_terminal_replay: self.selected_terminal_replay,
         };
         let (published, compacted_projection) = self
             .compactor

@@ -76,6 +76,7 @@ def serve_minio(root, minio):
         "AWS_EC2_METADATA_DISABLED": "true",
         "AWS_SHARED_CREDENTIALS_FILE": os.devnull,
         "AWS_CONFIG_FILE": os.devnull,
+        "NO_PROXY": "127.0.0.1",
     }
     server_env = {
         "PATH": os.defpath,
@@ -89,7 +90,7 @@ def serve_minio(root, minio):
         with subprocess.Popen(
             [str(minio), "server", "--address", api_address, "--console-address", console_address,
              "--certs-dir", str(certs), str(data)],
-            env=server_env, stdout=log, stderr=subprocess.STDOUT,
+            env=server_env, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
         ) as server:
             try:
                 limit = time.monotonic() + 15
@@ -107,7 +108,11 @@ def serve_minio(root, minio):
             finally:
                 if server.poll() is None:
                     server.terminate()
-                server.wait(timeout=10)
+                try:
+                    server.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    server.kill()
+                    server.wait(timeout=5)
 
 
 def aws_call(aws, env, *args):

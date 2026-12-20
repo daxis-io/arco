@@ -1,7 +1,7 @@
 use std::io::Write as _;
 use std::ops::Range;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use arco_core::storage::{
@@ -36,15 +36,33 @@ const TASK_KEY: &str = "synthetic-legacy-task-signing-key-32";
 #[path = "worker_pull_pilot_tests/selected_terminal.rs"]
 mod selected_terminal;
 
+#[cfg(feature = "test-utils")]
+tokio::task_local! {
+    pub(crate) static REPLAY_STATUS_LOOKUP: ();
+}
+
 #[derive(Default)]
 struct PointerFaultBackend {
     inner: MemoryBackend,
     fault: AtomicU8,
+    miss_next_reservation_read: AtomicBool,
+    #[cfg(feature = "test-utils")]
+    fail_next_pointer_read: AtomicBool,
+    #[cfg(feature = "test-utils")]
+    fail_next_replay_status_read: AtomicBool,
+    state_writes: AtomicUsize,
 }
 
 #[async_trait::async_trait]
 impl StorageBackend for PointerFaultBackend {
     async fn get(&self, path: &str) -> arco_core::Result<Bytes> {
+        if path.contains("/run_keys/")
+            && self
+                .miss_next_reservation_read
+                .swap(false, Ordering::SeqCst)
+        {
+            return Err(arco_core::Error::NotFound(path.to_owned()));
+        }
         self.inner.get(path).await
     }
 
@@ -67,6 +85,11 @@ impl StorageBackend for PointerFaultBackend {
             return Err(arco_core::Error::storage("fixture rejected pointer write"));
         }
         let result = self.inner.put(path, data, condition).await?;
+        if matches!(&result, WriteResult::Success { .. })
+            && !path.ends_with(orchestration_compaction_lock_path())
+        {
+            self.state_writes.fetch_add(1, Ordering::SeqCst);
+        }
         if fault == 2 && matches!(&result, WriteResult::Success { .. }) {
             return Err(arco_core::Error::storage(
                 "fixture dropped pointer write reply",
@@ -76,7 +99,9 @@ impl StorageBackend for PointerFaultBackend {
     }
 
     async fn delete(&self, path: &str) -> arco_core::Result<()> {
-        self.inner.delete(path).await
+        self.inner.delete(path).await?;
+        self.state_writes.fetch_add(1, Ordering::SeqCst);
+        Ok(())
     }
 
     async fn list(&self, prefix: &str) -> arco_core::Result<Vec<ObjectMeta>> {
@@ -84,6 +109,16 @@ impl StorageBackend for PointerFaultBackend {
     }
 
     async fn head(&self, path: &str) -> arco_core::Result<Option<ObjectMeta>> {
+        #[cfg(feature = "test-utils")]
+        if path.ends_with(orchestration_manifest_pointer_path())
+            && (self.fail_next_pointer_read.swap(false, Ordering::SeqCst)
+                || (REPLAY_STATUS_LOOKUP.try_with(|()| ()).is_ok()
+                    && self
+                        .fail_next_replay_status_read
+                        .swap(false, Ordering::SeqCst)))
+        {
+            return Err(arco_core::Error::storage("fixture rejected pointer read"));
+        }
         self.inner.head(path).await
     }
 
@@ -99,20 +134,7 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Self {
-        let mut file = tempfile::NamedTempFile::new().unwrap();
-        write!(
-            file,
-            "{}",
-            json!({
-                "tenant": TENANT, "workspace": WORKSPACE, "storagePrefix": PREFIX,
-                "host": {
-                    "permits": 2, "callbackBaseUrl": "http://127.0.0.1:8011/worker-pull",
-                    "claimKey": vec![10_u8; 32], "controlToken": CONTROL,
-                    "sessions": {"first": SESSION},
-                }
-            })
-        )
-        .unwrap();
+        let file = pilot_config_file();
         let backend = Arc::new(PointerFaultBackend::default());
         let storage = arco_core::ScopedStorage::new(backend.clone(), TENANT, WORKSPACE)
             .unwrap()
@@ -141,26 +163,48 @@ impl Fixture {
     }
 
     fn server(&self, pilot: bool) -> Server {
-        let mut config = Config {
-            debug: false,
-            ..Config::default()
-        };
-        config.jwt.hs256_secret = Some(JWT_KEY.into());
-        config.task_token.hs256_secret = TASK_KEY.into();
-        config.storage.bucket = Some("s3://test-pilot".into());
-        if pilot {
-            let mut input = serde_json::to_value(&config).unwrap();
-            input["worker_pull_pilot_path"] = json!(self.file.path());
-            config.worker_pull_pilot_path = Some(self.file.path().to_path_buf());
-            assert_eq!(
-                serde_json::from_value::<Config>(input)
-                    .unwrap()
-                    .worker_pull_pilot_path,
-                config.worker_pull_pilot_path
-            );
-        }
-        Server::with_storage_backend(config, self.backend.clone())
+        pilot_server(pilot.then(|| self.file.path()), self.backend.clone())
     }
+}
+
+fn pilot_config_file() -> tempfile::NamedTempFile {
+    let mut file = tempfile::NamedTempFile::new().unwrap();
+    write!(
+        file,
+        "{}",
+        json!({
+            "tenant": TENANT, "workspace": WORKSPACE, "storagePrefix": PREFIX,
+            "host": {
+                "permits": 2, "callbackBaseUrl": "http://127.0.0.1:8011/worker-pull",
+                "claimKey": vec![10_u8; 32], "controlToken": CONTROL,
+                "sessions": {"first": SESSION},
+            }
+        })
+    )
+    .unwrap();
+    file
+}
+
+fn pilot_server(path: Option<&std::path::Path>, backend: Arc<dyn StorageBackend>) -> Server {
+    let mut config = Config {
+        debug: false,
+        ..Config::default()
+    };
+    config.jwt.hs256_secret = Some(JWT_KEY.into());
+    config.task_token.hs256_secret = TASK_KEY.into();
+    config.storage.bucket = Some("s3://test-pilot".into());
+    config.worker_pull_pilot_path = path.map(std::path::Path::to_path_buf);
+    if let Some(path) = path {
+        let mut input = serde_json::to_value(&config).unwrap();
+        input["worker_pull_pilot_path"] = json!(path);
+        assert_eq!(
+            serde_json::from_value::<Config>(input)
+                .unwrap()
+                .worker_pull_pilot_path,
+            config.worker_pull_pilot_path
+        );
+    }
+    Server::with_storage_backend(config, backend)
 }
 
 fn jwt(workspace: &str) -> String {
@@ -1063,6 +1107,7 @@ async fn pilot_rejects_unkeyed_and_legacy_writes_before_creating_objects() {
     )
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert!(body.get("stateUnavailable").is_none());
     let mut native = manifest();
     native["assets"][0]["io"] = json!({"output": "managed-table"});
     assert_eq!(

@@ -227,6 +227,37 @@ impl Fixture {
         ScopedStorage::new(Arc::new(backend), TENANT, self.workspace).unwrap()
     }
 
+    pub fn empty_memory(&self) -> Self {
+        Self::new(self.workspace)
+    }
+
+    pub async fn install_genesis(&self, generated: &Self) {
+        assert_eq!(self.key, generated.key);
+        let prefix = format!("{}/", self.raw.scope().prefix());
+        let mut objects = generated.inner.list(&prefix).await.unwrap();
+        assert_eq!(objects.len(), 6);
+        // Immutable dependencies must be visible before publishing their selector.
+        objects.sort_by(|a, b| (a.path == self.key, &a.path).cmp(&(b.path == self.key, &b.path)));
+        assert_eq!(objects.last().unwrap().path, self.key);
+        for object in objects {
+            let bytes = generated.inner.get(&object.path).await.unwrap();
+            let key = object.path.strip_prefix(&prefix).unwrap();
+            let WriteResult::Success { version } = self
+                .raw
+                .put_raw(key, bytes.clone(), WritePrecondition::DoesNotExist)
+                .await
+                .unwrap()
+            else {
+                panic!("fixture genesis key must be fresh");
+            };
+            assert_eq!(self.raw.get_raw(key).await.unwrap(), bytes);
+            assert_eq!(
+                self.raw.head_raw(key).await.unwrap().unwrap().version,
+                version
+            );
+        }
+    }
+
     pub async fn pin(&self) -> Pin {
         match self
             .inner

@@ -359,9 +359,7 @@ def provision_private_minio(binary, env, bucket, prefix=""):
                    check=True, timeout=20)
 
 
-def qualify(binary, root, aws, env, bucket, prefix, hosted):
-    if not hosted:
-        provision_private_minio(binary, env, bucket, prefix)
+def pilot_environment(root, env, bucket, prefix):
     with socket.socket() as http, socket.socket() as grpc:
         http.bind(("127.0.0.1", 0))
         grpc.bind(("127.0.0.1", 0))
@@ -380,6 +378,13 @@ def qualify(binary, root, aws, env, bucket, prefix, hosted):
                    "ARCO_JWT_ISSUER": "api-pilot", "ARCO_JWT_AUDIENCE": "arco-api",
                    "ARCO_TASK_TOKEN_SECRET": secrets.token_hex(32), "ARCO_TASK_TOKEN_ISSUER": "api-pilot",
                    "ARCO_TASK_TOKEN_AUDIENCE": "arco-worker", "PYTHONDONTWRITEBYTECODE": "1"}
+    return origin, host, user_secret, environment
+
+
+def qualify(binary, root, aws, env, bucket, prefix, hosted):
+    if not hosted:
+        provision_private_minio(binary, env, bucket, prefix)
+    origin, host, user_secret, environment = pilot_environment(root, env, bucket, prefix)
     command = [sys.executable, "-B", str(Path(__file__).resolve()), "--scheduler",
                str(root), str(binary), origin]
     with (root / "scheduler.log").open("xb") as log:

@@ -185,6 +185,126 @@ async fn retirement_refuses_unsettled_or_unreadable_state() {
 }
 
 #[tokio::test]
+async fn markerless_historical_head_needs_a_durable_latest_watermark() {
+    let fixture = fixture();
+    for sequence in 1..=2 {
+        let event = principal(&format!("historical-{sequence}"), sequence, "alice");
+        fixture
+            .ledger
+            .append_event(&event)
+            .await
+            .expect("legacy append");
+    }
+    for path in [LATEST, PENDING] {
+        fixture
+            .storage
+            .delete(path)
+            .await
+            .expect("seed marker-less history");
+    }
+    let activation = activate(&fixture.storage).await;
+
+    // The compatibility reader recognizes this fully landed historical prefix.
+    let before = scoped_objects(&fixture.storage).await;
+    assert_eq!(
+        fixture
+            .ledger
+            .latest_watermark()
+            .await
+            .expect("historical head"),
+        Some(watermark("historical-2", 2))
+    );
+    assert_eq!(scoped_objects(&fixture.storage).await, before);
+    assert_retirement_refused(
+        &fixture,
+        &activation.activation_id,
+        "requires a durable latest watermark",
+    )
+    .await;
+
+    // Exact slot reads still see history when the inventory omits every ledger object.
+    *fixture
+        .backend
+        .omitted_listing_fragment
+        .lock()
+        .expect("listing fault") = Some("/ledger/metastore".into());
+    assert_retirement_refused(
+        &fixture,
+        &activation.activation_id,
+        "requires a durable latest watermark",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn markerless_history_with_a_gap_or_an_outstanding_slot_refuses() {
+    let gapped = fixture();
+    gapped
+        .ledger
+        .append_event(&principal("historical-2", 2, "alice"))
+        .await
+        .expect("legacy path permits a gap");
+    for path in [LATEST, PENDING] {
+        gapped
+            .storage
+            .delete(path)
+            .await
+            .expect("seed marker-less history");
+    }
+    let activation = activate(&gapped.storage).await;
+    assert_retirement_refused(
+        &gapped,
+        &activation.activation_id,
+        "requires a durable latest watermark",
+    )
+    .await;
+
+    let fixture = closed_fixture().await;
+    fixture.storage.delete(LATEST).await.expect("remove latest");
+    fixture
+        .storage
+        .delete(PENDING)
+        .await
+        .expect("remove pending");
+    let activation = require_ledger_protocol(&fixture.storage)
+        .await
+        .expect("active fixture");
+    let event = stage_event(STAGE_SLOT);
+    let intent = MetastoreSlotIntentV1::new(
+        fixture.storage.scope(),
+        &event,
+        std::str::from_utf8(&event_bytes(&event))
+            .expect("UTF-8")
+            .into(),
+    )
+    .expect("intent");
+    for (key, bytes) in [
+        (
+            metastore_slot_intent_path(STAGE_SLOT),
+            serde_json::to_vec(&intent).expect("encode intent"),
+        ),
+        (reservation_key(STAGE_SLOT), STAGE_EVENT.as_bytes().to_vec()),
+    ] {
+        fixture
+            .storage
+            .put_raw(&key, bytes.into(), WritePrecondition::DoesNotExist)
+            .await
+            .expect("seed outstanding slot");
+        assert_retirement_refused(
+            &fixture,
+            &activation.activation_id,
+            "requires a durable latest watermark",
+        )
+        .await;
+        fixture
+            .storage
+            .delete(&key)
+            .await
+            .expect("clear synthetic slot");
+    }
+}
+
+#[tokio::test]
 async fn settled_retirement_changes_only_activation_and_retries_without_writing() {
     let fixture = closed_fixture().await;
     let original = require_ledger_protocol(&fixture.storage)

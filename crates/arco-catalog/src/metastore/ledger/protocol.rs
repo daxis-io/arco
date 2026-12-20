@@ -45,7 +45,12 @@ use arco_core::{AuthorityScope, BoundScope, ScopedStorage};
 use crate::error::{CatalogError, Result};
 
 #[cfg(any(test, feature = "format-marker-admin"))]
-use super::{METASTORE_LEDGER_PENDING_WATERMARK, MetastoreLedger};
+use super::{
+    METASTORE_LEDGER_LATEST_WATERMARK, METASTORE_LEDGER_PENDING_WATERMARK, METASTORE_LEDGER_PREFIX,
+    METASTORE_LEDGER_SEQUENCE_PREFIX, MetastoreLedger, MetastoreLedgerWatermark,
+};
+#[cfg(any(test, feature = "format-marker-admin"))]
+use crate::metastore::slot_intent::METASTORE_SLOT_INTENT_PREFIX;
 
 /// Scope-relative path of the protocol-activation record.
 pub const LEDGER_PROTOCOL_ACTIVATION_PATH: &str =
@@ -497,7 +502,8 @@ async fn activate_ledger_protocol_inner(
 /// before retirement. The read-only settled-slot check requires that drain
 /// to remain in force through the activation write. The activation CAS only
 /// protects its own key and does not fence ledger writes. P3a ships no
-/// retirement command.
+/// retirement command. A nonempty ledger requires a durable latest watermark
+/// because historical sequence listings cannot certify a settled cut.
 /// A retry for the same retired activation returns its record.
 ///
 /// # Errors
@@ -566,10 +572,7 @@ pub async fn retire_ledger_protocol(
 #[cfg(any(test, feature = "format-marker-admin"))]
 async fn require_settled_retirement_slot(storage: &ScopedStorage) -> Result<()> {
     let ledger = MetastoreLedger::new(storage.clone())?;
-    let latest = ledger
-        .read_latest_watermark_marker()
-        .await?
-        .map(|marker| marker.watermark);
+    let latest = read_retirement_watermark(storage, METASTORE_LEDGER_LATEST_WATERMARK).await?;
     let head = latest.as_ref().map_or(0, |watermark| watermark.sequence);
     let next = head
         .checked_add(1)
@@ -577,11 +580,8 @@ async fn require_settled_retirement_slot(storage: &ScopedStorage) -> Result<()> 
             message: "ledger protocol retirement cannot check the next slot: sequence exhausted"
                 .into(),
         })?;
-    let pending = ledger
-        .read_watermark_marker(METASTORE_LEDGER_PENDING_WATERMARK)
-        .await?;
-    if pending.is_some_and(|marker| {
-        let pending = marker.watermark;
+    let pending = read_retirement_watermark(storage, METASTORE_LEDGER_PENDING_WATERMARK).await?;
+    if pending.is_some_and(|pending| {
         pending.sequence == 0
             || pending.event_id.is_empty()
             || pending.sequence > head
@@ -591,6 +591,7 @@ async fn require_settled_retirement_slot(storage: &ScopedStorage) -> Result<()> 
             message: "ledger protocol retirement requires a settled pending watermark".into(),
         });
     }
+    let markerless = latest.is_none();
     if let Some(latest) = latest {
         if latest.sequence == 0 || latest.event_id.is_empty() {
             return Err(CatalogError::PreconditionFailed {
@@ -599,14 +600,45 @@ async fn require_settled_retirement_slot(storage: &ScopedStorage) -> Result<()> 
         }
         let _ = ledger.verified_latest_watermark(latest).await?;
     }
-    if ledger.read_reservation(next).await?.is_some()
-        || !matches!(ledger.read_intent(next).await?, Ok(None))
-    {
+    let occupied = ledger.read_reservation(next).await?.is_some()
+        || !matches!(ledger.read_intent(next).await?, Ok(None));
+    if markerless {
+        // LIST can expose unexpected history, but cannot certify a nonempty cut.
+        if occupied
+            || !storage
+                .list(METASTORE_LEDGER_SEQUENCE_PREFIX)
+                .await?
+                .is_empty()
+            || !storage.list(METASTORE_LEDGER_PREFIX).await?.is_empty()
+            || !storage.list(METASTORE_SLOT_INTENT_PREFIX).await?.is_empty()
+        {
+            return Err(CatalogError::PreconditionFailed {
+                message: "ledger protocol retirement requires a durable latest watermark for a nonempty ledger".into(),
+            });
+        }
+    } else if occupied {
         return Err(CatalogError::PreconditionFailed {
             message: format!("ledger protocol retirement requires slot {next} to be free"),
         });
     }
     Ok(())
+}
+
+#[cfg(any(test, feature = "format-marker-admin"))]
+async fn read_retirement_watermark(
+    storage: &ScopedStorage,
+    path: &str,
+) -> Result<Option<MetastoreLedgerWatermark>> {
+    if storage.head_raw(path).await?.is_none() {
+        return Ok(None);
+    }
+    // A marker that HEAD found but GET could not read is not absent.
+    let bytes = storage.get_raw(path).await?;
+    serde_json::from_slice(&bytes)
+        .map(Some)
+        .map_err(|err| CatalogError::Serialization {
+            message: format!("failed to deserialize metastore watermark marker: {err}"),
+        })
 }
 
 #[cfg(test)]

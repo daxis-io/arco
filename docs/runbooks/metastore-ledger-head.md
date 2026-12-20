@@ -98,11 +98,22 @@ rollback binary subject to the release qualification in ADR-045 §14.3.
 
 For a pre-marker rollback, close the scope again, drain owned writers,
 settling readers and repair, and reconcile outstanding intents, reservations
-and pending writes before retirement. The retirement API checks that the
-pending watermark is at or behind the settled head and that the next slot has
-neither an intent nor a reservation. It uses read-only checks and refuses if
-it cannot establish that cut. Maintain the external drain through retirement.
-The activation write is conditional on the activation key alone, so it cannot
+and pending writes before retirement. The retirement API requires a free next
+slot. A pending watermark may be absent or behind the settled head. At the
+same sequence it must name the same event as the latest watermark. A pending
+watermark ahead of the head, or unreadable or inconsistent evidence, blocks
+retirement.
+
+An empty ledger can retire without a latest watermark. For a scope with
+history, establish a durable latest watermark through normal reconciliation
+before retiring. The historical reader can find a landed event using sequence
+listings, which can omit entries and cannot certify a settled cut. When the
+latest watermark is absent, retirement probes slot 1 directly and also refuses
+if listings reveal other ledger objects. Verify the scope is truly empty
+before relying on the empty-ledger path.
+
+The check is read-only. Maintain the external drain through retirement. The
+activation write is conditional on the activation key alone, so it cannot
 atomically fence writes to the ledger keys. Intent keys are per sequence and
 survive deployment generations. A new activation cannot discard an old
 intent at the next slot. After retirement, restore scoped reservation-delete

@@ -66,7 +66,8 @@ impl MetastoreLedger {
     ///
     /// The caller must hold the deployment drain and stage admission fence
     /// from preflight through any later claim, excluding changes to the
-    /// pre-state and format. A prepared record does not authorize an intent.
+    /// pre-state and format. The caller also selects and validates the event
+    /// against the frozen plan step. Preparation does not authorize an intent.
     pub(crate) async fn prepare_migration_stage(
         &self,
         plan: &ValidatedPlan,
@@ -222,7 +223,7 @@ impl MetastoreLedger {
     async fn put_migration_checkpoint(&self, path: &str, bytes: &Bytes) -> Result<()> {
         match self.put_exact(path, bytes).await? {
             ExactPut::Created => Ok(()),
-            ExactPut::Occupied(existing) if &existing == bytes => Ok(()),
+            ExactPut::Occupied(existing) if existing == *bytes => Ok(()),
             ExactPut::Occupied(_) => Err(conflict("different checkpoint record already exists")),
         }
     }

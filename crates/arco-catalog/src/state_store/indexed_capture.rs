@@ -42,6 +42,8 @@ struct Record {
 pub struct IndexedCaptureInventory {
     store: IndexedCaptureStore,
     record: Record,
+    record_bytes: bytes::Bytes,
+    record_version: String,
     inventory: arco_indexed_state::DependencyInventory,
 }
 
@@ -51,18 +53,25 @@ impl IndexedCaptureInventory {
     /// # Errors
     /// Rejects changed/expired records, missing dependencies or exhausted budgets.
     pub async fn advance(&mut self) -> Result<arco_indexed_state::Work> {
-        let record = self
+        let (_, bytes, version) = self
             .store
-            .read_record(&self.record.capture_id, Utc::now())
+            .read_record_bound(&self.record.capture_id, Utc::now())
             .await?;
-        if record != self.record {
+        if bytes != self.record_bytes || version != self.record_version {
             return Err(invalid("capture record changed during inventory"));
         }
-        let work = self.inventory.advance().await.map_err(engine_error)?;
-        if self.record.deadline <= Utc::now() {
-            return Err(invalid("capture expired during inventory"));
-        }
-        Ok(work)
+        let deadline = self.record.deadline;
+        self.inventory
+            .advance(|| {
+                if deadline <= Utc::now() {
+                    return Err(arco_indexed_state::Error::Invalid(
+                        "capture expired during inventory",
+                    ));
+                }
+                Ok(())
+            })
+            .await
+            .map_err(engine_error)
     }
 
     /// Returns complete paths while the capture deadline remains valid.
@@ -117,6 +126,16 @@ impl IndexedCaptureStore {
     }
 
     async fn read_record(&self, id: &str, now: DateTime<Utc>) -> Result<Record> {
+        self.read_record_bound(id, now)
+            .await
+            .map(|(record, _, _)| record)
+    }
+
+    async fn read_record_bound(
+        &self,
+        id: &str,
+        now: DateTime<Utc>,
+    ) -> Result<(Record, bytes::Bytes, String)> {
         let store = ScopedAuthorityStore::new(self.storage.clone().into());
         let (bytes, meta) = store
             .get_bounded_with_meta(&path(id)?, RECORD_LIMIT)
@@ -133,7 +152,7 @@ impl IndexedCaptureStore {
         {
             return Err(invalid("capture record identity, scope or expiry"));
         }
-        Ok(record)
+        Ok((record, bytes, meta.version))
     }
 
     fn decode(&self, record: &Record) -> Result<CapturedRevision> {
@@ -192,11 +211,13 @@ impl IndexedCaptureStore {
     /// # Errors
     /// Rejects missing, malformed, expired or incompatible capture records.
     pub async fn inventory(&self, id: &str) -> Result<IndexedCaptureInventory> {
-        let record = self.read_record(id, Utc::now()).await?;
+        let (record, record_bytes, record_version) = self.read_record_bound(id, Utc::now()).await?;
         let inventory = self.decode(&record)?.inventory();
         Ok(IndexedCaptureInventory {
             store: self.clone(),
             record,
+            record_bytes,
+            record_version,
             inventory,
         })
     }
@@ -427,14 +448,10 @@ mod tests {
         assert!(inventory.paths().unwrap().contains(&path("steps").unwrap()));
         let object = path("steps").unwrap();
         let original = storage.get_raw(&object).await.unwrap();
-        let mut record: Record = serde_json::from_slice(&original).unwrap();
-        record.epoch += 1;
+        let record: Record = serde_json::from_slice(&original).unwrap();
+        let replacement = serde_json::to_vec_pretty(&record).unwrap();
         storage
-            .put_raw(
-                &object,
-                serde_json::to_vec(&record).unwrap().into(),
-                WritePrecondition::None,
-            )
+            .put_raw(&object, replacement.into(), WritePrecondition::None)
             .await
             .unwrap();
         assert!(inventory.advance().await.is_err());

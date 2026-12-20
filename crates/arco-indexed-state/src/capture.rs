@@ -21,8 +21,10 @@ pub struct DependencyInventory {
 impl DependencyInventory {
     /// Reads at most eight new pages, within the normal range/byte session limits.
     /// Errors and cancellation leave progress unchanged. Each step uses cold caches.
-    pub async fn advance(&mut self) -> Result<Work> {
+    /// The owner admission check runs after reads, before any progress is committed.
+    pub async fn advance(&mut self, admit: impl FnOnce() -> Result<()>) -> Result<Work> {
         if self.pending.is_empty() {
+            admit()?;
             return Ok(Work::default());
         }
         let cold = Authority::with_head_codec(
@@ -65,6 +67,7 @@ impl DependencyInventory {
                 pending.extend(children.iter().cloned());
             }
         }
+        admit()?;
         self.pending = pending;
         self.seen.extend(added);
         self.paths
@@ -244,7 +247,7 @@ mod tests {
             assert!(inventory.paths().is_none());
             let mut steps = 0;
             while inventory.paths().is_none() {
-                let work = inventory.advance().await.unwrap();
+                let work = inventory.advance(|| Ok(())).await.unwrap();
                 assert!(work.range_reads <= 32 && work.bytes_read <= 512 * 1024);
                 assert_eq!(work.head_reads, 0);
                 steps += 1;
@@ -277,7 +280,7 @@ mod tests {
                         .all(Option::is_some)
                 );
             }
-            assert_eq!(inventory.advance().await.unwrap().range_reads, 0);
+            assert_eq!(inventory.advance(|| Ok(())).await.unwrap().range_reads, 0);
         }
     }
 
@@ -292,9 +295,16 @@ mod tests {
             .unwrap();
         let captured = authority.capture_current().await.unwrap();
         let mut inventory = captured.inventory();
+        assert!(
+            inventory
+                .advance(|| Err(invalid("owner deadline expired")))
+                .await
+                .is_err()
+        );
+        assert!(inventory.seen.is_empty() && inventory.paths.is_empty());
         // Poll once and cancel while the backend is blocked; no progress is committed.
         let gate = backend.gate.lock().await;
-        let mut future = Box::pin(inventory.advance());
+        let mut future = Box::pin(inventory.advance(|| Ok(())));
         tokio::select! {
             biased;
             _ = &mut future => panic!("blocked storage unexpectedly completed"),
@@ -314,14 +324,14 @@ mod tests {
         let path = page_path(&children.last().unwrap().digest);
         let bytes = storage.get_raw(&path).await.unwrap();
         storage.delete(&path).await.unwrap();
-        assert!(inventory.advance().await.is_err());
+        assert!(inventory.advance(|| Ok(())).await.is_err());
         assert!(inventory.seen.is_empty());
         storage
             .put_raw(&path, bytes, arco_core::WritePrecondition::DoesNotExist)
             .await
             .unwrap();
         while inventory.paths().is_none() {
-            inventory.advance().await.unwrap();
+            inventory.advance(|| Ok(())).await.unwrap();
         }
     }
 }

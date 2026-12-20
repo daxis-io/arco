@@ -222,6 +222,7 @@ async fn restart_requires_a_claim_and_retries_the_exact_stage() {
         storage.head_raw(&path).await.unwrap().unwrap().version,
         checkpoint.version
     );
+    drop(stage);
 }
 
 #[tokio::test]
@@ -254,6 +255,7 @@ async fn restart_recovers_lost_checkpoint_and_append_acknowledgements() {
         .await
         .unwrap();
     stage.assert_published_once().await;
+    drop(stage);
 }
 
 #[tokio::test]
@@ -293,6 +295,7 @@ async fn completion_requires_reading_proof_even_after_watermark_acknowledgement(
             .unwrap()
             .is_none()
     );
+    drop(stage);
 }
 
 #[tokio::test]
@@ -358,6 +361,7 @@ async fn changed_payload_foreign_scope_and_competing_slot_are_refused() {
     );
     assert!(storage.head_raw(STAGE_EVENT_PATH).await.unwrap().is_none());
     stage.assert_incomplete().await;
+    drop(stage);
 }
 
 #[tokio::test]
@@ -368,6 +372,7 @@ async fn existing_intent_must_match_the_prepared_bytes() {
     stage.claim(&stage.event, format!("{}\n", stage.json)).await;
     assert!(ledger.recover_migration_stage(&stage.id).await.is_err());
     stage.assert_incomplete().await;
+    drop(stage);
 }
 
 #[tokio::test]
@@ -398,6 +403,7 @@ async fn recovery_refuses_a_different_activation() {
     );
     assert!(storage.head_raw(STAGE_EVENT_PATH).await.unwrap().is_none());
     stage.assert_incomplete().await;
+    drop(stage);
 }
 
 #[tokio::test]
@@ -426,6 +432,7 @@ async fn recovery_requires_the_expected_predecessor() {
     );
     assert!(storage.head_raw(STAGE_EVENT_PATH).await.unwrap().is_none());
     stage.assert_incomplete().await;
+    drop(stage);
 }
 
 struct InterruptedWrite {

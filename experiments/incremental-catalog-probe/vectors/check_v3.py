@@ -4,7 +4,7 @@ import hashlib
 import json
 from pathlib import Path
 
-root = Path(__file__).resolve().parent
+root = Path(__file__).resolve().parents[3] / 'crates/arco-indexed-state/vectors'
 vectors = json.loads((root / 'page-v1.json').read_text())
 for vector in vectors:
     for _, cell in vector['node'].get('Leaf', []):

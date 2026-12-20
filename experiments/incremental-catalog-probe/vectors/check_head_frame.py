@@ -6,7 +6,7 @@ import json
 import sys
 from pathlib import Path
 
-root = Path(__file__).resolve().parent
+root = Path(__file__).resolve().parents[3] / 'crates/arco-indexed-state/vectors'
 
 
 def wire(value):

@@ -152,9 +152,10 @@ pub async fn plan_lineage_revoke(
         pre_state: &cut.pre_state,
         selected_rows: &rows,
     })?;
+    let grant_ids = rows.into_iter().map(|row| row.grant_id.clone()).collect();
     Ok(LineageRevokePlan {
         predecessor: cut.pre_state.metastore_head,
-        grant_ids: rows.iter().map(|row| row.grant_id.clone()).collect(),
+        grant_ids,
         binding,
     })
 }

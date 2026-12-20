@@ -85,3 +85,12 @@ remain byte-identical to the legacy codec. The checksum-call and serialized-byte
 counters remain comparable. Every row is still serialized and hashed; CPU work
 remains linear. Require byte equivalence and bounded scratch allocation tests,
 existing regression checks and complete command measurements before latency claims.
+
+
+The ignored `paired_checksum_cpu` release diagnostic compares the complete
+legacy owned-digest/JSON/hash calculation with the streaming calculation in
+one process. Inputs include binary values, tombstones, expiry and outbox data.
+Fixture construction and output checking stay outside timers; both lanes receive
+ten warmups, then twenty paired blocks with alternating order at each cardinality.
+Raw block timings and compiler/CPU/source receipts are retained. This isolates
+checksum cost; it does not establish complete-command or provider latency.

@@ -203,4 +203,65 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    #[ignore = "paired release diagnostic; includes checksum construction, serialization and hashing"]
+    fn paired_checksum_cpu() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        let mut samples = Vec::new();
+        for rows in [100_u64, 1_000, 10_000] {
+            let mut state = ReplayState::default();
+            for i in 0..rows {
+                state.kv.insert(
+                    i.to_be_bytes().to_vec(),
+                    StoredValue {
+                        bytes: Bytes::from(vec![255; 256]),
+                        generation: i,
+                        tombstone: i % 7 == 0,
+                        expires_at_ms: (i % 3 == 0).then_some(123_456),
+                    },
+                );
+            }
+            state.outbox.push(ControlMvpProjectionOutboxRecord::new(
+                "audit",
+                Bytes::from(vec![42; 1024]),
+            ));
+            let previous =
+                |state: &ReplayState| sha256_hex(&serde_json::to_vec(&legacy(state)).unwrap());
+            let expected = previous(&state);
+            assert_eq!(checksum(&state).unwrap(), expected);
+            for _ in 0..10 {
+                black_box(previous(black_box(&state)));
+                black_box(checksum(black_box(&state)).unwrap());
+            }
+            let iterations = if rows == 10_000 { 4 } else { 16 };
+            let mut blocks = Vec::new();
+            for block in 0..20 {
+                let mut ns = [0_u128; 2];
+                for lane in if block % 2 == 0 { [0, 1] } else { [1, 0] } {
+                    let started = Instant::now();
+                    for _ in 0..iterations {
+                        black_box(if lane == 0 {
+                            previous(black_box(&state))
+                        } else {
+                            checksum(black_box(&state)).unwrap()
+                        });
+                    }
+                    ns[lane] = started.elapsed().as_nanos();
+                }
+                blocks.push(serde_json::json!({"block":block,"legacy_ns":ns[0],"streamed_ns":ns[1],"iterations":iterations}));
+            }
+            assert_eq!(checksum(&state).unwrap(), expected);
+            samples.push(serde_json::json!({"rows":rows,"serialized_bytes":serde_json::to_vec(&legacy(&state)).unwrap().len(),"blocks":blocks}));
+        }
+        let report = serde_json::json!({"profile":if cfg!(debug_assertions) {"debug"} else {"release"},
+            "scope":"same-process alternating checksum construction/serialization/hash; no provider or complete-command latency claim",
+            "baseline":"legacy owned digest and full JSON buffer", "candidate":"borrowed digest and 64KiB streaming buffer",
+            "samples":samples});
+        if let Ok(path) = std::env::var("ARCO_CHECKSUM_CPU_REPORT") {
+            std::fs::write(path, serde_json::to_vec_pretty(&report).unwrap()).unwrap();
+        }
+    }
 }

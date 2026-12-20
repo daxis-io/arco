@@ -283,6 +283,8 @@ async fn markerless_historical_head_needs_a_durable_latest_watermark() {
         expected
     );
     assert_eq!(read(&fixture.storage, PENDING).await, None);
+
+    retire_and_assert_only_activation_changed(&fixture, &activation).await;
 }
 
 #[tokio::test]
@@ -362,12 +364,10 @@ async fn retirement_refuses_later_intent_only_and_reservation_only_slots_without
     }
 }
 
-#[tokio::test]
-async fn settled_retirement_changes_only_activation_and_retries_without_writing() {
-    let fixture = closed_fixture().await;
-    let original = require_ledger_protocol(&fixture.storage)
-        .await
-        .expect("active fixture");
+async fn retire_and_assert_only_activation_changed(
+    fixture: &Fixture,
+    original: &LedgerProtocolActivationV1,
+) -> LedgerProtocolActivationV1 {
     let mut before = scoped_objects(&fixture.storage).await;
     let (original_version, original_bytes) = before
         .remove(LEDGER_PROTOCOL_ACTIVATION_PATH)
@@ -380,16 +380,40 @@ async fn settled_retirement_changes_only_activation_and_retries_without_writing(
     )
     .await
     .expect("retire settled head");
-    assert!(!retired.is_active());
-    assert_eq!(retired.activation_id, original.activation_id);
-    let after = scoped_objects(&fixture.storage).await;
-    let mut without_activation = after.clone();
-    let (retired_version, retired_bytes) = without_activation
+    assert!(matches!(
+        &retired.state,
+        LedgerProtocolState::Retired { retired_by, reason, retired_at_ms }
+            if retired_by == "operator" && reason == "rollback"
+                && *retired_at_ms > original.drain.attested_at_ms
+    ));
+    let mut expected = original.clone();
+    expected.state = retired.state.clone();
+    assert_eq!(retired, expected);
+    assert_eq!(
+        load_ledger_protocol(&fixture.storage)
+            .await
+            .expect("read persisted retirement"),
+        Some(retired.clone())
+    );
+
+    let mut after = scoped_objects(&fixture.storage).await;
+    let (retired_version, retired_bytes) = after
         .remove(LEDGER_PROTOCOL_ACTIVATION_PATH)
         .expect("retired activation object");
     assert_ne!(retired_version, original_version);
     assert_ne!(retired_bytes, original_bytes);
-    assert_eq!(without_activation, before);
+    assert_eq!(after, before);
+    retired
+}
+
+#[tokio::test]
+async fn settled_retirement_changes_only_activation_and_retries_without_writing() {
+    let fixture = closed_fixture().await;
+    let original = require_ledger_protocol(&fixture.storage)
+        .await
+        .expect("active fixture");
+    let retired = retire_and_assert_only_activation_changed(&fixture, &original).await;
+    let after = scoped_objects(&fixture.storage).await;
     assert_eq!(
         retire_ledger_protocol(
             &fixture.storage,

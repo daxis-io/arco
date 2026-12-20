@@ -1,6 +1,7 @@
 use super::*;
 use crate::authz::migration::revoke::{LineageRevokePlan, plan_lineage_revoke};
 use crate::authz::securable::SecurableRef;
+use crate::metastore::events::ExternalLocationRecord;
 
 async fn catalog(tables: Vec<TableRecord>) -> Fixture {
     let mut fixture = Fixture::default();
@@ -24,14 +25,23 @@ async fn reuse_name(fixture: &mut Fixture, at_ms: i64) {
 }
 
 async fn revoke(fixture: &Fixture, frozen: &MigrationPlan) -> Result<LineageRevokePlan> {
+    revoke_on(fixture, frozen, &SecurableRef::table(X), Privilege::Select).await
+}
+
+async fn revoke_on(
+    fixture: &Fixture,
+    frozen: &MigrationPlan,
+    target: &SecurableRef,
+    privilege: Privilege,
+) -> Result<LineageRevokePlan> {
     let (storage, backend) = fixture.reader(None);
     let result = plan_lineage_revoke(
         &storage,
         CatalogAuthorityKind::Legacy,
         frozen,
-        &SecurableRef::table(X),
+        target,
         "p",
-        Privilege::Select,
+        privilege,
     )
     .await;
     backend.assert_read_only();
@@ -314,5 +324,212 @@ async fn reconciles_when_the_current_history_no_longer_proves_the_frozen_target(
     assert_reconciliation(
         &revoke(&fixture, &frozen).await.unwrap_err(),
         "frozen target mapping no longer proven",
+    );
+}
+
+#[tokio::test]
+async fn uuid_shaped_opaque_row_blocks_revoke_until_its_lineage_is_proven() {
+    const OPAQUE: &str = "01952b8d-0000-7000-8000-000000000014";
+    let mut fixture = catalog(vec![table(X, "name"), table(Y, "other")]).await;
+    for (id, target) in [("typed", X), ("different-live-id", Y)] {
+        fixture
+            .grant(
+                id,
+                grant(id, target, Type::Table, "SELECT", ADMISSION),
+                ADMISSION,
+            )
+            .await;
+    }
+    let frozen = fixture.report(options()).await;
+    assert_eq!(
+        revoke(&fixture, &frozen).await.unwrap().grant_ids,
+        ["typed"]
+    );
+
+    fixture
+        .grant(
+            "opaque",
+            grant("opaque", OPAQUE, Type::Table, "SELECT", RENAME),
+            RENAME,
+        )
+        .await;
+    let with_opaque = fixture.report(options()).await;
+    assert!(finding(
+        &with_opaque,
+        "active_target_missing_or_opaque_name",
+        Some("opaque")
+    ));
+    for report in [&frozen, &with_opaque] {
+        assert_reconciliation(
+            &revoke(&fixture, report).await.unwrap_err(),
+            "grant opaque: legacy source mapping is unproven",
+        );
+    }
+
+    // Creating a live object with those bytes does not settle this admission's opaque target.
+    fixture
+        .legacy(
+            2,
+            REUSE,
+            vec![table(X, "name"), table(Y, "other"), table(OPAQUE, "new")],
+            false,
+        )
+        .await;
+    assert_reconciliation(
+        &revoke(&fixture, &with_opaque).await.unwrap_err(),
+        "grant opaque: legacy source mapping is unproven",
+    );
+}
+
+#[tokio::test]
+async fn external_location_revoke_requires_evidence_for_opaque_rows() {
+    let mut fixture = catalog(Vec::new()).await;
+    for (id, name) in [(X, "warehouse"), (Y, "other")] {
+        fixture
+            .event(
+                name,
+                MetastoreMutation::ExternalLocationUpserted(ExternalLocationRecord {
+                    location_id: id.into(),
+                    name: name.into(),
+                    url: format!("s3://fixture-bucket/{name}"),
+                    credential_id: "fixture-credential".into(),
+                    owner: "operator".into(),
+                    lifecycle_state: LifecycleState::Active,
+                    updated_at_ms: OLD,
+                    properties: BTreeMap::new(),
+                }),
+                OLD,
+            )
+            .await;
+        fixture
+            .grant(
+                id,
+                grant(id, id, Type::ExternalLocation, "READ FILES", ADMISSION),
+                ADMISSION,
+            )
+            .await;
+    }
+    let target = SecurableRef::new(Type::ExternalLocation, X);
+    let frozen = fixture.report(options()).await;
+    assert_eq!(
+        revoke_on(&fixture, &frozen, &target, Privilege::ReadFiles)
+            .await
+            .unwrap()
+            .grant_ids,
+        [X]
+    );
+
+    fixture
+        .grant(
+            "opaque",
+            grant(
+                "opaque",
+                "warehouse",
+                Type::ExternalLocation,
+                "READ_FILES",
+                RENAME,
+            ),
+            RENAME,
+        )
+        .await;
+    let frozen = fixture.report(options()).await;
+    assert!(finding(
+        &frozen,
+        "active_target_missing_or_opaque_name",
+        Some("opaque")
+    ));
+    assert_reconciliation(
+        &revoke_on(&fixture, &frozen, &target, Privilege::ReadFiles)
+            .await
+            .unwrap_err(),
+        "grant opaque: legacy source mapping is unproven",
+    );
+}
+
+#[tokio::test]
+async fn stale_mapping_can_exclude_a_source_only_while_disjointness_is_proven() {
+    let mut fixture = catalog(vec![table(X, "name"), table(Y, "other")]).await;
+    let mut source = grant("legacy", "c.s.other", Type::Table, "SELECT", ADMISSION);
+    fixture.grant("admit", source.clone(), ADMISSION).await;
+    fixture
+        .grant(
+            "typed",
+            grant("typed", X, Type::Table, "SELECT", ADMISSION),
+            ADMISSION,
+        )
+        .await;
+    let historical = fixture.report(options()).await;
+    let approved = fixture
+        .report(PlanOptions {
+            approvals: Some(approval(&source, "admit", Y, "ws")),
+            ..options()
+        })
+        .await;
+
+    source.owner = "new-owner".into();
+    fixture.grant("metadata-only", source.clone(), RENAME).await;
+    assert_eq!(
+        revoke(&fixture, &historical).await.unwrap().grant_ids,
+        ["typed"]
+    );
+    for (report, target) in [(&historical, Y), (&approved, X)] {
+        assert_reconciliation(
+            &revoke_on(
+                &fixture,
+                report,
+                &SecurableRef::table(target),
+                Privilege::Select,
+            )
+            .await
+            .unwrap_err(),
+            "grant legacy: frozen source incarnation differs",
+        );
+    }
+
+    source.object_id = "c.s.name".into();
+    fixture
+        .grant("move-to-plausible-name", source.clone(), REUSE)
+        .await;
+    assert_reconciliation(
+        &revoke(&fixture, &historical).await.unwrap_err(),
+        "grant legacy: frozen source incarnation differs",
+    );
+
+    source.object_id = Y.into();
+    fixture
+        .grant("move-to-different-live-id", source, REUSE + 1)
+        .await;
+    assert_eq!(
+        revoke(&fixture, &historical).await.unwrap().grant_ids,
+        ["typed"]
+    );
+}
+
+#[tokio::test]
+async fn disabled_typed_rows_are_selected_but_disabled_legacy_rows_need_admission_proof() {
+    let mut fixture = catalog(vec![table(X, "name")]).await;
+    let typed = GrantRecord {
+        lifecycle_state: LifecycleState::Disabled,
+        ..grant("typed", X, Type::Table, "SELECT", ADMISSION)
+    };
+    fixture.grant("typed-disabled", typed, ADMISSION).await;
+    let mut source = grant("legacy", "c.s.name", Type::Table, "SELECT", ADMISSION);
+    fixture.grant("admit", source.clone(), ADMISSION).await;
+    let active = fixture.report(options()).await;
+    assert_eq!(
+        revoke(&fixture, &active).await.unwrap().grant_ids,
+        ["legacy", "typed"]
+    );
+
+    source.lifecycle_state = LifecycleState::Disabled;
+    fixture.grant("legacy-disabled", source, RENAME).await;
+    assert_reconciliation(
+        &revoke(&fixture, &active).await.unwrap_err(),
+        "grant legacy: frozen source incarnation differs",
+    );
+    let disabled = fixture.report(options()).await;
+    assert_reconciliation(
+        &revoke(&fixture, &disabled).await.unwrap_err(),
+        "grant legacy: legacy source mapping is unproven",
     );
 }

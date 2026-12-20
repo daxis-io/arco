@@ -6,8 +6,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::{
-    Admission, Cut, Mapping, MigrationPlan, PlanOptions, PreState, Proof, admissions,
-    authority_name, is_catalog_name_candidate, matching_names, read_cut,
+    Admission, Cut, Mapping, MigrationPlan, ObjectRef, Objects, Plan, PlanOptions, PreState, Proof,
+    admissions, all_objects, authority_name, matching_names, read_cut, same_tuple,
 };
 use crate::authz::privileges::Privilege;
 use crate::authz::securable::SecurableRef;
@@ -69,12 +69,12 @@ pub async fn plan_lineage_revoke(
             .and_modify(|entry| *entry = None)
             .or_insert(Some(mapping));
     }
-    let ambiguous = frozen
-        .blockers
-        .iter()
-        .filter(|finding| finding.reason == "legacy_id_or_name_ambiguous")
-        .filter_map(|finding| finding.grant_id.as_deref())
-        .collect::<BTreeSet<_>>();
+    let unresolved = unresolved_addresses(frozen);
+    let metastore_id = storage
+        .scope()
+        .metastore_id()
+        .unwrap_or_else(|| storage.workspace_id());
+    let objects = all_objects(&cut.history.current, metastore_id, &cut.state);
     let admitted = admissions(&cut.retained.events, &cut.retained.witnesses);
     let kind = target.securable_type();
     let mut grant_ids = Vec::new();
@@ -85,20 +85,36 @@ pub async fn plan_lineage_revoke(
             && row.privilege.parse::<Privilege>() == Ok(privilege)
     }) {
         let id = row.grant_id.as_str();
+        let exact_target = target.is_named_by(&row.object_type, &row.object_id);
+        let direct = !unresolved
+            .get(id)
+            .is_some_and(|prior| same_tuple(prior, row))
+            && names_live_id(&objects, kind, &row.object_id);
         if let Some(mapping) = mappings.get(id) {
             let mapping =
                 mapping.ok_or_else(|| grant_reconciliation(id, "conflicting frozen mappings"))?;
-            validate_source(&cut, row, mapping, admitted.get(id).copied())?;
-            if mapping.target.kind == kind && mapping.target.id == target.id() {
+            if direct && !exact_target && !same_tuple(&mapping.pre_state.legacy_grant, row) {
+                continue;
+            }
+            let selects_source =
+                target.is_named_by(mapping.target.kind.as_str(), &mapping.target.id);
+            validate_source(
+                &cut,
+                row,
+                mapping,
+                admitted.get(id).copied(),
+                selects_source,
+            )?;
+            if selects_source {
                 grant_ids.push(row.grant_id.clone());
             }
-        } else if unresolved_name(&cut, &ambiguous, target, row) {
+        } else if !direct {
             return Err(grant_reconciliation(
                 id,
                 "legacy source mapping is unproven",
             ));
-        } else if target.is_named_by(&row.object_type, &row.object_id) {
-            // Direct immutable-ID rows already name the typed tuple, regardless of provenance.
+        } else if exact_target {
+            // A disabled direct row still names this tuple. Legacy selection needs admission evidence.
             grant_ids.push(row.grant_id.clone());
         }
     }
@@ -108,11 +124,40 @@ pub async fn plan_lineage_revoke(
     })
 }
 
+fn unresolved_addresses(frozen: &Plan) -> BTreeMap<&str, &GrantRecord> {
+    let ids = frozen
+        .blockers
+        .iter()
+        .filter(|finding| {
+            matches!(
+                finding.reason,
+                "legacy_id_or_name_ambiguous"
+                    | "legacy_baseline_target_ambiguous"
+                    | "legacy_baseline_target_missing"
+                    | "active_target_missing_or_opaque_name"
+                    | "catalog_target_unavailable"
+                    | "ambiguous_historical_name"
+                    | "clock_skew_ambiguous_history"
+                    | "historical_target_not_live"
+            )
+        })
+        .filter_map(|finding| finding.grant_id.as_deref())
+        .collect::<BTreeSet<_>>();
+    frozen
+        .unresolved_grants
+        .iter()
+        .map(|source| &source.legacy_grant)
+        .filter(|row| ids.contains(row.grant_id.as_str()))
+        .map(|row| (row.grant_id.as_str(), row))
+        .collect()
+}
+
 fn validate_source(
     cut: &Cut,
     row: &GrantRecord,
     mapping: &Mapping,
     admission: Option<Admission<'_>>,
+    selects_source: bool,
 ) -> Result<()> {
     let source = &mapping.pre_state;
     let id = row.grant_id.as_str();
@@ -121,7 +166,12 @@ fn validate_source(
         .get(id)
         .map(std::result::Result::as_ref)
         .transpose();
-    if &source.legacy_grant != row
+    // Only history can independently exclude a metadata-updated source at the same admission.
+    let requires_exact_row =
+        selects_source || matches!(mapping.proof, Proof::OperatorApproval { .. });
+    if (requires_exact_row && &source.legacy_grant != row)
+        || !same_tuple(&source.legacy_grant, row)
+        || source.legacy_grant.identity_cut != row.identity_cut
         || !admission.is_some_and(|(event, _)| {
             source.admission_event_id.as_deref() == Some(event.event_id.as_str())
                 && source.admission_sequence == Some(event.sequence)
@@ -186,21 +236,13 @@ fn check_prefix(cut: &Cut, frozen: &PreState) -> Result<()> {
     Ok(())
 }
 
-fn unresolved_name(
-    cut: &Cut,
-    ambiguous: &BTreeSet<&str>,
-    target: &SecurableRef,
-    row: &GrantRecord,
-) -> bool {
-    let kind = target.securable_type();
-    if !matches!(kind, Type::Catalog | Type::Schema | Type::Table) {
-        return false;
-    }
-    // Current names can expose ambiguity, but only frozen admission proof can
-    // select a legacy source. An unclassified name may have referred to any ID.
-    is_catalog_name_candidate(kind, &row.object_id)
-        || ambiguous.contains(row.grant_id.as_str())
-        || !matching_names(&cut.history.current, kind, &row.object_id).is_empty()
+fn names_live_id(objects: &Objects, kind: Type, id: &str) -> bool {
+    objects.contains_key(&ObjectRef::new(kind, id))
+        && matching_names(objects, kind, id).is_empty()
+        && !(kind.is_storage_governance()
+            && objects
+                .iter()
+                .any(|(key, object)| key.kind == kind && key.id != id && object.name == id))
 }
 
 fn reconcile(reason: impl std::fmt::Display) -> CatalogError {

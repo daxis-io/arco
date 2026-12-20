@@ -45,8 +45,8 @@ EXTRA = [
             "rust-toolchain.toml",
             "crates/arco-catalog/src/authz/formats.rs",
             "crates/arco-catalog/src/catalog_authority.rs",
-            "vendor/object_store-0.11.2/src/client/retry.rs",
-            "vendor/object_store-0.11.2/src/lib.rs",
+            "vendor/object_store-0.14.3/src/client/retry.rs",
+            "vendor/object_store-0.14.3/src/lib.rs",
         )
     ),
     STORAGE / "Cargo.toml",

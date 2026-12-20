@@ -85,6 +85,8 @@ pub mod credential_vending;
 pub mod delta_replay_index;
 pub mod error;
 pub mod event_writer;
+#[cfg(feature = "fault-injection")]
+pub mod fault;
 pub mod gc;
 pub mod governance;
 pub mod idempotency;
@@ -97,6 +99,8 @@ pub mod metastore;
 pub mod metrics;
 pub mod objects;
 pub mod parquet_util;
+#[cfg(feature = "test-utils")]
+pub mod qualification_inline;
 mod read_model;
 pub mod reader;
 pub mod reconciler;

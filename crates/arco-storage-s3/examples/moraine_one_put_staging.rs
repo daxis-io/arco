@@ -32,7 +32,14 @@ static SCOPE: OnceLock<(String, String)> = OnceLock::new();
 
 static WARM_VERIFY: OnceLock<bool> = OnceLock::new();
 
-fn check_scope(method: &str, host: &str, path: &str, prefix: Option<&str>, if_match: bool) {
+fn check_scope(
+    method: &str,
+    host: &str,
+    path: &str,
+    prefix: Option<&str>,
+    if_match: bool,
+    _if_none_match_star: bool,
+) {
     if let Some(command) = combined::COMMAND.get() {
         if combined::admit(command, method, host, path, prefix, if_match).is_err() {
             let _ = emit(&json!({"error":"combined request outside admitted scope"}));

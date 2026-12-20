@@ -11,26 +11,24 @@ use arco_core::ScopedStorage;
 use std::collections::BTreeSet;
 
 impl WorkerPull {
-    /// Enables selected terminal replay for an offline fixture.
-    #[doc(hidden)]
+    /// Enables capture and keyed replay of settled compute outcomes on projection expiry.
     #[must_use]
-    pub fn with_fixture_selected_terminal_replay(mut self) -> Self {
-        self.fixture_selected_terminal_replay = true;
+    pub fn with_selected_terminal_replay(mut self) -> Self {
+        self.selected_terminal_replay = true;
         self
     }
 
     /// Reads a terminal summary from the same selected revision as the folded projection.
     /// The caller must authorize the exact keyed POST and verify its frozen plan first.
-    #[doc(hidden)]
     #[must_use]
-    pub fn fixture_selected_terminal_state(
+    pub fn selected_terminal_state(
         &self,
         manifest: &OrchestrationManifest,
         fold: &FoldState,
         plan: &AcceptedRunPlan,
         digest: &str,
     ) -> Option<RunState> {
-        if !self.fixture_selected_terminal_replay {
+        if !self.selected_terminal_replay {
             return None;
         }
         let frozen = validate_pull_plan(plan).ok()?;
@@ -40,6 +38,15 @@ impl WorkerPull {
             || identity.plan_id != frozen.plan_id
             || identity.sha256 != digest
             || identity.key != frozen.key
+            || identity.tasks != frozen.task_count
+            || identity.retry_policy.as_deref() != frozen.retry_policy
+            || identity.snapshot_bound != Some(false)
+            || identity.native_delta.is_some()
+            || plan.native_delta.is_some()
+            || plan
+                .task_payloads
+                .values()
+                .any(|payload| !matches!(accepted_delta_snapshot(payload), Ok(None)))
             || fold.runs.contains_key(frozen.run_id)
             || fold.tasks.keys().any(|(id, _)| id == frozen.run_id)
         {

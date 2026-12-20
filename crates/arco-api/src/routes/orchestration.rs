@@ -4286,8 +4286,6 @@ async fn reconcile_reserved_plan(
     let projection = crate::worker_pull_pilot_tests::REPLAY_STATUS_LOOKUP.scope((), projection);
     match projection.await {
         Ok((selected, folded)) => {
-            #[cfg(not(all(test, feature = "test-utils")))]
-            let _ = selected;
             if let Some(run) = folded.runs.get(&reservation.run_id) {
                 let tasks: Vec<_> = folded
                     .tasks
@@ -4298,14 +4296,13 @@ async fn reconcile_reserved_plan(
                     return Ok(Some(map_run_row_state(run, &tasks)));
                 }
             }
-            #[cfg(all(test, feature = "test-utils"))]
             if let (Some(pilot), Some(plan), Some(digest)) = (
                 state.worker_pull_pilot(),
                 accepted.as_ref(),
                 reservation.accepted_plan_sha256.as_deref(),
             ) && let Some(terminal) = pilot
                 .host
-                .fixture_selected_terminal_state(&selected, &folded, plan, digest)
+                .selected_terminal_state(&selected, &folded, plan, digest)
             {
                 return Ok(Some(map_run_state(terminal)));
             }

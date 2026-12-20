@@ -1093,9 +1093,8 @@ impl MicroCompactor {
                 .last_committed_event_id
                 .as_deref()
                 .and_then(event_id_reference_time);
-            #[cfg(any(test, feature = "test-utils"))]
-            let mut fixture_terminal_authority = pull
-                .filter(|update| update.fixture_selected_terminal_replay)
+            let mut terminal_authority = pull
+                .filter(|update| update.selected_terminal_replay)
                 .map(|update| Box::new(update.state.clone()));
             for (_, event) in &events {
                 if self.tombstone_mode.emits()
@@ -1106,11 +1105,10 @@ impl MicroCompactor {
                     )
                 {
                     let expired = expired_terminal_runs(&state, reference, &self.retention_limits);
-                    #[cfg(any(test, feature = "test-utils"))]
-                    if let (Some(before), Some(authority)) = (
-                        manifest.worker_pull.as_ref(),
-                        fixture_terminal_authority.as_mut(),
-                    ) {
+                    if let (Some(before), Some(authority)) =
+                        (manifest.worker_pull.as_ref(), terminal_authority.as_mut())
+                        && !expired.is_empty()
+                    {
                         Box::pin(authority.capture_expiring_terminal(
                             &self.storage,
                             before,
@@ -1313,11 +1311,9 @@ impl MicroCompactor {
                 false
             };
 
-            #[cfg(any(test, feature = "test-utils"))]
-            if let (Some(before), Some(authority)) = (
-                manifest.worker_pull.as_ref(),
-                fixture_terminal_authority.as_mut(),
-            ) {
+            if let (Some(before), Some(authority)) =
+                (manifest.worker_pull.as_ref(), terminal_authority.as_mut())
+            {
                 // The same deletion diff proves expiry in an L0 delta or a direct base rewrite.
                 authority.retain_expired_terminal(before, storage_changed.then_some(&deletions));
             }
@@ -1353,11 +1349,8 @@ impl MicroCompactor {
                 || (event_paths.is_empty() && (fencing_token.is_some() || replay.is_some()));
             if let Some(update) = pull {
                 manifest.promote_base_schema(super::manifest::MANIFEST_SCHEMA_VERSION_WORKER_PULL);
-                #[cfg(any(test, feature = "test-utils"))]
-                let mut authority = fixture_terminal_authority
-                    .map_or_else(|| update.state.clone(), |authority| *authority);
-                #[cfg(not(any(test, feature = "test-utils")))]
-                let mut authority = update.state.clone();
+                let mut authority =
+                    terminal_authority.map_or_else(|| update.state.clone(), |authority| *authority);
                 // Only the pointer-selected manifest admits inline facts. Raw ledger listings
                 // cannot discover, replay, or grant authority from an abandoned proposal.
                 authority.events.clone_from(&update.events);

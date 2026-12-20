@@ -10,7 +10,7 @@ fn host(clock: &ManualClock, storage: &ScopedStorage) -> WorkerPull {
     host.compactor = host.compactor.with_retention_limits(RetentionLimits {
         terminal_run_days: 1,
     });
-    host.with_fixture_selected_terminal_replay()
+    host.with_selected_terminal_replay()
 }
 
 async fn finish(
@@ -174,7 +174,7 @@ async fn selected_terminal_states_follow_real_expiry_and_survive_later_compactio
             .unwrap();
         assert_eq!(verified.events[0].event_id, plan.events[0].event_id);
         assert_eq!(
-            reopened.fixture_selected_terminal_state(&selected, &fold, &verified, &identity.sha256),
+            reopened.selected_terminal_state(&selected, &fold, &verified, &identity.sha256),
             Some(*expected)
         );
         assert_eq!(
@@ -202,17 +202,17 @@ async fn selected_terminal_states_follow_real_expiry_and_survive_later_compactio
     for (id, plan, _, _, expected, _) in &cases {
         let digest = &authority.accepted_runs[*id].sha256;
         assert_eq!(
-            reopened.fixture_selected_terminal_state(&later, &fold, plan, digest),
+            reopened.selected_terminal_state(&later, &fold, plan, digest),
             Some(*expected)
         );
         assert_eq!(
-            reopened.fixture_selected_terminal_state(&later, &fold, plan, "wrong"),
+            reopened.selected_terminal_state(&later, &fold, plan, "wrong"),
             None
         );
     }
     let digest = &authority.accepted_runs["lost-plan"].sha256;
     assert_eq!(
-        reopened.fixture_selected_terminal_state(&later, &fold, &lost, digest),
+        reopened.selected_terminal_state(&later, &fold, &lost, digest),
         None
     );
 }
@@ -402,9 +402,44 @@ async fn selected_terminal_capture_refuses_incomplete_or_pending_evidence() {
             dispatch.run_id = "settled".into();
             pending
         },
+        {
+            let mut active = fold.clone();
+            active
+                .tasks
+                .get_mut(&("settled".into(), "task-000".into()))
+                .unwrap()
+                .state = TaskState::Running;
+            active
+        },
     ] {
         let mut next = before.clone();
         next.capture_expiring_terminal(&storage, &before, &bad_fold, &expired)
+            .await;
+        assert!(next.accepted_runs["settled"].terminal.is_none());
+    }
+    let mut active = before.clone();
+    active.receipts.get_mut("settled").unwrap().phase = Phase::Active;
+    active
+        .capture_expiring_terminal(&storage, &before, &fold, &expired)
+        .await;
+    assert!(active.accepted_runs["settled"].terminal.is_none());
+
+    let mut permitted = before.clone();
+    permitted.permits[0] = Some(before.receipts["settled"].generation);
+    permitted
+        .capture_expiring_terminal(&storage, &before, &fold, &expired)
+        .await;
+    assert!(permitted.accepted_runs["settled"].terminal.is_none());
+
+    for snapshot_bound in [None, Some(true)] {
+        let mut ineligible = before.clone();
+        ineligible
+            .accepted_runs
+            .get_mut("settled")
+            .unwrap()
+            .snapshot_bound = snapshot_bound;
+        let mut next = ineligible.clone();
+        next.capture_expiring_terminal(&storage, &ineligible, &fold, &expired)
             .await;
         assert!(next.accepted_runs["settled"].terminal.is_none());
     }

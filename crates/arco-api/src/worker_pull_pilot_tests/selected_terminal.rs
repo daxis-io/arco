@@ -4,10 +4,16 @@ use arco_flow::orchestration::{
     compactor::{DeltaDeletions, MicroCompactor, RetentionLimits, RunState},
     events::OrchestrationEventData,
     run_key::get_reservation,
+    worker_pull::WorkerPull,
 };
 use chrono::{DateTime, TimeDelta};
 use ulid::Ulid;
 
+#[allow(clippy::significant_drop_tightening)]
+#[path = "../../../arco-flow/examples/operator_owned_dispatcher/persistent_flow_backend.rs"]
+mod persistent_flow_backend;
+
+const INTENT: &str = "proof/alpha";
 const KEY: &str = "keyed-terminal-replay";
 const FRONTIER: &str = "terminal-expiry-frontier";
 
@@ -51,41 +57,49 @@ async fn keyed_post(router: &Router, user: &str, intent: Value) -> (StatusCode, 
     call(router, Method::POST, RUNS, user, Some(KEY), intent).await
 }
 
+async fn complete_keyed_run(router: &Router, user: &str) -> (Value, Value, (StatusCode, Value)) {
+    let intent = json!({"selection": [INTENT]});
+    assert_eq!(
+        call(router, Method::POST, MANIFESTS, user, None, manifest())
+            .await
+            .0,
+        StatusCode::CREATED
+    );
+    let (status, created) = keyed_post(router, user, intent.clone()).await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    assert_eq!(created["created"], true);
+    assert!(created.get("stateUnavailable").is_none());
+    let id = created["runId"].as_str().unwrap();
+    assert!(created["createdAt"].is_string());
+
+    let grant = claim(router, "claim-before-expiry").await;
+    assert_eq!(grant["grant"]["envelope"]["runId"], id);
+    assert_eq!(callback(router, &grant, "started").await.0, StatusCode::OK);
+    let completed = callback(router, &grant, "completed").await;
+    assert_eq!(completed.0, StatusCode::OK);
+    assert_eq!(completed.1["finalState"], "SUCCEEDED");
+    let mut expected = created;
+    expected["created"] = json!(false);
+    expected["state"] = json!("SUCCEEDED");
+    assert_eq!(
+        keyed_post(router, user, intent).await,
+        (StatusCode::OK, expected.clone())
+    );
+
+    (expected, grant, completed)
+}
+
 #[allow(clippy::too_many_lines)]
 async fn assert_keyed_terminal_expiry(capture: bool, direct_base: bool) {
     let fixture = Fixture::new();
     let user = jwt(WORKSPACE);
     let server = fixture.server(true);
     let router = server.test_router();
-    let intent = json!({"selection": ["proof/alpha"]});
-    assert_eq!(
-        call(&router, Method::POST, MANIFESTS, &user, None, manifest())
-            .await
-            .0,
-        StatusCode::CREATED
-    );
-    let (status, created) = keyed_post(&router, &user, intent.clone()).await;
-    assert_eq!(status, StatusCode::CREATED, "{created}");
-    assert_eq!(created["created"], true);
-    assert!(created.get("stateUnavailable").is_none());
-    let id = created["runId"].as_str().unwrap();
-    let plan_id = created["planId"].as_str().unwrap();
-    assert!(created["createdAt"].is_string());
+    let intent = json!({"selection": [INTENT]});
+    let (expected, grant, completed) = complete_keyed_run(&router, &user).await;
+    let id = expected["runId"].as_str().unwrap();
+    let plan_id = expected["planId"].as_str().unwrap();
     let url = format!("{RUNS}/{id}");
-
-    let grant = claim(&router, "claim-before-expiry").await;
-    assert_eq!(grant["grant"]["envelope"]["runId"], id);
-    assert_eq!(callback(&router, &grant, "started").await.0, StatusCode::OK);
-    let completed = callback(&router, &grant, "completed").await;
-    assert_eq!(completed.0, StatusCode::OK);
-    assert_eq!(completed.1["finalState"], "SUCCEEDED");
-    let mut expected = created.clone();
-    expected["created"] = json!(false);
-    expected["state"] = json!("SUCCEEDED");
-    assert_eq!(
-        keyed_post(&router, &user, intent.clone()).await,
-        (StatusCode::OK, expected.clone())
-    );
 
     let storage = fixture.storage();
     let reservation = get_reservation(&storage, KEY).await.unwrap().unwrap();
@@ -111,17 +125,26 @@ async fn assert_keyed_terminal_expiry(capture: bool, direct_base: bool) {
         before = compactor.load_state().await.unwrap().0;
         assert_eq!(before.l0_count + 1, before.l0_limits.max_count);
     }
-    let (_, pilot) = crate::worker_pull_pilot::WorkerPullPilot::load(
-        fixture.file.path(),
-        fixture.backend.clone(),
-        server.config(),
-    )
-    .unwrap();
-    let host = pilot.host;
+    let before_identity =
+        selected_manifest(&fixture).await["worker_pull"]["accepted_runs"][id].clone();
     let host = if capture {
-        host.with_fixture_selected_terminal_replay()
+        crate::worker_pull_pilot::WorkerPullPilot::load(
+            fixture.file.path(),
+            fixture.backend.clone(),
+            server.config(),
+        )
+        .unwrap()
+        .1
+        .host
     } else {
-        host
+        // Model a writer that expires the projection without producing a summary.
+        let config: Value =
+            serde_json::from_slice(&std::fs::read(fixture.file.path()).unwrap()).unwrap();
+        WorkerPull::new(
+            storage.clone(),
+            serde_json::from_value(config["host"].clone()).unwrap(),
+        )
+        .unwrap()
     };
     let cut = host.accept_plan(&later).await.unwrap();
     drop(router);
@@ -153,11 +176,13 @@ async fn assert_keyed_terminal_expiry(capture: bool, direct_base: bool) {
     assert!(!projection.runs.contains_key(id));
     assert!(projection.tasks.keys().all(|(run_id, _)| run_id != id));
     let authority = selected_manifest(&fixture).await["worker_pull"].clone();
-    assert_eq!(authority["accepted_runs"][id]["sha256"], digest);
+    let mut identity = authority["accepted_runs"][id].clone();
+    assert_eq!(identity["sha256"], digest);
     assert_eq!(
-        authority["accepted_runs"][id].get("terminal"),
-        capture.then_some(&json!(1))
+        identity.as_object_mut().unwrap().remove("terminal"),
+        capture.then_some(json!(1))
     );
+    assert_eq!(identity, before_identity);
     assert_eq!(authority["permits"], json!([null, null]));
     assert_eq!(authority["receipts"].as_object().unwrap().len(), 1);
     assert!(projection.dispatch_outbox.is_empty());
@@ -167,9 +192,9 @@ async fn assert_keyed_terminal_expiry(capture: bool, direct_base: bool) {
     let frozen = format!("accepted_plans/{plan_id}.json");
     let pointer_version = storage.head_raw(pointer).await.unwrap().unwrap().version;
     let frozen_version = storage.head_raw(&frozen).await.unwrap().unwrap().version;
-    let reopened = fixture
-        .server(true)
-        .test_router_with_selected_terminal_replay();
+    let key_path = reservation_path(KEY);
+    let key_version = storage.head_raw(&key_path).await.unwrap().unwrap().version;
+    let reopened = fixture.router(true);
     let mut unavailable = expected.clone();
     unavailable["state"] = json!("PENDING");
     unavailable["stateUnavailable"] = json!(true);
@@ -178,18 +203,13 @@ async fn assert_keyed_terminal_expiry(capture: bool, direct_base: bool) {
         (
             StatusCode::OK,
             if capture {
-                expected
+                expected.clone()
             } else {
                 unavailable.clone()
             }
         )
     );
 
-    let production = fixture.router(true);
-    assert_eq!(
-        keyed_post(&production, &user, intent.clone()).await,
-        (StatusCode::OK, unavailable.clone())
-    );
     assert_eq!(callback(&reopened, &grant, "completed").await, completed);
     let (status, body) = keyed_post(
         &reopened,
@@ -233,6 +253,10 @@ async fn assert_keyed_terminal_expiry(capture: bool, direct_base: bool) {
         storage.head_raw(&frozen).await.unwrap().unwrap().version,
         frozen_version
     );
+    assert_eq!(
+        storage.head_raw(&key_path).await.unwrap().unwrap().version,
+        key_version
+    );
     let (_, replayed) = compactor.load_state().await.unwrap();
     assert!(replayed.dispatch_outbox.is_empty());
     assert_eq!(selected_manifest(&fixture).await["worker_pull"], authority);
@@ -241,7 +265,7 @@ async fn assert_keyed_terminal_expiry(capture: bool, direct_base: bool) {
         let miss = &fixture.backend.miss_next_reservation_read;
         miss.store(true, Ordering::SeqCst);
         assert_eq!(
-            keyed_post(&production, &user, intent.clone()).await,
+            keyed_post(&reopened, &user, intent.clone()).await,
             (StatusCode::OK, unavailable)
         );
         assert!(!miss.load(Ordering::SeqCst));
@@ -249,6 +273,9 @@ async fn assert_keyed_terminal_expiry(capture: bool, direct_base: bool) {
             storage.head_raw(pointer).await.unwrap().unwrap().version,
             pointer_version
         );
+    }
+    if capture && !direct_base {
+        assert_selected_evidence_rejected(&storage, &reopened, &user, id).await;
     }
     storage.delete(&frozen).await.unwrap();
     assert_eq!(
@@ -259,6 +286,49 @@ async fn assert_keyed_terminal_expiry(capture: bool, direct_base: bool) {
         storage.head_raw(pointer).await.unwrap().unwrap().version,
         pointer_version
     );
+}
+
+async fn assert_selected_evidence_rejected(
+    storage: &arco_core::ScopedStorage,
+    router: &Router,
+    user: &str,
+    run_id: &str,
+) {
+    let pointer: Value = serde_json::from_slice(
+        &storage
+            .get_raw(orchestration_manifest_pointer_path())
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let path = pointer["manifest_path"].as_str().unwrap();
+    let original = storage.get_raw(path).await.unwrap();
+    for (field, value, expected) in [
+        ("key", json!("different-key"), StatusCode::CONFLICT),
+        ("plan_id", json!("different-plan"), StatusCode::CONFLICT),
+        ("sha256", json!("a".repeat(64)), StatusCode::CONFLICT),
+        ("terminal", json!(255), StatusCode::SERVICE_UNAVAILABLE),
+    ] {
+        let mut invalid: Value = serde_json::from_slice(&original).unwrap();
+        invalid["worker_pull"]["accepted_runs"][run_id][field] = value;
+        storage
+            .put_raw(
+                path,
+                serde_json::to_vec(&invalid).unwrap().into(),
+                WritePrecondition::None,
+            )
+            .await
+            .unwrap();
+        let before = state_versions(storage.backend().as_ref()).await;
+        let (status, body) = keyed_post(router, user, json!({"selection": [INTENT]})).await;
+        assert_eq!(status, expected, "{body}");
+        assert!(body.get("stateUnavailable").is_none());
+        assert_eq!(state_versions(storage.backend().as_ref()).await, before);
+    }
+    storage
+        .put_raw(path, original, WritePrecondition::None)
+        .await
+        .unwrap();
 }
 
 #[tokio::test]
@@ -324,4 +394,111 @@ async fn opted_in_keyed_post_reopens_direct_base_terminal_summary() {
 #[tokio::test]
 async fn opted_in_keyed_post_preserves_direct_base_missing_summary_fallback() {
     Box::pin(assert_keyed_terminal_expiry(false, true)).await;
+}
+
+const ACTOR_DIR: &str = "ARCO_TERMINAL_REPLAY_ACTOR_DIR";
+const ACTOR_PHASE: &str = "ARCO_TERMINAL_REPLAY_ACTOR_PHASE";
+
+#[tokio::test]
+async fn keyed_terminal_replay_survives_process_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let module = module_path!().split_once("::").unwrap().1;
+    let actor = format!("{module}::terminal_replay_actor");
+    for phase in ["expire", "replay"] {
+        let mut command = tokio::process::Command::new(std::env::current_exe().unwrap());
+        let output = tokio::time::timeout(
+            Duration::from_secs(60),
+            command
+                .args(["--ignored", "--exact", &actor])
+                .env(ACTOR_DIR, dir.path())
+                .env(ACTOR_PHASE, phase)
+                .kill_on_drop(true)
+                .output(),
+        )
+        .await
+        .expect("terminal replay actor must exit")
+        .unwrap();
+        assert!(
+            output.status.success(),
+            "{phase}: {}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            dir.path().join(phase).is_file(),
+            "{phase} actor did not run"
+        );
+    }
+}
+
+#[tokio::test]
+#[ignore = "child actor for keyed_terminal_replay_survives_process_restart"]
+async fn terminal_replay_actor() {
+    let dir = std::path::PathBuf::from(std::env::var_os(ACTOR_DIR).unwrap());
+    let phase = std::env::var(ACTOR_PHASE).unwrap();
+    let backend = Arc::new(
+        persistent_flow_backend::PersistentFlowBackend::open(&dir.join("flow.json")).unwrap(),
+    );
+    let storage = arco_core::ScopedStorage::new(backend.clone(), TENANT, WORKSPACE)
+        .unwrap()
+        .with_storage_prefix(PREFIX)
+        .unwrap();
+    let file = pilot_config_file();
+    let server = pilot_server(Some(file.path()), backend.clone());
+    let router = server.test_router();
+    let user = jwt(WORKSPACE);
+    let compactor = MicroCompactor::new(storage.clone());
+    let receipt = match phase.as_str() {
+        "expire" => {
+            MicroCompactor::provision_workspace(&storage).await.unwrap();
+            let (expected, _, _) = complete_keyed_run(&router, &user).await;
+            let id = expected["runId"].as_str().unwrap();
+            let reservation = get_reservation(&storage, KEY).await.unwrap().unwrap();
+            let plan = load_accepted_run_plan(
+                &storage,
+                id,
+                &reservation.plan_id,
+                reservation.accepted_plan_sha256.as_deref().unwrap(),
+            )
+            .await
+            .unwrap();
+            let (_, projection) = compactor.load_state().await.unwrap();
+            let frontier = frontier_plan(plan, &projection.runs[id].row_version);
+            let (_, pilot) = crate::worker_pull_pilot::WorkerPullPilot::load(
+                file.path(),
+                backend,
+                server.config(),
+            )
+            .unwrap();
+            pilot.host.accept_plan(&frontier).await.unwrap();
+            let (_, projection) = compactor.load_state().await.unwrap();
+            assert!(!projection.runs.contains_key(id));
+            json!({"pid": std::process::id(), "response": expected})
+        }
+        "replay" => {
+            let expired: Value =
+                serde_json::from_slice(&std::fs::read(dir.join("expire")).unwrap()).unwrap();
+            assert_ne!(expired["pid"], json!(std::process::id()));
+            let before = state_versions(backend.as_ref()).await;
+            assert_eq!(
+                keyed_post(&router, &user, json!({"selection": [INTENT]})).await,
+                (StatusCode::OK, expired["response"].clone())
+            );
+            assert_eq!(state_versions(backend.as_ref()).await, before);
+            json!({"pid": std::process::id(), "response": expired["response"]})
+        }
+        _ => panic!("unknown actor phase"),
+    };
+    std::fs::write(dir.join(phase), receipt.to_string()).unwrap();
+}
+
+async fn state_versions(backend: &dyn StorageBackend) -> Vec<(String, String)> {
+    backend
+        .list("")
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|object| !object.path.ends_with(orchestration_compaction_lock_path()))
+        .map(|object| (object.path, object.version))
+        .collect()
 }

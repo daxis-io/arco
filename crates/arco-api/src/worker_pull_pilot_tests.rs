@@ -134,20 +134,7 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Self {
-        let mut file = tempfile::NamedTempFile::new().unwrap();
-        write!(
-            file,
-            "{}",
-            json!({
-                "tenant": TENANT, "workspace": WORKSPACE, "storagePrefix": PREFIX,
-                "host": {
-                    "permits": 2, "callbackBaseUrl": "http://127.0.0.1:8011/worker-pull",
-                    "claimKey": vec![10_u8; 32], "controlToken": CONTROL,
-                    "sessions": {"first": SESSION},
-                }
-            })
-        )
-        .unwrap();
+        let file = pilot_config_file();
         let backend = Arc::new(PointerFaultBackend::default());
         let storage = arco_core::ScopedStorage::new(backend.clone(), TENANT, WORKSPACE)
             .unwrap()
@@ -176,26 +163,48 @@ impl Fixture {
     }
 
     fn server(&self, pilot: bool) -> Server {
-        let mut config = Config {
-            debug: false,
-            ..Config::default()
-        };
-        config.jwt.hs256_secret = Some(JWT_KEY.into());
-        config.task_token.hs256_secret = TASK_KEY.into();
-        config.storage.bucket = Some("s3://test-pilot".into());
-        if pilot {
-            let mut input = serde_json::to_value(&config).unwrap();
-            input["worker_pull_pilot_path"] = json!(self.file.path());
-            config.worker_pull_pilot_path = Some(self.file.path().to_path_buf());
-            assert_eq!(
-                serde_json::from_value::<Config>(input)
-                    .unwrap()
-                    .worker_pull_pilot_path,
-                config.worker_pull_pilot_path
-            );
-        }
-        Server::with_storage_backend(config, self.backend.clone())
+        pilot_server(pilot.then(|| self.file.path()), self.backend.clone())
     }
+}
+
+fn pilot_config_file() -> tempfile::NamedTempFile {
+    let mut file = tempfile::NamedTempFile::new().unwrap();
+    write!(
+        file,
+        "{}",
+        json!({
+            "tenant": TENANT, "workspace": WORKSPACE, "storagePrefix": PREFIX,
+            "host": {
+                "permits": 2, "callbackBaseUrl": "http://127.0.0.1:8011/worker-pull",
+                "claimKey": vec![10_u8; 32], "controlToken": CONTROL,
+                "sessions": {"first": SESSION},
+            }
+        })
+    )
+    .unwrap();
+    file
+}
+
+fn pilot_server(path: Option<&std::path::Path>, backend: Arc<dyn StorageBackend>) -> Server {
+    let mut config = Config {
+        debug: false,
+        ..Config::default()
+    };
+    config.jwt.hs256_secret = Some(JWT_KEY.into());
+    config.task_token.hs256_secret = TASK_KEY.into();
+    config.storage.bucket = Some("s3://test-pilot".into());
+    config.worker_pull_pilot_path = path.map(std::path::Path::to_path_buf);
+    if let Some(path) = path {
+        let mut input = serde_json::to_value(&config).unwrap();
+        input["worker_pull_pilot_path"] = json!(path);
+        assert_eq!(
+            serde_json::from_value::<Config>(input)
+                .unwrap()
+                .worker_pull_pilot_path,
+            config.worker_pull_pilot_path
+        );
+    }
+    Server::with_storage_backend(config, backend)
 }
 
 fn jwt(workspace: &str) -> String {

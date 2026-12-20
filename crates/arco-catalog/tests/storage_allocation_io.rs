@@ -2,9 +2,11 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::collections::BTreeMap;
+use std::future::Future;
 use std::ops::Range;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
+use std::task::{Context, Waker};
 use std::time::Duration;
 
 use arco_catalog::storage_allocation::{CatalogAllocation, CatalogStorageProvisioner};
@@ -14,15 +16,43 @@ use arco_core::storage::{
 use arco_core::{Error, Result};
 use async_trait::async_trait;
 use bytes::Bytes;
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, Semaphore};
 
 const ROOT: &str = "tenant=acme/workspace=production/manifests/root.manifest.json";
 const OUTPUT: &str = "tenant=acme/workspace=production/ledger/catalog/probe.json";
+
+const CLAIM: &str = "tenant=acme/workspace=production/manifests/storage-identity.json";
+const BOOTSTRAP: &str = "tenant=acme/workspace=production/manifests/bootstrap.json";
+const REGISTRY: &str = "tenant=acme/workspace=production/admin/catalog-storage-allocation.json";
+
+struct ReadGate {
+    release: Semaphore,
+    started: AtomicUsize,
+    waiting: AtomicUsize,
+}
+
+struct WaitingRead<'a>(&'a AtomicUsize);
+
+impl Drop for WaitingRead<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+impl ReadGate {
+    async fn wait(&self) {
+        self.started.fetch_add(1, Ordering::SeqCst);
+        self.waiting.fetch_add(1, Ordering::SeqCst);
+        let _waiting = WaitingRead(&self.waiting);
+        self.release.acquire().await.unwrap().forget();
+    }
+}
 
 /// Serializes all access so bounded reads return bytes and metadata from one snapshot.
 #[derive(Default)]
 struct ObservedBackend {
     inner: Mutex<MemoryBackend>,
+    gates: StdMutex<BTreeMap<String, Arc<ReadGate>>>,
     reads: AtomicUsize,
     writes: AtomicUsize,
     unavailable: AtomicBool,
@@ -31,6 +61,16 @@ struct ObservedBackend {
 }
 
 impl ObservedBackend {
+    fn hold(&self, path: &str) -> Arc<ReadGate> {
+        let gate = Arc::new(ReadGate {
+            release: Semaphore::new(0),
+            started: AtomicUsize::new(0),
+            waiting: AtomicUsize::new(0),
+        });
+        self.gates.lock().unwrap().insert(path.into(), gate.clone());
+        gate
+    }
+
     fn record(&self, operation: &str, path: &str) {
         let relative = path
             .strip_prefix("tenant=acme/workspace=production/")
@@ -59,9 +99,13 @@ impl ObservedBackend {
         std::mem::take(&mut *self.calls.lock().unwrap())
     }
 
-    fn read(&self, operation: &str, path: &str) -> Result<()> {
+    async fn read(&self, operation: &str, path: &str) -> Result<()> {
         self.record(operation, path);
         self.reads.fetch_add(1, Ordering::SeqCst);
+        let gate = self.gates.lock().unwrap().get(path).cloned();
+        if let Some(gate) = gate {
+            gate.wait().await;
+        }
         if self.unavailable.load(Ordering::SeqCst) {
             return Err(Error::storage("registry unavailable"));
         }
@@ -72,7 +116,7 @@ impl ObservedBackend {
 #[async_trait]
 impl StorageBackend for ObservedBackend {
     async fn get(&self, path: &str) -> Result<Bytes> {
-        self.read("get", path)?;
+        self.read("get", path).await?;
         self.inner.lock().await.get(path).await
     }
 
@@ -86,7 +130,7 @@ impl StorageBackend for ObservedBackend {
                 operation: "get_bounded_with_meta",
             });
         }
-        self.read("snapshot", path)?;
+        self.read("snapshot", path).await?;
         let inner = self.inner.lock().await;
         let bytes = inner.get(path).await?;
         if bytes.len() > max_bytes {
@@ -101,7 +145,7 @@ impl StorageBackend for ObservedBackend {
     }
 
     async fn get_range(&self, path: &str, range: Range<u64>) -> Result<Bytes> {
-        self.read("range", path)?;
+        self.read("range", path).await?;
         self.inner.lock().await.get_range(path, range).await
     }
 
@@ -123,12 +167,12 @@ impl StorageBackend for ObservedBackend {
     }
 
     async fn list(&self, prefix: &str) -> Result<Vec<ObjectMeta>> {
-        self.read("list", prefix)?;
+        self.read("list", prefix).await?;
         self.inner.lock().await.list(prefix).await
     }
 
     async fn head(&self, path: &str) -> Result<Option<ObjectMeta>> {
-        self.read("head", path)?;
+        self.read("head", path).await?;
         self.inner.lock().await.head(path).await
     }
 
@@ -310,4 +354,141 @@ async fn namespace_trace_separates_guard_reads_from_catalog_operations() {
             );
         }
     }
+}
+
+#[tokio::test]
+async fn local_validation_reads_overlap_after_registry_and_gate_every_operation() {
+    let registry = Arc::new(ObservedBackend::default());
+    let data = Arc::new(ObservedBackend::default());
+    let checked = enrolled(registry.clone(), data.clone()).await;
+    let mut context = Context::from_waker(Waker::noop());
+    for _ in 0..2 {
+        let authority = registry.hold(REGISTRY);
+        let gates = [CLAIM, BOOTSTRAP, ROOT].map(|path| data.hold(path));
+        data.reads.store(0, Ordering::SeqCst);
+        data.writes.store(0, Ordering::SeqCst);
+        let mut operation = Box::pin(checked.put(OUTPUT, Bytes::new(), WritePrecondition::None));
+        assert!(operation.as_mut().poll(&mut context).is_pending());
+        assert_eq!(authority.started.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            data.reads.load(Ordering::SeqCst),
+            0,
+            "registry must finish first"
+        );
+        authority.release.add_permits(1);
+        assert!(operation.as_mut().poll(&mut context).is_pending());
+        for gate in &gates {
+            assert_eq!(
+                gate.started.load(Ordering::SeqCst),
+                1,
+                "all local checks must overlap"
+            );
+        }
+        assert_eq!(data.writes.load(Ordering::SeqCst), 0);
+        for gate in &gates[..2] {
+            gate.release.add_permits(1);
+            assert!(operation.as_mut().poll(&mut context).is_pending());
+            assert_eq!(data.writes.load(Ordering::SeqCst), 0);
+        }
+        gates[2].release.add_permits(1);
+        assert!(matches!(
+            operation.await.unwrap(),
+            WriteResult::Success { .. }
+        ));
+        assert_eq!(data.writes.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            data.reads.load(Ordering::SeqCst),
+            3,
+            "fresh reads on every call"
+        );
+    }
+}
+
+#[tokio::test]
+async fn cancelling_local_validation_drops_all_reads_without_delegating() {
+    let registry = Arc::new(ObservedBackend::default());
+    let data = Arc::new(ObservedBackend::default());
+    let checked = enrolled(registry, data.clone()).await;
+    let gates = [CLAIM, BOOTSTRAP, ROOT].map(|path| data.hold(path));
+    data.writes.store(0, Ordering::SeqCst);
+    let mut operation = Box::pin(checked.put(OUTPUT, Bytes::new(), WritePrecondition::None));
+    assert!(
+        operation
+            .as_mut()
+            .poll(&mut Context::from_waker(Waker::noop()))
+            .is_pending()
+    );
+    for gate in &gates {
+        assert_eq!(gate.waiting.load(Ordering::SeqCst), 1);
+    }
+    drop(operation);
+    for gate in &gates {
+        assert_eq!(gate.waiting.load(Ordering::SeqCst), 0, "no detached reads");
+        gate.release.add_permits(1);
+    }
+    assert_eq!(data.writes.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn local_validation_failures_refuse_read_and_write_and_same_handle_recovers() {
+    let registry = Arc::new(ObservedBackend::default());
+    let data = Arc::new(ObservedBackend::default());
+    let checked = enrolled(registry, data.clone()).await;
+    for path in [CLAIM, BOOTSTRAP, ROOT] {
+        let saved = data.get(path).await.unwrap();
+        data.delete(path).await.unwrap();
+        data.writes.store(0, Ordering::SeqCst);
+        data.take_calls();
+        assert!(checked.get(OUTPUT).await.is_err());
+        assert!(
+            checked
+                .put(OUTPUT, Bytes::new(), WritePrecondition::None)
+                .await
+                .is_err()
+        );
+        assert_eq!(data.writes.load(Ordering::SeqCst), 0);
+        assert!(
+            !data
+                .take_calls()
+                .keys()
+                .any(|(_, category)| category == "ledger")
+        );
+        data.put(path, saved, WritePrecondition::DoesNotExist)
+            .await
+            .unwrap();
+        assert!(matches!(
+            checked
+                .put(OUTPUT, Bytes::new(), WritePrecondition::None)
+                .await
+                .unwrap(),
+            WriteResult::Success { .. }
+        ));
+    }
+}
+
+#[tokio::test]
+async fn local_validation_retains_claim_error_precedence_and_waits_for_all_reads() {
+    let registry = Arc::new(ObservedBackend::default());
+    let data = Arc::new(ObservedBackend::default());
+    let checked = enrolled(registry, data.clone()).await;
+    data.delete(CLAIM).await.unwrap();
+    data.delete(BOOTSTRAP).await.unwrap();
+    let root = data.hold(ROOT);
+    data.reads.store(0, Ordering::SeqCst);
+    data.writes.store(0, Ordering::SeqCst);
+    let mut operation = Box::pin(checked.put(OUTPUT, Bytes::new(), WritePrecondition::None));
+    assert!(
+        operation
+            .as_mut()
+            .poll(&mut Context::from_waker(Waker::noop()))
+            .is_pending()
+    );
+    assert_eq!(data.reads.load(Ordering::SeqCst), 3);
+    assert_eq!(data.writes.load(Ordering::SeqCst), 0);
+    root.release.add_permits(1);
+    assert!(
+        matches!(operation.await, Err(Error::Storage { .. })),
+        "missing claim is an authority refusal, ahead of bootstrap NotFound"
+    );
+    assert_eq!(data.writes.load(Ordering::SeqCst), 0);
 }

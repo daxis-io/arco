@@ -167,6 +167,7 @@ pub(crate) use retained::{RetainedSourcePublication, VerifiedRetainedPointer};
 #[cfg(all(test, feature = "test-utils"))]
 mod authority8_tests;
 mod read_cache;
+mod replay_checksum;
 pub use read_cache::{
     ControlMvpReadCache, ControlMvpReadCacheConfig, ControlMvpReadCachePoolStatistics,
     ControlMvpReadCacheStatistics,
@@ -6886,10 +6887,11 @@ impl ControlMvpTxn {
             sequence: next_sequence,
             checksum_sha256: tx_checksum.clone(),
         };
-        let mut candidate_state = base.state.clone();
+        let age_anchor = age_anchor_for_child(committed_at_ms, base.anchor_parent());
+        let mut candidate_state = base.state;
         candidate_state.apply_tx(&tx)?;
 
-        let mut tx_refs = base.tx_refs.clone();
+        let mut tx_refs = base.tx_refs;
         tx_refs.push(candidate_tx_ref.clone());
         crate::metrics::record_state_store_l0_segments(
             self.store.scope.domain(),
@@ -6937,7 +6939,6 @@ impl ControlMvpTxn {
             tx_refs.len(),
         )?;
 
-        let age_anchor = age_anchor_for_child(committed_at_ms, base.anchor_parent());
         let mut manifest = ControlMvpManifest {
             history_anchor: base.history_anchor.clone(),
             history_root: candidate_state.history_root.clone(),
@@ -8770,28 +8771,7 @@ impl ReplayState {
     fn checksum(&self) -> Result<String> {
         #[cfg(feature = "test-utils")]
         cost::record(9, 1);
-        let digest = ReplayStateDigest {
-            logical_sequence: self.logical_sequence,
-            entries: self
-                .kv
-                .iter()
-                .map(|(key, value)| ReplayStateDigestEntry {
-                    key: key.clone(),
-                    generation: value.generation,
-                    value: (!value.tombstone).then(|| value.bytes.to_vec()),
-                    expires_at_ms: value.expires_at_ms,
-                })
-                .collect(),
-            outbox: self
-                .outbox
-                .iter()
-                .map(ControlMvpOutboxStateEntry::from_record)
-                .collect(),
-        };
-        let bytes = encode_json_vec(&digest, "control MVP replay digest")?;
-        #[cfg(feature = "test-utils")]
-        cost::record(12, bytes.len());
-        Ok(sha256_hex(&bytes))
+        replay_checksum::checksum(self)
     }
 }
 
@@ -11050,6 +11030,7 @@ fn segment_serialization_error(context: &str, error: impl fmt::Display) -> Catal
     }
 }
 
+#[cfg(test)]
 #[derive(Debug, Serialize, Deserialize)]
 struct ReplayStateDigest {
     logical_sequence: u64,

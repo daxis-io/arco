@@ -14,7 +14,7 @@ use arco_catalog::credential_vending::{
 use arco_catalog::error::CatalogError;
 use arco_catalog::metastore::ledger::MetastoreLedger;
 use arco_catalog::metastore::publish::ObservedStorageGovernance;
-use arco_catalog::storage_governance::{PathDecision, StorageGovernanceState};
+use arco_catalog::storage_governance::PathAuthorityKind;
 use axum::Json;
 use axum::Router;
 use axum::extract::{Extension, OriginalUri, State};
@@ -539,10 +539,15 @@ fn authorize_observed_path_access(
         return Err(credential_scope_denied("access_denied", None));
     };
 
-    let authz_target = match authz_target {
-        Some(target) => target,
-        None => storage_authz_target(storage_governance, &path_decision, operation)?,
+    let path_authority_object_type = match path_decision.authority_kind {
+        PathAuthorityKind::ExternalLocation => "EXTERNAL_LOCATION",
+        PathAuthorityKind::ManagedRoot => "MANAGED_ROOT",
     };
+    let authz_target = authz_target.unwrap_or_else(|| CredentialAuthzTarget {
+        object_id: path_decision.object_id.clone(),
+        object_type: path_authority_object_type,
+        privilege: path_privilege_for_operation(operation),
+    });
     if let Some(reason_code) = credential_authz_denial_reason_for_watermark(
         permissions,
         ctx,
@@ -570,15 +575,12 @@ fn authorize_observed_path_access(
                 freshness_observed_at: observed.observed_at,
                 authorization: Some(CredentialVendingAuthorization {
                     principal_id: ctx.user_id.clone().unwrap_or_default(),
-                    object_id: authz_target.object_id.clone(),
+                    object_id: authz_target.object_id,
                     object_type: authz_target.object_type.to_string(),
                     privilege: authz_target.privilege,
                     permission_ledger_watermark,
-                    path_authority_object_id: path_decision.object_id.clone(),
-                    path_authority_object_type: path_authority_object_type(
-                        storage_governance,
-                        &path_decision,
-                    )?,
+                    path_authority_object_id: path_decision.object_id,
+                    path_authority_object_type: path_authority_object_type.to_string(),
                 }),
             },
         )
@@ -655,29 +657,6 @@ fn credential_projection_error(err: &CatalogError) -> UnityCatalogError {
     }
 }
 
-fn storage_authz_target(
-    state: &StorageGovernanceState,
-    path_decision: &PathDecision,
-    operation: CredentialOperation,
-) -> UnityCatalogResult<CredentialAuthzTarget> {
-    let object_id = path_decision.object_id.clone();
-    let object_type = if state.get_external_location(&object_id).is_some() {
-        "EXTERNAL_LOCATION"
-    } else if state.get_managed_root(&object_id).is_some() {
-        "MANAGED_ROOT"
-    } else {
-        return Err(UnityCatalogError::Internal {
-            message: format!("unknown authorized storage governance object: {object_id}"),
-        });
-    };
-
-    Ok(CredentialAuthzTarget {
-        object_id,
-        object_type,
-        privilege: path_privilege_for_operation(operation),
-    })
-}
-
 fn credential_authz_denial_reason_for_watermark(
     permissions: Option<&CompiledPermissionSet>,
     ctx: &UnityCatalogRequestContext,
@@ -692,27 +671,6 @@ fn credential_authz_denial_reason_for_watermark(
         target.privilege,
         expected_ledger_watermark,
     )
-}
-
-fn path_authority_object_type(
-    state: &StorageGovernanceState,
-    path_decision: &PathDecision,
-) -> UnityCatalogResult<String> {
-    if state
-        .get_external_location(&path_decision.object_id)
-        .is_some()
-    {
-        Ok("EXTERNAL_LOCATION".to_string())
-    } else if state.get_managed_root(&path_decision.object_id).is_some() {
-        Ok("MANAGED_ROOT".to_string())
-    } else {
-        Err(UnityCatalogError::Internal {
-            message: format!(
-                "unknown authorized storage governance object: {}",
-                path_decision.object_id
-            ),
-        })
-    }
 }
 
 fn supports_vended_operation(operation: CredentialOperation) -> bool {

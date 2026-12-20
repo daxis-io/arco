@@ -282,6 +282,9 @@ impl From<CatalogError> for IcebergError {
             CatalogError::MaintenanceBackpressure { message } => {
                 map_authority_unavailable("catalog_authority_maintenance_backpressure", &message, 5)
             }
+            CatalogError::LockContended { message } => {
+                map_authority_unavailable("catalog_write_busy", &message, 5)
+            }
             CatalogError::UnsupportedAuthorityFormat { message } => {
                 tracing::warn!(internal_error = %message, "unsupported Iceberg catalog authority format");
                 // Iceberg clients read `type` and the HTTP status; the stable

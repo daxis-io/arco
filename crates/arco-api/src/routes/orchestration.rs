@@ -338,10 +338,26 @@ pub struct TriggerRunResponse {
     pub plan_id: String,
     /// Current run state.
     pub state: RunStateResponse,
+    /// True when an accepted keyed worker-pull replay could not observe run state and returned the legacy PENDING fallback.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub state_unavailable: bool,
     /// Whether this is a new run or an existing one (`run_key` deduplication).
     pub created: bool,
     /// Run creation timestamp.
     pub created_at: DateTime<Utc>,
+}
+
+impl TriggerRunResponse {
+    fn replayed(reservation: RunKeyReservation, state: Option<RunStateResponse>) -> Self {
+        Self {
+            run_id: reservation.run_id,
+            plan_id: reservation.plan_id,
+            state: state.unwrap_or(RunStateResponse::Pending),
+            state_unavailable: state.is_none(),
+            created: false,
+            created_at: reservation.created_at,
+        }
+    }
 }
 
 /// Response after backfilling a `run_key` reservation.
@@ -2601,15 +2617,29 @@ async fn load_orchestration_state(
     ctx: &RequestContext,
     state: &AppState,
 ) -> Result<FoldState, ApiError> {
+    load_orchestration_projection(ctx, state)
+        .await
+        .map(|(_, fold)| fold)
+}
+
+async fn load_orchestration_projection(
+    ctx: &RequestContext,
+    state: &AppState,
+) -> Result<
+    (
+        arco_flow::orchestration::compactor::OrchestrationManifest,
+        FoldState,
+    ),
+    ApiError,
+> {
     let backend = state.storage_backend()?;
     let storage = ctx.scoped_storage(backend)?;
     let compactor = MicroCompactor::new(storage);
-    let (_, fold_state) = compactor.load_state().await.map_err(|error| {
+    compactor.load_state().await.map_err(|error| {
         crate::orchestration_compaction::map_flow_state_load_error(error, |error| {
             ApiError::internal(format!("failed to load orchestration state: {error}"))
         })
-    })?;
-    Ok(fold_state)
+    })
 }
 
 struct RunEventOverrides {
@@ -4172,7 +4202,7 @@ async fn recover_reserved_plan(
     ctx: &RequestContext,
     storage: &ScopedStorage,
     reservation: &RunKeyReservation,
-) -> Result<(), ApiError> {
+) -> Result<arco_flow::orchestration::accepted_plan::AcceptedRunPlan, ApiError> {
     let plan = load_reserved_plan(storage, reservation).await?;
     publish_accepted_plan(
         state,
@@ -4184,7 +4214,8 @@ async fn recover_reserved_plan(
             .as_deref()
             .unwrap_or_default(),
     )
-    .await
+    .await?;
+    Ok(plan)
 }
 
 async fn publish_accepted_plan(
@@ -4237,19 +4268,24 @@ pub(crate) fn pilot_acceptance_error(
     }
 }
 
+// None denotes the PENDING fallback after successful worker-pull acceptance.
 async fn reconcile_reserved_plan(
     state: &AppState,
     ctx: &RequestContext,
     storage: &ScopedStorage,
     reservation: &RunKeyReservation,
-) -> Result<RunStateResponse, ApiError> {
-    let pilot = state.worker_pull_pilot().is_some();
-    if pilot {
+) -> Result<Option<RunStateResponse>, ApiError> {
+    let accepted = if state.worker_pull_pilot().is_some() {
         // Validate the reservation's immutable bytes and exact event IDs even after publication.
-        recover_reserved_plan(state, ctx, storage, reservation).await?;
-    }
-    match load_orchestration_state(ctx, state).await {
-        Ok(folded) => {
+        Some(recover_reserved_plan(state, ctx, storage, reservation).await?)
+    } else {
+        None
+    };
+    let projection = load_orchestration_projection(ctx, state);
+    #[cfg(all(test, feature = "test-utils"))]
+    let projection = crate::worker_pull_pilot_tests::REPLAY_STATUS_LOOKUP.scope((), projection);
+    match projection.await {
+        Ok((selected, folded)) => {
             if let Some(run) = folded.runs.get(&reservation.run_id) {
                 let tasks: Vec<_> = folded
                     .tasks
@@ -4257,17 +4293,28 @@ async fn reconcile_reserved_plan(
                     .filter(|task| task.run_id == reservation.run_id)
                     .collect();
                 if !tasks.is_empty() {
-                    return Ok(map_run_row_state(run, &tasks));
+                    return Ok(Some(map_run_row_state(run, &tasks)));
                 }
+            }
+            if let (Some(pilot), Some(plan), Some(digest)) = (
+                state.worker_pull_pilot(),
+                accepted.as_ref(),
+                reservation.accepted_plan_sha256.as_deref(),
+            ) && let Some(terminal) = pilot
+                .host
+                .selected_terminal_state(&selected, &folded, plan, digest)
+            {
+                return Ok(Some(map_run_state(terminal)));
             }
         }
         Err(error) if error.status() == StatusCode::CONFLICT => return Err(error),
         Err(_) => {}
     }
-    if !pilot {
+    if accepted.is_none() {
         recover_reserved_plan(state, ctx, storage, reservation).await?;
+        return Ok(Some(RunStateResponse::Pending));
     }
-    Ok(RunStateResponse::Pending)
+    Ok(None)
 }
 
 /// Preview the direct upstreams omitted by a fresh manual selection.
@@ -4354,7 +4401,7 @@ pub(crate) async fn preview_selection(
     request_body = TriggerRunRequestOpenApi,
     responses(
         (status = 201, description = "Run created", body = TriggerRunResponse),
-        (status = 200, description = "Existing run returned (run_key match)", body = TriggerRunResponse),
+        (status = 200, description = "Existing run returned (run_key match). A worker-pull replay with unavailable run state returns PENDING with stateUnavailable true.", body = TriggerRunResponse),
         (status = 400, description = "Invalid request", body = ApiErrorBody),
         (status = 409, description = "run_key conflict (payload mismatch)", body = ApiErrorBody),
         (status = 404, description = "Workspace not found", body = ApiErrorBody),
@@ -4511,13 +4558,7 @@ pub(crate) async fn trigger_run(
 
             return Ok((
                 StatusCode::OK,
-                Json(TriggerRunResponse {
-                    run_id: existing.run_id,
-                    plan_id: existing.plan_id,
-                    state: run_state,
-                    created: false,
-                    created_at: existing.created_at,
-                }),
+                Json(TriggerRunResponse::replayed(existing, run_state)),
             ));
         }
     }
@@ -4735,13 +4776,7 @@ pub(crate) async fn trigger_run(
                 let run_state = reconcile_reserved_plan(&state, &ctx, &storage, &existing).await?;
                 return Ok((
                     StatusCode::OK,
-                    Json(TriggerRunResponse {
-                        run_id: existing.run_id,
-                        plan_id: existing.plan_id,
-                        state: run_state,
-                        created: false,
-                        created_at: existing.created_at,
-                    }),
+                    Json(TriggerRunResponse::replayed(existing, run_state)),
                 ));
             }
             ReservationResult::FingerprintMismatch {
@@ -4763,6 +4798,7 @@ pub(crate) async fn trigger_run(
             run_id,
             plan_id,
             state: RunStateResponse::Pending,
+            state_unavailable: false,
             created: true,
             created_at: now,
         }),
@@ -4975,7 +5011,7 @@ pub(crate) async fn rerun_run(
             Json(RerunRunResponse {
                 run_id: existing.run_id,
                 plan_id: existing.plan_id,
-                state: run_state,
+                state: run_state.unwrap_or(RunStateResponse::Pending),
                 created: false,
                 created_at: existing.created_at,
                 parent_run_id,
@@ -5103,7 +5139,7 @@ pub(crate) async fn rerun_run(
                 Json(RerunRunResponse {
                     run_id: existing.run_id,
                     plan_id: existing.plan_id,
-                    state: run_state,
+                    state: run_state.unwrap_or(RunStateResponse::Pending),
                     created: false,
                     created_at: existing.created_at,
                     parent_run_id,
@@ -7145,7 +7181,10 @@ pub fn routes() -> Router<Arc<AppState>> {
     Router::new()
         // Runs
         .route("/workspaces/:workspace_id/runs", post(trigger_run))
-        .route("/workspaces/:workspace_id/runs/preview-selection", post(preview_selection))
+        .route(
+            "/workspaces/:workspace_id/runs/preview-selection",
+            post(preview_selection),
+        )
         .route("/workspaces/:workspace_id/runs", get(list_runs))
         .route("/workspaces/:workspace_id/runs/:run_id", get(get_run))
         .route(
@@ -7256,6 +7295,26 @@ mod tests {
     use std::ops::Range;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::time::Duration as StdDuration;
+
+    #[test]
+    fn observed_pending_keyed_replay_omits_state_unavailable() -> Result<()> {
+        let reservation = RunKeyReservation {
+            run_key: "key".into(),
+            run_id: "run".into(),
+            plan_id: "plan".into(),
+            event_id: "event".into(),
+            plan_event_id: None,
+            request_fingerprint: None,
+            accepted_plan_sha256: None,
+            created_at: Utc::now(),
+        };
+        let response =
+            TriggerRunResponse::replayed(reservation, Some(map_run_state(FoldRunState::Triggered)));
+        let body = serde_json::to_value(response)?;
+        assert_eq!(body["state"], "PENDING");
+        assert!(body.get("stateUnavailable").is_none());
+        Ok(())
+    }
 
     #[test]
     fn backfill_manifest_storage_failures_are_retryable() {
@@ -10289,6 +10348,8 @@ mod tests {
         assert_eq!(second.status(), StatusCode::OK);
 
         let second_body = axum::body::to_bytes(second.into_body(), 1024).await?;
+        let wire: serde_json::Value = serde_json::from_slice(&second_body)?;
+        assert!(wire.get("stateUnavailable").is_none());
         let second_payload: TriggerRunResponse = serde_json::from_slice(&second_body)?;
 
         assert_eq!(second_payload.run_id, first_payload.run_id);

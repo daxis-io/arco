@@ -122,6 +122,15 @@ registry to be available. Snapshot-capable adapters, including S3, read each
 allocation/claim record with one bounded response carrying its version metadata.
 Other adapters retain the HEAD/GET/HEAD validation path. Permission and transport
 errors do not trigger that fallback, and neither path caches allocation evidence.
+After a valid fresh registry read, the local claim, bootstrap marker, and root
+existence reads run concurrently. Every read must finish and every check must pass
+before the requested operation is forwarded. Errors retain claim, bootstrap, then
+root precedence; a slow local read can therefore delay a refusal from another
+check. Cancelling validation drops its pending reads without detached work.
+Successful operations issue the same number of validation reads. Failed local
+checks can now issue the other local metadata reads too, but cannot delegate the
+requested operation. This does not make the separate objects an atomic snapshot
+or remove the deployment's writer-fencing requirement.
 Memory-backend tests are not provider, latency, or
 deployment qualification; qualify both independently configured stores and their
 role separation before production use.
@@ -136,3 +145,51 @@ cargo shared test --locked -p arco-catalog --all-features --test storage_allocat
 
 CI captures the same trace. Its counts describe backend method calls, not provider
 requests, request prices, or latency. Provider qualification remains separate.
+
+The HTTP-router trace covers two namespace creates and their listings after a seed
+namespace. Both arms provision the same legacy layout; only the enrolled arm wraps
+the runtime backend. Setup, opening the backend, and the seed request are excluded.
+Each create sample waits for its asynchronous decision-audit PUT before closing,
+including the seed, so audit work cannot drift into a later sample.
+Listing responses must preserve the complete namespace identities returned by the
+creates. The test subtracts fresh enrollment checks and requires the remaining
+method/path counts to match the unguarded arm on every measured request:
+
+```sh
+cargo shared test --locked -p arco-api --all-features --test storage_allocation_http_io -- --nocapture
+```
+
+The completed-authority fast path produces the same counts for both measured creates
+and both listings:
+
+| API operation | Unguarded calls | Enrolled calls | Fresh guards | Added validation reads |
+| --- | ---: | ---: | ---: | ---: |
+| Create namespace, including asynchronous audit | 65 | 325 | 65 | 260 |
+| List namespaces | 7 | 35 | 7 | 28 |
+
+Before the completed-authority fast path, the same trace reported 72 unguarded
+and 360 enrolled calls per create. The reduction removes three initialization-lock
+PUTs, three lock reads, and one bootstrap HEAD. The native, Unity Catalog, and
+Iceberg legacy authority constructor now reads the completion marker and validates
+all required manifests without taking the initialization lock when the marker is
+initialized. It caches no evidence. Missing or incomplete markers still enter the
+locked initialization path; malformed markers and unavailable or missing required
+state refuse. Cold or incomplete authority opens add one bootstrap read before
+the locked fallback. Explicit provisioning retains its existing lock behavior. Mutation
+locks, publication checks, and the deployment fence are still required.
+
+The create trace includes five reads of the selected catalog manifest, three each
+of the root, execution, lineage and search manifests, fourteen snapshot reads,
+and one decision-audit PUT. Listing includes one format-marker HEAD, the catalog
+pointer and selected manifest reads, and four snapshot reads. These paths identify
+where to investigate repeated work; they do not establish which reads can safely
+be reused across authority checks or concurrent writes.
+
+API/Flow CI retains this trace. Fixed manifest paths are reported individually;
+generated object names are grouped by directory. The fixture counts calls to a
+snapshot-capable memory backend through the in-process HTTP router. It does not
+measure wire requests, retries, network latency, hosted authentication, or S3
+billing. Differences from the direct-library trace include API authority and
+format checks and the seeded workspace; compare like-for-like phases before
+attributing an increase to one layer. Neither trace permits caching enrollment
+evidence or omitting freshness checks.

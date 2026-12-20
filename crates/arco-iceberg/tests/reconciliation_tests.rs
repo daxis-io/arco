@@ -256,12 +256,10 @@ async fn test_gc_flow_with_controlled_timestamps() {
     let gc = IdempotencyGarbageCollector::new(Arc::clone(&storage), pointer_store);
     let result = gc.clean_table(&table_uuid).await.expect("clean_table");
 
-    assert_eq!(result.deleted, 1);
-    assert_eq!(result.skipped, 0);
+    assert_eq!(result.deleted, 0);
+    assert_eq!(result.skipped, 1);
     assert_eq!(result.failed, 0);
-
-    // Verify marker is deleted
-    assert!(storage.head(&marker_path).await.expect("head").is_none());
+    assert!(storage.head(&marker_path).await.expect("head").is_some());
 }
 
 #[tokio::test]

@@ -1,5 +1,8 @@
 //! Selected, finite reader holds for the co-located managed Delta read profile.
 
+mod reclamation;
+pub use reclamation::reclaim_expired_reader_hold;
+
 use std::sync::Arc;
 
 use arco_core::canonical_json::to_canonical_bytes;
@@ -625,16 +628,18 @@ pub async fn release_reader_hold(
 #[cfg(test)]
 #[allow(clippy::unwrap_used, reason = "fixture setup and exact assertions")]
 mod tests {
+    use std::collections::BTreeSet;
+
     use arco_core::RootStorage;
     use serde_json::json;
 
     use super::*;
     use crate::gc::reachability::RetainedAuthorityRoots;
 
-    const PLAN: &str = "01ARZ3NDEKTSV4RRFFQ69G5FAV";
-    const OTHER_PLAN: &str = "01ARZ3NDEKTSV4RRFFQ69G5FAW";
+    pub(super) const PLAN: &str = "01ARZ3NDEKTSV4RRFFQ69G5FAV";
+    pub(super) const OTHER_PLAN: &str = "01ARZ3NDEKTSV4RRFFQ69G5FAW";
 
-    async fn fixture() -> (ScopedStorage, Descriptor, Vec<String>) {
+    pub(super) async fn fixture() -> (ScopedStorage, Descriptor, Vec<String>) {
         let storage =
             ScopedStorage::new(Arc::new(MemoryBackend::new()), "tenant", "workspace").unwrap();
         crate::CatalogWriter::new(storage.clone())
@@ -666,25 +671,36 @@ mod tests {
             });
             paths.push(key);
         }
+        (
+            storage,
+            fixture_descriptor(catalog, table, 0, objects),
+            paths,
+        )
+    }
+
+    fn fixture_descriptor(
+        catalog_id: uuid::Uuid,
+        table: uuid::Uuid,
+        version: i64,
+        objects: Vec<ManagedDeltaSnapshotObject>,
+    ) -> Descriptor {
         let manifest_digest = digest(&to_canonical_bytes(&objects).unwrap());
+        let byte_size = objects.iter().map(|object| object.byte_size).sum::<u64>();
         let mut identity = json!({
             "tenant": "tenant", "workspace": "workspace", "table_id": table, "format": "delta",
-            "bundle_version": 1, "delta_version": 0, "byte_size": 7, "manifest_sha256": manifest_digest,
+            "bundle_version": 1, "delta_version": version, "byte_size": byte_size,
+            "manifest_sha256": manifest_digest,
         });
         let snapshot_id = digest(&to_canonical_bytes(&identity).unwrap());
         identity
             .as_object_mut()
             .unwrap()
             .insert("snapshot_id".into(), json!(snapshot_id));
-        (
-            storage,
-            Descriptor {
-                catalog_id: catalog,
-                input_identity: identity,
-                objects,
-            },
-            paths,
-        )
+        Descriptor {
+            catalog_id,
+            input_identity: identity,
+            objects,
+        }
     }
 
     async fn assert_hold_identity_fences(
@@ -1030,6 +1046,566 @@ mod tests {
             storage.list_meta("retention/pins/").await.unwrap().len(),
             MAX_PIN_RECORDS
         );
+    }
+
+    async fn stored_paths(storage: &ScopedStorage, prefix: &str) -> BTreeSet<String> {
+        storage
+            .list(prefix)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|path| path.as_str().to_owned())
+            .collect()
+    }
+
+    async fn advance_fixture_snapshot(
+        storage: &ScopedStorage,
+        descriptor: &Descriptor,
+        s1: &ManagedDeltaSnapshotRef,
+    ) -> ManagedDeltaSnapshotRef {
+        let version = s1.delta_version + 1;
+        let log = format!("_delta_log/{version:020}.json");
+        let path = DeltaPaths::legacy(s1.table_id)
+            .delta_log_json(version)
+            .unwrap();
+        let bytes = b"next log";
+        let written = storage
+            .put_raw(
+                &path,
+                Bytes::from_static(bytes),
+                WritePrecondition::DoesNotExist,
+            )
+            .await
+            .unwrap();
+        assert!(matches!(written, WriteResult::Success { .. }));
+        let mut objects = descriptor.objects.clone();
+        objects.insert(
+            1,
+            ManagedDeltaSnapshotObject {
+                path: log,
+                byte_size: bytes.len() as u64,
+                sha256: digest(bytes),
+            },
+        );
+        let descriptor = fixture_descriptor(s1.catalog_id, s1.table_id, version, objects);
+        let sha256 = digest(&to_canonical_bytes(&descriptor).unwrap());
+        let s2 = descriptor.reference(storage, sha256).unwrap();
+        descriptor
+            .verify_source(storage, &s2, &mut WorkspaceIoBudget::new())
+            .await
+            .unwrap();
+        s2
+    }
+
+    async fn count_exact_protections(
+        root: &RootStorage,
+        now: DateTime<Utc>,
+        snapshot: &ManagedDeltaSnapshotRef,
+        paths: &BTreeSet<String>,
+    ) -> usize {
+        let mut roots = RetainedAuthorityRoots::new(root, now);
+        let mut count = 0;
+        while let Some(selected) = roots.next().await.unwrap() {
+            assert_eq!(selected.id, snapshot.descriptor_sha256);
+            assert_eq!(&selected.required_paths, paths);
+            count += 1;
+        }
+        count
+    }
+
+    async fn assert_expiry_observation(
+        storage: &ScopedStorage,
+        unreleased: &[(String, String, DateTime<Utc>)],
+        s1: &ManagedDeltaSnapshotRef,
+        s2: &ManagedDeltaSnapshotRef,
+        protected_paths: &BTreeSet<String>,
+    ) {
+        let (expiring_plan, expiring_hold, expires_at) = unreleased
+            .iter()
+            .min_by_key(|(_, _, until)| *until)
+            .unwrap();
+        let (live_plan, live_hold, live_until) = unreleased
+            .iter()
+            .max_by_key(|(_, _, until)| *until)
+            .unwrap();
+        assert!(live_until > expires_at);
+        let expected_active = unreleased
+            .iter()
+            .filter(|(_, _, until)| until > expires_at)
+            .count();
+        let root = RootStorage::from(storage.clone());
+        assert_eq!(
+            reader_hold_deadline(storage, expiring_plan, expiring_hold, s1, *expires_at, None)
+                .await
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            count_exact_protections(&root, *expires_at, s1, protected_paths).await,
+            expected_active
+        );
+        assert_eq!(
+            reader_hold_deadline(storage, live_plan, live_hold, s1, *expires_at, None)
+                .await
+                .unwrap(),
+            Some(*live_until)
+        );
+        assert!(matches!(
+            reader_hold_deadline(storage, live_plan, live_hold, s2, *expires_at, None).await,
+            Err(CatalogError::Validation { message })
+                if message == "invalid managed Delta snapshot descriptor or reader hold"
+        ));
+    }
+
+    type ReaderHold = (String, String, DateTime<Utc>);
+
+    async fn retain_fixture_snapshot(
+        storage: &ScopedStorage,
+        descriptor: &Descriptor,
+        plan: &str,
+    ) -> Result<(ManagedDeltaSnapshotRef, String)> {
+        retain_verified_snapshot(
+            storage,
+            plan,
+            descriptor.catalog_id,
+            descriptor.input_identity.clone(),
+            descriptor.objects.clone(),
+            None,
+        )
+        .await
+    }
+
+    async fn assert_reader_hold_metadata_full(
+        storage: &ScopedStorage,
+        descriptor: &Descriptor,
+        expected_pins: &BTreeSet<String>,
+        descriptors: &BTreeSet<String>,
+    ) {
+        let plan_129 = Ulid::from(129_u128).to_string();
+        assert!(matches!(
+            retain_fixture_snapshot(storage, descriptor, &plan_129).await,
+            Err(CatalogError::MaintenanceBackpressure { message })
+                if message == "local managed Delta reader hold metadata budget exhausted"
+        ));
+        assert_eq!(
+            &stored_paths(storage, "retention/pins/").await,
+            expected_pins
+        );
+        assert_eq!(&stored_paths(storage, DESCRIPTOR_PREFIX).await, descriptors);
+    }
+
+    async fn stored_identities(storage: &ScopedStorage, paths: &[String]) -> Vec<(String, Bytes)> {
+        let mut versions = Vec::new();
+        for path in paths {
+            let meta = storage.head_raw(path).await.unwrap().unwrap();
+            versions.push((meta.version, storage.get_raw(path).await.unwrap()));
+        }
+        versions
+    }
+
+    async fn assert_reclamation_preserves_live_hold(
+        storage: &ScopedStorage,
+        descriptor: &Descriptor,
+        (s1, s2): (&ManagedDeltaSnapshotRef, &ManagedDeltaSnapshotRef),
+        holds: &[ReaderHold],
+        (released_plan, released_hold, released_until): &ReaderHold,
+        protected_paths: &BTreeSet<String>,
+        expected_pins: &mut BTreeSet<String>,
+    ) {
+        let root = RootStorage::from(storage.clone());
+        let descriptors = BTreeSet::from([record_path(&s1.descriptor_sha256)]);
+        let (expired_plan, expired_hold, expired_until) =
+            holds.iter().min_by_key(|(_, _, until)| *until).unwrap();
+        let (live_plan, live_hold, live_until) =
+            holds.iter().max_by_key(|(_, _, until)| *until).unwrap();
+        let reclaim_at = (*expired_until).max(*released_until) + TimeDelta::nanoseconds(1);
+        assert!(reclaim_at < *live_until);
+        let reclaim = async |plan: &str, hold: &str, at| {
+            reclamation::reclaim_at(storage, plan, hold, s1, at).await
+        };
+        for (plan, hold, deadline) in [
+            (
+                released_plan.as_str(),
+                released_hold.as_str(),
+                *released_until,
+            ),
+            (expired_plan.as_str(), expired_hold.as_str(), *expired_until),
+        ] {
+            assert!(matches!(
+                reclaim(plan, hold, deadline).await,
+                Err(CatalogError::Validation { .. })
+            ));
+        }
+        assert_reader_hold_metadata_full(storage, descriptor, expected_pins, &descriptors).await;
+
+        let live_paths = protected_paths
+            .iter()
+            .cloned()
+            .chain([
+                retention_pin_latest_path(live_hold).unwrap(),
+                retention_pin_revision_path(live_hold, 1).unwrap(),
+            ])
+            .collect::<Vec<_>>();
+        let live_records = stored_identities(storage, &live_paths).await;
+        assert_eq!(
+            reclaim(expired_plan, expired_hold, reclaim_at)
+                .await
+                .unwrap(),
+            2
+        );
+        assert!(expected_pins.remove(&retention_pin_latest_path(expired_hold).unwrap()));
+        assert!(expected_pins.remove(&retention_pin_revision_path(expired_hold, 1).unwrap()));
+        assert_eq!(
+            stored_paths(storage, "retention/pins/").await,
+            *expected_pins
+        );
+        assert_eq!(
+            reclaim(released_plan, released_hold, reclaim_at)
+                .await
+                .unwrap(),
+            3
+        );
+        assert!(expected_pins.remove(&retention_pin_latest_path(released_hold).unwrap()));
+        assert!(expected_pins.remove(&retention_pin_revision_path(released_hold, 1).unwrap()));
+        assert!(expected_pins.remove(&retention_pin_revision_path(released_hold, 2).unwrap()));
+        assert_eq!(
+            stored_paths(storage, "retention/pins/").await,
+            *expected_pins
+        );
+        assert_eq!(stored_paths(storage, DESCRIPTOR_PREFIX).await, descriptors);
+        assert_eq!(stored_identities(storage, &live_paths).await, live_records);
+        assert_eq!(
+            count_exact_protections(&root, reclaim_at, s1, protected_paths).await,
+            holds
+                .iter()
+                .filter(|(_, _, until)| *until > reclaim_at)
+                .count()
+        );
+        assert_eq!(
+            reader_hold_deadline(storage, live_plan, live_hold, s1, reclaim_at, None)
+                .await
+                .unwrap(),
+            Some(*live_until)
+        );
+        assert!(
+            reader_hold_deadline(storage, live_plan, live_hold, s2, reclaim_at, None)
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn admitted_reader_holds_keep_metadata_charged_after_release_and_expiry() {
+        let (storage, descriptor, paths) = fixture().await;
+        let pin_prefix = "retention/pins/";
+        assert!(stored_paths(&storage, pin_prefix).await.is_empty());
+        assert!(stored_paths(&storage, DESCRIPTOR_PREFIX).await.is_empty());
+
+        let s1 = descriptor
+            .reference(&storage, digest(&to_canonical_bytes(&descriptor).unwrap()))
+            .unwrap();
+        let mut expected_pins = BTreeSet::new();
+        let mut holds = Vec::new();
+        for index in 1..=128_u128 {
+            let plan = Ulid::from(index).to_string();
+            let (reference, hold) = retain_fixture_snapshot(&storage, &descriptor, &plan)
+                .await
+                .unwrap();
+            assert_eq!(reference, s1);
+            assert!(expected_pins.insert(retention_pin_latest_path(&hold).unwrap()));
+            assert!(expected_pins.insert(retention_pin_revision_path(&hold, 1).unwrap()));
+            let (_, selected) = WorkspaceIoBudget::new()
+                .read_pin(&storage, &hold)
+                .await
+                .unwrap();
+            holds.push((plan, hold, selected.retained_until()));
+        }
+        let descriptors = BTreeSet::from([record_path(&s1.descriptor_sha256)]);
+        assert_eq!(expected_pins.len(), 256);
+        assert_eq!(stored_paths(&storage, pin_prefix).await, expected_pins);
+        assert_eq!(stored_paths(&storage, DESCRIPTOR_PREFIX).await, descriptors);
+
+        let plan_129 = Ulid::from(129_u128).to_string();
+        assert_reader_hold_metadata_full(&storage, &descriptor, &expected_pins, &descriptors).await;
+
+        let root = RootStorage::from(storage.clone());
+        let protected_paths = paths
+            .into_iter()
+            .chain(descriptors.iter().cloned())
+            .collect();
+        let before_release = Utc::now();
+        assert_eq!(
+            count_exact_protections(&root, before_release, &s1, &protected_paths).await,
+            128
+        );
+        let released = holds.swap_remove(1);
+        let (released_plan, released_hold, released_until) = &released;
+        let released_deadline = async |at| {
+            reader_hold_deadline(&storage, released_plan, released_hold, &s1, at, None)
+                .await
+                .unwrap()
+        };
+        assert_eq!(
+            released_deadline(before_release).await,
+            Some(*released_until)
+        );
+        release_reader_hold(&storage, released_plan, released_hold, &s1, None)
+            .await
+            .unwrap();
+        let after_release = Utc::now();
+        assert_eq!(released_deadline(after_release).await, None);
+        assert_eq!(
+            count_exact_protections(&root, after_release, &s1, &protected_paths).await,
+            127
+        );
+        assert!(expected_pins.insert(retention_pin_revision_path(released_hold, 2).unwrap()));
+        assert_eq!(expected_pins.len(), 257);
+        assert_reader_hold_metadata_full(&storage, &descriptor, &expected_pins, &descriptors).await;
+
+        let s2 = advance_fixture_snapshot(&storage, &descriptor, &s1).await;
+        assert_eq!((s1.delta_version, s2.delta_version), (0, 1));
+        assert_ne!(s1.snapshot_id, s2.snapshot_id);
+        assert_ne!(s1.descriptor_sha256, s2.descriptor_sha256);
+        let fresh_storage =
+            ScopedStorage::new(storage.backend().clone(), &s1.tenant, &s1.workspace).unwrap();
+        assert_expiry_observation(&fresh_storage, &holds, &s1, &s2, &protected_paths).await;
+        assert_reader_hold_metadata_full(&fresh_storage, &descriptor, &expected_pins, &descriptors)
+            .await;
+
+        assert_reclamation_preserves_live_hold(
+            &fresh_storage,
+            &descriptor,
+            (&s1, &s2),
+            &holds,
+            &released,
+            &protected_paths,
+            &mut expected_pins,
+        )
+        .await;
+        let (admitted, hold) = retain_fixture_snapshot(&fresh_storage, &descriptor, &plan_129)
+            .await
+            .unwrap();
+        assert_eq!(admitted, s1);
+        assert!(expected_pins.insert(retention_pin_latest_path(&hold).unwrap()));
+        assert!(expected_pins.insert(retention_pin_revision_path(&hold, 1).unwrap()));
+        assert_eq!(
+            stored_paths(&fresh_storage, pin_prefix).await,
+            expected_pins
+        );
+    }
+
+    async fn admit_pressure_holds(
+        storage: &ScopedStorage,
+        descriptor: &Descriptor,
+        snapshot: &ManagedDeltaSnapshotRef,
+        plans: std::ops::RangeInclusive<u128>,
+    ) -> Vec<ReaderHold> {
+        let mut holds = Vec::new();
+        for index in plans {
+            let plan = Ulid::from(index).to_string();
+            let (reference, pin) = retain_fixture_snapshot(storage, descriptor, &plan)
+                .await
+                .unwrap();
+            assert_eq!(&reference, snapshot);
+            let (_, selected) = WorkspaceIoBudget::new()
+                .read_pin(storage, &pin)
+                .await
+                .unwrap();
+            holds.push((plan, pin, selected.retained_until()));
+        }
+        holds
+    }
+
+    async fn admit_first_pressure_wave(
+        storage: &ScopedStorage,
+        descriptor: &Descriptor,
+        s1: &ManagedDeltaSnapshotRef,
+    ) -> Vec<ReaderHold> {
+        let mut first = admit_pressure_holds(storage, descriptor, s1, 1..=99).await;
+        // Hold creation uses wall-clock time. Give the survivor a later deadline.
+        tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        first.extend(admit_pressure_holds(storage, descriptor, s1, 100..=100).await);
+        first
+    }
+
+    fn pressure_expiry_observation(
+        eligible: &[ReaderHold],
+        survivor: &ReaderHold,
+    ) -> DateTime<Utc> {
+        // Inject observation time beyond the original deadlines while the survivor is active.
+        let at =
+            eligible.iter().map(|(_, _, until)| *until).max().unwrap() + TimeDelta::nanoseconds(1);
+        assert!(at < survivor.2);
+        at
+    }
+
+    async fn assert_pressure_hold_inventory(
+        storage: &ScopedStorage,
+        s1: &ManagedDeltaSnapshotRef,
+        source_paths: &[String],
+        holds: &[ReaderHold],
+        released: Option<&ReaderHold>,
+        at: DateTime<Utc>,
+        active: usize,
+    ) {
+        let descriptor = record_path(&s1.descriptor_sha256);
+        assert_eq!(
+            stored_paths(storage, DESCRIPTOR_PREFIX).await,
+            BTreeSet::from([descriptor.clone()])
+        );
+        let mut pins = BTreeSet::new();
+        for (_, pin, _) in holds {
+            assert!(pins.insert(retention_pin_latest_path(pin).unwrap()));
+            assert!(pins.insert(retention_pin_revision_path(pin, 1).unwrap()));
+        }
+        if let Some((_, pin, _)) = released {
+            assert!(pins.insert(retention_pin_revision_path(pin, 2).unwrap()));
+        }
+        assert_eq!(stored_paths(storage, "retention/pins/").await, pins);
+        let paths = source_paths.iter().cloned().chain([descriptor]).collect();
+        let root = RootStorage::from(storage.clone());
+        assert_eq!(count_exact_protections(&root, at, s1, &paths).await, active);
+    }
+
+    async fn reclaim_pressure_holds(
+        storage: &ScopedStorage,
+        s1: &ManagedDeltaSnapshotRef,
+        eligible: &[ReaderHold],
+        at: DateTime<Utc>,
+    ) {
+        for (index, (plan, pin, until)) in eligible.iter().enumerate() {
+            if index < 2 {
+                // Reclamation waits past the original deadline even after explicit release.
+                assert!(matches!(
+                    reclamation::reclaim_at(storage, plan, pin, s1, *until).await,
+                    Err(CatalogError::Validation { .. })
+                ));
+            }
+            let records = stored_paths(storage, &format!("retention/pins/{pin}/")).await;
+            assert_eq!(records.len(), if index == 0 { 3 } else { 2 });
+            assert_eq!(
+                reclamation::reclaim_at(storage, plan, pin, s1, at)
+                    .await
+                    .unwrap(),
+                records.len()
+            );
+        }
+    }
+
+    async fn assert_surviving_pressure_reader(
+        storage: &ScopedStorage,
+        s1: &ManagedDeltaSnapshotRef,
+        s2: &ManagedDeltaSnapshotRef,
+        (plan, pin, until): &ReaderHold,
+        at: DateTime<Utc>,
+    ) {
+        // Check hold reachability and source identity through a fresh handle on the same memory store.
+        let fresh =
+            ScopedStorage::new(storage.backend().clone(), &s1.tenant, &s1.workspace).unwrap();
+        let catalog = crate::CatalogWriter::new(fresh);
+        assert_eq!(
+            reader_hold_deadline(catalog.storage(), plan, pin, s1, at, None)
+                .await
+                .unwrap(),
+            Some(*until)
+        );
+        assert!(matches!(
+            reader_hold_deadline(catalog.storage(), plan, pin, s2, at, None).await,
+            Err(CatalogError::Validation { message })
+                if message == "invalid managed Delta snapshot descriptor or reader hold"
+        ));
+    }
+
+    #[tokio::test]
+    async fn reclaimed_reader_hold_metadata_admits_a_second_wave_while_s1_stays_pinned() {
+        let (storage, descriptor, paths) = fixture().await;
+        let s1 = descriptor
+            .reference(&storage, digest(&to_canonical_bytes(&descriptor).unwrap()))
+            .unwrap();
+        assert!(stored_paths(&storage, DESCRIPTOR_PREFIX).await.is_empty());
+        assert!(stored_paths(&storage, "retention/pins/").await.is_empty());
+        let first = admit_first_pressure_wave(&storage, &descriptor, &s1).await;
+        assert_pressure_hold_inventory(&storage, &s1, &paths, &first, None, Utc::now(), 100).await;
+
+        let (survivor, eligible) = first.split_last().unwrap();
+        let released @ (plan, pin, _) = &eligible[0];
+        release_reader_hold(&storage, plan, pin, &s1, None)
+            .await
+            .unwrap();
+        assert_pressure_hold_inventory(
+            &storage,
+            &s1,
+            &paths,
+            &first,
+            Some(released),
+            Utc::now(),
+            99,
+        )
+        .await;
+        let retained_paths: Vec<_> = paths
+            .iter()
+            .cloned()
+            .chain([
+                record_path(&s1.descriptor_sha256),
+                retention_pin_latest_path(&survivor.1).unwrap(),
+                retention_pin_revision_path(&survivor.1, 1).unwrap(),
+            ])
+            .collect();
+        let before = stored_identities(&storage, &retained_paths).await;
+        let s2 = advance_fixture_snapshot(&storage, &descriptor, &s1).await;
+        assert_eq!((s1.delta_version, s2.delta_version), (0, 1));
+        assert_ne!(s1.descriptor_sha256, s2.descriptor_sha256);
+        let reclaim_at = pressure_expiry_observation(eligible, survivor);
+        assert_pressure_hold_inventory(
+            &storage,
+            &s1,
+            &paths,
+            &first,
+            Some(released),
+            reclaim_at,
+            1,
+        )
+        .await;
+
+        Box::pin(reclaim_pressure_holds(&storage, &s1, eligible, reclaim_at)).await;
+        let live = std::slice::from_ref(survivor);
+        assert_pressure_hold_inventory(&storage, &s1, &paths, live, None, reclaim_at, 1).await;
+        let mut second = admit_pressure_holds(&storage, &descriptor, &s1, 101..=200).await;
+        second.push(survivor.clone());
+        assert_pressure_hold_inventory(&storage, &s1, &paths, &second, None, reclaim_at, 101).await;
+        assert_eq!(stored_identities(&storage, &retained_paths).await, before);
+        Box::pin(assert_surviving_pressure_reader(
+            &storage, &s1, &s2, survivor, reclaim_at,
+        ))
+        .await;
+    }
+
+    #[tokio::test]
+    async fn unreclaimed_reader_hold_metadata_caps_the_second_wave_after_observed_expiry() {
+        let (storage, descriptor, paths) = fixture().await;
+        let s1 = descriptor
+            .reference(&storage, digest(&to_canonical_bytes(&descriptor).unwrap()))
+            .unwrap();
+        let mut holds = admit_first_pressure_wave(&storage, &descriptor, &s1).await;
+        let (survivor, eligible) = holds.split_last().unwrap();
+        let released @ (plan, pin, _) = &eligible[0];
+        release_reader_hold(&storage, plan, pin, &s1, None)
+            .await
+            .unwrap();
+        let s2 = advance_fixture_snapshot(&storage, &descriptor, &s1).await;
+        assert_eq!((s1.delta_version, s2.delta_version), (0, 1));
+        let at = pressure_expiry_observation(eligible, survivor);
+        assert_pressure_hold_inventory(&storage, &s1, &paths, &holds, Some(released), at, 1).await;
+
+        holds.extend(admit_pressure_holds(&storage, &descriptor, &s1, 101..=127).await);
+        // The released hold still charges its release revision and selector reservation.
+        let refused = Ulid::from(128_u128).to_string();
+        assert!(matches!(
+            retain_fixture_snapshot(&storage, &descriptor, &refused).await,
+            Err(CatalogError::MaintenanceBackpressure { message })
+                if message == "local managed Delta reader hold metadata budget exhausted"
+        ));
+        assert_pressure_hold_inventory(&storage, &s1, &paths, &holds, holds.first(), at, 28).await;
     }
 
     #[tokio::test]

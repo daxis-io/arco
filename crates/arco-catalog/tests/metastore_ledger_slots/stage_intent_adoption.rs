@@ -1,9 +1,9 @@
 //! ADR-045 current behavior at the V1 slot-intent boundary.
 //!
 //! The existing in-memory fixture seeds the first activation and format
-//! marker directly. The owned append writes the synthetic Disabled intent;
-//! retirement and replacement use the ledger protocol admin APIs in memory.
-//! These observations leave the cross-activation adoption policy open.
+//! marker directly. The owned append writes the synthetic Disabled intent.
+//! Retired fixtures seed a historical record from before the settled-slot
+//! check. The replacement uses the ledger protocol admin API in memory.
 
 use super::*;
 use arco_catalog::metastore::ledger::protocol::{
@@ -55,23 +55,175 @@ async fn leave_stage_intent(fixture: &Fixture) -> MetastoreEvent {
     event
 }
 
-async fn retire(
+pub(super) async fn seed_historical_retirement(
     fixture: &Fixture,
     original: &LedgerProtocolActivationV1,
 ) -> LedgerProtocolActivationV1 {
+    let mut retired = original.clone();
+    retired.state = LedgerProtocolState::Retired {
+        retired_by: "operator".into(),
+        reason: "historical fixture with outstanding intent".into(),
+        retired_at_ms: original.drain.attested_at_ms + 1,
+    };
+    let version = fixture
+        .storage
+        .head_raw(LEDGER_PROTOCOL_ACTIVATION_PATH)
+        .await
+        .expect("read activation metadata")
+        .expect("activation exists")
+        .version;
+    assert!(matches!(
+        fixture
+            .storage
+            .put_raw(
+                LEDGER_PROTOCOL_ACTIVATION_PATH,
+                serde_json::to_vec(&retired)
+                    .expect("encode retirement")
+                    .into(),
+                WritePrecondition::MatchesVersion(version),
+            )
+            .await
+            .expect("seed historical retirement"),
+        WriteResult::Success { .. }
+    ));
+    retired
+}
+
+async fn assert_retirement_refused(fixture: &Fixture, activation_id: &str, message: &str) {
+    let before = scoped_objects(&fixture.storage).await;
+    let error = retire_ledger_protocol(&fixture.storage, activation_id, "operator", "rollback")
+        .await
+        .expect_err("retirement must refuse");
+    assert_message(&error, message);
+    assert_eq!(scoped_objects(&fixture.storage).await, before);
+}
+
+#[tokio::test]
+async fn retirement_refuses_an_intent_only_slot() {
+    let fixture = closed_fixture().await;
+    let original = require_ledger_protocol(&fixture.storage)
+        .await
+        .expect("active fixture");
+    leave_stage_intent(&fixture).await;
+
+    assert_retirement_refused(
+        &fixture,
+        &original.activation_id,
+        "requires slot 4 to be free",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn retirement_refuses_unsettled_or_unreadable_state() {
+    let ahead = serde_json::to_vec(&watermark(STAGE_EVENT, STAGE_SLOT)).expect("encode pending");
+    let conflicting =
+        serde_json::to_vec(&watermark("wrong-event", STAGE_SLOT - 1)).expect("encode pending");
+    let missing =
+        serde_json::to_vec(&watermark("missing-event", STAGE_SLOT - 1)).expect("encode latest");
+    let reservation = reservation_key(STAGE_SLOT);
+    let intent = metastore_slot_intent_path(STAGE_SLOT);
+    for (path, bytes, message) in [
+        (
+            reservation.as_str(),
+            STAGE_EVENT.as_bytes(),
+            "requires slot 4 to be free",
+        ),
+        (
+            PENDING,
+            ahead.as_slice(),
+            "requires a settled pending watermark",
+        ),
+        (
+            PENDING,
+            conflicting.as_slice(),
+            "requires a settled pending watermark",
+        ),
+        (PENDING, b"{", "failed to deserialize metastore watermark"),
+        (LATEST, b"{", "failed to deserialize metastore watermark"),
+        (
+            reservation.as_str(),
+            b"\xff",
+            "failed to deserialize metastore sequence marker",
+        ),
+        (intent.as_str(), b"{", "requires slot 4 to be free"),
+    ] {
+        let fixture = closed_fixture().await;
+        let original = require_ledger_protocol(&fixture.storage)
+            .await
+            .expect("active fixture");
+        fixture
+            .storage
+            .put_raw(path, Bytes::copy_from_slice(bytes), WritePrecondition::None)
+            .await
+            .expect("seed ledger state");
+        assert_retirement_refused(&fixture, &original.activation_id, message).await;
+    }
+
+    let fixture = closed_fixture().await;
+    let original = require_ledger_protocol(&fixture.storage)
+        .await
+        .expect("active fixture");
+    // Move both watermarks together so only the dangling head causes refusal.
+    for path in [PENDING, LATEST] {
+        fixture
+            .storage
+            .put_raw(
+                path,
+                Bytes::copy_from_slice(&missing),
+                WritePrecondition::None,
+            )
+            .await
+            .expect("seed dangling watermark");
+    }
+    assert_retirement_refused(
+        &fixture,
+        &original.activation_id,
+        "metastore_latest_watermark_missing_event",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn settled_retirement_changes_only_activation_and_retries_without_writing() {
+    let fixture = closed_fixture().await;
+    let original = require_ledger_protocol(&fixture.storage)
+        .await
+        .expect("active fixture");
+    let mut before = scoped_objects(&fixture.storage).await;
+    let (original_version, original_bytes) = before
+        .remove(LEDGER_PROTOCOL_ACTIVATION_PATH)
+        .expect("original activation object");
     let retired = retire_ledger_protocol(
         &fixture.storage,
         &original.activation_id,
         "operator",
-        "synthetic retirement with outstanding intent",
+        "rollback",
     )
     .await
-    .expect("retire fixture activation");
+    .expect("retire settled head");
     assert!(!retired.is_active());
     assert_eq!(retired.activation_id, original.activation_id);
-    assert_eq!(retired.deployment_id, original.deployment_id);
-    assert_eq!(retired.generation, original.generation);
-    retired
+    let after = scoped_objects(&fixture.storage).await;
+    let mut without_activation = after.clone();
+    let (retired_version, retired_bytes) = without_activation
+        .remove(LEDGER_PROTOCOL_ACTIVATION_PATH)
+        .expect("retired activation object");
+    assert_ne!(retired_version, original_version);
+    assert_ne!(retired_bytes, original_bytes);
+    assert_eq!(without_activation, before);
+    assert_eq!(
+        retire_ledger_protocol(
+            &fixture.storage,
+            &original.activation_id,
+            "operator",
+            "retry"
+        )
+        .await
+        .expect("retry same retirement"),
+        retired
+    );
+    assert_eq!(scoped_objects(&fixture.storage).await, after);
 }
 
 async fn assert_ordinary_adoption(
@@ -177,14 +329,32 @@ async fn retired_activation_refuses_intent_only_stage_recovery() {
         .expect("active fixture");
     let prior_state = fixture.ledger.replay().await.expect("replay old head");
     leave_stage_intent(&fixture).await;
-    let retired = retire(&fixture, &original).await;
+    let retired = seed_historical_retirement(&fixture, &original).await;
     assert_eq!(
         load_ledger_protocol(&fixture.storage)
             .await
             .expect("read retirement"),
-        Some(retired)
+        Some(retired.clone())
     );
     let before = scoped_objects(&fixture.storage).await;
+    assert_retirement_refused(
+        &fixture,
+        "wrong-activation",
+        "activation changed before retirement",
+    )
+    .await;
+    assert_eq!(
+        retire_ledger_protocol(
+            &fixture.storage,
+            &original.activation_id,
+            "operator",
+            "retry"
+        )
+        .await
+        .expect("historical retirement retries despite the intent"),
+        retired
+    );
+    assert_eq!(scoped_objects(&fixture.storage).await, before);
     let error = fixture
         .ledger
         .recover_slots()
@@ -224,7 +394,7 @@ async fn replacement_activation_adopts_the_earlier_intent_only_stage() {
     original_objects
         .remove(LEDGER_PROTOCOL_ACTIVATION_PATH)
         .expect("original activation object");
-    let retired = retire(&fixture, &original).await;
+    let retired = seed_historical_retirement(&fixture, &original).await;
     let LedgerProtocolState::Retired { retired_at_ms, .. } = retired.state else {
         panic!("expected retired activation");
     };

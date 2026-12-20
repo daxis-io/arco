@@ -98,7 +98,12 @@ rollback binary subject to the release qualification in ADR-045 §14.3.
 
 For a pre-marker rollback, close the scope again, drain owned writers,
 settling readers and repair, and reconcile outstanding intents, reservations
-and pending writes before retirement. Intent keys are per sequence and
+and pending writes before retirement. The retirement API checks that the
+pending watermark is at or behind the settled head and that the next slot has
+neither an intent nor a reservation. It uses read-only checks and refuses if
+it cannot establish that cut. Maintain the external drain through retirement.
+The activation write is conditional on the activation key alone, so it cannot
+atomically fence writes to the ledger keys. Intent keys are per sequence and
 survive deployment generations. A new activation cannot discard an old
 intent at the next slot. After retirement, restore scoped reservation-delete
 access **only to the old writer role** if its release uses delete-on-error,

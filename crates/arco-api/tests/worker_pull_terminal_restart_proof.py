@@ -4,7 +4,9 @@ from contextlib import contextmanager
 import os
 from pathlib import Path
 import re
+import secrets
 import shutil
+import socket
 import subprocess
 import sys
 from urllib.parse import quote
@@ -53,24 +55,49 @@ def keyed_terminal_replay_survives_packaged_api_restart(binary, digest, actor, r
     def s3(action, *args):
         return pilot.s3_call(aws, storage_env, BUCKET, False, action, *args)
 
+    lock_key = prefix + "/locks/orchestration.compaction.lock.json"
+
     def versions():
         data = s3("list-object-versions", "--no-paginate", "--prefix", prefix + "/")
         assert not data.get("IsTruncated")
-        lock = prefix + "/locks/orchestration.compaction.lock.json"
         entries = []
         for kind in ("Versions", "DeleteMarkers"):
             for entry in data.get(kind, []):
                 assert entry["Key"].startswith(prefix + "/")
                 assert entry["VersionId"] not in ("", "null")
-                if entry["Key"] != lock:
+                if entry["Key"] != lock_key:
                     entries.append((kind, entry["Key"], entry["VersionId"],
                                     entry["IsLatest"], entry.get("ETag")))
         return sorted(entries)
 
     assert s3("get-bucket-versioning")["Status"] == "Enabled"
     assert versions() == [], "fixture prefix already in use"
-    origin, host, secret, env = pilot.pilot_environment(root, storage_env, BUCKET, prefix)
-    env["ARCO_ORCH_TERMINAL_RUN_RETENTION_DAYS"] = "1"
+    with socket.socket() as http, socket.socket() as grpc:
+        http.bind(("127.0.0.1", 0))
+        grpc.bind(("127.0.0.1", 0))
+        http_port, grpc_port = http.getsockname()[1], grpc.getsockname()[1]
+    origin = f"http://127.0.0.1:{http_port}"
+    secret = secrets.token_hex(32)
+    host = {
+        "permits": 2, "callbackBaseUrl": origin + pilot.PULL,
+        "claimKey": list(secrets.token_bytes(32)), "controlToken": secrets.token_hex(28),
+        "sessions": {"left": secrets.token_hex(28)},
+    }
+    config = root / "pilot.json"
+    pilot.save(config, {
+        "tenant": pilot.TENANT, "workspace": pilot.WORKSPACE,
+        "storagePrefix": prefix, "host": host,
+    })
+    config.chmod(0o600)
+    env = {
+        **storage_env, "ARCO_FLOW_WORKER_PULL_PILOT_PATH": str(config),
+        "ARCO_BIND_IP": "127.0.0.1", "ARCO_ENVIRONMENT": "staging",
+        "ARCO_API_PUBLIC": "false", "ARCO_DEBUG": "false", "ARCO_STORAGE_BUCKET": f"s3://{BUCKET}",
+        "ARCO_HTTP_PORT": str(http_port), "ARCO_GRPC_PORT": str(grpc_port),
+        "ARCO_JWT_SECRET": secret, "ARCO_JWT_ISSUER": "api-pilot", "ARCO_JWT_AUDIENCE": "arco-api",
+        "ARCO_TASK_TOKEN_SECRET": secrets.token_hex(32), "ARCO_TASK_TOKEN_ISSUER": "api-pilot",
+        "ARCO_TASK_TOKEN_AUDIENCE": "arco-worker", "ARCO_ORCH_TERMINAL_RUN_RETENTION_DAYS": "1",
+    }
 
     def fixture(**extra):
         result = subprocess.run(
@@ -111,6 +138,7 @@ def keyed_terminal_replay_survives_packaged_api_restart(binary, digest, actor, r
         assert "stateUnavailable" not in expected
         assert keyed(intent, 200) == expected
 
+        assert s3("head-object", "--key", lock_key)["VersionId"] not in ("", "null")
         fixture(ARCO_TERMINAL_FIXTURE_RUN_ID=run_id)
         pilot.request(origin, run_path, user, expected=404)
         durable = versions()

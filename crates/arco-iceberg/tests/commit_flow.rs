@@ -835,7 +835,7 @@ async fn test_single_table_requirement_conflict_marks_failed_and_replays_cached_
 
     let key_hash = IdempotencyMarker::hash_key(&idempotency_key);
     let idempotency_store = IdempotencyStoreImpl::new(Arc::clone(&fixture.storage));
-    let (marker, _) = idempotency_store
+    let (mut marker, version) = idempotency_store
         .load(&fixture.table_uuid, &key_hash)
         .await
         .expect("load failed marker")
@@ -850,6 +850,19 @@ async fn test_single_table_requirement_conflict_marks_failed_and_replays_cached_
         marker.error_payload.as_ref().unwrap().error.error_type,
         "CommitFailedException"
     );
+
+    // Even past lifetime plus grace, the retry must replay the recorded failure.
+    marker.failed_at = Some(chrono::Utc::now() - chrono::Duration::hours(72));
+    assert!(matches!(
+        idempotency_store.finalize(&marker, &version).await.unwrap(),
+        FinalizeResult::Success { .. }
+    ));
+    let gc = IdempotencyGarbageCollector::new(
+        Arc::clone(&fixture.storage),
+        Arc::new(PointerStoreImpl::new(Arc::clone(&fixture.storage))),
+    );
+    assert!(gc.is_eligible_for_gc(&marker, chrono::Utc::now()));
+    gc.clean_table(&fixture.table_uuid).await.unwrap();
 
     let retry_result = service
         .commit_table(

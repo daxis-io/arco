@@ -212,6 +212,66 @@ jobs:
       - run: cargo test -p arco-flow --features test-utils --test orchestration_parity_gates_m3
       - run: scripts/run_user_acceptance_pipeline_uat.sh --deterministic
         if: github.event_name == 'push'
+      - name: Check out the exact head for the S3 qualification
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          clean: false
+      - name: Rehearse catalog reconciliation against versioned loopback S3
+        id: recovery-s3-proof
+        env:
+          SOURCE_HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
+          ARCO_RECOVERY_S3_BUCKET: arco-conformance
+          ARCO_RECOVERY_S3_PREFIX: recovery-${{ github.run_id }}-${{ github.run_attempt }}
+          ARCO_RECOVERY_S3_HOST: 127.0.0.1
+          AWS_ENDPOINT: http://127.0.0.1:9000
+          AWS_ALLOW_HTTP: 'true'
+          AWS_REGION: us-east-1
+          AWS_ACCESS_KEY_ID: arco-emulator
+          AWS_SECRET_ACCESS_KEY: arco-emulator-password
+          AWS_EC2_METADATA_DISABLED: 'true'
+        run: |
+          set -o pipefail
+          umask 077
+          test "$(git rev-parse HEAD)" = "$SOURCE_HEAD"
+          test -z "$(git status --porcelain --untracked-files=all)"
+          docker compose up --detach --wait --wait-timeout 180 minio-init
+          docker compose exec -T minio-init mc version enable emulator/arco-conformance
+          EMULATOR_IMAGE="$(docker inspect "$(docker compose ps -q minio)" --format '{{.Config.Image}}')"
+          export EMULATOR_IMAGE
+          ARCO_RECOVERY_PROCESS_TRACE_DIR="$(mktemp -d "$RUNNER_TEMP/recovery-s3.XXXXXX")"
+          export ARCO_RECOVERY_PROCESS_TRACE_DIR
+          actor="$(cargo test --locked -p arco-api --all-features --lib --no-run --message-format=json |
+            jq -er 'select(.reason == "compiler-artifact" and .target.name == "arco_api" and .executable != null) | .executable')"
+          ACTOR_SHA256="$(sha256sum "$actor" | cut -d ' ' -f 1)"
+          export ACTOR_SHA256
+          actor_status=0
+          PYTHONDONTWRITEBYTECODE=1 python3 .github/scripts/catalog_recovery_s3_wire.py "$actor" \
+            > "$ARCO_RECOVERY_PROCESS_TRACE_DIR/log" 2>&1 || actor_status=$?
+          if [ "$actor_status" != 0 ]; then
+            sed -nE 's|^thread .* panicked at (crates/[^:]+:[0-9]+:[0-9]+):$|\1|p' "$ARCO_RECOVERY_PROCESS_TRACE_DIR/log"
+          fi
+          printf '[default]\ns3 =\n    addressing_style = path\n' > "$ARCO_RECOVERY_PROCESS_TRACE_DIR/aws-config"
+          export AWS_CONFIG_FILE="$ARCO_RECOVERY_PROCESS_TRACE_DIR/aws-config"
+          export AWS_SHARED_CREDENTIALS_FILE=/dev/null
+          for case in exact-witness wire-applied wire-unforwarded; do
+            aws --endpoint-url "$AWS_ENDPOINT" --region "$AWS_REGION" --no-cli-pager --output json \
+              s3api list-object-versions --bucket "$ARCO_RECOVERY_S3_BUCKET" --no-paginate \
+              --prefix "$ARCO_RECOVERY_S3_PREFIX/$case/" > "$ARCO_RECOVERY_PROCESS_TRACE_DIR/$case.versions.json"
+          done
+          RECOVERY_ACTOR_STATUS="$actor_status" PYTHONDONTWRITEBYTECODE=1 python3 .github/scripts/catalog_recovery_s3_evidence.py \
+            "$ARCO_RECOVERY_PROCESS_TRACE_DIR" "$actor" "$RUNNER_TEMP/recovery-s3-evidence"
+      - name: Upload catalog recovery evidence
+        if: always() && (steps.recovery-s3-proof.outcome == 'success' || steps.recovery-s3-proof.outcome == 'failure')
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: catalog-recovery-s3-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/recovery-s3-evidence/manifest.json
+            ${{ runner.temp }}/recovery-s3-evidence/qualification.json
+            ${{ runner.temp }}/recovery-s3-evidence/wire-observations.json
+          if-no-files-found: warn
+          retention-days: 30
 
   test:
     name: Test

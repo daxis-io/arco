@@ -226,8 +226,9 @@ impl<S: StorageBackend + ?Sized> DistributedLock<S> {
                 Err(LockError::AlreadyHeld(holder)) => {
                     attempts += 1;
                     if attempts >= max_retries {
-                        return Err(Error::PreconditionFailed {
-                            message: format!("lock held by {holder} after {max_retries} retries"),
+                        return Err(Error::LockContended {
+                            holder,
+                            retries: max_retries,
                         });
                     }
 
@@ -775,6 +776,31 @@ impl<S: StorageBackend + ?Sized> LockGuard<S> {
     }
 }
 
+impl LockGuard<crate::ScopedStorage> {
+    /// Deletes one exact object in memory while this lease and all witnesses match.
+    ///
+    /// The lease, witness checks, and delete share one backend critical section.
+    /// A missing witness version requires the corresponding object to be absent.
+    ///
+    /// # Errors
+    ///
+    /// Rejects unsupported storage, invalid paths, or an unreadable lease.
+    #[doc(hidden)]
+    pub fn delete_memory_if_versions_match(
+        &self,
+        path: &str,
+        version: &str,
+        witnesses: &[(&str, Option<&str>)],
+    ) -> Result<bool> {
+        self.storage.delete_memory_if_versions_match(
+            path,
+            version,
+            (&self.lock_path, &self.version),
+            witnesses,
+        )
+    }
+}
+
 impl<S: StorageBackend + ?Sized> Drop for LockGuard<S> {
     fn drop(&mut self) {
         if !self.released && !self.bounded_records {
@@ -889,6 +915,85 @@ mod tests {
     use tokio::sync::Notify;
 
     use crate::storage::MemoryBackend;
+
+    #[tokio::test]
+    async fn memory_conditional_delete_requires_current_lease_and_versions() {
+        let storage = Arc::new(
+            crate::ScopedStorage::new(Arc::new(MemoryBackend::new()), "tenant", "workspace")
+                .expect("scope"),
+        );
+        let lock = DistributedLock::new(storage.clone(), "lock");
+        let guard = lock
+            .acquire(Duration::from_secs(30), 1)
+            .await
+            .expect("lease");
+        let put = async |path, value| {
+            let WriteResult::Success { version } = storage
+                .put_raw(path, Bytes::from_static(value), WritePrecondition::None)
+                .await
+                .expect("put")
+            else {
+                panic!("unconditional put");
+            };
+            version
+        };
+        let old = put("pin", b"old").await;
+        let current = put("pin", b"new").await;
+        let epoch = put("epoch", b"claimed").await;
+        assert!(
+            !guard
+                .delete_memory_if_versions_match("pin", &old, &[])
+                .expect("compare")
+        );
+        assert!(
+            !guard
+                .delete_memory_if_versions_match("pin", &current, &[("epoch", None)])
+                .expect("compare")
+        );
+        assert_eq!(
+            storage.get_raw("pin").await.expect("replacement"),
+            b"new"[..]
+        );
+
+        lock.force_break().await.expect("break old lease");
+        let successor = lock
+            .acquire(Duration::from_secs(30), 1)
+            .await
+            .expect("successor lease");
+        let witness = [("epoch", Some(epoch.as_str()))];
+        assert!(
+            !guard
+                .delete_memory_if_versions_match("pin", &current, &witness)
+                .expect("compare")
+        );
+        assert!(
+            successor
+                .delete_memory_if_versions_match("pin", &current, &witness)
+                .expect("delete")
+        );
+        assert!(
+            !successor
+                .delete_memory_if_versions_match("pin", &current, &witness)
+                .expect("absent")
+        );
+
+        let unsupported = Arc::new(
+            crate::ScopedStorage::new(
+                Arc::new(PauseAfterGetBackend::default()),
+                "tenant",
+                "workspace",
+            )
+            .expect("scope"),
+        );
+        let unsupported_guard = DistributedLock::new(unsupported, "lock")
+            .acquire(Duration::from_secs(30), 1)
+            .await
+            .expect("lease");
+        assert!(matches!(
+            unsupported_guard.delete_memory_if_versions_match("pin", &current, &[]),
+            Err(Error::UnsupportedOperation { .. })
+        ));
+    }
 
     #[derive(Debug, Default)]
     struct PauseAfterGetBackend {
@@ -1137,6 +1242,26 @@ mod tests {
                 .is_none()
         );
         assert!(backend.head("test.lock").await.expect("head").is_none());
+    }
+
+    #[tokio::test]
+    async fn acquire_against_a_held_lock_reports_contention_not_a_failed_precondition() {
+        let backend = Arc::new(MemoryBackend::new());
+        let holder = DistributedLock::new(backend.clone(), "test.lock")
+            .acquire(Duration::from_secs(30), 1)
+            .await
+            .expect("acquire holder");
+        let contender = DistributedLock::new(backend, "test.lock");
+
+        let Err(error) = contender.acquire(Duration::from_secs(30), 1).await else {
+            panic!("a held lock must refuse the contender");
+        };
+        assert!(
+            matches!(&error, Error::LockContended { retries: 1, holder } if !holder.is_empty()),
+            "unexpected error: {error:?}"
+        );
+        assert!(error.to_string().starts_with("lock held by "));
+        holder.release().await.expect("release holder");
     }
 
     #[tokio::test]

@@ -62,6 +62,7 @@ pub enum StorageOp {
 pub struct TracingMemoryBackend {
     data: Arc<Mutex<HashMap<String, StoredObject>>>,
     operations: Arc<Mutex<Vec<StorageOp>>>,
+    next_version: Arc<std::sync::atomic::AtomicI64>,
     fail_paths: Arc<Mutex<Vec<String>>>,
     latency: Option<Duration>,
 }
@@ -288,7 +289,11 @@ impl StorageBackend for TracingMemoryBackend {
             }
         }
 
-        let new_version = existing.map_or(1, |o| o.version + 1);
+        // A delete and recreate must not select a previously acknowledged version.
+        let new_version = self
+            .next_version
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            + 1;
 
         store.insert(
             path.to_string(),

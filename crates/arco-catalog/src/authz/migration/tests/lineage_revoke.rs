@@ -1,5 +1,7 @@
 use super::*;
-use crate::authz::migration::revoke::{LineageRevokePlan, plan_lineage_revoke};
+use crate::authz::migration::revoke::{
+    LineageRevokePlan, plan_lineage_revoke, verify_lineage_revoke,
+};
 use crate::authz::securable::SecurableRef;
 use crate::metastore::events::ExternalLocationRecord;
 
@@ -48,12 +50,176 @@ async fn revoke_on(
     result
 }
 
+async fn verify(
+    fixture: &Fixture,
+    frozen: &MigrationPlan,
+    expected: &LineageRevokePlan,
+) -> Result<LineageRevokePlan> {
+    let (storage, backend) = fixture.reader(None);
+    let result = verify_lineage_revoke(
+        &storage,
+        CatalogAuthorityKind::Legacy,
+        frozen,
+        &SecurableRef::table(X),
+        "p",
+        Privilege::Select,
+        &expected.binding,
+    )
+    .await;
+    backend.assert_read_only();
+    result
+}
+
 fn assert_reconciliation(error: &CatalogError, detail: &str) {
     assert!(
         matches!(error, CatalogError::PreconditionFailed { message }
             if message.starts_with("lineage revoke requires reconciliation:") && message.contains(detail)),
         "{error}"
     );
+}
+
+#[tokio::test]
+async fn evidence_binding_is_stable_and_covers_exact_ordered_rows() {
+    let mut fixture = catalog(vec![table(X, "name")]).await;
+    let mut legacy = grant("a-legacy", "c.s.name", Type::Table, "select", ADMISSION);
+    legacy.properties = BTreeMap::from([
+        ("\u{e000}".into(), "one".into()),
+        ("𐀀".into(), "two".into()),
+    ]);
+    let mut typed = grant("z-typed", X, Type::Table, "SELECT", ADMISSION);
+    typed.lifecycle_state = LifecycleState::Disabled;
+    fixture.grant("typed", typed.clone(), ADMISSION).await;
+    fixture.grant("legacy", legacy.clone(), ADMISSION).await;
+    let frozen = fixture.report(options()).await;
+    let planned = revoke(&fixture, &frozen).await.unwrap();
+    assert_eq!(planned.grant_ids, ["a-legacy", "z-typed"]);
+    assert_eq!(revoke(&fixture, &frozen).await.unwrap(), planned);
+    assert_eq!(verify(&fixture, &frozen, &planned).await.unwrap(), planned);
+
+    assert_eq!(planned.predecessor, frozen.plan.pre_state.metastore_head);
+    assert_eq!(
+        planned.binding,
+        canonical::plan_hash(&json!({
+            "domain": "adr-045-lineage-revoke/v1",
+            "scope": frozen.plan.scope,
+            "authority": "legacy",
+            "frozen_plan_id": frozen.plan_id,
+            "target": {"object_type": Type::Table.as_str(), "object_id": X},
+            "principal_id": "p",
+            "privilege": "SELECT",
+            "pre_state": frozen.plan.pre_state,
+            "selected_rows": [legacy, typed],
+        }))
+        .unwrap()
+    );
+}
+
+#[tokio::test]
+async fn evidence_binding_refuses_catalog_only_and_ledger_drift() {
+    let mut fixture = catalog(vec![table(X, "name")]).await;
+    let source = grant("typed", X, Type::Table, "SELECT", ADMISSION);
+    fixture.grant("admit", source, ADMISSION).await;
+    let frozen = fixture.report(options()).await;
+    let original = revoke(&fixture, &frozen).await.unwrap();
+    assert_eq!(original.grant_ids, ["typed"]);
+
+    let manifest = fixture
+        .legacy(2, RENAME, vec![table(X, "name"), table(Y, "other")], false)
+        .await;
+    fixture.stamps.insert(
+        format!("{}/{manifest}", fixture.writer().scope().prefix()),
+        RENAME,
+    );
+    let catalog_moved = revoke(&fixture, &frozen).await.unwrap();
+    assert_eq!(original.predecessor, catalog_moved.predecessor);
+    assert_eq!(original.grant_ids, catalog_moved.grant_ids);
+    assert_reconciliation(
+        &verify(&fixture, &frozen, &original).await.unwrap_err(),
+        "revoke evidence binding differs",
+    );
+
+    fixture
+        .principal("unrelated", PrincipalKind::User, false)
+        .await;
+    let ledger_moved = revoke(&fixture, &frozen).await.unwrap();
+    assert_ne!(catalog_moved.predecessor, ledger_moved.predecessor);
+    assert_eq!(catalog_moved.grant_ids, ledger_moved.grant_ids);
+    assert_reconciliation(
+        &verify(&fixture, &frozen, &catalog_moved).await.unwrap_err(),
+        "revoke evidence binding differs",
+    );
+}
+
+#[tokio::test]
+async fn evidence_binding_refuses_replaced_or_altered_frozen_plan() {
+    let fixture = catalog(vec![table(X, "name")]).await;
+    let frozen = fixture.report(options()).await;
+    let original = revoke(&fixture, &frozen).await.unwrap();
+    let mut other = fixture
+        .report(PlanOptions {
+            clock_skew_ms: None,
+            ..options()
+        })
+        .await;
+    assert_ne!(other.plan_id, frozen.plan_id);
+    let replanned = revoke(&fixture, &other).await.unwrap();
+    assert_eq!(original.predecessor, replanned.predecessor);
+    assert_eq!(original.grant_ids, replanned.grant_ids);
+    assert_reconciliation(
+        &verify(&fixture, &other, &original).await.unwrap_err(),
+        "revoke evidence binding differs",
+    );
+
+    other.plan_id = frozen.plan_id;
+    assert_reconciliation(
+        &verify(&fixture, &other, &original).await.unwrap_err(),
+        "frozen plan digest mismatch",
+    );
+}
+
+#[tokio::test]
+async fn evidence_binding_separates_scope_authority_and_requested_tuple() {
+    let fixture = Fixture::default();
+    let (storage, backend) = fixture.reader(None);
+    let other_storage = ScopedStorage::new(backend.clone(), "acme", "other").unwrap();
+    let legacy = CatalogAuthorityKind::Legacy;
+    let control = CatalogAuthorityKind::ControlV1;
+    let select = Privilege::Select;
+    let cases = [
+        (&storage, legacy, Type::Table, X, "p", select),
+        (&other_storage, legacy, Type::Table, X, "p", select),
+        (&storage, control, Type::Table, X, "p", select),
+        (&storage, legacy, Type::Table, Y, "p", select),
+        (&storage, legacy, Type::Schema, X, "p", select),
+        (&storage, legacy, Type::Table, X, "q", select),
+        (&storage, legacy, Type::Table, X, "p", Privilege::Manage),
+    ];
+    let mut bindings = BTreeSet::new();
+    for (storage, authority, kind, id, principal, privilege) in cases {
+        let frozen = plan(
+            storage.clone(),
+            PlanOptions {
+                authority,
+                ..options()
+            },
+        )
+        .await
+        .unwrap();
+        let planned = plan_lineage_revoke(
+            storage,
+            authority,
+            &frozen,
+            &SecurableRef::new(kind, id),
+            principal,
+            privilege,
+        )
+        .await
+        .unwrap();
+        assert!(planned.predecessor.is_none());
+        assert!(planned.grant_ids.is_empty());
+        assert!(bindings.insert(planned.binding));
+    }
+    backend.assert_read_only();
 }
 
 #[tokio::test]
@@ -315,16 +481,19 @@ async fn reconciles_when_the_current_history_no_longer_proves_the_frozen_target(
     let source = grant("legacy", "c.s.name", Type::Table, "SELECT", ADMISSION);
     fixture.grant("admit", source, ADMISSION).await;
     let frozen = fixture.report(options()).await;
-    assert_eq!(
-        revoke(&fixture, &frozen).await.unwrap().grant_ids,
-        ["legacy"]
-    );
+    let expected = revoke(&fixture, &frozen).await.unwrap();
+    assert_eq!(expected.grant_ids, ["legacy"]);
 
     reuse_name(&mut fixture, ADMISSION).await;
-    assert_reconciliation(
-        &revoke(&fixture, &frozen).await.unwrap_err(),
-        "frozen target mapping no longer proven",
-    );
+    for result in [
+        revoke(&fixture, &frozen).await,
+        verify(&fixture, &frozen, &expected).await,
+    ] {
+        assert_reconciliation(
+            &result.unwrap_err(),
+            "frozen target mapping no longer proven",
+        );
+    }
 }
 
 #[tokio::test]

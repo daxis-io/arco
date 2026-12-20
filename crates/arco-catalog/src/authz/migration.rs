@@ -4,6 +4,7 @@
 mod canonical;
 mod history;
 mod impact;
+pub(crate) mod revoke;
 #[cfg(test)]
 mod tests;
 
@@ -380,7 +381,7 @@ pub async fn plan(storage: ScopedStorage, mut options: PlanOptions) -> Result<Mi
         pre_state,
         history,
         identity_evidence,
-    } = read_cut(&storage, &options, &approvals).await?;
+    } = read_cut(&storage, &options, GrantHistory::Migration(&approvals)).await?;
     let admission = admissions(&retained.events, &retained.witnesses);
     let mut body = Plan {
         version: PLAN_VERSION,
@@ -551,11 +552,16 @@ struct Cut {
     identity_evidence: IdentityEvidence,
 }
 
+enum GrantHistory<'a> {
+    Migration(&'a BTreeMap<String, Approval>),
+    Revoke(&'a revoke::GrantTuple<'a>),
+}
+
 #[allow(clippy::too_many_lines)] // Keep the read-only fencing and evidence collection together.
 async fn read_cut(
     storage: &ScopedStorage,
     options: &PlanOptions,
-    approvals: &BTreeMap<String, Approval>,
+    history_for: GrantHistory<'_>,
 ) -> Result<Cut> {
     let ledger = MetastoreLedger::new(storage.clone())?;
     let legacy_path = history::pointer_path(CatalogAuthorityKind::Legacy);
@@ -619,8 +625,8 @@ async fn read_cut(
     if identity_reader.is_some() {
         materialize_identity(&mut state, current);
     }
-    let oldest_needed = options.clock_skew_ms.and_then(|margin| {
-        admission
+    let oldest_needed = options.clock_skew_ms.and_then(|margin| match history_for {
+        GrantHistory::Migration(approvals) => admission
             .values()
             .filter_map(|(event, witness)| {
                 let MetastoreMutation::GrantUpserted(row) = &event.mutation else {
@@ -634,7 +640,8 @@ async fn read_cut(
                 }
                 admission_window(row, witness, margin).map(|(lower, _)| lower)
             })
-            .min()
+            .min(),
+        GrantHistory::Revoke(tuple) => tuple.oldest_catalog_admission(&retained, margin),
     });
     let history = history::read(
         storage,
@@ -874,6 +881,14 @@ fn admissions<'a>(
     events: &'a [MetastoreEvent],
     witnesses: &'a [MigrationEventWitness],
 ) -> BTreeMap<&'a str, Admission<'a>> {
+    grant_admissions(events, witnesses, false)
+}
+
+fn grant_admissions<'a>(
+    events: &'a [MetastoreEvent],
+    witnesses: &'a [MigrationEventWitness],
+    include_disabled: bool,
+) -> BTreeMap<&'a str, Admission<'a>> {
     let mut current = BTreeMap::<&str, &GrantRecord>::new();
     let mut admitted = BTreeMap::new();
     for (event, witness) in events.iter().zip(witnesses) {
@@ -882,10 +897,15 @@ fn admissions<'a>(
         };
         let id = row.grant_id.as_str();
         let previous = current.insert(id, row);
-        if row.lifecycle_state != LifecycleState::Active {
+        if row.lifecycle_state == LifecycleState::Deleted
+            || (!include_disabled && row.lifecycle_state == LifecycleState::Disabled)
+        {
             admitted.remove(id);
         } else if previous.is_none_or(|previous| {
-            previous.lifecycle_state != LifecycleState::Active || !same_tuple(previous, row)
+            previous.lifecycle_state == LifecycleState::Deleted
+                || (row.lifecycle_state == LifecycleState::Active
+                    && previous.lifecycle_state == LifecycleState::Disabled)
+                || !same_tuple(previous, row)
         }) {
             admitted.insert(id, (event, witness));
         }
@@ -925,8 +945,11 @@ fn same_tuple(a: &GrantRecord, b: &GrantRecord) -> bool {
 }
 
 fn is_catalog_name_candidate(kind: Type, id: &str) -> bool {
-    matches!(kind, Type::Catalog | Type::Schema | Type::Table)
-        && !uuid::Uuid::parse_str(id).is_ok_and(|uuid| uuid.to_string() == id)
+    matches!(kind, Type::Catalog | Type::Schema | Type::Table) && !is_canonical_uuid(id)
+}
+
+fn is_canonical_uuid(id: &str) -> bool {
+    uuid::Uuid::parse_str(id).is_ok_and(|uuid| uuid.to_string() == id)
 }
 
 // This current-name lookup models legacy behavior for comparison only. It

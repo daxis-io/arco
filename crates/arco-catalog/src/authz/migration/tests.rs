@@ -6,6 +6,7 @@
 )]
 
 mod frozen_preflight;
+mod lineage_revoke;
 
 use std::ops::Range;
 use std::sync::Arc;
@@ -146,31 +147,6 @@ impl Fixture {
         tables: Vec<TableRecord>,
         null_parent: bool,
     ) -> String {
-        let storage = self.writer();
-        let manifest_id = format_manifest_id(seq);
-        let path = CatalogPaths::domain_manifest_snapshot(CatalogDomain::Catalog, &manifest_id);
-        let pointer_path = history::pointer_path(CatalogAuthorityKind::Legacy);
-        if seq == 1 {
-            let genesis = CatalogDomainManifest {
-                updated_at: DateTime::from_timestamp_millis(at_ms - 1).unwrap(),
-                ..CatalogDomainManifest::new()
-            };
-            let path = CatalogPaths::domain_manifest_snapshot(
-                CatalogDomain::Catalog,
-                &genesis.manifest_id,
-            );
-            storage
-                .put_raw(
-                    &path,
-                    serde_json::to_vec(&genesis).unwrap().into(),
-                    WritePrecondition::DoesNotExist,
-                )
-                .await
-                .unwrap();
-        }
-        let id = format_manifest_id(seq - 1);
-        let parent_path = CatalogPaths::domain_manifest_snapshot(CatalogDomain::Catalog, &id);
-        let parent_bytes = storage.get_raw(&parent_path).await.unwrap();
         let state = CatalogState {
             catalogs: vec![CatalogRecord {
                 id: CAT.into(),
@@ -196,13 +172,42 @@ impl Fixture {
             tables,
             ..CatalogState::empty()
         };
+        self.legacy_state(seq, at_ms, &state).await
+    }
+
+    async fn legacy_state(&self, seq: u64, at_ms: i64, state: &CatalogState) -> String {
+        let storage = self.writer();
+        let manifest_id = format_manifest_id(seq);
+        let path = CatalogPaths::domain_manifest_snapshot(CatalogDomain::Catalog, &manifest_id);
+        let pointer_path = history::pointer_path(CatalogAuthorityKind::Legacy);
+        if seq == 1 {
+            let genesis = CatalogDomainManifest {
+                updated_at: DateTime::from_timestamp_millis(at_ms - 1).unwrap(),
+                ..CatalogDomainManifest::new()
+            };
+            let path = CatalogPaths::domain_manifest_snapshot(
+                CatalogDomain::Catalog,
+                &genesis.manifest_id,
+            );
+            storage
+                .put_raw(
+                    &path,
+                    serde_json::to_vec(&genesis).unwrap().into(),
+                    WritePrecondition::DoesNotExist,
+                )
+                .await
+                .unwrap();
+        }
+        let id = format_manifest_id(seq - 1);
+        let parent_path = CatalogPaths::domain_manifest_snapshot(CatalogDomain::Catalog, &id);
+        let parent_bytes = storage.get_raw(&parent_path).await.unwrap();
         let snapshot_path = arco_core::storage_keys::StateKey::snapshot_attempt_dir(
             CatalogDomain::Catalog,
             seq,
             "fixture-attempt",
         )
         .to_string();
-        let snapshot = write_catalog_snapshot_in_dir(&storage, seq, &snapshot_path, &state, None)
+        let snapshot = write_catalog_snapshot_in_dir(&storage, seq, &snapshot_path, state, None)
             .await
             .unwrap();
         let at = DateTime::from_timestamp_millis(at_ms).unwrap();

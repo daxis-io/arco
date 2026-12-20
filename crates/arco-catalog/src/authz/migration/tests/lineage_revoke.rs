@@ -376,12 +376,19 @@ async fn uuid_shaped_opaque_row_blocks_revoke_until_its_lineage_is_proven() {
         )
         .await;
     let refreshed = fixture.report(options()).await;
-    assert!(
+    assert!(finding(
+        &refreshed,
+        "direct_id_admission_unproven",
+        Some("opaque")
+    ));
+    assert_eq!(
         refreshed
             .plan
             .direct_immutable_id_grants
             .iter()
-            .any(|direct| direct.pre_state.legacy_grant.grant_id == "opaque")
+            .map(|grant| grant.pre_state.legacy_grant.grant_id.as_str())
+            .collect::<Vec<_>>(),
+        ["different-live-id", "typed"]
     );
     for report in [&with_opaque, &refreshed] {
         assert_reconciliation(
@@ -424,7 +431,18 @@ async fn historical_uuid_alias_blocks_both_direct_selection_and_exclusion() {
         RENAME,
     );
     let frozen = fixture.report(options()).await;
-    assert_eq!(frozen.plan.direct_immutable_id_grants.len(), 1);
+    assert!(frozen.plan.direct_immutable_id_grants.is_empty());
+    assert!(finding(
+        &frozen,
+        "direct_id_admission_unproven",
+        Some("alias")
+    ));
+    assert_eq!(
+        frozen.plan.unresolved_grants[0]
+            .admission_event_id
+            .as_deref(),
+        Some("admit")
+    );
     for target in [CAT, X] {
         assert_reconciliation(
             &revoke_on(
@@ -460,6 +478,13 @@ async fn historical_uuid_alias_blocks_both_direct_selection_and_exclusion() {
     source.lifecycle_state = LifecycleState::Active;
     fixture.grant("readmit", source, REUSE + 1).await;
     let active = fixture.report(options()).await;
+    let [direct] = active.plan.direct_immutable_id_grants.as_slice() else {
+        panic!("the readmitted grant should have direct evidence");
+    };
+    assert_eq!(
+        direct.pre_state.admission_event_id.as_deref(),
+        Some("readmit")
+    );
     for (target, expected) in [(CAT, Vec::new()), (X, vec!["alias"])] {
         assert_eq!(
             revoke_on(
@@ -487,6 +512,7 @@ async fn direct_rows_need_retained_admission_evidence_and_live_modeled_targets()
         )
         .await;
     let proven = fixture.report(options()).await;
+    assert_eq!(proven.plan.direct_immutable_id_grants.len(), 1);
     assert!(
         revoke(&fixture, &proven)
             .await
@@ -500,6 +526,12 @@ async fn direct_rows_need_retained_admission_evidence_and_live_modeled_targets()
             ..options()
         })
         .await;
+    assert!(untimed.plan.direct_immutable_id_grants.is_empty());
+    assert!(finding(
+        &untimed,
+        "direct_id_admission_unproven",
+        Some("direct")
+    ));
     assert_reconciliation(
         &revoke(&fixture, &untimed).await.unwrap_err(),
         "grant direct: legacy source mapping is unproven",
@@ -567,7 +599,13 @@ async fn external_location_revoke_requires_evidence_for_opaque_rows() {
             .await;
     }
     let target = SecurableRef::new(Type::ExternalLocation, X);
-    let frozen = fixture.report(options()).await;
+    let frozen = fixture
+        .report(PlanOptions {
+            clock_skew_ms: None,
+            ..options()
+        })
+        .await;
+    assert_eq!(frozen.plan.direct_immutable_id_grants.len(), 2);
     assert_eq!(
         revoke_on(&fixture, &frozen, &target, Privilege::ReadFiles)
             .await
@@ -623,7 +661,12 @@ async fn external_location_created_after_admission_cannot_prove_a_direct_row() {
     // The payload predates the grant, but the location's event follows it in the ledger.
     external_location(&mut fixture, X, "late", RENAME).await;
     let frozen = fixture.report(options()).await;
-    assert_eq!(frozen.plan.direct_immutable_id_grants.len(), 1);
+    assert!(frozen.plan.direct_immutable_id_grants.is_empty());
+    assert!(finding(
+        &frozen,
+        "direct_id_admission_unproven",
+        Some("late-address")
+    ));
     for target in [X, Y] {
         assert_reconciliation(
             &revoke_on(

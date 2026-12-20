@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use super::{
     Admission, Cut, GrantHistory, Mapping, MigrationPlan, ObjectRef, Objects, Plan, PlanOptions,
     PreState, Proof, admission_window, admissions, all_objects, authority_name, grant_admissions,
-    is_canonical_uuid, matching_names, read_cut, same_tuple,
+    is_canonical_uuid, names_live_id, proves_direct_admission, read_cut, same_tuple,
 };
 use crate::authz::privileges::Privilege;
 use crate::authz::securable::SecurableRef;
@@ -20,7 +20,6 @@ use crate::metastore::events::{
 };
 use crate::metastore::ledger::MetastoreLedgerWatermark;
 use crate::metastore::ledger::migration::MigrationLedgerHistory;
-use crate::metastore::replay::replay_events;
 use arco_core::ScopedStorage;
 
 #[derive(Debug, PartialEq, Eq)]
@@ -136,11 +135,11 @@ pub async fn plan_lineage_revoke(
                 return Ok(false);
             }
             proves_direct_admission(
-                &cut,
+                &cut.history,
+                &cut.retained.events,
                 &key,
                 addresses.get(id).copied(),
                 options.clock_skew_ms,
-                metastore_id,
             )
         };
         if let Some(mapping) = mappings.get(id) {
@@ -314,50 +313,6 @@ fn check_prefix(cut: &Cut, frozen: &PreState) -> Result<()> {
         return Err(reconcile("frozen predecessor differs from settled history"));
     }
     Ok(())
-}
-
-fn proves_direct_admission(
-    cut: &Cut,
-    key: &ObjectRef,
-    admission: Option<Admission<'_>>,
-    clock_skew_ms: Option<i64>,
-    metastore_id: &str,
-) -> Result<bool> {
-    let Some((event, witness)) = admission else {
-        return Ok(false);
-    };
-    match key.kind {
-        Type::Catalog | Type::Schema | Type::Table => {
-            let MetastoreMutation::GrantUpserted(row) = &event.mutation else {
-                return Ok(false);
-            };
-            Ok(clock_skew_ms
-                .and_then(|margin| admission_window(row, witness, margin))
-                .is_some_and(|(lower, upper)| cut.history.proves_direct_id(key, lower, upper)))
-        }
-        kind if kind.is_storage_governance() => {
-            // Storage metadata and grants share the same settled event order.
-            let predecessor = replay_events(
-                cut.retained
-                    .events
-                    .iter()
-                    .take_while(|prior| prior.sequence < event.sequence),
-            )?;
-            let objects = all_objects(&Objects::new(), metastore_id, &predecessor);
-            Ok(names_live_id(&objects, key))
-        }
-        _ => Ok(false),
-    }
-}
-
-fn names_live_id(objects: &Objects, key: &ObjectRef) -> bool {
-    let id = key.id.as_str();
-    objects.contains_key(key)
-        && matching_names(objects, key.kind, id).is_empty()
-        && !(key.kind.is_storage_governance()
-            && objects
-                .iter()
-                .any(|(other, object)| other.kind == key.kind && other != key && object.name == id))
 }
 
 fn reconcile(reason: impl std::fmt::Display) -> CatalogError {

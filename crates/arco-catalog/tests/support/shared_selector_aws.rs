@@ -105,7 +105,7 @@ fn identifier(value: &str) -> bool {
 
 pub(super) fn scoped_key(key: &str, child: Option<&str>) -> bool {
     let Some((workspace, object)) = key
-        .strip_prefix("synthetic-tenant/")
+        .strip_prefix("tenant=synthetic-tenant/workspace=")
         .and_then(|key| key.split_once('/'))
     else {
         return false;
@@ -163,7 +163,11 @@ pub(super) fn write_class(key: &str, matched: bool, create_only: bool) -> Option
 }
 
 pub(super) fn budget(selector: &str, phase: &str, child: Option<&str>) -> Vec<&'static str> {
-    let workspace = selector.split('/').nth(1).unwrap();
+    let workspace = selector
+        .strip_prefix("tenant=synthetic-tenant/workspace=")
+        .and_then(|key| key.split_once('/'))
+        .unwrap()
+        .0;
     match (workspace, phase, child) {
         (_, "seed-start", None) => [MUTATION.as_slice(), &["marker", "head"]].concat(),
         ("process-gap", "seeded", None) => vec!["claim", "claim"],
@@ -181,7 +185,8 @@ pub(super) fn budget(selector: &str, phase: &str, child: Option<&str>) -> Vec<&'
 
 #[test]
 fn staging_scope_and_write_budget() {
-    let head = "synthetic-tenant/process-gap/control/v1/domains/catalog/head/current.json";
+    let fixture = Fixture::new("process-gap");
+    let head = fixture.key.as_str();
     assert!(scoped_key(head, Some("attach")));
     assert!(!scoped_key(
         &head.replace("process-gap", "direct-wins"),

@@ -357,7 +357,7 @@ def verify_http(log, puts, pids):
             row = json.loads(line.removeprefix("selector-s3-http-send "))
             pid, method, key = row["pid"], row["method"], row["key"]
             require(pid in pids and pid not in pending and method in ("GET", "HEAD", "PUT")
-                    and re.fullmatch(r"synthetic-tenant/(?:direct-wins|attachment-wins|process-gap)/.+", key),
+                    and re.fullmatch(r"tenant=synthetic-tenant/workspace=(?:direct-wins|attachment-wins|process-gap)/.+", key),
                     "every wire send has an admitted process, method and object")
             pending[pid] = (method, key)
         elif line.startswith("selector-s3-http-response "):

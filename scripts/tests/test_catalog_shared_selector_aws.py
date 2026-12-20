@@ -36,9 +36,9 @@ def synthetic_result():
     recovery, process = restart()
 
     def physical(line):
-        return (line.replace("tenant=synthetic/workspace=direct-first", "synthetic-tenant/direct-wins")
-                .replace("tenant=synthetic/workspace=attachment-first", "synthetic-tenant/attachment-wins")
-                .replace("tenant=synthetic/workspace=process-gap", "synthetic-tenant/process-gap"))
+        return (line.replace("tenant=synthetic/workspace=direct-first", "tenant=synthetic-tenant/workspace=direct-wins")
+                .replace("tenant=synthetic/workspace=attachment-first", "tenant=synthetic-tenant/workspace=attachment-wins")
+                .replace("tenant=synthetic/workspace=process-gap", "tenant=synthetic-tenant/workspace=process-gap"))
 
     log, latest, versions = [], {}, []
     for line in map(physical, journal(first + second + process)):
@@ -89,7 +89,7 @@ class StagingSelectorTests(unittest.TestCase):
 
     def test_http_rejects_missing_receipts_unexpected_retry_and_unplanned_put(self):
         row = dict(pid=42, method="PUT")
-        send = "selector-s3-http-send " + json.dumps(row | {"key": "synthetic-tenant/direct-wins/head"})
+        send = "selector-s3-http-send " + json.dumps(row | {"key": "tenant=synthetic-tenant/workspace=direct-wins/head"})
         reply = "selector-s3-http-response " + json.dumps(row | {"retry": 0, "status": 200})
         retry = "selector-s3-http-response " + json.dumps(row | {"retry": 1, "status": 200})
         wrong = send.replace("synthetic-tenant", "outside")

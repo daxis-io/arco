@@ -52,8 +52,10 @@ fn provider_cause(error: &Error) -> ProviderCause {
         let Some(source) = next else { break };
         let message = source.to_string();
         if cause.status.is_none() {
+            // object_store 0.11 wrote "with status NNN"; 0.14 writes "status code: NNN".
             cause.status = message
                 .split_once("with status ")
+                .or_else(|| message.split_once("status code: "))
                 .and_then(|(_, tail)| tail.get(..3))
                 .and_then(|status| status.parse::<u16>().ok())
                 .filter(|status| (400..600).contains(status));
@@ -112,6 +114,19 @@ mod tests {
         );
         assert_eq!(
             provider_cause(&error),
+            ProviderCause {
+                status: Some(409),
+                code: Some("ConditionalRequestConflict"),
+            }
+        );
+        let current = Error::storage_with_source(
+            "object store failure",
+            std::io::Error::other(
+                "Server returned non-2xx status code: 409 Conflict: <Error><Code>ConditionalRequestConflict</Code></Error>",
+            ),
+        );
+        assert_eq!(
+            provider_cause(&current),
             ProviderCause {
                 status: Some(409),
                 code: Some("ConditionalRequestConflict"),

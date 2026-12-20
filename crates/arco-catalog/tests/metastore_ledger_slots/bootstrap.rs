@@ -1654,3 +1654,60 @@ async fn ordinary_receipt_stops_at_a_marker_and_orphan_stops_if_its_fence_lifts(
             .is_none()
     );
 }
+
+#[cfg(feature = "format-marker-admin")]
+#[tokio::test]
+async fn orphan_receipt_resumes_with_the_exact_version_two_activation() {
+    use arco_catalog::metastore::ledger::protocol::activate_ledger_protocol_with_legacy_boundary;
+
+    let f = fixture();
+    let activation =
+        activate_ledger_protocol_with_legacy_boundary(&f.storage, drain("release-1/a"))
+            .await
+            .expect("activation");
+    f.storage
+        .put_raw(
+            &reservation_key(1),
+            ORPHAN.into(),
+            WritePrecondition::DoesNotExist,
+        )
+        .await
+        .expect("orphan slot");
+    let approval = install_scope_evidence(&f.storage, &activation).await;
+    orphan_crash(&f, &approval, ORPHAN_RECOVERY_RECEIPT_PATH, "", true).await;
+    let receipt = json(&f.storage, ORPHAN_RECOVERY_RECEIPT_PATH).await;
+    assert_eq!(
+        receipt["activation"],
+        serde_json::to_value(&activation).expect("activation JSON")
+    );
+
+    let mut edited = receipt.clone();
+    edited["activation"]["legacyBoundary"] =
+        serde_json::json!({"kind": "settled", "sequence": 1, "eventId": ORPHAN});
+    for (receipt, should_resume) in [(edited, false), (receipt, true)] {
+        f.storage
+            .put_raw(
+                ORPHAN_RECOVERY_RECEIPT_PATH,
+                serde_json::to_vec(&receipt).expect("receipt JSON").into(),
+                WritePrecondition::None,
+            )
+            .await
+            .expect("fixture receipt");
+        let result = f
+            .ledger
+            .recover_orphaned_metastore(&spec(), ACTOR, &approval)
+            .await;
+        if should_resume {
+            assert_eq!(
+                result.expect("resume original receipt").recovered_sequence,
+                1
+            );
+        } else {
+            assert_message(
+                &result.expect_err("boundary mismatch"),
+                "orphan_recovery_receipt_mismatch",
+            );
+            assert!(read(&f.storage, FORMAT_MARKER_PATH).await.is_none());
+        }
+    }
+}

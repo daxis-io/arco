@@ -51,8 +51,8 @@ ICEBERG_CLIENT = (
 )
 PRODUCTION_STORAGE = (
     ("arco-storage-s3", "0.3.0", None, ["object_store"]),
-    ("object_store", "0.11.2", None, ["quick-xml 0.41.0"]),
-    ("quick-xml", "0.41.0", REGISTRY, []),
+    ("object_store", "0.14.3", None, ["quick-xml 0.42.0"]),
+    ("quick-xml", "0.42.0", REGISTRY, []),
 )
 MEMBERS = {"arco-integration-tests", "arco-storage-s3"}
 TEST_ONLY = {"quick-xml:<0.41": ("arco-integration-tests",)}
@@ -87,11 +87,11 @@ class WrapperRuleTest(unittest.TestCase):
         graph = lock(
             *ICEBERG_CLIENT,
             ("arco-storage-s3", "0.3.0", None, ["object_store"]),
-            ("object_store", "0.11.2", None, ["quick-xml 0.37.5"]),
+            ("object_store", "0.14.3", None, ["quick-xml 0.37.5"]),
         )
         problems = wrapper_problems(CHAIN, graph)
         self.assertEqual(len(problems), 1, problems)
-        self.assertIn("object_store 0.11.2 depends directly on quick-xml 0.37.5", problems[0])
+        self.assertIn("object_store 0.14.3 depends directly on quick-xml 0.37.5", problems[0])
 
     def test_version_requirement_limits_which_copies_are_banned(self) -> None:
         graph = lock(*PRODUCTION_STORAGE)
@@ -101,7 +101,7 @@ class WrapperRuleTest(unittest.TestCase):
         graph = lock(*PRODUCTION_STORAGE)
         problems = wrapper_problems('[bans]\ndeny = ["object_store"]\n', graph)
         self.assertEqual(len(problems), 1, problems)
-        self.assertIn("object_store 0.11.2 is banned", problems[0])
+        self.assertIn("object_store 0.14.3 is banned", problems[0])
 
     def test_missing_bans_section_has_nothing_to_check(self) -> None:
         self.assertEqual(wrapper_problems("", lock(*PRODUCTION_STORAGE)), [])
@@ -118,12 +118,12 @@ class ConfinementTest(unittest.TestCase):
         graph = lock(
             *ICEBERG_CLIENT,
             ("arco-storage-s3", "0.3.0", None, ["object_store"]),
-            ("object_store", "0.11.2", None, ["reqsign"]),
+            ("object_store", "0.14.3", None, ["reqsign"]),
         )
         problems = confinement_problems(graph, MEMBERS, TEST_ONLY)
         self.assertEqual(len(problems), 1, problems)
         self.assertIn(
-            "arco-storage-s3 0.3.0 -> object_store 0.11.2 -> reqsign 0.16.5 -> quick-xml 0.37.5",
+            "arco-storage-s3 0.3.0 -> object_store 0.14.3 -> reqsign 0.16.5 -> quick-xml 0.37.5",
             problems[0],
         )
 

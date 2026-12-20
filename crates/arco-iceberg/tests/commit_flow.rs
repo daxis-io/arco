@@ -5566,16 +5566,24 @@ async fn test_transactions_commit_multi_table_returns_204() {
 
 #[tokio::test]
 async fn rest_commit_reads_upstream_v2_without_properties() {
-    commit_on_upstream_v2_heads(false).await;
+    commit_on_upstream_heads(false, 2).await;
 }
 
 #[tokio::test]
 async fn multi_table_commit_reads_upstream_v2_without_properties() {
-    commit_on_upstream_v2_heads(true).await;
+    commit_on_upstream_heads(true, 2).await;
 }
 
-async fn commit_on_upstream_v2_heads(multi_table: bool) {
-    use serde_json::json;
+#[tokio::test]
+async fn commit_routes_check_upstream_v3_metadata() {
+    commit_on_upstream_heads(false, 3).await;
+    commit_on_upstream_heads(true, 3).await;
+}
+
+async fn commit_on_upstream_heads(multi_table: bool, format_version: i32) {
+    use arco_iceberg::error::IcebergErrorResponse;
+    use arco_iceberg::transactions::{TransactionRecord, TransactionStatus};
+    use serde_json::{Value, json};
 
     let fixture = MultiTableHttpFixture::new(IcebergConfig {
         allow_write: true,
@@ -5618,13 +5626,21 @@ async fn commit_on_upstream_v2_heads(multi_table: bool) {
     let read_path = |location: &str| location.strip_prefix(&scope).unwrap().to_string();
     let mut heads = Vec::new();
     for (index, uuid) in fixture.table_ids.iter().enumerate() {
-        let (pointer, _) = pointers.load(uuid).await.unwrap().unwrap();
+        let (pointer, version) = pointers.load(uuid).await.unwrap().unwrap();
         let path = read_path(&pointer.current_metadata_location);
         let original = fixture.storage.get(&path).await.unwrap();
-        let upstream: iceberg::spec::TableMetadata = serde_json::from_slice(&original).unwrap();
+        let upstream: iceberg::spec::TableMetadata = if format_version == 3 {
+            let mut wire: Value = serde_json::from_slice(&original).unwrap();
+            let fields = wire.as_object_mut().unwrap();
+            fields.insert("format-version".to_string(), json!(3));
+            fields.insert("next-row-id".to_string(), json!(0));
+            serde_json::from_value(wire).unwrap()
+        } else {
+            serde_json::from_slice(&original).unwrap()
+        };
         let bytes = Bytes::from(serde_json::to_vec(&upstream).unwrap());
-        let wire: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-        assert_eq!(wire.get("format-version"), Some(&json!(2)));
+        let wire: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(wire.get("format-version"), Some(&json!(format_version)));
         for key in ["snapshots", "snapshot-log", "metadata-log"] {
             assert!(
                 !wire.get(key).unwrap().as_array().unwrap().is_empty(),
@@ -5641,16 +5657,21 @@ async fn commit_on_upstream_v2_heads(multi_table: bool) {
             .put(&path, bytes.clone(), WritePrecondition::None)
             .await
             .unwrap();
-        heads.push((pointer, path, bytes));
+        heads.push(((pointer, version), path, bytes));
     }
 
     let mut request = seed;
-    for change in request
+    for (change, ((pointer, _), _, _)) in request
         .get_mut("table-changes")
         .unwrap()
         .as_array_mut()
         .unwrap()
+        .iter_mut()
+        .zip(&heads)
     {
+        *change.get_mut("requirements").unwrap() = json!([
+            {"type": "assert-ref-snapshot-id", "ref": "main", "snapshot-id": pointer.current_snapshot_id}
+        ]);
         *change.get_mut("updates").unwrap() =
             json!([{"action": "remove-properties", "removals": ["absent"]}]);
     }
@@ -5663,6 +5684,95 @@ async fn commit_on_upstream_v2_heads(multi_table: bool) {
             StatusCode::OK,
         )
     };
+
+    let (stale_index, ((stale_pointer, _), _, _)) = if multi_table {
+        // Refuse the first UUID in prepare order, before staging metadata for any member.
+        heads
+            .iter()
+            .enumerate()
+            .min_by_key(|(_, ((pointer, _), _, _))| pointer.table_uuid)
+            .unwrap()
+    } else {
+        (0, heads.first().unwrap())
+    };
+    let mut stale = request.clone();
+    *stale
+        .pointer_mut(&format!(
+            "/table-changes/{stale_index}/requirements/0/snapshot-id"
+        ))
+        .unwrap() = json!(null);
+    let stale_body = if multi_table {
+        &stale
+    } else {
+        stale.pointer("/table-changes/0").unwrap()
+    };
+    let key = Uuid::now_v7().to_string();
+    let expected = format!(
+        "Ref 'main' snapshot mismatch: expected None, found {:?}",
+        stale_pointer.current_snapshot_id
+    );
+    for replay in [false, true] {
+        fixture.backend.clear_operations();
+        let rejection = fixture
+            .send_transaction(uri, Some(key.clone()), stale_body)
+            .await;
+        assert_eq!(rejection.status(), StatusCode::CONFLICT);
+        let error: IcebergErrorResponse = serde_json::from_slice(
+            &axum::body::to_bytes(rejection.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(error.error.error_type, "CommitFailedException");
+        let message = if multi_table && replay {
+            format!("Transaction aborted: Conflict: {expected}")
+        } else {
+            expected.clone()
+        };
+        assert_eq!(error.error.message, message);
+
+        let mut allowed = Vec::new();
+        if !replay && multi_table {
+            let tx_path = TransactionRecord::storage_path(&key);
+            let record: TransactionRecord =
+                serde_json::from_slice(&fixture.storage.get(&tx_path).await.unwrap()).unwrap();
+            assert_eq!(record.status, TransactionStatus::Aborted);
+            assert!(record.tables.is_empty());
+            allowed.push(format!("{scope}{tx_path}"));
+        } else if !replay {
+            let key_hash = IdempotencyMarker::hash_key(&key);
+            let uuid = stale_pointer.table_uuid;
+            let marker_path = IdempotencyMarker::storage_path(&uuid, &key_hash);
+            let marker: IdempotencyMarker =
+                serde_json::from_slice(&fixture.storage.get(&marker_path).await.unwrap()).unwrap();
+            assert_eq!(marker.status, IdempotencyStatus::Failed);
+            let prefix = arco_core::IcebergPaths::idempotency_table_prefix(&uuid);
+            allowed.push(format!("{scope}{marker_path}"));
+            allowed.push(format!(
+                "{scope}{prefix}publication/v1/{}.permit",
+                marker.event_id
+            ));
+        }
+        let operations = fixture.backend.operations();
+        assert!(
+            operations.iter().all(|op| match op {
+                StorageOp::Put { path, .. } => allowed.contains(path),
+                StorageOp::Delete { .. } => false,
+                _ => true,
+            }),
+            "{uri}: unexpected writes in {operations:?}"
+        );
+    }
+    for (previous, path, bytes) in &heads {
+        let published = pointers
+            .load(&previous.0.table_uuid)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&published, previous);
+        assert_eq!(fixture.storage.get(path).await.unwrap(), *bytes);
+    }
+
     let response = fixture
         .send_transaction(uri, Some(Uuid::now_v7().to_string()), body)
         .await;
@@ -5673,7 +5783,7 @@ async fn commit_on_upstream_v2_heads(multi_table: bool) {
     assert_eq!(actual, status, "{}", String::from_utf8_lossy(&body));
 
     let changed_tables = if multi_table { 2 } else { 1 };
-    for (index, (previous, path, bytes)) in heads.iter().take(changed_tables).enumerate() {
+    for (index, ((previous, _), path, bytes)) in heads.iter().take(changed_tables).enumerate() {
         let (pointer, _) = pointers.load(&previous.table_uuid).await.unwrap().unwrap();
         assert_eq!(
             pointer.last_sequence_number,
@@ -5689,13 +5799,16 @@ async fn commit_on_upstream_v2_heads(multi_table: bool) {
             .get(&read_path(&pointer.current_metadata_location))
             .await
             .unwrap();
-        let written: serde_json::Value = serde_json::from_slice(&written).unwrap();
+        let written: Value = serde_json::from_slice(&written).unwrap();
         let expected = if index == 0 {
             json!({})
         } else {
             json!({"owner": "data-eng"})
         };
         assert_eq!(written.get("properties"), Some(&expected));
+        if format_version == 3 {
+            assert_eq!(written.get("next-row-id"), Some(&json!(0)));
+        }
         if !multi_table {
             let response: CommitTableResponse = serde_json::from_slice(&body).unwrap();
             assert_eq!(

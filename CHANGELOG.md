@@ -105,12 +105,14 @@ The table-read, event-stream, Usage, activity-event and governed-read surfaces s
 
 ### Changed
 - **Table authorization on native and Unity Catalog routes (ADR-045):** table
-  reads, listings, governed discovery and table DDL are now enforced against the
+  reads, listings and table DDL are now enforced against the
   scope's compiled grants on both surfaces through one shared rule
   (`arco_uc::catalog_access`). A principal without the required grants gets
   `403` for DDL and `404` for a hidden table, which is the same answer as a
   missing one. Table DDL and reads now also require `USE_CATALOG` and
   `USE_SCHEMA`. A missing or stale permission view fails closed with `503`.
+  Governed discovery (`/extensions/tables`) keeps its existing predicate in this
+  slice.
   Clients that relied on authentication alone must receive grants, or metastore
   `MANAGE`, before they can read or change tables. Catalog, schema, lineage and
   browser routes are not changed by this entry.

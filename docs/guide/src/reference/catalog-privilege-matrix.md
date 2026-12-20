@@ -57,7 +57,7 @@ access.
 | Schema | create schema | catalog owner or schema create on parent catalog | Implemented for DDL path; grant enforcement planned |
 | Schema | read/list/update/delete | owner or inherited manage/read | Partial: generic compiled grants support inheritance; route enforcement planned |
 | Table | create table | `USE_CATALOG` and `USE_SCHEMA` on the parent, plus `CREATE_TABLE` on the schema (metastore admin satisfies) | Enforced on native `/namespaces/{ns}/tables`, native `/catalogs/{c}/schemas/{s}/tables` and UC `POST /tables`, before any durable effect |
-| Table | read metadata, point read and listing | Visible when `BROWSE` on the metastore or catalog, or `USE_CATALOG` and `USE_SCHEMA` plus `SELECT`, `MODIFY` or `MANAGE` on the table (ADR-045 section 10.1). A hidden table answers the same `404` as a missing one. | Enforced on native and UC table reads and listings; governed discovery applies the same rule plus a discovery-only table `BROWSE` grant (release-1 legacy) |
+| Table | read metadata, point read and listing | Visible when `BROWSE` on the metastore or catalog, or `USE_CATALOG` and `USE_SCHEMA` plus `SELECT`, `MODIFY` or `MANAGE` on the table (ADR-045 section 10.1). A hidden table answers the same `404` as a missing one. | Enforced on native and UC table point reads and listings. Governed discovery keeps its existing `BROWSE` or `SELECT` predicate in this slice. |
 | Table | write data/commit | modify or owner plus storage authorization | Planned |
 | View | create/read/update/delete | table-like privileges on parent schema and referenced objects | Planned |
 | Volume | create/read/write/delete | volume create/read/write/manage plus storage authorization | Planned |

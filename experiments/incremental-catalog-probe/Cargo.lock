@@ -125,6 +125,7 @@ version = "0.0.0"
 dependencies = [
  "arco-catalog",
  "arco-core",
+ "arco-indexed-state",
  "arco-storage-s3",
  "async-trait",
  "base64 0.22.1",
@@ -135,6 +136,19 @@ dependencies = [
  "serde_json",
  "sha2",
  "tokio",
+]
+
+[[package]]
+name = "arco-indexed-state"
+version = "0.3.0"
+dependencies = [
+ "arco-core",
+ "base64 0.22.1",
+ "bytes",
+ "hex",
+ "serde",
+ "serde_json",
+ "sha2",
 ]
 
 [[package]]

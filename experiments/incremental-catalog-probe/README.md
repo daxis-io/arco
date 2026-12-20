@@ -3,7 +3,9 @@
 This is the first implementation milestone toward selective catalog writes:
 create a schema-shaped record without replaying, cloning or hashing unrelated
 catalog state, and publish its row, name index, receipt and intent in one HEAD
-compare-and-swap. It is a standalone experimental workspace. Production format 9,
+compare-and-swap. The harness is a standalone experimental workspace. Its engine is implemented
+in `crates/arco-indexed-state` and re-exported through this crate, preserving
+existing callers. Production format 9,
 catalog APIs and default storage paths are unchanged.
 
 ## Ownership and invariants
@@ -54,7 +56,7 @@ SHA-256 commitments frame the fixed prefix `arco/incremental-catalog-probe/v3`,
 then the domain length, domain, scope length, UTF-8 scope, byte length and bytes.
 Lengths are unsigned big-endian 64-bit integers. Domains distinguish pages,
 pack indexes, packs and schema identities. Pages use compact serde JSON with
-ordered fields and keys. Independent canonical page vectors in `vectors/`
+ordered fields and keys. Independent canonical page vectors in `../../crates/arco-indexed-state/vectors/`
 cover live values, generations, tombstones, expiry and scope separation.
 Tombstones and expiry are committed by the codec; mutation/deletion and expiry
 policy are not implemented by this schema-only API.

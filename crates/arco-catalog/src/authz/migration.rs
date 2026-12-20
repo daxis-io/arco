@@ -1,5 +1,4 @@
-//! Offline, read-only ADR-045 migration planning. This module owns no writer,
-//! grant-service permit, checkpoint, or cutover operation.
+//! Offline, read-only ADR-045 migration planning and frozen-plan validation.
 
 mod canonical;
 mod history;
@@ -308,6 +307,37 @@ const fn authority_name(authority: CatalogAuthorityKind) -> &'static str {
     }
 }
 
+/// Identity of the report matched by preflight at the observed cut.
+#[allow(
+    dead_code,
+    reason = "internal migration checkpoint awaits an admission caller"
+)]
+pub(crate) struct ValidatedPlan {
+    plan_id: String,
+    scope: BoundScope,
+    pre_state: PreState,
+}
+
+impl ValidatedPlan {
+    #[allow(
+        dead_code,
+        reason = "internal migration checkpoint awaits an admission caller"
+    )]
+    pub(crate) fn stage_pre_state(
+        &self,
+        storage: &ScopedStorage,
+        activation_id: &str,
+    ) -> Result<(&str, Option<&MetastoreLedgerWatermark>)> {
+        if !self.scope.is(storage.scope())
+            || self.pre_state.protocol_activation_id.as_deref() != Some(activation_id)
+            || self.pre_state.format_marker_id.is_none()
+        {
+            return Err(invalid("authz migration plan scope or activation mismatch"));
+        }
+        Ok((&self.plan_id, self.pre_state.metastore_head.as_ref()))
+    }
+}
+
 /// Verifies a frozen v2 report against a fresh read-only cut. The caller supplies
 /// the expected planning options, including any approvals, independently of the
 /// report. Success establishes evidence equality for the observed cut.
@@ -319,7 +349,7 @@ pub(crate) async fn preflight(
     storage: ScopedStorage,
     options: PlanOptions,
     report: &Value,
-) -> Result<()> {
+) -> Result<ValidatedPlan> {
     let envelope = report
         .as_object()
         .filter(|fields| fields.len() == 2)
@@ -343,17 +373,21 @@ pub(crate) async fn preflight(
         return Err(invalid("authz migration plan authority mismatch"));
     }
     let current = plan(storage, options).await?;
-    let current =
-        serde_json::to_value(current.plan).map_err(|error| canonical::json_error(&error))?;
-    if frozen.get("pre_state") != current.get("pre_state") {
+    let evidence =
+        serde_json::to_value(&current.plan).map_err(|error| canonical::json_error(&error))?;
+    if frozen.get("pre_state") != evidence.get("pre_state") {
         return Err(CatalogError::CasFailed {
             message: "authz migration plan pre-state differs from the selected cut".into(),
         });
     }
-    if frozen != &current {
+    if frozen != &evidence {
         return Err(invalid("authz migration plan evidence mismatch"));
     }
-    Ok(())
+    Ok(ValidatedPlan {
+        plan_id: digest,
+        scope: current.plan.scope,
+        pre_state: current.plan.pre_state,
+    })
 }
 
 /// Builds a deterministic migration preview without settling or writing storage.

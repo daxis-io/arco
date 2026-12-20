@@ -62,6 +62,7 @@ use arco_flow::orchestration::events::{
     PartitionSelector, RunRequest, SensorEvalStatus, SensorStatus, TaskDef, TickStatus,
     TriggerInfo,
 };
+use arco_flow::orchestration::interim_manifest_planning::DependencyRelease;
 use arco_flow::orchestration::run_key::{
     FingerprintPolicy, ReservationResult, RunKeyReservation, get_reservation, reservation_path,
     reserve_run_key,
@@ -3018,26 +3019,17 @@ fn api_error_from_flow_error(error: FlowError) -> ApiError {
     }
 }
 
-/// How a plan frozen by this API selects the verified-output dependency
-/// release. The worker-pull pilot accepts a plan by publishing its events and
-/// the capability together; other runs establish the shared fold-capability
-/// barrier through the compactor this API uses, as every writer does.
+/// Establishes the verified-output dependency barrier when freezing a push rerun.
 fn dependency_release<'a>(
     config: &'a crate::config::Config,
     compactor: &'a MicroCompactor,
-    pilot: bool,
-) -> arco_flow::orchestration::interim_manifest_planning::DependencyRelease<'a> {
-    use arco_flow::orchestration::interim_manifest_planning::DependencyRelease;
-    if pilot {
-        DependencyRelease::Atomic
-    } else {
-        DependencyRelease::Barrier {
-            compactor,
-            orch_compactor_url: config
-                .orchestration_compactor_url
-                .as_ref()
-                .map(arco_core::Redacted::expose_str),
-        }
+) -> DependencyRelease<'a> {
+    DependencyRelease::Barrier {
+        compactor,
+        orch_compactor_url: config
+            .orchestration_compactor_url
+            .as_ref()
+            .map(arco_core::Redacted::expose_str),
     }
 }
 
@@ -4627,7 +4619,8 @@ pub(crate) async fn trigger_run(
             ));
         }
         let binding =
-            crate::worker_pull_pilot::snapshot::bind(&state, &ctx, &plan_id, input).await?;
+            crate::worker_pull_pilot::snapshot::bind(&state, &ctx, &storage, &plan_id, input)
+                .await?;
         let payload = task_payloads
             .get_mut(&task_key)
             .ok_or_else(|| ApiError::internal("missing Delta task payload"))?;
@@ -4725,13 +4718,37 @@ pub(crate) async fn trigger_run(
             "execution plan must have two accepted events",
         ));
     }
-    let compactor = MicroCompactor::new(storage.clone());
+    let release = if pilot {
+        if snapshot_binding.is_none() {
+            crate::worker_pull_pilot::require_submission_pointer(&storage).await?;
+        }
+        DependencyRelease::Atomic
+    } else {
+        require_legacy_flow_writes(&state.config)?;
+        let compactor = MicroCompactor::new(storage.clone());
+        DependencyRelease::preflight_push_submission(
+            &storage,
+            &compactor,
+            state
+                .config
+                .orchestration_compactor_url
+                .as_ref()
+                .map(arco_core::Redacted::expose_str),
+        )
+        .await
+        .map_err(|error| {
+            crate::orchestration_compaction::map_flow_state_load_error(
+                error,
+                api_error_from_flow_error,
+            )
+        })?
+    };
     let sha256 = arco_flow::orchestration::interim_manifest_planning::persist_plan(
         &storage,
         &run_id,
         &plan_id,
         &mut accepted,
-        dependency_release(&state.config, &compactor, pilot),
+        release,
     )
     .await
     .map_err(|e| ApiError::internal(format!("failed to freeze execution plan: {e}")))?;
@@ -5112,7 +5129,7 @@ pub(crate) async fn rerun_run(
         &run_id,
         &plan_id,
         &mut accepted,
-        dependency_release(&state.config, &compactor, false),
+        dependency_release(&state.config, &compactor),
     )
     .await
     .map_err(|e| ApiError::internal(e.to_string()))?;

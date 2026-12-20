@@ -21,6 +21,24 @@ class MinioAcceptanceTest(unittest.TestCase):
         self.assertEqual(acceptance.select(names, [("case", "fixture not available")]),
                          {"case": "fixture not available"})
 
+    def test_discovery_leaves_other_harnesses_their_exact_cases(self):
+        other_harness_cases = (
+            "packaged_logfood::packaged_logfood_put_output",
+            "packaged_logfood::packaged_logfood_seed",
+            "worker_pull_freezes_the_exact_managed_delta_snapshot_on_r2_profile_minio",
+        )
+        eligible = "usage::production_usage_completion_owner_minio"
+        names = acceptance.discover("\n".join([
+            *(f"{name}: test" for name in other_harness_cases),
+            "event_streams::performance::event_stream_append_cost: test",
+            "event_streams::production_event_stream_replays_legacy_logfood_minio: test",
+            f"{eligible}: test",
+            "",
+            "6 tests, 0 benchmarks",
+        ]))
+        excluded = acceptance.select(names, acceptance.EXCLUSIONS)
+        self.assertEqual(set(names) - excluded.keys(), {eligible})
+
     def test_discovery_rejects_zero_duplicates_and_incomplete_listing(self):
         for listing in ("0 tests, 0 benchmarks", "case: test\ncase: test\n2 tests, 0 benchmarks",
                         "case: test\n2 tests, 0 benchmarks", "case: benchmark\n1 test, 0 benchmarks"):

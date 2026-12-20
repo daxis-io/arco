@@ -171,6 +171,13 @@ async fn retry_watermark<F: Future<Output = Result<()>>>(
     }
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum ExactSlotMode {
+    Settle,
+    RecoverStage,
+    ProveStage,
+}
+
 fn exact_slot_conflict(message: &str) -> CatalogError {
     CatalogError::PreconditionFailed {
         message: format!("exact metastore slot settlement: {message}"),
@@ -195,6 +202,17 @@ impl MetastoreLedger {
         activation: &LedgerProtocolActivationV1,
         event: &MetastoreEvent,
         candidate: &Bytes,
+    ) -> Result<MetastoreLedgerWatermark> {
+        self.settle_exact_slot(activation, event, candidate, ExactSlotMode::Settle)
+            .await
+    }
+
+    pub(super) async fn settle_exact_slot(
+        &self,
+        activation: &LedgerProtocolActivationV1,
+        event: &MetastoreEvent,
+        candidate: &Bytes,
+        mode: ExactSlotMode,
     ) -> Result<MetastoreLedgerWatermark> {
         use crate::authz::formats::{FormatAccess, load_format_gate, require_new_format_writes};
 
@@ -232,7 +250,10 @@ impl MetastoreLedger {
         if require_ledger_protocol(&self.storage).await? != *activation {
             return Err(exact_slot_conflict("ledger protocol activation changed"));
         }
-        self.prove_exact_slot_prefix(head, event, activation.legacy_boundary.as_ref())
+        if matches!(mode, ExactSlotMode::ProveStage) && published < event.sequence {
+            return Err(exact_slot_conflict("target watermark is not settled"));
+        }
+        self.prove_exact_slot_prefix(head, event, activation.legacy_boundary.as_ref(), mode)
             .await?;
 
         load_format_gate(&self.storage, FormatAccess::Write).await?;
@@ -292,6 +313,7 @@ impl MetastoreLedger {
         head: Option<&MetastoreLedgerWatermark>,
         target: &MetastoreEvent,
         boundary: Option<&LedgerLegacyBoundary>,
+        mode: ExactSlotMode,
     ) -> Result<()> {
         let legacy_end = boundary.map_or(0, LedgerLegacyBoundary::sequence);
         if legacy_end > head.map_or(0, |mark| mark.sequence) {
@@ -348,6 +370,14 @@ impl MetastoreLedger {
                     before.apply_event(&event);
                 }
             }
+        }
+        if !matches!(mode, ExactSlotMode::Settle)
+            && let MetastoreMutation::GrantUpserted(grant) = &target.mutation
+            && before.grants.contains_key(&grant.grant_id)
+        {
+            return Err(exact_slot_conflict(
+                "stage would overwrite an existing grant",
+            ));
         }
         let mut after = before.clone();
         after.apply_event(target);

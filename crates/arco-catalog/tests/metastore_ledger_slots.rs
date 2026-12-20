@@ -106,6 +106,8 @@ struct SlotBackend {
     faults: Mutex<Vec<(Fault, String)>>,
     pauses: Mutex<Vec<Pause>>,
     aged: Mutex<Vec<String>>,
+    #[cfg(feature = "format-marker-admin")]
+    omitted_listing_fragment: Mutex<Option<String>>,
     creates: Mutex<Vec<String>>,
     deletes: Mutex<Vec<String>>,
     #[cfg(feature = "test-utils")]
@@ -301,6 +303,16 @@ impl StorageBackend for SlotBackend {
     }
 
     async fn list(&self, prefix: &str) -> arco_core::Result<Vec<ObjectMeta>> {
+        #[cfg(feature = "format-marker-admin")]
+        if self
+            .omitted_listing_fragment
+            .lock()
+            .expect("listing fault")
+            .as_ref()
+            .is_some_and(|fragment| prefix.contains(fragment))
+        {
+            return Ok(Vec::new());
+        }
         self.inner.list(prefix).await
     }
 

@@ -46,6 +46,7 @@ pub struct ApiError {
     request_id: Option<String>,
     details: Option<Value>,
     retry_after_secs: Option<u64>,
+    missing_flow_pointer: bool,
 }
 
 impl ApiError {
@@ -106,6 +107,21 @@ impl ApiError {
     /// Returns an error response for conflict (already exists / CAS).
     pub fn conflict(message: impl Into<String>) -> Self {
         Self::new(StatusCode::CONFLICT, "CONFLICT", message)
+    }
+
+    pub(crate) fn missing_flow_pointer(message: String) -> Self {
+        Self {
+            missing_flow_pointer: true,
+            ..Self::conflict(message)
+        }
+    }
+
+    pub(crate) fn into_missing_flow_pointer(self) -> Result<String, Self> {
+        if self.missing_flow_pointer {
+            Ok(self.message)
+        } else {
+            Err(self)
+        }
     }
 
     /// Refuses to cancel a run that has finished executing and only awaits
@@ -366,6 +382,7 @@ impl ApiError {
             request_id: None,
             details: None,
             retry_after_secs: None,
+            missing_flow_pointer: false,
         }
     }
 

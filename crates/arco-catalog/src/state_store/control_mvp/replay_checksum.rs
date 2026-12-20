@@ -90,6 +90,8 @@ pub(super) fn checksum(state: &ReplayState) -> Result<String> {
             message: format!("failed to flush control MVP replay digest: {error}"),
         })?;
     drop(buffered);
+    #[cfg(any(test, feature = "test-utils"))]
+    super::record_sha256_work(output.bytes);
     #[cfg(feature = "test-utils")]
     super::cost::record(12, output.bytes);
     Ok(hex::encode(output.hash.finalize()))

@@ -407,7 +407,7 @@ async fn keyed_terminal_replay_survives_process_restart() {
     for phase in ["expire", "replay"] {
         let mut command = tokio::process::Command::new(std::env::current_exe().unwrap());
         let output = tokio::time::timeout(
-            Duration::from_secs(60),
+            Duration::from_mins(1),
             command
                 .args(["--ignored", "--exact", &actor])
                 .env(ACTOR_DIR, dir.path())

@@ -79,7 +79,8 @@ or cancellation can be retried. A 100,000-page total bound remains fail-closed.
 The existing single-session `dependency_paths` method keeps its original bound.
 
 The catalog cursor rereads the same capture record and checks its deadline on
-every advance. Reading never renews it. This is explicit retained-source
+every advance and rechecks bytes, object version and expiry after traversal,
+before committing progress. Reading never renews it. This is explicit retained-source
 preparation, not a schema-commit step. Progress is process-local: a restart must
 start preparation again. The cursor must remain under the existing retention
 coordination when used for publication. Its accumulated observations are not

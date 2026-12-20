@@ -61,11 +61,24 @@ impl IndexedCaptureInventory {
             return Err(invalid("capture record changed during inventory"));
         }
         let deadline = self.record.deadline;
+        let store = &self.store;
+        let id = &self.record.capture_id;
+        let expected_bytes = &self.record_bytes;
+        let expected_version = &self.record_version;
         self.inventory
-            .advance(|| {
-                if deadline <= Utc::now() {
+            .advance(|| async {
+                let (_, bytes, version) =
+                    store.read_record_bound(id, Utc::now()).await.map_err(|_| {
+                        arco_indexed_state::Error::Invalid(
+                            "capture record unavailable during inventory",
+                        )
+                    })?;
+                if &bytes != expected_bytes
+                    || &version != expected_version
+                    || deadline <= Utc::now()
+                {
                     return Err(arco_indexed_state::Error::Invalid(
-                        "capture expired during inventory",
+                        "capture changed or expired during inventory",
                     ));
                 }
                 Ok(())

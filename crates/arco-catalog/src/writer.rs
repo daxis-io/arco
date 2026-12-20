@@ -56,7 +56,7 @@ use crate::idempotency::{
 };
 use crate::lock::DistributedLock;
 use crate::managed_delta::{
-    self, ManagedDeltaAllocation, ManagedDeltaPlacement, ManagedDeltaStorage,
+    self, ManagedDeltaAllocation, ManagedDeltaPlacement, ManagedDeltaStorage, ManagedDeltaTarget,
 };
 use crate::manifest::SnapshotInfo;
 use crate::parquet_util::{
@@ -5621,10 +5621,27 @@ impl CatalogWriter {
         allocation: &ManagedDeltaAllocation,
         opts: WriteOptions,
     ) -> Result<ManagedDeltaPlacement> {
+        self.allocate_managed_delta_in_schema(ManagedDeltaTarget::FIXTURE, root, allocation, opts)
+            .await
+    }
+
+    /// Allocates a managed Delta table with the fixed `id` and `amount` schema.
+    /// The caller admits the target and owner before invoking the writer.
+    /// The allocation's operation ID is the idempotency key.
+    ///
+    /// # Errors
+    /// Returns catalog write errors, denied governance, or conflicting allocation intent.
+    pub async fn allocate_managed_delta_in_schema(
+        &self,
+        target: ManagedDeltaTarget<'_>,
+        root: &ManagedDeltaStorage,
+        allocation: &ManagedDeltaAllocation,
+        opts: WriteOptions,
+    ) -> Result<ManagedDeltaPlacement> {
         opts.reject_legacy_decision()?;
         allocation.validate()?;
         let request = RegisterTableInSchemaRequest {
-            name: managed_delta::TABLE.to_string(),
+            name: target.table.to_string(),
             description: None,
             location: None,
             format: Some("delta".to_string()),
@@ -5651,8 +5668,8 @@ impl CatalogWriter {
         };
         let table = self
             .register_table_in_schema_impl(
-                managed_delta::CATALOG,
-                managed_delta::SCHEMA,
+                target.catalog,
+                target.schema,
                 request,
                 opts,
                 Some((root, allocation)),

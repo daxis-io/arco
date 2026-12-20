@@ -49,6 +49,7 @@ pub mod identity_storage;
 pub mod internal_oidc;
 pub mod lifecycle;
 pub mod lock;
+pub mod managed_delta_snapshot;
 pub mod observability;
 pub mod orchestration_compaction;
 pub mod partition;

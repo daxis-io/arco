@@ -82,9 +82,7 @@ def no_put(rows):
     assert all(r["method"] in {"GET", "HEAD"} for r in rows), rows
 
 
-def exact(run, root, label, ticket, expected):
-    result, rows = run(label, root, "inline-exact", json.dumps(ticket))
-    no_put(rows)
+def check_exact(result, expected):
     assert (
         len(result["rows"])
         == len(result["receipts"])
@@ -130,6 +128,12 @@ def exact(run, root, label, ticket, expected):
         )
         assert receipt["requestDigest"] == audit["requestDigest"]
         assert audit["operationId"] == envelope["intentId"] == outbox["id"]
+
+
+def exact(run, root, label, ticket, expected):
+    result, rows = run(label, root, "inline-exact", json.dumps(ticket))
+    no_put(rows)
+    check_exact(result, expected)
     result.pop("elapsed_us")
     return result
 

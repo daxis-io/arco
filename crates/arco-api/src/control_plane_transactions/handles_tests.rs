@@ -102,7 +102,7 @@ impl PutGateTarget {
 
 #[derive(Debug)]
 struct NoListFaultBackend {
-    inner: MemoryBackend,
+    inner: Arc<MemoryBackend>,
     put_failure: Mutex<Option<PutFailure>>,
     put_after_write_failure: Mutex<Option<PutFailure>>,
     put_corruption: Mutex<Option<String>>,
@@ -111,10 +111,17 @@ struct NoListFaultBackend {
     list_calls: AtomicUsize,
 }
 
+fn workspace_backend() -> Arc<MemoryBackend> {
+    let backend = Arc::new(MemoryBackend::new());
+    let storage = arco_core::ScopedStorage::new(backend.clone(), TENANT, WORKSPACE).unwrap();
+    crate::orchestration_compaction::provision_test_workspace(&storage).unwrap();
+    backend
+}
+
 impl NoListFaultBackend {
     fn new() -> Self {
         Self {
-            inner: MemoryBackend::new(),
+            inner: workspace_backend(),
             put_failure: Mutex::new(None),
             put_after_write_failure: Mutex::new(None),
             put_corruption: Mutex::new(None),
@@ -929,7 +936,7 @@ async fn seed_visible_catalog_claim(
 
 #[tokio::test]
 async fn create_returns_review_token_once_and_persists_only_its_verifier() {
-    let backend: Arc<dyn StorageBackend> = Arc::new(MemoryBackend::new());
+    let backend: Arc<dyn StorageBackend> = workspace_backend();
     let (state, ctx) = service(backend.clone());
     let handles = ControlPlaneTransactionHandleService::new(&state, ctx.clone())
         .expect("construct handle service");
@@ -1014,7 +1021,7 @@ async fn create_adopts_a_byte_identical_handle_after_an_ambiguous_write_without_
 
 #[tokio::test]
 async fn typed_staging_is_immutable_retryable_and_prepare_freezes_participants() {
-    let backend: Arc<dyn StorageBackend> = Arc::new(MemoryBackend::new());
+    let backend: Arc<dyn StorageBackend> = workspace_backend();
     let (state, ctx) = service(backend.clone());
     let handles = ControlPlaneTransactionHandleService::new(&state, ctx.clone())
         .expect("construct handle service");
@@ -1089,7 +1096,7 @@ async fn typed_staging_is_immutable_retryable_and_prepare_freezes_participants()
 
 #[tokio::test]
 async fn staging_rejects_credentials_opaque_root_mutations_and_secret_bearing_locations() {
-    let backend: Arc<dyn StorageBackend> = Arc::new(MemoryBackend::new());
+    let backend: Arc<dyn StorageBackend> = workspace_backend();
     let (state, _) = service(backend);
     let handles = ControlPlaneTransactionHandleService::new(&state, request_context())
         .expect("construct handle service");
@@ -1207,7 +1214,7 @@ async fn staging_rejects_credentials_opaque_root_mutations_and_secret_bearing_lo
 
 #[tokio::test]
 async fn any_existing_low_level_claim_blocks_abort_and_expiry_terminalization() {
-    let backend: Arc<dyn StorageBackend> = Arc::new(MemoryBackend::new());
+    let backend: Arc<dyn StorageBackend> = workspace_backend();
     let (state, _) = service(backend.clone());
     let handles = ControlPlaneTransactionHandleService::new(&state, request_context())
         .expect("construct handle service");
@@ -1357,7 +1364,7 @@ async fn durable_handle_ownership_fences_claim_creation_racing_abort() {
 
 #[tokio::test]
 async fn ttl_abort_and_terminal_transitions_fail_closed() {
-    let backend: Arc<dyn StorageBackend> = Arc::new(MemoryBackend::new());
+    let backend: Arc<dyn StorageBackend> = workspace_backend();
     let (state, _) = service(backend);
     let handles = ControlPlaneTransactionHandleService::new(&state, request_context())
         .expect("construct handle service");
@@ -1500,7 +1507,7 @@ async fn ttl_abort_and_terminal_transitions_fail_closed() {
 
 #[tokio::test]
 async fn legacy_different_request_cannot_preclaim_real_handle_identity() {
-    let backend: Arc<dyn StorageBackend> = Arc::new(MemoryBackend::new());
+    let backend: Arc<dyn StorageBackend> = workspace_backend();
     let (state, _) = service(backend);
     let handles = ControlPlaneTransactionHandleService::new(&state, request_context())
         .expect("construct handle service");
@@ -1554,7 +1561,7 @@ async fn legacy_different_request_cannot_preclaim_real_handle_identity() {
 
 #[tokio::test]
 async fn mismatched_marker_record_and_receipt_identity_fail_closed() {
-    let backend: Arc<dyn StorageBackend> = Arc::new(MemoryBackend::new());
+    let backend: Arc<dyn StorageBackend> = workspace_backend();
     let (state, _) = service(backend.clone());
     let handles = ControlPlaneTransactionHandleService::new(&state, request_context())
         .expect("construct handle service");
@@ -1636,7 +1643,7 @@ async fn mismatched_marker_record_and_receipt_identity_fail_closed() {
 
 #[tokio::test]
 async fn cached_visible_and_exact_record_results_must_match_before_adoption() {
-    let backend: Arc<dyn StorageBackend> = Arc::new(MemoryBackend::new());
+    let backend: Arc<dyn StorageBackend> = workspace_backend();
     let (state, _) = service(backend.clone());
     let handles = ControlPlaneTransactionHandleService::new(&state, request_context())
         .expect("construct handle service");
@@ -1750,7 +1757,7 @@ async fn cached_visible_and_exact_record_results_must_match_before_adoption() {
 
 #[tokio::test]
 async fn cached_visible_marker_is_materialized_at_the_exact_record_before_adoption() {
-    let backend: Arc<dyn StorageBackend> = Arc::new(MemoryBackend::new());
+    let backend: Arc<dyn StorageBackend> = workspace_backend();
     let (state, ctx) = service(backend.clone());
     let handles = ControlPlaneTransactionHandleService::new(&state, ctx.clone())
         .expect("construct handle service");
@@ -1849,7 +1856,7 @@ async fn cached_visible_marker_is_materialized_at_the_exact_record_before_adopti
 
 #[tokio::test]
 async fn corrupt_catalog_audit_artifact_never_becomes_handle_evidence() {
-    let backend: Arc<dyn StorageBackend> = Arc::new(MemoryBackend::new());
+    let backend: Arc<dyn StorageBackend> = workspace_backend();
     let (state, _) = service(backend.clone());
     let handles = ControlPlaneTransactionHandleService::new(&state, request_context())
         .expect("construct handle service");
@@ -1915,7 +1922,7 @@ async fn corrupt_catalog_audit_artifact_never_becomes_handle_evidence() {
 
 #[tokio::test]
 async fn marker_without_a_transaction_record_requires_repair_without_ambiguous_identity() {
-    let backend: Arc<dyn StorageBackend> = Arc::new(MemoryBackend::new());
+    let backend: Arc<dyn StorageBackend> = workspace_backend();
     let (state, _) = service(backend.clone());
     let handles = ControlPlaneTransactionHandleService::new(&state, request_context())
         .expect("construct handle service");
@@ -1989,7 +1996,7 @@ async fn marker_without_a_transaction_record_requires_repair_without_ambiguous_i
 
 #[tokio::test]
 async fn forged_cached_visible_evidence_is_reinspected_before_final_visibility() {
-    let backend: Arc<dyn StorageBackend> = Arc::new(MemoryBackend::new());
+    let backend: Arc<dyn StorageBackend> = workspace_backend();
     let (state, _) = service(backend.clone());
     let handles = ControlPlaneTransactionHandleService::new(&state, request_context())
         .expect("construct handle service");
@@ -2214,7 +2221,7 @@ async fn revision_capacity_is_reserved_before_low_level_execution_and_repair_ret
 
 #[tokio::test]
 async fn commit_reuses_existing_transaction_executor_and_is_idempotent() {
-    let backend: Arc<dyn StorageBackend> = Arc::new(MemoryBackend::new());
+    let backend: Arc<dyn StorageBackend> = workspace_backend();
     let (state, _) = service(backend);
     let handles = ControlPlaneTransactionHandleService::new(&state, request_context())
         .expect("construct handle service");
@@ -4583,7 +4590,7 @@ async fn handle_execution_rejects_pre_upgrade_orchestration_without_admission() 
             ("format-abort", "canonical ULID"),
             ("timestamp", "timestamp must match"),
         ] {
-            let backend: Arc<dyn StorageBackend> = Arc::new(MemoryBackend::new());
+            let backend: Arc<dyn StorageBackend> = workspace_backend();
             let (state, ctx) = service(backend.clone());
             let handles = ControlPlaneTransactionHandleService::new(&state, ctx.clone())
                 .expect("handle service");
@@ -4703,7 +4710,7 @@ async fn handle_execution_rejects_pre_upgrade_orchestration_without_admission() 
 #[tokio::test]
 async fn staged_orchestration_replays_and_commits_after_event_id_skew_window() {
     for root in [false, true] {
-        let backend: Arc<dyn StorageBackend> = Arc::new(MemoryBackend::new());
+        let backend: Arc<dyn StorageBackend> = workspace_backend();
         let (state, ctx) = service(backend.clone());
         let handles =
             ControlPlaneTransactionHandleService::new(&state, ctx.clone()).expect("handle service");
@@ -5542,7 +5549,7 @@ async fn orchestration_receipt_conflict_must_match_the_reviewed_manifest_authori
 
 #[tokio::test]
 async fn orchestration_staging_uses_canonical_bytes_and_server_actor() {
-    let backend: Arc<dyn StorageBackend> = Arc::new(MemoryBackend::new());
+    let backend: Arc<dyn StorageBackend> = workspace_backend();
     let (state, ctx) = service(backend.clone());
     let handles = ControlPlaneTransactionHandleService::new(&state, ctx.clone())
         .expect("construct handle service");
@@ -5607,7 +5614,7 @@ async fn orchestration_staging_uses_canonical_bytes_and_server_actor() {
 
 #[tokio::test]
 async fn wrong_review_token_gates_every_mutating_lifecycle_operation_without_echo() {
-    let backend: Arc<dyn StorageBackend> = Arc::new(MemoryBackend::new());
+    let backend: Arc<dyn StorageBackend> = workspace_backend();
     let (state, _) = service(backend);
     let handles = ControlPlaneTransactionHandleService::new(&state, request_context())
         .expect("construct handle service");
@@ -5681,7 +5688,7 @@ async fn wrong_review_token_gates_every_mutating_lifecycle_operation_without_ech
 
 #[tokio::test]
 async fn corrupt_handle_decode_never_echoes_a_review_token_value() {
-    let backend: Arc<dyn StorageBackend> = Arc::new(MemoryBackend::new());
+    let backend: Arc<dyn StorageBackend> = workspace_backend();
     let (state, ctx) = service(backend.clone());
     let handles = ControlPlaneTransactionHandleService::new(&state, ctx.clone())
         .expect("construct corrupt handle decode service");
@@ -5715,7 +5722,7 @@ async fn corrupt_handle_decode_never_echoes_a_review_token_value() {
 
 #[tokio::test]
 async fn malformed_review_token_cannot_match_a_forged_empty_candidate_verifier() {
-    let backend: Arc<dyn StorageBackend> = Arc::new(MemoryBackend::new());
+    let backend: Arc<dyn StorageBackend> = workspace_backend();
     let (state, ctx) = service(backend.clone());
     let handles = ControlPlaneTransactionHandleService::new(&state, ctx.clone())
         .expect("construct malformed-token handle service");
@@ -6770,7 +6777,7 @@ async fn frozen_root_handle_wrapper_never_replaces_an_aborted_claim() {
 
 #[tokio::test]
 async fn post_lock_root_visibility_must_match_the_frozen_request_hash() {
-    let backend: Arc<dyn StorageBackend> = Arc::new(MemoryBackend::new());
+    let backend: Arc<dyn StorageBackend> = workspace_backend();
     let (state, _) = service(backend.clone());
     let service = ControlPlaneTransactionService::new(&state, request_context())
         .expect("construct post-lock root service");
@@ -6897,7 +6904,7 @@ async fn executor_response_is_reinspected_before_corrupt_audit_can_publish_handl
 
 #[tokio::test]
 async fn real_handle_does_not_reserve_an_unstaged_legacy_ordinal() {
-    let backend: Arc<dyn StorageBackend> = Arc::new(MemoryBackend::new());
+    let backend: Arc<dyn StorageBackend> = workspace_backend();
     let (state, _) = service(backend.clone());
     let handles = ControlPlaneTransactionHandleService::new(&state, request_context())
         .expect("construct exact ownership service");
@@ -6938,7 +6945,7 @@ async fn real_handle_does_not_reserve_an_unstaged_legacy_ordinal() {
 
 #[tokio::test]
 async fn legacy_callers_cannot_use_root_child_keys_for_unstaged_handle_domains() {
-    let backend: Arc<dyn StorageBackend> = Arc::new(MemoryBackend::new());
+    let backend: Arc<dyn StorageBackend> = workspace_backend();
     let (state, _) = service(backend.clone());
     let handles = ControlPlaneTransactionHandleService::new(&state, request_context())
         .expect("construct root ownership service");
@@ -6999,7 +7006,7 @@ async fn legacy_callers_cannot_use_root_child_keys_for_unstaged_handle_domains()
 
 #[tokio::test]
 async fn staging_refuses_an_ordinal_already_claimed_by_legacy_execution() {
-    let backend: Arc<dyn StorageBackend> = Arc::new(MemoryBackend::new());
+    let backend: Arc<dyn StorageBackend> = workspace_backend();
     let (state, _) = service(backend.clone());
     let handles = ControlPlaneTransactionHandleService::new(&state, request_context())
         .expect("construct stage-claim serialization service");
@@ -7652,7 +7659,7 @@ async fn referenced_corrupt_staged_identity_fails_closed_before_legacy_claim() {
 
 #[tokio::test]
 async fn exact_handle_get_rejects_a_record_copied_beneath_another_handle_path() {
-    let backend: Arc<dyn StorageBackend> = Arc::new(MemoryBackend::new());
+    let backend: Arc<dyn StorageBackend> = workspace_backend();
     let (state, ctx) = service(backend.clone());
     let handles = ControlPlaneTransactionHandleService::new(&state, ctx.clone())
         .expect("construct path-bound handle service");
@@ -7687,7 +7694,7 @@ async fn exact_handle_get_rejects_a_record_copied_beneath_another_handle_path() 
 
 #[tokio::test]
 async fn wrong_path_handle_record_cannot_redirect_a_lifecycle_cas() {
-    let backend: Arc<dyn StorageBackend> = Arc::new(MemoryBackend::new());
+    let backend: Arc<dyn StorageBackend> = workspace_backend();
     let (state, ctx) = service(backend.clone());
     let handles = ControlPlaneTransactionHandleService::new(&state, ctx.clone())
         .expect("construct path-bound CAS service");
@@ -8136,7 +8143,7 @@ async fn direct_catalog_visible_authority_rejects_overflow_and_wrong_read_tokens
             "catalog:wrong-manifest",
         ),
     ] {
-        let backend: Arc<dyn StorageBackend> = Arc::new(MemoryBackend::new());
+        let backend: Arc<dyn StorageBackend> = workspace_backend();
         let (state, _) = service(backend.clone());
         let handles = ControlPlaneTransactionHandleService::new(&state, request_context())
             .expect("construct direct catalog authority service");
@@ -8441,7 +8448,7 @@ async fn direct_catalog_visible_authority_binds_manifest_to_its_transaction_inte
 
 #[tokio::test]
 async fn direct_orchestration_visible_authority_requires_its_audit_receipt() {
-    let backend: Arc<dyn StorageBackend> = Arc::new(MemoryBackend::new());
+    let backend: Arc<dyn StorageBackend> = workspace_backend();
     let (state, _) = service(backend.clone());
     let handles = ControlPlaneTransactionHandleService::new(&state, request_context())
         .expect("construct direct orchestration authority service");

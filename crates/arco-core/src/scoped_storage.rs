@@ -251,6 +251,14 @@ impl ScopedStorage {
         &self.backend
     }
 
+    /// Checks whether two wrappers use the same backend instance and physical authority root.
+    #[must_use]
+    pub fn same_root(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.backend, &other.backend)
+            && self.scope == other.scope
+            && self.storage_prefix == other.storage_prefix
+    }
+
     // === Path Construction ===
 
     fn scope_prefix(&self) -> String {
@@ -562,6 +570,21 @@ impl ScopedStorage {
         self.backend.get(&self.scoped_path(path)).await
     }
 
+    /// Reads a bounded scope-relative object with metadata bound to its bytes.
+    ///
+    /// # Errors
+    /// Returns path-validation, not-found, size-bound, or storage errors.
+    pub async fn get_bounded_with_meta(
+        &self,
+        path: &str,
+        max_bytes: usize,
+    ) -> Result<(Bytes, ObjectMeta)> {
+        Self::validate_path(path)?;
+        self.backend
+            .get_bounded_with_meta(&self.scoped_path(path), max_bytes)
+            .await
+    }
+
     /// Writes data at a scope-relative path.
     ///
     /// # Errors
@@ -587,6 +610,35 @@ impl ScopedStorage {
     pub async fn delete(&self, path: &str) -> Result<()> {
         Self::validate_path(path)?;
         self.backend.delete(&self.scoped_path(path)).await
+    }
+
+    pub(crate) fn delete_memory_if_versions_match(
+        &self,
+        path: &str,
+        version: &str,
+        lease: (&str, &str),
+        witnesses: &[(&str, Option<&str>)],
+    ) -> Result<bool> {
+        let backend: &dyn std::any::Any = self.backend.as_ref();
+        let backend = backend
+            .downcast_ref::<crate::storage::MemoryBackend>()
+            .ok_or_else(|| Error::UnsupportedOperation {
+                operation: "exact fenced deletion requires MemoryBackend",
+            })?;
+        Self::validate_path(path)?;
+        let witnesses = witnesses
+            .iter()
+            .map(|(path, version)| {
+                Self::validate_path(path)?;
+                Ok((self.scoped_path(path), *version))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        backend.delete_if_versions_match(
+            &self.scoped_path(path),
+            version,
+            (&self.scoped_path(lease.0), lease.1),
+            &witnesses,
+        )
     }
 
     /// Lists objects at a scope-relative path prefix.
@@ -781,6 +833,14 @@ impl std::fmt::Display for ScopedPath {
 // Allow scoped storage to satisfy StorageBackend for components that expect it.
 #[async_trait]
 impl StorageBackend for ScopedStorage {
+    async fn get_bounded_with_meta(
+        &self,
+        path: &str,
+        max_bytes: usize,
+    ) -> Result<(Bytes, ObjectMeta)> {
+        Self::get_bounded_with_meta(self, path, max_bytes).await
+    }
+
     async fn get_range_with_ownership(
         &self,
         path: &str,

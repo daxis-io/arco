@@ -21,7 +21,7 @@ use arco_worker_contract::{
 
 use super::handlers::{
     TaskState, TaskStateLookup, TaskTokenValidator, finish_callback, lookup_error,
-    validate_task_token_for_state,
+    validate_task_token_for_attempt,
 };
 use super::types::{CallbackError, CallbackResult};
 
@@ -155,16 +155,11 @@ pub enum PublicationAuthority {
 /// | `SUCCEEDED`, same claim bound at this key | allowed (replay) | accepted |
 /// | `SUCCEEDED`, another claim bound | 409 `publication_already_bound` | 409 |
 /// | `FAILED`, `CANCELLED`, `SKIPPED` | 409 `task_already_terminal` | 409 `task_already_terminal` |
-/// | `RETRY_WAIT` | 409 `attempt_already_completed` | recorded |
-/// | `PLANNED`, `BLOCKED`, `READY` | 409 `attempt_not_active` | recorded |
+/// | `RETRY_WAIT` | 409 `attempt_already_completed` | 409 on a new report |
+/// | `PLANNED`, `BLOCKED`, `READY` | 409 `attempt_not_active` | 409 on a new report |
 ///
-/// The last two rows are a deliberate subset. In `RETRY_WAIT` the attempt has
-/// already reported its result: the started callback refuses it, and whether
-/// a second completion is folded depends on the retry profile (the Rivers
-/// profile ignores it; the legacy fold would overwrite the recorded failure).
-/// A task that is not dispatched or running has no executing attempt to
-/// produce an output. Uploads for either could only race a retry, so they are
-/// refused.
+/// An exact completion receipt permits acknowledgement after the attempt
+/// advances. It never grants upload authority.
 ///
 /// A pending cancellation does not stop a running attempt from publishing,
 /// just as its successful completion is still accepted.
@@ -364,12 +359,12 @@ where
         Err(error) => return lookup_error(HANDLER, task_id, error),
     };
 
-    if let Some(result) = validate_task_token_for_state(
+    if let Some(result) = validate_task_token_for_attempt(
         HANDLER,
         validator,
         task_id,
         &state,
-        state.attempt,
+        (state.attempt, &state.attempt_id),
         task_token,
     )
     .await

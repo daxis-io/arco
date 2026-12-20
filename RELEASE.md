@@ -55,7 +55,8 @@ Also run targeted parity/API gates that mirror CI for `arco-api` and `arco-flow`
 ## Release Steps
 
 1. Prepare release docs:
-   - Update `CHANGELOG.md` with `## [X.Y.Z] - YYYY-MM-DD`.
+   - Assemble notable changes since the previous release in `CHANGELOG.md` under
+     `## [X.Y.Z] - YYYY-MM-DD`. Ordinary PRs do not update the changelog.
    - Add/update `release_notes/vX.Y.Z.md` using `release_notes/TEMPLATE.md`.
    - For a new minor or major release line, update the Supported Versions table in `SECURITY.md` to match the support policy stated there.
 2. Open a PR with the release-doc updates and ensure required checks pass.
@@ -86,8 +87,7 @@ Do not start a full re-run, a new dispatch or a new tag push for a version whose
 ## Post-Release
 
 1. Confirm release artifacts are accessible.
-2. Re-open `[Unreleased]` in the changelog for follow-up changes.
-3. If this is the first clean release after OSS hard-cleanup, retire the temporary archive branch:
+2. If this is the first clean release after OSS hard-cleanup, retire the temporary archive branch:
    ```bash
    git branch -D <archive-branch-name>
    git push origin --delete <archive-branch-name>

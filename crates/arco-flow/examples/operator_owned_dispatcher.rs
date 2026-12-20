@@ -257,6 +257,7 @@ mod tests {
         let queue = Arc::new(FileQueue::open(&root).expect("queue"));
         let backend: Arc<dyn StorageBackend> = Arc::new(MemoryBackend::new());
         let storage = ScopedStorage::new(backend, "tenant", "workspace").expect("storage");
+        MicroCompactor::provision_workspace(&storage).await.unwrap();
         let token_config = TaskTokenConfig {
             hs256_secret: "test-task-token-secret-32-bytes!!".into(),
             issuer: Some("issuer".into()),
@@ -316,6 +317,7 @@ mod tests {
         let backend: Arc<dyn StorageBackend> =
             Arc::new(PersistentFlowBackend::open(&state_file).expect("disk backend"));
         let storage = ScopedStorage::new(backend, "tenant", "workspace").expect("storage");
+        MicroCompactor::provision_workspace(&storage).await.unwrap();
         append_events_and_compact(
             &LedgerWriter::new(storage.clone()),
             None,
@@ -500,6 +502,7 @@ mod tests {
         let backend: Arc<dyn StorageBackend> =
             Arc::new(PersistentFlowBackend::open(&state_file).expect("Flow backend"));
         let storage = ScopedStorage::new(backend, "tenant", "workspace").expect("scope");
+        MicroCompactor::provision_workspace(&storage).await.unwrap();
         let ledger = LedgerWriter::new(storage.clone());
         let run_event = OrchestrationEvent::new(
             "tenant",
@@ -981,6 +984,7 @@ mod tests {
 
         let backend: Arc<dyn StorageBackend> = Arc::new(MemoryBackend::new());
         let storage = ScopedStorage::new(backend, "tenant", "workspace").expect("storage");
+        MicroCompactor::provision_workspace(&storage).await.unwrap();
         let ledger = LedgerWriter::new(storage.clone());
         append_events_and_compact(
             &ledger,

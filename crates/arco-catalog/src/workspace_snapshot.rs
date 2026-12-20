@@ -1256,6 +1256,13 @@ pub enum RetentionTarget {
     Export(String),
     /// An internal maintenance root; it grants GC protection, never retained-cut access.
     Maintenance(String),
+    /// Content-addressed bounded managed Delta descriptor, not a catalog-root pin.
+    ManagedDeltaSnapshot {
+        /// SHA-256 of the immutable descriptor.
+        descriptor_sha256: String,
+        /// Exact Flow plan to which the reader hold belongs.
+        plan_id: String,
+    },
 }
 
 impl RetentionTarget {
@@ -1290,6 +1297,15 @@ impl RetentionTarget {
         match self {
             Self::Snapshot(id) => validate_id(id, "snap_", "snapshot target"),
             Self::Export(id) => validate_id(id, "exp_", "export target"),
+            Self::ManagedDeltaSnapshot {
+                descriptor_sha256,
+                plan_id,
+            } => {
+                if !arco_core::managed_delta_snapshot::is_snapshot_digest(descriptor_sha256) {
+                    return Err(validation("invalid managed Delta descriptor digest"));
+                }
+                validate_id(plan_id, "", "Delta plan ID")
+            }
             Self::Maintenance(id) => {
                 let (domain, job) = id
                     .split_once('/')
@@ -1313,6 +1329,9 @@ impl RetentionTarget {
     pub fn id(&self) -> &str {
         match self {
             Self::Snapshot(id) | Self::Export(id) | Self::Maintenance(id) => id,
+            Self::ManagedDeltaSnapshot {
+                descriptor_sha256, ..
+            } => descriptor_sha256,
         }
     }
 }

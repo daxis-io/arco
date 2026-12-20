@@ -1766,9 +1766,11 @@ impl<'a> ControlPlaneTransactionService<'a> {
         )
         .await
         .map_err(|error| {
-            ApiError::conflict(format!(
-                "orchestration commit selected publication authority diverges: {error}"
-            ))
+            crate::orchestration_compaction::map_flow_state_load_error(error, |error| {
+                ApiError::conflict(format!(
+                    "orchestration commit selected publication authority diverges: {error}"
+                ))
+            })
         })
     }
 

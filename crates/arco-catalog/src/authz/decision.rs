@@ -177,7 +177,10 @@ fn known_object_type(object_type: &str) -> bool {
 /// The issuer and principal claim a principal was provisioned under
 /// (ADR-045 section 6.1). The server's identity configuration is compared
 /// against it on the new arm.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(
+    Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
+)]
+#[serde(deny_unknown_fields)]
 pub struct IdentityBinding {
     /// Token issuer.
     pub issuer: String,

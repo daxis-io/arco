@@ -148,6 +148,7 @@ pub fn event_from_proto_envelope(
         event_type: data.event_type().to_string(),
         event_version: envelope.event_version,
         server_heartbeat_version: None,
+        server_managed_snapshot_submitter: None,
         timestamp: protobuf_to_chrono(
             envelope.timestamp.as_ref(),
             "orchestration_event_envelope.timestamp",

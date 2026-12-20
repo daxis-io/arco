@@ -35,6 +35,45 @@ The worker builds a small sample Parquet file in the managed fixture's `id` and 
 
 The proof admits up to 128 tasks over the workspace lifetime and retains up to 1,024 claim receipts. One advance processes at most eight changes and selects at most one revision. Conflict retries reload the visible head and re-evaluate. Invocations have a five-second timeout. The work scan follows the scoped selected projection. Capacity checks first recover due current permits from the already selected callback facts.
 
+### Exact managed Delta input
+
+For the co-located managed reader with an explicit pilot workspace mapping, start
+the claimed attempt, then send `POST /api/v1/tasks/{task_id}/managed-snapshot/read`
+under the worker-pull callback base URL. Authenticate with the envelope's
+`taskToken`. Send the claiming session as `workerId` and copy `attempt` and
+`attemptId` from the envelope. Set `snapshotKey` to
+`payload.managedDeltaSnapshot.key`. Arco resolves the version, table incarnation,
+and reader hold from the selected plan. The supplied key must match in full.
+The accepted key's workspace must match the pilot's configured mapping.
+
+Admission requires an authenticated submitter and freezes that subject on the
+server-authored trigger event. Older plans can use a nonempty manual subject
+whose identity is unambiguous. A legacy event with the audit fallback `api`
+cannot authorize a read. A verified subject whose actual identifier is `api`
+can read through a new plan with the server-authored subject.
+
+The submitter needs current table `SELECT` and governed read access to the
+exact objects. The worker needs the live claim for this started, nonpublishing
+attempt. The response is the UC exact-version JSON bundle
+with `Cache-Control: no-store`. The request body is limited to 8 KiB. The bundle
+contains at most 8 MiB of source bytes before base64 encoding, up to 16 Delta
+log entries and 32 data files. The claim deadline observed when the read starts,
+the hold expiry, and the five-second invocation limit bound the read.
+
+Arco checks the attempt before fetching, buffers and verifies the complete
+bundle, and revalidates the submitter's UC disclosure authority. UC records
+its catalog allow decision when it verifies the snapshot. This audit precedes
+the final UC revalidation and the final hold and Flow checks. The final UC
+revalidation is the authorization point. The same live hold and settled
+retention epoch must bracket that point. The final Flow fence must still see
+the same active generation and accepted plan. A generation cannot become live
+again after it has ended. These checks jointly establish read authority at the
+UC revalidation. A release or catalog revocation after that point can race the
+authorized response. A cancellation, replacement, or completion observed at
+the final Flow fence discards the response. The server also discards the
+response if a deadline has passed before returning it. Every request goes
+through the same checks.
+
 ## Managed Delta root lifecycle
 
 Use `PUT /api/v1/workspaces/{workspace}/storage-governance/managed-roots/{root_id}` with metastore `MANAGE` permission to register the workspace location derived from `ARCO_MANAGED_DELTA_ROOT`. Use a canonical UUIDv7 for the root ID. A new root returns `201`, and repeating the same request returns the existing active record with `200`. The UC-compatible PUT invokes the same Arco Catalog operation.
@@ -63,7 +102,7 @@ python3 crates/arco-flow/examples/operator_owned_worker_pull/qualify.py \
 
 The supervisor invokes the pull router in a fresh process for each request. Each invocation reopens the same local disk fixture. The driver exercises backlog progress across multiple bounded calls, admission with no wake registration, a later deadline hint that would hide newly ready work, and an earlier hint made stale by a committed heartbeat. The file fixture supports sequential process ownership. Provider operation, live rollout, cross-attempt native writes, and native publication receipts remain outside this qualification.
 
-The native lifecycle proof seeds fixture privileges, creates the root and table through Arco HTTP, commits Delta metadata, and exercises Flow recovery and revocation with the UC API disabled. Use copied AWS-feature `arco-api` and `worker_pull_delta_fixture` executables with local versioned MinIO.
+The native lifecycle proof seeds fixture privileges, creates the root and table through Arco HTTP, commits Delta metadata, and exercises Flow recovery and revocation with the UC API disabled. Use copied AWS-feature `arco-api` and `worker_pull_delta_fixture` executables with local versioned MinIO. Place a matching `arco_flow_compactor` beside the API executable so the harness can provision its fresh bucket.
 
 ```sh
 python3 crates/arco-api/tests/worker_pull_native_delta_recovery_proof.py \
@@ -71,4 +110,30 @@ python3 crates/arco-api/tests/worker_pull_native_delta_recovery_proof.py \
   --api-sha256 <api-sha256> --seeder-sha256 <seeder-sha256> --native-provision
 ```
 
-Add `--worker /path/to/arco_flow_worker --worker-sha256 <worker-sha256>` to run the workload in the packaged worker process. The driver interrupts the API before it returns the publication result, observes the independent wake recover it, and checks the Delta log, worker replay, and the released permit. For the hosted run, use the same options with `--hosted-run <run-id>` and pass the approved Ohio conformance prefix's scoped STS credential document on standard input.
+Add `--worker /path/to/arco_flow_worker --worker-sha256 <worker-sha256>` to run the workload in the packaged worker process. The driver interrupts the API before it returns the publication result, observes the independent wake recover it, and checks the Delta log, worker replay, and the released permit.
+
+### Hosted qualification handoff
+
+Hosted runs remain pending until the qualification owner approves the allocation and
+provisioning workflow and attaches owner-side evidence that the exact physical scope has
+never been used. This handoff does not authorize a live run, certify a production
+allocator, or migrate legacy scopes.
+
+The authorized qualification operator independently allocates and records a never-used physical scope in the approved fixture bucket, with tenant `proof` and workspace `wake`. Record the exact prefix without a trailing slash.
+Use a unique `RUN` for each invocation and never share one between the two drivers.
+Do not reuse an allocated prefix, its parent, or its children as another driver's scope.
+
+| Driver | Physical prefix to reserve |
+| --- | --- |
+| `worker_pull_native_delta_recovery_proof.py --hosted-run RUN` | `conformance/s3/flow-worker-pull-RUN`, where RUN has form `YYYYMMDDtHHMMSSz-1234abcd` |
+| `qualify_hosted_s3.py --run RUN --case CASE` | `conformance/s3/flow-worker-pull-RUN/CASE`, one live case per run. Offline `--validate-only` defaults to `race` and `reply-loss`. |
+
+The hosted S3 driver keeps its eight-request inventory cap. Each case uses a LIST
+and two marker GETs before the scenario, then a LIST and two independent identity
+HEADs afterwards. Two live cases require 12 requests and are
+refused before S3 access. The native driver's hosted preflight uses one LIST and two
+marker GETs. Its recovery and post-case checks are unchanged.
+
+With all other writers and restore jobs stopped, the operator runs the matching `arco_flow_compactor provision-workspace "$PREFIX"` once per recorded prefix. Use the approved fixture bucket as `ARCO_STORAGE_BUCKET`, set `ARCO_TENANT_ID=proof` and `ARCO_WORKSPACE_ID=wake`, and use the operator's authorized credentials. Hand off the exact run and case identifiers only after provisioning succeeds. If the outcome is uncertain, quarantine the scope and allocate a different never-used one. Do not retry provisioning or delete its reservation. See the [provisioning runbook](../runbooks/control-plane-repair-and-dark-launch.md#provisioning-a-flow-workspace).
+
+The hosted runner never provisions Flow or receives operator credentials. Before seeding each case or starting API writers, it checks that the exact prefix contains only the reservation and pending pointer under `tenant=proof/workspace=wake/state/orchestration/`, and checks both current bodies. The bodies carry no scope identity and a current-object listing cannot prove the prefix was never used. That evidence stays with the operator's allocation record. The native driver's `--native-provision` still controls Catalog managed-root and table creation with UC disabled. It does not authorize Flow provisioning.

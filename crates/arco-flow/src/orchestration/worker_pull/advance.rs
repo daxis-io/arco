@@ -119,10 +119,14 @@ impl WorkerPull {
             if receipt.phase != Phase::Active {
                 continue;
             }
-            let Some(phase) = Self::due_release(fold, receipt, now) else {
+            let Some(mut phase) = Self::due_release(fold, receipt, now) else {
                 continue;
             };
-            if receipt.started_at.is_some() {
+            if receipt.snapshot_deadline.is_some_and(|until| until <= now) {
+                let (terminal, facts) = self.ended_snapshot_facts(fold, receipt, now)?;
+                phase = terminal;
+                events.extend(facts);
+            } else if receipt.started_at.is_some() {
                 let task = receipt
                     .task(fold)
                     .filter(|task| receipt.matches_task(task) && task.state == TaskState::Running)

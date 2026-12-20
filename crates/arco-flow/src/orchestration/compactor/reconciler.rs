@@ -11,10 +11,9 @@
 //! `state/orchestration/manifest.json`, and revisits explicitly (#500):
 //!
 //! - **Without a pointer, the legacy root is the current manifest while no
-//!   snapshot exists.** The compactor bootstraps from it, so the walk
-//!   protects what it references, if it exists. The first snapshot the
-//!   compactor then publishes has no predecessor, so the walk does not
-//!   follow the legacy root's own link.
+//!   snapshot exists.** The walk protects what it references, if it exists.
+//!   A writer still requires a pointer. A pending pointer can admit the
+//!   first snapshot, which has no immutable predecessor.
 //! - **A snapshot without a pointer fails the check once it has settled.**
 //!   Every publish creates the pointer right after its snapshot, so a
 //!   snapshot without one is a first publish whose pointer has not landed
@@ -42,7 +41,7 @@
 //!   legacy root is history the walk cut off: that link was rewritten, or
 //!   such a build published over a lost pointer. The check then fails with
 //!   an [`OrchestrationManifestChainLegacyRootLink`], and a repair fails the
-//!   same way when its report lists such a snapshot.
+//!   same way when its report or the current listing shows such a snapshot.
 //! - **A revisited manifest fails the check and the repair.** Writers link
 //!   each snapshot to the one the pointer selected when it was published,
 //!   which has a smaller manifest id, so a link back to a manifest the walk
@@ -452,6 +451,7 @@ impl Default for OrchestrationReconciliationPolicy {
 #[derive(Debug, Clone, Default)]
 struct ProtectedReferences {
     current_manifest_path: Option<String>,
+    pointer_missing: bool,
     /// Every path the walk read a manifest from, mapped to its index in
     /// `hops`. Each path is stored once, here, so the walk order is the
     /// index order.
@@ -549,7 +549,7 @@ impl ProtectedReferences {
         &self,
         snapshots: impl IntoIterator<Item = (&'a str, bool)>,
     ) -> Result<()> {
-        if self.current_manifest_path.is_some() {
+        if !self.pointer_missing {
             return Ok(());
         }
         let mut settled = false;
@@ -789,19 +789,32 @@ impl OrchestrationReconciler {
                     .map(|path| (path.as_str(), true)),
             )?;
         }
-        protected.ensure_legacy_root_ends_the_chain(
-            report.orphan_manifest_snapshots.iter().map(String::as_str),
-        )?;
+        let report_paths = report.orphan_manifest_snapshots.iter().map(String::as_str);
+        if report_ready_for_delete
+            && scope.allows_generic_cleanup()
+            && protected.legacy_root_link.is_some()
+        {
+            let manifest_paths = self.list_paths(ORCHESTRATION_MANIFEST_PREFIX).await?;
+            protected.ensure_legacy_root_ends_the_chain(
+                report_paths.chain(manifest_paths.iter().map(|object| object.path.as_str())),
+            )?;
+        } else {
+            protected.ensure_legacy_root_ends_the_chain(report_paths)?;
+        }
         if scope.allows_generic_cleanup()
-            && report_ready_for_delete
             && protected.current_manifest_path.is_none()
             && !(report.orphan_manifest_snapshots.is_empty()
                 && report.orphan_base_dirs.is_empty()
                 && report.orphan_l0_dirs.is_empty())
         {
-            return Err(Error::storage(
-                "refusing destructive repair without a selected orchestration pointer",
-            ));
+            if protected.pointer_missing {
+                return Err(super::bootstrap::missing_pointer(&self.storage).await);
+            }
+            if report_ready_for_delete {
+                return Err(Error::storage(
+                    "refusing destructive repair without a selected orchestration pointer",
+                ));
+            }
         }
         let mut result = OrchestrationRepairResult::default();
 
@@ -816,7 +829,11 @@ impl OrchestrationReconciler {
                 .increment(1);
                 continue;
             }
-            if protected.protects_manifest(manifest_path) {
+            if !manifest_path
+                .strip_prefix(ORCHESTRATION_MANIFEST_PREFIX)
+                .is_some_and(|suffix| suffix.starts_with('/'))
+                || protected.protects_manifest(manifest_path)
+            {
                 result.skipped_paths += 1;
                 counter!(
                     metric_names::ORCH_RECONCILER_SKIPPED_PATHS_TOTAL,
@@ -863,7 +880,11 @@ impl OrchestrationReconciler {
                 .increment(1);
                 continue;
             }
-            if protected.base_dirs.contains(prefix) {
+            if !prefix
+                .strip_prefix(ORCHESTRATION_BASE_PREFIX)
+                .is_some_and(|suffix| suffix.starts_with('/'))
+                || protected.base_dirs.contains(prefix)
+            {
                 result.skipped_paths += 1;
                 counter!(
                     metric_names::ORCH_RECONCILER_SKIPPED_PATHS_TOTAL,
@@ -912,7 +933,11 @@ impl OrchestrationReconciler {
                 .increment(1);
                 continue;
             }
-            if protected.l0_dirs.contains(prefix) {
+            if !prefix
+                .strip_prefix(ORCHESTRATION_L0_PREFIX)
+                .is_some_and(|suffix| suffix.starts_with('/'))
+                || protected.l0_dirs.contains(prefix)
+            {
                 result.skipped_paths += 1;
                 counter!(
                     metric_names::ORCH_RECONCILER_SKIPPED_PATHS_TOTAL,
@@ -971,7 +996,11 @@ impl OrchestrationReconciler {
         let mut protected = ProtectedReferences::default();
         let Some((current_manifest_path, mut manifest)) = self.read_current_manifest().await?
         else {
-            // The compactor bootstraps from the legacy root without a pointer.
+            protected.pointer_missing = true;
+            self.protect_legacy_root_manifest(&mut protected).await?;
+            return Ok(protected);
+        };
+        let Some(current_manifest_path) = current_manifest_path else {
             self.protect_legacy_root_manifest(&mut protected).await?;
             return Ok(protected);
         };
@@ -1044,20 +1073,20 @@ impl OrchestrationReconciler {
         })
     }
 
-    /// Reads the snapshot the manifest pointer selects, as the snapshot
-    /// records itself, or returns `None` without a pointer.
-    async fn read_current_manifest(&self) -> Result<Option<(String, OrchestrationManifest)>> {
-        let pointer_bytes = match self
-            .storage
-            .get_raw(orchestration_manifest_pointer_path())
-            .await
-        {
-            Ok(pointer_bytes) => pointer_bytes,
-            Err(arco_core::Error::NotFound(_) | arco_core::Error::ResourceNotFound { .. }) => {
-                return Ok(None);
-            }
-            Err(error) => return Err(error.into()),
+    /// Reads the selected snapshot as stored. A pending pointer selects no snapshot.
+    async fn read_current_manifest(
+        &self,
+    ) -> Result<Option<(Option<String>, OrchestrationManifest)>> {
+        let Some(pointer_bytes) = super::bootstrap::read_pointer_if_present(&self.storage).await?
+        else {
+            return Ok(None);
         };
+        if pointer_bytes.as_ref() == super::bootstrap::PENDING {
+            return Ok(Some((
+                None,
+                OrchestrationManifest::new(ulid::Ulid::new().to_string()),
+            )));
+        }
         let pointer: OrchestrationManifestPointer = serde_json::from_slice(&pointer_bytes)
             .map_err(|e| Error::Serialization {
                 message: format!("failed to parse manifest pointer: {e}"),
@@ -1067,7 +1096,7 @@ impl OrchestrationReconciler {
             serde_json::from_slice(&manifest_bytes).map_err(|e| Error::Serialization {
                 message: format!("failed to parse manifest: {e}"),
             })?;
-        Ok(Some((pointer.manifest_path, manifest)))
+        Ok(Some((Some(pointer.manifest_path), manifest)))
     }
 
     /// Lists every object under `prefix`, with its modification time.
@@ -2537,6 +2566,18 @@ mod tests {
                 Some(link),
                 "{repair_error}"
             );
+            let stale_report = OrchestrationReconciliationReport {
+                orphan_manifest_snapshots: Vec::new(),
+                ..report
+            };
+            let error = reconciler
+                .repair(&stale_report)
+                .await
+                .expect_err("current older snapshots still protect their directories");
+            assert_eq!(
+                OrchestrationManifestChainLegacyRootLink::from_error(&error),
+                Some(link)
+            );
             for (manifest_path, base_dir, l0_dir) in [&first, &second, &third, &fourth, &fifth] {
                 assert!(storage.head_raw(manifest_path).await?.is_some());
                 assert!(!storage.list_meta(base_dir).await?.is_empty());
@@ -2589,9 +2630,7 @@ mod tests {
         Ok(())
     }
 
-    /// Without a pointer the compactor bootstraps from the legacy root, so the
-    /// check keeps what that object references, as for the layout
-    /// v0.1.0-alpha.1 wrote or a workspace that lost its pointer.
+    /// The check keeps what the legacy root references after pointer loss.
     #[tokio::test]
     async fn check_and_repair_keep_the_legacy_root_references_without_a_pointer() -> Result<()> {
         let storage = create_storage().await?;
@@ -2637,11 +2676,7 @@ mod tests {
             .repair(&report)
             .await
             .expect_err("a retired legacy root is not a selected pointer");
-        assert!(
-            error
-                .to_string()
-                .contains("without a selected orchestration pointer")
-        );
+        assert!(matches!(error, Error::MissingManifestPointer { .. }));
         assert!(!storage.list_meta(&legacy_base_dir).await?.is_empty());
         assert!(!storage.list_meta(&legacy_l0_dir).await?.is_empty());
         assert!(!storage.list_meta(&orphan_base_dir).await?.is_empty());
@@ -2903,8 +2938,8 @@ mod tests {
                 "{repair_error}"
             );
 
-            // A repair that deletes nothing anyway still runs: one without
-            // generic cleanup, or one whose report is inside the quarantine.
+            // Report-only scope still runs. Full cleanup requires a pointer,
+            // even when the requested candidates are still quarantined.
             let skipped = reconciler
                 .repair_with_scope(&report, OrchestrationRepairScope::CurrentHeadOnly)
                 .await?;
@@ -2913,8 +2948,11 @@ mod tests {
                 checked_at: Utc::now(),
                 ..report.clone()
             };
-            let deferred = reconciler.repair(&fresh_report).await?;
-            assert_eq!(deferred.deleted_objects, 0, "{deferred:?}");
+            let error = reconciler
+                .repair(&fresh_report)
+                .await
+                .expect_err("full repair requires a pointer");
+            assert!(matches!(error, Error::MissingManifestPointer { .. }));
             for (manifest_path, base_dir, l0_dir) in [&first, &second, &third] {
                 assert!(storage.head_raw(manifest_path).await?.is_some());
                 assert!(!storage.list_meta(base_dir).await?.is_empty());
@@ -2948,9 +2986,11 @@ mod tests {
         assert_eq!(report.orphan_manifest_snapshots, vec![first.0.clone()]);
         assert_eq!(report.orphan_base_dirs, vec![first.1.clone()]);
         assert_eq!(report.orphan_l0_dirs, vec![first.2.clone()]);
-        let deferred = reconciler.repair(&report).await?;
-        assert_eq!(deferred.deferred_paths, 3, "{deferred:?}");
-        assert_eq!(deferred.deleted_objects, 0, "{deferred:?}");
+        let error = reconciler
+            .repair(&report)
+            .await
+            .expect_err("full repair requires a pointer");
+        assert!(matches!(error, Error::MissingManifestPointer { .. }));
 
         // Should the pointer never land, the report fails closed once aged.
         let mut aged_report = report.clone();

@@ -439,10 +439,18 @@ class Actor:
                     with fixture.lock:
                         actor.rows.append(row)
                         fixture.trace.append(row)
-                    assert not parsed.query and key.startswith(
-                        f"tenant={TENANT}/workspace={workspace}/"
-                    ), row
-                    status, headers, data = fixture.dispatch(actor, row, request)
+                    if parsed.query and hasattr(fixture, "list_objects"):
+                        assert (
+                            self.command == "GET"
+                            and parsed.path.rstrip("/") == f"/{BUCKET}"
+                        )
+                        row["query"] = parsed.query
+                        status, headers, data = fixture.list_objects(actor, row)
+                    else:
+                        assert not parsed.query and key.startswith(
+                            f"tenant={TENANT}/workspace={workspace}/"
+                        ), row
+                        status, headers, data = fixture.dispatch(actor, row, request)
                     with fixture.lock:
                         row["response"] = status
                         if status != "dropped":
@@ -481,6 +489,9 @@ class Actor:
             "AWS_REGION": "us-east-1",
             "AWS_EC2_METADATA_DISABLED": "true",
         }
+
+        if hasattr(fixture, "now"):
+            self.env["ARCO_FIXTURE_NOW_SECONDS"] = str(fixture.now)
 
     def __enter__(self):
         self.thread.start()

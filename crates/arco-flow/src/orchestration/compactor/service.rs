@@ -78,6 +78,7 @@ use super::parquet_util::{
     write_tasks, write_timers,
 };
 
+use super::bootstrap;
 mod replay;
 
 #[derive(Clone, Copy)]
@@ -356,6 +357,7 @@ pub struct MicroCompactor {
     retention_limits: RetentionLimits,
     tombstone_mode: DeltaTombstoneMode,
     lease_expiry_fold_supported: bool,
+    partition_materialization_order_ready: bool,
 }
 
 /// Result of a micro-compaction run.
@@ -394,6 +396,10 @@ impl MicroCompactor {
             durability_mode: DurabilityMode::Visible,
             retention_limits: RetentionLimits::from_env_or_default(),
             tombstone_mode: DeltaTombstoneMode::from_env(),
+            partition_materialization_order_ready: std::env::var(
+                "ARCO_FLOW_PARTITION_MATERIALIZATION_ORDER_READY",
+            )
+            .is_ok_and(|value| value.eq_ignore_ascii_case("true")),
             lease_expiry_fold_supported: std::env::var("ARCO_FLOW_LEASE_EXPIRY_FOLD_READY")
                 .is_ok_and(|value| value.eq_ignore_ascii_case("true")),
         }
@@ -454,6 +460,15 @@ impl MicroCompactor {
         self
     }
 
+    /// Allows first publication of the partition ordering marker in a verified-output
+    /// workspace after all manifest readers and compactors support it. Turning this
+    /// off still honors a marker on the selected manifest.
+    #[must_use]
+    pub const fn with_partition_materialization_order_ready(mut self, ready: bool) -> Self {
+        self.partition_materialization_order_ready = ready;
+        self
+    }
+
     /// Returns whether this compactor is configured to advertise lease expiry.
     #[must_use]
     pub const fn lease_expiry_fold_enabled(&self) -> bool {
@@ -471,6 +486,9 @@ impl MicroCompactor {
         match capability {
             fold_capabilities::LEASE_EXPIRY_V1 => self.lease_expiry_fold_supported,
             fold_capabilities::DEPENDENCY_RELEASE_VERIFIED_OUTPUT_V1 => true,
+            fold_capabilities::PARTITION_MATERIALIZATION_ORDER_V1 => {
+                self.partition_materialization_order_ready
+            }
             _ => false,
         }
     }
@@ -825,7 +843,7 @@ impl MicroCompactor {
                 }));
             }
             if let Some(update) = pull {
-                let observed = pointer_version
+                let observed = previous_pointer
                     .as_ref()
                     .map(|_| manifest.revision_ulid.as_str());
                 if !manifest.uses_worker_pull()
@@ -857,7 +875,7 @@ impl MicroCompactor {
                     "worker pull owns compaction for this workspace",
                 ));
             }
-            let mut visible_pointer_version = pointer_version.clone().unwrap_or_default();
+            let mut visible_pointer_version = pointer_version.clone();
             let previous_manifest = manifest.clone();
             let from_genesis = previous_pointer.is_none()
                 && pull.is_none()
@@ -872,9 +890,16 @@ impl MicroCompactor {
             // Once published, it is never removed.
             let lease_expiry_enabled = has_lease_expiry || self.lease_expiry_fold_supported;
 
+            let po = fold_capabilities::PARTITION_MATERIALIZATION_ORDER_V1;
+            let verified_output = fold_capabilities::DEPENDENCY_RELEASE_VERIFIED_OUTPUT_V1;
+            let activate_existing_workspace = self.partition_materialization_order_ready
+                && manifest.fold_capabilities.contains(verified_output)
+                && !manifest.fold_capabilities.contains(po);
+
             // A capability-only request still publishes, so the barrier exists
             // before any work that depends on it is written.
             if pull.is_none()
+                && !activate_existing_workspace
                 && has_lease_expiry == lease_expiry_enabled
                 && event_paths.is_empty()
                 && fencing_token.is_none()
@@ -883,8 +908,8 @@ impl MicroCompactor {
             {
                 let mut visibility_status = CompactionVisibility::Visible;
                 let mut repair_pending = false;
-                if pointer_version.is_none() {
-                    // No pointer selects a snapshot yet, so the first one has
+                if previous_pointer.is_none() {
+                    // The pending pointer has no selected snapshot yet, so the first one has
                     // no immutable predecessor. A manifest read from the
                     // retired legacy root would otherwise keep that mutable
                     // object's link, which a build before v0.1.5 set to the
@@ -902,7 +927,7 @@ impl MicroCompactor {
                         .publish_manifest(
                             &manifest,
                             Some(&previous_manifest),
-                            None,
+                            &pointer_version,
                             previous_pointer.as_ref(),
                             previous_pointer_bytes.as_ref(),
                             fencing_token,
@@ -1026,6 +1051,16 @@ impl MicroCompactor {
                     ),
                 }));
             }
+            let verified_workspace = manifest.fold_capabilities.contains(verified_output)
+                || required_capabilities.contains(verified_output);
+            if required_capabilities.contains(po) && !verified_workspace {
+                return Err(Error::configuration(format!(
+                    "{po} requires {verified_output}"
+                )));
+            }
+            if self.partition_materialization_order_ready && verified_workspace {
+                required_capabilities.insert(po.to_owned());
+            }
             // Each capability is first enabled only under its own readiness
             // rule (ADR-046). A marker the selected manifest already carries is
             // kept whatever this compactor's configuration.
@@ -1052,6 +1087,8 @@ impl MicroCompactor {
             let task_acceptance_ordered = lease_expiry_enabled
                 || !manifest.fold_capabilities.is_empty()
                 || !required_capabilities.is_empty();
+            state.partition_materialization_order =
+                manifest.fold_capabilities.contains(po) || required_capabilities.contains(po);
 
             // Fold events into state, advancing the retention frontier at
             // deterministic event-order points (see `advance_retention_frontier`).
@@ -1062,14 +1099,31 @@ impl MicroCompactor {
                 .last_committed_event_id
                 .as_deref()
                 .and_then(event_id_reference_time);
+            let mut terminal_authority = pull
+                .filter(|update| update.selected_terminal_replay)
+                .map(|update| Box::new(update.state.clone()));
             for (_, event) in &events {
-                if self.tombstone_mode.emits() {
-                    advance_retention_frontier(
+                if self.tombstone_mode.emits()
+                    && let Some(reference) = advance_retention_frontier(
                         &mut state,
                         &mut retention_frontier,
                         &event.event_id,
-                        &self.retention_limits,
-                    );
+                    )
+                {
+                    let expired = expired_terminal_runs(&state, reference, &self.retention_limits);
+                    if let (Some(before), Some(authority)) =
+                        (manifest.worker_pull.as_ref(), terminal_authority.as_mut())
+                        && !expired.is_empty()
+                    {
+                        Box::pin(authority.capture_expiring_terminal(
+                            &self.storage,
+                            before,
+                            &state,
+                            &expired,
+                        ))
+                        .await;
+                    }
+                    prune_terminal_runs(&mut state, &expired);
                 }
                 let rivers_retry = match (&event.data, pull) {
                     (
@@ -1086,6 +1140,18 @@ impl MicroCompactor {
                     // This profile orders renewal through the selected lease and exact inline fact.
                     state.idempotency_keys.remove(&event.idempotency_key);
                 }
+            }
+            state.partition_materialization_order = false;
+
+            #[cfg(test)]
+            if let (Some(update), Some(before)) = (pull, manifest.worker_pull.as_ref())
+                && !update
+                    .state
+                    .fixture_terminal_cut_matches(before, &base_state, &state)
+            {
+                return Err(Error::configuration(
+                    "fixture terminal cut differs from the retention fold",
+                ));
             }
 
             // Compute delta state (rows changed by this batch) and the
@@ -1251,6 +1317,13 @@ impl MicroCompactor {
                 false
             };
 
+            if let (Some(before), Some(authority)) =
+                (manifest.worker_pull.as_ref(), terminal_authority.as_mut())
+            {
+                // The same deletion diff proves expiry in an L0 delta or a direct base rewrite.
+                authority.retain_expired_terminal(before, storage_changed.then_some(&deletions));
+            }
+
             // Declare the delete channel only once every artifact the marker
             // promises is actually present. A workspace flipped to emission
             // while it still holds understand-only deltas keeps declaring the
@@ -1282,7 +1355,8 @@ impl MicroCompactor {
                 || (event_paths.is_empty() && (fencing_token.is_some() || replay.is_some()));
             if let Some(update) = pull {
                 manifest.promote_base_schema(super::manifest::MANIFEST_SCHEMA_VERSION_WORKER_PULL);
-                let mut authority = update.state.clone();
+                let mut authority =
+                    terminal_authority.map_or_else(|| update.state.clone(), |authority| *authority);
                 // Only the pointer-selected manifest admits inline facts. Raw ledger listings
                 // cannot discover, replay, or grant authority from an abandoned proposal.
                 authority.events.clone_from(&update.events);
@@ -1309,6 +1383,7 @@ impl MicroCompactor {
             let mut visibility_status = CompactionVisibility::Visible;
             let mut repair_pending = false;
             let manifest_revision = if manifest_changed {
+                let mut skipped_snapshot = false;
                 manifest.manifest_id = if pull.is_some() {
                     // One proposal per lock acquisition, including after an abandoned snapshot.
                     fencing_token
@@ -1326,6 +1401,7 @@ impl MicroCompactor {
                             .await?
                             .is_some()
                         {
+                            skipped_snapshot = true;
                             id = next_manifest_id(&id).map_err(Error::serialization)?;
                         }
                     }
@@ -1343,19 +1419,63 @@ impl MicroCompactor {
                 let new_revision = Ulid::new().to_string();
                 manifest.revision_ulid.clone_from(&new_revision);
                 manifest.published_at = Utc::now();
-                match self
+                let publish = self
                     .publish_manifest(
                         &manifest,
                         Some(&previous_manifest),
-                        pointer_version.as_deref(),
+                        &pointer_version,
                         previous_pointer.as_ref(),
                         previous_pointer_bytes.as_ref(),
                         fencing_token,
                         lock_path,
                         pull,
                     )
-                    .await
+                    .await;
+                if skipped_snapshot
+                    && matches!(
+                        publish,
+                        Err(PublishManifestError::ConcurrentWrite)
+                            | Ok(PublishOutcome::PersistedNotVisible)
+                    )
                 {
+                    // The occupied snapshot may have belonged to a still-publishing twin.
+                    if let Some((selected, pointer_version)) =
+                        Box::pin(self.selected_batch_after_pointer_race(
+                            fencing_token,
+                            &manifest,
+                            &required_capabilities,
+                        ))
+                        .await?
+                    {
+                        record_compaction_metrics(
+                            self.durability_mode,
+                            ack_started.elapsed(),
+                            &selected,
+                            CompactionVisibility::Visible,
+                            "success",
+                        );
+                        return Ok(CompactionResult {
+                            events_processed: u32::try_from(events.len()).unwrap_or(u32::MAX),
+                            delta_id: None,
+                            manifest_id: selected.manifest_id,
+                            manifest_revision: selected.revision_ulid,
+                            pointer_version,
+                            visibility_status: CompactionVisibility::Visible,
+                            repair_pending: false,
+                        });
+                    }
+                    if let Some(&delay_ms) = COMPACTION_PUBLISH_RETRY_DELAYS_MS.get(retry_attempt) {
+                        record_compaction_publish_retry(
+                            self.durability_mode,
+                            PublishRetryReason::ConcurrentWrite,
+                            retry_attempt + 1,
+                            delay_ms,
+                        );
+                        wait_for_publish_retry(delay_ms).await;
+                        continue 'retry;
+                    }
+                }
+                match publish {
                     Ok(outcome) => {
                         visibility_status = outcome.visibility_status();
                         repair_pending = outcome.repair_pending();
@@ -1426,6 +1546,28 @@ impl MicroCompactor {
         unreachable!("bounded compaction publish retry loop must return or continue")
     }
 
+    // Replicas with different rollout settings can select different manifest features.
+    // This acknowledgement proves only the fenced event batch.
+    async fn selected_batch_after_pointer_race(
+        &self,
+        fencing_token: Option<u64>,
+        proposal: &OrchestrationManifest,
+        required_capabilities: &BTreeSet<String>,
+    ) -> Result<Option<(OrchestrationManifest, String)>> {
+        let (selected, version, pointer, _) = self.read_manifest_with_version().await?;
+        if pointer.is_some()
+            && Some(selected.epoch) == fencing_token
+            && selected.publication_witness == proposal.publication_witness
+            && required_capabilities.is_subset(&selected.fold_capabilities)
+            // The pointer HEAD and payload GET are separate storage reads.
+            && self.storage.head_raw(orchestration_manifest_pointer_path()).await?
+                .is_some_and(|head| head.version == version)
+        {
+            return Ok(Some((selected, version)));
+        }
+        Ok(None)
+    }
+
     async fn validate_fencing_lock(
         &self,
         fencing_token: Option<u64>,
@@ -1488,13 +1630,33 @@ impl MicroCompactor {
         &self,
     ) -> Result<(
         OrchestrationManifest,
-        Option<String>,
+        String,
         Option<OrchestrationManifestPointer>,
         Option<Bytes>,
     )> {
         let pointer_path = orchestration_manifest_pointer_path();
         if let Some(meta) = self.storage.head_raw(pointer_path).await? {
-            let pointer_data = self.storage.get_raw(pointer_path).await?;
+            let pointer_data = bootstrap::read_pointer(&self.storage).await?;
+            if pointer_data.as_ref() == bootstrap::PENDING {
+                let legacy_path = arco_core::FlowPaths::orchestration_manifest_path();
+                let manifest = if self.storage.head_raw(legacy_path).await?.is_some() {
+                    let bytes = self.storage.get_raw(legacy_path).await?;
+                    let legacy: OrchestrationManifest =
+                        serde_json::from_slice(&bytes).map_err(|e| {
+                            Error::serialization(format!("failed to parse legacy manifest: {e}"))
+                        })?;
+                    if legacy.uses_worker_pull() {
+                        return Err(arco_core::Error::PreconditionFailed {
+                            message: "worker pull requires pointer-selected authority".into(),
+                        }
+                        .into());
+                    }
+                    legacy
+                } else {
+                    OrchestrationManifest::new(Ulid::new().to_string())
+                };
+                return Ok((manifest, meta.version, None, None));
+            }
             let pointer: OrchestrationManifestPointer = serde_json::from_slice(&pointer_data)
                 .map_err(|e| Error::Serialization {
                     message: format!("failed to parse manifest pointer: {e}"),
@@ -1519,30 +1681,10 @@ impl MicroCompactor {
             manifest.manifest_id.clone_from(&pointer.manifest_id);
             manifest.epoch = manifest.epoch.max(pointer.epoch);
 
-            return Ok((
-                manifest,
-                Some(meta.version),
-                Some(pointer),
-                Some(pointer_data),
-            ));
+            return Ok((manifest, meta.version, Some(pointer), Some(pointer_data)));
         }
 
-        let legacy_path = arco_core::FlowPaths::orchestration_manifest_path();
-        if self.storage.head_raw(legacy_path).await?.is_some() {
-            let manifest_data = self.storage.get_raw(legacy_path).await?;
-            let manifest: OrchestrationManifest =
-                serde_json::from_slice(&manifest_data).map_err(|e| Error::Serialization {
-                    message: format!("failed to parse legacy manifest: {e}"),
-                })?;
-            return Ok((manifest, None, None, None));
-        }
-
-        Ok((
-            OrchestrationManifest::new(Ulid::new().to_string()),
-            None,
-            None,
-            None,
-        ))
+        Err(bootstrap::missing_pointer(&self.storage).await)
     }
 
     async fn read_manifest_for_root_token(
@@ -1609,7 +1751,7 @@ impl MicroCompactor {
     ) -> Result<Option<OrchestrationManifest>> {
         let (selected, version, _, _) = self.read_manifest_with_version().await?;
         if published.visibility_status != CompactionVisibility::Visible
-            || version.as_deref() != Some(published.pointer_version.as_str())
+            || version != published.pointer_version
             || selected.manifest_id != published.manifest_id
             || selected.revision_ulid != published.manifest_revision
         {
@@ -2183,7 +2325,7 @@ impl MicroCompactor {
         &self,
         manifest: &OrchestrationManifest,
         previous_manifest: Option<&OrchestrationManifest>,
-        current_pointer_version: Option<&str>,
+        current_pointer_version: &str,
         previous_pointer: Option<&OrchestrationManifestPointer>,
         previous_pointer_bytes: Option<&Bytes>,
         fencing_token: Option<u64>,
@@ -2246,7 +2388,7 @@ impl MicroCompactor {
             Bytes::from(manifest_json.clone()),
             pointer_path,
             Bytes::from(pointer_json),
-            current_pointer_version,
+            Some(current_pointer_version),
             None,
             durability,
             async {
@@ -2888,18 +3030,15 @@ fn advance_retention_frontier(
     state: &mut FoldState,
     frontier: &mut Option<DateTime<Utc>>,
     event_id: &str,
-    limits: &RetentionLimits,
-) {
-    let Some(reference) = event_id_reference_time(event_id) else {
-        return;
-    };
+) -> Option<DateTime<Utc>> {
+    let reference = event_id_reference_time(event_id)?;
     if frontier.is_some_and(|current| reference <= current) {
-        return;
+        return None;
     }
     *frontier = Some(reference);
     prune_sensor_evals(state, reference);
     prune_idempotency_keys(state, reference);
-    prune_terminal_runs(state, reference, limits);
+    Some(reference)
 }
 
 /// Expires sensor evaluations older than the retention window.
@@ -2979,25 +3118,27 @@ fn terminal_run_age_reference(run: &super::fold::RunRow) -> DateTime<Utc> {
 /// equal to the retention window: without it a later `RunRequested` reusing
 /// the key would be idempotently swallowed into a run that no longer exists,
 /// handing the client a `run_id` that can never be found.
-fn prune_terminal_runs(
-    state: &mut FoldState,
+fn expired_terminal_runs(
+    state: &FoldState,
     retention_now: DateTime<Utc>,
     limits: &RetentionLimits,
-) {
+) -> BTreeSet<String> {
     if limits.terminal_run_days == 0 {
-        return;
+        return BTreeSet::new();
     }
     let window = chrono::Duration::days(i64::from(limits.terminal_run_days));
     let Some(cutoff) = retention_now.checked_sub_signed(window) else {
-        return;
+        return BTreeSet::new();
     };
-
-    let expired: BTreeSet<String> = state
+    state
         .runs
         .values()
         .filter(|run| run.state.is_terminal() && terminal_run_age_reference(run) < cutoff)
         .map(|run| run.run_id.clone())
-        .collect();
+        .collect()
+}
+
+fn prune_terminal_runs(state: &mut FoldState, expired: &BTreeSet<String>) {
     if expired.is_empty() {
         return;
     }
@@ -3177,10 +3318,7 @@ fn record_compaction_publish_retry(
 mod tests {
     mod selected_history;
     use super::super::manifest::{MANIFEST_SCHEMA_VERSION_LEGACY, parse_manifest_id};
-    use super::super::reconciler::{
-        OrchestrationManifestPointerMissing, OrchestrationReconciler,
-        OrchestrationReconciliationPolicy,
-    };
+    use super::super::reconciler::OrchestrationReconciler;
     use super::*;
     use crate::orchestration::compactor::fold::{DispatchOutboxRow, TaskState, TimerRow};
     use crate::orchestration::events::{
@@ -3203,6 +3341,7 @@ mod tests {
     async fn create_test_compactor() -> Result<(MicroCompactor, ScopedStorage)> {
         let backend = Arc::new(MemoryBackend::new());
         let storage = ScopedStorage::new(backend, "tenant", "workspace")?;
+        MicroCompactor::provision_workspace(&storage).await?;
         let compactor = MicroCompactor::new(storage.clone());
         Ok((compactor, storage))
     }
@@ -3606,6 +3745,7 @@ mod tests {
         backend: Arc<B>,
     ) -> Result<(MicroCompactor, ScopedStorage)> {
         let storage = ScopedStorage::new(backend, "tenant", "workspace")?;
+        MicroCompactor::provision_workspace(&storage).await?;
         let compactor = MicroCompactor::new(storage.clone());
         Ok((compactor, storage))
     }
@@ -3829,23 +3969,29 @@ mod tests {
     #[derive(Debug)]
     struct SnapshotRaceBackend {
         inner: MemoryBackend,
-        manifest_suffix: String,
+        write_suffix: String,
         race_barrier: Barrier,
         race_hits: AtomicUsize,
+        order_pointer_writes: bool,
+        pointer_writes: AtomicUsize,
+        twin_published: tokio::sync::Notify,
     }
 
     impl SnapshotRaceBackend {
-        fn new(manifest_suffix: impl Into<String>) -> Self {
+        fn new(write_suffix: impl Into<String>) -> Self {
             Self {
                 inner: MemoryBackend::new(),
-                manifest_suffix: manifest_suffix.into(),
+                write_suffix: write_suffix.into(),
                 race_barrier: Barrier::new(2),
                 race_hits: AtomicUsize::new(0),
+                order_pointer_writes: false,
+                pointer_writes: AtomicUsize::new(0),
+                twin_published: tokio::sync::Notify::new(),
             }
         }
 
         fn should_race(&self, path: &str, precondition: &WritePrecondition) -> bool {
-            path.ends_with(self.manifest_suffix.as_str())
+            path.ends_with(self.write_suffix.as_str())
                 && matches!(precondition, WritePrecondition::DoesNotExist)
         }
     }
@@ -3874,6 +4020,24 @@ mod tests {
                 && self.race_hits.fetch_add(1, Ordering::SeqCst) < 2
             {
                 self.race_barrier.wait().await;
+            }
+            // The seed publication also uses CAS after workspace provisioning.
+            if self.order_pointer_writes
+                && self.race_hits.load(Ordering::SeqCst) >= 2
+                && path.ends_with(orchestration_manifest_pointer_path())
+                && matches!(precondition, WritePrecondition::MatchesVersion(_))
+            {
+                let pointer: OrchestrationManifestPointer = serde_json::from_slice(&data).unwrap();
+                if self.pointer_writes.fetch_add(1, Ordering::SeqCst) < 2 {
+                    // Both candidates now exist. Publish the unskipped ID before its twin can CAS.
+                    self.race_barrier.wait().await;
+                    if pointer.manifest_path == self.write_suffix {
+                        let result = self.inner.put(path, data, precondition).await;
+                        self.twin_published.notify_one();
+                        return result;
+                    }
+                    self.twin_published.notified().await;
+                }
             }
             self.inner.put(path, data, precondition).await
         }
@@ -4012,6 +4176,25 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn provision_reservation_race_names_the_occupied_reservation() -> Result<()> {
+        let backend = Arc::new(SnapshotRaceBackend::new(
+            "state/orchestration/bootstrap-reservation.v1",
+        ));
+        let storage = ScopedStorage::new(backend, "tenant", "workspace")?;
+        let (left, right) = tokio::join!(
+            MicroCompactor::provision_workspace(&storage),
+            MicroCompactor::provision_workspace(&storage)
+        );
+        let ((Ok(()), Err(refusal)) | (Err(refusal), Ok(()))) = (left, right) else {
+            panic!("exactly one provisioner must win");
+        };
+        assert!(matches!(refusal, Error::MissingManifestPointer {
+            reason: crate::error::MissingPointerReason::RetainedKeys { keys, total: 1 }
+        } if keys == vec!["state/orchestration/bootstrap-reservation.v1"]));
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn compact_events_fenced_retries_after_concurrent_manifest_snapshot_conflict()
     -> Result<()> {
         let backend = Arc::new(SnapshotRaceBackend::new(
@@ -4052,6 +4235,115 @@ mod tests {
             "exactly one fenced racing compaction should publish a new delta"
         );
 
+        Ok(())
+    }
+
+    async fn race_fenced_batches_after_skip(
+        mode: DurabilityMode,
+        duplicate: bool,
+    ) -> Result<(
+        CompactionResult,
+        CompactionResult,
+        OrchestrationManifest,
+        usize,
+    )> {
+        let backend = Arc::new(SnapshotRaceBackend {
+            order_pointer_writes: true,
+            ..SnapshotRaceBackend::new(orchestration_manifest_snapshot_path("00000000000000000001"))
+        });
+        let (compactor, storage) = create_test_compactor_with_backend(backend.clone()).await?;
+        let compactor = compactor
+            .with_durability_mode(mode)
+            .with_lease_expiry_fold_support(false);
+        compactor.compact_events(vec![]).await?;
+        let paths = write_basic_compaction_events(&storage).await?;
+        let competing_paths = if duplicate {
+            paths.clone()
+        } else {
+            write_events(&storage, make_history_run_events(2)).await?
+        };
+        let lock_path = orchestration_compaction_lock_path();
+        let lock = DistributedLock::new(storage.backend().clone(), lock_path);
+        let guard = lock.acquire(Duration::from_secs(30), 1).await?;
+        let fence = guard.fencing_token().sequence();
+        let (first, second) = tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::join!(
+                compactor.compact_events_fenced(competing_paths, fence, lock_path),
+                compactor.compact_events_fenced(paths, fence, lock_path)
+            )
+        })
+        .await
+        .expect("both pointer writers reached the ordered CAS");
+        let (first, second) = (first?, second?);
+        let selected = load_current_manifest(&storage).await?;
+        Ok((
+            first,
+            second,
+            selected,
+            backend.pointer_writes.load(Ordering::SeqCst),
+        ))
+    }
+
+    #[tokio::test]
+    async fn same_fence_duplicate_losing_pointer_cas_after_skip_returns_selected_batch()
+    -> Result<()> {
+        for mode in [DurabilityMode::Visible, DurabilityMode::Persisted] {
+            let (first, second, selected, writes) =
+                race_fenced_batches_after_skip(mode, true).await?;
+            assert_eq!(writes, 2);
+            assert_eq!(selected.manifest_id, "00000000000000000001");
+            assert_eq!(selected.l0_count, 1);
+            assert_eq!(selected.l0_deltas.len(), 1);
+            assert!(first.delta_id.is_some() ^ second.delta_id.is_some());
+            assert_eq!(first.pointer_version, second.pointer_version);
+            for ack in [first, second] {
+                assert_eq!(ack.visibility_status, CompactionVisibility::Visible);
+                assert_eq!(ack.manifest_id, selected.manifest_id);
+                assert_eq!(ack.manifest_revision, selected.revision_ulid);
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn same_fence_and_witness_cannot_ack_a_missing_requested_barrier() -> Result<()> {
+        let (compactor, storage) = create_test_compactor().await?;
+        let lock_path = orchestration_compaction_lock_path();
+        let guard = DistributedLock::new(storage.backend().clone(), lock_path)
+            .acquire(Duration::from_secs(30), 1)
+            .await?;
+        let fence = guard.fencing_token().sequence();
+        compactor
+            .compact_events_fenced(vec![], fence, lock_path)
+            .await?;
+        let selected = load_current_manifest(&storage).await?;
+        let requested =
+            BTreeSet::from([fold_capabilities::DEPENDENCY_RELEASE_VERIFIED_OUTPUT_V1.to_owned()]);
+        assert!(
+            compactor
+                .selected_batch_after_pointer_race(Some(fence), &selected, &requested)
+                .await?
+                .is_none()
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn different_batch_losing_pointer_cas_after_skip_retries_from_selected_parent()
+    -> Result<()> {
+        let (first, second, selected, writes) =
+            race_fenced_batches_after_skip(DurabilityMode::Visible, false).await?;
+        assert_eq!(writes, 3);
+        assert_eq!(
+            selected.previous_manifest_path,
+            Some(orchestration_manifest_snapshot_path("00000000000000000001"))
+        );
+        assert_eq!(selected.l0_count, 2);
+        assert_eq!(selected.l0_deltas.len(), 2);
+        assert!(first.delta_id.is_some() && second.delta_id.is_some());
+        assert_ne!(first.manifest_revision, second.manifest_revision);
+        assert_eq!(first.visibility_status, CompactionVisibility::Visible);
+        assert_eq!(second.visibility_status, CompactionVisibility::Visible);
         Ok(())
     }
 
@@ -4240,7 +4532,16 @@ mod tests {
         manifest.l0_limits.max_rows = u32::MAX;
         manifest.l0_limits.max_age_seconds = u32::MAX;
         compactor
-            .publish_manifest(&manifest, None, None, None, None, None, None, None)
+            .publish_manifest(
+                &manifest,
+                None,
+                &compactor.read_manifest_with_version().await?.1,
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
             .await?;
 
         let event_paths = write_basic_compaction_events(&storage).await?;
@@ -4358,10 +4659,7 @@ mod tests {
             "unexpected error: {error}"
         );
         assert!(
-            storage
-                .get_raw(orchestration_manifest_pointer_path())
-                .await
-                .is_err(),
+            compactor.visible_manifest().await?.is_none(),
             "rejected event must not publish a manifest"
         );
 
@@ -5023,7 +5321,7 @@ mod tests {
             .publish_manifest(
                 &manifest,
                 None,
-                None,
+                &compactor.read_manifest_with_version().await?.1,
                 None,
                 None,
                 Some(1),
@@ -5051,12 +5349,21 @@ mod tests {
         let mut manifest = OrchestrationManifest::new("01HQXYZ123REV");
         manifest.manifest_id = "00000000000000000000".to_string();
         compactor
-            .publish_manifest(&manifest, None, None, None, None, None, None, None)
+            .publish_manifest(
+                &manifest,
+                None,
+                &compactor.read_manifest_with_version().await?.1,
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
             .await?;
 
         let (_current, version, pointer, pointer_bytes) =
             compactor.read_manifest_with_version().await?;
-        let version = version.expect("pointer version");
+
         let pointer = pointer.expect("pointer");
         let pointer_bytes = pointer_bytes.expect("pointer bytes");
         let previous_manifest = manifest.clone();
@@ -5068,7 +5375,7 @@ mod tests {
             .publish_manifest(
                 &competing,
                 Some(&previous_manifest),
-                Some(&version),
+                &version,
                 Some(&pointer),
                 Some(&pointer_bytes),
                 None,
@@ -5083,7 +5390,7 @@ mod tests {
             .publish_manifest(
                 &stale,
                 Some(&previous_manifest),
-                Some(&version),
+                &version,
                 Some(&pointer),
                 Some(&pointer_bytes),
                 None,
@@ -5101,6 +5408,7 @@ mod tests {
     async fn publish_manifest_reports_persisted_not_visible_on_cas_loss() -> Result<()> {
         let backend = Arc::new(MemoryBackend::new());
         let storage = ScopedStorage::new(backend, "tenant", "workspace")?;
+        MicroCompactor::provision_workspace(&storage).await?;
         let persisted_a =
             MicroCompactor::new(storage.clone()).with_durability_mode(DurabilityMode::Persisted);
         let persisted_b =
@@ -5110,7 +5418,16 @@ mod tests {
         base.manifest_id = "00000000000000000000".to_string();
         base.epoch = 5;
         let base_outcome = persisted_a
-            .publish_manifest(&base, None, None, None, None, None, None, None)
+            .publish_manifest(
+                &base,
+                None,
+                &persisted_a.read_manifest_with_version().await?.1,
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
             .await?;
         let PublishOutcome::Visible {
             pointer_version: base_pointer_version,
@@ -5122,7 +5439,7 @@ mod tests {
 
         let (stale_manifest, stale_version, stale_pointer, stale_pointer_bytes) =
             persisted_a.read_manifest_with_version().await?;
-        let stale_version = stale_version.expect("pointer version");
+
         let stale_pointer = stale_pointer.expect("pointer");
         let stale_pointer_bytes = stale_pointer_bytes.expect("pointer bytes");
 
@@ -5133,7 +5450,7 @@ mod tests {
             .publish_manifest(
                 &winner,
                 Some(&stale_manifest),
-                Some(&stale_version),
+                &stale_version,
                 Some(&stale_pointer),
                 Some(&stale_pointer_bytes),
                 None,
@@ -5157,7 +5474,7 @@ mod tests {
             .publish_manifest(
                 &stale,
                 Some(&stale_manifest),
-                Some(&stale_version),
+                &stale_version,
                 Some(&stale_pointer),
                 Some(&stale_pointer_bytes),
                 None,
@@ -5197,9 +5514,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn compact_events_bootstraps_pointer_from_legacy_manifest_without_resetting_state()
-    -> Result<()> {
-        let (compactor, storage) = create_test_compactor().await?;
+    async fn pending_pointer_carries_forward_previously_provisioned_legacy_state() -> Result<()> {
+        let storage = ScopedStorage::new(Arc::new(MemoryBackend::new()), "tenant", "workspace")?;
+        MicroCompactor::provision_workspace(&storage).await?;
+        let compactor = MicroCompactor::new(storage.clone());
 
         let mut legacy = OrchestrationManifest::new("01HQLEGACYREV00000000000001");
         legacy.manifest_id = "00000000000000000007".to_string();
@@ -5338,13 +5656,18 @@ mod tests {
             parent_pointer_hash: None,
             updated_at: Utc::now(),
         };
-        storage
+        let pending = storage
+            .head_raw(orchestration_manifest_pointer_path())
+            .await?
+            .expect("provisioned pending pointer");
+        let result = storage
             .put_raw(
                 orchestration_manifest_pointer_path(),
                 Bytes::from(serde_json::to_vec(&pointer).expect("serialize pointer")),
-                WritePrecondition::DoesNotExist,
+                WritePrecondition::MatchesVersion(pending.version),
             )
             .await?;
+        assert!(matches!(result, WriteResult::Success { .. }));
 
         for index in 0..2 {
             let paths = write_events(&storage, make_history_run_events(index)).await?;
@@ -5372,184 +5695,72 @@ mod tests {
         Ok(())
     }
 
-    /// Without a pointer the compactor bootstraps from the legacy root, as in
-    /// the layout v0.1.0-alpha.1 wrote. An aged repair must keep what that
-    /// object references, or the next compaction cannot load its state.
     #[tokio::test]
-    async fn aged_repair_keeps_the_state_a_pointerless_legacy_root_bootstraps_from() -> Result<()> {
-        let (compactor, storage) = create_test_compactor().await?;
-        let paths = write_events(&storage, make_history_run_events(0)).await?;
-        compactor.compact_events(paths).await?;
-
-        // Leave only the legacy root: copy the head there, then remove the
-        // pointer and the snapshot.
-        let head = load_current_manifest(&storage).await?;
-        assert!(!head.l0_deltas.is_empty(), "the head references L0 state");
+    async fn provision_refuses_pre_pointer_legacy_manifest() -> Result<()> {
+        let storage = ScopedStorage::new(Arc::new(MemoryBackend::new()), "tenant", "workspace")?;
+        let legacy = arco_core::FlowPaths::orchestration_manifest_path();
         storage
             .put_raw(
-                arco_core::FlowPaths::orchestration_manifest_path(),
-                Bytes::from(serde_json::to_vec(&head).expect("serialize head manifest")),
+                legacy,
+                Bytes::from_static(b"retained"),
                 WritePrecondition::DoesNotExist,
             )
             .await?;
+        let retained = "state/orchestration/l0/delta-1/tasks.parquet";
         storage
-            .delete(orchestration_manifest_pointer_path())
+            .put_raw(
+                retained,
+                Bytes::from_static(b"retained"),
+                WritePrecondition::DoesNotExist,
+            )
             .await?;
-        storage
-            .delete(&orchestration_manifest_snapshot_path(&head.manifest_id))
-            .await?;
-
-        let reconciler = OrchestrationReconciler::new(storage.clone());
-        let mut report = reconciler.check().await?;
-        assert!(report.orphan_base_dirs.is_empty(), "{report:?}");
-        assert!(report.orphan_l0_dirs.is_empty(), "{report:?}");
-        report.checked_at -= chrono::Duration::hours(2);
-        let result = reconciler.repair(&report).await?;
-        assert_eq!(result.deleted_objects, 0, "{result:?}");
-
-        let paths = write_events(&storage, make_history_run_events(1)).await?;
-        compactor
-            .compact_events(paths)
+        let err = MicroCompactor::provision_workspace(&storage)
             .await
-            .unwrap_or_else(|error| panic!("compaction after an aged repair failed: {error}"));
-        let next = load_current_manifest(&storage).await?;
-        assert_eq!(next.previous_manifest_path, None);
+            .unwrap_err();
         assert_eq!(
-            parse_manifest_id(&next.manifest_id).expect("manifest id"),
-            parse_manifest_id(&head.manifest_id).expect("manifest id") + 1
+            err.to_string(),
+            format!(
+                "orchestration manifest pointer is missing; bootstrap refused (observed retained orchestration keys (2 total): [{legacy:?}, {retained:?}])"
+            )
         );
-
+        assert_eq!(storage.list("").await?.len(), 2);
+        assert_eq!(
+            storage.get_raw(legacy).await?,
+            Bytes::from_static(b"retained")
+        );
         Ok(())
     }
 
-    /// Issue #500: builds since v0.1.5 no longer update the legacy root, so
-    /// in a workspace that an earlier build started it predates every later
-    /// snapshot. When the pointer is lost, the reconciler must keep those
-    /// snapshots: deleting them would let the next compaction rebuild from
-    /// the stale legacy root and drop every later run. Restoring the pointer
-    /// recovers them all.
     #[tokio::test]
-    async fn lost_pointer_keeps_the_snapshots_newer_than_a_stale_legacy_root() -> Result<()> {
-        let (compactor, storage) = create_test_compactor().await?;
-        let paths = write_events(&storage, make_history_run_events(0)).await?;
-        compactor.compact_events(paths).await?;
-        // What a build before v0.1.5 left at the legacy root: a copy of the
-        // last head it published.
-        let first = load_current_manifest(&storage).await?;
-        storage
-            .put_raw(
-                arco_core::FlowPaths::orchestration_manifest_path(),
-                Bytes::from(serde_json::to_vec(&first).expect("serialize first manifest")),
-                WritePrecondition::DoesNotExist,
-            )
-            .await?;
-        for index in 1..3 {
-            let paths = write_events(&storage, make_history_run_events(index)).await?;
-            compactor.compact_events(paths).await?;
+    async fn provision_refuses_pre_upgrade_state_without_canonical_snapshots() -> Result<()> {
+        use crate::error::MissingPointerReason;
+        let storage = ScopedStorage::new(Arc::new(MemoryBackend::new()), "tenant", "workspace")?;
+        let mut paths = Vec::new();
+        for i in 0..10 {
+            let path = format!("state/orchestration/l0/delta-{i}/tasks.parquet");
+            storage
+                .put_raw(
+                    &path,
+                    Bytes::from_static(b"retained"),
+                    WritePrecondition::DoesNotExist,
+                )
+                .await?;
+            paths.push(path);
         }
-        let head = load_current_manifest(&storage).await?;
-        let snapshot_paths: Vec<String> = [
-            "00000000000000000003",
-            "00000000000000000002",
-            "00000000000000000001",
-        ]
-        .into_iter()
-        .map(orchestration_manifest_snapshot_path)
-        .collect();
-        assert_eq!(
-            orchestration_manifest_snapshot_path(&head.manifest_id),
-            snapshot_paths[0]
-        );
-        storage
-            .delete(orchestration_manifest_pointer_path())
-            .await?;
-
-        // Inside the delete quarantine the snapshots could be a first publish
-        // whose pointer is about to land, so the check reports them; an aged
-        // repair then refuses to delete them.
-        let reconciler = OrchestrationReconciler::new(storage.clone());
-        let mut report = reconciler.check().await?;
-        assert_eq!(report.orphan_manifest_snapshots.len(), 3, "{report:?}");
-        report.checked_at -= chrono::Duration::hours(2);
-        let repair = reconciler.repair(&report).await;
-        assert!(
-            repair.is_err(),
-            "an aged repair without a pointer must not delete the snapshots: {repair:?}"
-        );
-        let repair_error = repair.expect_err("checked above");
-        assert_eq!(
-            OrchestrationManifestPointerMissing::from_error(&repair_error)
-                .map(|missing| missing.snapshot_paths.clone()),
-            Some(snapshot_paths.clone()),
-            "{repair_error}"
-        );
-        for path in &snapshot_paths {
-            assert!(
-                storage.head_raw(path).await?.is_some(),
-                "{path} was deleted"
-            );
-        }
-
-        // The compactor cannot publish over them either.
-        let paths = write_events(&storage, make_history_run_events(3)).await?;
-        let wedged = compactor
-            .compact_events(paths.clone())
+        let err = MicroCompactor::provision_workspace(&storage)
             .await
-            .expect_err("compaction without a pointer must not publish over later snapshots");
-        assert!(
-            wedged
-                .to_string()
-                .contains("immutable manifest snapshot already exists"),
-            "{wedged}"
-        );
-
-        // Once the snapshots settle past the quarantine, the check fails
-        // closed too.
-        let settled = OrchestrationReconciler::with_policy(
-            storage.clone(),
-            OrchestrationReconciliationPolicy {
-                minimum_report_age_before_delete: chrono::Duration::zero(),
-            },
-        );
-        let error = settled
-            .check()
-            .await
-            .expect_err("settled snapshots without a pointer must fail the check");
-        let missing = OrchestrationManifestPointerMissing::from_error(&error)
-            .expect("the check error carries the structured missing pointer");
-        assert_eq!(
-            missing
-                .legacy_root
-                .as_ref()
-                .map(|hop| hop.manifest_id.as_str()),
-            Some(first.manifest_id.as_str())
-        );
-        assert_eq!(missing.snapshot_paths, snapshot_paths);
-
-        // Restoring the pointer to the newest snapshot recovers every run.
-        let pointer = OrchestrationManifestPointer {
-            manifest_id: head.manifest_id.clone(),
-            manifest_path: snapshot_paths[0].clone(),
-            epoch: head.epoch,
-            parent_pointer_hash: None,
-            updated_at: Utc::now(),
-        };
-        storage
-            .put_raw(
-                orchestration_manifest_pointer_path(),
-                Bytes::from(serde_json::to_vec(&pointer).expect("serialize pointer")),
-                WritePrecondition::DoesNotExist,
-            )
-            .await?;
-        compactor.compact_events(paths).await?;
-        let (_, state) = compactor.load_state().await?;
-        for index in 0..4 {
-            let run_id = format!("run_{index:03}");
-            assert!(state.runs.contains_key(&run_id), "{run_id} is missing");
-        }
-        let report = reconciler.check().await?;
-        assert!(report.orphan_manifest_snapshots.is_empty(), "{report:?}");
-
+            .unwrap_err();
+        assert!(matches!(err, Error::MissingManifestPointer {
+            reason: MissingPointerReason::RetainedKeys { keys, total: 10 }
+        } if keys == paths[..8]));
+        let mut observed: Vec<_> = storage
+            .list("")
+            .await?
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        observed.sort();
+        assert_eq!(observed, paths);
         Ok(())
     }
 
@@ -6227,7 +6438,16 @@ mod tests {
         manifest.l0_limits.max_rows = u32::MAX;
         manifest.l0_limits.max_age_seconds = u32::MAX;
         compactor
-            .publish_manifest(&manifest, None, None, None, None, None, None, None)
+            .publish_manifest(
+                &manifest,
+                None,
+                &compactor.read_manifest_with_version().await?.1,
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
             .await?;
 
         let old_timestamp = Utc::now() - chrono::Duration::days(40);
@@ -7186,7 +7406,8 @@ mod tests {
         let limits = RetentionLimits {
             terminal_run_days: 30,
         };
-        prune_terminal_runs(&mut state, now, &limits);
+        let expired = expired_terminal_runs(&state, now, &limits);
+        prune_terminal_runs(&mut state, &expired);
 
         assert!(!state.runs.contains_key("run_expired"));
         assert!(!state.runs.contains_key("run_no_completion"));
@@ -7237,13 +7458,14 @@ mod tests {
                 Some(now - chrono::Duration::days(400)),
             ),
         );
-        prune_terminal_runs(
-            &mut disabled_state,
+        let expired = expired_terminal_runs(
+            &disabled_state,
             now,
             &RetentionLimits {
                 terminal_run_days: 0,
             },
         );
+        prune_terminal_runs(&mut disabled_state, &expired);
         assert!(disabled_state.runs.contains_key("run_expired"));
     }
 

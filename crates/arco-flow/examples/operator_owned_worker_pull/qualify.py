@@ -126,11 +126,12 @@ def run_proof(binary, evidence):
                 log.write(json.dumps(row) + "\n")
             assert process.returncode == 0, row
             result = json.loads(stdout)
-            if route == "accept":
+            if route in ("accept", "provision-workspace"):
                 return result
             assert result["status"] == 200, row
             return result["response"]
 
+    assert invoke("provision-workspace")["provisioned"]
     accepted = invoke("accept", plan)
     # The accepting process exits without sending or registering a wake.
     assert [event["event_type"] for event in selected_manifest(fixture)["worker_pull"]["events"]] == [

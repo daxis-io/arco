@@ -18,6 +18,7 @@ import socket
 import subprocess
 import sys
 import time
+import uuid
 from urllib.error import HTTPError, URLError
 from urllib.parse import unquote, urlparse
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
@@ -81,7 +82,7 @@ if R2_VALIDATION_ONLY:
 
 r2 = r2_environment() if R2_MODE else None
 TENANT = 'pilot'
-WORKSPACE = (f'flow-r2-{os.getpid()}-{int(time.time())}' if R2_MODE else 'flow')
+WORKSPACE = (f'flow-r2-{uuid.uuid4().hex}' if R2_MODE else 'flow')
 ROOT.mkdir(mode=0o700, parents=True, exist_ok=False)
 
 # Clear inherited provider and Arco configuration before assigning this profile.
@@ -279,6 +280,7 @@ try:
         boto3.client('s3', endpoint_url=S3, aws_access_key_id='local-test',
                      aws_secret_access_key='local-test', region_name='us-east-1',
                      config=Config(proxies={})).create_bucket(Bucket='arco-local-proof')
+    seed('provision-workspace')
     start('fixture', [sys.executable, str(SOURCE / 'crates/arco-flow/tests/pilot_flow_http_fixture.py')])
     ready(CONTROL + '/state')
     api = start('api', [str(BIN / 'arco-api')])
@@ -342,26 +344,29 @@ try:
     request(API + '/api/v1/tasks/' + envelope['taskId'] + '/publication', token='invalid-task-token', expected=401)
     request(API + '/api/v1/tasks/' + envelope['taskId'] + '/publication',
             token=task_jwt(envelope['taskId'], envelope['runId'], envelope['attempt'] + 1, 'stale-attempt'), expected=401)
-    request(API + '/api/v1/tasks/' + envelope['taskId'] + '/publication',
-            token=task_jwt(envelope['taskId'], envelope['runId'], envelope['attempt'], envelope['attemptId'],
-                           tenant='other-tenant'), expected=404)
-    request(API + '/api/v1/tasks/' + envelope['taskId'] + '/publication',
-            token=task_jwt(envelope['taskId'], envelope['runId'], envelope['attempt'], envelope['attemptId'],
-                           workspace='other-workspace'), expected=404)
+    # Publication loads the signed scope before validating the attempt against the selected run.
+    empty_scope = 'orchestration manifest pointer is missing; bootstrap refused (observed canonical snapshots: [])'
+    for scope in [{'tenant': 'other-tenant'}, {'workspace': 'other-workspace'}]:
+        refusal = request(API + '/api/v1/tasks/' + envelope['taskId'] + '/publication',
+                          token=task_jwt(envelope['taskId'], envelope['runId'], envelope['attempt'] + 1,
+                                         'stale-attempt', **scope), expected=409)
+        assert refusal['code'] == 'CONFLICT' and refusal['message'] == empty_scope
     receipt['scopeCases'] = {
-        'wrongWorkspaceRunRead': 'pending', 'crossTenantRunRead': 'pending',
-        'taskWrongTenant': 'executed-404', 'taskWrongWorkspace': 'executed-404',
+        'urlWorkspaceMismatchRunRead': 'pending', 'unprovisionedJwtTenantRunRead': 'pending',
+        'unprovisionedTaskTokenTenant': 'executed-409', 'unprovisionedTaskTokenWorkspace': 'executed-409',
         'taskMetastore': 'unsupported-by-task-token-contract',
     }
     receipt['cases']['invalidAndStaleTaskAuthorization'] = 'passed'
     completed = request(API + f'/api/v1/workspaces/{WORKSPACE}/runs/' + run['runId'], token=token)
     assert completed['state'] == 'SUCCEEDED'
-    request(API + f'/api/v1/workspaces/{WORKSPACE}/runs/' + run['runId'],
-            token=jwt(workspace='other-workspace'), expected=404)
-    receipt['scopeCases']['wrongWorkspaceRunRead'] = 'executed-404'
-    request(API + f'/api/v1/workspaces/{WORKSPACE}/runs/' + run['runId'],
-            token=jwt(tenant='other-tenant'), expected=404)
-    receipt['scopeCases']['crossTenantRunRead'] = 'executed-404'
+    mismatch = request(API + f'/api/v1/workspaces/{WORKSPACE}/runs/' + run['runId'],
+                       token=jwt(workspace='other-workspace'), expected=404)
+    assert mismatch['message'] == 'workspace not found', mismatch
+    receipt['scopeCases']['urlWorkspaceMismatchRunRead'] = 'executed-404'
+    refusal = request(API + f'/api/v1/workspaces/{WORKSPACE}/runs/' + run['runId'],
+                      token=jwt(tenant='other-tenant'), expected=409)
+    assert refusal['code'] == 'CONFLICT' and refusal['message'] == empty_scope
+    receipt['scopeCases']['unprovisionedJwtTenantRunRead'] = 'executed-409'
     receipt['cases']['frozenPayloadAfterDeployment'] = 'passed'
     receipt['cases']['uncertainAcceptanceRecovery'] = 'passed'
     receipt['cases']['dispatcherRestart'] = 'passed'

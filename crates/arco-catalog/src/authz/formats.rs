@@ -103,6 +103,10 @@ pub enum MarkerMode {
     Recovery {
         /// The recorded recovery reason.
         reason: String,
+        /// Slot that required the forward-only transition.
+        sequence: u64,
+        /// Event ID named by the immutable reservation.
+        event_id: String,
     },
 }
 
@@ -182,8 +186,12 @@ impl FormatCapabilityMarkerV1 {
                 "format marker is missing its identity, attestation or reader minimum".into(),
             ));
         }
-        if let MarkerMode::Recovery { reason } = &marker.mode
-            && reason.is_empty()
+        if let MarkerMode::Recovery {
+            reason,
+            sequence,
+            event_id,
+        } = &marker.mode
+            && (reason.is_empty() || *sequence == 0 || event_id.is_empty())
         {
             return Err(FormatGateError::InvalidMarker(
                 "a recovery-mode format marker must record its reason".into(),

@@ -219,6 +219,19 @@ fn output_upload_wire_types_use_camel_case() {
 }
 
 #[test]
+fn lease_loss_reason_is_optional_and_uses_stable_wire_codes() {
+    let legacy = fixture_value("callback_error_payload.json");
+    let decoded: CallbackErrorResponse = serde_json::from_value(legacy.clone()).unwrap();
+    assert!(decoded.reason.is_none());
+    for reason in ["lease_expired", "attempt_superseded", "not_running"] {
+        let mut wire = legacy.clone();
+        wire["reason"] = json!(reason);
+        let decoded: CallbackErrorResponse = serde_json::from_value(wire.clone()).unwrap();
+        assert_eq!(serde_json::to_value(decoded).unwrap(), wire);
+    }
+}
+
+#[test]
 fn callback_request_fixtures_roundtrip() {
     assert_fixture_roundtrip::<TaskStartedRequest>("task_started_request.json");
     assert_fixture_roundtrip::<HeartbeatRequest>("heartbeat_request.json");

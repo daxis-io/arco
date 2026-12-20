@@ -32,6 +32,9 @@ async fn schedule_tick_history_survives_compactor_reload_and_is_idempotent()
 -> arco_flow::error::Result<()> {
     let backend = Arc::new(MemoryBackend::new());
     let storage = ScopedStorage::new(backend, "tenant-abc", "workspace-prod")?;
+    MicroCompactor::provision_workspace(&storage)
+        .await
+        .expect("new fixture workspace");
 
     let schedule_id = "daily-etl";
     let scheduled_for = Utc.with_ymd_and_hms(2025, 1, 1, 0, 0, 0).unwrap();
@@ -150,6 +153,9 @@ async fn schedule_tick_history_survives_compactor_reload_and_is_idempotent()
 async fn schedule_definition_version_is_snapshotted_into_ticks() -> arco_flow::error::Result<()> {
     let backend = Arc::new(MemoryBackend::new());
     let storage = ScopedStorage::new(backend, "tenant-abc", "workspace-prod")?;
+    MicroCompactor::provision_workspace(&storage)
+        .await
+        .expect("new fixture workspace");
 
     let schedule_id = "daily-etl".to_string();
 
@@ -285,6 +291,9 @@ async fn schedule_controller_bounded_catchup_emits_only_recent_ticks()
 -> arco_flow::error::Result<()> {
     let backend = Arc::new(MemoryBackend::new());
     let storage = ScopedStorage::new(backend, "tenant-abc", "workspace-prod")?;
+    MicroCompactor::provision_workspace(&storage)
+        .await
+        .expect("new fixture workspace");
 
     let schedule_id = "daily-etl".to_string();
 
@@ -355,6 +364,9 @@ async fn schedule_tick_run_correlation_survives_out_of_order_compaction()
 -> arco_flow::error::Result<()> {
     let backend = Arc::new(MemoryBackend::new());
     let storage = ScopedStorage::new(backend, "tenant-abc", "workspace-prod")?;
+    MicroCompactor::provision_workspace(&storage)
+        .await
+        .expect("new fixture workspace");
 
     let schedule_id = "daily-etl";
     let scheduled_for = Utc.with_ymd_and_hms(2025, 1, 1, 0, 0, 0).unwrap();
@@ -442,6 +454,9 @@ async fn disabled_schedule_emits_skipped_tick_without_run_request() -> arco_flow
 {
     let backend = Arc::new(MemoryBackend::new());
     let storage = ScopedStorage::new(backend, "tenant-abc", "workspace-prod")?;
+    MicroCompactor::provision_workspace(&storage)
+        .await
+        .expect("new fixture workspace");
 
     let schedule_id = "daily-etl".to_string();
 
@@ -538,6 +553,9 @@ async fn invalid_cron_emits_failed_tick_with_deterministic_tick_id() -> arco_flo
 {
     let backend = Arc::new(MemoryBackend::new());
     let storage = ScopedStorage::new(backend, "tenant-abc", "workspace-prod")?;
+    MicroCompactor::provision_workspace(&storage)
+        .await
+        .expect("new fixture workspace");
 
     let schedule_id = "daily-etl".to_string();
 

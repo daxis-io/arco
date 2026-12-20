@@ -488,10 +488,11 @@ async fn upsert_schedule_definitions(
     };
 
     let compactor = MicroCompactor::new(storage.clone());
-    let (_, fold_state) = compactor
-        .load_state()
-        .await
-        .map_err(|e| ApiError::internal(format!("failed to load orchestration state: {e}")))?;
+    let (_, fold_state) = compactor.load_state().await.map_err(|error| {
+        crate::orchestration_compaction::map_flow_state_load_error(error, |error| {
+            ApiError::internal(format!("failed to load orchestration state: {error}"))
+        })
+    })?;
 
     let mut events: Vec<OrchestrationEvent> = Vec::new();
     for schedule in schedules {
@@ -591,19 +592,28 @@ pub(crate) async fn deploy_manifest(
 
     ensure_workspace(&ctx, &workspace_id)?;
     validate_manifest(&request)?;
-    if let Some(pilot) = state.worker_pull_pilot() {
-        if !request.schedules.is_empty() {
-            return Err(ApiError::conflict(
-                "manifest schedules are unsupported in the worker-pull pilot",
-            ));
-        }
-        for asset in &request.assets {
+    let pilot = state.worker_pull_pilot();
+    if pilot.is_some() && !request.schedules.is_empty() {
+        return Err(ApiError::conflict(
+            "manifest schedules are unsupported in the worker-pull pilot",
+        ));
+    }
+    for asset in &request.assets {
+        let snapshot =
+            crate::worker_pull_pilot::snapshot::declaration(&asset.io, !asset.publishes_output)?;
+        if let Some(pilot) = pilot {
             crate::worker_pull_pilot::ExecutionLimits::parse(&asset.execution)?;
-            crate::worker_pull_pilot::validate_pilot_output(
-                &asset.io,
-                pilot.native_delta_table_id,
-                asset.publishes_output,
-            )?;
+            if snapshot.is_none() {
+                crate::worker_pull_pilot::validate_pilot_output(
+                    &asset.io,
+                    pilot.native_delta_table_id,
+                    asset.publishes_output,
+                )?;
+            }
+        } else if snapshot.is_some() {
+            return Err(ApiError::bad_request(
+                "managed Delta input requires worker-pull",
+            ));
         }
     }
 

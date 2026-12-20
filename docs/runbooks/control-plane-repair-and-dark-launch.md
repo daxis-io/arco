@@ -23,6 +23,118 @@ PI-3 production behavior in the checked-in repo:
 - if temporary compatibility fallback is required, roll back the affected services to the last
   PI-2-compatible build; there is no runtime compatibility switch in PI-3
 
+## Provisioning a Flow workspace
+
+An existing selected pointer needs no migration. For a new workspace, have the
+allocator assign a never-used physical scope (bucket, optional prefix, tenant,
+workspace). Keep push, pull, restore and repair processes stopped until the
+one-time command succeeds. Use the same storage credentials/configuration and
+scope as the deployment.
+
+```bash
+export ARCO_STORAGE_BUCKET=s3://my-bucket ARCO_TENANT_ID=my-tenant ARCO_WORKSPACE_ID=my-new-workspace
+arco_flow_compactor provision-workspace
+# For a worker-pull pilot with storagePrefix, pass the exact configured prefix:
+# arco_flow_compactor provision-workspace my/pilot/prefix
+```
+
+Provisioning creates a permanent create-only
+`state/orchestration/bootstrap-reservation.v1`, then creates a pending
+`state/orchestration/manifest.pointer.json`. Every live first publication
+must replace that pending pointer by version match. Retain both keys outside
+object expiration, deletion and rollback policies. Upgrade all writers,
+including inline API/controllers, before admitting traffic. Old binaries cannot
+read the pending format and can recreate a deleted pointer.
+
+This beta refuses pre-pointer (legacy) scopes and provides no migration path
+for their orchestration history. Keep the old scope offline and retain it for
+inspection. For new work, allocate a never-used physical scope and run
+`arco_flow_compactor provision-workspace` there before starting writers.
+Provisioning refuses any observed object in `state/orchestration/`. An empty
+listing alone cannot establish that a physical scope is unused.
+
+### Missing pointer or uncertain provisioning
+
+Stop writers and destructive repairs. Preserve the ledger, snapshots and
+projections. A snapshot at any ID could have been staged before the pointer
+CAS or previously selected. Even an empty listing can omit that history.
+Live push and pull refuse to bootstrap. Upstream push producers may already
+have appended events before receiving the compaction error.
+
+If provisioning lost its acknowledgement, inspect the exact pointer key. A
+pending pointer in the independently allocated scope allows the first writer
+to proceed. An already selected pointer allows normal operation. If the
+pointer is absent after an uncertain write, quarantine the scope. Reserve a
+different never-used scope for new work. Repeating the command cannot reclaim
+an occupied reservation. Never delete the reservation, restore the pending
+value or hand-select a staged snapshot to unblock a workspace.
+
+For a push workspace with an independently retained, digest-pinned sealed cut,
+follow the [fenced exact restore procedure](disaster-recovery-coordinator-orchestration.md#22-restore-a-verified-cut). Agree on the recovery point and
+quiesce writers first. For worker pull, preserve the evidence and recover the
+actual selected head from an independent authoritative backup before resuming.
+A push cut cannot restore worker ownership. If the selected head cannot be
+established, keep the workspace offline.
+
+### HTTP routes that can return the missing-pointer refusal
+
+A valid user JWT or task token is authoritative for the tenant and workspace
+in its claims. A 409 reports the state of that signed scope. The API checks a
+workspace in a run URL against the user JWT (404 on mismatch) and a task ID
+in a task URL against the task token (401 on mismatch) before loading state.
+Heartbeat and publication then load the token's scope before checking the run
+and attempt against stored state. A valid token for a wrong attempt in an
+unprovisioned scope therefore receives 409. This ordering is intentional.
+
+The following routes can return HTTP 409 when they need the Flow pointer.
+Workspace paths are relative to `/api/v1/workspaces/{workspace_id}`.
+
+| Resource | Methods and paths |
+| --- | --- |
+| Runs | `POST /runs`, `GET /runs`, `GET /runs/{run_id}`, `POST /runs/{run_id}/rerun`, `POST /runs/{run_id}/cancel` |
+| Manifest deployment with schedule definitions | `POST /manifests` |
+| Schedules | `GET /schedules`, `GET /schedules/{schedule_id}`, `PUT /schedules/{schedule_id}`, `POST /schedules/{schedule_id}/enable`, `POST /schedules/{schedule_id}/disable` |
+| Schedule ticks | `GET /schedules/{schedule_id}/ticks`, `GET /schedules/{schedule_id}/ticks/{tick_id}` |
+| Sensors | `GET /sensors`, `GET /sensors/{sensor_id}`, `POST /sensors/{sensor_id}/evaluate`, `GET /sensors/{sensor_id}/evals` |
+| Backfills | `POST /backfills`, `GET /backfills`, `GET /backfills/{backfill_id}`, `POST /backfills/{backfill_id}/pause`, `POST /backfills/{backfill_id}/cancel`, `POST /backfills/{backfill_id}/resume`, `GET /backfills/{backfill_id}/chunks` |
+| Partitions | `GET /partitions`, `GET /assets/{asset_key}/partitions/summary` |
+
+Under `/api/v1/tasks/{task_id}`, the routes are `POST /started`,
+`POST /heartbeat`, `POST /completed`, `POST /logs`, `PUT /output`,
+`GET /inputs/{input_name}`, and `GET /publication`.
+
+Transactions with orchestration mutations can return the refusal from
+`POST /api/v1/transactions/commitOrchestrationBatch` and
+`POST /api/v1/transactions/commitRootTransaction`, including during
+cancellation admission.
+
+On the worker-pull pilot, user JWTs outside the configured tenant or workspace
+receive 404 before any Flow state is loaded. An authorized pilot request can
+receive the missing-pointer conflict on the run submission, rerun, and
+cancellation routes above. The rerun route checks for pointer loss before
+applying the pilot's existing legacy-write restriction. The pilot also serves
+these routes:
+
+| Pilot surface | Methods and paths |
+| --- | --- |
+| Control and claims | `POST /worker-pull/run`, `POST /worker-pull/api/v1/tasks/claim` |
+| Claimed-task callbacks | `POST /worker-pull/api/v1/tasks/{task_id}/started`, `POST /worker-pull/api/v1/tasks/{task_id}/heartbeat`, `POST /worker-pull/api/v1/tasks/{task_id}/completed` |
+| Native Delta publication | `POST /worker-pull/api/v1/tasks/{task_id}/delta/stage`, `POST /worker-pull/api/v1/tasks/{task_id}/delta/commit` |
+| Managed-root revocation when it drains a pilot table | `DELETE /api/v1/workspaces/{workspace_id}/storage-governance/managed-roots/{root_id}` |
+
+Dispatcher, sweeper, and automation reconciler each expose a `POST /run`
+that can return the refusal. Timer ingest can return it from
+`POST /internal/timers/fired`. The reference worker forwards the refusal
+from the API on `POST /dispatch`.
+
+On the Flow compactor, `POST /compact`, `POST /legacy/salvage-rebuild`,
+`POST /export`, and enabled `POST /internal/refresh-fold-capability` can
+return the refusal. `POST /internal/reconcile` returns it when full repair
+finds orphan candidates without a pointer. Read-only checks still report the
+inventory. `POST /restore` supports a missing destination pointer as a
+recovery path. It returns the refusal if an observed pointer disappears
+before its read.
+
 ## Runtime Controls
 
 Writer and repair targeting:
@@ -82,14 +194,18 @@ fenced deletion are available. `current_head_only` remains for request/config co
 
 - Target the intended production tenant or workspace only after PI-3 code is deployed everywhere in
   scope.
-- If either compactor has internal OIDC enabled via `ARCO_INTERNAL_AUTH_*`, fetch an allowlisted ID
-  token first and add `-H "Authorization: Bearer $ARCO_INTERNAL_ID_TOKEN"` to the reconcile
-  commands below.
+- Set `ARCO_COMPACTOR_HOST` to the catalog compactor host and optional port. Set
+  `ARCO_FLOW_COMPACTOR_ORIGIN` to the private Flow compactor origin with its scheme and without a
+  trailing slash.
+- Flow reconciliation always requires internal OIDC. Set `ARCO_INTERNAL_ID_TOKEN` to an ID token
+  for that compactor's configured issuer and audience from an allowlisted principal.
+- If the catalog compactor uses internal OIDC, fetch a token for its audience and send it as a
+  bearer token with the catalog requests below.
 - Confirm the compactor services are healthy:
 
 ```bash
 curl -fsS http://$ARCO_COMPACTOR_HOST/ready
-curl -fsS http://$ARCO_FLOW_COMPACTOR_HOST/health
+curl -fsS "${ARCO_FLOW_COMPACTOR_ORIGIN:?set the private Flow compactor origin}/health"
 ```
 
 ## Metrics To Watch
@@ -141,9 +257,11 @@ curl -fsS http://$ARCO_COMPACTOR_HOST/internal/reconcile \
   -H 'Content-Type: application/json' \
   -d '{"domain":"search","repair":false,"repairScope":"full"}' | jq
 
-curl -fsS http://$ARCO_FLOW_COMPACTOR_HOST/internal/reconcile \
+curl --fail-with-body --silent --show-error \
+  "${ARCO_FLOW_COMPACTOR_ORIGIN:?set the private Flow compactor origin}/internal/reconcile" \
+  -H "Authorization: Bearer ${ARCO_INTERNAL_ID_TOKEN:?set the Flow compactor ID token}" \
   -H 'Content-Type: application/json' \
-  -d '{"repair":false,"repairScope":"full"}' | jq
+  -d '{"repair":false,"repairScope":"full"}'
 ```
 
 Enforce catalog cleanup explicitly (the flow request below reports deferred paths; it does not
@@ -162,9 +280,11 @@ curl -fsS http://$ARCO_COMPACTOR_HOST/internal/reconcile \
   -H 'Content-Type: application/json' \
   -d '{"domain":"search","repair":true,"repairScope":"full"}' | jq
 
-curl -fsS http://$ARCO_FLOW_COMPACTOR_HOST/internal/reconcile \
+curl --fail-with-body --silent --show-error \
+  "${ARCO_FLOW_COMPACTOR_ORIGIN:?set the private Flow compactor origin}/internal/reconcile" \
+  -H "Authorization: Bearer ${ARCO_INTERNAL_ID_TOKEN:?set the Flow compactor ID token}" \
   -H 'Content-Type: application/json' \
-  -d '{"repair":true,"repairScope":"full"}' | jq
+  -d '{"repair":true,"repairScope":"full"}'
 ```
 
 `repairScope=current_head_only` remains accepted for compatibility, but it should no longer find
@@ -189,9 +309,8 @@ object had been removed. The walk now ends at the legacy root, whether or not th
 exists, and protects what the object references. A legacy root that cannot be read or does not
 parse fails the check and the repair.
 
-Without a pointer the compactor bootstraps from the legacy root, so while no manifest snapshot
-exists the check protects what that object references. Once a snapshot exists, only the pointer
-tells which snapshot holds the current state; see the missing pointer error below.
+A pending pointer can admit an initial snapshot. When the pointer is absent, the check
+protects any artifacts referenced by the legacy root while writers refuse to proceed.
 
 After upgrading a workspace that failed this way:
 
@@ -220,64 +339,11 @@ rest. Do not delete or edit snapshots while investigating any of the errors.
 orchestration manifest pointer state/orchestration/manifest.pointer.json is missing while manifest snapshots exist: legacy root manifest state/orchestration/manifest.json (manifest_id <id>, revision <revision>, epoch <epoch>); <k> snapshots, newest first: <path>, ...
 ```
 
-Without a legacy root the message says `legacy root manifest state/orchestration/manifest.json
-absent` instead. It names the eight newest snapshots and counts the rest. Every publish creates the
-pointer right after its snapshot, so a snapshot that has had no pointer for longer than the
-one-hour delete quarantine means that the pointer was lost, or that a first publish stopped before
-it wrote the pointer. Meanwhile compactions normally fail with `immutable manifest snapshot already
-exists`, because the snapshot they would publish next exists. The legacy root can predate every
-snapshot, because builds since v0.1.5 no longer update it, so the reconciler cannot tell which
-snapshot holds the current state. The check reports a snapshot younger than the quarantine as an
-orphan instead. While the pointer is still missing, a repair whose report has aged past the
-quarantine fails the same way, without deleting anything, when the report or storage lists any
-snapshot.
-
-First check whether the workspace uses the opt-in worker-pull pilot: its snapshots then carry a
-`worker_pull` section. Such a workspace does not wait for an operator after a lost pointer (#542).
-Its next worker-pull request, even a worker's idle claim poll, starts over from empty state: it
-publishes a snapshot with an id above every existing one and no `previous_manifest_path`, and
-writes a new pointer. Accepted runs, permits and receipts are lost, the check passes again, and
-the old chain is reported as orphans. So before anything else, stop the workspace's workers and
-stop or scale down the API deployment that serves the pilot (the one that sets
-`ARCO_FLOW_WORKER_PULL_PILOT_PATH`), or block its worker-pull and run routes. Do not just unset
-the variable: that re-enables the legacy orchestration routes, which compact the workspace
-outside the pilot, and moves every API root when the pilot file sets a storage prefix. Then delete
-nothing and escalate; the restore below does not apply there.
-
-A reset can also have happened already. Follow `previous_manifest_path` from the current snapshot
-back to the first snapshot of its chain. Orphans with a `worker_pull` section and a lower id than
-that first snapshot mean a reset, or a first proposal abandoned before its pointer write: delete
-nothing and escalate.
-
-In any other workspace, restore the pointer instead of running a repair. It must select the newest
-snapshot, the first one the message names. The pointer changes on every publish, so a backup, or
-any object version but the latest, is almost always older than the head. A pointer that selects
-an older snapshot passes the check, but the visible orchestration state rolls back, the check
-reports the newer snapshots and the directories only they reference as orphans, and compactions
-keep failing with `immutable manifest snapshot already exists`. Deleting those orphans drops every
-run published after the selected snapshot.
-
-- If object versioning keeps the pointer's latest version, restore that version only when its
-  `manifest_path` is the newest snapshot and its `manifest_id` is that snapshot's id.
-- Otherwise select the newest snapshot once you have checked that its `manifest_id` matches the id
-  in its path and that the base and L0 objects it references exist. If it fails these checks,
-  escalate; never select an older snapshot. Create the pointer with that id, the snapshot's path
-  and the snapshot's `epoch`:
-
-  ```
-  {
-    "manifest_id": "<id>",
-    "manifest_path": "state/orchestration/manifests/<id>.json",
-    "epoch": <epoch>,
-    "updated_at": "<current time, RFC 3339>"
-  }
-  ```
-
-Then rerun the dry-run reconcile command above. Confirm that the check passes, that the pointer's
-`manifest_id` is the id in its `manifest_path`, and that the report lists no orphan snapshot whose
-id is greater than the id of the snapshot the pointer selects. If it lists one, the pointer is
-stale: point it at the newest snapshot as above, and delete nothing. Do not delete reported
-orphans while compactions fail with `immutable manifest snapshot already exists`.
+The error includes the eight newest observed snapshots and the legacy root, when present.
+A check can report a younger snapshot during its quarantine window. An aged repair
+refuses deletion if the report or live listing contains a snapshot and the pointer
+has not selected one. Follow [the missing-pointer recovery procedure](#missing-pointer-or-uncertain-provisioning)
+to establish the last selected head from independent evidence before restoring.
 
 **The legacy root ends the chain above older snapshots:**
 
@@ -442,11 +508,11 @@ export ARCO_FLOW_COMPACTOR_REPAIR_AUTOMATION_INTERVAL_SECS=300
 
 2. Restart or redeploy both compactor services.
 
-3. Confirm health:
+3. Confirm health using the endpoints from [Preconditions](#preconditions).
 
 ```bash
 curl -fsS http://$ARCO_COMPACTOR_HOST/ready
-curl -fsS http://$ARCO_FLOW_COMPACTOR_HOST/health
+curl -fsS "${ARCO_FLOW_COMPACTOR_ORIGIN:?set the private Flow compactor origin}/health"
 ```
 
 4. Deploy the core writer surfaces against those compactors:

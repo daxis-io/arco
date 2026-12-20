@@ -47,6 +47,9 @@ use crate::orchestration::callbacks::{
     TaskOutput as CallbackTaskOutput,
 };
 
+/// Audit actor used when a manual run request has no subject.
+pub const MANUAL_TRIGGER_FALLBACK_USER_ID: &str = "api";
+
 /// Orchestration event envelope.
 ///
 /// Wraps event data with metadata for the ledger. The envelope follows the
@@ -65,6 +68,10 @@ pub struct OrchestrationEvent {
     /// Server-authored heartbeat fold version; absent on historical events.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub server_heartbeat_version: Option<u32>,
+
+    /// Authenticated submitter bound by the API when accepting a managed snapshot.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_managed_snapshot_submitter: Option<String>,
 
     /// When the event was created.
     pub timestamp: DateTime<Utc>,
@@ -155,6 +162,7 @@ impl OrchestrationEvent {
             event_type,
             event_version: 1,
             server_heartbeat_version: None,
+            server_managed_snapshot_submitter: None,
             timestamp,
             source: format!("arco-flow/{tenant}/{workspace}"),
             tenant_id: tenant,
@@ -187,6 +195,7 @@ impl OrchestrationEvent {
             event_type,
             event_version: 1,
             server_heartbeat_version: None,
+            server_managed_snapshot_submitter: None,
             timestamp,
             source: format!("arco-flow/{tenant}/{workspace}"),
             tenant_id: tenant,
@@ -223,6 +232,7 @@ impl OrchestrationEvent {
             event_type,
             event_version: 1,
             server_heartbeat_version: None,
+            server_managed_snapshot_submitter: None,
             timestamp: Utc::now(),
             source: format!("arco-flow/{tenant}/{workspace}"),
             tenant_id: tenant,

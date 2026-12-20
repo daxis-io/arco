@@ -9,6 +9,7 @@ from typing import Any
 import pytest
 
 from arco_flow.cli.config import ArcoFlowConfig
+from arco_flow.client import ApiError, ApiResponse
 from arco_flow.context import AssetContext
 from arco_flow.types import AssetOut
 from arco_flow.worker.server import (
@@ -17,6 +18,7 @@ from arco_flow.worker.server import (
     DispatchWorker,
     HeartbeatSender,
     WorkerDispatchEnvelope,
+    _is_lease_lost,
     heartbeat_interval_seconds,
 )
 
@@ -249,3 +251,171 @@ def test_handle_dispatch_succeeds_when_heartbeats_fail(monkeypatch: Any) -> None
     assert heartbeat_attempts, "heartbeat should have been attempted"
     assert len(client.completed_calls) == 1
     assert client.completed_calls[0]["outcome"] == "SUCCEEDED"
+
+
+def test_heartbeat_sender_marks_should_cancel_as_lease_lost() -> None:
+    sender = HeartbeatSender(
+        post=lambda: ApiResponse(payload={"acknowledged": True, "shouldCancel": True}),
+        interval_seconds=0.01,
+        heartbeat_timeout_seconds=30,
+    )
+    sender.start()
+    deadline = time.monotonic() + 5
+    while not sender.lost and time.monotonic() < deadline:
+        time.sleep(0.01)
+    sender.stop()
+    assert sender.lost
+
+
+def test_heartbeat_sender_uses_bounded_monotonic_deadline() -> None:
+    clock = [0.0]
+    sender = HeartbeatSender(
+        post=lambda: None,
+        interval_seconds=1.0,
+        heartbeat_timeout_seconds=30,
+        clock=lambda: clock[0],
+    )
+    clock[0] = 21.0
+    assert sender.lost
+
+
+def test_lease_loss_uses_structured_callback_error() -> None:
+    assert _is_lease_lost(
+        ApiError(409, "conflict", {"error": "attempt_mismatch", "reason": "attempt_superseded"})
+    )
+    assert _is_lease_lost(ApiError(410, "gone", {"error": "task_expired"}))
+    assert _is_lease_lost(ApiError(404, "gone", {"error": "task_not_found"}))
+    assert not _is_lease_lost(ApiError(401, "unauthorized", {"error": "invalid_token"}))
+    assert not _is_lease_lost(ApiError(410, "gone"))
+    assert not _is_lease_lost(ApiError(409, "conflict", {"reason": "unrelated"}))
+    assert not _is_lease_lost(ApiError(409, "conflict", {"reason": ["lease_expired"]}))
+    assert not _is_lease_lost(ApiError(409, "conflict", {"error": "attempt_mismatch"}))
+    assert not _is_lease_lost(ApiError(409, "contains task_already_terminal in the message"))
+    assert _is_lease_lost(ApiError(409, "conflict", {"reason": "not_running"}))
+
+
+def test_completion_retries_the_same_payload_after_uncertain_delivery(monkeypatch: Any) -> None:
+    import arco_flow.worker.server as server_module
+
+    monkeypatch.setattr(server_module.time, "sleep", lambda _seconds: None)
+
+    class Client:
+        def __init__(self) -> None:
+            self.calls: list[dict[str, Any]] = []
+
+        def task_completed(self, **kwargs: Any) -> None:
+            self.calls.append(kwargs)
+            if len(self.calls) < 3:
+                raise ApiError(503, "unavailable", {"error": "unavailable"})
+
+    class Lease:
+        lost = False
+
+    worker = object.__new__(DispatchWorker)
+    worker.worker_id = "worker-1"
+    worker._client = Client()
+    envelope = WorkerDispatchEnvelope.from_dict(_sample_envelope_dict())
+    assert worker._complete_task(
+        payload=envelope,
+        task_token=str(envelope.task_token),
+        outcome="SUCCEEDED",
+        completed_at="2026-01-01T00:00:00Z",
+        output={"rowCount": 1},
+        error=None,
+        heartbeat=Lease(),
+    )
+    assert len(worker._client.calls) == 3
+    assert worker._client.calls[0] == worker._client.calls[1] == worker._client.calls[2]
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        {"reason": "lease_expired"},
+        {"error": "task_already_terminal"},
+        {"error": "attempt_already_completed"},
+        {"error": "invalid_argument", "reason": "unrelated"},
+    ],
+)
+def test_completion_does_not_retry_definitive_refusals(body: dict[str, str]) -> None:
+    class Client:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def task_completed(self, **_kwargs: Any) -> None:
+            self.calls += 1
+            raise ApiError(409, "completion refused", body)
+
+    class Lease:
+        lost = False
+
+    worker = object.__new__(DispatchWorker)
+    worker.worker_id = "worker-1"
+    worker._client = Client()
+    envelope = WorkerDispatchEnvelope.from_dict(_sample_envelope_dict())
+    def complete() -> bool:
+        return worker._complete_task(
+            payload=envelope,
+            task_token=str(envelope.task_token),
+            outcome="SUCCEEDED",
+            completed_at="2026-01-01T00:00:00Z",
+            output=None,
+            error=None,
+            heartbeat=Lease(),
+        )
+
+    if body.get("reason") == "lease_expired":
+        assert not complete()
+    else:
+        with pytest.raises(ApiError) as refused:
+            complete()
+        assert refused.value.body == body
+    assert worker._client.calls == 1
+
+
+def test_should_cancel_fences_worker_runtime_before_completion(monkeypatch: Any) -> None:
+    import arco_flow.worker.server as server_module
+
+    monkeypatch.setattr(server_module, "heartbeat_interval_seconds", lambda _timeout: 0.01)
+
+    fenced = threading.Event()
+    original_fence = HeartbeatSender.fence
+
+    def fence(sender: HeartbeatSender) -> None:
+        original_fence(sender)
+        fenced.set()
+
+    monkeypatch.setattr(HeartbeatSender, "fence", fence)
+
+    class CancellingClient(_HeartbeatRecordingClient):
+        def task_heartbeat(self, **kwargs: Any) -> ApiResponse:
+            with self.lock:
+                self.heartbeat_calls.append(kwargs)
+            return ApiResponse(payload={"acknowledged": True, "shouldCancel": True})
+
+    client = CancellingClient()
+
+    def asset(_ctx: AssetContext) -> AssetOut:
+        assert fenced.wait(timeout=5)
+        return AssetOut([], row_count=1)
+
+    worker = object.__new__(DispatchWorker)
+    worker.config = ArcoFlowConfig(
+        debug=True,
+        api_url="https://callbacks.example",
+        tenant_id="tenant-a",
+        workspace_id="workspace-b",
+    )
+    worker.worker_id = "worker-1"
+    worker._client = client
+    worker._assets = {"analytics.daily_sales": asset}
+    worker._partitioned_assets = set()
+    worker._init_dispatch_state()
+
+    processed_output = threading.Event()
+    monkeypatch.setattr(worker, "_task_output", lambda *_args: processed_output.set())
+    outcome = worker.handle_dispatch(WorkerDispatchEnvelope.from_dict(_sample_envelope_dict()))
+
+    assert outcome.value == "lease_lost"
+    assert not processed_output.is_set()
+    assert not client.completed_calls

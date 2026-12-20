@@ -723,7 +723,7 @@ impl Config {
     /// - `ARCO_API_PUBLIC`
     /// - `ARCO_CORS_ALLOWED_ORIGINS` (comma-separated, or `*`)
     /// - `ARCO_CORS_MAX_AGE_SECONDS`
-    /// - `ARCO_JWT_SECRET`
+    /// - `ARCO_JWT_SECRET`, or `ARCO_JWT_SECRET_FILE` naming a file that holds it
     /// - `ARCO_JWT_PUBLIC_KEY_PEM`
     /// - `ARCO_JWT_PUBLIC_KEY_PATH`
     /// - `ARCO_JWT_ISSUER`
@@ -732,7 +732,7 @@ impl Config {
     /// - `ARCO_JWT_WORKSPACE_CLAIM`
     /// - `ARCO_JWT_USER_CLAIM`
     /// - `ARCO_JWT_GROUPS_CLAIM`
-    /// - `ARCO_TASK_TOKEN_SECRET`
+    /// - `ARCO_TASK_TOKEN_SECRET`, or `ARCO_TASK_TOKEN_SECRET_FILE` naming a file that holds it
     /// - `ARCO_TASK_TOKEN_ISSUER`
     /// - `ARCO_TASK_TOKEN_AUDIENCE`
     /// - `ARCO_TASK_TOKEN_TTL_SECS`
@@ -830,7 +830,7 @@ impl Config {
             config.cors.max_age_seconds = max_age;
         }
 
-        if let Some(secret) = env_string("ARCO_JWT_SECRET") {
+        if let Some(secret) = env_secret("ARCO_JWT_SECRET")? {
             config.jwt.hs256_secret = Some(secret.into());
         }
         if let Some(pem) = env_string("ARCO_JWT_PUBLIC_KEY_PEM") {
@@ -868,7 +868,7 @@ impl Config {
         if let Some(claim) = env_string("ARCO_JWT_GROUPS_CLAIM") {
             config.jwt.groups_claim = claim;
         }
-        if let Some(secret) = env_string("ARCO_TASK_TOKEN_SECRET") {
+        if let Some(secret) = env_secret("ARCO_TASK_TOKEN_SECRET")? {
             config.task_token.hs256_secret = secret.into();
         }
         if let Some(issuer) = env_string("ARCO_TASK_TOKEN_ISSUER") {
@@ -1252,6 +1252,46 @@ fn env_string(name: &str) -> Option<String> {
     })
 }
 
+/// Reads a secret from `name`, or from the file that `name` + `_FILE` names.
+///
+/// The file form keeps the secret out of the process environment, for
+/// example as a mounted container secret. A symbolic link is followed to the
+/// file it names, as Kubernetes secret volumes need. Surrounding whitespace,
+/// such as a trailing newline, is trimmed, as for the inline form. Setting both
+/// forms is an error, as is an unreadable or empty file. Errors name the
+/// variable and the path, never the secret.
+fn env_secret(name: &str) -> Result<Option<String>> {
+    let file_var = format!("{name}_FILE");
+    secret_from_sources(name, env_string(name), &file_var, env_string(&file_var))
+}
+
+fn secret_from_sources(
+    name: &str,
+    inline: Option<String>,
+    file_var: &str,
+    path: Option<String>,
+) -> Result<Option<String>> {
+    match (inline, path) {
+        (None, None) => Ok(None),
+        (Some(value), None) => Ok(Some(value)),
+        (Some(_), Some(_)) => Err(Error::InvalidInput(format!(
+            "{name} and {file_var} cannot both be set"
+        ))),
+        (None, Some(path)) => {
+            let contents = std::fs::read_to_string(&path).map_err(|e| {
+                Error::InvalidInput(format!("{file_var} failed to read {path}: {e}"))
+            })?;
+            let value = contents.trim();
+            if value.is_empty() {
+                return Err(Error::InvalidInput(format!(
+                    "{file_var} names an empty file: {path}"
+                )));
+            }
+            Ok(Some(value.to_string()))
+        }
+    }
+}
+
 fn env_u16(name: &str) -> Result<Option<u16>> {
     let Some(v) = env_string(name) else {
         return Ok(None);
@@ -1425,6 +1465,174 @@ mod tests {
     use arco_catalog::CatalogAuthorityKind;
 
     use super::*;
+
+    fn secret_file(contents: &str) -> tempfile::NamedTempFile {
+        use std::io::Write as _;
+        let mut file = tempfile::NamedTempFile::new().expect("create secret file");
+        file.write_all(contents.as_bytes())
+            .expect("write secret file");
+        file
+    }
+
+    fn file_path(file: &tempfile::NamedTempFile) -> String {
+        file.path().to_string_lossy().into_owned()
+    }
+
+    #[test]
+    fn secret_sources_read_inline_value() {
+        let value = secret_from_sources(
+            "ARCO_JWT_SECRET",
+            Some("inline-secret".to_string()),
+            "ARCO_JWT_SECRET_FILE",
+            None,
+        )
+        .expect("inline secret");
+        assert_eq!(value.as_deref(), Some("inline-secret"));
+    }
+
+    #[test]
+    fn secret_sources_read_file_and_trim_trailing_newline() {
+        let file = secret_file("file-secret-at-least-32-bytes-long\n");
+        let value = secret_from_sources(
+            "ARCO_TASK_TOKEN_SECRET",
+            None,
+            "ARCO_TASK_TOKEN_SECRET_FILE",
+            Some(file_path(&file)),
+        )
+        .expect("file secret");
+        assert_eq!(value.as_deref(), Some("file-secret-at-least-32-bytes-long"));
+    }
+
+    #[test]
+    fn secret_sources_unset_is_none() {
+        let value = secret_from_sources("ARCO_JWT_SECRET", None, "ARCO_JWT_SECRET_FILE", None)
+            .expect("unset secret");
+        assert_eq!(value, None);
+    }
+
+    #[test]
+    fn secret_sources_reject_both_forms_without_leaking() {
+        let file = secret_file("file-secret-sentinel");
+        let error = secret_from_sources(
+            "ARCO_JWT_SECRET",
+            Some("inline-secret-sentinel".to_string()),
+            "ARCO_JWT_SECRET_FILE",
+            Some(file_path(&file)),
+        )
+        .expect_err("both forms");
+        let message = error.to_string();
+        assert!(
+            message.contains("ARCO_JWT_SECRET and ARCO_JWT_SECRET_FILE"),
+            "{message}"
+        );
+        assert!(!message.contains("sentinel"), "{message}");
+    }
+
+    #[test]
+    fn secret_sources_reject_empty_file() {
+        let file = secret_file(" \n");
+        let error = secret_from_sources(
+            "ARCO_JWT_SECRET",
+            None,
+            "ARCO_JWT_SECRET_FILE",
+            Some(file_path(&file)),
+        )
+        .expect_err("empty file");
+        assert!(
+            error
+                .to_string()
+                .contains("ARCO_JWT_SECRET_FILE names an empty file")
+        );
+    }
+
+    #[test]
+    fn secret_sources_reject_missing_file() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let missing = dir.path().join("missing-secret");
+        let error = secret_from_sources(
+            "ARCO_JWT_SECRET",
+            None,
+            "ARCO_JWT_SECRET_FILE",
+            Some(missing.to_string_lossy().into_owned()),
+        )
+        .expect_err("missing file");
+        assert!(
+            error
+                .to_string()
+                .contains("ARCO_JWT_SECRET_FILE failed to read")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn secret_sources_unreadable_file_names_variable_and_path_not_contents() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let file = secret_file("unreadable-secret-sentinel");
+        std::fs::set_permissions(file.path(), std::fs::Permissions::from_mode(0o000))
+            .expect("make the secret file unreadable");
+        if std::fs::read(file.path()).is_ok() {
+            // Root (or CAP_DAC_OVERRIDE) reads it regardless of the mode, so
+            // the permission error cannot happen here.
+            eprintln!("skipped: this user can read a mode 000 file");
+            return;
+        }
+
+        let path = file_path(&file);
+        let error = secret_from_sources(
+            "ARCO_TASK_TOKEN_SECRET",
+            None,
+            "ARCO_TASK_TOKEN_SECRET_FILE",
+            Some(path.clone()),
+        )
+        .expect_err("unreadable file");
+        let message = error.to_string();
+        assert!(
+            message.contains("ARCO_TASK_TOKEN_SECRET_FILE failed to read"),
+            "{message}"
+        );
+        assert!(message.contains(&path), "{message}");
+        assert!(
+            message.to_ascii_lowercase().contains("permission denied"),
+            "{message}"
+        );
+        assert!(!message.contains("sentinel"), "{message}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn secret_sources_follow_a_symlink_to_a_readable_file() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let target = dir.path().join("secret-target");
+        std::fs::write(&target, "symlinked-secret-at-least-32-bytes\n").expect("write target");
+        let link = dir.path().join("secret-link");
+        std::os::unix::fs::symlink(&target, &link).expect("create symlink");
+
+        let value = secret_from_sources(
+            "ARCO_JWT_SECRET",
+            None,
+            "ARCO_JWT_SECRET_FILE",
+            Some(link.to_string_lossy().into_owned()),
+        )
+        .expect("a symlink to a readable file is followed");
+        assert_eq!(value.as_deref(), Some("symlinked-secret-at-least-32-bytes"));
+
+        // A dangling link fails like a missing file, without the old contents.
+        std::fs::remove_file(&target).expect("remove target");
+        let error = secret_from_sources(
+            "ARCO_JWT_SECRET",
+            None,
+            "ARCO_JWT_SECRET_FILE",
+            Some(link.to_string_lossy().into_owned()),
+        )
+        .expect_err("dangling symlink");
+        let message = error.to_string();
+        assert!(
+            message.contains("ARCO_JWT_SECRET_FILE failed to read"),
+            "{message}"
+        );
+        assert!(!message.contains("symlinked-secret"), "{message}");
+    }
 
     #[test]
     fn task_output_cap_defaults_to_4_mib_and_is_bounded() {

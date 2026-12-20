@@ -24,7 +24,11 @@ use arco_flow::orchestration::events::{
 use arco_flow::orchestration::ledger::LedgerWriter;
 use chrono::{TimeZone, Utc};
 
+#[path = "support/flow_workspace.rs"]
+mod flow_workspace;
+
 fn test_router(backend: Arc<MemoryBackend>) -> axum::Router {
+    flow_workspace::provision(backend.clone());
     ServerBuilder::new()
         .debug(true)
         .storage_backend(backend)

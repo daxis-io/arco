@@ -149,6 +149,9 @@ async fn ordinary_orchestration_reads_never_list_or_read_ledger() -> TestResult 
     let inner: Arc<dyn StorageBackend> = Arc::new(MemoryBackend::new());
     let spy = Arc::new(SpyBackend::new(inner));
     let storage = scoped_storage(spy.clone());
+    MicroCompactor::provision_workspace(&storage)
+        .await
+        .expect("new fixture workspace");
     let compactor = MicroCompactor::new(storage.clone());
     append_and_compact(&storage, &compactor, run_triggered_event("run-visible-01")).await?;
 
@@ -174,6 +177,9 @@ async fn root_token_orchestration_reads_never_list_or_read_ledger() -> TestResul
     let inner: Arc<dyn StorageBackend> = Arc::new(MemoryBackend::new());
     let spy = Arc::new(SpyBackend::new(inner));
     let storage = scoped_storage(spy.clone());
+    MicroCompactor::provision_workspace(&storage)
+        .await
+        .expect("new fixture workspace");
     let compactor = MicroCompactor::new(storage.clone());
 
     let pinned_result = append_and_compact(

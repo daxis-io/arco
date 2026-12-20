@@ -19,7 +19,7 @@ use std::time::Duration;
 use arco_catalog::authz::compiler::{CompiledPermissionRow, CompiledPermissionSet};
 use arco_catalog::authz::privileges::Privilege;
 use arco_catalog::metastore::events::{
-    ExternalLocationRecord, LifecycleState, MetastoreEvent, MetastoreMutation,
+    ExternalLocationRecord, LifecycleState, ManagedRootRecord, MetastoreEvent, MetastoreMutation,
     StorageCredentialRecord, WorkspaceBindingRecord,
 };
 use arco_catalog::metastore::ledger::MetastoreLedger;
@@ -37,7 +37,12 @@ use arco_uc::{UnityCatalogState, unity_catalog_router};
 use axum::body::{Body, to_bytes};
 use axum::http::{Request, StatusCode};
 use bytes::Bytes;
+use sha2::{Digest, Sha256};
 use tower::ServiceExt;
+
+const ORDERS_AUTHORITY_ID: &str = "loc_orders";
+const EXTERNAL_ORDERS_PATH: &str = "gs://bucket/warehouse/orders/";
+const MANAGED_ORDERS_PATH: &str = "gs://bucket/managed/orders/";
 
 #[tokio::test]
 async fn temporary_path_credentials_are_governed_scoped_redacted_and_audited() {
@@ -105,6 +110,91 @@ async fn temporary_path_credentials_are_governed_scoped_redacted_and_audited() {
     assert!(!serialized.contains("secret://cred/01"));
     assert!(!serialized.contains("encrypted-token"));
     assert!(!serialized.contains("arco.scoped_credential"));
+}
+
+#[tokio::test]
+async fn temporary_path_credentials_use_selected_type_with_colliding_storage_authority_ids() {
+    let backend = Arc::new(MemoryBackend::new());
+    seed_colliding_storage_governance(backend.clone(), ORDERS_AUTHORITY_ID).await;
+    let cases = [
+        ("EXTERNAL_LOCATION", EXTERNAL_ORDERS_PATH, Some("gcs")),
+        ("MANAGED_ROOT", MANAGED_ORDERS_PATH, None),
+    ];
+
+    for (grant_type, _, _) in cases {
+        let sink = Arc::new(TestAuditSink::new());
+        let state = state_with_permissions_at_watermark(
+            backend.clone(),
+            "event_004",
+            vec![permission_row(
+                ORDERS_AUTHORITY_ID,
+                grant_type,
+                Privilege::ReadFiles,
+            )],
+        )
+        .with_audit_emitter(AuditEmitter::with_test_sink(sink.clone()));
+        let app = unity_catalog_router(state);
+        for (authority_type, parent, provider) in cases {
+            let requested_path = format!("{parent}day=1/");
+            let response = app
+                .clone()
+                .oneshot(json_request(
+                    "POST",
+                    "/temporary-path-credentials",
+                    serde_json::json!({
+                        "url": requested_path,
+                        "operation": "READ"
+                    }),
+                ))
+                .await
+                .expect("response");
+            let status = response.status();
+            let payload = json_body(response).await;
+            let event = sink.last().expect("credential audit event");
+            if grant_type == authority_type {
+                assert_eq!(status, StatusCode::OK, "{authority_type}: {payload}");
+                assert_eq!(payload["decision"], "allow");
+                assert_eq!(payload["provider"], serde_json::json!(provider));
+                assert_eq!(
+                    payload["authorized_path_prefixes"],
+                    serde_json::json!([requested_path])
+                );
+                assert_eq!(
+                    payload["credentials"],
+                    serde_json::json!([{
+                        "prefix": requested_path,
+                        "provider": provider,
+                        "credential_kind": "scoped_bearer"
+                    }])
+                );
+                assert_eq!(event.action, AuditAction::CredVendAllow);
+                assert_eq!(event.resource, requested_path);
+                assert_eq!(payload["audit_event_id"], event.event_id);
+            } else {
+                assert_eq!(
+                    status,
+                    StatusCode::FORBIDDEN,
+                    "{grant_type} on {authority_type}"
+                );
+                assert_eq!(
+                    payload,
+                    serde_json::json!({
+                        "error": {
+                            "error_code": "FORBIDDEN",
+                            "message": "credential_scope_denied:access_denied"
+                        }
+                    })
+                );
+                assert_eq!(event.action, AuditAction::CredVendDeny);
+                assert_eq!(event.decision_reason, "authz_absence_of_allow");
+                assert_eq!(
+                    event.resource,
+                    format!("path:{}", hex::encode(Sha256::digest(&requested_path)))
+                );
+            }
+        }
+        assert_eq!(sink.len(), cases.len());
+    }
 }
 
 #[tokio::test]
@@ -254,6 +344,7 @@ async fn temporary_path_credentials_emit_redacted_allow_and_deny_audit_events() 
     )
     .with_audit_emitter(AuditEmitter::with_test_sink(sink.clone()));
     let app = unity_catalog_router(state);
+    let requested_path = "gs://bucket/warehouse/orders/day=1/";
 
     let response = app
         .clone()
@@ -261,7 +352,7 @@ async fn temporary_path_credentials_emit_redacted_allow_and_deny_audit_events() 
             "POST",
             "/temporary-path-credentials",
             serde_json::json!({
-                "url": "gs://bucket/warehouse/orders/day=1/",
+                "url": requested_path,
                 "operation": "READ",
                 "requested_ttl_seconds": 7200
             }),
@@ -276,7 +367,7 @@ async fn temporary_path_credentials_emit_redacted_allow_and_deny_audit_events() 
             "POST",
             "/temporary-path-credentials",
             serde_json::json!({
-                "url": "gs://bucket/warehouse/orders/day=1/",
+                "url": requested_path,
                 "operation": "DELETE",
                 "requested_ttl_seconds": 300
             }),
@@ -290,7 +381,12 @@ async fn temporary_path_credentials_emit_redacted_allow_and_deny_audit_events() 
     assert_eq!(allow_events.len(), 1);
     assert_eq!(deny_events.len(), 1);
     assert_eq!(allow_events[0].decision_reason, "allowed");
+    assert_eq!(allow_events[0].resource, requested_path);
     assert_eq!(deny_events[0].decision_reason, "unsupported_operation");
+    assert_eq!(
+        deny_events[0].resource,
+        format!("path:{}", hex::encode(Sha256::digest(requested_path)))
+    );
     assert_eq!(
         allow_payload["audit_event_id"].as_str(),
         Some(allow_events[0].event_id.as_str()),
@@ -562,7 +658,7 @@ async fn temporary_table_credentials_deny_stale_permissions_before_table_lookup(
 async fn temporary_table_credentials_resolve_table_location_through_native_catalog() {
     let backend = Arc::new(MemoryBackend::new());
     seed_and_publish_storage_governance(backend.clone(), true).await;
-    let table_id = seed_catalog_table(backend.clone()).await;
+    let table_id = seed_catalog_table(backend.clone(), EXTERNAL_ORDERS_PATH).await;
     let sink = Arc::new(TestAuditSink::new());
     let state = state_with_permissions(
         backend,
@@ -626,10 +722,104 @@ async fn temporary_table_credentials_resolve_table_location_through_native_catal
 }
 
 #[tokio::test]
+async fn temporary_table_credentials_use_table_select_and_resolved_managed_root_on_id_collision() {
+    let backend = Arc::new(MemoryBackend::new());
+    let table_id = seed_catalog_table(backend.clone(), MANAGED_ORDERS_PATH).await;
+    seed_colliding_storage_governance(backend.clone(), &table_id).await;
+    let sink = Arc::new(TestAuditSink::new());
+    let state = state_with_permissions_at_watermark(
+        backend,
+        "event_004",
+        vec![permission_row(&table_id, "TABLE", Privilege::Select)],
+    )
+    .with_audit_emitter(AuditEmitter::with_test_sink(sink.clone()));
+    let response = unity_catalog_router(state)
+        .oneshot(json_request(
+            "POST",
+            "/temporary-table-credentials",
+            serde_json::json!({
+                "table_id": table_id,
+                "operation": "READ"
+            }),
+        ))
+        .await
+        .expect("response");
+
+    let status = response.status();
+    let payload = json_body(response).await;
+    assert_eq!(status, StatusCode::OK, "{payload}");
+    assert_eq!(payload["decision"], "allow");
+    assert_eq!(payload["provider"], serde_json::Value::Null);
+    assert_eq!(
+        payload["authorized_path_prefixes"],
+        serde_json::json!([MANAGED_ORDERS_PATH])
+    );
+    assert_eq!(
+        payload["credentials"],
+        serde_json::json!([{
+            "prefix": MANAGED_ORDERS_PATH,
+            "provider": null,
+            "credential_kind": "scoped_bearer"
+        }])
+    );
+    assert_eq!(sink.len(), 1);
+    let event = sink.last().expect("credential audit event");
+    assert_eq!(event.action, AuditAction::CredVendAllow);
+    assert_eq!(event.decision_reason, "allowed");
+    assert_eq!(event.resource, MANAGED_ORDERS_PATH);
+    assert_eq!(payload["audit_event_id"], event.event_id);
+}
+
+#[tokio::test]
+async fn temporary_table_credentials_deny_same_id_storage_grants_without_table_select() {
+    let backend = Arc::new(MemoryBackend::new());
+    let table_id = seed_catalog_table(backend.clone(), MANAGED_ORDERS_PATH).await;
+    seed_colliding_storage_governance(backend.clone(), &table_id).await;
+    let sink = Arc::new(TestAuditSink::new());
+    // Legacy MANAGE would satisfy SELECT if the grant were on the TABLE.
+    let state = state_with_permissions_at_watermark(
+        backend,
+        "event_004",
+        vec![
+            permission_row(&table_id, "EXTERNAL_LOCATION", Privilege::Manage),
+            permission_row(&table_id, "MANAGED_ROOT", Privilege::Manage),
+        ],
+    )
+    .with_audit_emitter(AuditEmitter::with_test_sink(sink.clone()));
+    let response = unity_catalog_router(state)
+        .oneshot(json_request(
+            "POST",
+            "/temporary-table-credentials",
+            serde_json::json!({
+                "table_id": table_id,
+                "operation": "READ"
+            }),
+        ))
+        .await
+        .expect("response");
+
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    assert_eq!(
+        json_body(response).await,
+        serde_json::json!({
+            "error": {
+                "error_code": "FORBIDDEN",
+                "message": "credential_scope_denied:authz_absence_of_allow"
+            }
+        })
+    );
+    assert_eq!(sink.len(), 1);
+    let event = sink.last().expect("table admission denial audit event");
+    assert_eq!(event.action, AuditAction::CredVendDeny);
+    assert_eq!(event.resource, table_id);
+    assert_eq!(event.decision_reason, "authz_absence_of_allow");
+}
+
+#[tokio::test]
 async fn temporary_table_credentials_load_storage_governance_once() {
     let backend = Arc::new(MemoryBackend::new());
     seed_and_publish_storage_governance(backend.clone(), true).await;
-    let table_id = seed_catalog_table(backend.clone()).await;
+    let table_id = seed_catalog_table(backend.clone(), EXTERNAL_ORDERS_PATH).await;
     let spy = Arc::new(StorageGovernanceHeadCounter::new(backend));
     let state = state_with_permissions_on_backend(
         spy.clone(),
@@ -836,7 +1026,7 @@ fn permission_row(
     }
 }
 
-async fn seed_catalog_table(backend: Arc<MemoryBackend>) -> String {
+async fn seed_catalog_table(backend: Arc<MemoryBackend>, location: &str) -> String {
     let storage = ScopedStorage::new(backend, "tenant1", "workspace1").expect("scoped storage");
     let compactor = Arc::new(Tier1Compactor::new(storage.clone()));
     let writer = CatalogWriter::new(storage).with_sync_compactor(compactor);
@@ -851,7 +1041,7 @@ async fn seed_catalog_table(backend: Arc<MemoryBackend>) -> String {
                 namespace: "analytics".to_string(),
                 name: "orders".to_string(),
                 description: None,
-                location: Some("gs://bucket/warehouse/orders/".to_string()),
+                location: Some(location.to_string()),
                 format: Some("delta".to_string()),
                 columns: Vec::new(),
             },
@@ -866,17 +1056,47 @@ async fn seed_storage_governance(backend: Arc<MemoryBackend>, include_binding: b
     let storage = ScopedStorage::new(backend, "tenant1", "workspace1").expect("scoped storage");
     let ledger = MetastoreLedger::new(storage).expect("metastore ledger");
     let scope = ControlPlaneScope::workspace_alias("tenant1", "workspace1").expect("scope");
-    for event in storage_events(&scope, include_binding) {
+    for event in storage_events(&scope, include_binding, ORDERS_AUTHORITY_ID) {
         ledger.append_event(&event).await.expect("append event");
     }
 }
 
 async fn seed_and_publish_storage_governance(backend: Arc<MemoryBackend>, include_binding: bool) {
+    let scope = ControlPlaneScope::workspace_alias("tenant1", "workspace1").expect("scope");
+    publish_storage_events(
+        backend,
+        storage_events(&scope, include_binding, ORDERS_AUTHORITY_ID),
+    )
+    .await;
+}
+
+async fn seed_colliding_storage_governance(backend: Arc<MemoryBackend>, authority_id: &str) {
+    let scope = ControlPlaneScope::workspace_alias("tenant1", "workspace1").expect("scope");
+    let mut events = storage_events(&scope, true, authority_id);
+    events.push(MetastoreEvent::new_scoped(
+        &scope,
+        "event_004",
+        4,
+        MetastoreMutation::ManagedRootUpserted(ManagedRootRecord {
+            root_id: authority_id.to_string(),
+            name: "managed-orders".to_string(),
+            workspace_id: "workspace1".to_string(),
+            url: MANAGED_ORDERS_PATH.to_string(),
+            owner: "owner".to_string(),
+            lifecycle_state: LifecycleState::Active,
+            updated_at_ms: 1_800_000_000_003,
+            properties: BTreeMap::new(),
+        }),
+    ));
+    publish_storage_events(backend, events).await;
+}
+
+async fn publish_storage_events(backend: Arc<MemoryBackend>, events: Vec<MetastoreEvent>) {
     let storage = ScopedStorage::new(backend, "tenant1", "workspace1").expect("scoped storage");
     let ledger = MetastoreLedger::new(storage.clone()).expect("metastore ledger");
-    let scope = ControlPlaneScope::workspace_alias("tenant1", "workspace1").expect("scope");
-    for event in storage_events(&scope, include_binding) {
-        ledger.append_event(&event).await.expect("append event");
+    let watermark_sequence = events.last().expect("seeded event").sequence;
+    for event in &events {
+        ledger.append_event(event).await.expect("append event");
     }
     let metastore = ledger.replay().await.expect("replay metastore");
     let watermark = metastore
@@ -886,13 +1106,16 @@ async fn seed_and_publish_storage_governance(backend: Arc<MemoryBackend>, includ
     let projection_set =
         build_projection_set(&metastore, &ProjectionRegistry::default(), watermark)
             .expect("build projection set");
-    let watermark_sequence = if include_binding { 3 } else { 2 };
     publish_metastore_projection_set(&storage, &projection_set, watermark_sequence)
         .await
         .expect("publish storage governance projection");
 }
 
-fn storage_events(scope: &ControlPlaneScope, include_binding: bool) -> Vec<MetastoreEvent> {
+fn storage_events(
+    scope: &ControlPlaneScope,
+    include_binding: bool,
+    location_id: &str,
+) -> Vec<MetastoreEvent> {
     let mut events = vec![
         MetastoreEvent::new_scoped(
             scope,
@@ -915,9 +1138,9 @@ fn storage_events(scope: &ControlPlaneScope, include_binding: bool) -> Vec<Metas
             "event_002",
             2,
             MetastoreMutation::ExternalLocationUpserted(ExternalLocationRecord {
-                location_id: "loc_orders".to_string(),
+                location_id: location_id.to_string(),
                 name: "orders".to_string(),
-                url: "gs://bucket/warehouse/orders/".to_string(),
+                url: EXTERNAL_ORDERS_PATH.to_string(),
                 credential_id: "cred_01".to_string(),
                 owner: "owner".to_string(),
                 lifecycle_state: LifecycleState::Active,
@@ -934,7 +1157,7 @@ fn storage_events(scope: &ControlPlaneScope, include_binding: bool) -> Vec<Metas
             MetastoreMutation::WorkspaceBindingUpserted(WorkspaceBindingRecord {
                 binding_id: "binding_orders".to_string(),
                 workspace_id: "workspace1".to_string(),
-                object_id: "loc_orders".to_string(),
+                object_id: location_id.to_string(),
                 object_type: "EXTERNAL_LOCATION".to_string(),
                 owner: "owner".to_string(),
                 lifecycle_state: LifecycleState::Active,

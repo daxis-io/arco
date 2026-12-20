@@ -589,7 +589,7 @@ impl StorageBackend for FailPrefixOnNoneBackend {
 
 #[derive(Debug)]
 pub struct FailReadsAfterTriggerPutBackend {
-    inner: MemoryBackend,
+    inner: Arc<MemoryBackend>,
     trigger_path: String,
     trigger_after_puts: usize,
     fail_get_paths: Vec<String>,
@@ -601,6 +601,7 @@ pub struct FailReadsAfterTriggerPutBackend {
 
 impl FailReadsAfterTriggerPutBackend {
     pub fn new(
+        inner: Arc<MemoryBackend>,
         trigger_path: impl Into<String>,
         trigger_after_puts: usize,
         fail_get_paths: Vec<String>,
@@ -608,7 +609,7 @@ impl FailReadsAfterTriggerPutBackend {
         failures: usize,
     ) -> Self {
         Self {
-            inner: MemoryBackend::new(),
+            inner,
             trigger_path: trigger_path.into(),
             trigger_after_puts,
             fail_get_paths,

@@ -1,0 +1,229 @@
+"""Run the ignored Unity Catalog acceptance cases against disposable, loopback MinIO."""
+
+from contextlib import contextmanager
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import time
+from uuid import uuid4
+
+
+TARGET = "unity_catalog_table_read_production"
+EXCLUSIONS = (
+    ("event_streams::performance::event_stream_append_cost",
+     "Performance measurement, not a correctness proof."),
+    ("event_streams::production_event_stream_replays_legacy_logfood_minio",
+     "Requires a pre-event-stream Logfood snapshot and its recorded table and event IDs."),
+)
+DELTA_DECODE = ("v0-observed.json", "v1-observed.json")
+REQUIRED_EVIDENCE = {
+    "production_owner_path_minio_native_delta": DELTA_DECODE,
+    "managed_delta_placement::production_managed_delta_allocation_minio": DELTA_DECODE,
+    "table_select_admin::production_table_select_admin_minio": DELTA_DECODE,
+    "governed_catalog_read::governed_catalog_minio_pinned_join": ("orders.parquet", "refunds.parquet"),
+    "usage::production_usage_owner_minio": ("usage-pin-replay.json",),
+}
+BUCKETS = ("arco-acceptance", "arco-acceptance-analytics")
+
+
+def run(*args, **kwargs):
+    return subprocess.run(args, text=True, stdout=subprocess.PIPE, **kwargs).stdout
+
+
+def executable(messages):
+    binaries = [
+        event["executable"]
+        for line in messages.splitlines()
+        if (event := json.loads(line)).get("reason") == "compiler-artifact"
+        and event["target"]["name"] == TARGET
+        and event["target"]["kind"] == ["test"]
+        and event.get("executable")
+    ]
+    if len(binaries) != 1:
+        raise ValueError(f"expected one {TARGET} executable, found {len(binaries)}")
+    return Path(binaries[0]).resolve(strict=True)
+
+
+def discover(listing):
+    *entries, count = listing.strip().splitlines() or [""]
+    names = []
+    for entry in entries:
+        if not entry:
+            continue
+        match = re.fullmatch(r"([^\s:/\\|`]+(?:::[^\s:/\\|`]+)*): test", entry)
+        if not match:
+            raise ValueError(f"unexpected libtest listing entry: {entry!r}")
+        names.append(match[1])
+    if (
+        not names
+        or len(set(names)) != len(names)
+        or not re.fullmatch(rf"{len(names)} tests?\s*,\s*0 benchmarks?", count)
+    ):
+        raise ValueError(f"empty, duplicate, or incomplete ignored test listing: {listing!r}")
+    return names
+
+
+def select(names, exclusions):
+    excluded = {}
+    for name, reason in exclusions:
+        if name not in names or name in excluded or not reason.strip():
+            raise ValueError(f"unknown, duplicate, or unexplained exact exclusion: {name!r}")
+        excluded[name] = reason
+    if len(excluded) == len(names):
+        raise ValueError("no runnable ignored cases")
+    return excluded
+
+
+def verify_execution(name, output):
+    lines = output.splitlines()
+    results = [line for line in lines if line.startswith("test result: ")]
+    if (
+        lines.count("running 1 test") != 1
+        or lines.count(f"test {name} ... ok") != 1
+        or len(results) != 1
+        or not results[0].startswith("test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured;")
+    ):
+        raise ValueError(f"libtest did not report exactly one pass for {name}")
+
+
+def verify_evidence(directory, required):
+    for name in required:
+        path = directory / name
+        if not path.is_file() or not path.stat().st_size:
+            raise ValueError(f"missing or empty required evidence: {path}")
+        if path.suffix == ".json":
+            value = json.loads(path.read_text())
+            if not isinstance(value, dict) or not value:
+                raise ValueError(f"empty or invalid evidence object: {path}")
+
+
+def seed_buckets(container):
+    # A signed root listing proves readiness and detects reuse before any bucket is created.
+    for _ in range(45):
+        try:
+            buckets = run(
+                "docker", "exec", container, "sh", "-ec",
+                'mc alias set emulator http://127.0.0.1:9000 "$MINIO_ROOT_USER" '
+                '"$MINIO_ROOT_PASSWORD" >/dev/null && mc ls emulator',
+                check=True, timeout=3, stderr=subprocess.DEVNULL,
+            )
+        except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
+            time.sleep(1)
+        else:
+            if buckets.strip():
+                raise ValueError(f"MinIO is not empty before setup: {buckets!r}")
+            break
+    else:
+        raise ValueError("MinIO did not accept a signed bucket listing")
+    run("docker", "exec", container, "mc", "mb", *(f"emulator/{b}" for b in BUCKETS),
+        check=True, timeout=15)
+
+
+@contextmanager
+def minio(service, directory):
+    container = f"arco-acceptance-{uuid4().hex}"
+    settings = service["environment"]
+    run(
+        "docker", "create", "--name", container,
+        "--publish", "127.0.0.1::9000", "--volume", "/data",
+        "--env", f"MINIO_ROOT_USER={settings['MINIO_ROOT_USER']}",
+        "--env", f"MINIO_ROOT_PASSWORD={settings['MINIO_ROOT_PASSWORD']}",
+        service["image"], *service["command"], check=True,
+    )
+    try:
+        run("docker", "start", container, check=True)
+        address = run("docker", "port", container, "9000/tcp", check=True).strip()
+        if not re.fullmatch(r"127\.0\.0\.1:[1-9][0-9]{0,4}", address):
+            raise ValueError(f"expected a single loopback MinIO port, got {address!r}")
+        seed_buckets(container)
+        yield {
+            "AWS_ENDPOINT": f"http://{address}",
+            "AWS_ACCESS_KEY_ID": settings["MINIO_ROOT_USER"],
+            "AWS_SECRET_ACCESS_KEY": settings["MINIO_ROOT_PASSWORD"],
+        }
+    finally:
+        with (directory / "minio.log").open("w") as log:
+            subprocess.run(("docker", "logs", container), stdout=log, stderr=log, check=False)
+        # Remove only the container and anonymous volume created for this case.
+        run("docker", "rm", "--force", "--volumes", container, check=True)
+
+
+def run_case(binary, name, directory, service):
+    directory.mkdir()
+    with minio(service, directory) as s3, (directory / "test.log").open("w") as log:
+        result = subprocess.run(
+            (binary, "--ignored", "--exact", name, "--color", "never", "--show-output"),
+            stdout=log, stderr=subprocess.STDOUT, timeout=180,
+            env={
+                "PATH": os.defpath,
+                "RUST_BACKTRACE": "1",
+                "AWS_ALLOW_HTTP": "true",
+                "AWS_REGION": "us-east-1",
+                "AWS_EC2_METADATA_DISABLED": "true",
+                "ARCO_DELTA_PROOF_BUCKET": f"s3://{BUCKETS[0]}",
+                "ARCO_DELTA_PROOF_ANALYTICAL_BUCKET": f"s3://{BUCKETS[1]}",
+                "ARCO_DELTA_PROOF_EVIDENCE": str(directory),
+                "ARCO_DELTA_PROOF_PYTHON": sys.executable,
+                **s3,
+            },
+        )
+    output = (directory / "test.log").read_text(errors="replace")
+    print(output.rstrip(), flush=True)
+    result.check_returncode()
+    verify_execution(name, output)
+    verify_evidence(directory, REQUIRED_EVIDENCE.get(name, ()))
+    files = sorted(path.name for path in directory.iterdir() if path.stat().st_size)
+    return ", ".join(f"`{directory.name}/{name}`" for name in files)
+
+
+def main(messages, output):
+    output = output.resolve()
+    output.mkdir(parents=True)
+    report = ["## Unity Catalog acceptance on loopback MinIO", "",
+              "Emulator regression coverage only. No provider or cloud qualification.", ""]
+    try:
+        binary = executable(messages.read_text())
+        names = discover(run(binary, "--ignored", "--list", "--color", "never", check=True))
+        excluded = select(names, EXCLUSIONS)
+        if unknown := REQUIRED_EVIDENCE.keys() - (set(names) - excluded.keys()):
+            raise ValueError(f"evidence configured for unknown or excluded cases: {sorted(unknown)}")
+        services = json.loads(run("docker", "compose", "config", "--format", "json", check=True))["services"]
+        service = services["minio"]
+        if not re.search(r"@sha256:[0-9a-f]{64}$", service["image"]):
+            raise ValueError("the Compose MinIO image must be pinned by digest")
+        report.extend([f"Image: `{service['image']}`", "", "| Case | Result | Evidence or reason |",
+                       "| --- | --- | --- |"])
+        passed = failed = 0
+        for index, name in enumerate(names, start=1):
+            if name in excluded:
+                report.append(f"| `{name}` | NOT RUN | {excluded[name]} |")
+                continue
+            directory = output / f"case-{index:02d}"
+            try:
+                evidence = run_case(binary, name, directory, service)
+            except (OSError, ValueError, subprocess.SubprocessError) as error:
+                print(f"{name}: {error}", file=sys.stderr, flush=True)
+                report.append(f"| `{name}` | FAILED | See logs in `{directory.name}/` |")
+                failed += 1
+            else:
+                report.append(f"| `{name}` | PASS | {evidence} |")
+                passed += 1
+        report.extend(["", f"**Discovered {len(names)} · Passed {passed} · Failed {failed} · NOT RUN {len(excluded)}**"])
+        return int(failed > 0)
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
+        report.append(f"Setup or discovery failed: {error}")
+        return 1
+    finally:
+        summary = "\n".join(report) + "\n"
+        print(summary, flush=True)
+        (output / "summary.md").write_text(summary)
+        if path := os.environ.get("GITHUB_STEP_SUMMARY"):
+            with Path(path).open("a") as stream:
+                stream.write(summary)
+
+
+if __name__ == "__main__":
+    sys.exit(main(*map(Path, sys.argv[1:])))

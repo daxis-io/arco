@@ -24,8 +24,7 @@ mod owner_append;
 pub use owner_append::MAX_OWNER_APPEND_EVENTS;
 use owner_append::OwnerAppendBatch;
 
-/// Last version supported by bounded reads that replay from version zero.
-pub const MAX_PINNED_DELTA_VERSION: i64 = 15;
+pub use arco_core::managed_delta_snapshot::MAX_PINNED_DELTA_VERSION;
 const MAX_PINNED_COORDINATOR_BYTES: u64 = 16 * 1024;
 const MAX_OWNER_REPLACEMENT_LOG_BYTES: u64 = 64 * 1024;
 // shortcut: inspect up to 64 legacy log entries, use an explicit migration for longer histories.

@@ -8,18 +8,40 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use arco_core::storage::{ListPage, ObjectMeta, StorageBackend, WritePrecondition, WriteResult};
-use arco_core::{Error, Result};
-use arco_storage_object_store::{ObjectStoreBackend, no_automatic_request_retries};
+use arco_core::{Error, Result, ScopedStorage};
+use arco_storage_object_store::{
+    ObjectStoreBackend, exact_provider_version, no_automatic_request_retries,
+};
 use async_trait::async_trait;
 use bytes::Bytes;
-use object_store::DynObjectStore;
 use object_store::aws::{AmazonS3, AmazonS3Builder, AmazonS3ConfigKey, S3ConditionalPut};
+use object_store::path::Path;
 use object_store::signer::Signer as ObjectStoreSigner;
+use object_store::{ClientConfigKey, DynObjectStore};
+
+/// Exact data version observed by a bounded read of one key on one S3 adapter.
+#[derive(Debug)]
+pub struct S3ObjectIncarnation {
+    authority: Arc<AmazonS3>,
+    key: Path,
+    version: String,
+}
+
+/// Outcome of an exact-version DELETE that was submitted to the transport.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExactDeleteOutcome {
+    /// S3 acknowledged the specified data version.
+    Confirmed,
+    /// The request may have applied. Retain the target for reconciliation.
+    Indeterminate,
+}
 
 /// Amazon S3 implementation of the Arco storage contract.
 #[derive(Debug, Clone)]
 pub struct S3StorageBackend {
     inner: ObjectStoreBackend,
+    r2_authority: Option<(String, String)>,
+    exact_delete_client: Option<Arc<AmazonS3>>,
     #[cfg(feature = "qualification")]
     qualification_listing: Option<ObjectStoreBackend>,
 }
@@ -40,15 +62,99 @@ impl S3StorageBackend {
     /// Returns an error for an empty bucket or invalid S3 configuration.
     pub fn new(bucket: &str) -> Result<Self> {
         let bucket = normalize_bucket(bucket)?;
-        let builder = configured_s3_builder(&bucket);
+        Self::from_builder(&bucket, configured_s3_builder(&bucket))
+    }
+
+    fn from_builder(bucket: &str, builder: AmazonS3Builder) -> Result<Self> {
         let etag_version_tokens = uses_r2_version_tokens(&builder);
-        let (s3, conditional_s3) = build_s3_clients(builder.clone(), builder, &bucket)?;
-        Ok(Self::from_clients(
-            &bucket,
-            s3,
-            conditional_s3,
-            etag_version_tokens,
+        let r2_authority = r2_account_endpoint(&builder).map(|endpoint| (endpoint, bucket.into()));
+        let supports_exact_delete = supports_exact_delete(bucket, &builder);
+        let (s3, conditional_s3) = build_s3_clients(builder.clone(), builder, bucket)?;
+        let mut backend =
+            Self::from_clients(bucket, s3, conditional_s3.clone(), etag_version_tokens);
+        backend.r2_authority = r2_authority;
+        backend.exact_delete_client = supports_exact_delete.then_some(conditional_s3);
+        Ok(backend)
+    }
+
+    /// Reads the bytes and binds their exact provider version to the supplied physical key.
+    ///
+    /// The caller must supply the authorized, fully scoped key and verify the
+    /// returned record bytes before using the incarnation.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for unsupported profiles, invalid keys, bounded-read
+    /// failures, and responses without a usable provider version.
+    pub async fn read_exact_incarnation(
+        &self,
+        path: &str,
+        max_bytes: usize,
+    ) -> Result<(Bytes, S3ObjectIncarnation)> {
+        let authority = self
+            .exact_delete_client
+            .as_ref()
+            .ok_or(Error::UnsupportedOperation {
+                operation: "s3_exact_delete",
+            })?;
+        ScopedStorage::validate_path(path)?;
+        let key = Path::from(path);
+        if path.is_empty() || key.as_ref() != path {
+            return Err(Error::InvalidInput(
+                "exact S3 deletion requires a canonical object key".into(),
+            ));
+        }
+        let (bytes, meta) = self.inner.get_bounded_with_meta(path, max_bytes).await?;
+        let version = exact_provider_version(&meta.version).ok_or_else(|| {
+            Error::InvalidInput("exact S3 deletion requires a non-null provider version".into())
+        })?;
+        Ok((
+            bytes,
+            S3ObjectIncarnation {
+                authority: Arc::clone(authority),
+                key,
+                version,
+            },
         ))
+    }
+
+    /// Sends one DELETE for the exact data version read by this adapter.
+    ///
+    /// Callers must establish durable intent and account for older versions
+    /// becoming current before using this operation for reclamation.
+    /// Reconcile indeterminate outcomes and cancelled requests before
+    /// authorizing further mutations.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error before dispatch for unsupported profiles, foreign
+    /// incarnations, or failures preparing the signed request.
+    pub async fn delete_exact_incarnation(
+        &self,
+        target: &S3ObjectIncarnation,
+    ) -> Result<ExactDeleteOutcome> {
+        let authority = self
+            .exact_delete_client
+            .as_ref()
+            .ok_or(Error::UnsupportedOperation {
+                operation: "s3_exact_delete",
+            })?;
+        if !Arc::ptr_eq(authority, &target.authority) {
+            return Err(Error::InvalidInput(
+                "exact S3 incarnation belongs to another adapter".into(),
+            ));
+        }
+        let confirmed = authority
+            .delete_version_once(&target.key, &target.version)
+            .await
+            .map_err(|error| {
+                Error::storage_with_source("failed to prepare exact S3 delete", error)
+            })?;
+        Ok(if confirmed {
+            ExactDeleteOutcome::Confirmed
+        } else {
+            ExactDeleteOutcome::Indeterminate
+        })
     }
 
     /// Creates a qualification adapter with bounded request time and ordinary retries.
@@ -139,6 +245,8 @@ impl S3StorageBackend {
         }
         Self {
             inner,
+            r2_authority: None,
+            exact_delete_client: None,
             #[cfg(feature = "qualification")]
             qualification_listing: None,
         }
@@ -149,6 +257,37 @@ impl S3StorageBackend {
     pub const fn ordered_listing_enabled(&self) -> bool {
         self.inner.ordered_listing_enabled()
     }
+}
+
+fn supports_exact_delete(bucket: &str, builder: &AmazonS3Builder) -> bool {
+    // Only the standard regional AWS endpoint derived by the signed S3 builder qualifies.
+    builder
+        .get_config_value(&AmazonS3ConfigKey::Endpoint)
+        .is_none()
+        && [
+            AmazonS3ConfigKey::SkipSignature,
+            AmazonS3ConfigKey::S3Express,
+            AmazonS3ConfigKey::Client(ClientConfigKey::AllowInvalidCertificates),
+        ]
+        .into_iter()
+        .all(|key| builder.get_config_value(&key).as_deref() == Some("false"))
+        && builder
+            .get_config_value(&AmazonS3ConfigKey::Region)
+            .is_none_or(|region| {
+                region.contains('-')
+                    && region
+                        .bytes()
+                        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-')
+            })
+        && bucket.split('.').all(|label| {
+            !label.is_empty()
+                && label
+                    .bytes()
+                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-')
+        })
+        && !["-s3alias", "--ol-s3", ".mrap", "--x-s3", "--table-s3"]
+            .iter()
+            .any(|suffix| bucket.ends_with(suffix))
 }
 
 fn uses_r2_version_tokens(builder: &AmazonS3Builder) -> bool {
@@ -163,6 +302,27 @@ fn uses_r2_version_tokens(builder: &AmazonS3Builder) -> bool {
                     account.len() == 32 && account.bytes().all(|byte| byte.is_ascii_hexdigit())
                 })
         })
+}
+
+fn r2_account_endpoint(builder: &AmazonS3Builder) -> Option<String> {
+    // In virtual-host mode the configured endpoint is the entire bucket URL,
+    // so matching the account host would not identify the requested bucket.
+    for key in [
+        AmazonS3ConfigKey::VirtualHostedStyleRequest,
+        AmazonS3ConfigKey::S3Express,
+        AmazonS3ConfigKey::SkipSignature,
+    ] {
+        if builder.get_config_value(&key).as_deref() != Some("false") {
+            return None;
+        }
+    }
+    let endpoint = builder.get_config_value(&AmazonS3ConfigKey::Endpoint)?;
+    (builder
+        .get_config_value(&AmazonS3ConfigKey::Region)
+        .as_deref()
+        == Some("auto")
+        && uses_r2_version_tokens(builder))
+    .then_some(endpoint)
 }
 
 fn configured_s3_builder(bucket: &str) -> AmazonS3Builder {
@@ -217,6 +377,14 @@ fn supports_ordered_listing(bucket: &str) -> bool {
 
 #[async_trait]
 impl StorageBackend for S3StorageBackend {
+    async fn get_bounded_with_meta(
+        &self,
+        path: &str,
+        max_bytes: usize,
+    ) -> Result<(Bytes, ObjectMeta)> {
+        self.inner.get_bounded_with_meta(path, max_bytes).await
+    }
+
     async fn get(&self, path: &str) -> Result<Bytes> {
         self.inner.get(path).await
     }
@@ -266,10 +434,22 @@ impl StorageBackend for S3StorageBackend {
     async fn signed_url(&self, path: &str, expiry: Duration) -> Result<String> {
         self.inner.signed_url(path, expiry).await
     }
+
+    fn matches_r2_authority(&self, endpoint: &str, bucket: &str) -> bool {
+        self.ordered_listing_enabled()
+            && self
+                .r2_authority
+                .as_ref()
+                .is_some_and(|(configured_endpoint, configured_bucket)| {
+                    configured_endpoint == endpoint && configured_bucket == bucket
+                })
+    }
 }
 
 #[cfg(test)]
 mod tests {
+    mod exact_version_delete;
+
     use std::fmt::Write as _;
     use std::io;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -285,8 +465,9 @@ mod tests {
     use tokio::time::timeout;
 
     use super::{
-        S3StorageBackend, build_s3_clients, configured_s3_builder, normalize_bucket,
-        supports_ordered_listing, uses_r2_version_tokens,
+        AmazonS3Builder, AmazonS3ConfigKey, S3StorageBackend, build_s3_clients,
+        configured_s3_builder, normalize_bucket, r2_account_endpoint, supports_ordered_listing,
+        uses_r2_version_tokens,
     };
 
     #[derive(Debug, Default)]
@@ -551,6 +732,27 @@ mod tests {
         }
     }
 
+    #[test]
+    fn r2_reader_profile_requires_signed_path_style_and_auto_region() {
+        let endpoint = "https://0123456789abcdef0123456789abcdef.r2.cloudflarestorage.com";
+        let builder = AmazonS3Builder::new()
+            .with_endpoint(endpoint)
+            .with_region("auto");
+        assert_eq!(r2_account_endpoint(&builder).as_deref(), Some(endpoint));
+        for (key, value) in [
+            (AmazonS3ConfigKey::VirtualHostedStyleRequest, "true"),
+            (AmazonS3ConfigKey::S3Express, "true"),
+            (AmazonS3ConfigKey::SkipSignature, "true"),
+            (AmazonS3ConfigKey::Region, "us-east-1"),
+            (
+                AmazonS3ConfigKey::Endpoint,
+                "https://s3.us-east-1.amazonaws.com",
+            ),
+        ] {
+            assert!(r2_account_endpoint(&builder.clone().with_config(key, value)).is_none());
+        }
+    }
+
     #[tokio::test]
     async fn r2_put_and_head_use_the_same_etag_version() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -568,6 +770,10 @@ mod tests {
                 (
                     "HEAD",
                     "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nETag: \"r2-v1\"\r\nLast-Modified: Wed, 21 Oct 2015 07:28:00 GMT\r\nConnection: close\r\n\r\n",
+                ),
+                (
+                    "GET",
+                    "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nETag: \"r2-v1\"\r\nx-amz-version-id: r2-internal-id\r\nLast-Modified: Wed, 21 Oct 2015 07:28:00 GMT\r\nConnection: close\r\n\r\nv1",
                 ),
             ] {
                 let (mut socket, _) = listener.accept().await.unwrap();
@@ -612,6 +818,12 @@ mod tests {
         assert!(
             matches!(&duplicate, WriteResult::PreconditionFailed { current_version } if current_version == &version),
             "PUT version {version:?}, duplicate {duplicate:?}"
+        );
+        let (bytes, meta) = backend.get_bounded_with_meta("head.json", 2).await.unwrap();
+        assert_eq!(bytes, Bytes::from_static(b"v1"));
+        assert_eq!(
+            meta.version, version,
+            "GET must use the same CAS token policy as HEAD and PUT"
         );
         server.await.unwrap();
     }
@@ -772,7 +984,8 @@ mod tests {
         );
 
         // A hostile or compromised endpoint can declare any number of
-        // namespaces on one start tag; quick-xml 0.41 caps them at 256.
+        // namespaces on one start tag; quick-xml 0.42 caps them at 128 and reports
+        // `TooManyBindings` (0.41 capped at 256 as `TooManyDeclarations`).
         let mut flood = String::new();
         for index in 0..300 {
             write!(flood, " xmlns:p{index}=\"urn:arco:flood:{index}\"").unwrap();
@@ -781,7 +994,7 @@ mod tests {
         let error =
             listed.expect_err("300 namespace declarations on one start tag must be rejected");
         assert!(
-            format!("{error:?}").contains("TooManyDeclarations"),
+            format!("{error:?}").contains("TooManyBindings"),
             "list failed for another reason: {error:?}"
         );
         assert_eq!(served, 1, "a rejected list response must not be retried");

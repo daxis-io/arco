@@ -2433,6 +2433,7 @@ async fn transaction_cancellations_reject_a_run_awaiting_publication_without_wri
     for root in [false, true] {
         let backend: Arc<dyn StorageBackend> = Arc::new(MemoryBackend::new());
         let storage = scoped_storage(backend.clone());
+        MicroCompactor::provision_workspace(&storage).await?;
         seed_run_awaiting_publication(&storage, "held-run").await?;
         let (_, state) = MicroCompactor::new(storage.clone()).load_state().await?;
         assert!(state.run_awaits_publication("held-run"));

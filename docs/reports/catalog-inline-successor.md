@@ -170,3 +170,59 @@ python3 -B scripts/tests/catalog_one_put_boundary.py "$actor" --trace "$run_dir/
 python3 -B scripts/tests/catalog_one_put_boundary.py "$actor" --red-stock-one-put
 python3 -B scripts/tests/moraine_one_put_loopback.py "$actor" --trace "$run_dir/moraine.json"
 ```
+
+## Follow-up gate 1 — lost final HEAD response
+
+The qualification actor distinguishes an acknowledged final conditional PUT
+(`returned`), a provider precondition rejection (`HEAD CAS lost`), and an
+error awaiting the final PUT result (`unresolved`, boundary `final-head-put`).
+Only a fresh observation can establish that the keyed create committed. After
+an ambiguous send, use `inline-replay` with the original key and payload.
+It opens the selected cut, looks up the authority's receipt key and checks the
+stored request digest. A match returns the original catalog and receipt.
+A changed request raises the authority's idempotency conflict. An absent
+receipt returns `unresolved` at the `receipt-absent` boundary, including
+when the stock seed still heads the workspace. This lookup never calls create.
+The original writer command also takes this read-only path once HEAD has
+advanced past its writable sequence. At its writable sequence it remains a
+write command.
+
+The loopback fixture records every HTTP attempt. For the faulted final PUT
+it retains the entire request body and original If-Match. It either applies
+the request and closes the connection before replying, or closes the
+connection with the fully received request parked. Completing a parked
+request runs the same conditional storage operation on the captured bytes.
+Its completion status is recorded on the original attempt. In the stale
+control a different key wins the same catalog name, and the parked request
+receives a fixture-side 412 when released. The caller already lost contact
+and can still observe only an absent receipt for its key.
+
+The applied bytes supply the revision ticket. Before replay, a separate
+exact reader scans that ticket for the receipt and catalog result. The
+runner checks the independently computed request digest and compares the
+complete receipt and catalog with both fresh retry paths. It checks all
+catalogs, receipts and matching outbox intents against the applied cut and
+the other writers' acknowledgements, immediately and after each successor
+layout. Each recovery and changed-payload invocation allows only HEAD and
+GET. The experiment covers one successor, unbound version-1 receipts and
+paused projection delivery on loopback.
+
+The six fault scenarios used 63 fresh processes and 538 HTTP attempts
+(126 HEAD, 347 GET, 65 PUT). Fourteen successful replays, fourteen
+changed-payload refusals and five absent-receipt observations made zero PUT
+attempts. Three parked requests applied on release and one lost its CAS.
+
+| Retained gate 1 artifact | SHA-256 |
+| --- | --- |
+| Qualification actor | `e3691855e7422abbf349516fbc119f6b74bf128389327475d00353efaba9947c` |
+| Raw HTTP trace | `e57b92ca3da0c2e95c911ed232d0a29c479ec8d9c433ad1891a1d9eec7fcabb4` |
+
+Run the gate with the freshly built `actor` and `run_dir` from the commands above.
+
+```sh
+python3 -B scripts/tests/catalog_inline_lost_ack.py "$actor" --output "$run_dir/lost-ack"
+```
+
+The new directory holds `trace.json` with the captured final requests,
+`actors.json` with process outcomes and exact-read evidence, and
+`summary.json` with the binary SHA-256 and per-phase method and response counts.

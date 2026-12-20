@@ -30,6 +30,47 @@ const MAX_ENTRY: usize = 8 * MIB;
 const MAX_RESERVATIONS: usize = 64 * MIB;
 const MAX_LOADS: usize = 8;
 
+/// Optional version observations belong to one transaction's preparation only.
+#[derive(Default)]
+pub(super) struct TransactionVersions {
+    disabled: bool,
+    bytes: usize,
+    versions: BTreeMap<String, (u64, String)>,
+}
+
+impl TransactionVersions {
+    fn get(&self, path: &str, size: u64) -> Option<String> {
+        self.versions
+            .get(path)
+            .and_then(|(observed_size, version)| (*observed_size == size).then(|| version.clone()))
+    }
+
+    fn retain(&mut self, path: &str, size: u64, version: &str) {
+        let charge = path.len().saturating_add(version.len()).saturating_add(128);
+        if self.disabled
+            || self.versions.contains_key(path)
+            || charge > (MIB / 8).saturating_sub(self.bytes)
+        {
+            return;
+        }
+        self.bytes += charge;
+        self.versions
+            .insert(path.to_owned(), (size, version.to_owned()));
+    }
+
+    fn forget(&mut self, path: &str) {
+        if let Some((_, version)) = self.versions.remove(path) {
+            self.bytes -= path.len() + version.len() + 128;
+        }
+    }
+
+    fn disable(&mut self) {
+        self.disabled = true;
+        self.versions.clear();
+        self.bytes = 0;
+    }
+}
+
 /// Byte capacities include reservations and evicted entries with live leases.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub struct ControlMvpReadCacheConfig {
@@ -769,6 +810,9 @@ fn copy_error_direct(error: &CatalogError) -> CatalogError {
                 message: message.clone(),
             }
         }
+        CatalogError::LockContended { message } => CatalogError::LockContended {
+            message: message.clone(),
+        },
         CatalogError::UnsupportedAuthorityFormat { message } => {
             CatalogError::UnsupportedAuthorityFormat {
                 message: message.clone(),
@@ -832,14 +876,41 @@ impl ControlMvpStateStore {
         self
     }
 
+    /// A changed authority may have reclaimed dependencies of the pinned revision.
+    /// Fall back permanently to individual probes rather than extending retention.
+    pub(super) async fn refresh_transaction_versions(&self, expected: Option<&str>) {
+        let Some(observed) = &self.transaction_versions else {
+            return;
+        };
+        {
+            let observations = lock(observed);
+            if observations.disabled || observations.versions.is_empty() {
+                return;
+            }
+        }
+        let current = matches!(self.storage.head(&self.paths.current_pointer()).await,
+            Ok(Some(meta)) if !meta.version.is_empty() && Some(meta.version.as_str()) == expected);
+        if !current {
+            lock(observed).disable();
+        }
+    }
+
     async fn cache_version(
         &self,
         cache: &ControlMvpReadCache,
         path: &str,
         size: u64,
     ) -> Option<String> {
+        if let Some(observed) = &self.transaction_versions
+            && let Some(version) = lock(observed).get(path, size)
+        {
+            return Some(version);
+        }
         match self.storage.head(path).await {
             Ok(Some(meta)) if meta.size == size && !meta.version.is_empty() => {
+                if let Some(observed) = &self.transaction_versions {
+                    lock(observed).retain(path, size, &meta.version);
+                }
                 // Backend strings may have arbitrary spare capacity. Only the
                 // normalized ownership can be retained by a cache-owned loader.
                 Some(meta.version.into_boxed_str().into())
@@ -851,7 +922,11 @@ impl ControlMvpStateStore {
         }
     }
     async fn cache_version_matches(&self, path: &str, size: u64, version: &str) -> bool {
-        matches!(self.storage.head(path).await, Ok(Some(meta)) if meta.size == size && meta.version == version && !meta.version.is_empty())
+        let matches = matches!(self.storage.head(path).await, Ok(Some(meta)) if meta.size == size && meta.version == version && !meta.version.is_empty());
+        if !matches && let Some(observed) = &self.transaction_versions {
+            lock(observed).forget(path);
+        }
+        matches
     }
     fn cache_request<T: Serialize>(
         &self,

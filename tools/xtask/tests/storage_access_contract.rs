@@ -35,6 +35,14 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use arco_catalog::authz::formats::FORMAT_MARKER_PATH;
+use arco_catalog::metastore::ledger::bootstrap::{
+    BOOTSTRAP_RECEIPT_PATH, BOOTSTRAP_SCOPE_EVIDENCE_PATH, ORPHAN_RECOVERY_RECEIPT_PATH,
+};
+use arco_catalog::metastore::ledger::protocol::LEDGER_PROTOCOL_ACTIVATION_PATH;
+use arco_catalog::metastore::slot_intent::{
+    METASTORE_SLOT_INTENT_PREFIX, metastore_slot_intent_path,
+};
+use arco_catalog::storage_allocation::{ALLOCATION_RECORD, IDENTITY_CLAIM};
 use arco_catalog::workspace_snapshot::{
     export_record_path, retention_pin_latest_path, retention_pin_revision_path,
     snapshot_record_path,
@@ -85,6 +93,10 @@ const API_CATALOG_AUTHORITY: &str = "crates/arco-api/src/routes/catalog_authorit
 const AUTHZ_FORMATS: &str = "crates/arco-catalog/src/authz/formats.rs";
 const API_CONFIG: &str = "crates/arco-api/src/config.rs";
 const API_DELTA_ROUTES: &str = "crates/arco-api/src/routes/delta.rs";
+const API_BOOTSTRAP: &str = "crates/arco-api/src/bootstrap.rs";
+const BOOTSTRAP: &str = "crates/arco-catalog/src/metastore/ledger/bootstrap.rs";
+const ORPHAN: &str = "crates/arco-catalog/src/metastore/ledger/bootstrap/orphan.rs";
+const DECISION_AUDIT: &str = "crates/arco-core/src/audit.rs";
 const API_MAIN: &str = "crates/arco-api/src/main.rs";
 const API_ORCHESTRATION_COMPACTION: &str = "crates/arco-api/src/orchestration_compaction.rs";
 const API_STORAGE_GOVERNANCE: &str = "crates/arco-api/src/routes/storage_governance.rs";
@@ -108,6 +120,7 @@ const FLOW_AUTOMATION_RECONCILER: &str =
 const FLOW_COMPACTOR_MAIN: &str = "crates/arco-flow/src/bin/arco_flow_compactor.rs";
 const FLOW_COMPACTOR_REPLAY: &str =
     "crates/arco-flow/src/orchestration/compactor/service/replay.rs";
+const FLOW_BOOTSTRAP: &str = "crates/arco-flow/src/orchestration/compactor/bootstrap.rs";
 const FLOW_COMPACTOR_SERVICE: &str = "crates/arco-flow/src/orchestration/compactor/service.rs";
 const FLOW_DISPATCHER: &str = "crates/arco-flow/src/bin/arco_flow_dispatcher.rs";
 const FLOW_LEDGER: &str = "crates/arco-flow/src/orchestration/ledger.rs";
@@ -139,6 +152,8 @@ const MANAGED_ROOTS: &str = "crates/arco-catalog/src/storage_governance/managed_
 const MANIFEST_ROUTES: &str = "crates/arco-api/src/routes/manifests.rs";
 const MARKING: &str = "crates/arco-catalog/src/state_store/control_mvp/bounded/marking.rs";
 const METASTORE_LEDGER: &str = "crates/arco-catalog/src/metastore/ledger.rs";
+const LEDGER_PROTOCOL: &str = "crates/arco-catalog/src/metastore/ledger/protocol.rs";
+const LEDGER_SLOTS: &str = "crates/arco-catalog/src/metastore/ledger/slots.rs";
 const METASTORE_LEDGER_HEAD: &str = "crates/arco-catalog/src/metastore/ledger/head.rs";
 const METASTORE_PUBLISH: &str = "crates/arco-catalog/src/metastore/publish.rs";
 const NOTIFICATION_CONSUMER: &str = "crates/arco-compactor/src/notification_consumer.rs";
@@ -168,6 +183,8 @@ const WORKSPACE_SNAPSHOT: &str = "crates/arco-catalog/src/workspace_snapshot.rs"
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum Component {
     Api,
+    Bootstrap,
+    CatalogProvisioner,
     ControlStoreWorker,
     Compactor,
     AntiEntropy,
@@ -180,8 +197,10 @@ enum Component {
 }
 
 impl Component {
-    const ALL: [Self; 10] = [
+    const ALL: [Self; 12] = [
         Self::Api,
+        Self::Bootstrap,
+        Self::CatalogProvisioner,
         Self::ControlStoreWorker,
         Self::Compactor,
         Self::AntiEntropy,
@@ -196,6 +215,8 @@ impl Component {
     const fn id(self) -> &'static str {
         match self {
             Self::Api => "api",
+            Self::Bootstrap => "metastore-bootstrap",
+            Self::CatalogProvisioner => "catalog-provisioner",
             Self::ControlStoreWorker => "control-store-worker",
             Self::Compactor => "compactor",
             Self::AntiEntropy => "anti-entropy",
@@ -211,6 +232,8 @@ impl Component {
     const fn binary(self) -> &'static str {
         match self {
             Self::Api => "arco-api",
+            Self::Bootstrap => "arco-api bootstrap-metastore",
+            Self::CatalogProvisioner => "arco-api provision-catalog",
             Self::ControlStoreWorker => "arco_control_store_worker",
             Self::Compactor => "arco-compactor serve",
             Self::AntiEntropy => "arco-compactor anti-entropy",
@@ -227,6 +250,12 @@ impl Component {
         match self {
             Self::Api => {
                 "HTTP API: catalog, lineage, orchestration, control-plane transaction and native Delta routes, plus the optional Unity Catalog, Iceberg, event-stream and usage surfaces"
+            }
+            Self::Bootstrap => {
+                "offline operator only: bootstrap and forward-only orphan recovery; never grant these permissions to the serving API"
+            }
+            Self::CatalogProvisioner => {
+                "offline allocation and enrollment in an independently retained registry; runtime receives read-only registry credentials"
             }
             Self::ControlStoreWorker => {
                 "scheduled maintenance job for the bound control/v1 root: projection drain and trim, durable maintenance, retention, garbage collection and catalog audit expiry"
@@ -269,6 +298,16 @@ impl Component {
                 "serve",
                 "Server::with_storage_backend(config, storage)",
             ),
+            Self::Bootstrap => (
+                API_BOOTSTRAP,
+                "run",
+                "let ledger = MetastoreLedger::new(storage)?;",
+            ),
+            Self::CatalogProvisioner => (
+                "crates/arco-api/src/catalog_storage.rs",
+                "provision",
+                ".provision()",
+            ),
             Self::ControlStoreWorker => (
                 CONTROL_STORE_WORKER,
                 "run_job",
@@ -278,7 +317,7 @@ impl Component {
             Self::AntiEntropy => (COMPACTOR_MAIN, "main", "Commands::AntiEntropy {"),
             Self::FlowCompactor => (
                 FLOW_COMPACTOR_MAIN,
-                "start",
+                "configured_storage",
                 r#"required_env("ARCO_STORAGE_BUCKET")"#,
             ),
             Self::FlowDispatcher => (
@@ -314,15 +353,21 @@ impl Component {
 /// Where a family's keys start inside the bucket.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum Root {
+    AllocationRegistry,
     Workspace,
+    Metastore,
+    TenantIdentity,
     Bucket,
     Table,
     ManagedDelta,
 }
 
 impl Root {
-    const ALL: [Self; 4] = [
+    const ALL: [Self; 7] = [
+        Self::AllocationRegistry,
         Self::Workspace,
+        Self::Metastore,
+        Self::TenantIdentity,
         Self::Bucket,
         Self::Table,
         Self::ManagedDelta,
@@ -330,7 +375,10 @@ impl Root {
 
     const fn id(self) -> &'static str {
         match self {
+            Self::AllocationRegistry => "allocation-registry",
             Self::Workspace => "workspace",
+            Self::Metastore => "metastore",
+            Self::TenantIdentity => "tenant-identity",
             Self::Bucket => "bucket",
             Self::Table => "table",
             Self::ManagedDelta => "managed-delta",
@@ -339,7 +387,10 @@ impl Root {
 
     const fn template(self) -> &'static str {
         match self {
+            Self::AllocationRegistry => "tenant={tenant}/workspace={workspace}/",
             Self::Workspace => "tenant={tenant}/workspace={workspace}/",
+            Self::Metastore => "tenant={tenant}/metastore={metastore}/",
+            Self::TenantIdentity => "tenant={tenant}/identity/",
             Self::Bucket => "",
             Self::Table => "tenant={tenant}/workspace={workspace}/{table_location}/",
             Self::ManagedDelta => "{managed_prefix}/tenant={tenant}/workspace={workspace}/",
@@ -348,8 +399,15 @@ impl Root {
 
     const fn description(self) -> &'static str {
         match self {
+            Self::AllocationRegistry => {
+                "the separately configured registry bucket outside the catalog failure boundary; runtime can only read its allocation record"
+            }
             Self::Workspace => {
                 "every workspace-scoped object in the catalog bucket or container named by ARCO_STORAGE_BUCKET; a component that serves one workspace needs access only under that workspace's root"
+            }
+            Self::Metastore => "only the named tenant and metastore authority root",
+            Self::TenantIdentity => {
+                "the same tenant's identity root, read-only for offline bootstrap"
             }
             Self::Bucket => {
                 "the top of the catalog bucket or container, outside every tenant and workspace; objects here are shared by every tenant and workspace in the bucket"
@@ -445,6 +503,7 @@ impl Cond {
 /// Configuration that enables an access which is not always on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum Gate {
+    CatalogEnrollment,
     ControlV1,
     OperatorEndpoints,
     ApiLocalTier1Compaction,
@@ -460,7 +519,8 @@ enum Gate {
 }
 
 impl Gate {
-    const ALL: [Self; 12] = [
+    const ALL: [Self; 13] = [
+        Self::CatalogEnrollment,
         Self::ControlV1,
         Self::OperatorEndpoints,
         Self::ApiLocalTier1Compaction,
@@ -477,6 +537,7 @@ impl Gate {
 
     const fn id(self) -> &'static str {
         match self {
+            Self::CatalogEnrollment => "catalog-enrollment",
             Self::ControlV1 => "control-v1",
             Self::OperatorEndpoints => "control-store-operator-endpoints",
             Self::ApiLocalTier1Compaction => "api-local-tier1-compaction",
@@ -494,6 +555,9 @@ impl Gate {
 
     const fn enabled_when(self) -> &'static str {
         match self {
+            Self::CatalogEnrollment => {
+                "arco-api is invoked as serve-enrolled with an allocation configuration file"
+            }
             Self::ControlV1 => {
                 "the API binds a control/v1 catalog root: ARCO_CATALOG_CONTROL_V1_TENANT_ID and ARCO_CATALOG_CONTROL_V1_WORKSPACE_ID are set (with ARCO_CATALOG_CONTROL_V1_CURSOR_KEY)"
             }
@@ -528,6 +592,7 @@ impl Gate {
     /// The code that reads the configuration or takes the gated path.
     const fn anchor(self) -> Anchor {
         let (file, item, needle) = match self {
+            Self::CatalogEnrollment => (API_MAIN, Item::Fn("main"), "\"serve-enrolled\""),
             Self::ControlV1 => (
                 API_CONFIG,
                 Item::Fn("from_env"),
@@ -550,8 +615,8 @@ impl Gate {
             ),
             Self::FlowLocalCompaction => (
                 FLOW_SERVICE,
-                Item::Fn("append_checked_events_and_compact"),
-                "let compactor = MicroCompactor::new(storage.clone());",
+                Item::Fn("append_with_guard"),
+                "local_compactor.compact_events_fenced(",
             ),
             Self::UnityCatalog => (
                 API_CONFIG,
@@ -682,7 +747,7 @@ fn lock_protocol() -> [Anchor; 2] {
         does(
             Op::Overwrite,
             LOCK,
-            Item::Fn("try_acquire"),
+            Item::Fn("take_over_expired"),
             "WritePrecondition::MatchesVersion(meta.version),",
         ),
     ]
@@ -741,28 +806,58 @@ struct WriteExclusion {
     key: &'static str,
     writer: &'static str,
     reason: &'static str,
+    offline_create: bool,
 }
 
 const EXCLUDED_OPS: [Op; 3] = [Op::Create, Op::Overwrite, Op::Delete];
 
 fn write_exclusions() -> Vec<WriteExclusion> {
-    vec![WriteExclusion {
-        family: "format-capability-marker",
-        root: Root::Workspace,
-        key: FORMAT_MARKER_PATH,
-        writer: "the offline bootstrap and cutover tooling",
-        reason: "the ADR-045 format-capability marker decides which formats every binary may write in the scope; a runtime component that could replace or delete it could switch formats without the drain attestation",
-    }]
+    vec![
+        WriteExclusion {
+            family: "catalog-storage-identity",
+            root: Root::Workspace,
+            key: IDENTITY_CLAIM,
+            writer: "the offline catalog provisioner",
+            offline_create: true,
+            reason: "runtime must not recreate a lost storage identity or change the allocation it serves",
+        },
+        WriteExclusion {
+            family: "format-capability-marker",
+            root: Root::Workspace,
+            key: FORMAT_MARKER_PATH,
+            writer: "the offline bootstrap and cutover tooling",
+            offline_create: true,
+            reason: "the ADR-045 format-capability marker decides which formats every binary may write in the scope; a runtime component that could replace or delete it could switch formats without the drain attestation",
+        },
+        WriteExclusion {
+            family: "format-capability-marker-offline-metastore",
+            root: Root::Metastore,
+            key: FORMAT_MARKER_PATH,
+            writer: "the offline bootstrap operator",
+            offline_create: true,
+            reason: "the dedicated recovery command can create the exact marker once; no runtime component may write it",
+        },
+        WriteExclusion {
+            family: "metastore-ledger-activation",
+            root: Root::Workspace,
+            key: LEDGER_PROTOCOL_ACTIVATION_PATH,
+            writer: "the offline cutover tooling",
+            offline_create: false,
+            reason: "only a drain attested for this deployment may switch the scope to slot ownership",
+        },
+    ]
 }
 
 /// A writer that no deployed component reaches. Each `(needle, files)` pair
 /// confines one of its builders or entry points: production code of the
 /// deployed crates may contain the needle only in those files.
+#[derive(Clone)]
 struct Unreached {
     reason: &'static str,
     confined: &'static [(&'static str, &'static [&'static str])],
 }
 
+#[derive(Clone)]
 struct Family {
     id: &'static str,
     root: Root,
@@ -852,7 +947,221 @@ fn registry() -> Vec<Family> {
     families.extend(compactor_families());
     families.extend(gated_families());
     families.extend(unreached_families());
+    add_bootstrap_families(&mut families);
     families
+}
+
+#[allow(clippy::too_many_lines)]
+fn add_bootstrap_families(families: &mut Vec<Family>) {
+    use Component::Bootstrap;
+    use Op::{Create, Delete, List, Overwrite, Read};
+    for (id, metastore_id, ops) in [
+        (
+            "metastore-ledger-events",
+            "metastore-ledger-events-offline-metastore",
+            &[Read, List, Create][..],
+        ),
+        (
+            "metastore-ledger-sequences",
+            "metastore-ledger-sequences-offline-metastore",
+            &[Read, List, Create],
+        ),
+        (
+            "metastore-ledger-intents",
+            "metastore-ledger-intents-offline-metastore",
+            &[Read, Create],
+        ),
+        (
+            "metastore-ledger-activation",
+            "metastore-ledger-activation-offline-metastore",
+            &[Read],
+        ),
+        (
+            "format-capability-marker",
+            "format-capability-marker-offline-metastore",
+            &[Read, Create],
+        ),
+        (
+            "governance-projection-files",
+            "governance-projection-files-offline-metastore",
+            &[Read, Create],
+        ),
+        (
+            "governance-projection-manifests",
+            "governance-projection-manifests-offline-metastore",
+            &[Read, Create],
+        ),
+        (
+            "governance-projection-pointer",
+            "governance-projection-pointer-offline-metastore",
+            &[Read, Create, Overwrite],
+        ),
+    ] {
+        let family = families
+            .iter_mut()
+            .find(|family| family.id == id)
+            .expect("existing key family");
+        family.access.push(always(Bootstrap, ops));
+        if id == "format-capability-marker" {
+            family.create = CREATE_ONLY;
+            family.unreached = None;
+            family.anchors.extend([
+                does(
+                    Create,
+                    LEDGER_SLOTS,
+                    Item::Fn("put_exact"),
+                    "WritePrecondition::DoesNotExist",
+                ),
+                caller(
+                    ORPHAN,
+                    Item::Fn("publish_recovery_marker"),
+                    "self.put_exact(FORMAT_MARKER_PATH, &bytes)",
+                ),
+            ]);
+        }
+        let mut metastore = family.clone();
+        metastore.id = metastore_id;
+        metastore.root = Root::Metastore;
+        metastore.access = vec![always(Bootstrap, ops)];
+        metastore.unreached = None;
+        families.push(metastore);
+    }
+    let watermarks = families
+        .iter()
+        .find(|family| family.id == "metastore-ledger-watermarks")
+        .expect("watermark keys")
+        .anchors
+        .clone();
+    for (root, suffixes) in [
+        (
+            Root::Workspace,
+            [
+                "bootstrap-watermark",
+                "bootstrap-pending",
+                "bootstrap-receipts",
+                "bootstrap-audit-attempts",
+                "bootstrap-audit-outcomes",
+                "bootstrap-audit-probes",
+            ],
+        ),
+        (
+            Root::Metastore,
+            [
+                "metastore-bootstrap-watermark",
+                "metastore-bootstrap-pending",
+                "metastore-bootstrap-receipts",
+                "metastore-bootstrap-audit-attempts",
+                "metastore-bootstrap-audit-outcomes",
+                "metastore-bootstrap-audit-probes",
+            ],
+        ),
+    ] {
+        let [latest, pending, receipts, attempts, outcomes, probes] = suffixes;
+        for (id, path) in [
+            (latest, "ledger/metastore-latest/watermark.json"),
+            (pending, "ledger/metastore-latest/pending.json"),
+        ] {
+            families.push(Family {
+                id, root, prefix: path.into(), key_template: path, samples: strings([path]),
+                access: vec![always(Bootstrap, &[Read, Create, Overwrite])],
+                create: CREATE_ONLY, overwrite: COMPARE_AND_SWAP, unreached: None,
+                shared_prefix_group: None, anchors: watermarks.clone(),
+                note: "bootstrap advances only the monotonic pending and latest watermarks, never the protocol activation record",
+            });
+        }
+        families.push(Family {
+            id: receipts, root, prefix: "admin/metastore-bootstrap/".into(),
+            key_template: "admin/metastore-bootstrap/{initial.json|orphan-recovery.json|successors/{previous_id}.json}",
+            samples: strings([BOOTSTRAP_RECEIPT_PATH, ORPHAN_RECOVERY_RECEIPT_PATH, "admin/metastore-bootstrap/successors/01ARZ3NDEKTSV4RRFFQ69G5FAV.json"]),
+            access: vec![always(Bootstrap, &[Read, Create, Overwrite])],
+            create: CREATE_ONLY, overwrite: COMPARE_AND_SWAP, unreached: None,
+            shared_prefix_group: None,
+            anchors: vec![
+                key(BOOTSTRAP, Item::Const("BOOTSTRAP_RECEIPT_PATH"), BOOTSTRAP_RECEIPT_PATH),
+                key(ORPHAN, Item::Const("ORPHAN_RECOVERY_RECEIPT_PATH"), ORPHAN_RECOVERY_RECEIPT_PATH),
+                key(BOOTSTRAP, Item::Fn("successor_path"), r#"format!("{SUCCESSORS}{id}.json")"#),
+                does(Create, LEDGER_SLOTS, Item::Fn("put_exact"), "WritePrecondition::DoesNotExist"),
+                caller(BOOTSTRAP, Item::Fn("create_record"), "self.put_exact(path, &bytes)"),
+                does(Overwrite, BOOTSTRAP, Item::Fn("save_record"), "WritePrecondition::MatchesVersion(stored.version.clone())"),
+            ],
+            note: "offline operation receipts are created once and advance by version match",
+        });
+        for (id, prefix, path, ops, item, create_anchor) in [
+            (
+                attempts,
+                "decision-audit/v1/attempts/",
+                "decision-audit/v1/attempts/{id}.json",
+                &[Read, Create][..],
+                "load_attempt",
+                "write_batch",
+            ),
+            (
+                outcomes,
+                "decision-audit/v1/outcomes/",
+                "decision-audit/v1/outcomes/{id}.json",
+                &[Read, Create],
+                "record_outcome",
+                "record_outcome",
+            ),
+            (
+                probes,
+                "decision-audit/v1/probes/",
+                "decision-audit/v1/probes/{id}.json",
+                &[Read, Create, Delete],
+                "probe",
+                "probe",
+            ),
+        ] {
+            let mut anchors = vec![
+                key(DECISION_AUDIT, Item::Fn(item), prefix),
+                does(
+                    Create,
+                    DECISION_AUDIT,
+                    Item::Fn(create_anchor),
+                    "WritePrecondition::DoesNotExist",
+                ),
+            ];
+            if id == probes {
+                anchors.push(does(
+                    Delete,
+                    DECISION_AUDIT,
+                    Item::Fn("probe"),
+                    "storage.delete(&path)",
+                ));
+            }
+            families.push(Family {
+                id, root, prefix: prefix.into(), key_template: path,
+                samples: vec![format!("{prefix}{SAMPLE_ULID}.json")],
+                access: vec![always(Bootstrap, ops)],
+                create: CREATE_ONLY, overwrite: NONE, unreached: None, shared_prefix_group: None,
+                anchors, note: "offline class A write-ahead and outcomes are create-only; only the temporary read-back probe is deleted",
+            });
+        }
+    }
+    for (root, id) in [
+        (Root::Workspace, "bootstrap-scope-evidence"),
+        (Root::Metastore, "metastore-bootstrap-scope-evidence"),
+    ] {
+        families.push(Family {
+            id, root, prefix: BOOTSTRAP_SCOPE_EVIDENCE_PATH.into(), key_template: BOOTSTRAP_SCOPE_EVIDENCE_PATH,
+            samples: strings([BOOTSTRAP_SCOPE_EVIDENCE_PATH]),
+            access: vec![always(Bootstrap, &[Read])], create: NONE, overwrite: NONE,
+            unreached: None, shared_prefix_group: None,
+            anchors: vec![key(ORPHAN, Item::Const("BOOTSTRAP_SCOPE_EVIDENCE_PATH"), BOOTSTRAP_SCOPE_EVIDENCE_PATH),
+                does(Read, ORPHAN, Item::Fn("read_bootstrap_scope_evidence"), "BOOTSTRAP_SCOPE_EVIDENCE_PATH")],
+            note: "the deployment authority owns the exact current identity and closure evidence; the offline bootstrap role never writes it",
+        });
+    }
+    families.push(Family {
+        id: "bootstrap-tenant-principals", root: Root::TenantIdentity,
+        prefix: "control/v1/domains/principals/".into(), key_template: "control/v1/domains/principals/{head,manifests,transactions,checkpoints,segments,indexes}/...",
+        samples: vec![ControlMvpPaths::new("principals").current_pointer()],
+        access: vec![always(Bootstrap, &[Read])], create: NONE, overwrite: NONE,
+        unreached: None, shared_prefix_group: None,
+        anchors: vec![key(CONTROL_MVP, Item::Fn("base_prefix"), "control/v1/domains/"),
+            caller(CONTROL_MVP, Item::Fn("new_identity_principals"), r#"StateScope::tenant_identity(storage.tenant_id(), "principals")"#)],
+        note: "named cuts are authenticated using the tenant principal authority reader; bootstrap never writes tenant identity",
+    });
 }
 
 #[allow(clippy::too_many_lines)]
@@ -880,7 +1189,7 @@ fn ledger_families() -> Vec<Family> {
                 .map(|domain| CatalogPaths::ledger_event(domain, SAMPLE_ULID))
                 .collect(),
             access: vec![
-                always(Api, &[Read, Create]),
+                always(Api, &[Read, Create]).except(&[LEDGER_PROTOCOL_ACTIVATION_PATH]),
                 always(Compactor, &[Read, List]),
                 always(AntiEntropy, &[List]),
             ],
@@ -1093,12 +1402,6 @@ fn ledger_families() -> Vec<Family> {
                     "WritePrecondition::DoesNotExist,",
                 ),
                 does(
-                    Delete,
-                    METASTORE_LEDGER,
-                    Item::Fn("append_event"),
-                    ".delete(&sequence_path)",
-                ),
-                does(
                     List,
                     METASTORE_LEDGER,
                     Item::Fn("latest_watermark_from_sequence_markers"),
@@ -1116,7 +1419,84 @@ fn ledger_families() -> Vec<Family> {
                     "let latest = ledger.latest_watermark().await?;",
                 ),
             ],
-            note: "appends reserve a sequence marker create-only and delete it only when the event ID already names another slot, before raising the pending watermark; settlement restores the marker the pending watermark names when an older binary deleted it; without a latest-watermark marker the permission compile lists the markers to find the watermark",
+            note: "appends create an immutable sequence marker before raising the pending watermark. Settlement can restore reservations that older binaries deleted. Before a latest-watermark marker exists, permission compilation lists reservations to find the watermark. P3a retains the gated API delete grant solely for compatibility while legacy writers that require it can still run or restart. P3d withdraws it only after verifying the drain and preventing all such writers from restarting. Owned writers never delete reservations",
+        },
+        Family {
+            id: "metastore-ledger-intents",
+            root: Root::Workspace,
+            prefix: METASTORE_SLOT_INTENT_PREFIX.into(),
+            key_template: "ledger/metastore-intents/{sequence:020}.json",
+            samples: vec![metastore_slot_intent_path(1)],
+            access: vec![
+                always(Api, &[Read]),
+                gated(Api, &[Create], METASTORE_WRITERS),
+            ],
+            create: CREATE_ONLY,
+            overwrite: NONE,
+            unreached: None,
+            shared_prefix_group: None,
+            anchors: vec![
+                key(
+                    "crates/arco-catalog/src/metastore/slot_intent.rs",
+                    Item::Const("METASTORE_SLOT_INTENT_PREFIX"),
+                    r#""ledger/metastore-intents/""#,
+                ),
+                does(
+                    Read,
+                    LEDGER_SLOTS,
+                    Item::Fn("read_intent"),
+                    ".get_raw(&metastore_slot_intent_path(sequence))",
+                ),
+                does(
+                    Create,
+                    LEDGER_SLOTS,
+                    Item::Fn("put_exact"),
+                    "WritePrecondition::DoesNotExist",
+                ),
+                caller(
+                    LEDGER_SLOTS,
+                    Item::Fn("write_intent"),
+                    "self.put_exact(&path, &bytes)",
+                ),
+            ],
+            note: "activated governance writers record exact event bytes before reserving a slot; settlement reads the intent by slot to adopt those bytes",
+        },
+        Family {
+            id: "metastore-ledger-activation",
+            root: Root::Workspace,
+            prefix: LEDGER_PROTOCOL_ACTIVATION_PATH.into(),
+            key_template: "ledger/metastore-latest/protocol-activation.json",
+            samples: strings([LEDGER_PROTOCOL_ACTIVATION_PATH]),
+            access: vec![always(Api, &[Read])],
+            create: NONE,
+            overwrite: NONE,
+            shared_prefix_group: None,
+            unreached: Some(Unreached {
+                reason: "only offline cutover tooling activates or retires a drained deployment",
+                confined: &[
+                    ("activate_ledger_protocol(", &[LEDGER_PROTOCOL]),
+                    ("retire_ledger_protocol(", &[LEDGER_PROTOCOL]),
+                ],
+            }),
+            anchors: vec![
+                key(
+                    LEDGER_PROTOCOL,
+                    Item::Const("LEDGER_PROTOCOL_ACTIVATION_PATH"),
+                    r#""ledger/metastore-latest/protocol-activation.json""#,
+                ),
+                does(
+                    Read,
+                    LEDGER_PROTOCOL,
+                    Item::Fn("read_activation"),
+                    ".head_raw(LEDGER_PROTOCOL_ACTIVATION_PATH)",
+                ),
+                caller(
+                    METASTORE_LEDGER,
+                    Item::Fn("append_event"),
+                    "protocol::active_ledger_protocol(&self.storage)",
+                ),
+            ],
+            note: "the scope's activation record selects the ledger protocol for this deployment; retirement invalidates its attested drain",
         },
         Family {
             id: "metastore-ledger-watermarks",
@@ -1129,7 +1509,8 @@ fn ledger_families() -> Vec<Family> {
             ]),
             access: vec![
                 always(Api, &[Read]),
-                gated(Api, &[Create, Overwrite], METASTORE_WRITERS),
+                gated(Api, &[Create, Overwrite], METASTORE_WRITERS)
+                    .except(&[LEDGER_PROTOCOL_ACTIVATION_PATH]),
             ],
             create: CREATE_ONLY,
             overwrite: COMPARE_AND_SWAP,
@@ -1208,7 +1589,11 @@ fn lock_families() -> Vec<Family> {
             .into_iter()
             .map(CatalogPaths::domain_lock)
             .collect(),
-            access: vec![always(Api, LOCK_OPS), always(Compactor, LOCK_OPS)],
+            access: vec![
+                always(Component::CatalogProvisioner, LOCK_OPS),
+                always(Api, LOCK_OPS),
+                always(Compactor, LOCK_OPS),
+            ],
             create: CREATE_ONLY,
             overwrite: COMPARE_AND_SWAP,
             unreached: None,
@@ -1365,6 +1750,11 @@ fn lock_families() -> Vec<Family> {
                 ),
                 caller(
                     FLOW_SERVICE,
+                    Item::Fn("establish_fold_capability_barrier"),
+                    "let guard = orchestration_compaction_lock(storage)",
+                ),
+                caller(
+                    FLOW_SERVICE,
                     Item::Fn("append_checked_events_and_compact"),
                     "let guard = orchestration_compaction_lock(&storage)",
                 ),
@@ -1373,6 +1763,21 @@ fn lock_families() -> Vec<Family> {
                     FLOW_SERVICE,
                     Item::Fn("ledger_freshness_witness"),
                     "let record = match lock.read_lock_info().await {",
+                ),
+                caller(
+                    FLOW_AUTOMATION_RECONCILER,
+                    Item::Fn("publish_at_fresh_cut"),
+                    "load_backfill_cut(&state.ledger, &state.compactor, url)",
+                ),
+                caller(
+                    FLOW_SERVICE,
+                    Item::Fn("load_backfill_cut"),
+                    "let guard = orchestration_compaction_lock(&storage)",
+                ),
+                caller(
+                    FLOW_SERVICE,
+                    Item::Fn("append_events_at_epoch"),
+                    ".try_acquire_after(DEFAULT_LOCK_TTL, epoch)",
                 ),
                 caller(
                     FLOW_SWEEPER_SERVICE,
@@ -1396,7 +1801,7 @@ fn lock_families() -> Vec<Family> {
                     "let lock = DistributedLock::new(self.storage.backend().clone(), lock_path);",
                 ),
             ]),
-            note: "every orchestration append and the API cancel route hold this lock around compaction, and the sweeper reads it by exact key to tell an idle workspace from a lagging one; it is built over the unscoped backend, so one object serves every tenant and workspace in the bucket",
+            note: "every orchestration append and API cancel hold this bucket-wide lock around compaction. The sweeper and backfill planner read it by exact key. The planner conditionally acquires it at the published epoch to admit work and takes a fresh lease for a fenced empty repair after an unpublished acquisition",
         },
         Family {
             id: "control-plane-root-lock",
@@ -1836,12 +2241,123 @@ fn manifest_families() -> Vec<Family> {
             note: "the ADR-045 activation check reads the scope's format-capability marker on every catalog read and write path; a marker it cannot read fails closed with FORMAT_MARKER_UNREADABLE and is never treated as absent; the compactor reads it before it publishes a snapshot with owned rows",
         },
         Family {
+            id: "catalog-allocation-registry",
+            root: Root::AllocationRegistry,
+            prefix: ALLOCATION_RECORD.into(),
+            key_template: "admin/catalog-storage-allocation.json",
+            samples: strings([ALLOCATION_RECORD]),
+            access: vec![
+                always(Component::CatalogProvisioner, &[Read, Create, Overwrite]),
+                gated(Api, &[Read], &[Gate::CatalogEnrollment]),
+            ],
+            create: CREATE_ONLY,
+            overwrite: COMPARE_AND_SWAP,
+            unreached: None,
+            shared_prefix_group: None,
+            anchors: vec![
+                key(
+                    "crates/arco-catalog/src/storage_allocation.rs",
+                    Item::Const("ALLOCATION_RECORD"),
+                    r#""admin/catalog-storage-allocation.json""#,
+                ),
+                does(
+                    Create,
+                    "crates/arco-catalog/src/storage_allocation.rs",
+                    Item::Fn("provision"),
+                    "WritePrecondition::DoesNotExist",
+                ),
+                does(
+                    Overwrite,
+                    "crates/arco-catalog/src/storage_allocation.rs",
+                    Item::Fn("provision"),
+                    "WritePrecondition::MatchesVersion(version)",
+                ),
+            ],
+            note: "the offline provisioner reserves one operation create-only and marks it ready by version match; enrolled runtime only reads the independent record",
+        },
+        Family {
+            id: "catalog-storage-identity",
+            root: Root::Workspace,
+            prefix: IDENTITY_CLAIM.into(),
+            key_template: "manifests/storage-identity.json",
+            samples: strings([IDENTITY_CLAIM]),
+            access: vec![
+                always(Component::CatalogProvisioner, &[Read, Create]),
+                gated(Api, &[Read], &[Gate::CatalogEnrollment]),
+            ],
+            create: CREATE_ONLY,
+            overwrite: NONE,
+            unreached: None,
+            shared_prefix_group: None,
+            anchors: vec![
+                key(
+                    "crates/arco-catalog/src/storage_allocation.rs",
+                    Item::Const("IDENTITY_CLAIM"),
+                    r#""manifests/storage-identity.json""#,
+                ),
+                does(
+                    Create,
+                    "crates/arco-catalog/src/storage_allocation.rs",
+                    Item::Fn("provision"),
+                    "IDENTITY_CLAIM,",
+                ),
+            ],
+            note: "the offline provisioner creates the claim once; runtime checks it and cannot create, replace, or delete it",
+        },
+        Family {
+            id: "catalog-bootstrap-record",
+            root: Root::Workspace,
+            prefix: CatalogPaths::BOOTSTRAP.into(),
+            key_template: "manifests/bootstrap.json",
+            samples: strings([CatalogPaths::BOOTSTRAP]),
+            access: vec![
+                always(Component::CatalogProvisioner, &[Read, Create, Overwrite]),
+                always(Api, &[Read, Create, Overwrite]),
+            ],
+            create: CREATE_ONLY,
+            overwrite: COMPARE_AND_SWAP,
+            unreached: None,
+            shared_prefix_group: None,
+            anchors: vec![
+                key(
+                    CATALOG_PATHS,
+                    Item::Const("BOOTSTRAP"),
+                    r#""manifests/bootstrap.json""#,
+                ),
+                does(
+                    Read,
+                    TIER1_WRITER,
+                    Item::Fn("initialize_inner"),
+                    "self.storage.head_raw(CatalogPaths::BOOTSTRAP)",
+                ),
+                does(
+                    Create,
+                    TIER1_WRITER,
+                    Item::Fn("initialize_inner"),
+                    "WritePrecondition::DoesNotExist,",
+                ),
+                does(
+                    Overwrite,
+                    TIER1_WRITER,
+                    Item::Fn("initialize_inner"),
+                    "WritePrecondition::MatchesVersion(meta.version)",
+                ),
+                caller(
+                    CATALOG_AUTHORITY,
+                    Item::Fn("legacy"),
+                    "writer.initialize().await?;",
+                ),
+            ],
+            note: "the legacy writer conditionally creates a provisioning record, completes it by version match, and validates initialized state without rewriting the record; validated legacy catalogs register completion with create-if-absent",
+        },
+        Family {
             id: "catalog-root-manifest",
             root: Root::Workspace,
             prefix: CatalogPaths::ROOT_MANIFEST.into(),
             key_template: "manifests/root.manifest.json",
             samples: strings([CatalogPaths::ROOT_MANIFEST]),
             access: vec![
+                always(Component::CatalogProvisioner, &[Read, Create, Overwrite]),
                 always(Api, &[Read, Create, Overwrite]),
                 always(Compactor, &[Read]),
                 always(AntiEntropy, &[Read]),
@@ -1859,13 +2375,13 @@ fn manifest_families() -> Vec<Family> {
                 does(
                     Create,
                     TIER1_WRITER,
-                    Item::Fn("initialize"),
+                    Item::Fn("bootstrap_manifests"),
                     "WritePrecondition::None,",
                 ),
                 does(
                     Overwrite,
                     TIER1_WRITER,
-                    Item::Fn("initialize"),
+                    Item::Fn("bootstrap_manifests"),
                     "WritePrecondition::None,",
                 ),
                 does(
@@ -1875,7 +2391,7 @@ fn manifest_families() -> Vec<Family> {
                     ".get_raw(CatalogPaths::ROOT_MANIFEST)",
                 ),
             ],
-            note: "every legacy catalog write re-publishes the root manifest without a precondition",
+            note: "provisioning and validated legacy migration publish the root manifest without a precondition under the domain lock; initialized catalogs validate it without rewriting it",
         },
         Family {
             id: "catalog-domain-pointers",
@@ -1887,8 +2403,12 @@ fn manifest_families() -> Vec<Family> {
                 .map(CatalogPaths::domain_manifest_pointer)
                 .collect(),
             access: vec![
-                always(Api, &[Read, Create, Overwrite]).except(&[FORMAT_MARKER_PATH]),
-                always(Compactor, &[Read, Create, Overwrite]).except(&[FORMAT_MARKER_PATH]),
+                always(Component::CatalogProvisioner, &[Read, Create, Overwrite])
+                    .except(&[FORMAT_MARKER_PATH, IDENTITY_CLAIM]),
+                always(Api, &[Read, Create, Overwrite])
+                    .except(&[FORMAT_MARKER_PATH, IDENTITY_CLAIM]),
+                always(Compactor, &[Read, Create, Overwrite])
+                    .except(&[FORMAT_MARKER_PATH, IDENTITY_CLAIM]),
                 always(AntiEntropy, &[Read]),
             ],
             create: CREATE_ONLY,
@@ -1957,7 +2477,8 @@ fn manifest_families() -> Vec<Family> {
             key_template: "manifests/executions.manifest.json",
             samples: vec![CatalogPaths::domain_manifest(CatalogDomain::Executions)],
             access: vec![
-                always(Api, &[Create]),
+                always(Component::CatalogProvisioner, &[Read, Create]),
+                always(Api, &[Read, Create]),
                 always(Compactor, &[Read, Overwrite]),
                 always(AntiEntropy, &[Read]),
             ],
@@ -1974,7 +2495,7 @@ fn manifest_families() -> Vec<Family> {
                 does(
                     Create,
                     TIER1_WRITER,
-                    Item::Fn("initialize"),
+                    Item::Fn("bootstrap_manifests"),
                     "self.ensure_json_exists(&root.executions_manifest_path, &ExecutionsManifest::new())",
                 ),
                 does(
@@ -1990,7 +2511,7 @@ fn manifest_families() -> Vec<Family> {
                     "WritePrecondition::MatchesVersion(current_version.to_string()),",
                 ),
             ],
-            note: "the legacy writer creates the executions manifest if absent; the executions compactor advances it by version match",
+            note: "the legacy writer creates the executions manifest during provisioning and validates it when reopening initialized state; the executions compactor advances it by version match",
         },
         Family {
             id: "catalog-manifest-snapshots",
@@ -2004,8 +2525,10 @@ fn manifest_families() -> Vec<Family> {
                 })
                 .collect(),
             access: vec![
-                always(Api, &[Read, Create]).except(&[FORMAT_MARKER_PATH]),
-                always(Compactor, &[Read, Create]).except(&[FORMAT_MARKER_PATH]),
+                always(Component::CatalogProvisioner, &[Read, Create])
+                    .except(&[FORMAT_MARKER_PATH, IDENTITY_CLAIM]),
+                always(Api, &[Read, Create]).except(&[FORMAT_MARKER_PATH, IDENTITY_CLAIM]),
+                always(Compactor, &[Read, Create]).except(&[FORMAT_MARKER_PATH, IDENTITY_CLAIM]),
                 always(AntiEntropy, &[Read]),
             ],
             create: CREATE_ONLY,
@@ -2046,7 +2569,7 @@ fn manifest_families() -> Vec<Family> {
             key_template: "manifests/{manifest_id}.json",
             samples: vec![ApiPaths::manifest_path(SAMPLE_ULID)],
             access: vec![
-                always(Api, &[Read, Create, List]).except(&[FORMAT_MARKER_PATH]),
+                always(Api, &[Read, Create, List]).except(&[FORMAT_MARKER_PATH, IDENTITY_CLAIM]),
                 always(FlowAutomationReconciler, &[Read]),
                 always(FlowDispatcher, &[Read]),
                 always(FlowSweeper, &[Read]),
@@ -2082,7 +2605,7 @@ fn manifest_families() -> Vec<Family> {
                 does(
                     Read,
                     ACCEPTED_PLAN,
-                    Item::Fn("load_accepted_run_plan"),
+                    Item::Fn("decode_accepted_run_plan"),
                     "ApiPaths::manifest_path(&manifest.manifest_id)",
                 ),
                 does(
@@ -2701,7 +3224,7 @@ fn orchestration_families() -> Vec<Family> {
                     Read,
                     FLOW_INTERIM_PLANNING,
                     Item::Fn("load_backfill_manifest"),
-                    "read_metadata(storage, &path)",
+                    "read_metadata_if_present(storage, &path)",
                 ),
             ],
             note: "backfill admission pins the manifest defining range partitions; the reconciler reads the reference",
@@ -2720,19 +3243,19 @@ fn orchestration_families() -> Vec<Family> {
             anchors: vec![
                 key(
                     FLOW_INTERIM_PLANNING,
-                    Item::Fn("freeze_rejection_with_kind"),
+                    Item::Fn("freeze_rejection"),
                     r#""automation_rejections/{digest}.json""#,
                 ),
                 does(
                     Create,
                     FLOW_INTERIM_PLANNING,
-                    Item::Fn("freeze_rejection_with_kind"),
+                    Item::Fn("freeze_rejection"),
                     "WritePrecondition::DoesNotExist",
                 ),
                 does(
                     Read,
                     FLOW_INTERIM_PLANNING,
-                    Item::Fn("freeze_rejection_with_kind"),
+                    Item::Fn("freeze_rejection"),
                     "read_metadata(storage, &path)",
                 ),
             ],
@@ -2820,6 +3343,12 @@ fn orchestration_families() -> Vec<Family> {
                     r#""state/orchestration/manifests""#,
                 ),
                 does(
+                    Read,
+                    FLOW_COMPACTOR_SERVICE,
+                    Item::Fn("compact_events_internal"),
+                    ".head_raw(&orchestration_manifest_snapshot_path(&id))",
+                ),
+                does(
                     Create,
                     FLOW_COMPACTOR_SERVICE,
                     Item::Fn("write_parquet_file"),
@@ -2871,14 +3400,14 @@ fn orchestration_families() -> Vec<Family> {
             access: vec![
                 always(FlowCompactor, &[Read, Create, Overwrite]),
                 always(Api, &[Read]),
-                gated(Api, &[Create, Overwrite], LOCAL_API),
+                gated(Api, &[Overwrite], LOCAL_API),
                 always(FlowDispatcher, &[Read]),
-                gated(FlowDispatcher, &[Create, Overwrite], LOCAL_FLOW),
+                gated(FlowDispatcher, &[Overwrite], LOCAL_FLOW),
                 always(FlowSweeper, &[Read]),
-                gated(FlowSweeper, &[Create, Overwrite], LOCAL_FLOW),
+                gated(FlowSweeper, &[Overwrite], LOCAL_FLOW),
                 always(FlowAutomationReconciler, &[Read]),
-                gated(FlowAutomationReconciler, &[Create, Overwrite], LOCAL_FLOW),
-                gated(FlowTimerIngest, &[Read, Create, Overwrite], LOCAL_FLOW),
+                gated(FlowAutomationReconciler, &[Overwrite], LOCAL_FLOW),
+                gated(FlowTimerIngest, &[Read, Overwrite], LOCAL_FLOW),
             ],
             create: CREATE_ONLY,
             overwrite: COMPARE_AND_SWAP,
@@ -2897,9 +3426,9 @@ fn orchestration_families() -> Vec<Family> {
                 ),
                 does(
                     Create,
-                    CORE_PUBLISH,
-                    Item::Fn("publish_snapshot_pointer_transaction"),
-                    ".map_or(WritePrecondition::DoesNotExist, |v| {",
+                    FLOW_BOOTSTRAP,
+                    Item::Fn("provision_workspace"),
+                    "WritePrecondition::DoesNotExist",
                 ),
                 does(
                     Overwrite,
@@ -2908,7 +3437,33 @@ fn orchestration_families() -> Vec<Family> {
                     "WritePrecondition::MatchesVersion(v.to_string())",
                 ),
             ],
-            note: "every orchestration compaction publishes the manifest pointer, create-only the first time and by version match after that",
+            note: "provisioning and exact fenced restore can create a pointer; live publishers must replace an existing pointer by version match",
+        },
+        Family {
+            id: "orchestration-bootstrap-reservation",
+            root: Root::Workspace,
+            prefix: "state/orchestration/bootstrap-reservation.v1".into(),
+            key_template: "state/orchestration/bootstrap-reservation.v1",
+            samples: strings(["state/orchestration/bootstrap-reservation.v1"]),
+            access: vec![always(FlowCompactor, &[Create])],
+            create: CREATE_ONLY,
+            overwrite: NONE,
+            unreached: None,
+            shared_prefix_group: None,
+            anchors: vec![
+                key(
+                    FLOW_BOOTSTRAP,
+                    Item::Const("RESERVATION"),
+                    r#""state/orchestration/bootstrap-reservation.v1""#,
+                ),
+                does(
+                    Create,
+                    FLOW_BOOTSTRAP,
+                    Item::Fn("reserve"),
+                    "WritePrecondition::DoesNotExist",
+                ),
+            ],
+            note: "permanent create-only allocation record for operator provisioning and exact restore",
         },
         Family {
             id: "orchestration-retained-cuts",
@@ -5164,7 +5719,10 @@ fn registry_is_well_formed() {
             problems.push(format!("{id}: anchor the code that builds its keys"));
         }
         for op in Op::ALL.into_iter().filter(|op| op.normative()) {
-            if family.uses(op) && !shows.contains(&Shows::Op(op)) {
+            // Legacy binaries can still need this grant during rollout.
+            // There is no reservation-delete call site in the current ledger.
+            let legacy_reservation_delete = id == "metastore-ledger-sequences" && op == Op::Delete;
+            if family.uses(op) && !shows.contains(&Shows::Op(op)) && !legacy_reservation_delete {
                 problems.push(format!("{id}: anchor the code that performs {}", op.id()));
             }
         }
@@ -5206,6 +5764,38 @@ fn registry_is_well_formed() {
         "registry problems:\n{}",
         problems.join("\n")
     );
+}
+
+#[test]
+fn reservation_delete_stays_gated_for_legacy_api_writers() {
+    let families = registry();
+    let reservations = families
+        .iter()
+        .find(|family| family.id == "metastore-ledger-sequences")
+        .expect("metastore ledger reservation family");
+    assert!(matches!(
+        reservations.access.as_slice(),
+        [
+            Access {
+                component: Component::Api,
+                ops: [Op::Read, Op::List],
+                when: [],
+                except: [],
+            },
+            Access {
+                component: Component::Api,
+                ops: [Op::Create, Op::Delete],
+                when: [Gate::UnityCatalog, Gate::ManagedDelta],
+                except: [],
+            },
+            Access {
+                component: Component::Bootstrap,
+                ops: [Op::Read, Op::List, Op::Create],
+                when: [],
+                except: [],
+            },
+        ]
+    ));
 }
 
 #[test]
@@ -5530,9 +6120,19 @@ fn write_grants_exclude_protected_keys() {
                         owner.id
                     ));
                 }
-                if owner.access.iter().any(Access::writes) || owner.unreached.is_none() {
+                let writers = owner
+                    .access
+                    .iter()
+                    .filter(|access| access.writes())
+                    .collect::<Vec<_>>();
+                let valid = if exclusion.offline_create {
+                    matches!(writers.as_slice(), [access] if matches!(access.component, Component::Bootstrap | Component::CatalogProvisioner) && access.ops == [Op::Read, Op::Create] && owner.create == CREATE_ONLY)
+                } else {
+                    writers.is_empty() && owner.unreached.is_some()
+                };
+                if !valid {
                     problems.push(format!(
-                        "{}: a protected family has no deployed writer",
+                        "{}: a protected family has only its explicitly allowed offline grants",
                         owner.id
                     ));
                 }
@@ -5586,13 +6186,13 @@ fn write_grants_exclude_protected_keys() {
 /// or all together, with any of their own features, never selects it
 /// (checked with `cargo tree -e no-dev`), and the release image builds only
 /// those packages with their own features (never `--workspace` or
-/// `--all-features`), so no released binary contains a code path that
-/// writes the marker. Test builds, and a `--workspace --all-features` build
+/// `--all-features`), so no released binary can call the normal marker publisher.
+/// The narrower orphan recovery writer has its own dispatch and grant checks. Test builds, and a `--workspace --all-features` build
 /// (which turns on `arco-catalog`'s own features), do select it. The
 /// unreached-writer confinement below also keeps production code from
 /// calling it outside `authz/formats.rs`.
 #[test]
-fn the_marker_writer_is_not_compiled_into_runtime_binaries() {
+fn the_normal_marker_writer_is_not_compiled_into_runtime_binaries() {
     const FEATURE: &str = "format-marker-admin";
     let formats = read_repo_file(AUTHZ_FORMATS);
     let writer = formats
@@ -5726,6 +6326,63 @@ fn the_marker_writer_is_not_compiled_into_runtime_binaries() {
         dockerfile.contains("cargo auditable build --release --locked ${package_args}"),
         "Dockerfile: the release build must select its packages explicitly"
     );
+}
+
+/// Only the offline subcommand may request filler repair from deployed code.
+#[test]
+fn filler_repair_is_confined_to_the_offline_command() {
+    let mut callers = Vec::new();
+    for (path, source) in deployed_sources() {
+        if production_lines(&source).iter().any(|(_, line)| {
+            line.contains("repair_slots")
+                && !line.trim_start().starts_with("pub async fn repair_slots")
+        }) {
+            callers.push(path);
+        }
+    }
+    assert_eq!(callers, ["crates/arco-api/src/ledger_repair.rs"]);
+}
+
+/// The deployed serving role cannot reach the exact recovery-marker writer.
+#[test]
+fn recovery_marker_is_confined_to_the_offline_bootstrap_command() {
+    for (needle, owner) in [
+        ("put_exact(FORMAT_MARKER_PATH", ORPHAN),
+        (".recover_orphaned_metastore(", API_BOOTSTRAP),
+        (".bootstrap_metastore(", API_BOOTSTRAP),
+    ] {
+        let callers = deployed_sources()
+            .into_iter()
+            .filter_map(|(path, source)| {
+                production_lines(&source)
+                    .iter()
+                    .any(|(_, line)| line.contains(needle))
+                    .then_some(path)
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(callers, [owner], "{needle}");
+    }
+}
+
+#[test]
+fn offline_grants_exclude_activation_identity_writes_and_governance_deletes() {
+    let families = registry();
+    for family in &families {
+        for access in family
+            .access
+            .iter()
+            .filter(|access| access.component == Component::Bootstrap)
+        {
+            if access.ops.contains(&Op::Delete) {
+                assert_eq!(family.prefix, "decision-audit/v1/probes/");
+            }
+            if family.root == Root::TenantIdentity
+                || family.prefix == LEDGER_PROTOCOL_ACTIVATION_PATH
+            {
+                assert_eq!(access.ops, [Op::Read]);
+            }
+        }
+    }
 }
 
 /// A family whose writer no deployed component reaches must stay that way: its
@@ -5906,4 +6563,62 @@ fn kept_f() {
     assert!(!is_test_source(
         "crates/arco-catalog/src/state_store/control_mvp/maintenance.rs"
     ));
+}
+
+/// Crash points exist only for recovery qualification. No manifest may enable
+/// the `fault-injection` feature except the two feature definitions, and no
+/// image build file may name it, so no release build can select it.
+#[test]
+fn fault_injection_is_never_enabled_by_a_manifest_or_image_build() {
+    const FEATURE: &str = "fault-injection";
+    let mut problems = Vec::new();
+    for dir in ["crates", "tools"] {
+        for entry in fs::read_dir(repo_root().join(dir)).expect("read the crate directory") {
+            let manifest = entry.expect("entry").path().join("Cargo.toml");
+            let Ok(text) = fs::read_to_string(&manifest) else {
+                continue;
+            };
+            let name = manifest
+                .strip_prefix(repo_root())
+                .unwrap_or(&manifest)
+                .display()
+                .to_string();
+            let mut section = String::new();
+            for line in text.lines() {
+                let trimmed = line.trim();
+                if trimmed.starts_with('[') {
+                    section = trimmed.to_string();
+                }
+                if !trimmed.contains(FEATURE) || trimmed.starts_with('#') {
+                    continue;
+                }
+                let definition = section == "[features]"
+                    && trimmed.starts_with(&format!("{FEATURE} ="))
+                    && matches!(
+                        name.as_str(),
+                        "crates/arco-catalog/Cargo.toml" | "crates/arco-api/Cargo.toml"
+                    );
+                if !definition {
+                    problems.push(format!("{name} {section}: {trimmed}"));
+                }
+            }
+        }
+    }
+    for file in [
+        "Dockerfile",
+        "Dockerfile.local-uat",
+        "docker/Dockerfile",
+        "Dockerfile.release",
+    ] {
+        if let Ok(text) = fs::read_to_string(repo_root().join(file))
+            && text.contains(FEATURE)
+        {
+            problems.push(format!("{file} names {FEATURE}"));
+        }
+    }
+    assert!(
+        problems.is_empty(),
+        "{FEATURE} may only be defined, never enabled:\n{}",
+        problems.join("\n")
+    );
 }

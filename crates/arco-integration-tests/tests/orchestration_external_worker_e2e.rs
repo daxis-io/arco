@@ -236,6 +236,9 @@ impl TaskTokenValidator for CoreTaskTokenValidator {
 async fn run_dispatch_callback_path_advances_task_state() {
     let backend = Arc::new(MemoryBackend::new());
     let storage = ScopedStorage::new(backend, "tenant", "workspace").expect("storage");
+    MicroCompactor::provision_workspace(&storage)
+        .await
+        .expect("provision workspace");
     let ledger = LedgerWriter::new(storage.clone());
     let compactor = MicroCompactor::new(storage.clone());
 

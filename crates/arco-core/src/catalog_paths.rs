@@ -10,6 +10,7 @@
 //! tenant={tenant}/workspace={workspace}/
 //! ├── manifests/
 //! │   ├── root.manifest.json
+//! │   ├── bootstrap.json                # Catalog initialization state
 //! │   ├── catalog.manifest.json          # Retired compatibility path
 //! │   ├── lineage.manifest.json          # Retired compatibility path
 //! │   ├── executions.manifest.json       # Current executions manifest path
@@ -116,6 +117,19 @@ impl CatalogPaths {
 
     /// Root manifest file path (entry point for whole-manifest and external readers).
     pub const ROOT_MANIFEST: &'static str = "manifests/root.manifest.json";
+
+    /// Durable catalog initialization record, retained independently of the root manifest.
+    pub const BOOTSTRAP: &'static str = "manifests/bootstrap.json";
+
+    /// Historical domain entry paths retained as evidence during bootstrap recovery.
+    pub const LEGACY_DOMAIN_ENTRIES: [&'static str; 6] = [
+        "manifests/core.manifest.json",
+        "manifests/execution.manifest.json",
+        "manifests/governance.manifest.json",
+        "manifests/core.pointer.json",
+        "manifests/execution.pointer.json",
+        "manifests/governance.pointer.json",
+    ];
 
     // =========================================================================
     // Manifest Paths
@@ -333,6 +347,7 @@ mod tests {
     #[test]
     fn test_root_manifest_path() {
         assert_eq!(CatalogPaths::ROOT_MANIFEST, "manifests/root.manifest.json");
+        assert_eq!(CatalogPaths::BOOTSTRAP, "manifests/bootstrap.json");
     }
 
     #[test]

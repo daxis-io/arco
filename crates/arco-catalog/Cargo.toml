@@ -24,8 +24,13 @@ azure = ["arco-core/azure"]
 jwt-aws-lc = ["arco-core/jwt-aws-lc"]
 jwt-rust-crypto = ["jwt-aws-lc"]
 test-utils = ["arco-core/test-utils", "dep:proptest", "dep:tempfile", "dep:allocation-counter"]
-# The ADR-045 format-capability marker writer, for the offline bootstrap and
-# cutover tooling and for tests. Only dev-dependencies enable it, and the
+# Qualification only: provider latency must pass before enabling this by default.
+experimental-parallel-publication = []
+# Qualification only: compiles crash points that abort the process when armed by
+# environment. Never enabled by a release build; see the storage access contract.
+fault-injection = []
+# The normal ADR-045 format-capability marker writer, for cutover tooling
+# and tests. P3b orphan recovery has a separate, receipt-bound writer. Only dev-dependencies enable it, and the
 # storage access contract test checks that the binary packages' normal builds
 # (alone, together, with their own features) and the release image never
 # select it; test builds and a --workspace --all-features build do.
@@ -79,6 +84,8 @@ tempfile = { workspace = true, optional = true }
 arrow = { workspace = true, features = ["ipc_compression"] }
 allocation-counter = "0.8.1"
 arco-proto = { path = "../arco-proto" }
+arco-storage-s3 = { path = "../arco-storage-s3" }
+object_store = { workspace = true, features = ["qualification-http-observer"] }
 tokio-test = { workspace = true }
 criterion = { workspace = true }
 metrics-exporter-prometheus = { workspace = true }

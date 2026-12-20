@@ -4,6 +4,7 @@
 
 use bytes::Bytes;
 use chrono::{Duration, Utc};
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use uuid::Uuid;
@@ -18,10 +19,10 @@ use crate::idempotency::{
     IdempotencyStoreImpl,
 };
 use crate::metrics;
-use crate::paths::resolve_metadata_path;
+use crate::paths::{iceberg_idempotency_table_prefix, resolve_metadata_path};
 use crate::pointer::{
-    CasResult, IcebergTablePointer, PointerStore, PointerStoreImpl, SnapshotRef, SnapshotRefType,
-    UpdateSource, resolve_effective_metadata_location,
+    CasResult, EffectivePointer, IcebergTablePointer, PointerStore, PointerStoreImpl, SnapshotRef,
+    SnapshotRefType, UpdateSource, resolve_effective_metadata_location,
 };
 use crate::transactions::{
     DEFAULT_TRANSACTION_TIMEOUT, TransactionCasResult, TransactionStatus, TransactionStore,
@@ -35,6 +36,23 @@ use crate::types::{
     CommitKey, MetadataLogEntry, ObjectVersion, SnapshotLogEntry, SnapshotRefMetadata,
     TableMetadata, TableUuid,
 };
+
+pub(crate) fn decode_commit_metadata(bytes: &[u8]) -> serde_json::Result<TableMetadata> {
+    serde_json::from_slice(bytes).or_else(|strict_error| {
+        let (object, trailing) = bytes.split_at(bytes.trim_ascii_end().len());
+        let Some(prefix) = object.strip_suffix(b"}") else {
+            return Err(strict_error);
+        };
+        // Keep the original fields so Serde still detects duplicate keys on retry.
+        let mut normalized = prefix.to_vec();
+        normalized.extend_from_slice(br#","properties":{}}"#);
+        normalized.extend_from_slice(trailing);
+        let metadata = serde_json::from_slice(&normalized).map_err(|_| strict_error)?;
+        // Only the new compatibility path requires upstream semantic validation.
+        serde_json::from_slice::<iceberg::spec::TableMetadata>(&normalized)?;
+        Ok(metadata)
+    })
+}
 
 /// Validates update requirements against current table metadata.
 ///
@@ -140,9 +158,10 @@ fn validate_requirement(
 
 const IN_PROGRESS_TIMEOUT: Duration = Duration::minutes(10);
 const MAX_TAKEOVER_ATTEMPTS: usize = 3;
-/// Bound on the marker compare-and-swap retries that record a live commit as
-/// `Committed`. Each retry follows a concurrent write of the same marker: a
-/// stale takeover's marker CAS, then that takeover's own finalize. This is a
+/// Bound on the marker writes that record a live commit as `Committed`. Each
+/// retry follows a concurrent change of the same marker: a stale takeover's
+/// marker CAS, then that takeover's own finalize, or the marker's removal by
+/// idempotency GC, after which the next write creates it again. This is a
 /// separate concern from [`MAX_TAKEOVER_ATTEMPTS`], which bounds whole commit
 /// attempts.
 const MAX_COMMITTED_MARKER_FINALIZE_ATTEMPTS: usize = 4;
@@ -158,7 +177,84 @@ enum PendingHandleAction {
     RetryAfter { seconds: u32 },
 }
 
-/// Inputs for taking over a stale in-progress idempotency marker.
+/// Only the writer that changes Open to Publishing can submit a pointer CAS.
+/// A crash in Publishing without exact evidence is deliberately unresolved.
+#[derive(serde::Serialize, serde::Deserialize)]
+enum PermitState {
+    Open,
+    Publishing,
+    Retired,
+}
+
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+struct Attempt {
+    event_id: ulid::Ulid,
+    base: String,
+    target: String,
+    started_at: chrono::DateTime<Utc>,
+}
+
+impl Attempt {
+    fn from_marker(marker: &IdempotencyMarker) -> Self {
+        Self {
+            event_id: marker.event_id,
+            base: marker.base_metadata_location.clone(),
+            target: marker.metadata_location.clone(),
+            started_at: marker.started_at,
+        }
+    }
+
+    fn restore(self, marker: &mut IdempotencyMarker) {
+        marker.event_id = self.event_id;
+        marker.base_metadata_location = self.base;
+        marker.metadata_location = self.target;
+        marker.started_at = self.started_at;
+    }
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct PublicationPermit {
+    table_uuid: Uuid,
+    idempotency_key_hash: String,
+    request_hash: String,
+    attempt: Attempt,
+    // A root must explicitly store null. A missing link is not a root.
+    #[serde(deserialize_with = "serde::Deserialize::deserialize")]
+    previous: Option<Attempt>,
+    state: PermitState,
+}
+
+impl PublicationPermit {
+    fn new(marker: &IdempotencyMarker, previous: Option<&IdempotencyMarker>) -> Self {
+        Self {
+            table_uuid: marker.table_uuid,
+            idempotency_key_hash: marker.idempotency_key_hash.clone(),
+            request_hash: marker.request_hash.clone(),
+            attempt: Attempt::from_marker(marker),
+            previous: previous.map(Attempt::from_marker),
+            state: PermitState::Open,
+        }
+    }
+
+    fn matches(&self, marker: &IdempotencyMarker) -> bool {
+        self.table_uuid == marker.table_uuid
+            && self.idempotency_key_hash == marker.idempotency_key_hash
+            && self.request_hash == marker.request_hash
+            && self.attempt.event_id == marker.event_id
+            && self.attempt.base == marker.base_metadata_location
+            && self.attempt.target == marker.metadata_location
+    }
+
+    fn path(table: Uuid, event: ulid::Ulid) -> String {
+        // Permits are idempotency state. Only .json files are GC markers.
+        let prefix = iceberg_idempotency_table_prefix(&table);
+        format!("{prefix}publication/v1/{event}.permit")
+    }
+}
+
+/// Inputs for settling an in-progress idempotency marker for this request:
+/// recording its attempt's commit if that landed, or taking the marker over
+/// once it is stale.
 struct StaleTakeoverContext<'a> {
     table_uuid: Uuid,
     namespace: &'a str,
@@ -167,9 +263,10 @@ struct StaleTakeoverContext<'a> {
     pointer: &'a IcebergTablePointer,
     pointer_version: &'a ObjectVersion,
     base_metadata: &'a TableMetadata,
-    /// The stale marker being replaced, and the version it was read at.
+    /// The stale attempt and the marker version to use for finalization.
+    /// After takeover this is the version of the replacement marker.
     existing_marker: &'a IdempotencyMarker,
-    existing_marker_version: &'a ObjectVersion,
+    marker_version: &'a ObjectVersion,
     idempotency_key_hash: &'a str,
     source: UpdateSource,
     tenant: &'a str,
@@ -184,29 +281,12 @@ enum StaleTakeoverResult {
         marker: Box<IdempotencyMarker>,
         marker_version: ObjectVersion,
         pointer_version: ObjectVersion,
+        permit_version: String,
     },
     /// The superseded attempt had already landed; the key now records it.
     Reconciled(CommitTableResponse),
     /// Another attempt won the marker first; start the commit over.
     Retry,
-}
-
-/// Inputs for fencing the table pointer after winning a stale marker.
-struct TakeoverFenceContext<'a> {
-    table_uuid: Uuid,
-    namespace: &'a str,
-    table: &'a str,
-    /// The pointer the takeover loaded, and the version it fences at.
-    pointer: &'a IcebergTablePointer,
-    pointer_version: &'a ObjectVersion,
-    /// The marker the takeover replaced: the superseded attempt.
-    superseded_marker: &'a IdempotencyMarker,
-    /// The takeover's own marker, and the version its marker CAS returned.
-    takeover_marker: &'a IdempotencyMarker,
-    takeover_marker_version: &'a ObjectVersion,
-    source: UpdateSource,
-    tenant: &'a str,
-    workspace: &'a str,
 }
 
 /// What a stale takeover's pointer fence established.
@@ -222,11 +302,39 @@ enum FenceOutcome {
 enum FenceConflict {
     /// The superseded attempt landed before the fence; the key now records it.
     Reconciled(CommitTableResponse),
-    /// This takeover still owns the key, and the pointer names neither the
-    /// superseded attempt's location nor a newer one that carries the key's
-    /// hash. It fences again from this pointer, at this version, before it
-    /// commits or caches a conflict.
+    /// The superseded attempt is still revocable. Fence this version and
+    /// retire its grant before committing or caching a conflict.
     Refence(Box<IcebergTablePointer>, ObjectVersion),
+}
+
+/// How the metadata log of a metadata file lists an attempt's metadata
+/// location (#526).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LoggedAttempt {
+    /// The log does not list the location.
+    Unlisted,
+    /// The log lists the location exactly, and no later entry names a
+    /// metadata file of an attempt under the same idempotency key.
+    Covered,
+    /// The log lists the location exactly, and a later entry names a
+    /// metadata file of an attempt under the same idempotency key: that
+    /// attempt committed on top of it.
+    CoveredByKeyAttempt,
+}
+
+/// Where the table's history shows an attempt's landed commit.
+enum LandedCommit {
+    /// The pointer names the attempt's metadata location. Its committed
+    /// receipt takes the previous location and the snapshot from the pointer.
+    Current {
+        previous_metadata_location: Option<String>,
+        snapshot_id: Option<i64>,
+    },
+    /// The metadata log of the metadata file the pointer names lists the
+    /// attempt's location: newer commits cover it (#526). Its committed
+    /// receipt takes the previous location from the attempt's marker and the
+    /// snapshot from the attempt's metadata file.
+    Covered,
 }
 
 /// Error returned from commit operations that may carry cached failure state.
@@ -325,15 +433,20 @@ impl<S: StorageBackend> CommitService<S> {
                     message: err.to_string(),
                 })?;
 
-            if let Some(action) = self
-                .handle_pending_transaction(
-                    &pointer_store,
-                    &table_uuid,
-                    &pointer,
-                    &pointer_version,
-                    tx_store,
-                )
-                .await?
+            // Replays resolve visibility without finalizing or aborting a transaction.
+            let preexisting = idempotency_store
+                .load(&table_uuid, &idempotency_key_hash)
+                .await?;
+            if preexisting.is_none()
+                && let Some(action) = self
+                    .handle_pending_transaction(
+                        &pointer_store,
+                        &table_uuid,
+                        &pointer,
+                        &pointer_version,
+                        tx_store,
+                    )
+                    .await?
             {
                 match action {
                     PendingHandleAction::Retry => continue,
@@ -360,13 +473,28 @@ impl<S: StorageBackend> CommitService<S> {
                 new_metadata_location.clone(),
             );
 
+            // Read before attempting a create so an unresolved retry is read-only.
+            let mut permit = PublicationPermit::new(&marker, None);
+            let mut permit_version = String::new();
             let (mut marker_version, existing_marker) =
-                match idempotency_store.claim(&marker).await? {
-                    ClaimResult::Success { version } => (version, None),
-                    ClaimResult::Exists { marker, version } => (version, Some(*marker)),
+                if let Some((existing, version)) = preexisting {
+                    (version, Some(existing))
+                } else {
+                    permit_version = self
+                        .write_permit(&permit, WritePrecondition::DoesNotExist)
+                        .await?;
+                    match idempotency_store.claim(&marker).await? {
+                        ClaimResult::Success { version } => (version, None),
+                        ClaimResult::Exists { marker, version } => (version, Some(*marker)),
+                    }
                 };
 
             if let Some(existing) = existing_marker {
+                if existing.table_uuid != table_uuid
+                    || existing.idempotency_key_hash != idempotency_key_hash
+                {
+                    return Err(self.retry());
+                }
                 // Same idempotency key but different payload - deterministic conflict.
                 if existing.request_hash != request_hash {
                     return Err(IcebergError::idempotency_key_conflict().into());
@@ -386,62 +514,40 @@ impl<S: StorageBackend> CommitService<S> {
                         return Err(CommitError::CachedFailure { status, payload });
                     }
                     IdempotencyStatus::InProgress => {
-                        let current_pointer = pointer_store
+                        let in_progress = StaleTakeoverContext {
+                            table_uuid,
+                            namespace,
+                            table,
+                            pointer: &pointer,
+                            pointer_version: &pointer_version,
+                            base_metadata: &base_metadata,
+                            existing_marker: &existing,
+                            marker_version: &marker_version,
+                            idempotency_key_hash: &idempotency_key_hash,
+                            source: source.clone(),
+                            tenant,
+                            workspace,
+                        };
+                        let (current, _) = pointer_store
                             .load(&table_uuid)
                             .await?
-                            .ok_or_else(|| IcebergError::table_not_found(namespace, table))?
-                            .0;
-
-                        let effective =
-                            resolve_effective_metadata_location(&current_pointer, tx_store).await?;
-
-                        if effective.metadata_location == existing.metadata_location {
-                            let response = self
-                                .response_from_location(
-                                    &existing.metadata_location,
-                                    tenant,
-                                    workspace,
-                                )
-                                .await?;
-                            let finalized =
-                                existing.finalize_committed(response.metadata_location.clone());
-                            let _ = idempotency_store
-                                .finalize(&finalized, &marker_version)
-                                .await;
-                            let _ = self
-                                .write_committed_receipt(
-                                    &finalized,
-                                    &response.metadata_location,
-                                    current_pointer.previous_metadata_location.clone(),
-                                    current_pointer.current_snapshot_id,
-                                    source.clone(),
-                                )
-                                .await;
+                            .ok_or_else(|| IcebergError::table_not_found(namespace, table))?;
+                        if let Some(response) = self
+                            .reconcile_in_progress_marker(&in_progress, &current)
+                            .await?
+                        {
                             return Ok(response);
                         }
 
-                        match self
-                            .take_over_stale_marker(StaleTakeoverContext {
-                                table_uuid,
-                                namespace,
-                                table,
-                                pointer: &pointer,
-                                pointer_version: &pointer_version,
-                                base_metadata: &base_metadata,
-                                existing_marker: &existing,
-                                existing_marker_version: &marker_version,
-                                idempotency_key_hash: &idempotency_key_hash,
-                                source: source.clone(),
-                                tenant,
-                                workspace,
-                            })
-                            .await?
-                        {
+                        match self.take_over_stale_marker(in_progress).await? {
                             StaleTakeoverResult::Acquired {
                                 marker: takeover_marker,
                                 marker_version: takeover_marker_version,
                                 pointer_version: fenced_pointer_version,
+                                permit_version: takeover_permit_version,
                             } => {
+                                permit_version = takeover_permit_version;
+                                permit = PublicationPermit::new(&takeover_marker, Some(&existing));
                                 marker = *takeover_marker;
                                 marker_version = takeover_marker_version;
                                 pointer_version = fenced_pointer_version;
@@ -540,6 +646,9 @@ impl<S: StorageBackend> CommitService<S> {
 
             // Step 9: Pointer CAS
             let new_pointer = pointer_from_metadata(&pointer, &new_metadata, &marker, &source)?;
+            permit.state = PermitState::Publishing;
+            self.write_permit(&permit, WritePrecondition::MatchesVersion(permit_version))
+                .await?;
             match pointer_store
                 .compare_and_swap(&table_uuid, &pointer_version, &new_pointer)
                 .await?
@@ -556,13 +665,15 @@ impl<S: StorageBackend> CommitService<S> {
                 }
             }
 
-            // Step 10: Write committed receipt (best effort)
+            // Step 10: Write committed receipt (best effort). Its previous
+            // location is the one this pointer CAS replaced, as in the
+            // receipts the reconciles write for a landed commit.
             let metadata_location = marker.metadata_location.clone();
             let _ = self
                 .write_committed_receipt(
                     &marker,
                     &metadata_location,
-                    pointer.previous_metadata_location.clone(),
+                    new_pointer.previous_metadata_location.clone(),
                     new_metadata.current_snapshot_id,
                     source.clone(),
                 )
@@ -708,7 +819,7 @@ impl<S: StorageBackend> CommitService<S> {
             .map_err(|err| IcebergError::Internal {
                 message: err.to_string(),
             })?;
-        serde_json::from_slice(&bytes).map_err(|err| IcebergError::Internal {
+        decode_commit_metadata(&bytes).map_err(|err| IcebergError::Internal {
             message: format!("Failed to parse table metadata: {err}"),
         })
     }
@@ -830,6 +941,259 @@ impl<S: StorageBackend> CommitService<S> {
         }
     }
 
+    fn retry(&self) -> CommitError {
+        CommitError::RetryAfter {
+            seconds: self.retry_after_seconds(),
+        }
+    }
+
+    // The marker remains readable by v1 clients. A separate, one-way CAS
+    // decides whether an attempt can submit its pointer write. Losing this
+    // record loses availability, never authority to apply the request again.
+    async fn write_permit(
+        &self,
+        permit: &PublicationPermit,
+        condition: WritePrecondition,
+    ) -> Result<String, CommitError> {
+        let bytes = serde_json::to_vec(permit).map_err(|_| self.retry())?;
+        match self
+            .storage
+            .put(
+                &PublicationPermit::path(permit.table_uuid, permit.attempt.event_id),
+                Bytes::from(bytes),
+                condition,
+            )
+            .await
+        {
+            Ok(WriteResult::Success { version }) => Ok(version),
+            Ok(WriteResult::PreconditionFailed { .. }) | Err(_) => Err(self.retry()),
+        }
+    }
+
+    async fn load_permit(
+        &self,
+        marker: &IdempotencyMarker,
+    ) -> Result<(PublicationPermit, String), CommitError> {
+        let path = PublicationPermit::path(marker.table_uuid, marker.event_id);
+        // Each event has a unique object. Open can only change to one of
+        // two terminal states, so a racing change invalidates the earlier CAS.
+        let version = self
+            .storage
+            .head(&path)
+            .await
+            .ok()
+            .flatten()
+            .ok_or_else(|| self.retry())?
+            .version;
+        let bytes = self.storage.get(&path).await.map_err(|_| self.retry())?;
+        let permit: PublicationPermit = serde_json::from_slice(&bytes).map_err(|_| self.retry())?;
+        if !permit.matches(marker) {
+            return Err(self.retry());
+        }
+        Ok((permit, version))
+    }
+
+    /// Inspect the exact marker-owned locations, newest first. A takeover
+    /// that dies before fencing leaves its predecessor eligible to publish.
+    /// The link only identifies that attempt. Only retiring its open permit
+    /// after a successful fence excludes a later pointer CAS.
+    async fn reconcile_in_progress_marker(
+        &self,
+        context: &StaleTakeoverContext<'_>,
+        current: &IcebergTablePointer,
+    ) -> Result<Option<CommitTableResponse>, CommitError> {
+        let effective = resolve_effective_metadata_location(current, &self.tx_store).await?;
+        let mut attempt = context.existing_marker.clone();
+        let mut metadata = None;
+        let mut seen = HashSet::new();
+        loop {
+            if !seen.insert(attempt.event_id) {
+                return Err(self.retry());
+            }
+            let landed = if effective.metadata_location == attempt.metadata_location {
+                Some(LandedCommit::Current {
+                    previous_metadata_location: effective_previous(current, &effective)
+                        .map(str::to_owned),
+                    snapshot_id: effective.snapshot_id,
+                })
+            } else {
+                if metadata.is_none() {
+                    metadata = Some(
+                        self.metadata_for_log_check(
+                            &effective.metadata_location,
+                            context.pointer,
+                            context.base_metadata,
+                            context.tenant,
+                            context.workspace,
+                        )
+                        .await?,
+                    );
+                }
+                let head = metadata.as_deref().ok_or_else(|| self.retry())?;
+                match logged_attempt(
+                    head,
+                    &attempt.metadata_location,
+                    context.idempotency_key_hash,
+                ) {
+                    LoggedAttempt::Covered
+                        if !names_attempt_for_key(
+                            &effective.metadata_location,
+                            context.idempotency_key_hash,
+                        ) =>
+                    {
+                        Some(LandedCommit::Covered)
+                    }
+                    LoggedAttempt::Unlisted => None,
+                    _ => return Err(self.retry()),
+                }
+            };
+            if let Some(landed) = landed {
+                // The marker itself is authoritative for legacy replays. For a
+                // predecessor, verify its identity and grant before recording it.
+                if seen.len() > 1
+                    && !matches!(
+                        self.load_permit(&attempt).await?.0.state,
+                        PermitState::Publishing
+                    )
+                {
+                    return Err(self.retry());
+                }
+                let store = IdempotencyStoreImpl::new(Arc::clone(&self.storage));
+                return self
+                    .record_landed_commit(
+                        &store,
+                        &attempt,
+                        context.marker_version,
+                        landed,
+                        context.source.clone(),
+                        context.tenant,
+                        context.workspace,
+                    )
+                    .await
+                    .map(Some);
+            }
+            let (permit, _) = self.load_permit(&attempt).await?;
+            match permit.state {
+                PermitState::Publishing => return Err(self.retry()),
+                PermitState::Retired => break,
+                PermitState::Open => {}
+            }
+            let Some(previous) = permit.previous else {
+                break;
+            };
+            previous.restore(&mut attempt);
+        }
+        if current.pending.is_some() || context.pointer.pending.is_some() {
+            return Err(self.retry());
+        }
+        self.check_takeover_history(
+            context.existing_marker,
+            current,
+            &effective,
+            metadata.as_deref().ok_or_else(|| self.retry())?,
+            context.tenant,
+            context.workspace,
+        )
+        .await?;
+        Ok(None)
+    }
+
+    /// Close oldest first. A retired permit then also proves that all of
+    /// its predecessors were retired. A competing publisher wins or loses
+    /// this same CAS, even on stores that reuse pointer versions on restore.
+    async fn retire_attempts(&self, marker: &IdempotencyMarker) -> Result<(), CommitError> {
+        let mut open = Vec::new();
+        let mut attempt = marker.clone();
+        let mut seen = HashSet::new();
+        loop {
+            if !seen.insert(attempt.event_id) {
+                return Err(self.retry());
+            }
+            let (permit, version) = self.load_permit(&attempt).await?;
+            match permit.state {
+                PermitState::Publishing => return Err(self.retry()),
+                PermitState::Retired => break,
+                PermitState::Open => {}
+            }
+            let previous = permit.previous.clone();
+            open.push((permit, version));
+            let Some(previous) = previous else { break };
+            previous.restore(&mut attempt);
+        }
+        for (mut permit, version) in open.into_iter().rev() {
+            permit.state = PermitState::Retired;
+            self.write_permit(&permit, WritePrecondition::MatchesVersion(version))
+                .await?;
+        }
+        Ok(())
+    }
+
+    /// A permit covers one claim chain only. Refuse a gap in that chain's
+    /// visible history, even if the old metadata file is readable. Legacy
+    /// claims without a permit can return 503 indefinitely: an orphan and a
+    /// published attempt followed by pointer restoration are indistinguishable.
+    async fn check_takeover_history(
+        &self,
+        marker: &IdempotencyMarker,
+        pointer: &IcebergTablePointer,
+        effective: &EffectivePointer,
+        metadata: &TableMetadata,
+        tenant: &str,
+        workspace: &str,
+    ) -> Result<(), CommitError> {
+        let base = marker.base_metadata_location.as_str();
+        let previous = effective_previous(pointer, effective);
+        let key = &marker.idempotency_key_hash;
+        let log_mentions_key = |file: &TableMetadata| {
+            file.metadata_log
+                .iter()
+                .any(|entry| names_attempt_for_key(&entry.metadata_file, key))
+        };
+        if metadata.table_uuid.as_uuid() != &marker.table_uuid
+            || names_attempt_for_key(&effective.metadata_location, key)
+            || previous.is_some_and(|location| names_attempt_for_key(location, key))
+            || log_mentions_key(metadata)
+        {
+            return Err(self.retry());
+        }
+
+        let predecessor;
+        let base_metadata = if effective.metadata_location == base {
+            metadata
+        } else {
+            let Some(last) = metadata.metadata_log.last() else {
+                return Err(self.retry());
+            };
+            if previous != Some(base) || last.metadata_file != base {
+                return Err(self.retry());
+            }
+            // Read only the pointer-anchored predecessor, never walk the log.
+            predecessor = self
+                .load_metadata(base, tenant, workspace)
+                .await
+                .map_err(|_| self.retry())?;
+            if last.timestamp_ms != predecessor.last_updated_ms {
+                return Err(self.retry());
+            }
+            if predecessor.table_uuid != metadata.table_uuid
+                || predecessor.last_sequence_number >= metadata.last_sequence_number
+                || log_mentions_key(&predecessor)
+            {
+                return Err(self.retry());
+            }
+            &predecessor
+        };
+
+        // A pruned base could hide a previous incarnation of this key
+        // removed by legacy cleanup. Sequence gaps only veto recovery.
+        if usize::try_from(base_metadata.last_sequence_number)
+            .map_or(true, |n| n > base_metadata.metadata_log.len())
+        {
+            return Err(self.retry());
+        }
+        Ok(())
+    }
+
     /// Takes over a stale in-progress marker for this attempt (#360).
     ///
     /// The marker CAS comes before the pointer fence. An attempt the fence
@@ -860,8 +1224,15 @@ impl<S: StorageBackend> CommitService<S> {
             ..context.existing_marker.clone()
         };
         let idempotency_store = IdempotencyStoreImpl::new(Arc::clone(&self.storage));
+        // Persist A's exact identity before T1 can replace its marker.
+        let permit_version = self
+            .write_permit(
+                &PublicationPermit::new(&marker, Some(context.existing_marker)),
+                WritePrecondition::DoesNotExist,
+            )
+            .await?;
         let marker_version = match idempotency_store
-            .finalize(&marker, context.existing_marker_version)
+            .finalize(&marker, context.marker_version)
             .await?
         {
             FinalizeResult::Success { version } => version,
@@ -870,25 +1241,20 @@ impl<S: StorageBackend> CommitService<S> {
         };
 
         let outcome = self
-            .fence_stale_takeover(TakeoverFenceContext {
-                table_uuid: context.table_uuid,
-                namespace: context.namespace,
-                table: context.table,
-                pointer: context.pointer,
-                pointer_version: context.pointer_version,
-                superseded_marker: context.existing_marker,
-                takeover_marker: &marker,
-                takeover_marker_version: &marker_version,
-                source: context.source,
-                tenant: context.tenant,
-                workspace: context.workspace,
-            })
+            .fence_stale_takeover(
+                StaleTakeoverContext {
+                    marker_version: &marker_version,
+                    ..context
+                },
+                &marker,
+            )
             .await?;
         Ok(match outcome {
             FenceOutcome::Fenced(pointer_version) => StaleTakeoverResult::Acquired {
                 marker: Box::new(marker),
                 marker_version,
                 pointer_version,
+                permit_version,
             },
             FenceOutcome::Reconciled(response) => StaleTakeoverResult::Reconciled(response),
         })
@@ -911,12 +1277,12 @@ impl<S: StorageBackend> CommitService<S> {
     /// after which a superseded attempt may load the newer pointer and only
     /// then claim the key. So after a lost fence the takeover fences again
     /// from the reloaded pointer while it still owns the key (see
-    /// [`Self::reconcile_fence_conflict`]). Once a fence lands, it commits if
-    /// the fenced pointer keeps the table state it loaded, and otherwise
-    /// caches the conflict its commit CAS would have hit.
+    /// [`Self::reconcile_fence_conflict`]). After fencing, it must still retire
+    /// earlier permissions. A restored pointer can reuse an old version.
     async fn fence_stale_takeover(
         &self,
-        context: TakeoverFenceContext<'_>,
+        context: StaleTakeoverContext<'_>,
+        takeover_marker: &IdempotencyMarker,
     ) -> Result<FenceOutcome, CommitError> {
         let pointer_store = PointerStoreImpl::new(Arc::clone(&self.storage));
         let mut base = context.pointer.clone();
@@ -929,21 +1295,30 @@ impl<S: StorageBackend> CommitService<S> {
                 .compare_and_swap(&context.table_uuid, &base_version, &fenced_pointer)
                 .await?
             {
-                CasResult::Success { new_version } if keeps_table_state(context.pointer, &base) => {
-                    return Ok(FenceOutcome::Fenced(new_version));
-                }
-                // Another write, such as a commit, changed the table state
-                // after this takeover loaded the pointer, so its own commit
-                // CAS would conflict. The fence has shut out every earlier
-                // attempt that had not landed, so none of them can land under
-                // the key after the conflict is cached.
-                CasResult::Success { .. } => {
-                    return Err(self.cache_takeover_conflict(&context).await);
+                CasResult::Success { new_version } => {
+                    self.retire_attempts(context.existing_marker).await?;
+                    if keeps_table_state(context.pointer, &base) {
+                        return Ok(FenceOutcome::Fenced(new_version));
+                    }
+                    // The takeover would have lost its commit CAS. Only now
+                    // is it safe to cache that conflict for the key.
+                    let store = IdempotencyStoreImpl::new(Arc::clone(&self.storage));
+                    let err = IcebergError::commit_conflict(
+                        "Table pointer was updated by another writer",
+                    );
+                    self.finalize_failed_marker(
+                        &store,
+                        takeover_marker,
+                        context.marker_version,
+                        &err,
+                    )
+                    .await?;
+                    return Err(err.into());
                 }
                 CasResult::Conflict { .. } => {
                     metrics::record_cas_conflict(COMMIT_ENDPOINT, COMMIT_METHOD, "takeover_fence");
                     match self
-                        .reconcile_fence_conflict(&pointer_store, &context)
+                        .reconcile_fence_conflict(&pointer_store, &context, takeover_marker)
                         .await?
                     {
                         FenceConflict::Reconciled(response) => {
@@ -965,68 +1340,26 @@ impl<S: StorageBackend> CommitService<S> {
         })
     }
 
-    /// Settles a takeover whose pointer fence lost to another write (#360).
-    ///
-    /// - The pointer names the superseded attempt's exact metadata location:
-    ///   that attempt landed before the fence, and the takeover records it
-    ///   (see [`Self::record_superseded_commit`]).
-    /// - A newer metadata location carries this key's hash: an attempt under
-    ///   this key may have landed. Only the superseded location is
-    ///   marker-owned provenance, so this is no proof of a commit, but it
-    ///   rules out caching a failure. The takeover answers 503 and leaves its
-    ///   in-progress marker for the landed attempt to overwrite when it
-    ///   records its commit.
-    /// - A later takeover owns the key, or the key was settled: the takeover
-    ///   answers 503 and leaves the key alone. Fencing now would shut out the
-    ///   key's owner.
-    /// - Otherwise the takeover fences again, from the pointer it reloaded,
-    ///   whether a write that kept the table state, such as another fence, or
-    ///   a commit moved the pointer. Every earlier attempt loaded its pointer
-    ///   before it claimed or took over the key, so before this takeover's
-    ///   marker CAS and this reload, and a fence that lands on the reloaded
-    ///   version shuts all of them out. A late fence by an earlier takeover
-    ///   can still move the pointer first; the next fence then loses and
-    ///   settles here again.
+    /// Resolve the same exact publications and outstanding permissions as a
+    /// fresh retry before deciding whether it is safe to try another fence.
     async fn reconcile_fence_conflict(
         &self,
         pointer_store: &PointerStoreImpl<S>,
-        context: &TakeoverFenceContext<'_>,
+        context: &StaleTakeoverContext<'_>,
+        takeover_marker: &IdempotencyMarker,
     ) -> Result<FenceConflict, CommitError> {
         let idempotency_store = IdempotencyStoreImpl::new(Arc::clone(&self.storage));
-        let tx_store = &self.tx_store;
         let (current_pointer, current_version) = pointer_store
             .load(&context.table_uuid)
             .await?
             .ok_or_else(|| IcebergError::table_not_found(context.namespace, context.table))?;
-        let effective = resolve_effective_metadata_location(&current_pointer, tx_store).await?;
-        let superseded = context.superseded_marker;
-        if effective.metadata_location == superseded.metadata_location {
-            return self
-                .record_superseded_commit(
-                    &idempotency_store,
-                    context,
-                    current_pointer.previous_metadata_location,
-                    effective.snapshot_id,
-                )
-                .await
-                .map(FenceConflict::Reconciled);
-        }
-        if effective.metadata_location != context.pointer.current_metadata_location
-            && names_attempt_for_key(
-                &effective.metadata_location,
-                &superseded.idempotency_key_hash,
-            )
+        if let Some(response) = self
+            .reconcile_in_progress_marker(context, &current_pointer)
+            .await?
         {
-            tracing::warn!(
-                table_uuid = %context.table_uuid,
-                metadata_location = %effective.metadata_location,
-                "Stale takeover lost its fence to a commit under its idempotency key that it cannot attribute; leaving the key for that attempt to record"
-            );
-            return Err(CommitError::RetryAfter {
-                seconds: self.retry_after_seconds(),
-            });
+            return Ok(FenceConflict::Reconciled(response));
         }
-        if !Self::still_owns_marker(&idempotency_store, context.takeover_marker).await? {
+        if !Self::still_owns_marker(&idempotency_store, takeover_marker).await? {
             return Err(CommitError::RetryAfter {
                 seconds: self.retry_after_seconds(),
             });
@@ -1042,65 +1375,87 @@ impl<S: StorageBackend> CommitService<S> {
         ))
     }
 
-    /// Caches the commit conflict for a takeover whose fence landed on a
-    /// pointer whose table state changed after the takeover loaded it (#360).
-    async fn cache_takeover_conflict(&self, context: &TakeoverFenceContext<'_>) -> CommitError {
-        let idempotency_store = IdempotencyStoreImpl::new(Arc::clone(&self.storage));
-        let err = IcebergError::commit_conflict("Table pointer was updated by another writer");
-        if let Err(finalize_err) = self
-            .finalize_failed_marker(
-                &idempotency_store,
-                context.takeover_marker,
-                context.takeover_marker_version,
-                &err,
-            )
-            .await
-        {
-            return finalize_err;
-        }
-        err.into()
-    }
-
-    /// Records the superseded attempt's landed commit for the key (#360).
+    /// Records the landed commit of the attempt `marker` describes as
+    /// `Committed` for its idempotency key, and returns its committed
+    /// response (#360, #526).
     ///
-    /// The location comes from the superseded marker this takeover replaced,
-    /// and the response is read from the metadata file it names, so the proof
-    /// is marker-owned provenance plus readable metadata.
-    async fn record_superseded_commit(
+    /// `marker` is the key's marker as this attempt's claim read it (for a
+    /// takeover, the marker its CAS then replaced), so its metadata location
+    /// is marker-owned provenance, never derived from the key hash; `landed`
+    /// says where the table's history shows that location. The response is
+    /// read from the metadata file there, so the proof is that provenance
+    /// plus readable metadata. A failed read records nothing.
+    /// `marker_version` is the version the caller holds for the key's marker.
+    /// If the marker has moved on, a `Committed` marker is kept, another
+    /// request's marker is left alone and a removed marker is created again
+    /// (see [`Self::finalize_committed_marker`]).
+    #[allow(clippy::too_many_arguments)]
+    async fn record_landed_commit(
         &self,
         store: &IdempotencyStoreImpl<S>,
-        context: &TakeoverFenceContext<'_>,
-        previous_metadata_location: Option<String>,
-        snapshot_id: Option<i64>,
+        marker: &IdempotencyMarker,
+        marker_version: &ObjectVersion,
+        landed: LandedCommit,
+        source: UpdateSource,
+        tenant: &str,
+        workspace: &str,
     ) -> Result<CommitTableResponse, CommitError> {
-        let superseded = context.superseded_marker;
         let response = self
-            .response_from_location(
-                &superseded.metadata_location,
-                context.tenant,
-                context.workspace,
-            )
+            .response_from_location(&marker.metadata_location, tenant, workspace)
             .await?;
-        let finalized = superseded
+        let finalized = marker
             .clone()
             .finalize_committed(response.metadata_location.clone());
-        self.finalize_committed_marker(store, &finalized, context.takeover_marker_version)
+        self.finalize_committed_marker(store, &finalized, marker_version)
             .await?;
-        tracing::warn!(
-            table_uuid = %context.table_uuid,
-            metadata_location = %response.metadata_location,
-            "Stale takeover found the superseded attempt's commit on the pointer; recorded it for the idempotency key"
-        );
+        let (previous_metadata_location, snapshot_id) = match landed {
+            LandedCommit::Current {
+                previous_metadata_location,
+                snapshot_id,
+            } => (previous_metadata_location, snapshot_id),
+            // The attempt's pointer CAS replaced the pointer it loaded, whose
+            // location its marker records as the base.
+            LandedCommit::Covered => (
+                Some(marker.base_metadata_location.clone()),
+                response
+                    .metadata
+                    .get("current-snapshot-id")
+                    .and_then(serde_json::Value::as_i64),
+            ),
+        };
         let _ = self
             .write_committed_receipt(
                 &finalized,
                 &response.metadata_location,
                 previous_metadata_location,
                 snapshot_id,
-                context.source.clone(),
+                source,
             )
             .await;
         Ok(response)
+    }
+
+    /// The metadata file at `location`, whose metadata log a reconcile checks
+    /// (#526).
+    ///
+    /// `base_metadata` is the metadata file `loaded_pointer` names, which the
+    /// caller already read. It is reused when `location` names the same file;
+    /// otherwise that one file is read, and a read error fails the reconcile.
+    /// Earlier metadata files are not walked.
+    async fn metadata_for_log_check<'a>(
+        &self,
+        location: &str,
+        loaded_pointer: &IcebergTablePointer,
+        base_metadata: &'a TableMetadata,
+        tenant: &str,
+        workspace: &str,
+    ) -> Result<Cow<'a, TableMetadata>, CommitError> {
+        if location == loaded_pointer.current_metadata_location {
+            return Ok(Cow::Borrowed(base_metadata));
+        }
+        Ok(Cow::Owned(
+            self.load_metadata(location, tenant, workspace).await?,
+        ))
     }
 
     /// Whether the key's marker is still `takeover_marker`'s in-progress
@@ -1124,30 +1479,52 @@ impl<S: StorageBackend> CommitService<S> {
     /// Records `marker` as `Committed`, starting from `marker_version`.
     ///
     /// Call this only once the commit `marker` names is proven live: after
-    /// this attempt's own pointer CAS succeeded (step 11), or after a stale
-    /// takeover found the superseded attempt's location on the pointer. The
-    /// marker may have moved on since `marker_version` was read: a stale
-    /// takeover replaces it with its own in-progress attempt and may then
-    /// cache a failure. Neither verdict can stand for a request whose commit
-    /// landed, so a conflict reloads the marker and retries at its current
-    /// version (#360). A marker that is already `Committed` is kept, and one
-    /// that records a different request is left alone.
+    /// this attempt's own pointer CAS succeeded (step 11), or from a
+    /// reconcile that found the location in the table's history, before a
+    /// takeover's marker CAS or after its lost fence. The history shows it
+    /// when the pointer names the location, or when the metadata log of the
+    /// metadata file the pointer names lists it (#526). The marker may have
+    /// moved on since `marker_version` was read: a stale takeover replaces it
+    /// with its own in-progress attempt and may then cache a failure. Neither
+    /// verdict can stand for a request whose commit landed, so a conflict
+    /// reloads the marker and retries at its current version (#360). A marker
+    /// that is already `Committed` is kept, and one that records a different
+    /// request is left alone. A marker that is gone, as after idempotency GC
+    /// removed it, is created again, create-only, so that replays keep
+    /// returning the commit instead of applying the request again (#526).
     async fn finalize_committed_marker(
         &self,
         store: &IdempotencyStoreImpl<S>,
         marker: &IdempotencyMarker,
         marker_version: &ObjectVersion,
     ) -> Result<(), CommitError> {
-        let mut expected = marker_version.clone();
+        // `None` once the marker is gone: the next write creates it.
+        let mut expected = Some(marker_version.clone());
         for _ in 0..MAX_COMMITTED_MARKER_FINALIZE_ATTEMPTS {
-            if let FinalizeResult::Success { .. } = store.finalize(marker, &expected).await? {
-                return Ok(());
-            }
-            let Some((current, current_version)) = store
-                .load(&marker.table_uuid, &marker.idempotency_key_hash)
-                .await?
-            else {
-                break;
+            let current = match expected.take() {
+                Some(version) => match store.finalize(marker, &version).await? {
+                    FinalizeResult::Success { .. } => return Ok(()),
+                    FinalizeResult::Conflict { .. } => {
+                        store
+                            .load(&marker.table_uuid, &marker.idempotency_key_hash)
+                            .await?
+                    }
+                },
+                None => match store.claim(marker).await? {
+                    ClaimResult::Success { .. } => return Ok(()),
+                    ClaimResult::Exists {
+                        marker: existing,
+                        version,
+                    } => Some((*existing, version)),
+                },
+            };
+            let Some((current, current_version)) = current else {
+                tracing::warn!(
+                    table_uuid = %marker.table_uuid,
+                    metadata_location = %marker.metadata_location,
+                    "Idempotency marker of a landed commit is gone; creating it again"
+                );
+                continue;
             };
             if current.status == IdempotencyStatus::Committed {
                 return Ok(());
@@ -1155,7 +1532,7 @@ impl<S: StorageBackend> CommitService<S> {
             if current.request_hash != marker.request_hash {
                 break;
             }
-            expected = current_version;
+            expected = Some(current_version);
         }
         Err(CommitError::RetryAfter {
             seconds: self.retry_after_seconds(),
@@ -1206,6 +1583,48 @@ fn keeps_table_state(loaded: &IcebergTablePointer, current: &IcebergTablePointer
     } == *loaded
 }
 
+/// A committed pending update has replaced the raw current location, even
+/// before the coordinator finalizes the pointer.
+fn effective_previous<'a>(
+    pointer: &'a IcebergTablePointer,
+    effective: &EffectivePointer,
+) -> Option<&'a str> {
+    if effective.is_pending {
+        Some(&pointer.current_metadata_location)
+    } else {
+        pointer.previous_metadata_location.as_deref()
+    }
+}
+
+/// How the metadata log of `metadata` lists `location`, the metadata location
+/// of an attempt under the idempotency key hashed to `idempotency_key_hash`
+/// (#526).
+///
+/// The log lists locations oldest first, so an entry after `location` that
+/// carries the key's hash (see [`names_attempt_for_key`]) is a later commit
+/// under the key on top of the attempt's commit. Like the key-hash check of
+/// the pointer, it proves no commit; it only says that some attempt under the
+/// key landed later.
+fn logged_attempt(
+    metadata: &TableMetadata,
+    location: &str,
+    idempotency_key_hash: &str,
+) -> LoggedAttempt {
+    let mut entries = metadata
+        .metadata_log
+        .iter()
+        .map(|entry| entry.metadata_file.as_str());
+    if !entries.any(|file| file == location) {
+        return LoggedAttempt::Unlisted;
+    }
+    // `any` stopped at the exact entry, so the rest of the log follows it.
+    if entries.any(|file| names_attempt_for_key(file, idempotency_key_hash)) {
+        LoggedAttempt::CoveredByKeyAttempt
+    } else {
+        LoggedAttempt::Covered
+    }
+}
+
 /// Whether `location` names a metadata file that an attempt under the
 /// idempotency key hashed to `idempotency_key_hash` writes:
 /// `{seq}-{key_hash}.metadata.json` for the attempt that claimed the key (see
@@ -1233,14 +1652,44 @@ pub(crate) fn apply_updates(
     metadata: &mut TableMetadata,
     updates: &[TableUpdate],
 ) -> IcebergResult<()> {
+    let mut last_added = LastAdded::default();
     for update in updates {
-        apply_update(metadata, update)?;
+        apply_update(metadata, update, &mut last_added)?;
     }
     Ok(())
 }
 
+/// The `-1` id that `set-current-schema`, `set-default-spec` and
+/// `set-default-sort-order` use to name the schema, spec or sort order added
+/// earlier in the same commit (Iceberg REST spec). `PyIceberg` and the Java
+/// client send it when they evolve a schema.
+const LAST_ADDED_ID: i32 = -1;
+
+/// Ids of the schema, partition spec and sort order most recently added in
+/// the commit being applied.
+#[derive(Debug, Default)]
+struct LastAdded {
+    schema: Option<i32>,
+    partition_spec: Option<i32>,
+    sort_order: Option<i32>,
+}
+
+fn resolve_last_added(id: i32, last_added: Option<i32>, kind: &str) -> IcebergResult<i32> {
+    if id != LAST_ADDED_ID {
+        return Ok(id);
+    }
+    last_added.ok_or_else(|| IcebergError::BadRequest {
+        message: format!("Cannot set the last added {kind}: no {kind} was added in this commit"),
+        error_type: "BadRequestException",
+    })
+}
+
 #[allow(clippy::too_many_lines)]
-fn apply_update(metadata: &mut TableMetadata, update: &TableUpdate) -> IcebergResult<()> {
+fn apply_update(
+    metadata: &mut TableMetadata,
+    update: &TableUpdate,
+    last_added: &mut LastAdded,
+) -> IcebergResult<()> {
     match update {
         TableUpdate::AssignUuid { uuid } => {
             metadata.table_uuid = TableUuid::new(*uuid);
@@ -1268,6 +1717,7 @@ fn apply_update(metadata: &mut TableMetadata, update: &TableUpdate) -> IcebergRe
             last_column_id,
         } => {
             metadata.schemas.push(schema.clone());
+            last_added.schema = Some(schema.schema_id);
             let max_field_id = schema.fields.iter().map(|f| f.id).max();
             if let Some(max_field_id) = max_field_id
                 && max_field_id > metadata.last_column_id
@@ -1285,17 +1735,18 @@ fn apply_update(metadata: &mut TableMetadata, update: &TableUpdate) -> IcebergRe
             }
         }
         TableUpdate::SetCurrentSchema { schema_id } => {
+            let schema_id = resolve_last_added(*schema_id, last_added.schema, "schema")?;
             let exists = metadata
                 .schemas
                 .iter()
-                .any(|schema| schema.schema_id == *schema_id);
+                .any(|schema| schema.schema_id == schema_id);
             if !exists {
                 return Err(IcebergError::BadRequest {
                     message: format!("Schema {schema_id} does not exist"),
                     error_type: "BadRequestException",
                 });
             }
-            metadata.current_schema_id = *schema_id;
+            metadata.current_schema_id = schema_id;
         }
         TableUpdate::AddPartitionSpec { spec } => {
             let max_field_id = spec.fields.iter().map(|f| f.field_id).max();
@@ -1305,35 +1756,41 @@ fn apply_update(metadata: &mut TableMetadata, update: &TableUpdate) -> IcebergRe
                 metadata.last_partition_id = max_field_id;
             }
             metadata.partition_specs.push(spec.clone());
+            last_added.partition_spec = Some(spec.spec_id);
         }
         TableUpdate::SetDefaultSpec { spec_id } => {
+            let spec_id =
+                resolve_last_added(*spec_id, last_added.partition_spec, "partition spec")?;
             let exists = metadata
                 .partition_specs
                 .iter()
-                .any(|spec| spec.spec_id == *spec_id);
+                .any(|spec| spec.spec_id == spec_id);
             if !exists {
                 return Err(IcebergError::BadRequest {
                     message: format!("Partition spec {spec_id} does not exist"),
                     error_type: "BadRequestException",
                 });
             }
-            metadata.default_spec_id = *spec_id;
+            metadata.default_spec_id = spec_id;
         }
         TableUpdate::AddSortOrder { sort_order } => {
             metadata.sort_orders.push(sort_order.clone());
+            last_added.sort_order = Some(sort_order.order_id);
         }
         TableUpdate::SetDefaultSortOrder { sort_order_id } => {
+            let sort_order_id =
+                resolve_last_added(*sort_order_id, last_added.sort_order, "sort order")?;
             let exists = metadata
                 .sort_orders
                 .iter()
-                .any(|order| order.order_id == *sort_order_id);
+                .any(|order| order.order_id == sort_order_id);
             if !exists {
                 return Err(IcebergError::BadRequest {
                     message: format!("Sort order {sort_order_id} does not exist"),
                     error_type: "BadRequestException",
                 });
             }
-            metadata.default_sort_order_id = *sort_order_id;
+            metadata.default_sort_order_id = sort_order_id;
         }
         TableUpdate::AddSnapshot { snapshot } => {
             // Interim fix; removed when Arco adopts iceberg-rust's metadata layer. See ADR-047.
@@ -1553,6 +2010,53 @@ mod tests {
     use std::collections::HashMap;
     use uuid::Uuid;
 
+    #[test]
+    fn commit_metadata_defaults_only_omitted_properties() {
+        use serde_json::{Value, json};
+
+        let mut metadata: Value = serde_json::from_slice(include_bytes!(
+            "../tests/fixtures/metadata-corpus/create-unpartitioned.metadata.json"
+        ))
+        .unwrap();
+        for invalid in [
+            Value::Null,
+            json!("owner"),
+            json!([]),
+            json!(true),
+            json!({"owner": 42}),
+            json!({"owner": null}),
+            json!({"owner": {}}),
+            json!({"owner": []}),
+        ] {
+            metadata["properties"] = invalid.clone();
+            let bytes = serde_json::to_vec(&metadata).unwrap();
+            assert!(decode_commit_metadata(&bytes).is_err(), "{invalid}");
+        }
+
+        metadata.as_object_mut().unwrap().remove("properties");
+        let omitted = metadata.to_string();
+        assert!(serde_json::from_str::<TableMetadata>(&omitted).is_err());
+        let decoded = decode_commit_metadata(omitted.as_bytes()).unwrap();
+        assert!(decoded.properties.is_empty());
+        assert_eq!(
+            serde_json::to_value(decoded).unwrap()["properties"],
+            json!({})
+        );
+
+        let prefix = omitted.strip_suffix('}').unwrap();
+        for invalid in [
+            format!("{prefix},\"location\":\"warehouse/table\"}}"),
+            format!("{omitted}\x0c"),
+        ] {
+            assert!(
+                decode_commit_metadata(invalid.as_bytes()).is_err(),
+                "{invalid:?}"
+            );
+        }
+        metadata.as_object_mut().unwrap().remove("metadata-log");
+        assert!(decode_commit_metadata(metadata.to_string().as_bytes()).is_err());
+    }
+
     fn test_metadata() -> TableMetadata {
         TableMetadata {
             extra: serde_json::Map::new(),
@@ -1587,6 +2091,116 @@ mod tests {
             default_sort_order_id: 0,
             sort_orders: vec![],
         }
+    }
+
+    fn schema_with_fields(schema_id: i32, field_ids: &[i32]) -> crate::types::Schema {
+        serde_json::from_value(serde_json::json!({
+            "schema-id": schema_id,
+            "type": "struct",
+            "fields": field_ids
+                .iter()
+                .map(|id| serde_json::json!({
+                    "id": id,
+                    "name": format!("c{id}"),
+                    "required": false,
+                    "type": "string"
+                }))
+                .collect::<Vec<_>>()
+        }))
+        .expect("schema json")
+    }
+
+    #[test]
+    fn set_current_schema_last_added_selects_schema_added_in_same_commit() {
+        let mut metadata = test_metadata();
+        metadata.schemas = vec![schema_with_fields(0, &[1])];
+        let updates = vec![
+            TableUpdate::AddSchema {
+                schema: schema_with_fields(1, &[1, 2]),
+                last_column_id: Some(11),
+            },
+            TableUpdate::SetCurrentSchema { schema_id: -1 },
+        ];
+
+        apply_updates(&mut metadata, &updates).expect("apply");
+
+        assert_eq!(metadata.current_schema_id, 1);
+        assert_eq!(metadata.schemas.len(), 2);
+        assert_eq!(metadata.last_column_id, 11);
+    }
+
+    #[test]
+    fn set_current_schema_last_added_without_added_schema_is_rejected() {
+        let mut metadata = test_metadata();
+        metadata.schemas = vec![schema_with_fields(0, &[1])];
+        let updates = vec![TableUpdate::SetCurrentSchema { schema_id: -1 }];
+
+        let error = apply_updates(&mut metadata, &updates).expect_err("no schema added");
+
+        assert!(
+            error
+                .to_string()
+                .contains("no schema was added in this commit"),
+            "{error}"
+        );
+        assert_eq!(metadata.current_schema_id, 0);
+    }
+
+    #[test]
+    fn set_default_spec_and_sort_order_last_added_select_entries_added_in_same_commit() {
+        let mut metadata = test_metadata();
+        let spec: crate::types::PartitionSpec = serde_json::from_value(serde_json::json!({
+            "spec-id": 3,
+            "future-spec-field": [1, 2],
+            "fields": [
+                {"field-id": 1001, "source-id": 1, "name": "c1_bucket", "transform": "bucket[4]"}
+            ]
+        }))
+        .expect("spec json");
+        let sort_order: crate::types::SortOrder = serde_json::from_value(serde_json::json!({
+            "order-id": 2,
+            "future-order-field": {"enabled": true},
+            "fields": [
+                {"source-id": 1, "transform": "identity", "direction": "asc", "null-order": "nulls-first"}
+            ]
+        }))
+        .expect("sort order json");
+        let updates = vec![
+            TableUpdate::AddPartitionSpec { spec },
+            TableUpdate::SetDefaultSpec { spec_id: -1 },
+            TableUpdate::AddSortOrder { sort_order },
+            TableUpdate::SetDefaultSortOrder { sort_order_id: -1 },
+        ];
+
+        apply_updates(&mut metadata, &updates).expect("apply");
+
+        assert_eq!(metadata.default_spec_id, 3);
+        assert_eq!(metadata.default_sort_order_id, 2);
+        assert_eq!(metadata.last_partition_id, 1001);
+        let stored = serde_json::to_value(&metadata).expect("metadata json");
+        assert_eq!(
+            stored["partition-specs"][0]["future-spec-field"],
+            serde_json::json!([1, 2])
+        );
+        assert_eq!(
+            stored["sort-orders"][0]["future-order-field"],
+            serde_json::json!({"enabled": true})
+        );
+    }
+
+    #[test]
+    fn set_default_spec_last_added_without_added_spec_is_rejected() {
+        let mut metadata = test_metadata();
+        let updates = vec![TableUpdate::SetDefaultSpec { spec_id: -1 }];
+
+        let error = apply_updates(&mut metadata, &updates).expect_err("no spec added");
+
+        assert!(
+            error
+                .to_string()
+                .contains("no partition spec was added in this commit"),
+            "{error}"
+        );
     }
 
     #[test]
@@ -1763,6 +2377,102 @@ mod tests {
             assert!(
                 !names_attempt_for_key(&unrelated, &key_hash),
                 "{unrelated} must not match"
+            );
+        }
+    }
+
+    #[test]
+    fn test_logged_attempt_matches_only_exact_entries() {
+        let key_hash = IdempotencyMarker::hash_key("0190f5d0-0000-7000-8000-000000000001");
+        let claimed = build_metadata_location("gs://bucket/table", 7, &key_hash).expect("location");
+        let mut metadata = test_metadata();
+        metadata.metadata_log = vec![
+            MetadataLogEntry {
+                extra: serde_json::Map::new(),
+                metadata_file: "gs://bucket/table/metadata/00000.metadata.json".to_string(),
+                timestamp_ms: 1,
+            },
+            MetadataLogEntry {
+                extra: serde_json::Map::new(),
+                metadata_file: claimed.clone(),
+                timestamp_ms: 2,
+            },
+        ];
+        assert_eq!(
+            logged_attempt(&metadata, &claimed, &key_hash),
+            LoggedAttempt::Covered
+        );
+        let taken_over =
+            build_takeover_metadata_location("gs://bucket/table", 7, &key_hash, &ulid::Ulid::new())
+                .expect("location");
+        for unlisted in [
+            // Another attempt under the same key: same key hash, other file.
+            taken_over,
+            build_metadata_location("gs://bucket/table", 8, &key_hash).expect("location"),
+            format!("{claimed}/"),
+            claimed.to_uppercase(),
+            "gs://bucket/table/metadata/00001.metadata.json".to_string(),
+        ] {
+            assert!(
+                logged_attempt(&metadata, &unlisted, &key_hash) == LoggedAttempt::Unlisted,
+                "{unlisted} must not match"
+            );
+        }
+        metadata.metadata_log.clear();
+        assert_eq!(
+            logged_attempt(&metadata, &claimed, &key_hash),
+            LoggedAttempt::Unlisted
+        );
+    }
+
+    #[test]
+    fn test_logged_attempt_counts_only_key_attempts_after_the_location() {
+        let key_hash = IdempotencyMarker::hash_key("0190f5d0-0000-7000-8000-000000000001");
+        let other_hash = IdempotencyMarker::hash_key("0190f5d0-0000-7000-8000-000000000002");
+        let base = "gs://bucket/table/metadata/00000.metadata.json".to_string();
+        let claimed = build_metadata_location("gs://bucket/table", 1, &key_hash).expect("location");
+        let later =
+            build_takeover_metadata_location("gs://bucket/table", 2, &key_hash, &ulid::Ulid::new())
+                .expect("location");
+        let other = build_metadata_location("gs://bucket/table", 2, &other_hash).expect("location");
+        let with_log = |files: &[&String]| {
+            let mut metadata = test_metadata();
+            metadata.metadata_log = files
+                .iter()
+                .map(|file| MetadataLogEntry {
+                    extra: serde_json::Map::new(),
+                    metadata_file: (*file).clone(),
+                    timestamp_ms: 0,
+                })
+                .collect();
+            metadata
+        };
+
+        for (log, location, expected) in [
+            (vec![&base, &later], &claimed, LoggedAttempt::Unlisted),
+            (vec![&base, &claimed], &claimed, LoggedAttempt::Covered),
+            // A commit under another key on top proves nothing about K.
+            (
+                vec![&base, &claimed, &other],
+                &claimed,
+                LoggedAttempt::Covered,
+            ),
+            (
+                vec![&base, &claimed, &other, &later],
+                &claimed,
+                LoggedAttempt::CoveredByKeyAttempt,
+            ),
+            // An attempt under K before the location is not on top of it.
+            (
+                vec![&base, &claimed, &later],
+                &later,
+                LoggedAttempt::Covered,
+            ),
+        ] {
+            assert_eq!(
+                logged_attempt(&with_log(&log), location, &key_hash),
+                expected,
+                "{location} in {log:?}"
             );
         }
     }

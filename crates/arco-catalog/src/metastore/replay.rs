@@ -25,6 +25,9 @@ pub struct MetastoreState {
     pub catalog_object_names: BTreeMap<String, String>,
     /// Principals keyed by stable principal ID.
     pub principals: BTreeMap<String, PrincipalRecord>,
+    /// Post-marker bindings, keyed by workspace or tenant principal ID.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub principal_bindings: BTreeMap<String, crate::authz::decision::IdentityBinding>,
     /// Secondary principal name index.
     pub principal_names: BTreeMap<String, String>,
     /// Grants keyed by stable grant ID.
@@ -80,6 +83,13 @@ impl MetastoreState {
                     .insert(record.name.clone(), record.principal_id.clone());
                 self.principals
                     .insert(record.principal_id.clone(), record.clone());
+            }
+            MetastoreMutation::PrincipalIdentityBound {
+                principal_id,
+                binding,
+            } => {
+                self.principal_bindings
+                    .insert(principal_id.clone(), binding.clone());
             }
             MetastoreMutation::GrantUpserted(record) => {
                 self.grants.insert(record.grant_id.clone(), record.clone());

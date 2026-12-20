@@ -29,10 +29,382 @@ use arco_core::{Error as CoreError, Result as CoreResult, ScopedStorage};
 
 use arco_catalog::manifest::{CatalogDomainManifest, DomainManifestPointer, RootManifest};
 use arco_catalog::parquet_util::NamespaceRecord;
+use arco_catalog::storage_allocation::{
+    ALLOCATION_RECORD, CatalogAllocation, CatalogStorageProvisioner, IDENTITY_CLAIM,
+};
 use arco_catalog::tier1_events::CatalogDdlEvent;
 use arco_catalog::write_options::WriteOptions;
 use arco_catalog::{CatalogWriter, Tier1Compactor, Tier1Writer};
-use arco_core::CatalogDomain;
+use arco_core::{CatalogDomain, CatalogPaths};
+
+fn allocation() -> CatalogAllocation {
+    CatalogAllocation {
+        tenant: "acme".into(),
+        workspace: "production".into(),
+        storage_bucket: "s3://catalog".into(),
+        operation_id: uuid::Uuid::new_v4(),
+        adopt_existing: false,
+    }
+}
+
+fn assert_allocation_diagnostic(error: &CoreError, stage: &str, cause: &str) {
+    use std::error::Error;
+
+    assert!(error.to_string().contains(stage), "{error:?}");
+    let mut source = error.source();
+    while let Some(error) = source {
+        if error.to_string().contains(cause) {
+            return;
+        }
+        source = error.source();
+    }
+    panic!("missing cause {cause:?}: {error:?}");
+}
+
+#[tokio::test]
+async fn allocation_diagnostic_identifies_adoption_precheck_before_reservation() {
+    let registry = Arc::new(MemoryBackend::new());
+    let data = Arc::new(FailingBackend::new());
+    let storage = ScopedStorage::new(data.clone(), "acme", "production").unwrap();
+    Tier1Writer::new(storage).initialize().await.unwrap();
+    let mut allocation = allocation();
+    allocation.adopt_existing = true;
+    let owner = || {
+        CatalogStorageProvisioner::new(registry.clone(), data.clone(), allocation.clone()).unwrap()
+    };
+    data.fail_on_read("tenant=acme/workspace=production/manifests/root.manifest.json");
+    let error = owner().provision().await.unwrap_err();
+    assert!(registry.list("").await.unwrap().is_empty());
+    assert!(owner().open().await.is_err());
+    owner().provision().await.unwrap();
+    assert!(owner().open().await.is_ok());
+    assert_allocation_diagnostic(&error, "validate_existing_catalog", "Injected read failure");
+}
+
+#[tokio::test]
+async fn allocation_diagnostic_distinguishes_claim_read_from_initialization() {
+    for (stage, fault, write) in [
+        ("read_identity_claim", IDENTITY_CLAIM, false),
+        ("initialize_catalog", "locks/catalog.lock.json", true),
+        (
+            "validate_pending_adoption",
+            CatalogPaths::ROOT_MANIFEST,
+            false,
+        ),
+    ] {
+        let registry = Arc::new(FailingBackend::new());
+        let data = Arc::new(FailingBackend::new());
+        let storage = ScopedStorage::new(data.clone(), "acme", "production").unwrap();
+        Tier1Writer::new(storage.clone())
+            .initialize()
+            .await
+            .unwrap();
+        let mut before = Vec::new();
+        for object in data.list("").await.unwrap() {
+            if !object.path.contains("/locks/") {
+                let bytes = data.get(&object.path).await.unwrap();
+                before.push((object.path, object.version, bytes));
+            }
+        }
+        let mut allocation = allocation();
+        allocation.adopt_existing = true;
+        let owner = || {
+            CatalogStorageProvisioner::new(registry.clone(), data.clone(), allocation.clone())
+                .unwrap()
+        };
+        // Retain a pending allocation so a claim-read fault cannot be consumed
+        // by the initial preflight HEAD. Retry always uses the same operation.
+        data.fail_on_write(&format!(
+            "tenant=acme/workspace=production/{IDENTITY_CLAIM}"
+        ));
+        assert!(owner().provision().await.is_err());
+        let path = format!("tenant=acme/workspace=production/{fault}");
+        if write {
+            data.fail_on_write(&path);
+        } else {
+            data.fail_on_read(&path);
+        }
+        let error = owner().provision().await.unwrap_err();
+        let record_path = format!("tenant=acme/workspace=production/{ALLOCATION_RECORD}");
+        let pending: serde_json::Value =
+            serde_json::from_slice(&registry.get(&record_path).await.unwrap()).unwrap();
+        assert_eq!(pending["ready"], false);
+        assert!(owner().open().await.is_err());
+        owner().provision().await.unwrap();
+        assert!(owner().open().await.is_ok());
+        for (path, version, bytes) in before {
+            assert_eq!(data.get(&path).await.unwrap(), bytes, "{stage}: {path}");
+            assert_eq!(data.head(&path).await.unwrap().unwrap().version, version);
+        }
+        assert_allocation_diagnostic(&error, stage, "Injected");
+    }
+}
+
+#[tokio::test]
+async fn allocation_diagnostic_preserves_ready_state_after_validation_failure() {
+    let registry = Arc::new(MemoryBackend::new());
+    let data = Arc::new(FailingBackend::new());
+    let allocation = allocation();
+    let owner = || {
+        CatalogStorageProvisioner::new(registry.clone(), data.clone(), allocation.clone()).unwrap()
+    };
+    owner().provision().await.unwrap();
+    let record_path = format!("tenant=acme/workspace=production/{ALLOCATION_RECORD}");
+    let before = registry.head(&record_path).await.unwrap().unwrap();
+    data.fail_on_read("tenant=acme/workspace=production/manifests/root.manifest.json");
+    let error = owner().provision().await.unwrap_err();
+    assert_eq!(
+        registry.head(&record_path).await.unwrap().unwrap().version,
+        before.version
+    );
+    owner().provision().await.unwrap();
+    assert!(owner().open().await.is_ok());
+    assert_allocation_diagnostic(&error, "validate_ready_catalog", "Injected read failure");
+}
+
+#[tokio::test]
+async fn allocation_survives_complete_catalog_loss() {
+    let registry = Arc::new(MemoryBackend::new());
+    let data = Arc::new(MemoryBackend::new());
+    let allocation = allocation();
+    let owner = || {
+        CatalogStorageProvisioner::new(registry.clone(), data.clone(), allocation.clone()).unwrap()
+    };
+    assert!(owner().open().await.is_err());
+    owner().provision().await.unwrap();
+    let checked = owner().open().await.unwrap();
+    let scoped = ScopedStorage::new(checked.clone(), "acme", "production").unwrap();
+    assert!(Tier1Writer::new(scoped.clone()).initialize().await.is_ok());
+    assert!(scoped.delete(IDENTITY_CLAIM).await.is_err());
+    assert!(
+        checked
+            .head("tenant=other/workspace=production/manifests/root.manifest.json")
+            .await
+            .is_err()
+    );
+    for object in data.list("").await.unwrap() {
+        data.delete(&object.path).await.unwrap();
+    }
+    assert!(Tier1Writer::new(scoped).initialize().await.is_err());
+    assert!(owner().open().await.is_err());
+    assert!(owner().provision().await.is_err());
+    assert!(data.list("").await.unwrap().is_empty());
+    assert_eq!(registry.list("").await.unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn allocation_refuses_conflicting_operation_and_wrong_backend() {
+    let registry = Arc::new(MemoryBackend::new());
+    let data = Arc::new(MemoryBackend::new());
+    let allocation = allocation();
+    CatalogStorageProvisioner::new(registry.clone(), data.clone(), allocation.clone())
+        .unwrap()
+        .provision()
+        .await
+        .unwrap();
+    let mut other = allocation.clone();
+    other.operation_id = uuid::Uuid::new_v4();
+    assert!(
+        CatalogStorageProvisioner::new(registry.clone(), data, other)
+            .unwrap()
+            .provision()
+            .await
+            .is_err()
+    );
+    let empty = Arc::new(MemoryBackend::new());
+    assert!(
+        CatalogStorageProvisioner::new(registry, empty.clone(), allocation)
+            .unwrap()
+            .open()
+            .await
+            .is_err()
+    );
+    assert!(empty.list("").await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn allocation_reconciles_lost_reserve_claim_and_completion_responses() {
+    for phase in ["reserve", "claim", "complete"] {
+        let registry = Arc::new(FailingBackend::new());
+        let data = Arc::new(FailingBackend::new());
+        let allocation = allocation();
+        let owner = || {
+            CatalogStorageProvisioner::new(registry.clone(), data.clone(), allocation.clone())
+                .unwrap()
+        };
+        let record = format!("tenant=acme/workspace=production/{ALLOCATION_RECORD}");
+        let claim = format!("tenant=acme/workspace=production/{IDENTITY_CLAIM}");
+        if phase == "complete" {
+            data.fail_on_write.write().unwrap().insert(claim.clone());
+            assert!(owner().provision().await.is_err());
+        }
+        if phase == "claim" {
+            data.fail_after_write.write().unwrap().insert(claim);
+        } else {
+            registry.fail_after_write.write().unwrap().insert(record);
+        }
+        let error = owner().provision().await.unwrap_err();
+        owner().provision().await.unwrap();
+        assert!(owner().open().await.is_ok(), "{phase}");
+        let stage = match phase {
+            "reserve" => "reserve_allocation",
+            "claim" => "write_identity_claim",
+            "complete" => "publish_ready_allocation",
+            _ => unreachable!(),
+        };
+        assert_allocation_diagnostic(&error, stage, "Injected lost write response");
+    }
+}
+
+#[tokio::test]
+async fn allocation_pending_or_missing_external_record_never_serves() {
+    let registry = Arc::new(FailingBackend::new());
+    let data = Arc::new(FailingBackend::new());
+    let allocation = allocation();
+    let owner = || {
+        CatalogStorageProvisioner::new(registry.clone(), data.clone(), allocation.clone()).unwrap()
+    };
+    data.fail_on_write
+        .write()
+        .unwrap()
+        .insert(format!("tenant=acme/workspace=production/{IDENTITY_CLAIM}"));
+    assert!(owner().provision().await.is_err());
+    assert!(owner().open().await.is_err());
+    owner().provision().await.unwrap();
+    let checked = owner().open().await.unwrap();
+    registry
+        .delete(&format!(
+            "tenant=acme/workspace=production/{ALLOCATION_RECORD}"
+        ))
+        .await
+        .unwrap();
+    assert!(
+        checked
+            .get("tenant=acme/workspace=production/manifests/root.manifest.json")
+            .await
+            .is_err()
+    );
+    assert!(owner().provision().await.is_err());
+}
+
+#[tokio::test]
+async fn allocation_enrollment_preserves_existing_heads() {
+    let registry = Arc::new(MemoryBackend::new());
+    let data = Arc::new(MemoryBackend::new());
+    let storage = ScopedStorage::new(data.clone(), "acme", "production").unwrap();
+    Tier1Writer::new(storage.clone())
+        .initialize()
+        .await
+        .unwrap();
+    let before = storage.get_raw(CatalogPaths::ROOT_MANIFEST).await.unwrap();
+    let mut allocation = allocation();
+    assert!(
+        CatalogStorageProvisioner::new(registry.clone(), data.clone(), allocation.clone())
+            .unwrap()
+            .provision()
+            .await
+            .is_err()
+    );
+    allocation.adopt_existing = true;
+    CatalogStorageProvisioner::new(registry.clone(), data.clone(), allocation.clone())
+        .unwrap()
+        .provision()
+        .await
+        .unwrap();
+    assert_eq!(
+        storage.get_raw(CatalogPaths::ROOT_MANIFEST).await.unwrap(),
+        before
+    );
+    assert!(
+        CatalogStorageProvisioner::new(registry, data, allocation)
+            .unwrap()
+            .open()
+            .await
+            .is_ok()
+    );
+}
+
+#[tokio::test]
+async fn allocation_pending_adoption_refuses_lost_original_state() {
+    let registry = Arc::new(FailingBackend::new());
+    let data = Arc::new(MemoryBackend::new());
+    let scoped = ScopedStorage::new(data.clone(), "acme", "production").unwrap();
+    Tier1Writer::new(scoped).initialize().await.unwrap();
+    let mut allocation = allocation();
+    allocation.adopt_existing = true;
+    let owner = || {
+        CatalogStorageProvisioner::new(registry.clone(), data.clone(), allocation.clone()).unwrap()
+    };
+    registry.fail_after_write.write().unwrap().insert(format!(
+        "tenant=acme/workspace=production/{ALLOCATION_RECORD}"
+    ));
+    assert!(owner().provision().await.is_err());
+    for object in data.list("").await.unwrap() {
+        data.delete(&object.path).await.unwrap();
+    }
+    assert!(owner().provision().await.is_err());
+    assert!(owner().open().await.is_err());
+    assert!(data.list("").await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn allocation_rejects_corrupt_claim_and_unavailable_registry() {
+    for bytes in [
+        Bytes::from_static(b"invalid"),
+        Bytes::from(vec![b' '; 4097]),
+    ] {
+        let registry = Arc::new(FailingBackend::new());
+        let data = Arc::new(MemoryBackend::new());
+        let allocation = allocation();
+        let owner = || {
+            CatalogStorageProvisioner::new(registry.clone(), data.clone(), allocation.clone())
+                .unwrap()
+        };
+        owner().provision().await.unwrap();
+        let checked = owner().open().await.unwrap();
+        let root = "tenant=acme/workspace=production/manifests/root.manifest.json";
+        assert!(checked.head(root).await.is_ok());
+        registry.fail_on_read(&format!(
+            "tenant=acme/workspace=production/{ALLOCATION_RECORD}"
+        ));
+        let uncommitted = "tenant=acme/workspace=production/ledger/catalog/uncommitted.json";
+        assert!(
+            checked
+                .put(uncommitted, Bytes::new(), WritePrecondition::DoesNotExist)
+                .await
+                .is_err()
+        );
+        assert!(data.head(uncommitted).await.unwrap().is_none());
+        assert!(
+            checked
+                .head("tenant=acme/workspace=production-other/x")
+                .await
+                .is_err()
+        );
+        assert!(
+            checked
+                .head("tenant=acme/workspace=production/../x")
+                .await
+                .is_err()
+        );
+        let claim = format!("tenant=acme/workspace=production/{IDENTITY_CLAIM}");
+        assert!(
+            checked
+                .put(&claim, bytes.clone(), WritePrecondition::None)
+                .await
+                .is_err()
+        );
+        data.put(&claim, bytes, WritePrecondition::None)
+            .await
+            .unwrap();
+        assert!(checked.head(root).await.is_err());
+        assert!(owner().open().await.is_err());
+        assert!(owner().provision().await.is_err());
+        registry.fail_all();
+        assert!(checked.head(root).await.is_err());
+        assert!(owner().open().await.is_err());
+    }
+}
 
 // ============================================================================
 // FailingBackend - Configurable failure injection
@@ -46,12 +418,16 @@ pub struct FailingBackend {
     inner: MemoryBackend,
     /// Paths that should fail on next write (exact match).
     fail_on_write: Arc<RwLock<HashSet<String>>>,
+    /// Paths whose next successful write loses its response.
+    fail_after_write: Arc<RwLock<HashSet<String>>>,
     /// Paths that should return a synthetic precondition failure on next write.
     fail_precondition_on_write: Arc<RwLock<HashSet<String>>>,
     /// Paths that should fail on next read (exact match).
     fail_on_read: Arc<RwLock<HashSet<String>>>,
     /// If true, fail all operations (simulates total backend failure).
     fail_all: AtomicBool,
+    /// Simulates a role without prefix-list permission.
+    deny_list: AtomicBool,
 }
 
 impl FailingBackend {
@@ -60,9 +436,11 @@ impl FailingBackend {
         Self {
             inner: MemoryBackend::new(),
             fail_on_write: Arc::new(RwLock::new(HashSet::new())),
+            fail_after_write: Arc::new(RwLock::new(HashSet::new())),
             fail_precondition_on_write: Arc::new(RwLock::new(HashSet::new())),
             fail_on_read: Arc::new(RwLock::new(HashSet::new())),
             fail_all: AtomicBool::new(false),
+            deny_list: AtomicBool::new(false),
         }
     }
 
@@ -168,7 +546,16 @@ impl StorageBackend for FailingBackend {
                 .map_or_else(|| "0".to_string(), |meta| meta.version);
             return Ok(WriteResult::PreconditionFailed { current_version });
         }
-        self.inner.put(path, data, precondition).await
+        let result = self.inner.put(path, data, precondition).await?;
+        if matches!(result, WriteResult::Success { .. })
+            && self.fail_after_write.write().unwrap().remove(path)
+        {
+            return Err(CoreError::Storage {
+                message: format!("Injected lost write response: {path}"),
+                source: None,
+            });
+        }
+        Ok(result)
     }
 
     async fn delete(&self, path: &str) -> CoreResult<()> {
@@ -182,7 +569,7 @@ impl StorageBackend for FailingBackend {
     }
 
     async fn list(&self, prefix: &str) -> CoreResult<Vec<ObjectMeta>> {
-        if self.fail_all.load(Ordering::SeqCst) {
+        if self.fail_all.load(Ordering::SeqCst) || self.deny_list.load(Ordering::SeqCst) {
             return Err(CoreError::Storage {
                 message: format!("Injected list failure: {prefix}"),
                 source: None,
@@ -498,6 +885,204 @@ async fn tier1_catalog_projection_read_failure_preserves_visible_catalogs() {
         "the committed catalog must remain visible"
     );
     assert_eq!(catalogs[0].name, "default");
+}
+
+/// Known-key storage permissions suffice for provisioning and recovery refusal.
+#[tokio::test]
+async fn tier1_initialize_does_not_require_list_permission() {
+    let backend = Arc::new(FailingBackend::new());
+    backend.deny_list.store(true, Ordering::SeqCst);
+    let storage = ScopedStorage::new(backend, TEST_TENANT, TEST_WORKSPACE).expect("scope");
+    let writer = CatalogWriter::new(storage.clone());
+    writer.initialize().await.expect("provision without LIST");
+    writer.initialize().await.expect("open without LIST");
+    storage
+        .delete(CatalogPaths::BOOTSTRAP)
+        .await
+        .expect("simulate legacy catalog");
+    writer.initialize().await.expect("adopt without LIST");
+    storage
+        .delete(CatalogPaths::BOOTSTRAP)
+        .await
+        .expect("remove marker");
+    storage
+        .delete(CatalogPaths::ROOT_MANIFEST)
+        .await
+        .expect("remove root");
+    assert!(matches!(
+        writer.initialize().await,
+        Err(arco_catalog::CatalogError::InvariantViolation { .. })
+    ));
+    assert!(
+        storage
+            .head_raw(CatalogPaths::ROOT_MANIFEST)
+            .await
+            .expect("head")
+            .is_none()
+    );
+}
+
+/// Every interrupted scaffolding write can be resumed by a new writer.
+#[tokio::test]
+async fn tier1_initialize_resumes_interrupted_provisioning() {
+    let mut paths = vec![
+        CatalogPaths::BOOTSTRAP.to_string(),
+        CatalogPaths::ROOT_MANIFEST.to_string(),
+        CatalogPaths::domain_manifest(CatalogDomain::Executions),
+    ];
+    for domain in [
+        CatalogDomain::Catalog,
+        CatalogDomain::Lineage,
+        CatalogDomain::Search,
+    ] {
+        paths.push(CatalogPaths::domain_manifest_pointer(domain));
+        paths.push(CatalogPaths::domain_manifest_snapshot(
+            domain,
+            arco_catalog::manifest::INITIAL_MANIFEST_ID,
+        ));
+    }
+    for path in paths {
+        let backend = Arc::new(FailingBackend::new());
+        let storage =
+            ScopedStorage::new(backend.clone(), TEST_TENANT, TEST_WORKSPACE).expect("scope");
+        backend.fail_on_write(&scoped_path(TEST_TENANT, TEST_WORKSPACE, &path));
+        assert!(
+            CatalogWriter::new(storage.clone())
+                .initialize()
+                .await
+                .is_err(),
+            "expected failure at {path}"
+        );
+
+        CatalogWriter::new(storage.clone())
+            .initialize()
+            .await
+            .expect("resume with a new writer");
+        let manifest = Tier1Writer::new(storage.clone())
+            .read_manifest()
+            .await
+            .expect("complete catalog");
+        assert_eq!(manifest.catalog.snapshot_version, 0);
+        assert_eq!(
+            storage
+                .get_raw(CatalogPaths::BOOTSTRAP)
+                .await
+                .expect("bootstrap")
+                .as_ref(),
+            b"\"initialized\""
+        );
+    }
+}
+
+/// Completion errors, conflicts, and lost responses never authorize a fresh bootstrap.
+#[tokio::test]
+async fn tier1_initialize_reconciles_completion_failures() {
+    for fault in ["error", "conflict", "lost_response"] {
+        let backend = Arc::new(FailingBackend::new());
+        let storage =
+            ScopedStorage::new(backend.clone(), TEST_TENANT, TEST_WORKSPACE).expect("scope");
+        backend.fail_on_write(&scoped_path(
+            TEST_TENANT,
+            TEST_WORKSPACE,
+            CatalogPaths::ROOT_MANIFEST,
+        ));
+        assert!(
+            CatalogWriter::new(storage.clone())
+                .initialize()
+                .await
+                .is_err()
+        );
+        let marker_path = scoped_path(TEST_TENANT, TEST_WORKSPACE, CatalogPaths::BOOTSTRAP);
+        match fault {
+            "error" => backend.fail_on_write(&marker_path),
+            "conflict" => backend.fail_precondition_on_write(&marker_path),
+            _ => {
+                backend
+                    .fail_after_write
+                    .write()
+                    .unwrap()
+                    .insert(marker_path);
+            }
+        }
+        assert!(
+            CatalogWriter::new(storage.clone())
+                .initialize()
+                .await
+                .is_err()
+        );
+        let pointer_path = CatalogPaths::domain_manifest_pointer(CatalogDomain::Catalog);
+        let pointer = storage.get_raw(&pointer_path).await.expect("pointer");
+        CatalogWriter::new(storage.clone())
+            .initialize()
+            .await
+            .expect("reconcile completion");
+        assert_eq!(
+            storage.get_raw(&pointer_path).await.expect("pointer"),
+            pointer
+        );
+        Tier1Writer::new(storage)
+            .read_manifest()
+            .await
+            .expect("complete catalog");
+    }
+}
+
+/// A transient read failure must not turn an initialized catalog into empty state.
+#[tokio::test]
+async fn tier1_initialize_preserves_state_on_read_failure() {
+    let backend = Arc::new(FailingBackend::new());
+    let storage = ScopedStorage::new(backend.clone(), TEST_TENANT, TEST_WORKSPACE).expect("scope");
+    let writer = CatalogWriter::new(storage.clone());
+    writer.initialize().await.expect("initialize");
+    let root = storage
+        .get_raw(CatalogPaths::ROOT_MANIFEST)
+        .await
+        .expect("root");
+    for path in [
+        CatalogPaths::BOOTSTRAP.to_string(),
+        CatalogPaths::ROOT_MANIFEST.to_string(),
+        CatalogPaths::domain_manifest_pointer(CatalogDomain::Lineage),
+    ] {
+        backend.fail_on_read(&scoped_path(TEST_TENANT, TEST_WORKSPACE, &path));
+        assert!(matches!(
+            writer.initialize().await,
+            Err(arco_catalog::CatalogError::Storage { .. })
+        ));
+        assert_eq!(
+            storage
+                .get_raw(CatalogPaths::ROOT_MANIFEST)
+                .await
+                .expect("root"),
+            root
+        );
+        writer.initialize().await.expect("retry read");
+
+        let before = backend.list("").await.expect("inventory");
+        backend.fail_on_read(&scoped_path(TEST_TENANT, TEST_WORKSPACE, &path));
+        let open = || {
+            arco_catalog::CatalogAuthority::legacy(
+                storage.clone(),
+                Arc::new(Tier1Compactor::new(storage.clone())),
+            )
+        };
+        assert!(
+            open().await.is_err(),
+            "authority must refuse read failure at {path}"
+        );
+        let after = backend.list("").await.expect("inventory");
+        assert_eq!(
+            before
+                .iter()
+                .map(|o| (&o.path, &o.version))
+                .collect::<Vec<_>>(),
+            after
+                .iter()
+                .map(|o| (&o.path, &o.version))
+                .collect::<Vec<_>>(),
+            "authority refusal must not mutate storage"
+        );
+        assert!(open().await.is_ok(), "fresh retry recovers");
+    }
 }
 
 /// Test idempotent initialization survives backend hiccups.

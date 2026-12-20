@@ -23,6 +23,8 @@ cloud account or credentials are required.
 uv run scripts/flow_dogfood_stack.py
 ```
 
+The managed emulator starts empty and the launcher provisions its Flow workspace before starting writers. For an existing external emulator, provision a newly allocated workspace first using the [Flow provisioning procedure](control-plane-repair-and-dark-launch.md#provisioning-a-flow-workspace).
+
 This builds the packaged binaries with Cargo, starts the stack, deploys
 `scripts/flow_dogfood/project`, prints the coordinates, and runs until
 `Ctrl-C`. To also run the example DAG once after startup:

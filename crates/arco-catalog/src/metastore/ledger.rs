@@ -16,6 +16,11 @@
 //! ([`MetastoreLedger::repair_slots`]).
 
 pub mod bootstrap;
+#[allow(
+    dead_code,
+    reason = "internal migration checkpoint awaits an admission caller"
+)]
+mod checkpoint;
 mod filler;
 mod head;
 pub(crate) mod migration;

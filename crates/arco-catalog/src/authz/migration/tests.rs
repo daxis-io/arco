@@ -5,6 +5,7 @@
     clippy::panic
 )]
 
+mod durable_checkpoint;
 mod frozen_preflight;
 
 use std::ops::Range;

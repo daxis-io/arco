@@ -67,12 +67,10 @@ impl IndexedCaptureInventory {
         let expected_version = &self.record_version;
         self.inventory
             .advance(|| async {
-                let (_, bytes, version) =
-                    store.read_record_bound(id, Utc::now()).await.map_err(|_| {
-                        arco_indexed_state::Error::Invalid(
-                            "capture record unavailable during inventory",
-                        )
-                    })?;
+                let (_, bytes, version) = store
+                    .read_record_bound(id, Utc::now())
+                    .await
+                    .map_err(admission_error)?;
                 if &bytes != expected_bytes
                     || &version != expected_version
                     || deadline <= Utc::now()
@@ -113,6 +111,15 @@ fn engine_error(error: arco_indexed_state::Error) -> CatalogError {
     match error {
         arco_indexed_state::Error::Storage(error) => error.into(),
         other => invalid(other.to_string()),
+    }
+}
+
+fn admission_error(error: CatalogError) -> arco_indexed_state::Error {
+    match error {
+        CatalogError::Storage { message } => {
+            arco_indexed_state::Error::Storage(arco_core::Error::storage(message))
+        }
+        _ => arco_indexed_state::Error::Invalid("capture record unavailable during inventory"),
     }
 }
 
@@ -443,6 +450,20 @@ mod tests {
         assert!(store.dependency_paths("large").await.is_err());
         assert!(backend.counts.snapshot()[1] <= 32);
         assert_eq!(backend.counts.snapshot()[4], 0);
+    }
+
+    #[test]
+    fn admission_storage_failure_remains_retryable() {
+        let error = engine_error(admission_error(CatalogError::Storage {
+            message: "temporary backend failure".into(),
+        }));
+        assert!(
+            matches!(error, CatalogError::Storage { ref message } if message.contains("temporary backend failure"))
+        );
+        assert!(matches!(
+            engine_error(admission_error(invalid("expired"))),
+            CatalogError::Validation { .. }
+        ));
     }
 
     #[tokio::test]

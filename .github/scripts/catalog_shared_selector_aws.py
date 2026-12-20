@@ -65,6 +65,7 @@ def trusted_policy(path, owner=0, anchor=Path("/")):
             and re.fullmatch(r"[a-z]{2}(?:-[a-z]+)+-[0-9]+", policy["region"])
             and re.fullmatch(r"[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]", policy["bucket"])
             and re.fullmatch(r"(?:[a-z0-9-]+/)+", policy["namespace"]), "invalid approved scope")
+    admitted_scope(policy)
     return policy
 
 
@@ -163,6 +164,18 @@ def admit(scope, response):
     return prefix, expiry, session
 
 
+def inventory_receipt(helper, policy, scope, prefix, evidence):
+    require(sha256(helper) == policy["helper_sha256"], "reviewed operator changed before inventory")
+    receipt = operator(helper, "inventory", scope | {"prefix": prefix})
+    require(receipt["scope"] == scope and receipt["inventory_principal"] == scope["inventory_principal"]
+            and receipt["separate_inventory_identity"] is True and receipt["inventory_read_only"] is True,
+            "inventory requires the approved separate read-only principal")
+    save(evidence, {key: receipt[key] for key in
+                    ("scope", "inventory_principal", "separate_inventory_identity", "inventory_read_only", "inventory")})
+    inventory_at(receipt["inventory"], prefix)
+    return receipt["inventory"]
+
+
 def run(args, evidence, policy):
     checkout(policy)
     scope = admitted_scope(policy)
@@ -173,7 +186,9 @@ def run(args, evidence, policy):
     with ZipFile(helper) as bundle:
         require(bundle.namelist().count("__main__.py") == 1, "reviewed helper must be a single Python zipapp")
     verified_copy(args.actor, actor, policy["binary_sha256"], 0o500)
-    save(evidence / "build.json", {"base": BASE, **{key: policy[key] for key in IDENTITY}})
+    save(evidence / "build.json", {"base": BASE, **{key: policy[key] for key in IDENTITY},
+                                   "lockfile_sha256": sha256(Path("Cargo.lock")),
+                                   "toolchain_sha256": sha256(Path("rust-toolchain.toml"))})
     checkout(policy)
     require(sha256(helper) == policy["helper_sha256"] and sha256(actor) == policy["binary_sha256"],
             "qualification inputs changed before admission")
@@ -189,25 +204,22 @@ def run(args, evidence, policy):
                      "AWS_VIRTUAL_HOSTED_STYLE_REQUEST": "false", "AWS_EC2_METADATA_DISABLED": "true",
                      "ARCO_SELECTOR_ACTOR_DIRECTORY": str(scratch),
                      "ARCO_SELECTOR_AWS_ADMISSION": str(launch_file)}
+    scoped_prefix = prefix + "/"
+    before = inventory_receipt(helper, policy, scope, scoped_prefix, evidence / "before-launch.json")
+    require(before["Versions"] == [], "prefix became occupied before launch")
     checkout(policy)
-    require(sha256(actor) == policy["binary_sha256"] and expiry - datetime.now(UTC).timestamp() > 270,
-            "actor identity or session changed before spawn")
+    require(sha256(actor) == policy["binary_sha256"], "actor changed before spawn")
+    require(expiry - datetime.now(UTC).timestamp() > 270, "session lifetime too short after inventory")
     status = parent = None
     try:
         with (evidence / "actor.log").open("xb") as log:
             status, parent = actor_status(actor, env, log)
     finally:
         save(evidence / "actor-status.json", {"status": status, "pid": parent})
-        require(sha256(helper) == policy["helper_sha256"], "reviewed operator changed before inventory")
-        after = operator(helper, "inventory", scope | {"prefix": prefix + "/"})
-        require(after["scope"] == scope and after["inventory_principal"] == scope["inventory_principal"]
-                and after["separate_inventory_identity"] is True and after["inventory_read_only"] is True,
-                "inventory requires the approved separate read-only principal")
-        save(evidence / "after.json", after["inventory"])
-        inventory_at(after["inventory"], prefix + "/")
+        after = inventory_receipt(helper, policy, scope, scoped_prefix, evidence / "after.json")
     require(status == 0 and parent is not None and sha256(actor) == policy["binary_sha256"],
             "staged actor failed or changed")
-    result = verify((evidence / "actor.log").read_text().splitlines(), after["inventory"], prefix + "/", parent)
+    result = verify((evidence / "actor.log").read_text().splitlines(), after, scoped_prefix, parent)
     save(evidence / "qualification.json", {"transport": "AWS regional S3 over HTTPS", **result})
 
 

@@ -115,7 +115,13 @@ if sys.argv[1] == "admit":
 else:
     assert sys.argv[1] == "inventory"
     assert request == {SCOPE | {"prefix": PREFIX + "/"}!r}
-    print(json.dumps({after!r}))
+    from pathlib import Path
+    flag = Path("inventory-called")
+    if flag.exists():
+        print(json.dumps({after!r}))
+    else:
+        flag.touch()
+        print(json.dumps({after | {"inventory": EMPTY}!r}))
 """)
             actor = root / "input-actor"
             actor.write_text(f"""#!{sys.executable}
@@ -159,3 +165,27 @@ for line in {log!r}:
                 with self.assertRaisesRegex(SystemExit, "input digest"):
                     aws.run(args, evidence, policy)
             operator.assert_not_called()
+
+    def test_inventory_is_rechecked_before_starting_actor(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            helper, actor = root / "input.pyz", root / "input-actor"
+            with ZipFile(helper, "w") as archive:
+                archive.writestr("__main__.py", "raise AssertionError('helper executed')")
+            actor.write_bytes(b"synthetic executable")
+            args = SimpleNamespace(private_helper=helper, actor=actor)
+            policy = SCOPE | dict(source_sha="a" * 40, source_tree="b" * 40,
+                                  helper_sha256=aws.sha256(helper), binary_sha256=aws.sha256(actor))
+            _, occupied = synthetic_result()
+            receipt = dict(scope=SCOPE, inventory_principal=SCOPE["inventory_principal"],
+                           separate_inventory_identity=True, inventory_read_only=True, inventory=occupied)
+            evidence = root / "private"
+            evidence.mkdir()
+            with (patch.object(aws, "checkout"),
+                  patch.object(aws, "operator", side_effect=[admission(), receipt]) as operator,
+                  patch.object(aws, "actor_status") as actor_status):
+                with self.assertRaisesRegex(SystemExit, "occupied before launch"):
+                    aws.run(args, evidence, policy)
+            self.assertEqual([call.args[1] for call in operator.call_args_list], ["admit", "inventory"])
+            self.assertEqual(aws.load(evidence / "before-launch.json"), receipt)
+            actor_status.assert_not_called()

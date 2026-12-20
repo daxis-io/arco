@@ -79,6 +79,18 @@ async fn assert_ordinary_adoption(
     event: &MetastoreEvent,
     access_before: &Observed,
 ) {
+    let mut expected_grants = fixture
+        .ledger
+        .replay()
+        .await
+        .expect("replay before recovery")
+        .grants;
+    assert!(
+        expected_grants
+            .insert(STAGE_GRANT.into(), stage_row(LifecycleState::Disabled))
+            .is_none(),
+        "stage key must be absent before recovery"
+    );
     let (state, next) = fixture
         .ledger
         .governance_mutation_view()
@@ -86,8 +98,13 @@ async fn assert_ordinary_adoption(
         .expect("ordinary governance mutation view recovers the slot");
     assert_eq!(next, STAGE_SLOT + 1);
     assert_eq!(
-        state.grants.get(STAGE_GRANT),
-        Some(&stage_row(LifecycleState::Disabled))
+        state.grants, expected_grants,
+        "recovery adds exactly the keyed Disabled grant and preserves every prior row"
+    );
+    assert_eq!(
+        read(&fixture.storage, &event_key(&event.event_id)).await,
+        Some(event_bytes(event)),
+        "recovery stores the exact original event bytes"
     );
     assert_eq!(
         fixture.ledger.latest_watermark().await.expect("head"),
@@ -116,6 +133,7 @@ async fn assert_ordinary_adoption(
         access_after.new_rule_allowed, access_before.new_rule_allowed,
         "Release 2 Enforce decision"
     );
+    assert_active_stage_changes_access(state.clone(), &event.event_id);
 
     let published_objects = scoped_objects(&fixture.storage).await;
     // append_owned reports unit success for an already-published exact event.

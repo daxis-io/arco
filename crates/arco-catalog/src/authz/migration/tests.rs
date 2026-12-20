@@ -772,11 +772,24 @@ async fn incomplete_metastore_history_has_no_proposals_or_impact() {
             ADMISSION,
         )
         .await;
+    fixture
+        .grant(
+            "direct",
+            grant("direct", X, Type::Table, "SELECT", ADMISSION),
+            ADMISSION,
+        )
+        .await;
     fixture.delete("ledger/metastore/g1.json").await;
     let plan = fixture.report(options()).await;
     assert!(finding(&plan, "incomplete_metastore_history", None));
     assert!(finding(&plan, "effective_admission_unproven", Some("g2")));
+    assert!(finding(
+        &plan,
+        "effective_admission_unproven",
+        Some("direct")
+    ));
     assert!(plan.plan.history_derived_mappings.is_empty());
+    assert!(plan.plan.direct_immutable_id_grants.is_empty());
     let impact = serde_json::to_value(&plan.plan.impact).unwrap();
     assert_eq!(impact["status"], "incomplete");
     assert_eq!(impact["additions"], json!([]));
@@ -1180,6 +1193,7 @@ async fn metastore_scope_reads_its_own_tenants_principals_without_writes() {
             .plan
             .pre_state
             .tenant_identity_head
+            .as_ref()
             .unwrap()
             .manifest_id,
         token.authority_manifest_id()
@@ -1192,12 +1206,23 @@ async fn metastore_scope_reads_its_own_tenants_principals_without_writes() {
             .any(|row| row.reason == "unbound_principal"
                 && row.principal_id.as_deref() == Some(principal.principal_id.as_str()))
     );
+    assert!(finding(
+        &report,
+        "direct_id_kind_unsupported",
+        Some("admin")
+    ));
     let impact = serde_json::to_value(report.plan.impact).unwrap();
-    assert!(impact["removals"].as_array().unwrap().iter().any(|row| {
-        row["principal_id"] == principal.principal_id
-            && row["capability"] == "MANAGE"
-            && row["reason"] == "unbound_principal"
-    }));
+    assert!(
+        impact["conditional_removals"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| {
+                row["principal_id"] == principal.principal_id
+                    && row["capability"] == "MANAGE"
+                    && row["reason"] == "unbound_principal"
+            })
+    );
 }
 
 async fn write_legacy_genesis(storage: &ScopedStorage) {
@@ -1472,8 +1497,13 @@ async fn overlapping_direct_grant_prevents_false_loss_when_a_name_maps_elsewhere
         ("admit", "c.s.name", Type::Table, "SELECT"),
         ("independent-y", Y, Type::Table, "SELECT"),
     ] {
+        let at = if id == "independent-y" {
+            REUSE + 3_000
+        } else {
+            ADMISSION
+        };
         fixture
-            .grant(id, grant(id, key, kind, privilege, ADMISSION), ADMISSION)
+            .grant(id, grant(id, key, kind, privilege, at), at)
             .await;
     }
     let output = serde_json::to_value(fixture.report(options()).await).unwrap();
@@ -1877,6 +1907,7 @@ async fn legacy_landing_witness_preserves_recent_proofs_across_budget_and_trunca
     let approved = grant("approved", "c.s.name", Type::Table, "MODIFY", recent);
     for row in [
         grant("old", "c.s.name", Type::Table, "SELECT", OLD + 3_000),
+        grant("old-direct", X, Type::Table, "MODIFY", OLD + 3_000),
         grant("recent", "c.s.name", Type::Table, "SELECT", recent),
         grant("direct", CAT, Type::Catalog, "USE_CATALOG", recent),
         approved.clone(),
@@ -1906,6 +1937,11 @@ async fn legacy_landing_witness_preserves_recent_proofs_across_budget_and_trunca
             [&format_manifest_id(130), &format_manifest_id(129)]
         );
         assert!(finding(&report, boundary, Some("old")));
+        assert!(finding(
+            &report,
+            "direct_id_admission_unproven",
+            Some("old-direct")
+        ));
         assert!(!finding(&report, boundary, None));
         assert_eq!(
             report.plan.pre_state.catalog_history_boundary,
@@ -2008,6 +2044,11 @@ async fn control_writer_chronology_preserves_recent_proof_across_budget_and_trun
             [&manifest_ids[129], &manifest_ids[128]]
         );
         assert!(finding(&report, boundary, Some("old")));
+        assert!(finding(
+            &report,
+            "direct_id_admission_unproven",
+            Some("old-direct")
+        ));
         assert!(!finding(&report, boundary, None));
         assert_eq!(
             report.plan.pre_state.catalog_history_boundary,
@@ -2285,15 +2326,17 @@ async fn tenant_identity_grants_require_exact_retained_admission_but_use_current
             .get("foreign")
             .is_none()
     );
-    assert_eq!(first.plan.direct_immutable_id_grants.len(), 2);
-    for row in first.plan.direct_immutable_id_grants {
-        let expected = if row.pre_state.legacy_grant.grant_id == "older" {
-            &older
-        } else {
-            &current
-        };
+    assert!(first.plan.direct_immutable_id_grants.is_empty());
+    for (id, expected) in [("older", &older), ("current", &current)] {
+        assert!(finding(&first, "direct_id_kind_unsupported", Some(id)));
+        let row = first
+            .plan
+            .unresolved_grants
+            .iter()
+            .find(|row| row.legacy_grant.grant_id == id)
+            .unwrap();
         assert_eq!(
-            row.pre_state.identity_admission_manifest_sha256.as_deref(),
+            row.identity_admission_manifest_sha256.as_deref(),
             Some(expected.manifest_witness().unwrap())
         );
     }

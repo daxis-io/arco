@@ -1221,6 +1221,34 @@ impl Authority {
         Ok((value, session.work))
     }
 
+    /// Resolves 1..=128 keys in input order against one authenticated exact revision.
+    ///
+    /// One request-local selection shares pack indexes and checkpoint pages.
+    /// Failure returns no partial result. This neither protects a retained root
+    /// from reclamation nor supplies production authorization or token admission.
+    pub async fn get_many_at(
+        &self,
+        token: &Token,
+        keys: &[&str],
+    ) -> Result<(Vec<Option<Vec<u8>>>, Work)> {
+        if keys.is_empty() || keys.len() > 128 {
+            return Err(invalid("lookup key count bound"));
+        }
+        if token.scope != self.context.scope {
+            return Err(invalid("token scope"));
+        }
+        if keys.iter().any(|key| key.len() > index::MAX_KEY_BYTES) {
+            return Err(invalid("lookup key byte bound"));
+        }
+        let mut session = self.pin().await?;
+        self.token(token, &mut session).await?;
+        let mut values = Vec::with_capacity(keys.len());
+        for key in keys {
+            values.push(self.value(&token.state, key, &mut session).await?);
+        }
+        Ok((values, session.work))
+    }
+
     async fn scan_node(
         &self,
         root: &Ref,

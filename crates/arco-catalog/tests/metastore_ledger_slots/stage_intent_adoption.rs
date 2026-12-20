@@ -222,22 +222,71 @@ async fn markerless_historical_head_needs_a_durable_latest_watermark() {
     )
     .await;
 
-    // Exact slot reads still see history when the inventory omits every ledger object.
+    // Observe the listing before and after arming the fault. Exact slot reads
+    // should still see history after the compatibility reader loses its head.
+    assert_eq!(
+        fixture
+            .storage
+            .list(SEQUENCES)
+            .await
+            .expect("list history")
+            .len(),
+        2
+    );
     *fixture
         .backend
         .omitted_listing_fragment
         .lock()
         .expect("listing fault") = Some("/ledger/metastore".into());
+    assert!(
+        fixture
+            .storage
+            .list(SEQUENCES)
+            .await
+            .expect("list with omission")
+            .is_empty()
+    );
+    assert_eq!(
+        fixture
+            .ledger
+            .latest_watermark()
+            .await
+            .expect("lookup with omission"),
+        None
+    );
     assert_retirement_refused(
         &fixture,
         &activation.activation_id,
         "requires a durable latest watermark",
     )
     .await;
+
+    *fixture
+        .backend
+        .omitted_listing_fragment
+        .lock()
+        .expect("listing fault") = None;
+    let report = fixture
+        .ledger
+        .repair_slots("operator")
+        .await
+        .expect("offline repair");
+    assert_eq!(report.outcome, MetastoreLedgerSlotRepairOutcome::Resolved);
+    let expected = watermark("historical-2", 2);
+    assert_eq!(report.before.watermark, None);
+    assert_eq!(report.after.watermark, Some(expected.clone()));
+    let bytes = read(&fixture.storage, LATEST)
+        .await
+        .expect("repair persisted latest");
+    assert_eq!(
+        serde_json::from_slice::<MetastoreLedgerWatermark>(&bytes).expect("decode latest"),
+        expected
+    );
+    assert_eq!(read(&fixture.storage, PENDING).await, None);
 }
 
 #[tokio::test]
-async fn markerless_history_with_a_gap_or_an_outstanding_slot_refuses() {
+async fn markerless_history_with_a_gap_refuses() {
     let gapped = fixture();
     gapped
         .ledger
@@ -258,14 +307,23 @@ async fn markerless_history_with_a_gap_or_an_outstanding_slot_refuses() {
         "requires a durable latest watermark",
     )
     .await;
+}
 
+#[tokio::test]
+async fn retirement_refuses_later_intent_only_and_reservation_only_slots_without_pending() {
     let fixture = closed_fixture().await;
-    fixture.storage.delete(LATEST).await.expect("remove latest");
     fixture
         .storage
         .delete(PENDING)
         .await
         .expect("remove pending");
+    let bytes = read(&fixture.storage, LATEST)
+        .await
+        .expect("durable latest");
+    assert_eq!(
+        serde_json::from_slice::<MetastoreLedgerWatermark>(&bytes).expect("decode latest"),
+        watermark("legacy-g", STAGE_SLOT - 1)
+    );
     let activation = require_ledger_protocol(&fixture.storage)
         .await
         .expect("active fixture");
@@ -293,7 +351,7 @@ async fn markerless_history_with_a_gap_or_an_outstanding_slot_refuses() {
         assert_retirement_refused(
             &fixture,
             &activation.activation_id,
-            "requires a durable latest watermark",
+            "requires slot 4 to be free",
         )
         .await;
         fixture

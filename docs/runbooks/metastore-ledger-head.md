@@ -104,13 +104,24 @@ same sequence it must name the same event as the latest watermark. A pending
 watermark ahead of the head, or unreadable or inconsistent evidence, blocks
 retirement.
 
-An empty ledger can retire without a latest watermark. For a scope with
-history, establish a durable latest watermark through normal reconciliation
-before retiring. The historical reader can find a landed event using sequence
-listings, which can omit entries and cannot certify a settled cut. When the
-latest watermark is absent, retirement probes slot 1 directly and also refuses
-if listings reveal other ledger objects. Verify the scope is truly empty
-before relying on the empty-ledger path.
+When the latest watermark is absent, the retirement API probes the slot-1
+intent and reservation by exact key and checks listings for ledger intents,
+reservations, and events. Evidence of history blocks retirement without a
+durable latest watermark. A gap at slot 1 combined with an incomplete listing
+can hide later ledger objects. Use the no-watermark retirement path only when
+provisioning history establishes that the scope is fresh and has never held
+ledger data. Otherwise, keep the scope closed and do not retire it without a
+durable latest watermark.
+
+For an active scope with an independently verified, intact historical ledger,
+[offline ledger repair](#offline-repair-in-an-already-active-scope) can persist
+the latest watermark even if both watermarks are absent. Its settlement walk
+uses listed reservations to find the range to inspect and can skip gaps. Use
+this procedure only when the complete settled history is already known and the
+reservations are discoverable. Verify that the repair persisted the watermark
+for the known final event and sequence, and complete repair before attempting
+retirement. A successful repair report alone cannot establish a complete
+historical cut.
 
 The check is read-only. Maintain the external drain through retirement. The
 activation write is conditional on the activation key alone, so it cannot

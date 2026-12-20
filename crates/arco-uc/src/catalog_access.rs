@@ -40,11 +40,10 @@
 //! - `holds(c, t)`: `SELECT`, `MODIFY` or `MANAGE` on `t`;
 //! - `visible(c, t) := browse(c, C) ∨ (gates(c, C, S) ∧ holds(c, t))`.
 //!
-//! Governed discovery additionally admits a direct table-level `BROWSE`
-//! (`discoverable`). That grant is honored only by discovery, as the legacy
-//! arm keeps it in release 1 (ADR-045 section 14.2); point reads and listings
-//! do not honor it.
-//!
+//! Governed discovery (`/extensions/tables`) keeps its verified predicate in
+//! this slice: `BROWSE` or `SELECT` on the table, and the profile allowlist. It
+//! does not apply the usage gates above, so that route's behavior is unchanged.
+
 //! Every denial is fail-closed: an absent principal, an unavailable or stale
 //! permission view, or a missing allow row denies. Read callers map a denied
 //! table to the same response as an absent one, so a hidden table is not
@@ -354,19 +353,6 @@ impl<'a> TableVisibility<'a> {
     pub fn table_visible(&self, catalog: &str, schema: &str, table_id: &str) -> bool {
         self.browse(catalog) || (self.gates(catalog, schema) && self.holds(table_id))
     }
-
-    /// Whether governed discovery shows the table: visible, or directly granted
-    /// `BROWSE` on the table (legacy discovery grant, ADR-045 section 14.2).
-    #[must_use]
-    pub fn discoverable(&self, catalog: &str, schema: &str, table_id: &str) -> bool {
-        self.table_visible(catalog, schema, table_id)
-            || self.allows(
-                &Securable::Table {
-                    table_id: table_id.to_string(),
-                },
-                Privilege::Browse,
-            )
-    }
 }
 
 #[cfg(test)]
@@ -575,17 +561,6 @@ mod tests {
     }
 
     #[test]
-    fn discovery_keeps_the_legacy_table_browse_grant_but_point_reads_do_not() {
-        let table_browse = view(vec![row("alice", TABLE_ID, "TABLE", Privilege::Browse)]);
-        let lens = visible(&table_browse, "alice");
-        assert!(lens.discoverable("main", "sales", TABLE_ID));
-        assert!(
-            !lens.table_visible("main", "sales", TABLE_ID),
-            "table-level BROWSE is a discovery-only grant in release 1"
-        );
-    }
-
-    #[test]
     fn metastore_admin_is_visible_everywhere_and_listable() {
         let admin = view(vec![row(
             "root",
@@ -596,7 +571,6 @@ mod tests {
         let lens = visible(&admin, "root");
         assert!(lens.table_visible("anything", "any", TABLE_ID));
         assert!(lens.may_list("anything", "any"));
-        assert!(lens.discoverable("anything", "any", TABLE_ID));
     }
 
     #[test]

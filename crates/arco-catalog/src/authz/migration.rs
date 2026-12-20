@@ -348,6 +348,13 @@ impl ValidatedPlan {
                 "authz migration stage requires complete ledger history",
             ));
         }
+        if plan.blockers.iter().any(|finding| {
+            finding.grant_id.is_none() && finding.principal_id.is_none() && finding.object.is_none()
+        }) {
+            return Err(invalid(
+                "authz migration stage has unresolved scope-wide evidence",
+            ));
+        }
         let mut mappings = plan
             .history_derived_mappings
             .iter()
@@ -358,39 +365,67 @@ impl ValidatedPlan {
                 "authz migration stage source has no validated mapping",
             ));
         };
+        let source = &mapping.pre_state.legacy_grant;
         if mappings.next().is_some()
-            || plan
-                .blockers
-                .iter()
-                .any(|finding| finding.grant_id.as_deref() == Some(source_id))
+            || plan.blockers.iter().any(|finding| {
+                finding.grant_id.as_deref() == Some(source_id)
+                    || (finding.grant_id.is_none()
+                        && (finding.principal_id.as_ref() == Some(&source.principal_id)
+                            || finding.object.as_ref() == Some(&mapping.target)))
+            })
         {
             return Err(invalid(
-                "authz migration stage source has ambiguous or incomplete evidence",
+                "authz migration stage source or target has ambiguous or incomplete evidence",
             ));
         }
-        let source = &mapping.pre_state.legacy_grant;
+        let source_privilege = source
+            .privilege
+            .parse::<Privilege>()
+            .map_err(|_| invalid("authz migration stage source privilege is invalid"))?;
+        let candidate_privilege = grant
+            .privilege
+            .parse::<Privilege>()
+            .map_err(|_| invalid("authz migration stage candidate privilege is invalid"))?;
+        if grant.privilege != candidate_privilege.as_str() {
+            return Err(invalid(
+                "authz migration stage candidate privilege must be canonical",
+            ));
+        }
+        if candidate_privilege != source_privilege {
+            return Err(invalid(
+                "authz migration stage candidate privilege differs from its mapping",
+            ));
+        }
+        // The plan binds the tuple. The exact predecessor proof checks that
+        // the caller's chosen grant ID is new.
         if grant.grant_id.trim().is_empty()
             || grant.object_type != mapping.target.kind.as_str()
             || grant.object_id != mapping.target.id
             || grant.principal_id != source.principal_id
-            || grant.privilege.parse::<Privilege>().ok()
-                != source.privilege.parse::<Privilege>().ok()
             || grant.owner != source.owner
-            || grant.identity_cut != source.identity_cut
             || grant.properties != source.properties
         {
             return Err(invalid(
                 "authz migration stage candidate differs from its mapping",
             ));
         }
-        if !mapping.destination_rows.is_empty()
-            || plan
-                .duplicate_destination_evidence
-                .iter()
-                .any(|duplicate| duplicate.grant_ids.iter().any(|id| id == source_id))
+        if grant.identity_cut != source.identity_cut {
+            return Err(invalid(
+                "authz migration stage candidate identity cut differs from its source",
+            ));
+        }
+        if !mapping.destination_rows.is_empty() {
+            return Err(invalid(
+                "authz migration stage destination tuple is occupied",
+            ));
+        }
+        if plan
+            .duplicate_destination_evidence
+            .iter()
+            .any(|duplicate| duplicate.grant_ids.iter().any(|id| id == source_id))
         {
             return Err(invalid(
-                "authz migration stage destination tuple is occupied or ambiguous",
+                "authz migration stage destination tuple has competing mappings",
             ));
         }
         Ok(())

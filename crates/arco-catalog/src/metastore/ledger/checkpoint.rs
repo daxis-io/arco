@@ -8,13 +8,12 @@ use serde_json::Value;
 
 use super::protocol::{LedgerProtocolActivationV1, require_ledger_protocol};
 use super::slots::{ExactPut, ExactSlotMode};
-use super::{MetastoreLedger, MetastoreLedgerWatermark, event_path, sequence_path};
+use super::{MetastoreLedger, MetastoreLedgerWatermark, event_path};
 use crate::authz::formats::require_new_format_writes;
 use crate::authz::migration::{PlanOptions, ValidatedPlan, preflight};
 use crate::error::{CatalogError, Result};
 use crate::manifest::compute_manifest_hash;
 use crate::metastore::events::{GrantRecord, LifecycleState, MetastoreEvent, MetastoreMutation};
-use crate::metastore::slot_intent::metastore_slot_intent_path;
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -64,13 +63,15 @@ fn encode(record: &impl Serialize) -> Result<Bytes> {
 }
 
 impl MetastoreLedger {
-    /// Checks exact event bytes for a fresh stage of a mapped name-keyed grant
-    /// at the observed frozen cut. Direct typed rows need separate lineage.
+    /// Read-only field validation of a fresh name-keyed grant candidate at the
+    /// observed frozen cut. JSON formatting and key order are immaterial.
     ///
-    /// An intent alone can be adopted by ordinary ledger recovery. Success here
-    /// is evidence from reads only. A future publication protocol must fence
-    /// catalog, identity, and deployment changes through the write and decide
-    /// which publication policy generic adopters must enforce.
+    /// Checkpoint preparation and intent claim have no call to this check.
+    /// Success authorizes neither operation.
+    /// An intent alone can be adopted by ordinary ledger recovery. A future
+    /// publication protocol must fence catalog, identity, and deployment
+    /// changes through the write and decide which publication policy generic
+    /// adopters must enforce.
     pub(crate) async fn validate_fresh_migration_stage(
         &self,
         options: PlanOptions,
@@ -79,8 +80,24 @@ impl MetastoreLedger {
         source_id: &str,
         event_json: &str,
     ) -> Result<()> {
-        let event: MetastoreEvent =
-            serde_json::from_str(event_json).map_err(|_| conflict("invalid event bytes"))?;
+        let event: MetastoreEvent = serde_json::from_str(event_json)
+            .map_err(|_| conflict("invalid stage candidate JSON"))?;
+        let mut supplied: Value = serde_json::from_str(event_json)
+            .map_err(|_| conflict("invalid stage candidate JSON"))?;
+        // The shared reader ignores unknown fields. New stage candidates must
+        // round-trip by value, including nested fields. Explicit null is the
+        // same as an omitted optional identity cut.
+        if let Some(grant) = supplied.get_mut("mutation").and_then(Value::as_object_mut)
+            && grant.get("identity_cut").is_some_and(Value::is_null)
+        {
+            grant.remove("identity_cut");
+        }
+        if supplied
+            != serde_json::to_value(&event)
+                .map_err(|_| conflict("invalid stage candidate fields"))?
+        {
+            return Err(conflict("stage candidate contains unknown fields"));
+        }
         let plan = preflight(self.storage.clone(), options, report).await?;
         let (_, predecessor) = plan.stage_pre_state(&self.storage, &activation.activation_id)?;
         let grant = self.validate_stage_event(predecessor, &event)?;
@@ -94,20 +111,20 @@ impl MetastoreLedger {
         )
         .await?;
 
+        // Reobserve the head and its next slot after the prefix scan. The
+        // head guard probes the next reservation and intent by key. A bare
+        // event key can exist independently of both.
         let head = self.migration_head().await?;
         if head.watermark.as_ref() != predecessor || head.activation.as_ref() != Some(activation) {
             return Err(conflict("expected predecessor or activation changed"));
         }
-        for path in [
-            sequence_path(event.sequence),
-            metastore_slot_intent_path(event.sequence),
-            event_path(&event.event_id),
-        ] {
-            if self.storage.head_raw(&path).await?.is_some() {
-                return Err(conflict(
-                    "stage reservation, intent, or event key is occupied",
-                ));
-            }
+        if self
+            .storage
+            .head_raw(&event_path(&event.event_id))
+            .await?
+            .is_some()
+        {
+            return Err(conflict("stage candidate event key is occupied"));
         }
         Ok(())
     }
@@ -116,9 +133,9 @@ impl MetastoreLedger {
     ///
     /// The caller must hold the deployment drain and stage admission fence
     /// from preflight through any later claim, excluding changes to the
-    /// pre-state and format. Fresh admission uses
-    /// [`Self::validate_fresh_migration_stage`]. An idempotent preparation
-    /// acknowledges the receipt only.
+    /// pre-state and format. This path does not call the separate read-only
+    /// stage candidate check. An idempotent preparation acknowledges the
+    /// receipt only.
     pub(crate) async fn prepare_migration_stage(
         &self,
         plan: &ValidatedPlan,

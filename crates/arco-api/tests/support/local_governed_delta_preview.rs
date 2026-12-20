@@ -45,7 +45,14 @@ static CONDITIONAL_GETS: AtomicUsize = AtomicUsize::new(0);
 static PARTIAL_REPLIES: AtomicUsize = AtomicUsize::new(0);
 static PRECONDITION_REPLIES: AtomicUsize = AtomicUsize::new(0);
 
-fn observe_request(method: &str, host: &str, path: &str, prefix: Option<&str>, if_match: bool) {
+fn observe_request(
+    method: &str,
+    host: &str,
+    path: &str,
+    prefix: Option<&str>,
+    if_match: bool,
+    _if_none_match_star: bool,
+) {
     let bucket = BUCKET_PATH.get().unwrap();
     if host != "127.0.0.1"
         || !(path == bucket

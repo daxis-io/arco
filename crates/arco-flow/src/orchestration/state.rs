@@ -18,7 +18,7 @@ use crate::orchestration::events::{
 };
 use crate::orchestration::ledger::LedgerWriter;
 use crate::orchestration_compaction_lock_path;
-use crate::paths::orchestration_manifest_snapshot_path;
+use crate::paths::{orchestration_manifest_pointer_path, orchestration_manifest_snapshot_path};
 
 pub use crate::orchestration::compactor::OrchestrationPublicationWitness;
 
@@ -26,6 +26,21 @@ const DEFAULT_RUN_LIST_LIMIT: usize = 20;
 const DEFAULT_MAX_RUN_LIST_LIMIT: usize = 100;
 const LABEL_PARENT_RUN_ID: &str = "arco.parent_run_id";
 const LABEL_RERUN_KIND: &str = "arco.rerun.kind";
+
+/// Checks that the workspace has a selected or pending pointer before staging effects.
+///
+/// # Errors
+/// Returns the scoped pointer-loss refusal or a storage error.
+pub async fn require_workspace_pointer(storage: &ScopedStorage) -> crate::error::Result<()> {
+    if storage
+        .head_raw(orchestration_manifest_pointer_path())
+        .await?
+        .is_none()
+    {
+        return Err(crate::orchestration::compactor::bootstrap::missing_pointer(storage).await);
+    }
+    Ok(())
+}
 
 /// Proves that an exact orchestration manifest and event batch belong to the
 /// currently selected immutable manifest lineage.

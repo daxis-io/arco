@@ -19,7 +19,18 @@ This runbook covers troubleshooting and recovery for garbage collection (GC) fai
 
 ### Iceberg idempotency marker collector
 
-The Iceberg marker collector retains unresolved `InProgress` claims. An old
+The Iceberg marker collector is not wired into a scheduler. When invoked
+directly, it counts `Committed` and `Failed` markers as skipped, even after
+the advertised key lifetime plus grace. Retained markers remain authoritative
+for replay. Expiry does not make the key reusable.
+
+Reclamation is deferred because `StorageBackend` lacks a portable
+version-conditional delete. If two collectors see the same expired marker,
+one could delete it and a client could claim the key again. An unconditional
+delete by the second collector would then erase the new claim. Expect terminal
+markers to accumulate indefinitely. Do not delete them based on age alone.
+
+The collector retains unresolved `InProgress` claims. An old
 claim whose pointer is missing or names different metadata may still be needed
 for replay, including when newer commits cover the attempted commit. Normal
 commit retries can reconcile or take over the claim. On an idle table, an
@@ -38,9 +49,6 @@ The `retained_in_progress` report field and
 observations without confirmed GC finalization, including failed checks. The
 same claim can contribute on multiple runs, so the metric cannot be used as an
 inventory. If the recheck sees a terminal marker, GC counts only a skip.
-Committed and failed markers still use their terminal retention window.
-Terminal deletion is unconditional, so a concurrent rewrite or recreation
-at the same key can be deleted after GC reads the expired marker.
 
 ## Symptoms
 

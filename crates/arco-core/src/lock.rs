@@ -226,8 +226,9 @@ impl<S: StorageBackend + ?Sized> DistributedLock<S> {
                 Err(LockError::AlreadyHeld(holder)) => {
                     attempts += 1;
                     if attempts >= max_retries {
-                        return Err(Error::PreconditionFailed {
-                            message: format!("lock held by {holder} after {max_retries} retries"),
+                        return Err(Error::LockContended {
+                            holder,
+                            retries: max_retries,
                         });
                     }
 
@@ -1241,6 +1242,26 @@ mod tests {
                 .is_none()
         );
         assert!(backend.head("test.lock").await.expect("head").is_none());
+    }
+
+    #[tokio::test]
+    async fn acquire_against_a_held_lock_reports_contention_not_a_failed_precondition() {
+        let backend = Arc::new(MemoryBackend::new());
+        let holder = DistributedLock::new(backend.clone(), "test.lock")
+            .acquire(Duration::from_secs(30), 1)
+            .await
+            .expect("acquire holder");
+        let contender = DistributedLock::new(backend, "test.lock");
+
+        let Err(error) = contender.acquire(Duration::from_secs(30), 1).await else {
+            panic!("a held lock must refuse the contender");
+        };
+        assert!(
+            matches!(&error, Error::LockContended { retries: 1, holder } if !holder.is_empty()),
+            "unexpected error: {error:?}"
+        );
+        assert!(error.to_string().starts_with("lock held by "));
+        holder.release().await.expect("release holder");
     }
 
     #[tokio::test]

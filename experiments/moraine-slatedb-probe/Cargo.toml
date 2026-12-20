@@ -6,7 +6,7 @@
 name = "moraine-slatedb-probe"
 version = "0.0.0"
 edition = "2024"
-rust-version = "1.88"
+rust-version = "1.95"
 license = "Apache-2.0"
 publish = false
 description = "Opt-in probe: SlateDB read projection of an Arco catalog table-name lookup"
@@ -21,19 +21,7 @@ arco-core = { path = "../../crates/arco-core" }
 # Pinned exactly. No default features: no cloud object-store providers, no
 # foyer/moka caches, no compression. The probe uses SlateDB's re-exported
 # `object_store` in-memory store only.
-#
-# The requested 0.18.1 does not build on the repository toolchain (1.88),
-# and neither does 0.17.0 (E0658 on both; no SlateDB release declares
-# `rust-version`, so the MSRV-aware resolver cannot avoid them):
-# - slatedb-common 0.18.1 src/vfs.rs: `std::fs::TryLockError` and
-#   `File::try_lock` (`file_lock`, stable from Rust 1.89);
-# - slatedb 0.17.0 src/config.rs:1458: `Duration::from_mins`
-#   (`duration_constructors`, stable from Rust 1.91).
-# 0.16.0 is the newest release that builds on 1.88. It has the same
-# object_store 0.14 line and the Db/DbSnapshot/WriteBatch API the probe uses
-# (`Db::snapshot` is async there). See README.md "Toolchain and SlateDB
-# version".
-slatedb = { version = "=0.16.0", default-features = false }
+slatedb = { version = "=0.17.0", default-features = false }
 async-trait = "0.1.91"
 bytes = "1.12"
 chrono = { version = "0.4.45", default-features = false, features = ["clock"] }

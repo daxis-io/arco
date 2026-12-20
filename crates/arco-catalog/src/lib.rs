@@ -85,6 +85,8 @@ pub mod credential_vending;
 pub mod delta_replay_index;
 pub mod error;
 pub mod event_writer;
+#[cfg(feature = "fault-injection")]
+pub mod fault;
 pub mod gc;
 pub mod governance;
 pub mod idempotency;

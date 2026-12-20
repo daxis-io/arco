@@ -557,6 +557,31 @@ impl History {
         lower: i64,
         upper: i64,
     ) -> std::result::Result<(ObjectRef, Vec<Revision>), Failure> {
+        let (resolution, evidence) =
+            self.prove_window(lower, upper, |objects| matching_names(objects, kind, name))?;
+        match resolution.as_slice() {
+            [(object, _)] => Ok((object.clone(), evidence)),
+            [] => Err(Failure::NameNotFound),
+            _ => Err(Failure::AmbiguousName),
+        }
+    }
+
+    pub(super) fn proves_direct_id(&self, key: &ObjectRef, lower: i64, upper: i64) -> bool {
+        self.prove_window(lower, upper, |objects| {
+            (
+                objects.contains_key(key),
+                matching_names(objects, key.kind, &key.id),
+            )
+        })
+        .is_ok_and(|((exists, names), _)| exists && names.is_empty())
+    }
+
+    fn prove_window<T: Default + Eq>(
+        &self,
+        lower: i64,
+        upper: i64,
+        resolve: impl Fn(&Objects) -> T,
+    ) -> std::result::Result<(T, Vec<Revision>), Failure> {
         let reason = self.chronology_reason();
         let incomplete = Failure::Incomplete(reason.unwrap_or("incomplete_catalog_history"));
         let regressed = reason == Some("catalog_chronology_regressed");
@@ -574,7 +599,7 @@ impl History {
             if revision.at_ms > upper {
                 continue;
             }
-            let resolution = matching_names(objects, kind, name);
+            let resolution = resolve(objects);
             skew_ambiguous |= within
                 .as_ref()
                 .is_some_and(|previous| previous != &resolution);
@@ -606,11 +631,7 @@ impl History {
                 if skew_ambiguous {
                     return Err(Failure::SkewAmbiguous);
                 }
-                return match resolution.as_slice() {
-                    [(object, _)] => Ok((object.clone(), evidence)),
-                    [] => Err(Failure::NameNotFound),
-                    _ => Err(Failure::AmbiguousName),
-                };
+                return Ok((resolution, evidence));
             }
             within = Some(resolution);
         }
@@ -620,7 +641,7 @@ impl History {
             } else {
                 Err(incomplete)
             }
-        } else if within.as_ref().is_some_and(|matches| !matches.is_empty()) {
+        } else if within.is_some_and(|resolution| resolution != T::default()) {
             Err(Failure::SkewAmbiguous)
         } else {
             Err(Failure::NameNotFound)

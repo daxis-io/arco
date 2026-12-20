@@ -984,7 +984,8 @@ mod tests {
         );
 
         // A hostile or compromised endpoint can declare any number of
-        // namespaces on one start tag; quick-xml 0.41 caps them at 256.
+        // namespaces on one start tag; quick-xml 0.42 caps them at 128 and reports
+        // `TooManyBindings` (0.41 capped at 256 as `TooManyDeclarations`).
         let mut flood = String::new();
         for index in 0..300 {
             write!(flood, " xmlns:p{index}=\"urn:arco:flood:{index}\"").unwrap();
@@ -993,7 +994,7 @@ mod tests {
         let error =
             listed.expect_err("300 namespace declarations on one start tag must be rejected");
         assert!(
-            format!("{error:?}").contains("TooManyDeclarations"),
+            format!("{error:?}").contains("TooManyBindings"),
             "list failed for another reason: {error:?}"
         );
         assert_eq!(served, 1, "a rejected list response must not be retried");

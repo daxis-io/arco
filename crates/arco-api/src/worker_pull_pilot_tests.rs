@@ -127,7 +127,7 @@ impl StorageBackend for PointerFaultBackend {
     }
 }
 
-pub(crate) struct Fixture {
+pub struct Fixture {
     backend: Arc<PointerFaultBackend>,
     file: tempfile::NamedTempFile,
 }

@@ -17,6 +17,12 @@ EXCLUSIONS = (
      "Performance measurement, not a correctness proof."),
     ("event_streams::production_event_stream_replays_legacy_logfood_minio",
      "Requires a pre-event-stream Logfood snapshot and its recorded table and event IDs."),
+    ("packaged_logfood::packaged_logfood_put_output",
+     "The Independent Integration Profile provisions the packaged worker and run ID."),
+    ("packaged_logfood::packaged_logfood_seed",
+     "The Independent Integration Profile supplies the packaged Logfood seed directory."),
+    ("worker_pull_freezes_the_exact_managed_delta_snapshot_on_r2_profile_minio",
+     "The dedicated hosted_delta_reader_retention_minio.py harness provisions its R2-profile fixture."),
 )
 DELTA_DECODE = ("v0-observed.json", "v1-observed.json")
 REQUIRED_EVIDENCE = {

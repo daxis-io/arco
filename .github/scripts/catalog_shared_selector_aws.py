@@ -36,7 +36,9 @@ SCOPE = ("owner", "region", "bucket", "endpoint", "namespace", "actor_principal"
 IDENTITY = ("source_sha", "source_tree", "binary_sha256", "helper_sha256", "lockfile_sha256", "toolchain_sha256",
             "sandbox_sha256", "sandbox_profile_sha256", "operator_config_sha256")
 BUILD_FILES = {"lockfile_sha256": "Cargo.lock", "toolchain_sha256": "rust-toolchain.toml"}
-ATTESTATIONS = {"inventory_role_read_only": True, "actor_role_least_privilege": True}
+ATTESTATIONS = {"inventory_role_read_only": True, "actor_role_least_privilege": True,
+                "no_out_of_scope_role_session_grants": True}
+ATTESTATION_EVIDENCE = {"inventory_identity_policy", "actor_identity_policy", "bucket_resource_policy"}
 PROBES = {
     "list-objects-v2-scoped": {"key_count": 0, "is_truncated": False},
     "list-objects-v2-sibling": {"code": "AccessDenied"},
@@ -260,6 +262,12 @@ def sandbox_command(policy, evidence, actor, scratch, launch_file):
         require(path.resolve(strict=True) == path and path.is_relative_to(vault),
                 "operator credential file is outside its vault")
         private_file(path)
+    support = [config["runtime_manifest"], *config["attestation_evidence"].values()]
+    for entry in support:
+        path = Path(entry["path"])
+        require(path.resolve(strict=True) == path and (path.is_relative_to(home) or path.is_relative_to(vault)),
+                "private operator runtime or policy evidence is unprotected")
+        private_file(path)
     for root in (vault, home / ".aws"):
         if root.exists() or root.is_symlink():
             require(root.resolve(strict=True) == root and root.is_dir(), "operator vault uses an alias")
@@ -270,7 +278,9 @@ def sandbox_command(policy, evidence, actor, scratch, launch_file):
     require(all(path.resolve() == path and path.is_relative_to(evidence)
                 and not path.is_relative_to(vault) and not path.is_relative_to(home / ".aws")
                 for path in (actor, scratch, launch_file))
-            and not vault.is_relative_to(scratch), "actor filesystem overlaps operator credentials")
+            and all(not path.is_relative_to(scratch)
+                    for path in (home / ".aws", config_path, vault, *(Path(entry["path"]) for entry in support))),
+            "actor filesystem overlaps operator credentials")
     require(sha256(actor) == policy["binary_sha256"], "actor changed before sandbox binding")
     binds = {"HOME_ROOT": home, "EVIDENCE": evidence, "ACTOR": actor, "LAUNCH": launch_file,
              "STATE": scratch, "VAULT": vault, "APPROVAL": TRUST.resolve()}
@@ -330,13 +340,21 @@ def admitted_scope(policy):
     return scope
 
 
+def check_attestation_evidence(receipt):
+    digests = receipt["attestation_evidence"]
+    require(set(digests) == ATTESTATION_EVIDENCE and
+            all(isinstance(value, str) and re.fullmatch(r"[0-9a-f]{64}", value) for value in digests.values()),
+            "missing owner policy evidence digests")
+
+
 def admit(scope, response):
     require(response["scope"] == scope and response["inventory_principal"] == scope["inventory_principal"]
             and response["actor_principal"] == scope["actor_principal"], "admission identities and scope")
     prefix = response["prefix"]
     require(re.fullmatch(re.escape(scope["namespace"]) + r"catalog-shared-selector-[0-9a-f]{32}", prefix),
             "fresh run prefix confined to approved namespace")
-    require(response["actor_probes"] == PROBES, "missing or unexpected observed AWS probe status")
+    require(response["actor_probes"] == PROBES, "missing or unexpected AWS list probe observation")
+    check_attestation_evidence(response)
     require(response["attestations"] == ATTESTATIONS and response["bucket_versioning"] == "Enabled"
             and re.fullmatch(r"[0-9a-f]{64}", response["session_policy_sha256"])
             and type(response["packed_policy_size"]) is int and 0 < response["packed_policy_size"] <= 100
@@ -360,8 +378,9 @@ def inventory_receipt(helper, policy, scope, prefix, evidence):
             and receipt["attestations"] == {"inventory_role_read_only": True}
             and receipt["bucket_versioning"] == "Enabled",
             "inventory requires the approved separate read-only principal")
+    check_attestation_evidence(receipt)
     save(evidence, {key: receipt[key] for key in
-                    ("scope", "inventory_principal", "attestations", "bucket_versioning", "inventory")})
+                    ("scope", "inventory_principal", "attestations", "attestation_evidence", "bucket_versioning", "inventory")})
     inventory_at(receipt["inventory"], prefix)
     return receipt["inventory"]
 
@@ -375,6 +394,9 @@ def run(args, evidence, policy, approval=None):
 
     check_approval()
     checkout(policy)
+    require(all(isinstance(policy.get(key), str) and re.fullmatch(r"[0-9a-f]{64}", policy[key])
+                for key in ("sandbox_sha256", "sandbox_profile_sha256", "operator_config_sha256")),
+            "missing actor isolation approval")
     scope = admitted_scope(policy)
     scratch = evidence / "actors"
     scratch.mkdir(mode=0o700)
@@ -399,7 +421,7 @@ def run(args, evidence, policy, approval=None):
     save(launch_file, launch)
     save(evidence / "admission.json", {key: response[key] for key in
                                       ("scope", "tls", "inventory_principal", "actor_principal", "attestations",
-                                       "bucket_versioning", "actor_probes", "session_policy_sha256", "packed_policy_size")})
+                                       "attestation_evidence", "bucket_versioning", "actor_probes", "session_policy_sha256", "packed_policy_size")})
     save(evidence / "before.json", response["inventory"])
     env = session | {"AWS_ENDPOINT": scope["endpoint"], "AWS_REGION": scope["region"],
                      "AWS_VIRTUAL_HOSTED_STYLE_REQUEST": "false", "AWS_EC2_METADATA_DISABLED": "true",

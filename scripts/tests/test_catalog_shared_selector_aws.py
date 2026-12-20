@@ -28,12 +28,14 @@ SCOPE = dict(owner="123456789012", region="us-west-2", bucket="synthetic-staging
              actor_principal="000000000000:AROASYNTHETICACTOR",
              inventory_principal="000000000000:AROASYNTHETICINVENTORY")
 EMPTY = dict(Prefix=PREFIX + "/", IsTruncated=False, Versions=[], DeleteMarkers=[])
+EVIDENCE_DIGESTS = {name: "e" * 64 for name in aws.ATTESTATION_EVIDENCE}
 
 
 def admission():
     return dict(scope=SCOPE, prefix=PREFIX, actor_principal=SCOPE["actor_principal"],
                 inventory_principal=SCOPE["inventory_principal"], inventory=EMPTY,
-                tls=dict(endpoint=SCOPE["endpoint"], version="TLSv1.3"), attestations=aws.ATTESTATIONS, actor_probes=aws.PROBES, bucket_versioning="Enabled",
+                tls=dict(endpoint=SCOPE["endpoint"], version="TLSv1.3"), attestations=aws.ATTESTATIONS, attestation_evidence=EVIDENCE_DIGESTS,
+                actor_probes=aws.PROBES, bucket_versioning="Enabled",
                 session_policy_sha256="d" * 64, packed_policy_size=10,
                 expires=int(time.time()) + 600, session={key: "synthetic-secret" for key in aws.CREDENTIALS})
 
@@ -112,8 +114,15 @@ def seatbelt_fixture(root):
     for file in (default_config, aws_config, credentials, sso):
         file.write_text("synthetic credential sentinel\n")
         file.chmod(0o600)
-    aws.save(config, {"auth_home": str(vault), "aws_config": str(aws_config),
-                      "aws_credentials": str(credentials)})
+    evidence = {}
+    for name in (*sorted(aws.ATTESTATION_EVIDENCE), "runtime"):
+        path = vault / name
+        path.write_text("synthetic protected approval")
+        path.chmod(0o600)
+        evidence[name] = {"path": str(path), "sha256": aws.sha256(path)}
+    runtime = evidence.pop("runtime")
+    aws.save(config, {"auth_home": str(vault), "aws_config": str(aws_config), "aws_credentials": str(credentials),
+                      "runtime_manifest": runtime, "attestation_evidence": evidence})
     alias = root / "config-alias"
     alias.symlink_to(aws_config)
     pins = {"sandbox_sha256": aws.sha256(aws.SANDBOX),
@@ -129,7 +138,7 @@ class StagingSelectorTests(unittest.TestCase):
         for field, value in [
             ("prefix", PREFIX + "/nested"), ("inventory_principal", SCOPE["actor_principal"]),
             ("expires", 1), ("expires", int(time.time()) + 3600), ("actor_probes", {}), ("tls", {"endpoint": "https://example.invalid", "version": "TLSv1.3"}),
-            ("bucket_versioning", "Suspended"),
+            ("bucket_versioning", "Suspended"), ("attestation_evidence", {}),
         ]:
             with self.subTest(field=field), self.assertRaises(SystemExit):
                 aws.admit(SCOPE, valid | {field: value})
@@ -161,7 +170,8 @@ class StagingSelectorTests(unittest.TestCase):
             root = Path(tmp).resolve()
             log, inventory = synthetic_result()
             after = dict(scope=SCOPE, inventory_principal=SCOPE["inventory_principal"],
-                         attestations={"inventory_role_read_only": True}, bucket_versioning="Enabled", inventory=inventory)
+                         attestations={"inventory_role_read_only": True}, attestation_evidence=EVIDENCE_DIGESTS,
+                           bucket_versioning="Enabled", inventory=inventory)
             home, pins, protected = seatbelt_fixture(root)
             binding = {"operator_config_sha256": pins["operator_config_sha256"]}
             helper = root / "input.pyz"
@@ -261,13 +271,13 @@ printf '%s\n' {shlex.quote(template)} | /usr/bin/sed {pid_substitutions}
                 if fault == "missing-profile":
                     del policy["sandbox_profile_sha256"]
                 expected = {"vault-hardlink": "unaliased", "changed-config": "configuration differs",
-                            "actor-entry": "exact actor entry"}.get(fault, "Seatbelt executable or profile")
+                            "actor-entry": "exact actor entry", "missing-profile": "missing actor isolation approval"}
+                expected = expected.get(fault, "Seatbelt executable or profile")
                 with (patch.object(aws, "checkout"), patch.object(aws, "operator_home", return_value=home),
                       patch.object(aws, "operator") as operator):
                     with self.assertRaises((SystemExit, KeyError)) as refusal:
                         aws.run(SimpleNamespace(actor=actor, private_helper=helper), evidence, policy)
-                if fault != "missing-profile":
-                    self.assertIn(expected, str(refusal.exception))
+                self.assertIn(expected, str(refusal.exception))
                 operator.assert_not_called()
 
     def test_unsupported_host_cannot_bind_actor_sandbox(self):
@@ -304,7 +314,8 @@ printf '%s\n' {shlex.quote(template)} | /usr/bin/sed {pid_substitutions}
                                   helper_sha256=aws.sha256(helper), binary_sha256=aws.sha256(actor))
             _, occupied = synthetic_result()
             receipt = dict(scope=SCOPE, inventory_principal=SCOPE["inventory_principal"],
-                           attestations={"inventory_role_read_only": True}, bucket_versioning="Enabled", inventory=occupied)
+                           attestations={"inventory_role_read_only": True}, attestation_evidence=EVIDENCE_DIGESTS,
+                           bucket_versioning="Enabled", inventory=occupied)
             evidence = root / "private"
             evidence.mkdir()
             with (patch.object(aws, "checkout"), patch.object(aws, "sandbox_command", return_value=[]),
@@ -330,7 +341,8 @@ printf '%s\n' {shlex.quote(template)} | /usr/bin/sed {pid_substitutions}
                     source_sha="a" * 40, source_tree="b" * 40,
                     helper_sha256=aws.sha256(helper), binary_sha256=aws.sha256(actor))
                 receipt = dict(scope=SCOPE, inventory_principal=SCOPE["inventory_principal"],
-                               attestations={"inventory_role_read_only": True}, bucket_versioning="Enabled", inventory=EMPTY)
+                               attestations={"inventory_role_read_only": True}, attestation_evidence=EVIDENCE_DIGESTS,
+                           bucket_versioning="Enabled", inventory=EMPTY)
 
                 def interrupted(_command, _env, _log, evidence):
                     aws.save(evidence / "actor-status.json", {"group_quiescent": gone})
@@ -392,7 +404,7 @@ printf '%s\n' {shlex.quote(template)} | /usr/bin/sed {pid_substitutions}
                 aws.admitted_scope(SCOPE | {"inventory_principal": principal})
         response = admission()
         for name, observed in aws.PROBES.items():
-            with self.subTest(probe=name), self.assertRaisesRegex(SystemExit, "probe status"):
+            with self.subTest(probe=name), self.assertRaisesRegex(SystemExit, "list probe observation"):
                 probes = aws.PROBES | {name: observed | {"status": 200}}
                 aws.admit(SCOPE, response | {"actor_probes": probes})
 

@@ -316,6 +316,29 @@ impl CallbackError {
     }
 }
 
+/// Storage failure while writing a callback or confirming its selected receipt.
+#[derive(Debug, thiserror::Error)]
+pub enum CallbackStorageError {
+    /// The selected or pending orchestration pointer is missing.
+    #[error("{0}")]
+    MissingManifestPointer(String),
+    /// Any other failure to write or reload callback state.
+    #[error("{0}")]
+    Other(String),
+}
+
+impl From<String> for CallbackStorageError {
+    fn from(message: String) -> Self {
+        Self::Other(message)
+    }
+}
+
+impl From<&str> for CallbackStorageError {
+    fn from(message: &str) -> Self {
+        Self::Other(message.into())
+    }
+}
+
 /// Result type for callback handlers.
 #[derive(Debug, Clone)]
 pub enum CallbackResult<T> {
@@ -331,18 +354,32 @@ pub enum CallbackResult<T> {
     Unauthorized(CallbackError),
     /// Task not found (404 Not Found).
     NotFound(CallbackError),
+    /// The orchestration pointer was lost (409).
+    MissingManifestPointer(String),
     /// Internal error (500).
     InternalError(String),
 }
 
 impl<T> CallbackResult<T> {
+    pub(super) fn from_storage_error(
+        error: CallbackStorageError,
+        fallback: impl FnOnce(String) -> Self,
+    ) -> Self {
+        match error {
+            CallbackStorageError::MissingManifestPointer(message) => {
+                Self::MissingManifestPointer(message)
+            }
+            CallbackStorageError::Other(message) => fallback(message),
+        }
+    }
+
     /// Returns the HTTP status code for this result.
     #[must_use]
     pub fn status_code(&self) -> u16 {
         match self {
             Self::Ok(_) => 200,
             Self::BadRequest(_) => 400,
-            Self::Conflict(_) => 409,
+            Self::Conflict(_) | Self::MissingManifestPointer(_) => 409,
             Self::Gone(_) => 410,
             Self::Unauthorized(_) => 401,
             Self::NotFound(_) => 404,

@@ -98,8 +98,42 @@ rollback binary subject to the release qualification in ADR-045 §14.3.
 
 For a pre-marker rollback, close the scope again, drain owned writers,
 settling readers and repair, and reconcile outstanding intents, reservations
-and pending writes before retirement. Intent keys are per sequence and
-survive deployment generations. A new activation cannot discard an old
+and pending writes before retirement. The retirement API requires a free next
+slot. A pending watermark may be absent or behind the settled head. At the
+same sequence it must name the same event as the latest watermark. A pending
+watermark ahead of the head, or unreadable or inconsistent evidence, blocks
+retirement.
+
+When the first activation captured a settled legacy boundary, the latest
+watermark must reach that slot. At the boundary slot it must also name the
+captured legacy event. A missing or older watermark blocks retirement even
+when the ledger listings are empty.
+
+When the latest watermark is absent, the retirement API probes the slot-1
+intent and reservation by exact key and checks listings for ledger intents,
+reservations, and events. Evidence of history blocks retirement without a
+durable latest watermark. A gap at slot 1 combined with an incomplete listing
+can hide later ledger objects. The operator must verify from provisioning
+history that the scope is fresh and has never held ledger data before using
+the no-watermark retirement path. This is an operational check. The API only
+checks the ledger objects and listings. If freshness cannot be verified, keep
+the scope closed and require a durable latest watermark before retirement.
+
+For an active scope, [offline ledger repair](#offline-repair-in-an-already-active-scope)
+can persist the latest watermark even if both watermarks are absent. Before
+running repair, use an independent inventory to verify a gap-free settled
+history from slot 1 through the known final sequence. Confirm each slot has a
+matching reservation and landed event, the last slot names the known final
+event, and the reservations are discoverable by repair. The settlement walk
+uses listed reservations and can skip gaps. After repair, read the persisted
+latest watermark and verify its sequence and event ID against the known final
+slot before attempting retirement.
+
+Keep other writers, settling readers, and repair processes drained while
+running the offline repair, and maintain that drain through retirement. The
+retirement check is read-only. The activation write is conditional on the
+activation key alone, so it cannot atomically fence writes to the ledger keys.
+Intent keys are per sequence and survive deployment generations. A new activation cannot discard an old
 intent at the next slot. After retirement, restore scoped reservation-delete
 access **only to the old writer role** if its release uses delete-on-error,
 before restarting it. On re-upgrade, verify another full drain and prevent

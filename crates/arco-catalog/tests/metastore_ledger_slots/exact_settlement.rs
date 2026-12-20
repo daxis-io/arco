@@ -554,6 +554,7 @@ async fn exact_settlement_preserves_concurrently_advanced_watermark_versions() {
 
 #[cfg(feature = "format-marker-admin")]
 mod legacy_boundary {
+    use super::super::stage_intent_adoption::seed_historical_retirement;
     use super::*;
     use arco_catalog::metastore::ledger::protocol::{
         LedgerLegacyBoundary, activate_ledger_protocol,
@@ -564,6 +565,88 @@ mod legacy_boundary {
         activate_ledger_protocol_with_legacy_boundary(&fixture.storage, drain("release-1/a"))
             .await
             .expect("first activation")
+    }
+
+    #[tokio::test]
+    async fn retirement_requires_latest_to_cover_the_captured_legacy_boundary() {
+        let fixture = fixture();
+        for event in [
+            principal("first", 1, "alice"),
+            principal("legacy", 2, "bob"),
+        ] {
+            fixture
+                .ledger
+                .append_event(&event)
+                .await
+                .expect("legacy append");
+        }
+        let activation = activate_boundary(&fixture).await;
+        assert_eq!(
+            activation.legacy_boundary,
+            Some(LedgerLegacyBoundary::Settled {
+                sequence: 2,
+                event_id: "legacy".into()
+            })
+        );
+        let original = read(&fixture.storage, LEDGER_PROTOCOL_ACTIVATION_PATH).await;
+        fixture
+            .storage
+            .delete(PENDING)
+            .await
+            .expect("clear pending watermark");
+        fixture
+            .storage
+            .delete(LATEST)
+            .await
+            .expect("clear latest watermark");
+
+        for latest in [
+            None,
+            Some(watermark("first", 1)),
+            Some(watermark("wrong", 2)),
+        ] {
+            if let Some(latest) = latest {
+                put(
+                    &fixture,
+                    LATEST,
+                    serde_json::to_vec(&latest).expect("encode latest"),
+                )
+                .await;
+            }
+            let before = write_attempts(&fixture);
+            let error = retire_ledger_protocol(
+                &fixture.storage,
+                &activation.activation_id,
+                "operator",
+                "rollback",
+            )
+            .await
+            .expect_err("latest must cover the legacy boundary");
+            assert_message(
+                &error,
+                "requires a latest watermark covering the legacy boundary",
+            );
+            assert_eq!(write_attempts(&fixture), before);
+            assert_eq!(
+                read(&fixture.storage, LEDGER_PROTOCOL_ACTIVATION_PATH).await,
+                original
+            );
+        }
+
+        put(
+            &fixture,
+            LATEST,
+            serde_json::to_vec(&watermark("legacy", 2)).expect("encode latest"),
+        )
+        .await;
+        retire_ledger_protocol(
+            &fixture.storage,
+            &activation.activation_id,
+            "operator",
+            "rollback",
+        )
+        .await
+        .expect("latest covers the legacy boundary");
     }
 
     #[tokio::test]
@@ -678,7 +761,7 @@ mod legacy_boundary {
     }
 
     #[tokio::test]
-    async fn mixed_prefix_settlement_refuses_retirement_during_proof() {
+    async fn mixed_prefix_settlement_stops_if_activation_is_retired_during_proof() {
         let fixture = fixture();
         fixture
             .ledger
@@ -697,10 +780,10 @@ mod legacy_boundary {
         claim(&fixture, &target, &bytes).await;
         let mut paused = fixture.backend.pause_get(&event_key("legacy"));
         let ledger = fixture.ledger.clone();
-        let activation_id = activation.activation_id.clone();
+        let proof_activation = activation.clone();
         let attempt = tokio::spawn(async move {
             ledger
-                .settle_exact_owned_slot_for_test(&activation, &target, &bytes)
+                .settle_exact_owned_slot_for_test(&proof_activation, &target, &bytes)
                 .await
         });
         // Only prefix proof reads this event. The target reads and the initial
@@ -711,10 +794,9 @@ mod legacy_boundary {
         let (puts, deletes) = write_attempts(&fixture);
         let pending = read(&fixture.storage, PENDING).await;
         let latest = read(&fixture.storage, LATEST).await;
-        let retired =
-            retire_ledger_protocol(&fixture.storage, &activation_id, "operator", "rollback")
-                .await
-                .expect("retirement during proof");
+        // Simulate a pre-check retirement to exercise the proof's own activation
+        // recheck. Administrative retirement now refuses this outstanding claim.
+        let retired = seed_historical_retirement(&fixture, &activation).await;
         assert!(!retired.is_active());
         assert_eq!(
             write_attempts(&fixture),

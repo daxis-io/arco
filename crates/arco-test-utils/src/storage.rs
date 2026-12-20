@@ -128,6 +128,36 @@ impl TracingMemoryBackend {
         self.data.lock().expect("lock").keys().cloned().collect()
     }
 
+    /// Test-only snapshot of bytes and version under the same storage lock.
+    /// # Errors
+    /// Returns an error for injected failures, missing objects or an exceeded bound.
+    pub async fn get_snapshot(&self, path: &str, max_bytes: usize) -> Result<(Bytes, ObjectMeta)> {
+        self.maybe_delay().await;
+        self.check_failure(path)?;
+        self.record(StorageOp::Get {
+            path: path.to_string(),
+        });
+        let store = self.data.lock().expect("lock");
+        let object = store
+            .get(path)
+            .ok_or_else(|| Error::NotFound(format!("object not found: {path}")))?;
+        if object.data.len() > max_bytes {
+            return Err(Error::InvalidInput(format!(
+                "object read exceeds {max_bytes} bytes"
+            )));
+        }
+        Ok((
+            object.data.clone(),
+            ObjectMeta {
+                path: path.to_owned(),
+                size: object.data.len() as u64,
+                version: object.version.to_string(),
+                last_modified: Some(object.last_modified),
+                etag: Some(format!("\"{}\"", object.version)),
+            },
+        ))
+    }
+
     fn record(&self, op: StorageOp) {
         self.operations.lock().expect("lock").push(op);
     }

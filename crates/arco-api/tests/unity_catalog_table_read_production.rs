@@ -44,6 +44,9 @@ use sha2::{Digest, Sha256};
 use tower::ServiceExt;
 use uuid::Uuid;
 
+#[path = "support/delta_object_range.rs"]
+mod delta_object_range;
+
 #[path = "support/event_streams.rs"]
 mod event_streams;
 #[path = "support/governed_catalog_read.rs"]
@@ -936,6 +939,30 @@ async fn exercise_worker_snapshot_retention(
         retention_versions(&fixture.storage).await,
         before_first_admission
     );
+    if r2_account.is_none() {
+        let pointer_path = arco_flow::orchestration_manifest_pointer_path();
+        let pointer = fixture.storage.get_raw(pointer_path).await.unwrap();
+        fixture.storage.delete(pointer_path).await.unwrap();
+        let before = workspace_versions(&fixture.storage).await;
+        let (status, body) = post_json(&flow, &runs, &token, request("pointer-lost")).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert_eq!(body.get("code").and_then(Value::as_str), Some("CONFLICT"));
+        assert_eq!(
+            body.get("message").and_then(Value::as_str),
+            Some(
+                "orchestration manifest pointer is missing; bootstrap refused (observed canonical snapshots: [])"
+            )
+        );
+        assert_eq!(workspace_versions(&fixture.storage).await, before);
+        assert!(matches!(
+            fixture
+                .storage
+                .put_raw(pointer_path, pointer, WritePrecondition::DoesNotExist)
+                .await
+                .unwrap(),
+            WriteResult::Success { .. },
+        ));
+    }
     let (left, right) = tokio::join!(
         post_json(&flow, &runs, &token, request("pinned-reader")),
         post_json(&flow, &runs, &token, request("pinned-reader"))

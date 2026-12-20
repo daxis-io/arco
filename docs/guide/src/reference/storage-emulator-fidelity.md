@@ -24,9 +24,11 @@ The separate, non-required `Unity Catalog acceptance (MinIO)` job exercises
 the production-mode Unity Catalog and Delta proofs in
 `unity_catalog_table_read_production`. It discovers ignored cases in the built
 binary and runs each eligible case once in a fresh loopback instance of the
-same digest-pinned MinIO image as the S3 adapter lane. The adapter checks are
-unchanged. The two explicit exclusions are the event-stream performance
-profile and the legacy Logfood replay, which needs a pre-seeded snapshot.
+same digest-pinned MinIO image as the S3 adapter lane. The event-stream
+performance profile and legacy Logfood replay need their own fixtures. The
+Independent Integration Profile supplies the packaged Logfood fixtures, and
+`hosted_delta_reader_retention_minio.py` supplies the R2-profile fixture. The
+acceptance lane lists these cases as `NOT RUN` with their prerequisites.
 
 The job summary lists each result, any `NOT RUN` reason, and the available
 evidence. The `uc-minio-acceptance` artifact contains case logs and synthetic

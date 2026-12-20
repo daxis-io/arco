@@ -334,6 +334,18 @@ async fn run_engine_flow(engine: &str) {
     let schema_id = format!("{catalog_name}.{schema_name}");
     let backend: Arc<dyn StorageBackend> = Arc::new(MemoryBackend::new());
     seed_create_table_authority(&backend, tenant, workspace, &schema_id).await;
+    let (catalog_name, schema_name) = schema_id
+        .split_once('.')
+        .expect("catalog-qualified schema id");
+    let creator_storage =
+        ScopedStorage::new(backend.clone(), tenant, workspace).expect("scoped storage");
+    arco_test_utils::seed_table_creator(
+        &creator_storage,
+        catalog_name,
+        schema_name,
+        SMOKE_PRINCIPAL,
+    )
+    .await;
     let server = ServerBuilder::new()
         .config(test_config())
         .storage_backend(backend.clone())
@@ -457,6 +469,13 @@ async fn run_engine_flow(engine: &str) {
     .await;
 
     let native_namespace = format!("{engine}_ns");
+    arco_test_utils::seed_table_creator(
+        &catalog_storage,
+        "default",
+        &native_namespace,
+        SMOKE_PRINCIPAL,
+    )
+    .await;
     let native_create_namespace = send_json(
         &router,
         Method::POST,

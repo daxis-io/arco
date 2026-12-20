@@ -175,6 +175,26 @@ pub async fn seed_metastore_admin(storage: &ScopedStorage, principal: &str) {
     .await;
 }
 
+/// Registers `principal` as a table creator in `catalog.schema`: active, with
+/// `USE_CATALOG` on the catalog and `USE_SCHEMA` and `CREATE_TABLE` on the
+/// schema (ADR-045 section 3.6). The catalog and schema are registered as
+/// securables with a non-principal owner, so the grants compile without
+/// granting ownership.
+pub async fn seed_table_creator(
+    storage: &ScopedStorage,
+    catalog: &str,
+    schema: &str,
+    principal: &str,
+) {
+    let schema_id = format!("{catalog}.{schema}");
+    seed_principal(storage, principal).await;
+    seed_securable_owner(storage, catalog, "CATALOG", "fixture_owner").await;
+    seed_securable_owner(storage, &schema_id, "SCHEMA", "fixture_owner").await;
+    seed_grant(storage, catalog, "CATALOG", principal, "USE_CATALOG").await;
+    seed_grant(storage, &schema_id, "SCHEMA", principal, "USE_SCHEMA").await;
+    seed_grant(storage, &schema_id, "SCHEMA", principal, "CREATE_TABLE").await;
+}
+
 /// Registers an active table owner in a fixture's authoritative permission ledger.
 pub async fn seed_table_owner(storage: &ScopedStorage, table_id: &str, owner: &str) {
     let scope = ControlPlaneScope::workspace_alias(storage.tenant_id(), storage.workspace_id())

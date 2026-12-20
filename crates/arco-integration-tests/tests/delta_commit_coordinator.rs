@@ -60,6 +60,21 @@ fn make_test_state() -> Arc<AppState> {
     Arc::new(AppState::with_memory_storage(config))
 }
 
+/// Grants the delta writer the usage and `CREATE_TABLE` privileges that table
+/// creation requires (ADR-045 section 3.6).
+async fn seed_table_writer(
+    state: &Arc<arco_api::server::AppState>,
+    tenant: &str,
+    workspace: &str,
+    catalog: &str,
+    schema: &str,
+) {
+    let backend = state.storage_backend().expect("backend");
+    let storage =
+        arco_core::ScopedStorage::new(backend, tenant, workspace).expect("scoped storage");
+    arco_test_utils::seed_table_creator(&storage, catalog, schema, DELTA_WRITER).await;
+}
+
 async fn create_catalog_and_schema(
     app: &axum::Router,
     tenant: &str,
@@ -111,6 +126,7 @@ async fn create_table_in_schema(
         .method("POST")
         .uri(format!("/catalogs/{catalog}/schemas/{schema}/tables"))
         .header(header::CONTENT_TYPE, "application/json")
+        .header("X-User-Id", DELTA_WRITER)
         .header("X-Tenant-Id", tenant)
         .header("X-Workspace-Id", workspace)
         .body(Body::from(
@@ -141,6 +157,7 @@ async fn delta_commit_writes_delta_log_enforces_occ_and_replays_idempotency() {
     let tenant = "acme";
     let workspace = "analytics";
     create_catalog_and_schema(&app, tenant, workspace, "analytics", "sales").await;
+    seed_table_writer(&state, tenant, workspace, "analytics", "sales").await;
     let created = create_table_in_schema(
         &app,
         tenant,
@@ -288,6 +305,7 @@ async fn expired_inflight_commit_is_recovered_but_not_acked_for_unrelated_idempo
     let tenant = "acme";
     let workspace = "analytics";
     create_catalog_and_schema(&app, tenant, workspace, "analytics", "sales").await;
+    seed_table_writer(&state, tenant, workspace, "analytics", "sales").await;
     let created = create_table_in_schema(
         &app,
         tenant,
@@ -437,6 +455,7 @@ async fn delta_commit_stage_rejects_non_delta_table() {
     let tenant = "acme";
     let workspace = "analytics";
     create_catalog_and_schema(&app, tenant, workspace, "analytics", "sales").await;
+    seed_table_writer(&state, tenant, workspace, "analytics", "sales").await;
     let created = create_table_in_schema(
         &app,
         tenant,

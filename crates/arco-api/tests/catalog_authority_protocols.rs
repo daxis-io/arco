@@ -29,6 +29,16 @@ use arco_proto::arco::controlplane::v1::ApplyCatalogDdlRequest;
 const TENANT: &str = "pilot-tenant";
 const WORKSPACE: &str = "pilot-workspace";
 const LEGACY_WORKSPACE: &str = "legacy-workspace";
+/// Administers the pilot scope's metastore, so table DDL and reads authorize.
+const PILOT_ADMIN: &str = "user_pilot_admin";
+
+/// Seeds the pilot administrator. The legacy workspace stays unseeded, so its
+/// unbound-root assertions see no new state.
+async fn seed_pilot_admin(backend: Arc<dyn StorageBackend>) -> Result<()> {
+    let storage = ScopedStorage::new(backend, TENANT, WORKSPACE)?;
+    arco_test_utils::seed_metastore_admin(&storage, PILOT_ADMIN).await;
+    Ok(())
+}
 
 #[derive(Clone, Default)]
 struct StructuredLogCapture {
@@ -86,6 +96,7 @@ fn request_in_scope(
         .uri(uri)
         .header("X-Tenant-Id", tenant)
         .header("X-Workspace-Id", workspace)
+        .header("X-User-Id", PILOT_ADMIN)
         .header(header::CONTENT_TYPE, "application/json");
     let builder = match idempotency_key {
         Some(key) => builder.header("Idempotency-Key", key),
@@ -177,6 +188,7 @@ fn protocol_bindings(config: &Config) -> Arc<CatalogAuthorityBindings> {
 #[allow(clippy::too_many_lines)]
 async fn native_uc_and_iceberg_reads_resolve_one_control_v1_authority() -> Result<()> {
     let backend = Arc::new(MemoryBackend::new());
+    seed_pilot_admin(backend.clone()).await?;
     let config = pilot_config();
     let bindings = protocol_bindings(&config);
     let native = Server::with_storage_backend(config, backend.clone()).test_router();
@@ -337,6 +349,7 @@ async fn native_uc_and_iceberg_reads_resolve_one_control_v1_authority() -> Resul
 #[allow(clippy::too_many_lines)]
 async fn iceberg_parent_filtered_pages_retain_the_parent_cut_and_bind_the_filter() -> Result<()> {
     let backend = Arc::new(MemoryBackend::new());
+    seed_pilot_admin(backend.clone()).await?;
     let config = pilot_config();
     let bindings = protocol_bindings(&config);
     let native = Server::with_storage_backend(config, backend.clone()).test_router();
@@ -490,6 +503,7 @@ async fn iceberg_parent_filtered_pages_retain_the_parent_cut_and_bind_the_filter
 #[allow(clippy::too_many_lines)]
 async fn every_protocol_mutates_one_authority_while_unbound_roots_remain_legacy() -> Result<()> {
     let backend = Arc::new(MemoryBackend::new());
+    seed_pilot_admin(backend.clone()).await?;
     let config = pilot_config();
     let bindings = protocol_bindings(&config);
     let native = Server::with_storage_backend(config, backend.clone()).test_router();
@@ -848,6 +862,7 @@ async fn internal_state_token_is_absent_from_structured_protocol_logs() -> Resul
     let _subscriber_guard = tracing::subscriber::set_default(subscriber);
 
     let backend = Arc::new(MemoryBackend::new());
+    seed_pilot_admin(backend.clone()).await?;
     let config = pilot_config();
     let bindings = protocol_bindings(&config);
     let native = Server::with_storage_backend(config, backend.clone()).test_router();

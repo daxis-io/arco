@@ -129,6 +129,11 @@ async fn create_on_every_protocol(
     principal: Option<&str>,
 ) -> Vec<(&'static str, Option<String>)> {
     let router = router(backend);
+    if let Some(creator) = principal {
+        // The creator may create tables in native_cat.raw (USE_CATALOG, USE_SCHEMA,
+        // CREATE_TABLE), so the table protocols below record it as the owner.
+        arco_test_utils::seed_table_creator(&storage(backend), "native_cat", "raw", creator).await;
+    }
     let created = |status: StatusCode, body: &Value, what: &str| {
         assert!(status.is_success(), "{what} failed with {status}: {body}");
     };
@@ -288,13 +293,23 @@ async fn before_the_marker_no_protocol_records_an_owner() {
 
 /// A dev-posture create without a principal stays unowned after the marker
 /// (its `would_deny` goes to the decision sink; see the catalog tests).
+/// A table create without an authenticated principal is refused before any
+/// durable effect, so no unowned table is created. Table DDL is authorized
+/// against the caller's grants, and an absent principal holds none.
 #[tokio::test]
-async fn after_the_marker_a_dev_create_without_a_principal_stays_unowned() {
+async fn after_the_marker_a_table_create_without_a_principal_is_refused() {
     let backend: Arc<dyn StorageBackend> = Arc::new(MemoryBackend::new());
     publish_marker(&backend).await;
-    for (object, owner) in create_on_every_protocol(&backend, None).await {
-        assert_eq!(owner, None, "{object}");
-    }
+    let router = router(&backend);
+    let (status, body) = post(
+        &router,
+        "/api/v1/catalogs/native_cat/schemas/raw/tables",
+        None,
+        None,
+        json!({"name": "events", "format": "delta", "columns": columns()}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
 }
 
 /// Contract item 4 through the native adapter claim: a replay by a

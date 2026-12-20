@@ -7,8 +7,24 @@ use axum::http::{Method, Request, header};
 use arco_api::server::ServerBuilder;
 use arco_core::storage::MemoryBackend;
 
+/// Principal that administers the test tenant's workspaces, so table DDL in the
+/// seeded inventory fixtures is authorized (ADR-045 section 3.5).
+pub const ADMIN_PRINCIPAL: &str = "user_inventory_admin";
+
+#[allow(
+    clippy::expect_used,
+    reason = "fixture scope for fixed test identifiers"
+)]
 pub fn test_router_with_backend() -> (axum::Router, Arc<MemoryBackend>) {
     let backend = Arc::new(MemoryBackend::new());
+    for workspace in ["test-workspace", "analytics", "other-workspace"] {
+        let storage = arco_core::ScopedStorage::new(backend.clone(), "test-tenant", workspace)
+            .expect("fixture scope");
+        futures::executor::block_on(arco_test_utils::seed_metastore_admin(
+            &storage,
+            ADMIN_PRINCIPAL,
+        ));
+    }
     let router = ServerBuilder::new()
         .debug(true)
         .storage_backend(backend.clone())
@@ -46,6 +62,7 @@ pub mod helpers {
             .uri(uri)
             .header("X-Tenant-Id", tenant)
             .header("X-Workspace-Id", workspace)
+            .header("X-User-Id", ADMIN_PRINCIPAL)
             .header(header::CONTENT_TYPE, "application/json")
             .body(body)
             .context("build request")

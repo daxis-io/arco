@@ -26,7 +26,7 @@ pub struct IndexedCaptureStore {
     authority: Authority,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Record {
     version: u32,
@@ -35,6 +35,50 @@ struct Record {
     deadline: DateTime<Utc>,
     epoch: u64,
     head_base64: String,
+}
+
+/// Deadline-checked, in-process preparation of a captured current-state closure.
+/// This is not a registered root and must not authorize garbage collection.
+pub struct IndexedCaptureInventory {
+    store: IndexedCaptureStore,
+    record: Record,
+    inventory: arco_indexed_state::DependencyInventory,
+}
+
+impl IndexedCaptureInventory {
+    /// Advances a bounded traversal after rereading the exact unexpired record.
+    ///
+    /// # Errors
+    /// Rejects changed/expired records, missing dependencies or exhausted budgets.
+    pub async fn advance(&mut self) -> Result<arco_indexed_state::Work> {
+        let record = self
+            .store
+            .read_record(&self.record.capture_id, Utc::now())
+            .await?;
+        if record != self.record {
+            return Err(invalid("capture record changed during inventory"));
+        }
+        let work = self.inventory.advance().await.map_err(engine_error)?;
+        if self.record.deadline <= Utc::now() {
+            return Err(invalid("capture expired during inventory"));
+        }
+        Ok(work)
+    }
+
+    /// Returns complete paths while the capture deadline remains valid.
+    /// This does not revalidate liveness or extend retention.
+    #[must_use]
+    pub fn paths(&self) -> Option<Vec<String>> {
+        if self.record.deadline <= Utc::now() {
+            return None;
+        }
+        let mut paths = self.inventory.paths()?;
+        // The identifier was validated when the record was loaded.
+        paths.push(path(&self.record.capture_id).ok()?);
+        paths.sort();
+        paths.dedup();
+        Some(paths)
+    }
 }
 
 fn invalid(message: impl Into<String>) -> CatalogError {
@@ -140,6 +184,21 @@ impl IndexedCaptureStore {
         paths.sort();
         paths.dedup();
         Ok((paths, work))
+    }
+
+    /// Starts bounded resumable preparation of the current captured revision.
+    /// The cursor is process-local; process death requires restarting preparation.
+    ///
+    /// # Errors
+    /// Rejects missing, malformed, expired or incompatible capture records.
+    pub async fn inventory(&self, id: &str) -> Result<IndexedCaptureInventory> {
+        let record = self.read_record(id, Utc::now()).await?;
+        let inventory = self.decode(&record)?.inventory();
+        Ok(IndexedCaptureInventory {
+            store: self.clone(),
+            record,
+            inventory,
+        })
     }
 
     /// Captures one exact source under the existing durable retention epoch.
@@ -350,6 +409,38 @@ mod tests {
         assert!(store.dependency_paths("large").await.is_err());
         assert!(backend.counts.snapshot()[1] <= 32);
         assert_eq!(backend.counts.snapshot()[4], 0);
+    }
+
+    #[tokio::test]
+    async fn resumable_inventory_checks_record_and_deadline_between_steps() {
+        let (_, storage, _, store) = fixture(true).await;
+        store
+            .capture("steps", Utc::now() + Duration::hours(1))
+            .await
+            .unwrap();
+        let mut inventory = store.inventory("steps").await.unwrap();
+        assert!(inventory.paths().is_none());
+        while inventory.paths().is_none() {
+            let work = inventory.advance().await.unwrap();
+            assert!(work.range_reads <= 32 && work.bytes_read <= 512 * 1024);
+        }
+        assert!(inventory.paths().unwrap().contains(&path("steps").unwrap()));
+        let object = path("steps").unwrap();
+        let original = storage.get_raw(&object).await.unwrap();
+        let mut record: Record = serde_json::from_slice(&original).unwrap();
+        record.epoch += 1;
+        storage
+            .put_raw(
+                &object,
+                serde_json::to_vec(&record).unwrap().into(),
+                WritePrecondition::None,
+            )
+            .await
+            .unwrap();
+        assert!(inventory.advance().await.is_err());
+        inventory.record.deadline = Utc::now() - Duration::seconds(1);
+        assert!(inventory.paths().is_none());
+        assert!(inventory.advance().await.is_err());
     }
 
     async fn fixture(

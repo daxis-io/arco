@@ -61,7 +61,7 @@ struct Pause {
 pub struct Backend {
     pub inner: MemoryBackend,
     pub counts: Counts,
-    gate: tokio::sync::Mutex<()>,
+    pub(crate) gate: tokio::sync::Mutex<()>,
     pause: Mutex<Option<Pause>>,
     pub fail_head: AtomicBool,
     pub unsupported_native: AtomicBool,

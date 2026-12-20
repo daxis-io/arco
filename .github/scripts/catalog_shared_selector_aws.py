@@ -9,7 +9,8 @@ selector staging operator contract accompanying this script.
 
 import argparse
 from datetime import UTC, datetime
-from hashlib import file_digest
+import errno
+from hashlib import file_digest, sha256 as digest_bytes
 import json
 import os
 from pathlib import Path
@@ -32,21 +33,30 @@ TEST = "s3::aws_staging_shared_selector"
 TRUST = Path("/etc/arco/catalog-shared-selector.json")
 CREDENTIALS = ("AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN")
 SCOPE = ("owner", "region", "bucket", "endpoint", "namespace", "actor_principal", "inventory_principal")
-IDENTITY = ("source_sha", "source_tree", "binary_sha256", "helper_sha256", "lockfile_sha256", "toolchain_sha256")
+IDENTITY = ("source_sha", "source_tree", "binary_sha256", "helper_sha256", "lockfile_sha256", "toolchain_sha256",
+            "sandbox_sha256", "sandbox_profile_sha256", "operator_config_sha256")
 BUILD_FILES = {"lockfile_sha256": "Cargo.lock", "toolchain_sha256": "rust-toolchain.toml"}
-PROOF = {"versioning_enabled": True, "separate_inventory_identity": True,
-         "inventory_read_only": True, "actor_policy_confined": True}
+ATTESTATIONS = {"inventory_role_read_only": True, "actor_role_least_privilege": True}
 PROBES = {
-    "head-object": {"status": 404},
-    "get-object": {"status": 404, "code": "NoSuchKey"},
-    "list-objects-v2-sibling": {"status": 403, "code": "AccessDenied"},
-    "head-object-sibling": {"status": 403},
-    "list-object-versions": {"status": 403, "code": "AccessDenied"},
+    "list-objects-v2-scoped": {"key_count": 0, "is_truncated": False},
+    "list-objects-v2-sibling": {"code": "AccessDenied"},
+    "list-object-versions": {"code": "AccessDenied"},
 }
 ACTOR_TIMEOUT = 240
 SESSION_MAX = 900
 WATCHED = {signal.SIGINT, signal.SIGTERM, signal.SIGHUP}
 SYSTEM_ENV = {"PATH": os.defpath}
+SANDBOX = Path("/usr/bin/sandbox-exec")
+SANDBOX_PROFILE = """(version 1)
+(allow default)
+(deny file-read*
+  (require-all (require-any (subpath (param "HOME_ROOT")) (subpath (param "EVIDENCE")))
+    (require-not (require-any (literal (param "ACTOR")) (literal (param "LAUNCH")) (subpath (param "STATE"))))))
+(deny file-write*
+  (require-all (require-any (subpath (param "HOME_ROOT")) (subpath (param "EVIDENCE")))
+    (require-not (subpath (param "STATE")))))
+(deny file-read* file-write* (subpath (param "VAULT")) (literal (param "APPROVAL")))
+"""
 
 
 def sha256(path):
@@ -108,12 +118,17 @@ def verified_copy(source, dest, expected, mode):
     dest.chmod(mode)
 
 
-def operator(helper, operation, request):
+def operator_home():
+    return Path(pwd.getpwuid(os.getuid()).pw_dir).resolve(strict=True)
+
+
+def operator(helper, operation, request, policy):
     # The reviewed zipapp contains its transitive local code. Isolated Python
     # ignores PYTHONPATH, site hooks and the caller's checkout/import paths.
     result = subprocess.run([sys.executable, "-I", "-S", helper, operation], cwd=helper.parent,
-                            env=SYSTEM_ENV | {"HOME": pwd.getpwuid(os.getuid()).pw_dir},
-                            input=json.dumps(request), text=True, capture_output=True, timeout=360)
+                            env=SYSTEM_ENV | {"HOME": str(operator_home())},
+                            input=json.dumps(request | {"operator_config_sha256": policy["operator_config_sha256"]}),
+                            text=True, capture_output=True, timeout=360)
     require(result.returncode == 0, "private operator did not complete")
     return json.loads(result.stdout)
 
@@ -138,7 +153,25 @@ def wait_actor(pid, deadline, interrupted=lambda: False):
         time.sleep(0.02)
 
 
-def actor_status(actor, env, log, evidence, timeout=ACTOR_TIMEOUT):
+def actor_file_actions(log):
+    actions = [(os.POSIX_SPAWN_OPEN, 0, os.devnull, os.O_RDONLY, 0),
+               (os.POSIX_SPAWN_DUP2, log.fileno(), 1),
+               (os.POSIX_SPAWN_DUP2, log.fileno(), 2)]
+    for name in os.listdir("/dev/fd"):
+        fd = int(name)
+        if fd < 3:
+            continue
+        try:
+            if os.get_inheritable(fd):
+                actions.append((os.POSIX_SPAWN_CLOSE, fd))
+        except OSError as error:
+            # The directory enumeration can include its own now-closed fd.
+            if error.errno != errno.EBADF:
+                raise
+    return actions
+
+
+def actor_status(command, env, log, evidence, timeout=ACTOR_TIMEOUT):
     # Block cancellation across spawn and receipt publication. POSIX spawn
     # restores default child dispositions and explicitly clears its signal mask.
     mask = signal.pthread_sigmask(signal.SIG_BLOCK, WATCHED)
@@ -153,11 +186,9 @@ def actor_status(actor, env, log, evidence, timeout=ACTOR_TIMEOUT):
     try:
         for signum in WATCHED:
             handlers[signum] = signal.signal(signum, cancel)
-        pid = os.posix_spawn(actor, [str(actor), "--ignored", "--exact", TEST, "--nocapture"], env,
+        pid = os.posix_spawn(command[0], command, env,
                              setsid=True, setsigmask=(), setsigdef=WATCHED,
-                             file_actions=[(os.POSIX_SPAWN_OPEN, 0, os.devnull, os.O_RDONLY, 0),
-                                           (os.POSIX_SPAWN_DUP2, log.fileno(), 1),
-                                           (os.POSIX_SPAWN_DUP2, log.fileno(), 2)])
+                             file_actions=actor_file_actions(log))
         save(evidence / "actor-session.json", {"pid": pid, "pgid": pid, "launcher_pid": os.getpid()})
         signal.pthread_sigmask(signal.SIG_SETMASK, mask - WATCHED)
         status = wait_actor(pid, time.monotonic() + timeout, lambda: interrupted)
@@ -197,6 +228,86 @@ def actor_status(actor, env, log, evidence, timeout=ACTOR_TIMEOUT):
     return status, pid
 
 
+def private_file(path):
+    mode = path.lstat()
+    require(stat.S_ISREG(mode.st_mode) and mode.st_uid == os.getuid()
+            and not mode.st_mode & 0o077 and mode.st_nlink == 1,
+            "operator input is not a private, unaliased file")
+
+
+def sandbox_command(policy, evidence, actor, scratch, launch_file):
+    require(sys.platform == "darwin", "AWS actor isolation requires Darwin Seatbelt")
+    require(SANDBOX.resolve(strict=True) == SANDBOX and SANDBOX.is_file()
+            and all(path.stat().st_uid == 0 and not path.stat().st_mode & 0o022
+                    for path in (SANDBOX, *SANDBOX.parents)), "untrusted Seatbelt executable")
+    require(sha256(SANDBOX) == policy.get("sandbox_sha256")
+            and digest_bytes(SANDBOX_PROFILE.encode()).hexdigest() == policy.get("sandbox_profile_sha256"),
+            "Seatbelt executable or profile differs from approval")
+
+    home = operator_home()
+    config_path = home / ".config/arco/catalog-shared-selector-operator.json"
+    require(config_path.resolve(strict=True) == config_path, "operator configuration uses an alias")
+    private_file(config_path)
+    require(sha256(config_path) == policy.get("operator_config_sha256"),
+            "operator configuration differs from approval")
+    config = load(config_path)
+    vault = Path(config["auth_home"])
+    require(vault.is_absolute() and vault.resolve(strict=True) == vault
+            and vault.is_dir() and vault.stat().st_uid == os.getuid()
+            and not vault.stat().st_mode & 0o077, "invalid operator vault")
+    for key in ("aws_config", "aws_credentials"):
+        path = Path(config[key])
+        require(path.resolve(strict=True) == path and path.is_relative_to(vault),
+                "operator credential file is outside its vault")
+        private_file(path)
+    for root in (vault, home / ".aws"):
+        if root.exists() or root.is_symlink():
+            require(root.resolve(strict=True) == root and root.is_dir(), "operator vault uses an alias")
+            for path in root.rglob("*"):
+                if path.is_dir() and not path.is_symlink():
+                    continue
+                private_file(path)
+    require(all(path.resolve() == path and path.is_relative_to(evidence)
+                and not path.is_relative_to(vault) and not path.is_relative_to(home / ".aws")
+                for path in (actor, scratch, launch_file))
+            and not vault.is_relative_to(scratch), "actor filesystem overlaps operator credentials")
+    require(sha256(actor) == policy["binary_sha256"], "actor changed before sandbox binding")
+    binds = {"HOME_ROOT": home, "EVIDENCE": evidence, "ACTOR": actor, "LAUNCH": launch_file,
+             "STATE": scratch, "VAULT": vault, "APPROVAL": TRUST.resolve()}
+    return [str(SANDBOX), "-p", SANDBOX_PROFILE,
+            *(arg for name, path in binds.items() for arg in ("-D", f"{name}={path}"))]
+
+
+def sandbox_preflight(command, actor, evidence, scratch):
+    probe = evidence / "isolation"
+    probe.mkdir(mode=0o700)
+    secret = probe / "sentinel"
+    secret.write_text("synthetic sentinel\n")
+    alias = scratch / "sentinel-alias"
+    alias.symlink_to(secret)
+    check = """
+set -eu
+if ( : < "$1" ) 2>/dev/null || /bin/cat "$2" >/dev/null 2>&1; then exit 1; fi
+if /bin/ln "$1" "$3/link" 2>/dev/null || /bin/mv "$1" "$3/moved" 2>/dev/null; then exit 1; fi
+printf 'writable\n' > "$3/sandbox-smoke"
+"""
+    cases = {
+        "filesystem": ["/bin/sh", "-c", check, "selector-smoke", str(secret), str(alias), str(scratch)],
+        "entry": [str(actor), "--list", "--format", "terse"],
+    }
+    for name, args in cases.items():
+        case = probe / name
+        case.mkdir(mode=0o700)
+        logfile = case / "actor.log"
+        with logfile.open("xb") as log:
+            status, _ = actor_status(command + args, {}, log, case, timeout=15)
+        require(status == 0, "actor sandbox failed its credential-free preflight")
+        if name == "entry":
+            require(f"{TEST}: test" in logfile.read_text().splitlines(),
+                    "approved sandbox could not list the exact actor entry")
+
+
+
 def inventory_at(inventory, prefix):
     require(inventory["Prefix"] == prefix and inventory["IsTruncated"] is False
             and not any(inventory.get(key) for key in
@@ -226,7 +337,10 @@ def admit(scope, response):
     require(re.fullmatch(re.escape(scope["namespace"]) + r"catalog-shared-selector-[0-9a-f]{32}", prefix),
             "fresh run prefix confined to approved namespace")
     require(response["actor_probes"] == PROBES, "missing or unexpected observed AWS probe status")
-    require(response["admission"] == PROOF and response["tls"]["endpoint"] == scope["endpoint"]
+    require(response["attestations"] == ATTESTATIONS and response["bucket_versioning"] == "Enabled"
+            and re.fullmatch(r"[0-9a-f]{64}", response["session_policy_sha256"])
+            and type(response["packed_policy_size"]) is int and 0 < response["packed_policy_size"] <= 100
+            and response["tls"]["endpoint"] == scope["endpoint"]
             and response["tls"]["version"] in ("TLSv1.2", "TLSv1.3"), "admission and regional TLS")
     inventory_at(response["inventory"], prefix + "/")
     require(response["inventory"]["Versions"] == [], "occupied version history")
@@ -241,17 +355,25 @@ def admit(scope, response):
 
 def inventory_receipt(helper, policy, scope, prefix, evidence):
     require(sha256(helper) == policy["helper_sha256"], "reviewed operator changed before inventory")
-    receipt = operator(helper, "inventory", scope | {"prefix": prefix})
+    receipt = operator(helper, "inventory", scope | {"prefix": prefix}, policy)
     require(receipt["scope"] == scope and receipt["inventory_principal"] == scope["inventory_principal"]
-            and receipt["separate_inventory_identity"] is True and receipt["inventory_read_only"] is True,
+            and receipt["attestations"] == {"inventory_role_read_only": True}
+            and receipt["bucket_versioning"] == "Enabled",
             "inventory requires the approved separate read-only principal")
     save(evidence, {key: receipt[key] for key in
-                    ("scope", "inventory_principal", "separate_inventory_identity", "inventory_read_only", "inventory")})
+                    ("scope", "inventory_principal", "attestations", "bucket_versioning", "inventory")})
     inventory_at(receipt["inventory"], prefix)
     return receipt["inventory"]
 
 
-def run(args, evidence, policy):
+def run(args, evidence, policy, approval=None):
+    def check_approval():
+        if approval is not None:
+            path, expected = approval
+            require(TRUST.resolve(strict=True) == path and sha256(path) == expected,
+                    "launcher approval changed")
+
+    check_approval()
     checkout(policy)
     scope = admitted_scope(policy)
     scratch = evidence / "actors"
@@ -262,16 +384,22 @@ def run(args, evidence, policy):
         require(bundle.namelist().count("__main__.py") == 1, "reviewed helper must be a single Python zipapp")
     verified_copy(args.actor, actor, policy["binary_sha256"], 0o500)
     save(evidence / "build.json", {"base": BASE, **{key: policy[key] for key in IDENTITY}})
+    launch_file = evidence / "launch.json"
+    command = sandbox_command(policy, evidence, actor, scratch, launch_file)
+    sandbox_preflight(command, actor, evidence, scratch)
     checkout(policy)
+    check_approval()
+    require(command == sandbox_command(policy, evidence, actor, scratch, launch_file),
+            "sandbox binding changed before admission")
     require(sha256(helper) == policy["helper_sha256"] and sha256(actor) == policy["binary_sha256"],
             "qualification inputs changed before admission")
-    response = operator(helper, "admit", scope)
+    response = operator(helper, "admit", scope, policy)
     prefix, expiry, session = admit(scope, response)
     launch = scope | {"prefix": prefix, "expires": expiry, "binary_sha256": policy["binary_sha256"]}
-    launch_file = evidence / "launch.json"
     save(launch_file, launch)
     save(evidence / "admission.json", {key: response[key] for key in
-                                      ("scope", "tls", "inventory_principal", "actor_principal", "admission", "actor_probes")})
+                                      ("scope", "tls", "inventory_principal", "actor_principal", "attestations",
+                                       "bucket_versioning", "actor_probes", "session_policy_sha256", "packed_policy_size")})
     save(evidence / "before.json", response["inventory"])
     env = session | {"AWS_ENDPOINT": scope["endpoint"], "AWS_REGION": scope["region"],
                      "AWS_VIRTUAL_HOSTED_STYLE_REQUEST": "false", "AWS_EC2_METADATA_DISABLED": "true",
@@ -281,12 +409,15 @@ def run(args, evidence, policy):
     before = inventory_receipt(helper, policy, scope, scoped_prefix, evidence / "before-launch.json")
     require(before["Versions"] == [], "prefix became occupied before launch")
     checkout(policy)
-    require(sha256(actor) == policy["binary_sha256"], "actor changed before spawn")
+    check_approval()
+    require(command == sandbox_command(policy, evidence, actor, scratch, launch_file),
+            "sandbox binding changed before spawn")
     require(expiry - datetime.now(UTC).timestamp() > 270, "session lifetime too short after inventory")
     finished = evidence / "actor-status.json"
     try:
         with (evidence / "actor.log").open("xb") as log:
-            status, parent = actor_status(actor, env, log, evidence)
+            status, parent = actor_status(command + [str(actor), "--ignored", "--exact", TEST, "--nocapture"],
+                                          env, log, evidence)
     finally:
         if finished.is_file() and load(finished)["group_quiescent"] is True:
             after = inventory_receipt(helper, policy, scope, scoped_prefix, evidence / "after.json")
@@ -320,7 +451,9 @@ def main():
     except (OSError, subprocess.SubprocessError, SystemExit):
         raise SystemExit("Could not create a fresh private evidence directory outside the repository") from None
     try:
-        run(args, args.evidence, trusted_policy(TRUST))
+        path = TRUST.resolve(strict=True)
+        expected = sha256(path)
+        run(args, args.evidence, trusted_policy(path), (path, expected))
     except (Exception, SystemExit, KeyboardInterrupt) as error:
         save(args.evidence / "launcher-status.json", {"error_type": type(error).__name__})
         raise SystemExit("Staging stopped. First-run evidence retained privately.") from None

@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import signal
+import shlex
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
@@ -32,7 +33,8 @@ EMPTY = dict(Prefix=PREFIX + "/", IsTruncated=False, Versions=[], DeleteMarkers=
 def admission():
     return dict(scope=SCOPE, prefix=PREFIX, actor_principal=SCOPE["actor_principal"],
                 inventory_principal=SCOPE["inventory_principal"], inventory=EMPTY,
-                tls=dict(endpoint=SCOPE["endpoint"], version="TLSv1.3"), admission=aws.PROOF, actor_probes=aws.PROBES,
+                tls=dict(endpoint=SCOPE["endpoint"], version="TLSv1.3"), attestations=aws.ATTESTATIONS, actor_probes=aws.PROBES, bucket_versioning="Enabled",
+                session_policy_sha256="d" * 64, packed_policy_size=10,
                 expires=int(time.time()) + 600, session={key: "synthetic-secret" for key in aws.CREDENTIALS})
 
 
@@ -76,7 +78,9 @@ def synthetic_result():
 
 
 def fixture_build_hashes():
-    return {key: aws.sha256(Path(path)) for key, path in aws.BUILD_FILES.items()}
+    return {key: aws.sha256(Path(path)) for key, path in aws.BUILD_FILES.items()} | {
+        "sandbox_sha256": "1" * 64, "sandbox_profile_sha256": "2" * 64, "operator_config_sha256": "3" * 64,
+    }
 
 
 def git_fixture(repo):
@@ -92,6 +96,32 @@ def git_fixture(repo):
         return dict(source_sha=head, source_tree=tree) | fixture_build_hashes()
 
 
+def seatbelt_fixture(root):
+    home, vault = root / "operator-home", root / "vault"
+    home.mkdir(mode=0o700)
+    vault.mkdir(mode=0o700)
+    settings = home / ".config/arco"
+    settings.mkdir(mode=0o700, parents=True)
+    config = settings / "catalog-shared-selector-operator.json"
+    default_config = home / ".aws/config"
+    default_config.parent.mkdir(mode=0o700)
+    aws_config = vault / "config"
+    credentials = vault / "credentials"
+    sso = vault / "sso/cache/sentinel"
+    sso.parent.mkdir(mode=0o700, parents=True)
+    for file in (default_config, aws_config, credentials, sso):
+        file.write_text("synthetic credential sentinel\n")
+        file.chmod(0o600)
+    aws.save(config, {"auth_home": str(vault), "aws_config": str(aws_config),
+                      "aws_credentials": str(credentials)})
+    alias = root / "config-alias"
+    alias.symlink_to(aws_config)
+    pins = {"sandbox_sha256": aws.sha256(aws.SANDBOX),
+            "sandbox_profile_sha256": sha256(aws.SANDBOX_PROFILE.encode()).hexdigest(),
+            "operator_config_sha256": aws.sha256(config)}
+    return home, pins, (config, default_config, aws_config, credentials, sso, alias)
+
+
 class StagingSelectorTests(unittest.TestCase):
     def test_missing_and_unsafe_admission(self):
         valid = admission()
@@ -99,7 +129,7 @@ class StagingSelectorTests(unittest.TestCase):
         for field, value in [
             ("prefix", PREFIX + "/nested"), ("inventory_principal", SCOPE["actor_principal"]),
             ("expires", 1), ("expires", int(time.time()) + 3600), ("actor_probes", {}), ("tls", {"endpoint": "https://example.invalid", "version": "TLSv1.3"}),
-            ("admission", aws.PROOF | {"versioning_enabled": False}),
+            ("bucket_versioning", "Suspended"),
         ]:
             with self.subTest(field=field), self.assertRaises(SystemExit):
                 aws.admit(SCOPE, valid | {field: value})
@@ -125,12 +155,15 @@ class StagingSelectorTests(unittest.TestCase):
             with self.subTest(log=log), self.assertRaises(SystemExit):
                 verify_http(log, [], {42})
 
+    @unittest.skipUnless(sys.platform == "darwin", "real actor sandbox requires Darwin")
     def test_verified_inputs_flow_through_real_offline_subprocesses(self):
         with TemporaryDirectory() as tmp:
             root = Path(tmp).resolve()
             log, inventory = synthetic_result()
             after = dict(scope=SCOPE, inventory_principal=SCOPE["inventory_principal"],
-                         separate_inventory_identity=True, inventory_read_only=True, inventory=inventory)
+                         attestations={"inventory_role_read_only": True}, bucket_versioning="Enabled", inventory=inventory)
+            home, pins, protected = seatbelt_fixture(root)
+            binding = {"operator_config_sha256": pins["operator_config_sha256"]}
             helper = root / "input.pyz"
             with ZipFile(helper, "w") as archive:
                 archive.writestr("__main__.py", f"""
@@ -138,11 +171,11 @@ import json, os, sys
 assert "AWS_SESSION_TOKEN" not in os.environ
 request = json.load(sys.stdin)
 if sys.argv[1] == "admit":
-    assert request == {SCOPE!r}
+    assert request == {SCOPE | binding!r}
     print(json.dumps({admission()!r}))
 else:
     assert sys.argv[1] == "inventory"
-    assert request == {SCOPE | {"prefix": PREFIX + "/"}!r}
+    assert request == {SCOPE | binding | {"prefix": PREFIX + "/"}!r}
     from pathlib import Path
     flag = Path("inventory-called")
     if flag.exists():
@@ -154,26 +187,39 @@ else:
         print(json.dumps({after | {"inventory": EMPTY}!r}))
 """)
             actor = root / "input-actor"
-            actor.write_text(f"""#!{sys.executable}
-import os, re, sys
-assert sys.argv[1:] == {["--ignored", "--exact", aws.TEST, "--nocapture"]!r}
-assert os.environ["AWS_SESSION_TOKEN"] == "synthetic-secret"
-assert os.environ["AWS_ENDPOINT"] == {SCOPE["endpoint"]!r}
-assert "PYTHONPATH" not in os.environ
-import signal
-assert not signal.pthread_sigmask(signal.SIG_BLOCK, set())
-for line in {log!r}:
-    print(re.sub(r'("pid": )(4[2-7])', lambda match: match[1] + str(os.getpid() + int(match[2]) - 42), line))
-""")
+            denied_paths = shlex.join([str(path) for path in protected])
+            denied = 'for path do if ( : < "$path" ) 2>/dev/null; then exit 11; fi; done'
+            template = "\n".join(line.replace('"pid": 4', '"pid": PLACE-4') for line in log)
+            pid_substitutions = " ".join(f"-e s/PLACE-{42+i}/$(( $$ + {i} ))/g" for i in range(6))
+            actor.write_text(f'''#!/bin/sh
+set -eu
+if [ "$*" = "--list --format terse" ]; then
+    echo "{aws.TEST}: test"
+    exit 0
+fi
+[ "$*" = "--ignored --exact {aws.TEST} --nocapture" ]
+[ "$AWS_SESSION_TOKEN" = synthetic-secret ]
+[ "$AWS_ENDPOINT" = {shlex.quote(SCOPE["endpoint"])} ]
+[ -z "${{PYTHONPATH-}}" ]
+set -- {denied_paths}
+{denied}
+ /bin/sh -c {shlex.quote(denied)} route-child {denied_paths}
+printf '%s\n' checked > "$ARCO_SELECTOR_ACTOR_DIRECTORY/descendant-checked"
+printf '%s\n' {shlex.quote(template)} | /usr/bin/sed {pid_substitutions}
+''')
             args = SimpleNamespace(private_helper=helper, actor=actor)
             repo = root / "repo"
-            policy = SCOPE | git_fixture(repo) | dict(helper_sha256=aws.sha256(helper), binary_sha256=aws.sha256(actor))
+            policy = SCOPE | git_fixture(repo) | pins | dict(helper_sha256=aws.sha256(helper), binary_sha256=aws.sha256(actor))
             evidence = root / "private"
             evidence.mkdir(mode=0o700)
             trusted = root / "policy.json"
             aws.save(trusted, policy)
-            with chdir(repo), patch.object(aws, "BASE", policy["source_sha"]):
+            with (chdir(repo), patch.object(aws, "BASE", policy["source_sha"]),
+                  patch.object(aws, "operator_home", return_value=home)):
                 aws.run(args, evidence, aws.trusted_policy(trusted, owner=os.getuid(), anchor=root))
+            self.assertEqual((evidence / "actors/descendant-checked").read_text(), "checked\n")
+            self.assertTrue(aws.load(evidence / "actor-status.json")["group_quiescent"])
+            self.assertTrue(aws.load(evidence / "isolation/filesystem/actor-status.json")["group_quiescent"])
             for key in aws.IDENTITY:
                 self.assertEqual(aws.load(evidence / "build.json")[key], policy[key])
             result = aws.load(evidence / "qualification.json")
@@ -183,6 +229,51 @@ for line in {log!r}:
             for path in evidence.glob("*.json"):
                 self.assertNotIn("synthetic-secret", path.read_text())
                 self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+
+    @unittest.skipUnless(sys.platform == "darwin", "real actor sandbox requires Darwin")
+    def test_isolation_refuses_unbound_or_incompatible_actor_before_admission(self):
+        for fault in ("missing-profile", "invalid-profile", "invalid-executable", "changed-config",
+                      "vault-hardlink", "actor-entry"):
+            with self.subTest(fault=fault), TemporaryDirectory() as tmp:
+                root = Path(tmp).resolve()
+                home, pins, paths = seatbelt_fixture(root)
+                actor = root / "input-actor"
+                actor.write_text("#!/bin/sh\nprintf 'wrong entry\\n'\n")
+                helper = root / "input.pyz"
+                with ZipFile(helper, "w") as archive:
+                    archive.writestr("__main__.py", "raise AssertionError('operator executed')")
+                evidence = root / "evidence"
+                evidence.mkdir(mode=0o700)
+                if fault == "missing-profile":
+                    del pins["sandbox_profile_sha256"]
+                elif fault == "invalid-profile":
+                    pins["sandbox_profile_sha256"] = "0" * 64
+                elif fault == "invalid-executable":
+                    pins["sandbox_sha256"] = "0" * 64
+                elif fault == "changed-config":
+                    with paths[0].open("a") as stream:
+                        stream.write(" ")
+                elif fault == "vault-hardlink":
+                    os.link(paths[3], root / "escaped-credentials")
+                policy = SCOPE | fixture_build_hashes() | pins | dict(
+                    source_sha="a" * 40, source_tree="b" * 40,
+                    helper_sha256=aws.sha256(helper), binary_sha256=aws.sha256(actor))
+                if fault == "missing-profile":
+                    del policy["sandbox_profile_sha256"]
+                expected = {"vault-hardlink": "unaliased", "changed-config": "configuration differs",
+                            "actor-entry": "exact actor entry"}.get(fault, "Seatbelt executable or profile")
+                with (patch.object(aws, "checkout"), patch.object(aws, "operator_home", return_value=home),
+                      patch.object(aws, "operator") as operator):
+                    with self.assertRaises((SystemExit, KeyError)) as refusal:
+                        aws.run(SimpleNamespace(actor=actor, private_helper=helper), evidence, policy)
+                if fault != "missing-profile":
+                    self.assertIn(expected, str(refusal.exception))
+                operator.assert_not_called()
+
+    def test_unsupported_host_cannot_bind_actor_sandbox(self):
+        with patch.object(aws.sys, "platform", "unsupported"):
+            with self.assertRaisesRegex(SystemExit, "requires Darwin Seatbelt"):
+                aws.sandbox_command({}, None, None, None, None)
 
     def test_identity_checks_precede_operator_and_actor(self):
         with TemporaryDirectory() as tmp:
@@ -213,10 +304,11 @@ for line in {log!r}:
                                   helper_sha256=aws.sha256(helper), binary_sha256=aws.sha256(actor))
             _, occupied = synthetic_result()
             receipt = dict(scope=SCOPE, inventory_principal=SCOPE["inventory_principal"],
-                           separate_inventory_identity=True, inventory_read_only=True, inventory=occupied)
+                           attestations={"inventory_role_read_only": True}, bucket_versioning="Enabled", inventory=occupied)
             evidence = root / "private"
             evidence.mkdir()
-            with (patch.object(aws, "checkout"),
+            with (patch.object(aws, "checkout"), patch.object(aws, "sandbox_command", return_value=[]),
+                  patch.object(aws, "sandbox_preflight"),
                   patch.object(aws, "operator", side_effect=[admission(), receipt]) as operator,
                   patch.object(aws, "actor_status") as actor_status):
                 with self.assertRaisesRegex(SystemExit, "occupied before launch"):
@@ -238,13 +330,14 @@ for line in {log!r}:
                     source_sha="a" * 40, source_tree="b" * 40,
                     helper_sha256=aws.sha256(helper), binary_sha256=aws.sha256(actor))
                 receipt = dict(scope=SCOPE, inventory_principal=SCOPE["inventory_principal"],
-                               separate_inventory_identity=True, inventory_read_only=True, inventory=EMPTY)
+                               attestations={"inventory_role_read_only": True}, bucket_versioning="Enabled", inventory=EMPTY)
 
-                def interrupted(_actor, _env, _log, evidence):
+                def interrupted(_command, _env, _log, evidence):
                     aws.save(evidence / "actor-status.json", {"group_quiescent": gone})
                     raise KeyboardInterrupt
 
-                with (patch.object(aws, "checkout"),
+                with (patch.object(aws, "checkout"), patch.object(aws, "sandbox_command", return_value=[]),
+                      patch.object(aws, "sandbox_preflight"),
                       patch.object(aws, "operator", side_effect=[admission(), receipt, receipt]) as operator,
                       patch.object(aws, "actor_status", side_effect=interrupted)):
                     with self.assertRaises(KeyboardInterrupt):
@@ -352,7 +445,7 @@ import catalog_shared_selector_aws as aws
 root = Path({str(root)!r})
 try:
     with (root / "actor.log").open("xb") as log:
-        aws.actor_status(root / "actor", {{}}, log, root, timeout={2 if case == "timeout" else 8})
+        aws.actor_status([str(root / "actor")], {{}}, log, root, timeout={2 if case == "timeout" else 8})
 except BaseException as error:
     result = json.loads((root / "actor-status.json").read_text())
     assert result["group_quiescent"] and not aws.group_exists(result["pid"]), result

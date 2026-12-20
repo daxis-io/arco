@@ -238,12 +238,13 @@ async fn assert_keyed_terminal_expiry(capture: bool, direct_base: bool) {
     assert_eq!(selected_manifest(&fixture).await["worker_pull"], authority);
     if !capture && !direct_base {
         // Simulate a winner appearing after the preflight reservation read.
-        fixture.miss_reservation_read();
+        let miss = &fixture.backend.miss_next_reservation_read;
+        miss.store(true, Ordering::SeqCst);
         assert_eq!(
             keyed_post(&production, &user, intent.clone()).await,
             (StatusCode::OK, unavailable)
         );
-        fixture.assert_reservation_read_missed();
+        assert!(!miss.load(Ordering::SeqCst));
         assert_eq!(
             storage.head_raw(pointer).await.unwrap().unwrap().version,
             pointer_version
@@ -263,6 +264,7 @@ async fn assert_keyed_terminal_expiry(capture: bool, direct_base: bool) {
 #[tokio::test]
 async fn keyed_post_marks_projection_read_failure_only_after_acceptance() {
     let fixture = Fixture::new();
+    let backend = &fixture.backend;
     let router = fixture.router(true);
     let user = jwt(WORKSPACE);
     let intent = json!({"selection": ["proof/alpha"]});
@@ -276,30 +278,24 @@ async fn keyed_post_marks_projection_read_failure_only_after_acceptance() {
     assert_eq!(status, StatusCode::CREATED, "{expected}");
     assert_eq!(expected["state"], "PENDING");
     assert!(expected.get("stateUnavailable").is_none());
-    let state_writes = fixture.backend.state_writes.load(Ordering::SeqCst);
+    let state_writes = backend.state_writes.load(Ordering::SeqCst);
 
-    fixture
-        .backend
-        .fail_next_pointer_read
-        .store(true, Ordering::SeqCst);
+    backend.fail_next_pointer_read.store(true, Ordering::SeqCst);
     let (status, body) = keyed_post(&router, &user, intent.clone()).await;
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
     assert!(body.get("stateUnavailable").is_none());
-    assert!(
-        !fixture
-            .backend
-            .fail_next_pointer_read
-            .load(Ordering::SeqCst)
-    );
+    assert!(!backend.fail_next_pointer_read.load(Ordering::SeqCst));
 
-    fixture.fail_replay_status_read();
+    backend
+        .fail_next_replay_status_read
+        .store(true, Ordering::SeqCst);
     expected["created"] = json!(false);
     expected["stateUnavailable"] = json!(true);
     assert_eq!(
         keyed_post(&router, &user, intent.clone()).await,
         (StatusCode::OK, expected.clone())
     );
-    fixture.assert_replay_status_read_failed();
+    assert!(!backend.fail_next_replay_status_read.load(Ordering::SeqCst));
 
     expected.as_object_mut().unwrap().remove("stateUnavailable");
     expected["state"] = json!("RUNNING");
@@ -307,10 +303,7 @@ async fn keyed_post_marks_projection_read_failure_only_after_acceptance() {
         keyed_post(&router, &user, intent).await,
         (StatusCode::OK, expected)
     );
-    assert_eq!(
-        fixture.backend.state_writes.load(Ordering::SeqCst),
-        state_writes
-    );
+    assert_eq!(backend.state_writes.load(Ordering::SeqCst), state_writes);
 }
 
 #[tokio::test]

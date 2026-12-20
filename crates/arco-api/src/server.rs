@@ -1657,11 +1657,6 @@ impl Server {
     }
 
     #[cfg(all(test, feature = "test-utils"))]
-    pub(crate) fn test_state(&self) -> Arc<AppState> {
-        self.create_state().expect("valid server fixture")
-    }
-
-    #[cfg(all(test, feature = "test-utils"))]
     #[allow(clippy::expect_used, reason = "invalid pilot test fixture")]
     pub(crate) fn test_router_with_selected_terminal_replay(&self) -> Router {
         let mut state = self.create_state().expect("valid server fixture");

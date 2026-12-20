@@ -127,72 +127,9 @@ impl StorageBackend for PointerFaultBackend {
     }
 }
 
-pub struct Fixture {
+struct Fixture {
     backend: Arc<PointerFaultBackend>,
     file: tempfile::NamedTempFile,
-}
-
-#[cfg(feature = "test-utils")]
-impl Fixture {
-    pub(crate) async fn with_keyed_parent(
-        key: &str,
-    ) -> (
-        Self,
-        Arc<crate::server::AppState>,
-        crate::context::RequestContext,
-        String,
-    ) {
-        let fixture = Self::new();
-        let server = fixture.server(true);
-        let router = server.test_router();
-        let user = jwt(WORKSPACE);
-        assert_eq!(
-            call(&router, Method::POST, MANIFESTS, &user, None, manifest())
-                .await
-                .0,
-            StatusCode::CREATED
-        );
-        let parent = submit(&router, &user, key, &["proof/alpha"]).await;
-        let ctx = crate::context::RequestContext {
-            tenant: TENANT.into(),
-            workspace: WORKSPACE.into(),
-            user_id: Some("pilot-fixture".into()),
-            groups: vec![],
-            request_id: "rerun-replay".into(),
-            idempotency_key: None,
-        };
-        (fixture, server.test_state(), ctx, parent)
-    }
-
-    pub(crate) fn fail_replay_status_read(&self) {
-        self.backend
-            .fail_next_replay_status_read
-            .store(true, Ordering::SeqCst);
-    }
-
-    pub(crate) fn assert_replay_status_read_failed(&self) {
-        assert!(
-            !self
-                .backend
-                .fail_next_replay_status_read
-                .load(Ordering::SeqCst)
-        );
-    }
-
-    pub(crate) fn miss_reservation_read(&self) {
-        self.backend
-            .miss_next_reservation_read
-            .store(true, Ordering::SeqCst);
-    }
-
-    pub(crate) fn assert_reservation_read_missed(&self) {
-        assert!(
-            !self
-                .backend
-                .miss_next_reservation_read
-                .load(Ordering::SeqCst)
-        );
-    }
 }
 
 impl Fixture {

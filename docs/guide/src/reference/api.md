@@ -129,22 +129,21 @@ Changing an existing route family from snake_case to camelCase is a breaking API
 
 Trigger-run accepts `runKey` first and falls back to `Idempotency-Key` when the request body omits `runKey`. The effective run key is validated before any reservation is written.
 
-The response contract for both `POST /api/v1/workspaces/{workspace_id}/runs`
-and `POST /api/v1/workspaces/{workspace_id}/runs/{run_id}/rerun` preserves
-`200 OK`, `created: false`, and the original `runId`, `planId`, and
-`createdAt` on an exact accepted replay. Rerun responses also preserve their
-parent and rerun metadata.
+An exact keyed replay of an accepted worker-pull trigger through
+`POST /api/v1/workspaces/{workspace_id}/runs` returns `200 OK`,
+`created: false`, and the original `runId`, `planId`, and `createdAt`.
 
-When accepted worker-pull replay falls back to the legacy `state: "PENDING"`,
-the response includes `stateUnavailable: true`. The replay lookup requires a
+When that replay falls back to the legacy `state: "PENDING"`, the response
+includes `stateUnavailable: true`. The replay lookup requires a
 selected run row with task rows to report a visible status. A run row alone
 is insufficient, as is expired projection history. A status lookup failure
 can also take this fallback after acceptance succeeds. Clients should treat
 the state as unknown when the flag is present. Observed states, including
 `PENDING`, fresh submissions, and push responses omit the flag. Replaying an
-expired accepted run does not recreate or dispatch work. The worker-pull
-pilot's public rerun admission still requires the legacy writer and returns
-`409 CONFLICT` in pilot mode.
+expired accepted run does not recreate or dispatch work.
+
+The worker-pull pilot returns `409 CONFLICT` on
+`POST /api/v1/workspaces/{workspace_id}/runs/{run_id}/rerun`.
 
 Backfill creation accepts `clientRequestId` first and falls back to `Idempotency-Key`. One of those values is required, and the chosen value owns the backfill replay/conflict record.
 

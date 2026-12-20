@@ -72,6 +72,10 @@ fn create_table_permissions() -> CompiledPermissionSet {
 /// table DDL and reads on the tables these tests create are authorized (ADR-045
 /// section 3.5). Table IDs are generated per test, so a static view cannot list
 /// them; metastore administration is the grant that covers them all.
+#[allow(
+    clippy::expect_used,
+    reason = "fixture scope for a fixed test tenant and workspace"
+)]
 fn metastore_admin_row(tenant: &str, workspace: &str) -> CompiledPermissionRow {
     let object_id = arco_core::ControlPlaneScope::workspace_alias(tenant, workspace)
         .expect("scope")

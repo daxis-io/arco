@@ -146,12 +146,16 @@ async fn assert_retained_cut_restores(cut: &[u8], logical: &[u8]) -> Result<()> 
     let lock = DistributedLock::new(destination.backend().clone(), path_lock);
     let guard = lock.acquire(std::time::Duration::from_secs(30), 1).await?;
     let sequence = guard.fencing_token().sequence();
-    let mut wrapped_cut: Value = serde_json::from_slice(cut).expect("retained cut");
-    wrapped_cut["pointer"] = json!(STANDARD.encode(envelope(logical, 8).to_string()));
+    let mut wrapped_cut: serde_json::Map<String, Value> =
+        serde_json::from_slice(cut).map_err(|error| Error::serialization(error.to_string()))?;
+    wrapped_cut.insert(
+        "pointer".into(),
+        json!(STANDARD.encode(envelope(logical, 8).to_string())),
+    );
     assert_claim_refusal(
         restored
             .restore_selected_cut(
-                wrapped_cut.to_string().as_bytes(),
+                Value::Object(wrapped_cut).to_string().as_bytes(),
                 None,
                 sequence,
                 path_lock,
@@ -266,16 +270,16 @@ async fn pointer_envelopes_require_a_body_bound_backend() -> Result<()> {
     let compactor = MicroCompactor::new(storage.clone());
     MicroCompactor::provision_workspace(&storage).await?;
     compact_run(&compactor, &storage, "raw").await?;
-    drop(backend.take_pointer_requests());
+    drop(backend.take_pointer_requests()?);
 
     require_workspace_pointer(&storage).await?;
-    assert_eq!(backend.take_pointer_requests(), ["GET"]);
+    assert_eq!(backend.take_pointer_requests()?, ["GET"]);
     assert!(compactor.visible_manifest().await?.is_some());
-    assert_eq!(backend.take_pointer_requests(), ["HEAD", "GET"]);
+    assert_eq!(backend.take_pointer_requests()?, ["HEAD", "GET"]);
     assert!(!compactor.export_selected_cut().await?.is_empty());
-    assert_eq!(backend.take_pointer_requests(), ["GET"]);
+    assert_eq!(backend.take_pointer_requests()?, ["GET"]);
     compactor.compact_events(Vec::new()).await?;
-    assert_eq!(backend.take_pointer_requests(), ["HEAD", "GET", "HEAD"]);
+    assert_eq!(backend.take_pointer_requests()?, ["HEAD", "GET", "HEAD"]);
 
     backend
         .rewrite_pointer_after_get
@@ -286,7 +290,7 @@ async fn pointer_envelopes_require_a_body_bound_backend() -> Result<()> {
             if message.contains("pointer changed during legacy read")
     ));
     assert_eq!(
-        backend.take_pointer_requests(),
+        backend.take_pointer_requests()?,
         ["HEAD", "GET", "HEAD", "GET", "HEAD", "GET", "HEAD"]
     );
     backend
@@ -296,7 +300,7 @@ async fn pointer_envelopes_require_a_body_bound_backend() -> Result<()> {
     let raw = storage
         .get_raw(orchestration_manifest_pointer_path())
         .await?;
-    drop(backend.take_pointer_requests());
+    drop(backend.take_pointer_requests()?);
     let mut hybrid: Value = serde_json::from_slice(&raw).expect("legacy selected pointer");
     hybrid["envelope_version"] = json!(2);
     set_pointer(&storage, hybrid.to_string()).await?;
@@ -304,34 +308,34 @@ async fn pointer_envelopes_require_a_body_bound_backend() -> Result<()> {
         require_workspace_pointer(&storage).await,
         Err(Error::Serialization { .. })
     ));
-    assert_eq!(backend.take_pointer_requests(), ["GET"]);
+    assert_eq!(backend.take_pointer_requests()?, ["GET"]);
     assert!(matches!(
         compactor.visible_manifest().await,
         Err(Error::Serialization { .. })
     ));
-    assert_eq!(backend.take_pointer_requests(), ["HEAD", "GET"]);
+    assert_eq!(backend.take_pointer_requests()?, ["HEAD", "GET"]);
 
     for logical in [PENDING, raw.as_ref()] {
         set_pointer(&storage, envelope(logical, 1).to_string()).await?;
         let before = artifact_versions(&storage).await?;
-        assert_unsupported(require_workspace_pointer(&storage).await);
-        assert_eq!(backend.take_pointer_requests(), ["GET"]);
-        assert_unsupported(compactor.visible_manifest().await);
-        assert_eq!(backend.take_pointer_requests(), ["HEAD", "GET"]);
+        assert_unsupported(&require_workspace_pointer(&storage).await);
+        assert_eq!(backend.take_pointer_requests()?, ["GET"]);
+        assert_unsupported(&compactor.visible_manifest().await);
+        assert_eq!(backend.take_pointer_requests()?, ["HEAD", "GET"]);
         assert_unsupported(
-            DependencyRelease::preflight_push_submission(&storage, &compactor, None).await,
+            &DependencyRelease::preflight_push_submission(&storage, &compactor, None).await,
         );
-        assert_eq!(backend.take_pointer_requests(), ["HEAD", "GET"]);
-        assert_unsupported(compactor.export_selected_cut().await);
-        assert_eq!(backend.take_pointer_requests(), ["GET"]);
-        assert_unsupported(compactor.compact_events(Vec::new()).await);
-        assert_eq!(backend.take_pointer_requests(), ["HEAD", "GET"]);
+        assert_eq!(backend.take_pointer_requests()?, ["HEAD", "GET"]);
+        assert_unsupported(&compactor.export_selected_cut().await);
+        assert_eq!(backend.take_pointer_requests()?, ["GET"]);
+        assert_unsupported(&compactor.compact_events(Vec::new()).await);
+        assert_eq!(backend.take_pointer_requests()?, ["HEAD", "GET"]);
         assert_eq!(artifact_versions(&storage).await?, before);
     }
     Ok(())
 }
 
-fn assert_unsupported<T>(result: Result<T>) {
+fn assert_unsupported<T>(result: &Result<T>) {
     assert!(matches!(
         result,
         Err(Error::Core(arco_core::Error::UnsupportedOperation {
@@ -400,7 +404,7 @@ async fn claimed_pointer_refuses_legacy_effects_before_planning_or_writing() -> 
         let before = artifact_versions(&storage).await?;
         let prior_manifest_reads = backend.manifest_reads.load(Ordering::SeqCst);
         backend.reset_ledger_reads();
-        drop(backend.take_pointer_requests());
+        drop(backend.take_pointer_requests()?);
 
         // The invalid path proves the claim check precedes even rebuild input planning.
         for path in [event_path.clone(), "invalid-ledger-path".into()] {
@@ -431,7 +435,7 @@ async fn claimed_pointer_refuses_legacy_effects_before_planning_or_writing() -> 
         );
         assert_claim_refusal(DependencyRelease::preflight(&storage, &compactor, None).await);
         assert_claim_refusal(compactor.load_state_for_legacy_effects().await);
-        assert_eq!(backend.take_pointer_requests(), ["GET+metadata"; 10]);
+        assert_eq!(backend.take_pointer_requests()?, ["GET+metadata"; 10]);
         assert_eq!(
             backend.manifest_reads.load(Ordering::SeqCst),
             prior_manifest_reads

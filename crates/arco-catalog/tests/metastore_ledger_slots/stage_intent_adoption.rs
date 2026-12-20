@@ -74,7 +74,11 @@ async fn retire(
     retired
 }
 
-async fn assert_ordinary_adoption(fixture: &Fixture, event: &MetastoreEvent, before: &Observed) {
+async fn assert_ordinary_adoption(
+    fixture: &Fixture,
+    event: &MetastoreEvent,
+    access_before: &Observed,
+) {
     let (state, next) = fixture
         .ledger
         .governance_mutation_view()
@@ -89,14 +93,34 @@ async fn assert_ordinary_adoption(fixture: &Fixture, event: &MetastoreEvent, bef
         fixture.ledger.latest_watermark().await.expect("head"),
         Some(watermark(STAGE_EVENT, STAGE_SLOT))
     );
-    assert_eq!(&observe_ledger(fixture).await, before);
+    // Re-evaluate LoadTable for the fixture principal at the published head.
+    assert_baseline(access_before);
+    assert_eq!(
+        access_before.release_1_records,
+        vec![RecordKind::Allow, RecordKind::WouldDeny]
+    );
+    let access_after = observe_ledger(fixture).await;
+    assert_eq!(
+        access_after.release_1, access_before.release_1,
+        "Release 1 with the legacy guard"
+    );
+    assert_eq!(
+        access_after.release_1_records, access_before.release_1_records,
+        "Release 1 decision record kinds"
+    );
+    assert_eq!(
+        access_after.typed_a1, access_before.typed_a1,
+        "Release 1 typed A1 without the legacy guard"
+    );
+    assert_eq!(
+        access_after.new_rule_allowed, access_before.new_rule_allowed,
+        "Release 2 Enforce decision"
+    );
 
-    let published = scoped_objects(&fixture.storage).await;
-    fixture
-        .ledger
-        .append_owned(event)
-        .await
-        .expect("exact retry");
+    let published_objects = scoped_objects(&fixture.storage).await;
+    // append_owned reports unit success for an already-published exact event.
+    let retry = fixture.ledger.append_owned(event).await;
+    assert!(matches!(retry, Ok(())), "same-event retry: {retry:?}");
     assert_eq!(
         fixture
             .ledger
@@ -105,7 +129,7 @@ async fn assert_ordinary_adoption(fixture: &Fixture, event: &MetastoreEvent, bef
             .expect("repeat recovery"),
         (state, next)
     );
-    assert_eq!(scoped_objects(&fixture.storage).await, published);
+    assert_eq!(scoped_objects(&fixture.storage).await, published_objects);
     assert_staged_once(fixture, event).await;
 }
 
@@ -115,11 +139,10 @@ async fn original_activation_adopts_the_intent_only_stage() {
     let original = require_ledger_protocol(&fixture.storage)
         .await
         .expect("active fixture");
-    let before = observe_ledger(&fixture).await;
-    assert_baseline(&before);
+    let access_before = observe_ledger(&fixture).await;
     let event = leave_stage_intent(&fixture).await;
 
-    assert_ordinary_adoption(&fixture, &event, &before).await;
+    assert_ordinary_adoption(&fixture, &event, &access_before).await;
     assert_eq!(
         require_ledger_protocol(&fixture.storage)
             .await
@@ -134,7 +157,7 @@ async fn retired_activation_refuses_intent_only_stage_recovery() {
     let original = require_ledger_protocol(&fixture.storage)
         .await
         .expect("active fixture");
-    let state = fixture.ledger.replay().await.expect("replay old head");
+    let prior_state = fixture.ledger.replay().await.expect("replay old head");
     leave_stage_intent(&fixture).await;
     let retired = retire(&fixture, &original).await;
     assert_eq!(
@@ -159,15 +182,15 @@ async fn retired_activation_refuses_intent_only_stage_recovery() {
     ));
     assert_eq!(scoped_objects(&fixture.storage).await, before);
 
-    // The ordinary view skips recovery in a retired scope.
-    assert_eq!(
-        fixture
-            .ledger
-            .governance_mutation_view()
-            .await
-            .expect("view at old head"),
-        (state, STAGE_SLOT)
-    );
+    // The ordinary view still returns the prior replay and leaves the stage slot open.
+    let (state, next) = fixture
+        .ledger
+        .governance_mutation_view()
+        .await
+        .expect("ordinary view returns the prior state");
+    assert_eq!(state, prior_state);
+    assert_eq!(next, STAGE_SLOT);
+    assert_nothing_staged(&fixture).await;
     assert_eq!(scoped_objects(&fixture.storage).await, before);
 }
 
@@ -177,8 +200,7 @@ async fn replacement_activation_adopts_the_earlier_intent_only_stage() {
     let original = require_ledger_protocol(&fixture.storage)
         .await
         .expect("active fixture");
-    let before = observe_ledger(&fixture).await;
-    assert_baseline(&before);
+    let access_before = observe_ledger(&fixture).await;
     let event = leave_stage_intent(&fixture).await;
     let mut original_objects = scoped_objects(&fixture.storage).await;
     original_objects
@@ -219,5 +241,5 @@ async fn replacement_activation_adopts_the_earlier_intent_only_stage() {
         .expect("replacement activation object");
     assert_eq!(replaced_objects, original_objects);
 
-    assert_ordinary_adoption(&fixture, &event, &before).await;
+    assert_ordinary_adoption(&fixture, &event, &access_before).await;
 }

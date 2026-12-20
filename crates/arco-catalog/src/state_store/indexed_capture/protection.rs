@@ -455,6 +455,28 @@ mod tests {
             store.protect("packed", PIN).await.unwrap();
             assert_eq!(storage.get_raw(&selector_path).await.unwrap(), original);
             assert!(store.protect("saved", PIN).await.is_err());
+            // Isolated memory reclamation: retain exactly the registered indexed closure.
+            for object in storage
+                .list("experiments/indexed-journal-v3/")
+                .await
+                .unwrap()
+            {
+                if !protection.protects_object(object.as_str()) {
+                    storage.delete(object.as_str()).await.unwrap();
+                }
+            }
+            let cold_authority = if framed {
+                Authority::new_framed_fixture(storage.clone())
+            } else {
+                Authority::new(storage.clone())
+            };
+            let cold = IndexedCaptureStore::new(storage.clone(), cold_authority).unwrap();
+            let mut saved = cold.resolve("packed").await.unwrap();
+            let rows = saved
+                .get_many(&["schema/name/catalog/before", "schema/name/catalog/later"])
+                .await
+                .unwrap();
+            assert!(rows[0].is_some() && rows[1].is_none());
             let future = descriptor.deadline + Duration::seconds(1);
             assert!(
                 RetainedAuthorityRoots::new(&root, future)

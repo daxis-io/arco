@@ -156,7 +156,7 @@ async fn authz_migrate_binary_reports_unproven_storage_address_read_only() -> an
             axum::routing::get(move || async move { listing }),
         )
         .route(
-            "/fixture/{*key}",
+            "/fixture/*key",
             any(
                 |State((storage, writes)): State<(ScopedStorage, Arc<AtomicUsize>)>,
                  method: Method,

@@ -6071,7 +6071,10 @@ impl ControlCatalogAuthority {
     }
 
     fn execute(&self, frozen: FrozenMutation) -> impl Future<Output = Result<MutationResponseV1>> {
+        #[cfg(not(feature = "test-utils"))]
         let execution = self.execute_mutation(frozen);
+        #[cfg(feature = "test-utils")]
+        let execution = self.execute_mutation(frozen, None);
         // Keep qualification state out of every caller's async stack frame.
         #[cfg(feature = "test-utils")]
         let execution = Box::pin(execution);
@@ -6079,7 +6082,11 @@ impl ControlCatalogAuthority {
     }
 
     #[allow(clippy::too_many_lines)]
-    async fn execute_mutation(&self, frozen: FrozenMutation) -> Result<MutationResponseV1> {
+    async fn execute_mutation(
+        &self,
+        frozen: FrozenMutation,
+        #[cfg(feature = "test-utils")] fixture_schema_time: Option<i64>,
+    ) -> Result<MutationResponseV1> {
         match (self.class_b_enabled, frozen.decision_audit.as_ref()) {
             (true, Some(record))
                 if record.kind() == &arco_core::audit::DecisionAuditKind::Allow
@@ -6198,10 +6205,13 @@ impl ControlCatalogAuthority {
                     message: "no selected receipt; the activation winner may still publish".into(),
                 });
             }
+            let occurred_at_ms = Utc::now().timestamp_millis();
+            #[cfg(feature = "test-utils")]
+            let occurred_at_ms = fixture_schema_time.unwrap_or(occurred_at_ms);
             let response = apply_command(
                 &mut txn,
                 &frozen.command,
-                Utc::now().timestamp_millis(),
+                occurred_at_ms,
                 owner.as_deref(),
                 owners_allowed,
             )

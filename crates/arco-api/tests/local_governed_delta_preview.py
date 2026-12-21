@@ -1,4 +1,17 @@
-"""Qualify and optionally serve the pinned #690 owner against fresh private MinIO."""
+"""Qualify and optionally serve the pinned #690 owner against fresh private MinIO.
+
+With --benchmark-orders-packet --serve --observer, start the recorder after receipt.json
+using its benchmark_observer fixture mapping and source.json's minio_origin as upstream.
+Activate once with control <socket> observe http://127.0.0.1:<port> and wait for observing
+before sending benchmark requests. Only reads of analytical storage use this endpoint.
+
+Match the owner response x-request-id to owner_response and provider_attempt JSONL rows.
+Require one owner_response, evidence_complete, its exact attempt_count, and a one-to-one
+join on provider_request_id with the recorder, including matching statuses. Reject
+missing or duplicate IDs and unmatched recorder traffic. Attempt intervals end at
+response headers. The recorder measures the body separately. The count command remains
+the process-lifetime analytical-attempt total, including pre-admission fixture checks.
+"""
 
 import argparse
 from base64 import b64encode
@@ -136,7 +149,9 @@ def fixture_actor(orders_fixture, benchmark_packet):
     return TEST, {"ARCO_PREVIEW_ORDERS": "1"} if orders_fixture else {}
 
 
-def run(actor, axon, orders_fixture, serve, storage_parent, benchmark_packet=None):
+def run(actor, axon, orders_fixture, serve, storage_parent, benchmark_packet=None, observer=False):
+    if observer and not (benchmark_packet and serve):
+        raise ValueError("--observer requires --benchmark-orders-packet and --serve")
     repo = Path(__file__).resolve().parents[3]
     subprocess.run(["git", "-C", str(repo), "merge-base", "--is-ancestor", ARCO_BASE, "HEAD"],
                    check=True)
@@ -209,6 +224,8 @@ def run(actor, axon, orders_fixture, serve, storage_parent, benchmark_packet=Non
                          ARCO_PREVIEW_RUN=run_id, ARCO_PREVIEW_DIRECTORY=str(directory),
                          ARCO_PREVIEW_PRIVATE_KEY=key.decode())
         actor_env.update(fixture_env)
+        if observer:
+            actor_env["ARCO_PREVIEW_OBSERVER"] = "1"
         if serve:
             actor_env["ARCO_PREVIEW_SERVE"] = "1"
         actor_log = directory / "owner.log"
@@ -236,7 +253,14 @@ def run(actor, axon, orders_fixture, serve, storage_parent, benchmark_packet=Non
                     (directory / name).unlink(missing_ok=True)
 
 
-def control(path, command):
+def control(path, command, origin=None):
+    if command == "observe":
+        match = re.fullmatch(r"http://127\.0\.0\.1:([1-9][0-9]{0,4})", origin or "")
+        if not match or not 1024 < int(match[1]) <= 65535:
+            raise ValueError("observe requires a canonical http://127.0.0.1:<port> origin")
+        command += " " + origin
+    elif origin is not None:
+        raise ValueError("an observer origin is only valid with observe")
     with socket.socket(socket.AF_UNIX) as connection:
         connection.settimeout(20)
         connection.connect(str(path))
@@ -244,7 +268,7 @@ def control(path, command):
         connection.shutdown(socket.SHUT_WR)
         with connection.makefile() as reply:
             result = reply.readline().strip()
-        if result not in {"204", "stopped"} and not result.isdecimal():
+        if result not in {"204", "observing", "stopped"} and not result.isdecimal():
             raise RuntimeError("fixture control failed")
         print(result)
 
@@ -260,21 +284,30 @@ def main():
     fixture.add_argument("--benchmark-orders-packet", type=Path,
                          help="root of the reviewed benchmark packet with manifest.json and delta/")
     launch.add_argument("--serve", action="store_true")
+    launch.add_argument("--observer", action="store_true",
+                        help="allow loopback observer handoff after benchmark admission")
     launch.add_argument("--storage-parent", type=Path, help="filesystem for retained MinIO data")
     command = sub.add_parser("control")
     command.add_argument("socket", type=Path)
-    command.add_argument("command", choices=("revoke", "restore", "count", "stop"))
+    command.add_argument("command", choices=("revoke", "restore", "count", "observe", "stop"))
+    command.add_argument("origin", nargs="?")
     args = parser.parse_args()
     if args.mode == "run":
+        if args.observer and not (args.benchmark_orders_packet and args.serve):
+            parser.error("--observer requires --benchmark-orders-packet and --serve")
+
         def shutdown(_signal, _frame):
             raise SystemExit(143)
 
         signal.signal(signal.SIGTERM, shutdown)
         run(args.actor.resolve(strict=True), args.axon.resolve(strict=True) if args.axon else None,
             args.orders_fixture.resolve(strict=True) if args.orders_fixture else None,
-            args.serve, args.storage_parent, args.benchmark_orders_packet)
+            args.serve, args.storage_parent, args.benchmark_orders_packet, args.observer)
     else:
-        control(args.socket, args.command)
+        try:
+            control(args.socket, args.command, args.origin)
+        except ValueError as error:
+            parser.error(str(error))
 
 
 if __name__ == "__main__":

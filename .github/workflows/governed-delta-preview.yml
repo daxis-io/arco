@@ -7,7 +7,9 @@ on:
       - 'crates/arco-api/src/server.rs'
       - 'crates/arco-api/tests/unity_catalog_table_read_production.rs'
       - 'crates/arco-api/tests/support/delta_object_range.rs'
-      - 'crates/arco-api/tests/support/local_governed_delta_preview.rs'
+      - 'crates/arco-api/tests/support/local_governed_delta_preview*.rs'
+      - 'vendor/object_store-0.14.3/src/client/retry.rs'
+      - 'vendor/object_store-0.14.3/src/lib.rs'
       - 'crates/arco-api/tests/local_governed_delta_preview*.py'
       - 'crates/arco-uc/src/router.rs'
       - 'crates/arco-uc/src/state.rs'
@@ -18,11 +20,12 @@ permissions:
 
 jobs:
   preview:
-    # Main CI does not seal the source-pinned benchmark actor.
+    # The observer branch runs verification without sealing an actor.
     if: >-
       github.base_ref != 'main' ||
       (github.event.pull_request.head.repo.full_name == github.repository &&
-       github.head_ref == 'polly/local-preview-benchmark-orders')
+       (github.head_ref == 'polly/local-preview-benchmark-orders' ||
+        github.head_ref == 'polly/preview-observed-owner-ranges'))
     runs-on: ubuntu-24.04
     container:
       # Same AL2023 image as Turntable #101's paired Linux inputs.
@@ -69,6 +72,10 @@ jobs:
             --test unity_catalog_table_read_production --message-format=json-render-diagnostics)
           jq -cn --args '$ARGS.positional' -- "${command[@]}" > "$RUNNER_TEMP/preview-build-argv.json"
           "${command[@]}" | tee "$RUNNER_TEMP/preview-cargo.log" | sed '/^{/d'
+      - name: Exercise observed transport against synthetic loopback replies
+        run: >-
+          cargo test --locked -p arco-api --features aws --test unity_catalog_table_read_production --
+          --ignored --exact local_governed_delta_preview::observer::observed_owner_wire_correlation
       - run: cargo test --locked -p arco-api --lib governed_catalog_config_requires_exact_admission_and_reader_jwt
       - name: Seal tested benchmark actor
         if: env.PREVIEW_ACTOR_HEAD != ''

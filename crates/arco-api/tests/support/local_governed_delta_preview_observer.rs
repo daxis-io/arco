@@ -1,0 +1,409 @@
+//! Recorder handoff for the opt-in benchmark fixture.
+
+use std::fs::{File, OpenOptions};
+use std::io::Write as _;
+use std::os::unix::fs::OpenOptionsExt as _;
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+
+use axum::extract::Request;
+use axum::http::{Method, header};
+use axum::middleware::Next;
+use axum::response::Response;
+use object_store::QualificationHttpAttempt;
+use serde_json::{Value, json};
+
+struct Capture {
+    authority: String,
+    journal: Mutex<File>,
+}
+
+static CAPTURE: OnceLock<Capture> = OnceLock::new();
+
+struct OwnerCall {
+    id: String,
+    attempts: AtomicUsize,
+    incomplete: AtomicBool,
+}
+
+tokio::task_local! {
+    static OWNER_CALL: Arc<OwnerCall>;
+}
+
+fn observer_authority(origin: &str, upstream: &str) -> Option<String> {
+    let authority = origin.strip_prefix("http://")?;
+    let port: u16 = authority.strip_prefix("127.0.0.1:")?.parse().ok()?;
+    (port > 1024 && authority == format!("127.0.0.1:{port}") && origin != upstream)
+        .then(|| authority.to_string())
+}
+
+pub(super) fn activate(origin: &str, journal: &Path) -> bool {
+    let Some(authority) = observer_authority(origin, &std::env::var("AWS_ENDPOINT").unwrap())
+    else {
+        return false;
+    };
+    if CAPTURE.get().is_some() {
+        return false;
+    }
+    let Ok(file) = OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .mode(0o600)
+        .open(journal)
+    else {
+        return false;
+    };
+    CAPTURE
+        .set(Capture {
+            authority,
+            journal: Mutex::new(file),
+        })
+        .is_ok()
+}
+
+fn monotonic_ns() -> u64 {
+    let time = rustix::time::clock_gettime(rustix::time::ClockId::Monotonic);
+    u64::try_from(time.tv_sec).unwrap() * 1_000_000_000 + u64::try_from(time.tv_nsec).unwrap()
+}
+
+fn record(event: &Value) {
+    let mut row = serde_json::to_vec(event).unwrap();
+    row.push(b'\n');
+    if CAPTURE
+        .get()
+        .unwrap()
+        .journal
+        .lock()
+        .unwrap()
+        .write_all(&row)
+        .is_err()
+    {
+        std::process::abort();
+    }
+}
+
+pub(super) async fn owner_request(mut request: Request, next: Next) -> Response {
+    if CAPTURE.get().is_none() {
+        return next.run(request).await;
+    }
+    let call = Arc::new(OwnerCall {
+        id: uuid::Uuid::new_v4().to_string(),
+        attempts: AtomicUsize::new(0),
+        incomplete: AtomicBool::new(false),
+    });
+    let name = header::HeaderName::from_static("x-request-id");
+    let value = header::HeaderValue::from_str(&call.id).unwrap();
+    request.headers_mut().insert(name.clone(), value.clone());
+    let start_ns = monotonic_ns();
+    let mut response = OWNER_CALL.scope(call.clone(), next.run(request)).await;
+    record(&json!({
+        "schema_version":1,"event":"owner_response","clock":"host-monotonic",
+        "owner_request_id":call.id, "status":response.status().as_u16(),
+        "attempt_count":call.attempts.load(Ordering::Relaxed),
+        "evidence_complete":!call.incomplete.load(Ordering::Relaxed),
+        "start_ns":start_ns, "end_ns":monotonic_ns()
+    }));
+    response.headers_mut().insert(name, value);
+    response
+}
+
+struct Attempt {
+    call: Arc<OwnerCall>,
+    logical_request_id: u64,
+    retry_index: usize,
+    method: Method,
+    start_ns: u64,
+    finished: bool,
+}
+
+impl Attempt {
+    fn record(&mut self, status: Option<u16>, provider_request_id: Option<&str>) {
+        let end_ns = monotonic_ns();
+        self.finished = true;
+        if provider_request_id.is_none() {
+            self.call.incomplete.store(true, Ordering::Relaxed);
+        }
+        record(&json!({
+            "schema_version":1,"event":"provider_attempt","clock":"host-monotonic",
+            "owner_request_id":self.call.id, "logical_request_id":self.logical_request_id,
+            "retry_index":self.retry_index, "method":self.method.as_str(), "status":status,
+            "provider_request_id":provider_request_id, "start_ns":self.start_ns, "end_ns":end_ns
+        }));
+    }
+}
+
+impl Drop for Attempt {
+    fn drop(&mut self) {
+        if !self.finished {
+            self.record(None, None);
+        }
+    }
+}
+
+pub(super) fn select_attempt(
+    method: &Method,
+    path: &str,
+    prefix: Option<&str>,
+    logical_request_id: u64,
+    retry_index: usize,
+) -> Option<QualificationHttpAttempt> {
+    let capture = CAPTURE.get()?;
+    if !matches!(*method, Method::GET | Method::HEAD)
+        || !super::analytical_request(method.as_str(), path, prefix)
+    {
+        return None;
+    }
+    let Ok(call) = OWNER_CALL.try_with(Arc::clone) else {
+        // A read outside the owner call cannot be attributed to a measured arm.
+        std::process::abort();
+    };
+    call.attempts.fetch_add(1, Ordering::Relaxed);
+    let mut attempt = Attempt {
+        call,
+        logical_request_id,
+        retry_index,
+        method: method.clone(),
+        start_ns: monotonic_ns(),
+        finished: false,
+    };
+    Some(QualificationHttpAttempt {
+        authority: capture.authority.parse().unwrap(),
+        finish: Box::new(move |status, id| attempt.record(status, id)),
+    })
+}
+
+#[test]
+fn observer_requires_a_distinct_canonical_loopback_origin() {
+    let upstream = "http://127.0.0.1:9000";
+    assert_eq!(
+        observer_authority("http://127.0.0.1:9001", upstream).as_deref(),
+        Some("127.0.0.1:9001")
+    );
+    for invalid in [
+        upstream,
+        "",
+        "http://localhost:9001",
+        "https://127.0.0.1:9001",
+        "http://127.0.0.1:09001",
+        "http://127.0.0.1:1024",
+        "http://127.0.0.1:65536",
+        "http://127.0.0.1:9001/",
+        "http://127.0.0.1:9001?x=y",
+        "http://127.0.0.1:9001#f",
+        "http://user:secret@127.0.0.1:9001",
+    ] {
+        assert!(observer_authority(invalid, upstream).is_none());
+    }
+}
+
+#[test]
+fn observer_is_inactive_by_default() {
+    assert!(select_attempt(&Method::GET, "/bucket/tables/probe", None, 1, 0).is_none());
+}
+
+#[tokio::test]
+#[ignore = "starts loopback mocks and installs process-wide hooks; run alone"]
+#[allow(clippy::indexing_slicing, clippy::too_many_lines)]
+async fn observed_owner_wire_correlation() {
+    use axum::{Router, response::IntoResponse as _, routing::get};
+    use object_store::aws::AmazonS3Builder;
+    use object_store::{ClientOptions, GetOptions, ObjectStore, RetryConfig};
+    use tokio::net::TcpListener;
+
+    let direct = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let direct_host = direct.local_addr().unwrap().to_string();
+    let upstream = format!("http://{direct_host}");
+    let direct = tokio::spawn(async move {
+        axum::serve(
+            direct,
+            Router::new().fallback(|| async { axum::http::StatusCode::NOT_FOUND }),
+        )
+        .await
+        .unwrap();
+    });
+    let observed = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let observer_origin = format!("http://{}", observed.local_addr().unwrap());
+    let calls = Arc::new(AtomicUsize::new(0));
+    let wire_calls = calls.clone();
+    let observed = tokio::spawn(async move {
+        let app = Router::new().route(
+            "/bucket/tables/probe",
+            get(move |request: Request| {
+                let index = wire_calls.fetch_add(1, Ordering::Relaxed);
+                assert_eq!(request.headers()[header::HOST], direct_host);
+                assert_eq!(request.headers()[header::IF_MATCH], "\"probe\"");
+                assert_eq!(request.headers()[header::RANGE], "bytes=0-0");
+                assert_eq!(request.uri().query(), Some("versionId=probe-v1"));
+                async move {
+                    match index {
+                        0 => (
+                            axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                            [("x-amz-request-id", "A000000000000000")],
+                            "",
+                        )
+                            .into_response(),
+                        1 => (
+                            axum::http::StatusCode::PARTIAL_CONTENT,
+                            [
+                                ("x-amz-request-id", "A000000000000001"),
+                                ("etag", "\"probe\""),
+                                ("last-modified", "Wed, 21 Oct 2015 07:28:00 GMT"),
+                                ("content-range", "bytes 0-0/1"),
+                            ],
+                            "x",
+                        )
+                            .into_response(),
+                        // A final failure with no usable correlation header.
+                        _ => {
+                            let mut response =
+                                axum::http::StatusCode::PRECONDITION_FAILED.into_response();
+                            for id in ["A000000000000002", "A000000000000003"] {
+                                response.headers_mut().append(
+                                    "x-amz-request-id",
+                                    header::HeaderValue::from_static(id),
+                                );
+                            }
+                            response
+                        }
+                    }
+                }
+            }),
+        );
+        axum::serve(observed, app).await.unwrap();
+    });
+
+    super::BUCKET_PATH.set("/bucket".into()).unwrap();
+    object_store::QUALIFICATION_HTTP_OBSERVER
+        .set(object_store::QualificationHttpObserver {
+            before: super::observe_request,
+            after: super::observe_response,
+        })
+        .unwrap();
+    object_store::QUALIFICATION_LOOPBACK_ATTEMPT
+        .set(select_attempt)
+        .unwrap();
+    let store = AmazonS3Builder::new()
+        .with_bucket_name("bucket")
+        .with_region("us-east-1")
+        .with_endpoint(&upstream)
+        .with_access_key_id("synthetic-access")
+        .with_secret_access_key("synthetic-key")
+        .with_retry(RetryConfig {
+            max_retries: 1,
+            ..Default::default()
+        })
+        .with_client_options(ClientOptions::new().with_allow_http(true))
+        .build()
+        .unwrap();
+    let app = Router::new()
+        .route(
+            "/denied",
+            get(|| async { axum::http::StatusCode::FORBIDDEN }),
+        )
+        .route(
+            "/read",
+            get(move || {
+                let store = store.clone();
+                async move {
+                    let result = store
+                        .get_opts(
+                            &object_store::path::Path::from("tables/probe"),
+                            GetOptions {
+                                if_match: Some("\"probe\"".into()),
+                                range: Some((0..1).into()),
+                                version: Some("probe-v1".into()),
+                                ..Default::default()
+                            },
+                        )
+                        .await;
+                    match result {
+                        Ok(result) => {
+                            assert_eq!(result.bytes().await.unwrap().as_ref(), b"x");
+                            axum::http::StatusCode::OK
+                        }
+                        Err(_) => axum::http::StatusCode::BAD_GATEWAY,
+                    }
+                }
+            }),
+        )
+        .layer(axum::middleware::from_fn(owner_request));
+    let pre_admission = call_owner(&app, "/read").await;
+    assert_eq!(pre_admission.status(), 502);
+    assert!(!pre_admission.headers().contains_key("x-request-id"));
+    assert_eq!(calls.load(Ordering::Relaxed), 0);
+
+    let directory = tempfile::tempdir().unwrap();
+    let journal = directory.path().join("attempts.jsonl");
+    assert!(!activate(&upstream, &upstream, &journal));
+    assert!(!journal.exists());
+    assert!(activate(&observer_origin, &upstream, &journal));
+    assert!(!activate(&observer_origin, &upstream, &journal));
+    let read = call_owner(&app, "/read").await;
+    let failed = call_owner(&app, "/read").await;
+    let denied = call_owner(&app, "/denied").await;
+    assert_eq!(
+        [read.status(), failed.status(), denied.status()],
+        [200, 502, 403]
+    );
+    assert_eq!(calls.load(Ordering::Relaxed), 3);
+
+    let contents = std::fs::read_to_string(journal).unwrap();
+    let rows = contents
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .collect::<Vec<_>>();
+    let [retry, success, read_row, failure, failed_row, denied_row] = rows.as_slice() else {
+        unreachable!("unexpected observation count");
+    };
+    assert_eq!(retry["logical_request_id"], success["logical_request_id"]);
+    assert_ne!(success["logical_request_id"], failure["logical_request_id"]);
+    for (row, index, status, provider_id) in [
+        (retry, 0, 503, json!("A000000000000000")),
+        (success, 1, 206, json!("A000000000000001")),
+        (failure, 0, 412, Value::Null),
+    ] {
+        assert_eq!(row["event"], "provider_attempt");
+        assert_eq!(row["retry_index"], index);
+        assert_eq!(row["status"], status);
+        assert_eq!(row["provider_request_id"], provider_id);
+        assert!(row["start_ns"].as_u64().unwrap() <= row["end_ns"].as_u64().unwrap());
+    }
+    for (reply, row, attempts, complete) in [
+        (read, read_row, 2, true),
+        (failed, failed_row, 1, false),
+        (denied, denied_row, 0, true),
+    ] {
+        let id = reply.headers()["x-request-id"].to_str().unwrap();
+        assert_ne!(id, "caller-supplied");
+        assert_eq!(row["event"], "owner_response");
+        assert_eq!(row["owner_request_id"], id);
+        assert_eq!(row["attempt_count"], attempts);
+        assert_eq!(row["evidence_complete"], complete);
+    }
+    assert_eq!(retry["owner_request_id"], read_row["owner_request_id"]);
+    assert_eq!(success["owner_request_id"], read_row["owner_request_id"]);
+    assert_eq!(failure["owner_request_id"], failed_row["owner_request_id"]);
+    assert_ne!(read_row["owner_request_id"], failed_row["owner_request_id"]);
+    assert_ne!(
+        failed_row["owner_request_id"],
+        denied_row["owner_request_id"]
+    );
+    direct.abort();
+    observed.abort();
+}
+
+async fn call_owner(app: &axum::Router, path: &str) -> Response {
+    use tower::ServiceExt as _;
+
+    app.clone()
+        .oneshot(
+            Request::builder()
+                .uri(path)
+                .header("x-request-id", "caller-supplied")
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap()
+}

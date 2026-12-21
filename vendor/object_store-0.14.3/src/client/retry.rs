@@ -118,6 +118,8 @@ impl std::error::Error for RetryError {
 pub(crate) struct RetryContext {
     backoff: Backoff,
     retries: usize,
+    #[cfg(feature = "qualification-http-observer")]
+    logical_request_id: Option<u64>,
     max_retries: usize,
     retry_timeout: Duration,
     start: Instant,
@@ -130,6 +132,8 @@ impl RetryContext {
             retry_timeout: config.retry_timeout,
             backoff: Backoff::new(&config.backoff),
             retries: 0,
+            #[cfg(feature = "qualification-http-observer")]
+            logical_request_id: None,
             start: Instant::now(),
         }
     }
@@ -477,7 +481,7 @@ impl RetryableRequest {
             }
 
             #[cfg(feature = "qualification-http-observer")]
-            if let Some(observer) = crate::QUALIFICATION_HTTP_OBSERVER.get() {
+            let attempt = if let Some(observer) = crate::QUALIFICATION_HTTP_OBSERVER.get() {
                 let mut query =
                     form_urlencoded::parse(request.uri().query().unwrap_or("").as_bytes());
                 let prefix = match (query.next(), query.next(), query.next()) {
@@ -535,8 +539,45 @@ impl RetryableRequest {
                         if_none.is_some_and(|value| value == "*"),
                     );
                 }
+                crate::QUALIFICATION_LOOPBACK_ATTEMPT
+                    .get()
+                    .and_then(|select| {
+                        static NEXT_LOGICAL_ID: std::sync::atomic::AtomicU64 =
+                            std::sync::atomic::AtomicU64::new(1);
+                        let id = *ctx.logical_request_id.get_or_insert_with(|| {
+                            NEXT_LOGICAL_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                        });
+                        select(request.method(), path, prefix.as_deref(), id, ctx.retries)
+                    })
+            } else {
+                None
+            };
+            #[cfg(feature = "qualification-http-observer")]
+            if let Some(attempt) = &attempt {
+                let mut uri = request.uri().clone().into_parts();
+                let signed_host = uri.authority.replace(attempt.authority.clone()).unwrap();
+                request.headers_mut().insert(
+                    http::header::HOST,
+                    http::HeaderValue::from_str(signed_host.as_str()).unwrap(),
+                );
+                *request.uri_mut() = http::Uri::from_parts(uri).unwrap();
             }
             let response = self.client.execute(request).await;
+            #[cfg(feature = "qualification-http-observer")]
+            if let Some(attempt) = attempt {
+                let (status, request_id) = response.as_ref().map_or((None, None), |response| {
+                    let ids = response.headers().get_all("x-amz-request-id");
+                    let mut ids = ids.iter();
+                    let id = ids.next().and_then(|id| id.to_str().ok()).filter(|id| {
+                        (16..=32).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_hexdigit())
+                    });
+                    (
+                        Some(response.status().as_u16()),
+                        id.filter(|_| ids.next().is_none()),
+                    )
+                });
+                (attempt.finish)(status, request_id);
+            }
             #[cfg(feature = "qualification-http-observer")]
             if let Some(observer) = crate::QUALIFICATION_HTTP_OBSERVER.get() {
                 let method = http.method().as_str();

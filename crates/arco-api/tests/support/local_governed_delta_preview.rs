@@ -22,6 +22,9 @@ use tokio::net::{TcpListener, UnixListener};
 
 use super::*;
 
+#[path = "local_governed_delta_preview_observer.rs"]
+mod observer;
+
 const DATA: &str = "part-00000.snappy.parquet";
 const LOG: &str = "_delta_log/00000000000000000000.json";
 const DATA_SHA: &str = "55deb795ce237f5eecdc6ba8114f779213cf501775564408593ded80363c6a5d";
@@ -70,17 +73,20 @@ fn observe_request(
         // A panic in a request task would leave the server listening.
         std::process::abort();
     }
-    // An unclassified bucket listing could also touch analytical objects.
-    if path.contains("/tables/")
-        || (method == "GET"
-            && path.trim_end_matches('/') == bucket
-            && prefix.is_none_or(|p| p.contains("/tables/")))
-    {
+    if analytical_request(method, path, prefix) {
         ANALYTICAL.fetch_add(1, Ordering::Relaxed);
         if method == "GET" && if_match {
             CONDITIONAL_GETS.fetch_add(1, Ordering::Relaxed);
         }
     }
+}
+
+fn analytical_request(method: &str, path: &str, prefix: Option<&str>) -> bool {
+    // An unclassified bucket listing could also touch analytical objects.
+    path.contains("/tables/")
+        || (method == "GET"
+            && path.trim_end_matches('/') == BUCKET_PATH.get().unwrap()
+            && prefix.is_none_or(|p| p.contains("/tables/")))
 }
 
 fn observe_response(method: &str, _: usize, status: Option<u16>, _: bool) {
@@ -668,6 +674,13 @@ async fn run_preview(benchmark: bool) {
     let (root, workspace) = validate_storage();
     let directory = std::path::PathBuf::from(env::var_os("ARCO_PREVIEW_DIRECTORY").unwrap());
     let serve = env::var_os("ARCO_PREVIEW_SERVE").is_some();
+    let observed = env::var_os("ARCO_PREVIEW_OBSERVER").is_some();
+    assert!(!observed || (benchmark && serve));
+    if observed {
+        object_store::QUALIFICATION_LOOPBACK_ATTEMPT
+            .set(observer::select_attempt)
+            .unwrap();
+    }
     let source = directory.join("oracle");
     let legacy_orders = env::var_os("ARCO_PREVIEW_ORDERS").is_some();
     assert!(!(benchmark && legacy_orders));
@@ -763,7 +776,10 @@ async fn run_preview(benchmark: bool) {
         .await
         .unwrap();
     let origin = format!("http://{}", listener.local_addr().unwrap());
-    let owner = router(config.clone(), backend);
+    let mut owner = router(config.clone(), backend);
+    if observed {
+        owner = owner.layer(axum::middleware::from_fn(observer::owner_request));
+    }
     let server = tokio::spawn(async move { axum::serve(listener, owner).await.unwrap() });
     let endpoint = format!("{origin}/api/2.1/unity-catalog");
     let preview = Preview {
@@ -960,13 +976,23 @@ async fn run_preview(benchmark: bool) {
     if let Some(pin) = fixture_pin {
         evidence["fixture_pin"] = pin;
     }
+    let journal = directory.join("arco-provider-attempts.jsonl");
+    if observed {
+        evidence["benchmark_observer"] = json!({
+            "schema_version":1,"clock":"host-monotonic","journal":journal,
+            "owner_request_id_header":"x-request-id",
+            "bucket":root.strip_prefix("s3://").unwrap(),
+            "prefix":format!("{}/{}/", fixture.storage.scope().prefix(), paths.table_root()),
+            "paths":[LOG, data_file]
+        });
+    }
     let receipt = write_proof_json(&directory, "receipt.pending.json", &evidence);
     fs::rename(receipt, directory.join("receipt.json")).unwrap();
     if let Some(control) = control {
         let expires = UNIX_EPOCH + Duration::from_secs(exp);
         tokio::time::timeout(
             expires.duration_since(SystemTime::now()).unwrap(),
-            serve_control(control, &admin),
+            serve_control(control, &admin, observed.then_some(journal.as_path())),
         )
         .await
         .ok();
@@ -974,14 +1000,14 @@ async fn run_preview(benchmark: bool) {
     server.abort();
 }
 
-async fn serve_control(listener: UnixListener, admin: &SelectAdmin<'_>) {
+async fn serve_control(listener: UnixListener, admin: &SelectAdmin<'_>, journal: Option<&Path>) {
     loop {
         let (mut stream, _) = listener.accept().await.unwrap();
         let mut command = Vec::new();
         if !matches!(
             tokio::time::timeout(
                 Duration::from_secs(2),
-                (&mut stream).take(16).read_to_end(&mut command)
+                (&mut stream).take(64).read_to_end(&mut command)
             )
             .await,
             Ok(Ok(_))
@@ -1006,7 +1032,19 @@ async fn serve_control(listener: UnixListener, admin: &SelectAdmin<'_>) {
                 let _ = stream.write_all(b"stopped\n").await;
                 break;
             }
-            _ => "unknown command\n",
+            command => match (journal, std::str::from_utf8(command)) {
+                (Some(journal), Ok(command))
+                    if command
+                        .strip_suffix('\n')
+                        .and_then(|s| s.strip_prefix("observe "))
+                        .is_some_and(|origin| {
+                            observer::activate(origin, &env::var("AWS_ENDPOINT").unwrap(), journal)
+                        }) =>
+                {
+                    "observing\n"
+                }
+                _ => "unknown command\n",
+            },
         };
         let _ = stream.write_all(reply.as_bytes()).await;
     }

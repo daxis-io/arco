@@ -72,6 +72,13 @@ observer needs the retry loop's attempt index.
     `RequestError::Http` with no status), so 404/409/412 keep their typed errors. With
     no body the simulated conflict classifier fails closed as unconfirmed.
 
+11. An opted-in qualification loopback callback selects signed reads at the
+    same retry boundary. It replaces the connection authority and preserves the
+    original signed Host, request target and conditions. Retry identity stays on
+    the retry context, including retries after body failures. The callback
+    receives the HTTP status and a single well-formed MinIO response request ID
+    from `x-amz-request-id`. Neither the raw headers nor the body are exposed.
+
 ## Dependencies this version brings
 
 reqwest 0.13 (the workspace's own reqwest stays 0.12.28 for Arco code), rand 0.10,

@@ -29,6 +29,8 @@ pub mod control_mvp;
 pub(crate) mod external_location_metadata;
 #[cfg(feature = "test-utils")]
 pub mod identity_probe;
+#[cfg(feature = "experimental-indexed-capture")]
+pub mod indexed_capture;
 pub mod model;
 pub(crate) mod path_governance_metadata;
 pub(crate) mod principal_authority;

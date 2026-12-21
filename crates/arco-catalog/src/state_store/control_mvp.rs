@@ -3938,7 +3938,7 @@ pub struct ControlMvpMaintenanceWorker {
 
 const CONTROL_MVP_GC_PAGE_SIZE: usize = 256;
 const CONTROL_MVP_ORPHAN_MIN_AGE_DAYS: i64 = 7;
-const CONTROL_MVP_TOKEN_RETENTION_DAYS: i64 = 30;
+pub(super) const CONTROL_MVP_TOKEN_RETENTION_DAYS: i64 = 30;
 /// Clock-skew margin the retention horizon adds to the token-retention floor.
 /// Token validity and GC judge age by backend object time; the horizon judges
 /// it by writer stamps, and the two clocks can disagree by up to this much

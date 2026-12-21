@@ -154,3 +154,13 @@ root capture, production token issuance, reclamation or layout selection.
 The next adapter must call the existing catalog retention coordinator and use
 this engine's selected-state validation; do not fork the engine or turn its
 experimental Token into a production capability by relabeling fields.
+
+## Experimental coordinated capture boundary
+
+The optional catalog feature `experimental-indexed-capture` now publishes and
+resolves immutable frozen selections through the existing retention lock,
+mutation epoch and exact immutable reconciliation helper. The shared engine
+supplies read-only captured views. See [capture contract](indexed-coordinated-capture.md).
+These experimental records are not production retained references or registered
+GC roots, and do not satisfy slice B. Complete closure protection, domain/layout
+admission and production token issuance remain unimplemented.

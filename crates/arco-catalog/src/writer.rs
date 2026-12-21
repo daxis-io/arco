@@ -77,7 +77,7 @@ use crate::tier1_writer::{
 use crate::write_options::{CatalogTransactionIdentity, IdempotencyKey, WriteOptions};
 
 /// Native metastore event accepted by future catalog product writer paths.
-pub type MetastoreWriteEvent = crate::metastore::events::MetastoreEvent;
+pub type MetastoreWriteEvent = MetastoreEvent;
 
 /// Default lock TTL for write operations.
 const DEFAULT_LOCK_TTL: Duration = Duration::from_secs(30);

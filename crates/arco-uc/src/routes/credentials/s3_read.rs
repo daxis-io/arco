@@ -6,6 +6,7 @@ use arco_catalog::metastore::events::LifecycleState;
 use arco_catalog::metastore::publish::LOCATION_BEARING_TABLE_PROPERTIES;
 use arco_catalog::storage_governance::PathAuthorityKind;
 use arco_catalog::storage_governance::path_normalization::GovernedPath;
+use arco_core::audit::DecisionAuditOutcome;
 use arco_core::{DeltaPaths, TableFormat};
 use axum::Json;
 use axum::http::{HeaderValue, Uri, header::CACHE_CONTROL};
@@ -68,7 +69,7 @@ pub(super) async fn vend(
     fence_catalog(state, ctx, table_id, &catalog, &cut).await?;
     let ttl = requested_ttl.as_secs().min(binding.max_ttl_seconds);
     check_window(state, ctx, table_id, &authorization, ttl)?;
-    audit::admit_s3_table_read(
+    let attempt = audit::admit_s3_table_read(
         state,
         ctx,
         table_id,
@@ -79,8 +80,19 @@ pub(super) async fn vend(
 
     // The audit write may span a grant, governance or catalog change.
     let target = table.target;
-    recheck_binding(state, ctx, &target, binding, &authorization, requested_ttl).await?;
-    let window = check_window(state, ctx, table_id, &authorization, ttl)?;
+    let window = async {
+        recheck_binding(state, ctx, &target, binding, &authorization, requested_ttl).await?;
+        check_window(state, ctx, table_id, &authorization, ttl)
+    }
+    .await;
+    let window = match window {
+        Ok(window) => window,
+        Err(error) => {
+            audit::record_s3_mint_outcome(state, &attempt, DecisionAuditOutcome::Failed).await;
+            return Err(error);
+        }
+    };
+    // A timeout or opaque issuer error may follow a mint with a lost response.
     let session = tokio::time::timeout(
         STS_ISSUANCE_MARGIN,
         vending.issuer.issue(S3TableReadIssueRequest {
@@ -92,7 +104,13 @@ pub(super) async fn vend(
     .await
     .map_err(|_| provider_failed(state, ctx, table_id))?
     .map_err(|_| provider_failed(state, ctx, table_id))?;
-    if !complete_session(&session) || !window.accepts(Utc::now(), session.expires_at) {
+    let returned_at = Utc::now();
+    if !complete_session(&session) {
+        return Err(provider_failed(state, ctx, table_id));
+    }
+    // This outcome describes STS minting, even if the session is later withheld.
+    audit::record_s3_mint_outcome(state, &attempt, DecisionAuditOutcome::Committed).await;
+    if !window.accepts(returned_at, session.expires_at) {
         return Err(provider_failed(state, ctx, table_id));
     }
 
@@ -114,9 +132,11 @@ pub(super) async fn vend(
         }),
     )
         .into_response();
-    let mut decision = authorization.decision;
-    decision.reason_code = "s3_table_read_delivered".into();
-    audit::emit_credentials_decision(state, ctx, table_id, &decision);
+    if response.status().is_success() {
+        let mut decision = authorization.decision;
+        decision.reason_code = "s3_table_read_response_prepared".into();
+        audit::emit_credentials_decision(state, ctx, table_id, &decision);
+    }
     Ok(response)
 }
 
@@ -142,7 +162,9 @@ async fn recheck_binding(
     .await?;
     let (catalog, cut) = verify_binding(state, ctx, table_id, binding, &current).await?;
     fence(authorization, state, ctx, table_id).await?;
-    fence_catalog(state, ctx, table_id, &catalog, &cut).await
+    fence_catalog(state, ctx, table_id, &catalog, &cut).await?;
+    // Detect revocations that commit while the catalog cut is being read.
+    fence(authorization, state, ctx, table_id).await
 }
 
 async fn verify_binding(
@@ -177,10 +199,11 @@ async fn verify_binding(
             .any(|candidate| {
                 candidate.lifecycle_state == LifecycleState::Active
                     && candidate.location_id != location.location_id
-                    && candidate.path.overlaps(&scope)
+                    && overlaps_s3(&candidate.path.canonical_uri(), &scope, url)
             })
         || governance.list_managed_roots().iter().any(|root| {
-            root.lifecycle_state == LifecycleState::Active && root.path.overlaps(&scope)
+            root.lifecycle_state == LifecycleState::Active
+                && overlaps_s3(&root.path.canonical_uri(), &scope, url)
         })
         || state
             .managed_delta_storage
@@ -238,7 +261,7 @@ fn overlapping_locations(
         .config
         .table_read_storage_root
         .as_deref()
-        .filter(|root| root.starts_with("s3://"));
+        .filter(|root| root.starts_with("s3://") && GovernedPath::parse(root).is_ok());
     let workspace = root.map(|root| {
         format!(
             "{}/tenant={}/workspace={}/",
@@ -257,9 +280,11 @@ fn overlapping_locations(
         }
         // Relative catalog locations can name keys from the configured bucket
         // root or the workspace prefix. Refuse either overlapping interpretation.
-        [root, workspace.as_deref()]
-            .into_iter()
-            .flatten()
+        let Some(root) = root else {
+            return true;
+        };
+        std::iter::once(root)
+            .chain(workspace.as_deref())
             .any(|base| {
                 overlaps_s3(
                     &format!(
@@ -307,24 +332,50 @@ fn overlapping_locations(
 
 fn overlaps_s3(path: &str, scope: &GovernedPath, url: &str) -> bool {
     let path = path.trim();
-    let Some((scheme, rest)) = path.split_once("://") else {
-        return path.starts_with("arn:aws:s3:")
-            || path.starts_with("arn:aws:s3-object-lambda:")
-            || path.starts_with("//") && overlaps_s3(&format!("https:{path}"), scope, url);
+    if path.starts_with("//") {
+        return overlaps_s3(&format!("https:{path}"), scope, url);
+    }
+    if path.starts_with("arn:aws:s3:") || path.starts_with("arn:aws:s3-object-lambda:") {
+        return true;
+    }
+    let Some((scheme, rest)) = path.split_once(':') else {
+        return false;
+    };
+    // WHATWG URL parsers drop tabs and newlines before parsing the scheme.
+    let (scheme, stripped_controls) = if scheme.contains(['\t', '\n', '\r']) {
+        (
+            std::borrow::Cow::Owned(scheme.replace(['\t', '\n', '\r'], "")),
+            true,
+        )
+    } else {
+        (std::borrow::Cow::Borrowed(scheme), false)
+    };
+    let http = ["http", "https"]
+        .iter()
+        .any(|name| scheme.eq_ignore_ascii_case(name));
+    if !http
+        && !["s3", "s3a", "s3n"]
+            .iter()
+            .any(|name| scheme.eq_ignore_ascii_case(name))
+    {
+        return false;
+    }
+    let Some(rest) = rest.strip_prefix("//").filter(|_| !stripped_controls) else {
+        return true;
     };
     let bound_bucket = url
         .strip_prefix("s3://")
         .and_then(|url| url.split('/').next());
-    if ["http", "https"]
-        .iter()
-        .any(|name| scheme.eq_ignore_ascii_case(name))
-    {
+    if http {
         let Ok(uri) = path.parse::<Uri>() else {
             return true;
         };
         let Some(host) = uri.host() else {
             return true;
         };
+        if host.contains('%') {
+            return true;
+        }
         let host = host.trim_end_matches('.').to_ascii_lowercase();
         let uri_path = uri.path();
         let key = uri_path.strip_prefix('/').unwrap_or(uri_path);
@@ -342,15 +393,14 @@ fn overlaps_s3(path: &str, scope: &GovernedPath, url: &str) -> bool {
                 uri.query().is_some() || path.contains('#'),
             );
     }
-    if !["s3", "s3a", "s3n"]
-        .iter()
-        .any(|name| scheme.eq_ignore_ascii_case(name))
-    {
-        return false;
-    }
     let (authority, key) = rest.split_once('/').unwrap_or((rest, ""));
     // A port, user info or a non-general-purpose alias is ambiguous for an S3 URI.
-    if authority.contains([':', '@', '%', '?', '#']) || s3_alias(authority) {
+    if authority.contains([':', '@', '%', '?', '#', '\\'])
+        || authority
+            .bytes()
+            .any(|byte| byte.is_ascii_whitespace() || byte.is_ascii_control())
+        || s3_alias(authority)
+    {
         return true;
     }
     let bucket = authority.trim_end_matches('.').to_ascii_lowercase();
@@ -410,6 +460,11 @@ fn s3_http_namespace<'a>(host: &'a str, key: &'a str) -> Result<Option<(&'a str,
         // Access points and other endpoint types do not expose a bucket identity here.
         return Err(());
     }
+    // Path-style normalization can change the bucket itself, so check the
+    // whole request path before trusting its first segment as the bucket.
+    if virtual_bucket.is_none() && ambiguous_s3_key(key) {
+        return Err(());
+    }
     let (bucket, key) = virtual_bucket.map_or_else(
         || key.split_once('/').unwrap_or((key, "")),
         |bucket| (bucket, key),
@@ -422,8 +477,22 @@ fn s3_http_namespace<'a>(host: &'a str, key: &'a str) -> Result<Option<(&'a str,
 
 fn overlaps_s3_key(scope: &GovernedPath, bucket: &str, key: &str, ambiguous: bool) -> bool {
     ambiguous
+        || ambiguous_s3_key(key)
         || GovernedPath::parse(&format!("s3://{bucket}/{key}"))
             .map_or(true, |other| scope.overlaps(&other))
+}
+
+fn ambiguous_s3_key(key: &str) -> bool {
+    // Compare the raw spelling. Clients differ in decoding and normalization,
+    // and one trailing delimiter is the only optional directory separator.
+    key.contains(['%', '\\'])
+        || key.bytes().any(|byte| byte.is_ascii_control())
+        || !key.is_empty()
+            && key
+                .strip_suffix('/')
+                .unwrap_or(key)
+                .split('/')
+                .any(|segment| matches!(segment, "" | "." | ".."))
 }
 
 async fn fence(

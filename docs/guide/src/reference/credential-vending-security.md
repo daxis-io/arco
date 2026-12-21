@@ -122,13 +122,16 @@ registered S3 table paths in the current workspace catalog and with other
 active authorities in the current governance projection. Catalog overlap
 checks include S3 URI aliases, AWS virtual-hosted and path-style HTTP(S)
 URLs, known location-bearing properties, and relative paths in the configured
-S3 bucket or workspace prefix. They also cover legacy Delta paths mapped to
-the configured S3 workspace store. Arco denies an ambiguous AWS endpoint
-when it cannot identify the underlying bucket. The operator must ensure the
-directory is exclusive across workspaces and external systems, including
-custom proxies and unregistered data, and keep it exclusive through the last
-issued session's expiry. Changing the table's storage or repurposing the prefix
-requires accounting for that residual validity.
+S3 storage root or workspace prefix. They also cover legacy Delta paths
+mapped to the configured S3 workspace store. Arco denies unresolved relative
+catalog locations when no usable S3 storage root is configured. It also
+denies an AWS location when percent escapes, backslashes, dot segments,
+extra separators, or an ambiguous endpoint prevent a reliable comparison
+with the bound directory. The operator must ensure the directory is
+exclusive across workspaces and external systems, including custom
+proxies and unregistered data, and keep it exclusive through the last
+issued session's expiry. Changing the table's storage or repurposing the
+prefix requires accounting for that residual validity.
 
 A successful `POST /temporary-table-credentials` with `operation: READ` and
 the exact `table_id` returns `aws_temp_credentials`, `expiration_time` (the STS
@@ -150,23 +153,28 @@ that deadline. A short requested duration returns
 `credential_scope_denied:credential_ttl_too_short`. A governance cut with too
 little time left returns 503 `credential_governance_window_too_short`.
 The provider's actual expiry must fit the requested session duration at
-receipt and the precomputed absolute deadline for that attempt.
+receipt and the precomputed absolute deadline for that attempt. These
+checks assume the host clock is synchronized to UTC.
 [STS AssumeRole duration and expiry](https://docs.aws.amazon.com/STS/latest/APIReference/API_AssumeRole.html)
 
 Arco durably acknowledges a class A mint attempt before calling STS. If
 the acknowledgement fails, the request returns 503 `audit_unavailable`.
 Arco rechecks current catalog registration, governance, and authorization
-after the audit acknowledgement and after STS. A durable attempt records
-admission. The separate best-effort delivery event is emitted only after
-the final checks pass. Renew via a new authenticated POST with a current
-table `SELECT` grant. A request receipt cannot return a prior session.
+after the audit acknowledgement and again after the bounded write of the
+linked mint outcome. Arco attempts that outcome write when it knows
+whether minting occurred. An attempt without a linked outcome reads as
+unknown. The best-effort `s3_table_read_response_prepared` audit event records
+that the final checks passed and Arco built a successful response. It
+cannot establish whether the response reached the client. Renew via a new
+authenticated POST with a current table `SELECT` grant. A request receipt
+cannot return a prior session.
 
-A denial before issuance makes no STS call. A denial after issuance can
-leave an AWS session valid through its expiry even though Arco withheld
-the credentials. Arco cannot revoke these sessions or sessions already
-disclosed. Removing the binding or revoking access stops subsequent
-delivery, while previously delivered sessions can remain valid through
-their actual expiry.
+A denial before issuance makes no STS call. Arco waits up to ten seconds
+for STS. A timeout or lost provider response can leave an undisclosed
+session with unknown expiry if AWS already processed the call. Arco also
+withholds credentials when a post-issuance check fails. Removing the
+binding or revoking access stops subsequent issuance. Already issued
+sessions remain valid through their actual expiry.
 
 The policy excludes KMS actions and `s3:GetBucketLocation`. Files encrypted
 with SSE-KMS and clients that require `GetBucketLocation` are unsupported

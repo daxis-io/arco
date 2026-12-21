@@ -15,10 +15,12 @@ use arco_catalog::metastore::events::{
 };
 use arco_catalog::metastore::ledger::MetastoreLedger;
 use arco_catalog::metastore::publish::publish_storage_governance_projection;
-use arco_catalog::{CatalogWriter, RegisterTableInSchemaRequest, Tier1Compactor, WriteOptions};
+use arco_catalog::{
+    CatalogReader, CatalogWriter, RegisterTableInSchemaRequest, Tier1Compactor, WriteOptions,
+};
 use arco_core::audit::{
-    AuditAction, AuditEmitter, DecisionAuditKind, DecisionAuditScope, DurableAuditSink,
-    TestAuditSink,
+    AuditAction, AuditEmitter, DecisionAuditKind, DecisionAuditOutcome, DecisionAuditScope,
+    DurableAuditSink, TestAuditSink,
 };
 use arco_core::storage::{
     MemoryBackend, ObjectMeta, StorageBackend, WritePrecondition, WriteResult,
@@ -313,6 +315,38 @@ async fn register(writer: &CatalogWriter, name: &str, url: &str, table_type: &st
         .await
         .unwrap()
         .id
+}
+
+async fn register_parquet(
+    fixture: &Fixture,
+    name: &str,
+    location: &str,
+    properties: Option<BTreeMap<String, String>>,
+) {
+    let table = fixture
+        .writer
+        .register_table_in_schema(
+            "analytics",
+            "sales",
+            RegisterTableInSchemaRequest {
+                name: name.into(),
+                description: None,
+                location: Some(location.into()),
+                format: Some("parquet".into()),
+                table_type: Some("EXTERNAL".into()),
+                properties,
+                columns: vec![],
+            },
+            WriteOptions::default(),
+        )
+        .await
+        .unwrap();
+    let current = CatalogReader::new(fixture.storage.clone())
+        .get_table_by_id(&table.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(current.location.as_deref(), Some(location));
 }
 
 async fn request(
@@ -623,11 +657,11 @@ async fn legacy_responses_and_stale_or_shared_bindings_skip_aws() {
 #[tokio::test]
 async fn provider_failure_and_invalid_sessions_are_redacted_and_audited_as_denials() {
     let fixture = Fixture::new(DIRECTORY, "EXTERNAL", "s3", true, true).await;
-    for reply in [
-        Reply::Failed,
-        Reply::Incomplete,
-        Reply::Expired,
-        Reply::Overlong,
+    for (reply, known_mints) in [
+        (Reply::Failed, 0),
+        (Reply::Incomplete, 0),
+        (Reply::Expired, 1),
+        (Reply::Overlong, 2),
     ] {
         let issuer = Issuer::new(reply, false);
         let router = fixture.router(Some((fixture.binding.clone(), issuer.clone())));
@@ -635,6 +669,14 @@ async fn provider_failure_and_invalid_sessions_are_redacted_and_audited_as_denia
             request(router, fixture.binding.table_id, "workspace", "READ", 1200).await;
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(body["error"]["message"], "credential_provider_failed");
+        assert!(body.get("aws_temp_credentials").is_none());
+        let outcomes = fixture
+            .storage
+            .list("decision-audit/v1/outcomes/")
+            .await
+            .unwrap();
+        assert_eq!(outcomes.len(), known_mints);
+
         assert_eq!(issuer.calls.lock().unwrap().len(), 1);
         assert_eq!(
             fixture.audit.last().unwrap().action,
@@ -702,6 +744,7 @@ async fn discards_provider_session_after_concurrent_grant_binding_or_catalog_cha
 struct AuditWrites {
     storage: Arc<dyn StorageBackend>,
     fail: bool,
+    on_outcome: bool,
     entered: Notify,
     resume: Notify,
 }
@@ -722,11 +765,13 @@ impl StorageBackend for AuditWrites {
         data: Bytes,
         condition: WritePrecondition,
     ) -> CoreResult<WriteResult> {
-        if self.fail {
-            return Err(arco_core::Error::storage("audit-backend-sentinel"));
+        if path.contains("/decision-audit/v1/outcomes/") == self.on_outcome {
+            if self.fail {
+                return Err(arco_core::Error::storage("audit-backend-sentinel"));
+            }
+            self.entered.notify_one();
+            self.resume.notified().await;
         }
-        self.entered.notify_one();
-        self.resume.notified().await;
         self.storage.put(path, data, condition).await
     }
 
@@ -776,23 +821,32 @@ async fn mint_requires_a_durable_attempt_before_the_issuer() {
         .unwrap()
         .strip_suffix(".json")
         .unwrap();
-    let audit = DurableAuditSink::new(fixture.storage.backend().clone())
+    let sink = DurableAuditSink::new(fixture.storage.backend().clone());
+    let audit = sink
         .load_attempt(&DecisionAuditScope::new(fixture.storage.scope()), id)
         .await
         .unwrap();
     assert_eq!(*audit.kind(), DecisionAuditKind::Attempt);
     assert_eq!(audit.fields().reason, "s3_table_read_admitted");
     assert_eq!(audit.fields().operation, "uc_s3_table_read_mint");
+    assert_eq!(sink.attempt_outcome(&audit).await.unwrap(), None);
     assert!(fixture.audit.events().is_empty());
     issuer.resume.notify_one();
     let (status, _, body) = pending.await.unwrap();
     assert_eq!(status, StatusCode::OK, "{status}");
     assert!(body.get("aws_temp_credentials").is_some());
     assert_eq!(issuer.calls.lock().unwrap()[0].2, 900);
-    let delivery = fixture.audit.events().pop().unwrap();
-    assert_ne!(delivery.event_id, id);
-    assert_eq!(delivery.request_id, audit.fields().request_id);
-    assert_eq!(delivery.decision_reason, "s3_table_read_delivered");
+    assert_eq!(
+        sink.attempt_outcome(&audit).await.unwrap(),
+        Some(DecisionAuditOutcome::Committed)
+    );
+    let response_event = fixture.audit.events().pop().unwrap();
+    assert_ne!(response_event.event_id, id);
+    assert_eq!(response_event.request_id, audit.fields().request_id);
+    assert_eq!(
+        response_event.decision_reason,
+        "s3_table_read_response_prepared"
+    );
 }
 
 #[tokio::test]
@@ -803,6 +857,7 @@ async fn audit_failure_or_revocation_during_admission_withholds_credentials() {
         let audit = Arc::new(AuditWrites {
             storage: fixture.storage.backend().clone(),
             fail,
+            on_outcome: false,
             entered: Notify::new(),
             resume: Notify::new(),
         });
@@ -837,11 +892,73 @@ async fn audit_failure_or_revocation_during_admission_withholds_credentials() {
         assert!(body.get("aws_temp_credentials").is_none());
         assert!(body.get("expiration_time").is_none());
         assert!(!body.to_string().contains("audit-backend-sentinel"));
+        let outcomes = fixture
+            .storage
+            .list("decision-audit/v1/outcomes/")
+            .await
+            .unwrap();
+        assert_eq!(outcomes.len(), usize::from(!fail));
         assert!(issuer.calls.lock().unwrap().is_empty());
         assert_eq!(
             fixture.audit.events().pop().unwrap().action,
             AuditAction::CredVendDeny
         );
+        assert_eq!(fixture.audit.events().len(), 1);
+    }
+}
+
+#[tokio::test]
+async fn rechecks_disclosure_after_recording_the_mint_outcome() {
+    for fail in [true, false] {
+        let fixture = Fixture::new(DIRECTORY, "EXTERNAL", "s3", true, true).await;
+        let issuer = Issuer::new(Reply::Valid, false);
+        let audit = Arc::new(AuditWrites {
+            storage: fixture.storage.backend().clone(),
+            fail,
+            on_outcome: true,
+            entered: Notify::new(),
+            resume: Notify::new(),
+        });
+        let state = fixture
+            .state(Some((fixture.binding.clone(), issuer.clone())))
+            .with_durable_audit(Arc::new(DurableAuditSink::new(audit.clone())));
+        let pending = tokio::spawn(request(
+            unity_catalog_router(state),
+            fixture.binding.table_id,
+            "workspace",
+            "READ",
+            1200,
+        ));
+        if !fail {
+            tokio::time::timeout(Duration::from_secs(5), audit.entered.notified())
+                .await
+                .unwrap();
+            fixture
+                .append(fixture.grant(LifecycleState::Disabled))
+                .await;
+            fixture.publish().await;
+            audit.resume.notify_one();
+        }
+        let (status, _, body) = pending.await.unwrap();
+        let outcomes = fixture
+            .storage
+            .list("decision-audit/v1/outcomes/")
+            .await
+            .unwrap();
+        let action = fixture.audit.events().pop().unwrap().action;
+        assert_eq!(issuer.calls.lock().unwrap().len(), 1);
+        if fail {
+            assert!(outcomes.is_empty());
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(action, AuditAction::CredVendAllow);
+        } else {
+            assert_eq!(outcomes.len(), 1);
+            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(body["error"]["message"], "credential_scope_unavailable");
+            assert!(body.get("aws_temp_credentials").is_none());
+            assert!(body.get("expiration_time").is_none());
+            assert_eq!(action, AuditAction::CredVendDeny);
+        }
         assert_eq!(fixture.audit.events().len(), 1);
     }
 }
@@ -908,12 +1025,71 @@ async fn rejects_registered_s3_uri_and_http_aliases_before_minting() {
 }
 
 #[tokio::test]
-async fn rejects_relative_table_and_property_aliases_in_the_configured_s3_namespace() {
+async fn rejects_ambiguous_registered_s3_keys_before_minting() {
     let fixture = Fixture::new(DIRECTORY, "EXTERNAL", "s3", true, true).await;
     let issuer = Issuer::new(Reply::Valid, false);
-    let mut state = fixture.state(Some((fixture.binding.clone(), issuer.clone())));
-    state.config.table_read_storage_root = Some("s3://example-bucket".into());
-    let router = unity_catalog_router(state);
+    let router = fixture.router(Some((fixture.binding.clone(), issuer.clone())));
+    for location in [
+        "s3://example-bucket/%2577arehouse/orders/",
+        "s3a://example-bucket/%77arehouse/orders-backup/",
+        "s3://example-bucket/warehouse%2Forders/",
+        r"s3://example-bucket/warehouse\orders/",
+        "s3://example-bucket/warehouse/./orders/",
+        "s3://example-bucket/warehouse//orders/",
+        "https://example-bucket.s3.amazonaws.com/warehouse/%2e/orders/",
+        r"https://example-bucket.s3.amazonaws.com/warehouse\orders/",
+        "https://example-bucket.s3.amazonaws.com/warehouse//orders/",
+        "https://%65xample-bucket.s3.amazonaws.com/warehouse/orders/",
+        "ht\ttps://example-bucket.s3.amazonaws.com/warehouse/orders/",
+        "https://s3.us-east-2.amazonaws.com/%65xample-bucket/warehouse/orders/",
+        "https://s3.us-east-2.amazonaws.com/another-bucket/../example-bucket/warehouse/orders/",
+        "https://s3.us-east-2.amazonaws.com//example-bucket/warehouse/orders/",
+    ] {
+        register_parquet(&fixture, "ambiguous", location, None).await;
+        let (status, _, body) = request(
+            router.clone(),
+            fixture.binding.table_id,
+            "workspace",
+            "READ",
+            1200,
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{location}: {body}");
+        assert!(body.get("aws_temp_credentials").is_none());
+        assert!(issuer.calls.lock().unwrap().is_empty(), "{location}");
+        fixture
+            .writer
+            .drop_table_in_schema_transaction(
+                "analytics",
+                "sales",
+                "ambiguous",
+                WriteOptions::default(),
+            )
+            .await
+            .unwrap();
+        fixture.publish().await;
+    }
+    for (name, location) in [
+        ("uri", "s3://example-bucket/warehouse/orders-backup/"),
+        (
+            "http",
+            "https://s3.us-east-2.amazonaws.com/example-bucket/warehouse/orders-archive/",
+        ),
+        ("other_provider", "gs://example-bucket/warehouse/orders/"),
+    ] {
+        register_parquet(&fixture, name, location, None).await;
+    }
+    let (status, _, body) =
+        request(router, fixture.binding.table_id, "workspace", "READ", 1200).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["url"], DIRECTORY);
+    assert_eq!(issuer.calls.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn relative_locations_require_a_root_and_must_be_disjoint_under_it() {
+    let fixture = Fixture::new(DIRECTORY, "EXTERNAL", "s3", true, true).await;
+    let issuer = Issuer::new(Reply::Valid, false);
     for (location, properties) in [
         ("warehouse/orders/", None),
         (
@@ -924,34 +1100,21 @@ async fn rejects_relative_table_and_property_aliases_in_the_configured_s3_namesp
             )])),
         ),
     ] {
-        fixture
-            .writer
-            .register_table_in_schema(
-                "analytics",
-                "sales",
-                RegisterTableInSchemaRequest {
-                    name: "relative".into(),
-                    description: None,
-                    location: Some(location.into()),
-                    format: Some("parquet".into()),
-                    table_type: Some("EXTERNAL".into()),
-                    properties,
-                    columns: vec![],
-                },
-                WriteOptions::default(),
+        register_parquet(&fixture, "relative", location, properties).await;
+        for root in [Some("s3://example-bucket"), None, Some("gs://other-bucket")] {
+            let mut state = fixture.state(Some((fixture.binding.clone(), issuer.clone())));
+            state.config.table_read_storage_root = root.map(str::to_owned);
+            let (status, _, body) = request(
+                unity_catalog_router(state),
+                fixture.binding.table_id,
+                "workspace",
+                "READ",
+                1200,
             )
-            .await
-            .unwrap();
-        let (status, _, body) = request(
-            router.clone(),
-            fixture.binding.table_id,
-            "workspace",
-            "READ",
-            1200,
-        )
-        .await;
-        assert_eq!(status, StatusCode::FORBIDDEN);
-        assert!(body.get("aws_temp_credentials").is_none());
+            .await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{root:?}: {body}");
+            assert!(body.get("aws_temp_credentials").is_none());
+        }
         fixture
             .writer
             .drop_table_in_schema_transaction(
@@ -968,22 +1131,45 @@ async fn rejects_relative_table_and_property_aliases_in_the_configured_s3_namesp
 }
 
 #[tokio::test]
-async fn dropped_uuid_cannot_vend_for_a_replacement_at_the_same_name_and_prefix() {
-    let fixture = Fixture::new(DIRECTORY, "EXTERNAL", "s3", true, true).await;
-    let issuer = Issuer::new(Reply::Valid, false);
-    let router = fixture.router(Some((fixture.binding.clone(), issuer.clone())));
-    fixture
-        .writer
-        .drop_table_in_schema_transaction("analytics", "sales", "orders", WriteOptions::default())
-        .await
-        .unwrap();
-    fixture.publish().await;
-    let replacement = register(&fixture.writer, "orders", DIRECTORY, "EXTERNAL").await;
-    fixture.publish().await;
-    assert_ne!(replacement, fixture.binding.table_id.to_string());
-    let (status, _, body) =
-        request(router, fixture.binding.table_id, "workspace", "READ", 1200).await;
-    assert_eq!(status, StatusCode::FORBIDDEN);
-    assert!(body.get("aws_temp_credentials").is_none());
-    assert!(issuer.calls.lock().unwrap().is_empty());
+async fn dropped_uuid_cannot_vend_with_or_without_a_replacement() {
+    for replacement in [
+        None,
+        Some("s3://example-bucket/warehouse/orders-backup/"),
+        Some(DIRECTORY),
+    ] {
+        let fixture = Fixture::new(DIRECTORY, "EXTERNAL", "s3", true, true).await;
+        let issuer = Issuer::new(Reply::Valid, false);
+        let router = fixture.router(Some((fixture.binding.clone(), issuer.clone())));
+        fixture
+            .writer
+            .drop_table_in_schema_transaction(
+                "analytics",
+                "sales",
+                "orders",
+                WriteOptions::default(),
+            )
+            .await
+            .unwrap();
+        if let Some(location) = replacement {
+            let id = register(&fixture.writer, "orders", location, "EXTERNAL").await;
+            assert_ne!(id, fixture.binding.table_id.to_string());
+        }
+        fixture.publish().await;
+        assert!(
+            CatalogReader::new(fixture.storage.clone())
+                .get_table_by_id(&fixture.binding.table_id.to_string())
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let (status, _, body) =
+            request(router, fixture.binding.table_id, "workspace", "READ", 1200).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{replacement:?}: {body}");
+        assert_eq!(
+            body["error"]["message"],
+            "credential_scope_denied:s3_table_read_binding_mismatch"
+        );
+        assert!(body.get("aws_temp_credentials").is_none());
+        assert!(issuer.calls.lock().unwrap().is_empty());
+    }
 }

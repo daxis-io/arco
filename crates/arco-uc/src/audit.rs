@@ -7,7 +7,7 @@ use arco_catalog::StateToken;
 use arco_catalog::credential_vending::{CredentialDecision, CredentialVendingDecision};
 use arco_core::audit::{
     AuditAction, AuditEvent, DecisionAuditClass, DecisionAuditFields, DecisionAuditKind,
-    DecisionAuditRecord, DecisionAuditScope, DecisionAuditSubmission,
+    DecisionAuditOutcome, DecisionAuditRecord, DecisionAuditScope, DecisionAuditSubmission,
 };
 use sha2::{Digest, Sha256};
 
@@ -132,7 +132,7 @@ pub(crate) async fn admit_s3_table_read(
     table_id: &str,
     watermark: &str,
     identity_cut: Option<&StateToken>,
-) -> UnityCatalogResult<()> {
+) -> UnityCatalogResult<DecisionAuditRecord> {
     let storage = ctx.scoped_storage(state.storage.clone())?;
     let attempt = DecisionAuditRecord::new(
         DecisionAuditKind::Attempt,
@@ -156,12 +156,33 @@ pub(crate) async fn admit_s3_table_read(
             .await,
         Ok(DecisionAuditSubmission::Accepted)
     ) {
-        return Ok(());
+        return Ok(attempt);
     }
     emit_credentials_deny(state, ctx, table_id, "audit_unavailable");
     Err(UnityCatalogError::ServiceUnavailable {
         message: "audit_unavailable".into(),
     })
+}
+
+/// Records a known mint outcome when the sink is available.
+pub(crate) async fn record_s3_mint_outcome(
+    state: &UnityCatalogState,
+    attempt: &DecisionAuditRecord,
+    outcome: DecisionAuditOutcome,
+) {
+    if !matches!(
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            state.durable_audit.record_outcome(attempt, outcome),
+        )
+        .await,
+        Ok(Ok(_))
+    ) {
+        tracing::warn!(
+            attempt_id = attempt.id(),
+            "S3 mint audit outcome was not acknowledged"
+        );
+    }
 }
 
 /// Emits a credential vending deny event for a denial made before the

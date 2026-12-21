@@ -141,6 +141,12 @@ impl ManagedDeltaStorage {
         })
     }
 
+    /// Checks whether a candidate path overlaps the configured analytical root.
+    #[must_use]
+    pub fn overlaps_path(&self, path: &GovernedPath) -> bool {
+        self.root.overlaps(path)
+    }
+
     pub(crate) fn root_uri(&self) -> String {
         self.root.canonical_uri()
     }

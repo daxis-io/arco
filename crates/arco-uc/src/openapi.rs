@@ -50,7 +50,7 @@ use crate::support::documented_operations;
         (name = "Tables", description = "Authoritative table CRUD over Arco's catalog ledger."),
         (name = "Permissions", description = "Compatible-partial compiled permission assignment reads; writer-backed grant mutation remains unsupported."),
         (name = "DeltaCommits", description = "Delta commit coordinator operations backed by coordinator state, not catalog DDL."),
-        (name = "TemporaryCredentials", description = "Compatible-partial table/path credential decisions over compiled authorization and published storage governance; volume/model credentials, provider token material, and revocation metadata remain planned."),
+        (name = "TemporaryCredentials", description = "Compatible-partial table/path credential decisions over compiled authorization and published storage governance; Opt-in AWS S3 READ sessions for an exactly bound external table. Other provider tokens, volume/model credentials, and revocation metadata remain planned."),
     ),
 )]
 pub struct UnityCatalogApiDoc;

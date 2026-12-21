@@ -1,9 +1,10 @@
-//! Read-only evidence for a future offline ADR-045 activation caller.
+//! Deployment evidence and its registry CAS for a future offline ADR-045 caller.
 //!
-//! The caller owns approval of the deployment identity projection and of the
-//! configured GCS clients. The internal entry point accepts them from the
-//! trusted offline caller, which must establish approval and client provenance
-//! independently of requests, migration plans, and registry evidence.
+//! The future offline caller must establish operator approval of the deployment
+//! identity projection and GCS configuration, and verify GCS client and credential
+//! provenance. Both checks must be independent of incoming requests, migration
+//! plans, and registry evidence. Read-only verification accepts caller-configured
+//! clients. Preparing a CAS constructs its own clients from explicit production keys.
 
 use std::collections::HashSet;
 
@@ -13,6 +14,7 @@ use arco_catalog::storage_allocation::{
     verify_ready_claim,
 };
 use arco_core::canonical_json::to_canonical_bytes;
+use arco_core::storage::{StorageBackend, WritePrecondition, WriteResult};
 use arco_core::{AuthorityScope, BoundScope};
 use arco_storage_gcs::GcsStorageBackend;
 use bytes::Bytes;
@@ -177,6 +179,83 @@ impl ObservedRegistryVersion<'_> {
     }
 }
 
+struct RegistrySnapshot {
+    allocation: CatalogAllocation,
+    token: String,
+    wire: Bytes,
+    record: DeploymentRecord,
+}
+
+/// A single conditional rewrite of a verified, canonical steady v3 record.
+pub struct RegistryCas {
+    writer: GcsStorageBackend,
+    token: String,
+    bytes: Bytes,
+}
+
+impl RegistryCas {
+    /// The offline caller supplies approved credentials for the reviewed
+    /// registry and the workspace's allocated catalog bucket.
+    pub(super) async fn prepare(
+        reviewed: &ReviewedDeployment,
+        scope: &AuthorityScope,
+        expected: ExpectedGeneration,
+        registry_key: &str,
+        catalog_key: &str,
+    ) -> Result<Self> {
+        let binding = reviewed.binding_for(scope)?;
+        let writer = GcsStorageBackend::with_service_account_key(
+            &reviewed.identity.registry_bucket,
+            registry_key,
+        )
+        .context("construct reviewed registry writer")?;
+        let catalog = GcsStorageBackend::with_service_account_key(
+            bucket_name(&binding.storage_bucket),
+            catalog_key,
+        )
+        .context("construct reviewed workspace reader")?;
+        Self::observe(reviewed, scope, expected, writer, &catalog).await
+    }
+
+    async fn observe(
+        reviewed: &ReviewedDeployment,
+        scope: &AuthorityScope,
+        expected: ExpectedGeneration,
+        writer: GcsStorageBackend,
+        catalog: &GcsStorageBackend,
+    ) -> Result<Self> {
+        let snapshot = reviewed
+            .read_snapshot(scope, expected, &writer, catalog)
+            .await?;
+        let canonical = to_canonical_bytes(&snapshot.record)?;
+        ensure!(
+            canonical.as_slice() == snapshot.wire.as_ref(),
+            "deployment record is not canonical JSON"
+        );
+        Ok(Self {
+            writer,
+            token: snapshot.token,
+            bytes: snapshot.wire,
+        })
+    }
+
+    /// Rewrites the same validated bytes at the exact observed GCS generation.
+    /// A successful rewrite leaves the record steady and grants no rollout
+    /// exclusion after the generation advances.
+    /// `PreconditionFailed` means this attempt did not apply. An error from
+    /// storage leaves the outcome unconfirmed.
+    pub(super) async fn compare_and_swap(self) -> Result<WriteResult> {
+        self.writer
+            .put(
+                CURRENT,
+                self.bytes,
+                WritePrecondition::MatchesVersion(self.token),
+            )
+            .await
+            .context("deployment registry CAS could not be confirmed")
+    }
+}
+
 /// Read evidence for the reviewed deployment and one workspace allocation.
 pub struct VerifiedDeployment<'a> {
     registry_version: ObservedRegistryVersion<'a>,
@@ -313,6 +392,27 @@ impl ReviewedDeployment {
         registry: &GcsStorageBackend,
         catalog: &GcsStorageBackend,
     ) -> Result<VerifiedDeployment<'a>> {
+        let snapshot = self
+            .read_snapshot(scope, expected, registry, catalog)
+            .await?;
+        Ok(VerifiedDeployment {
+            registry_version: ObservedRegistryVersion {
+                bucket: &self.identity.registry_bucket,
+                token: snapshot.token,
+            },
+            identity_sha256: &self.digest,
+            allocation: snapshot.allocation,
+            expected,
+        })
+    }
+
+    async fn read_snapshot(
+        &self,
+        scope: &AuthorityScope,
+        expected: ExpectedGeneration,
+        registry: &GcsStorageBackend,
+        catalog: &GcsStorageBackend,
+    ) -> Result<RegistrySnapshot> {
         let binding = self.binding_for(scope)?;
         ensure!(
             registry.bucket_name() == self.identity.registry_bucket,
@@ -322,26 +422,16 @@ impl ReviewedDeployment {
             catalog.bucket_name() == bucket_name(&binding.storage_bucket),
             "catalog client differs from the reviewed workspace binding"
         );
-        let (allocation, cas_token) = self
-            .verify_with(scope, binding, expected, async |bucket, key, limit| {
-                let client = if bucket == registry.bucket_name() {
-                    registry
-                } else {
-                    catalog
-                };
-                let (bytes, meta) = client.get_bounded_with_generation(key, limit).await?;
-                Ok((bytes, meta.version))
-            })
-            .await?;
-        Ok(VerifiedDeployment {
-            registry_version: ObservedRegistryVersion {
-                bucket: &self.identity.registry_bucket,
-                token: cas_token,
-            },
-            identity_sha256: &self.digest,
-            allocation,
-            expected,
+        self.verify_with(scope, binding, expected, async |bucket, key, limit| {
+            let client = if bucket == registry.bucket_name() {
+                registry
+            } else {
+                catalog
+            };
+            let (bytes, meta) = client.get_bounded_with_generation(key, limit).await?;
+            Ok((bytes, meta.version))
         })
+        .await
     }
 
     fn binding_for(&self, scope: &AuthorityScope) -> Result<&ScopeBinding> {
@@ -362,7 +452,7 @@ impl ReviewedDeployment {
         binding: &ScopeBinding,
         expected: ExpectedGeneration,
         read: impl AsyncFn(&str, &str, usize) -> Result<(Bytes, String)>,
-    ) -> Result<(CatalogAllocation, String)> {
+    ) -> Result<RegistrySnapshot> {
         let workspace = scope
             .workspace_id()
             .context("expected a workspace authority scope")?;
@@ -394,8 +484,13 @@ impl ReviewedDeployment {
         let (bytes, token) = read(registry, CURRENT, MAX_RECORD_BYTES)
             .await
             .context("read current deployment with its GCS generation")?;
-        self.verify_record(&bytes, binding, expected)?;
-        Ok((allocation, token))
+        let record = self.verify_record(&bytes, binding, expected)?;
+        Ok(RegistrySnapshot {
+            allocation,
+            token,
+            wire: bytes,
+            record,
+        })
     }
 
     fn verify_record(
@@ -403,7 +498,7 @@ impl ReviewedDeployment {
         bytes: &[u8],
         binding: &ScopeBinding,
         expected: ExpectedGeneration,
-    ) -> Result<()> {
+    ) -> Result<DeploymentRecord> {
         ensure!(
             bytes.len() <= MAX_RECORD_BYTES,
             "deployment record is oversized"
@@ -470,7 +565,7 @@ impl ReviewedDeployment {
                 .any(|entry| &entry.binding == binding && entry.generation == expected.generation),
             "stale workspace deployment generation"
         );
-        Ok(())
+        Ok(record)
     }
 }
 

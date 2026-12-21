@@ -733,6 +733,94 @@ async fn adopting_an_in_flight_intent_produces_identical_bytes() {
     }
 }
 
+#[tokio::test]
+async fn table_registration_retries_after_the_slot_intent_lands() {
+    use arco_catalog::{
+        CatalogAuthority, RegisterTableRequest, Tier1Compactor, Tier1Writer, WriteOptions,
+    };
+
+    let fixture = fixture();
+    activate(&fixture.storage).await;
+    let open = || {
+        CatalogAuthority::legacy_existing(
+            fixture.storage.clone(),
+            Arc::new(Tier1Compactor::new(fixture.storage.clone())),
+        )
+    };
+    let writer = arco_catalog::CatalogWriter::new(fixture.storage.clone())
+        .with_sync_compactor(Arc::new(Tier1Compactor::new(fixture.storage.clone())));
+    writer.initialize().await.expect("catalog bootstrap");
+    writer
+        .create_namespace("sales", None, WriteOptions::default())
+        .await
+        .expect("namespace");
+    let table = writer
+        .register_table(
+            RegisterTableRequest {
+                namespace: "sales".into(),
+                name: "orders".into(),
+                format: Some("parquet".into()),
+                description: None,
+                location: None,
+                columns: Vec::new(),
+            },
+            WriteOptions::default(),
+        )
+        .await
+        .expect("table");
+    let event_id = Tier1Writer::new(fixture.storage.clone())
+        .read_manifest()
+        .await
+        .expect("selected manifest")
+        .catalog
+        .watermark_event_id
+        .expect("table event")
+        .parse()
+        .expect("event ID");
+    assert!(matches!(
+        open().reconcile_table_securable(event_id).await,
+        Err(CatalogError::UnsupportedAuthorityFormat { .. })
+    ));
+    assert!(
+        read(&fixture.storage, &metastore_slot_intent_path(1))
+            .await
+            .is_none()
+    );
+    publish_marker(&fixture.storage).await;
+    let mut paused = fixture.backend.pause_put(&reservation_key(1));
+    let authority = open();
+    let delivery = tokio::spawn(async move { authority.reconcile_table_securable(event_id).await });
+    tokio::time::timeout(Duration::from_secs(10), paused.arrived())
+        .await
+        .expect("delivery reached reservation after committing its slot intent");
+    delivery.abort();
+    assert!(
+        delivery
+            .await
+            .expect_err("interrupted writer")
+            .is_cancelled()
+    );
+    assert!(
+        fixture
+            .ledger
+            .replay()
+            .await
+            .expect("ledger")
+            .table_securables
+            .is_empty()
+    );
+
+    open()
+        .reconcile_table_securable(event_id)
+        .await
+        .expect("retry");
+    let state = assert_one_event_per_slot(&fixture).await;
+    let registered = state.table_securables.get(&table.id).expect("registration");
+    assert_eq!(registered.catalog_event_id, event_id);
+    assert!(!registered.retired);
+    assert_eq!(fixture.ledger.load_events().await.expect("events").len(), 1);
+}
+
 /// A writer that crashes at any step after its intent landed, including
 /// before the pending watermark, is recovered by the next governance write:
 /// its exact event publishes at its slot and the next writer plans above it.

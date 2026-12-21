@@ -149,6 +149,11 @@ impl CompiledPermissionSource for MetastorePermissionSource {
         }
 
         let state = ledger.replay().await?;
+        if state.ledger_watermark.as_deref() != watermark.as_deref() {
+            return Err(CatalogError::CasFailed {
+                message: "permission ledger changed during replay".into(),
+            });
+        }
         // Compile against the watermark that was observed *before* the replay,
         // so a view can only ever be reported as older than the ledger, never
         // newer: staleness then fails the watermark comparison and denies.
@@ -229,6 +234,25 @@ fn compile_scope_permissions(
             None,
             object.owner.clone(),
         ));
+    }
+    for table in state.table_securables.values() {
+        if state
+            .catalog_objects
+            .get(&table.table_id)
+            .is_some_and(|object| object.object_type.eq_ignore_ascii_case("TABLE"))
+        {
+            return Err(CatalogError::Validation {
+                message: "overlapping table securable authorities require migration".into(),
+            });
+        }
+        if !table.retired {
+            securables.push(SecurableObject::new(
+                table.table_id.clone(),
+                "TABLE",
+                None,
+                "",
+            ));
+        }
     }
     // The metastore root is a securable even when no catalog object describes
     // it: grants are made against `scope.metastore_id()`. Without an owner of

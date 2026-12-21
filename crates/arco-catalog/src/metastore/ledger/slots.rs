@@ -265,6 +265,7 @@ impl MetastoreLedger {
             if matches!(
                 event.mutation,
                 MetastoreMutation::PrincipalIdentityBound { .. }
+                    | MetastoreMutation::TableSecurableChanged(_)
             ) {
                 require_new_format_writes(&self.storage).await?;
             }
@@ -528,7 +529,9 @@ impl MetastoreLedger {
     ) -> std::result::Result<(), OwnedFailure> {
         if matches!(
             event.mutation,
-            MetastoreMutation::AppendAborted | MetastoreMutation::PrincipalIdentityBound { .. }
+            MetastoreMutation::AppendAborted
+                | MetastoreMutation::PrincipalIdentityBound { .. }
+                | MetastoreMutation::TableSecurableChanged(_)
         ) {
             crate::authz::formats::require_new_format_writes(&self.storage).await?;
         }
@@ -727,7 +730,10 @@ impl MetastoreLedger {
             });
         match decoded {
             Ok((intent, mutation)) => {
-                if matches!(mutation, MetastoreMutation::AppendAborted) {
+                if matches!(
+                    mutation,
+                    MetastoreMutation::AppendAborted | MetastoreMutation::TableSecurableChanged(_)
+                ) {
                     crate::authz::formats::require_new_format_writes(&self.storage).await?;
                 }
                 Ok(Ok(Some(intent)))

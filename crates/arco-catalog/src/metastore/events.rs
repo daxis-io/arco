@@ -276,12 +276,27 @@ pub struct CatalogObjectRecord {
     pub properties: BTreeMap<String, String>,
 }
 
+/// An owner-independent TABLE securable derived from a selected catalog DDL event.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TableSecurableRecord {
+    /// Stable and non-reusable catalog table UUID.
+    pub table_id: String,
+    /// Selected legacy catalog event that created or dropped the table.
+    pub catalog_event_id: arco_core::EventId,
+    /// Selected catalog snapshot revision that witnessed the event.
+    pub catalog_snapshot_version: u64,
+    /// Whether this identity was permanently retired.
+    pub retired: bool,
+}
+
 /// Native metastore mutation.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum MetastoreMutation {
     /// Upsert a catalog authority object by stable ID.
     CatalogObjectUpserted(CatalogObjectRecord),
+    /// Register or retire a table identity without mirroring names or ownership.
+    TableSecurableChanged(TableSecurableRecord),
     /// Upsert a principal by stable ID.
     PrincipalUpserted(PrincipalRecord),
     /// Bind a bootstrap principal to the post-marker identity configuration.

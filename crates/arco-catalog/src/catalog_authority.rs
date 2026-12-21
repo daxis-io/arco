@@ -9,7 +9,7 @@ use chrono::{DateTime, Days, NaiveDate, Utc};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::time::sleep;
-use tracing::warn;
+use tracing::{debug, warn};
 use ulid::Ulid;
 use uuid::Uuid;
 
@@ -60,6 +60,18 @@ tokio::task_local! {
     )>>;
 }
 
+#[cfg(not(feature = "test-utils"))]
+mod schema_point_txn;
+#[cfg(feature = "test-utils")]
+#[doc(hidden)]
+pub mod schema_point_txn;
+use schema_point_txn::SchemaPointTxn;
+#[cfg(not(feature = "test-utils"))]
+mod commit_records;
+#[cfg(feature = "test-utils")]
+#[doc(hidden)]
+pub mod commit_records;
+
 const OBJECT_KEY_TAG: u8 = 1;
 const NAME_INDEX_KEY_TAG: u8 = 2;
 const IDEMPOTENCY_KEY_TAG: u8 = 3;
@@ -94,6 +106,32 @@ fn conflict_backoff(attempt: u32) -> Duration {
     let base = (5_u64 << attempt.min(6)).min(200);
     let jitter = u64::try_from(Ulid::new().random() % u128::from(base)).unwrap_or(0);
     Duration::from_millis(base + jitter)
+}
+
+/// Records that a conflict retry loop gave up, with how many attempts fit in
+/// the budget. A caller sees only the refusal; this is how an operator tells a
+/// refusal after two attempts from one after twenty.
+fn record_conflict_exhausted(path: &'static str, attempts: u32, started: Instant) {
+    warn!(
+        path,
+        attempts,
+        elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+        budget_ms = u64::try_from(RETRY_BUDGET.as_millis()).unwrap_or(u64::MAX),
+        "catalog conflict retry budget exhausted"
+    );
+}
+
+/// Records a commit that needed more than one attempt. First-attempt successes
+/// are the common case and stay silent.
+fn record_conflict_recovered(path: &'static str, attempts: u32, started: Instant) {
+    if attempts > 1 {
+        debug!(
+            path,
+            attempts,
+            elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+            "catalog commit succeeded after conflict retries"
+        );
+    }
 }
 /// Durable outbox kind and single-consumer identity for the catalog Parquet
 /// projection worker.
@@ -2562,14 +2600,8 @@ impl ControlCatalogAuthority {
 
     /// The scope's format gate for a write, caching an active marker.
     async fn write_format_gate(&self) -> Result<FormatGate> {
-        if let Some(marker) = self.active_format_marker.get() {
-            return Ok(FormatGate::Active(marker.clone()));
-        }
-        let gate = load_format_gate(&self.storage, FormatAccess::Write).await?;
-        if let FormatGate::Active(marker) = &gate {
-            let _ = self.active_format_marker.set(marker.clone());
-        }
-        Ok(gate)
+        crate::authz::formats::cached_write_format_gate(&self.storage, &self.active_format_marker)
+            .await
     }
 
     /// Enables atomic decision auditing for release-2 control mutations.
@@ -4317,8 +4349,8 @@ fn command_value(command: &FrozenCommand) -> serde_json::Value {
     }
 }
 
-async fn load_receipt(txn: &mut ControlMvpTxn, key: &[u8]) -> Result<Option<StoredReceipt>> {
-    txn.get(key)
+async fn load_receipt(txn: &mut impl SchemaPointTxn, key: &[u8]) -> Result<Option<StoredReceipt>> {
+    txn.point_get(key)
         .await?
         .map(|value| StoredReceipt::decode(value.bytes()))
         .transpose()
@@ -4413,6 +4445,31 @@ async fn stage_commit_records(
     binding: Option<&arco_core::ReplayBinding>,
     lifetime: ReceiptLifetime,
 ) -> Result<()> {
+    let (receipt, expires_at_ms, audit) = commit_record_bytes(
+        frozen,
+        response,
+        &commit_records::CommitSource::from_token(predicted),
+        binding,
+        lifetime,
+    )?;
+    txn.put_with_expiry(&frozen.receipt_key, receipt, expires_at_ms)
+        .await?;
+    txn.stage_projection_intent(
+        frozen.operation_id.clone(),
+        CATALOG_PARQUET_PROJECTION_CONSUMER_ID,
+        audit,
+    )
+    .await?;
+    Ok(())
+}
+
+fn commit_record_bytes(
+    frozen: &FrozenMutation,
+    response: &MutationResponseV1,
+    predicted: &commit_records::CommitSource,
+    binding: Option<&arco_core::ReplayBinding>,
+    lifetime: ReceiptLifetime,
+) -> Result<(Bytes, i64, Bytes)> {
     // Before the scope's marker, or without a principal, the receipt keeps
     // the version 1 format and the default retention. After it, the receipt
     // is bound to its caller (version 3) and records its lifetime.
@@ -4453,8 +4510,6 @@ async fn stage_commit_records(
             )
         }
     };
-    txn.put_with_expiry(&frozen.receipt_key, receipt, expires_at_ms)
-        .await?;
     let audit = CatalogAuditRecordV1 {
         version: if frozen.decision_audit.is_some() {
             2
@@ -4477,13 +4532,11 @@ async fn stage_commit_records(
                 message: error.to_string(),
             })?,
     };
-    txn.stage_projection_intent(
-        frozen.operation_id.clone(),
-        CATALOG_PARQUET_PROJECTION_CONSUMER_ID,
+    Ok((
+        receipt,
+        expires_at_ms,
         encode_json(&audit, "catalog audit record")?,
-    )
-    .await?;
-    Ok(())
+    ))
 }
 
 #[allow(clippy::too_many_lines)]
@@ -4739,7 +4792,7 @@ async fn delete_catalog(
     reason = "the frozen command fields remain explicit at the shared interpreter boundary"
 )]
 async fn create_schema(
-    txn: &mut ControlMvpTxn,
+    txn: &mut (impl SchemaPointTxn + ?Sized),
     id: &str,
     catalog: &str,
     name: &str,
@@ -4765,12 +4818,12 @@ async fn create_schema(
         updated_at: occurred_at_ms,
         owner_principal_id: owner.map(str::to_string),
     };
-    txn.put(
+    txn.point_put(
         &object_key(SCHEMA_KIND, id),
         encode_json(&record, "schema object")?,
     )
     .await?;
-    txn.put(&index_key, Bytes::copy_from_slice(id.as_bytes()))
+    txn.point_put(&index_key, Bytes::copy_from_slice(id.as_bytes()))
         .await?;
     Ok(MutationResponseV1::Schema(record))
 }
@@ -5011,7 +5064,7 @@ async fn delete_table_record(
 }
 
 async fn resolve_catalog(
-    txn: &mut ControlMvpTxn,
+    txn: &mut (impl SchemaPointTxn + ?Sized),
     name: &str,
 ) -> Result<(Vec<u8>, CatalogRecordV1)> {
     let index_key = name_index_key(CATALOG_KIND, None, name);
@@ -5043,12 +5096,12 @@ async fn resolve_table(
 }
 
 async fn require_index(
-    txn: &mut ControlMvpTxn,
+    txn: &mut (impl SchemaPointTxn + ?Sized),
     key: &[u8],
     entity: &str,
     name: &str,
 ) -> Result<String> {
-    txn.get(key)
+    txn.point_get(key)
         .await?
         .map(|value| decode_index_id(value.bytes()))
         .transpose()?
@@ -5059,12 +5112,12 @@ async fn require_index(
 }
 
 async fn require_record<T: AuthorityRecord>(
-    txn: &mut ControlMvpTxn,
+    txn: &mut (impl SchemaPointTxn + ?Sized),
     key: &[u8],
     entity: &str,
     name: &str,
 ) -> Result<T> {
-    txn.get(key)
+    txn.point_get(key)
         .await?
         .map(|value| decode_authority_record(value.bytes()))
         .transpose()?
@@ -5074,18 +5127,18 @@ async fn require_record<T: AuthorityRecord>(
 }
 
 async fn assert_name_available(
-    txn: &mut ControlMvpTxn,
+    txn: &mut (impl SchemaPointTxn + ?Sized),
     key: &[u8],
     entity: &str,
     name: &str,
 ) -> Result<()> {
-    if txn.get(key).await?.is_some() {
+    if txn.point_get(key).await?.is_some() {
         return Err(CatalogError::AlreadyExists {
             entity: entity.to_string(),
             name: name.to_string(),
         });
     }
-    txn.assert_absent(key).await
+    txn.point_assert_absent(key).await
 }
 
 async fn txn_scan_decoded<T: AuthorityRecord>(
@@ -6079,6 +6132,7 @@ impl ControlCatalogAuthority {
                     continue;
                 }
                 Err(CatalogError::CasFailed { message }) => {
+                    record_conflict_exhausted("control_v1", attempt, started);
                     return Err(CatalogError::CasFailed {
                         message: format!(
                             "control catalog conflict retry budget exhausted after 1.5 seconds: {message}"
@@ -6151,12 +6205,14 @@ impl ControlCatalogAuthority {
                         )
                         .await;
                     }
+                    record_conflict_recovered("control_v1", attempt, started);
                     return Ok(response);
                 }
                 Err(CatalogError::CasFailed { .. }) if started.elapsed() < RETRY_BUDGET => {
                     sleep(conflict_backoff(attempt)).await;
                 }
                 Err(CatalogError::CasFailed { .. }) => {
+                    record_conflict_exhausted("control_v1", attempt, started);
                     return Err(CatalogError::CasFailed {
                         message:
                             "control catalog conflict retry budget exhausted after 1.5 seconds"
@@ -6203,6 +6259,7 @@ impl ControlCatalogAuthority {
                     CatalogError::CasFailed { message }
                     | CatalogError::AmbiguousAuthorityOutcome { message },
                 ) => {
+                    record_conflict_exhausted("bounded_v2", attempt, started);
                     return Err(CatalogError::CasFailed {
                         message: format!(
                             "bounded catalog conflict retry budget exhausted after 1.5 seconds: {message}"
@@ -6259,12 +6316,14 @@ impl ControlCatalogAuthority {
                             );
                         }
                     }
+                    record_conflict_recovered("bounded_v2", attempt, started);
                     return Ok(response);
                 }
                 Err(CatalogError::CasFailed { .. }) if started.elapsed() < RETRY_BUDGET => {
                     sleep(conflict_backoff(attempt)).await;
                 }
                 Err(CatalogError::CasFailed { .. }) => {
+                    record_conflict_exhausted("bounded_v2", attempt, started);
                     return Err(CatalogError::CasFailed {
                         message:
                             "bounded catalog conflict retry budget exhausted after 1.5 seconds"
@@ -8339,5 +8398,87 @@ mod adr045_gate_tests {
         let mut bound = receipt;
         bound["binding"] = serde_json::json!({});
         assert!(decode_receipt_v2(bound.to_string().as_bytes()).is_err());
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod conflict_retry_observability_tests {
+    use std::io;
+    use std::sync::{Arc, Mutex};
+
+    use tracing_subscriber::fmt::MakeWriter;
+
+    use super::*;
+
+    #[derive(Clone)]
+    struct Capture(Arc<Mutex<Vec<u8>>>);
+
+    struct CaptureWriter(Arc<Mutex<Vec<u8>>>);
+
+    impl io::Write for CaptureWriter {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> MakeWriter<'a> for Capture {
+        type Writer = CaptureWriter;
+
+        fn make_writer(&'a self) -> Self::Writer {
+            CaptureWriter(Arc::clone(&self.0))
+        }
+    }
+
+    fn captured(run: impl FnOnce()) -> String {
+        let logs = Arc::new(Mutex::new(Vec::new()));
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .without_time()
+            .with_target(false)
+            .with_max_level(tracing::Level::DEBUG)
+            .with_writer(Capture(Arc::clone(&logs)))
+            .finish();
+        tracing::subscriber::with_default(subscriber, run);
+        let bytes = logs.lock().unwrap().clone();
+        String::from_utf8(bytes).unwrap()
+    }
+
+    #[test]
+    fn exhaustion_records_attempts_elapsed_and_budget() {
+        let started = Instant::now()
+            .checked_sub(Duration::from_millis(1_700))
+            .unwrap();
+        let rendered = captured(|| record_conflict_exhausted("control_v1", 3, started));
+        assert!(rendered.contains("WARN"), "{rendered}");
+        assert!(rendered.contains("attempts=3"), "{rendered}");
+        assert!(rendered.contains("budget_ms=1500"), "{rendered}");
+        assert!(rendered.contains("path=\"control_v1\""), "{rendered}");
+        let elapsed = rendered
+            .split("elapsed_ms=")
+            .nth(1)
+            .and_then(|rest| rest.split_whitespace().next())
+            .and_then(|value| value.parse::<u64>().ok())
+            .unwrap_or_else(|| panic!("no elapsed_ms in {rendered}"));
+        assert!((1_700..2_700).contains(&elapsed), "{rendered}");
+    }
+
+    #[test]
+    fn a_first_attempt_success_is_silent() {
+        let rendered = captured(|| record_conflict_recovered("control_v1", 1, Instant::now()));
+        assert!(rendered.is_empty(), "{rendered}");
+    }
+
+    #[test]
+    fn a_retried_success_records_how_many_attempts_it_took() {
+        let rendered = captured(|| record_conflict_recovered("bounded_v2", 2, Instant::now()));
+        assert!(rendered.contains("DEBUG"), "{rendered}");
+        assert!(rendered.contains("attempts=2"), "{rendered}");
+        assert!(rendered.contains("path=\"bounded_v2\""), "{rendered}");
     }
 }

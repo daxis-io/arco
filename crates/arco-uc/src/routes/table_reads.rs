@@ -41,6 +41,7 @@ use crate::routes::common::{authoritative_catalog_reader, map_catalog_error, sco
 use crate::routes::credentials::{authorize_path_access, authorize_table_access};
 use crate::state::{GovernedCatalogReadConfig, UnityCatalogState};
 
+pub(crate) use delta::preview_routes;
 pub(crate) use discovery::discovery_routes;
 
 const MAX_TABLE_READ_BYTES: u64 = 8 * 1024 * 1024;

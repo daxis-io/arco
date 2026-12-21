@@ -197,6 +197,7 @@ dependencies = [
  "arco-iceberg",
  "arco-proto",
  "arco-storage",
+ "arco-storage-gcs",
  "arco-storage-object-store",
  "arco-storage-s3",
  "arco-test-utils",
@@ -246,6 +247,7 @@ version = "0.3.0"
 dependencies = [
  "allocation-counter",
  "arco-core",
+ "arco-indexed-state",
  "arco-proto",
  "arco-storage-s3",
  "arrow",
@@ -460,6 +462,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "arco-indexed-state"
+version = "0.3.0"
+dependencies = [
+ "arco-core",
+ "async-trait",
+ "base64 0.22.1",
+ "bytes",
+ "hex",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tokio",
+]
+
+[[package]]
 name = "arco-integration-tests"
 version = "0.3.0"
 dependencies = [
@@ -534,9 +551,11 @@ dependencies = [
  "arco-core",
  "arco-storage-object-store",
  "async-trait",
+ "aws-lc-rs",
  "bytes",
  "futures",
  "object_store",
+ "pem",
  "serde",
  "serde_json",
  "tempfile",
@@ -1394,6 +1413,9 @@ name = "bytes"
 version = "1.12.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "776dfebd015e2d8732c684a2c71003674ccb49457b539b9e82151ba38e96dd7c"
+dependencies = [
+ "serde",
+]
 
 [[package]]
 name = "cast"

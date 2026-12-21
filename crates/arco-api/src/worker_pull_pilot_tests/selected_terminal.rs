@@ -544,6 +544,77 @@ async fn terminal_replay_actor() {
     std::fs::write(dir.join(phase), receipt.to_string()).unwrap();
 }
 
+#[cfg(feature = "aws")]
+#[tokio::test]
+#[ignore = "fixture actor for the packaged worker-pull terminal restart CI step"]
+async fn packaged_terminal_fixture_actor() {
+    assert_eq!(
+        std::env::var("AWS_ENDPOINT").as_deref(),
+        Ok("http://127.0.0.1:9000")
+    );
+    let backend = arco_storage::from_bucket("s3://arco-conformance").unwrap();
+    let config_path =
+        std::path::PathBuf::from(std::env::var_os("ARCO_FLOW_WORKER_PULL_PILOT_PATH").unwrap());
+    let pilot_file: Value = serde_json::from_slice(&std::fs::read(&config_path).unwrap()).unwrap();
+    let storage = arco_core::ScopedStorage::new(
+        backend.clone(),
+        pilot_file["tenant"].as_str().unwrap(),
+        pilot_file["workspace"].as_str().unwrap(),
+    )
+    .unwrap()
+    .with_storage_prefix(pilot_file["storagePrefix"].as_str().unwrap())
+    .unwrap();
+    let Ok(id) = std::env::var("ARCO_TERMINAL_FIXTURE_RUN_ID") else {
+        MicroCompactor::provision_workspace(&storage).await.unwrap();
+        return;
+    };
+
+    let compactor = MicroCompactor::new(storage.clone());
+    let (before, projection) = compactor.load_state().await.unwrap();
+    assert_eq!(projection.runs[&id].state, RunState::Succeeded);
+    let reservation = get_reservation(&storage, KEY).await.unwrap().unwrap();
+    assert_eq!(reservation.run_id, id);
+    let digest = reservation.accepted_plan_sha256.as_deref().unwrap();
+    let plan = load_accepted_run_plan(&storage, &id, &reservation.plan_id, digest)
+        .await
+        .unwrap();
+    // Advance the fixture frontier through normal worker-pull admission.
+    let frontier = frontier_plan(plan, &projection.runs[&id].row_version);
+    let config = Config::from_env().unwrap();
+    let (_, pilot) =
+        crate::worker_pull_pilot::WorkerPullPilot::load(&config_path, backend, &config).unwrap();
+    let revision = pilot.host.accept_plan(&frontier).await.unwrap();
+
+    let (selected, projection) = compactor.load_state().await.unwrap();
+    assert_ne!(before.revision_ulid, revision);
+    assert_eq!(selected.revision_ulid, revision);
+    assert_eq!(selected.l0_count, before.l0_count + 1);
+    assert_eq!(
+        selected.base_snapshot.snapshot_id,
+        before.base_snapshot.snapshot_id
+    );
+    let deletions = selected
+        .l0_deltas
+        .last()
+        .unwrap()
+        .deletions
+        .as_ref()
+        .unwrap();
+    let deletions: DeltaDeletions =
+        serde_json::from_slice(&storage.get_raw(deletions.path()).await.unwrap()).unwrap();
+    assert_eq!(deletions.runs, [id.as_str()]);
+    assert_eq!(deletions.tasks.len(), 1);
+    assert_eq!(deletions.tasks[0].0, id);
+    assert!(!projection.runs.contains_key(&id));
+    assert!(projection.tasks.keys().all(|(run_id, _)| run_id != &id));
+    assert!(projection.dispatch_outbox.is_empty());
+    let selected = serde_json::to_value(selected).unwrap();
+    let identity = &selected["worker_pull"]["accepted_runs"][id.as_str()];
+    assert_eq!(identity["plan_id"], reservation.plan_id);
+    assert_eq!(identity["sha256"], digest);
+    assert_eq!(identity["terminal"], 1);
+}
+
 async fn state_versions(backend: &dyn StorageBackend) -> Vec<(String, String)> {
     // Replay may acquire and release the scoped lock. Compare the durable state objects.
     backend

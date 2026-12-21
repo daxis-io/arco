@@ -73,6 +73,13 @@ impl RootStorage {
         RootBackendIdentity(self.storage().backend().clone())
     }
 
+    /// Checks backend instance, typed authority scope and physical storage prefix.
+    /// This is process-local binding, not a retained read or authorization proof.
+    #[must_use]
+    pub fn same_root(&self, other: &Self) -> bool {
+        self.storage().same_root(other.storage())
+    }
+
     /// Returns the legacy root-scoped storage.
     ///
     /// Only workspace/metastore roots yield `ScopedStorage`; identity roots never
@@ -274,6 +281,37 @@ mod tests {
     use std::sync::Arc;
 
     use super::RootStorage;
+
+    #[test]
+    fn same_root_binds_backend_typed_scope_and_storage_prefix() {
+        let backend = Arc::new(MemoryBackend::new());
+        let storage = ScopedStorage::new(backend.clone(), "acme", "prod")
+            .unwrap()
+            .with_storage_prefix("first")
+            .unwrap();
+        let root: RootStorage = storage.clone().into();
+        assert!(root.same_root(&root.clone()));
+        assert!(root.same_root(&storage.clone().into()));
+        for other in [
+            ScopedStorage::new(Arc::new(MemoryBackend::new()), "acme", "prod")
+                .unwrap()
+                .with_storage_prefix("first")
+                .unwrap(),
+            storage.with_storage_prefix("second").unwrap(),
+            ScopedStorage::new(backend.clone(), "acme", "other")
+                .unwrap()
+                .with_storage_prefix("first")
+                .unwrap(),
+        ] {
+            assert!(!root.same_root(&other.into()));
+        }
+        let identity: RootStorage = IdentityStorage::new(backend.clone(), "acme")
+            .unwrap()
+            .into();
+        assert!(identity.same_root(&identity.clone()));
+        assert!(!root.same_root(&identity));
+        assert!(!identity.same_root(&IdentityStorage::new(backend, "other").unwrap().into()));
+    }
 
     #[tokio::test]
     async fn root_storage_delegates_for_both_variants() {

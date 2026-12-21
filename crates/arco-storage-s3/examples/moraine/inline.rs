@@ -215,6 +215,32 @@ async fn replay(
     }))
 }
 
+#[cfg(feature = "moraine-staging")]
+#[allow(dead_code, reason = "only the staging actor replays the warm cuts")]
+pub async fn replay_warm(
+    store: &ScopedStorage,
+    workspace: &str,
+    [key, name, description]: &[String; 3],
+    expected_slot_objects: usize,
+) -> Result<Value> {
+    let (head, _) = pin(store, None).await?;
+    let slot_objects = head.inline.len();
+    if head.format_version != retention::VERSION
+        || sequence(&head.pointer)? != 3
+        || slot_objects != expected_slot_objects
+    {
+        return Err("unexpected warm replay layout".into());
+    }
+    let selected = revision(&head.pointer);
+    let cut = open_cut(store, workspace, head).await?;
+    let authority =
+        ControlCatalogAuthority::new(cut.memory, StateScope::new(TENANT, workspace, "catalog"))?;
+    let mut outcome = replay(&authority, key, name, description).await?;
+    outcome["selected_revision"] = selected;
+    outcome["slot_objects"] = json!(slot_objects);
+    Ok(outcome)
+}
+
 // Shared source is also compiled by the loopback-only example.
 #[cfg(feature = "moraine-staging")]
 #[allow(dead_code, reason = "only the staging actor opens both warm cuts")]

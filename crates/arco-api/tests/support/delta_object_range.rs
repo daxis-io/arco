@@ -119,19 +119,7 @@ impl StorageBackend for RangeProbe {
 #[tokio::test]
 #[allow(clippy::too_many_lines)] // Exercise the same binding across success, denials and revocation.
 async fn pinned_delta_object_range_preserves_owner_authority_and_exact_bytes() {
-    let store = Arc::new(InMemory::new());
-    let probe = Arc::new(RangeProbe {
-        inner: ObjectStoreBackend::new_with_ordered_listing_and_conditional_write_store(
-            store.clone(),
-            store,
-            None,
-        ),
-        reads: AtomicUsize::new(0),
-        replace_before_get: AtomicBool::new(false),
-        pause_after_get: AtomicBool::new(false),
-        bytes_read: Notify::new(),
-        release: Notify::new(),
-    });
+    let probe = range_probe();
     let backend: Arc<dyn StorageBackend> = probe.clone();
     let (fixture, router, paths) =
         managed_delta_fixture(backend.clone(), STORAGE_ROOT, WORKSPACE).await;
@@ -304,5 +292,379 @@ async fn pinned_delta_object_range_preserves_owner_authority_and_exact_bytes() {
         .await
         .unwrap_err();
     assert_eq!(revoked.into_response().status(), StatusCode::FORBIDDEN);
+    assert_eq!(probe.reads.load(Ordering::Relaxed), 0);
+}
+
+fn range_probe() -> Arc<RangeProbe> {
+    let store = Arc::new(InMemory::new());
+    Arc::new(RangeProbe {
+        inner: ObjectStoreBackend::new_with_ordered_listing_and_conditional_write_store(
+            store.clone(),
+            store,
+            None,
+        ),
+        reads: AtomicUsize::new(0),
+        replace_before_get: AtomicBool::new(false),
+        pause_after_get: AtomicBool::new(false),
+        bytes_read: Notify::new(),
+        release: Notify::new(),
+    })
+}
+
+#[tokio::test]
+async fn governed_delta_preview_mount_requires_private_profile_opt_in_and_verified_jwt() {
+    let table_id = Uuid::new_v4().to_string();
+    let path = preview_path(&table_id, "prepare");
+    let token = table_read_rs256_jwt(TENANT, WORKSPACE, READER);
+    let backend = range_probe();
+    let ordinary = production_rs256_config(STORAGE_ROOT);
+    let default_profile = preview_config(&[&table_id], &[]);
+    let enabled = preview_config(&[&table_id], &[&table_id]);
+    let mut disabled = enabled.clone();
+    disabled.unity_catalog.table_reads_enabled = false;
+    let mut public = enabled.clone();
+    public.posture = Posture::Public;
+    for config in [ordinary, default_profile, disabled, public] {
+        let router = preview_router(backend.clone(), config);
+        let (status, _) = post_json(&router, &path, &token, json!({"delta_version": 0})).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+
+    let router = preview_router(backend.clone(), enabled);
+    let request = Request::post(&path)
+        .header(header::CONTENT_TYPE, "application/json")
+        .header("X-Tenant-Id", TENANT)
+        .header("X-Workspace-Id", WORKSPACE)
+        .header("X-User-Id", READER)
+        .body(Body::from(r#"{"delta_version":0}"#))
+        .unwrap();
+    assert_eq!(
+        router.clone().oneshot(request).await.unwrap().status(),
+        StatusCode::UNAUTHORIZED
+    );
+    for (body, expected) in [
+        (
+            r#"{"delta_version":0,"scope":"forged"}"#.into(),
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+        (" ".repeat(1025), StatusCode::PAYLOAD_TOO_LARGE),
+    ] {
+        let request = Request::post(&path)
+            .header(header::AUTHORIZATION, format!("Bearer {token}"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(body))
+            .unwrap();
+        assert_eq!(
+            router.clone().oneshot(request).await.unwrap().status(),
+            expected
+        );
+    }
+    assert_eq!(backend.reads.load(Ordering::Relaxed), 0);
+}
+
+#[tokio::test]
+#[allow(clippy::indexing_slicing, clippy::too_many_lines)] // One pin across positive reads and later revocation.
+async fn governed_delta_preview_serves_pinned_manifest_and_exact_ranges_until_revoked() {
+    let probe = range_probe();
+    let (fixture, owner, paths) =
+        managed_delta_fixture(probe.clone(), STORAGE_ROOT, WORKSPACE).await;
+    let reader = table_read_rs256_jwt(TENANT, WORKSPACE, READER);
+    let other_reader = table_read_rs256_jwt(TENANT, WORKSPACE, INTRUDER);
+    governed_catalog_read::append_grant(&fixture.storage, &fixture.table_id, INTRUDER, "SELECT")
+        .await;
+    let log = delta_orders_commit(&fixture, &paths, 0, &[100], None).await;
+    commit_delta(&owner, &fixture.table_id, &reader, 0, &log).await;
+
+    let other_table = Uuid::new_v4().to_string();
+    let sql_only = Uuid::new_v4().to_string();
+    let config = preview_config(
+        &[&fixture.table_id, &other_table, &sql_only],
+        &[&fixture.table_id, &other_table],
+    );
+    let router = preview_router(probe.clone(), config.clone());
+    let prepare = preview_path(&fixture.table_id, "prepare");
+    let objects = preview_path(&fixture.table_id, "objects");
+    let (status, prepared) =
+        post_json(&router, &prepare, &reader, json!({"delta_version": 0})).await;
+    assert_eq!(status, StatusCode::OK, "{prepared}");
+    assert_eq!(prepared["expires_in_seconds"], 60);
+    assert_eq!(prepared["input_identity"]["table_id"], fixture.table_id);
+    assert_eq!(prepared["input_identity"]["delta_version"], 0);
+    assert_eq!(prepared["input_identity"]["tenant"], TENANT);
+    assert_eq!(prepared["input_identity"]["workspace"], WORKSPACE);
+    Uuid::parse_str(prepared["preparation_id"].as_str().unwrap()).unwrap();
+
+    let original = fixture
+        .storage
+        .get_raw(&format!("{}/orders-0.parquet", paths.table_root()))
+        .await
+        .unwrap();
+    let object = json!({
+        "path": "orders-0.parquet",
+        "byte_size": original.len(),
+        "sha256": hex::encode(Sha256::digest(&original)),
+    });
+    let request = |action| {
+        json!({
+            "preparation_id": prepared["preparation_id"],
+            "delta_version": 0,
+            "expected_snapshot_id": prepared["input_identity"]["snapshot_id"],
+            "request": action,
+        })
+    };
+    let list = request(json!({"action": "list"}));
+    let head = request(json!({"action": "head", "path": "orders-0.parquet"}));
+    let range =
+        request(json!({"action": "range", "path": "orders-0.parquet", "start": 1, "end": 4}));
+
+    let log = delta_orders_commit(&fixture, &paths, 1, &[200], None).await;
+    commit_delta(&owner, &fixture.table_id, &reader, 1, &log).await;
+    probe.reads.store(0, Ordering::Relaxed);
+    let (status, manifest) = post_json(&router, &objects, &reader, list.clone()).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(manifest["input_identity"], prepared["input_identity"]);
+    assert_eq!(manifest["objects"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        manifest["objects"][0]["path"],
+        "_delta_log/00000000000000000000.json"
+    );
+    assert_eq!(manifest["objects"][1], object);
+    for body in [
+        &head,
+        &request(json!({"action": "list", "prefix": "orders-"})),
+    ] {
+        let (status, result) = post_json(&router, &objects, &reader, body.clone()).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            result,
+            json!({"input_identity": prepared["input_identity"], "objects": [object]})
+        );
+    }
+    assert_eq!(probe.reads.load(Ordering::Relaxed), 0);
+
+    for (start, end) in [(1, 4), (0, 2)] {
+        let body = request(
+            json!({"action": "range", "path": "orders-0.parquet", "start": start, "end": end}),
+        );
+        let (status, result) = post_json(&router, &objects, &reader, body).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(result["object"], object);
+        assert_eq!(result["range"], json!({"start": start, "end": end}));
+        assert_eq!(
+            base64::engine::general_purpose::STANDARD
+                .decode(result["data_base64"].as_str().unwrap())
+                .unwrap(),
+            original.slice(start..end)
+        );
+    }
+    assert_eq!(probe.reads.load(Ordering::Relaxed), 2);
+    probe.reads.store(0, Ordering::Relaxed);
+
+    let (status, _) = post_json(
+        &router,
+        &preview_path(&sql_only, "prepare"),
+        &reader,
+        json!({"delta_version": 0}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, _) = post_json(&router, &objects, &other_reader, head.clone()).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let wrong_scope = table_read_rs256_jwt(TENANT, "other_workspace", READER);
+    let (status, _) = post_json(&router, &objects, &wrong_scope, range.clone()).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, _) = post_json(
+        &router,
+        &preview_path(&other_table, "objects"),
+        &reader,
+        range.clone(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    let restarted = preview_router(probe.clone(), config);
+    let (status, miss) = post_json(&restarted, &objects, &reader, list.clone()).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(
+        miss["error"]["message"],
+        "delta_preview_preparation_missing_or_expired"
+    );
+
+    for invalid in [
+        ("/delta_version", json!(1), StatusCode::CONFLICT),
+        (
+            "/expected_snapshot_id",
+            json!("0".repeat(64)),
+            StatusCode::CONFLICT,
+        ),
+        (
+            "/request/path",
+            json!("orders-1.parquet"),
+            StatusCode::NOT_FOUND,
+        ),
+        ("/request/end", json!(1), StatusCode::BAD_REQUEST),
+        (
+            "/request/end",
+            json!(original.len() + 1),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            "/request/end",
+            json!(1024 * 1024 + 2),
+            StatusCode::BAD_REQUEST,
+        ),
+    ] {
+        let mut body = range.clone();
+        *body.pointer_mut(invalid.0).unwrap() = invalid.1;
+        let (status, _) = post_json(&router, &objects, &reader, body).await;
+        assert_eq!(status, invalid.2, "{}", invalid.0);
+    }
+    let (status, _) = post_json(
+        &router,
+        &objects,
+        &reader,
+        request(json!({"action": "head", "path": "orders-1.parquet"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(probe.reads.load(Ordering::Relaxed), 0);
+
+    set_fixture_storage_binding(&fixture, LifecycleState::Deleted).await;
+    for body in [&list, &head, &range] {
+        let (status, _) = post_json(&router, &objects, &reader, body.clone()).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+    }
+    set_fixture_storage_binding(&fixture, LifecycleState::Active).await;
+    revoke_fixture_select(&fixture, READER).await;
+    for body in [list, head, range] {
+        let (status, _) = post_json(&router, &objects, &reader, body).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+    }
+    assert_eq!(probe.reads.load(Ordering::Relaxed), 0);
+}
+
+#[tokio::test]
+async fn governed_delta_preview_accepts_exactly_one_mib_with_exclusive_end() {
+    let probe = range_probe();
+    let (fixture, owner, paths) =
+        managed_delta_fixture(probe.clone(), STORAGE_ROOT, WORKSPACE).await;
+    let reader = table_read_rs256_jwt(TENANT, WORKSPACE, READER);
+    let amounts: Vec<i64> = (0..200_000).collect();
+    let log = delta_orders_commit(&fixture, &paths, 0, &amounts, None).await;
+    commit_delta(&owner, &fixture.table_id, &reader, 0, &log).await;
+    let original = fixture
+        .storage
+        .get_raw(&format!("{}/orders-0.parquet", paths.table_root()))
+        .await
+        .unwrap();
+    let end = 1 + 1024 * 1024;
+    // Both bounds fit the object, so only the range cap rejects the second request.
+    assert!(end < original.len());
+
+    let config = preview_config(&[&fixture.table_id], &[&fixture.table_id]);
+    let router = preview_router(probe.clone(), config);
+    let (status, prepared) = post_json(
+        &router,
+        &preview_path(&fixture.table_id, "prepare"),
+        &reader,
+        json!({"delta_version": 0}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{prepared}");
+    let objects = preview_path(&fixture.table_id, "objects");
+    let mut body = json!({
+        "preparation_id": prepared["preparation_id"],
+        "delta_version": 0,
+        "expected_snapshot_id": prepared["input_identity"]["snapshot_id"],
+        "request": {"action": "range", "path": "orders-0.parquet", "start": 1, "end": end},
+    });
+
+    probe.reads.store(0, Ordering::Relaxed);
+    let (status, result) = post_json(&router, &objects, &reader, body.clone()).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(result["range"], json!({"start": 1, "end": end}));
+    assert_eq!(
+        base64::engine::general_purpose::STANDARD
+            .decode(result["data_base64"].as_str().unwrap())
+            .unwrap(),
+        original.slice(1..end)
+    );
+    assert_eq!(probe.reads.load(Ordering::Relaxed), 1);
+
+    body["request"]["end"] = json!(end + 1);
+    let (status, result) = post_json(&router, &objects, &reader, body).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(result["error"]["message"], "delta_read_invalid_range");
+    assert_eq!(probe.reads.load(Ordering::Relaxed), 1);
+}
+
+fn preview_config(tables: &[&str], preview: &[&str]) -> Config {
+    let mut config = production_rs256_config(STORAGE_ROOT);
+    config.governed_catalog_read = Some(
+        serde_json::from_value(json!({
+            "tenant_id": TENANT,
+            "workspace_id": WORKSPACE,
+            "table_ids": tables,
+            "delta_preview_table_ids": preview,
+        }))
+        .unwrap(),
+    );
+    config
+}
+
+fn preview_router(backend: Arc<RangeProbe>, config: Config) -> Router {
+    ServerBuilder::new()
+        .config(config)
+        .storage_backend(backend)
+        .build()
+        .test_router()
+}
+
+fn preview_path(table_id: &str, operation: &str) -> String {
+    format!("/api/2.1/unity-catalog/extensions/delta-preview/{table_id}/{operation}")
+}
+
+#[tokio::test]
+#[allow(clippy::indexing_slicing)]
+async fn governed_delta_preview_expires_preparations_and_bounds_admission() {
+    let probe = range_probe();
+    let (fixture, owner, paths) =
+        managed_delta_fixture(probe.clone(), STORAGE_ROOT, WORKSPACE).await;
+    let token = table_read_rs256_jwt(TENANT, WORKSPACE, READER);
+    let log = delta_orders_commit(&fixture, &paths, 0, &[100], None).await;
+    commit_delta(&owner, &fixture.table_id, &token, 0, &log).await;
+    let ids = [fixture.table_id.as_str()];
+    let router = preview_router(probe.clone(), preview_config(&ids, &ids));
+    let prepare = preview_path(&fixture.table_id, "prepare");
+    let objects = preview_path(&fixture.table_id, "objects");
+    let body = json!({"delta_version": 0});
+
+    tokio::time::pause();
+    let (status, prepared) = post_json(&router, &prepare, &token, body.clone()).await;
+    assert_eq!(status, StatusCode::OK);
+    for _ in 1..8 {
+        let (status, _) = post_json(&router, &prepare, &token, body.clone()).await;
+        assert_eq!(status, StatusCode::OK);
+    }
+    probe.reads.store(0, Ordering::Relaxed);
+    let (status, _) = post_json(&router, &prepare, &token, body.clone()).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    let old_request = json!({
+        "preparation_id": prepared["preparation_id"],
+        "delta_version": 0,
+        "expected_snapshot_id": prepared["input_identity"]["snapshot_id"],
+        "request": {"action": "list"},
+    });
+    tokio::time::advance(Duration::from_mins(1)).await;
+    let (status, _) = post_json(&router, &objects, &token, old_request.clone()).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(probe.reads.load(Ordering::Relaxed), 0);
+
+    let (status, replacement) = post_json(&router, &prepare, &token, body).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(replacement["input_identity"], prepared["input_identity"]);
+    assert_ne!(replacement["preparation_id"], prepared["preparation_id"]);
+    probe.reads.store(0, Ordering::Relaxed);
+    let (status, _) = post_json(&router, &objects, &token, old_request).await;
+    assert_eq!(status, StatusCode::CONFLICT);
     assert_eq!(probe.reads.load(Ordering::Relaxed), 0);
 }

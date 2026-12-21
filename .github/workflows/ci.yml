@@ -217,6 +217,30 @@ jobs:
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
           clean: false
+      - name: Start the versioned loopback S3 fixture
+        run: |
+          docker compose up --detach --wait --wait-timeout 180 minio-init
+          docker compose exec -T minio-init mc version enable emulator/arco-conformance
+      - name: Keyed terminal replay across packaged API restart
+        id: terminal-restart
+        env:
+          SOURCE_HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
+          AWS_ENDPOINT: http://127.0.0.1:9000
+          AWS_ACCESS_KEY_ID: arco-emulator
+          AWS_SECRET_ACCESS_KEY: arco-emulator-password
+        run: |
+          set -o pipefail
+          umask 077
+          test "$(git rev-parse HEAD)" = "$SOURCE_HEAD"
+          actor="$(cargo test --locked -p arco-api --all-features --lib --no-run --message-format=json |
+            jq -er 'select(.reason == "compiler-artifact" and .target.name == "arco_api" and .executable != null) | .executable')"
+          binary="$(cargo build --locked -p arco-api --features full --bin arco-api --message-format=json |
+            jq -er 'select(.reason == "compiler-artifact" and .target.name == "arco-api" and .executable != null) | .executable')"
+          digest="$(sha256sum "$binary" | cut -d ' ' -f 1)"
+          root="$(mktemp -d "$RUNNER_TEMP/worker-pull-terminal.XXXXXX")"
+          python3 -B crates/arco-api/tests/worker_pull_terminal_restart_proof.py \
+            "$binary" "$digest" "$actor" "$root" "conformance/s3/terminal-restart-${{ github.run_id }}-${{ github.run_attempt }}"
+          printf 'binary=%s\ndigest=%s\nactor=%s\n' "$binary" "$digest" "$actor" >> "$GITHUB_OUTPUT"
       - name: Rehearse catalog reconciliation against versioned loopback S3
         id: recovery-s3-proof
         env:
@@ -235,8 +259,6 @@ jobs:
           umask 077
           test "$(git rev-parse HEAD)" = "$SOURCE_HEAD"
           test -z "$(git status --porcelain --untracked-files=all)"
-          docker compose up --detach --wait --wait-timeout 180 minio-init
-          docker compose exec -T minio-init mc version enable emulator/arco-conformance
           EMULATOR_IMAGE="$(docker inspect "$(docker compose ps -q minio)" --format '{{.Config.Image}}')"
           export EMULATOR_IMAGE
           ARCO_RECOVERY_PROCESS_TRACE_DIR="$(mktemp -d "$RUNNER_TEMP/recovery-s3.XXXXXX")"
@@ -272,6 +294,47 @@ jobs:
             ${{ runner.temp }}/recovery-s3-evidence/wire-observations.json
           if-no-files-found: warn
           retention-days: 30
+      - name: Keyed terminal replay across packaged API rollback and old writer update
+        env:
+          SOURCE_HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
+          # Pre-#751 mainline source, above the #548 fold-capability floor.
+          ROLLBACK_HEAD: 3585e83c832bdbc03a94f8e16cc956a6e544c639
+          ROLLBACK_TREE: 2d053fbd43547d624b1119faaa3f0114443abbb4
+          CURRENT_BINARY: ${{ steps.terminal-restart.outputs.binary }}
+          CURRENT_DIGEST: ${{ steps.terminal-restart.outputs.digest }}
+          FIXTURE_ACTOR: ${{ steps.terminal-restart.outputs.actor }}
+          AWS_ENDPOINT: http://127.0.0.1:9000
+          AWS_ACCESS_KEY_ID: arco-emulator
+          AWS_SECRET_ACCESS_KEY: arco-emulator-password
+        run: |
+          set -o pipefail
+          umask 077
+          test "$(git rev-parse HEAD)" = "$SOURCE_HEAD"
+          test -z "$(git status --porcelain --untracked-files=all)"
+          root="$(mktemp -d "$RUNNER_TEMP/worker-pull-rollback.XXXXXX")"
+          # Cargo reuses the target directory and will replace its arco-api output.
+          install -m 500 "$CURRENT_BINARY" "$root/arco-api-current"
+          test "$(sha256sum "$root/arco-api-current" | cut -d ' ' -f 1)" = "$CURRENT_DIGEST"
+          git fetch --no-tags --depth=1 origin "$ROLLBACK_HEAD"
+          git worktree add --detach "$root/old-source" "$ROLLBACK_HEAD"
+          test "$(git -C "$root/old-source" rev-parse HEAD)" = "$ROLLBACK_HEAD"
+          test "$(git -C "$root/old-source" rev-parse 'HEAD^{tree}')" = "$ROLLBACK_TREE"
+          test -z "$(git -C "$root/old-source" status --porcelain --untracked-files=all)"
+          rustc -vV
+          cargo --version
+          printf 'current source=%s tree=%s lock_sha256=%s binary_sha256=%s actor_sha256=%s\n' \
+            "$SOURCE_HEAD" "$(git rev-parse 'HEAD^{tree}')" "$(sha256sum Cargo.lock | cut -d ' ' -f 1)" \
+            "$CURRENT_DIGEST" "$(sha256sum "$FIXTURE_ACTOR" | cut -d ' ' -f 1)"
+          printf 'old source=%s tree=%s lock_sha256=%s\n' "$ROLLBACK_HEAD" "$ROLLBACK_TREE" \
+            "$(sha256sum "$root/old-source/Cargo.lock" | cut -d ' ' -f 1)"
+          old_binary="$(cd "$root/old-source" &&
+            cargo build --locked -p arco-api --features full --bin arco-api --message-format=json |
+              jq -er 'select(.reason == "compiler-artifact" and .target.name == "arco-api" and .executable != null) | .executable')"
+          old_digest="$(sha256sum "$old_binary" | cut -d ' ' -f 1)"
+          printf 'old binary_sha256=%s\n' "$old_digest"
+          python3 -B crates/arco-api/tests/worker_pull_terminal_restart_proof.py \
+            "$root/arco-api-current" "$CURRENT_DIGEST" "$FIXTURE_ACTOR" "$root" \
+            "conformance/s3/terminal-rollback-${{ github.run_id }}-${{ github.run_attempt }}" "$old_binary" "$old_digest"
 
   test:
     name: Test

@@ -399,12 +399,41 @@ fn strong_etag(etag: Option<&str>) -> Option<&str> {
     })
 }
 
+enum BoundedReadVersion {
+    Default,
+    ConditionalRange,
+    Generation,
+}
+
 impl ObjectStoreBackend {
+    /// Reads a complete bounded object and its generation-match token from one GET.
+    ///
+    /// `ObjectMeta::version` can be passed to [`WritePrecondition::MatchesVersion`].
+    ///
+    /// # Errors
+    ///
+    /// Requires [`Self::with_generation_preconditions`]. Returns an error if
+    /// the object is missing, the GET fails, the size bound is exceeded, or
+    /// the response lacks a valid positive object generation.
+    pub async fn get_bounded_with_generation(
+        &self,
+        path: &str,
+        max_bytes: usize,
+    ) -> Result<(Bytes, ObjectMeta)> {
+        if !self.generation_preconditions {
+            return Err(Error::UnsupportedOperation {
+                operation: "get_bounded_with_generation",
+            });
+        }
+        self.read_bounded(path, max_bytes, BoundedReadVersion::Generation)
+            .await
+    }
+
     async fn read_bounded(
         &self,
         path: &str,
         max_bytes: usize,
-        preserve_provider_version: bool,
+        version: BoundedReadVersion,
     ) -> Result<(Bytes, ObjectMeta)> {
         let result = self
             .store
@@ -415,15 +444,26 @@ impl ObjectStoreBackend {
         if result.meta.size > max_bytes {
             return Err(Error::storage("object exceeds bounded read limit"));
         }
+        if matches!(version, BoundedReadVersion::Generation)
+            && !result
+                .meta
+                .version
+                .as_deref()
+                .is_some_and(is_object_generation)
+        {
+            return Err(Error::storage(
+                "bounded object read has no valid generation",
+            ));
+        }
         let meta = object_store_meta_to_meta(
             result.meta.clone(),
-            self.etag_version_tokens && !preserve_provider_version,
+            self.etag_version_tokens && matches!(version, BoundedReadVersion::Default),
         );
         let etag = meta.etag.as_deref();
         if etag.is_none_or(str::is_empty) {
             return Err(Error::storage("bounded object read has no ETag"));
         }
-        if preserve_provider_version && strong_etag(etag).is_none() {
+        if matches!(version, BoundedReadVersion::ConditionalRange) && strong_etag(etag).is_none() {
             return Err(Error::storage("conditional read requires a strong ETag"));
         }
         let bytes = collect_range(result, 0..max_bytes).await?;
@@ -438,7 +478,8 @@ impl StorageBackend for ObjectStoreBackend {
         path: &str,
         max_bytes: usize,
     ) -> Result<(Bytes, ObjectMeta)> {
-        self.read_bounded(path, max_bytes, false).await
+        self.read_bounded(path, max_bytes, BoundedReadVersion::Default)
+            .await
     }
 
     async fn get_bounded_for_conditional_range(
@@ -446,7 +487,8 @@ impl StorageBackend for ObjectStoreBackend {
         path: &str,
         max_bytes: usize,
     ) -> Result<(Bytes, ObjectMeta)> {
-        self.read_bounded(path, max_bytes, true).await
+        self.read_bounded(path, max_bytes, BoundedReadVersion::ConditionalRange)
+            .await
     }
 
     async fn get(&self, path: &str) -> Result<Bytes> {

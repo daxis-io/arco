@@ -95,6 +95,7 @@ pub fn catalog_error_string_capacity(error: &CatalogError) -> Option<usize> {
         | CatalogError::StaleWriterEpoch { message }
         | CatalogError::AmbiguousAuthorityOutcome { message }
         | CatalogError::MaintenanceBackpressure { message }
+        | CatalogError::LockContended { message }
         | CatalogError::UnsupportedAuthorityFormat { message }
         | CatalogError::RequestFailed { message, .. }
         | CatalogError::InvariantViolation { message }
@@ -115,6 +116,7 @@ pub struct WorkspaceIoBudget {
     bytes: usize,
     byte_limit: usize,
     operations: usize,
+    operation_limit: usize,
     head_owned_bytes: usize,
     write_owned_bytes: usize,
     error_owned_bytes: usize,
@@ -137,11 +139,24 @@ impl WorkspaceIoBudget {
             bytes: 0,
             byte_limit: METADATA_BYTES,
             operations: 0,
+            operation_limit: OPERATIONS,
             head_owned_bytes: 0,
             write_owned_bytes: 0,
             error_owned_bytes: 0,
             stopped: false,
         }
+    }
+
+    pub(crate) fn reserve_retention_finalization(&mut self) -> Result<Self> {
+        let byte_limit = 4 * EPOCH_BYTES + 4 * SELECTOR_BYTES;
+        let operation_limit = 32;
+        self.reserve_bytes(byte_limit)?;
+        self.charge_operations(operation_limit)?;
+        Ok(Self {
+            byte_limit,
+            operation_limit,
+            ..Self::new()
+        })
     }
 
     #[cfg(any(test, feature = "test-utils"))]
@@ -217,7 +232,7 @@ impl WorkspaceIoBudget {
             .operations
             .checked_add(operations)
             .ok_or_else(backpressure)?;
-        if next > OPERATIONS {
+        if next > self.operation_limit {
             return Err(backpressure());
         }
         self.operations = next;

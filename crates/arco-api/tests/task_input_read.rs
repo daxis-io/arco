@@ -656,13 +656,13 @@ async fn an_upstream_output_that_is_not_verified_yet_is_409_and_retryable() -> R
     let backend = Arc::new(FaultyBackend::default());
     // The barrier's manifest publication fails, so the run keeps the legacy rule.
     backend.failing_manifest_writes.store(1, Ordering::SeqCst);
-    let run = JoinedRun::new(
+    let run = Box::pin(JoinedRun::new(
         backend.clone(),
         config(DEFAULT_CAP, 8),
         Upstreams {
             customers_published: false,
         },
-    )
+    ))
     .await?;
     assert_eq!(backend.failing_manifest_writes.load(Ordering::SeqCst), 0);
     let read = run.flow.read(&run.joined, CUSTOMERS).await?;

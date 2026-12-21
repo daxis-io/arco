@@ -585,6 +585,35 @@ impl ScopedStorage {
             .await
     }
 
+    /// Reads a complete bounded object with its conditional range identity.
+    /// # Errors
+    /// Returns path-validation, not-found, size-bound, or storage errors.
+    pub async fn get_bounded_for_conditional_range(
+        &self,
+        path: &str,
+        max_bytes: usize,
+    ) -> Result<(Bytes, ObjectMeta)> {
+        Self::validate_path(path)?;
+        self.backend
+            .get_bounded_for_conditional_range(&self.scoped_path(path), max_bytes)
+            .await
+    }
+
+    /// Reads an exact range conditioned on metadata from a prior bounded read.
+    /// # Errors
+    /// Returns path-validation, object identity, range, or backend errors.
+    pub async fn get_range_if_match(
+        &self,
+        path: &str,
+        range: Range<u64>,
+        expected: &ObjectMeta,
+    ) -> Result<Bytes> {
+        Self::validate_path(path)?;
+        self.backend
+            .get_range_if_match(&self.scoped_path(path), range, expected)
+            .await
+    }
+
     /// Writes data at a scope-relative path.
     ///
     /// # Errors
@@ -610,6 +639,35 @@ impl ScopedStorage {
     pub async fn delete(&self, path: &str) -> Result<()> {
         Self::validate_path(path)?;
         self.backend.delete(&self.scoped_path(path)).await
+    }
+
+    pub(crate) fn delete_memory_if_versions_match(
+        &self,
+        path: &str,
+        version: &str,
+        lease: (&str, &str),
+        witnesses: &[(&str, Option<&str>)],
+    ) -> Result<bool> {
+        let backend: &dyn std::any::Any = self.backend.as_ref();
+        let backend = backend
+            .downcast_ref::<crate::storage::MemoryBackend>()
+            .ok_or_else(|| Error::UnsupportedOperation {
+                operation: "exact fenced deletion requires MemoryBackend",
+            })?;
+        Self::validate_path(path)?;
+        let witnesses = witnesses
+            .iter()
+            .map(|(path, version)| {
+                Self::validate_path(path)?;
+                Ok((self.scoped_path(path), *version))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        backend.delete_if_versions_match(
+            &self.scoped_path(path),
+            version,
+            (&self.scoped_path(lease.0), lease.1),
+            &witnesses,
+        )
     }
 
     /// Lists objects at a scope-relative path prefix.

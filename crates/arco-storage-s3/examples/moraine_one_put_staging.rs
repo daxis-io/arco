@@ -32,7 +32,14 @@ static SCOPE: OnceLock<(String, String)> = OnceLock::new();
 
 static WARM_VERIFY: OnceLock<bool> = OnceLock::new();
 
-fn check_scope(method: &str, host: &str, path: &str, prefix: Option<&str>, if_match: bool) {
+fn check_scope(
+    method: &str,
+    host: &str,
+    path: &str,
+    prefix: Option<&str>,
+    if_match: bool,
+    _if_none_match_star: bool,
+) {
     if let Some(command) = combined::COMMAND.get() {
         if combined::admit(command, method, host, path, prefix, if_match).is_err() {
             let _ = emit(&json!({"error":"combined request outside admitted scope"}));
@@ -205,15 +212,24 @@ async fn run() -> Result<()> {
         let result = Box::pin(combined::run(storage, workspace, command, rest)).await?;
         return Ok(emit(&json!({"outcome":result}))?);
     }
-    if matches!(command.as_str(), "warm-pair" | "warm-verify") {
+    if matches!(
+        command.as_str(),
+        "warm-pair" | "warm-verify" | "warm-replay"
+    ) {
         if !workspace.starts_with("inline-proof-retention-") {
             return Err("dedicated warm workspace required".into());
         }
+        if command == "warm-replay" && mode != "rehearsal" {
+            return Err("warm replay requires the loopback rehearsal".into());
+        }
         WARM_VERIFY
-            .set(command == "warm-verify")
+            .set(command != "warm-pair")
             .map_err(|_| "duplicate warm actor")?;
         let outcome = if command == "warm-pair" {
             Box::pin(warm::pair(storage, workspace, rest)).await?
+        } else if command == "warm-replay" {
+            emit(&json!({"phase":"replay"}))?;
+            Box::pin(warm::replay(storage, workspace, rest)).await?
         } else {
             emit(&json!({"phase":"verify"}))?;
             let [arm] = rest else {
@@ -245,7 +261,11 @@ async fn main() -> std::process::ExitCode {
     let _clock = env::args()
         .nth(3)
         .is_some_and(|command| {
-            command.starts_with("combined-") || command == "warm-pair" || command == "warm-verify"
+            command.starts_with("combined-")
+                || matches!(
+                    command.as_str(),
+                    "warm-pair" | "warm-verify" | "warm-replay"
+                )
         })
         .then(arco_core::test_inputs::FixedInputs::scoped);
     if Box::pin(run()).await.is_ok() {

@@ -88,6 +88,27 @@ F7 projection affect the response only.
 | Counter-present v3 with both range fields absent or null, including registrations and later commits with pruned history | Served as recorded | Serves the explicit counter and recorded snapshot fields without verifying their provenance |
 | V3 with a partial or invalid range, duplicate snapshot IDs or lineage keys, or an omitted counter without proof | Could serve the JSON | Refused |
 
+## V2 metadata writer handoff fixture
+
+The [writer handoff fixture](../crates/arco-iceberg/tests/writer_switch_compat.rs)
+uses the pinned iceberg-rust 0.11.0 builder to apply fixture-authored append
+updates. It stores the exact serialized metadata bytes in scoped in-memory
+storage and applies a second append through Arco's single-table `CommitService`.
+Both the branched fixture and the fixture whose first append omits empty
+`properties` publish one new metadata object and advance the pointer once.
+Repeating the same request and idempotency key returns the original metadata
+and location without advancing the pointer or creating another metadata
+object. The omitted-properties case traces one attempted Put across the
+table's metadata prefix at commit and zero additional attempts on replay.
+It also verifies that the original bytes survive and that the new Arco
+metadata records an empty properties map.
+
+The property-only sequence control leaves the iceberg-rust sequence at 2
+and advances Arco's sequence from 2 to 3, with the same current snapshot.
+The fixture uses placeholder manifest-list paths. Engine and manifest or
+data file I/O, mixed-writer recovery, retention, GC, and provider-backed
+storage are outside this coverage.
+
 ## Compatibility Matrix
 
 | Engine | Version coverage | Status |

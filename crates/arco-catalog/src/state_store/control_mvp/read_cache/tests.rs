@@ -249,7 +249,7 @@ async fn selective_blocks_cannot_mint_complete_proof() {
     assert_eq!(tx.tx_id, id);
     assert_eq!(
         store
-            .load_l0_segment_rows(&tx.l0_segment)
+            .load_l0_segment_rows(&tx.l0_segment, None)
             .await
             .unwrap()
             .len(),
@@ -262,10 +262,16 @@ async fn selective_blocks_cannot_mint_complete_proof() {
             .any(|e| matches!(e.value, Value::Certificate(_)))
     );
     let loaded = cache.statistics().loads;
-    store.load_l0_segment_rows(&tx.l0_segment).await.unwrap();
+    store
+        .load_l0_segment_rows(&tx.l0_segment, None)
+        .await
+        .unwrap();
     assert_eq!(cache.statistics().loads, loaded);
     cache.evict(Pool::Decoded);
-    store.load_l0_segment_rows(&tx.l0_segment).await.unwrap();
+    store
+        .load_l0_segment_rows(&tx.l0_segment, None)
+        .await
+        .unwrap();
     assert!(cache.statistics().loads > loaded);
 }
 
@@ -338,6 +344,14 @@ async fn eight_distinct_loads_and_256_participants_are_hard_limits() {
     assert_eq!(cache.statistics().decoded.reserved_bytes, 0);
 }
 
+#[derive(Clone, Copy)]
+enum CommitDirectoryFault {
+    Replace,
+    Delete,
+    EmptyVersion,
+    FailedHead,
+}
+
 #[derive(Default)]
 struct VersionBackend {
     inner: MemoryBackend,
@@ -357,6 +371,15 @@ struct VersionBackend {
     index_heads: Mutex<Vec<String>>,
     stale_index: Mutex<Option<String>>,
     object_reads: Mutex<Vec<String>>,
+    native_binding: AtomicBool,
+    native_snapshot: tokio::sync::Mutex<()>,
+    native_trace: Mutex<Vec<(&'static str, String)>>,
+    #[cfg(feature = "test-utils")]
+    directory_read_phases: Mutex<Vec<&'static str>>,
+    index_head_fault: Mutex<Option<(String, CommitDirectoryFault)>>,
+    retirement_read_fault: Mutex<Option<String>>,
+    commit_fault: Mutex<Option<(String, CommitDirectoryFault)>>,
+    lose_head_ack: AtomicBool,
 }
 impl VersionBackend {
     /// Takes the directory page and physical descriptor reads since the last call.
@@ -365,6 +388,31 @@ impl VersionBackend {
     }
     fn take_index_heads(&self) -> Vec<String> {
         std::mem::take(&mut *self.index_heads.lock().unwrap())
+    }
+    fn record_native(&self, op: &'static str, path: &str) {
+        if self.native_binding.load(Ordering::Relaxed) {
+            #[cfg(feature = "test-utils")]
+            if path.contains("/indexes/") && matches!(op, "head" | "bounded" | "range") {
+                self.directory_read_phases
+                    .lock()
+                    .unwrap()
+                    .push(cost::current());
+            }
+            self.native_trace
+                .lock()
+                .unwrap()
+                .push((op, path.to_owned()));
+        }
+    }
+    fn take_native_trace(&self) -> Vec<(&'static str, String)> {
+        std::mem::take(&mut *self.native_trace.lock().unwrap())
+    }
+    fn take_retirement_read_fault(&self, path: &str) -> bool {
+        self.retirement_read_fault
+            .lock()
+            .unwrap()
+            .take_if(|target| target == path)
+            .is_some()
     }
     async fn measured_backend<T>(&self, operation: impl Future<Output = T>) -> T {
         let mut operation = std::pin::pin!(operation);
@@ -388,7 +436,45 @@ impl VersionBackend {
 
 #[async_trait::async_trait]
 impl StorageBackend for VersionBackend {
+    async fn get_bounded_with_meta(
+        &self,
+        path: &str,
+        max_bytes: usize,
+    ) -> arco_core::Result<(Bytes, arco_core::storage::ObjectMeta)> {
+        let mode = self.mode.load(Ordering::Relaxed);
+        if !self.native_binding.load(Ordering::Relaxed)
+            || mode == 10
+            || (matches!(mode, 11 | 14) && path.contains("/indexes/"))
+        {
+            return Err(arco_core::Error::UnsupportedOperation {
+                operation: "get_bounded_with_meta",
+            });
+        }
+        self.record_native("bounded", path);
+        if self.take_retirement_read_fault(path) {
+            return Err(arco_core::Error::storage(
+                "injected retirement HEAD read failure",
+            ));
+        }
+        // The writers below take the same lock, making this a single snapshot.
+        let _snapshot = self.native_snapshot.lock().await;
+        let bytes = self.inner.get(path).await?;
+        let mut meta = self.inner.head(path).await?.unwrap();
+        if bytes.len() > max_bytes {
+            return Err(arco_core::Error::storage("test object exceeds its bound"));
+        }
+        if path.contains("/indexes/") {
+            match mode {
+                12 => meta.version.clear(),
+                13 => meta.version = "shared-token".into(),
+                _ => (),
+            }
+        }
+        Ok((bytes, meta))
+    }
+
     async fn get(&self, path: &str) -> arco_core::Result<Bytes> {
+        self.record_native("get", path);
         if path.contains("/indexes/") {
             self.directory_gets.fetch_add(1, Ordering::Relaxed);
         }
@@ -403,11 +489,19 @@ impl StorageBackend for VersionBackend {
             })
     }
     async fn get_range(&self, path: &str, range: std::ops::Range<u64>) -> arco_core::Result<Bytes> {
+        self.record_native("range", path);
+        if self.take_retirement_read_fault(path) {
+            return Err(arco_core::Error::NotFound(path.into()));
+        }
         if path.ends_with("/head/current.json") && self.pointer_mode.load(Ordering::Relaxed) == 4 {
             return Err(arco_core::Error::NotFound(path.into()));
         }
         if path.contains("/indexes/") {
             self.directory_reads.fetch_add(1, Ordering::Relaxed);
+            if self.mode.load(Ordering::Relaxed) == 14 {
+                *self.index_head_fault.lock().unwrap() =
+                    Some((path.to_owned(), CommitDirectoryFault::EmptyVersion));
+            }
         }
         if path.contains("/pages/") || path.contains("/physical/descriptors/") {
             self.object_reads.lock().unwrap().push(path.to_owned());
@@ -428,6 +522,7 @@ impl StorageBackend for VersionBackend {
             })
     }
     async fn head(&self, path: &str) -> arco_core::Result<Option<arco_core::storage::ObjectMeta>> {
+        self.record_native("head", path);
         let mut meta = self.measured_backend(self.inner.head(path)).await?;
         if path.ends_with("/head/current.json") {
             let observation = self.pointer_heads.fetch_add(1, Ordering::Relaxed);
@@ -442,6 +537,24 @@ impl StorageBackend for VersionBackend {
         }
         if path.contains("/indexes/") {
             self.index_heads.lock().unwrap().push(path.to_owned());
+            let fault = self
+                .index_head_fault
+                .lock()
+                .unwrap()
+                .take_if(|(target, _)| target == path);
+            match fault.map(|(_, fault)| fault) {
+                Some(CommitDirectoryFault::FailedHead) => {
+                    return Err(arco_core::Error::storage(
+                        "injected commit directory HEAD failure",
+                    ));
+                }
+                Some(CommitDirectoryFault::EmptyVersion) => {
+                    if let Some(meta) = &mut meta {
+                        meta.version.clear();
+                    }
+                }
+                _ => (),
+            }
             if let Some(meta) = &mut meta
                 && self.stale_index.lock().unwrap().as_deref() == Some(path)
             {
@@ -459,6 +572,7 @@ impl StorageBackend for VersionBackend {
                     5 => meta.size += 1,
                     7 => meta.version.reserve(16 * MIB),
                     8 => meta.version = "v".repeat(400 * 1024),
+                    13 => meta.version = "shared-token".into(),
                     _ => (),
                 }
                 self.head_bytes.fetch_add(
@@ -478,9 +592,45 @@ impl StorageBackend for VersionBackend {
         data: Bytes,
         precondition: arco_core::storage::WritePrecondition,
     ) -> arco_core::Result<arco_core::storage::WriteResult> {
-        self.inner.put(path, data, precondition).await
+        self.record_native("put", path);
+        if !self.native_binding.load(Ordering::Relaxed) {
+            return self.inner.put(path, data, precondition).await;
+        }
+        let _snapshot = self.native_snapshot.lock().await;
+        let result = self.inner.put(path, data, precondition).await?;
+        if matches!(result, arco_core::storage::WriteResult::Success { .. }) {
+            if path.contains("/manifests/") {
+                let fault = self.commit_fault.lock().unwrap().take();
+                if let Some((directory, fault)) = fault {
+                    match fault {
+                        CommitDirectoryFault::Replace => {
+                            let mut bytes = self.inner.get(&directory).await?.to_vec();
+                            bytes[0] ^= 1;
+                            self.inner
+                                .put(
+                                    &directory,
+                                    bytes.into(),
+                                    arco_core::storage::WritePrecondition::None,
+                                )
+                                .await?;
+                        }
+                        CommitDirectoryFault::Delete => self.inner.delete(&directory).await?,
+                        CommitDirectoryFault::EmptyVersion | CommitDirectoryFault::FailedHead => {
+                            *self.index_head_fault.lock().unwrap() = Some((directory, fault));
+                        }
+                    }
+                }
+            }
+            if path.ends_with("/head/current.json")
+                && self.lose_head_ack.swap(false, Ordering::Relaxed)
+            {
+                return Err(arco_core::Error::storage("test lost commit HEAD ACK"));
+            }
+        }
+        Ok(result)
     }
     async fn delete(&self, path: &str) -> arco_core::Result<()> {
+        let _snapshot = self.native_snapshot.lock().await;
         self.inner.delete(path).await
     }
     async fn list(&self, prefix: &str) -> arco_core::Result<Vec<arco_core::storage::ObjectMeta>> {
@@ -511,6 +661,373 @@ fn version_store() -> (Arc<VersionBackend>, ControlMvpStateStore) {
     )
     .unwrap();
     (backend, store)
+}
+
+async fn commit_directory_candidate(store: &ControlMvpStateStore) -> super::super::ControlMvpTxn {
+    let mut tx = store
+        .begin_control_txn(TxnOptions::default())
+        .await
+        .unwrap();
+    tx.put(b"candidate", Bytes::from_static(b"value"))
+        .await
+        .unwrap();
+    tx
+}
+
+fn directory_ops(trace: &[(&'static str, String)], directory: &str) -> Vec<&'static str> {
+    trace
+        .iter()
+        .filter_map(|(op, path)| path.ends_with(directory).then_some(*op))
+        .collect()
+}
+
+#[tokio::test]
+async fn commit_directory_counts_cold_selective_and_complete_residency() {
+    for (mode, native) in [(0, true), (10, false)] {
+        for residency in ["cold", "selective", "complete"] {
+            let (backend, store) = version_store();
+            backend.native_binding.store(true, Ordering::Relaxed);
+            backend.mode.store(mode, Ordering::Relaxed);
+            let (seed_id, _) = seed(&store).await;
+            let directory = store.paths.segment_index(&seed_id);
+            match residency {
+                "cold" => (),
+                "selective" => {
+                    store.get(&0_u32.to_be_bytes()).await.unwrap().unwrap();
+                }
+                _ => {
+                    store.load_current_base_state().await.unwrap();
+                }
+            }
+            let tx = commit_directory_candidate(&store).await;
+            backend.take_native_trace();
+            #[cfg(feature = "test-utils")]
+            backend.directory_read_phases.lock().unwrap().clear();
+            tx.commit().await.unwrap();
+            let trace = backend.take_native_trace();
+            let expected: &[_] = match (native, residency) {
+                (true, "cold") => &["head", "bounded", "head"],
+                (false, "cold") => &["head", "range", "head", "head", "head"],
+                (false, "selective") => &["head", "head", "head"],
+                _ => &["head", "head"],
+            };
+            assert_eq!(
+                directory_ops(&trace, &directory),
+                expected,
+                "{native} {residency}"
+            );
+            #[cfg(feature = "test-utils")]
+            assert_eq!(
+                *backend.directory_read_phases.lock().unwrap(),
+                vec!["commit_replay"; expected.len()]
+            );
+            assert_eq!(trace.iter().filter(|(op, _)| *op == "put").count(), 5);
+            assert_eq!(
+                trace
+                    .iter()
+                    .filter(|(op, path)| *op == "range"
+                        && path.ends_with(&store.paths.l0_segment_object(&seed_id)))
+                    .count(),
+                usize::from(residency != "complete")
+            );
+            if native {
+                assert!(trace[trace.len() - 2].1.ends_with(&directory));
+                assert_eq!(trace[trace.len() - 2].0, "head");
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn commit_directory_residency_is_isolated_by_exact_root_and_backend() {
+    let (backend, store) = version_store();
+    backend.native_binding.store(true, Ordering::Relaxed);
+    let (seed_id, _) = seed(&store).await;
+    backend.mode.store(13, Ordering::Relaxed);
+    let directory = store.paths.segment_index(&seed_id);
+    let pointer = store.load_pointer().await.unwrap();
+    let manifest = store.load_manifest_for_pointer(&pointer).await.unwrap();
+    let reference = store
+        .load_tx_metadata(&manifest.tx_refs[0])
+        .await
+        .unwrap()
+        .l0_segment;
+    store.load_current_base_state().await.unwrap();
+    let resident = store.read_cache().unwrap();
+    backend.take_native_trace();
+    store.cached_commit_directory(&reference).await.unwrap();
+    assert_eq!(
+        directory_ops(&backend.take_native_trace(), &directory),
+        ["head"]
+    );
+    let source_meta = store.storage.head(&directory).await.unwrap().unwrap();
+    let (other_backend, _) = version_store();
+    for (backend, prefix) in [(other_backend, None), (backend, Some("other-deployment"))] {
+        backend.native_binding.store(true, Ordering::Relaxed);
+        // Equal tokens on distinct keys/backends are valid; they must not alias the resident.
+        backend.mode.store(13, Ordering::Relaxed);
+        let mut storage = ScopedStorage::new(backend.clone(), "tenant", "workspace").unwrap();
+        if let Some(prefix) = prefix {
+            storage = storage.with_storage_prefix(prefix).unwrap();
+        }
+        let other = ControlMvpStateStore::new(storage, store.scope.clone()).unwrap();
+        assert!(other.clone().with_read_cache(resident.clone()).is_err());
+        let mut bytes = store.retention.get_raw(&directory).await.unwrap().to_vec();
+        bytes[0] ^= 1;
+        other
+            .retention
+            .put_raw(
+                &directory,
+                bytes.into(),
+                arco_core::storage::WritePrecondition::DoesNotExist,
+            )
+            .await
+            .unwrap();
+        let destination_meta = other.storage.head(&directory).await.unwrap().unwrap();
+        assert_eq!(destination_meta.version, source_meta.version);
+        assert_eq!(destination_meta.size, source_meta.size);
+        backend.take_native_trace();
+        assert!(matches!(
+            other.cached_commit_directory(&reference).await,
+            Err(CatalogError::InvariantViolation { message })
+                if message == "control MVP segment index reference checksum mismatch"
+        ));
+        let path = destination_meta.path;
+        assert_eq!(
+            backend.take_native_trace(),
+            [("head", path.clone()), ("bounded", path)]
+        );
+    }
+}
+
+#[tokio::test]
+async fn commit_directory_final_check_fails_closed_before_head_dispatch() {
+    for (mode, fault) in [
+        (0, CommitDirectoryFault::Replace),
+        (0, CommitDirectoryFault::Delete),
+        (0, CommitDirectoryFault::EmptyVersion),
+        (0, CommitDirectoryFault::FailedHead),
+        (11, CommitDirectoryFault::Replace),
+    ] {
+        let (backend, store) = version_store();
+        backend.native_binding.store(true, Ordering::Relaxed);
+        let (seed_id, original) = seed(&store).await;
+        let directory = store.paths.segment_index(&seed_id);
+        backend.mode.store(mode, Ordering::Relaxed);
+        if mode == 0 {
+            store.load_current_base_state().await.unwrap();
+        }
+        let tx = commit_directory_candidate(&store).await;
+        let scoped = store.storage.head(&directory).await.unwrap().unwrap().path;
+        backend.take_native_trace();
+        *backend.commit_fault.lock().unwrap() = Some((scoped, fault));
+        let error = tx.commit().await.unwrap_err();
+        let trace = backend.take_native_trace();
+        let expected: &[_] = if mode == 11 {
+            &["head", "range", "head", "head"]
+        } else {
+            &["head", "head"]
+        };
+        assert_eq!(directory_ops(&trace, &directory), expected);
+        let expected_error = match fault {
+            CommitDirectoryFault::Replace => "selected L0 replay directory version changed",
+            CommitDirectoryFault::Delete => "selected L0 replay directory is missing",
+            CommitDirectoryFault::EmptyVersion => "invalid selected L0 replay directory metadata",
+            CommitDirectoryFault::FailedHead => "injected commit directory HEAD failure",
+        };
+        assert!(error.to_string().contains(expected_error), "{error}");
+        assert!(backend.commit_fault.lock().unwrap().is_none());
+        assert!(backend.index_head_fault.lock().unwrap().is_none());
+        assert!(
+            !trace
+                .iter()
+                .any(|(op, path)| *op == "put" && path.ends_with("/head/current.json"))
+        );
+        assert_eq!(store.current_state_token().await.unwrap(), original);
+    }
+}
+
+#[tokio::test]
+async fn commit_directory_falls_back_only_for_explicitly_unsupported_binding() {
+    for mode in [11, 12, 14] {
+        let (backend, store) = version_store();
+        backend.native_binding.store(true, Ordering::Relaxed);
+        let (seed_id, original) = seed(&store).await;
+        let directory = store.paths.segment_index(&seed_id);
+        let tx = commit_directory_candidate(&store).await;
+        backend.take_native_trace();
+        backend.mode.store(mode, Ordering::Relaxed);
+        let result = tx.commit().await;
+        let trace = backend.take_native_trace();
+        let expected: &[_] = match mode {
+            11 => &["head", "range", "head", "head"],
+            12 => &["head", "bounded"],
+            _ => &["head", "range", "head"],
+        };
+        assert_eq!(directory_ops(&trace, &directory), expected);
+        if mode == 11 {
+            result.unwrap();
+        } else {
+            assert!(result.is_err());
+            assert!(!trace.iter().any(|(op, _)| *op == "put"));
+            assert!(
+                !lock(&store.read_cache().unwrap().0.directory)
+                    .entries
+                    .values()
+                    .any(|entry| matches!(
+                        entry.value,
+                        Value::Directory(..) | Value::Certificate(_)
+                    ))
+            );
+            assert_eq!(store.current_state_token().await.unwrap(), original);
+        }
+    }
+}
+
+#[tokio::test]
+async fn commit_directory_missing_after_gc_fence_retries_only_when_unselected() {
+    enum Case {
+        Selected,
+        Retired,
+        Unfenced,
+        DirectoryHeadFault,
+        ProofHeadFault,
+        ProofManifestFault,
+    }
+    for case in [
+        Case::Selected,
+        Case::Retired,
+        Case::Unfenced,
+        Case::DirectoryHeadFault,
+        Case::ProofHeadFault,
+        Case::ProofManifestFault,
+    ] {
+        let retired = !matches!(case, Case::Selected);
+        let (backend, store) = version_store();
+        let store = store.with_checkpoint_interval(std::num::NonZeroU64::new(2).unwrap());
+        backend.native_binding.store(true, Ordering::Relaxed);
+        let (seed_id, _) = seed(&store).await;
+        let directory = store.paths.segment_index(&seed_id);
+        let stale = commit_directory_candidate(&store).await;
+        for _ in 0..=usize::from(retired) {
+            let winner = commit_directory_candidate(&store).await;
+            winner.commit().await.unwrap();
+        }
+        let (pointer, version, _) = store.load_pinned_pointer().await.unwrap().unwrap();
+        let manifest = store.load_manifest_for_pointer(&pointer).await.unwrap();
+        let selected = manifest.tx_refs.iter().any(|tx| tx.tx_id == seed_id);
+        assert_eq!(selected, !retired);
+        let manifest_path = store.paths.manifest_object(&pointer.manifest_id);
+        if !matches!(case, Case::Unfenced) {
+            super::super::ControlMvpMaintenanceWorker::new(
+                store.retention.clone(),
+                store.scope.clone(),
+            )
+            .unwrap()
+            .fence_reclamation(&version)
+            .await
+            .unwrap();
+        }
+        if matches!(case, Case::DirectoryHeadFault) {
+            let path = store.storage.head(&directory).await.unwrap().unwrap().path;
+            *backend.index_head_fault.lock().unwrap() =
+                Some((path, CommitDirectoryFault::FailedHead));
+        } else {
+            // Keep the old manifest and transaction available and model just the index deletion.
+            store.retention.delete(&directory).await.unwrap();
+        }
+        let proof_path = match case {
+            Case::ProofHeadFault => Some(store.paths.current_pointer()),
+            Case::ProofManifestFault => Some(manifest_path.clone()),
+            _ => None,
+        };
+        if let Some(path) = proof_path {
+            *backend.retirement_read_fault.lock().unwrap() =
+                Some(store.storage.head(&path).await.unwrap().unwrap().path);
+        }
+        backend.take_native_trace();
+        let error = stale.commit().await.unwrap_err();
+        let trace = backend.take_native_trace();
+        assert_eq!(directory_ops(&trace, &directory), ["head"]);
+        assert!(!trace.iter().any(|(op, _)| *op == "put"));
+        assert!(backend.retirement_read_fault.lock().unwrap().is_none());
+        match case {
+            Case::Selected | Case::Unfenced => {
+                assert!(matches!(error, CatalogError::InvariantViolation { .. }));
+                if matches!(case, Case::Unfenced) {
+                    assert!(directory_ops(&trace, &manifest_path).is_empty());
+                }
+            }
+            Case::DirectoryHeadFault => {
+                assert!(matches!(error, CatalogError::Storage { .. }));
+                assert!(directory_ops(&trace, &store.paths.current_pointer()).is_empty());
+            }
+            Case::ProofHeadFault => {
+                assert!(matches!(error, CatalogError::Storage { message }
+                    if message == "injected retirement HEAD read failure"));
+                assert_eq!(
+                    directory_ops(&trace, &store.paths.current_pointer()),
+                    ["bounded"]
+                );
+            }
+            Case::ProofManifestFault => {
+                assert!(matches!(error, CatalogError::NotFound { entity, name }
+                    if entity == "object" && name.ends_with(&manifest_path)));
+                assert_eq!(directory_ops(&trace, &manifest_path), ["range"]);
+            }
+            Case::Retired => {
+                assert!(matches!(error, CatalogError::CasFailed { .. }));
+                let retry = commit_directory_candidate(&store).await;
+                retry.commit().await.unwrap();
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn commit_directory_repin_reads_winners_suffix_and_recovers_lost_ack() {
+    let (backend, store) = version_store();
+    backend.native_binding.store(true, Ordering::Relaxed);
+    let (seed_id, _) = seed(&store).await;
+    let stale = commit_directory_candidate(&store).await;
+    let winner = commit_directory_candidate(&store).await;
+    let winner_directory = store.paths.segment_index(winner.tx_id());
+    winner.commit().await.unwrap();
+    backend.take_native_trace();
+    assert!(matches!(
+        stale.commit().await,
+        Err(CatalogError::CasFailed { .. })
+    ));
+    let trace = backend.take_native_trace();
+    assert_eq!(
+        directory_ops(&trace, &store.paths.segment_index(&seed_id)),
+        ["head", "head"]
+    );
+    assert!(directory_ops(&trace, &winner_directory).is_empty());
+    let retry = commit_directory_candidate(&store).await;
+    backend.take_native_trace();
+    backend.lose_head_ack.store(true, Ordering::Relaxed);
+    let committed = retry.commit().await.unwrap();
+    let trace = backend.take_native_trace();
+    assert_eq!(
+        directory_ops(&trace, &store.paths.segment_index(&seed_id)),
+        ["head", "head"]
+    );
+    assert_eq!(
+        directory_ops(&trace, &winner_directory),
+        ["head", "bounded", "head"]
+    );
+    assert_eq!(
+        trace
+            .iter()
+            .filter(|(op, path)| *op == "put" && path.ends_with("/head/current.json"))
+            .count(),
+        1
+    );
+    assert_eq!(
+        store.current_state_token().await.unwrap(),
+        committed.into_state_token()
+    );
 }
 
 #[tokio::test]

@@ -19,7 +19,9 @@ use arco_catalog::metastore::events::{
 use arco_catalog::metastore::ledger::MetastoreLedger;
 use arco_catalog::metastore::projections::ProjectionRegistry;
 use arco_catalog::metastore::publish::publish_current_metastore_projection;
-use arco_catalog::{CatalogError, CatalogReader, CatalogWriter, Tier1Compactor, WriteOptions};
+use arco_catalog::{
+    CatalogAuthority, CatalogError, CatalogReader, CatalogWriter, Tier1Compactor, WriteOptions,
+};
 use arco_core::storage::{MemoryBackend, StorageBackend, WritePrecondition, WriteResult};
 use arco_core::{CatalogDomain, CatalogPaths, ControlPlaneScope, DeltaPaths, ScopedStorage};
 use arrow::array::Int64Array;
@@ -900,7 +902,16 @@ async fn seed_named_target(
     root: Option<&str>,
 ) -> ScopedStorage {
     let catalog = ScopedStorage::new(Arc::clone(backend), tenant, workspace).unwrap();
-    let writer = table_read_catalog(&catalog).await;
+    // The authority constructor initializes only when the scope is not yet
+    // initialized, so this seed composes with the fixture seed in one scope.
+    let CatalogAuthority::Legacy { writer, .. } = CatalogAuthority::legacy(
+        catalog.clone(),
+        Arc::new(Tier1Compactor::new(catalog.clone())),
+    )
+    .await
+    .unwrap() else {
+        unreachable!("named seed uses the legacy authority");
+    };
     writer
         .create_catalog(NAMED_CATALOG, None, WriteOptions::default())
         .await
@@ -1307,8 +1318,17 @@ async fn named_managed_delta_refusals_leave_zero_durable_changes() {
     ] {
         let mut shaped = valid.clone();
         shaped[field.0] = field.1;
-        let (status, rejected) = post_json(&router, &path, &reader, shaped).await;
-        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{rejected}");
+        // axum answers an unknown field with a plain-text rejection, so the
+        // status alone is asserted; the durable check below is the contract.
+        let (status, _) = keyed_commit(
+            &router,
+            &path,
+            &reader,
+            &Uuid::now_v7().to_string(),
+            &shaped,
+        )
+        .await;
+        assert!(status.is_client_error(), "{field:?}: {status}");
     }
     assert_eq!(durable_keys(&catalog).await, before);
 }

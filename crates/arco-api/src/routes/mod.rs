@@ -7,7 +7,7 @@ pub mod catalogs;
 pub mod control_store;
 pub mod delta;
 pub mod lineage;
-pub(crate) mod managed_delta_named;
+pub mod managed_delta_named;
 pub mod manifests;
 pub mod namespaces;
 pub mod orchestration;

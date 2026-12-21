@@ -1637,7 +1637,7 @@ async fn durable_wake_draft_binds_one_keyed_acceptance_across_lost_reply_and_new
                     .remove("wake");
             },
             StatusCode::CONFLICT,
-            "selected worker-pull acceptance lacks its wake binding",
+            "marked worker-pull acceptance lacks its wake binding",
             false,
         ),
         (

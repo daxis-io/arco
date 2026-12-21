@@ -26,6 +26,25 @@ cd arco
 cargo check --workspace --all-features
 ```
 
+### Editor checks and the shared Cargo target
+
+Point rust-analyzer checks in all Git worktrees to the main checkout's
+`target/` directory so each new worktree can reuse compiled dependencies.
+Run this from any worktree to get the shared path.
+
+```bash
+echo "$(dirname "$(git rev-parse --path-format=absolute --git-common-dir)")/target"
+```
+
+Set `CARGO_TARGET_DIR` to that path in `rust-analyzer.cargo.extraEnv` in your
+per-user or local editor settings. Keep the absolute path out of committed
+config because it is specific to your machine.
+
+An explicit `CARGO_TARGET_DIR` or `--target-dir` overrides the shared default.
+Keep the dedicated paths in qualification scripts and fixed-path workflows.
+Concurrent Cargo runs from different worktrees serialize on Cargo's
+build-directory lock when sharing a target. This is expected.
+
 ## Contribution Workflow
 
 1. Open an issue or discussion for non-trivial changes.

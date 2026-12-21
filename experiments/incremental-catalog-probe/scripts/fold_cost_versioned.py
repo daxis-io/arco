@@ -74,6 +74,9 @@ class VersionedFoldFixture(FoldFixture):
                 assert key.endswith(INDEXED_HEAD) and row["if_match"]
                 # Reuse the loopback driver's response-loss seam after a real 200.
                 return "dropped", {}, b""
+        if (method == "GET" and status == 200 and key.endswith(INDEXED_HEAD)
+                and actor.label == "inline-fold-reopen"):
+            row["body_sha256"] = sha256(data).hexdigest()
         return status, forwarded, data
 
 
@@ -126,6 +129,15 @@ def check_versions(trace, listed):
     }
 
 
+def check_reopened_head(rows, cas):
+    reads = [row for row in rows if row["method"] == "GET" and row["path"] == cas["path"]]
+    assert reads, "reopen must read the current indexed HEAD"
+    for row in reads:
+        assert row["response"] == 200 and row["range"] is None, row
+        for field in ("etag", "version_id", "body_sha256"):
+            assert row[field] == cas[field], (field, row)
+
+
 def run(executable, source):
     fixture = VersionedFoldFixture()
     assert aws("get-bucket-versioning", "--bucket", BUCKET)["Status"] == "Enabled"
@@ -138,6 +150,9 @@ def run(executable, source):
         if sample["phase"] == "foreground"
     ][-1]
     head_path = f"tenant=moraine/workspace={WORKSPACE_ALIASES['inline']}{INDEXED_HEAD}"
+    terminal_head = json.loads(fixture.objects[head_path][0])
+    assert terminal_head["archive"]["through"] == 10
+    assert historical_pin == terminal_head["current"] and historical_pin["revision"] == 16
     pre_fault = inventory()
     check_versions(fixture.trace, pre_fault["Versions"])
     lost, = phases(fixture, executable, source, "inline", "fold-lose")
@@ -150,8 +165,12 @@ def run(executable, source):
         exact = aws("get-object", "--bucket", BUCKET, "--key", head_path,
                     "--version-id", cas["version_id"], str(path))
         assert exact["VersionId"] == cas["version_id"] and exact["ETag"] == cas["etag"]
-        assert sha256(path.read_bytes()).hexdigest() == cas["body_sha256"]
-    applied = json.loads(head)["current"]
+        explicit_read = {"version_id": exact["VersionId"], "etag": exact["ETag"],
+                         "body_sha256": sha256(path.read_bytes()).hexdigest()}
+        assert explicit_read["body_sha256"] == cas["body_sha256"]
+    applied_head = json.loads(head)
+    assert applied_head["archive"] == terminal_head["archive"]
+    applied = applied_head["current"]
     assert applied["revision"] == 17
 
     plan = {**lost["result"], "token": applied, "historical_pin": historical_pin}
@@ -159,27 +178,26 @@ def run(executable, source):
                               json.dumps(plan, separators=(",", ":")))
     assert fixture.actors["inline-fold-lose"]["pid"] != fixture.actors["inline-fold-reopen"]["pid"]
     assert reopen["result"]["adapter_version"] == {"e_tag": cas["etag"], "version": cas["version_id"]}
+    check_reopened_head(reopen["requests"], cas)
     assert reopen["result"]["packs"] == pair["terminal_layout"]["inline"]["packs"]
     assert all(row["method"] in {"GET", "HEAD"} for sample in (reopen, advisory)
                for row in sample["requests"])
     after = inventory()
     check_versions(fixture.trace, after["Versions"])
     assert len(after["Versions"]) == len(pre_fault["Versions"]) + 1
-    assert all(
-        key not in advisory["result"]["reclaimable_advisory"]
-        for key in reopen["result"]["packs"]
-    )
-    listings = [row for row in advisory["requests"] if row["listing"]]
-    listing, = listings
+    listing, = [row for row in advisory["requests"] if row["listing"]]
     assert listing["storage_status"] == 200 and listing["response_bytes"] > 0
-    if advisory["result"]["refusal"]:
-        assert not advisory["result"]["reclaimable_advisory"]
-    else:
-        assert advisory["result"]["unverified"], advisory["result"]
+    assert advisory["result"]["refusal"] == "InventoryIncomplete"
+    assert advisory["result"]["reclaimable_advisory"] == []
+    advisory["fixture_selection"] = {
+        "current_revision": applied["revision"], "fixture_pin_revision": historical_pin["revision"],
+        "archived_through": applied_head["archive"]["through"],
+    }
 
-    return {"protocol": "fold-cost-versioned-v1", "transport": "versioned Compose loopback S3",
+    return {"protocol": "fold-cost-versioned-v2", "transport": "versioned Compose loopback S3",
             "bucket_versioning": "Enabled", "matched": pair, "lost_cas": lost,
-            "reopen": reopen, "advisory": advisory, "actors": fixture.actors,
+            "explicit_version_get": explicit_read, "reopen": reopen, "advisory": advisory,
+            "actors": fixture.actors,
             "inventory_before": before, "inventory_before_fault": pre_fault, "inventory_after": after}
 
 

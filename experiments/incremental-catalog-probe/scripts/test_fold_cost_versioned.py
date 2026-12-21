@@ -1,10 +1,11 @@
 """Regression tests for wire-to-version evidence reconciliation."""
 
+from hashlib import sha256
 from types import SimpleNamespace
 from unittest import TestCase
 from unittest.mock import patch
 
-from fold_cost_versioned import VersionedFoldFixture, check_versions
+from fold_cost_versioned import VersionedFoldFixture, check_reopened_head, check_versions
 
 
 class VersionEvidenceTests(TestCase):
@@ -47,3 +48,23 @@ class VersionEvidenceTests(TestCase):
             check_versions([row], [])
             with self.assertRaises(AssertionError):
                 fixture.forward(actor, row, b"", target.replace("fold-index", "fold-stock"), {})
+
+    def test_reopened_full_head_must_match_the_applied_body_and_version(self):
+        key = "tenant=moraine/workspace=fold-index/experiments/indexed-journal-v3/head.json"
+        body = b"applied body"
+        cas = dict(path=key, etag='"b"', version_id="v2", body_sha256=sha256(body).hexdigest())
+        get = dict(path=key, method="GET", response=200, range=None)
+        fixture = VersionedFoldFixture()
+        actor = SimpleNamespace(workspace="fold-index", label="inline-fold-reopen")
+        with patch("fold_cost_versioned.HTTPConnection") as connection:
+            response = connection.return_value.getresponse.return_value
+            response.status = 200
+            response.read.return_value = body
+            response.getheader.side_effect = {"ETag": '"b"', "x-amz-version-id": "v2"}.get
+            fixture.forward(actor, get, b"", f"/moraine-loopback/{key}", {})
+        check_reopened_head([get], cas)
+        for field in ("etag", "version_id", "body_sha256"):
+            with self.subTest(field=field), self.assertRaises(AssertionError):
+                check_reopened_head([dict(get, **{field: "other"})], cas)
+        with self.assertRaises(AssertionError):
+            check_reopened_head([], cas)

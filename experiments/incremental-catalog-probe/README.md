@@ -885,23 +885,29 @@ includes foreground and charged maintenance timings, attempted and applied
 PUTs and body bytes, and terminal layouts. Timings include the loopback HTTP
 recorder. Use the receipt to compare fixture work and storage effects.
 
-After the measured pair the driver submits one extra inline command. It
-drops delivery of MinIO's successful conditional PUT response, then opens a
-fresh actor. The fresh actor must replay the original receipt, read all four
-atomic records and report the exact ETag and version ID observed on the
-successful PUT. A separate CLI GET by version ID checks the applied HEAD
-body. The bucket starts empty. The final version inventory must account
-for every applied write, exactly one additional version for the fault
-phase, and zero delete markers. Normal indexed reads select the current HEAD
-and bind its body, ETag, and version from one response. The historical read
-uses Arco's logical token and retained pages. The wire CAS uses the ETag as
-its precondition.
+After the measured pair the driver submits one extra inline create and
+drops delivery of MinIO's successful conditional PUT response. A fresh
+actor replays the create at the applied current token (revision 17). It
+compares the replay response as parsed JSON to the prepared response and
+checks the four stored values byte for byte at that token. Fields encoded
+in those values are covered by the byte comparison. Expiry metadata is
+outside the value comparison. The reopen phase must issue zero PUTs.
 
-The reopened actor runs the advisory planner with a fixture-supplied
-historical token, and checks that an open fixture fold intent refuses
-reclamation. The receipt records the read-only classification or the
-planner’s conservative refusal if checkpoint dependencies exceed its pack
-coverage. A durable retention proof requires a trusted owner
+Both the normal full HEAD GETs during replay and a separate CLI GET by
+explicit version ID must match the applied HEAD's body SHA-256, ETag and
+version ID. The wire CAS uses the ETag as its precondition. The bucket
+starts empty and the final inventory must account for every applied
+write, exactly one additional version from the fault phase and zero
+delete markers. The matched workload's separate readback checks still
+exercise its earlier logical revisions.
+
+The retention gate runs on revision 17 with the terminal checkpoint
+archive preserved through revision 10. Revision 16 is supplied to the
+planner as a fixture pin. A successful scoped LIST must accompany an
+`InventoryIncomplete` refusal and zero reclaimable keys on this
+checkpointed selection. A separate planner call with a synthetic open
+`FoldIntent` must refuse with `FoldInFlight` and zero reclaimable keys.
+The synthetic intent is introduced solely for that check. A durable retention proof requires a trusted owner
 coordinating reader pins, in-flight publishers, retained versions, and
 reclamation. Regional S3 measurements require a separately approved
 versioned general-purpose bucket and fresh prefix, source-bound actor,
@@ -916,7 +922,7 @@ the loopback example from a clean checkout with Python assertions enabled
 for the driver.
 
 ```sh
-export COMPOSE_PROJECT_NAME=arco-inline-fold-proof
+export COMPOSE_PROJECT_NAME=arco-inline-fold-proof-$(date +%s)-$$
 docker compose up --detach --wait --wait-timeout 180 minio-init
 docker compose exec -T minio-init mc mb emulator/moraine-loopback
 docker compose exec -T minio-init mc version enable emulator/moraine-loopback
@@ -930,4 +936,5 @@ python3 -B experiments/incremental-catalog-probe/scripts/fold_cost_versioned.py 
 
 The CI artifact includes the clean source commit and tree, lockfile and
 toolchain hashes, compiler identity, executable digest, emulator image
-identity, and checksummed receipts.
+identity, and per-file receipt checksums. Actions publishes a separate
+SHA-256 for the downloadable ZIP.

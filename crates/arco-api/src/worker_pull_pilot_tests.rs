@@ -32,6 +32,9 @@ const CONTROL: &str = "synthetic-api-pilot-controller-32";
 const SESSION: &str = "synthetic-api-pilot-session-key-32";
 const TASK_KEY: &str = "synthetic-legacy-task-signing-key-32";
 
+#[path = "worker_pull_pilot_tests/capacity_refusal.rs"]
+mod capacity_refusal;
+
 #[cfg(feature = "test-utils")]
 #[path = "worker_pull_pilot_tests/selected_terminal.rs"]
 mod selected_terminal;
@@ -53,6 +56,7 @@ struct PointerFaultBackend {
     state_writes: AtomicUsize,
     /// Exact scoped object path whose next successful write loses its reply (one shot).
     lose_reply_after_put: std::sync::Mutex<Option<String>>,
+    pause_reservation: std::sync::Mutex<Option<capacity_refusal::ReservationPause>>,
 }
 
 #[async_trait::async_trait]
@@ -115,6 +119,9 @@ impl StorageBackend for PointerFaultBackend {
             return Err(arco_core::Error::storage(
                 "fixture dropped run key reservation reply",
             ));
+        }
+        if matches!(&result, WriteResult::Success { .. }) {
+            self.pause_after_reservation(path).await?;
         }
         Ok(result)
     }

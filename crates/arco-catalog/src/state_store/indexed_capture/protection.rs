@@ -486,6 +486,10 @@ mod tests {
     }
 
     #[tokio::test]
+    #[allow(
+        clippy::too_many_lines,
+        reason = "Keep cardinality and rejection checks on the same selected protected source"
+    )]
     async fn protected_point_reads_are_cold_bounded_and_leave_retention_unchanged() {
         for (framed, schemas) in [(false, 100), (true, 100), (true, 1_000)] {
             let backend = Arc::new(Backend::default());

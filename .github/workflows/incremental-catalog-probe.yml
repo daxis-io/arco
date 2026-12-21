@@ -16,6 +16,7 @@ on:
       - 'crates/arco-storage-s3/**'
       - 'vendor/object_store-0.14.3/**'
       - 'scripts/tests/moraine_one_put_loopback.py'
+      - 'docker-compose.yml'
       - 'Cargo.toml'
       - 'rust-toolchain.toml'
 
@@ -59,6 +60,8 @@ jobs:
           mkdir -p receipts
           test "$(git rev-parse HEAD)" = "$EXPECTED_HEAD"
           git rev-parse HEAD | tee receipts/source-sha.txt
+          git rev-parse 'HEAD^{tree}' > receipts/source-tree.txt
+          sha256sum experiments/incremental-catalog-probe/Cargo.lock rust-toolchain.toml > receipts/fold-build-inputs.sha256
           rustc -vV > receipts/fold-cost-rustc.txt
           ARCO_FOLD_BUILD_SHA="$(cat receipts/source-sha.txt)" \
             cargo build --locked --manifest-path "$MANIFEST" -j 2 --example loopback
@@ -75,6 +78,30 @@ jobs:
           sha256sum receipts/fold-cost.json receipts/fold-cost-fixture.patch > receipts/fold-cost.sha256
           sha256sum --check receipts/binary.sha256 receipts/fold-cost.sha256
           git diff --exit-code
+      - name: Qualify matched fold history on versioned loopback S3
+        env:
+          COMPOSE_PROJECT_NAME: fold-versioned-${{ github.run_id }}-${{ github.run_attempt }}
+        run: |
+          set -euo pipefail
+          python3 -B -m unittest discover -s experiments/incremental-catalog-probe/scripts \
+            -p test_fold_cost_versioned.py
+          trap 'docker compose down --volumes' EXIT
+          docker compose up --detach --wait --wait-timeout 180 minio-init
+          container="$(docker compose ps -q minio)"
+          docker inspect "$container" | jq -e '.[0] | {
+            reference: .Config.Image, image_id: .Image, bind: .NetworkSettings.Ports["9000/tcp"]
+          } | select((.reference | test("@sha256:[0-9a-f]{64}$"))
+             and .bind == [{"HostIp":"127.0.0.1","HostPort":"9000"}])' > receipts/fold-emulator.json
+          docker compose exec -T minio-init mc mb emulator/moraine-loopback
+          docker compose exec -T minio-init mc version enable emulator/moraine-loopback
+          sha256sum --check receipts/binary.sha256 receipts/fold-build-inputs.sha256
+          actor="$(cut -d ' ' -f 3 receipts/binary.sha256)"
+          aws --version > receipts/fold-aws-cli.txt
+          python3 -B experiments/incremental-catalog-probe/scripts/fold_cost_versioned.py \
+            --executable "$actor" > receipts/fold-cost-versioned.json
+          sha256sum receipts/fold-cost-versioned.json receipts/fold-emulator.json \
+            receipts/source-tree.txt receipts/fold-cost-rustc.txt > receipts/fold-versioned.sha256
+          sha256sum --check receipts/fold-versioned.sha256
       - name: Check the experimental protocol
         run: |
           set -euo pipefail

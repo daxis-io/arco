@@ -874,3 +874,59 @@ the winner and receipt; replay-acknowledged lost ACKs with a single applied HEAD
 publication; unrelated outcomes not releasing an unresolved fold; every refusal, including
 omitted HEAD/page/pack listings and an unreadable selected payload; and zero PUT attempts
 and deletes around every plan. Output is advisory and makes no latency or provider claim.
+
+### Versioned loopback fold qualification
+
+The Incremental Catalog Probe runs one stock/inline pair from the matched
+fold-cost driver through the digest-pinned Compose MinIO lane. The same
+100-schema seed and 16 schema commands exercise eight inline packs, three
+folds, and two checkpoints, with stock terminal consolidation. The receipt
+includes foreground and charged maintenance timings, attempted and applied
+PUTs and body bytes, and terminal layouts. Timings include the loopback HTTP
+recorder. Use the receipt to compare fixture work and storage effects.
+
+After the measured pair the driver submits one extra inline command. It
+drops delivery of MinIO's successful conditional PUT response, then opens a
+fresh actor. The fresh actor must replay the original receipt, read all four
+atomic records and report the exact ETag and version ID observed on the
+successful PUT. A separate CLI GET by version ID checks the applied HEAD
+body. The bucket starts empty. The final version inventory must account
+for every applied write, exactly one additional version for the fault
+phase, and zero delete markers. Normal indexed reads select the current HEAD
+and bind its body, ETag, and version from one response. The historical read
+uses Arco's logical token and retained pages. The wire CAS uses the ETag as
+its precondition.
+
+The reopened actor runs the advisory planner with a fixture-supplied
+historical token, and checks that an open fixture fold intent refuses
+reclamation. This exercises current-version listing and read-only
+classification. A durable retention proof requires a trusted owner
+coordinating reader pins, in-flight publishers, retained versions, and
+reclamation. Regional S3 measurements require a separately approved
+versioned general-purpose bucket and fresh prefix, source-bound actor,
+scoped writer session and independent owner inventory, with an explicit
+resource and cleanup owner. The previous regional diagnostic used a
+retired disposable stack. The shared-selector staging admission applies
+to its own actor and workload.
+
+To reproduce, use a dedicated Docker host with free loopback port 9000.
+Start the repository's MinIO fixture under a fresh Compose project. Build
+the loopback example from a clean checkout with Python assertions enabled
+for the driver.
+
+```sh
+export COMPOSE_PROJECT_NAME=arco-inline-fold-proof
+docker compose up --detach --wait --wait-timeout 180 minio-init
+docker compose exec -T minio-init mc mb emulator/moraine-loopback
+docker compose exec -T minio-init mc version enable emulator/moraine-loopback
+manifest=experiments/incremental-catalog-probe/Cargo.toml
+ARCO_FOLD_BUILD_SHA="$(git rev-parse HEAD)" cargo shared build --locked --manifest-path "$manifest" --example loopback
+target="$(cargo shared metadata --locked --manifest-path "$manifest" --no-deps --format-version 1 |
+  python3 -c 'import json, sys; print(json.load(sys.stdin)["target_directory"])')"
+python3 -B experiments/incremental-catalog-probe/scripts/fold_cost_versioned.py \
+  --executable "$target/debug/examples/loopback" > fold-cost-versioned.json
+```
+
+The CI artifact includes the clean source commit and tree, lockfile and
+toolchain hashes, compiler identity, executable digest, emulator image
+identity, and checksummed receipts.

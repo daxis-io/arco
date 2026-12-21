@@ -17,7 +17,7 @@ pub(crate) struct Outcome {
 }
 pub(crate) struct Pending {
     txn: PointTxn,
-    response: Bytes,
+    pub(crate) response: Bytes,
     source: CommitSource,
     selected: Option<Token>,
     pub(crate) records: Vec<(String, Vec<u8>, Option<i64>)>,

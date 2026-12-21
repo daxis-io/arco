@@ -1,11 +1,17 @@
-//! Backend-call attribution through the HTTP router, not provider request billing.
+//! Storage enrollment and backend-call attribution through the native namespace API.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-use arco_catalog::storage_allocation::{CatalogAllocation, CatalogStorageProvisioner};
+use arco_api::config::Config;
+use arco_api::server::Server;
+use arco_catalog::reader::CatalogReader;
+use arco_catalog::storage_allocation::{
+    ALLOCATION_RECORD, CatalogAllocation, CatalogStorageProvisioner, IDENTITY_CLAIM,
+    MAX_RECORD_BYTES,
+};
 use arco_core::storage::{
     MemoryBackend, ObjectMeta, StorageBackend, WritePrecondition, WriteResult,
 };
-use arco_core::{Error, Result};
+use arco_core::{Error, Result, ScopedStorage};
 use async_trait::async_trait;
 use axum::http::{Method, StatusCode};
 use bytes::Bytes;
@@ -257,4 +263,142 @@ async fn namespace_http_trace_separates_enrollment_from_catalog_work() -> anyhow
         }
     }
     Ok(())
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn enrolled_catalog_accepts_an_older_cut_with_the_original_claim() -> anyhow::Result<()> {
+    let registry = Arc::new(MemoryBackend::new());
+    let live = Arc::new(MemoryBackend::new());
+    let restored = Arc::new(MemoryBackend::new());
+    let allocation = CatalogAllocation {
+        tenant: "test-tenant".into(),
+        workspace: "test-workspace".into(),
+        storage_bucket: "s3://catalog".into(),
+        operation_id: uuid::Uuid::new_v4(),
+        adopt_existing: false,
+    };
+    let owner = CatalogStorageProvisioner::new(registry.clone(), live.clone(), allocation.clone())?;
+    owner.provision().await?;
+
+    let scope = |backend: Arc<dyn StorageBackend>| {
+        ScopedStorage::new(backend, &allocation.tenant, &allocation.workspace)
+    };
+    let prefix = scope(live.clone())?.scope().prefix();
+    let claim_key = format!("{prefix}/{IDENTITY_CLAIM}");
+    let registry_key = format!("{prefix}/{ALLOCATION_RECORD}");
+    let (ready, ready_meta) = registry
+        .get_bounded_with_meta(&registry_key, MAX_RECORD_BYTES)
+        .await?;
+    let claim = live.get(&claim_key).await?;
+    let mut config = Config {
+        debug: true,
+        ..Config::default()
+    };
+    config.storage.bucket = Some(allocation.storage_bucket.clone());
+
+    let checked_live = owner.open().await?;
+    let live_reader = CatalogReader::new(scope(checked_live.clone())?);
+    let live_router = Server::with_storage_backend(config.clone(), checked_live).test_router();
+    let original = namespace_request(&live_router, Some("original")).await?;
+    let before = namespace_request(&live_router, None).await?;
+    assert_eq!(before["namespaces"], serde_json::json!([original]));
+    let old_cut = live_reader.get_catalog_snapshot_descriptor().await?;
+
+    // Copy the data backend at the acknowledged cut, including its original claim.
+    // Provider version tokens are deliberately outside this logical copy.
+    for object in live.list("").await? {
+        let bytes = live.get(&object.path).await?;
+        assert!(matches!(
+            restored
+                .put(&object.path, bytes.clone(), WritePrecondition::DoesNotExist)
+                .await?,
+            WriteResult::Success { .. }
+        ));
+        assert_eq!(restored.get(&object.path).await?, bytes);
+    }
+    assert_eq!(restored.get(&claim_key).await?, claim);
+
+    let successor = namespace_request(&live_router, Some("successor")).await?;
+    let advanced = namespace_request(&live_router, None).await?;
+    assert_eq!(
+        advanced["namespaces"],
+        serde_json::json!([original, successor])
+    );
+    let live_cut = live_reader.get_catalog_snapshot_descriptor().await?;
+    assert_ne!(live_cut.manifest_id, old_cut.manifest_id);
+
+    let restore_owner =
+        || CatalogStorageProvisioner::new(registry.clone(), restored.clone(), allocation.clone());
+    let checked_restore = restore_owner()?.open().await?;
+    let restored_reader = CatalogReader::new(scope(checked_restore.clone())?);
+    let restored_router = Server::with_storage_backend(config, checked_restore).test_router();
+    assert_eq!(namespace_request(&restored_router, None).await?, before);
+    let restored_cut = restored_reader.get_catalog_snapshot_descriptor().await?;
+    assert_eq!(restored_cut.manifest_id, old_cut.manifest_id);
+    assert_eq!(restored_cut.snapshot_version, old_cut.snapshot_version);
+    assert_ne!(restored_cut.manifest_id, live_cut.manifest_id);
+
+    let wrong_registry = Arc::new(MemoryBackend::new());
+    let wrong_data = Arc::new(MemoryBackend::new());
+    let wrong_owner = CatalogStorageProvisioner::new(
+        wrong_registry,
+        wrong_data.clone(),
+        CatalogAllocation {
+            operation_id: uuid::Uuid::new_v4(),
+            ..allocation.clone()
+        },
+    )?;
+    wrong_owner.provision().await?;
+    assert!(matches!(
+        restored
+            .put(
+                &claim_key,
+                wrong_data.get(&claim_key).await?,
+                WritePrecondition::None,
+            )
+            .await?,
+        WriteResult::Success { .. }
+    ));
+    assert!(matches!(
+        restore_owner()?.open().await,
+        Err(Error::Storage { message, .. }) if message.contains("validate_ready_identity_claim")
+    ));
+    restored.delete(&claim_key).await?;
+    assert!(matches!(
+        restore_owner()?.open().await,
+        Err(Error::Storage { message, .. }) if message.contains("read_ready_identity_claim")
+    ));
+
+    let (registry_after, meta_after) = registry
+        .get_bounded_with_meta(&registry_key, MAX_RECORD_BYTES)
+        .await?;
+    assert_eq!(registry_after, ready);
+    assert_eq!(meta_after.version, ready_meta.version);
+    Ok(())
+}
+
+async fn namespace_request(
+    router: &axum::Router,
+    name: Option<&str>,
+) -> anyhow::Result<serde_json::Value> {
+    let (method, status) = if name.is_some() {
+        (Method::POST, StatusCode::CREATED)
+    } else {
+        (Method::GET, StatusCode::OK)
+    };
+    let request = support::helpers::make_anonymous_request(
+        method,
+        "/api/v1/namespaces",
+        name.map(|name| serde_json::json!({ "name": name })),
+    )?;
+    let response = router.clone().oneshot(request).await?;
+    let actual_status = response.status();
+    let bytes = axum::body::to_bytes(response.into_body(), 65_536).await?;
+    let body: serde_json::Value = serde_json::from_slice(&bytes)?;
+    assert_eq!(actual_status, status, "{body}");
+    if let Some(name) = name {
+        assert_eq!(body["name"], name);
+    }
+    Ok(body)
 }

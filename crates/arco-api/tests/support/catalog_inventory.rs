@@ -46,6 +46,10 @@ pub mod helpers {
 
     /// Builds a scoped request with no principal, so a create takes the ownerless
     /// path that records its `would_deny` (ADR-045 section 4.1).
+    #[allow(
+        dead_code,
+        reason = "used by the storage trace test, which includes this module by path"
+    )]
     pub fn make_anonymous_request(
         method: Method,
         uri: &str,

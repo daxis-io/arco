@@ -1437,9 +1437,8 @@ async fn durable_wake_draft_binds_one_keyed_acceptance_across_lost_reply_and_new
     // Each corruption of the selected authority fails with its own validation message.
     let manifest_key = selected_manifest_key(&fixture).await;
     let original_manifest = fixture.backend.inner.get(&manifest_key).await.unwrap();
-    type Corrupt = fn(&mut Value, &str);
     // (label, corruption, expected status, expected message, undecodable at the reader)
-    let cases: [(&str, Corrupt, StatusCode, &str, bool); 5] = [
+    let cases: [(&str, fn(&mut Value, &str), StatusCode, &str, bool); 5] = [
         (
             "both wake fields removed",
             |manifest: &mut Value, run: &str| {

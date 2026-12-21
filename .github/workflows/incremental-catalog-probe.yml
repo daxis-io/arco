@@ -3,7 +3,7 @@ name: Incremental Catalog Probe
 on:
   workflow_dispatch:
   pull_request:
-    branches: [main, experiment/incremental-catalog-state, experiment/indexed-production-schema, experiment/indexed-schema-commit-records, perf/indexed-marker-reuse-s3, experiment/put-path-isolation, experiment/compact-indexed-v3, experiment/bounded-pack-consolidation, experiment/consolidation-s3, experiment/indexed-history-checkpoint, perf/combined-maintenance-cache, perf/maintenance-successor, perf/payload-matched-put-controls, refactor/authority-token-evidence, experiment/framed-head-envelope, test/catalog-optimization-correctness]
+    branches: [main, experiment/incremental-catalog-state, experiment/indexed-production-schema, experiment/indexed-schema-commit-records, perf/indexed-marker-reuse-s3, experiment/put-path-isolation, experiment/compact-indexed-v3, experiment/bounded-pack-consolidation, experiment/consolidation-s3, experiment/indexed-history-checkpoint, perf/combined-maintenance-cache, perf/maintenance-successor, perf/payload-matched-put-controls, refactor/authority-token-evidence, experiment/framed-head-envelope, test/catalog-optimization-correctness, perf/framed-head-single-validation]
     paths:
       - '.github/workflows/incremental-catalog-probe.yml'
       - 'experiments/incremental-catalog-probe/**'
@@ -134,5 +134,50 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: framed-encode-cpu-${{ github.run_id }}-${{ github.run_attempt }}
+          path: receipts/
+          retention-days: 30
+
+  production-schema-profile:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    env:
+      CARGO_INCREMENTAL: 0
+      CARGO_TERM_COLOR: always
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@4be9e76fd7c4901c61fb841f559994984270fce7 # stable
+        with:
+          toolchain: 1.95.0
+          components: clippy
+      - name: Install protobuf compiler
+        run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
+      - name: Profile complete production schema commits
+        run: |
+          set -euo pipefail
+          export CARGO_TARGET_DIR="$RUNNER_TEMP/schema-profile-target"
+          mkdir -p receipts
+          git rev-parse HEAD > receipts/source-sha.txt
+          rustc -vV > receipts/rustc.txt
+          lscpu > receipts/cpu.txt
+          cargo clippy --locked --release -p arco-catalog --features test-utils \
+            --bench control_mvp_gate -j 2 -- -D warnings
+          cargo bench --locked -p arco-catalog --features test-utils \
+            --bench control_mvp_gate --no-run -j 2
+          target="$(cargo metadata --locked --no-deps --format-version 1 |
+            python3 -c 'import json, sys; print(json.load(sys.stdin)["target_directory"])')"
+          mapfile -t binaries < <(find "$target/release/deps" -maxdepth 1 -type f -name 'control_mvp_gate-*' -executable)
+          test "${#binaries[@]}" = 1
+          sha256sum "${binaries[0]}" > receipts/binary.sha256
+          "${binaries[0]}" --schema-commits > receipts/schema-profile.json
+          sha256sum --check receipts/binary.sha256
+          git diff --exit-code
+      - name: Retain production schema profile
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: production-schema-profile-${{ github.run_id }}-${{ github.run_attempt }}
           path: receipts/
           retention-days: 30

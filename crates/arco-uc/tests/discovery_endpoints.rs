@@ -106,6 +106,9 @@ async fn seeded_router() -> SeededRouter {
             "groups-rev-discovery",
             true,
             vec![
+                // Table access requires parent usage (USE_CATALOG and USE_SCHEMA).
+                permission_row("analytics", "CATALOG", Privilege::UseCatalog),
+                permission_row("analytics.sales", "SCHEMA", Privilege::UseSchema),
                 permission_row(&table.id, "TABLE", Privilege::Manage),
                 permission_row(&table.id, "TABLE", Privilege::Select),
                 permission_row(&table.id, "TABLE", Privilege::Modify),
@@ -163,6 +166,13 @@ fn permission_row(
     }
 }
 
+/// Attaches the trusted principal. Client identity headers are not
+/// authoritative, so table reads and drops need the injected context.
+fn authenticated(mut request: Request<Body>) -> Request<Body> {
+    request.extensions_mut().insert(trusted_context());
+    request
+}
+
 fn trusted_context() -> UnityCatalogRequestContext {
     UnityCatalogRequestContext {
         tenant: "tenant1".to_string(),
@@ -205,6 +215,7 @@ async fn test_get_table_by_full_name_returns_success() {
                 .header("X-Tenant-Id", "tenant1")
                 .header("X-Workspace-Id", "workspace1")
                 .body(Body::empty())
+                .map(authenticated)
                 .expect("request"),
         )
         .await
@@ -226,6 +237,7 @@ async fn test_delete_catalog_native_table_returns_success() {
                 .header("X-Tenant-Id", "tenant1")
                 .header("X-Workspace-Id", "workspace1")
                 .body(Body::empty())
+                .map(authenticated)
                 .expect("request"),
         )
         .await
@@ -241,6 +253,7 @@ async fn test_delete_catalog_native_table_returns_success() {
                 .header("X-Tenant-Id", "tenant1")
                 .header("X-Workspace-Id", "workspace1")
                 .body(Body::empty())
+                .map(authenticated)
                 .expect("request"),
         )
         .await

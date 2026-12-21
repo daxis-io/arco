@@ -6,6 +6,8 @@
 // conflict with test ergonomics here; production code keeps them active.
 #![allow(clippy::too_many_lines)]
 
+use std::sync::Arc;
+
 use anyhow::{Context, Result};
 use axum::body::Body;
 use axum::http::{HeaderMap, Method, Request, StatusCode, header};
@@ -23,8 +25,31 @@ const TEST_JWT_AUDIENCE: &str = "arco-api";
 #[path = "support/flow_workspace.rs"]
 mod flow_workspace;
 
+/// Principal that the helpers send by default. It administers the metastore of
+/// the helpers' tenant and workspace, so table DDL and reads are authorized
+/// through the production permission source (ADR-045 section 3.5).
+const ADMIN_PRINCIPAL: &str = "user_admin";
+
+#[allow(
+    clippy::expect_used,
+    reason = "fixture scope for fixed test identifiers"
+)]
+async fn seed_test_admin(storage: &Arc<dyn arco_core::storage::StorageBackend>) {
+    let scoped =
+        arco_core::ScopedStorage::new(Arc::clone(storage), "test-tenant", "test-workspace")
+            .expect("fixture scope");
+    arco_test_utils::seed_metastore_admin(&scoped, ADMIN_PRINCIPAL).await;
+}
+
 fn test_router() -> axum::Router {
-    ServerBuilder::new().debug(true).build().test_router()
+    let backend: Arc<dyn arco_core::storage::StorageBackend> =
+        Arc::new(arco_core::storage::MemoryBackend::new());
+    futures::executor::block_on(seed_test_admin(&backend));
+    ServerBuilder::new()
+        .debug(true)
+        .storage_backend(backend)
+        .build()
+        .test_router()
 }
 
 fn test_router_control_v1() -> axum::Router {
@@ -181,6 +206,12 @@ mod helpers {
             .header("X-Tenant-Id", "test-tenant")
             .header("X-Workspace-Id", "test-workspace")
             .header(header::CONTENT_TYPE, "application/json");
+        if !headers
+            .iter()
+            .any(|(key, _)| key.eq_ignore_ascii_case("X-User-Id"))
+        {
+            builder = builder.header("X-User-Id", ADMIN_PRINCIPAL);
+        }
 
         for (key, value) in headers {
             builder = builder.header(*key, *value);
@@ -819,7 +850,7 @@ mod catalogs {
     }
 
     async fn seed_and_publish_governance(
-        backend: &std::sync::Arc<arco_core::storage::MemoryBackend>,
+        backend: &Arc<arco_core::storage::MemoryBackend>,
     ) -> Result<()> {
         use std::collections::BTreeMap;
         use std::sync::Arc;
@@ -893,6 +924,7 @@ mod catalogs {
                 .await
                 .map_err(|err| anyhow::anyhow!("append governance event: {err}"))?;
         }
+        arco_test_utils::seed_metastore_admin(&storage, ADMIN_PRINCIPAL).await;
         publish_current_metastore_projection(&storage, &ProjectionRegistry::default())
             .await
             .map_err(|err| anyhow::anyhow!("publish governance projection: {err}"))?;
@@ -1401,6 +1433,7 @@ mod delta {
             Arc::new(arco_core::storage::MemoryBackend::new());
         let storage =
             arco_core::ScopedStorage::new(Arc::clone(&backend), "test-tenant", "test-workspace")?;
+        arco_test_utils::seed_metastore_admin(&storage, ADMIN_PRINCIPAL).await;
         let router = ServerBuilder::new()
             .debug(true)
             .storage_backend(backend)
@@ -1883,7 +1916,7 @@ mod manifests {
 
     #[tokio::test]
     async fn test_manifest_deploy_get_list_idempotent() -> Result<()> {
-        let backend = std::sync::Arc::new(arco_core::MemoryBackend::new());
+        let backend = Arc::new(arco_core::MemoryBackend::new());
         flow_workspace::provision(backend.clone());
         let router = ServerBuilder::new()
             .debug(true)
@@ -1965,7 +1998,7 @@ mod manifests {
 
     #[tokio::test]
     async fn manifest_deploy_reports_a_missing_manifest_pointer_as_conflict() -> Result<()> {
-        let backend = std::sync::Arc::new(arco_core::MemoryBackend::new());
+        let backend = Arc::new(arco_core::MemoryBackend::new());
         flow_workspace::provision(backend.clone());
         let storage =
             arco_core::ScopedStorage::new(backend.clone(), "test-tenant", "test-workspace")?;
@@ -3345,8 +3378,8 @@ mod audit {
     async fn test_audit_emits_auth_allow_on_success() -> Result<()> {
         use arco_core::audit::{AuditAction, AuditEmitter, TestAuditSink};
 
-        let sink = std::sync::Arc::new(TestAuditSink::new());
-        let emitter = std::sync::Arc::new(AuditEmitter::with_test_sink(sink.clone()));
+        let sink = Arc::new(TestAuditSink::new());
+        let emitter = Arc::new(AuditEmitter::with_test_sink(sink.clone()));
 
         let router = ServerBuilder::new()
             .debug(true)
@@ -3382,8 +3415,8 @@ mod audit {
     async fn test_audit_emits_auth_deny_on_missing_auth() -> Result<()> {
         use arco_core::audit::{AuditAction, AuditEmitter, TestAuditSink};
 
-        let sink = std::sync::Arc::new(TestAuditSink::new());
-        let emitter = std::sync::Arc::new(AuditEmitter::with_test_sink(sink.clone()));
+        let sink = Arc::new(TestAuditSink::new());
+        let emitter = Arc::new(AuditEmitter::with_test_sink(sink.clone()));
 
         let config = Config {
             debug: false,
@@ -3399,7 +3432,7 @@ mod audit {
 
         let router = ServerBuilder::new()
             .config(config)
-            .storage_backend(std::sync::Arc::new(arco_core::storage::MemoryBackend::new()))
+            .storage_backend(Arc::new(arco_core::storage::MemoryBackend::new()))
             .audit_emitter(emitter)
             .build()
             .test_router();
@@ -3452,6 +3485,8 @@ mod idempotency {
 
     fn router_with_shared_storage() -> (axum::Router, Arc<MemoryBackend>) {
         let backend = Arc::new(MemoryBackend::new());
+        let dyn_backend: Arc<dyn arco_core::storage::StorageBackend> = backend.clone();
+        futures::executor::block_on(seed_test_admin(&dyn_backend));
         let router = ServerBuilder::new()
             .debug(true)
             .storage_backend(backend.clone())

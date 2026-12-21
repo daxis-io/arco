@@ -785,7 +785,8 @@ async fn commit_table(
         principal: None,
     };
 
-    let commit_service = CommitService::new(Arc::new(storage));
+    let commit_service = CommitService::new(Arc::new(storage))
+        .with_selected_publication_receipts(state.selected_publication_receipts);
 
     let result = commit_service
         .commit_table(
@@ -3558,6 +3559,13 @@ mod tests {
             .expect("body");
         let register_json: serde_json::Value =
             serde_json::from_slice(&register_body_bytes).expect("json");
+        assert!(
+            serde_json::from_value::<iceberg::spec::TableMetadata>(
+                register_json["metadata"].clone()
+            )
+            .is_err(),
+            "the registered schemaless head needs legacy requirement evaluation"
+        );
         let table_uuid = register_json["metadata"]["table-uuid"]
             .as_str()
             .expect("table-uuid");

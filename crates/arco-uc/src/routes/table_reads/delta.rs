@@ -13,7 +13,7 @@ use arco_catalog::storage_governance::{PathDecision, path_normalization::Governe
 use arco_catalog::{Column, Table};
 use arco_core::canonical_json::to_canonical_bytes;
 use arco_core::managed_delta_snapshot::{ManagedDeltaSnapshotObject, ManagedDeltaSnapshotRef};
-use arco_core::storage::StorageBackend as _;
+use arco_core::storage::{ObjectMeta, StorageBackend as _};
 use arco_core::{DeltaPaths, ScopedStorage, TableFormat};
 use arco_delta::coordinator::MAX_PINNED_DELTA_VERSION;
 use arco_delta::{DeltaCommitCoordinator, DeltaError};
@@ -38,6 +38,14 @@ use crate::routes::credentials::{
     AuthorizedCredentialPath, authorize_path_access, authorize_table_access,
 };
 use crate::state::UnityCatalogState;
+
+mod range;
+
+pub use range::preview_routes;
+
+pub use range::{
+    DeltaObjectRangeRequest, VerifiedDeltaRangeSnapshot, prepare_delta_range_snapshot,
+};
 
 const MAX_LOG_BYTES: u64 = 256 * 1024;
 const MAX_DATA_FILES: usize = 32;
@@ -169,12 +177,19 @@ async fn disclose_snapshot(
     expected_snapshot_id: Option<&str>,
     disclosure: Disclosure,
 ) -> UnityCatalogResult<Response> {
-    let verified =
-        verify_snapshot(state, ctx, table_id, version, expected_snapshot_id, false).await?;
+    let verified = verify_snapshot(
+        state,
+        ctx,
+        table_id,
+        version,
+        expected_snapshot_id,
+        SnapshotRead::Bundle,
+    )
+    .await?;
     match disclosure {
         Disclosure::Descriptor => dataset_descriptor_response(
-            &verified.table,
-            &descriptor_schema(verified.snapshot.fields, &verified.columns),
+            &verified.authority.table,
+            &descriptor_schema(verified.snapshot.fields, &verified.authority.columns),
             &verified.identity,
             &json!({
                 "object": "bounded_delta_snapshot_v1", "snapshot": "explicit_committed_delta_version",
@@ -193,19 +208,61 @@ fn bundle_response(
         "input_identity": verified.identity,
         "objects": verified.snapshot.objects.iter().map(SnapshotObject::wire).collect::<Vec<_>>(),
         "authorization": {
-            "permission_watermark": verified.authorization.observed.published.ledger_watermark,
-            "audit_event_id": verified.authorization.decision.audit_event_id,
+            "permission_watermark": verified.authority.authorization.observed.published.ledger_watermark,
+            "audit_event_id": verified.authority.authorization.decision.audit_event_id,
             "principal_sha256": sha256_hex(ctx.user_id.as_deref().unwrap_or_default().as_bytes()),
         },
     }))
 }
 
 struct VerifiedSnapshot {
-    table: Table,
-    columns: Vec<Column>,
+    authority: SnapshotAuthority,
     identity: Value,
     snapshot: Snapshot,
+}
+
+#[derive(Clone, Copy)]
+enum SnapshotRead {
+    Bundle,
+    Retained,
+    RangeBinding,
+}
+
+struct SnapshotAuthority {
+    source: SnapshotSource,
+    table: Table,
+    columns: Vec<Column>,
     authorization: AuthorizedCredentialPath,
+}
+
+impl SnapshotAuthority {
+    fn governance<'a>(
+        &'a self,
+        ctx: &'a UnityCatalogRequestContext,
+    ) -> UnityCatalogResult<DeltaGovernance<'a>> {
+        DeltaGovernance::new(&self.authorization, &ctx.workspace, &self.source.root.uri)
+    }
+}
+
+struct SnapshotSource {
+    catalog: ScopedStorage,
+    analytical: Option<ScopedStorage>,
+    root: DeltaRoot,
+    fingerprint: String,
+}
+
+impl SnapshotSource {
+    fn storage(&self) -> &ScopedStorage {
+        self.analytical.as_ref().unwrap_or(&self.catalog)
+    }
+
+    fn matches(&self, other: &Self) -> bool {
+        self.fingerprint == other.fingerprint
+            && self.analytical.is_some() == other.analytical.is_some()
+            && self.root.uri == other.root.uri
+            && self.catalog.same_root(&other.catalog)
+            && self.storage().same_root(other.storage())
+    }
 }
 
 /// Authorizes and selects a finite hold for Flow's read-only task.
@@ -241,19 +298,23 @@ pub async fn retain_managed_delta_input(
             &table_id,
             version,
             Some(expected_snapshot_id),
-            true,
+            SnapshotRead::Retained,
         ),
     )
     .await
     .map_err(|_| unsupported_hold())??;
-    let catalog = explicit_catalog_id(state, ctx, &verified.table).await?;
+    let catalog = explicit_catalog_id(state, ctx, &verified.authority.table).await?;
     let (table, columns) = load_table(state, ctx, &table_id).await?;
     if table_fingerprint(&table, &columns)?
-        != table_fingerprint(&verified.table, &verified.columns)?
+        != table_fingerprint(&verified.authority.table, &verified.authority.columns)?
     {
         return Err(table_read_conflict());
     }
-    verified.authorization.revalidate(state, ctx).await?;
+    verified
+        .authority
+        .authorization
+        .revalidate(state, ctx)
+        .await?;
     retain_verified_snapshot(
         &storage,
         plan_id,
@@ -299,14 +360,18 @@ pub async fn read_managed_delta_input(
         &table_id,
         reference.delta_version,
         Some(&reference.snapshot_id),
-        true,
+        SnapshotRead::Retained,
     )
     .await?;
-    if explicit_catalog_id(state, ctx, &verified.table).await? != reference.catalog_id {
+    if explicit_catalog_id(state, ctx, &verified.authority.table).await? != reference.catalog_id {
         return Err(table_read_conflict());
     }
     let response = bundle_response(ctx, &verified)?;
-    verified.authorization.revalidate(state, ctx).await?;
+    verified
+        .authority
+        .authorization
+        .revalidate(state, ctx)
+        .await?;
     Ok(response)
 }
 
@@ -331,22 +396,20 @@ fn unsupported_hold() -> UnityCatalogError {
     }
 }
 
-async fn verify_snapshot(
+async fn authorize_snapshot(
     state: &UnityCatalogState,
     ctx: &UnityCatalogRequestContext,
     table_id: &str,
-    version: i64,
-    expected_snapshot_id: Option<&str>,
-    require_co_located: bool,
-) -> UnityCatalogResult<VerifiedSnapshot> {
+    read: SnapshotRead,
+) -> UnityCatalogResult<SnapshotAuthority> {
     let table_auth = authorize_table_access(state, ctx, table_id, Privilege::Select).await?;
     let (table, columns) = load_table(state, ctx, table_id).await?;
-    let storage = scoped_storage(state, ctx)?;
+    let catalog = scoped_storage(state, ctx)?;
     let analytical =
-        resolve_analytical_storage(state.managed_delta_storage.as_ref(), &storage, &table)
+        resolve_analytical_storage(state.managed_delta_storage.as_ref(), &catalog, &table)
             .await
             .map_err(map_catalog_error)?;
-    if require_co_located && analytical.is_some() {
+    if matches!(read, SnapshotRead::Retained) && analytical.is_some() {
         return Err(unsupported_hold());
     }
     let root = DeltaRoot::resolve(state, ctx, &table, analytical.is_some())?;
@@ -361,48 +424,52 @@ async fn verify_snapshot(
         DEFAULT_CREDENTIAL_TTL,
     )
     .await?;
-    let governance = DeltaGovernance::new(&authorization, ctx, &root.uri)?;
+    Ok(SnapshotAuthority {
+        source: SnapshotSource {
+            catalog,
+            analytical,
+            root,
+            fingerprint,
+        },
+        table,
+        columns,
+        authorization,
+    })
+}
+
+async fn verify_snapshot(
+    state: &UnityCatalogState,
+    ctx: &UnityCatalogRequestContext,
+    table_id: &str,
+    version: i64,
+    expected_snapshot_id: Option<&str>,
+    read: SnapshotRead,
+) -> UnityCatalogResult<VerifiedSnapshot> {
+    let initial = authorize_snapshot(state, ctx, table_id, read).await?;
     let snapshot = load_snapshot(
-        &storage,
-        analytical.as_ref().unwrap_or(&storage),
-        &root.paths,
-        &governance,
+        &initial.source.catalog,
+        initial.source.storage(),
+        &initial.source.root.paths,
+        &initial.governance(ctx)?,
         version,
+        read,
     )
     .await?;
-    if analytical.is_some() && !snapshot.matches_allocated_schema() {
+    if initial.source.analytical.is_some() && !snapshot.matches_allocated_schema() {
         return Err(bad_request("delta_read_allocated_schema_mismatch"));
     }
-    let (snapshot_id, identity) = snapshot.identity(ctx, &table.id, &fingerprint, version)?;
+    let (snapshot_id, identity) =
+        snapshot.identity(ctx, &initial.table.id, &initial.source.fingerprint, version)?;
 
-    let final_table_auth = authorize_table_access(state, ctx, table_id, Privilege::Select).await?;
-    let (final_table, final_columns) = load_table(state, ctx, table_id).await?;
-    if table_fingerprint(&final_table, &final_columns)? != fingerprint {
+    let authority = authorize_snapshot(state, ctx, table_id, read).await?;
+    if !initial.source.matches(&authority.source) {
         return Err(table_read_conflict());
     }
-    if resolve_analytical_storage(state.managed_delta_storage.as_ref(), &storage, &final_table)
-        .await
-        .map_err(map_catalog_error)?
-        .is_some()
-        != analytical.is_some()
-    {
-        return Err(table_read_conflict());
-    }
-    let final_authorization = authorize_path_access(
-        state,
-        ctx,
-        &root.uri,
-        CredentialOperation::Read,
-        Some(final_table_auth.target),
-        Some(final_table_auth.observed),
-        DEFAULT_CREDENTIAL_TTL,
-    )
-    .await?;
-    let final_governance = DeltaGovernance::new(&final_authorization, ctx, &root.uri)?;
+    let final_governance = authority.governance(ctx)?;
     for object in &snapshot.objects {
         final_governance.check(&object.identity.path)?;
     }
-    final_authorization.revalidate(state, ctx).await?;
+    authority.authorization.revalidate(state, ctx).await?;
     if expected_snapshot_id.is_some_and(|expected| expected != snapshot_id) {
         return Err(UnityCatalogError::Conflict {
             message: "table_read_snapshot_mismatch".to_string(),
@@ -413,16 +480,14 @@ async fn verify_snapshot(
         ctx,
         table_id,
         &snapshot_id,
-        &final_authorization.observed.published.ledger_watermark,
-        &final_authorization.decision,
+        &authority.authorization.observed.published.ledger_watermark,
+        &authority.authorization.decision,
     );
 
     Ok(VerifiedSnapshot {
-        table: final_table,
-        columns: final_columns,
+        authority,
         identity,
         snapshot,
-        authorization: final_authorization,
     })
 }
 
@@ -504,14 +569,14 @@ struct DeltaGovernance<'a> {
 impl<'a> DeltaGovernance<'a> {
     fn new(
         authorization: &'a AuthorizedCredentialPath,
-        ctx: &'a UnityCatalogRequestContext,
+        workspace: &'a str,
         root: &'a str,
     ) -> UnityCatalogResult<Self> {
         let authority = authorization
             .observed
             .published
             .state
-            .authority_for_path(&ctx.workspace, root)
+            .authority_for_path(workspace, root)
             .map_err(|_| path_denied())?;
         if authorization.decision.authorized_object_id.as_deref() != Some(&authority.object_id)
             || authorization
@@ -524,7 +589,7 @@ impl<'a> DeltaGovernance<'a> {
         }
         Ok(Self {
             authorization,
-            workspace: &ctx.workspace,
+            workspace,
             root,
             authority,
         })
@@ -596,6 +661,7 @@ async fn load_snapshot(
     paths: &DeltaPaths,
     governance: &DeltaGovernance<'_>,
     version: i64,
+    read: SnapshotRead,
 ) -> UnityCatalogResult<Snapshot> {
     let digests = DeltaCommitCoordinator::with_paths(catalog.clone(), paths.clone())
         .pinned_log_digests(version)
@@ -619,6 +685,7 @@ async fn load_snapshot(
             relative,
             &digest,
             remaining.min(MAX_LOG_BYTES),
+            read,
         )
         .await?;
         log.admit(&object.bytes, index == 0)?;
@@ -627,8 +694,16 @@ async fn load_snapshot(
     }
     let metadata = log.metadata.ok_or_else(unsupported_log)?;
     for (path, file) in log.files {
-        let object =
-            read_object(storage, paths, governance, &path, &file.sha256, remaining).await?;
+        let object = read_object(
+            storage,
+            paths,
+            governance,
+            &path,
+            &file.sha256,
+            remaining,
+            read,
+        )
+        .await?;
         if object.identity.byte_size != file.size {
             return Err(changed_object());
         }
@@ -647,6 +722,7 @@ async fn load_snapshot(
 struct SnapshotObject {
     identity: ManagedDeltaSnapshotObject,
     bytes: Bytes,
+    provider_identity: Option<ObjectMeta>,
 }
 
 impl SnapshotObject {
@@ -666,36 +742,54 @@ async fn read_object(
     relative: &str,
     expected_sha256: &str,
     limit: u64,
+    read: SnapshotRead,
 ) -> UnityCatalogResult<SnapshotObject> {
     governance.check(relative)?;
     let path = format!("{}/{relative}", paths.table_root());
-    let meta = storage
-        .head_raw(&path)
-        .await
-        .map_err(|error| table_read_storage_error(&error))?
-        .ok_or_else(|| UnityCatalogError::NotFound {
-            message: "delta_read_object_not_found".to_string(),
-        })?;
-    if meta.size > limit {
+    let (bytes, byte_size, provider_identity) = if matches!(read, SnapshotRead::RangeBinding) {
+        let limit = usize::try_from(limit).map_err(|_| limit_exceeded())?;
+        let (bytes, meta) = storage
+            .get_bounded_for_conditional_range(&path, limit)
+            .await
+            .map_err(|error| table_read_storage_error(&error))?;
+        (bytes, meta.size, Some(meta))
+    } else {
+        let meta = storage
+            .head_raw(&path)
+            .await
+            .map_err(|error| table_read_storage_error(&error))?
+            .ok_or_else(|| UnityCatalogError::NotFound {
+                message: "delta_read_object_not_found".to_string(),
+            })?;
+        if meta.size > limit {
+            return Err(limit_exceeded());
+        }
+        if meta.size == 0 {
+            return Err(changed_object());
+        }
+        let bytes = storage
+            .get_range(&path, 0..meta.size)
+            .await
+            .map_err(|error| table_read_storage_error(&error))?;
+        (bytes, meta.size, None)
+    };
+    if byte_size > limit {
         return Err(limit_exceeded());
     }
-    if meta.size == 0 {
-        return Err(changed_object());
-    }
-    let bytes = storage
-        .get_range(&path, 0..meta.size)
-        .await
-        .map_err(|error| table_read_storage_error(&error))?;
-    if u64::try_from(bytes.len()).ok() != Some(meta.size) || sha256_hex(&bytes) != expected_sha256 {
+    if byte_size == 0
+        || u64::try_from(bytes.len()).ok() != Some(byte_size)
+        || sha256_hex(&bytes) != expected_sha256
+    {
         return Err(changed_object());
     }
     Ok(SnapshotObject {
         identity: ManagedDeltaSnapshotObject {
             path: relative.to_string(),
-            byte_size: meta.size,
+            byte_size,
             sha256: expected_sha256.to_string(),
         },
         bytes,
+        provider_identity,
     })
 }
 

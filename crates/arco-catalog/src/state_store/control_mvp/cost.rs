@@ -5,10 +5,43 @@ use std::cell::RefCell;
 #[cfg(feature = "test-utils")]
 use std::{cell::Cell, collections::BTreeMap};
 #[cfg(feature = "test-utils")]
+type Timing = (std::time::Instant, BTreeMap<&'static str, u128>);
+#[cfg(feature = "test-utils")]
 thread_local! {
     static PHASE: Cell<&'static str> = const { Cell::new("request") };
     static WORK: RefCell<BTreeMap<&'static str,[u64;36]>> = const { RefCell::new(BTreeMap::new()) };
     static BOUNDED_WORK: RefCell<BTreeMap<&'static str, BoundedWork>> = const { RefCell::new(BTreeMap::new()) };
+    static TIMING: RefCell<Option<Timing>> = const { RefCell::new(None) };
+}
+
+#[cfg(feature = "test-utils")]
+fn timing_boundary() {
+    TIMING.with(|timing| {
+        if let Some((started, phases)) = timing.borrow_mut().as_mut() {
+            let now = std::time::Instant::now();
+            *phases.entry(current()).or_default() += now.duration_since(*started).as_nanos();
+            *started = now;
+        }
+    });
+}
+
+#[cfg(feature = "test-utils")]
+pub(super) fn start_timing() {
+    TIMING.with(|timing| {
+        assert!(timing.borrow().is_none(), "phase timing already active");
+        *timing.borrow_mut() = Some((std::time::Instant::now(), BTreeMap::new()));
+    });
+}
+
+#[cfg(feature = "test-utils")]
+pub(super) fn finish_timing() -> BTreeMap<&'static str, u128> {
+    timing_boundary();
+    TIMING.with(|timing| {
+        timing
+            .borrow_mut()
+            .take()
+            .map_or_else(BTreeMap::new, |(_, phases)| phases)
+    })
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) struct NativeWork {
@@ -192,6 +225,8 @@ impl PhaseGuard {
     pub(super) fn enter(phase: &'static str) -> Self {
         let _ = phase;
         #[cfg(feature = "test-utils")]
+        timing_boundary();
+        #[cfg(feature = "test-utils")]
         if !native_capture_active() {
             WORK.with(|work| {
                 work.borrow_mut().entry(phase).or_insert([0; 36]);
@@ -205,6 +240,8 @@ impl PhaseGuard {
 }
 impl Drop for PhaseGuard {
     fn drop(&mut self) {
+        #[cfg(feature = "test-utils")]
+        timing_boundary();
         #[cfg(feature = "test-utils")]
         PHASE.with(|p| p.set(self.prior));
     }
@@ -322,6 +359,33 @@ pub(super) fn now() -> chrono::DateTime<chrono::Utc> {
 #[allow(clippy::indexing_slicing)] // Fixed key created by the assertion's preceding record.
 mod tests {
     use super::{BoundedWork, bounded_work, take, take_bounded_work};
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn phase_timing_is_optional_exclusive_and_restores_after_cancel() {
+        use super::{PhaseGuard, current, finish_timing, start_timing};
+        assert!(finish_timing().is_empty());
+        let outside = std::time::Instant::now();
+        start_timing();
+        {
+            let _outer = PhaseGuard::enter("timing-outer");
+            {
+                let _inner = PhaseGuard::enter("timing-inner");
+                std::hint::black_box(vec![0_u8; 32]);
+            }
+            assert_eq!(current(), "timing-outer");
+        }
+        assert_eq!(current(), "request");
+        let phases = finish_timing();
+        assert_eq!(phases.len(), 3);
+        assert!(phases.values().sum::<u128>() <= outside.elapsed().as_nanos());
+        assert!(finish_timing().is_empty());
+        start_timing();
+        let mut future = Box::pin(super::phase("timing-cancel", std::future::pending::<()>()));
+        assert!(futures::poll!(future.as_mut()).is_pending());
+        drop(future);
+        assert_eq!(current(), "request");
+        assert!(finish_timing().contains_key("timing-cancel"));
+    }
 
     #[test]
     fn bounded_work_is_reported_without_changing_historical_phase_slots() {

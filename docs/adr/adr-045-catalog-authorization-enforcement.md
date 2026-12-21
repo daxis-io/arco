@@ -496,8 +496,8 @@ bootstrap, the grant and principal services, migration and repair.
 - So no new-protocol reservation or adoption happens in a scope until every
   pre-release-1 governance writer for that scope has drained.
 - The operator attests the drain through `authz-cutover --activate-protocol`.
-  That command writes a per-scope **protocol-activation record**. Old binaries
-  ignore the record, and it changes no existing format.
+  That command writes a per-scope **protocol-activation record**. See the
+  activation reader rollout and rollback requirements below.
 - Without that record, release-1 binaries keep using today's protocol in the
   scope. Bootstrap and the grant service refuse to run there, with
   `ledger_protocol_not_active`. This is the **mixed-writer rejection**.
@@ -510,6 +510,61 @@ bootstrap, the grant and principal services, migration and repair.
   drain and a new attestation. A record from an earlier deployment never
   certifies a later drain. How the record identifies its deployment is a
   phase criterion.
+
+The offline admin binary has an internal reader for deployment-registry v3
+evidence. Its future caller must load the reviewed deployment identity projection
+and pass explicitly configured, trusted GCS clients for the independent registry
+and allocated workspace storage. The reader matches both client bucket names
+against that projection before reading, checks the ready ADR-048 allocation
+against the local claim, and verifies the expected attempt and workspace
+generation on the current steady record. One bounded GCS GET supplies both the
+record and the opaque token that versions that registry object. The broader
+evidence carries the reviewed identity, workspace allocation, deployment
+attempt, and workspace generation.
+
+Activation still needs a trusted way to load the reviewed projection, separate
+registry write authority, and an authorized drain attestation for the exact
+workspace allocation, deployment attempt, and generation. The future caller
+must conditionally claim the registry object with the observed version before
+touching the ledger and fail closed if the record changes or the drain ceases
+to hold.
+
+Exact settlement of an already-claimed owned event can use a legacy prefix with
+an explicit version 2 first activation. While the scope is drained, this
+opt-in requires a clean settled watermark and refuses an outstanding pending
+append or reservation at the next slot. The activation's conditional create
+records the watermark's sequence and event ID, or an explicit empty head, in
+the same object. A retry for the same drain returns the stored record, including
+version 1 with its original wire format and no boundary. Exact settlement
+proves the contiguous persisted prefix and its boundary identity, validates
+every retained intent against its event, and requires intents above the boundary.
+The target must be above that boundary. Filler rejection and monotonic watermark
+updates still apply. A legacy append that lands beyond the captured boundary
+is outside the proof's intent exemption.
+
+Both ledger append paths create event objects with `DoesNotExist` at the event
+ID's key. The boundary check relies on that create-only history and on trusted
+storage and restore procedures preserving the activation, watermarks,
+reservations, events and intents as a consistent cut. For an intent-less slot,
+matching the boundary event ID alone cannot detect substituted bytes at the
+same key. Exact settlement rereads the full activation after proof and write
+preconditions to narrow the window for a transition. Conditional writes check
+their own keys, so the drain must still exclude transitions throughout settlement
+and all in-flight writes.
+
+The default activation writer continues to emit version 1. The activation-aware
+reader at `692abc2a` rejects version 2 during deserialization with an unknown-field
+error for `legacyBoundary`, reported as `ledger_protocol_activation_invalid`.
+Upgrade every activation-aware reader, including bootstrap recovery receipt
+readers, before enabling version 2. Compatibility with a selected pre-protocol
+rollback binary requires release qualification under section 14.3. Production
+activation and D12 are deferred.
+
+Version 1 records require an all-owned proof with no backfill. After retirement,
+a fresh drain writes a new version 1 activation. Exact settlement then remains
+unavailable for a prefix with missing legacy intents, even when version 2
+previously allowed proof of that prefix. Taking a new legacy cut at reactivation
+could misclassify previously owned slots whose intents are missing.
 
 **Ownership rules.**
 
@@ -1340,30 +1395,32 @@ before the marker** apart from the compatible writes listed below.
 6. **Release 2.** Release 2 readiness (section 14.4) is checked, then the
    release 2 activation step runs (section 12.3).
 
-**Allowed before the marker.** Each of these writes is compatible with the old
-binary:
+**Allowed before the marker.** Verify these writes against the selected rollback
+binary during release qualification:
 
 - bootstrap events in the existing event format, with no binding fields;
 - events from existing writers, such as the table `SELECT` extension, written
   through the slot protocol;
 - migration `--plan`, which is read-only;
-- intents and the protocol-activation record, which are separate objects;
+- intents and the default version 1 protocol-activation record, which are
+  separate objects (see section 5.2 for version 2 rollout);
 - decision audit objects, which live under a separate root;
 - reservations in today's byte format;
 - fillers that meet the pre-marker compatibility rule in section 5.2.
 
-**Why the old binary preserves their behavior.** The old binary:
+**Pre-marker rollback requirements.** The selected rollback binary must:
 
-- decodes all of these writes;
-- honors metastore-level grants and `Deleted` revokes;
-- ignores privilege names it cannot parse
+- decode the event and reservation formats written before the marker;
+- honor metastore-level grants and `Deleted` revokes;
+- ignore privilege names it cannot parse
   (`crates/arco-catalog/src/authz/grants.rs:31`);
-- ignores intents, the activation record and audit objects;
-- replays a pre-marker filler with no effect on state.
+- preserve replay and serving behavior in the presence of intents, the
+  activation record and audit objects;
+- replay a pre-marker filler with no effect on state.
 
-**Rollback before the marker** keeps the bootstrap admin and every legacy allow
-and revoke. The grant service and A1 are not active before the marker, so a
-rollback loses nothing. It is a whole-scope swap (section 5.2).
+A qualified **rollback before the marker** must preserve the bootstrap admin
+and every legacy allow and revoke. The grant service and A1 stay inactive before
+the marker. Rollback is a whole-scope swap (section 5.2).
 
 **Not allowed before the marker:**
 

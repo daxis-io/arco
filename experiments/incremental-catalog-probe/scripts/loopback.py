@@ -81,6 +81,12 @@ def exercise(executable):
     assert consolidated["work"]["head_reads"] == 1
     assert consolidated["work"]["range_reads"] == consolidated["work"]["put_attempts"] == 2
     assert rows[-2]["if_none_match"] == "*" and rows[-1]["if_match"]
+    checkpointed, rows = phase("cached-checkpoint")
+    assert [row["method"] for row in rows] == ["GET", "GET", "PUT", "PUT"], rows
+    assert checkpointed["work"]["head_reads"] == checkpointed["work"]["range_reads"] == 1
+    assert checkpointed["work"]["put_attempts"] == 2
+    assert "/checkpoints/" in rows[-2]["path"] and rows[-2]["if_none_match"] == "*"
+    assert rows[-1]["path"].endswith("/head.json") and rows[-1]["if_match"]
     verified, rows = phase("cached-verify", json.dumps(cached["token"]), json.dumps(cached["records"]))
     assert verified["replayed"] and verified["exact_four_records"]
     assert not any(row["method"] == "PUT" for row in rows)

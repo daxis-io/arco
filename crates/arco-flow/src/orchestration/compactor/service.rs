@@ -1445,10 +1445,10 @@ impl MicroCompactor {
                 manifest.revision_ulid.clone_from(&new_revision);
                 // A worker-pull publication stamps the acceptances it first selects with
                 // the revision it assigns, in this same candidate.
-                if pull.is_some()
+                if let Some(update) = pull
                     && let Some(authority) = manifest.worker_pull.as_mut()
                 {
-                    authority.stamp_acceptance_revision(&new_revision);
+                    authority.stamp_acceptance_revision(&new_revision, update.binding_key.expose());
                 }
                 manifest.published_at = Utc::now();
                 let publish = self

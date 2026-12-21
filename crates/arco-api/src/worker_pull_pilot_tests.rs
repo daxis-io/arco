@@ -1494,6 +1494,8 @@ async fn durable_wake_draft_binds_one_keyed_acceptance_across_lost_reply_and_new
     assert_eq!(wake["pending"], true);
     // The entry names the fenced revision that first selected the acceptance.
     assert_eq!(wake["acceptance_revision"], selected["revision_ulid"]);
+    // The stamp is bound to the entry by a MAC, so a stamp the publication did not mint fails.
+    assert!(wake["binding_mac"].is_string());
     assert_eq!(
         selected["worker_pull"]["accepted_runs"]
             .as_object()
@@ -1605,7 +1607,7 @@ async fn durable_wake_draft_binds_one_keyed_acceptance_across_lost_reply_and_new
     let manifest_key = selected_manifest_key(&fixture).await;
     let original_manifest = fixture.backend.inner.get(&manifest_key).await.unwrap();
     // (label, corruption, expected status, expected message, undecodable at the reader)
-    let cases: [Corruption; 10] = [
+    let cases: [Corruption; 12] = [
         (
             "both wake fields removed",
             |manifest: &mut Value, run: &str| {
@@ -1708,6 +1710,28 @@ async fn durable_wake_draft_binds_one_keyed_acceptance_across_lost_reply_and_new
             },
             StatusCode::CONFLICT,
             "selected worker-pull wake binding does not match its acceptance",
+            false,
+        ),
+        (
+            "acceptance revision is the successor's own revision",
+            |manifest: &mut Value, run: &str| {
+                // The selected manifest is the successor, so its own revision is the wrong stamp.
+                let successor = manifest["revision_ulid"].clone();
+                manifest["worker_pull"]["accepted_runs"][run]["wake"]["acceptance_revision"] =
+                    successor;
+            },
+            StatusCode::CONFLICT,
+            "selected worker-pull wake revision is not bound to its acceptance",
+            false,
+        ),
+        (
+            "acceptance revision that never published",
+            |manifest: &mut Value, run: &str| {
+                manifest["worker_pull"]["accepted_runs"][run]["wake"]["acceptance_revision"] =
+                    json!("01JZ5V8Q2KQ0M7A9B3C4D5E6F7");
+            },
+            StatusCode::CONFLICT,
+            "selected worker-pull wake revision is not bound to its acceptance",
             false,
         ),
     ];

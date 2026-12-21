@@ -325,14 +325,50 @@ struct ImmediateWake {
     // same candidate, so no successor revision rewrites it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     acceptance_revision: Option<String>,
+    // Hex HMAC over the entry and the stamped revision, keyed by the host's claim key.
+    // Only the publication that mints the stamp can produce it, so a revision that is
+    // not this acceptance's own fails verification in O(1), with no history walk.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    binding_mac: Option<String>,
     pending: bool,
 }
 
 /// The only wake generation a draft acceptance can carry.
 const DRAFT_WAKE_GENERATION: u64 = 1;
 
+/// Domain separator for the acceptance-revision binding. It is distinct from the receipt
+/// and capability labels that share the claim key.
+const WAKE_BINDING_LABEL: &str = "arco/flow/worker-pull/immediate-wake-binding/v1";
+
 fn wake_delivery_id(run_id: &str, generation: u64) -> String {
     format!("wake:{run_id}:{generation}")
+}
+
+/// Keys the acceptance revision to the entry it stamps. Each field is length-prefixed,
+/// so no two distinct entries and revisions share an input.
+fn wake_binding_mac(
+    key: &[u8; 32],
+    run_id: &str,
+    identity: &AcceptedIdentity,
+    wake: &ImmediateWake,
+    revision: &str,
+) -> Hmac<Sha256> {
+    let fields = [
+        WAKE_BINDING_LABEL,
+        run_id,
+        identity.plan_id.as_str(),
+        identity.sha256.as_str(),
+        wake.acceptance_event_id.as_str(),
+        wake.delivery_id.as_str(),
+        revision,
+    ];
+    let mut mac = hmac(key);
+    for field in fields {
+        mac.update(&u64::try_from(field.len()).unwrap_or(u64::MAX).to_be_bytes());
+        mac.update(field.as_bytes());
+    }
+    mac.update(&wake.generation.to_be_bytes());
+    mac
 }
 
 /// Binds the draft wake capability to the run and plan events, as the
@@ -409,12 +445,19 @@ impl PullState {
     /// Stamps every unstamped draft acceptance with the revision this publication
     /// assigns. Only the publication that first selects an acceptance calls this, so
     /// successor revisions keep the original stamp.
-    pub(crate) fn stamp_acceptance_revision(&mut self, revision: &str) {
-        for identity in self.accepted_runs.values_mut() {
-            if let Some(wake) = identity.wake.as_mut()
-                && wake.acceptance_revision.is_none()
-            {
+    pub(crate) fn stamp_acceptance_revision(&mut self, revision: &str, key: &[u8; 32]) {
+        for (run_id, identity) in &mut self.accepted_runs {
+            let Some(wake) = identity.wake.as_ref() else {
+                continue;
+            };
+            if wake.acceptance_revision.is_some() {
+                continue;
+            }
+            let mac = wake_binding_mac(key, run_id, identity, wake, revision);
+            let binding = hex::encode(mac.finalize().into_bytes());
+            if let Some(wake) = identity.wake.as_mut() {
                 wake.acceptance_revision = Some(revision.to_owned());
+                wake.binding_mac = Some(binding);
             }
         }
     }
@@ -429,6 +472,7 @@ impl PullState {
         &self,
         storage: &ScopedStorage,
         manifest: &OrchestrationManifest,
+        key: &[u8; 32],
     ) -> PullResult<()> {
         let capable = crate::orchestration::compactor::manifest_supports(
             manifest,
@@ -478,6 +522,17 @@ impl PullState {
             {
                 return Err(PullError::Conflict(
                     "selected worker-pull wake binding does not match the accepted plan",
+                ));
+            }
+            // Checked after the plan, so a wrong trigger keeps its own message. This is the
+            // constant-cost check that rejects a stamp the publication did not mint.
+            let revision = wake.acceptance_revision.as_deref().unwrap_or_default();
+            let mac = wake_binding_mac(key, run_id, identity, wake, revision);
+            let bound = hex::decode(wake.binding_mac.as_deref().unwrap_or_default())
+                .is_ok_and(|bytes| mac.verify_slice(&bytes).is_ok());
+            if !bound {
+                return Err(PullError::Conflict(
+                    "selected worker-pull wake revision is not bound to its acceptance",
                 ));
             }
         }
@@ -563,6 +618,8 @@ pub(crate) struct PullUpdate<'a> {
     pub(crate) valid_before: Option<DateTime<Utc>>,
     pub(crate) clock: Clock,
     pub(super) pointer_claim: Option<&'a ClaimedPointer<'a>>,
+    // Keys the acceptance-revision binding that the publication stamps.
+    pub(crate) binding_key: Redacted<[u8; 32]>,
     pub(crate) selected_terminal_replay: bool,
 }
 
@@ -936,6 +993,7 @@ impl WorkerPull {
                             delivery_id: wake_delivery_id(run_id, DRAFT_WAKE_GENERATION),
                             acceptance_event_id: acceptance_event_id.clone(),
                             acceptance_revision: None,
+                            binding_mac: None,
                             pending: true,
                         }),
                     },
@@ -1566,7 +1624,9 @@ impl WorkerPull {
             .unwrap_or_else(|| self.initial_state());
         self.validate_authority(&fold, &authority)?;
         // Fail closed on a marked acceptance whose selected wake binding is incomplete.
-        authority.validate_wakes(&self.storage, &manifest).await?;
+        authority
+            .validate_wakes(&self.storage, &manifest, self.config.claim_key.expose())
+            .await?;
         #[cfg(test)]
         self.load_fixture_terminal_runs(&fold, &mut authority)
             .await?;
@@ -1601,6 +1661,7 @@ impl WorkerPull {
             valid_before: decision.valid_before,
             clock: self.clock.clone(),
             pointer_claim: claim,
+            binding_key: self.config.claim_key.clone(),
             selected_terminal_replay: self.selected_terminal_replay,
         };
         let (published, compacted_projection) = self

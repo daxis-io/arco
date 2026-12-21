@@ -680,6 +680,7 @@ async fn run_preview(benchmark: bool) {
         assert!(observed && cfg!(target_os = "linux"));
         observer::campaign_identity(nonce.to_str().unwrap())
     });
+    assert_eq!(observed, campaign.is_some());
     let clock_ns = || campaign.as_ref().map(|_| observer::monotonic_ns());
     if observed {
         object_store::QUALIFICATION_LOOPBACK_ATTEMPT
@@ -1069,12 +1070,11 @@ async fn serve_control(listener: UnixListener, admin: &SelectAdmin<'_>, journal:
             }
             command => match (journal, std::str::from_utf8(command)) {
                 (Some(journal), Ok(command))
-                    if command
-                        .strip_suffix('\n')
-                        .and_then(|s| s.strip_prefix("observe "))
-                        .is_some_and(|origin| {
-                            observer::activate(origin, &env::var("AWS_ENDPOINT").unwrap(), journal)
-                        }) =>
+                    if observer::activate_command(
+                        command,
+                        &env::var("AWS_ENDPOINT").unwrap(),
+                        journal,
+                    ) =>
                 {
                     "observing\n"
                 }

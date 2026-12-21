@@ -59,6 +59,13 @@ jobs:
           toolchain: 1.95.0
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - run: python3 -B crates/arco-api/tests/local_governed_delta_preview_handoff_test.py
+      - name: Check production storage feature isolation
+        run: |
+          cargo tree --locked -p arco-api --features full -e normal,build,features -i object_store > "$RUNNER_TEMP/preview-normal-features"
+          if grep -F 'object_store feature "qualification-http-observer"' "$RUNNER_TEMP/preview-normal-features"; then
+            exit 1
+          fi
       - run: cargo fmt --all --check
       - run: cargo clippy --locked -p arco-uc --lib -- -D warnings
       - run: cargo clippy --locked -p arco-api --features aws --test unity_catalog_table_read_production -- -D warnings
@@ -73,9 +80,12 @@ jobs:
           jq -cn --args '$ARGS.positional' -- "${command[@]}" > "$RUNNER_TEMP/preview-build-argv.json"
           "${command[@]}" | tee "$RUNNER_TEMP/preview-cargo.log" | sed '/^{/d'
       - name: Exercise observed transport against synthetic loopback replies
-        run: >-
-          cargo test --locked -p arco-api --features aws --test unity_catalog_table_read_production --
-          --ignored --exact local_governed_delta_preview::observer::observed_owner_wire_correlation
+        run: |
+          wire_test=local_governed_delta_preview::observer::observed_owner_wire_correlation
+          cargo test --locked -p arco-api --features aws --test unity_catalog_table_read_production -- \
+            --ignored --exact "$wire_test" | tee "$RUNNER_TEMP/preview-wire-test.log"
+          grep -Fx 'running 1 test' "$RUNNER_TEMP/preview-wire-test.log"
+          grep -Fx "test $wire_test ... ok" "$RUNNER_TEMP/preview-wire-test.log"
       - run: cargo test --locked -p arco-api --lib governed_catalog_config_requires_exact_admission_and_reader_jwt
       - name: Seal tested benchmark actor
         if: env.PREVIEW_ACTOR_HEAD != ''

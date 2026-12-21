@@ -554,6 +554,14 @@ impl RetryableRequest {
             };
             #[cfg(feature = "qualification-http-observer")]
             if let Some(attempt) = &attempt {
+                assert!(
+                    matches!(*request.method(), http::Method::GET | http::Method::HEAD)
+                        && request.uri().scheme_str() == Some("http")
+                        && request.uri().host() == Some("127.0.0.1")
+                        && attempt.authority.host() == "127.0.0.1"
+                        && attempt.authority.port_u16().is_some_and(|port| port > 1024),
+                    "qualification routing requires a loopback read"
+                );
                 let mut uri = request.uri().clone().into_parts();
                 let signed_host = uri.authority.replace(attempt.authority.clone()).unwrap();
                 request.headers_mut().insert(

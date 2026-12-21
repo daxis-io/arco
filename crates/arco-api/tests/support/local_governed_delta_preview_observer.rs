@@ -3,13 +3,13 @@
 use std::collections::HashSet;
 use std::fs::{self, File, OpenOptions};
 use std::io::Write as _;
-use std::os::unix::fs::OpenOptionsExt as _;
+use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use axum::extract::Request;
-use axum::http::{HeaderMap, Method, header};
+use axum::http::{HeaderMap, Method, header, uri::Authority};
 use axum::middleware::Next;
 use axum::response::Response;
 use object_store::QualificationHttpAttempt;
@@ -17,7 +17,7 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 struct Capture {
-    authority: String,
+    authority: Authority,
     journal: Mutex<File>,
     owner_ids: Mutex<HashSet<Uuid>>,
 }
@@ -34,17 +34,73 @@ tokio::task_local! {
     static OWNER_CALL: Arc<OwnerCall>;
 }
 
-fn observer_authority(origin: &str, upstream: &str) -> Option<String> {
+fn observer_authority(origin: &str, upstream: &str) -> Option<Authority> {
     let authority = origin.strip_prefix("http://")?;
     let port: u16 = authority.strip_prefix("127.0.0.1:")?.parse().ok()?;
     (port > 1024 && authority == format!("127.0.0.1:{port}") && origin != upstream)
-        .then(|| authority.to_string())
+        .then(|| authority.parse().unwrap())
 }
 
-pub(super) fn activate(origin: &str, upstream: &str, journal: &Path) -> bool {
+fn recorder_owns_listener(pid: u32, port: u16) -> Option<()> {
+    let process = std::path::PathBuf::from(format!("/proc/{pid}"));
+    for namespace in ["net", "time"] {
+        let name = format!("ns/{namespace}");
+        if fs::read_link(process.join(&name)).ok()?
+            != fs::read_link(Path::new("/proc/self").join(name)).ok()?
+        {
+            return None;
+        }
+    }
+    let listeners = fs::read_to_string("/proc/self/net/tcp").ok()?;
+    let address = format!("0100007F:{port:04X}");
+    let mut inodes = listeners.lines().skip(1).filter_map(|line| {
+        let mut fields = line.split_ascii_whitespace().skip(1);
+        let local = fields.next()?;
+        let state = fields.nth(1)?;
+        (local == address && state == "0A").then_some(())?;
+        fields.nth(5)
+    });
+    let socket = format!("socket:[{}]", inodes.next()?);
+    if inodes.next().is_some() {
+        return None;
+    }
+    fs::read_dir(process.join("fd"))
+        .ok()?
+        .flatten()
+        .any(|fd| fs::read_link(fd.path()).is_ok_and(|target| target == Path::new(&socket)))
+        .then_some(())
+}
+
+pub(super) fn activate_command(command: &str, upstream: &str, journal: &Path) -> bool {
+    let Some((origin, pid)) = command
+        .strip_suffix('\n')
+        .and_then(|s| s.strip_prefix("observe "))
+        .and_then(|s| s.split_once(' '))
+    else {
+        return false;
+    };
+    let Ok(pid) = pid.parse::<u32>() else {
+        return false;
+    };
+    if pid <= 1 || pid > i32::MAX.unsigned_abs() {
+        return false;
+    }
+    let marker = journal.with_file_name("observer-admitted");
+    if !fs::symlink_metadata(marker)
+        .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o777 == 0o600)
+    {
+        return false;
+    }
+    activate(origin, upstream, pid, journal)
+}
+
+fn activate(origin: &str, upstream: &str, pid: u32, journal: &Path) -> bool {
     let Some(authority) = observer_authority(origin, upstream) else {
         return false;
     };
+    if recorder_owns_listener(pid, authority.port_u16().unwrap()).is_none() {
+        return false;
+    }
     if CAPTURE.get().is_some() {
         return false;
     }
@@ -227,7 +283,7 @@ pub(super) fn select_attempt(
         finished: false,
     };
     Some(QualificationHttpAttempt {
-        authority: capture.authority.parse().unwrap(),
+        authority: capture.authority.clone(),
         finish: Box::new(move |status, id| attempt.record(status, id)),
     })
 }
@@ -236,7 +292,9 @@ pub(super) fn select_attempt(
 fn observer_requires_a_distinct_canonical_loopback_origin() {
     let upstream = "http://127.0.0.1:9000";
     assert_eq!(
-        observer_authority("http://127.0.0.1:9001", upstream).as_deref(),
+        observer_authority("http://127.0.0.1:9001", upstream)
+            .as_ref()
+            .map(Authority::as_str),
         Some("127.0.0.1:9001")
     );
     for invalid in [
@@ -395,10 +453,29 @@ async fn observed_owner_wire_correlation() {
 
     let directory = tempfile::tempdir().unwrap();
     let journal = directory.path().join("attempts.jsonl");
-    assert!(!activate(&upstream, &upstream, &journal));
+    let pid = std::process::id();
+    let command = format!("observe {observer_origin} {pid}\n");
+    assert!(!activate_command(&command, &upstream, &journal));
+    OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .mode(0o600)
+        .open(directory.path().join("observer-admitted"))
+        .unwrap();
+    assert!(!activate_command(
+        &format!("observe {upstream} {pid}\n"),
+        &upstream,
+        &journal
+    ));
+    assert!(!activate_command(
+        &format!("observe {observer_origin} 2147483647\n"),
+        &upstream,
+        &journal
+    ));
     assert!(!journal.exists());
-    assert!(activate(&observer_origin, &upstream, &journal));
-    assert!(!activate(&observer_origin, &upstream, &journal));
+    assert!(activate_command(&command, &upstream, &journal));
+    assert!(!activate_command(&command, &upstream, &journal));
+    assert!(select_attempt(&Method::PUT, "/bucket/tables/probe", None, 1, 0).is_none());
     let denied_id = "22222222222242228222222222222222";
     let read = call_owner(&app, "/read", caller_id).await;
     let failed = call_owner(&app, "/read", caller_id).await;
@@ -452,6 +529,25 @@ async fn observed_owner_wire_correlation() {
         failed_row["owner_request_id"],
         denied_row["owner_request_id"]
     );
+    let cancelled = Arc::new(OwnerCall {
+        id: "cancelled-head".into(),
+        attempts: AtomicUsize::new(0),
+        incomplete: AtomicBool::new(false),
+    });
+    OWNER_CALL
+        .scope(cancelled.clone(), async {
+            let attempt =
+                select_attempt(&Method::HEAD, "/bucket/tables/probe", None, 99, 0).unwrap();
+            drop(attempt);
+        })
+        .await;
+    assert!(cancelled.incomplete.load(Ordering::Relaxed));
+    let contents = fs::read_to_string(directory.path().join("attempts.jsonl")).unwrap();
+    let row: Value = serde_json::from_str(contents.lines().last().unwrap()).unwrap();
+    assert_eq!(row["event"], "provider_attempt");
+    assert_eq!(row["method"], "HEAD");
+    assert!(row["status"].is_null());
+    assert!(row["provider_request_id"].is_null());
     direct.abort();
     observed.abort();
 }

@@ -1,25 +1,29 @@
 """Qualify and optionally serve the pinned #690 owner against fresh private MinIO.
 
-With --benchmark-orders-packet --serve --observer, start the recorder after receipt.json
-using its benchmark_observer fixture mapping and source.json's minio_origin as upstream.
-Activate once with control <socket> observe http://127.0.0.1:<port> and wait for observing
-before sending benchmark requests. Only reads of analytical storage use this endpoint.
-
-Match the owner response x-request-id to owner_response and provider_attempt JSONL rows.
-A single canonical, unused caller UUIDv4 is echoed unchanged. Missing, malformed and
-reused IDs are replaced. A caller supplying its own ID must verify the echo before joining.
-Require one owner_response, evidence_complete, its exact attempt_count, and a one-to-one
-join on provider_request_id with the recorder, including matching statuses. Reject
-missing or duplicate IDs and unmatched recorder traffic. Attempt intervals end at
-response headers. The recorder measures the body separately. The count command remains
-the process-lifetime analytical-attempt total, including pre-admission fixture checks.
-
-For campaign admission on Linux, supply --campaign-nonce with the collector's 32-digit
-lowercase hex nonce. After receipt.json appears, read benchmark-setup.json from the same
-private directory. Verify mode 0600, campaign nonce, boot ID, time namespace, packet
-pins and the hash of the raw receipt.json bytes. The seed interval covers the actor's
-fixture storage setup through the final seed readbacks. It excludes MinIO provisioning
+For an observed Linux campaign, launch with --benchmark-orders-packet --serve --observer
+and --campaign-nonce (the collector's 32-digit lowercase hex nonce). Wait for this
+launcher to print receipt.json. It independently verifies the private setup against
+the current boot and time namespace, its own launch/run, the validated packet, and
+the exact owner receipt before allowing observer activation. Seed time covers the
+actor's fixture setup through its final seed readbacks, excluding MinIO provisioning
 and readiness probes. Keep the preparation handle in the private handoff.
+
+Start the recorder with receipt.json's benchmark_observer mapping and source.json's
+minio_origin. Run control <socket> observe <ready-loopback-url> --recorder-pid <pid>
+and wait for observing before sending benchmark calls. Use the PID visible to the actor.
+The actor checks that PID owns the exact loopback listener at activation. Keep the recorder alive through drain in
+the isolated fixture network namespace. Plain HTTP cannot authenticate a replacement
+listener. The launcher reports no measured arm.
+
+Arco emits owner and analytical provider-attempt rows. A unique canonical caller
+UUIDv4 is echoed; callers supplying an ID verify that echo. Each provider span ends
+at headers or an observed transport failure/cancellation. A dropped in-flight
+attempt can have null status and provider ID; an interrupted process can leave no
+completion row. evidence_complete covers provider IDs for reported attempts only.
+The Turntable #124 recorder owns the one-to-one provider-ID/status join, uniqueness,
+interval containment, counts, and complete body evidence. Preserve partial rows but
+reject the affected arm if any required evidence is absent or ambiguous. The count
+command remains the process-lifetime analytical-attempt total including setup.
 
 Reader A can list on the same preparation before its expiry using the bound identity
 and exact snapshot. The service returns a TTL, so the handoff brackets expiry using the
@@ -45,7 +49,7 @@ import tempfile
 import time
 from urllib.error import HTTPError, URLError
 from urllib.request import ProxyHandler, build_opener
-from uuid import uuid4
+from uuid import UUID, uuid4
 from xml.etree import ElementTree
 
 
@@ -168,24 +172,94 @@ def fixture_actor(orders_fixture, benchmark_packet):
 def observer_options(benchmark_packet, serve, observer, campaign_nonce):
     if observer and not (benchmark_packet and serve):
         raise ValueError("--observer requires --benchmark-orders-packet and --serve")
-    if campaign_nonce is not None and (
-        not observer or sys.platform != "linux" or not re.fullmatch(r"[0-9a-f]{32}", campaign_nonce)
-    ):
-        raise ValueError("--campaign-nonce requires Linux, --observer, and 32 lowercase hex digits")
+    if observer or campaign_nonce is not None:
+        if not observer or sys.platform != "linux" or not re.fullmatch(
+            r"[0-9a-f]{32}", campaign_nonce or ""
+        ):
+            raise ValueError("--observer requires Linux and --campaign-nonce with 32 lowercase hex digits")
 
 
-def check_observer_handoff(receipt, campaign_nonce):
+def campaign_identity(nonce):
+    return {
+        "nonce": nonce, "clock": "CLOCK_MONOTONIC", "unit": "ns",
+        "boot_id": str(UUID(Path("/proc/sys/kernel/random/boot_id").read_text().strip())),
+        "time_namespace": os.readlink("/proc/self/ns/time"),
+    }
+
+
+def canonical_digest(value):
+    return sha256(json.dumps(value, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+def check_observer_handoff(receipt, nonce, run_id, packet_members, launch_ns):
     raw = receipt.read_bytes()
-    if json.loads(raw).get("benchmark_observer", {}).get("schema_version") != 1:
+    owner = json.loads(raw)
+    observer = owner.get("benchmark_observer", {})
+    if observer.get("schema_version") != 1:
         raise RuntimeError("actor did not publish the requested observer handoff")
-    if campaign_nonce is not None:
-        path = receipt.with_name("benchmark-setup.json")
-        if not path.is_file() or path.is_symlink() or path.stat().st_mode & 0o777 != 0o600:
-            raise RuntimeError("actor did not publish a private benchmark setup handoff")
-        handoff = json.loads(path.read_bytes())
-        if (handoff.get("campaign", {}).get("nonce") != campaign_nonce
-                or handoff.get("owner_receipt_sha256") != sha256(raw).hexdigest()):
-            raise RuntimeError("benchmark setup handoff does not bind the campaign and receipt")
+    path = receipt.with_name("benchmark-setup.json")
+    if not path.is_file() or path.is_symlink() or path.stat().st_mode & 0o777 != 0o600:
+        raise RuntimeError("actor did not publish a private benchmark setup handoff")
+    handoff = json.loads(path.read_bytes())
+    if (handoff.get("schema_version") != 1 or handoff.get("campaign") != campaign_identity(nonce)
+            or handoff.get("owner_receipt_sha256") != sha256(raw).hexdigest()):
+        raise RuntimeError("benchmark setup handoff does not bind the host, campaign and receipt")
+
+    manifest_bytes = packet_members["manifest.json"]
+    manifest = json.loads(manifest_bytes)
+    files = manifest["files"]
+    manifest_sha, files_sha = sha256(manifest_bytes).hexdigest(), canonical_digest(files)
+    identity = dict(owner.get("input_identity", {}))
+    snapshot_id = identity.pop("snapshot_id", None)
+    table = identity.get("table_id")
+    if not isinstance(table, str) or not re.fullmatch(
+        r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", table
+    ):
+        raise RuntimeError("benchmark owner receipt has an invalid table identity")
+    workspace = f"preview-{run_id}"
+    pin = owner.get("fixture_pin", {})
+    if (
+        owner.get("fixture_profile") != "benchmark-orders"
+        or handoff.get("fixture_run_id") != run_id
+        or observer.get("bucket") != f"arco-preview-{run_id}"
+        or observer.get("prefix") != f"tenant=tenant1/workspace={workspace}/tables/{table}/"
+        or observer.get("paths") != [member["path"] for member in files]
+        or observer.get("clock") != "host-monotonic"
+        or observer.get("owner_request_id_header") != "x-request-id"
+        or observer.get("journal") != str(receipt.with_name("arco-provider-attempts.jsonl"))
+        or owner.get("control_socket") != str(receipt.with_name("control.sock"))
+        or handoff.get("fixture_manifest_sha256") != manifest_sha
+        or pin.get("manifest_sha256") != manifest_sha
+        or handoff.get("fixture_files_sha256") != files_sha
+        or pin.get("files_sha256") != files_sha
+        or pin.get("fixture") != manifest["fixture"]
+        or pin.get("manifest_version") != manifest["manifest_version"]
+        or pin.get("delta_table_id") != manifest["delta"]["table_id"]
+        or pin.get("delta_version") != manifest["delta"]["version"]
+        or identity.get("tenant") != "tenant1" or identity.get("workspace") != workspace
+        or identity.get("delta_table_id") != manifest["delta"]["table_id"]
+        or identity.get("delta_version") != manifest["delta"]["version"]
+        or identity.get("manifest_sha256") != files_sha
+        or identity.get("byte_size") != sum(member["byte_size"] for member in files)
+        or snapshot_id != canonical_digest(identity)
+        or owner.get("manifest") != files
+    ):
+        raise RuntimeError("benchmark setup handoff does not bind the launched fixture and packet")
+
+    seed = handoff.get("seed", {})
+    start, end = seed.get("start_ns"), seed.get("end_ns")
+    if (type(start) is not int or type(end) is not int
+            or not 0 < launch_ns <= start < end < time.clock_gettime_ns(time.CLOCK_MONOTONIC)):
+        raise RuntimeError("benchmark seed interval is outside the actor launch")
+    prep = handoff.get("reader_a", {})
+    if prep.get("principal") != "user_reader" or prep.get("input_identity") != owner["input_identity"]:
+        raise RuntimeError("benchmark readiness preparation does not bind reader A and the fixture")
+
+
+def admit_observer(receipt, nonce, run_id, packet_members, launch_ns):
+    check_observer_handoff(receipt, nonce, run_id, packet_members, launch_ns)
+    fd = os.open(receipt.with_name("observer-admitted"), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+    os.close(fd)
 
 
 def run(actor, axon, orders_fixture, serve, storage_parent, benchmark_packet=None,
@@ -271,6 +345,7 @@ def run(actor, axon, orders_fixture, serve, storage_parent, benchmark_packet=Non
             actor_env["ARCO_PREVIEW_SERVE"] = "1"
         actor_log = directory / "owner.log"
         try:
+            launch_ns = time.clock_gettime_ns(time.CLOCK_MONOTONIC) if observer else None
             with child([actor, "--ignored", "--exact", test], actor_env, actor_log) as owner:
                 receipt = directory / "receipt.json"
                 deadline = time.monotonic() + 120
@@ -281,7 +356,7 @@ def run(actor, axon, orders_fixture, serve, storage_parent, benchmark_packet=Non
                 if not receipt.exists():
                     raise RuntimeError(f"owner qualification failed; see {actor_log}")
                 if observer:
-                    check_observer_handoff(receipt, campaign_nonce)
+                    admit_observer(receipt, campaign_nonce, run_id, verified, launch_ns)
                 print(receipt, flush=True)
                 shutdown_deadline = deadline + (3600 if serve else 0)
                 while owner.poll() is None and minio.poll() is None:
@@ -296,14 +371,16 @@ def run(actor, axon, orders_fixture, serve, storage_parent, benchmark_packet=Non
                     (directory / name).unlink(missing_ok=True)
 
 
-def control(path, command, origin=None):
+def control(path, command, origin=None, recorder_pid=None):
     if command == "observe":
         match = re.fullmatch(r"http://127\.0\.0\.1:([1-9][0-9]{0,4})", origin or "")
         if not match or not 1024 < int(match[1]) <= 65535:
             raise ValueError("observe requires a canonical http://127.0.0.1:<port> origin")
-        command += " " + origin
-    elif origin is not None:
-        raise ValueError("an observer origin is only valid with observe")
+        if type(recorder_pid) is not int or not 1 < recorder_pid <= (1 << 31) - 1:
+            raise ValueError("observe requires --recorder-pid")
+        command += f" {origin} {recorder_pid}"
+    elif origin is not None or recorder_pid is not None:
+        raise ValueError("an observer origin and recorder PID are only valid with observe")
     with socket.socket(socket.AF_UNIX) as connection:
         connection.settimeout(20)
         connection.connect(str(path))
@@ -335,6 +412,7 @@ def main():
     command.add_argument("socket", type=Path)
     command.add_argument("command", choices=("revoke", "restore", "count", "observe", "stop"))
     command.add_argument("origin", nargs="?")
+    command.add_argument("--recorder-pid", type=int)
     args = parser.parse_args()
     if args.mode == "run":
         try:
@@ -351,7 +429,7 @@ def main():
             args.serve, args.storage_parent, args.benchmark_orders_packet, args.observer, args.campaign_nonce)
     else:
         try:
-            control(args.socket, args.command, args.origin)
+            control(args.socket, args.command, args.origin, args.recorder_pid)
         except ValueError as error:
             parser.error(str(error))
 

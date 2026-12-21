@@ -11,9 +11,11 @@ and readiness probes. Keep the preparation handle in the private handoff.
 Start the recorder with receipt.json's benchmark_observer mapping and source.json's
 minio_origin. Run control <socket> observe <ready-loopback-url> --recorder-pid <pid>
 and wait for observing before sending benchmark calls. Use the PID visible to the actor.
-The actor checks that PID owns the exact loopback listener at activation. Keep the recorder alive through drain in
-the isolated fixture network namespace. Plain HTTP cannot authenticate a replacement
-listener. The launcher reports no measured arm.
+At activation, the actor checks that PID owns the IPv4 loopback listener and that
+neither TCP socket table has another listener on the port. Keep the recorder and
+its listener alive through drain in the isolated fixture network namespace.
+Plain HTTP cannot authenticate a replacement listener. The launcher reports no
+measured arm.
 
 Arco emits owner and analytical provider-attempt rows. A unique canonical caller
 UUIDv4 is echoed; callers supplying an ID verify that echo. Each provider span ends

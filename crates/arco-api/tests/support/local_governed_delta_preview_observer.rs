@@ -41,6 +41,38 @@ fn observer_authority(origin: &str, upstream: &str) -> Option<Authority> {
         .then(|| authority.parse().unwrap())
 }
 
+fn unique_loopback_listener<'a>(tcp: &'a str, tcp6: &'a str, port: u16) -> Option<&'a str> {
+    let loopback = format!(
+        "{:08X}",
+        u32::from_ne_bytes(std::net::Ipv4Addr::LOCALHOST.octets())
+    );
+    let mut listener = None;
+    for (ipv4, table) in [(true, tcp), (false, tcp6)] {
+        let mut lines = table.lines();
+        if lines.next()?.split_ascii_whitespace().nth(1)? != "local_address" {
+            return None;
+        }
+        for line in lines {
+            let mut fields = line.split_ascii_whitespace().skip(1);
+            let (address, local_port) = fields.next()?.rsplit_once(':')?;
+            let state = u8::from_str_radix(fields.nth(1)?, 16).ok()?;
+            if u16::from_str_radix(local_port, 16).ok()? != port || state != 0x0a {
+                continue;
+            }
+            // Reject every other listener on the port, regardless of bind or reuse options.
+            if !ipv4 || address != loopback || listener.is_some() {
+                return None;
+            }
+            let inode = fields.nth(5)?;
+            if inode.parse::<u64>().ok()? == 0 {
+                return None;
+            }
+            listener = Some(inode);
+        }
+    }
+    listener
+}
+
 fn recorder_owns_listener(pid: u32, port: u16) -> Option<()> {
     let process = std::path::PathBuf::from(format!("/proc/{pid}"));
     for namespace in ["net", "time"] {
@@ -51,19 +83,9 @@ fn recorder_owns_listener(pid: u32, port: u16) -> Option<()> {
             return None;
         }
     }
-    let listeners = fs::read_to_string("/proc/self/net/tcp").ok()?;
-    let address = format!("0100007F:{port:04X}");
-    let mut inodes = listeners.lines().skip(1).filter_map(|line| {
-        let mut fields = line.split_ascii_whitespace().skip(1);
-        let local = fields.next()?;
-        let state = fields.nth(1)?;
-        (local == address && state == "0A").then_some(())?;
-        fields.nth(5)
-    });
-    let socket = format!("socket:[{}]", inodes.next()?);
-    if inodes.next().is_some() {
-        return None;
-    }
+    let tcp = fs::read_to_string("/proc/self/net/tcp").ok()?;
+    let tcp6 = fs::read_to_string("/proc/self/net/tcp6").ok()?;
+    let socket = format!("socket:[{}]", unique_loopback_listener(&tcp, &tcp6, port)?);
     fs::read_dir(process.join("fd"))
         .ok()?
         .flatten()
@@ -286,6 +308,61 @@ pub(super) fn select_attempt(
         authority: capture.authority.clone(),
         finish: Box::new(move |status, id| attempt.record(status, id)),
     })
+}
+
+#[test]
+fn observer_requires_one_loopback_listener_across_socket_tables() {
+    let header = "sl local_address rem_address st tx_queue tr retrnsmt uid timeout inode\n";
+    let row = |local, state, inode| {
+        format!(
+            "0: {local} 00000000:0000 {state} 00000000:00000000 00:00000000 00000000 1000 0 {inode}\n"
+        )
+    };
+    let loopback = row("0100007F:2329", "0A", "123");
+    let tcp = format!("{header}{loopback}");
+    let tcp6 = format!(
+        "{header}{}{}",
+        row("00000000000000000000000000000000:232A", "0A", "124"),
+        row("00000000000000000000000000000000:2329", "01", "125")
+    );
+    assert_eq!(unique_loopback_listener(&tcp, &tcp6, 9001), Some("123"));
+    assert_eq!(unique_loopback_listener(header, &tcp6, 9001), None);
+
+    for address in ["0100007F:2329", "00000000:2329", "0200007F:2329"] {
+        let competing = row(address, "0A", "126");
+        assert_eq!(
+            unique_loopback_listener(&format!("{tcp}{competing}"), &tcp6, 9001),
+            None
+        );
+    }
+    for address in [
+        "00000000000000000000000000000000:2329", // wildcard
+        "0000000000000000FFFF00000100007F:2329", // IPv4-mapped loopback
+        "00000000000000000000000001000000:2329", // IPv6 loopback
+    ] {
+        let competing = row(address, "0A", "127");
+        assert_eq!(
+            unique_loopback_listener(&tcp, &format!("{tcp6}{competing}"), 9001),
+            None
+        );
+    }
+    assert_eq!(unique_loopback_listener(&tcp, "", 9001), None);
+    let malformed = row("00000000:2329", "invalid", "128");
+    assert_eq!(
+        unique_loopback_listener(&format!("{tcp}{malformed}"), &tcp6, 9001),
+        None
+    );
+    assert_eq!(
+        unique_loopback_listener(&tcp, &format!("{tcp6}bad row\n"), 9001),
+        None
+    );
+    for inode in ["0", "invalid", ""] {
+        let malformed = row("0100007F:2329", "0A", inode);
+        assert_eq!(
+            unique_loopback_listener(&format!("{header}{malformed}"), &tcp6, 9001),
+            None
+        );
+    }
 }
 
 #[test]

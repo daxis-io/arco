@@ -1673,8 +1673,8 @@ impl CatalogWriter {
     ///
     /// # Errors
     ///
-    /// Rejects non-workspace scopes, unwitnessed events, unsupported DDL, fresh
-    /// enrollment, overlapping TABLE authority, and unsettled or conflicting appends.
+    /// Rejects non-workspace scopes, unwitnessed events, unsupported DDL, overlap
+    /// with a separately provisioned TABLE, and unsettled or conflicting appends.
     pub(crate) async fn reconcile_table_securable(&self, event_id: EventId) -> Result<()> {
         if !matches!(
             self.storage.scope().root(),
@@ -1702,31 +1702,23 @@ impl CatalogWriter {
                 });
             }
         };
-        let recovered = self
-            .deliver_witnessed_table_securable(TableSecurableRecord {
-                table_id,
-                catalog_event_id: event_id,
-                catalog_snapshot_version: revision,
-                retired,
-            })
-            .await?;
-        if !recovered {
-            return Err(CatalogError::UnsupportedOperation {
-                message: "table securable retirement requires an existing witnessed registration"
-                    .into(),
-            });
-        }
-        Ok(())
+        self.deliver_witnessed_table_securable(TableSecurableRecord {
+            table_id,
+            catalog_event_id: event_id,
+            catalog_snapshot_version: revision,
+            retired,
+        })
+        .await
     }
 
-    /// Recovers a drop only for a previously enrolled UUID. The caller verifies
-    /// the selected drop witness before invoking this recovery.
+    /// Delivers a sticky tombstone for a selected drop even when registration
+    /// has not been delivered. The caller verifies the selected drop witness.
     pub(crate) async fn recover_witnessed_table_drop(
         &self,
         table_id: String,
         event_id: EventId,
         revision: u64,
-    ) -> Result<bool> {
+    ) -> Result<()> {
         self.deliver_witnessed_table_securable(TableSecurableRecord {
             table_id,
             catalog_event_id: event_id,
@@ -1736,13 +1728,9 @@ impl CatalogWriter {
         .await
     }
 
-    async fn deliver_witnessed_table_securable(
-        &self,
-        record: TableSecurableRecord,
-    ) -> Result<bool> {
+    async fn deliver_witnessed_table_securable(&self, record: TableSecurableRecord) -> Result<()> {
         let ledger = MetastoreLedger::new(self.storage.clone())?;
         let (state, sequence) = ledger.governance_mutation_view().await?;
-        let current = state.table_securables.get(&record.table_id);
         if state
             .catalog_objects
             .get(&record.table_id)
@@ -1752,17 +1740,12 @@ impl CatalogWriter {
                 message: "existing table securable requires migration".into(),
             });
         }
-        match current {
-            Some(current) if current.retired || !record.retired => return Ok(true),
-            None if !record.retired => {
-                return Err(CatalogError::UnsupportedOperation {
-                    message:
-                        "fresh table securable registration requires a format transition contract"
-                            .into(),
-                });
-            }
-            None => return Ok(false),
-            _ => {}
+        if state
+            .table_securables
+            .get(&record.table_id)
+            .is_some_and(|current| current.retired || !record.retired)
+        {
+            return Ok(());
         }
 
         ledger
@@ -1772,8 +1755,7 @@ impl CatalogWriter {
                 sequence,
                 MetastoreMutation::TableSecurableChanged(record),
             ))
-            .await?;
-        Ok(true)
+            .await
     }
 
     fn sync_compactor(&self) -> Result<&Arc<dyn SyncCompactor>> {

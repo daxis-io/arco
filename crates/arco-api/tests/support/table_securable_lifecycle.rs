@@ -7,7 +7,6 @@ use arco_catalog::authz::formats::{
 };
 use arco_catalog::catalog_authority::CatalogAuthorityBindings;
 use arco_catalog::event_writer::EventWriter;
-use arco_catalog::metastore::events::TableSecurableRecord;
 use arco_catalog::metastore::ledger::protocol::{
     LEDGER_PROTOCOL_ACTIVATION_PATH, LedgerDrainAttestation, LedgerProtocolActivationV1,
 };
@@ -52,7 +51,10 @@ async fn retirement_preserves_grants_on_other_enrolled_tables() {
     let replay = create(&restarted, "orders", opts()).await;
     assert_eq!(replay.id, table.id);
     assert_eq!(selected_event(&storage).await, create_event);
-    model_previous_enrollment(&storage, &table.id).await;
+    restarted
+        .reconcile_table_securable(create_event)
+        .await
+        .unwrap();
     let registered_at = ledger.latest_watermark().await.unwrap();
     restarted
         .reconcile_table_securable(create_event)
@@ -128,7 +130,10 @@ async fn retirement_preserves_grants_on_other_enrolled_tables() {
     );
 
     let unaffected = create(&restarted, "unaffected", WriteOptions::default()).await;
-    model_previous_enrollment(&storage, &unaffected.id).await;
+    restarted
+        .reconcile_table_securable(selected_event(&storage).await)
+        .await
+        .unwrap();
     append(
         &storage,
         [explicit_grant(&unaffected.id, "TABLE", READER, "SELECT")],
@@ -220,7 +225,10 @@ async fn retirement_preserves_grants_on_other_enrolled_tables() {
 
     let replacement = create(&restarted, "renamed", WriteOptions::default()).await;
     assert_ne!(replacement.id, table.id);
-    model_previous_enrollment(&storage, &replacement.id).await;
+    restarted
+        .reconcile_table_securable(selected_event(&storage).await)
+        .await
+        .unwrap();
     publish(&storage).await;
     assert_eq!(
         router
@@ -250,7 +258,6 @@ async fn schema_cascade_uses_its_selected_table_drop_witness() {
     let authority = open(&storage);
     let table = create(&authority, "orders", WriteOptions::default()).await;
     let registered = selected_event(&storage).await;
-    model_previous_enrollment(&storage, &table.id).await;
     authority
         .delete_schema("default", "analytics", true, WriteOptions::default())
         .await
@@ -261,6 +268,69 @@ async fn schema_cascade_uses_its_selected_table_drop_witness() {
             .unwrap();
     assert_eq!(report.retired, 1);
     let writer = EventWriter::new(storage.clone());
+    // An event file on its own is not a commit.
+    let unwitnessed = writer
+        .append(
+            CatalogDomain::Catalog,
+            &CatalogDdlEvent::TableDropped {
+                table_id: table.id.clone(),
+                namespace_id: table.namespace_id,
+                table_name: table.name,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(
+        authority
+            .reconcile_table_securable(unwitnessed)
+            .await
+            .is_err()
+    );
+    authority
+        .reconcile_table_securable(registered)
+        .await
+        .unwrap();
+    let state = MetastoreLedger::new(storage)
+        .unwrap()
+        .replay()
+        .await
+        .unwrap();
+    assert!(state.table_securables.get(&table.id).unwrap().retired);
+}
+
+#[tokio::test]
+async fn cascade_drop_witness_retires_even_if_create_delivery_is_late() {
+    let backend = Arc::new(MemoryBackend::new());
+    let storage = ScopedStorage::new(backend, TENANT, WORKSPACE).unwrap();
+    activate_owned_ledger(&storage).await;
+    table_read_catalog(&storage).await;
+    let authority = open(&storage);
+    let table = create(&authority, "orders", WriteOptions::default()).await;
+    let registered = selected_event(&storage).await;
+    let writer = EventWriter::new(storage.clone());
+    let before = writer.list_events(CatalogDomain::Catalog).await.unwrap();
+    authority
+        .delete_schema("default", "analytics", true, WriteOptions::default())
+        .await
+        .unwrap();
+    for path in writer.list_events(CatalogDomain::Catalog).await.unwrap() {
+        if before.contains(&path) {
+            continue;
+        }
+        let bytes = writer.read_event_file(&path).await.unwrap();
+        let value: Value = serde_json::from_slice(&bytes).unwrap();
+        if value["payload"]["kind"] == "table_dropped" {
+            let id = path
+                .rsplit('/')
+                .next()
+                .unwrap()
+                .strip_suffix(".json")
+                .unwrap()
+                .parse()
+                .unwrap();
+            authority.reconcile_table_securable(id).await.unwrap();
+        }
+    }
     // An event file on its own is not a commit.
     let unwitnessed = writer
         .append(
@@ -365,26 +435,6 @@ async fn provision_scope(storage: &ScopedStorage, authority: &CatalogAuthority) 
     }
     append(storage, provision).await;
     publish(storage).await;
-}
-
-async fn model_previous_enrollment(storage: &ScopedStorage, table_id: &str) {
-    let manifest = Tier1Writer::new(storage.clone())
-        .read_manifest()
-        .await
-        .unwrap()
-        .catalog;
-    append(
-        storage,
-        [MetastoreMutation::TableSecurableChanged(
-            TableSecurableRecord {
-                table_id: table_id.into(),
-                catalog_event_id: manifest.watermark_event_id.unwrap().parse().unwrap(),
-                catalog_snapshot_version: manifest.snapshot_version,
-                retired: false,
-            },
-        )],
-    )
-    .await;
 }
 
 async fn selected_event(storage: &ScopedStorage) -> EventId {

@@ -480,27 +480,25 @@ ARCO_STORAGE_BUCKET=<bucket> arco-api metastore-ledger-repair TENANT WORKSPACE O
 ```
 
 This mode requires the legacy workspace alias, an active owned-slot protocol,
-and the scope's format marker. It retires previously enrolled UUIDs from
-exact selected table-drop witnesses, then publishes the storage-governance
-projection. A generic TABLE record for the same UUID blocks that event even
-when the record is disabled or deleted, or no witnessed securable exists.
+and the scope's format marker. It delivers a sticky UUID tombstone for each
+selected table drop, including when the explicit registration has yet to
+arrive, then publishes the storage-governance projection. A late explicit
+create cannot activate a retired UUID. A generic TABLE record for the same
+UUID blocks delivery even when the record is disabled or deleted.
 
 The operator credential needs reads for selected manifests, snapshot history
 and event objects, access for owned-slot delivery and projection publication,
 and read, create and replace-by-version on
-`admin/table-securable-retirement/v2/cursor.json` in this workspace. Version 2
-replays from genesis because draft v1 cursors could have skipped drops that
-now require recovery or collision review. Keep the v1 cursor as evidence.
-Drain any older explicit #780 enrollment callers before running v2. The
-current explicit helper can settle an existing owned-slot intent or acknowledge
-an enrolled UUID. It refuses a drop without a witnessed enrollment. Fresh registration requires a format transition contract
-covering historical UUIDs and concurrent writers.
+`admin/table-securable-retirement/v3/cursor.json` in this workspace. Version 3
+replays from genesis because draft v1 and v2 cursors could have passed a drop
+without a tombstone. The older cursor objects remain available as evidence.
+Explicit reconciliation retains its original Parquet registration and
+sticky-drop contract. Maintenance reports witnessed registration candidates.
 
 Each invocation examines up to 32 witnesses from one selected snapshot.
 `examined` counts witnesses whose cursor advancement succeeded in that run.
 `retired` counts drops with completed publication, including a retry of an
-already durable tombstone. `unenrolled_drops` counts drops for which the ledger
-has neither table authority. The remaining counters describe the selected
+already durable tombstone. The remaining counters describe the selected
 registration or update envelope, grouped by its resulting format; they
 measure discovery rather than eligibility transitions. Rerun while `more`
 is true. It reports remaining witnesses in the scanned snapshot or a changed
@@ -516,10 +514,10 @@ The cursor resumes within the commit's canonical EventId-sorted witness list.
 Both schema and catalog drop producers allocate increasing EventIds, and the
 compactor admits each revision's events above its predecessor's watermark.
 
-An unrecognized version, event kind, unrecognized non-null field, including a nested compound field, missing event,
-or incomplete witness history blocks advancement at that event. Restore the
-original authoritative history or resolve the unsupported encoding before
-retrying. After a ledger, publication, or cursor write error, rerun the same
+The cursor stops at an unknown version, event kind, or non-null field,
+including fields inside nested objects and array items. A missing event or
+incomplete witness history also blocks advancement. Restore the original
+authoritative history or resolve the unsupported encoding before retrying. After a ledger, publication, or cursor write error, rerun the same
 command. An already retired UUID still goes through publication before the
 cursor advances.
 

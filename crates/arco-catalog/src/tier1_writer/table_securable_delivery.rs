@@ -26,7 +26,7 @@ use crate::{CatalogWriter, Tier1Writer};
 
 use super::{SelectedCatalogCommitHistoryAvailability, SelectedCatalogTransactionPublication};
 
-const CURSOR_PATH: &str = "admin/table-securable-retirement/v2/cursor.json";
+const CURSOR_PATH: &str = "admin/table-securable-retirement/v3/cursor.json";
 const MAX_EVENTS: usize = 32;
 
 #[derive(Deserialize, Serialize)]
@@ -45,8 +45,6 @@ pub struct DeliveryReport {
     pub examined: usize,
     /// Selected drop events reconciled and covered by publication.
     pub retired: usize,
-    /// Selected drops of UUIDs without an enrolled table securable.
-    pub unenrolled_drops: usize,
     /// Witnessed Parquet registrations deferred pending a format immutability contract.
     pub deferred_registrations: usize,
     /// Selected table updates whose resulting format is Parquet.
@@ -285,13 +283,9 @@ async fn recover_event(
             }
         }
         Some(CatalogDdlEvent::TableDropped { table_id, .. }) => {
-            if !writer
+            writer
                 .recover_witnessed_table_drop(table_id, witness.event_id.parse()?, revision)
-                .await?
-            {
-                report.unenrolled_drops += 1;
-                return Ok(());
-            }
+                .await?;
             // Publish on retries even when the UUID is already retired in the ledger.
             if publish_current_metastore_projection(
                 writer.storage(),
@@ -321,7 +315,7 @@ fn invalid_ddl(error: &serde_json::Error) -> CatalogError {
     }
 }
 
-pub(super) fn decode_ddl(bytes: &[u8]) -> Result<Option<CatalogDdlEvent>> {
+fn decode_ddl(bytes: &[u8]) -> Result<Option<CatalogDdlEvent>> {
     let raw = serde_json::from_slice(bytes).map_err(|error| invalid_ddl(&error))?;
     let envelope: CatalogEvent<Value> = decode_known_fields(&raw)?;
     envelope.validate()?;

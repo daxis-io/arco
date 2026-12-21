@@ -492,6 +492,8 @@ and read, create and replace-by-version on
 `admin/table-securable-retirement/v3/cursor.json` in this workspace. Version 3
 replays from genesis because draft v1 and v2 cursors could have passed a drop
 without a tombstone. The older cursor objects remain available as evidence.
+Their presence also blocks a v3 bootstrap that would otherwise report an empty
+catalog when selected history is unavailable.
 Explicit reconciliation retains its original Parquet registration and
 sticky-drop contract. Maintenance reports witnessed registration candidates.
 

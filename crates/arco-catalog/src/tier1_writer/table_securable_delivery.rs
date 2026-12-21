@@ -27,6 +27,10 @@ use crate::{CatalogWriter, Tier1Writer};
 use super::{SelectedCatalogCommitHistoryAvailability, SelectedCatalogTransactionPublication};
 
 const CURSOR_PATH: &str = "admin/table-securable-retirement/v3/cursor.json";
+const PREVIOUS_CURSOR_PATHS: [&str; 2] = [
+    "admin/table-securable-retirement/v1/cursor.json",
+    "admin/table-securable-retirement/v2/cursor.json",
+];
 const MAX_EVENTS: usize = 32;
 
 #[derive(Deserialize, Serialize)]
@@ -102,11 +106,14 @@ pub async fn deliver_selected_table_securables(
     let history = match tier1.load_selected_catalog_commit_history().await? {
         SelectedCatalogCommitHistoryAvailability::Available(history) => history,
         SelectedCatalogCommitHistoryAvailability::Unpublished if cursor.is_none() => {
-            return Ok(DeliveryReport::default());
+            return empty_catalog_report(storage).await;
         }
         _ => return Err(history_gap("selected commit history is unavailable")),
     };
     validate_history_coverage(&history)?;
+    if history.commits.is_empty() && cursor.is_none() {
+        return empty_catalog_report(storage).await;
+    }
     let start = cursor.as_ref().map_or(1, |cursor| cursor.snapshot_version);
     if start == 0 || (cursor.is_some() && start > history.commits.len()) {
         return Err(history_gap("cursor revision is outside selected history"));
@@ -171,6 +178,17 @@ pub async fn deliver_selected_table_securables(
         || current.value.snapshot_path != scanned.snapshot_path
         || current.value.watermark_event_id != scanned.watermark_event_id;
     Ok(report)
+}
+
+async fn empty_catalog_report(storage: &ScopedStorage) -> Result<DeliveryReport> {
+    for path in PREVIOUS_CURSOR_PATHS {
+        if storage.head_raw(path).await?.is_some() {
+            return Err(history_gap(
+                "prior retirement cursor requires selected history for replay",
+            ));
+        }
+    }
+    Ok(DeliveryReport::default())
 }
 
 fn validate_history_coverage(history: &super::SelectedCatalogCommitHistory) -> Result<()> {

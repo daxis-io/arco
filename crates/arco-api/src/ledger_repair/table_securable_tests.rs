@@ -15,13 +15,17 @@ use arco_catalog::{
     WriteOptions,
 };
 use arco_core::storage_keys::LedgerKey;
-use arco_core::{CatalogDomain, EventId, MemoryBackend, WritePrecondition};
+use arco_core::{CatalogDomain, CatalogPaths, EventId, MemoryBackend, WritePrecondition};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
 const CURSOR: &str = "admin/table-securable-retirement/v3/cursor.json";
+const PRIOR_CURSORS: [&str; 2] = [
+    "admin/table-securable-retirement/v1/cursor.json",
+    "admin/table-securable-retirement/v2/cursor.json",
+];
 
 fn authority(storage: &ScopedStorage) -> CatalogAuthority {
     CatalogAuthority::legacy_existing(
@@ -55,7 +59,7 @@ async fn append_fixture(storage: &ScopedStorage, mutation: MetastoreMutation) ->
     Ok(())
 }
 
-async fn prepare(storage: &ScopedStorage) -> Result<CatalogWriter> {
+async fn initialize(storage: &ScopedStorage) -> Result<CatalogWriter> {
     activate_ledger_protocol(
         storage,
         LedgerDrainAttestation {
@@ -78,6 +82,11 @@ async fn prepare(storage: &ScopedStorage) -> Result<CatalogWriter> {
     let writer = CatalogWriter::new(storage.clone())
         .with_sync_compactor(Arc::new(Tier1Compactor::new(storage.clone())));
     writer.initialize().await?;
+    Ok(writer)
+}
+
+async fn prepare(storage: &ScopedStorage) -> Result<CatalogWriter> {
+    let writer = initialize(storage).await?;
     writer
         .create_namespace("sales", None, WriteOptions::default())
         .await?;
@@ -353,17 +362,7 @@ async fn maintenance_refuses_generic_table_collisions_before_retiring() -> Resul
     Ok(())
 }
 
-#[tokio::test]
-async fn previous_cursor_versions_are_preserved_and_skipped_drop_is_replayed() -> Result<()> {
-    let storage = ScopedStorage::new(Arc::new(MemoryBackend::new()), "acme", "ws")?;
-    let writer = prepare(&storage).await?;
-    let table = register(&writer, "orders", "parquet").await?;
-    let create = selected_event(&storage).await?;
-    writer
-        .drop_table("sales", "orders", WriteOptions::default())
-        .await?;
-
-    // Both draft versions could acknowledge this drop without a tombstone.
+async fn checkpoint_draft_cursors(storage: &ScopedStorage) -> Result<Vec<u8>> {
     let manifest = Tier1Writer::new(storage.clone())
         .read_manifest()
         .await?
@@ -377,15 +376,67 @@ async fn previous_cursor_versions_are_preserved_and_skipped_drop_is_replayed() -
         "manifest_id": manifest.manifest_id,
         "witness": {"eventId": drop, "eventSha256": format!("sha256:{:x}", Sha256::digest(&bytes))}
     }))?;
-    let prior_paths = [
-        "admin/table-securable-retirement/v1/cursor.json",
-        "admin/table-securable-retirement/v2/cursor.json",
-    ];
-    for path in prior_paths {
+    for path in PRIOR_CURSORS {
         storage
             .put_raw(path, prior.clone().into(), WritePrecondition::DoesNotExist)
             .await?;
     }
+
+    Ok(prior)
+}
+
+#[tokio::test]
+async fn prior_cursor_cannot_turn_unpublished_history_into_an_idle_replay() -> Result<()> {
+    let storage = ScopedStorage::new(Arc::new(MemoryBackend::new()), "acme", "ws")?;
+    let writer = initialize(&storage).await?;
+    let pointer = CatalogPaths::domain_manifest_pointer(CatalogDomain::Catalog);
+    let genesis = storage.get_raw(&pointer).await?;
+    writer
+        .create_namespace("sales", None, WriteOptions::default())
+        .await?;
+    register(&writer, "orders", "parquet").await?;
+    writer
+        .drop_table("sales", "orders", WriteOptions::default())
+        .await?;
+    let prior = checkpoint_draft_cursors(&storage).await?;
+    storage
+        .put_raw(&pointer, genesis, WritePrecondition::None)
+        .await?;
+
+    let error = repair(&storage, 32)
+        .await
+        .err()
+        .context("prior cursor requires replay")?;
+    assert!(
+        error
+            .to_string()
+            .contains("table_securable_history_unavailable")
+    );
+    assert!(storage.head_raw(CURSOR).await?.is_none());
+    assert!(
+        MetastoreLedger::new(storage.clone())?
+            .load_events()
+            .await?
+            .is_empty()
+    );
+    for path in PRIOR_CURSORS {
+        assert_eq!(storage.get_raw(path).await?.as_ref(), prior.as_slice());
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn previous_cursor_versions_are_preserved_and_skipped_drop_is_replayed() -> Result<()> {
+    let storage = ScopedStorage::new(Arc::new(MemoryBackend::new()), "acme", "ws")?;
+    let writer = prepare(&storage).await?;
+    let table = register(&writer, "orders", "parquet").await?;
+    let create = selected_event(&storage).await?;
+    writer
+        .drop_table("sales", "orders", WriteOptions::default())
+        .await?;
+
+    // Both draft versions could acknowledge this drop without a tombstone.
+    let prior = checkpoint_draft_cursors(&storage).await?;
 
     let catalog = authority(&storage);
     catalog.reconcile_table_securable(create).await?;
@@ -411,7 +462,7 @@ async fn previous_cursor_versions_are_preserved_and_skipped_drop_is_replayed() -
     );
     assert_eq!(ledger.load_events().await?.len(), 2);
     assert_eq!(repair(&storage, 32).await?["examined"], 0);
-    for path in prior_paths {
+    for path in PRIOR_CURSORS {
         assert_eq!(storage.get_raw(path).await?.as_ref(), prior.as_slice());
     }
     Ok(())

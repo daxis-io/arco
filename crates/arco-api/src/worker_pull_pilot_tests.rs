@@ -922,7 +922,12 @@ fn assert_claim(bytes: &[u8]) {
     let value: Value = serde_json::from_slice(bytes).unwrap();
     assert_eq!(value["envelope_version"], 1, "pointer carries no claim");
     assert!(value["claim"]["lease_sequence"].as_u64().unwrap() > 0);
-    assert!(!value["claim"]["acquisition_id"].as_str().unwrap().is_empty());
+    assert!(
+        !value["claim"]["acquisition_id"]
+            .as_str()
+            .unwrap()
+            .is_empty()
+    );
 }
 
 async fn selected_manifest(fixture: &Fixture) -> Value {

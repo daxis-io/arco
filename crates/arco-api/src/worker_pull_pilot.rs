@@ -245,7 +245,9 @@ pub async fn require_submission_pointer(storage: &ScopedStorage, claims: bool) -
     };
     match checked {
         Ok(()) => Ok(()),
-        Err(error) => Err(crate::routes::orchestration::pilot_acceptance_error(&error.into())),
+        Err(error) => Err(crate::routes::orchestration::pilot_acceptance_error(
+            &error.into(),
+        )),
     }
 }
 

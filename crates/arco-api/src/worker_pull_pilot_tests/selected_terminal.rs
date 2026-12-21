@@ -451,7 +451,10 @@ async fn durable_wake_keyed_terminal_replay_survives_projection_expiry() {
     let frozen_capabilities = &plan.events[0].fold_capabilities;
     assert!(!frozen_capabilities.contains(WORKER_PULL_IMMEDIATE_WAKE_V1));
     let manifest = selected_manifest(&fixture).await;
-    assert_eq!(manifest["worker_pull"]["accepted_runs"][id]["wake_marked"], true);
+    assert_eq!(
+        manifest["worker_pull"]["accepted_runs"][id]["wake_marked"],
+        true
+    );
 
     let later = frontier_plan(plan, &projection.runs[id].row_version);
     let (_, pilot) = crate::worker_pull_pilot::WorkerPullPilot::load(
@@ -468,10 +471,16 @@ async fn durable_wake_keyed_terminal_replay_survives_projection_expiry() {
     assert!(!projection.runs.contains_key(id));
     // Capture keeps the settled outcome on the selected authority after the projection expires.
     let manifest = selected_manifest(&fixture).await;
-    assert_eq!(manifest["worker_pull"]["accepted_runs"][id]["terminal"], json!(1));
+    assert_eq!(
+        manifest["worker_pull"]["accepted_runs"][id]["terminal"],
+        json!(1)
+    );
 
     let reopened = fixture.router(true);
-    assert_eq!(keyed_post(&reopened, &user, intent).await, (StatusCode::OK, expected));
+    assert_eq!(
+        keyed_post(&reopened, &user, intent).await,
+        (StatusCode::OK, expected)
+    );
 }
 
 const ACTOR_DIR: &str = "ARCO_TERMINAL_REPLAY_ACTOR_DIR";

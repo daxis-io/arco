@@ -1719,7 +1719,10 @@ async fn durable_wake_draft_binds_one_keyed_acceptance_across_lost_reply_and_new
         (
             "wake generation other than one",
             |manifest: &mut Value, run: &str| {
-                manifest["worker_pull"]["accepted_runs"][run]["wake"]["generation"] = json!(2);
+                // The delivery ID also names generation 2, so only the generation check rejects it.
+                let wake = &mut manifest["worker_pull"]["accepted_runs"][run]["wake"];
+                wake["generation"] = json!(2);
+                wake["delivery_id"] = json!(format!("wake:{run}:2"));
             },
             StatusCode::CONFLICT,
             "selected worker-pull wake binding does not match its acceptance",

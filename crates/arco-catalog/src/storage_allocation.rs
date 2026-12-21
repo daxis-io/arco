@@ -21,7 +21,8 @@ use crate::Tier1Writer;
 pub const ALLOCATION_RECORD: &str = "admin/catalog-storage-allocation.json";
 /// Scope-relative claim in the catalog backend, owned by the provisioner.
 pub const IDENTITY_CLAIM: &str = "manifests/storage-identity.json";
-const MAX_RECORD_BYTES: usize = 4096;
+/// Maximum size of an allocation record or identity claim.
+pub const MAX_RECORD_BYTES: usize = 4096;
 // Inspect this authority even when the optional indexed reader is disabled.
 const INDEXED_HEAD: &str = "experiments/indexed-journal-v3/head.json";
 
@@ -105,6 +106,62 @@ fn encode(record: &Record) -> Result<Bytes> {
     Ok(Bytes::from(bytes))
 }
 
+fn decode(bytes: &[u8]) -> Result<Record> {
+    if bytes.is_empty() || bytes.len() > MAX_RECORD_BYTES {
+        return Err(refusal());
+    }
+    let record: Record = serde_json::from_slice(bytes).map_err(|_| refusal())?;
+    let expected = if record.layout.is_some() {
+        3
+    } else {
+        record.allocation.version()
+    };
+    if record.version != expected
+        || (record.layout.is_some()
+            && (!cfg!(feature = "experimental-indexed-capture")
+                || matches!(record.allocation, AllocationIdentity::Workspace(_))))
+    {
+        return Err(refusal());
+    }
+    Ok(record)
+}
+
+/// Verifies a ready workspace allocation and its matching local identity claim.
+/// Metastore library records are not deployment evidence for this workspace verifier.
+///
+/// The caller must obtain both bodies from the configured authority buckets
+/// and verify that the returned allocation matches its expected scope and operation.
+///
+/// # Errors
+///
+/// Rejects unsupported, malformed, nonmatching, or pending evidence.
+pub fn verify_ready_claim(allocation: &[u8], claim: &[u8]) -> Result<CatalogAllocation> {
+    let ready = decode(allocation)?;
+    let claimed = decode(claim)?;
+    let AllocationIdentity::Workspace(workspace) = &ready.allocation else {
+        return Err(refusal());
+    };
+    if !ready.ready || !matches_claim(&ready, &claimed) || workspace.operation_id.is_nil() {
+        return Err(refusal());
+    }
+
+    // The producer binds the exact operation ID spelling, as well as the bucket reference.
+    for (bytes, record) in [(allocation, &ready), (claim, &claimed)] {
+        let wire: serde_json::Value = serde_json::from_slice(bytes).map_err(|_| refusal())?;
+        if wire != serde_json::to_value(record).map_err(|_| refusal())? {
+            return Err(refusal());
+        }
+    }
+    Ok(workspace.clone())
+}
+
+fn matches_claim(ready: &Record, claim: &Record) -> bool {
+    !claim.ready
+        && claim.version == ready.version
+        && claim.allocation == ready.allocation
+        && claim.layout == ready.layout
+}
+
 async fn read(storage: &ScopedStorage, path: &str) -> Result<(Record, String)> {
     // Snapshot-capable adapters (including S3) bind bytes and version in one
     // response. Keep every check fresh without three serial requests per record.
@@ -133,20 +190,7 @@ async fn read(storage: &ScopedStorage, path: &str) -> Result<(Record, String)> {
     if meta.size == 0 || meta.size > MAX_RECORD_BYTES as u64 || bytes.len() as u64 != meta.size {
         return Err(refusal());
     }
-    let record: Record = serde_json::from_slice(&bytes).map_err(|_| refusal())?;
-    let expected = if record.layout.is_some() {
-        3
-    } else {
-        record.allocation.version()
-    };
-    if record.version != expected
-        || (record.layout.is_some()
-            && (!cfg!(feature = "experimental-indexed-capture")
-                || matches!(record.allocation, AllocationIdentity::Workspace(_))))
-    {
-        return Err(refusal());
-    }
-    Ok((record, meta.version))
+    Ok((decode(&bytes)?, meta.version))
 }
 
 /// A provisioner bound to separate registry and catalog clients for one scope.
@@ -467,12 +511,7 @@ impl CatalogStorageProvisioner {
         let (claim, _) = read(&self.catalog, IDENTITY_CLAIM)
             .await
             .map_err(|error| failure("read_ready_identity_claim", error))?;
-        if claim
-            != (Record {
-                ready: false,
-                ..record.clone()
-            })
-        {
+        if !matches_claim(record, &claim) {
             return Err(failure(
                 "validate_ready_identity_claim",
                 Error::storage("claim differs from the ready allocation"),
@@ -568,12 +607,7 @@ impl CheckedCatalogBackend {
             self.owner.catalog.head_raw(CatalogPaths::ROOT_MANIFEST),
         );
         let (claim, _) = claim?;
-        if claim
-            != (Record {
-                ready: false,
-                ..current
-            })
-        {
+        if !matches_claim(&current, &claim) {
             return Err(refusal());
         }
         if bootstrap?.as_ref() != b"\"initialized\"" || root?.is_none() {

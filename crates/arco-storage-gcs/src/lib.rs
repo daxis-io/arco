@@ -15,11 +15,12 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use object_store::gcp::{GoogleCloudStorageBuilder, GoogleConfigKey};
 use object_store::signer::Signer as ObjectStoreSigner;
-use object_store::{ClientConfigKey, DynObjectStore};
+use object_store::{ClientConfigKey, ClientOptions, DynObjectStore};
 
 /// Google Cloud Storage implementation of the Arco storage contract.
 #[derive(Debug, Clone)]
 pub struct GcsStorageBackend {
+    bucket: String,
     inner: ObjectStoreBackend,
 }
 
@@ -66,13 +67,107 @@ impl GcsStorageBackend {
         )
     }
 
+    /// Creates a bucket-bound adapter with an explicit production service-account key.
+    ///
+    /// Uses authenticated HTTPS with certificate validation and skips discovery
+    /// of application default credentials.
+    ///
+    /// # Errors
+    ///
+    /// Rejects invalid buckets, malformed keys, endpoint overrides, and insecure options.
+    pub fn with_service_account_key(bucket: &str, key: &str) -> Result<Self> {
+        let inspection = inspect_service_account_key(key)?;
+        if inspection.endpoint.is_some()
+            || inspection.disable_oauth
+            || inspection.insecure_client_options
+        {
+            return Err(Error::InvalidInput(
+                "explicit GCS service-account keys forbid endpoint overrides and insecure options"
+                    .into(),
+            ));
+        }
+        let bucket = normalize_bucket(bucket)?;
+        let builder = GoogleCloudStorageBuilder::new()
+            .with_bucket_name(&bucket)
+            .with_service_account_key(key)
+            .with_client_options(
+                ClientOptions::new()
+                    .with_allow_http(false)
+                    .with_no_redirects(),
+            );
+        Self::build(bucket, builder)
+    }
+
+    /// Creates an unauthenticated HTTP adapter for a numeric loopback test endpoint.
+    ///
+    /// Available to tests via the `test-utils` feature. The caller supplies a
+    /// listener address and the adapter uses a synthetic, non-signing key.
+    ///
+    /// # Errors
+    ///
+    /// Rejects non-loopback addresses, port zero, and invalid bucket configuration.
+    #[cfg(any(test, feature = "test-utils"))]
+    pub fn for_loopback_tests(bucket: &str, addr: std::net::SocketAddr) -> Result<Self> {
+        if !addr.ip().is_loopback() || addr.port() == 0 {
+            return Err(Error::InvalidInput(
+                "GCS test endpoint must be a loopback address with a nonzero port".into(),
+            ));
+        }
+        let key = serde_json::json!({
+            "gcs_base_url": format!("http://{addr}"),
+            "disable_oauth": true,
+            "client_email": "",
+            "private_key": "",
+            "private_key_id": ""
+        });
+        let bucket = normalize_bucket(bucket)?;
+        let builder = GoogleCloudStorageBuilder::new()
+            .with_bucket_name(&bucket)
+            .with_service_account_key(key.to_string())
+            .with_client_options(
+                ClientOptions::new()
+                    .with_allow_http(true)
+                    .with_no_redirects(),
+            );
+        Self::build(bucket, builder)
+    }
+
+    /// Returns the bucket name this adapter is configured to access.
+    pub fn bucket_name(&self) -> &str {
+        &self.bucket
+    }
+
+    /// Reads a complete object up to `max_bytes` and its generation from one GET.
+    ///
+    /// Pass the returned `ObjectMeta::version` unchanged to
+    /// [`WritePrecondition::MatchesVersion`] for a write to the same object.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the object is missing, the GET fails, the size bound
+    /// is exceeded, or the response lacks a valid positive GCS generation.
+    pub async fn get_bounded_with_generation(
+        &self,
+        path: &str,
+        max_bytes: usize,
+    ) -> Result<(Bytes, ObjectMeta)> {
+        self.inner
+            .get_bounded_with_generation(path, max_bytes)
+            .await
+    }
+
     fn from_env<F, I>(bucket: &str, opt_in: Option<&OsStr>, vars: F) -> Result<Self>
     where
         F: FnOnce() -> I,
         I: IntoIterator<Item = (OsString, OsString)>,
     {
         let bucket = normalize_bucket(bucket)?;
-        let builder = per_key_delete(gcs_builder_from_env(&bucket, opt_in, vars)?);
+        let builder = gcs_builder_from_env(&bucket, opt_in, vars)?;
+        Self::build(bucket, builder)
+    }
+
+    fn build(bucket: String, builder: GoogleCloudStorageBuilder) -> Result<Self> {
+        let builder = per_key_delete(builder);
         let gcs = Arc::new(builder.clone().build().map_err(|error| {
             Error::storage_with_source(format!("failed to configure GCS bucket '{bucket}'"), error)
         })?);
@@ -91,6 +186,7 @@ impl GcsStorageBackend {
         let conditional_write_store: Arc<DynObjectStore> = conditional_gcs;
         let signer: Arc<dyn ObjectStoreSigner> = gcs;
         Ok(Self {
+            bucket,
             inner: ObjectStoreBackend::new_with_ordered_listing_and_conditional_write_store(
                 store,
                 conditional_write_store,
@@ -285,6 +381,7 @@ fn service_account_key(settings: &[GoogleSetting]) -> Result<Option<String>> {
 #[derive(Debug, Default)]
 struct KeyInspection {
     disable_oauth: bool,
+    insecure_client_options: bool,
     endpoint: Option<GcsEndpoint>,
     /// The key re-serialized with its trailing-slash-free `gcs_base_url`,
     /// when the original `gcs_base_url` ended with one `/`.
@@ -375,8 +472,18 @@ fn inspect_service_account_key(key: &str) -> Result<KeyInspection> {
         }
         Some(_) => return Err(invalid("field gcs_base_url must be a string")),
     };
+    // These JSON fields do not configure the upstream client. Refuse them on
+    // the explicit production path to keep this key format fail-closed.
+    let insecure_client_options = ["allow_http", "allow_invalid_certificates"]
+        .into_iter()
+        .any(|name| {
+            fields
+                .get(name)
+                .is_some_and(|value| value.as_bool() != Some(false))
+        });
     Ok(KeyInspection {
         disable_oauth,
+        insecure_client_options,
         endpoint,
         rewritten_key,
     })
@@ -1281,6 +1388,98 @@ mod tests {
     }
 
     #[test]
+    fn explicit_production_key_rejects_endpoint_and_insecure_options() {
+        for (field, value) in [
+            ("gcs_base_url", serde_json::json!("http://127.0.0.1:1")),
+            ("gcs_base_url", serde_json::json!("https://example.invalid")),
+            (
+                "gcs_base_url",
+                serde_json::json!("https://storage.googleapis.com"),
+            ),
+            ("disable_oauth", serde_json::json!(true)),
+            ("allow_http", serde_json::json!(true)),
+            ("allow_invalid_certificates", serde_json::json!(true)),
+        ] {
+            // The guard must refuse before client construction reaches credential parsing.
+            let key = serde_json::json!({field: value});
+            let error = GcsStorageBackend::with_service_account_key("authority", &key.to_string())
+                .expect_err("production key must refuse this field");
+            assert!(
+                matches!(
+                    error,
+                    arco_core::Error::InvalidInput(message)
+                        if message == "explicit GCS service-account keys forbid endpoint overrides and insecure options"
+                ),
+                "{field}"
+            );
+        }
+    }
+
+    #[test]
+    fn explicit_production_key_rejects_duplicate_and_malformed_guard_fields() {
+        for (key, expected) in [
+            (POSITIONAL_DISABLE_OAUTH_KEY, "must be a JSON object"),
+            ("{", "must be a JSON object"),
+            (
+                r#"{"gcs_base_url":42}"#,
+                "field gcs_base_url must be a string",
+            ),
+            (
+                r#"{"disable_oauth":"false"}"#,
+                "field disable_oauth must be a boolean",
+            ),
+            (
+                r#"{"disable_oauth":true,"disable_oauth":false}"#,
+                "repeats field 'disable_oauth'",
+            ),
+            (
+                r#"{"gcs_base_url":"http://127.0.0.1:1","gcs_base_url":null}"#,
+                "repeats field 'gcs_base_url'",
+            ),
+        ] {
+            let error = GcsStorageBackend::with_service_account_key("authority", key)
+                .expect_err("production key must refuse malformed configuration");
+            assert!(
+                matches!(error, arco_core::Error::InvalidInput(ref reason) if reason.contains(expected)),
+                "{error}"
+            );
+        }
+    }
+
+    #[test]
+    fn explicit_production_key_constructs_with_ephemeral_signing_key() -> arco_core::Result<()> {
+        use aws_lc_rs::encoding::{AsDer, Pkcs8V1Der};
+        use aws_lc_rs::rsa::{KeyPair, KeySize};
+
+        let pair = KeyPair::generate(KeySize::Rsa2048).expect("generate a test-only key");
+        let der: Pkcs8V1Der<'_> = pair.as_der().expect("encode the test-only key");
+        let key = serde_json::json!({
+            "private_key": pem::encode(&pem::Pem::new("PRIVATE KEY", der.as_ref())),
+            "private_key_id": "synthetic",
+            "client_email": "service-account@example.invalid",
+            "gcs_base_url": null,
+            "disable_oauth": false
+        });
+        let backend =
+            GcsStorageBackend::with_service_account_key("gs://authority", &key.to_string())?;
+        assert_eq!(backend.bucket_name(), "authority");
+        Ok(())
+    }
+
+    #[test]
+    fn loopback_fixture_rejects_external_addresses_and_unbound_port() {
+        for addr in [([192, 0, 2, 1], 80).into(), ([127, 0, 0, 1], 0).into()] {
+            let error = GcsStorageBackend::for_loopback_tests("authority", addr)
+                .expect_err("test client requires a bound loopback address");
+            assert!(matches!(
+                error,
+                arco_core::Error::InvalidInput(message)
+                    if message == "GCS test endpoint must be a loopback address with a nonzero port"
+            ));
+        }
+    }
+
+    #[test]
     fn rejects_disable_oauth_without_endpoint_override() {
         let key =
             r#"{"disable_oauth":true,"client_email":"","private_key":"","private_key_id":""}"#;
@@ -1434,9 +1633,10 @@ mod tests {
     /// other value must equal the generation, else 412.
     async fn serve_generation_match(
         listener: TcpListener,
-        generation: Option<i64>,
+        mut generation: Option<i64>,
         requests: Arc<Mutex<Vec<String>>>,
     ) {
+        let mut body = "v2".to_string();
         let status = |status: &str| {
             format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
         };
@@ -1460,16 +1660,22 @@ mod tests {
                         if (expected == 0 && generation.is_none())
                             || Some(expected) == generation =>
                     {
+                        let next = generation.unwrap_or_default() + 1;
+                        generation = Some(next);
+                        body = request.split_once("\r\n\r\n").unwrap().1.to_string();
                         format!(
-                            "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nETag: \"next\"\r\nx-goog-generation: {}\r\nConnection: close\r\n\r\n",
-                            generation.unwrap_or_default() + 1
+                            "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nETag: \"current\"\r\nx-goog-generation: {next}\r\nConnection: close\r\n\r\n"
                         )
                     }
                     _ => status("412 Precondition Failed"),
                 },
-                ("HEAD", Some(generation)) => format!(
-                    "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nETag: \"current\"\r\nLast-Modified: Wed, 21 Oct 2015 07:28:00 GMT\r\nx-goog-generation: {generation}\r\nConnection: close\r\n\r\n"
-                ),
+                ("GET" | "HEAD", Some(generation)) => {
+                    let content = if method == "GET" { body.as_str() } else { "" };
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nETag: \"current\"\r\nLast-Modified: Wed, 21 Oct 2015 07:28:00 GMT\r\nx-goog-generation: {generation}\r\nConnection: close\r\n\r\n{content}",
+                        body.len()
+                    )
+                }
                 _ => status("404 Not Found"),
             };
             let _ = socket.write_all(response.as_bytes()).await;
@@ -1490,15 +1696,18 @@ mod tests {
             generation,
             requests.clone(),
         ));
-        let backend = backend(
+        (generation_loopback_backend(&base_url), requests, server)
+    }
+
+    fn generation_loopback_backend(base_url: &str) -> GcsStorageBackend {
+        backend(
             "gs://emulated",
             opted_in(&[(
                 "GOOGLE_SERVICE_ACCOUNT_KEY",
-                &emulator_service_account_key(&base_url),
+                &emulator_service_account_key(base_url),
             )]),
         )
-        .unwrap();
-        (backend, requests, server)
+        .unwrap()
     }
 
     /// Sends one compare-and-swap write and returns its result with the
@@ -1577,35 +1786,100 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn issued_generation_tokens_reach_the_wire() {
+    async fn bounded_generation_get_token_matches_put_and_rejects_same_content_replacement() {
         let (backend, requests, server) = generation_match_backend(Some(GENERATION)).await;
-        let (write, sent) =
-            compare_and_swap(&backend, &requests, &generation_token(GENERATION)).await;
+        let path = "authority/head.json";
+        assert!(matches!(
+            backend.get_bounded_with_meta(path, 2).await,
+            Err(arco_core::Error::UnsupportedOperation { .. })
+        ));
+        let (body, meta) = timeout(
+            Duration::from_secs(5),
+            backend.get_bounded_with_generation(path, 2),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(body, Bytes::from_static(b"v2"));
+        assert_eq!(meta.version, generation_token(GENERATION));
+        assert_eq!(std::mem::take(&mut *requests.lock().unwrap()), ["GET"]);
+
+        let (write, sent) = compare_and_swap(&backend, &requests, &meta.version).await;
+        let replacement = generation_token(GENERATION + 1);
         assert!(
-            matches!(
-                &write,
-                Ok(WriteResult::Success { version })
-                    if version.contains(&format!("\"{}\"", GENERATION + 1))
-            ),
+            matches!(&write, Ok(WriteResult::Success { version }) if *version == replacement),
             "{write:?} after {sent:?}"
         );
         assert_eq!(sent, [format!("PUT {GENERATION}")]);
 
-        // A legacy raw-generation token that is stale loses on the provider.
-        let (write, sent) =
-            compare_and_swap(&backend, &requests, &(GENERATION - 1).to_string()).await;
+        let (same_body, new_meta) = timeout(
+            Duration::from_secs(5),
+            backend.get_bounded_with_generation(path, 2),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(same_body, body);
+        assert_eq!(new_meta.etag, meta.etag);
+        assert_eq!(new_meta.version, replacement);
+        assert_eq!(std::mem::take(&mut *requests.lock().unwrap()), ["GET"]);
+
+        for stale in [meta.version, GENERATION.to_string()] {
+            let (write, sent) = compare_and_swap(&backend, &requests, &stale).await;
+            assert!(
+                matches!(
+                    &write,
+                    Ok(WriteResult::PreconditionFailed { current_version })
+                        if *current_version == replacement
+                ),
+                "{write:?} after {sent:?}"
+            );
+            assert_eq!(sent, [format!("PUT {GENERATION}"), "HEAD".to_string()]);
+        }
         server.abort();
-        assert!(
-            matches!(
-                &write,
-                Ok(WriteResult::PreconditionFailed { current_version })
-                    if *current_version == generation_token(GENERATION)
+    }
+
+    #[tokio::test]
+    async fn bounded_generation_get_refuses_invalid_generation_and_oversize() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let backend =
+            generation_loopback_backend(&format!("http://{}", listener.local_addr().unwrap()));
+        let cases = [
+            ("", 2, "no valid generation"),
+            ("x-goog-generation: bad\r\n", 2, "no valid generation"),
+            ("x-goog-generation: 0\r\n", 2, "no valid generation"),
+            ("x-goog-generation: -1\r\n", 2, "no valid generation"),
+            (
+                "x-goog-generation: 9223372036854775808\r\n",
+                2,
+                "no valid generation",
             ),
-            "{write:?} after {sent:?}"
-        );
-        assert_eq!(
-            sent,
-            [format!("PUT {}", GENERATION - 1), "HEAD".to_string()]
-        );
+            ("x-goog-generation: 1\r\n", 1, "exceeds bounded read limit"),
+        ];
+        let server = tokio::spawn(async move {
+            for (generation, _, _) in cases {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let request = read_request(&mut socket).await;
+                assert!(request.starts_with("GET "), "{request}");
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nETag: \"current\"\r\nLast-Modified: Wed, 21 Oct 2015 07:28:00 GMT\r\n{generation}Connection: close\r\n\r\nv2"
+                );
+                socket.write_all(response.as_bytes()).await.unwrap();
+            }
+        });
+        for (generation, limit, expected) in cases {
+            let result = timeout(
+                Duration::from_secs(5),
+                backend.get_bounded_with_generation("authority/head.json", limit),
+            )
+            .await
+            .unwrap();
+            let error = result.unwrap_err();
+            assert!(
+                error.to_string().contains(expected),
+                "{generation:?}: {error}"
+            );
+        }
+        server.await.unwrap();
     }
 }

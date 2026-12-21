@@ -215,6 +215,86 @@ async fn prepare_with_gate(
     })
 }
 
+impl FrozenSchemaCommit {
+    /// Runs this fixture request through the stock format-9 writer and retry loop.
+    ///
+    /// # Errors
+    /// Returns the stock writer's admission, validation or publication error.
+    pub async fn execute_stock(
+        self,
+        authority: &super::super::ControlCatalogAuthority,
+    ) -> Result<Bytes> {
+        let response = authority.execute(self.0).await?;
+        encode_json(&response, "stock schema response")
+    }
+
+    /// Checks a stock receipt, schema row, name entry and intent at a known revision.
+    ///
+    /// # Errors
+    /// Refuses missing or inconsistent records and unauthenticated history.
+    pub async fn verify_stock(
+        &self,
+        store: &crate::state_store::ControlMvpStateStore,
+        sequence: u64,
+        expected: &[u8],
+    ) -> Result<()> {
+        use crate::state_store::ArcoStateReader;
+        let mismatch = || CatalogError::InvariantViolation {
+            message: "stock exact schema revision differs from acknowledgement".into(),
+        };
+        let history = store.migration_revisions(Some(0), 32).await?;
+        let (token, _) = history
+            .revisions
+            .into_iter()
+            .find(|(token, _)| token.logical_sequence() == sequence)
+            .ok_or_else(mismatch)?;
+        let reader = store.read_at(token.clone()).await?;
+        let receipt = reader
+            .get(&self.0.receipt_key)
+            .await?
+            .ok_or_else(mismatch)?;
+        let StoredReceipt::Bound(receipt) = StoredReceipt::decode(&receipt)? else {
+            return Err(mismatch());
+        };
+        if receipt.logical_sequence != sequence
+            || receipt.authority_manifest_id != token.authority_manifest_id()
+            || serde_json::to_value(&receipt.response)
+                .map_err(|e| super::super::serialization_error(&e))?
+                != serde_json::from_slice::<serde_json::Value>(expected)
+                    .map_err(|e| super::super::serialization_error(&e))?
+        {
+            return Err(mismatch());
+        }
+        let super::super::MutationResponseV1::Schema(schema) = receipt.response else {
+            return Err(mismatch());
+        };
+        use super::super::{SCHEMA_KIND, name_index_key, object_key};
+        let key = object_key(SCHEMA_KIND, &schema.id);
+        let name = name_index_key(SCHEMA_KIND, Some(&schema.catalog_id), &schema.name);
+        if reader.get(&key).await? != Some(encode_json(&schema, "stock exact schema")?)
+            || reader.get(&name).await?.as_deref() != Some(schema.id.as_bytes())
+        {
+            return Err(mismatch());
+        }
+        let intents = store.projection_outbox_at(token).await?;
+        let mut matching = 0;
+        for row in intents {
+            let intent: ProjectionIntentV1 = serde_json::from_slice(row.payload())
+                .map_err(|error| super::super::serialization_error(&error))?;
+            if intent.intent_id() == self.0.operation_id
+                && intent.source_logical_sequence() == sequence
+                && intent.source_authority_manifest_id() == token.authority_manifest_id()
+            {
+                matching += 1;
+            }
+        }
+        if matching != 1 {
+            return Err(mismatch());
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, reason = "synthetic unsupported-input fixtures")]

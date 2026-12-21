@@ -86,7 +86,8 @@ jobs:
           ARCO_COMMIT_RECORD_REPORT="$PWD/receipts/commit-record-scaling.json" \
           ARCO_CODEC_CAPACITY_REPORT="$PWD/receipts/codec-capacity.json" \
             cargo test --locked --manifest-path "$MANIFEST" -j 2
-          cargo build --locked --manifest-path "$MANIFEST" -j 2 --example loopback
+          ARCO_FOLD_BUILD_SHA="$(cat receipts/source-sha.txt)" \
+            cargo build --locked --manifest-path "$MANIFEST" -j 2 --example loopback
           target="$(cargo metadata --locked --manifest-path "$MANIFEST" --no-deps --format-version 1 |
             python3 -c 'import json, sys; print(json.load(sys.stdin)["target_directory"])')"
           sha256sum "$target/debug/examples/loopback" | tee receipts/binary.sha256
@@ -94,7 +95,10 @@ jobs:
             --executable "$target/debug/examples/loopback" > receipts/loopback.json
           python3 -B experiments/incremental-catalog-probe/scripts/loopback.py --framed \
             --executable "$target/debug/examples/loopback" > receipts/loopback-framed.json
-          sha256sum --check receipts/binary.sha256
+          python3 -B experiments/incremental-catalog-probe/scripts/fold_cost.py \
+            --executable "$target/debug/examples/loopback" > receipts/fold-cost.json
+          sha256sum receipts/fold-cost.json > receipts/fold-cost.sha256
+          sha256sum --check receipts/binary.sha256 receipts/fold-cost.sha256
           git diff --exit-code
       - name: Retain synthetic protocol receipts
         if: always()

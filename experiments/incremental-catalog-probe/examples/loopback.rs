@@ -3,6 +3,8 @@
 use std::sync::Arc;
 #[path = "support/commit.rs"]
 mod commit;
+#[path = "support/fold_cost.rs"]
+mod fold_cost;
 #[path = "support/production.rs"]
 mod production;
 use arco_catalog::WriteOptions;
@@ -71,6 +73,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Authority::new(storage.clone())
     };
     let value = match command {
+        "fold-run" | "fold-verify" => {
+            fold_cost::run(storage.clone(), &workspace, command, args.next()).await?
+        }
         "commit-initialize"
         | "cached-initialize"
         | "successor-initialize"

@@ -686,3 +686,74 @@ Set `ARCO_HEAD_FRAME_REPORT` when running `--test head_frame` to retain two loca
 supplemental captures/fresh reads/retries separately reconciled. Comparisons
 include all frame overhead and compare both representations of each same HEAD.
 Six independent Python/Rust vectors pin the physical bytes.
+
+## Matched stock and inline fold cost
+
+Both arms run from the same checkout pinned to `e4dbb343c8543aaf39edbce2a166eac5d3388191`
+plus the qualification harness. That main commit contains the experiment code
+descended from #680's consolidation diagnostic, including #684's checkpoint,
+and #629's stock loopback fixture. The stock path uses the actual format-9
+writer with the existing conflict retry loop. The indexed path uses the
+production-schema commit-record bridge with cached admission and warm
+continuations. The historical S3 results from #680, retention proof #685,
+read-reuse comparison #687 and production bootstrap #777 cover separate work.
+
+Each arm activates its own empty workspace on the same HTTP fixture and loads
+the same 100 deterministic schema records and parent. It runs 16 serial keyed
+schema creates with identical IDs, inputs and caller. Timestamps come from each
+arm's clock. Both acknowledge conditional selection and bind the result and
+projection intent atomically. No projection worker runs. Stock initialization
+is a single format-9 transaction, so its schema revision numbers are shifted by
+one. Physical formats, cache behavior and read plans differ. Neither arm
+encounters a competing writer or a dropped transport reply. Stock retries CAS
+conflicts internally. The indexed continuation surfaces a conflict to its
+caller. This comparison qualifies original-result replay and changed-digest
+refusal under equal acknowledged-write conditions.
+
+The indexed arm packs every two creates, consolidates before the fifth,
+sixth and seventh packs, then checkpoints before the eighth. Every pair
+runs one uninterrupted 16-create history in each arm. The driver runs two
+pairs with reversed arm order and separate fixtures. Each indexed ACK must
+apply exactly one attempted HEAD CAS with no other PUT. The second create
+must issue only that PUT. The raw ACK records show the selected inline page
+count and decoded/base64 bytes, recent roots and active packs. The next
+scheduled pack can also require consolidation or a checkpoint to free a slot.
+The final pack discharges the selected inline tail. Both arms still have 16
+projection intents pending. The comparison retains all immutable objects and
+charges no reclaim, delivery or background compaction.
+
+Fresh processes verify the first two exact revisions and replay both original
+responses after the workload. The indexed arm checks all four staged records
+and the original receipt token. Stock resolves both revisions through
+authenticated history and checks their schema, name entry, receipt and
+intent. Both arms refuse a changed request on the original key. The trace
+requires zero PUT attempts over exact reads and recovery. Stock history walk
+and indexed point reads have different verification costs, shown separately.
+
+From this directory's repository root:
+
+```sh
+manifest=experiments/incremental-catalog-probe/Cargo.toml
+ARCO_FOLD_BUILD_SHA="$(git rev-parse HEAD)" cargo shared build --locked \
+  --manifest-path "$manifest" --example loopback -j 2
+target="$(cargo shared metadata --locked --manifest-path "$manifest" --no-deps --format-version 1 |
+  python3 -c 'import json, sys; print(json.load(sys.stdin)["target_directory"])')"
+python3 -B experiments/incremental-catalog-probe/scripts/fold_cost.py \
+  --executable "$target/debug/examples/loopback" > fold-cost.json
+shasum -a 256 fold-cost.json
+```
+
+The existing **Incremental Catalog Probe** workflow runs the same debug actor
+and archives the raw per-operation HTTP trace, source pin, binary checksum
+and JSON checksum. Request and response bytes are HTTP bodies only. The
+ledger reports all HTTP attempts, PUT attempts and applied PUTs, with
+activation, foreground, pack, consolidation, checkpoint, exact reads and
+recovery visible separately. `charged_mutations` adds maintenance to
+foreground and `whole_workload` also charges activation and verification.
+Latency uses operation wall time inside the actor and nearest-rank p50/p99.
+Combined phase percentiles describe heterogeneous operations. Use summed
+operation time for the full charged workload. Small samples, loopback fixture
+storage in process memory, debug binaries and the fixed maintenance cadence
+limit the result to this workload and process-restart visibility. Disk or
+provider durability, sustained throughput, production authorization, live
+costs and faulted transport equivalence remain unmeasured.

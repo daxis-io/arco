@@ -47,6 +47,7 @@ struct ScheduledHook {
 
 struct LoopbackState {
     router: RwLock<Router>,
+    prepare_attempts: AtomicUsize,
     prepare_ok: AtomicUsize,
     objects_ok: AtomicUsize,
     hooks: Mutex<Vec<ScheduledHook>>,
@@ -62,6 +63,7 @@ impl LoopbackHost {
     async fn start(router: Router) -> Self {
         let state = Arc::new(LoopbackState {
             router: RwLock::new(router),
+            prepare_attempts: AtomicUsize::new(0),
             prepare_ok: AtomicUsize::new(0),
             objects_ok: AtomicUsize::new(0),
             hooks: Mutex::new(Vec::new()),
@@ -96,11 +98,16 @@ impl LoopbackHost {
         self.state.prepare_ok.load(Ordering::SeqCst)
     }
 
+    fn prepare_attempt_count(&self) -> usize {
+        self.state.prepare_attempts.load(Ordering::SeqCst)
+    }
+
     fn objects_ok_count(&self) -> usize {
         self.state.objects_ok.load(Ordering::SeqCst)
     }
 
     fn reset_counts(&self) {
+        self.state.prepare_attempts.store(0, Ordering::SeqCst);
         self.state.prepare_ok.store(0, Ordering::SeqCst);
         self.state.objects_ok.store(0, Ordering::SeqCst);
     }
@@ -119,10 +126,14 @@ impl Drop for LoopbackHost {
 async fn dispatch(State(state): State<Arc<LoopbackState>>, req: Request<Body>) -> Response {
     let is_post = *req.method() == Method::POST;
     let path = req.uri().path().to_owned();
+    let is_prepare = is_post && path.ends_with("/prepare");
+    if is_prepare {
+        state.prepare_attempts.fetch_add(1, Ordering::SeqCst);
+    }
     let router = state.router.read().await.clone();
     let response = router.oneshot(req).await.unwrap();
     if is_post && response.status() == StatusCode::OK {
-        let point = if path.ends_with("/prepare") {
+        let point = if is_prepare {
             let count = state.prepare_ok.fetch_add(1, Ordering::SeqCst) + 1;
             Some(HookPoint::AfterPrepareOk(count))
         } else if path.ends_with("/objects") {
@@ -217,6 +228,7 @@ fn parse_error_code(output: &ExternalOutput) -> (String, Option<u64>, Option<Str
         "expected external reader failure, got success: {}",
         output.stdout
     );
+    assert!(output.stdout.is_empty(), "failed read emitted query output");
     let parsed_result: Result<Value, _> = serde_json::from_str(&output.stderr);
     assert!(
         parsed_result.is_ok(),
@@ -284,9 +296,10 @@ async fn external_datafusion_guard_and_revocation_flows_fail_closed_over_loopbac
             run_external_reader(&python, &host.base_url, &intruder_token, 0, 256, &[]).await;
         let (code, _, _) = parse_error_code(&denied_discovery);
         assert_eq!(code, "table_not_visible");
+        assert_eq!(host.prepare_attempt_count(), 0);
         assert_eq!(probe.read_count(), 0);
 
-        // Expire twice mid-transfer: client renews once and fails closed on second expiry.
+        // Lose the router-local preparation twice mid-transfer and renew only once.
         {
             let state = Arc::clone(&host.state);
             let probe_1 = Arc::clone(&probe);
@@ -332,6 +345,7 @@ async fn external_datafusion_guard_and_revocation_flows_fail_closed_over_loopbac
         let (code, status, _) = parse_error_code(&revoked_binding);
         assert_eq!(code, "authorization_denied");
         assert_eq!(status, Some(403));
+        assert_eq!(host.prepare_attempt_count(), 1);
         assert_eq!(host.prepare_ok_count(), 1);
         assert_eq!(probe.read_count(), 0);
     }
@@ -355,6 +369,7 @@ async fn external_datafusion_guard_and_revocation_flows_fail_closed_over_loopbac
         let (code, status, _) = parse_error_code(&revoked_select);
         assert_eq!(code, "authorization_denied");
         assert_eq!(status, Some(403));
+        assert_eq!(host.prepare_attempt_count(), 1);
         assert_eq!(host.prepare_ok_count(), 1);
         assert_eq!(probe.read_count(), 0);
     }
@@ -380,6 +395,7 @@ async fn external_datafusion_guard_and_revocation_flows_fail_closed_over_loopbac
         let (code, status, _) = parse_error_code(&revoked_renewal);
         assert_eq!(code, "authorization_denied");
         assert_eq!(status, Some(403));
+        assert_eq!(host.prepare_attempt_count(), 2);
         assert_eq!(host.prepare_ok_count(), 1);
         assert_eq!(probe.read_count(), 0);
     }
@@ -494,8 +510,7 @@ async fn external_datafusion_reads_pinned_delta_and_resumes_over_loopback_http()
         json!([{"status": "paid", "day": "2026-01-01", "order_count": 3, "total_cents": 1100}])
     );
 
-    // 3. Same-pin resume after preparation expiration (renew once, same input_identity,
-    //    exact v0 query results even though v1 is already committed).
+    // 3. Resume after losing the router-local preparation with the same identity and v0 rows.
     host.reset_counts();
     host.replace_router(preview_router(Arc::clone(&probe), config.clone()))
         .await;

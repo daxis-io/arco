@@ -1400,6 +1400,13 @@ impl MicroCompactor {
 
                 let new_revision = Ulid::new().to_string();
                 manifest.revision_ulid.clone_from(&new_revision);
+                // A worker-pull publication stamps the acceptances it first selects with
+                // the revision it assigns, in this same candidate.
+                if pull.is_some()
+                    && let Some(authority) = manifest.worker_pull.as_mut()
+                {
+                    authority.stamp_acceptance_revision(&new_revision);
+                }
                 manifest.published_at = Utc::now();
                 let publish = self
                     .publish_manifest(

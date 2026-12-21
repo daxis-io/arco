@@ -282,9 +282,14 @@ struct AcceptedIdentity {
 struct ImmediateWake {
     generation: u64,
     delivery_id: String,
-    // The trigger event ID that accepted the run. Acceptance revisions are minted
-    // after the transition decides, so the accepting event is the stable witness.
+    // The trigger event ID that accepted the run. The shared validator checks it
+    // against the persisted accepted plan bytes, not only against this entry.
     acceptance_event_id: String,
+    // The fenced revision that first selected this acceptance. The publication
+    // that selects it stamps this field after assigning its revision, inside the
+    // same candidate, so no successor revision rewrites it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    acceptance_revision: Option<String>,
     pending: bool,
 }
 
@@ -346,25 +351,46 @@ impl PullState {
             ))
     }
 
-    /// Validates every draft wake binding against the selected manifest.
+    /// Stamps every unstamped draft acceptance with the revision this publication
+    /// assigns. Only the publication that first selects an acceptance calls this, so
+    /// successor revisions keep the original stamp.
+    pub(crate) fn stamp_acceptance_revision(&mut self, revision: &str) {
+        for identity in self.accepted_runs.values_mut() {
+            if let Some(wake) = identity.wake.as_mut()
+                && wake.acceptance_revision.is_none()
+            {
+                wake.acceptance_revision = Some(revision.to_owned());
+            }
+        }
+    }
+
+    /// Validates the draft wake bindings in the selected authority.
     ///
-    /// The selected capability is checked before the binding is interpreted. An
-    /// absent, mismatched or unreadable binding on a marked acceptance fails closed
-    /// as a conflict: nothing here recreates or re-accepts the run.
-    fn validate_wakes(&self, manifest: &OrchestrationManifest) -> PullResult<()> {
+    /// The selected revision sets the requirement: once it carries the wake
+    /// capability, every accepted entry must be a marked wake acceptance with a
+    /// complete binding. The trigger ID is checked against the persisted accepted
+    /// plan. Any gap fails closed as a conflict; nothing here re-accepts a run.
+    async fn validate_wakes(
+        &self,
+        storage: &ScopedStorage,
+        manifest: &OrchestrationManifest,
+    ) -> PullResult<()> {
+        let capable = crate::orchestration::compactor::manifest_supports(
+            manifest,
+            WORKER_PULL_IMMEDIATE_WAKE_V1,
+        );
         for (run_id, identity) in &self.accepted_runs {
-            if !identity.wake_marked {
-                if identity.wake.is_some() {
-                    return Err(PullError::Conflict("worker-pull wake binding is unmarked"));
+            if !capable {
+                if identity.wake_marked || identity.wake.is_some() {
+                    return Err(PullError::Conflict(
+                        "selected worker-pull wake capability is absent",
+                    ));
                 }
                 continue;
             }
-            if !crate::orchestration::compactor::manifest_supports(
-                manifest,
-                WORKER_PULL_IMMEDIATE_WAKE_V1,
-            ) {
+            if !identity.wake_marked {
                 return Err(PullError::Conflict(
-                    "selected worker-pull wake capability is absent",
+                    "selected worker-pull acceptance lacks its wake marker",
                 ));
             }
             let Some(wake) = identity.wake.as_ref() else {
@@ -375,10 +401,28 @@ impl PullState {
             if wake.generation != DRAFT_WAKE_GENERATION
                 || !wake.pending
                 || wake.delivery_id != wake_delivery_id(run_id, wake.generation)
-                || wake.acceptance_event_id.is_empty()
             {
                 return Err(PullError::Conflict(
                     "selected worker-pull wake binding does not match its acceptance",
+                ));
+            }
+            if wake.acceptance_event_id.is_empty()
+                || wake
+                    .acceptance_revision
+                    .as_deref()
+                    .is_none_or(str::is_empty)
+            {
+                return Err(PullError::Conflict(
+                    "selected worker-pull wake binding is unstamped",
+                ));
+            }
+            let plan = load_accepted_run_plan(storage, run_id, &identity.plan_id, &identity.sha256)
+                .await?;
+            if plan.events.first().map(|event| event.event_id.as_str())
+                != Some(wake.acceptance_event_id.as_str())
+            {
+                return Err(PullError::Conflict(
+                    "selected worker-pull wake binding does not match the accepted plan",
                 ));
             }
         }
@@ -801,6 +845,7 @@ impl WorkerPull {
                             generation: DRAFT_WAKE_GENERATION,
                             delivery_id: wake_delivery_id(run_id, DRAFT_WAKE_GENERATION),
                             acceptance_event_id: acceptance_event_id.clone(),
+                            acceptance_revision: None,
                             pending: true,
                         }),
                     },
@@ -1417,7 +1462,7 @@ impl WorkerPull {
             .unwrap_or_else(|| self.initial_state());
         self.validate_authority(&fold, &authority)?;
         // Fail closed on a marked acceptance whose selected wake binding is incomplete.
-        authority.validate_wakes(&manifest)?;
+        authority.validate_wakes(&self.storage, &manifest).await?;
         let now = (self.clock)();
         let mut decision = decide(&fold, &mut authority, now, fence)?;
         if crate::orchestration::compactor::manifest_supports(

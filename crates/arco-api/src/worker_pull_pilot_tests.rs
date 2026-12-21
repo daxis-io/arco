@@ -1325,6 +1325,8 @@ async fn durable_wake_draft_binds_one_keyed_acceptance_across_lost_reply_and_new
     assert_eq!(wake["delivery_id"], format!("wake:{run_id}:1"));
     assert_eq!(wake["acceptance_event_id"], reservation.event_id);
     assert_eq!(wake["pending"], true);
+    // The entry names the fenced revision that first selected the acceptance.
+    assert_eq!(wake["acceptance_revision"], selected["revision_ulid"]);
     assert_eq!(
         selected["worker_pull"]["accepted_runs"]
             .as_object()
@@ -1378,11 +1380,24 @@ async fn durable_wake_draft_binds_one_keyed_acceptance_across_lost_reply_and_new
     let newer = claim(&restarted, "newer-claim").await;
     assert_eq!(newer["status"], "granted");
     let successor = selected_manifest(&fixture).await;
+    let successor_pointer_bytes = fixture.storage().get_raw(pointer_path).await.unwrap();
+    let successor_pointer: Value = serde_json::from_slice(&successor_pointer_bytes).unwrap();
+    let first_pointer: Value = serde_json::from_slice(&selected_pointer_bytes).unwrap();
     assert_ne!(successor["revision_ulid"], selected["revision_ulid"]);
-    assert_eq!(
-        successor["worker_pull"]["accepted_runs"][run_id.as_str()],
-        identity
+    // The recovered claim is fenced after the original selected publication.
+    assert!(
+        successor_pointer["epoch"].as_u64().unwrap() > first_pointer["epoch"].as_u64().unwrap()
     );
+    assert!(successor["epoch"].as_u64().unwrap() > selected["epoch"].as_u64().unwrap());
+    // The successor keeps the entry, its wake and the first selected acceptance revision.
+    let successor_entry = &successor["worker_pull"]["accepted_runs"][run_id.as_str()];
+    assert_eq!(*successor_entry, identity);
+    assert_eq!(
+        successor_entry["wake"]["acceptance_revision"],
+        selected["revision_ulid"]
+    );
+    assert_eq!(successor_entry["wake"], wake);
+
     let (status, reply) = call(
         &restarted,
         Method::POST,
@@ -1397,37 +1412,89 @@ async fn durable_wake_draft_binds_one_keyed_acceptance_across_lost_reply_and_new
     assert_eq!(reply["runId"], reservation.run_id);
     assert_eq!(reply["planId"], reservation.plan_id);
     assert_eq!(selected_manifest(&fixture).await, successor);
+    assert_eq!(
+        fixture.storage().get_raw(pointer_path).await.unwrap(),
+        successor_pointer_bytes
+    );
 
-    // Absent, mismatched, unsupported or unreadable bindings fail closed and never re-accept.
+    // A valid but different payload under the same key is refused before any transition.
+    let different = json!({
+        "selection": ["proof/alpha"],
+        "labels": {"intent": "different payload"}
+    });
+    let (status, body) = call(&restarted, Method::POST, RUNS, &user, Some(key), different).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(
+        body["message"],
+        format!("run_key '{key}' already reserved with different trigger payload")
+    );
+    assert_eq!(
+        fixture.storage().get_raw(pointer_path).await.unwrap(),
+        successor_pointer_bytes
+    );
+    assert_eq!(selected_manifest(&fixture).await, successor);
+
+    // Each corruption of the selected authority fails with its own validation message.
     let manifest_key = selected_manifest_key(&fixture).await;
     let original_manifest = fixture.backend.inner.get(&manifest_key).await.unwrap();
-    let cases: [(&str, fn(&mut Value, &str)); 4] = [
-        ("absent wake binding", |manifest: &mut Value, run: &str| {
-            manifest["worker_pull"]["accepted_runs"][run]
-                .as_object_mut()
-                .unwrap()
-                .remove("wake");
-        }),
+    type Corrupt = fn(&mut Value, &str);
+    // (label, corruption, expected status, expected message, undecodable at the reader)
+    let cases: [(&str, Corrupt, StatusCode, &str, bool); 5] = [
+        (
+            "both wake fields removed",
+            |manifest: &mut Value, run: &str| {
+                let entry = manifest["worker_pull"]["accepted_runs"][run]
+                    .as_object_mut()
+                    .unwrap();
+                entry.remove("wake_marked");
+                entry.remove("wake");
+            },
+            StatusCode::CONFLICT,
+            "selected worker-pull acceptance lacks its wake marker",
+            false,
+        ),
+        (
+            "wrong nonempty trigger id",
+            |manifest: &mut Value, run: &str| {
+                manifest["worker_pull"]["accepted_runs"][run]["wake"]["acceptance_event_id"] =
+                    json!("01ARZ3NDEKTSV4RRFFQ69G5FAV");
+            },
+            StatusCode::CONFLICT,
+            "selected worker-pull wake binding does not match the accepted plan",
+            false,
+        ),
         (
             "mismatched delivery identity",
             |manifest: &mut Value, run: &str| {
                 manifest["worker_pull"]["accepted_runs"][run]["wake"]["delivery_id"] =
                     json!("wake:other:1");
             },
+            StatusCode::CONFLICT,
+            "selected worker-pull wake binding does not match its acceptance",
+            false,
         ),
-        ("unselected capability", |manifest: &mut Value, _: &str| {
-            manifest["fold_capabilities"] = json!([]);
-        }),
+        (
+            "unselected wake capability",
+            |manifest: &mut Value, _: &str| {
+                manifest["fold_capabilities"] = json!(["lease_expiry.v1"]);
+            },
+            StatusCode::CONFLICT,
+            "selected worker-pull wake capability is absent",
+            false,
+        ),
         (
             "unreadable wake binding",
             |manifest: &mut Value, run: &str| {
                 manifest["worker_pull"]["accepted_runs"][run]["wake"] = json!("unreadable");
             },
+            StatusCode::SERVICE_UNAVAILABLE,
+            "worker-pull acceptance needs a retry with the same run key",
+            true,
         ),
     ];
-    for (label, mutate) in cases {
+    for (label, corrupt, expected_status, expected_message, undecodable) in cases {
         let mut mutated: Value = serde_json::from_slice(&original_manifest).unwrap();
-        mutate(&mut mutated, &run_id);
+        corrupt(&mut mutated, &run_id);
         fixture
             .backend
             .inner
@@ -1438,6 +1505,16 @@ async fn durable_wake_draft_binds_one_keyed_acceptance_across_lost_reply_and_new
             )
             .await
             .unwrap();
+        if undecodable {
+            // Only the unreadable binding fails to decode; the others are readable.
+            assert!(
+                MicroCompactor::new(fixture.storage())
+                    .load_state()
+                    .await
+                    .is_err(),
+                "{label} must not decode"
+            );
+        }
         let (status, body) = call(
             &restarted,
             Method::POST,
@@ -1447,10 +1524,11 @@ async fn durable_wake_draft_binds_one_keyed_acceptance_across_lost_reply_and_new
             submission.clone(),
         )
         .await;
-        assert!(!status.is_success(), "{label} must fail closed: {body}");
+        assert_eq!(status, expected_status, "{label}: {body}");
+        assert_eq!(body["message"], expected_message, "{label}");
         assert_eq!(
             fixture.storage().get_raw(pointer_path).await.unwrap(),
-            selected_pointer_bytes,
+            successor_pointer_bytes,
             "{label} moved the pointer"
         );
         fixture
@@ -1465,7 +1543,7 @@ async fn durable_wake_draft_binds_one_keyed_acceptance_across_lost_reply_and_new
             .unwrap();
     }
 
-    // Once the selected binding is restored, the same-key retry resolves the original wake.
+    // Once the selected authority is restored, the same-key retry resolves the original wake.
     let (status, reply) = call(
         &restarted,
         Method::POST,
@@ -1479,8 +1557,8 @@ async fn durable_wake_draft_binds_one_keyed_acceptance_across_lost_reply_and_new
     assert_eq!(reply["created"], false);
     assert_eq!(selected_manifest(&fixture).await, successor);
     assert_eq!(
-        selected_manifest(&fixture).await["worker_pull"]["accepted_runs"][run_id.as_str()]["wake"],
-        wake
+        fixture.storage().get_raw(pointer_path).await.unwrap(),
+        successor_pointer_bytes
     );
     assert_eq!(
         assert_recovered_plan_storage(&fixture, &scope, &reservation).await,
@@ -1490,10 +1568,12 @@ async fn durable_wake_draft_binds_one_keyed_acceptance_across_lost_reply_and_new
         "{}",
         json!({
             "stagedRevision": loaded.revision_ulid, "successorRevision": successor["revision_ulid"],
+            "acceptanceRevision": successor_entry["wake"]["acceptance_revision"],
             "runId": reservation.run_id, "planId": reservation.plan_id, "planSha256": staged_digest,
-            "acceptanceEventId": reservation.event_id, "wake": wake,
+            "acceptanceEventId": reservation.event_id, "wake": successor_entry["wake"],
+            "firstPointerEpoch": first_pointer["epoch"], "successorPointerEpoch": successor_pointer["epoch"],
             "dispatches": fold.dispatch_outbox.len(), "timers": fold.timers.len(),
-            "failClosedCases": 4
+            "failClosedCases": 5, "fingerprintRefused": true
         })
     );
 }

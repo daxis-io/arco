@@ -700,8 +700,9 @@ read-reuse comparison #687 and production bootstrap #777 cover separate work.
 
 Each arm activates its own empty workspace on the same HTTP fixture and loads
 the same 100 deterministic schema records and parent. It runs 16 serial keyed
-schema creates with identical IDs, inputs and caller. Timestamps come from each
-arm's clock. Both acknowledge conditional selection and bind the result and
+schema creates with identical IDs, inputs, frozen timestamps and caller. The
+driver requires complete equality of the two arms' schema responses. Both
+acknowledge conditional selection and bind the result and
 projection intent atomically. No projection worker runs. Stock initialization
 is a single format-9 transaction, so its schema revision numbers are shifted by
 one. Physical formats, cache behavior and read plans differ. Neither arm
@@ -711,16 +712,19 @@ caller. This comparison qualifies original-result replay and changed-digest
 refusal under equal acknowledged-write conditions.
 
 The indexed arm packs every two creates, consolidates before the fifth,
-sixth and seventh packs, then checkpoints before the eighth. Every pair
+sixth and seventh packs, then checkpoints before the eighth. The stock arm retains its normal L0
+threshold and runs its admitted durable consolidation after create 16. Every pair
 runs one uninterrupted 16-create history in each arm. The driver runs two
 pairs with reversed arm order and separate fixtures. Each indexed ACK must
 apply exactly one attempted HEAD CAS with no other PUT. The second create
 must issue only that PUT. The raw ACK records show the selected inline page
 count and decoded/base64 bytes, recent roots and active packs. The next
 scheduled pack can also require consolidation or a checkpoint to free a slot.
-The final pack discharges the selected inline tail. Both arms still have 16
-projection intents pending. The comparison retains all immutable objects and
-charges no reclaim, delivery or background compaction.
+The final pack discharges the selected inline tail. Each stock acknowledgement
+records the selected manifest's L0 count, transaction-object bytes and pending
+maintenance intent. The measured stock consolidation discharges that intent and
+its entire L0 backlog. Both arms still have 16 projection intents pending. The
+comparison retains all immutable objects and excludes reclaim and delivery.
 
 Fresh processes verify the first two exact revisions and replay both original
 responses after the workload. The indexed arm checks all four staged records

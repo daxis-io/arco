@@ -10,8 +10,8 @@ use arco_catalog::catalog_authority::commit_records::{
 use arco_catalog::catalog_authority::schema_point_txn::schema_fixture_rows;
 use arco_catalog::state_store::{ArcoStateTxn, ControlMvpStateStore, TxnOptions};
 use arco_catalog::{
-    CatalogProjectionNotifier, ControlCatalogAuthority, ProjectionIntentV1, StateScope,
-    WriteOptions,
+    CatalogProjectionNotifier, ControlCatalogAuthority, DurableAuthorityBinding,
+    DurableMaintenanceWorker, ProjectionIntentV1, StateScope, WriteOptions,
 };
 use arco_core::storage::{WritePrecondition, WriteResult};
 use arco_core::{ControlPlaneScope, ScopedStorage};
@@ -21,7 +21,7 @@ use std::sync::{
     Arc,
     atomic::{AtomicUsize, Ordering},
 };
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 const COUNT: usize = 16;
@@ -48,8 +48,7 @@ fn schema(scope: &ControlPlaneScope, index: usize, changed: bool) -> Result<Froz
     let id = format!("schema-{index:02}");
     let mut command = production::command(&name, None);
     command.id = &id;
-    command.occurred_at_ms =
-        i64::try_from(SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis())?;
+    command.occurred_at_ms = 1_795_000_000_000 + i64::try_from(index)?;
     if changed {
         command.description = Some("different input on the original key".into());
     }
@@ -85,7 +84,7 @@ pub(super) async fn run(
     let scope = StateScope::new("moraine", workspace, "catalog");
     let stock = ControlCatalogAuthority::new(storage.clone(), scope.clone())?
         .with_projection_notifier(Arc::new(NoDelivery));
-    let store = ControlMvpStateStore::new(storage.clone(), scope)?;
+    let store = ControlMvpStateStore::new(storage.clone(), scope.clone())?;
     let indexed = Authority::new(storage.clone());
     let context = SchemaCommitContext::new(storage.clone());
     let mut samples = Vec::new();
@@ -170,6 +169,27 @@ pub(super) async fn run(
                 samples.push(sample("pack", start.elapsed(), json!(work)));
                 next = None;
             }
+        }
+        if !inline {
+            let worker = DurableMaintenanceWorker::new(
+                storage,
+                scope,
+                DurableAuthorityBinding::new([17; 32]),
+            )?;
+            let start = Instant::now();
+            let outcome = worker
+                .consolidate_fixture()
+                .await?
+                .ok_or("stock maintenance intent missing")?;
+            assert_eq!(outcome.source_token().logical_sequence(), 17);
+            assert_eq!(outcome.selected_token().logical_sequence(), 17);
+            samples.push(sample(
+                "stock-consolidation",
+                start.elapsed(),
+                json!({
+                    "logical_sequence": 17, "layout_generation": outcome.layout_generation(),
+                }),
+            ));
         }
     } else {
         let plan: [Value; 2] = serde_json::from_str(&plan.ok_or("missing exact read plan")?)?;

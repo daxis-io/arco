@@ -16,7 +16,7 @@ from moraine_one_put_loopback import Actor, Fixture  # noqa: E402
 
 INDEXED_HEAD = "/experiments/indexed-journal-v3/head.json"
 STOCK_HEAD = "/control/v1/domains/catalog/head/current.json"
-MAINTENANCE = {"pack", "consolidation", "checkpoint"}
+MAINTENANCE = {"pack", "consolidation", "checkpoint", "stock-consolidation"}
 RECOVERY = {"replay", "changed-digest"}
 
 
@@ -36,6 +36,20 @@ class FoldFixture(Fixture):
                 "inline_base64_bytes": sum(map(len, head["inline"].values())),
                 "packs": [pack["path"] for pack in head["packs"]],
                 "archived_through": (head.get("archive") or {}).get("through"),
+            }
+        if key.endswith(STOCK_HEAD):
+            pointer = json.loads(body)
+            domain = key.removesuffix("/head/current.json")
+            manifest, _ = self.objects[f"{domain}/manifests/{pointer['manifest_id']}.json"]
+            assert hashlib.sha256(manifest).hexdigest() == pointer["manifest_checksum_sha256"]
+            selected = json.loads(manifest)["payload"]
+            assert selected["logical_sequence"] == pointer["logical_sequence"]
+            row["selected"] = {
+                "revision": selected["logical_sequence"],
+                "layout_generation": selected["layout_generation"],
+                "l0_refs": len(selected["tx_refs"]),
+                "l0_transaction_bytes": sum(tx["size_bytes"] for tx in selected["tx_refs"]),
+                "maintenance_intent": selected["maintenance_intent"],
             }
         return etag
 
@@ -80,7 +94,10 @@ def exercise(executable, source, order):
                 sample["work_owed_at_ack"].update(head["selected"])
             else:
                 assert all(row["applied"] and row["if_none_match"] == "*" for row in writes if row is not head)
-                sample["work_owed_at_ack"]["inline_pages"] = 0
+                selected = head["selected"]
+                assert selected["revision"] == selected["l0_refs"] == index + 2
+                assert bool(selected["maintenance_intent"]) == (index >= 14)
+                sample["work_owed_at_ack"].update(selected)
         maintenance = [sample for sample in run if sample["phase"] in MAINTENANCE]
         if arm == "inline":
             assert Counter(sample["phase"] for sample in maintenance) == {
@@ -107,7 +124,13 @@ def exercise(executable, source, order):
             # Prime the successor from the first measured ACK, with no phase between them.
             assert all(row["method"] == "PUT" for row in commits[1]["requests"])
         else:
-            assert not maintenance
+            assert [sample["phase"] for sample in maintenance] == ["stock-consolidation"]
+            writes, head = applied_cas(maintenance[0]["requests"], STOCK_HEAD)
+            selected = head["selected"]
+            assert len(writes) > 1 and selected["revision"] == 17
+            assert selected["l0_refs"] == 0 and selected["maintenance_intent"] is None
+            assert selected["layout_generation"] == maintenance[0]["result"]["layout_generation"]
+            assert selected["layout_generation"] > commits[-1]["work_owed_at_ack"]["layout_generation"]
         plan = [sample["result"] for sample in commits[:2]]
         verify = phases(fixture, executable, source, arm, "fold-verify", json.dumps(plan, separators=(",", ":")))
         assert [sample["phase"] for sample in verify] == [
@@ -124,9 +147,7 @@ def exercise(executable, source, order):
         for response in (a, b):
             assert response["kind"] == "schema" and response["value"]["name"] == f"n{index:02}"
             assert response["value"]["ownerPrincipalId"] == "alice"
-        assert {k: v for k, v in a["value"].items() if k not in {"createdAt", "updatedAt"}} == {
-            k: v for k, v in b["value"].items() if k not in {"createdAt", "updatedAt"}
-        }, (a, b)
+        assert a == b, (a, b)
     return {"order": order, "arms": arms, "actors": fixture.actors}
 
 
@@ -150,7 +171,7 @@ def tally(samples):
 
 def summary(samples):
     groups = {phase: [sample for sample in samples if sample["phase"] == phase]
-              for phase in ("activation", "foreground", "pack", "consolidation", "checkpoint", "exact-read")}
+              for phase in ("activation", "foreground", "pack", "consolidation", "checkpoint", "stock-consolidation", "exact-read")}
     groups["recovery"] = [sample for sample in samples if sample["phase"] in RECOVERY]
     groups["charged_mutations"] = groups["foreground"] + [
         sample for sample in samples if sample["phase"] in MAINTENANCE

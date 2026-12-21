@@ -224,7 +224,8 @@ impl FrozenSchemaCommit {
         self,
         authority: &super::super::ControlCatalogAuthority,
     ) -> Result<Bytes> {
-        let response = authority.execute(self.0).await?;
+        let occurred_at_ms = self.0.occurred_at_ms;
+        let response = Box::pin(authority.execute_mutation(self.0, Some(occurred_at_ms))).await?;
         encode_json(&response, "stock schema response")
     }
 
@@ -276,7 +277,7 @@ impl FrozenSchemaCommit {
         {
             return Err(mismatch());
         }
-        let intents = store.projection_outbox_at(token).await?;
+        let intents = store.projection_outbox_at(token.clone()).await?;
         let mut matching = 0;
         for row in intents {
             let intent: ProjectionIntentV1 = serde_json::from_slice(row.payload())

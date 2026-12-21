@@ -16,6 +16,19 @@ provider resource, and it contains no policy documents. The
 operations to the permission families of common providers as a starting point
 only.
 
+## Library metastore-root support
+
+The enrollment rows below describe the current workspace CLI/server entry points.
+The library's `CatalogStorageProvisioner::new_metastore` additionally supports
+version-2 allocation and identity records at an exact tenant/metastore root.
+For that library operation the allocation, identity claim, bootstrap record and
+root manifest are metastore-relative, not workspace aliases. Their provisioning
+and checked-backend conditions are unchanged. No deployed CLI/server selects
+this entry point yet, so these tables do not grant metastore serving or
+provisioning access. An explicit deployment contract is required before
+activation. See [enrollment](catalog-storage-enrollment.md#metastore-root-library-provisioning)
+for fresh-root restrictions, scope binding and version compatibility.
+
 ## How to read the contract
 
 Every object Arco stores belongs to one **family**. A family has:

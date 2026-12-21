@@ -385,7 +385,7 @@ impl CatalogStorageProvisioner {
     /// Opens an allocated root without granting runtime allocation authority.
     ///
     /// Each backend operation rechecks the external record and local claim.
-    /// The returned backend accepts only this exact workspace's fully scoped keys.
+    /// The returned backend accepts only this exact authority root's fully scoped keys.
     /// Keep raw operator clients out of the serving process.
     ///
     /// # Errors

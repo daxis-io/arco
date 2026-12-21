@@ -6,11 +6,13 @@ use std::num::NonZeroU64;
 use arco_core::{Error as CoreError, ScopedStorage};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use bytes::Bytes;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use super::manifest::OrchestrationManifestPointer;
 use crate::error::{CLAIMED_MANIFEST_POINTER, Error, INVALID_POINTER_ENVELOPE_PREFIX, Result};
 use crate::paths::orchestration_manifest_pointer_path;
+
+pub(in crate::orchestration) mod claim;
 
 pub(super) const PENDING: &[u8] = br#"{"bootstrap":"pending-v1"}"#;
 
@@ -20,7 +22,7 @@ pub(in crate::orchestration) enum LogicalPointer {
     Selected(OrchestrationManifestPointer),
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct PointerClaim {
     lease_sequence: NonZeroU64,
@@ -28,7 +30,7 @@ struct PointerClaim {
 }
 
 // V1 carries the exact raw selected or pending representation inside the envelope.
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct PointerEnvelope {
     envelope_version: u32,
@@ -53,7 +55,7 @@ impl DecodedPointer {
         }
     }
 
-    pub(super) fn claim(&self) -> Option<(NonZeroU64, &str)> {
+    pub(in crate::orchestration) fn claim(&self) -> Option<(NonZeroU64, &str)> {
         self.claim
             .as_ref()
             .map(|claim| (claim.lease_sequence, claim.acquisition_id.as_str()))
@@ -80,6 +82,7 @@ pub(in crate::orchestration) enum ReadPointer {
     Logical,
     Manifest { legacy_effects: bool },
     Versioned,
+    Claim,
     LegacyWrite,
     LegacyEffects,
 }
@@ -105,7 +108,7 @@ fn decode_logical(bytes: &[u8]) -> serde_json::Result<LogicalPointer> {
     serde_json::from_slice(bytes).map(LogicalPointer::Selected)
 }
 
-pub(super) fn decode(bytes: Bytes) -> Result<DecodedPointer> {
+pub(in crate::orchestration) fn decode(bytes: Bytes) -> Result<DecodedPointer> {
     let value = serde_json::from_slice(&bytes).map_err(invalid)?;
     if !has_envelope_fields(&value) {
         let logical = decode_logical(&bytes).map_err(invalid)?;
@@ -171,7 +174,10 @@ pub(super) async fn read_if_present(
             ) {
                 decoded.require_unclaimed()?;
             }
-            if meta.version.is_empty() || meta.size != body_size {
+            if meta.version.is_empty()
+                || meta.size != body_size
+                || (matches!(mode, ReadPointer::Claim) && matches!(meta.version.trim(), "" | "*"))
+            {
                 return Err(invalid("inconsistent metadata for pointer body"));
             }
             return Ok(Some(PointerObservation {
@@ -182,7 +188,7 @@ pub(super) async fn read_if_present(
         Err(CoreError::NotFound(_) | CoreError::ResourceNotFound { .. }) => return Ok(None),
         Err(CoreError::UnsupportedOperation {
             operation: "get_bounded_with_meta",
-        }) => {}
+        }) if !matches!(mode, ReadPointer::Claim) => {}
         Err(error) => return Err(error.into()),
     }
 

@@ -42,7 +42,14 @@ fn admitted(method: &str, host: &str, path: &str, listing: Option<&str>) -> bool
         && matches!(method, "GET" | "HEAD" | "PUT")
         && listing.is_none()
 }
-fn before(method: &str, host: &str, path: &str, listing: Option<&str>, if_match: bool) {
+fn before(
+    method: &str,
+    host: &str,
+    path: &str,
+    listing: Option<&str>,
+    if_match: bool,
+    _if_none_match_star: bool,
+) {
     if !admitted(method, host, path, listing) {
         eprintln!("request outside qualification scope");
         std::process::exit(2);

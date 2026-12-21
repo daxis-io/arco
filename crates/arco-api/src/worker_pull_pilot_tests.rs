@@ -51,6 +51,8 @@ struct PointerFaultBackend {
     #[cfg(feature = "test-utils")]
     fail_next_replay_status_read: AtomicBool,
     state_writes: AtomicUsize,
+    /// Exact scoped object path whose next successful write loses its reply (one shot).
+    lose_reply_after_put: std::sync::Mutex<Option<String>>,
 }
 
 #[async_trait::async_trait]
@@ -93,6 +95,25 @@ impl StorageBackend for PointerFaultBackend {
         if fault == 2 && matches!(&result, WriteResult::Success { .. }) {
             return Err(arco_core::Error::storage(
                 "fixture dropped pointer write reply",
+            ));
+        }
+        // Lose the reply of the one armed object, but only after it applied. The armed path
+        // must be an exact run-key reservation object and must not be the Flow manifest pointer.
+        let lose_reply = matches!(&result, WriteResult::Success { .. })
+            && self
+                .lose_reply_after_put
+                .lock()
+                .unwrap()
+                .as_deref()
+                .is_some_and(|armed| {
+                    armed == path
+                        && path.contains("/run_keys/")
+                        && !path.ends_with(orchestration_manifest_pointer_path())
+                });
+        if lose_reply {
+            *self.lose_reply_after_put.lock().unwrap() = None;
+            return Err(arco_core::Error::storage(
+                "fixture dropped run key reservation reply",
             ));
         }
         Ok(result)
@@ -1073,6 +1094,225 @@ async fn keyed_recovery_uses_one_bound_plan_across_both_publication_boundaries()
             );
         }
     }
+}
+
+async fn deploy_partitioned_manifest(router: &Router, jwt: &str, regions: &[&str]) {
+    let mut deployed = manifest();
+    deployed["assets"][0]["partitioning"] =
+        json!({"dimensions": [{"name": "region", "kind": "static", "values": regions}]});
+    let (status, body) = call(router, Method::POST, MANIFESTS, jwt, None, deployed).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+}
+
+#[tokio::test]
+async fn keyed_reservation_lost_reply_replays_frozen_east_plan_after_b_deploy() {
+    const KEY: &str = "lost-reply-key";
+    const EAST: &str = "region=s:ZWFzdA";
+    let fixture = Fixture::new();
+    let first = fixture.router(true);
+    let jwt = jwt(WORKSPACE);
+    let scope = format!("{PREFIX}/tenant={TENANT}/workspace={WORKSPACE}");
+    let reservation_object = format!("{scope}/{}", reservation_path(KEY));
+    let pointer_object = format!("{scope}/{}", orchestration_manifest_pointer_path());
+    let submission = json!({"selection": ["proof/alpha"], "partitionKey": EAST});
+
+    // Deployment A: the static region dimension admits east.
+    deploy_partitioned_manifest(&first, &jwt, &["east"]).await;
+    let pointer_before = fixture.backend.inner.get(&pointer_object).await.unwrap();
+
+    assert_reservation_reply_lost(
+        &fixture,
+        &first,
+        &jwt,
+        KEY,
+        &reservation_object,
+        &submission,
+    )
+    .await;
+
+    let reservation_bytes = fixture
+        .backend
+        .inner
+        .get(&reservation_object)
+        .await
+        .unwrap();
+    let reservation: RunKeyReservation = serde_json::from_slice(&reservation_bytes).unwrap();
+    let plan_path = format!("{scope}/accepted_plans/{}.json", reservation.plan_id);
+    let plan_bytes = fixture.backend.inner.get(&plan_path).await.unwrap();
+    let plan_sha = hex::encode(Sha256::digest(&plan_bytes));
+    assert_eq!(
+        reservation.accepted_plan_sha256.as_deref(),
+        Some(plan_sha.as_str())
+    );
+
+    // The reservation is committed, but nothing is selected and the run is not visible.
+    assert_eq!(
+        fixture.backend.inner.get(&pointer_object).await.unwrap(),
+        pointer_before
+    );
+    let run_path = format!("{RUNS}/{}", reservation.run_id);
+    assert_eq!(
+        call(&first, Method::GET, &run_path, &jwt, None, Value::Null)
+            .await
+            .0,
+        StatusCode::NOT_FOUND
+    );
+
+    assert_fresh_east_rejected_after_b_deploy(&fixture, &first, &jwt, &scope, &submission).await;
+    assert_eq!(
+        fixture.backend.inner.get(&pointer_object).await.unwrap(),
+        pointer_before
+    );
+
+    // Reopen over the same store and resubmit the same key and body.
+    drop(first);
+    let restarted = fixture.router(true);
+    let replay =
+        assert_reserved_run_replay(&restarted, &jwt, KEY, submission.clone(), &reservation).await;
+    let selected = fixture.backend.inner.get(&pointer_object).await.unwrap();
+    assert_ne!(
+        selected, pointer_before,
+        "the replay selects the reserved plan"
+    );
+    let (status, run) = call(&restarted, Method::GET, &run_path, &jwt, None, Value::Null).await;
+    assert_eq!(status, StatusCode::OK, "{run}");
+    assert_eq!(run["runId"], reservation.run_id);
+
+    assert_frozen_partition_proof(
+        &fixture,
+        &reservation_object,
+        &reservation_bytes,
+        &plan_path,
+        &plan_bytes,
+        EAST,
+    )
+    .await;
+
+    // Repeating the replay keeps the same identity, proof and selected pointer.
+    let (status, repeat) = call(&restarted, Method::POST, RUNS, &jwt, Some(KEY), submission).await;
+    assert_eq!(status, StatusCode::OK, "{repeat}");
+    assert_eq!(repeat["created"], false);
+    assert_eq!(repeat["runId"], replay["runId"]);
+    assert_eq!(repeat["planId"], replay["planId"]);
+    assert_eq!(repeat["createdAt"], replay["createdAt"]);
+    assert_eq!(
+        fixture.backend.inner.get(&pointer_object).await.unwrap(),
+        selected
+    );
+    let accepted_plans = fixture
+        .backend
+        .inner
+        .list(&format!("{scope}/accepted_plans/"))
+        .await
+        .unwrap();
+    assert_eq!(accepted_plans.len(), 1, "one logical selected plan");
+}
+
+async fn assert_reservation_reply_lost(
+    fixture: &Fixture,
+    router: &Router,
+    jwt: &str,
+    key: &str,
+    reservation_object: &str,
+    submission: &Value,
+) {
+    // One shot: the exact scoped reservation object applies, then its reply is lost.
+    *fixture.backend.lose_reply_after_put.lock().unwrap() = Some(reservation_object.to_owned());
+    let (status, lost) = call(
+        router,
+        Method::POST,
+        RUNS,
+        jwt,
+        Some(key),
+        submission.clone(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{lost}");
+    assert!(
+        fixture
+            .backend
+            .lose_reply_after_put
+            .lock()
+            .unwrap()
+            .is_none(),
+        "the armed reply loss fired exactly once"
+    );
+}
+
+async fn assert_fresh_east_rejected_after_b_deploy(
+    fixture: &Fixture,
+    router: &Router,
+    jwt: &str,
+    scope: &str,
+    submission: &Value,
+) {
+    // Deployment B: same asset, no east.
+    deploy_partitioned_manifest(router, jwt, &["west"]).await;
+
+    // B is incompatible for a fresh intent: rejected before any object is written.
+    let objects =
+        |list: Vec<ObjectMeta>| -> Vec<String> { list.into_iter().map(|meta| meta.path).collect() };
+    let before_fresh = objects(fixture.backend.inner.list(scope).await.unwrap());
+    let (status, rejected) = call(
+        router,
+        Method::POST,
+        RUNS,
+        jwt,
+        Some("fresh-intent-after-b"),
+        submission.clone(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{rejected}");
+    assert_eq!(
+        objects(fixture.backend.inner.list(scope).await.unwrap()),
+        before_fresh
+    );
+}
+
+async fn assert_reserved_run_replay(
+    router: &Router,
+    jwt: &str,
+    key: &str,
+    submission: Value,
+    reservation: &RunKeyReservation,
+) -> Value {
+    let (status, replay) = call(router, Method::POST, RUNS, jwt, Some(key), submission).await;
+    assert_eq!(status, StatusCode::OK, "{replay}");
+    assert_eq!(replay["created"], false);
+    assert_eq!(replay["runId"], reservation.run_id);
+    assert_eq!(replay["planId"], reservation.plan_id);
+    assert_eq!(replay["createdAt"], json!(reservation.created_at));
+    replay
+}
+
+async fn assert_frozen_partition_proof(
+    fixture: &Fixture,
+    reservation_object: &str,
+    reservation_bytes: &Bytes,
+    plan_path: &str,
+    plan_bytes: &Bytes,
+    partition_key: &str,
+) {
+    // The frozen proof is unchanged and still carries the A east partition.
+    assert_eq!(
+        fixture.backend.inner.get(reservation_object).await.unwrap(),
+        *reservation_bytes
+    );
+    assert_eq!(
+        fixture.backend.inner.get(plan_path).await.unwrap(),
+        *plan_bytes
+    );
+    let plan: arco_flow::orchestration::accepted_plan::AcceptedRunPlan =
+        serde_json::from_slice(plan_bytes).unwrap();
+    let [_, planned] = plan.events.as_slice() else {
+        panic!("two accepted events");
+    };
+    let arco_flow::orchestration::events::OrchestrationEventData::PlanCreated { tasks, .. } =
+        &planned.data
+    else {
+        panic!("plan created");
+    };
+    assert_eq!(tasks[0].partition_key.as_deref(), Some(partition_key));
 }
 
 async fn assert_recovered_plan_storage(

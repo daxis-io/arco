@@ -192,6 +192,7 @@ impl IndexedSchemaWriter {
                         "indexed_schema",
                         attempts,
                         started,
+                        RETRY_BUDGET,
                         None,
                     ));
                 }

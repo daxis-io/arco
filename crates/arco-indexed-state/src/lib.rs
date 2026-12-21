@@ -11,8 +11,10 @@ pub mod head_frame;
 mod index;
 pub mod journal_bytes;
 mod points;
+mod retention;
 pub use capture::{CapturedRevision, DependencyInventory, ObservedRead};
 pub use points::{PointTxn, Successor};
+pub use retention::{FoldIntent, Protection, Refusal, RetentionPlan};
 
 use std::collections::BTreeMap;
 use std::ops::Range;
@@ -1564,6 +1566,15 @@ impl Authority {
     /// Reads at most two 4-MiB packs plus one byte each; writes one pack and one CAS.
     /// No deletion occurs. Eight-root packs and four selected packs remain hard bounds.
     pub async fn consolidate(&self) -> Result<Work> {
+        self.consolidate_observed(None).await
+    }
+
+    /// Same operation; `seen` records the pinned HEAD version and selected pair
+    /// before any read of an input or any PUT, for fixture-only attempt binding.
+    async fn consolidate_observed(
+        &self,
+        seen: Option<&Mutex<Option<retention::Base>>>,
+    ) -> Result<Work> {
         let mut session = self.pin().await?;
         let pair = session
             .head
@@ -1579,6 +1590,13 @@ impl Authority {
                 "no adjacent packs fit retained-root bound",
             ))?;
         let selected = session.head.packs[pair..pair + 2].to_vec();
+        if let Some(seen) = seen {
+            *seen.lock().map_err(|_| invalid("observer lock"))? = Some(retention::Base {
+                version: session.version.clone(),
+                inputs: selected.iter().map(|pack| pack.path.clone()).collect(),
+                output: None,
+            });
+        }
         let mut roots = Vec::new();
         let mut pages: BTreeMap<String, Vec<u8>> = BTreeMap::new();
         for reference in selected {
@@ -1612,6 +1630,11 @@ impl Authority {
             }
         }
         let (reference, bytes, index) = self.render_pack(roots, pages)?;
+        if let Some(seen) = seen
+            && let Some(base) = seen.lock().map_err(|_| invalid("observer lock"))?.as_mut()
+        {
+            base.output = Some(reference.path.clone());
+        }
         // Render and bound the selected layout before uploading any candidate.
         session
             .head

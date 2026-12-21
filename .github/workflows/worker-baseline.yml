@@ -102,13 +102,13 @@ jobs:
             echo "runner_image_version=${ImageVersion:-unknown}"
             echo "runner_os=${RUNNER_OS:-unknown} runner_arch=${RUNNER_ARCH:-unknown}"
             echo "--- os-release"
-            grep -E '^(NAME|VERSION)=' /etc/os-release
+            grep -E '^(NAME|VERSION)=' /etc/os-release || true
             echo "--- rustc -Vv"
-            rustc -Vv
+            rustc -Vv || true
             echo "--- cargo -V"
-            cargo -V
-            echo "--- cargo-auditable"
-            cargo-auditable --version
+            cargo -V || true
+            echo "--- cargo-auditable (run through cargo; standalone call refuses)"
+            cargo auditable --version || true
           } > "$GITHUB_WORKSPACE/$OUT_DIR/metadata.txt" 2>&1
           cat "$GITHUB_WORKSPACE/$OUT_DIR/metadata.txt"
 
@@ -173,9 +173,9 @@ jobs:
             echo "--- ls -l"; ls -l "$bin"
             echo "--- stat -c %s (bytes)"; stat -c %s "$bin"
             echo "--- sha256sum"; sha256sum "$bin"
-            echo "--- file"; file "$bin"
+            echo "--- file"; file "$bin" || true
             if command -v size >/dev/null 2>&1; then
-              echo "--- size"; size "$bin"
+              echo "--- size"; size "$bin" || true
             else
               echo "--- size: binutils not present"
             fi

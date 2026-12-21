@@ -1568,7 +1568,8 @@ async fn assert_selected_binding(fixture: &Fixture, winner: &RunKeyReservation, 
         json!(winner.accepted_plan_sha256),
         "{accepted}"
     );
-    assert_eq!(identity["key"], CONFLICT_KEY, "{accepted}");
+    let run_key = format!("run:{CONFLICT_KEY}");
+    assert_eq!(identity["key"], run_key, "{accepted}");
     assert!(accepted.get(loser).is_none(), "{accepted}");
 }
 

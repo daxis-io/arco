@@ -899,8 +899,9 @@ its precondition.
 
 The reopened actor runs the advisory planner with a fixture-supplied
 historical token, and checks that an open fixture fold intent refuses
-reclamation. This exercises current-version listing and read-only
-classification. A durable retention proof requires a trusted owner
+reclamation. The receipt records the read-only classification or the
+planner’s conservative refusal if checkpoint dependencies exceed its pack
+coverage. A durable retention proof requires a trusted owner
 coordinating reader pins, in-flight publishers, retained versions, and
 reclamation. Regional S3 measurements require a separately approved
 versioned general-purpose bucket and fresh prefix, source-bound actor,

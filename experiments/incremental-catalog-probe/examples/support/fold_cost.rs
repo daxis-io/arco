@@ -156,12 +156,21 @@ pub(super) async fn run(
         assert_eq!(refused.refusal, Some(Refusal::FoldInFlight));
         assert!(refused.reclaimable.is_empty());
         let advisory = indexed.plan_fold_retention(&pins, &[]).await;
-        assert_eq!(advisory.refusal, None);
+        let refusal = match advisory.refusal {
+            None => None,
+            // A checkpoint can move reachable pages out of this pack-only planner's inventory.
+            Some(Refusal::InventoryIncomplete) => {
+                assert!(advisory.reclaimable.is_empty());
+                Some("InventoryIncomplete")
+            }
+            other => return Err(format!("unexpected advisory refusal: {other:?}").into()),
+        };
         samples.push(sample(
             "fixture-retention",
             start.elapsed(),
             json!({
                 "open_fixture_intent_refusal": "FoldInFlight",
+                "refusal": refusal,
                 "reclaimable_advisory": advisory.reclaimable,
                 "unverified": advisory.unverified,
                 "protected_keys": advisory.protected.keys().collect::<Vec<_>>(),

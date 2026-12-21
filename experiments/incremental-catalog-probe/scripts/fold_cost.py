@@ -29,6 +29,10 @@ class FoldFixture(Fixture):
 
     def apply(self, key, body, row):
         etag = super().apply(key, body, row)
+        self.record_selection(key, body, row)
+        return etag
+
+    def record_selection(self, key, body, row):
         if key.endswith(INDEXED_HEAD):
             head = json.loads(body)
             archive = head.get("archive")
@@ -81,7 +85,6 @@ class FoldFixture(Fixture):
                 "l0_transaction_bytes": sum(tx["size_bytes"] for tx in selected["tx_refs"]),
                 "maintenance_intent": selected["maintenance_intent"],
             }
-        return etag
 
 
 def phases(fixture, executable, source, arm, command, *args):

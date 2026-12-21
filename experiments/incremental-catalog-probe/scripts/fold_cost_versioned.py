@@ -36,7 +36,7 @@ class VersionedFoldFixture(FoldFixture):
         if query:
             assert method == "GET" and parsed.path.rstrip("/") == f"/{BUCKET}"
             assert query.pop("list-type") == ["2"]
-            assert query.pop("prefix") == [root + "experiments/indexed-journal-v3"]
+            assert query.pop("prefix") == [root + "experiments/indexed-journal-v3/"], target
             assert not query, query
         else:
             assert unquote(parsed.path) == f"/{BUCKET}/{key}" and key.startswith(root)
@@ -66,8 +66,9 @@ class VersionedFoldFixture(FoldFixture):
         if method == "PUT" and status == 200:
             with self.lock:
                 # The inherited layout decoder sees only writes MinIO applied.
-                self.apply(key, body, row)
-                row["body_sha256"] = sha256(body).hexdigest()
+                self.objects[key] = (body, row["etag"])
+                row.update(applied=True, written_etag=row["etag"], body_sha256=sha256(body).hexdigest())
+                self.record_selection(key, body, row)
             if actor.label == "inline-fold-lose":
                 assert key.endswith(INDEXED_HEAD) and row["if_match"]
                 # Reuse the loopback driver's response-loss seam after a real 200.
@@ -167,7 +168,13 @@ def run(executable, source):
         key not in advisory["result"]["reclaimable_advisory"]
         for key in reopen["result"]["packs"]
     )
-    assert advisory["result"]["unverified"], advisory["result"]
+    listings = [row for row in advisory["requests"] if row["listing"]]
+    listing, = listings
+    assert listing["storage_status"] == 200 and listing["response_bytes"] > 0
+    if advisory["result"]["refusal"]:
+        assert not advisory["result"]["reclaimable_advisory"]
+    else:
+        assert advisory["result"]["unverified"], advisory["result"]
 
     return {"protocol": "fold-cost-versioned-v1", "transport": "versioned Compose loopback S3",
             "bucket_versioning": "Enabled", "matched": pair, "lost_cas": lost,

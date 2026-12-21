@@ -441,7 +441,11 @@ class Actor:
                     with fixture.lock:
                         actor.rows.append(row)
                         fixture.trace.append(row)
-                    if parsed.query and hasattr(fixture, "list_objects"):
+                    if hasattr(fixture, "forward"):
+                        status, headers, data = fixture.forward(
+                            actor, row, request, self.path, self.headers
+                        )
+                    elif parsed.query and hasattr(fixture, "list_objects"):
                         assert (
                             self.command == "GET"
                             and parsed.path.rstrip("/") == f"/{BUCKET}"
@@ -456,7 +460,7 @@ class Actor:
                     with fixture.lock:
                         row["response"] = status
                         if status != "dropped":
-                            row["content_length"] = len(data)
+                            row["content_length"] = int(headers.get("Content-Length", len(data)))
                         if prefix:
                             row["response_etag"] = headers.get("ETag")
                             row["response_version"] = headers.get("x-amz-version-id")
@@ -467,7 +471,8 @@ class Actor:
                         self.close_connection = True
                         return
                     self.send_response(status)
-                    self.send_header("Content-Length", str(len(data)))
+                    if "Content-Length" not in headers:
+                        self.send_header("Content-Length", str(len(data)))
                     for key, value in headers.items():
                         self.send_header(key, value)
                     self.end_headers()

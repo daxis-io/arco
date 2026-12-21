@@ -15,7 +15,8 @@ use arco_catalog::{
 };
 use arco_core::storage::{WritePrecondition, WriteResult};
 use arco_core::{ControlPlaneScope, ScopedStorage};
-use arco_incremental_catalog_probe::{Authority, Token};
+use arco_incremental_catalog_probe::{Authority, Error, Token};
+use arco_indexed_state::{FoldIntent, Refusal};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::sync::{
@@ -36,7 +37,14 @@ impl CatalogProjectionNotifier for NoDelivery {
 }
 
 fn before(method: &str, host: &str, _path: &str, listing: Option<&str>, _: bool, _: bool) {
-    assert!(host == "127.0.0.1" && listing.is_none() && matches!(method, "GET" | "HEAD" | "PUT"));
+    assert!(host == "127.0.0.1" && matches!(method, "GET" | "HEAD" | "PUT"));
+    if let Some(prefix) = listing {
+        assert_eq!(method, "GET");
+        assert!(
+            prefix
+                .starts_with("tenant=moraine/workspace=fold-index/experiments/indexed-journal-v3")
+        );
+    }
     ATTEMPTS.fetch_add(1, Ordering::Relaxed);
 }
 
@@ -94,7 +102,76 @@ pub(super) async fn run(
     let indexed = Authority::new(storage.clone());
     let context = SchemaCommitContext::new(storage.clone());
     let mut samples = Vec::new();
-    if command == "fold-run" {
+    if command == "fold-lose" {
+        assert!(inline);
+        let request = schema(&caller, COUNT, "alice", false)?;
+        let start = Instant::now();
+        let pending = commit::prepare_cached(&indexed, &context, &request).await?;
+        let expected = json!({
+            "records": pending.records,
+            "response": serde_json::from_slice::<Value>(&pending.response)?,
+        });
+        assert!(matches!(pending.publish().await, Err(Error::Ambiguous)));
+        samples.push(sample("lost-cas", start.elapsed(), expected));
+    } else if command == "fold-reopen" {
+        assert!(inline);
+        let plan: Value = serde_json::from_str(&plan.ok_or("missing recovery plan")?)?;
+        let expected: Token = serde_json::from_value(plan["token"].clone())?;
+        let request = schema(&caller, COUNT, "alice", false)?;
+        let start = Instant::now();
+        let (version, packs) = indexed.selected_pack_paths().await?;
+        let replay = commit::execute_cached(&indexed, &context, &request).await?;
+        assert!(replay.duplicate && replay.token == expected);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&replay.response)?,
+            plan["response"]
+        );
+        let rows: Vec<(String, Vec<u8>, Option<i64>)> =
+            serde_json::from_value(plan["records"].clone())?;
+        assert_eq!(rows.len(), 4);
+        let keys: Vec<_> = rows.iter().map(|(key, _, _)| key.as_str()).collect();
+        let (values, _) = indexed.get_many_at(&expected, &keys).await?;
+        assert_eq!(
+            values,
+            rows.iter()
+                .map(|(_, value, _)| Some(value.clone()))
+                .collect::<Vec<_>>()
+        );
+        samples.push(sample(
+            "reopened-receipt",
+            start.elapsed(),
+            json!({
+                "adapter_version": serde_json::from_str::<Value>(&version)?,
+                "packs": packs,
+                "token": replay.token,
+                "replay_response_json_matches": true,
+                "byte_matched_record_values": keys.len(),
+            }),
+        ));
+
+        let start = Instant::now();
+        let pins = [serde_json::from_value(plan["historical_pin"].clone())?];
+        let refused = indexed
+            .plan_fold_retention(&pins, &[FoldIntent::begin()])
+            .await;
+        assert_eq!(refused.refusal, Some(Refusal::FoldInFlight));
+        assert!(refused.reclaimable.is_empty());
+        let advisory = indexed.plan_fold_retention(&pins, &[]).await;
+        // The checkpointed fixture exercises the pack-only planner's fail-closed boundary.
+        assert_eq!(advisory.refusal, Some(Refusal::InventoryIncomplete));
+        assert!(advisory.reclaimable.is_empty());
+        samples.push(sample(
+            "fixture-retention",
+            start.elapsed(),
+            json!({
+                "synthetic_open_fold_intent_refusal": "FoldInFlight",
+                "refusal": "InventoryIncomplete",
+                "reclaimable_advisory": advisory.reclaimable,
+                "unverified": advisory.unverified,
+                "protected_keys": advisory.protected.keys().collect::<Vec<_>>(),
+            }),
+        ));
+    } else if command == "fold-run" {
         let start = Instant::now();
         let marker = FormatCapabilityMarkerV1::new(
             storage.scope(),

@@ -874,3 +874,67 @@ the winner and receipt; replay-acknowledged lost ACKs with a single applied HEAD
 publication; unrelated outcomes not releasing an unresolved fold; every refusal, including
 omitted HEAD/page/pack listings and an unreadable selected payload; and zero PUT attempts
 and deletes around every plan. Output is advisory and makes no latency or provider claim.
+
+### Versioned loopback fold qualification
+
+The Incremental Catalog Probe runs one stock/inline pair from the matched
+fold-cost driver through the digest-pinned Compose MinIO lane. The same
+100-schema seed and 16 schema commands exercise eight inline packs, three
+folds, and two checkpoints, with stock terminal consolidation. The receipt
+includes foreground and charged maintenance timings, attempted and applied
+PUTs and body bytes, and terminal layouts. Timings include the loopback HTTP
+recorder. Use the receipt to compare fixture work and storage effects.
+
+After the measured pair the driver submits one extra inline create and
+drops delivery of MinIO's successful conditional PUT response. A fresh
+actor replays the create at the applied current token (revision 17). It
+compares the replay response as parsed JSON to the prepared response and
+checks the four stored values byte for byte at that token. Fields encoded
+in those values are covered by the byte comparison. Expiry metadata is
+outside the value comparison. The reopen phase must issue zero PUTs.
+
+Both the normal full HEAD GETs during replay and a separate CLI GET by
+explicit version ID must match the applied HEAD's body SHA-256, ETag and
+version ID. The wire CAS uses the ETag as its precondition. The bucket
+starts empty and the final inventory must account for every applied
+write, exactly one additional version from the fault phase and zero
+delete markers. The matched workload's separate readback checks still
+exercise its earlier logical revisions.
+
+The retention gate runs on revision 17 with the terminal checkpoint
+archive preserved through revision 10. Revision 16 is supplied to the
+planner as a fixture pin. A successful scoped LIST must accompany an
+`InventoryIncomplete` refusal and zero reclaimable keys on this
+checkpointed selection. A separate planner call with a synthetic open
+`FoldIntent` must refuse with `FoldInFlight` and zero reclaimable keys.
+The synthetic intent is introduced solely for that check. A durable retention proof requires a trusted owner
+coordinating reader pins, in-flight publishers, retained versions, and
+reclamation. Regional S3 measurements require a separately approved
+versioned general-purpose bucket and fresh prefix, source-bound actor,
+scoped writer session and independent owner inventory, with an explicit
+resource and cleanup owner. The previous regional diagnostic used a
+retired disposable stack. The shared-selector staging admission applies
+to its own actor and workload.
+
+To reproduce, use a dedicated Docker host with free loopback port 9000.
+Start the repository's MinIO fixture under a fresh Compose project. Build
+the loopback example from a clean checkout with Python assertions enabled
+for the driver.
+
+```sh
+export COMPOSE_PROJECT_NAME=arco-inline-fold-proof-$(date +%s)-$$
+docker compose up --detach --wait --wait-timeout 180 minio-init
+docker compose exec -T minio-init mc mb emulator/moraine-loopback
+docker compose exec -T minio-init mc version enable emulator/moraine-loopback
+manifest=experiments/incremental-catalog-probe/Cargo.toml
+ARCO_FOLD_BUILD_SHA="$(git rev-parse HEAD)" cargo shared build --locked --manifest-path "$manifest" --example loopback
+target="$(cargo shared metadata --locked --manifest-path "$manifest" --no-deps --format-version 1 |
+  python3 -c 'import json, sys; print(json.load(sys.stdin)["target_directory"])')"
+python3 -B experiments/incremental-catalog-probe/scripts/fold_cost_versioned.py \
+  --executable "$target/debug/examples/loopback" > fold-cost-versioned.json
+```
+
+The CI artifact includes the clean source commit and tree, lockfile and
+toolchain hashes, compiler identity, executable digest, emulator image
+identity, and per-file receipt checksums. Actions publishes a separate
+SHA-256 for the downloadable ZIP.

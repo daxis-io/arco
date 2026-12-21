@@ -25,8 +25,14 @@ RECOVERY = {"replay", "changed-digest", "changed-caller"}
 
 
 class FoldFixture(Fixture):
+    actor_env = {}
+
     def apply(self, key, body, row):
         etag = super().apply(key, body, row)
+        self.record_selection(key, body, row)
+        return etag
+
+    def record_selection(self, key, body, row):
         if key.endswith(INDEXED_HEAD):
             head = json.loads(body)
             archive = head.get("archive")
@@ -79,12 +85,13 @@ class FoldFixture(Fixture):
                 "l0_transaction_bytes": sum(tx["size_bytes"] for tx in selected["tx_refs"]),
                 "maintenance_intent": selected["maintenance_intent"],
             }
-        return etag
 
 
 def phases(fixture, executable, source, arm, command, *args):
     workspace = WORKSPACE_ALIASES[arm]
-    with Actor(fixture, executable, f"{arm}-{command}", workspace, command, args) as actor:
+    actor = Actor(fixture, executable, f"{arm}-{command}", workspace, command, args)
+    actor.env.update(fixture.actor_env)
+    with actor:
         result, rows = actor.collect()
     assert result["status"] == "passed", result
     assert result["value"]["source_sha"] == source, result["value"]["source_sha"]
@@ -106,8 +113,9 @@ def applied_cas(rows, suffix):
     return writes, cas[0]
 
 
-def exercise(executable, source, order):
-    fixture = FoldFixture()
+def exercise(executable, source, order, fixture=None):
+    if fixture is None:
+        fixture = FoldFixture()
     arms, terminal_layout, seeds = {}, {}, {}
     for arm in order:
         run = phases(fixture, executable, source, arm, "fold-run")
@@ -202,14 +210,16 @@ def exercise(executable, source, order):
 
 def tally(samples):
     counts = Counter(
-        requests=0, put_attempts=0, applied_puts=0, request_body_bytes=0, response_body_bytes=0,
+        requests=0, put_attempts=0, applied_puts=0, request_body_bytes=0, applied_put_bytes=0,
+        response_body_bytes=0,
     )
     methods, statuses = Counter(), Counter()
     authority_bodies = {"PUT": [], "GET": []}
     for sample in samples:
         for row in sample["requests"]:
             counts.update(requests=1, put_attempts=row["method"] == "PUT", applied_puts=row["applied"],
-                          request_body_bytes=row["bytes"], response_body_bytes=row["response_bytes"])
+                          request_body_bytes=row["bytes"], response_body_bytes=row["response_bytes"],
+                          applied_put_bytes=row["bytes"] if row["applied"] else 0)
             methods[row["method"]] += 1
             statuses[f'{row["method"]} {row["response"]}'] += 1
             if row["path"].endswith((INDEXED_HEAD, STOCK_HEAD)) and row["method"] in authority_bodies:

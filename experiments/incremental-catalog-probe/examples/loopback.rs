@@ -36,7 +36,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     if port.parse::<u16>()? == 0 {
         return Err("nonzero localhost port required".into());
     }
-    for (key, value) in std::env::vars() {
+    for (key, _) in std::env::vars() {
         if key.to_ascii_lowercase().ends_with("proxy")
             || (key.starts_with("AWS_")
                 && !matches!(
@@ -51,11 +51,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         {
             return Err(format!("unexpected client environment key: {key}").into());
         }
-        if matches!(key.as_str(), "AWS_ACCESS_KEY_ID" | "AWS_SECRET_ACCESS_KEY")
-            && value != "moraine-test"
-        {
-            return Err("fixture credentials required".into());
-        }
+    }
+    let access = std::env::var("AWS_ACCESS_KEY_ID")?;
+    let secret = std::env::var("AWS_SECRET_ACCESS_KEY")?;
+    if !matches!(
+        (access.as_str(), secret.as_str()),
+        ("moraine-test", "moraine-test") | ("arco-emulator", "arco-emulator-password")
+    ) {
+        return Err("fixture credentials required".into());
     }
     let mut args = std::env::args().skip(1);
     let requested = args.next().ok_or("command required")?;
@@ -73,7 +76,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Authority::new(storage.clone())
     };
     let value = match command {
-        "fold-run" | "fold-verify" => {
+        "fold-run" | "fold-verify" | "fold-lose" | "fold-reopen" => {
             fold_cost::run(storage.clone(), &workspace, command, args.next()).await?
         }
         "commit-initialize"

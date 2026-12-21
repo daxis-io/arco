@@ -1,8 +1,10 @@
 //! Deployment evidence and its registry CAS for a future offline ADR-045 caller.
 //!
-//! The caller owns approval of the deployment identity projection and GCS
-//! credentials. Read-only verification accepts caller-configured clients.
-//! Preparing a CAS constructs its own clients from explicit production keys.
+//! The future offline caller must establish operator approval of the deployment
+//! identity projection and GCS configuration, and verify GCS client and credential
+//! provenance. Both checks must be independent of incoming requests, migration
+//! plans, and registry evidence. Read-only verification accepts caller-configured
+//! clients. Preparing a CAS constructs its own clients from explicit production keys.
 
 use std::collections::HashSet;
 
@@ -238,6 +240,8 @@ impl RegistryCas {
     }
 
     /// Rewrites the same validated bytes at the exact observed GCS generation.
+    /// A successful rewrite leaves the record steady and grants no rollout
+    /// exclusion after the generation advances.
     /// `PreconditionFailed` means this attempt did not apply. An error from
     /// storage leaves the outcome unconfirmed.
     pub(super) async fn compare_and_swap(self) -> Result<WriteResult> {

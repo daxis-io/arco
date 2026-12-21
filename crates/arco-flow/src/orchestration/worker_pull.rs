@@ -749,6 +749,7 @@ impl WorkerPull {
     ///
     /// Rejects conflicting identities and plans outside the local workspace budget.
     /// Returns retryable errors for uncertain selection or storage failure.
+    #[allow(clippy::too_many_lines)]
     pub async fn accept_plan(&self, plan: &AcceptedRunPlan) -> PullResult<String> {
         let deadline = Self::invocation_deadline();
         let PullPlan {

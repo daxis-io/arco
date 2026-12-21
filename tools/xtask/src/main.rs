@@ -2078,6 +2078,10 @@ fn run_flow_boundary_check() -> Result<()> {
             "crates/arco-api/src/routes/tasks.rs",
             "worker callback routes still validate task tokens against compacted task rows",
         ),
+        (
+            "crates/arco-api/src/worker_pull_pilot_tests.rs",
+            "test-only pilot proof reads the selected compactor manifest and fold directly; no production path imports it",
+        ),
     ]);
 
     let mut errors = Vec::new();

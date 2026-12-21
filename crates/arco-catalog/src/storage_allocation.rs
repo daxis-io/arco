@@ -119,10 +119,10 @@ fn decode(bytes: &[u8]) -> Result<Record> {
 pub fn verify_ready_claim(allocation: &[u8], claim: &[u8]) -> Result<CatalogAllocation> {
     let ready = decode(allocation)?;
     let claimed = decode(claim)?;
-    let AllocationIdentity::Workspace(allocation) = &ready.allocation else {
+    let AllocationIdentity::Workspace(workspace) = &ready.allocation else {
         return Err(refusal());
     };
-    if !ready.ready || !matches_claim(&ready, &claimed) || allocation.operation_id.is_nil() {
+    if !ready.ready || !matches_claim(&ready, &claimed) || workspace.operation_id.is_nil() {
         return Err(refusal());
     }
 
@@ -133,7 +133,7 @@ pub fn verify_ready_claim(allocation: &[u8], claim: &[u8]) -> Result<CatalogAllo
             return Err(refusal());
         }
     }
-    Ok(allocation.clone())
+    Ok(workspace.clone())
 }
 
 fn matches_claim(ready: &Record, claim: &Record) -> bool {

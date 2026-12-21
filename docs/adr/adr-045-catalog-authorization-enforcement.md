@@ -522,26 +522,27 @@ record and the opaque token that versions that registry object. The broader
 evidence carries the reviewed identity, workspace allocation, deployment
 attempt, and workspace generation.
 
-The internal registry CAS uses that token to replace the same canonical object
-through a separately supplied writer for the reviewed bucket. GCS compares the
-generation even if a concurrent writer replaced the object with identical bytes.
-A lost acknowledgement leaves the result unconfirmed. The CAS carries no
-authority to proceed with activation or recovery.
+The internal CAS prepares its registry and workspace clients from explicit
+production GCS keys and reads the evidence through those clients. It can rewrite
+only the same verified, canonical steady v3 bytes on
+`admin/authz-deployment/current.json`, with a precondition on the observed GCS
+generation. A generation mismatch refuses the write even if the object bytes
+match. A lost acknowledgement leaves the outcome unconfirmed. Loopback fixtures
+exercise both outcomes of a lost acknowledgement and the generation precondition.
+Live GCS CAS behavior remains unqualified here.
 
 [The arco-ops v3 producer](https://github.com/daxis-io/arco-ops/blob/30b4a78f9a63ae89b60568319ae64878573b4cba/deployment/platform/authz-deployment.py#L313-L342)
 accepts `steady` and `transitioning`. Its test-only `activating` record exercises
-contention and has no shared wire contract. Activation requires a reviewed hold
-record on this same object that binds the operation to the deployment attempt,
-workspace generation, and allocation. Both repos need to agree on how to
-recognize an exact retry and on the durable evidence and authority required to
-release or recover the hold after an interrupted or unconfirmed write.
+contention. The location and wire representation of a shared hold, exact retry
+recognition, and the evidence and authority for release or recovery remain open
+cross-repo decisions.
 
 Activation still needs a trusted way to load the reviewed projection, separate
 registry write authority, and an authorized drain attestation for the exact
-workspace allocation, deployment attempt, and generation. The future caller
-must conditionally claim the registry object with the observed version before
-touching the ledger and fail closed if the record changes or the drain ceases
-to hold.
+workspace allocation, deployment attempt, and generation. Before touching the
+ledger, a future activation caller must establish exclusion from competing
+rollout and rollback and fail closed if the registry evidence changes or the
+drain ceases to hold.
 
 Exact settlement of an already-claimed owned event can use a legacy prefix with
 an explicit version 2 first activation. While the scope is drained, this

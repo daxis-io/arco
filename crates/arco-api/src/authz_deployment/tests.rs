@@ -46,6 +46,14 @@ struct Registry {
     fixture: Fixture,
     generation: Option<String>,
     duplicate_key_at: Option<&'static str>,
+    pretty_current: bool,
+}
+
+#[derive(Clone, Copy)]
+enum PutReply {
+    Acknowledge,
+    LoseAfterApply,
+    LoseBeforeApply,
 }
 
 impl Registry {
@@ -59,7 +67,11 @@ impl Registry {
         if value.is_null() {
             return StatusCode::NOT_FOUND.into_response();
         }
-        let mut body = value.to_string();
+        let mut body = if key == CURRENT && self.pretty_current {
+            format!(" {value}")
+        } else {
+            value.to_string()
+        };
         if self.duplicate_key_at == Some(key) {
             if key == CURRENT {
                 body.insert_str(1, r#""state":"steady","#);
@@ -82,7 +94,12 @@ impl Registry {
             .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
     }
 
-    fn replace_current(&mut self, expected: Option<&str>, body: &[u8], lose_ack: bool) -> Response {
+    fn replace_current(
+        &mut self,
+        expected: Option<&str>,
+        body: &[u8],
+        reply: PutReply,
+    ) -> Response {
         let Some(generation) = self
             .generation
             .as_deref()
@@ -95,10 +112,13 @@ impl Registry {
         else {
             return StatusCode::BAD_REQUEST.into_response();
         };
+        if matches!(reply, PutReply::LoseBeforeApply) {
+            return StatusCode::GATEWAY_TIMEOUT.into_response();
+        }
         let generation = (generation + 1).to_string();
         self.fixture.current = record;
         self.generation = Some(generation.clone());
-        if lose_ack {
+        if matches!(reply, PutReply::LoseAfterApply) {
             return StatusCode::GATEWAY_TIMEOUT.into_response();
         }
         (
@@ -120,12 +140,13 @@ struct Request {
     bucket: String,
     key: String,
     generation_match: Option<String>,
+    body: Bytes,
 }
 
 // Trace every request including unexpected methods, buckets, or keys.
 async fn trace_registry<T>(
     registry: Registry,
-    lose_ack: bool,
+    reply: PutReply,
     run: impl AsyncFnOnce(SocketAddr) -> Result<T>,
 ) -> Result<(Result<T>, Vec<Request>)> {
     let state = Arc::new(Mutex::new((registry, Vec::new())));
@@ -154,10 +175,11 @@ async fn trace_registry<T>(
                     bucket: bucket.to_owned(),
                     key: key.to_owned(),
                     generation_match: generation_match.map(str::to_owned),
+                    body: body.clone(),
                 });
                 match method {
                     Method::PUT if (bucket, key) == (REGISTRY, CURRENT) => {
-                        registry.replace_current(generation_match, &body, lose_ack)
+                        registry.replace_current(generation_match, &body, reply)
                     }
                     Method::GET | Method::HEAD => registry.reply(bucket, key),
                     _ => StatusCode::METHOD_NOT_ALLOWED.into_response(),
@@ -181,7 +203,7 @@ async fn with_registry<T>(
     reads: usize,
     run: impl AsyncFnOnce(SocketAddr) -> Result<T>,
 ) -> Result<Result<T>> {
-    let (result, trace) = trace_registry(registry, false, run).await?;
+    let (result, trace) = trace_registry(registry, PutReply::Acknowledge, run).await?;
     let expected_requests: Vec<_> = [
         (REGISTRY, ALLOCATION),
         (CATALOG, CLAIM),
@@ -196,6 +218,7 @@ async fn with_registry<T>(
         bucket: bucket.to_owned(),
         key: key.to_owned(),
         generation_match: None,
+        body: Bytes::new(),
     })
     .collect();
     assert_eq!(trace, expected_requests);
@@ -233,7 +256,7 @@ async fn verify(
                 Ok((bytes, meta.version))
             })
             .await
-            .map(|(_, token)| token)
+            .map(|snapshot| snapshot.token)
     })
     .await
 }
@@ -276,30 +299,165 @@ async fn entrypoint_binds_real_gcs_token_to_exact_workspace() -> Result<()> {
     Ok(())
 }
 
+// The production CAS can only construct its clients from explicit GCS keys.
+async fn prepare_loopback_cas(
+    approved: &ReviewedDeployment,
+    scope: &AuthorityScope,
+    expected: ExpectedGeneration,
+    addr: SocketAddr,
+) -> Result<RegistryCas> {
+    RegistryCas::observe(
+        approved,
+        scope,
+        expected,
+        GcsStorageBackend::for_loopback_tests(REGISTRY, addr)?,
+        &GcsStorageBackend::for_loopback_tests(CATALOG, addr)?,
+    )
+    .await
+}
+
 #[tokio::test]
-async fn registry_cas_refuses_an_unbound_writer_without_io() -> Result<()> {
+async fn registry_cas_refuses_untrusted_writer_config_and_wrong_bucket_before_io() -> Result<()> {
     let fixture = Fixture::new()?;
     let approved = fixture.reviewed()?;
     let scope = AuthorityScope::workspace("tenant-a", "alpha")?;
-    with_registry(registry(fixture), 3, async |addr| {
-        let registry = GcsStorageBackend::for_loopback_tests(REGISTRY, addr)?;
-        let catalog = GcsStorageBackend::for_loopback_tests(CATALOG, addr)?;
-        let verified = approved
-            .verify(&scope, expected()?, &registry, &catalog)
-            .await?;
-        let observed = verified.registry_version();
-        let error = observed
-            .compare_and_swap(&catalog, Bytes::from_static(b"{}"))
+    let expected = expected()?;
+    for (field, value) in [
+        ("gcs_base_url", json!("http://127.0.0.1:1")),
+        ("gcs_base_url", json!("https://example.invalid")),
+        ("disable_oauth", json!(true)),
+        ("allow_invalid_certificates", json!(true)),
+    ] {
+        let key = json!({field: value}).to_string();
+        let error = RegistryCas::prepare(&approved, &scope, expected, &key, "{}")
             .await
             .err()
-            .context("catalog writer was accepted for the registry object")?;
+            .context("CAS accepted an untrusted registry writer configuration")?;
+        assert_eq!(error.to_string(), "construct reviewed registry writer");
+        let cause = error.source().context("missing GCS constructor error")?;
+        assert!(
+            cause
+                .to_string()
+                .contains("forbid endpoint overrides and insecure options"),
+            "{error:#}"
+        );
+    }
+    with_registry(registry(fixture), 0, async |addr| {
+        for (registry_bucket, catalog_bucket, reason) in [
+            (
+                CATALOG,
+                CATALOG,
+                "registry client differs from the reviewed deployment binding",
+            ),
+            (
+                REGISTRY,
+                REGISTRY,
+                "catalog client differs from the reviewed workspace binding",
+            ),
+        ] {
+            let error = RegistryCas::observe(
+                &approved,
+                &scope,
+                expected,
+                GcsStorageBackend::for_loopback_tests(registry_bucket, addr)?,
+                &GcsStorageBackend::for_loopback_tests(catalog_bucket, addr)?,
+            )
+            .await
+            .err()
+            .context("unbound client prepared a CAS")?;
+            assert_eq!(error.to_string(), reason);
+        }
+        let wrong_scope = AuthorityScope::workspace("tenant-other", "alpha")?;
+        let error = RegistryCas::prepare(&approved, &wrong_scope, expected, "{}", "{}")
+            .await
+            .err()
+            .context("uncommissioned scope prepared a CAS")?;
         assert_eq!(
             error.to_string(),
-            "registry writer differs from the observed deployment object"
+            "workspace is absent from the reviewed deployment identity"
         );
-        for bytes in [Bytes::new(), Bytes::from(vec![b' '; MAX_RECORD_BYTES + 1])] {
-            assert!(observed.compare_and_swap(&registry, bytes).await.is_err());
-        }
+        Ok(())
+    })
+    .await??;
+    Ok(())
+}
+
+#[tokio::test]
+async fn registry_cas_refuses_invalid_or_crossed_snapshots_without_put() -> Result<()> {
+    let scope = AuthorityScope::workspace("tenant-a", "alpha")?;
+    let approved = Fixture::new()?.reviewed()?;
+    let expected = expected()?;
+    let crossed = ExpectedGeneration {
+        generation: Uuid::parse_str("22222222-2222-4222-8222-222222222222")?,
+        ..expected
+    };
+    for (pointer, value, reason) in [
+        (
+            "/version",
+            json!(4),
+            "unsupported deployment record version",
+        ),
+        ("/state", json!("activating"), "invalid deployment record"),
+        ("/state", json!("transitioning"), "deployment is busy"),
+        (
+            "/identitySha256",
+            json!("0".repeat(64)),
+            "unreviewed deployment identity",
+        ),
+        (
+            "/scopes/0/binding/scope/root/workspaceId",
+            json!("beta"),
+            "ambiguous or changed deployment scope bindings",
+        ),
+    ] {
+        let mut fixture = Fixture::new()?;
+        *fixture
+            .current
+            .pointer_mut(pointer)
+            .context("fixture pointer")? = value;
+        let error = with_registry(registry(fixture), 3, async |addr| {
+            prepare_loopback_cas(&approved, &scope, expected, addr).await
+        })
+        .await?
+        .err()
+        .context("invalid snapshot prepared a CAS")?;
+        assert_eq!(error.to_string(), reason);
+    }
+    for (pretty, duplicate, evidence, reason) in [
+        (
+            true,
+            None,
+            expected,
+            "deployment record is not canonical JSON",
+        ),
+        (false, Some(CURRENT), expected, "invalid deployment record"),
+        (
+            false,
+            None,
+            crossed,
+            "stale workspace deployment generation",
+        ),
+    ] {
+        let mut fixture = registry(Fixture::new()?);
+        fixture.pretty_current = pretty;
+        fixture.duplicate_key_at = duplicate;
+        let error = with_registry(fixture, 3, async |addr| {
+            prepare_loopback_cas(&approved, &scope, evidence, addr).await
+        })
+        .await?
+        .err()
+        .context("invalid snapshot prepared a CAS")?;
+        assert_eq!(error.to_string(), reason);
+    }
+
+    let mut fixture = registry(Fixture::new()?);
+    fixture.pretty_current = true;
+    with_registry(fixture, 3, async |addr| {
+        let registry = GcsStorageBackend::for_loopback_tests(REGISTRY, addr)?;
+        let catalog = GcsStorageBackend::for_loopback_tests(CATALOG, addr)?;
+        approved
+            .verify(&scope, expected, &registry, &catalog)
+            .await?;
         Ok(())
     })
     .await??;
@@ -319,16 +477,17 @@ async fn registry_cas_refuses_a_replacement_even_if_the_bytes_match() -> Result<
             replacement["operation"] = json!(operation);
         }
         let replacement = Bytes::from(replacement.to_string());
-        let (result, trace) = trace_registry(registry(fixture), false, async |addr| {
+        let (result, trace) = trace_registry(registry(fixture), PutReply::Acknowledge, async |addr| {
+            let cas = prepare_loopback_cas(&approved, &scope, expected()?, addr).await?;
             let registry = GcsStorageBackend::for_loopback_tests(REGISTRY, addr)?;
-            let catalog = GcsStorageBackend::for_loopback_tests(CATALOG, addr)?;
-            let verified = approved.verify(&scope, expected()?, &registry, &catalog).await?;
             // The producer uses the decimal generation in its JSON API CAS.
-            let producer = registry.put(CURRENT, replacement.clone(), WritePrecondition::MatchesVersion("42".into())).await?;
+            let producer = registry
+                .put(CURRENT, replacement.clone(), WritePrecondition::MatchesVersion("42".into()))
+                .await?;
             let WriteResult::Success { version } = producer else {
                 anyhow::bail!("competing write was refused: {producer:?}");
             };
-            let stale = verified.registry_version().compare_and_swap(&registry, original).await?;
+            let stale = cas.compare_and_swap().await?;
             assert!(matches!(stale, WriteResult::PreconditionFailed { current_version } if current_version == version));
             let (bytes, meta) = registry.get_bounded_with_generation(CURRENT, MAX_RECORD_BYTES).await?;
             assert_eq!(bytes, replacement);
@@ -337,75 +496,65 @@ async fn registry_cas_refuses_a_replacement_even_if_the_bytes_match() -> Result<
         }).await?;
         result?;
         assert_registry_puts(&trace, &["42", "42"]);
+        assert_eq!(
+            trace
+                .iter()
+                .rev()
+                .find(|r| r.method == Method::PUT)
+                .map(|r| &r.body),
+            Some(&original)
+        );
     }
     Ok(())
 }
 
 #[tokio::test]
-async fn registry_cas_keeps_the_fixture_fence_after_restart_or_unconfirmed_write() -> Result<()> {
+async fn registry_cas_acknowledgement_outcome_checked_by_fresh_client() -> Result<()> {
     let scope = AuthorityScope::workspace("tenant-a", "alpha")?;
-    for lose_ack in [false, true] {
+    for (reply, generation) in [
+        (PutReply::Acknowledge, 43),
+        (PutReply::LoseAfterApply, 43),
+        (PutReply::LoseBeforeApply, 42),
+    ] {
         let fixture = Fixture::new()?;
         let approved = fixture.reviewed()?;
-        let mut held = fixture.current.clone();
-        // Match the producer's exclusion fixture. `activating` is outside its v3 grammar.
-        held["state"] = json!("activating");
-        held["attemptId"] = json!("44444444-4444-4444-8444-444444444444");
-        let held = Bytes::from(held.to_string());
-        let mut competing = fixture.current.clone();
-        competing["state"] = json!("transitioning");
-        let (result, trace) = trace_registry(registry(fixture), lose_ack, async |addr| {
-            {
-                let registry = GcsStorageBackend::for_loopback_tests(REGISTRY, addr)?;
-                let catalog = GcsStorageBackend::for_loopback_tests(CATALOG, addr)?;
-                let verified = approved
-                    .verify(&scope, expected()?, &registry, &catalog)
-                    .await?;
-                let outcome = verified
-                    .registry_version()
-                    .compare_and_swap(&registry, held.clone())
-                    .await;
-                if lose_ack {
-                    assert_eq!(
-                        outcome
-                            .err()
-                            .context("lost acknowledgement reported success")?
-                            .to_string(),
-                        "deployment registry CAS could not be confirmed"
-                    );
-                } else {
-                    assert!(matches!(outcome?, WriteResult::Success { .. }));
-                }
+        let original = Bytes::from(fixture.current.to_string());
+        let (result, trace) = trace_registry(registry(fixture), reply, async |addr| {
+            let cas = prepare_loopback_cas(&approved, &scope, expected()?, addr).await?;
+            let outcome = cas.compare_and_swap().await;
+            if matches!(reply, PutReply::Acknowledge) {
+                assert!(matches!(outcome?, WriteResult::Success { .. }));
+            } else {
+                assert_eq!(
+                    outcome
+                        .err()
+                        .context("lost acknowledgement reported a definite outcome")?
+                        .to_string(),
+                    "deployment registry CAS could not be confirmed"
+                );
             }
-            let registry = GcsStorageBackend::for_loopback_tests(REGISTRY, addr)?;
-            let catalog = GcsStorageBackend::for_loopback_tests(CATALOG, addr)?;
-            for operation in ["rollout", "rollback"] {
-                competing["operation"] = json!(operation);
-                let result = registry
-                    .put(
-                        CURRENT,
-                        Bytes::from(competing.to_string()),
-                        WritePrecondition::MatchesVersion("42".into()),
-                    )
-                    .await?;
-                assert!(matches!(result, WriteResult::PreconditionFailed { .. }));
-            }
-            let error = approved
-                .verify(&scope, expected()?, &registry, &catalog)
-                .await
-                .err()
-                .context("incompatible hold admitted as fresh deployment evidence")?;
-            assert_eq!(error.to_string(), "invalid deployment record");
-            let (bytes, meta) = registry
+
+            let fresh = GcsStorageBackend::for_loopback_tests(REGISTRY, addr)?;
+            let (bytes, meta) = fresh
                 .get_bounded_with_generation(CURRENT, MAX_RECORD_BYTES)
                 .await?;
-            assert_eq!(bytes, held);
-            assert_eq!(meta.version, r#"{"e_tag":"\"constant\"","version":"43"}"#);
+            assert_eq!(bytes, original);
+            assert_eq!(
+                meta.version,
+                format!(r#"{{"e_tag":"\"constant\"","version":"{generation}"}}"#)
+            );
             Ok(())
         })
         .await?;
         result?;
-        assert_registry_puts(&trace, &["42", "42", "42"]);
+        assert_registry_puts(&trace, &["42"]);
+        assert_eq!(
+            trace
+                .iter()
+                .find(|r| r.method == Method::PUT)
+                .map(|r| &r.body),
+            Some(&original)
+        );
     }
     Ok(())
 }
@@ -537,6 +686,7 @@ fn registry(fixture: Fixture) -> Registry {
         fixture,
         generation: Some("42".into()),
         duplicate_key_at: None,
+        pretty_current: false,
     }
 }
 

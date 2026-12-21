@@ -121,8 +121,8 @@ fn iceberg_table(name: &str) -> Value {
     })
 }
 
-/// Grants `creator` the table-create privileges on `native_cat.raw` (USE_CATALOG,
-/// USE_SCHEMA, CREATE_TABLE) so the table protocols record it as the owner.
+/// Grants `creator` the table-create privileges on `native_cat.raw` (`USE_CATALOG`,
+/// `USE_SCHEMA`, `CREATE_TABLE`) so the table protocols record it as the owner.
 async fn seed_native_creator(backend: &Arc<dyn StorageBackend>, creator: &str) {
     arco_test_utils::seed_table_creator(&storage(backend), "native_cat", "raw", creator).await;
 }

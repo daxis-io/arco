@@ -35,7 +35,15 @@ struct Location {
 }
 
 pub(super) type Pages = BTreeMap<String, (Ref, Arc<Page>)>;
-pub(super) type CachedPages = BTreeMap<String, (Ref, Arc<Page>, usize)>;
+pub(super) type CachedPages = BTreeMap<String, (Ref, Arc<Page>, usize, u64)>;
+
+struct Candidate {
+    retired_path: String,
+    path: String,
+    bytes: Vec<u8>,
+    archive: Archive,
+    emitted: BTreeMap<String, Pointer>,
+}
 
 fn path_valid(path: &str) -> bool {
     path.strip_prefix(PREFIX)
@@ -158,15 +166,18 @@ impl Authority {
             return Ok(page.clone());
         }
         {
-            let cache = self
+            let mut cache = self
                 .context
                 .cache
                 .lock()
                 .map_err(|_| invalid("cache lock"))?;
-            if let Some((owner, page, _)) = cache.checkpoints.get(&pointer.page.digest) {
+            let stamp = cache.tick();
+            if let Some((owner, page, _, touched)) = cache.checkpoints.get_mut(&pointer.page.digest)
+            {
                 if owner != &pointer.page {
                     return Err(invalid("checkpoint cache owner"));
                 }
+                *touched = stamp;
                 session.work.cache_hits += 1;
                 session
                     .checkpoints
@@ -226,9 +237,11 @@ impl Authority {
             .lock()
             .map_err(|_| invalid("cache lock"))?;
         if !cache.checkpoints.contains_key(&reference.digest) && cache.reserve(charge) {
-            cache
-                .checkpoints
-                .insert(reference.digest.clone(), (reference.clone(), page, charge));
+            let stamp = cache.tick();
+            cache.checkpoints.insert(
+                reference.digest.clone(),
+                (reference.clone(), page, charge, stamp),
+            );
         }
         Ok(())
     }
@@ -380,18 +393,14 @@ impl Authority {
             .collect()
     }
 
-    /// Archives one oldest selected pack's metadata without copying its data pages.
-    /// Opts this isolated authority into V4 HEAD; older V3 readers fail closed.
-    /// Keeps every token and object. No retention, deletion or production activation.
-    pub async fn checkpoint(&self) -> Result<Work> {
-        let mut session = self.pin().await?;
+    async fn stage_checkpoint(&self, session: &mut Session) -> Result<Candidate> {
         let pack = session
             .head
             .packs
             .first()
             .cloned()
             .ok_or(Error::Backpressure("no packed history to checkpoint"))?;
-        let index = self.pack_index(&pack, &mut session).await?;
+        let index = self.pack_index(&pack, session).await?;
         let mut pending = BTreeMap::new();
         let mut root = if let Some(archive) = &session.head.archive {
             archive.root.clone()
@@ -422,7 +431,7 @@ impl Authority {
                         value: Some(value),
                     },
                     &mut pending,
-                    &mut session,
+                    session,
                 )
                 .await?;
             root = if roots.len() == 1 {
@@ -454,15 +463,66 @@ impl Authority {
         session.head.archive = Some(archive.clone());
         session.head.format = HEAD_FORMAT.into();
         session.head.packs.remove(0);
-        let head = self.head_bytes(&session.head)?;
-        session
-            .work
-            .add(&self.immutable(&path, bytes.clone()).await?);
-        for pointer in emitted.values() {
+        Ok(Candidate {
+            retired_path: pack.path,
+            path,
+            bytes,
+            archive,
+            emitted,
+        })
+    }
+
+    async fn upload_checkpoint(&self, candidate: &Candidate, session: &mut Session) -> Result<()> {
+        session.work.add(
+            &self
+                .immutable(&candidate.path, candidate.bytes.clone())
+                .await?,
+        );
+        for pointer in candidate.emitted.values() {
             let start = pointer.offset as usize;
-            let page = serde_json::from_slice(&bytes[start..start + pointer.page.bytes])?;
+            let page = serde_json::from_slice(&candidate.bytes[start..start + pointer.page.bytes])?;
             self.cache_checkpoint(&pointer.page, Arc::new(page))?;
         }
+        Ok(())
+    }
+
+    /// Packs recent revisions and, when necessary, checkpoints the oldest active pack.
+    /// Explicitly opts into V4 on checkpointing; selects the entire layout in one CAS.
+    /// Preflights both outputs before upload and retains all previous data objects.
+    pub async fn pack_with_checkpoint(&self) -> Result<Work> {
+        let mut session = self.pin().await?;
+        if session.head.recent.is_empty() {
+            return Ok(session.work);
+        }
+        let checkpoint = if session.head.packs.len() == MAX_PACKS {
+            Some(self.stage_checkpoint(&mut session).await?)
+        } else {
+            None
+        };
+        let (reference, bytes, index) = self.stage_pack(&mut session.head)?;
+        self.head_bytes(&session.head)?;
+        if let Some(candidate) = &checkpoint {
+            self.upload_checkpoint(candidate, &mut session).await?;
+        }
+        session
+            .work
+            .add(&self.immutable(&reference.path, bytes).await?);
+        self.cache_index(&reference, Arc::new(index))?;
+        self.select_pack(
+            session,
+            reference,
+            checkpoint.map(|c| (c.archive, c.retired_path)),
+        )
+        .await
+    }
+
+    /// Archives the oldest pack's metadata with an explicit V4 HEAD selection.
+    /// Retains all tokens and objects; no deletion or production activation.
+    pub async fn checkpoint(&self) -> Result<Work> {
+        let mut session = self.pin().await?;
+        let candidate = self.stage_checkpoint(&mut session).await?;
+        let head = self.head_bytes(&session.head)?;
+        self.upload_checkpoint(&candidate, &mut session).await?;
         session.work.put_attempts += 1;
         session.work.put_bytes += head.len() as u64;
         match self
@@ -480,7 +540,7 @@ impl Authority {
             Err(_) => {
                 let selected = self.pin().await?;
                 session.work.add(&selected.work);
-                if selected.head.archive.as_ref() == Some(&archive) {
+                if selected.head.archive.as_ref() == Some(&candidate.archive) {
                     Ok(session.work)
                 } else {
                     Err(Error::Ambiguous)

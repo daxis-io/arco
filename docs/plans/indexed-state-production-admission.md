@@ -1,7 +1,7 @@
 # Indexed state production admission
 
 This is the canonical admission contract. The [rollout proposal](indexed-production-rollout.md)
-supplements its implementation order and pending cohort decision; it does not
+supplements its implementation order for the accepted new-metastore cohort; it does not
 replace these invariants. The original pins below record the contract's history.
 Merged implementation status was re-inspected at
 `c303b2c5c5f742a78cd086eb70f831017c330cde`; experimental protected reads and GC

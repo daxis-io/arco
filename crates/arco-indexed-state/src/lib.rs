@@ -1296,7 +1296,7 @@ impl Authority {
         &self,
         token: &Token,
         keys: &[&str],
-        check: impl Fn(bool) -> Result<()>,
+        mut check: impl FnMut(bool) -> Result<()> + Send,
     ) -> Result<(Vec<Option<Vec<u8>>>, Work)> {
         if keys.is_empty() || keys.len() > 128 {
             return Err(invalid("lookup key count bound"));

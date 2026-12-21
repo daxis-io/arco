@@ -193,3 +193,29 @@ billing. Differences from the direct-library trace include API authority and
 format checks and the seeded workspace; compare like-for-like phases before
 attributing an increase to one layer. Neither trace permits caching enrollment
 evidence or omitting freshness checks.
+
+## Metastore-root library provisioning
+
+`CatalogStorageProvisioner::new_metastore` binds the existing provisioning owner
+and checked backend to the exact tenant/metastore root in a `ControlPlaneScope`.
+Supply independent registry and data clients, the scope, the configured bucket
+reference and a non-recycled UUID. A different workspace context for the same
+tenant/metastore may retry that operation without changing allocation identity.
+Serving, maintenance and restore writers must be fenced during provisioning.
+Runtime credentials must independently deny registry and identity-claim mutation.
+Separate handles do not prove independent physical storage.
+
+The entry point provisions fresh roots only. It rejects initialized state rather
+than adopting it. Ready allocations are validated, never recreated. Pending
+retries retain their original claim and operation. Checked backends reject keys
+belonging to another tenant, metastore or workspace root.
+
+Metastore records use version 2 with an allocation `metastore` field instead of
+`workspace`. Version-1 workspace encoding is preserved. Workspace-only binaries
+reject the new records; retain capable readers while those allocations exist.
+Changing a record version or copying it between root families is not migration.
+
+This is a library entry point; existing CLI configuration remains workspace-only.
+Bootstrap still uses the existing Tier-1 writer. This does not activate an indexed
+layout or issue indexed tokens. It supplies the allocation boundary for the
+subsequent new-metastore indexed admission work.

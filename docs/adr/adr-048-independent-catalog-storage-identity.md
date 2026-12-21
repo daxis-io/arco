@@ -172,7 +172,7 @@ The reusable owner is [CatalogStorageProvisioner](../../crates/arco-catalog/src/
 composed by [the offline command and enrolled server mode](../../crates/arco-api/src/catalog_storage.rs).
 It reserves `admin/catalog-storage-allocation.json` in the independent registry,
 creates `manifests/storage-identity.json` in the catalog, then completes the registry
-record by version match. All keys are relative to the exact tenant/workspace root.
+record by version match. For the existing CLI/server mode all keys are relative to the exact tenant/workspace root.
 Retries retain the same operation UUID. A ready allocation never runs initialization
 again, and a surviving claim cannot recreate a lost registry record.
 
@@ -199,3 +199,19 @@ deployment operation, and loss of the allocation authority sacrifices availabili
 instead of permitting silent reset. The existing #610 guarantee remains unchanged
 for unenrolled roots. This proposal does not add Raft, change GC fencing, or establish
 provider/deployment qualification.
+
+## Library metastore-root extension
+
+The same allocation owner exposes `new_metastore` for fresh exact tenant/metastore
+roots. Version-2 records bind tenant, metastore, bucket and operation identity
+independently of request workspace. Version-1 workspace encoding and current
+CLI/server behavior remain unchanged. The independent registry, local claim,
+pending/ready reconciliation, exclusive provisioning fence and runtime
+credential restrictions remain required.
+
+This library extension grants no deployed component metastore-root access.
+Deployed permission tables still describe workspace enrollment; the
+machine-readable access contract records this limitation. Metastore serving
+and indexed layout activation require explicit reviewed composition. Rewriting
+a version-1 record as version 2 is not migration. Ready roots are never
+reinitialized.

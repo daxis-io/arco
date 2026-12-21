@@ -7,7 +7,9 @@
 use std::{ops::Range, sync::Arc, time::Duration};
 
 use arco_core::storage::{ClassifiedBytes, ListPage, ObjectMeta, StorageBackend};
-use arco_core::{CatalogPaths, Error, Result, ScopedStorage, WritePrecondition, WriteResult};
+use arco_core::{
+    CatalogPaths, ControlPlaneScope, Error, Result, ScopedStorage, WritePrecondition, WriteResult,
+};
 use async_trait::async_trait;
 use bytes::Bytes;
 use serde::{Deserialize, Serialize};
@@ -38,11 +40,38 @@ pub struct CatalogAllocation {
     pub adopt_existing: bool,
 }
 
+// Preserve the exact v1 workspace allocation encoding; v2 binds a metastore
+// independently of the workspace context that requested provisioning.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
+enum AllocationIdentity {
+    Workspace(CatalogAllocation),
+    Metastore {
+        tenant: String,
+        metastore: String,
+        storage_bucket: String,
+        operation_id: Uuid,
+    },
+}
+
+impl AllocationIdentity {
+    const fn version(&self) -> u32 {
+        match self {
+            Self::Workspace(_) => 1,
+            Self::Metastore { .. } => 2,
+        }
+    }
+
+    fn adopt_existing(&self) -> bool {
+        matches!(self, Self::Workspace(allocation) if allocation.adopt_existing)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Record {
     version: u32,
-    allocation: CatalogAllocation,
+    allocation: AllocationIdentity,
     ready: bool,
 }
 
@@ -72,13 +101,14 @@ fn decode(bytes: &[u8]) -> Result<Record> {
         return Err(refusal());
     }
     let record: Record = serde_json::from_slice(bytes).map_err(|_| refusal())?;
-    if record.version != 1 {
+    if record.version != record.allocation.version() {
         return Err(refusal());
     }
     Ok(record)
 }
 
-/// Verifies a ready independent allocation and its matching local identity claim.
+/// Verifies a ready workspace allocation and its matching local identity claim.
+/// Metastore library records are not deployment evidence for this workspace verifier.
 ///
 /// The caller must obtain both bodies from the configured authority buckets
 /// and verify that the returned allocation matches its expected scope and operation.
@@ -89,7 +119,10 @@ fn decode(bytes: &[u8]) -> Result<Record> {
 pub fn verify_ready_claim(allocation: &[u8], claim: &[u8]) -> Result<CatalogAllocation> {
     let ready = decode(allocation)?;
     let claimed = decode(claim)?;
-    if !ready.ready || !matches_claim(&ready, &claimed) || ready.allocation.operation_id.is_nil() {
+    let AllocationIdentity::Workspace(workspace) = &ready.allocation else {
+        return Err(refusal());
+    };
+    if !ready.ready || !matches_claim(&ready, &claimed) || workspace.operation_id.is_nil() {
         return Err(refusal());
     }
 
@@ -100,7 +133,7 @@ pub fn verify_ready_claim(allocation: &[u8], claim: &[u8]) -> Result<CatalogAllo
             return Err(refusal());
         }
     }
-    Ok(ready.allocation)
+    Ok(workspace.clone())
 }
 
 fn matches_claim(ready: &Record, claim: &Record) -> bool {
@@ -146,7 +179,7 @@ async fn read(storage: &ScopedStorage, path: &str) -> Result<(Record, String)> {
 pub struct CatalogStorageProvisioner {
     registry: ScopedStorage,
     catalog: ScopedStorage,
-    allocation: CatalogAllocation,
+    allocation: AllocationIdentity,
 }
 
 impl CatalogStorageProvisioner {
@@ -170,7 +203,43 @@ impl CatalogStorageProvisioner {
         Ok(Self {
             registry,
             catalog,
-            allocation,
+            allocation: AllocationIdentity::Workspace(allocation),
+        })
+    }
+
+    /// Binds a fresh catalog allocation to the exact tenant/metastore root.
+    ///
+    /// The workspace in `scope` is request context, not allocation identity.
+    /// Retry with the same bucket and non-recycled operation ID. Existing roots
+    /// cannot be adopted through this entry point. Uses the existing Tier-1
+    /// bootstrap; indexed layout selection remains a separate admission gate.
+    /// Version-2 records fail closed in workspace-only readers.
+    ///
+    /// # Errors
+    /// Rejects empty buckets, nil operation IDs or identical storage handles.
+    pub fn new_metastore(
+        registry: Arc<dyn StorageBackend>,
+        catalog: Arc<dyn StorageBackend>,
+        scope: &ControlPlaneScope,
+        storage_bucket: impl Into<String>,
+        operation_id: Uuid,
+    ) -> Result<Self> {
+        let storage_bucket = storage_bucket.into();
+        if Arc::ptr_eq(&registry, &catalog)
+            || storage_bucket.trim().is_empty()
+            || operation_id.is_nil()
+        {
+            return Err(refusal());
+        }
+        Ok(Self {
+            registry: ScopedStorage::new_metastore_scoped(registry, scope)?,
+            catalog: ScopedStorage::new_metastore_scoped(catalog, scope)?,
+            allocation: AllocationIdentity::Metastore {
+                tenant: scope.tenant_id().into(),
+                metastore: scope.metastore_id().into(),
+                storage_bucket,
+                operation_id,
+            },
         })
     }
 
@@ -187,7 +256,7 @@ impl CatalogStorageProvisioner {
     #[allow(clippy::too_many_lines)]
     pub async fn provision(&self) -> Result<()> {
         let pending = Record {
-            version: 1,
+            version: self.allocation.version(),
             allocation: self.allocation.clone(),
             ready: false,
         };
@@ -210,7 +279,7 @@ impl CatalogStorageProvisioner {
                     Error::storage("claim exists without an allocation"),
                 ));
             }
-            if self.allocation.adopt_existing {
+            if self.allocation.adopt_existing() {
                 Tier1Writer::new(self.catalog.clone())
                     .read_manifest()
                     .await
@@ -255,7 +324,7 @@ impl CatalogStorageProvisioner {
             return self.validate_ready(&record).await;
         }
         // A pending adoption never grants permission to recreate the original history.
-        if self.allocation.adopt_existing {
+        if self.allocation.adopt_existing() {
             Tier1Writer::new(self.catalog.clone())
                 .read_manifest()
                 .await
@@ -352,7 +421,7 @@ impl CatalogStorageProvisioner {
     /// Opens an allocated root without granting runtime allocation authority.
     ///
     /// Each backend operation rechecks the external record and local claim.
-    /// The returned backend accepts only this exact workspace's fully scoped keys.
+    /// The returned backend accepts only this exact authority root's fully scoped keys.
     /// Keep raw operator clients out of the serving process.
     ///
     /// # Errors

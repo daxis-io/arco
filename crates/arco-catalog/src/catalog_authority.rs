@@ -138,10 +138,10 @@ fn conflict_budget_exhausted(
     detail: Option<&str>,
 ) -> CatalogError {
     record_conflict_exhausted(path, attempts, started);
-    let label = if path == "bounded_v2" {
-        "bounded"
-    } else {
-        "control"
+    let label = match path {
+        "bounded_v2" => "bounded",
+        "indexed_schema" => "indexed",
+        _ => "control",
     };
     let mut message = format!(
         "{label} catalog conflict retry budget exhausted after {:.1} seconds",

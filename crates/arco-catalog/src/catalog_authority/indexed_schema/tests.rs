@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use super::*;
 use crate::authz::compiler::{
@@ -91,9 +92,9 @@ fn authorizer(allowed: bool) -> CatalogAuthorizer {
     )
 }
 
-async fn permitted(request: ControlPlaneScope) -> Result<CatalogAuthorizer> {
+fn permitted(request: ControlPlaneScope) -> std::future::Ready<Result<CatalogAuthorizer>> {
     assert_eq!(request, scope());
-    Ok(authorizer(true))
+    std::future::ready(Ok(authorizer(true)))
 }
 
 async fn activate(storage: &ScopedStorage) {
@@ -107,6 +108,32 @@ async fn activate(storage: &ScopedStorage) {
     )
     .unwrap();
     publish_format_marker(storage, &marker).await.unwrap();
+}
+
+async fn assert_commit_records(storage: ScopedStorage, created: &IndexedSchemaCommit) {
+    let fresh = Authority::new_framed(storage);
+    let schema_key = key(&super::super::object_key(
+        super::super::SCHEMA_KIND,
+        &created.schema.id,
+    ));
+    let source = &created.revision;
+    assert!(fresh.get_at(source, &schema_key).await.unwrap().0.is_some());
+    let outbox = fresh
+        .scan_at(source, "outbox/", "outbox0", 2)
+        .await
+        .unwrap();
+    assert_eq!(outbox.entries.len(), 1);
+    let (_, bytes) = outbox.entries.first().unwrap();
+    let intent: ProjectionIntentV1 = serde_json::from_slice(bytes).unwrap();
+    assert_eq!(intent.source_logical_sequence(), source.revision());
+    assert_eq!(intent.source_authority_manifest_id(), source.logical_id());
+    let audit: serde_json::Value = serde_json::from_slice(intent.payload()).unwrap();
+    assert_eq!(
+        audit
+            .pointer("/decisionAudit/fields/principal")
+            .and_then(serde_json::Value::as_str),
+        Some("alice")
+    );
 }
 
 #[tokio::test]
@@ -155,29 +182,7 @@ async fn allocated_command_recovers_original_ack_and_reauthorizes_replay() {
     assert_eq!(created.schema.owner_principal_id.as_deref(), Some("alice"));
     assert!(created.revision.committed_at_ms().is_some());
 
-    let fresh = Authority::new_framed(storage);
-    let schema_key = key(&super::super::object_key(
-        super::super::SCHEMA_KIND,
-        &created.schema.id,
-    ));
-    let source = &created.revision;
-    assert!(fresh.get_at(source, &schema_key).await.unwrap().0.is_some());
-    let outbox = fresh
-        .scan_at(source, "outbox/", "outbox0", 2)
-        .await
-        .unwrap();
-    assert_eq!(outbox.entries.len(), 1);
-    let (_, bytes) = outbox.entries.first().unwrap();
-    let intent: ProjectionIntentV1 = serde_json::from_slice(bytes).unwrap();
-    assert_eq!(intent.source_logical_sequence(), source.revision());
-    assert_eq!(intent.source_authority_manifest_id(), source.logical_id());
-    let audit: serde_json::Value = serde_json::from_slice(intent.payload()).unwrap();
-    assert_eq!(
-        audit
-            .pointer("/decisionAudit/fields/principal")
-            .and_then(serde_json::Value::as_str),
-        Some("alice")
-    );
+    assert_commit_records(storage, &created).await;
 
     let retry = writer
         .create_schema(
@@ -233,24 +238,91 @@ async fn allocated_command_recovers_original_ack_and_reauthorizes_replay() {
     assert_eq!(backend.counts.snapshot()[4], 1);
 }
 
+async fn seeded_writer(count: usize) -> (Arc<Backend>, IndexedSchemaWriter) {
+    let backend = Arc::new(Backend::default());
+    let storage = ScopedStorage::new_metastore_scoped(backend.clone(), &scope()).unwrap();
+    activate(&storage).await;
+    Authority::new_framed(storage.clone())
+        .initialize_rows_fixture(
+            schema_fixture_rows(count)
+                .unwrap()
+                .into_iter()
+                .map(|(raw, bytes)| (key(&raw), bytes.to_vec()))
+                .collect(),
+        )
+        .await
+        .unwrap();
+    (backend, IndexedSchemaWriter::new(storage).unwrap())
+}
+
+#[tokio::test]
+async fn stale_candidate_reloads_permissions_before_retrying() {
+    let (backend, writer) = seeded_writer(0).await;
+    let writer = Arc::new(writer);
+    let caller = writer.clone();
+    let entered = Arc::new(tokio::sync::Semaphore::new(0));
+    let resume = Arc::new(tokio::sync::Semaphore::new(0));
+    let calls = Arc::new(AtomicUsize::new(0));
+    let load = {
+        let (entered, resume, calls) = (entered.clone(), resume.clone(), calls.clone());
+        move |request: ControlPlaneScope| {
+            let (entered, resume, calls) = (entered.clone(), resume.clone(), calls.clone());
+            async move {
+                assert_eq!(request, scope());
+                let first = calls.fetch_add(1, Ordering::SeqCst) == 0;
+                if first {
+                    entered.add_permits(1);
+                    resume.acquire().await.unwrap().forget();
+                }
+                Ok(authorizer(first))
+            }
+        }
+    };
+    backend.counts.reset();
+    let task = tokio::spawn(async move {
+        caller
+            .create_schema("parent", "stale", None, options("alice", "stale"), load)
+            .await
+    });
+    tokio::time::timeout(Duration::from_secs(5), entered.acquire())
+        .await
+        .unwrap()
+        .unwrap()
+        .forget();
+    let mut competitor = writer.authority.begin_points().await.unwrap();
+    competitor
+        .put("unrelated", b"advance".to_vec())
+        .await
+        .unwrap();
+    let (winner, _) = competitor.publish().await.unwrap();
+    resume.add_permits(1);
+    let denied = task.await.unwrap();
+    assert!(matches!(
+        denied,
+        Err(CatalogError::RequestFailed {
+            http_status: 403,
+            ..
+        })
+    ));
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        backend.counts.snapshot()[4],
+        2,
+        "one winner and one stale CAS"
+    );
+    assert_eq!(
+        writer.authority.capture_current().await.unwrap().token(),
+        &winner
+    );
+}
+
 #[tokio::test]
 async fn schema_command_reads_and_publishes_bounded_work_across_cardinalities() {
+    let mut report = Vec::new();
     for count in [100, 1_000, 100_000] {
-        let backend = Arc::new(Backend::default());
-        let storage = ScopedStorage::new_metastore_scoped(backend.clone(), &scope()).unwrap();
-        activate(&storage).await;
-        Authority::new_framed(storage.clone())
-            .initialize_rows_fixture(
-                schema_fixture_rows(count)
-                    .unwrap()
-                    .into_iter()
-                    .map(|(raw, bytes)| (key(&raw), bytes.to_vec()))
-                    .collect(),
-            )
-            .await
-            .unwrap();
-        let writer = IndexedSchemaWriter::new(storage).unwrap();
+        let (backend, writer) = seeded_writer(count).await;
         backend.counts.reset();
+        let started = Instant::now();
         let outcome = writer
             .create_schema(
                 "parent",
@@ -261,9 +333,11 @@ async fn schema_command_reads_and_publishes_bounded_work_across_cardinalities() 
             )
             .await
             .unwrap();
+        let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
+        let calls = backend.counts.snapshot();
         assert_eq!(outcome.work.put_attempts, 1);
         assert_eq!(outcome.work.head_reads, 1);
-        assert_eq!(backend.counts.snapshot()[4], 1);
+        assert_eq!(calls[4], 1);
         assert!(
             outcome.work.range_reads <= 24,
             "depth grew beyond budget at {count}: {:?}",
@@ -274,5 +348,26 @@ async fn schema_command_reads_and_publishes_bounded_work_across_cardinalities() 
             "unexpected catalog work at {count}: {:?}",
             outcome.work
         );
+        report.push(serde_json::json!({
+            "unrelated_schemas": count,
+            "elapsed_ms": elapsed_ms,
+            "engine_work": outcome.work,
+            "backend_calls": {
+                "bounded_get": calls[0], "range_get": calls[1], "get": calls[2],
+                "head": calls[3], "put": calls[4], "bytes_read": calls[5], "bytes_written": calls[6],
+            },
+        }));
+    }
+    if let Some(path) = std::env::var_os("ARCO_INDEXED_SCHEMA_COMMAND_REPORT") {
+        std::fs::write(
+            path,
+            serde_json::to_vec_pretty(&serde_json::json!({
+                "backend": "memory",
+                "workload": "one cold indexed create per preloaded catalog",
+                "samples": report,
+            }))
+            .unwrap(),
+        )
+        .unwrap();
     }
 }

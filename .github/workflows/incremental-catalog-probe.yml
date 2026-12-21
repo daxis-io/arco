@@ -87,6 +87,7 @@ jobs:
           cargo clippy --locked -p arco-indexed-state --all-targets -j 2 -- -D warnings
           cargo test --locked -p arco-indexed-state --lib -j 2 2>&1 | tee receipts/indexed-unit.log
           cargo clippy --locked -p arco-catalog --features test-utils,experimental-indexed-capture --lib --tests -j 2 -- -D warnings
+          ARCO_INDEXED_SCHEMA_COMMAND_REPORT="$PWD/receipts/indexed-schema-command.json" \
           cargo test --locked -p arco-catalog --features test-utils,experimental-indexed-capture --lib -j 2 \
             2>&1 | tee receipts/catalog-unit.log
           cargo test --locked -p arco-catalog --features experimental-indexed-capture \

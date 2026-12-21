@@ -399,12 +399,14 @@ async fn replay(
             message: "indexed schema replay requires a caller-bound receipt".into(),
         });
     };
+    let source_id = bound.authority_manifest_id.clone();
+    let sequence = bound.logical_sequence;
     let response = receipt.replay(frozen.family, &frozen.digest, Some(binding))?;
     if !matches!(&response, MutationResponseV1::Schema(schema) if schema.catalog_id == catalog_id) {
         return Err(refused());
     }
     let token = txn
-        .source_token(&bound.authority_manifest_id, bound.logical_sequence)
+        .source_token(&source_id, sequence)
         .await
         .map_err(engine_error)?;
     Ok(Some((response, token)))

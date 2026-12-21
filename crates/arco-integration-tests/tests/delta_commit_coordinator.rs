@@ -63,15 +63,14 @@ fn make_test_state() -> Arc<AppState> {
 /// Grants the delta writer the usage and `CREATE_TABLE` privileges that table
 /// creation requires (ADR-045 section 3.6).
 async fn seed_table_writer(
-    state: &Arc<arco_api::server::AppState>,
+    state: &Arc<AppState>,
     tenant: &str,
     workspace: &str,
     catalog: &str,
     schema: &str,
 ) {
     let backend = state.storage_backend().expect("backend");
-    let storage =
-        arco_core::ScopedStorage::new(backend, tenant, workspace).expect("scoped storage");
+    let storage = ScopedStorage::new(backend, tenant, workspace).expect("scoped storage");
     arco_test_utils::seed_table_creator(&storage, catalog, schema, DELTA_WRITER).await;
 }
 

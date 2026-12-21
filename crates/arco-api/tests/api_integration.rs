@@ -850,7 +850,7 @@ mod catalogs {
     }
 
     async fn seed_and_publish_governance(
-        backend: &std::sync::Arc<arco_core::storage::MemoryBackend>,
+        backend: &Arc<arco_core::storage::MemoryBackend>,
     ) -> Result<()> {
         use std::collections::BTreeMap;
         use std::sync::Arc;
@@ -1915,7 +1915,7 @@ mod manifests {
 
     #[tokio::test]
     async fn test_manifest_deploy_get_list_idempotent() -> Result<()> {
-        let backend = std::sync::Arc::new(arco_core::MemoryBackend::new());
+        let backend = Arc::new(arco_core::MemoryBackend::new());
         flow_workspace::provision(backend.clone());
         let router = ServerBuilder::new()
             .debug(true)
@@ -1997,7 +1997,7 @@ mod manifests {
 
     #[tokio::test]
     async fn manifest_deploy_reports_a_missing_manifest_pointer_as_conflict() -> Result<()> {
-        let backend = std::sync::Arc::new(arco_core::MemoryBackend::new());
+        let backend = Arc::new(arco_core::MemoryBackend::new());
         flow_workspace::provision(backend.clone());
         let storage =
             arco_core::ScopedStorage::new(backend.clone(), "test-tenant", "test-workspace")?;
@@ -3377,8 +3377,8 @@ mod audit {
     async fn test_audit_emits_auth_allow_on_success() -> Result<()> {
         use arco_core::audit::{AuditAction, AuditEmitter, TestAuditSink};
 
-        let sink = std::sync::Arc::new(TestAuditSink::new());
-        let emitter = std::sync::Arc::new(AuditEmitter::with_test_sink(sink.clone()));
+        let sink = Arc::new(TestAuditSink::new());
+        let emitter = Arc::new(AuditEmitter::with_test_sink(sink.clone()));
 
         let router = ServerBuilder::new()
             .debug(true)
@@ -3414,8 +3414,8 @@ mod audit {
     async fn test_audit_emits_auth_deny_on_missing_auth() -> Result<()> {
         use arco_core::audit::{AuditAction, AuditEmitter, TestAuditSink};
 
-        let sink = std::sync::Arc::new(TestAuditSink::new());
-        let emitter = std::sync::Arc::new(AuditEmitter::with_test_sink(sink.clone()));
+        let sink = Arc::new(TestAuditSink::new());
+        let emitter = Arc::new(AuditEmitter::with_test_sink(sink.clone()));
 
         let config = Config {
             debug: false,
@@ -3431,7 +3431,7 @@ mod audit {
 
         let router = ServerBuilder::new()
             .config(config)
-            .storage_backend(std::sync::Arc::new(arco_core::storage::MemoryBackend::new()))
+            .storage_backend(Arc::new(arco_core::storage::MemoryBackend::new()))
             .audit_emitter(emitter)
             .build()
             .test_router();

@@ -120,7 +120,8 @@ impl WorkerPullPilot {
             .map_err(|_| invalid())?
             .with_selected_terminal_replay();
         if durable_wake_draft {
-            host = host.with_durable_wake_draft();
+            // The draft's acceptances take the pointer claim like every other pilot transaction.
+            host = host.with_durable_wake_draft().with_pointer_takeover_fence();
         }
         if let Some(scope) = &snapshot_workspace {
             let profile = snapshot_retention_r2.clone();
@@ -234,10 +235,18 @@ pub fn validate_api_config(config: &Config) -> Result<()> {
 }
 
 /// Checks pointer presence before a fresh worker-pull submission stages effects.
-pub async fn require_submission_pointer(storage: &ScopedStorage) -> ApiResult<()> {
-    arco_flow::orchestration::state::require_workspace_pointer(storage)
-        .await
-        .map_err(|error| crate::routes::orchestration::pilot_acceptance_error(&error.into()))
+///
+/// A claim-taking host accepts a claimed pointer, because its transactions take the claim.
+pub async fn require_submission_pointer(storage: &ScopedStorage, claims: bool) -> ApiResult<()> {
+    let checked = if claims {
+        arco_flow::orchestration::state::require_claim_aware_workspace_pointer(storage).await
+    } else {
+        arco_flow::orchestration::state::require_workspace_pointer(storage).await
+    };
+    match checked {
+        Ok(()) => Ok(()),
+        Err(error) => Err(crate::routes::orchestration::pilot_acceptance_error(&error.into())),
+    }
 }
 
 pub fn require_legacy_flow_writes(config: &Config) -> ApiResult<()> {

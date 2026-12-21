@@ -65,6 +65,17 @@ struct PointerFaultBackend {
     pause_reservation: std::sync::Mutex<Option<capacity_refusal::ReservationPause>>,
 }
 
+impl PointerFaultBackend {
+    /// A claim CAS keeps the stored logical pointer and changes only its envelope.
+    async fn is_claim_write(&self, path: &str, data: &Bytes) -> bool {
+        let Ok(stored) = self.inner.get(path).await else {
+            return false;
+        };
+        serde_json::from_slice::<Value>(data).is_ok_and(|value| value.get("claim").is_some())
+            && logical_pointer(&stored) == logical_pointer(data)
+    }
+}
+
 #[async_trait::async_trait]
 impl StorageBackend for PointerFaultBackend {
     async fn get_bounded_with_meta(
@@ -106,7 +117,11 @@ impl StorageBackend for PointerFaultBackend {
             "{PREFIX}/tenant={TENANT}/workspace={WORKSPACE}/{}",
             orchestration_manifest_pointer_path()
         );
-        let fault = if path == pointer_key {
+        // The armed fault targets the selection write, not the claim CAS that precedes it.
+        let armed = path == pointer_key
+            && self.fault.load(Ordering::SeqCst) != 0
+            && !self.is_claim_write(path, &data).await;
+        let fault = if armed {
             self.fault.swap(0, Ordering::SeqCst)
         } else {
             0
@@ -891,12 +906,30 @@ async fn cancel(router: &Router, token: &str, run_id: &str, reason: &str) -> (St
     .await
 }
 
+/// Returns the logical pointer, unwrapping the claim envelope when the bytes carry one.
+fn logical_pointer(bytes: &[u8]) -> Value {
+    let value: Value = serde_json::from_slice(bytes).unwrap();
+    let Some(encoded) = value.get("logical_pointer_base64") else {
+        return value;
+    };
+    let inner = STANDARD.decode(encoded.as_str().unwrap()).unwrap();
+    serde_json::from_slice(&inner).unwrap()
+}
+
+/// Asserts that the stored pointer bytes carry a claim, which only a claim CAS or a
+/// claimed selection writes.
+fn assert_claim(bytes: &[u8]) {
+    let value: Value = serde_json::from_slice(bytes).unwrap();
+    assert_eq!(value["envelope_version"], 1, "pointer carries no claim");
+    assert!(value["claim"]["lease_sequence"].as_u64().unwrap() > 0);
+    assert!(!value["claim"]["acquisition_id"].as_str().unwrap().is_empty());
+}
+
 async fn selected_manifest(fixture: &Fixture) -> Value {
     let scope = format!("{PREFIX}/tenant={TENANT}/workspace={WORKSPACE}");
     let backend = &fixture.backend.inner;
     let pointer_path = format!("{scope}/{}", orchestration_manifest_pointer_path());
-    let pointer: Value =
-        serde_json::from_slice(&backend.get(&pointer_path).await.unwrap()).unwrap();
+    let pointer = logical_pointer(&backend.get(&pointer_path).await.unwrap());
     let manifest_path = pointer["manifest_path"].as_str().unwrap();
     serde_json::from_slice(
         &backend
@@ -1307,7 +1340,7 @@ type Corruption = (
 /// Locates the selected manifest object so a test can corrupt it in place.
 async fn selected_manifest_key(fixture: &Fixture) -> String {
     let scope = format!("{PREFIX}/tenant={TENANT}/workspace={WORKSPACE}");
-    let pointer: Value = serde_json::from_slice(
+    let pointer = logical_pointer(
         &fixture
             .backend
             .inner
@@ -1317,8 +1350,7 @@ async fn selected_manifest_key(fixture: &Fixture) -> String {
             ))
             .await
             .unwrap(),
-    )
-    .unwrap();
+    );
     format!("{scope}/{}", pointer["manifest_path"].as_str().unwrap())
 }
 
@@ -1344,8 +1376,8 @@ async fn durable_wake_draft_binds_one_keyed_acceptance_across_lost_reply_and_new
         StatusCode::CREATED
     );
 
-    // Staged proposal: the pointer write fails, so no selected state exposes the acceptance.
-    let pending = fixture.storage().get_raw(pointer_path).await.unwrap();
+    // Staged proposal: the selection write fails, so no selected state exposes the acceptance.
+    let pending = logical_pointer(&fixture.storage().get_raw(pointer_path).await.unwrap());
     fixture.backend.fault.store(1, Ordering::SeqCst);
     let (status, body) = call(
         &first,
@@ -1363,10 +1395,10 @@ async fn durable_wake_draft_binds_one_keyed_acceptance_across_lost_reply_and_new
         .unwrap()
         .unwrap();
     let staged_digest = assert_recovered_plan_storage(&fixture, &scope, &reservation).await;
-    assert_eq!(
-        fixture.storage().get_raw(pointer_path).await.unwrap(),
-        pending
-    );
+    // The claim CAS landed before the failed selection write, so the envelope carries a claim.
+    let staged_bytes = fixture.storage().get_raw(pointer_path).await.unwrap();
+    assert_claim(&staged_bytes);
+    assert_eq!(logical_pointer(&staged_bytes), pending);
     assert!(
         MicroCompactor::new(fixture.storage())
             .visible_manifest()
@@ -1393,7 +1425,9 @@ async fn durable_wake_draft_binds_one_keyed_acceptance_across_lost_reply_and_new
     drop(second);
     let restarted = fixture.router(true);
     let selected_pointer_bytes = fixture.storage().get_raw(pointer_path).await.unwrap();
-    assert_ne!(selected_pointer_bytes, pending);
+    assert_claim(&selected_pointer_bytes);
+    let selected_pointer = logical_pointer(&selected_pointer_bytes);
+    assert_ne!(selected_pointer, pending);
     let selected = selected_manifest(&fixture).await;
     let (loaded, fold) = MicroCompactor::new(fixture.storage())
         .load_state()
@@ -1462,8 +1496,8 @@ async fn durable_wake_draft_binds_one_keyed_acceptance_across_lost_reply_and_new
     assert_eq!(reply["planId"], reservation.plan_id);
     assert_eq!(selected_manifest(&fixture).await, selected);
     assert_eq!(
-        fixture.storage().get_raw(pointer_path).await.unwrap(),
-        selected_pointer_bytes
+        logical_pointer(&fixture.storage().get_raw(pointer_path).await.unwrap()),
+        selected_pointer
     );
 
     // A newer claim publishes a successor. The retry must still resolve the original entry.
@@ -1471,8 +1505,9 @@ async fn durable_wake_draft_binds_one_keyed_acceptance_across_lost_reply_and_new
     assert_eq!(newer["status"], "granted");
     let successor = selected_manifest(&fixture).await;
     let successor_pointer_bytes = fixture.storage().get_raw(pointer_path).await.unwrap();
-    let successor_pointer: Value = serde_json::from_slice(&successor_pointer_bytes).unwrap();
-    let first_pointer: Value = serde_json::from_slice(&selected_pointer_bytes).unwrap();
+    assert_claim(&successor_pointer_bytes);
+    let successor_pointer = logical_pointer(&successor_pointer_bytes);
+    let first_pointer = &selected_pointer;
     assert_ne!(successor["revision_ulid"], selected["revision_ulid"]);
     // The recovered claim is fenced after the original selected publication.
     assert!(
@@ -1503,8 +1538,8 @@ async fn durable_wake_draft_binds_one_keyed_acceptance_across_lost_reply_and_new
     assert_eq!(reply["planId"], reservation.plan_id);
     assert_eq!(selected_manifest(&fixture).await, successor);
     assert_eq!(
-        fixture.storage().get_raw(pointer_path).await.unwrap(),
-        successor_pointer_bytes
+        logical_pointer(&fixture.storage().get_raw(pointer_path).await.unwrap()),
+        successor_pointer
     );
 
     // A valid but different payload under the same key is refused before any transition.
@@ -1519,8 +1554,8 @@ async fn durable_wake_draft_binds_one_keyed_acceptance_across_lost_reply_and_new
         format!("run_key '{key}' already reserved with different trigger payload")
     );
     assert_eq!(
-        fixture.storage().get_raw(pointer_path).await.unwrap(),
-        successor_pointer_bytes
+        logical_pointer(&fixture.storage().get_raw(pointer_path).await.unwrap()),
+        successor_pointer
     );
     assert_eq!(selected_manifest(&fixture).await, successor);
 
@@ -1616,8 +1651,8 @@ async fn durable_wake_draft_binds_one_keyed_acceptance_across_lost_reply_and_new
         assert_eq!(status, expected_status, "{label}: {body}");
         assert_eq!(body["message"], expected_message, "{label}");
         assert_eq!(
-            fixture.storage().get_raw(pointer_path).await.unwrap(),
-            successor_pointer_bytes,
+            logical_pointer(&fixture.storage().get_raw(pointer_path).await.unwrap()),
+            successor_pointer,
             "{label} moved the pointer"
         );
         fixture
@@ -1646,8 +1681,8 @@ async fn durable_wake_draft_binds_one_keyed_acceptance_across_lost_reply_and_new
     assert_eq!(reply["created"], false);
     assert_eq!(selected_manifest(&fixture).await, successor);
     assert_eq!(
-        fixture.storage().get_raw(pointer_path).await.unwrap(),
-        successor_pointer_bytes
+        logical_pointer(&fixture.storage().get_raw(pointer_path).await.unwrap()),
+        successor_pointer
     );
     assert_eq!(
         assert_recovered_plan_storage(&fixture, &scope, &reservation).await,

@@ -157,7 +157,7 @@ async fn seed_scope(backend: &Arc<MemoryBackend>, tenant: &str) -> ScopedStorage
     storage
 }
 
-async fn router(backend: &Arc<MemoryBackend>) -> Router {
+fn router(backend: &Arc<MemoryBackend>) -> Router {
     ServerBuilder::new()
         .debug(true)
         .storage_backend(backend.clone())
@@ -227,7 +227,11 @@ async fn create_sales(app: &Router, storage: &ScopedStorage, tenant: &str) -> (S
         )
         .await;
         assert!(status.is_success(), "table create: {status} {body}");
-        let id = body["id"].as_str().expect("table id").to_string();
+        let id = body
+            .get("id")
+            .and_then(Value::as_str)
+            .expect("table id")
+            .to_string();
         seed_securable(storage, &id, "TABLE").await;
         ids.push(id);
     }
@@ -253,7 +257,7 @@ fn names(list: &Value) -> Vec<String> {
 async fn native_read_needs_usage_and_a_table_grant_and_hides_otherwise() {
     let backend = Arc::new(MemoryBackend::new());
     let storage = seed_scope(&backend, TENANT).await;
-    let app = router(&backend).await;
+    let app = router(&backend);
     let (orders, _returns) = create_sales(&app, &storage, TENANT).await;
 
     grant(&storage, &orders, "TABLE", READER, "SELECT").await;
@@ -302,7 +306,7 @@ async fn native_read_needs_usage_and_a_table_grant_and_hides_otherwise() {
 async fn native_list_hides_an_unusable_namespace_and_filters_each_table() {
     let backend = Arc::new(MemoryBackend::new());
     let storage = seed_scope(&backend, TENANT).await;
-    let app = router(&backend).await;
+    let app = router(&backend);
     let (orders, _returns) = create_sales(&app, &storage, TENANT).await;
 
     let (status, _) = send(
@@ -339,7 +343,7 @@ async fn native_list_hides_an_unusable_namespace_and_filters_each_table() {
 async fn native_register_without_create_table_leaves_no_durable_effect() {
     let backend = Arc::new(MemoryBackend::new());
     let storage = seed_scope(&backend, TENANT).await;
-    let app = router(&backend).await;
+    let app = router(&backend);
     let _ = create_sales(&app, &storage, TENANT).await;
     let create = json!({
         "name": "staged",
@@ -391,7 +395,7 @@ async fn native_register_without_create_table_leaves_no_durable_effect() {
 async fn native_drop_needs_table_manage_and_a_denied_drop_keeps_the_table() {
     let backend = Arc::new(MemoryBackend::new());
     let storage = seed_scope(&backend, TENANT).await;
-    let app = router(&backend).await;
+    let app = router(&backend);
     let (orders, _returns) = create_sales(&app, &storage, TENANT).await;
 
     grant_usage(&storage, READER).await;
@@ -435,7 +439,7 @@ async fn native_drop_needs_table_manage_and_a_denied_drop_keeps_the_table() {
 async fn native_catalog_scoped_table_read_is_authorized_the_same_way() {
     let backend = Arc::new(MemoryBackend::new());
     let storage = seed_scope(&backend, TENANT).await;
-    let app = router(&backend).await;
+    let app = router(&backend);
     let (_orders, _returns) = create_sales(&app, &storage, TENANT).await;
 
     let (status, _) = send(
@@ -454,7 +458,7 @@ async fn native_catalog_scoped_table_read_is_authorized_the_same_way() {
 async fn native_table_reads_deny_a_request_without_a_principal() {
     let backend = Arc::new(MemoryBackend::new());
     let storage = seed_scope(&backend, TENANT).await;
-    let app = router(&backend).await;
+    let app = router(&backend);
     let _ = create_sales(&app, &storage, TENANT).await;
 
     let (status, _) = send(
@@ -473,7 +477,7 @@ async fn native_table_reads_deny_a_request_without_a_principal() {
 async fn native_revoke_is_re_evaluated_on_the_next_lookup_and_listing() {
     let backend = Arc::new(MemoryBackend::new());
     let storage = seed_scope(&backend, TENANT).await;
-    let app = router(&backend).await;
+    let app = router(&backend);
     let (orders, returns) = create_sales(&app, &storage, TENANT).await;
 
     grant_usage(&storage, READER).await;
@@ -524,7 +528,7 @@ async fn native_another_tenant_with_the_same_name_stays_isolated() {
     let backend = Arc::new(MemoryBackend::new());
     let storage = seed_scope(&backend, TENANT).await;
     let other = seed_scope(&backend, "tenant2").await;
-    let app = router(&backend).await;
+    let app = router(&backend);
     let _ = create_sales(&app, &storage, TENANT).await;
     let (other_orders, _other_returns) = create_sales(&app, &other, "tenant2").await;
 

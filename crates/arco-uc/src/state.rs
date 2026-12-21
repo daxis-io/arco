@@ -162,6 +162,7 @@ pub struct UnityCatalogState {
     pub catalog_authority_bindings: Arc<CatalogAuthorityBindings>,
     /// Arco-owned analytical storage for allocated Delta tables.
     pub managed_delta_storage: Option<arco_catalog::managed_delta::ManagedDeltaStorage>,
+    pub(crate) s3_table_read: Option<crate::s3_table_read::S3TableReadVending>,
     pub(crate) event_stream_batcher: Arc<EventStreamBatcher>,
     /// Optional publication guard for managed-root revocation.
     pub(crate) managed_root_revocation: Option<Arc<dyn ManagedRootRevocationGuard>>,
@@ -181,6 +182,7 @@ impl UnityCatalogState {
             decision_sink: None,
             catalog_authority_bindings: Arc::new(CatalogAuthorityBindings::default()),
             managed_delta_storage: None,
+            s3_table_read: None,
             event_stream_batcher: Arc::new(EventStreamBatcher::default()),
             managed_root_revocation: None,
         }
@@ -199,9 +201,20 @@ impl UnityCatalogState {
             decision_sink: None,
             catalog_authority_bindings: Arc::new(CatalogAuthorityBindings::default()),
             managed_delta_storage: None,
+            s3_table_read: None,
             event_stream_batcher: Arc::new(EventStreamBatcher::default()),
             managed_root_revocation: None,
         }
+    }
+
+    /// Installs the operator-approved S3 table-read binding and issuer.
+    #[must_use]
+    pub fn with_s3_table_read(
+        mut self,
+        vending: Option<crate::s3_table_read::S3TableReadVending>,
+    ) -> Self {
+        self.s3_table_read = vending;
+        self
     }
 
     /// Sets the deployment's approved analytical storage.

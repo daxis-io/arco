@@ -24,6 +24,7 @@ use crate::idempotency::validate_uuidv7;
 use crate::parquet_util::{
     CatalogAuditRow, CatalogRecord, ColumnRecord, NamespaceRecord, TableRecord, write_audit_records,
 };
+use crate::read_model::CatalogSnapshotIdentity;
 use crate::state::CatalogState;
 use crate::state_store::projection_outbox_acks::{
     PROJECTION_OUTBOX_ACK_DOMAIN, ProjectionMaterializationStatus, ProjectionOutboxAckWriter,
@@ -31,7 +32,7 @@ use crate::state_store::projection_outbox_acks::{
     ProjectionOutboxTrimReport, ProjectionOutboxWorker,
 };
 use crate::state_store::{
-    ArcoStateReader, ArcoStateTxn, ControlMvpProjectionOutboxRecord,
+    ArcoStateAdmin, ArcoStateReader, ArcoStateTxn, ControlMvpProjectionOutboxRecord,
     ControlMvpResolvedRestoreNotice, ControlMvpRestoreParticipant, ControlMvpStateStore,
     ControlMvpTxn, ProjectionIntentV1, ProjectionIntentV2, RestoreKeyPolicy, ScanContinuation,
     ScanContinuationKey, ScanRequest, StateRestoreParticipant, StateScope, StateToken, TxnOptions,
@@ -3134,6 +3135,16 @@ impl ControlCatalogAuthority {
     }
 }
 
+/// Selected registration revision used to fence a table inventory read.
+#[doc(hidden)]
+#[derive(Debug, PartialEq, Eq)]
+pub enum CatalogTableReadCut {
+    /// Published legacy catalog snapshot.
+    Legacy(CatalogSnapshotIdentity),
+    /// Selected control authority state.
+    ControlV1(StateToken),
+}
+
 impl CatalogAuthority {
     /// Constructs a legacy authority after the caller has proven it is initialized.
     ///
@@ -3401,6 +3412,44 @@ impl CatalogAuthority {
             }
         };
         Ok(Some(result))
+    }
+
+    /// Reads all registered tables at one workspace catalog cut for storage
+    /// overlap checks. This internal inventory reads the full table catalog.
+    #[doc(hidden)]
+    pub async fn tables_at_current_cut(&self) -> Result<(CatalogTableReadCut, Vec<Table>)> {
+        match self {
+            Self::Legacy { reader, .. } => {
+                let (cut, tables) = reader.tables_at_current_cut().await?;
+                Ok((CatalogTableReadCut::Legacy(cut), tables))
+            }
+            Self::ControlV1(authority) => {
+                let token = authority.store.current_state_token().await?;
+                let reader = authority.store.read_at(token.clone()).await?;
+                let tables = scan_reader_values(reader.as_ref(), &object_prefix(TABLE_KIND))
+                    .await?
+                    .into_iter()
+                    .map(|bytes| decode_table(&bytes).map(Table::from))
+                    .collect::<Result<_>>()?;
+                Ok((CatalogTableReadCut::ControlV1(token), tables))
+            }
+        }
+    }
+
+    /// Reads the current cutoff for a previously checked registration inventory.
+    #[doc(hidden)]
+    pub async fn table_read_cut(&self) -> Result<CatalogTableReadCut> {
+        match self {
+            Self::Legacy { reader, .. } => reader
+                .current_catalog_snapshot_identity()
+                .await
+                .map(CatalogTableReadCut::Legacy),
+            Self::ControlV1(authority) => authority
+                .store
+                .current_state_token()
+                .await
+                .map(CatalogTableReadCut::ControlV1),
+        }
     }
 
     /// Gets one table by stable ID.

@@ -1,6 +1,8 @@
 //! Temporary credential routes for the Unity Catalog facade.
 //!
 
+mod s3_read;
+
 use std::sync::Arc;
 
 use arco_catalog::StateToken;
@@ -21,6 +23,7 @@ use axum::extract::{Extension, OriginalUri, State};
 use axum::http::Method;
 use axum::http::StatusCode;
 use axum::http::Uri;
+use axum::response::{IntoResponse, Response};
 use axum::routing::post;
 use serde::Deserialize;
 use serde_json::json;
@@ -148,7 +151,7 @@ pub async fn post_temporary_model_version_credentials(
     tag = "TemporaryCredentials",
     request_body = GenerateTemporaryTableCredentialRequestBody,
     responses(
-        (status = 200, description = "Successful response."),
+        (status = 200, description = "AWS credentials for an opted-in external table READ, or the standard credential decision.", body = s3_read::TemporaryCredentials),
         (status = 400, description = "Bad request.", body = UnityCatalogErrorResponse),
         (status = 403, description = "Credential request denied.", body = UnityCatalogErrorResponse),
         (status = 404, description = "Table not found.", body = UnityCatalogErrorResponse),
@@ -159,7 +162,7 @@ pub(crate) async fn post_temporary_table_credentials(
     State(state): State<UnityCatalogState>,
     Extension(ctx): Extension<UnityCatalogRequestContext>,
     payload: Json<GenerateTemporaryTableCredentialRequestBody>,
-) -> UnityCatalogResult<(StatusCode, Json<serde_json::Value>)> {
+) -> UnityCatalogResult<Response> {
     let Json(payload) = payload;
     let table_id = payload
         .table_id
@@ -171,6 +174,7 @@ pub(crate) async fn post_temporary_table_credentials(
         .ok_or_else(|| UnityCatalogError::BadRequest {
             message: "missing operation".to_string(),
         })?;
+    let table_read = operation.eq_ignore_ascii_case("READ");
     let Some(operation) = CredentialOperation::from_uc_operation(&operation) else {
         return Err(UnityCatalogError::BadRequest {
             message: format!("unknown table operation: {operation}"),
@@ -183,6 +187,18 @@ pub(crate) async fn post_temporary_table_credentials(
         table_privilege_for_operation(operation),
     )
     .await?;
+
+    let requested_ttl = payload
+        .requested_ttl_seconds
+        .map_or(DEFAULT_CREDENTIAL_TTL, std::time::Duration::from_secs);
+    if table_read
+        && let Some(vending) = &state.s3_table_read
+        && vending.binding.tenant == ctx.tenant
+        && vending.binding.workspace == ctx.workspace
+        && vending.binding.table_id.to_string() == table_id
+    {
+        return s3_read::vend(&state, &ctx, table_authorization, vending, requested_ttl).await;
+    }
 
     let table = crate::routes::common::catalog_authority_for_read(&state, &ctx)
         .await?
@@ -219,11 +235,10 @@ pub(crate) async fn post_temporary_table_credentials(
         operation,
         Some(table_authorization.target),
         Some(table_authorization.observed),
-        payload
-            .requested_ttl_seconds
-            .map_or(DEFAULT_CREDENTIAL_TTL, std::time::Duration::from_secs),
+        requested_ttl,
     )
     .await
+    .map(IntoResponse::into_response)
 }
 
 /// `POST /temporary-volume-credentials` (known UC operation; currently unsupported).

@@ -1,0 +1,689 @@
+//! Exact S3 table READ issuance through production permission replay and governance publication.
+
+#![allow(clippy::unwrap_used)] // Fixture construction failures should stop the test.
+
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::{Arc, Mutex};
+
+use arco_catalog::metastore::events::{
+    CatalogObjectRecord, ExternalLocationRecord, GrantRecord, LifecycleState, MetastoreEvent,
+    MetastoreMutation, PrincipalKind, PrincipalRecord, StorageCredentialRecord,
+    WorkspaceBindingRecord,
+};
+use arco_catalog::metastore::ledger::MetastoreLedger;
+use arco_catalog::metastore::publish::publish_storage_governance_projection;
+use arco_catalog::{CatalogWriter, RegisterTableInSchemaRequest, Tier1Compactor, WriteOptions};
+use arco_core::audit::{AuditAction, AuditEmitter, TestAuditSink};
+use arco_core::{ControlPlaneScope, ScopedStorage, storage::MemoryBackend};
+use arco_uc::context::UnityCatalogRequestContext;
+use arco_uc::s3_table_read::{
+    S3TableReadBinding, S3TableReadIssueError, S3TableReadIssueRequest, S3TableReadIssuer,
+    S3TableReadSession, S3TableReadVending,
+};
+use arco_uc::{MetastorePermissionSource, UnityCatalogState, unity_catalog_router};
+use axum::Router;
+use axum::body::{Body, to_bytes};
+use axum::http::{HeaderMap, Request, StatusCode};
+use chrono::{TimeDelta, Utc};
+use serde_json::{Value, json};
+use tokio::sync::Notify;
+use tower::ServiceExt;
+
+const DIRECTORY: &str = "s3://example-bucket/warehouse/orders/";
+const ROLE: &str = "arn:aws:iam::111122223333:role/arco/orders-reader";
+
+#[derive(Clone, Copy)]
+enum Reply {
+    Valid,
+    Failed,
+    Incomplete,
+    Expired,
+    Overlong,
+}
+
+struct Issuer {
+    calls: Mutex<Vec<(String, String, i32)>>,
+    expiration_ms: AtomicI64,
+    reply: Reply,
+    pause: bool,
+    called: Notify,
+    resume: Notify,
+}
+
+impl Issuer {
+    fn new(reply: Reply, pause: bool) -> Arc<Self> {
+        Arc::new(Self {
+            calls: Mutex::default(),
+            expiration_ms: AtomicI64::default(),
+            reply,
+            pause,
+            called: Notify::new(),
+            resume: Notify::new(),
+        })
+    }
+}
+
+#[async_trait::async_trait]
+impl S3TableReadIssuer for Issuer {
+    async fn issue(
+        &self,
+        request: S3TableReadIssueRequest<'_>,
+    ) -> Result<S3TableReadSession, S3TableReadIssueError> {
+        let sequence = {
+            let mut calls = self.calls.lock().unwrap();
+            calls.push((
+                request.role_arn.into(),
+                request.policy.into(),
+                request.duration_seconds,
+            ));
+            calls.len()
+        };
+        self.called.notify_one();
+        if self.pause {
+            self.resume.notified().await;
+        }
+
+        let expires_at = Utc::now()
+            + TimeDelta::seconds(match self.reply {
+                Reply::Failed => return Err(S3TableReadIssueError),
+                Reply::Expired => -1,
+                Reply::Overlong => 7200,
+                _ => i64::from(request.duration_seconds) - 5,
+            });
+        self.expiration_ms
+            .store(expires_at.timestamp_millis(), Ordering::Relaxed);
+        let session = S3TableReadSession {
+            access_key_id: format!("test-key-{sequence}").into(),
+            secret_access_key: "test-secret".into(),
+            session_token: match self.reply {
+                Reply::Incomplete => " ",
+                _ => "test-token",
+            }
+            .into(),
+            expires_at,
+        };
+        let diagnostics = format!("{session:?}");
+        for secret in ["test-key", "test-secret", "test-token"] {
+            assert!(!diagnostics.contains(secret));
+        }
+        Ok(session)
+    }
+}
+
+struct Fixture {
+    storage: ScopedStorage,
+    writer: CatalogWriter,
+    binding: S3TableReadBinding,
+    audit: Arc<TestAuditSink>,
+}
+
+impl Fixture {
+    async fn new(location: &str, table_type: &str, cloud: &str, grant: bool, bound: bool) -> Self {
+        let backend = Arc::new(MemoryBackend::new());
+        let storage = ScopedStorage::new(backend, "tenant", "workspace").unwrap();
+        let writer = CatalogWriter::new(storage.clone())
+            .with_sync_compactor(Arc::new(Tier1Compactor::new(storage.clone())));
+        writer.initialize().await.unwrap();
+        writer
+            .create_catalog("analytics", None, WriteOptions::default())
+            .await
+            .unwrap();
+        writer
+            .create_schema("analytics", "sales", None, WriteOptions::default())
+            .await
+            .unwrap();
+        let table_id = register(&writer, "orders", location, table_type).await;
+        let fixture = Self {
+            storage,
+            writer,
+            audit: Arc::new(TestAuditSink::new()),
+            binding: S3TableReadBinding {
+                tenant: "tenant".into(),
+                workspace: "workspace".into(),
+                table_id: table_id.parse().unwrap(),
+                url: DIRECTORY.into(),
+                external_location_id: "orders-location".into(),
+                storage_credential_id: "orders-credential".into(),
+                role_arn: ROLE.into(),
+                region: "us-east-2".into(),
+                max_ttl_seconds: 1200,
+            },
+        };
+        fixture
+            .append(MetastoreMutation::PrincipalUpserted(PrincipalRecord {
+                principal_id: "reader".into(),
+                name: "reader".into(),
+                principal_kind: PrincipalKind::User,
+                owner: "operator".into(),
+                lifecycle_state: LifecycleState::Active,
+                updated_at_ms: 1,
+                properties: BTreeMap::new(),
+            }))
+            .await;
+        fixture
+            .append(MetastoreMutation::CatalogObjectUpserted(
+                CatalogObjectRecord {
+                    object_id: table_id,
+                    object_type: "TABLE".into(),
+                    qualified_name: "analytics.sales.orders".into(),
+                    owner: "operator".into(),
+                    lifecycle_state: LifecycleState::Active,
+                    updated_at_ms: 1,
+                    properties: BTreeMap::new(),
+                },
+            ))
+            .await;
+        if grant {
+            fixture.append(fixture.grant(LifecycleState::Active)).await;
+        }
+        fixture
+            .append(fixture.credential(cloud, LifecycleState::Active))
+            .await;
+        fixture
+            .append(MetastoreMutation::ExternalLocationUpserted(
+                ExternalLocationRecord {
+                    location_id: fixture.binding.external_location_id.clone(),
+                    name: "warehouse".into(),
+                    url: "s3://example-bucket/warehouse/".into(),
+                    credential_id: fixture.binding.storage_credential_id.clone(),
+                    owner: "operator".into(),
+                    lifecycle_state: LifecycleState::Active,
+                    updated_at_ms: 1,
+                    properties: BTreeMap::new(),
+                },
+            ))
+            .await;
+        if bound {
+            fixture
+                .append(fixture.workspace_binding(LifecycleState::Active))
+                .await;
+        }
+        fixture.publish().await;
+        fixture
+    }
+
+    async fn append(&self, mutation: MetastoreMutation) {
+        let ledger = MetastoreLedger::new(self.storage.clone()).unwrap();
+        let sequence = ledger
+            .latest_watermark()
+            .await
+            .unwrap()
+            .map_or(1, |head| head.sequence + 1);
+        let scope = ControlPlaneScope::workspace_alias("tenant", "workspace").unwrap();
+        ledger
+            .append_event(&MetastoreEvent::new_scoped(
+                &scope,
+                format!("test_event_{sequence:03}"),
+                sequence,
+                mutation,
+            ))
+            .await
+            .unwrap();
+    }
+
+    async fn publish(&self) {
+        publish_storage_governance_projection(&self.storage)
+            .await
+            .unwrap();
+    }
+
+    fn grant(&self, lifecycle_state: LifecycleState) -> MetastoreMutation {
+        MetastoreMutation::GrantUpserted(GrantRecord {
+            grant_id: "orders-select".into(),
+            object_id: self.binding.table_id.to_string(),
+            object_type: "TABLE".into(),
+            principal_id: "reader".into(),
+            privilege: "SELECT".into(),
+            owner: "operator".into(),
+            lifecycle_state,
+            updated_at_ms: 1,
+            properties: BTreeMap::new(),
+            identity_cut: None,
+        })
+    }
+
+    fn workspace_binding(&self, lifecycle_state: LifecycleState) -> MetastoreMutation {
+        MetastoreMutation::WorkspaceBindingUpserted(WorkspaceBindingRecord {
+            binding_id: "warehouse-binding".into(),
+            workspace_id: "workspace".into(),
+            object_id: self.binding.external_location_id.clone(),
+            object_type: "EXTERNAL_LOCATION".into(),
+            owner: "operator".into(),
+            lifecycle_state,
+            updated_at_ms: 1,
+            properties: BTreeMap::new(),
+        })
+    }
+
+    fn credential(&self, cloud: &str, lifecycle_state: LifecycleState) -> MetastoreMutation {
+        MetastoreMutation::StorageCredentialUpserted(StorageCredentialRecord {
+            credential_id: self.binding.storage_credential_id.clone(),
+            name: "orders".into(),
+            cloud: cloud.into(),
+            owner: "operator".into(),
+            lifecycle_state,
+            updated_at_ms: 1,
+            properties: BTreeMap::new(),
+            secret_material_ref: None,
+            encrypted_payload: None,
+        })
+    }
+
+    fn router(&self, vending: Option<(S3TableReadBinding, Arc<Issuer>)>) -> Router {
+        let backend = self.storage.backend();
+        unity_catalog_router(
+            UnityCatalogState::new(backend.clone())
+                .with_permission_source(Arc::new(MetastorePermissionSource::new(backend.clone())))
+                .with_audit_emitter(AuditEmitter::with_test_sink(self.audit.clone()))
+                .with_s3_table_read(
+                    vending
+                        .map(|(binding, issuer)| S3TableReadVending::new(binding, issuer).unwrap()),
+                ),
+        )
+    }
+}
+
+async fn register(writer: &CatalogWriter, name: &str, url: &str, table_type: &str) -> String {
+    writer
+        .register_table_in_schema(
+            "analytics",
+            "sales",
+            RegisterTableInSchemaRequest {
+                name: name.into(),
+                description: None,
+                location: Some(url.into()),
+                format: Some("delta".into()),
+                table_type: Some(table_type.into()),
+                properties: None,
+                columns: vec![],
+            },
+            WriteOptions::default(),
+        )
+        .await
+        .unwrap()
+        .id
+}
+
+async fn request(
+    router: Router,
+    table_id: uuid::Uuid,
+    workspace: &str,
+    operation: &str,
+    ttl: u64,
+) -> (StatusCode, HeaderMap, Value) {
+    let mut request = Request::post("/temporary-table-credentials")
+        .header("content-type", "application/json")
+        .body(Body::from(
+            json!({
+                "table_id": table_id, "operation": operation, "requested_ttl_seconds": ttl
+            })
+            .to_string(),
+        ))
+        .unwrap();
+    request.extensions_mut().insert(UnityCatalogRequestContext {
+        tenant: "tenant".into(),
+        workspace: workspace.into(),
+        user_id: Some("reader".into()),
+        request_id: "same-request-id".into(),
+        idempotency_key: Some("same-idempotency-key".into()),
+    });
+    let response = router.oneshot(request).await.unwrap();
+    let (parts, body) = response.into_parts();
+    let body = to_bytes(body, 65536).await.unwrap();
+    (
+        parts.status,
+        parts.headers,
+        serde_json::from_slice(&body).unwrap(),
+    )
+}
+
+#[tokio::test]
+async fn read_returns_uc_wire_session_and_fresh_renewal() {
+    let fixture = Fixture::new(
+        DIRECTORY.trim_end_matches('/'),
+        "EXTERNAL",
+        "s3",
+        true,
+        true,
+    )
+    .await;
+    register(
+        &fixture.writer,
+        "archive",
+        "s3://example-bucket/warehouse/orders-backup/",
+        "EXTERNAL",
+    )
+    .await;
+    let issuer = Issuer::new(Reply::Valid, false);
+    let router = fixture.router(Some((fixture.binding.clone(), issuer.clone())));
+    for sequence in 1..=2 {
+        let (status, headers, response) = request(
+            router.clone(),
+            fixture.binding.table_id,
+            "workspace",
+            "READ",
+            7200,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{response}");
+        assert_eq!(headers["cache-control"], "no-store");
+        assert_eq!(response["url"], DIRECTORY);
+        assert_eq!(
+            response["aws_temp_credentials"],
+            json!({
+                "access_key_id": format!("test-key-{sequence}"),
+                "secret_access_key": "test-secret",
+                "session_token": "test-token",
+            })
+        );
+        assert_eq!(
+            response["expiration_time"],
+            issuer.expiration_ms.load(Ordering::Relaxed)
+        );
+    }
+    let schema: Value =
+        serde_yaml::from_str(include_str!("fixtures/unitycatalog-openapi.yaml")).unwrap();
+    let schemas = &schema["components"]["schemas"];
+    assert_eq!(
+        schemas["TemporaryCredentials"]["properties"]["aws_temp_credentials"]["$ref"],
+        "#/components/schemas/AwsCredentials"
+    );
+    assert_eq!(
+        schemas["TemporaryCredentials"]["properties"]["expiration_time"]["format"],
+        "int64"
+    );
+    let generated = serde_json::to_value(arco_uc::openapi::openapi()).unwrap();
+    let published = &generated["components"]["schemas"];
+    for field in ["aws_temp_credentials", "expiration_time", "url"] {
+        assert!(
+            published["TemporaryCredentials"]["properties"]
+                .get(field)
+                .is_some()
+        );
+    }
+    let aws_properties = |schema: &Value| {
+        schema["AwsCredentials"]["properties"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(aws_properties(published), aws_properties(schemas));
+
+    let calls = issuer.calls.lock().unwrap();
+    assert_eq!(calls.len(), 2);
+    for (role, policy, duration) in &*calls {
+        assert_eq!(role, ROLE);
+        assert_eq!(*duration, 1199);
+        let policy: Value = serde_json::from_str(policy).unwrap();
+        assert_eq!(
+            policy["Statement"][0],
+            json!({"Effect":"Allow","Action":"s3:GetObject","Resource":"arn:aws:s3:::example-bucket/warehouse/orders/*"})
+        );
+        assert_eq!(
+            policy["Statement"][1],
+            json!({"Effect":"Allow","Action":"s3:ListBucket","Resource":"arn:aws:s3:::example-bucket","Condition":{"StringLike":{"s3:prefix":"warehouse/orders/*"}}})
+        );
+        assert_eq!(policy["Statement"].as_array().unwrap().len(), 6);
+        assert_eq!(
+            policy["Statement"][2]["NotAction"],
+            json!(["s3:GetObject", "s3:ListBucket"])
+        );
+        assert_eq!(
+            policy["Statement"][3]["NotResource"],
+            policy["Statement"][0]["Resource"]
+        );
+        assert_eq!(
+            policy["Statement"][4]["NotResource"],
+            policy["Statement"][1]["Resource"]
+        );
+        assert_eq!(
+            policy["Statement"][5]["Condition"]["StringNotLike"],
+            policy["Statement"][1]["Condition"]["StringLike"]
+        );
+        assert!(
+            policy["Statement"].as_array().unwrap()[2..]
+                .iter()
+                .all(|statement| statement["Effect"] == "Deny")
+        );
+    }
+    drop(calls);
+    assert_eq!(
+        fixture
+            .audit
+            .events()
+            .iter()
+            .map(|e| e.action)
+            .collect::<Vec<_>>(),
+        [AuditAction::CredVendAllow; 2]
+    );
+    assert!(!format!("{:?}", fixture.audit.events()).contains("test-token"));
+}
+
+#[tokio::test]
+async fn nonissuance_paths_and_invalid_bindings_never_call_issuer() {
+    let issuer = Issuer::new(Reply::Valid, false);
+    for (location, table_type, cloud, grant, bound, expected) in [
+        (
+            DIRECTORY,
+            "EXTERNAL",
+            "s3",
+            false,
+            true,
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            DIRECTORY,
+            "EXTERNAL",
+            "s3",
+            true,
+            false,
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            DIRECTORY,
+            "MANAGED",
+            "s3",
+            true,
+            true,
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            DIRECTORY,
+            "EXTERNAL",
+            "gcs",
+            true,
+            true,
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            "s3://example-bucket/warehouse/orders*/",
+            "EXTERNAL",
+            "s3",
+            true,
+            true,
+            StatusCode::FORBIDDEN,
+        ),
+    ] {
+        let fixture = Fixture::new(location, table_type, cloud, grant, bound).await;
+        let router = fixture.router(Some((fixture.binding.clone(), issuer.clone())));
+        let (status, _, body) =
+            request(router, fixture.binding.table_id, "workspace", "READ", 1200).await;
+        assert_eq!(status, expected, "{body}");
+    }
+
+    assert!(issuer.calls.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn legacy_responses_and_stale_or_shared_bindings_skip_aws() {
+    let issuer = Issuer::new(Reply::Valid, false);
+    let fixture = Fixture::new(DIRECTORY, "EXTERNAL", "s3", true, true).await;
+    let (status, _, body) = request(
+        fixture.router(None),
+        fixture.binding.table_id,
+        "workspace",
+        "READ",
+        1200,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["decision"], "allow");
+    assert!(body.get("aws_temp_credentials").is_none());
+
+    let mut other_scope = fixture.binding.clone();
+    other_scope.workspace = "different".into();
+    let (status, _, body) = request(
+        fixture.router(Some((other_scope, issuer.clone()))),
+        fixture.binding.table_id,
+        "workspace",
+        "READ",
+        1200,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(body.get("aws_temp_credentials").is_none());
+
+    let router = fixture.router(Some((fixture.binding.clone(), issuer.clone())));
+    for (workspace, operation, ttl, expected) in [
+        ("other", "READ", 1200, StatusCode::SERVICE_UNAVAILABLE),
+        ("workspace", "READ_WRITE", 1200, StatusCode::BAD_REQUEST),
+        ("workspace", "WRITE", 1200, StatusCode::FORBIDDEN),
+        ("workspace", "READ", 899, StatusCode::FORBIDDEN),
+    ] {
+        let (status, _, body) = request(
+            router.clone(),
+            fixture.binding.table_id,
+            workspace,
+            operation,
+            ttl,
+        )
+        .await;
+        assert_eq!(status, expected, "{body}");
+    }
+    let mut mismatched = fixture.binding.clone();
+    mismatched.storage_credential_id = "different".into();
+    let (status, _, _) = request(
+        fixture.router(Some((mismatched, issuer.clone()))),
+        fixture.binding.table_id,
+        "workspace",
+        "READ",
+        1200,
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    register(
+        &fixture.writer,
+        "shared",
+        "s3://example-bucket/warehouse/orders/day=1",
+        "EXTERNAL",
+    )
+    .await;
+    let (status, _, _) = request(
+        router.clone(),
+        fixture.binding.table_id,
+        "workspace",
+        "READ",
+        1200,
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    fixture
+        .append(fixture.credential("s3", LifecycleState::Disabled))
+        .await;
+    let (status, _, _) = request(
+        router.clone(),
+        fixture.binding.table_id,
+        "workspace",
+        "READ",
+        1200,
+    )
+    .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    fixture.publish().await;
+    let (status, _, _) = request(router, fixture.binding.table_id, "workspace", "READ", 1200).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert!(issuer.calls.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn provider_failure_and_invalid_sessions_are_redacted_and_audited_as_denials() {
+    let fixture = Fixture::new(DIRECTORY, "EXTERNAL", "s3", true, true).await;
+    for reply in [
+        Reply::Failed,
+        Reply::Incomplete,
+        Reply::Expired,
+        Reply::Overlong,
+    ] {
+        let issuer = Issuer::new(reply, false);
+        let router = fixture.router(Some((fixture.binding.clone(), issuer.clone())));
+        let (status, _, body) =
+            request(router, fixture.binding.table_id, "workspace", "READ", 1200).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(body["error"]["message"], "credential_provider_failed");
+        assert_eq!(issuer.calls.lock().unwrap().len(), 1);
+        assert_eq!(
+            fixture.audit.last().unwrap().action,
+            AuditAction::CredVendDeny
+        );
+    }
+    assert_eq!(fixture.audit.len(), 4);
+    assert!(!format!("{:?}", fixture.audit.events()).contains("test-secret"));
+}
+
+#[tokio::test]
+async fn discards_provider_session_after_concurrent_grant_binding_or_catalog_change() {
+    for change in ["grant", "binding", "table"] {
+        let fixture = Fixture::new(DIRECTORY, "EXTERNAL", "s3", true, true).await;
+        let issuer = Issuer::new(Reply::Valid, true);
+        let router = fixture.router(Some((fixture.binding.clone(), issuer.clone())));
+        let pending = tokio::spawn(request(
+            router,
+            fixture.binding.table_id,
+            "workspace",
+            "READ",
+            1200,
+        ));
+        tokio::time::timeout(std::time::Duration::from_secs(10), issuer.called.notified())
+            .await
+            .unwrap();
+        match change {
+            "grant" => {
+                fixture
+                    .append(fixture.grant(LifecycleState::Disabled))
+                    .await;
+            }
+            "binding" => {
+                fixture
+                    .append(fixture.workspace_binding(LifecycleState::Disabled))
+                    .await;
+            }
+            _ => {
+                register(&fixture.writer, "shared", DIRECTORY, "EXTERNAL").await;
+            }
+        }
+        fixture.publish().await;
+        issuer.resume.notify_one();
+        let (status, _, body) = pending.await.unwrap();
+        let expected = if change == "table" {
+            StatusCode::FORBIDDEN
+        } else {
+            StatusCode::SERVICE_UNAVAILABLE
+        };
+        assert_eq!(status, expected, "{change}: {body}");
+        assert!(body.get("aws_temp_credentials").is_none());
+        assert_eq!(
+            fixture
+                .audit
+                .events()
+                .iter()
+                .map(|e| e.action)
+                .collect::<Vec<_>>(),
+            [AuditAction::CredVendDeny]
+        );
+    }
+}

@@ -672,6 +672,10 @@ pub struct UnityCatalogApiConfig {
     #[serde(default)]
     pub activity_tables: arco_uc::state::ActivityTableBindings,
 
+    /// Optional, exclusive AWS S3 table READ session binding.
+    #[serde(default)]
+    pub s3_table_read: Option<arco_uc::s3_table_read::S3TableReadBinding>,
+
     /// Mount prefix for UC endpoints (must start with `/`).
     #[serde(default = "default_unity_catalog_mount_prefix")]
     pub mount_prefix: String,
@@ -688,6 +692,7 @@ impl Default for UnityCatalogApiConfig {
             enabled: false,
             table_reads_enabled: false,
             activity_tables: arco_uc::state::ActivityTableBindings::default(),
+            s3_table_read: None,
             mount_prefix: default_unity_catalog_mount_prefix(),
         }
     }
@@ -989,6 +994,12 @@ impl Config {
             config.usage_bindings = serde_json::from_str(&bindings).map_err(|error| {
                 Error::InvalidInput(format!("invalid ARCO_USAGE_TABLE_BINDINGS: {error}"))
             })?;
+        }
+        if let Some(binding) = env_string("ARCO_UC_S3_TABLE_READ_BINDING") {
+            config.unity_catalog.s3_table_read =
+                Some(serde_json::from_str(&binding).map_err(|_| {
+                    Error::InvalidInput("invalid ARCO_UC_S3_TABLE_READ_BINDING".to_string())
+                })?);
         }
         if let Some(prefix) = env_string("ARCO_UNITY_CATALOG_MOUNT_PREFIX") {
             config.unity_catalog.mount_prefix = prefix;

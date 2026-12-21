@@ -29,7 +29,7 @@ use axum::body::{Body, to_bytes};
 use axum::http::{Method, Request, StatusCode, header};
 use bytes::Bytes;
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::Arc;
 use tower::ServiceExt;
@@ -879,6 +879,545 @@ async fn keyed_commit(
         status,
         serde_json::from_slice(&bytes).unwrap_or(Value::Null),
     )
+}
+
+const NAMED_CATALOG: &str = "sales";
+const NAMED_SCHEMA: &str = "orders";
+const NAMED_TABLE: &str = "events";
+const NAMED_ROOT: &str = "s3://analytic-bucket/approved/managed";
+
+fn named_ensure_path(catalog: &str, schema: &str, table: &str) -> String {
+    format!("/api/v1/catalogs/{catalog}/schemas/{schema}/tables/{table}/managed-delta/ensure")
+}
+
+/// Seeds one workspace's `sales.orders` target. READER holds the USE_CATALOG,
+/// USE_SCHEMA, and CREATE_TABLE admission the named route checks, and the
+/// approved root is governed when `root` is given.
+async fn seed_named_target(
+    backend: &Arc<dyn StorageBackend>,
+    tenant: &str,
+    workspace: &str,
+    root: Option<&str>,
+) -> ScopedStorage {
+    let catalog = ScopedStorage::new(Arc::clone(backend), tenant, workspace).unwrap();
+    let writer = table_read_catalog(&catalog).await;
+    writer
+        .create_catalog(NAMED_CATALOG, None, WriteOptions::default())
+        .await
+        .unwrap();
+    writer
+        .create_schema(NAMED_CATALOG, NAMED_SCHEMA, None, WriteOptions::default())
+        .await
+        .unwrap();
+    let schema = format!("{NAMED_CATALOG}.{NAMED_SCHEMA}");
+    publish(
+        &catalog,
+        [
+            reader_principal(),
+            object(NAMED_CATALOG, "CATALOG", NAMED_CATALOG),
+            grant(
+                NAMED_CATALOG,
+                "CATALOG",
+                "USE_CATALOG",
+                LifecycleState::Active,
+            ),
+            object(&schema, "SCHEMA", &schema),
+            grant(&schema, "SCHEMA", "USE_SCHEMA", LifecycleState::Active),
+            grant(&schema, "SCHEMA", "CREATE_TABLE", LifecycleState::Active),
+        ]
+        .into_iter()
+        .chain(root.map(|uri| managed_root(&catalog, uri, LifecycleState::Active))),
+    )
+    .await;
+    catalog
+}
+
+/// A principal's grant on a securable, with a grant ID unique to that principal.
+fn grant_to(principal: &str, id: &str, kind: &str, privilege: &str) -> MetastoreMutation {
+    MetastoreMutation::GrantUpserted(GrantRecord {
+        grant_id: format!("proof_{principal}_{id}_{privilege}"),
+        object_id: id.to_string(),
+        object_type: kind.to_string(),
+        principal_id: principal.to_string(),
+        privilege: privilege.to_string(),
+        owner: principal.to_string(),
+        lifecycle_state: LifecycleState::Active,
+        updated_at_ms: 2,
+        properties: BTreeMap::new(),
+        identity_cut: None,
+    })
+}
+
+fn named_router(backend: &Arc<dyn StorageBackend>) -> Router {
+    let root =
+        ManagedDeltaStorage::open(NAMED_ROOT, |_| Ok(Arc::new(MemoryBackend::new()))).unwrap();
+    ServerBuilder::new()
+        .config(production_rs256_config("s3://catalog-bucket"))
+        .storage_backend(Arc::clone(backend))
+        .managed_delta_storage(root)
+        .build()
+        .test_router()
+}
+
+/// Every durable object in the catalog scope, for proving a refusal changed nothing.
+async fn durable_keys(catalog: &ScopedStorage) -> BTreeSet<String> {
+    catalog
+        .list("")
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|path| path.as_str().to_string())
+        .collect()
+}
+
+/// Two identical named requests race. Both settle on one receipt and one table:
+/// the loser is refused while the winner is in progress, then replays the receipt.
+async fn named_allocate_overlapping(
+    router: &Router,
+    path: &str,
+    token: &str,
+    request: &Value,
+) -> (Value, [u16; 2]) {
+    let [first, second]: [_; 2] = tokio::join!(
+        post_json(router, path, token, request.clone()),
+        post_json(router, path, token, request.clone()),
+    )
+    .into();
+    let receipt = if first.0 == StatusCode::OK {
+        first.1.clone()
+    } else {
+        assert_eq!(second.0, StatusCode::OK, "{first:?}, {second:?}");
+        second.1.clone()
+    };
+    let statuses = [first.0.as_u16(), second.0.as_u16()];
+    for (status, response) in [first, second] {
+        if status == StatusCode::OK {
+            assert_eq!(response, receipt);
+        } else {
+            assert_eq!(status, StatusCode::CONFLICT, "{response}");
+            let replay = post_json(router, path, token, request.clone()).await;
+            assert_eq!(replay, (StatusCode::OK, receipt.clone()));
+        }
+    }
+    (receipt, statuses)
+}
+
+/// The named route allocates a non-fixture qualified target with an Arco-chosen
+/// UUIDv7 and root, replays it with the same receipt, and leaves the fixture
+/// route's table and receipt intact in the same workspace.
+#[tokio::test]
+async fn named_managed_delta_allocates_a_qualified_target_beside_the_fixture_route() {
+    let backend: Arc<dyn StorageBackend> = Arc::new(MemoryBackend::new());
+    seed_scope(&backend, TENANT, WORKSPACE, Some(NAMED_ROOT)).await;
+    let catalog = seed_named_target(&backend, TENANT, WORKSPACE, None).await;
+    publish_owner_format_marker(&catalog).await;
+    let router = named_router(&backend);
+    let token = table_read_rs256_jwt(TENANT, WORKSPACE, READER);
+    let path = named_ensure_path(NAMED_CATALOG, NAMED_SCHEMA, NAMED_TABLE);
+    let body = json!({
+        "operation_id": Uuid::now_v7().to_string(),
+        "provisioning_fingerprint": "named-events-v1",
+    });
+
+    let (status, receipt) = post_json(&router, &path, &token, body.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{receipt}");
+    let table_id = receipt["id"].as_str().unwrap();
+    let uuid = Uuid::parse_str(table_id).unwrap();
+    assert_eq!(uuid.get_version_num(), 7);
+    let location = format!(
+        "{NAMED_ROOT}/{}/tables/{table_id}/",
+        catalog.scope().prefix()
+    );
+    assert_eq!(receipt["location"], json!(location));
+    assert_eq!(receipt["catalog"], NAMED_CATALOG);
+    assert_eq!(receipt["schema"], NAMED_SCHEMA);
+    assert_eq!(receipt["table"], NAMED_TABLE);
+    assert_eq!(receipt["table_type"], "MANAGED");
+    assert_eq!(receipt["format"], "delta");
+    assert_eq!(receipt["properties"]["owner"], READER);
+
+    let row = CatalogReader::new(catalog.clone())
+        .get_table_in_schema(NAMED_CATALOG, NAMED_SCHEMA, NAMED_TABLE)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.id, table_id);
+    assert_eq!(row.location.as_deref(), Some(location.as_str()));
+    assert_eq!(row.table_type.as_deref(), Some("MANAGED"));
+    assert_eq!(row.format.as_deref(), Some("delta"));
+    assert_eq!(row.owner_principal_id.as_deref(), Some(READER));
+    let placement: Value = serde_json::from_slice(
+        &catalog
+            .get_raw(&format!("delta/placements/{uuid}.json"))
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        placement["allocation"],
+        json!({
+            "operation_id": body["operation_id"],
+            "owner": READER,
+            "provisioning_fingerprint": "named-events-v1",
+        })
+    );
+
+    let (status, replayed) = post_json(&router, &path, &token, body.clone()).await;
+    assert_eq!((status, replayed), (StatusCode::OK, receipt.clone()));
+
+    let fixture_body = json!({
+        "operation_id": Uuid::now_v7().to_string(),
+        "owner": READER,
+        "provisioning_fingerprint": "fixture-beside-named",
+    });
+    let (status, fixture) = post_json(&router, ENSURE, &token, fixture_body).await;
+    assert_eq!(status, StatusCode::OK, "{fixture}");
+    assert_eq!(fixture["table"], TABLE);
+    assert_ne!(fixture["id"], receipt["id"]);
+    let reader = CatalogReader::new(catalog.clone());
+    assert_eq!(
+        reader
+            .list_tables_in_schema(NAMED_CATALOG, NAMED_SCHEMA)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        reader
+            .list_tables_in_schema(CATALOG, SCHEMA)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+}
+
+/// Two identical requests on one operation key settle on one table, one root,
+/// and one receipt, whichever attempt wins the race.
+#[tokio::test]
+async fn named_managed_delta_same_key_races_settle_on_one_table_and_receipt() {
+    let backend: Arc<dyn StorageBackend> = Arc::new(MemoryBackend::new());
+    let catalog = seed_named_target(&backend, TENANT, WORKSPACE, Some(NAMED_ROOT)).await;
+    publish_owner_format_marker(&catalog).await;
+    let router = named_router(&backend);
+    let token = table_read_rs256_jwt(TENANT, WORKSPACE, READER);
+    let path = named_ensure_path(NAMED_CATALOG, NAMED_SCHEMA, NAMED_TABLE);
+    let body = json!({
+        "operation_id": Uuid::now_v7().to_string(),
+        "provisioning_fingerprint": "named-race-v1",
+    });
+
+    let (receipt, statuses) = named_allocate_overlapping(&router, &path, &token, &body).await;
+    let tables = CatalogReader::new(catalog.clone())
+        .list_tables_in_schema(NAMED_CATALOG, NAMED_SCHEMA)
+        .await
+        .unwrap();
+    assert_eq!(tables.len(), 1, "statuses {statuses:?}");
+    assert_eq!(Some(tables[0].id.as_str()), receipt["id"].as_str());
+    let (status, replayed) = post_json(&router, &path, &token, body).await;
+    assert_eq!((status, replayed), (StatusCode::OK, receipt));
+}
+
+/// A reused key is a conflict when the qualified name, the fingerprint, or the
+/// owner changes. The original receipt still replays for the original request.
+#[tokio::test]
+async fn named_managed_delta_conflicts_on_changed_name_owner_or_intent_for_the_same_key() {
+    let backend: Arc<dyn StorageBackend> = Arc::new(MemoryBackend::new());
+    let catalog = seed_named_target(&backend, TENANT, WORKSPACE, Some(NAMED_ROOT)).await;
+    let other_schema = format!("{NAMED_CATALOG}.{NAMED_SCHEMA}");
+    publish(
+        &catalog,
+        [
+            MetastoreMutation::PrincipalUpserted(PrincipalRecord {
+                principal_id: "other_owner".to_string(),
+                name: "other_owner".to_string(),
+                principal_kind: PrincipalKind::User,
+                owner: "other_owner".to_string(),
+                lifecycle_state: LifecycleState::Active,
+                updated_at_ms: 1,
+                properties: BTreeMap::new(),
+            }),
+            grant_to("other_owner", NAMED_CATALOG, "CATALOG", "USE_CATALOG"),
+            grant_to("other_owner", &other_schema, "SCHEMA", "USE_SCHEMA"),
+            grant_to("other_owner", &other_schema, "SCHEMA", "CREATE_TABLE"),
+        ],
+    )
+    .await;
+    publish_owner_format_marker(&catalog).await;
+    let router = named_router(&backend);
+    let reader = table_read_rs256_jwt(TENANT, WORKSPACE, READER);
+    let other = table_read_rs256_jwt(TENANT, WORKSPACE, "other_owner");
+    let path = named_ensure_path(NAMED_CATALOG, NAMED_SCHEMA, NAMED_TABLE);
+    let body = json!({
+        "operation_id": Uuid::now_v7().to_string(),
+        "provisioning_fingerprint": "conflict-v1",
+    });
+    let (status, receipt) = post_json(&router, &path, &reader, body.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{receipt}");
+
+    let renamed = named_ensure_path(NAMED_CATALOG, NAMED_SCHEMA, "events_v2");
+    let mut changed_fingerprint = body.clone();
+    changed_fingerprint["provisioning_fingerprint"] = json!("conflict-v2");
+    for (token, path, request, name) in [
+        (&reader, renamed.as_str(), body.clone(), "changed name"),
+        (
+            &reader,
+            path.as_str(),
+            changed_fingerprint,
+            "changed intent",
+        ),
+        (&other, path.as_str(), body.clone(), "changed owner"),
+    ] {
+        let (status, denied) = post_json(&router, path, token, request).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{name}: {denied}");
+    }
+    let (status, replayed) = post_json(&router, &path, &reader, body).await;
+    assert_eq!((status, replayed), (StatusCode::OK, receipt));
+}
+
+/// Dropping the named table makes its old key replay a 409, even after a new
+/// table with the same name is allocated under a new key.
+#[tokio::test]
+async fn named_managed_delta_old_key_replay_after_drop_and_recreate_is_refused() {
+    let backend: Arc<dyn StorageBackend> = Arc::new(MemoryBackend::new());
+    let catalog = seed_named_target(&backend, TENANT, WORKSPACE, Some(NAMED_ROOT)).await;
+    publish_owner_format_marker(&catalog).await;
+    let router = named_router(&backend);
+    let token = table_read_rs256_jwt(TENANT, WORKSPACE, READER);
+    let path = named_ensure_path(NAMED_CATALOG, NAMED_SCHEMA, NAMED_TABLE);
+    let first_body = json!({
+        "operation_id": Uuid::now_v7().to_string(),
+        "provisioning_fingerprint": "drop-first-v1",
+    });
+    let (status, first) = post_json(&router, &path, &token, first_body.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{first}");
+
+    let writer = CatalogWriter::new(catalog.clone())
+        .with_sync_compactor(Arc::new(Tier1Compactor::new(catalog.clone())));
+    writer
+        .drop_table_in_schema_transaction(
+            NAMED_CATALOG,
+            NAMED_SCHEMA,
+            NAMED_TABLE,
+            WriteOptions::default(),
+        )
+        .await
+        .unwrap();
+    let (status, stale) = post_json(&router, &path, &token, first_body.clone()).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{stale}");
+    assert_eq!(
+        stale["message"],
+        "managed_delta_allocation_incarnation_changed"
+    );
+
+    let second_body = json!({
+        "operation_id": Uuid::now_v7().to_string(),
+        "provisioning_fingerprint": "drop-second-v1",
+    });
+    let (status, second) = post_json(&router, &path, &token, second_body.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{second}");
+    assert_ne!(second["id"], first["id"]);
+    let (status, stale) = post_json(&router, &path, &token, first_body).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{stale}");
+    assert_eq!(
+        stale["message"],
+        "managed_delta_allocation_incarnation_changed"
+    );
+    let (status, replayed) = post_json(&router, &path, &token, second_body).await;
+    assert_eq!((status, replayed), (StatusCode::OK, second));
+}
+
+/// A revoked managed root refuses a new allocation and an old replay alike,
+/// with no durable change to the catalog scope.
+#[tokio::test]
+async fn named_managed_delta_revoked_root_is_refused_without_durable_change() {
+    let backend: Arc<dyn StorageBackend> = Arc::new(MemoryBackend::new());
+    let catalog = seed_named_target(&backend, TENANT, WORKSPACE, Some(NAMED_ROOT)).await;
+    publish_owner_format_marker(&catalog).await;
+    let router = named_router(&backend);
+    let token = table_read_rs256_jwt(TENANT, WORKSPACE, READER);
+    let path = named_ensure_path(NAMED_CATALOG, NAMED_SCHEMA, NAMED_TABLE);
+    let kept = json!({
+        "operation_id": Uuid::now_v7().to_string(),
+        "provisioning_fingerprint": "before-revocation-v1",
+    });
+    let (status, receipt) = post_json(&router, &path, &token, kept.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{receipt}");
+
+    publish(
+        &catalog,
+        [managed_root(&catalog, NAMED_ROOT, LifecycleState::Deleted)],
+    )
+    .await;
+    let before = durable_keys(&catalog).await;
+    let refused = json!({
+        "operation_id": Uuid::now_v7().to_string(),
+        "provisioning_fingerprint": "after-revocation-v1",
+    });
+    for body in [refused, kept] {
+        let (status, denied) = post_json(&router, &path, &token, body).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{denied}");
+        assert_eq!(denied["message"], "managed_delta_root_not_governed");
+    }
+    assert_eq!(durable_keys(&catalog).await, before);
+}
+
+/// Denied admission, an unknown qualified schema, an unknown or unsupported
+/// field, a non-UUIDv7 key, and a blank name change nothing durable.
+#[tokio::test]
+async fn named_managed_delta_refusals_leave_zero_durable_changes() {
+    let backend: Arc<dyn StorageBackend> = Arc::new(MemoryBackend::new());
+    let catalog = seed_named_target(&backend, TENANT, WORKSPACE, Some(NAMED_ROOT)).await;
+    publish_owner_format_marker(&catalog).await;
+    let router = named_router(&backend);
+    let reader = table_read_rs256_jwt(TENANT, WORKSPACE, READER);
+    let intruder = table_read_rs256_jwt(TENANT, WORKSPACE, INTRUDER);
+    let path = named_ensure_path(NAMED_CATALOG, NAMED_SCHEMA, NAMED_TABLE);
+    let valid = json!({
+        "operation_id": Uuid::now_v7().to_string(),
+        "provisioning_fingerprint": "refused-v1",
+    });
+    let before = durable_keys(&catalog).await;
+
+    let (status, denied) = post_json(&router, &path, &intruder, valid.clone()).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{denied}");
+    assert!(
+        denied["message"]
+            .as_str()
+            .is_some_and(|message| message.starts_with("managed_delta_create_table:")),
+        "{denied}"
+    );
+    let unknown_schema = named_ensure_path(NAMED_CATALOG, "missing", NAMED_TABLE);
+    let (status, denied) = post_json(&router, &unknown_schema, &reader, valid.clone()).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{denied}");
+    let blank = named_ensure_path(NAMED_CATALOG, NAMED_SCHEMA, "%20");
+    let (status, invalid) = post_json(&router, &blank, &reader, valid.clone()).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{invalid}");
+    let uuid_v4 = json!({
+        "operation_id": Uuid::new_v4().to_string(),
+        "provisioning_fingerprint": "refused-v1",
+    });
+    let (status, invalid) = post_json(&router, &path, &reader, uuid_v4).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{invalid}");
+    for field in [
+        ("owner", json!(READER)),
+        ("columns", json!([{"name": "x", "data_type": "STRING"}])),
+        ("location", json!("s3://elsewhere/t/")),
+    ] {
+        let mut shaped = valid.clone();
+        shaped[field.0] = field.1;
+        let (status, rejected) = post_json(&router, &path, &reader, shaped).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{rejected}");
+    }
+    assert_eq!(durable_keys(&catalog).await, before);
+}
+
+/// The same qualified name and operation key in another workspace allocates
+/// under that workspace's own prefix, and a workspace without grants is refused.
+#[tokio::test]
+async fn named_managed_delta_is_isolated_by_workspace_scope() {
+    let backend: Arc<dyn StorageBackend> = Arc::new(MemoryBackend::new());
+    let first = seed_named_target(&backend, TENANT, WORKSPACE, Some(NAMED_ROOT)).await;
+    let second = seed_named_target(&backend, TENANT, "workspace2", Some(NAMED_ROOT)).await;
+    publish_owner_format_marker(&first).await;
+    publish_owner_format_marker(&second).await;
+    let router = named_router(&backend);
+    let path = named_ensure_path(NAMED_CATALOG, NAMED_SCHEMA, NAMED_TABLE);
+    let body = json!({
+        "operation_id": Uuid::now_v7().to_string(),
+        "provisioning_fingerprint": "scope-isolation-v1",
+    });
+
+    let token = table_read_rs256_jwt(TENANT, WORKSPACE, READER);
+    let (status, one) = post_json(&router, &path, &token, body.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{one}");
+    let other_token = table_read_rs256_jwt(TENANT, "workspace2", READER);
+    let (status, two) = post_json(&router, &path, &other_token, body.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{two}");
+    assert_ne!(one["id"], two["id"]);
+    for (receipt, scope) in [(&one, &first), (&two, &second)] {
+        let table_id = receipt["id"].as_str().unwrap();
+        assert_eq!(
+            receipt["location"],
+            json!(format!(
+                "{NAMED_ROOT}/{}/tables/{table_id}/",
+                scope.scope().prefix()
+            ))
+        );
+        assert_eq!(
+            CatalogReader::new(scope.clone())
+                .list_tables_in_schema(NAMED_CATALOG, NAMED_SCHEMA)
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+
+    let stranger = table_read_rs256_jwt(TENANT, "workspace3", READER);
+    let (status, denied) = post_json(&router, &path, &stranger, body).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{denied}");
+}
+
+/// A named allocation is a real Delta target: a staged commit and a pinned read
+/// select the allocated analytical root. The Delta logs and parquet are test
+/// fixtures written under that root. Arco publishes no commit at allocation.
+#[tokio::test]
+async fn named_managed_delta_staged_commit_and_pinned_read_select_the_allocated_root() {
+    let backend: Arc<dyn StorageBackend> = Arc::new(MemoryBackend::new());
+    let analytical: Arc<dyn StorageBackend> = Arc::new(MemoryBackend::new());
+    let catalog = seed_named_target(&backend, TENANT, WORKSPACE, Some(NAMED_ROOT)).await;
+    publish_owner_format_marker(&catalog).await;
+    let root = ManagedDeltaStorage::open(NAMED_ROOT, |_| Ok(Arc::clone(&analytical))).unwrap();
+    let router = ServerBuilder::new()
+        .config(production_rs256_config("s3://catalog-bucket"))
+        .storage_backend(Arc::clone(&backend))
+        .managed_delta_storage(root)
+        .build()
+        .test_router();
+    let token = table_read_rs256_jwt(TENANT, WORKSPACE, READER);
+    let path = named_ensure_path(NAMED_CATALOG, NAMED_SCHEMA, NAMED_TABLE);
+    let body = json!({
+        "operation_id": Uuid::now_v7().to_string(),
+        "provisioning_fingerprint": "named-delta-commit-v1",
+    });
+    let (status, receipt) = post_json(&router, &path, &token, body).await;
+    assert_eq!(status, StatusCode::OK, "{receipt}");
+    let table_id = receipt["id"].as_str().unwrap().to_string();
+    publish(
+        &catalog,
+        [
+            object(
+                &table_id,
+                "TABLE",
+                &format!("{NAMED_CATALOG}.{NAMED_SCHEMA}.{NAMED_TABLE}"),
+            ),
+            grant(&table_id, "TABLE", "SELECT", LifecycleState::Active),
+            grant(&table_id, "TABLE", "MODIFY", LifecycleState::Active),
+        ],
+    )
+    .await;
+
+    let data = analytical_scope(&analytical, TENANT, WORKSPACE);
+    let paths = DeltaPaths::legacy(table_id.parse().unwrap());
+    let fields = [("id", "long"), ("amount", "long")];
+    let v0 =
+        delta_fixture_commit(&data, &paths, 0, data_file(1, &[1000, -200]), &fields, None).await;
+    commit_delta(&router, &table_id, &token, 0, &v0).await;
+    let descriptor = extension_path("table-descriptors", &table_id);
+    let (status, first) =
+        post_json(&router, &descriptor, &token, json!({"delta_version": 0})).await;
+    assert_eq!(status, StatusCode::OK, "{first}");
+    let pin = first.get("input_identity").unwrap().clone();
+    let v1 = delta_fixture_commit(&data, &paths, 1, data_file(3, &[300]), &fields, None).await;
+    commit_delta(&router, &table_id, &token, 1, &v1).await;
+    for expected in [(0, 800, 2), (1, 1100, 3)] {
+        assert_delta_snapshot(&router, &table_id, &token, &pin, expected, None).await;
+        let log = paths.delta_log_json(expected.0).unwrap();
+        assert!(data.head_raw(&log).await.unwrap().is_some());
+        assert!(catalog.head_raw(&log).await.unwrap().is_none());
+    }
 }
 
 fn router(backend: &Arc<dyn StorageBackend>, bucket: &str, root: Option<&str>) -> Router {

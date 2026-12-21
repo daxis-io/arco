@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """External DataFusion proof over Arco's bounded governed Delta preview HTTP contract.
 
-This script runs completely outside Arco with zero ambient S3/cloud storage credentials:
+This script runs outside Arco and rejects ambient storage credential environment variables:
 1. Resolves a fully qualified Arco-managed Delta table (`catalog.schema.table`) via
    admitted discovery (`GET .../extensions/tables`).
 2. Prepares an explicit finalized Delta version via
@@ -804,7 +804,6 @@ def run_governed_delta_datafusion_read(
         "chunk_bytes": chunk_bytes,
         "manifest": manifest,
         "object_version_sha256s": object_versions,
-        "ambient_storage_credentials_present": False,
         **query_result,
     }
 

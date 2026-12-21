@@ -3,8 +3,8 @@
 //! Exercises the real production `ServerBuilder` + `governed_catalog_read_router`
 //! (RS256 JWT middleware, `MetastorePermissionSource`, `PublishedStorageGovernanceCache`,
 //! and #690 `delta-preview` prepare/objects endpoints) against the external Python
-//! reader in `scripts/governed_delta_datafusion_read.py` with zero engine-side
-//! ambient S3 credentials.
+//! reader in `scripts/governed_delta_datafusion_read.py` and exercises its
+//! credential environment guard.
 
 #![allow(
     clippy::indexing_slicing,
@@ -28,6 +28,7 @@ use super::delta_object_range::{RangeProbe, preview_config, preview_router, rang
 use super::*;
 
 const ORDERS_TABLE: &str = "default.analytics.orders";
+const DECOY_TABLE: &str = "archive.analytics.orders";
 const ORDERS_SQL: &str = "SELECT status, CAST(day AS VARCHAR) AS day, COUNT(*) AS order_count, \
     SUM(amount_cents) AS total_cents FROM orders WHERE status = 'paid' GROUP BY status, day \
     ORDER BY day";
@@ -182,8 +183,8 @@ async fn run_external_reader(
     python: &OsStr,
     base_url: &str,
     token_file: &Path,
+    full_name: &str,
     delta_version: i64,
-    chunk_bytes: usize,
     extra_env: &[(&str, &str)],
 ) -> ExternalOutput {
     let mut cmd = Command::new(python);
@@ -200,7 +201,7 @@ async fn run_external_reader(
         .arg("--base-url")
         .arg(base_url)
         .arg("--table")
-        .arg(ORDERS_TABLE)
+        .arg(full_name)
         .arg("--delta-version")
         .arg(delta_version.to_string())
         .arg("--token-file")
@@ -208,7 +209,7 @@ async fn run_external_reader(
         .arg("--sql")
         .arg(ORDERS_SQL)
         .arg("--chunk-bytes")
-        .arg(chunk_bytes.to_string())
+        .arg("256")
         .arg("--expected-tenant")
         .arg(TENANT)
         .arg("--expected-workspace")
@@ -266,15 +267,15 @@ async fn external_datafusion_guard_and_revocation_flows_fail_closed_over_loopbac
     let reader_token = temp.path().join("reader.jwt");
     let intruder_token = temp.path().join("intruder.jwt");
     let reader_jwt = table_read_rs256_jwt(TENANT, WORKSPACE, READER);
-    let intruder_jwt = table_read_rs256_jwt(TENANT, WORKSPACE, INTRUDER);
+    let intruder_jwt = table_read_rs256_jwt(TENANT, WORKSPACE, "user_unrelated");
     std::fs::write(&reader_token, format!("{reader_jwt}\n")).unwrap();
     std::fs::write(&intruder_token, format!("{intruder_jwt}\n")).unwrap();
 
-    // 1–4. Ambient S3 credential refusal, unauthorized discovery, renewal limit (at most once),
-    //      and storage-binding revocation before remaining disclosure.
+    // Credential environment guard, cross-principal denial, renewal limit and binding revocation.
     {
         let probe = range_probe();
         let (fixture, _owner, _paths, config, _jwt) = seed_orders_v0(&probe).await;
+        append_unrelated_principal(&fixture).await;
         let host = LoopbackHost::start(preview_router(Arc::clone(&probe), config.clone())).await;
 
         probe.reset_reads();
@@ -282,8 +283,8 @@ async fn external_datafusion_guard_and_revocation_flows_fail_closed_over_loopbac
             &python,
             &host.base_url,
             &reader_token,
+            ORDERS_TABLE,
             0,
-            256,
             &[("AWS_ACCESS_KEY_ID", "forbidden-ambient-key")],
         )
         .await;
@@ -293,12 +294,65 @@ async fn external_datafusion_guard_and_revocation_flows_fail_closed_over_loopbac
         assert_eq!(host.objects_ok_count(), 0);
         assert_eq!(probe.read_count(), 0);
 
-        let denied_discovery =
-            run_external_reader(&python, &host.base_url, &intruder_token, 0, 256, &[]).await;
+        let denied_discovery = run_external_reader(
+            &python,
+            &host.base_url,
+            &intruder_token,
+            ORDERS_TABLE,
+            0,
+            &[],
+        )
+        .await;
         let (code, _, _) = parse_error_code(&denied_discovery);
         assert_eq!(code, "table_not_visible");
         assert_eq!(host.prepare_attempt_count(), 0);
         assert_eq!(probe.read_count(), 0);
+
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let preview = format!(
+            "{}/api/2.1/unity-catalog/extensions/delta-preview/{}",
+            host.base_url, fixture.table_id
+        );
+        let post = |operation: &str, jwt: &str, body: &Value| {
+            client
+                .post(format!("{preview}/{operation}"))
+                .bearer_auth(jwt)
+                .json(body)
+                .send()
+        };
+        let prepare = json!({"delta_version": 0});
+        let response = post("prepare", &reader_jwt, &prepare).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let prepared: Value = response.json().await.unwrap();
+        let objects = json!({
+            "preparation_id": prepared["preparation_id"],
+            "delta_version": 0,
+            "expected_snapshot_id": prepared["input_identity"]["snapshot_id"],
+            "request": {"action": "range", "path": "orders-0.parquet", "start": 0, "end": 4},
+        });
+        let response = post("objects", &reader_jwt, &objects).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let disclosed: Value = response.json().await.unwrap();
+        assert_eq!(disclosed["data_base64"], "UEFSMQ==");
+
+        // Prepare requires SELECT. Objects also binds a live preparation to its JWT principal.
+        for (operation, body, message) in [
+            (
+                "prepare",
+                &prepare,
+                "credential_scope_denied:authz_absence_of_allow",
+            ),
+            ("objects", &objects, "delta_read_binding_scope_denied"),
+        ] {
+            probe.reset_reads();
+            let response = post(operation, &intruder_jwt, body).await.unwrap();
+            assert_eq!(response.status(), StatusCode::FORBIDDEN, "{operation}");
+            let error: Value = response.json().await.unwrap();
+            assert_eq!(error["error"]["error_code"], "FORBIDDEN", "{error}");
+            assert_eq!(error["error"]["message"], message, "{error}");
+            assert_eq!(probe.read_count(), 0, "{operation}");
+        }
+        host.reset_counts();
 
         // Lose the router-local preparation twice mid-transfer and renew only once.
         {
@@ -318,7 +372,7 @@ async fn external_datafusion_guard_and_revocation_flows_fail_closed_over_loopbac
             .await;
         }
         let second_expiry =
-            run_external_reader(&python, &host.base_url, &reader_token, 0, 256, &[]).await;
+            run_external_reader(&python, &host.base_url, &reader_token, ORDERS_TABLE, 0, &[]).await;
         let (code, status, owner_message) = parse_error_code(&second_expiry);
         assert_eq!(code, "renewal_limit_exceeded");
         assert_eq!(status, Some(409));
@@ -342,7 +396,7 @@ async fn external_datafusion_guard_and_revocation_flows_fail_closed_over_loopbac
             .await;
         }
         let revoked_binding =
-            run_external_reader(&python, &host.base_url, &reader_token, 0, 256, &[]).await;
+            run_external_reader(&python, &host.base_url, &reader_token, ORDERS_TABLE, 0, &[]).await;
         let (code, status, _) = parse_error_code(&revoked_binding);
         assert_eq!(code, "authorization_denied");
         assert_eq!(status, Some(403));
@@ -366,7 +420,7 @@ async fn external_datafusion_guard_and_revocation_flows_fail_closed_over_loopbac
             .await;
         }
         let revoked_select =
-            run_external_reader(&python, &host.base_url, &reader_token, 0, 256, &[]).await;
+            run_external_reader(&python, &host.base_url, &reader_token, ORDERS_TABLE, 0, &[]).await;
         let (code, status, _) = parse_error_code(&revoked_select);
         assert_eq!(code, "authorization_denied");
         assert_eq!(status, Some(403));
@@ -392,7 +446,7 @@ async fn external_datafusion_guard_and_revocation_flows_fail_closed_over_loopbac
             .await;
         }
         let revoked_renewal =
-            run_external_reader(&python, &host.base_url, &reader_token, 0, 256, &[]).await;
+            run_external_reader(&python, &host.base_url, &reader_token, ORDERS_TABLE, 0, &[]).await;
         let (code, status, _) = parse_error_code(&revoked_renewal);
         assert_eq!(code, "authorization_denied");
         assert_eq!(status, Some(403));
@@ -429,7 +483,7 @@ async fn external_datafusion_guard_and_revocation_flows_fail_closed_over_loopbac
             .await;
         }
         let changed_identity =
-            run_external_reader(&python, &host.base_url, &reader_token, 0, 256, &[]).await;
+            run_external_reader(&python, &host.base_url, &reader_token, ORDERS_TABLE, 0, &[]).await;
         let (code, _, _) = parse_error_code(&changed_identity);
         assert_eq!(code, "identity_changed_on_renewal");
         assert_eq!(host.prepare_ok_count(), 2);
@@ -444,7 +498,67 @@ async fn external_datafusion_reads_pinned_delta_and_resumes_over_loopback_http()
         "ARCO_DATAFUSION_PROOF_PYTHON must point to the pinned delta-rs + DataFusion Python",
     );
     let probe = range_probe();
-    let (fixture, owner, paths, config, reader_jwt) = seed_orders_v0(&probe).await;
+    let (fixture, owner, paths, _, reader_jwt) = seed_orders_v0(&probe).await;
+    let storage = &fixture.storage;
+    let writer = CatalogWriter::new(storage.clone())
+        .with_sync_compactor(Arc::new(Tier1Compactor::new(storage.clone())));
+    writer
+        .create_catalog("archive", None, WriteOptions::default())
+        .await
+        .unwrap();
+    writer
+        .create_schema("archive", "analytics", None, WriteOptions::default())
+        .await
+        .unwrap();
+    let fields = [
+        ("day", "date"),
+        ("amount_cents", "long"),
+        ("status", "string"),
+    ];
+    let decoy = writer
+        .register_table_in_schema(
+            "archive",
+            "analytics",
+            RegisterTableInSchemaRequest {
+                name: "orders".into(),
+                format: Some("delta".into()),
+                table_type: Some("MANAGED".into()),
+                columns: fields
+                    .iter()
+                    .enumerate()
+                    .map(|(ordinal, &(name, data_type))| ColumnDefinition {
+                        name: name.into(),
+                        data_type: data_type.into(),
+                        is_nullable: false,
+                        ordinal: i32::try_from(ordinal).unwrap(),
+                        description: None,
+                    })
+                    .collect(),
+                description: None,
+                location: None,
+                properties: None,
+            },
+            WriteOptions::default(),
+        )
+        .await
+        .unwrap();
+    assert_ne!(fixture.table_id, decoy.id);
+    for privilege in ["SELECT", "MODIFY"] {
+        governed_catalog_read::append_grant(storage, &decoy.id, READER, privilege).await;
+    }
+    let decoy_paths = DeltaPaths::legacy(Uuid::parse_str(&decoy.id).unwrap());
+    let log = delta_fixture_commit(
+        storage,
+        &decoy_paths,
+        0,
+        orders_parquet(&[42]),
+        &fields,
+        None,
+    )
+    .await;
+    commit_delta(&owner, &decoy.id, &reader_jwt, 0, &log).await;
+    let ids = [fixture.table_id.as_str(), decoy.id.as_str()];
+    let config = preview_config(&ids, &ids);
 
     let temp = tempfile::tempdir().unwrap();
     let reader_token = temp.path().join("reader.jwt");
@@ -473,7 +587,8 @@ async fn external_datafusion_reads_pinned_delta_and_resumes_over_loopback_http()
         })
         .await;
     }
-    let v0_out = run_external_reader(&python, &host.base_url, &reader_token, 0, 256, &[]).await;
+    let v0_out =
+        run_external_reader(&python, &host.base_url, &reader_token, ORDERS_TABLE, 0, &[]).await;
     assert!(
         v0_out.success,
         "external DataFusion v0 read failed: {}",
@@ -484,7 +599,6 @@ async fn external_datafusion_reads_pinned_delta_and_resumes_over_loopback_http()
     assert_eq!(v0["table_id"], fixture.table_id);
     assert_eq!(v0["delta_version"], 0);
     assert_eq!(v0["renewal_count"], 0);
-    assert_eq!(v0["ambient_storage_credentials_present"], false);
     assert_eq!(v0["active_files"], json!(["orders-0.parquet"]));
     assert_eq!(
         v0["rows"],
@@ -493,7 +607,8 @@ async fn external_datafusion_reads_pinned_delta_and_resumes_over_loopback_http()
     assert!(v0["range_request_count"].as_u64().unwrap() >= 4);
 
     // 2. Explicit read of v1 observes both committed files and cumulative rows.
-    let v1_out = run_external_reader(&python, &host.base_url, &reader_token, 1, 256, &[]).await;
+    let v1_out =
+        run_external_reader(&python, &host.base_url, &reader_token, ORDERS_TABLE, 1, &[]).await;
     assert!(
         v1_out.success,
         "external DataFusion v1 read failed: {}",
@@ -511,6 +626,34 @@ async fn external_datafusion_reads_pinned_delta_and_resumes_over_loopback_http()
         json!([{"status": "paid", "day": "2026-01-01", "order_count": 3, "total_cents": 1100}])
     );
 
+    // Discovery returns table_id, name and format scoped by the requested catalog and schema.
+    // Both catalogs have analytics.orders. The same reader can resolve and query the decoy.
+    let decoy_out =
+        run_external_reader(&python, &host.base_url, &reader_token, DECOY_TABLE, 0, &[]).await;
+    assert!(
+        decoy_out.success,
+        "external DataFusion decoy read failed: {}",
+        decoy_out.stderr
+    );
+    let decoy_read: Value = serde_json::from_str(&decoy_out.stdout).unwrap();
+    assert_eq!(decoy_read["full_name"], DECOY_TABLE);
+    assert_eq!(decoy_read["table_id"], decoy.id);
+    assert_eq!(
+        decoy_read["rows"],
+        json!([{"status": "paid", "day": "2026-01-01", "order_count": 1, "total_cents": 42}])
+    );
+    let wrong_schema = run_external_reader(
+        &python,
+        &host.base_url,
+        &reader_token,
+        "archive.other.orders",
+        0,
+        &[],
+    )
+    .await;
+    let (code, _, _) = parse_error_code(&wrong_schema);
+    assert_eq!(code, "table_not_visible");
+
     // 3. Resume after losing the router-local preparation with the same identity and v0 rows.
     host.reset_counts();
     host.replace_router(preview_router(Arc::clone(&probe), config.clone()))
@@ -524,7 +667,7 @@ async fn external_datafusion_reads_pinned_delta_and_resumes_over_loopback_http()
         .await;
     }
     let resumed_out =
-        run_external_reader(&python, &host.base_url, &reader_token, 0, 256, &[]).await;
+        run_external_reader(&python, &host.base_url, &reader_token, ORDERS_TABLE, 0, &[]).await;
     assert!(
         resumed_out.success,
         "external DataFusion same-pin resume failed: {}",

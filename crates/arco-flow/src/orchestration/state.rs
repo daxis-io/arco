@@ -40,6 +40,20 @@ pub async fn require_workspace_pointer(storage: &ScopedStorage) -> crate::error:
     Ok(())
 }
 
+/// Checks that the workspace has a pointer for a writer that takes the pointer claim itself.
+///
+/// Unlike [`require_workspace_pointer`], a claimed pointer passes: the caller's transaction
+/// acquires and verifies its own claim before it publishes.
+///
+/// # Errors
+/// Returns an error if the pointer is absent or unreadable.
+pub async fn require_claim_aware_workspace_pointer(
+    storage: &ScopedStorage,
+) -> crate::error::Result<()> {
+    pointer::read(storage, ReadPointer::Logical).await?;
+    Ok(())
+}
+
 /// Proves that an exact orchestration manifest and event batch belong to the
 /// currently selected immutable manifest lineage.
 ///

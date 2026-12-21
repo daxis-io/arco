@@ -351,6 +351,20 @@ fn bind_immediate_wake(events: &mut [OrchestrationEvent]) {
     }
 }
 
+/// Returns the capabilities that the published copy of a frozen plan event carries.
+/// A wake-marked acceptance adds the wake to the publication, so folded rows differ
+/// from the frozen plan by exactly that capability.
+fn publication_fold_capabilities(
+    identity: &AcceptedIdentity,
+    frozen: &BTreeSet<String>,
+) -> BTreeSet<String> {
+    let mut capabilities = frozen.clone();
+    if identity.wake_marked {
+        capabilities.insert(WORKER_PULL_IMMEDIATE_WAKE_V1.into());
+    }
+    capabilities
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct PullState {
     config_id: String,
@@ -1374,6 +1388,13 @@ impl WorkerPull {
     pub fn with_pointer_takeover_fence(mut self) -> Self {
         self.pointer_claim_enabled = true;
         self
+    }
+
+    /// Reports whether this host takes the workspace pointer claim in each transaction.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn pointer_claims_enabled(&self) -> bool {
+        self.pointer_claim_enabled
     }
 
     fn invocation_deadline() -> TokioInstant {

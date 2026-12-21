@@ -288,6 +288,10 @@ mod tests {
     use super::*;
 
     #[test]
+    #[allow(
+        clippy::literal_string_with_formatting_args,
+        reason = "The literal IAM policy variable is an unsafe input under test"
+    )]
     fn rejects_unsafe_or_ambiguous_policy_paths() {
         for uri in [
             "s3://example-bucket/",

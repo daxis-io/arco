@@ -1,4 +1,4 @@
-//! Loopback integration proofs for the external DataFusion governed Delta reader.
+//! Loopback integration proofs for the external `DataFusion` governed Delta reader.
 //!
 //! Exercises the real production `ServerBuilder` + `governed_catalog_read_router`
 //! (RS256 JWT middleware, `MetastorePermissionSource`, `PublishedStorageGovernanceCache`,
@@ -154,6 +154,7 @@ async fn dispatch(State(state): State<Arc<LoopbackState>>, req: Request<Body>) -
                         idx += 1;
                     }
                 }
+                drop(hooks);
                 matched
             };
             for hook in matched {

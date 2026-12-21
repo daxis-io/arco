@@ -36,7 +36,7 @@ use crate::manifest::{
     compute_manifest_hash, next_manifest_id, parse_manifest_id,
 };
 use crate::parquet_util::{CatalogCommitEventWitness, decode_catalog_commit_event_witnesses};
-use crate::tier1_events::{CatalogDdlEvent, LedgerPayloadFormat};
+use crate::tier1_events::LedgerPayloadFormat;
 use crate::tier1_state;
 use crate::write_options::CatalogTransactionIdentity;
 
@@ -1319,7 +1319,9 @@ impl Tier1Writer {
     pub(crate) async fn selected_table_ddl(
         &self,
         event_id: EventId,
-    ) -> Result<(CatalogDdlEvent, u64)> {
+    ) -> Result<(crate::tier1_events::CatalogDdlEvent, u64)> {
+        use crate::tier1_events::CatalogDdlEvent;
+
         let id = event_id.to_string();
         let path = LedgerKey::event(CatalogDomain::Catalog, &id);
         let bytes = self.storage.get_raw(path.as_ref()).await?;

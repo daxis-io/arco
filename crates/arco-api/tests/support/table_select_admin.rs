@@ -84,11 +84,7 @@ async fn exercise(
     let read =
         json!({"delta_version": 0, "expected_snapshot_id": identity.get("snapshot_id").unwrap()});
     let read_path = extension_path("table-reads", table);
-    let grant_path = format!(
-        "{}/{}",
-        extension_path("table-select-grants", table),
-        READER
-    );
+    let grant_path = format!("{}/{READER}", extension_path("table-select-grants", table));
 
     let (produced_at, original_grant) = observe_select(&permissions, &ledger, table).await;
     let original_grant = original_grant.expect("producing read has a direct TABLE SELECT grant");
@@ -116,10 +112,8 @@ async fn exercise(
 
     let (regranted_at, live_grant) = observe_select(&permissions, &ledger, table).await;
     assert!(regranted_at.sequence > revoked_at.sequence);
-    assert_ne!(
-        live_grant.expect("owner PUT creates an active direct TABLE SELECT grant"),
-        original_grant
-    );
+    let live_grant = live_grant.expect("owner PUT creates an active direct TABLE SELECT grant");
+    assert_ne!(live_grant, original_grant);
     let (status, bundle) = post_json(&router, &read_path, &reader, read.clone()).await;
     assert_pinned_bundle(status, &bundle, identity, &regranted_at);
 

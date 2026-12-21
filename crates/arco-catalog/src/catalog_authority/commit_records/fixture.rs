@@ -239,6 +239,7 @@ impl FrozenSchemaCommit {
         sequence: u64,
         expected: &[u8],
     ) -> Result<()> {
+        use super::super::{SCHEMA_KIND, name_index_key, object_key};
         use crate::state_store::ArcoStateReader;
         let mismatch = || CatalogError::InvariantViolation {
             message: "stock exact schema revision differs from acknowledgement".into(),
@@ -269,7 +270,6 @@ impl FrozenSchemaCommit {
         let super::super::MutationResponseV1::Schema(schema) = receipt.response else {
             return Err(mismatch());
         };
-        use super::super::{SCHEMA_KIND, name_index_key, object_key};
         let key = object_key(SCHEMA_KIND, &schema.id);
         let name = name_index_key(SCHEMA_KIND, Some(&schema.catalog_id), &schema.name);
         if reader.get(&key).await? != Some(encode_json(&schema, "stock exact schema")?)

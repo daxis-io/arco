@@ -150,6 +150,8 @@ pub struct Token {
     revision: u64,
     logical_id: String,
     state: Ref,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    committed_at_ms: Option<i64>,
 }
 impl Token {
     /// Stable commit identity independent of the final state hash.
@@ -163,6 +165,23 @@ impl Token {
     /// Authenticated state root, stable across packing.
     pub fn state_digest(&self) -> &str {
         &self.state.digest
+    }
+
+    /// Trusted writer time sampled before the original publication, in Unix milliseconds.
+    /// This field only supplies evidence after the entire token matches selected history.
+    pub fn committed_at_ms(&self) -> Option<i64> {
+        self.committed_at_ms
+    }
+
+    fn validate(&self, scope: &str) -> Result<()> {
+        index::validate_ref(&self.state)?;
+        if self.scope != scope
+            || !hex_hash(&self.logical_id)
+            || self.committed_at_ms.is_some_and(|time| time <= 0)
+        {
+            return Err(invalid("revision token scope, identity or time"));
+        }
+        Ok(())
     }
 }
 
@@ -556,6 +575,7 @@ impl Authority {
                 root.digest.as_bytes(),
             ),
             state: root,
+            committed_at_ms: None,
         };
         let head = Head {
             format: FORMAT.into(),
@@ -617,14 +637,12 @@ impl Authority {
     fn validate_head(&self, head: &Head) -> Result<()> {
         if !checkpoint::valid_format(head)
             || head.scope != self.context.scope
-            || head.current.scope != head.scope
-            || !hex_hash(&head.current.logical_id)
             || head.recent.len() > MAX_RECENT
             || head.packs.len() > MAX_PACKS
         {
             return Err(invalid("HEAD format, scope or inventory bound"));
         }
-        index::validate_ref(&head.current.state)?;
+        head.current.validate(&head.scope)?;
         let mut next = if let Some(archive) = &head.archive {
             checkpoint::validate_archive(archive)?;
             archive.through + 1
@@ -642,8 +660,8 @@ impl Authority {
                 .ok_or_else(|| invalid("revision overflow"))?;
         }
         for token in &head.recent {
-            index::validate_ref(&token.state)?;
-            if token.scope != head.scope || token.revision != next || !hex_hash(&token.logical_id) {
+            token.validate(&head.scope)?;
+            if token.revision != next {
                 return Err(invalid("recent revision continuity"));
             }
             next = next
@@ -776,11 +794,8 @@ impl Authority {
         }
         let mut next = reference.first;
         for root in &index.roots {
-            index::validate_ref(&root.state)?;
-            if root.scope != self.context.scope
-                || root.revision != next
-                || !hex_hash(&root.logical_id)
-            {
+            root.validate(&self.context.scope)?;
+            if root.revision != next {
                 return Err(invalid("pack root continuity"));
             }
             next = next
@@ -1172,6 +1187,7 @@ impl Authority {
             revision,
             logical_id: logical_id(&self.context.scope, &session.version, revision)?,
             state: root,
+            committed_at_ms: None,
         };
         let mut reachable = BTreeMap::new();
         self.reachable_pending(&token.state, &mut session, &mut reachable)?;
@@ -1269,6 +1285,19 @@ impl Authority {
         token: &Token,
         keys: &[&str],
     ) -> Result<(Vec<Option<Vec<u8>>>, Work)> {
+        self.get_many_at_with(token, keys, |_| Ok(())).await
+    }
+
+    /// Applies the caller's read policy to one authenticated selection.
+    ///
+    /// The policy receives whether the exact token was current in the pinned HEAD.
+    /// It runs after membership validation and again before values are returned.
+    pub async fn get_many_at_with(
+        &self,
+        token: &Token,
+        keys: &[&str],
+        mut check: impl FnMut(bool) -> Result<()> + Send,
+    ) -> Result<(Vec<Option<Vec<u8>>>, Work)> {
         if keys.is_empty() || keys.len() > 128 {
             return Err(invalid("lookup key count bound"));
         }
@@ -1280,10 +1309,13 @@ impl Authority {
         }
         let mut session = self.pin().await?;
         self.token(token, &mut session).await?;
+        let is_current = &session.head.current == token;
+        check(is_current)?;
         let mut values = Vec::with_capacity(keys.len());
         for key in keys {
             values.push(self.value(&token.state, key, &mut session).await?);
         }
+        check(is_current)?;
         Ok((values, session.work))
     }
 

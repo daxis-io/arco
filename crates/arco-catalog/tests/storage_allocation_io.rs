@@ -962,6 +962,87 @@ mod indexed {
             }
         }
     }
+
+    #[tokio::test]
+    async fn timed_revisions_need_no_pin_and_keep_their_time_after_checkpoint() {
+        use arco_catalog::state_store::indexed_capture::IndexedCaptureStore;
+
+        let fixture = Fixture::new();
+        fixture.owner().provision().await.unwrap();
+        let checked_storage = || async {
+            ScopedStorage::new_metastore_scoped(
+                fixture.owner().open().await.unwrap(),
+                &fixture.scope,
+            )
+            .unwrap()
+        };
+        let authority = Authority::new_framed(checked_storage().await);
+        let genesis = authority.capture_current().await.unwrap().token().clone();
+        let mut first = authority.begin_points().await.unwrap();
+        first.put("key", b"before".to_vec()).await.unwrap();
+        let mut stale = authority.begin_points().await.unwrap();
+        stale.put("key", b"stale".to_vec()).await.unwrap();
+        let time = chrono::Utc::now().timestamp_millis();
+        fixture.data.take_calls();
+        let (before, work, successor) = first.publish_successor_at(time).await.unwrap();
+        assert_eq!(before.committed_at_ms(), Some(time));
+        assert_eq!(work.put_attempts, 1);
+        let writes: Vec<_> = fixture
+            .data
+            .take_calls()
+            .into_iter()
+            .filter(|((verb, _), _)| verb == "put")
+            .collect();
+        assert_eq!(writes, vec![(("put".into(), "experiments".into()), 1)]);
+        assert!(matches!(
+            stale.publish_successor_at(time).await,
+            Err(arco_indexed_state::Error::Conflict)
+        ));
+
+        let mut next = authority.begin_successor(successor).unwrap();
+        next.put("key", b"after".to_vec()).await.unwrap();
+        next.publish_successor_at(time).await.unwrap();
+        authority.pack().await.unwrap();
+        authority.checkpoint().await.unwrap();
+        drop(authority);
+
+        let reopened = checked_storage().await;
+        let reader =
+            IndexedCaptureStore::new(reopened.clone(), Authority::new_framed(reopened)).unwrap();
+        fixture.data.take_calls();
+        let (values, work) = reader
+            .get_many_in_token_window(&before, &["key"])
+            .await
+            .unwrap();
+        assert_eq!(values, vec![Some(b"before".to_vec())]);
+        assert_eq!(work.head_reads, 1);
+        assert_eq!(work.put_attempts, 0);
+        let mut altered = serde_json::to_value(&before).unwrap();
+        altered
+            .as_object_mut()
+            .unwrap()
+            .insert("committed_at_ms".into(), (time - 1).into());
+        let altered = serde_json::from_value(altered).unwrap();
+        assert!(
+            reader
+                .get_many_in_token_window(&altered, &["key"])
+                .await
+                .is_err()
+        );
+        assert!(
+            reader
+                .get_many_in_token_window(&genesis, &["key"])
+                .await
+                .is_err()
+        );
+        assert!(
+            fixture
+                .data
+                .take_calls()
+                .keys()
+                .all(|(verb, _)| verb != "put")
+        );
+    }
 }
 
 #[cfg(not(feature = "experimental-indexed-capture"))]

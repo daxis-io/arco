@@ -43,8 +43,8 @@ corrupt or over-budget inputs fail rather than manufacture absence.
 
 ## Wire format and bounded resources
 
-All objects are below `experiments/indexed-journal-v1/`, using format tag
-`arco-indexed-journal-probe-v1`. They are incompatible with production objects.
+All objects are below `experiments/indexed-journal-v2/`, using format tag
+`arco-indexed-journal-probe-v2`. They are incompatible with production objects.
 SHA-256 commitments frame the fixed prefix `arco/incremental-catalog-probe/v1`,
 then the domain length, domain, scope length, UTF-8 scope, byte length and bytes.
 Lengths are unsigned big-endian 64-bit integers. Domains distinguish pages,
@@ -186,8 +186,9 @@ The localhost actor uses the same adapter and verifies real HTTP work and fresh
 exact production record reads after packing. Set `ARCO_PRODUCTION_SCHEMA_REPORT`
 to retain the production-codec scaling samples.
 
-This bridge deliberately has **no authorization, durable command receipt or
-projection-outbox integration**. A point publication token proves indexed bytes
+The point-interpreter-only bridge above deliberately has **no authorization,
+durable command receipt or projection-outbox integration**. The additional
+complete-record qualification owner below stages receipt and outbox records. A point publication token proves indexed bytes
 were selected, not that a production command can be acknowledged. A lost response
 returns `Ambiguous`; it does not synthesize an original-result ACK. The earlier
 schema-shaped receipt path remains separately tested. Production command retry,
@@ -198,3 +199,50 @@ Production-valid records larger than 2 KiB remain deliberately unsupported by
 this layout. The negative test proves production accepts such a record while
 the indexed transaction returns `UnsupportedAuthorityFormat` and poisons it before any PUT. That case is an
 eligibility difference, not validation-error parity.
+
+
+## Complete-record qualification owner (journal v2)
+
+The new qualification owner in `examples/support/commit.rs` stages a production
+schema object, name index, receipt with expiry, and audit projection envelope in
+one `PointTxn`. It uses production command freezing, request digests,
+`WriteIdentity`, `StoredReceipt` admission and the shared receipt/audit encoder.
+The production writer calls that same encoder; its publication path is unchanged.
+No external code gains a StateToken constructor. `CommitSource` is codec metadata,
+not a read capability. All four records are selected in the same conditional PUT.
+
+Journal v2 adds a stable logical ID to every revision, selected by HEAD and pack
+directories. Its identity commits to scope, the pinned HEAD version and next
+revision, before hashing the new state. Receipts and intents can therefore refer
+to the successful revision without a self-referential root hash. Bootstrap uses
+a separate identity domain. V2 paths and wire tags fail closed for V1 readers;
+there is no migration. Page hashing keeps its independently qualified v1 domain.
+
+Preparation reloads the real format marker, validates caller scope and applies
+existing pre-marker/active-marker owner and replay rules. Release-1 ownership
+is shadow metadata; these helpers make no new ACL authorization decision. The
+provided owner in the old interpreter fixture is ignored here. A context/root
+check prevents borrowing marker evidence from another backend or prefix.
+Unsupported class-B policy decisions, decision sinks, snapshot preconditions
+and participant writes are rejected before freezing; they are not silently lost.
+
+A successful replay returns the original response only after the production
+receipt admits the caller and its logical source resolves to a selected exact
+root. A lost PUT reply gets one read-only recovery attempt; an absent, rejected
+or unselected receipt remains ambiguous. Recovery never publishes a new candidate.
+The retained projection-intent ID is checked for absence, so a future purged
+receipt cannot silently overwrite a still-retained intent. Expiry is authenticated
+in the cell and remains a purge hint, never a read filter. No GC is enabled.
+
+`Work` covers indexed requests only. Total backend counters include the real
+format marker's HEAD and GET. A warm complete-record write currently makes four
+storage calls: authority GET, marker HEAD, marker GET, conditional authority PUT.
+The marker checks are part of the measured bill. Set `ARCO_COMMIT_RECORD_REPORT`
+to retain cold/warm complete-record samples. The loopback runner also verifies
+four durable records, bound ownership and original-result replay after packing.
+These are localhost protocol and work measurements, not maintained S3 latency.
+
+A live catalog endpoint, actual policy/revocation decision evidence, class-B audit,
+consumer delivery/ack/trim wiring, StateToken admission/migration, checkpoints,
+retention/GC and sustained matched provider performance remain qualification gates.
+The test owner does not activate the new layout or notify a production queue.

@@ -278,7 +278,7 @@ async fn packer_losing_to_a_successor_leaves_its_uploaded_pack_unselected() {
     );
     let head = backend
         .inner
-        .get("tenant=tenant/workspace=workspace/experiments/indexed-journal-v1/head.json")
+        .get("tenant=tenant/workspace=workspace/experiments/indexed-journal-v2/head.json")
         .await
         .unwrap();
     assert!(
@@ -302,7 +302,7 @@ async fn corrupt_selected_page_or_pack_index_fails_without_candidate_writes() {
             a.pack().await.unwrap();
             let objects = backend
                 .inner
-                .list("tenant=tenant/workspace=workspace/experiments/indexed-journal-v1/packs/")
+                .list("tenant=tenant/workspace=workspace/experiments/indexed-journal-v2/packs/")
                 .await
                 .unwrap();
             let path = &objects[0].path;
@@ -616,7 +616,7 @@ async fn selected_packed_page_corruption_is_detected_after_a_valid_index() {
     a.pack().await.unwrap();
     let head = backend
         .inner
-        .get("tenant=tenant/workspace=workspace/experiments/indexed-journal-v1/head.json")
+        .get("tenant=tenant/workspace=workspace/experiments/indexed-journal-v2/head.json")
         .await
         .unwrap();
     let head: serde_json::Value = serde_json::from_slice(&head).unwrap();
@@ -731,7 +731,7 @@ async fn missing_selected_input_and_an_unknown_wire_format_fail_before_publicati
             let path = backend.paths.lock().unwrap()[0].clone();
             backend.inner.delete(&path).await.unwrap();
         } else {
-            let path = "tenant=tenant/workspace=workspace/experiments/indexed-journal-v1/head.json";
+            let path = "tenant=tenant/workspace=workspace/experiments/indexed-journal-v2/head.json";
             let mut value: serde_json::Value =
                 serde_json::from_slice(&backend.inner.get(path).await.unwrap()).unwrap();
             value["format"] = "unsupported-format".into();

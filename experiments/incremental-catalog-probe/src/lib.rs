@@ -18,8 +18,8 @@ use serde::{Deserialize, Serialize};
 
 use index::{Cell, MAX_NODE_BYTES, Node, Ref, WIDTH};
 
-const FORMAT: &str = "arco-indexed-journal-probe-v1";
-const HEAD: &str = "experiments/indexed-journal-v1/head.json";
+const FORMAT: &str = "arco-indexed-journal-probe-v2";
+const HEAD: &str = "experiments/indexed-journal-v2/head.json";
 const MAX_HEAD_BYTES: usize = 256 * 1024;
 const MAX_PACK_BYTES: usize = 4 * 1024 * 1024;
 const MAX_PACK_INDEX_BYTES: usize = 128 * 1024;
@@ -68,6 +68,13 @@ impl From<serde_json::Error> for Error {
     }
 }
 type Result<T> = std::result::Result<T, Error>;
+fn logical_id(scope: &str, version: &str, revision: u64) -> Result<String> {
+    Ok(index::commitment(
+        scope,
+        b"logical-commit",
+        &encode(&(version, revision))?,
+    ))
+}
 fn invalid(message: &'static str) -> Error {
     Error::Invalid(message)
 }
@@ -99,7 +106,8 @@ pub struct Work {
 }
 
 impl Work {
-    fn add(&mut self, other: &Self) {
+    /// Accumulates attempted index work across recovery phases.
+    pub fn add(&mut self, other: &Self) {
         self.head_reads += other.head_reads;
         self.range_reads += other.range_reads;
         self.bytes_read += other.bytes_read;
@@ -130,9 +138,14 @@ pub struct Schema {
 pub struct Token {
     scope: String,
     revision: u64,
+    logical_id: String,
     state: Ref,
 }
 impl Token {
+    /// Stable commit identity independent of the final state hash.
+    pub fn logical_id(&self) -> &str {
+        &self.logical_id
+    }
     /// Logical revision; relocation does not advance it.
     pub fn revision(&self) -> u64 {
         self.revision
@@ -210,6 +223,7 @@ struct Cache {
     nodes: BTreeMap<String, (Ref, Arc<Node>, usize)>,
 }
 struct Context {
+    storage: ScopedStorage,
     store: ScopedAuthorityStore,
     scope: String,
     cache: Mutex<Cache>,
@@ -268,7 +282,7 @@ fn row_key(id: &str) -> String {
     format!("schema/row/{id}")
 }
 fn page_path(digest: &str) -> String {
-    format!("experiments/indexed-journal-v1/pages/{digest}.json")
+    format!("experiments/indexed-journal-v2/pages/{digest}.json")
 }
 fn hex_hash(value: &str) -> bool {
     value.len() == 64
@@ -283,11 +297,17 @@ impl Authority {
         let scope = storage.scope().prefix();
         Self {
             context: Arc::new(Context {
-                store: ScopedAuthorityStore::new(storage.into()),
+                store: ScopedAuthorityStore::new(storage.clone().into()),
+                storage,
                 scope,
                 cache: Mutex::default(),
             }),
         }
+    }
+
+    /// Checks backend identity, prefix and scope before sharing gate evidence.
+    pub fn matches_storage(&self, storage: &ScopedStorage) -> bool {
+        self.context.storage.same_root(storage)
     }
 
     /// Bulk-loads a deterministic fixture before measurement; never used by a mutation.
@@ -365,6 +385,11 @@ impl Authority {
         let token = Token {
             scope: self.context.scope.clone(),
             revision: 0,
+            logical_id: index::commitment(
+                &self.context.scope,
+                b"bootstrap-identity",
+                root.digest.as_bytes(),
+            ),
             state: root,
         };
         let head = Head {
@@ -426,6 +451,7 @@ impl Authority {
         if head.format != FORMAT
             || head.scope != self.context.scope
             || head.current.scope != head.scope
+            || !hex_hash(&head.current.logical_id)
             || head.recent.len() > MAX_RECENT
             || head.packs.len() > MAX_PACKS
         {
@@ -435,7 +461,7 @@ impl Authority {
         let mut next = 0_u64;
         for pack in &head.packs {
             let path = format!(
-                "experiments/indexed-journal-v1/packs/{}.bin",
+                "experiments/indexed-journal-v2/packs/{}.bin",
                 pack.path
                     .rsplit('/')
                     .next()
@@ -445,7 +471,7 @@ impl Authority {
             if pack.path != path
                 || !pack
                     .path
-                    .strip_prefix("experiments/indexed-journal-v1/packs/")
+                    .strip_prefix("experiments/indexed-journal-v2/packs/")
                     .and_then(|p| p.strip_suffix(".bin"))
                     .is_some_and(hex_hash)
                 || !hex_hash(&pack.index_digest)
@@ -465,7 +491,7 @@ impl Authority {
         }
         for token in &head.recent {
             index::validate_ref(&token.state)?;
-            if token.scope != head.scope || token.revision != next {
+            if token.scope != head.scope || token.revision != next || !hex_hash(&token.logical_id) {
                 return Err(invalid("recent revision continuity"));
             }
             next = next
@@ -558,7 +584,10 @@ impl Authority {
         let mut next = reference.first;
         for root in &index.roots {
             index::validate_ref(&root.state)?;
-            if root.scope != self.context.scope || root.revision != next {
+            if root.scope != self.context.scope
+                || root.revision != next
+                || !hex_hash(&root.logical_id)
+            {
                 return Err(invalid("pack root continuity"));
             }
             next = next
@@ -942,6 +971,7 @@ impl Authority {
         let token = Token {
             scope: self.context.scope.clone(),
             revision,
+            logical_id: logical_id(&self.context.scope, &session.version, revision)?,
             state: root,
         };
         let mut reachable = BTreeMap::new();
@@ -1146,7 +1176,7 @@ impl Authority {
         let index_digest = index::commitment(&self.context.scope, b"pack-index", &bytes);
         bytes.extend(payload);
         let path = format!(
-            "experiments/indexed-journal-v1/packs/{}.bin",
+            "experiments/indexed-journal-v2/packs/{}.bin",
             index::commitment(&self.context.scope, b"pack", &bytes)
         );
         let reference = PackRef {

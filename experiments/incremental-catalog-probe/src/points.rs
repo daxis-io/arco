@@ -9,6 +9,7 @@ pub struct PointTxn {
     session: Session,
     root: Ref,
     revision: u64,
+    logical_id: String,
     poisoned: bool,
     operations: usize,
 }
@@ -27,6 +28,7 @@ impl Authority {
         Ok(PointTxn {
             authority: self.clone(),
             root: session.head.current.state.clone(),
+            logical_id: logical_id(&self.context.scope, &session.version, revision)?,
             session,
             revision,
             poisoned: false,
@@ -36,6 +38,47 @@ impl Authority {
 }
 
 impl PointTxn {
+    /// Stable identity that receipts and projection intents bind before state hashing.
+    pub fn logical_id(&self) -> &str {
+        &self.logical_id
+    }
+    /// Candidate logical revision, selected only if publication succeeds.
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    /// Resolves a retained source identity in this pinned history.
+    pub async fn source_token(&mut self, id: &str, revision: u64) -> Result<Token> {
+        let result = async {
+            self.ready("source-token")?;
+            if let Some(token) = self
+                .session
+                .head
+                .recent
+                .iter()
+                .find(|t| t.logical_id == id && t.revision == revision)
+            {
+                return Ok(token.clone());
+            }
+            for pack in self.session.head.packs.clone() {
+                if (pack.first..=pack.last).contains(&revision) {
+                    let index = self.authority.pack_index(&pack, &mut self.session).await?;
+                    if let Some(token) = index
+                        .roots
+                        .iter()
+                        .find(|t| t.logical_id == id && t.revision == revision)
+                    {
+                        return Ok(token.clone());
+                    }
+                }
+            }
+            Err(invalid("receipt source is not selected"))
+        }
+        .await;
+        self.poisoned |= result.is_err();
+        result
+    }
+
     fn ready(&mut self, key: &str) -> Result<()> {
         if self.poisoned {
             return Err(invalid("poisoned transaction"));
@@ -52,6 +95,17 @@ impl PointTxn {
 
     /// Reads bytes and committed generation; staged writes have no committed generation.
     pub async fn get(&mut self, key: &str) -> Result<Option<(Vec<u8>, Option<u64>)>> {
+        Ok(self
+            .get_with_expiry(key)
+            .await?
+            .map(|(value, generation, _)| (value, generation)))
+    }
+
+    /// Reads the stored expiry hint without filtering expired values.
+    pub async fn get_with_expiry(
+        &mut self,
+        key: &str,
+    ) -> Result<Option<(Vec<u8>, Option<u64>, Option<i64>)>> {
         let result = async {
             self.ready(key)?;
             let cell = self
@@ -63,6 +117,7 @@ impl PointTxn {
                     (
                         value,
                         (cell.generation != self.revision).then_some(cell.generation),
+                        cell.expires_at_ms,
                     )
                 })
             }))
@@ -74,6 +129,19 @@ impl PointTxn {
 
     /// Stages one value and changed authenticated paths; performs no publication.
     pub async fn put(&mut self, key: &str, value: Vec<u8>) -> Result<()> {
+        self.put_entry(key, value, None).await
+    }
+
+    /// Stages a purge-eligibility hint with the value, without changing read visibility.
+    pub async fn put_with_expiry(&mut self, key: &str, value: Vec<u8>, expiry: i64) -> Result<()> {
+        if expiry <= 0 {
+            self.poisoned = true;
+            return Err(invalid("expiry must be positive"));
+        }
+        self.put_entry(key, value, Some(expiry)).await
+    }
+
+    async fn put_entry(&mut self, key: &str, value: Vec<u8>, expiry: Option<i64>) -> Result<()> {
         let result = async {
             self.ready(key)?;
             if value.len() > index::MAX_VALUE_BYTES {
@@ -86,7 +154,7 @@ impl PointTxn {
                     key.into(),
                     Cell {
                         generation: self.revision,
-                        expires_at_ms: None,
+                        expires_at_ms: expiry,
                         value: Some(value),
                     },
                     &mut self.session,
@@ -139,7 +207,18 @@ impl PointTxn {
     /// Publishes this qualification transaction by exact HEAD CAS.
     /// Lost acknowledgments remain ambiguous; this API has no retry receipt.
     /// A token here proves only indexed publication, never production command ACK.
-    pub async fn publish(mut self) -> Result<(Token, Work)> {
+    pub async fn publish(self) -> Result<(Token, Work)> {
+        let (result, work) = self.publish_tracked().await;
+        Ok((result?, work))
+    }
+
+    /// Returns all attempted index work even if publication fails.
+    pub async fn publish_tracked(mut self) -> (Result<Token>, Work) {
+        let result = self.publish_inner().await;
+        (result, self.session.work)
+    }
+
+    async fn publish_inner(&mut self) -> Result<Token> {
         if self.poisoned {
             return Err(invalid("poisoned transaction"));
         }
@@ -152,7 +231,8 @@ impl PointTxn {
         let token = Token {
             scope: self.authority.context.scope.clone(),
             revision: self.revision,
-            state: self.root,
+            logical_id: self.logical_id.clone(),
+            state: self.root.clone(),
         };
         let mut reachable = BTreeMap::new();
         self.authority
@@ -169,11 +249,11 @@ impl PointTxn {
             .put(
                 HEAD,
                 bytes,
-                AuthorityWritePrecondition::MatchesVersion(self.session.version),
+                AuthorityWritePrecondition::MatchesVersion(self.session.version.clone()),
             )
             .await
         {
-            Ok(WriteResult::Success { .. }) => Ok((token, self.session.work)),
+            Ok(WriteResult::Success { .. }) => Ok(token),
             Ok(WriteResult::PreconditionFailed { .. }) => Err(Error::Conflict),
             Err(_) => Err(Error::Ambiguous),
         }

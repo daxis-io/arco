@@ -3,6 +3,12 @@
 Status: proposal, with rollout scope pending. This document enables no traffic.
 Inspected production and experimental source: main `c303b2c5c5f742a78cd086eb70f831017c330cde`.
 
+This supplements [the canonical admission contract](indexed-state-production-admission.md)
+with implementation sequencing and the pending rollout-scope decision. It does
+not supersede that contract or establish a second admission checklist. That
+contract records earlier source pins as history; this proposal uses the inspected
+merged pin above. Neither document enables indexed traffic.
+
 ## Problem and first deliverable
 
 The indexed engine, saved-source protection, and protected point reader are now

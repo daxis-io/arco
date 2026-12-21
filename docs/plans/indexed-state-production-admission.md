@@ -1,5 +1,12 @@
 # Indexed state production admission
 
+This is the canonical admission contract. The [rollout proposal](indexed-production-rollout.md)
+supplements its implementation order and pending cohort decision; it does not
+replace these invariants. The original pins below record the contract's history.
+Merged implementation status was re-inspected at
+`c303b2c5c5f742a78cd086eb70f831017c330cde`; experimental protected reads and GC
+roots are present, while production token/layout/command admission remains open.
+
 Status: proposed integration contract; no indexed production admission or token
 conversion is implemented. Slice A now has a legacy-only implementation; it does
 not enable indexed issuance or traffic. Production-contract source pin:

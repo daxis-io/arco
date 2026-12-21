@@ -160,6 +160,16 @@ async fn assert_commit_records(storage: ScopedStorage, created: &IndexedSchemaCo
     );
 }
 
+async fn activate_and_seed_parent(storage: &ScopedStorage) {
+    activate(storage).await;
+    let setup = Authority::new_framed(storage.clone());
+    let mut txn = setup.begin_points().await.unwrap();
+    for (key, bytes) in schema_fixture_rows(0).unwrap() {
+        txn.point_put(&key, bytes).await.unwrap();
+    }
+    txn.publish().await.unwrap();
+}
+
 #[tokio::test]
 async fn allocated_command_recovers_original_ack_and_reauthorizes_replay() {
     let registry = Arc::new(Backend::default());
@@ -174,13 +184,7 @@ async fn allocated_command_recovers_original_ack_and_reauthorizes_replay() {
     .unwrap();
     owner.provision().await.unwrap();
     let storage = ScopedStorage::new_metastore_scoped(backend.clone(), &scope()).unwrap();
-    activate(&storage).await;
-    let setup = Authority::new_framed(storage.clone());
-    let mut txn = setup.begin_points().await.unwrap();
-    for (key, bytes) in schema_fixture_rows(0).unwrap() {
-        txn.point_put(&key, bytes).await.unwrap();
-    }
-    txn.publish().await.unwrap();
+    activate_and_seed_parent(&storage).await;
     let writer = Arc::new(owner.open_indexed_schema_writer().await.unwrap());
     let task = Arc::clone(&writer);
     let (selected, release) = backend.arm("/head.json", true);

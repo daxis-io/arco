@@ -22,7 +22,7 @@ Commit phases (one invocation, one slot), in the order of the real code:
   readback   the caller reads the selected pointer back and answers. A cold
              reopen can happen between `selected` and the answer.
 The pointer CAS is an atomic compare-and-swap on the pointer version `ver`. A
-proposal is refused (StaleFail) when `ver` moved since its snapshot; the real
+proposal is refused (Stale) when `ver` moved since its snapshot; the real
 code's PULL_RECHECK loop re-decides from fresh state, which this model reaches
 by starting a new operation. A committed CAS can still look like a failure to
 its caller, in two ways:
@@ -42,21 +42,40 @@ Two observed times, `auth.disAt` and `auth.claimAt`, are compared to `anc` by
 NoEarlyRetry, so a wake that rewrites `auth.retryNB` is still compared against
 the independent anchor.
 
-A replay is identified by the label `lbl` that its own step sets, not by the
-effect clauses it performs. Every other step sets `lbl' = NoLbl`. A purpose-
-built mutant can therefore change a replay's effect, and ReplayNoOp still
-checks that replay.
+Replay outcomes. A replay is identified by the label `lbl` that its own step sets,
+not by the effect clauses it performs. Every other step sets `lbl' = NoLbl`.
+Each step also sets `out`, the outcome that the current invocation returns:
+  - a completion replay returns the stored completion's accepted time,
+    `auth.compAt` (Completion.accepted_at in worker_pull.rs; the stored `digest`
+    and `state` are constants of this model),
+  - a wake replay returns the successful no-advance reply of advance(): the
+    early return at advance.rs 34-42 with advanced = 0 and observed_revision =
+    the selected manifest's revision, which is `ver` here. It is not a dispatch
+    time.
+  - every other step returns NoOut.
+`out` is an independent variable, so a replay that returns nothing (or a wrong
+value) is visible in ReplayNoOp, even when the slot's earlier replay returned the
+right value. `lastRep[s]` is the slot's memory of the reply its last replay
+returned. The reference model never reads it to decide an outcome. The
+suppression control reads it to decide its mutation.
+
+Selected authority and revision. `ver` changes exactly when `auth` changes:
+every committed CAS changes both (SelectionByCASOnly, a biconditional). Replays,
+reopens, and the other steps change neither.
 
 Source map (crates/arco-flow/src/orchestration/, line numbers at 6ebdf873):
   Proposed   BeginComplete / ReplayComplete   worker_pull/callbacks.rs
-                                   completed() 333; replay
-                                   Decision::unchanged 365-374; first completion
-                                   deadline cap 399, release 415, Decision::changed
-                                   with valid_before 423
+                                   completed() 333; replay returns the stored
+                                   Completion (Decision::unchanged) 365-374;
+                                   first completion deadline cap 399, release 415,
+                                   Decision::changed with valid_before 423
              BeginWake / ReplayWake  worker_pull/advance.rs advance() 17 (not-due
-                                   return 34-42, no transact); prepare_advance()
-                                   109; dispatch_due() 211 (RetryWait outbox check
-                                   222-228); controllers/anti_entropy.rs
+                                   early return 34-42 builds AdvanceReply with
+                                   advanced 0 and the selected revision, no
+                                   transact); prepare_advance() 109; dispatch_due()
+                                   211 (RetryWait outbox check 222-228: an existing
+                                   dispatch row returns None, so the replay advances
+                                   nothing); controllers/anti_entropy.rs
                                    due_retry_attempt() 493 (deadline gate 501-502)
              BeginClaim              worker_pull.rs prepare_claim() 853, eligible() 939
   Written    worker_pull.rs transact() 1188 (PULL_RECHECK retry loop 1220-1223);
@@ -71,6 +90,8 @@ Source map (crates/arco-flow/src/orchestration/, line numbers at 6ebdf873):
              transact_locked at worker_pull.rs 1335-1341; receipt check 1342-1357
   Retry deadline (anc, auth.retryNB)  compactor/fold.rs ~3003 (set at fold time
              from the server event id; replay-stable)
+  Advance reply                    worker_pull.rs AdvanceReply 192 (observed_revision,
+             advanced, immediate_work, next_deadline)
   Authority fields                 worker_pull.rs Receipt, PullState
 
 Abstractions (each one widens behavior, so safety results carry over; liveness
@@ -100,6 +121,10 @@ gaps are listed in README.md):
     unselected candidate.
   - The legacy-mirror write after the CAS (arco-core publish.rs 513-514) is not
     modeled.
+  - Reply payloads are scalars: the accepted time for a completion, the observed
+    revision for a wake. The stored Completion's digest and state, and the
+    AdvanceReply's advanced count, immediate_work and next_deadline, are fixed
+    constants or not modeled (advanced = 0 and immediate_work = false on a replay).
 *)
 EXTENDS Naturals, Integers
 
@@ -112,6 +137,7 @@ CONSTANTS
 Slots == {1, 2}
 NoTime == -1
 NoSnap == -1
+NoOut == -2
 Ops == {"complete", "wake", "claim"}
 Kinds == {"lostResp", "readbackFail"}
 Phases == {"idle", "proposed", "written", "selected"}
@@ -123,6 +149,9 @@ Lbl == {NoLbl}
        \cup {<<"rC", s, "complete">> : s \in Slots}
        \cup {<<"rW", s, "wake">> : s \in Slots}
        \cup {<<"reopenSel", s, o>> : s \in Slots, o \in Ops}
+\* Reply values are all integers: the accepted time (completion) or the observed
+\* revision (wake). NoOut means the step returned no replay outcome.
+Outcome == {NoOut} \cup (0..6)
 
 VARIABLES
     ver,          \* selected pointer version; bumped by every successful CAS
@@ -135,14 +164,14 @@ VARIABLES
     op,           \* [slot -> operation in flight]
     snap,         \* [slot -> pointer version the in-flight proposal was built on]
     prop,         \* [slot -> proposed authority, or "none"]
-    lastReply,    \* [slot -> accepted time last returned for a completion replay]
-    lastWake,     \* [slot -> dispatch time last returned for a wake replay]
+    out,          \* outcome returned by the current step (NoOut if none)
+    lastRep,      \* [slot -> outcome its last replay returned]
     uncKinds,     \* committed-but-reported-as-error outcomes, as <<op, kind>>
     staleCnt,     \* CAS losses to a moved pointer
     lbl           \* label of the last step, if it was a replay or a wake-reopen
 
 vars == <<ver, auth, anc, now, faults, reopens, pc, op, snap, prop,
-          lastReply, lastWake, uncKinds, staleCnt, lbl>>
+          out, lastRep, uncKinds, staleCnt, lbl>>
 
 States == {"Running1", "RetryWait", "Dispatched2", "Claimed2"}
 
@@ -175,8 +204,8 @@ TypeOK ==
     /\ op \in [Slots -> Ops \cup {"none"}]
     /\ snap \in [Slots -> {NoSnap} \cup (0..6)]
     /\ \A s \in Slots : prop[s].st \in States \cup {"none"}
-    /\ lastReply \in [Slots -> {NoTime} \cup (0..MaxTime)]
-    /\ lastWake \in [Slots -> {NoTime} \cup (0..MaxTime)]
+    /\ out \in Outcome
+    /\ lastRep \in [Slots -> Outcome]
     /\ uncKinds \subseteq ({<<o, k>> : o \in Ops, k \in Kinds})
     /\ staleCnt \in 0..12
     /\ lbl \in Lbl
@@ -196,8 +225,8 @@ Init ==
     /\ op = [s \in Slots |-> "none"]
     /\ snap = [s \in Slots |-> NoSnap]
     /\ prop = [s \in Slots |-> NoProp]
-    /\ lastReply = [s \in Slots |-> NoTime]
-    /\ lastWake = [s \in Slots |-> NoTime]
+    /\ out = NoOut
+    /\ lastRep = [s \in Slots |-> NoOut]
     /\ uncKinds = {}
     /\ staleCnt = 0
     /\ lbl = NoLbl
@@ -237,8 +266,9 @@ BeginComplete(s) ==
                                !.retryNB = now + Backoff,
                                !.done1 = TRUE, !.compAt = now]]
     /\ lbl' = NoLbl
-    /\ UNCHANGED <<ver, auth, anc, now, faults, reopens, lastReply, lastWake,
-                   uncKinds, staleCnt>>
+    /\ out' = NoOut
+    /\ UNCHANGED <<ver, auth, anc, now, faults, reopens, lastRep, uncKinds,
+                   staleCnt>>
 
 \* Retry wake: dispatch attempt 2 once the persisted deadline has passed.
 \* The proposal copies the selected deadline; it does not set the anchor.
@@ -253,8 +283,9 @@ BeginWake(s) ==
                   [auth EXCEPT !.st = "Dispatched2", !.out2 = TRUE,
                                !.disAt = now]]
     /\ lbl' = NoLbl
-    /\ UNCHANGED <<ver, auth, anc, now, faults, reopens, lastReply, lastWake,
-                   uncKinds, staleCnt>>
+    /\ out' = NoOut
+    /\ UNCHANGED <<ver, auth, anc, now, faults, reopens, lastRep, uncKinds,
+                   staleCnt>>
 
 \* Attempt-2 claim: a worker takes the single permit for the dispatched attempt.
 BeginClaim(s) ==
@@ -267,8 +298,9 @@ BeginClaim(s) ==
                   [auth EXCEPT !.st = "Claimed2", !.permit = 2,
                                !.claimed2 = TRUE, !.claimAt = now]]
     /\ lbl' = NoLbl
-    /\ UNCHANGED <<ver, auth, anc, now, faults, reopens, lastReply, lastWake,
-                   uncKinds, staleCnt>>
+    /\ out' = NoOut
+    /\ UNCHANGED <<ver, auth, anc, now, faults, reopens, lastRep, uncKinds,
+                   staleCnt>>
 
 \* ---- Written: the immutable candidate is durable; the pointer has not moved ----
 
@@ -278,8 +310,9 @@ WriteOK(s) ==
     /\ pc[s] = "proposed"
     /\ pc' = [pc EXCEPT ![s] = "written"]
     /\ lbl' = NoLbl
+    /\ out' = NoOut
     /\ UNCHANGED <<ver, auth, anc, now, faults, reopens, op, snap, prop,
-                   lastReply, lastWake, uncKinds, staleCnt>>
+                   lastRep, uncKinds, staleCnt>>
 
 \* The candidate write fails: nothing is written and nothing is selected.
 WriteLostBefore(s) ==
@@ -288,8 +321,8 @@ WriteLostBefore(s) ==
     /\ faults' = faults + 1
     /\ Reset(s)
     /\ lbl' = NoLbl
-    /\ UNCHANGED <<ver, auth, anc, now, reopens, lastReply, lastWake, uncKinds,
-                   staleCnt>>
+    /\ out' = NoOut
+    /\ UNCHANGED <<ver, auth, anc, now, reopens, lastRep, uncKinds, staleCnt>>
 
 \* The pointer moved since the snapshot: the CAS is refused, no state changes.
 Stale(s) ==
@@ -298,8 +331,8 @@ Stale(s) ==
     /\ Reset(s)
     /\ staleCnt' = staleCnt + 1
     /\ lbl' = NoLbl
-    /\ UNCHANGED <<ver, auth, anc, now, faults, reopens, lastReply, lastWake,
-                   uncKinds>>
+    /\ out' = NoOut
+    /\ UNCHANGED <<ver, auth, anc, now, faults, reopens, lastRep, uncKinds>>
 
 \* ---- Selected: the pointer CAS took effect ----
 
@@ -314,8 +347,8 @@ CasOK(s) ==
     /\ snap' = [snap EXCEPT ![s] = NoSnap]
     /\ prop' = [prop EXCEPT ![s] = NoProp]
     /\ lbl' = NoLbl
-    /\ UNCHANGED <<now, faults, reopens, op, lastReply, lastWake, uncKinds,
-                   staleCnt>>
+    /\ out' = NoOut
+    /\ UNCHANGED <<now, faults, reopens, op, lastRep, uncKinds, staleCnt>>
 
 \* The CAS succeeds but the caller sees an error at the pointer response
 \* (lostResp). No readback is attempted.
@@ -330,7 +363,8 @@ CasLostResp(s) ==
     /\ uncKinds' = uncKinds \cup {<<op[s], "lostResp">>}
     /\ Reset(s)
     /\ lbl' = NoLbl
-    /\ UNCHANGED <<now, reopens, lastReply, lastWake, staleCnt>>
+    /\ out' = NoOut
+    /\ UNCHANGED <<now, reopens, lastRep, staleCnt>>
 
 \* The response is lost before the CAS: nothing is committed.
 CasLostBefore(s) ==
@@ -339,8 +373,8 @@ CasLostBefore(s) ==
     /\ faults' = faults + 1
     /\ Reset(s)
     /\ lbl' = NoLbl
-    /\ UNCHANGED <<ver, auth, anc, now, reopens, lastReply, lastWake, uncKinds,
-                   staleCnt>>
+    /\ out' = NoOut
+    /\ UNCHANGED <<ver, auth, anc, now, reopens, lastRep, uncKinds, staleCnt>>
 
 \* ---- Readback: the caller reads the selected pointer and answers ----
 
@@ -349,8 +383,9 @@ ReadOK(s) ==
     /\ pc[s] = "selected"
     /\ Reset(s)
     /\ lbl' = NoLbl
-    /\ UNCHANGED <<ver, auth, anc, now, faults, reopens, lastReply, lastWake,
-                   uncKinds, staleCnt>>
+    /\ out' = NoOut
+    /\ UNCHANGED <<ver, auth, anc, now, faults, reopens, lastRep, uncKinds,
+                   staleCnt>>
 
 \* The CAS took effect but the readback of the selected pointer fails
 \* (readbackFail).
@@ -361,7 +396,8 @@ ReadFail(s) ==
     /\ uncKinds' = uncKinds \cup {<<op[s], "readbackFail">>}
     /\ Reset(s)
     /\ lbl' = NoLbl
-    /\ UNCHANGED <<ver, auth, anc, now, reopens, lastReply, lastWake, staleCnt>>
+    /\ out' = NoOut
+    /\ UNCHANGED <<ver, auth, anc, now, reopens, lastRep, staleCnt>>
 
 \* Cold reopen: the process dies, dropping its in-flight step. The label
 \* records a reopen after a wake was selected and before its answer.
@@ -370,37 +406,41 @@ Reopen(s) ==
     /\ reopens < ReopenBudget
     /\ reopens' = reopens + 1
     /\ lbl' = IF pc[s] = "selected" THEN <<"reopenSel", s, op[s]>> ELSE NoLbl
+    /\ out' = NoOut
     /\ Reset(s)
-    /\ UNCHANGED <<ver, auth, anc, now, faults, lastReply, lastWake, uncKinds,
-                   staleCnt>>
+    /\ UNCHANGED <<ver, auth, anc, now, faults, lastRep, uncKinds, staleCnt>>
 
 \* ---- Replays: answered from the selected state without a CAS ----
 
-\* Identical completion replay within retention returns the stored reply.
+\* Identical completion replay within retention returns the stored accepted time.
 ReplayComplete(s) ==
     /\ pc[s] = "idle"
     /\ auth.done1
-    /\ lastReply' = [lastReply EXCEPT ![s] = auth.compAt]
+    /\ out' = auth.compAt
+    /\ lastRep' = [lastRep EXCEPT ![s] = auth.compAt]
     /\ lbl' = <<"rC", s, "complete">>
     /\ UNCHANGED <<ver, auth, anc, now, faults, reopens, pc, op, snap, prop,
-                   lastWake, uncKinds, staleCnt>>
+                   uncKinds, staleCnt>>
 
-\* An advance whose dispatch row already exists finds nothing due. It returns
-\* the existing dispatch time (advance.rs 222-228) and makes no CAS.
+\* An advance whose dispatch row already exists finds nothing due. It returns the
+\* successful no-advance reply: advanced = 0 and the observed selected revision
+\* (advance.rs 34-42 with the dispatch row present, advance.rs 222-228). No CAS.
 ReplayWake(s) ==
     /\ pc[s] = "idle"
     /\ auth.out2
-    /\ lastWake' = [lastWake EXCEPT ![s] = auth.disAt]
+    /\ out' = ver
+    /\ lastRep' = [lastRep EXCEPT ![s] = ver]
     /\ lbl' = <<"rW", s, "wake">>
     /\ UNCHANGED <<ver, auth, anc, now, faults, reopens, pc, op, snap, prop,
-                   lastReply, uncKinds, staleCnt>>
+                   uncKinds, staleCnt>>
 
 Tick ==
     /\ now < MaxTime
     /\ now' = now + 1
     /\ lbl' = NoLbl
+    /\ out' = NoOut
     /\ UNCHANGED <<ver, auth, anc, faults, reopens, pc, op, snap, prop,
-                   lastReply, lastWake, uncKinds, staleCnt>>
+                   lastRep, uncKinds, staleCnt>>
 
 \* Horizon end: the bounded clock has run out and nothing else is enabled.
 \* Only enabled at the last tick, so a deadlock anywhere earlier is still reported.
@@ -470,16 +510,16 @@ AtMostOnce ==
     /\ auth.nDisp2 <= 1
     /\ auth.nClaim2 <= 1
 
-\* Every completion reply equals the committed completion's accepted time.
+\* A completion replay's outcome is the committed completion's accepted time.
 ReceiptIdentity ==
     \A s \in Slots :
-        lastReply[s] /= NoTime => (auth.done1 /\ lastReply[s] = auth.compAt)
+        lbl = <<"rC", s, "complete">> => (auth.done1 /\ out = auth.compAt)
 
-\* Every wake reply equals the committed dispatch time. Kept separate from
-\* ReceiptIdentity so that a control can name which receipt changed.
+\* A wake replay's outcome is the successful no-advance reply: the selected
+\* revision, with a dispatch already committed.
 WakeReceiptIdentity ==
     \A s \in Slots :
-        lastWake[s] /= NoTime => (auth.out2 /\ lastWake[s] = auth.disAt)
+        lbl = <<"rW", s, "wake">> => (auth.out2 /\ out = ver)
 
 \* ---- Action properties ----
 
@@ -492,22 +532,29 @@ RetryDeadlinePersistent ==
             => auth'.retryNB /= NoTime]_vars
 
 \* A replay (identified by its label) keeps the pointer version, the selected
-\* authority (receipt, permit, and every counter) and the deadline anchor. It
-\* returns the selected receipt: the accepted time for a completion, the
-\* dispatch time for a wake.
+\* authority (receipt, permit, and every counter) and the deadline anchor, and it
+\* returns its outcome in this invocation: the accepted time for a completion,
+\* the selected revision for a wake. The outcome is checked on every replay step,
+\* including a repeat of the same replay in the same slot.
 ReplayNoOp ==
     [][\A s \in Slots :
-        (lbl' \in {<<"rC", s, "complete">>, <<"rW", s, "wake">>}) =>
-            /\ ver' = ver
-            /\ auth'.permit = auth.permit
-            /\ auth' = auth
-            /\ anc' = anc
-            /\ (lbl' = <<"rC", s, "complete">> => lastReply'[s] = auth.compAt)
-            /\ (lbl' = <<"rW", s, "wake">> => lastWake'[s] = auth.disAt)
+        /\ (lbl' = <<"rC", s, "complete">>) =>
+              /\ ver' = ver
+              /\ auth' = auth
+              /\ anc' = anc
+              /\ out' = auth.compAt
+        /\ (lbl' = <<"rW", s, "wake">>) =>
+              /\ ver' = ver
+              /\ auth' = auth
+              /\ anc' = anc
+              /\ out' = ver
     ]_vars
 
-\* The selected authority changes only through a committed CAS.
-SelectionByCASOnly == [][auth' /= auth => ver' = ver + 1]_vars
+\* The pointer version moves exactly when the selected authority changes, and
+\* then by one. Every committed CAS changes auth (its state or counters always
+\* differ from the state it replaces), so the two directions coincide with the
+\* CAS steps. No other step moves either.
+SelectionByCASOnly == [][(auth' /= auth) <=> (ver' = ver + 1)]_vars
 
 \* A candidate write grants nothing: it neither moves the pointer nor changes
 \* the selected authority. The step is identified by its phase change.
@@ -544,8 +591,9 @@ WitnessNoBothUncertain ==
 WitnessNoRetryDue ==
     ~(auth.st = "RetryWait" /\ now >= auth.retryNB)
 WitnessNoClaim2 == ~auth.claimed2
+\* A completion replay answered after an uncertain commit.
 WitnessNoReplayAfterUncertain ==
-    ~(uncKinds /= {} /\ \E s \in Slots : lastReply[s] /= NoTime)
+    ~(uncKinds /= {} /\ \E s \in Slots : lbl = <<"rC", s, "complete">>)
 \* A wake candidate is written (immutable) but not selected: the pointer still
 \* names RetryWait, so the candidate carries no dispatch authority.
 WitnessNoWakeCandidateWritten ==
@@ -562,5 +610,20 @@ WitnessNoWakeReopenedBeforeAnswer ==
 WitnessNoWakeRecoveryAfterSelectedReopen ==
     [][~(\E s \in Slots :
             lbl = <<"reopenSel", s, "wake">> /\ lbl' = <<"rW", s, "wake">>)]_vars
+\* Consecutive same-slot replay without additional selection. A completion replay
+\* leaves the slot idle with the task done, so the same slot's next replay is enabled
+\* in the state the first replay reached, and no selection can run in between (a
+\* selection would change lbl). The repeat returns the same outcome and leaves the
+\* state unchanged (ReplayNoOp holds on it), so this state predicate is the evidence
+\* that the repeat is reachable. The suppression control shows the repeat is checked.
+\* Expected to be VIOLATED (exit 12).
+WitnessNoConsecutiveSameSlotCompletionReplay ==
+    ~(\E s \in Slots :
+        lbl = <<"rC", s, "complete">> /\ pc[s] = "idle" /\ auth.done1)
+\* The same for wake replays: an advance after a wake replay, with the dispatch
+\* committed and the slot idle, can replay the wake again.
+WitnessNoConsecutiveSameSlotWakeReplay ==
+    ~(\E s \in Slots :
+        lbl = <<"rW", s, "wake">> /\ pc[s] = "idle" /\ auth.out2)
 
 =============================================================================

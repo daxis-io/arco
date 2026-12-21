@@ -72,9 +72,7 @@ impl ObservedBackend {
     }
 
     fn record(&self, operation: &str, path: &str) {
-        let relative = path
-            .strip_prefix("tenant=acme/workspace=production/")
-            .unwrap();
+        let relative = path.splitn(3, '/').nth(2).unwrap();
         // Keep authority reads distinct; group generated object names by directory.
         let category = if matches!(
             relative,

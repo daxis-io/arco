@@ -900,7 +900,9 @@ async fn seed_named_target(
     root: Option<&str>,
 ) -> ScopedStorage {
     let catalog = ScopedStorage::new(Arc::clone(backend), tenant, workspace).unwrap();
-    let writer = table_read_catalog(&catalog).await;
+    let writer = CatalogWriter::new(catalog.clone())
+        .with_sync_compactor(Arc::new(Tier1Compactor::new(catalog.clone())));
+    writer.initialize().await.unwrap();
     writer
         .create_catalog(NAMED_CATALOG, None, WriteOptions::default())
         .await
@@ -1307,8 +1309,18 @@ async fn named_managed_delta_refusals_leave_zero_durable_changes() {
     ] {
         let mut shaped = valid.clone();
         shaped[field.0] = field.1;
-        let (status, rejected) = post_json(&router, &path, &reader, shaped).await;
-        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{rejected}");
+        let request = Request::post(&path)
+            .header(header::AUTHORIZATION, format!("Bearer {reader}"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(shaped.to_string()))
+            .unwrap();
+        let rejected = router.clone().oneshot(request).await.unwrap();
+        assert_eq!(
+            rejected.status(),
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "unexpected status for field {}",
+            field.0
+        );
     }
     assert_eq!(durable_keys(&catalog).await, before);
 }

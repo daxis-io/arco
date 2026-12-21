@@ -37,6 +37,6 @@ def recompute():
     return vectors
 
 if __name__ == '__main__':
-    expected = json.loads(Path(__file__).with_name('checkpoint-v1.json').read_text())
+    expected = json.loads((Path(__file__).resolve().parents[3] / 'crates/arco-indexed-state/vectors/checkpoint-v1.json').read_text())
     assert recompute() == expected, 'checkpoint vector mismatch'
     print(f'{len(expected)} independently recomputed checkpoint vectors match')

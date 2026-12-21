@@ -120,6 +120,16 @@ Slices B-D depend on explicit
 retention, layout-selection and lifecycle decisions above. They are not passed
 by the current format vectors, schema fixture or S3 successor benchmark.
 
+The experimental `get_many_at` reader resolves up to 128 keys under one fresh
+HEAD selection and one exact-token membership check, sharing request-local pack
+indexes and checkpoint pages. Complete schema/name/receipt/intent readback uses
+that path. Tests cover packing, checkpointing, reopening, input bounds, forged
+membership and missing history on a cold reader. This is an experimental reader
+optimization, not slice B admission: it creates no production StateToken,
+persisted reference or retention protection. Immutable cache hits do not prove
+that the underlying objects remain present. Coordinated root protection and
+production reclamation integration remain necessary before production issuance.
+
 ## Performance interpretation
 
 The experimental write and maintenance changes have bounded provider evidence,
@@ -129,3 +139,28 @@ experimental boundary, request-to-response-header waits dominate ACK time;
 shared-client, paired-key, payload-length-matched controls investigate that
 remaining cost. They do not establish an immutable S3 floor or a Moraine win.
 Preserve the [matched qualification requirements](../spec/moraine-performance-qualification.md).
+
+## Shared engine ownership
+
+The indexed protocol now lives in `crates/arco-indexed-state`, an unpublished,
+experimental library. The harness re-exports its public interface. Engine
+sources, fixed JSON vectors and the shared synthetic backend move unchanged;
+canonical vector checkers and unit/CPU gates follow their new owner. Existing
+wire tags, paths, tokens, authority behavior and bounds are preserved.
+
+This removes the need for a catalog adapter to depend on the benchmark harness
+(which itself uses CatalogAuthority fixtures). It does not implement protected
+root capture, production token issuance, reclamation or layout selection.
+The next adapter must call the existing catalog retention coordinator and use
+this engine's selected-state validation; do not fork the engine or turn its
+experimental Token into a production capability by relabeling fields.
+
+## Experimental coordinated capture boundary
+
+The optional catalog feature `experimental-indexed-capture` now publishes and
+resolves immutable frozen selections through the existing retention lock,
+mutation epoch and exact immutable reconciliation helper. The shared engine
+supplies read-only captured views. See [capture contract](indexed-coordinated-capture.md).
+These experimental records are not production retained references or registered
+GC roots, and do not satisfy slice B. Complete closure protection, domain/layout
+admission and production token issuance remain unimplemented.

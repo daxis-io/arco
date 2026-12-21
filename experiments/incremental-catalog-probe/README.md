@@ -3,7 +3,9 @@
 This is the first implementation milestone toward selective catalog writes:
 create a schema-shaped record without replaying, cloning or hashing unrelated
 catalog state, and publish its row, name index, receipt and intent in one HEAD
-compare-and-swap. It is a standalone experimental workspace. Production format 9,
+compare-and-swap. The harness is a standalone experimental workspace. Its engine is implemented
+in `crates/arco-indexed-state` and re-exported through this crate, preserving
+existing callers. Production format 9,
 catalog APIs and default storage paths are unchanged.
 
 ## Ownership and invariants
@@ -54,7 +56,7 @@ SHA-256 commitments frame the fixed prefix `arco/incremental-catalog-probe/v3`,
 then the domain length, domain, scope length, UTF-8 scope, byte length and bytes.
 Lengths are unsigned big-endian 64-bit integers. Domains distinguish pages,
 pack indexes, packs and schema identities. Pages use compact serde JSON with
-ordered fields and keys. Independent canonical page vectors in `vectors/`
+ordered fields and keys. Independent canonical page vectors in `../../crates/arco-indexed-state/vectors/`
 cover live values, generations, tombstones, expiry and scope separation.
 Tombstones and expiry are committed by the codec; mutation/deletion and expiry
 policy are not implemented by this schema-only API.
@@ -668,3 +670,19 @@ Set `ARCO_JOURNAL_BYTES_REPORT` when running `--test journal_bytes` to retain th
 captures occur after publication and outside mutation Work; there is no ACK timer
 or S3 latency qualification. It reconciles every byte component and each revision's
 four newly written values. The ledger changes no codec, state root or read token.
+
+## Opt-in physical HEAD framing
+
+An isolated fixture can use `Authority::new_framed_fixture` to replace outer
+page-base64 with a versioned metadata/span directory followed by raw page bytes.
+The default constructor remains JSON; readers reject codec mismatches without
+fallback. Logical pages, roots, tokens, packs and checkpoints retain their existing
+formats. This experiment eagerly reconstructs the legacy in-memory base64 map,
+so it makes no CPU or latency improvement claim. See [the wire contract and
+qualification boundaries](HEAD_FRAME.md).
+
+Set `ARCO_HEAD_FRAME_REPORT` when running `--test head_frame` to retain two local
+48-write complete-record lanes with all packing/checkpoint work charged and
+supplemental captures/fresh reads/retries separately reconciled. Comparisons
+include all frame overhead and compare both representations of each same HEAD.
+Six independent Python/Rust vectors pin the physical bytes.

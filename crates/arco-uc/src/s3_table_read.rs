@@ -9,6 +9,7 @@ use serde_json::json;
 use uuid::Uuid;
 
 pub(crate) const MIN_DURATION_SECONDS: u64 = 900;
+pub(crate) const STS_ISSUANCE_MARGIN: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// Operator assertion that the exact S3 directory belongs exclusively to this table.
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -78,7 +79,7 @@ fn valid_role_arn(arn: &str) -> bool {
         })
 }
 
-fn valid_region(region: &str) -> bool {
+pub(crate) fn valid_region(region: &str) -> bool {
     let mut parts = region.split('-');
     matches!(
         parts.next(),
@@ -232,7 +233,7 @@ impl AwsStsTableReadIssuer {
                     .retry_config(aws_sdk_sts::config::retry::RetryConfig::disabled())
                     .timeout_config(
                         aws_sdk_sts::config::timeout::TimeoutConfig::builder()
-                            .operation_timeout(std::time::Duration::from_secs(10))
+                            .operation_timeout(STS_ISSUANCE_MARGIN)
                             .build(),
                     )
                     .load()

@@ -119,10 +119,14 @@ and hyphens. A registered table URL may omit the final slash.
 Setting the binding asserts that this directory is exclusive to this table
 for the lifetime of any issued session. Arco rejects overlap with other
 registered S3 table paths in the current workspace catalog and with other
-active authorities in the current governance projection. The operator must
-ensure the directory is exclusive across workspaces and external systems,
-including unregistered data, and keep it exclusive through the last issued
-session's expiry. Changing the table's storage or repurposing the prefix
+active authorities in the current governance projection. Catalog overlap
+checks include S3 URI aliases, AWS virtual-hosted and path-style HTTP(S)
+URLs, known location-bearing properties, and legacy Delta paths mapped to
+the configured S3 workspace store. Arco denies an ambiguous AWS endpoint
+when it cannot identify the underlying bucket. The operator must ensure the
+directory is exclusive across workspaces and external systems, including
+custom proxies and unregistered data, and keep it exclusive through the last
+issued session's expiry. Changing the table's storage or repurposing the prefix
 requires accounting for that residual validity.
 
 A successful `POST /temporary-table-credentials` with `operation: READ` and
@@ -137,26 +141,43 @@ listing. [STS AssumeRole](https://docs.aws.amazon.com/STS/latest/APIReference/AP
 [IAM policy evaluation](https://docs.aws.amazon.com/IAM/latest/UserGuide/reference_policies_evaluation-logic_policy-eval-denyallow.html),
 [IAM S3 prefix condition example](https://docs.aws.amazon.com/IAM/latest/UserGuide/reference_policies_variables.html)
 
-The configured maximum is 900–3600 seconds. Requests and remaining governance
-windows below the 900-second STS minimum are denied. The delivered expiration
-must fit within the requested and configured limits measured at issuance and
-within 3600 seconds of the pre-issuance governance observation. The service
-checks current catalog registration, governance, and authorization again after
-STS returns. Arco records a credential delivery audit event only after these
-checks succeed. Renew via a new authenticated POST with a current table
-`SELECT` grant. Sessions are never returned from a receipt.
+The configured and requested values cap the duration sent to STS. Both
+support a minimum of 900 seconds. The absolute governance deadline is 3600
+seconds after Arco observes the current governance cut. Arco reserves ten
+seconds for issuance and checks that at least 900 seconds still fit before
+that deadline. A short requested duration returns
+`credential_scope_denied:credential_ttl_too_short`. A governance cut with too
+little time left returns 503 `credential_governance_window_too_short`.
+The provider's actual expiry must fit the requested session duration at
+receipt and the precomputed absolute deadline for that attempt.
+[STS AssumeRole duration and expiry](https://docs.aws.amazon.com/STS/latest/APIReference/API_AssumeRole.html)
 
-Arco does not revoke a delivered AWS session. Removing the binding or revoking
-access stops subsequent delivery. AWS may continue to honor previously
-delivered credentials through their actual expiry, up to the configured limit
-and the governance deadline above.
+Arco durably acknowledges a class A mint attempt before calling STS. If
+the acknowledgement fails, the request returns 503 `audit_unavailable`.
+Arco rechecks current catalog registration, governance, and authorization
+after the audit acknowledgement and after STS. A durable attempt records
+admission. The separate best-effort delivery event is emitted only after
+the final checks pass. Renew via a new authenticated POST with a current
+table `SELECT` grant. A request receipt cannot return a prior session.
+
+A denial before issuance makes no STS call. A denial after issuance can
+leave an AWS session valid through its expiry even though Arco withheld
+the credentials. Arco cannot revoke these sessions or sessions already
+disclosed. Removing the binding or revoking access stops subsequent
+delivery, while previously delivered sessions can remain valid through
+their actual expiry.
+
+The policy excludes KMS actions and `s3:GetBucketLocation`. Files encrypted
+with SSE-KMS and clients that require `GetBucketLocation` are unsupported
+with this policy. [Amazon S3 GetObject permissions](https://docs.aws.amazon.com/AmazonS3/latest/API/API_GetObject.html)
 
 Live qualification requires an existing approved reader role with trust for
 the service's AWS identity, permission for that identity to assume the role,
 an existing external AWS table and fresh grants and governance publication.
-Verify the exact client can list the table log prefix and fetch its files,
-and that listing parent or sibling prefixes, sibling reads and writes are
-denied. The operator must verify the approved role and applicable AWS resource
+Verify the exact client can list the table log prefix and fetch its files
+with the bucket's encryption mode and the client's region configuration.
+Also verify that listing parent or sibling prefixes, sibling reads and
+writes are denied. The operator must verify the approved role and applicable AWS resource
 policies and coordinate binding rollout or removal across API replicas.
 [AWS SDK for Rust configuration](https://docs.aws.amazon.com/sdk-for-rust/latest/dg/config-code.html)
 

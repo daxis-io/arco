@@ -1,11 +1,14 @@
+use arco_catalog::Table;
 use arco_catalog::catalog_authority::{CatalogAuthority, CatalogTableReadCut};
 use arco_catalog::credential_vending::{CredentialOperation, MAX_CREDENTIAL_TTL_SECS};
 use arco_catalog::managed_delta::{PLACEMENT_PROPERTY, resolve_analytical_storage};
 use arco_catalog::metastore::events::LifecycleState;
+use arco_catalog::metastore::publish::LOCATION_BEARING_TABLE_PROPERTIES;
 use arco_catalog::storage_governance::PathAuthorityKind;
 use arco_catalog::storage_governance::path_normalization::GovernedPath;
+use arco_core::{DeltaPaths, TableFormat};
 use axum::Json;
-use axum::http::{HeaderValue, header::CACHE_CONTROL};
+use axum::http::{HeaderValue, Uri, header::CACHE_CONTROL};
 use axum::response::{IntoResponse, Response};
 use chrono::{DateTime, TimeDelta, Utc};
 use serde::Serialize;
@@ -20,7 +23,7 @@ use crate::error::{UnityCatalogError, UnityCatalogResult};
 use crate::routes::common::{catalog_authority_for_read, map_catalog_error, scoped_storage};
 use crate::s3_table_read::{
     MIN_DURATION_SECONDS, S3TableReadBinding, S3TableReadIssueRequest, S3TableReadSession,
-    S3TableReadVending, s3_directory, session_policy,
+    S3TableReadVending, STS_ISSUANCE_MARGIN, s3_directory, session_policy,
 };
 use crate::state::UnityCatalogState;
 
@@ -64,44 +67,37 @@ pub(super) async fn vend(
     fence(&authorization, state, ctx, table_id).await?;
     fence_catalog(state, ctx, table_id, &catalog, &cut).await?;
     let ttl = requested_ttl.as_secs().min(binding.max_ttl_seconds);
-    let Some((duration_seconds, deadline)) =
-        session_window(authorization.observed.observed_at, Utc::now(), ttl)
-    else {
-        audit::emit_credentials_deny(state, ctx, table_id, "credential_ttl_too_short");
-        return Err(credential_scope_denied("credential_ttl_too_short", None));
-    };
-    let result = vending
-        .issuer
-        .issue(S3TableReadIssueRequest {
-            role_arn: &binding.role_arn,
-            policy: &policy,
-            duration_seconds,
-        })
-        .await;
-
-    fence(&authorization, state, ctx, table_id).await?;
-    let session = result.map_err(|_| provider_failed(state, ctx, table_id))?;
-
-    // Reload the projection and permissions as well as the catalog registration.
-    // The catalog's selected table state is independent of the metastore ledger.
-    let current = authorize_path_access(
+    check_window(state, ctx, table_id, &authorization, ttl)?;
+    let attempt_id = audit::admit_s3_table_read(
         state,
         ctx,
-        &binding.url,
-        CredentialOperation::Read,
-        Some(table.target),
-        None,
-        requested_ttl,
+        table_id,
+        &authorization.observed.published.ledger_watermark,
+        authorization.tenant_identity_cut.as_ref(),
     )
     .await?;
-    let (catalog, current_cut) = verify_binding(state, ctx, table_id, binding, &current).await?;
-    fence(&authorization, state, ctx, table_id).await?;
-    fence_catalog(state, ctx, table_id, &catalog, &current_cut).await?;
 
-    if !complete_session(&session)
-        || session.expires_at <= Utc::now()
-        || session.expires_at > deadline
-    {
+    // The audit write may span a grant, governance or catalog change.
+    let target = table.target;
+    recheck_binding(state, ctx, &target, binding, &authorization, requested_ttl).await?;
+    let window = check_window(state, ctx, table_id, &authorization, ttl)?;
+    let session = tokio::time::timeout(
+        STS_ISSUANCE_MARGIN,
+        vending.issuer.issue(S3TableReadIssueRequest {
+            role_arn: &binding.role_arn,
+            policy: &policy,
+            duration_seconds: window.duration_seconds,
+        }),
+    )
+    .await
+    .map_err(|_| provider_failed(state, ctx, table_id))?
+    .map_err(|_| provider_failed(state, ctx, table_id))?;
+    if !complete_session(&session) || !window.accepts(Utc::now(), session.expires_at) {
+        return Err(provider_failed(state, ctx, table_id));
+    }
+
+    recheck_binding(state, ctx, &target, binding, &authorization, requested_ttl).await?;
+    if !window.accepts(Utc::now(), session.expires_at) {
         return Err(provider_failed(state, ctx, table_id));
     }
 
@@ -120,8 +116,34 @@ pub(super) async fn vend(
         .into_response();
     let mut decision = authorization.decision;
     decision.reason_code = "s3_table_read_delivered".into();
+    decision.audit_event_id = attempt_id;
     audit::emit_credentials_decision(state, ctx, table_id, &decision);
     Ok(response)
+}
+
+async fn recheck_binding(
+    state: &UnityCatalogState,
+    ctx: &UnityCatalogRequestContext,
+    target: &super::CredentialAuthzTarget,
+    binding: &S3TableReadBinding,
+    authorization: &AuthorizedCredentialPath,
+    requested_ttl: std::time::Duration,
+) -> UnityCatalogResult<()> {
+    let table_id = &target.object_id;
+    fence(authorization, state, ctx, table_id).await?;
+    let current = authorize_path_access(
+        state,
+        ctx,
+        &binding.url,
+        CredentialOperation::Read,
+        Some(target.clone()),
+        None,
+        requested_ttl,
+    )
+    .await?;
+    let (catalog, cut) = verify_binding(state, ctx, table_id, binding, &current).await?;
+    fence(authorization, state, ctx, table_id).await?;
+    fence_catalog(state, ctx, table_id, &catalog, &cut).await
 }
 
 async fn verify_binding(
@@ -185,10 +207,14 @@ async fn verify_binding(
             .is_some_and(|properties| properties.contains_key(PLACEMENT_PROPERTY))
         || tables.iter().any(|other| {
             other.id != table_id
-                && other
-                    .location
-                    .as_deref()
-                    .is_some_and(|path| overlaps_s3(path, &scope, url))
+                && (overlapping_location(state, ctx, other, &scope, url)
+                    || other.properties.as_ref().is_some_and(|properties| {
+                        LOCATION_BEARING_TABLE_PROPERTIES.iter().any(|key| {
+                            properties
+                                .get(*key)
+                                .is_some_and(|path| overlaps_s3(path, &scope, url))
+                        })
+                    }))
         })
     {
         return Err(deny());
@@ -210,26 +236,164 @@ async fn verify_binding(
     Ok((catalog, cut))
 }
 
-fn overlaps_s3(path: &str, scope: &GovernedPath, url: &str) -> bool {
-    let Some((scheme, rest)) = path.split_once("://") else {
+fn overlapping_location(
+    state: &UnityCatalogState,
+    ctx: &UnityCatalogRequestContext,
+    table: &Table,
+    scope: &GovernedPath,
+    url: &str,
+) -> bool {
+    let location = table.location.as_deref();
+    if location.is_some_and(|path| overlaps_s3(path, scope, url)) {
+        return true;
+    }
+    let Some(root) = state.config.table_read_storage_root.as_deref() else {
         return false;
     };
-    if !["s3", "s3a", "s3n"]
-        .iter()
-        .any(|s| scheme.eq_ignore_ascii_case(s))
+    if !root.starts_with("s3://")
+        || TableFormat::effective(table.format.as_deref()).ok() != Some(TableFormat::Delta)
+        || location.is_some_and(|path| path.contains("://"))
     {
         return false;
     }
-    let authority = rest.split('/').next().unwrap_or_default();
-    let same_bucket = url
+    // Legacy Delta locations may be relative to the configured workspace store.
+    let workspace = format!(
+        "{}/tenant={}/workspace={}/",
+        root.trim_end_matches('/'),
+        ctx.tenant,
+        ctx.workspace
+    );
+    if !overlaps_s3(&workspace, scope, url) {
+        return false;
+    }
+    let Ok(id) = uuid::Uuid::parse_str(&table.id) else {
+        return true;
+    };
+    let Ok(paths) = DeltaPaths::from_table_location(id, location, &ctx.tenant, &ctx.workspace)
+    else {
+        return true;
+    };
+    overlaps_s3(&format!("{workspace}{}", paths.table_root()), scope, url)
+}
+
+fn overlaps_s3(path: &str, scope: &GovernedPath, url: &str) -> bool {
+    let path = path.trim();
+    let Some((scheme, rest)) = path.split_once("://") else {
+        return path.starts_with("arn:aws:s3:")
+            || path.starts_with("arn:aws:s3-object-lambda:")
+            || path.starts_with("//") && overlaps_s3(&format!("https:{path}"), scope, url);
+    };
+    let bound_bucket = url
         .strip_prefix("s3://")
-        .and_then(|value| value.split('/').next())
-        .is_some_and(|bucket| bucket.eq_ignore_ascii_case(authority));
-    // A query or fragment can be interpreted as URI syntax or as a key byte.
-    if same_bucket && rest.contains(['?', '#']) {
+        .and_then(|url| url.split('/').next());
+    if ["http", "https"]
+        .iter()
+        .any(|name| scheme.eq_ignore_ascii_case(name))
+    {
+        let Ok(uri) = path.parse::<Uri>() else {
+            return true;
+        };
+        let Some(host) = uri.host() else {
+            return true;
+        };
+        let host = host.trim_end_matches('.').to_ascii_lowercase();
+        let key = uri.path().strip_prefix('/').unwrap_or(uri.path());
+        let (bucket, key) = match s3_http_namespace(&host, key) {
+            Ok(Some(namespace)) => namespace,
+            Ok(None) if bound_bucket == Some(host.as_str()) => (host.as_str(), key),
+            Ok(None) => return false,
+            Err(()) => return true,
+        };
+        return bound_bucket == Some(bucket)
+            && overlaps_s3_key(
+                scope,
+                bucket,
+                key,
+                uri.query().is_some() || path.contains('#'),
+            );
+    }
+    if !["s3", "s3a", "s3n"]
+        .iter()
+        .any(|name| scheme.eq_ignore_ascii_case(name))
+    {
+        return false;
+    }
+    let (authority, key) = rest.split_once('/').unwrap_or((rest, ""));
+    // A port, user info or a non-general-purpose alias is ambiguous for an S3 URI.
+    if authority.contains([':', '@', '%', '?', '#']) || s3_alias(authority) {
         return true;
     }
-    GovernedPath::parse(&format!("s3://{rest}")).map_or(same_bucket, |other| scope.overlaps(&other))
+    let bucket = authority.trim_end_matches('.').to_ascii_lowercase();
+    bound_bucket == Some(bucket.as_str())
+        && overlaps_s3_key(scope, &bucket, key, key.contains(['?', '#']))
+}
+
+fn s3_alias(bucket: &str) -> bool {
+    let bucket = bucket.to_ascii_lowercase();
+    ["-s3alias", "--ol-s3", ".mrap", "--x-s3", "--table-s3"]
+        .iter()
+        .any(|suffix| bucket.ends_with(suffix))
+}
+
+fn s3_http_namespace<'a>(host: &'a str, key: &'a str) -> Result<Option<(&'a str, &'a str)>, ()> {
+    let Some(endpoint) = [".amazonaws.com", ".amazonaws.com.cn", ".api.aws"]
+        .iter()
+        .find_map(|suffix| host.strip_suffix(suffix))
+    else {
+        return Ok(None);
+    };
+
+    // The bucket, when present in the host, precedes the S3 service label.
+    let service = endpoint
+        .rsplit_once(".s3.")
+        .map(|(bucket, _)| (Some(bucket), "s3"))
+        .or_else(|| {
+            let (bucket, _) = endpoint.rsplit_once(".s3-")?;
+            let service = endpoint
+                .strip_prefix(bucket)?
+                .strip_prefix('.')?
+                .split('.')
+                .next()?;
+            Some((Some(bucket), service))
+        })
+        .or_else(|| {
+            endpoint
+                .strip_suffix(".s3")
+                .map(|bucket| (Some(bucket), "s3"))
+        })
+        .unwrap_or_else(|| (None, endpoint.split('.').next().unwrap_or_default()));
+    let (virtual_bucket, service) = service;
+    if service != "s3" && !service.starts_with("s3-") {
+        return Ok(None);
+    }
+    if endpoint.ends_with(".vpce") {
+        return Err(());
+    }
+    if !matches!(
+        service,
+        "s3" | "s3-fips" | "s3-accelerate" | "s3-website" | "s3-external-1"
+    ) && !service.starts_with("s3-website-")
+        && !service
+            .strip_prefix("s3-")
+            .is_some_and(crate::s3_table_read::valid_region)
+    {
+        // Access points and other endpoint types do not expose a bucket identity here.
+        return Err(());
+    }
+    let (bucket, key) = virtual_bucket.map_or_else(
+        || key.split_once('/').unwrap_or((key, "")),
+        |bucket| (bucket, key),
+    );
+    if bucket.is_empty() || bucket.contains('%') || s3_alias(bucket) {
+        return Err(());
+    }
+    Ok(Some((bucket, key)))
+}
+
+fn overlaps_s3_key(scope: &GovernedPath, bucket: &str, key: &str, ambiguous: bool) -> bool {
+    ambiguous
+        || GovernedPath::parse(&format!("s3://{bucket}/{key}"))
+            .map_or(true, |other| scope.overlaps(&other))
 }
 
 async fn fence(
@@ -279,24 +443,60 @@ fn deny(
     credential_scope_denied(reason, None)
 }
 
+struct SessionWindow {
+    duration_seconds: i32,
+    expires_by: DateTime<Utc>,
+}
+
+impl SessionWindow {
+    fn accepts(&self, returned_at: DateTime<Utc>, expires_at: DateTime<Utc>) -> bool {
+        returned_at < expires_at
+            && expires_at <= self.expires_by
+            && expires_at - returned_at <= TimeDelta::seconds(i64::from(self.duration_seconds))
+    }
+}
+
 fn session_window(
     observed_at: DateTime<Utc>,
     now: DateTime<Utc>,
     ttl: u64,
-) -> Option<(i32, DateTime<Utc>)> {
-    let governance_deadline = observed_at
-        + TimeDelta::from_std(std::time::Duration::from_secs(MAX_CREDENTIAL_TTL_SECS)).ok()?;
-    let deadline = governance_deadline.min(now + TimeDelta::seconds(i64::try_from(ttl).ok()?));
-    let remaining_seconds = (deadline - now).num_seconds();
-    let minimum = i64::try_from(MIN_DURATION_SECONDS).ok()?;
-    if remaining_seconds < minimum {
+) -> Option<SessionWindow> {
+    let margin = TimeDelta::from_std(STS_ISSUANCE_MARGIN).ok()?;
+    let governance =
+        TimeDelta::from_std(std::time::Duration::from_secs(MAX_CREDENTIAL_TTL_SECS)).ok()?;
+    let deadline = observed_at.checked_add_signed(governance)?;
+    let latest_start = now.checked_add_signed(margin)?;
+    let duration = (deadline - latest_start)
+        .num_seconds()
+        .min(i64::try_from(ttl).ok()?);
+    if duration < i64::try_from(MIN_DURATION_SECONDS).ok()? {
         return None;
     }
-    // Leave one second for STS to establish the session when the budget permits.
-    Some((
-        i32::try_from((remaining_seconds - 1).max(minimum)).ok()?,
-        deadline,
-    ))
+    Some(SessionWindow {
+        duration_seconds: i32::try_from(duration).ok()?,
+        expires_by: latest_start.checked_add_signed(TimeDelta::seconds(duration))?,
+    })
+}
+
+fn check_window(
+    state: &UnityCatalogState,
+    ctx: &UnityCatalogRequestContext,
+    table_id: &str,
+    authorization: &AuthorizedCredentialPath,
+    ttl: u64,
+) -> UnityCatalogResult<SessionWindow> {
+    if ttl < MIN_DURATION_SECONDS {
+        let reason = "credential_ttl_too_short";
+        audit::emit_credentials_deny(state, ctx, table_id, reason);
+        return Err(credential_scope_denied(reason, None));
+    }
+    session_window(authorization.observed.observed_at, Utc::now(), ttl).ok_or_else(|| {
+        let reason = "credential_governance_window_too_short";
+        audit::emit_credentials_deny(state, ctx, table_id, reason);
+        UnityCatalogError::ServiceUnavailable {
+            message: reason.into(),
+        }
+    })
 }
 
 fn provider_failed(
@@ -329,18 +529,27 @@ mod tests {
     use super::*;
 
     #[test]
-    fn sts_duration_respects_the_minimum_and_both_deadlines() {
-        let observed_at = DateTime::UNIX_EPOCH;
-        let now = observed_at + TimeDelta::seconds(2700);
-        assert!(session_window(observed_at, now, 899).is_none());
+    fn minimum_duration_fits_only_with_the_full_issuance_margin() {
+        let cut = DateTime::UNIX_EPOCH;
+        let clock = cut + TimeDelta::seconds(2690);
+        let deadline = cut + TimeDelta::seconds(3600);
+        assert!(session_window(cut, clock, 899).is_none());
+        let window = session_window(cut, clock, 900).unwrap();
+        assert_eq!(window.duration_seconds, 900);
+        assert_eq!(window.expires_by, deadline);
+        assert!(session_window(cut, clock + TimeDelta::milliseconds(1), 1200).is_none());
         assert_eq!(
-            session_window(observed_at, now, 3600),
-            Some((900, observed_at + TimeDelta::seconds(3600)))
+            session_window(cut, clock - TimeDelta::seconds(1), 1200)
+                .unwrap()
+                .duration_seconds,
+            901
         );
-        assert!(session_window(observed_at, now + TimeDelta::milliseconds(1), 3600).is_none());
-        assert_eq!(
-            session_window(observed_at, observed_at, 1200),
-            Some((1199, observed_at + TimeDelta::seconds(1200)))
-        );
+        let issuer_returned = clock + TimeDelta::seconds(5);
+        let actual_expiry = issuer_returned + TimeDelta::seconds(900);
+        assert!(window.accepts(issuer_returned, actual_expiry));
+        assert!(!window.accepts(issuer_returned, actual_expiry + TimeDelta::milliseconds(1)));
+        assert!(!window.accepts(actual_expiry, actual_expiry));
+        let late = clock + TimeDelta::seconds(11);
+        assert!(!window.accepts(late, late + TimeDelta::seconds(900)));
     }
 }

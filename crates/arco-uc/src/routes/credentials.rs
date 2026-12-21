@@ -180,6 +180,15 @@ pub(crate) async fn post_temporary_table_credentials(
             message: format!("unknown table operation: {operation}"),
         });
     };
+    let vending = state.s3_table_read.as_ref().filter(|vending| {
+        table_read
+            && vending.binding.tenant == ctx.tenant
+            && vending.binding.workspace == ctx.workspace
+            && uuid::Uuid::parse_str(&table_id).ok() == Some(vending.binding.table_id)
+    });
+    // Only the opted-in request uses UUID identity. Legacy decision requests retain
+    // their original identifier lookup and error behavior.
+    let table_id = vending.map_or(table_id, |vending| vending.binding.table_id.to_string());
     let table_authorization = authorize_table_access(
         &state,
         &ctx,
@@ -191,12 +200,7 @@ pub(crate) async fn post_temporary_table_credentials(
     let requested_ttl = payload
         .requested_ttl_seconds
         .map_or(DEFAULT_CREDENTIAL_TTL, std::time::Duration::from_secs);
-    if table_read
-        && let Some(vending) = &state.s3_table_read
-        && vending.binding.tenant == ctx.tenant
-        && vending.binding.workspace == ctx.workspace
-        && vending.binding.table_id.to_string() == table_id
-    {
+    if let Some(vending) = vending {
         return s3_read::vend(&state, &ctx, table_authorization, vending, requested_ttl).await;
     }
 

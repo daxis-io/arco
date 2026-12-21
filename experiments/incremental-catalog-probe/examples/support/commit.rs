@@ -1,8 +1,8 @@
-//! Qualification owner: stage schema, production receipt and intent, publish once.
+//! Qualification owner: stage point writes, production receipt and intent, publish once.
 
 use super::production::{Indexed, key};
 use arco_catalog::catalog_authority::commit_records::{
-    CommitSource, FrozenSchemaCommit, SchemaCommitContext, prepare_schema_commit,
+    CommitSource, FrozenPointCommit, PointCommitContext, prepare_point_commit,
 };
 use arco_catalog::{CatalogError, StateScope};
 use arco_core::ScopedStorage;
@@ -30,15 +30,15 @@ fn storage_error(error: impl std::fmt::Display) -> CatalogError {
 pub(crate) async fn prepare(
     authority: &Authority,
     storage: &ScopedStorage,
-    frozen: &FrozenSchemaCommit,
+    frozen: &FrozenPointCommit,
 ) -> arco_catalog::Result<Pending> {
     prepare_inner(authority, storage, None, frozen, None).await
 }
 
 pub(crate) async fn prepare_cached(
     authority: &Authority,
-    context: &SchemaCommitContext,
-    frozen: &FrozenSchemaCommit,
+    context: &PointCommitContext,
+    frozen: &FrozenPointCommit,
 ) -> arco_catalog::Result<Pending> {
     prepare_inner(authority, context.storage(), Some(context), frozen, None).await
 }
@@ -47,8 +47,8 @@ pub(crate) async fn prepare_cached(
 #[allow(dead_code)]
 pub(crate) async fn prepare_successor(
     authority: &Authority,
-    context: &SchemaCommitContext,
-    frozen: &FrozenSchemaCommit,
+    context: &PointCommitContext,
+    frozen: &FrozenPointCommit,
     successor: Successor,
 ) -> arco_catalog::Result<Pending> {
     let txn = authority
@@ -71,8 +71,8 @@ pub(crate) async fn prepare_successor(
 async fn prepare_inner(
     authority: &Authority,
     storage: &ScopedStorage,
-    context: Option<&SchemaCommitContext>,
-    frozen: &FrozenSchemaCommit,
+    context: Option<&PointCommitContext>,
+    frozen: &FrozenPointCommit,
     successor: Option<PointTxn>,
 ) -> arco_catalog::Result<Pending> {
     if !authority.matches_storage(storage) {
@@ -95,7 +95,7 @@ async fn prepare_inner(
     };
     let records = match context {
         Some(context) => context.prepare(&mut indexed, frozen, source).await?,
-        None => prepare_schema_commit(&mut indexed, storage, frozen, source).await?,
+        None => prepare_point_commit(&mut indexed, storage, frozen, source).await?,
     };
     if records.duplicate {
         let selected = indexed
@@ -231,15 +231,15 @@ impl Pending {
 pub(crate) async fn execute(
     authority: &Authority,
     storage: &ScopedStorage,
-    frozen: &FrozenSchemaCommit,
+    frozen: &FrozenPointCommit,
 ) -> arco_catalog::Result<Outcome> {
     execute_inner(authority, storage, None, frozen).await
 }
 
 pub(crate) async fn execute_cached(
     authority: &Authority,
-    context: &SchemaCommitContext,
-    frozen: &FrozenSchemaCommit,
+    context: &PointCommitContext,
+    frozen: &FrozenPointCommit,
 ) -> arco_catalog::Result<Outcome> {
     execute_inner(authority, context.storage(), Some(context), frozen).await
 }
@@ -247,8 +247,8 @@ pub(crate) async fn execute_cached(
 async fn execute_inner(
     authority: &Authority,
     storage: &ScopedStorage,
-    context: Option<&SchemaCommitContext>,
-    frozen: &FrozenSchemaCommit,
+    context: Option<&PointCommitContext>,
+    frozen: &FrozenPointCommit,
 ) -> arco_catalog::Result<Outcome> {
     let pending = prepare_inner(authority, storage, context, frozen, None).await?;
     let source = pending.source.clone();

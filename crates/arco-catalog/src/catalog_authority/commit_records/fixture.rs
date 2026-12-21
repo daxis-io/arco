@@ -7,6 +7,7 @@ use crate::catalog_authority::schema_point_txn::SchemaPointTxn;
 use crate::catalog_authority::{
     CATALOG_PARQUET_PROJECTION_CONSUMER_ID, FrozenCommand, FrozenMutation, ReceiptLifetime,
     StoredReceipt, commit_record_bytes, create_schema, encode_json, freeze_mutation, load_receipt,
+    rename_table,
 };
 use crate::error::{CatalogError, Result};
 use crate::{ProjectionIntentV1, StateScope, WriteOptions};
@@ -17,11 +18,11 @@ use bytes::Bytes;
 ///
 /// Only an admitted active marker is cached; pre-marker attempts reload. This is
 /// format capability evidence, not an authorization or revocation decision cache.
-pub struct SchemaCommitContext {
+pub struct PointCommitContext {
     storage: ScopedStorage,
     active: std::sync::OnceLock<Box<crate::authz::formats::FormatCapabilityMarkerV1>>,
 }
-impl SchemaCommitContext {
+impl PointCommitContext {
     /// Binds cache ownership to this exact backend, scope and physical prefix.
     #[must_use]
     pub fn new(storage: ScopedStorage) -> Self {
@@ -41,9 +42,9 @@ impl SchemaCommitContext {
     pub async fn prepare(
         &self,
         txn: &mut impl SchemaPointTxn,
-        frozen: &FrozenSchemaCommit,
+        frozen: &FrozenPointCommit,
         source: CommitSource,
-    ) -> Result<SchemaCommitPreparation> {
+    ) -> Result<PointCommitPreparation> {
         let gate =
             crate::authz::formats::cached_write_format_gate(&self.storage, &self.active).await?;
         prepare_with_gate(txn, &self.storage, frozen, source, gate).await
@@ -51,10 +52,10 @@ impl SchemaCommitContext {
 }
 
 /// Opaque frozen production request reused across CAS attempts.
-pub struct FrozenSchemaCommit(FrozenMutation);
+pub struct FrozenPointCommit(FrozenMutation);
 
 /// Staged records or an admitted original-result replay; never a durable ACK.
-pub struct SchemaCommitPreparation {
+pub struct PointCommitPreparation {
     /// Production response bytes.
     pub response: Bytes,
     /// Original source for replay, or the candidate source for new records.
@@ -75,7 +76,54 @@ pub struct SchemaCommitPreparation {
 pub fn freeze_schema_commit(
     command: SchemaCreateFixture<'_>,
     options: WriteOptions,
-) -> Result<FrozenSchemaCommit> {
+) -> Result<FrozenPointCommit> {
+    let frozen_command = FrozenCommand::CreateSchema {
+        id: command.id.into(),
+        catalog: command.catalog.into(),
+        name: command.name.into(),
+        description: command.description,
+        properties: command.properties,
+        storage_root: command.storage_root,
+    };
+    freeze_point_commit(
+        "create_schema",
+        frozen_command,
+        command.occurred_at_ms,
+        options,
+    )
+}
+
+/// Freezes the stock table rename and binds its ordinary idempotency record.
+///
+/// # Errors
+/// Refuses unsupported options and propagates production freeze errors.
+pub fn freeze_rename_commit(
+    catalog: &str,
+    schema: &str,
+    name: &str,
+    new_name: &str,
+    occurred_at_ms: i64,
+    options: WriteOptions,
+) -> Result<FrozenPointCommit> {
+    freeze_point_commit(
+        "rename_table",
+        FrozenCommand::RenameTable {
+            catalog: catalog.into(),
+            schema: schema.into(),
+            name: name.into(),
+            new_name: new_name.into(),
+        },
+        occurred_at_ms,
+        options,
+    )
+}
+
+fn freeze_point_commit(
+    family: &'static str,
+    command: FrozenCommand,
+    occurred_at_ms: i64,
+    options: WriteOptions,
+) -> Result<FrozenPointCommit> {
     if options.decision_audit.is_some()
         || options.decision_sink.is_some()
         || options.if_match.is_some()
@@ -85,17 +133,9 @@ pub fn freeze_schema_commit(
             message: "indexed class-B audit, decision sinks, snapshot preconditions and participant writes are not qualified".into(),
         });
     }
-    let frozen_command = FrozenCommand::CreateSchema {
-        id: command.id.into(),
-        catalog: command.catalog.into(),
-        name: command.name.into(),
-        description: command.description,
-        properties: command.properties,
-        storage_root: command.storage_root,
-    };
-    let mut frozen = freeze_mutation("create_schema", &frozen_command, options)?;
-    frozen.occurred_at_ms = command.occurred_at_ms;
-    Ok(FrozenSchemaCommit(frozen))
+    let mut frozen = freeze_mutation(family, &command, options)?;
+    frozen.occurred_at_ms = occurred_at_ms;
+    Ok(FrozenPointCommit(frozen))
 }
 
 /// Prepares actual production record bytes through a pinned point transaction.
@@ -105,12 +145,12 @@ pub fn freeze_schema_commit(
 /// must stage both returned records and publish once, or discard on any error.
 /// # Errors
 /// Propagates scope, format, receipt admission, interpreter and codec failures.
-pub async fn prepare_schema_commit(
+pub async fn prepare_point_commit(
     txn: &mut impl SchemaPointTxn,
     storage: &ScopedStorage,
-    frozen: &FrozenSchemaCommit,
+    frozen: &FrozenPointCommit,
     source: CommitSource,
-) -> Result<SchemaCommitPreparation> {
+) -> Result<PointCommitPreparation> {
     let gate = load_format_gate(storage, FormatAccess::Write).await?;
     prepare_with_gate(txn, storage, frozen, source, gate).await
 }
@@ -118,10 +158,10 @@ pub async fn prepare_schema_commit(
 async fn prepare_with_gate(
     txn: &mut impl SchemaPointTxn,
     storage: &ScopedStorage,
-    frozen: &FrozenSchemaCommit,
+    frozen: &FrozenPointCommit,
     source: CommitSource,
     gate: crate::authz::formats::FormatGate,
-) -> Result<SchemaCommitPreparation> {
+) -> Result<PointCommitPreparation> {
     let frozen = &frozen.0;
     let expected_scope = StateScope::from_authority_scope(storage.scope(), "catalog")?;
     if source.scope != expected_scope
@@ -144,8 +184,8 @@ async fn prepare_with_gate(
             StoredReceipt::Bound(r) => (r.authority_manifest_id.clone(), r.logical_sequence),
         };
         let response = receipt.replay(frozen.family, &frozen.digest, request_binding.as_ref())?;
-        return Ok(SchemaCommitPreparation {
-            response: encode_json(&response, "schema replay")?,
+        return Ok(PointCommitPreparation {
+            response: encode_json(&response, "point commit replay")?,
             source: CommitSource {
                 manifest_id,
                 sequence,
@@ -156,38 +196,57 @@ async fn prepare_with_gate(
             intent: None,
         });
     }
-    let FrozenCommand::CreateSchema {
-        id,
-        catalog,
-        name,
-        description,
-        properties,
-        storage_root,
-    } = &frozen.command
-    else {
-        return Err(CatalogError::InvariantViolation {
-            message: "expected frozen schema create".into(),
-        });
+    let response = match &frozen.command {
+        FrozenCommand::CreateSchema {
+            id,
+            catalog,
+            name,
+            description,
+            properties,
+            storage_root,
+        } => {
+            let owner = identity.owner_for_create();
+            if owner.is_some() && !owners_allowed {
+                return Err(CatalogError::InvariantViolation {
+                    message: "owner without format permit".into(),
+                });
+            }
+            create_schema(
+                txn,
+                id,
+                catalog,
+                name,
+                description.clone(),
+                properties.clone(),
+                storage_root.clone(),
+                frozen.occurred_at_ms,
+                owner.as_deref(),
+            )
+            .await?
+        }
+        FrozenCommand::RenameTable {
+            catalog,
+            schema,
+            name,
+            new_name,
+        } => {
+            rename_table(
+                txn,
+                catalog,
+                schema,
+                name,
+                new_name,
+                frozen.occurred_at_ms,
+                owners_allowed,
+            )
+            .await?
+        }
+        _ => {
+            return Err(CatalogError::InvariantViolation {
+                message: "unsupported point commit fixture".into(),
+            });
+        }
     };
-    let owner = identity.owner_for_create();
-    let response = create_schema(
-        txn,
-        id,
-        catalog,
-        name,
-        description.clone(),
-        properties.clone(),
-        storage_root.clone(),
-        frozen.occurred_at_ms,
-        owner.as_deref(),
-    )
-    .await?;
-    // Keep the same owner-format admission even when the frozen fixture supplied an owner.
-    if owner.is_some() && !owners_allowed {
-        return Err(CatalogError::InvariantViolation {
-            message: "owner without format permit".into(),
-        });
-    }
     let binding = identity.record_binding(frozen.family, &frozen.digest)?;
     let (receipt, expiry, audit) = commit_record_bytes(
         frozen,
@@ -206,8 +265,8 @@ async fn prepare_with_gate(
         source.manifest_id.clone(),
         audit.to_vec(),
     )?;
-    Ok(SchemaCommitPreparation {
-        response: encode_json(&response, "schema response")?,
+    Ok(PointCommitPreparation {
+        response: encode_json(&response, "point commit response")?,
         source,
         duplicate: false,
         receipt: Some((frozen.receipt_key.clone(), receipt, expiry)),
@@ -215,7 +274,7 @@ async fn prepare_with_gate(
     })
 }
 
-impl FrozenSchemaCommit {
+impl FrozenPointCommit {
     /// Runs this fixture request through the stock format-9 writer and retry loop.
     ///
     /// # Errors
@@ -226,10 +285,10 @@ impl FrozenSchemaCommit {
     ) -> Result<Bytes> {
         let occurred_at_ms = self.0.occurred_at_ms;
         let response = Box::pin(authority.execute_mutation(self.0, Some(occurred_at_ms))).await?;
-        encode_json(&response, "stock schema response")
+        encode_json(&response, "stock point commit response")
     }
 
-    /// Checks a stock receipt, schema row, name entry and intent at a known revision.
+    /// Checks a stock receipt, catalog row, name entry and intent at a known revision.
     ///
     /// # Errors
     /// Refuses missing or inconsistent records and unauthenticated history.
@@ -239,10 +298,12 @@ impl FrozenSchemaCommit {
         sequence: u64,
         expected: &[u8],
     ) -> Result<()> {
-        use super::super::{SCHEMA_KIND, name_index_key, object_key};
+        use super::super::{
+            MutationResponseV1, SCHEMA_KIND, TABLE_KIND, name_index_key, object_key,
+        };
         use crate::state_store::ArcoStateReader;
         let mismatch = || CatalogError::InvariantViolation {
-            message: "stock exact schema revision differs from acknowledgement".into(),
+            message: "stock exact revision differs from acknowledgement".into(),
         };
         let history = store.migration_revisions(Some(0), 32).await?;
         let (token, _) = history
@@ -267,13 +328,33 @@ impl FrozenSchemaCommit {
         {
             return Err(mismatch());
         }
-        let super::super::MutationResponseV1::Schema(schema) = receipt.response else {
-            return Err(mismatch());
+        let (key, name, id, encoded) = match (receipt.response, &self.0.command) {
+            (MutationResponseV1::Schema(schema), FrozenCommand::CreateSchema { .. }) => (
+                object_key(SCHEMA_KIND, &schema.id),
+                name_index_key(SCHEMA_KIND, Some(&schema.catalog_id), &schema.name),
+                schema.id.clone(),
+                encode_json(&schema, "stock exact schema")?,
+            ),
+            (MutationResponseV1::Table(table), FrozenCommand::RenameTable { name, .. }) => {
+                if name != &table.name
+                    && reader
+                        .get(&name_index_key(TABLE_KIND, Some(&table.schema_id), name))
+                        .await?
+                        .is_some()
+                {
+                    return Err(mismatch());
+                }
+                (
+                    object_key(TABLE_KIND, &table.id),
+                    name_index_key(TABLE_KIND, Some(&table.schema_id), &table.name),
+                    table.id.clone(),
+                    encode_json(&table, "stock exact table")?,
+                )
+            }
+            _ => return Err(mismatch()),
         };
-        let key = object_key(SCHEMA_KIND, &schema.id);
-        let name = name_index_key(SCHEMA_KIND, Some(&schema.catalog_id), &schema.name);
-        if reader.get(&key).await? != Some(encode_json(&schema, "stock exact schema")?)
-            || reader.get(&name).await?.as_deref() != Some(schema.id.as_bytes())
+        if reader.get(&key).await? != Some(encoded)
+            || reader.get(&name).await?.as_deref() != Some(id.as_bytes())
         {
             return Err(mismatch());
         }

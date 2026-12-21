@@ -53,6 +53,9 @@ impl SchemaPointTxn for Indexed {
         self.writes.push((k.to_vec(), value));
         Ok(())
     }
+    async fn point_delete(&mut self, k: &[u8]) -> arco_catalog::Result<()> {
+        self.txn.delete(&key(k)).await.map_err(storage_error)
+    }
     async fn point_assert_absent(&mut self, k: &[u8]) -> arco_catalog::Result<()> {
         self.txn.assert_absent(&key(k)).await.map_err(|e| match e {
             Error::Invalid("point absence precondition") => CatalogError::PreconditionFailed {

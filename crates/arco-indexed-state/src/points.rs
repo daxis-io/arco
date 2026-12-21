@@ -155,7 +155,7 @@ impl PointTxn {
 
     /// Stages one value and changed authenticated paths; performs no publication.
     pub async fn put(&mut self, key: &str, value: Vec<u8>) -> Result<()> {
-        self.put_entry(key, value, None).await
+        self.stage_cell(key, Some(value), None).await
     }
 
     /// Stages a purge-eligibility hint with the value, without changing read visibility.
@@ -164,13 +164,26 @@ impl PointTxn {
             self.poisoned = true;
             return Err(invalid("expiry must be positive"));
         }
-        self.put_entry(key, value, Some(expiry)).await
+        self.stage_cell(key, Some(value), Some(expiry)).await
     }
 
-    async fn put_entry(&mut self, key: &str, value: Vec<u8>, expiry: Option<i64>) -> Result<()> {
+    /// Stages a tombstone. The prior value remains available at retained revisions.
+    pub async fn delete(&mut self, key: &str) -> Result<()> {
+        self.stage_cell(key, None, None).await
+    }
+
+    async fn stage_cell(
+        &mut self,
+        key: &str,
+        value: Option<Vec<u8>>,
+        expiry: Option<i64>,
+    ) -> Result<()> {
         let result = async {
             self.ready(key)?;
-            if value.len() > index::MAX_VALUE_BYTES {
+            if value
+                .as_ref()
+                .is_some_and(|v| v.len() > index::MAX_VALUE_BYTES)
+            {
                 return Err(Error::Backpressure("point value bound"));
             }
             let mut roots = self
@@ -181,7 +194,7 @@ impl PointTxn {
                     Cell {
                         generation: self.revision,
                         expires_at_ms: expiry,
-                        value: Some(value),
+                        value,
                     },
                     &mut self.session,
                 )

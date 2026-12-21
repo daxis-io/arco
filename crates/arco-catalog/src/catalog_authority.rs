@@ -5097,7 +5097,7 @@ async fn update_table(
 }
 
 async fn rename_table(
-    txn: &mut ControlMvpTxn,
+    txn: &mut impl SchemaPointTxn,
     catalog: &str,
     schema: &str,
     name: &str,
@@ -5113,12 +5113,12 @@ async fn rename_table(
     if new_name != record.name {
         let next_index = name_index_key(TABLE_KIND, Some(&schema_record.id), new_name);
         assert_name_available(txn, &next_index, "table", new_name).await?;
-        txn.delete(&old_index).await?;
-        txn.put(&next_index, Bytes::copy_from_slice(record.id.as_bytes()))
+        txn.point_delete(&old_index).await?;
+        txn.point_put(&next_index, Bytes::copy_from_slice(record.id.as_bytes()))
             .await?;
         record.name = new_name.to_string();
         record.updated_at = occurred_at_ms;
-        txn.put(
+        txn.point_put(
             &object_key(TABLE_KIND, &record.id),
             encode_json(&record, "table object")?,
         )
@@ -5193,7 +5193,7 @@ async fn resolve_catalog(
 }
 
 async fn resolve_schema(
-    txn: &mut ControlMvpTxn,
+    txn: &mut impl SchemaPointTxn,
     catalog_id: &str,
     name: &str,
 ) -> Result<(Vec<u8>, SchemaRecordV1)> {
@@ -5204,7 +5204,7 @@ async fn resolve_schema(
 }
 
 async fn resolve_table(
-    txn: &mut ControlMvpTxn,
+    txn: &mut impl SchemaPointTxn,
     schema_id: &str,
     name: &str,
 ) -> Result<(Vec<u8>, TableRecordV1)> {

@@ -72,7 +72,9 @@ jobs:
           python3 -B experiments/incremental-catalog-probe/scripts/fold_cost.py \
             --executable "$target/debug/examples/loopback" \
             --fixture-diff receipts/fold-cost-fixture.patch > receipts/fold-cost.json
-          sha256sum receipts/fold-cost.json receipts/fold-cost-fixture.patch > receipts/fold-cost.sha256
+          python3 -B experiments/incremental-catalog-probe/scripts/rename.py \
+            --executable "$target/debug/examples/loopback" > receipts/rename.json
+          sha256sum receipts/fold-cost.json receipts/fold-cost-fixture.patch receipts/rename.json > receipts/fold-cost.sha256
           sha256sum --check receipts/binary.sha256 receipts/fold-cost.sha256
           git diff --exit-code
       - name: Check the experimental protocol

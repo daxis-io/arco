@@ -7,6 +7,8 @@ mod commit;
 mod fold_cost;
 #[path = "support/production.rs"]
 mod production;
+#[path = "support/rename.rs"]
+mod rename;
 use arco_catalog::WriteOptions;
 use arco_catalog::authz::enforce::CatalogCaller;
 use arco_catalog::authz::formats::{
@@ -73,6 +75,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Authority::new(storage.clone())
     };
     let value = match command {
+        "rename-run" | "rename-verify" => {
+            let count = args.next().ok_or("rename count required")?.parse()?;
+            rename::run(
+                storage.clone(),
+                &authority,
+                &workspace,
+                command,
+                count,
+                args.next(),
+            )
+            .await?
+        }
+
         "fold-run" | "fold-verify" => {
             fold_cost::run(storage.clone(), &workspace, command, args.next()).await?
         }

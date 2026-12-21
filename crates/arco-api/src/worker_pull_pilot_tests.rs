@@ -9,6 +9,7 @@ use arco_core::storage::{
 };
 use arco_flow::orchestration::compactor::MicroCompactor;
 use arco_flow::orchestration::compactor::fold::TaskState;
+use arco_flow::orchestration::fold_capabilities::WORKER_PULL_IMMEDIATE_WAKE_V1;
 use arco_flow::orchestration::run_key::{RunKeyReservation, get_reservation, reservation_path};
 use arco_flow::{orchestration_compaction_lock_path, orchestration_manifest_pointer_path};
 use axum::Router;
@@ -147,6 +148,14 @@ impl Fixture {
             .unwrap()
             .with_storage_prefix(PREFIX)
             .unwrap()
+    }
+
+    /// Opts the pilot file into the draft immediate-wake binding, as a deploy-time config would.
+    fn enable_durable_wake_draft(&self) {
+        let mut config: Value =
+            serde_json::from_slice(&std::fs::read(self.file.path()).unwrap()).unwrap();
+        config["durableWakeDraft"] = json!(true);
+        std::fs::write(self.file.path(), serde_json::to_vec(&config).unwrap()).unwrap();
     }
 
     fn configure_native_delta(&self, table: &str) {
@@ -1201,6 +1210,290 @@ async fn keyed_acceptance_without_selected_workspace_arm() {
             "taskState": task_state, "rejectedIntentPaths": rejected_intent_paths,
             "rejectedMissingFieldPaths": rejected_missing_paths,
             "taskTimers": fold.timers.len(), "dispatches": fold.dispatch_outbox.len()
+        })
+    );
+}
+
+/// Locates the selected manifest object so a test can corrupt it in place.
+async fn selected_manifest_key(fixture: &Fixture) -> String {
+    let scope = format!("{PREFIX}/tenant={TENANT}/workspace={WORKSPACE}");
+    let pointer: Value = serde_json::from_slice(
+        &fixture
+            .backend
+            .inner
+            .get(&format!(
+                "{scope}/{}",
+                orchestration_manifest_pointer_path()
+            ))
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    format!("{scope}/{}", pointer["manifest_path"].as_str().unwrap())
+}
+
+#[tokio::test]
+#[allow(clippy::print_stdout, clippy::too_many_lines)]
+async fn durable_wake_draft_binds_one_keyed_acceptance_across_lost_reply_and_newer_claim() {
+    let fixture = Fixture::new();
+    fixture
+        .backend
+        .bind_pointer_reads
+        .store(true, Ordering::SeqCst);
+    fixture.enable_durable_wake_draft();
+    let user = jwt(WORKSPACE);
+    let key = "durable-wake-draft";
+    let submission = json!({"selection": ["proof/alpha"]});
+    let scope = format!("{PREFIX}/tenant={TENANT}/workspace={WORKSPACE}");
+    let pointer_path = orchestration_manifest_pointer_path();
+    let first = fixture.router(true);
+    assert_eq!(
+        call(&first, Method::POST, MANIFESTS, &user, None, manifest())
+            .await
+            .0,
+        StatusCode::CREATED
+    );
+
+    // Staged proposal: the pointer write fails, so no selected state exposes the acceptance.
+    let pending = fixture.storage().get_raw(pointer_path).await.unwrap();
+    fixture.backend.fault.store(1, Ordering::SeqCst);
+    let (status, body) = call(
+        &first,
+        Method::POST,
+        RUNS,
+        &user,
+        Some(key),
+        submission.clone(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    drop(first);
+    let reservation = get_reservation(&fixture.storage(), key)
+        .await
+        .unwrap()
+        .unwrap();
+    let staged_digest = assert_recovered_plan_storage(&fixture, &scope, &reservation).await;
+    assert_eq!(
+        fixture.storage().get_raw(pointer_path).await.unwrap(),
+        pending
+    );
+    assert!(
+        MicroCompactor::new(fixture.storage())
+            .visible_manifest()
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(!fixture.backend.pointer_reply_dropped.load(Ordering::SeqCst));
+
+    // Publication selects the proposal, and the reply is lost with the existing retryable failure.
+    fixture.backend.fault.store(2, Ordering::SeqCst);
+    let second = fixture.router(true);
+    let (status, body) = call(
+        &second,
+        Method::POST,
+        RUNS,
+        &user,
+        Some(key),
+        submission.clone(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    assert!(fixture.backend.pointer_reply_dropped.load(Ordering::SeqCst));
+    drop(second);
+    let restarted = fixture.router(true);
+    let selected_pointer_bytes = fixture.storage().get_raw(pointer_path).await.unwrap();
+    assert_ne!(selected_pointer_bytes, pending);
+    let selected = selected_manifest(&fixture).await;
+    let (loaded, fold) = MicroCompactor::new(fixture.storage())
+        .load_state()
+        .await
+        .unwrap();
+    assert_eq!(selected["revision_ulid"], loaded.revision_ulid);
+    assert!(
+        loaded
+            .fold_capabilities
+            .contains(WORKER_PULL_IMMEDIATE_WAKE_V1)
+    );
+    let run_id = reservation.run_id.clone();
+    let identity = selected["worker_pull"]["accepted_runs"][run_id.as_str()].clone();
+    let wake = identity["wake"].clone();
+    assert_eq!(identity["wake_marked"], true);
+    assert_eq!(identity["plan_id"], reservation.plan_id);
+    assert_eq!(identity["sha256"], staged_digest);
+    assert_eq!(wake["generation"], 1);
+    assert_eq!(wake["delivery_id"], format!("wake:{run_id}:1"));
+    assert_eq!(wake["acceptance_event_id"], reservation.event_id);
+    assert_eq!(wake["pending"], true);
+    assert_eq!(
+        selected["worker_pull"]["accepted_runs"]
+            .as_object()
+            .unwrap()
+            .len(),
+        1
+    );
+    let [trigger, plan] = selected["worker_pull"]["events"]
+        .as_array()
+        .unwrap()
+        .as_slice()
+    else {
+        panic!("expected exactly one selected acceptance event pair");
+    };
+    assert_eq!(trigger["event_id"], reservation.event_id);
+    let capability = json!(WORKER_PULL_IMMEDIATE_WAKE_V1);
+    assert!(
+        trigger["fold_capabilities"]
+            .as_array()
+            .unwrap()
+            .contains(&capability)
+    );
+    assert_eq!(plan["fold_capabilities"], trigger["fold_capabilities"]);
+    assert_eq!(fold.tasks.len(), 1);
+    assert_eq!(fold.tasks.values().next().unwrap().state, TaskState::Ready);
+    // No advance or dispatch has run, so the projection holds no timer or dispatch row.
+    assert!(fold.timers.is_empty());
+    assert!(fold.dispatch_outbox.is_empty());
+
+    // Same-key retry after the lost reply: same IDs and digest, with no publication.
+    let (status, reply) = call(
+        &restarted,
+        Method::POST,
+        RUNS,
+        &user,
+        Some(key),
+        submission.clone(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_eq!(reply["created"], false);
+    assert_eq!(reply["runId"], reservation.run_id);
+    assert_eq!(reply["planId"], reservation.plan_id);
+    assert_eq!(selected_manifest(&fixture).await, selected);
+    assert_eq!(
+        fixture.storage().get_raw(pointer_path).await.unwrap(),
+        selected_pointer_bytes
+    );
+
+    // A newer claim publishes a successor. The retry must still resolve the original entry.
+    let newer = claim(&restarted, "newer-claim").await;
+    assert_eq!(newer["status"], "granted");
+    let successor = selected_manifest(&fixture).await;
+    assert_ne!(successor["revision_ulid"], selected["revision_ulid"]);
+    assert_eq!(
+        successor["worker_pull"]["accepted_runs"][run_id.as_str()],
+        identity
+    );
+    let (status, reply) = call(
+        &restarted,
+        Method::POST,
+        RUNS,
+        &user,
+        Some(key),
+        submission.clone(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_eq!(reply["created"], false);
+    assert_eq!(reply["runId"], reservation.run_id);
+    assert_eq!(reply["planId"], reservation.plan_id);
+    assert_eq!(selected_manifest(&fixture).await, successor);
+
+    // Absent, mismatched, unsupported or unreadable bindings fail closed and never re-accept.
+    let manifest_key = selected_manifest_key(&fixture).await;
+    let original_manifest = fixture.backend.inner.get(&manifest_key).await.unwrap();
+    let cases: [(&str, fn(&mut Value, &str)); 4] = [
+        ("absent wake binding", |manifest: &mut Value, run: &str| {
+            manifest["worker_pull"]["accepted_runs"][run]
+                .as_object_mut()
+                .unwrap()
+                .remove("wake");
+        }),
+        (
+            "mismatched delivery identity",
+            |manifest: &mut Value, run: &str| {
+                manifest["worker_pull"]["accepted_runs"][run]["wake"]["delivery_id"] =
+                    json!("wake:other:1");
+            },
+        ),
+        ("unselected capability", |manifest: &mut Value, _: &str| {
+            manifest["fold_capabilities"] = json!([]);
+        }),
+        (
+            "unreadable wake binding",
+            |manifest: &mut Value, run: &str| {
+                manifest["worker_pull"]["accepted_runs"][run]["wake"] = json!("unreadable");
+            },
+        ),
+    ];
+    for (label, mutate) in cases {
+        let mut mutated: Value = serde_json::from_slice(&original_manifest).unwrap();
+        mutate(&mut mutated, &run_id);
+        fixture
+            .backend
+            .inner
+            .put(
+                &manifest_key,
+                Bytes::from(serde_json::to_vec(&mutated).unwrap()),
+                WritePrecondition::None,
+            )
+            .await
+            .unwrap();
+        let (status, body) = call(
+            &restarted,
+            Method::POST,
+            RUNS,
+            &user,
+            Some(key),
+            submission.clone(),
+        )
+        .await;
+        assert!(!status.is_success(), "{label} must fail closed: {body}");
+        assert_eq!(
+            fixture.storage().get_raw(pointer_path).await.unwrap(),
+            selected_pointer_bytes,
+            "{label} moved the pointer"
+        );
+        fixture
+            .backend
+            .inner
+            .put(
+                &manifest_key,
+                original_manifest.clone(),
+                WritePrecondition::None,
+            )
+            .await
+            .unwrap();
+    }
+
+    // Once the selected binding is restored, the same-key retry resolves the original wake.
+    let (status, reply) = call(
+        &restarted,
+        Method::POST,
+        RUNS,
+        &user,
+        Some(key),
+        submission.clone(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_eq!(reply["created"], false);
+    assert_eq!(selected_manifest(&fixture).await, successor);
+    assert_eq!(
+        selected_manifest(&fixture).await["worker_pull"]["accepted_runs"][run_id.as_str()]["wake"],
+        wake
+    );
+    assert_eq!(
+        assert_recovered_plan_storage(&fixture, &scope, &reservation).await,
+        staged_digest
+    );
+    println!(
+        "{}",
+        json!({
+            "stagedRevision": loaded.revision_ulid, "successorRevision": successor["revision_ulid"],
+            "runId": reservation.run_id, "planId": reservation.plan_id, "planSha256": staged_digest,
+            "acceptanceEventId": reservation.event_id, "wake": wake,
+            "dispatches": fold.dispatch_outbox.len(), "timers": fold.timers.len(),
+            "failClosedCases": 4
         })
     );
 }

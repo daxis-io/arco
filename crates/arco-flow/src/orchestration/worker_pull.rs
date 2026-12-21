@@ -35,6 +35,7 @@ use sha2::Sha256;
 use tokio::time::Instant as TokioInstant;
 use ulid::Ulid;
 
+use super::fold_capabilities::WORKER_PULL_IMMEDIATE_WAKE_V1;
 use super::{
     accepted_plan::{
         ACCEPTED_PLAN_SHA256_LABEL, AcceptedRunPlan, NativeDeltaTarget, RETRY_POLICY_LABEL,
@@ -266,6 +267,48 @@ struct AcceptedIdentity {
     snapshot_bound: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     native_delta: Option<NativeDeltaTarget>,
+    // Marks an acceptance made under the draft immediate-wake mode. A marked entry
+    // without its binding is incomplete evidence and fails closed.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    wake_marked: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    wake: Option<ImmediateWake>,
+}
+
+/// Pending immediate-wake obligation kept on the accepted-run entry. The entry
+/// keeps these values across successor revisions; the draft issues no arm.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ImmediateWake {
+    generation: u64,
+    delivery_id: String,
+    // The trigger event ID that accepted the run. Acceptance revisions are minted
+    // after the transition decides, so the accepting event is the stable witness.
+    acceptance_event_id: String,
+    pending: bool,
+}
+
+/// The only wake generation a draft acceptance can carry.
+const DRAFT_WAKE_GENERATION: u64 = 1;
+
+fn wake_delivery_id(run_id: &str, generation: u64) -> String {
+    format!("wake:{run_id}:{generation}")
+}
+
+/// Binds the draft wake capability to the run and plan events, as the
+/// dependency-release binding does, so the publication enables it atomically.
+fn bind_immediate_wake(events: &mut [OrchestrationEvent]) {
+    for event in events {
+        if matches!(
+            event.data,
+            OrchestrationEventData::RunTriggered { .. }
+                | OrchestrationEventData::PlanCreated { .. }
+        ) {
+            event
+                .fold_capabilities
+                .insert(WORKER_PULL_IMMEDIATE_WAKE_V1.into());
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -301,6 +344,45 @@ impl PullState {
             .ok_or(PullError::Retryable(
                 "selected worker-pull accepted identity is missing or changed",
             ))
+    }
+
+    /// Validates every draft wake binding against the selected manifest.
+    ///
+    /// The selected capability is checked before the binding is interpreted. An
+    /// absent, mismatched or unreadable binding on a marked acceptance fails closed
+    /// as a conflict: nothing here recreates or re-accepts the run.
+    fn validate_wakes(&self, manifest: &OrchestrationManifest) -> PullResult<()> {
+        for (run_id, identity) in &self.accepted_runs {
+            if !identity.wake_marked {
+                if identity.wake.is_some() {
+                    return Err(PullError::Conflict("worker-pull wake binding is unmarked"));
+                }
+                continue;
+            }
+            if !crate::orchestration::compactor::manifest_supports(
+                manifest,
+                WORKER_PULL_IMMEDIATE_WAKE_V1,
+            ) {
+                return Err(PullError::Conflict(
+                    "selected worker-pull wake capability is absent",
+                ));
+            }
+            let Some(wake) = identity.wake.as_ref() else {
+                return Err(PullError::Conflict(
+                    "marked worker-pull acceptance lacks its wake binding",
+                ));
+            };
+            if wake.generation != DRAFT_WAKE_GENERATION
+                || !wake.pending
+                || wake.delivery_id != wake_delivery_id(run_id, wake.generation)
+                || wake.acceptance_event_id.is_empty()
+            {
+                return Err(PullError::Conflict(
+                    "selected worker-pull wake binding does not match its acceptance",
+                ));
+            }
+        }
+        Ok(())
     }
 
     fn validate(&self, fold: &FoldState) -> PullResult<()> {
@@ -496,6 +578,7 @@ pub struct WorkerPull {
     pointer_claim_enabled: bool,
     native_delta_table: Option<String>,
     snapshot_hold: Option<(SnapshotWorkspaceScope, CheckSnapshotHold)>,
+    durable_wake_draft: bool,
 }
 
 impl WorkerPull {
@@ -546,7 +629,20 @@ impl WorkerPull {
             pointer_claim_enabled: false,
             native_delta_table: None,
             snapshot_hold: None,
+            durable_wake_draft: false,
         })
+    }
+
+    /// Opts this workspace into the draft immediate-wake binding on keyed acceptance.
+    /// The mode is part of the configuration identity, so a restart without it fails closed.
+    #[must_use]
+    pub fn with_durable_wake_draft(mut self) -> Self {
+        let mut mac = hmac(self.config.claim_key.expose());
+        mac.update(b"arco/flow/worker-pull/durable-wake-draft/v1");
+        mac.update(self.config_id.as_bytes());
+        self.config_id = hex::encode(mac.finalize().into_bytes());
+        self.durable_wake_draft = true;
+        self
     }
 
     /// Enables native publication to one operator-configured table in a fresh workspace.
@@ -646,11 +742,32 @@ impl WorkerPull {
             load_accepted_run_plan(&self.storage, run_id, plan_id, &hash),
         )
         .await??;
-        let events = plan.publication_events(&hash);
+        let durable_wake = self.durable_wake_draft;
+        let mut events = plan.publication_events(&hash);
+        let acceptance_event_id = events
+            .first()
+            .map(|event| event.event_id.clone())
+            .unwrap_or_default();
+        if durable_wake {
+            if acceptance_event_id.is_empty() {
+                return Err(PullError::Invalid("accepted plan lacks a trigger event"));
+            }
+            bind_immediate_wake(&mut events);
+        }
         let selected = self
             .transact(deadline, false, None, |fold, state, _, _| {
                 if let Some(existing) = state.accepted_runs.get(run_id) {
                     if existing.plan_id == plan_id && existing.sha256 == hash {
+                        // A same-key retry must name the same accepting event as its wake.
+                        if existing
+                            .wake
+                            .as_ref()
+                            .is_some_and(|wake| wake.acceptance_event_id != acceptance_event_id)
+                        {
+                            return Err(PullError::Conflict(
+                                "run has a different accepted wake binding",
+                            ));
+                        }
                         return Ok(Decision::unchanged(()));
                     }
                     return Err(PullError::Conflict("run has a different accepted plan"));
@@ -679,6 +796,13 @@ impl WorkerPull {
                         retry_policy: retry_policy.map(str::to_owned),
                         snapshot_bound: Some(snapshot_bound),
                         native_delta: plan.native_delta.clone(),
+                        wake_marked: durable_wake,
+                        wake: durable_wake.then(|| ImmediateWake {
+                            generation: DRAFT_WAKE_GENERATION,
+                            delivery_id: wake_delivery_id(run_id, DRAFT_WAKE_GENERATION),
+                            acceptance_event_id: acceptance_event_id.clone(),
+                            pending: true,
+                        }),
                     },
                 );
                 Ok(Decision::changed((), events.clone(), None))
@@ -1292,6 +1416,8 @@ impl WorkerPull {
             .clone()
             .unwrap_or_else(|| self.initial_state());
         self.validate_authority(&fold, &authority)?;
+        // Fail closed on a marked acceptance whose selected wake binding is incomplete.
+        authority.validate_wakes(&manifest)?;
         let now = (self.clock)();
         let mut decision = decide(&fold, &mut authority, now, fence)?;
         if crate::orchestration::compactor::manifest_supports(

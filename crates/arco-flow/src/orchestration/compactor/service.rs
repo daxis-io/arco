@@ -489,6 +489,9 @@ impl MicroCompactor {
             fold_capabilities::PARTITION_MATERIALIZATION_ORDER_V1 => {
                 self.partition_materialization_order_ready
             }
+            // A marker only: the fold is unchanged, so every build that implements the
+            // registry entry may enable it. Its barrier still needs owner review.
+            fold_capabilities::WORKER_PULL_IMMEDIATE_WAKE_V1 => true,
             _ => false,
         }
     }

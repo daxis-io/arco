@@ -36,6 +36,9 @@ struct PilotFile {
     native_delta_table_id: Option<Uuid>,
     snapshot_workspace: Option<SnapshotWorkspaceScope>,
     snapshot_retention_r2: Option<SnapshotRetentionR2>,
+    // Opt-in draft: keyed acceptances bind a pending immediate wake. Off by default.
+    #[serde(default)]
+    durable_wake_draft: bool,
 }
 
 #[derive(Deserialize)]
@@ -82,6 +85,7 @@ impl WorkerPullPilot {
             native_delta_table_id,
             snapshot_workspace,
             snapshot_retention_r2,
+            durable_wake_draft,
         } = serde_json::from_slice(&bytes).map_err(|_| invalid())?;
         let callback: axum::http::Uri = host
             .callback_base_url
@@ -113,6 +117,9 @@ impl WorkerPullPilot {
             .transpose()?
             .map(Arc::new);
         let mut host = WorkerPull::new(storage, host).map_err(|_| invalid())?;
+        if durable_wake_draft {
+            host = host.with_durable_wake_draft();
+        }
         if let Some(scope) = &snapshot_workspace {
             let profile = snapshot_retention_r2.clone();
             host =

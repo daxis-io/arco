@@ -20,7 +20,6 @@ permissions:
 
 jobs:
   preview:
-    # The observer branch runs verification without sealing an actor.
     if: >-
       github.base_ref != 'main' ||
       (github.event.pull_request.head.repo.full_name == github.repository &&
@@ -39,7 +38,22 @@ jobs:
       PREVIEW_ACTOR_HEAD: >-
         ${{ github.event.pull_request.head.repo.full_name == github.repository &&
             github.head_ref == 'polly/local-preview-benchmark-orders' &&
-            github.event.pull_request.head.sha || '' }}
+            github.event.pull_request.head.sha ||
+            github.repository == 'daxis-io/arco' &&
+            github.event.pull_request.head.repo.full_name == github.repository &&
+            github.event.pull_request.number == 779 &&
+            github.head_ref == 'polly/preview-observed-owner-ranges' &&
+            github.base_ref == 'main' &&
+            '067e202efe1c35580cb171a5d8815280bb1fd5cd' || '' }}
+      # Only this reviewed source tree can use the #779 seal path.
+      PREVIEW_REVIEWED_TREE: >-
+        ${{ github.repository == 'daxis-io/arco' &&
+            github.event.pull_request.head.repo.full_name == github.repository &&
+            github.event.pull_request.number == 779 &&
+            github.head_ref == 'polly/preview-observed-owner-ranges' &&
+            github.base_ref == 'main' &&
+            'c22d55d0ee879869da6dc7c4480cf73339f24c6a' || '' }}
+      PREVIEW_PR_HEAD: ${{ github.event.pull_request.head.sha }}
       CARGO_PROFILE_DEV_DEBUG: 0
       CARGO_PROFILE_TEST_DEBUG: 0
     steps:
@@ -48,12 +62,30 @@ jobs:
           df -h "$RUNNER_TEMP"
           dnf install -y gcc gcc-c++ cmake make git tar gzip xz patch perl openssl openssl-devel \
             pkgconf-pkg-config protobuf-compiler protobuf-devel findutils diffutils jq
+      - name: Check out the executed workflow for the reviewed seal
+        if: env.PREVIEW_REVIEWED_TREE != ''
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.workflow_sha }}
+          persist-credentials: false
+      - name: Record the executed workflow digest
+        if: env.PREVIEW_REVIEWED_TREE != ''
+        run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          test "$(git rev-parse HEAD)" = "$GITHUB_WORKFLOW_SHA"
+          sha256sum .github/workflows/governed-delta-preview.yml | cut -d' ' -f1 > "$RUNNER_TEMP/preview-workflow.sha256"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ env.PREVIEW_ACTOR_HEAD || github.sha }}
           persist-credentials: false
       - name: Trust the runner checkout inside the build container
-        run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
+        run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          if [[ -n "$PREVIEW_REVIEWED_TREE" ]]; then
+            test "$(git rev-parse HEAD)" = "$PREVIEW_ACTOR_HEAD"
+            test "$(git rev-parse 'HEAD^{tree}')" = "$PREVIEW_REVIEWED_TREE"
+            test -z "$(git status --porcelain)"
+          fi
       - uses: dtolnay/rust-toolchain@4be9e76fd7c4901c61fb841f559994984270fce7 # stable
         with:
           toolchain: 1.95.0
@@ -72,7 +104,22 @@ jobs:
           command=(cargo test --locked -p arco-api --features aws
             --test unity_catalog_table_read_production --message-format=json-render-diagnostics)
           jq -cn --args '$ARGS.positional' -- "${command[@]}" > "$RUNNER_TEMP/preview-build-argv.json"
+          if [[ -n "$PREVIEW_REVIEWED_TREE" ]]; then
+            target="$(cargo metadata --locked --no-deps --format-version 1 | jq -er .target_directory)"
+            df -B1 --output=avail "$target" > "$RUNNER_TEMP/preview-free-before"
+          fi
+          SECONDS=0
           "${command[@]}" | tee "$RUNNER_TEMP/preview-cargo.log" | sed '/^{/d'
+          elapsed="$SECONDS"
+          if [[ -n "$PREVIEW_REVIEWED_TREE" ]]; then
+            jq -n --arg target_directory "$target" \
+              --argjson available_bytes_before_test "$(tail -1 "$RUNNER_TEMP/preview-free-before" | xargs)" \
+              --argjson available_bytes_after_test "$(df -B1 --output=avail "$target" | tail -1 | xargs)" \
+              --argjson target_allocated_bytes_after_test "$(du -s -B1 "$target" | cut -f1)" \
+              --argjson cargo_test_elapsed_seconds "$elapsed" \
+              '{$target_directory,$available_bytes_before_test,$available_bytes_after_test,
+                $target_allocated_bytes_after_test,$cargo_test_elapsed_seconds}' > "$RUNNER_TEMP/preview-resources.json"
+          fi
       - name: Exercise observed transport against synthetic loopback replies
         run: |
           wire_test=local_governed_delta_preview::observer::observed_owner_wire_correlation
@@ -105,11 +152,15 @@ jobs:
           mkdir "$payload"
           install -m 0755 "$actor" "$payload/arco-actor"
           cmp "$actor" "$payload/arco-actor"
+          workflow_sha256="$(sha256sum .github/workflows/governed-delta-preview.yml | cut -d' ' -f1)"
+          if [[ -n "$PREVIEW_REVIEWED_TREE" ]]; then
+            workflow_sha256="$(cat "$RUNNER_TEMP/preview-workflow.sha256")"
+          fi
           jq -n \
             --arg repository "$GITHUB_REPOSITORY" \
             --arg commit "$(git rev-parse HEAD)" --arg tree "$(git rev-parse 'HEAD^{tree}')" \
             --arg lock_sha256 "$(sha256sum Cargo.lock | cut -d' ' -f1)" \
-            --arg workflow_sha256 "$(sha256sum .github/workflows/governed-delta-preview.yml | cut -d' ' -f1)" \
+            --arg workflow_sha256 "$workflow_sha256" \
             --arg workflow_ref "$GITHUB_WORKFLOW_REF" --arg workflow_sha "$GITHUB_WORKFLOW_SHA" \
             --arg image "$BUILD_IMAGE" --arg glibc "$(getconf GNU_LIBC_VERSION)" \
             --arg machine "$(uname -sm)" --arg os "$PRETTY_NAME" \
@@ -126,6 +177,14 @@ jobs:
                            CARGO_INCREMENTAL:$incremental}},
                runtime:{$machine,$os,$image,$glibc},
                executable:{path:"arco-actor",$sha256}}' > "$payload/provenance.json"
+          if [[ -n "$PREVIEW_REVIEWED_TREE" ]]; then
+            jq --arg pr_head "$PREVIEW_PR_HEAD" --arg compiler_executable "$actor" \
+              --slurpfile resources "$RUNNER_TEMP/preview-resources.json" \
+              '.source.pr_head = $pr_head | .build.resources = $resources[0] |
+               .executable.compiler_selected_path = $compiler_executable' \
+              "$payload/provenance.json" > "$RUNNER_TEMP/preview-provenance.json"
+            mv "$RUNNER_TEMP/preview-provenance.json" "$payload/provenance.json"
+          fi
           (
             cd "$payload"
             sha256sum arco-actor provenance.json > SHA256SUMS
@@ -167,3 +226,12 @@ jobs:
             cat "$RUNNER_TEMP/preview-actor/provenance.json"
             printf '```\n'
           } | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Emit reviewed seal receipt to the job log
+        if: env.PREVIEW_REVIEWED_TREE != ''
+        env:
+          ARTIFACT_ID: ${{ steps.actor.outputs.artifact-id }}
+          ARTIFACT_DIGEST: ${{ steps.actor.outputs.artifact-digest }}
+        run: |
+          jq -c --arg artifact_id "$ARTIFACT_ID" --arg archive_sha256 "$ARTIFACT_DIGEST" \
+            '{provenance:.,$artifact_id,$archive_sha256}' "$RUNNER_TEMP/preview-actor/provenance.json"
+          cat "$RUNNER_TEMP/preview-actor/SHA256SUMS"

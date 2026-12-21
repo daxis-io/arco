@@ -244,39 +244,40 @@ impl CatalogStorageProvisioner {
         Ok(owner)
     }
 
+    #[cfg(feature = "experimental-indexed-capture")]
     async fn validate_indexed_state(&self) -> Result<()> {
-        #[cfg(feature = "experimental-indexed-capture")]
-        {
-            if self
+        if self
+            .catalog
+            .head_raw(CatalogPaths::ROOT_MANIFEST)
+            .await?
+            .is_some()
+            || self
                 .catalog
-                .head_raw(CatalogPaths::ROOT_MANIFEST)
+                .head_raw(CatalogPaths::BOOTSTRAP)
                 .await?
                 .is_some()
-                || self
-                    .catalog
-                    .head_raw(CatalogPaths::BOOTSTRAP)
-                    .await?
-                    .is_some()
-                || self
-                    .catalog
-                    .head_raw(
-                        &crate::state_store::control_mvp::ControlMvpPaths::new("catalog")
-                            .current_pointer(),
-                    )
-                    .await?
-                    .is_some()
-            {
-                return Err(refusal());
-            }
-            let authority = arco_indexed_state::Authority::new_framed(self.catalog.clone());
-            authority
-                .verify_current_root()
-                .await
-                .map_err(|e| Error::storage(e.to_string()))?;
-            Ok(())
+            || self
+                .catalog
+                .head_raw(
+                    &crate::state_store::control_mvp::ControlMvpPaths::new("catalog")
+                        .current_pointer(),
+                )
+                .await?
+                .is_some()
+        {
+            return Err(refusal());
         }
-        #[cfg(not(feature = "experimental-indexed-capture"))]
-        Err(refusal())
+        let authority = arco_indexed_state::Authority::new_framed(self.catalog.clone());
+        authority
+            .verify_current_root()
+            .await
+            .map_err(|e| Error::storage(e.to_string()))?;
+        Ok(())
+    }
+
+    #[cfg(not(feature = "experimental-indexed-capture"))]
+    fn validate_indexed_state(&self) -> std::future::Ready<Result<()>> {
+        std::future::ready(Err(refusal()))
     }
 
     /// Provisions or enrolls one root under the deployment's exclusive fence.

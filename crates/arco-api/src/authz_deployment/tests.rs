@@ -328,29 +328,55 @@ fn registry(fixture: Fixture) -> Registry {
 #[test]
 fn producer_vector_distinguishes_canonical_scope_order_from_wrong_sorts() -> Result<()> {
     let fixture = Fixture::new()?;
-    let approved = fixture.reviewed()?;
-    assert_eq!(
-        Some(approved.digest.as_str()),
-        fixture.current["identitySha256"].as_str()
-    );
-    let scopes = &approved.identity.scopes;
-    for keys in [
-        scopes
-            .iter()
-            .map(|binding| binding.scope.tenant_id.as_str())
-            .collect::<Vec<_>>(),
-        scopes
-            .iter()
-            .map(|binding| binding.storage_bucket.as_str())
-            .collect(),
-        scopes
-            .iter()
-            .map(|binding| bucket_name(&binding.storage_bucket))
-            .collect(),
+    let producer_digest = fixture.current["identitySha256"]
+        .as_str()
+        .context("producer digest")?;
+    assert_eq!(fixture.reviewed()?.digest, producer_digest);
+
+    let mut projection: IdentityProjection = serde_json::from_value(fixture.projection)?;
+    projection.services.sort_unstable();
+    let input_order = std::mem::take(&mut projection.scopes);
+
+    let mut by_workspace = input_order
+        .iter()
+        .cloned()
+        .map(|binding| {
+            let scope = binding.scope.authority_scope()?;
+            let workspace = scope.workspace_id().context("fixture workspace")?;
+            Ok((
+                (scope.tenant_id().to_owned(), workspace.to_owned()),
+                binding,
+            ))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    by_workspace.sort_unstable_by(|(left, _), (right, _)| left.cmp(right));
+
+    let mut by_raw_bucket = input_order.clone();
+    by_raw_bucket.sort_unstable_by(|left, right| left.storage_bucket.cmp(&right.storage_bucket));
+
+    let mut by_normalized_bucket = input_order.clone();
+    by_normalized_bucket.sort_unstable_by(|left, right| {
+        bucket_name(&left.storage_bucket).cmp(bucket_name(&right.storage_bucket))
+    });
+
+    for (order, scopes) in [
+        ("input", input_order),
+        (
+            "tenant/workspace",
+            by_workspace
+                .into_iter()
+                .map(|(_, binding)| binding)
+                .collect(),
+        ),
+        ("raw bucket", by_raw_bucket),
+        ("normalized bucket", by_normalized_bucket),
     ] {
-        let mut wrong_order = keys.clone();
-        wrong_order.sort_unstable();
-        assert_ne!(keys, wrong_order);
+        projection.scopes = scopes;
+        let wrong_digest = hex::encode(Sha256::digest(to_canonical_bytes(&projection)?));
+        assert_ne!(
+            wrong_digest, producer_digest,
+            "{order} ordering must change the digest"
+        );
     }
     Ok(())
 }

@@ -1447,11 +1447,21 @@ mod tests {
     }
 
     #[test]
-    fn explicit_production_key_constructs_with_synthetic_signing_key() -> arco_core::Result<()> {
-        // Reuses test key material with a reserved, unprovisioned account name.
-        // Constructing the client only parses the key. The test never sends a request.
-        let key = include_str!("test_fixtures/synthetic-service-account.json");
-        let backend = GcsStorageBackend::with_service_account_key("gs://authority", key)?;
+    fn explicit_production_key_constructs_with_ephemeral_signing_key() -> arco_core::Result<()> {
+        use aws_lc_rs::encoding::{AsDer, Pkcs8V1Der};
+        use aws_lc_rs::rsa::{KeyPair, KeySize};
+
+        let pair = KeyPair::generate(KeySize::Rsa2048).expect("generate a test-only key");
+        let der: Pkcs8V1Der<'_> = pair.as_der().expect("encode the test-only key");
+        let key = serde_json::json!({
+            "private_key": pem::encode(&pem::Pem::new("PRIVATE KEY", der.as_ref())),
+            "private_key_id": "synthetic",
+            "client_email": "service-account@example.invalid",
+            "gcs_base_url": null,
+            "disable_oauth": false
+        });
+        let backend =
+            GcsStorageBackend::with_service_account_key("gs://authority", &key.to_string())?;
         assert_eq!(backend.bucket_name(), "authority");
         Ok(())
     }

@@ -33,7 +33,8 @@ class VersionedFoldFixture(FoldFixture):
         parsed = urlsplit(target)
         query = parse_qs(parsed.query, strict_parsing=True)
         assert not parsed.netloc and not parsed.scheme
-        if query:
+        listing = bool(query)
+        if listing:
             assert method == "GET" and parsed.path.rstrip("/") == f"/{BUCKET}"
             assert query.pop("list-type") == ["2"]
             assert query.pop("prefix") == [root + "experiments/indexed-journal-v3/"], target
@@ -62,7 +63,7 @@ class VersionedFoldFixture(FoldFixture):
         finally:
             upstream.close()
         row.update(storage_status=status, etag=forwarded.get("ETag"),
-                   version_id=forwarded.get("x-amz-version-id"), listing=bool(query))
+                   version_id=forwarded.get("x-amz-version-id"), listing=listing)
         if method == "PUT" and status == 200:
             with self.lock:
                 # The inherited layout decoder sees only writes MinIO applied.

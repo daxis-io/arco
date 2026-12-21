@@ -1,8 +1,10 @@
 """Regression tests for wire-to-version evidence reconciliation."""
 
+from types import SimpleNamespace
 from unittest import TestCase
+from unittest.mock import patch
 
-from fold_cost_versioned import check_versions
+from fold_cost_versioned import VersionedFoldFixture, check_versions
 
 
 class VersionEvidenceTests(TestCase):
@@ -27,3 +29,21 @@ class VersionEvidenceTests(TestCase):
             check_versions(trace, [*versions, versions[1]])
         with self.assertRaises(AssertionError):
             check_versions([*trace[:2], dict(trace[2], version_id="v1")], versions)
+
+    def test_scoped_listing_is_recorded_separately_from_object_version_reads(self):
+        fixture = VersionedFoldFixture()
+        actor = SimpleNamespace(workspace="fold-index")
+        row = dict(method="GET", path="/moraine-loopback")
+        target = (
+            "/moraine-loopback?list-type=2"
+            "&prefix=tenant%3Dmoraine%2Fworkspace%3Dfold-index%2Fexperiments%2Findexed-journal-v3%2F"
+        )
+        with patch("fold_cost_versioned.HTTPConnection") as connection:
+            response = connection.return_value.getresponse.return_value
+            response.status = 200
+            response.read.return_value = b"<ListBucketResult/>"
+            response.getheader.return_value = None
+            fixture.forward(actor, row, b"", target, {})
+            check_versions([row], [])
+            with self.assertRaises(AssertionError):
+                fixture.forward(actor, row, b"", target.replace("fold-index", "fold-stock"), {})

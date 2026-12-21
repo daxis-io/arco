@@ -828,3 +828,49 @@ The historical `fold-cost-v2` run observed commit
 `9dff7437bfb17ad308a99d9f7d23a71105708ed3`.
 Its [immutable hosted receipt](https://github.com/daxis-io/arco/actions/runs/50822862446/artifacts/17447389286)
 has JSON SHA-256 `30a72f74b02e6ea6e96bdbbd1b2bf6599a6d370e5bf1a3457267c01129fcafd1`.
+
+## Advisory fold-retention reachability (simulated)
+
+`Authority::plan_fold_retention(pins, intents)` is a read-only dry run in
+`crates/arco-indexed-state/src/retention.rs`. It never writes, deletes or grants
+reclamation authority. It pins HEAD, lists the `experiments/indexed-journal-v3`
+inventory, and walks every page reachable from recent roots, selected-pack roots and
+the supplied pins, protecting HEAD, selected packs and standalone pages. Each unselected
+pack is reported in `reclaimable` only if its name matches its digest and all of its
+roots and pages are already retained by the selection. Anything else lands in
+`unverified`, including checkpoint archive objects. The plan re-pins HEAD last. It
+returns no keys when HEAD is missing or unreadable, a pin is not retained, listing
+fails or omits HEAD, a selected pack or a reachable page, HEAD moves during
+determination, or a `FoldIntent` is open.
+
+Limits: there is no durable pin or publisher registry. Pins and `FoldIntent` are
+fixture-local, in-process evidence, not an authoritative registry. Only folds are
+modelled, so `pack()` or fixture uploads in flight are not protected. A `FoldIntent` is
+single-use across all clones and bound to one authority. `consolidate` atomically claims
+`Running` before its first await and records the pinned HEAD version, input pair,
+intended output and outcome once. Overlap and any later call are rejected without
+storage effects, and a cancelled call stays open permanently. `release` works only for
+the bound authority (including the idempotent closed answer), and only after the attempt
+is recorded. It closes only on read-only HEAD evidence for an outcome the attempt itself
+returned: a `Conflict` after HEAD moved, or `Ok` (including replay-acknowledged) with the
+exact intended output selected and the inputs unselected. An unresolved
+(`Ambiguous`/failed) intent never closes. A later, distinct fold can select the identical
+content-addressed output, but that proves reachability only. It does not show whether the
+original CAS applied or lost, and this fixture has no attempt-specific evidence. The
+planner refuses whenever such an intent is supplied. An independent fresh intent closes
+only on its own evidence and never clears the original.
+
+Porting note: the reviewed behavior from #685 at `dd65c99a` is carried onto the moved
+engine (`arco-indexed-state`) with one additive seam. `consolidate` delegates to a private
+observed variant, and the planner's types are re-exported. No storage format, commit,
+replay or production path changes. Checkpoint archive objects are never reported
+reclaimable by construction, because they are not packs. No fixture exercises archived
+history.
+
+`tests/fold_retention.rs` covers: pre-fold tokens resolving exact results and receipts from
+the folded pack without touching its inputs (and excluding newer schemas); a held-CAS
+overlap; a staged-before-CAS barrier with a forced conflict whose revalidation preserves
+the winner and receipt; replay-acknowledged lost ACKs with a single applied HEAD
+publication; unrelated outcomes not releasing an unresolved fold; every refusal, including
+omitted HEAD/page/pack listings and an unreadable selected payload; and zero PUT attempts
+and deletes around every plan. Output is advisory and makes no latency or provider claim.

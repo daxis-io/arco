@@ -724,22 +724,26 @@ observations.
   prepares through `SchemaCommitContext`, using the production schema
   interpreter, write identity, receipt and intent codecs. It rejects Class B
   audit inputs and decision sinks at freeze, stores the intent in the indexed
-  journal, and does not invoke a notifier. Neither arm runs API authorization,
-  owner/governance policy enforcement, or a projection worker. Projection
-  delivery and delivery backlog are unmeasured.
+  journal, and does not invoke a notifier. The benchmark excludes API
+  authorization, production governance, and projection delivery. The fixture
+  exercises owner derivation and records the resulting owner. Projection
+  delivery backlog is unmeasured.
 - Stock derives the owner from the active scope-bound marker and caller, then
   passes `owner` and `owners_allowed` to `apply_command`. The
   [CreateSchema dispatch](https://github.com/daxis-io/arco/blob/9dff7437bfb17ad308a99d9f7d23a71105708ed3/crates/arco-catalog/src/catalog_authority.rs#L4593-L4613)
   forwards only `owner` to the shared interpreter. The
   [indexed fixture](https://github.com/daxis-io/arco/blob/9dff7437bfb17ad308a99d9f7d23a71105708ed3/crates/arco-catalog/src/catalog_authority/commit_records/fixture.rs#L172-L190)
   invokes that interpreter directly and additionally refuses a nonempty owner
-  without a format permit. Both use
+  without a format permit. That defensive refusal branch is unmeasured.
+  Both use
   [`owner_for_create`](https://github.com/daxis-io/arco/blob/9dff7437bfb17ad308a99d9f7d23a71105708ed3/crates/arco-catalog/src/authz/ownership.rs#L103-L122),
   which requires both a principal and a format permit for the scope. The
   benchmark observes `ownerPrincipalId: alice` in the create responses and
-  caller-bound receipt acceptance and refusal. The receipt records that
-  scope of observation. API authorization and production governance remain
-  outside it.
+  caller-bound receipt acceptance and refusal. The
+  [v3 hosted receipt](https://github.com/daxis-io/arco/actions/runs/50828726302/artifacts/17451807557)
+  records those observations at measurement head
+  `42a57b33030eaf249dcab227262af7b54af78a43`. API authorization and
+  production governance remain outside that scope.
 - Each indexed first pin and post-maintenance pin uses a fresh HEAD GET.
   A genuinely continued create uses the predecessor capability. The driver
   distinguishes the actual suffix path from an offered continuation that

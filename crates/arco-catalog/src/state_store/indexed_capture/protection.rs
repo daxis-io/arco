@@ -709,11 +709,6 @@ mod tests {
             store.authority.pack().await.unwrap();
             store.authority.checkpoint().await.unwrap();
             store
-                .authority
-                .create_schema("catalog", "after", "after")
-                .await
-                .unwrap();
-            store
                 .capture_at("packed", &before, Utc::now() + Duration::hours(1))
                 .await
                 .unwrap();

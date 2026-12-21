@@ -155,6 +155,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .set(object_store::QualificationHttpObserver { before, after })
         .map_err(|_| "duplicate observer")?;
     if mode == "paired-put-controls" {
+        if args.len() > 2 {
+            return Err("paired controls accept one optional payload JSON".into());
+        }
+        let sizes = put_paths::payload_sizes(args.get(1).map(String::as_str))?;
         use object_store::aws::{AmazonS3Builder, S3ConditionalPut};
         let client = AmazonS3Builder::from_env()
             .with_bucket_name(&bucket)
@@ -164,7 +168,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 ..Default::default()
             })
             .build()?;
-        let result = put_paths::run(&client, &prefix).await?;
+        let result = put_paths::run(&client, &prefix, sizes).await?;
         emit(
             json!({"source_sha":built,"mode":mode,"result":result,"trace":*TRACE.lock().map_err(|_|"trace lock")?}),
         );

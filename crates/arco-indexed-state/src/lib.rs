@@ -11,7 +11,7 @@ pub mod head_frame;
 mod index;
 pub mod journal_bytes;
 mod points;
-pub use capture::{CapturedRevision, DependencyInventory};
+pub use capture::{CapturedRevision, DependencyInventory, ObservedRead};
 pub use points::{PointTxn, Successor};
 
 use std::collections::BTreeMap;

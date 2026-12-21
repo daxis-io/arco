@@ -164,3 +164,27 @@ supplies read-only captured views. See [capture contract](indexed-coordinated-ca
 These experimental records are not production retained references or registered
 GC roots, and do not satisfy slice B. Complete closure protection, domain/layout
 admission and production token issuance remain unimplemented.
+
+## Protected point-reader integration
+
+The opt-in capture owner now supplies `get_many_protected(pin_id, keys)` for
+1..=128 keys at the current revision of a selected experimental protection pin.
+It reuses the existing immutable pin-chain and descriptor validation, binds the
+capture's exact bytes/version, then reads indexed points through a cold session.
+Every consulted immutable object (including searched metadata) must belong to
+the protected closure and retain its recorded version/size. The selected pin and
+deadline are rechecked before values return. A read performs no writes, selects
+no live HEAD, and never renews protection or replays unrelated state.
+
+Background GC still validates the entire bounded closure. Point reads only
+check consulted objects, so the remote work follows the requested paths rather
+than the total descriptor object count. Descriptor decoding/path validation
+remains bounded by the existing 256-object/64-KiB pilot limit. Each engine read
+retains its 32-range/512-KiB budget; the existing workspace budget covers pin and
+protection metadata. These are two explicit ledgers, not a single 32-read cap.
+
+This implements protected experimental reads, not slice B production admission.
+Production StateToken issuance, authority-domain/layout selection, persisted
+reference dispatch, migration/restore fencing and the full CatalogAuthority
+writer are still required. The immutable pin cannot be relabeled as an existing
+control-manifest witness. Authorization remains a fresh catalog-owner decision.

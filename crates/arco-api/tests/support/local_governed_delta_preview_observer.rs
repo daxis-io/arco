@@ -412,7 +412,7 @@ async fn observed_owner_wire_correlation() {
     );
     assert_eq!(calls.load(Ordering::Relaxed), 3);
 
-    let contents = std::fs::read_to_string(journal).unwrap();
+    let contents = fs::read_to_string(journal).unwrap();
     let rows = contents
         .lines()
         .map(|line| serde_json::from_str::<Value>(line).unwrap())

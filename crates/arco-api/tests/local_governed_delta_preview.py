@@ -174,6 +174,20 @@ def observer_options(benchmark_packet, serve, observer, campaign_nonce):
         raise ValueError("--campaign-nonce requires Linux, --observer, and 32 lowercase hex digits")
 
 
+def check_observer_handoff(receipt, campaign_nonce):
+    raw = receipt.read_bytes()
+    if json.loads(raw).get("benchmark_observer", {}).get("schema_version") != 1:
+        raise RuntimeError("actor did not publish the requested observer handoff")
+    if campaign_nonce is not None:
+        path = receipt.with_name("benchmark-setup.json")
+        if not path.is_file() or path.is_symlink() or path.stat().st_mode & 0o777 != 0o600:
+            raise RuntimeError("actor did not publish a private benchmark setup handoff")
+        handoff = json.loads(path.read_bytes())
+        if (handoff.get("campaign", {}).get("nonce") != campaign_nonce
+                or handoff.get("owner_receipt_sha256") != sha256(raw).hexdigest()):
+            raise RuntimeError("benchmark setup handoff does not bind the campaign and receipt")
+
+
 def run(actor, axon, orders_fixture, serve, storage_parent, benchmark_packet=None,
         observer=False, campaign_nonce=None):
     observer_options(benchmark_packet, serve, observer, campaign_nonce)
@@ -266,6 +280,8 @@ def run(actor, axon, orders_fixture, serve, storage_parent, benchmark_packet=Non
                     time.sleep(0.05)
                 if not receipt.exists():
                     raise RuntimeError(f"owner qualification failed; see {actor_log}")
+                if observer:
+                    check_observer_handoff(receipt, campaign_nonce)
                 print(receipt, flush=True)
                 shutdown_deadline = deadline + (3600 if serve else 0)
                 while owner.poll() is None and minio.poll() is None:

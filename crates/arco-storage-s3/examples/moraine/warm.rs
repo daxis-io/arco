@@ -8,6 +8,43 @@ use arco_core::ScopedStorage;
 use serde_json::{Value, json};
 use std::{sync::Arc, time::Instant};
 
+async fn stock_create(
+    store: ScopedStorage,
+    workspace: &str,
+    bindings: &CatalogAuthorityBindings,
+    args: &[String; 3],
+) -> Result<Value> {
+    let CatalogAuthority::ControlV1(authority) = CatalogAuthority::control_v1_bound(
+        store,
+        StateScope::new(TENANT, workspace, "catalog"),
+        bindings,
+    )?
+    else {
+        return Err("expected bound control authority".into());
+    };
+    let authority = authority.with_projection_notifier(Arc::new(moraine::NoDelivery));
+    let [key, name, description] = args;
+    Ok(json!({"status":"returned","value":keyed_create(&authority,key,name,description).await?}))
+}
+
+pub async fn replay(store: ScopedStorage, workspace: &str, args: &[String]) -> Result<Value> {
+    let [arm, args @ ..] = args else {
+        return Err("expected replay arm and request".into());
+    };
+    let args: &[String; 3] = args.try_into()?;
+    match arm.as_str() {
+        "stock" => {
+            let bindings = CatalogAuthorityBindings::new([CatalogAuthorityBinding::control_v1(
+                TENANT, workspace,
+            )])?;
+            stock_create(store, workspace, &bindings, args).await
+        }
+        "inline" => Box::pin(inline::replay_warm(&store, workspace, args, 4)).await,
+        "canonical" => Box::pin(inline::replay_warm(&store, workspace, args, 0)).await,
+        _ => Err("unknown replay arm".into()),
+    }
+}
+
 pub async fn pair(store: ScopedStorage, workspace: &str, args: &[String]) -> Result<Value> {
     let [arm, seed, first, second] = args else {
         return Err("expected arm and three keys".into());
@@ -42,17 +79,7 @@ pub async fn pair(store: ScopedStorage, workspace: &str, args: &[String]) -> Res
         emit(&json!({"phase":phase}))?;
         let start = Instant::now();
         let ack = if command == "stock" {
-            let CatalogAuthority::ControlV1(stock) = CatalogAuthority::control_v1_bound(
-                store.clone(),
-                StateScope::new(TENANT, workspace, "catalog"),
-                &bindings,
-            )?
-            else {
-                return Err("expected bound control authority".into());
-            };
-            let stock = stock.with_projection_notifier(Arc::new(moraine::NoDelivery));
-            let [key, name, description] = &args;
-            json!({"status":"returned","value":keyed_create(&stock,key,name,description).await?})
+            stock_create(store.clone(), workspace, &bindings, &args).await?
         } else {
             // The private renderer has no copy of the scope's provider marker.
             if load_format_gate(&store, FormatAccess::Write)

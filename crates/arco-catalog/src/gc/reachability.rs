@@ -296,7 +296,6 @@ impl<'a> RetainedAuthorityRoots<'a> {
         self.next_inner(None).await
     }
 
-    #[cfg(any(test, feature = "test-utils"))]
     pub(crate) async fn next_bounded(
         &mut self,
         budget: &mut crate::workspace_io_budget::WorkspaceIoBudget,

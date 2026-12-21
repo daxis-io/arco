@@ -28,6 +28,9 @@ test-utils = ["arco-core/test-utils", "dep:proptest", "dep:tempfile", "dep:alloc
 experimental-parallel-publication = []
 # Experimental captures and GC protection; no production token or layout admission.
 experimental-indexed-capture = ["dep:arco-indexed-state"]
+# Qualification only: compiles crash points that abort the process when armed by
+# environment. Never enabled by a release build; see the storage access contract.
+fault-injection = []
 # The normal ADR-045 format-capability marker writer, for cutover tooling
 # and tests. P3b orphan recovery has a separate, receipt-bound writer. Only dev-dependencies enable it, and the
 # storage access contract test checks that the binary packages' normal builds
@@ -84,6 +87,8 @@ tempfile = { workspace = true, optional = true }
 arrow = { workspace = true, features = ["ipc_compression"] }
 allocation-counter = "0.8.1"
 arco-proto = { path = "../arco-proto" }
+arco-storage-s3 = { path = "../arco-storage-s3" }
+object_store = { workspace = true, features = ["qualification-http-observer"] }
 tokio-test = { workspace = true }
 criterion = { workspace = true }
 metrics-exporter-prometheus = { workspace = true }

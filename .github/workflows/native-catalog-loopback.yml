@@ -15,7 +15,7 @@ on:
       - 'crates/arco-storage-s3/**'
       - 'scripts/tests/catalog_*.py'
       - 'scripts/tests/moraine_one_put_loopback.py'
-      - 'vendor/object_store-0.11.2/**'
+      - 'vendor/object_store-0.14.3/**'
 
 permissions:
   contents: read

@@ -11,8 +11,8 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use uuid::Uuid;
 
-use arco_core::IcebergPaths;
 use arco_core::storage::{StorageBackend, WritePrecondition, WriteResult};
+use arco_core::{Error as StorageError, IcebergPaths};
 
 use crate::error::{IcebergError, IcebergResult};
 use crate::paths::{ICEBERG_POINTER_PREFIX, iceberg_pointer_path};
@@ -80,6 +80,19 @@ pub struct IcebergTablePointer {
     /// visibility. See `PendingPointerUpdate` for details.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending: Option<PendingPointerUpdate>,
+
+    /// Immutable receipt selected by the CAS that advanced this metadata head.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selected_publication: Option<PublicationReceiptRef>,
+}
+
+/// Identifies a table-scoped immutable publication receipt and its exact bytes.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PublicationReceiptRef {
+    /// The marker event that identifies the publication attempt.
+    pub event_id: ulid::Ulid,
+    /// SHA-256 of the encoded receipt.
+    pub sha256: String,
 }
 
 impl IcebergTablePointer {
@@ -112,6 +125,7 @@ impl IcebergTablePointer {
             updated_at: Utc::now(),
             updated_by: UpdateSource::Unknown,
             pending: None,
+            selected_publication: None,
         }
     }
 
@@ -154,6 +168,7 @@ impl IcebergTablePointer {
         if let Some(pending) = self.pending.take() {
             self.previous_metadata_location = Some(self.current_metadata_location);
             self.current_metadata_location = pending.metadata_location;
+            self.selected_publication = None;
             if let Some(snapshot_id) = pending.snapshot_id {
                 self.current_snapshot_id = Some(snapshot_id);
             }
@@ -386,6 +401,10 @@ pub enum CasResult {
 #[async_trait]
 pub trait PointerStore: Send + Sync {
     /// Loads a pointer and its version.
+    ///
+    /// The tuple carries no read provenance. Backends without coherent reads
+    /// can supply it via separate HEAD and GET requests. Evidence-producing
+    /// callers must obtain their observation through a coherent-only read.
     async fn load(
         &self,
         table_uuid: &Uuid,
@@ -420,29 +439,41 @@ pub trait PointerStore: Send + Sync {
 }
 
 /// Implementation of `PointerStore` using `StorageBackend`.
+///
+/// A coherent GET that reports `NotFound` returns `Ok(None)` directly. The
+/// exact unsupported signal selects the legacy split read, where a missing
+/// HEAD returns `Ok(None)` and any subsequent GET failure is internal. All
+/// other coherent read failures return an internal error.
 pub struct PointerStoreImpl<S> {
     storage: Arc<S>,
+    require_coherent_read: bool,
 }
 
 impl<S: StorageBackend> PointerStoreImpl<S> {
     /// Creates a new pointer store.
     #[must_use]
     pub fn new(storage: Arc<S>) -> Self {
-        Self { storage }
+        Self {
+            storage,
+            require_coherent_read: false,
+        }
     }
-}
 
-#[async_trait]
-impl<S: StorageBackend> PointerStore for PointerStoreImpl<S> {
-    async fn load(
+    /// Configures reads to require bytes and version from the same GET.
+    pub(crate) fn require_coherent_read(mut self, required: bool) -> Self {
+        self.require_coherent_read = required;
+        self
+    }
+
+    // Compatibility for the exact unsupported-operation signal. A version from
+    // this path can describe a different object than the bytes returned by GET.
+    async fn load_unbound(
         &self,
-        table_uuid: &Uuid,
+        path: &str,
     ) -> IcebergResult<Option<(IcebergTablePointer, ObjectVersion)>> {
-        let path = IcebergTablePointer::storage_path(table_uuid);
-
         let meta = self
             .storage
-            .head(&path)
+            .head(path)
             .await
             .map_err(|e| IcebergError::Internal {
                 message: format!("Failed to check pointer existence: {e}"),
@@ -454,18 +485,45 @@ impl<S: StorageBackend> PointerStore for PointerStoreImpl<S> {
 
         let bytes = self
             .storage
-            .get(&path)
+            .get(path)
             .await
             .map_err(|e| IcebergError::Internal {
                 message: format!("Failed to read pointer: {e}"),
             })?;
 
-        let pointer: IcebergTablePointer =
-            serde_json::from_slice(&bytes).map_err(|e| IcebergError::Internal {
-                message: format!("Failed to parse pointer: {e}"),
-            })?;
+        decode_pointer(&bytes, meta.version).map(Some)
+    }
+}
 
-        Ok(Some((pointer, ObjectVersion::new(meta.version))))
+fn decode_pointer(
+    bytes: &[u8],
+    version: String,
+) -> IcebergResult<(IcebergTablePointer, ObjectVersion)> {
+    let pointer = serde_json::from_slice(bytes).map_err(|e| IcebergError::Internal {
+        message: format!("Failed to parse pointer: {e}"),
+    })?;
+    Ok((pointer, ObjectVersion::new(version)))
+}
+
+#[async_trait]
+impl<S: StorageBackend> PointerStore for PointerStoreImpl<S> {
+    async fn load(
+        &self,
+        table_uuid: &Uuid,
+    ) -> IcebergResult<Option<(IcebergTablePointer, ObjectVersion)>> {
+        let path = IcebergTablePointer::storage_path(table_uuid);
+        // shortcut: use the addressable limit to preserve existing pointers with
+        // uncapped refs and strings, set a smaller bound once the schema has a size contract.
+        match self.storage.get_bounded_with_meta(&path, usize::MAX).await {
+            Ok((bytes, meta)) => decode_pointer(&bytes, meta.version).map(Some),
+            Err(StorageError::UnsupportedOperation {
+                operation: "get_bounded_with_meta",
+            }) if !self.require_coherent_read => self.load_unbound(&path).await,
+            Err(StorageError::NotFound(_)) => Ok(None),
+            Err(e) => Err(IcebergError::Internal {
+                message: format!("Failed to read pointer: {e}"),
+            }),
+        }
     }
 
     async fn create(
@@ -623,6 +681,7 @@ mod tests {
                 principal: Some("user@example.com".to_string()),
             },
             pending: None,
+            selected_publication: None,
         };
 
         let json = serde_json::to_string_pretty(&pointer).expect("serialization failed");
@@ -630,6 +689,7 @@ mod tests {
             serde_json::from_str(&json).expect("deserialization failed");
 
         assert_eq!(pointer, parsed);
+        assert!(!json.contains("selected_publication"));
     }
 
     #[test]
@@ -676,6 +736,10 @@ mod tests {
     fn test_finalize_pending() {
         let mut pointer = IcebergTablePointer::new(Uuid::new_v4(), "base.json".to_string());
         pointer.last_sequence_number = 1;
+        pointer.selected_publication = Some(PublicationReceiptRef {
+            event_id: ulid::Ulid::new(),
+            sha256: "digest".to_owned(),
+        });
         pointer.pending = Some(PendingPointerUpdate {
             tx_id: "tx-123".to_string(),
             metadata_location: "new.json".to_string(),
@@ -684,9 +748,17 @@ mod tests {
             prepared_at: Utc::now(),
         });
 
+        let aborted = pointer.clone().without_pending();
+        assert_eq!(aborted.selected_publication, pointer.selected_publication);
+        assert_eq!(
+            aborted.current_metadata_location,
+            pointer.current_metadata_location
+        );
+
         let finalized = pointer.finalize_pending();
 
         assert!(!finalized.has_pending());
+        assert!(finalized.selected_publication.is_none());
         assert_eq!(finalized.current_metadata_location, "new.json");
         assert_eq!(
             finalized.previous_metadata_location,

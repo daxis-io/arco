@@ -16,6 +16,7 @@
     clippy::too_many_lines
 )]
 
+use std::collections::BTreeMap;
 use std::ops::Range;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -578,6 +579,76 @@ async fn expiry_winning_the_completion_compaction_race_has_no_finished_receipt()
         !state.idempotency_keys.contains_key(&finished),
         "dropped completion unexpectedly gained a finished receipt"
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn pointer_loss_before_completion_compaction_refuses_without_publishing() -> Result<()> {
+    let backend = Arc::new(GatedBackend::default());
+    let harness = Harness::new(backend.clone(), DEFAULT_CAP).await?;
+    let pointer_path = arco_flow::orchestration_manifest_pointer_path();
+    let pointer = harness.storage.get_raw(pointer_path).await?;
+    let history = || async {
+        Ok::<_, arco_core::Error>(
+            harness
+                .storage
+                .list_meta("state/orchestration/")
+                .await?
+                .into_iter()
+                .filter(|meta| meta.path.as_str() != pointer_path)
+                .map(|meta| (meta.path.to_string(), meta.version))
+                .collect::<BTreeMap<_, _>>(),
+        )
+    };
+    let before = history().await?;
+    let (paused, release) = backend.arm(Pause::CompactionLock);
+    let token = harness.token();
+    let callback = harness.callback_with(
+        "completed",
+        &token,
+        json!({
+            "attempt": harness.attempt, "attemptId": harness.attempt_id,
+            "workerId": "worker-1", "outcome": "SUCCEEDED",
+        }),
+    );
+    let lose_pointer = async {
+        tokio::time::timeout(Duration::from_secs(10), paused)
+            .await
+            .context("completion did not reach the compaction lock")?
+            .context("completion compaction gate dropped")?;
+        harness.storage.delete(pointer_path).await?;
+        release
+            .send(())
+            .map_err(|()| anyhow::anyhow!("completion stopped before release"))
+    };
+    let (reply, fault) = tokio::join!(callback, lose_pointer);
+    fault?;
+    let (status, response) = reply?;
+    assert_eq!(status, StatusCode::CONFLICT, "{response}");
+    assert_eq!(response["code"], "CONFLICT");
+    let compactor = MicroCompactor::new(harness.storage.clone());
+    let refusal = compactor.load_state().await.unwrap_err();
+    assert!(matches!(
+        refusal,
+        arco_flow::error::Error::MissingManifestPointer { .. }
+    ));
+    assert_eq!(response["message"], refusal.to_string());
+    assert_eq!(history().await?, before);
+
+    // Re-expose the unchanged selection in memory to inspect its receipts.
+    assert!(matches!(
+        harness
+            .storage
+            .put_raw(pointer_path, pointer, WritePrecondition::DoesNotExist)
+            .await?,
+        WriteResult::Success { .. },
+    ));
+    let (_, state) = compactor.load_state().await?;
+    let finished = format!(
+        "finished:{}:{}:{}",
+        harness.run_id, harness.task_key, harness.attempt
+    );
+    assert!(!state.idempotency_keys.contains_key(&finished));
     Ok(())
 }
 

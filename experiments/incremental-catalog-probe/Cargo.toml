@@ -20,14 +20,16 @@ serde_json = { version = "1", features = ["raw_value"] }
 sha2 = "0.10"
 
 [dev-dependencies]
-object_store = { version = "0.11.2", features = ["aws", "qualification-http-observer"] }
+object_store = { version = "0.14.3", features = ["aws", "qualification-http-observer"] }
 arco-catalog = { path = "../../crates/arco-catalog", default-features = false, features = ["test-utils"] }
 arco-storage-s3 = { path = "../../crates/arco-storage-s3" }
 async-trait = "0.1"
 tokio = { version = "1.52", features = ["full"] }
 
 [patch.crates-io]
-object_store = { path = "../../vendor/object_store-0.11.2" }
+object_store = { path = "../../vendor/object_store-0.14.3" }
+thrift = { path = "../../vendor/thrift-0.17.1" }
+arrow-data-54 = { package = "arrow-data", path = "../../vendor/arrow-data-54.3.1" }
 
 [lints.rust]
 unsafe_code = "forbid"

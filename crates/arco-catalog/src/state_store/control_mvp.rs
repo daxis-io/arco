@@ -167,10 +167,12 @@ pub(crate) use retained::{RetainedSourcePublication, VerifiedRetainedPointer};
 #[cfg(all(test, feature = "test-utils"))]
 mod authority8_tests;
 mod read_cache;
+mod read_evidence;
 pub use read_cache::{
     ControlMvpReadCache, ControlMvpReadCacheConfig, ControlMvpReadCachePoolStatistics,
     ControlMvpReadCacheStatistics,
 };
+use read_evidence::{ControlReadInput, ControlReadLayout};
 pub(crate) mod maintenance;
 use integrity::{
     AgeAnchorV1, AnchorParent, CheckpointValidation, HistoryAnchor, HistoryLink, PinnedSequenceV1,
@@ -503,15 +505,9 @@ impl ControlMvpStateStore {
             .ok_or_else(|| validation_failed("identity root lifecycle is not admitted"))
     }
 
-    async fn authenticated_token_format(&self, token: &StateToken) -> Result<u32> {
-        #[derive(Deserialize)]
-        struct Format {
-            format_version: u32,
-        }
-        if token.scope() != &self.scope {
-            return Err(validation_failed("retained token scope mismatch"));
-        }
-        let witness = token.manifest_witness()?;
+    async fn authenticated_token_layout(&self, token: &StateToken) -> Result<ControlReadLayout> {
+        let input = ControlReadInput::bind(self, token)?;
+        let (token, witness) = input.for_store(self)?;
         let bytes = self
             .get_json(
                 &self.paths.manifest_object(token.authority_manifest_id()),
@@ -524,13 +520,7 @@ impl ControlMvpStateStore {
             Some(witness),
             "retained manifest format witness",
         )?;
-        let header: Format = decode_json(&bytes, "retained manifest format")?;
-        if !matches!(header.format_version, CONTROL_MVP_FORMAT_VERSION | 8) {
-            return Err(CatalogError::UnsupportedAuthorityFormat {
-                message: "unsupported retained authority format".into(),
-            });
-        }
-        Ok(header.format_version)
+        ControlReadLayout::decode(&bytes)
     }
 
     async fn scan_bounded_base(
@@ -2893,8 +2883,7 @@ impl ControlMvpStateStore {
                         && reference.logical_sequence() == token.logical_sequence()
                         && reference.manifest_sha256() == checksum
                         && token
-                            .expected_manifest_sha256
-                            .as_ref()
+                            .control_manifest_witness()
                             .is_some_and(|witness| checksum == format!("sha256:{witness}"))
                 })
                 .await?
@@ -2962,7 +2951,7 @@ impl ControlMvpStateStore {
 
     fn token(&self, manifest_id: String, logical_sequence: u64) -> StateToken {
         StateToken {
-            expected_manifest_sha256: None,
+            authority_evidence: None,
             scope: self.scope.clone(),
             logical_sequence,
             authority_manifest_id: manifest_id,
@@ -3915,7 +3904,7 @@ fn layout_maintenance_intent_for_manifest(
         invariant_violation("control MVP layout generation cannot advance beyond u64::MAX")
     })?;
     let token = StateToken {
-        expected_manifest_sha256: None,
+        authority_evidence: None,
         scope: scope.clone(),
         logical_sequence,
         authority_manifest_id: manifest_id.to_string(),
@@ -6838,7 +6827,7 @@ impl ControlMvpTxn {
             "control MVP manifest",
         )?;
         let manifest_checksum = sha256_hex(&manifest_bytes);
-        committed_token.expected_manifest_sha256 = Some(manifest_checksum.clone());
+        committed_token = committed_token.with_manifest_witness(manifest_checksum.clone());
         let pointer = ControlMvpPointer {
             reclamation_generation: base.reclamation_generation,
             format_version: CONTROL_MVP_FORMAT_VERSION,
@@ -7028,7 +7017,7 @@ impl ArcoStateReader for ControlMvpStateStore {
     async fn scan(&self, request: ScanRequest) -> Result<ScanPage> {
         request.validate_for_scope(&self.scope)?;
         if let Some(token) = request.continuation_token() {
-            if self.authenticated_token_format(token).await? == 8 {
+            if self.authenticated_token_layout(token).await? == ControlReadLayout::BoundedV8 {
                 let base = self.read_bounded_token(token).await?;
                 return self.scan_bounded_base(&base, request).await;
             }
@@ -7228,7 +7217,7 @@ impl ControlMvpStateStore {
                 "StateToken scope does not match control MVP store",
             ));
         }
-        if self.authenticated_token_format(&token).await? == 8 {
+        if self.authenticated_token_layout(&token).await? == ControlReadLayout::BoundedV8 {
             let base = self.read_bounded_token(&token).await?;
             return Ok(ControlMvpRetainedReader {
                 scope: self.scope.clone(),
@@ -11637,6 +11626,7 @@ fn segment_capacity_error(level: ControlMvpSegmentLevel, message: &str) -> Catal
 #[cfg(test)]
 mod tests {
     mod parallel_publication;
+    mod token_evidence;
 
     use std::ops::Range;
     use std::panic::{AssertUnwindSafe, catch_unwind};

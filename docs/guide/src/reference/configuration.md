@@ -310,3 +310,84 @@ Service mode and one-shot mode both support environment-based defaults for tenan
 ## Repository Automation
 
 - `tools/xtask/src/main.rs` contains repository checks, ADR/parity validation, and hygiene gates.
+
+## Experimental indexed capture (Rust library only)
+
+The default-off `arco-catalog/experimental-indexed-capture` Cargo feature exposes
+`state_store::indexed_capture::IndexedCaptureStore`. It saves and reopens exact
+experimental indexed selections using the existing retention lock and durable
+mutation epoch. Enabling it adds no HTTP route, catalog routing switch or
+production `StateToken` issuer.
+
+`capture` accepts an identifier and deadline. Reusing the identifier requires
+the original deadline and returns the original source. The current prototype
+supports future deadlines within the existing 30-day bounded source window;
+longer requests fail instead of being truncated. It adds no minimum retention
+window and does not replace configured production checkpoint retention.
+`resolve` rejects expired, corrupt, wrong-scope or incompatible records. Reads
+never renew a deadline or pin the referenced objects.
+
+A saved record is **not a registered GC root or production retained reference**.
+The prototype does not implement complete dependency protection or production
+restore/cutover. Callers must continue using the existing production authority
+for those guarantees, and must not convert experimental tokens into production
+tokens. Fresh authorization remains the catalog command owner's responsibility.
+An unresolved publication or cancellation leaves the durable epoch in flight;
+lease expiry alone does not permit automatic recovery.
+
+Run the focused synthetic tests with:
+
+```sh
+cargo test --locked -p arco-catalog \
+  --features test-utils,experimental-indexed-capture --lib indexed_capture
+```
+
+The experimental capture adapter's `dependency_paths` operation returns a
+conservative, sorted inventory for reads of the captured current revision.
+It uses a fresh cache, fails on missing dependencies or exhausted budgets, and
+creates no protection. Its 32-range/512-KiB and 256-page limits deliberately reject
+larger inventories. For larger sources, `inventory(id)` starts an in-process
+cursor; call `advance().await` until `paths()` returns the complete inventory.
+Each step visits at most eight new pages within the normal 32-range/512-KiB
+budget, with a 100,000-page total limit. The adapter checks the original record
+bytes/version and deadline between steps and rejects expiry before committing
+progress. Reads never renew retention. Process death requires restarting this
+preparation. Neither operation registers protection; the existing GC owner still
+needs coordinated closure publication and revalidation before production
+admission. Do not use an inventory to authorize deletion.
+
+The same opt-in feature now supports `IndexedCaptureStore::protect(capture_id,
+pin_id)` for experimental current-revision closures. Supply a canonical `pin_`
+ULID as the retry identity. Preparation runs under the existing workspace
+retention lock and mutation epoch, then selects an immutable pin only after
+reading the complete captured closure. The descriptor records scope, capture
+bytes, object versions, creation time and the capture's existing deadline.
+Retries return the original source and deadline; a new capture cannot replace
+an existing pin. Incomplete immutable revisions are reconciled before selection.
+
+The existing generic GC and streamed retained-root inventory recognize these
+pins. Missing or replaced source objects fail root resolution; expiration uses
+the existing pin clock and does not renew the capture. This pilot admits at most
+256 dependency objects in a 64-KiB descriptor. The bounded control-GC planner uses its existing I/O budget and records exact
+object versions for revalidation, so indexed roots do not disable unrelated
+control reclamation. Binaries without the feature reject the unknown target rather
+than collecting through it. No production token, authority-layout selection,
+permission decision, indexed reclamation policy or restore cutover is enabled.
+
+Migration note for opt-in consumers: enabling this feature adds
+`RetentionTarget::ExperimentalIndexedCapture(String)` to the public exhaustive
+Rust enum and the `experimental_indexed_capture` JSON target kind. Existing
+exhaustive matches must handle the new variant explicitly, usually by rejecting
+it outside the experimental owner. Feature-disabled wire decoding continues to
+reject it. Keep capable GC/readers deployed while any experimental pin metadata
+exists, including expired selectors; disabling the feature is not a rollback or
+a metadata migration. Retire that metadata under retention coordination before
+removing the reader capability. Default feature consumers gain no new variant.
+
+With that experimental feature, `get_many_protected(pin_id, keys).await` reads up
+to 128 indexed keys from the selected pin's captured current revision. It checks
+the pin before and after the read and verifies only the immutable objects used
+by those point lookups. It works with live HEAD absent, does not renew retention,
+and returns an error for expiry, changed evidence, missing data or a wrong codec.
+The read remains bounded by the engine's normal range/byte limits plus the
+workspace metadata budget. It grants no permission or production StateToken.

@@ -9,6 +9,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::compaction_client::compact_orchestration_events_fenced;
+use crate::orchestration::compactor::pointer::{self, ReadPointer};
 use crate::orchestration::compactor::{
     DepResolution, FoldState, MicroCompactor, OrchestrationManifest, OrchestrationManifestPointer,
     RunRow, RunState as FoldRunState, TaskRow, TaskState as FoldTaskState,
@@ -26,6 +27,18 @@ const DEFAULT_RUN_LIST_LIMIT: usize = 20;
 const DEFAULT_MAX_RUN_LIST_LIMIT: usize = 100;
 const LABEL_PARENT_RUN_ID: &str = "arco.parent_run_id";
 const LABEL_RERUN_KIND: &str = "arco.rerun.kind";
+
+/// Checks that the workspace has a selected or pending pointer before staging effects.
+///
+/// The probe fetches the body so it can refuse a claim before callers create a
+/// snapshot hold or freeze a plan. A healthy pointer takes one storage request.
+///
+/// # Errors
+/// Returns an error if the pointer is absent, unreadable, or claimed.
+pub async fn require_workspace_pointer(storage: &ScopedStorage) -> crate::error::Result<()> {
+    pointer::read(storage, ReadPointer::LegacyEffects).await?;
+    Ok(())
+}
 
 /// Proves that an exact orchestration manifest and event batch belong to the
 /// currently selected immutable manifest lineage.
@@ -53,8 +66,8 @@ pub async fn validate_selected_orchestration_publication(
         ));
     }
 
-    let pointer_bytes = crate::orchestration::compactor::bootstrap::read_pointer(storage).await?;
-    let mut ancestry = SelectedAncestry::new(storage, &pointer_bytes)?;
+    let pointer = pointer::read(storage, ReadPointer::Logical).await?;
+    let mut ancestry = SelectedAncestry::new(storage, pointer.decoded.selected()?)?;
     let target_path = orchestration_manifest_snapshot_path(target_manifest_id);
     let mut target_published_at = None;
     while let Some((current_path, _, manifest)) = ancestry.next().await? {
@@ -106,12 +119,11 @@ pub(crate) struct SelectedAncestry<'a> {
 }
 
 impl<'a> SelectedAncestry<'a> {
-    pub(crate) fn new(storage: &'a ScopedStorage, pointer: &[u8]) -> crate::error::Result<Self> {
+    pub(crate) fn new(
+        storage: &'a ScopedStorage,
+        pointer: &OrchestrationManifestPointer,
+    ) -> crate::error::Result<Self> {
         use crate::error::Error;
-        let pointer: OrchestrationManifestPointer =
-            serde_json::from_slice(pointer).map_err(|e| {
-                Error::serialization(format!("invalid orchestration manifest pointer: {e}"))
-            })?;
         if pointer.manifest_path != orchestration_manifest_snapshot_path(&pointer.manifest_id) {
             return Err(Error::serialization(
                 "orchestration manifest pointer path is non-canonical",
@@ -120,7 +132,7 @@ impl<'a> SelectedAncestry<'a> {
         Ok(Self {
             storage,
             path: Some(pointer.manifest_path.clone()),
-            pointer,
+            pointer: pointer.clone(),
             child: None,
         })
     }
@@ -609,7 +621,9 @@ impl OrchestrationStateService {
             .map_err(crate::error::Error::from)?;
 
         let outcome = async {
-            let (_, state) = self.load_state().await?;
+            let (_, state) = MicroCompactor::new(self.storage.clone())
+                .load_state_for_legacy_effects()
+                .await?;
             let run = state
                 .runs
                 .get(&run_id)

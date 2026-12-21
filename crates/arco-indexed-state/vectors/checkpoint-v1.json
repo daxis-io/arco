@@ -1,0 +1,178 @@
+[
+  {
+    "scope": "tenant=tenant/workspace=workspace",
+    "node": {
+      "Leaf": [
+        [
+          "p/a",
+          {
+            "generation": 0,
+            "expires_at_ms": null,
+            "value": "Af8="
+          }
+        ]
+      ]
+    },
+    "wire": "{\"Leaf\":[[\"p/a\",{\"generation\":0,\"expires_at_ms\":null,\"value\":\"Af8=\"}]]}",
+    "reference": {
+      "digest": "99c7fa835f95cfa96403bbf8b288d411c5c9fffbcd36edaae5ca9e9b55fba524",
+      "bytes": 71,
+      "level": 0,
+      "count": 1,
+      "first": "p/a",
+      "last": "p/a"
+    }
+  },
+  {
+    "scope": "tenant=tenant/workspace=workspace",
+    "node": {
+      "Leaf": [
+        [
+          "r/00000000000000000000",
+          {
+            "generation": 0,
+            "expires_at_ms": null,
+            "value": "dG9rZW4tZml4dHVyZQ=="
+          }
+        ]
+      ]
+    },
+    "wire": "{\"Leaf\":[[\"r/00000000000000000000\",{\"generation\":0,\"expires_at_ms\":null,\"value\":\"dG9rZW4tZml4dHVyZQ==\"}]]}",
+    "reference": {
+      "digest": "8ff1e1e64626f64a39ff1cdad670a043f5a9a0a72f8bc157b2dc4e2cba260d0d",
+      "bytes": 106,
+      "level": 0,
+      "count": 1,
+      "first": "r/00000000000000000000",
+      "last": "r/00000000000000000000"
+    }
+  },
+  {
+    "scope": "tenant=tenant/workspace=workspace",
+    "node": {
+      "Branch": [
+        {
+          "page": {
+            "digest": "99c7fa835f95cfa96403bbf8b288d411c5c9fffbcd36edaae5ca9e9b55fba524",
+            "bytes": 71,
+            "level": 0,
+            "count": 1,
+            "first": "p/a",
+            "last": "p/a"
+          },
+          "path": "experiments/indexed-journal-v3/checkpoints/1111111111111111111111111111111111111111111111111111111111111111.bin",
+          "offset": 0
+        },
+        {
+          "page": {
+            "digest": "8ff1e1e64626f64a39ff1cdad670a043f5a9a0a72f8bc157b2dc4e2cba260d0d",
+            "bytes": 106,
+            "level": 0,
+            "count": 1,
+            "first": "r/00000000000000000000",
+            "last": "r/00000000000000000000"
+          },
+          "path": "experiments/indexed-journal-v3/checkpoints/1111111111111111111111111111111111111111111111111111111111111111.bin",
+          "offset": 71
+        }
+      ]
+    },
+    "wire": "{\"Branch\":[{\"page\":{\"digest\":\"99c7fa835f95cfa96403bbf8b288d411c5c9fffbcd36edaae5ca9e9b55fba524\",\"bytes\":71,\"level\":0,\"count\":1,\"first\":\"p/a\",\"last\":\"p/a\"},\"path\":\"experiments/indexed-journal-v3/checkpoints/1111111111111111111111111111111111111111111111111111111111111111.bin\",\"offset\":0},{\"page\":{\"digest\":\"8ff1e1e64626f64a39ff1cdad670a043f5a9a0a72f8bc157b2dc4e2cba260d0d\",\"bytes\":106,\"level\":0,\"count\":1,\"first\":\"r/00000000000000000000\",\"last\":\"r/00000000000000000000\"},\"path\":\"experiments/indexed-journal-v3/checkpoints/1111111111111111111111111111111111111111111111111111111111111111.bin\",\"offset\":71}]}",
+    "reference": {
+      "digest": "0dd1b7374fdabf8f201cdc0bf22248270be7001bb63c2856f4ed52feeb85ce62",
+      "bytes": 606,
+      "level": 1,
+      "count": 2,
+      "first": "p/a",
+      "last": "r/00000000000000000000"
+    }
+  },
+  {
+    "scope": "tenant=tenant/workspace=foreign",
+    "node": {
+      "Leaf": [
+        [
+          "p/a",
+          {
+            "generation": 0,
+            "expires_at_ms": null,
+            "value": "Af8="
+          }
+        ]
+      ]
+    },
+    "wire": "{\"Leaf\":[[\"p/a\",{\"generation\":0,\"expires_at_ms\":null,\"value\":\"Af8=\"}]]}",
+    "reference": {
+      "digest": "f3449b1c8aff6de91cfba4c1365e6c93c44f6eb2aeaa0c15f38987fb48562e15",
+      "bytes": 71,
+      "level": 0,
+      "count": 1,
+      "first": "p/a",
+      "last": "p/a"
+    }
+  },
+  {
+    "scope": "tenant=tenant/workspace=foreign",
+    "node": {
+      "Leaf": [
+        [
+          "r/00000000000000000000",
+          {
+            "generation": 0,
+            "expires_at_ms": null,
+            "value": "dG9rZW4tZml4dHVyZQ=="
+          }
+        ]
+      ]
+    },
+    "wire": "{\"Leaf\":[[\"r/00000000000000000000\",{\"generation\":0,\"expires_at_ms\":null,\"value\":\"dG9rZW4tZml4dHVyZQ==\"}]]}",
+    "reference": {
+      "digest": "708eef27e7e1e1a75504d12710d3f51e2f936dd4743bb55c9a81ca492d3374e1",
+      "bytes": 106,
+      "level": 0,
+      "count": 1,
+      "first": "r/00000000000000000000",
+      "last": "r/00000000000000000000"
+    }
+  },
+  {
+    "scope": "tenant=tenant/workspace=foreign",
+    "node": {
+      "Branch": [
+        {
+          "page": {
+            "digest": "f3449b1c8aff6de91cfba4c1365e6c93c44f6eb2aeaa0c15f38987fb48562e15",
+            "bytes": 71,
+            "level": 0,
+            "count": 1,
+            "first": "p/a",
+            "last": "p/a"
+          },
+          "path": "experiments/indexed-journal-v3/checkpoints/1111111111111111111111111111111111111111111111111111111111111111.bin",
+          "offset": 0
+        },
+        {
+          "page": {
+            "digest": "708eef27e7e1e1a75504d12710d3f51e2f936dd4743bb55c9a81ca492d3374e1",
+            "bytes": 106,
+            "level": 0,
+            "count": 1,
+            "first": "r/00000000000000000000",
+            "last": "r/00000000000000000000"
+          },
+          "path": "experiments/indexed-journal-v3/checkpoints/1111111111111111111111111111111111111111111111111111111111111111.bin",
+          "offset": 71
+        }
+      ]
+    },
+    "wire": "{\"Branch\":[{\"page\":{\"digest\":\"f3449b1c8aff6de91cfba4c1365e6c93c44f6eb2aeaa0c15f38987fb48562e15\",\"bytes\":71,\"level\":0,\"count\":1,\"first\":\"p/a\",\"last\":\"p/a\"},\"path\":\"experiments/indexed-journal-v3/checkpoints/1111111111111111111111111111111111111111111111111111111111111111.bin\",\"offset\":0},{\"page\":{\"digest\":\"708eef27e7e1e1a75504d12710d3f51e2f936dd4743bb55c9a81ca492d3374e1\",\"bytes\":106,\"level\":0,\"count\":1,\"first\":\"r/00000000000000000000\",\"last\":\"r/00000000000000000000\"},\"path\":\"experiments/indexed-journal-v3/checkpoints/1111111111111111111111111111111111111111111111111111111111111111.bin\",\"offset\":71}]}",
+    "reference": {
+      "digest": "7c1f46d0af6ee004dbe9f0779842f369ee40b33172f322cc01dfdd9dded218a2",
+      "bytes": 606,
+      "level": 1,
+      "count": 2,
+      "first": "p/a",
+      "last": "r/00000000000000000000"
+    }
+  }
+]

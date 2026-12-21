@@ -282,6 +282,12 @@ impl From<CatalogError> for IcebergError {
             CatalogError::MaintenanceBackpressure { message } => {
                 map_authority_unavailable("catalog_authority_maintenance_backpressure", &message, 5)
             }
+            CatalogError::LockContended { message } => {
+                map_authority_unavailable("catalog_write_busy", &message, 5)
+            }
+            CatalogError::ConflictBudgetExhausted { message } => {
+                map_authority_unavailable("catalog_write_busy", &message, 1)
+            }
             CatalogError::UnsupportedAuthorityFormat { message } => {
                 tracing::warn!(internal_error = %message, "unsupported Iceberg catalog authority format");
                 // Iceberg clients read `type` and the HTTP status; the stable
@@ -503,5 +509,30 @@ mod tests {
             IcebergError::idempotency_key_conflict().error_type(),
             "CommitFailedException"
         );
+    }
+
+    #[test]
+    fn conflict_budget_exhaustion_is_retryable_unavailable_and_not_a_commit_conflict() {
+        let busy = IcebergError::from(CatalogError::ConflictBudgetExhausted {
+            message:
+                "control catalog conflict retry budget exhausted after 1.5 seconds: head moved"
+                    .to_string(),
+        });
+        match busy {
+            IcebergError::ServiceUnavailable {
+                message,
+                retry_after_seconds,
+            } => {
+                assert!(message.starts_with("catalog_write_busy"), "{message}");
+                assert!(!message.contains("head moved"));
+                assert_eq!(retry_after_seconds, Some(1));
+            }
+            other => panic!("unexpected error: {other:?}"),
+        }
+
+        let conflict = IcebergError::from(CatalogError::CasFailed {
+            message: "head moved".to_string(),
+        });
+        assert_eq!(conflict.status_code(), StatusCode::CONFLICT);
     }
 }

@@ -5,6 +5,10 @@
     clippy::panic
 )]
 
+mod durable_checkpoint;
+mod frozen_preflight;
+mod lineage_revoke;
+
 use std::ops::Range;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -144,31 +148,6 @@ impl Fixture {
         tables: Vec<TableRecord>,
         null_parent: bool,
     ) -> String {
-        let storage = self.writer();
-        let manifest_id = format_manifest_id(seq);
-        let path = CatalogPaths::domain_manifest_snapshot(CatalogDomain::Catalog, &manifest_id);
-        let pointer_path = history::pointer_path(CatalogAuthorityKind::Legacy);
-        if seq == 1 {
-            let genesis = CatalogDomainManifest {
-                updated_at: DateTime::from_timestamp_millis(at_ms - 1).unwrap(),
-                ..CatalogDomainManifest::new()
-            };
-            let path = CatalogPaths::domain_manifest_snapshot(
-                CatalogDomain::Catalog,
-                &genesis.manifest_id,
-            );
-            storage
-                .put_raw(
-                    &path,
-                    serde_json::to_vec(&genesis).unwrap().into(),
-                    WritePrecondition::DoesNotExist,
-                )
-                .await
-                .unwrap();
-        }
-        let id = format_manifest_id(seq - 1);
-        let parent_path = CatalogPaths::domain_manifest_snapshot(CatalogDomain::Catalog, &id);
-        let parent_bytes = storage.get_raw(&parent_path).await.unwrap();
         let state = CatalogState {
             catalogs: vec![CatalogRecord {
                 id: CAT.into(),
@@ -194,13 +173,42 @@ impl Fixture {
             tables,
             ..CatalogState::empty()
         };
+        self.legacy_state(seq, at_ms, &state).await
+    }
+
+    async fn legacy_state(&self, seq: u64, at_ms: i64, state: &CatalogState) -> String {
+        let storage = self.writer();
+        let manifest_id = format_manifest_id(seq);
+        let path = CatalogPaths::domain_manifest_snapshot(CatalogDomain::Catalog, &manifest_id);
+        let pointer_path = history::pointer_path(CatalogAuthorityKind::Legacy);
+        if seq == 1 {
+            let genesis = CatalogDomainManifest {
+                updated_at: DateTime::from_timestamp_millis(at_ms - 1).unwrap(),
+                ..CatalogDomainManifest::new()
+            };
+            let path = CatalogPaths::domain_manifest_snapshot(
+                CatalogDomain::Catalog,
+                &genesis.manifest_id,
+            );
+            storage
+                .put_raw(
+                    &path,
+                    serde_json::to_vec(&genesis).unwrap().into(),
+                    WritePrecondition::DoesNotExist,
+                )
+                .await
+                .unwrap();
+        }
+        let id = format_manifest_id(seq - 1);
+        let parent_path = CatalogPaths::domain_manifest_snapshot(CatalogDomain::Catalog, &id);
+        let parent_bytes = storage.get_raw(&parent_path).await.unwrap();
         let snapshot_path = arco_core::storage_keys::StateKey::snapshot_attempt_dir(
             CatalogDomain::Catalog,
             seq,
             "fixture-attempt",
         )
         .to_string();
-        let snapshot = write_catalog_snapshot_in_dir(&storage, seq, &snapshot_path, &state, None)
+        let snapshot = write_catalog_snapshot_in_dir(&storage, seq, &snapshot_path, state, None)
             .await
             .unwrap();
         let at = DateTime::from_timestamp_millis(at_ms).unwrap();
@@ -765,11 +773,24 @@ async fn incomplete_metastore_history_has_no_proposals_or_impact() {
             ADMISSION,
         )
         .await;
+    fixture
+        .grant(
+            "direct",
+            grant("direct", X, Type::Table, "SELECT", ADMISSION),
+            ADMISSION,
+        )
+        .await;
     fixture.delete("ledger/metastore/g1.json").await;
     let plan = fixture.report(options()).await;
     assert!(finding(&plan, "incomplete_metastore_history", None));
     assert!(finding(&plan, "effective_admission_unproven", Some("g2")));
+    assert!(finding(
+        &plan,
+        "effective_admission_unproven",
+        Some("direct")
+    ));
     assert!(plan.plan.history_derived_mappings.is_empty());
+    assert!(plan.plan.direct_immutable_id_grants.is_empty());
     let impact = serde_json::to_value(&plan.plan.impact).unwrap();
     assert_eq!(impact["status"], "incomplete");
     assert_eq!(impact["additions"], json!([]));
@@ -1173,6 +1194,7 @@ async fn metastore_scope_reads_its_own_tenants_principals_without_writes() {
             .plan
             .pre_state
             .tenant_identity_head
+            .as_ref()
             .unwrap()
             .manifest_id,
         token.authority_manifest_id()
@@ -1185,12 +1207,32 @@ async fn metastore_scope_reads_its_own_tenants_principals_without_writes() {
             .any(|row| row.reason == "unbound_principal"
                 && row.principal_id.as_deref() == Some(principal.principal_id.as_str()))
     );
+    assert!(finding(
+        &report,
+        "direct_id_kind_unsupported",
+        Some("admin")
+    ));
+    assert!(report.has_blockers());
     let impact = serde_json::to_value(report.plan.impact).unwrap();
-    assert!(impact["removals"].as_array().unwrap().iter().any(|row| {
+    assert_eq!(impact["status"], "incomplete");
+    let manage_loss = |row: &Value| {
         row["principal_id"] == principal.principal_id
+            && row["object"]["object_type"] == "METASTORE"
+            && row["object"]["object_id"] == "metastore"
             && row["capability"] == "MANAGE"
+    };
+    assert!(impact["removals"].as_array().unwrap().iter().any(|row| {
+        manage_loss(row)
             && row["reason"] == "unbound_principal"
+            && row["legacy_matching_grant_ids"] == json!(["admin"])
     }));
+    assert!(
+        !impact["conditional_removals"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(manage_loss)
+    );
 }
 
 async fn write_legacy_genesis(storage: &ScopedStorage) {
@@ -1465,8 +1507,13 @@ async fn overlapping_direct_grant_prevents_false_loss_when_a_name_maps_elsewhere
         ("admit", "c.s.name", Type::Table, "SELECT"),
         ("independent-y", Y, Type::Table, "SELECT"),
     ] {
+        let at = if id == "independent-y" {
+            REUSE + 3_000
+        } else {
+            ADMISSION
+        };
         fixture
-            .grant(id, grant(id, key, kind, privilege, ADMISSION), ADMISSION)
+            .grant(id, grant(id, key, kind, privilege, at), at)
             .await;
     }
     let output = serde_json::to_value(fixture.report(options()).await).unwrap();
@@ -1870,6 +1917,7 @@ async fn legacy_landing_witness_preserves_recent_proofs_across_budget_and_trunca
     let approved = grant("approved", "c.s.name", Type::Table, "MODIFY", recent);
     for row in [
         grant("old", "c.s.name", Type::Table, "SELECT", OLD + 3_000),
+        grant("old-direct", X, Type::Table, "MODIFY", OLD + 3_000),
         grant("recent", "c.s.name", Type::Table, "SELECT", recent),
         grant("direct", CAT, Type::Catalog, "USE_CATALOG", recent),
         approved.clone(),
@@ -1899,6 +1947,11 @@ async fn legacy_landing_witness_preserves_recent_proofs_across_budget_and_trunca
             [&format_manifest_id(130), &format_manifest_id(129)]
         );
         assert!(finding(&report, boundary, Some("old")));
+        assert!(finding(
+            &report,
+            "direct_id_admission_unproven",
+            Some("old-direct")
+        ));
         assert!(!finding(&report, boundary, None));
         assert_eq!(
             report.plan.pre_state.catalog_history_boundary,
@@ -1973,9 +2026,14 @@ async fn control_writer_chronology_preserves_recent_proof_across_budget_and_trun
 
     let (mut fixture, catalog_id, manifest_ids) = long_control_history().await;
     fixture.principal("p", PrincipalKind::User, true).await;
-    for (id, stamp) in [("old", OLD + 3_000), ("recent", OLD + 263_000)] {
+    for (id, target, stamp) in [
+        ("old", "name", OLD + 3_000),
+        ("recent", "name", OLD + 263_000),
+        ("old-direct", catalog_id.as_str(), OLD + 3_000),
+        ("recent-direct", catalog_id.as_str(), OLD + 263_000),
+    ] {
         fixture
-            .grant(id, grant(id, "name", Type::Catalog, "SELECT", stamp), stamp)
+            .grant(id, grant(id, target, Type::Catalog, "SELECT", stamp), stamp)
             .await;
     }
     for boundary in [
@@ -2001,6 +2059,16 @@ async fn control_writer_chronology_preserves_recent_proof_across_budget_and_trun
             [&manifest_ids[129], &manifest_ids[128]]
         );
         assert!(finding(&report, boundary, Some("old")));
+        assert!(finding(
+            &report,
+            "direct_id_admission_unproven",
+            Some("old-direct")
+        ));
+        let [direct] = report.plan.direct_immutable_id_grants.as_slice() else {
+            panic!("recent direct proof should survive {boundary}");
+        };
+        assert_eq!(direct.pre_state.legacy_grant.grant_id, "recent-direct");
+        assert_eq!(direct.target.id, catalog_id);
         assert!(!finding(&report, boundary, None));
         assert_eq!(
             report.plan.pre_state.catalog_history_boundary,
@@ -2278,15 +2346,17 @@ async fn tenant_identity_grants_require_exact_retained_admission_but_use_current
             .get("foreign")
             .is_none()
     );
-    assert_eq!(first.plan.direct_immutable_id_grants.len(), 2);
-    for row in first.plan.direct_immutable_id_grants {
-        let expected = if row.pre_state.legacy_grant.grant_id == "older" {
-            &older
-        } else {
-            &current
-        };
+    assert!(first.plan.direct_immutable_id_grants.is_empty());
+    for (id, expected) in [("older", &older), ("current", &current)] {
+        assert!(finding(&first, "direct_id_kind_unsupported", Some(id)));
+        let row = first
+            .plan
+            .unresolved_grants
+            .iter()
+            .find(|row| row.legacy_grant.grant_id == id)
+            .unwrap();
         assert_eq!(
-            row.pre_state.identity_admission_manifest_sha256.as_deref(),
+            row.identity_admission_manifest_sha256.as_deref(),
             Some(expected.manifest_witness().unwrap())
         );
     }

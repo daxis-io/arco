@@ -243,6 +243,9 @@ impl Harness {
     /// Registers a Delta table, at `location` or at its default root, owned by
     /// the writer.
     async fn create_table(&self, name: &str, location: Option<&str>) -> Uuid {
+        // The writer creates tables in analytics.sales (USE_CATALOG, USE_SCHEMA,
+        // CREATE_TABLE), and the request carries that principal.
+        arco_test_utils::seed_table_creator(&self.storage, "analytics", "sales", WRITER).await;
         let (status, _, body) = self
             .post(
                 "/api/v1/catalogs/analytics/schemas/sales/tables",
@@ -253,7 +256,7 @@ impl Harness {
                     "description": null,
                     "location": location,
                 }),
-                &[],
+                &[("X-User-Id", WRITER)],
             )
             .await;
         assert_eq!(status, StatusCode::CREATED, "{body}");

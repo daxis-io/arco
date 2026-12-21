@@ -6,6 +6,8 @@
 // conflict with test ergonomics here; production code keeps them active.
 #![allow(clippy::too_many_lines)]
 
+use std::sync::Arc;
+
 use anyhow::{Context, Result};
 use axum::body::Body;
 use axum::http::{HeaderMap, Method, Request, StatusCode, header};
@@ -23,8 +25,31 @@ const TEST_JWT_AUDIENCE: &str = "arco-api";
 #[path = "support/flow_workspace.rs"]
 mod flow_workspace;
 
+/// Principal that the helpers send by default. It administers the metastore of
+/// the helpers' tenant and workspace, so table DDL and reads are authorized
+/// through the production permission source (ADR-045 section 3.5).
+const ADMIN_PRINCIPAL: &str = "user_admin";
+
+#[allow(
+    clippy::expect_used,
+    reason = "fixture scope for fixed test identifiers"
+)]
+async fn seed_test_admin(storage: &Arc<dyn arco_core::storage::StorageBackend>) {
+    let scoped =
+        arco_core::ScopedStorage::new(Arc::clone(storage), "test-tenant", "test-workspace")
+            .expect("fixture scope");
+    arco_test_utils::seed_metastore_admin(&scoped, ADMIN_PRINCIPAL).await;
+}
+
 fn test_router() -> axum::Router {
-    ServerBuilder::new().debug(true).build().test_router()
+    let backend: Arc<dyn arco_core::storage::StorageBackend> =
+        Arc::new(arco_core::storage::MemoryBackend::new());
+    futures::executor::block_on(seed_test_admin(&backend));
+    ServerBuilder::new()
+        .debug(true)
+        .storage_backend(backend)
+        .build()
+        .test_router()
 }
 
 fn test_router_control_v1() -> axum::Router {
@@ -146,6 +171,17 @@ async fn test_public_posture_blocks_metrics() -> Result<()> {
     Ok(())
 }
 
+async fn scoped_versions(
+    storage: &arco_core::ScopedStorage,
+) -> Result<std::collections::BTreeMap<String, String>> {
+    Ok(storage
+        .list_meta("")
+        .await?
+        .into_iter()
+        .map(|meta| (meta.path.to_string(), meta.version))
+        .collect())
+}
+
 mod helpers {
     use super::*;
     use serde::de::DeserializeOwned;
@@ -170,6 +206,12 @@ mod helpers {
             .header("X-Tenant-Id", "test-tenant")
             .header("X-Workspace-Id", "test-workspace")
             .header(header::CONTENT_TYPE, "application/json");
+        if !headers
+            .iter()
+            .any(|(key, _)| key.eq_ignore_ascii_case("X-User-Id"))
+        {
+            builder = builder.header("X-User-Id", ADMIN_PRINCIPAL);
+        }
 
         for (key, value) in headers {
             builder = builder.header(*key, *value);
@@ -808,7 +850,7 @@ mod catalogs {
     }
 
     async fn seed_and_publish_governance(
-        backend: &std::sync::Arc<arco_core::storage::MemoryBackend>,
+        backend: &Arc<arco_core::storage::MemoryBackend>,
     ) -> Result<()> {
         use std::collections::BTreeMap;
         use std::sync::Arc;
@@ -882,6 +924,7 @@ mod catalogs {
                 .await
                 .map_err(|err| anyhow::anyhow!("append governance event: {err}"))?;
         }
+        arco_test_utils::seed_metastore_admin(&storage, ADMIN_PRINCIPAL).await;
         publish_current_metastore_projection(&storage, &ProjectionRegistry::default())
             .await
             .map_err(|err| anyhow::anyhow!("publish governance projection: {err}"))?;
@@ -1390,6 +1433,7 @@ mod delta {
             Arc::new(arco_core::storage::MemoryBackend::new());
         let storage =
             arco_core::ScopedStorage::new(Arc::clone(&backend), "test-tenant", "test-workspace")?;
+        arco_test_utils::seed_metastore_admin(&storage, ADMIN_PRINCIPAL).await;
         let router = ServerBuilder::new()
             .debug(true)
             .storage_backend(backend)
@@ -1872,7 +1916,7 @@ mod manifests {
 
     #[tokio::test]
     async fn test_manifest_deploy_get_list_idempotent() -> Result<()> {
-        let backend = std::sync::Arc::new(arco_core::MemoryBackend::new());
+        let backend = Arc::new(arco_core::MemoryBackend::new());
         flow_workspace::provision(backend.clone());
         let router = ServerBuilder::new()
             .debug(true)
@@ -1954,13 +1998,10 @@ mod manifests {
 
     #[tokio::test]
     async fn manifest_deploy_reports_a_missing_manifest_pointer_as_conflict() -> Result<()> {
-        let backend = std::sync::Arc::new(arco_core::MemoryBackend::new());
+        let backend = Arc::new(arco_core::MemoryBackend::new());
         flow_workspace::provision(backend.clone());
         let storage =
             arco_core::ScopedStorage::new(backend.clone(), "test-tenant", "test-workspace")?;
-        storage
-            .delete(arco_flow::orchestration_manifest_pointer_path())
-            .await?;
         let router = ServerBuilder::new()
             .debug(true)
             .storage_backend(backend)
@@ -1981,10 +2022,21 @@ mod manifests {
                 "timezone": "UTC"
             }]
         });
-        let (status, body): (_, serde_json::Value) = helpers::post_json(
-            router,
-            "/api/v1/workspaces/test-workspace/manifests",
+        let path = "/api/v1/workspaces/test-workspace/manifests";
+        let mut unscheduled = request.clone();
+        unscheduled["schedules"] = serde_json::json!([]);
+        let (status, _): (_, serde_json::Value) =
+            helpers::post_json(router.clone(), path, unscheduled.clone()).await?;
+        assert_eq!(status, StatusCode::CREATED);
+        storage
+            .delete(arco_flow::orchestration_manifest_pointer_path())
+            .await?;
+        let before = scoped_versions(&storage).await?;
+        let (status, body): (_, serde_json::Value) = helpers::post_json_with_headers(
+            router.clone(),
+            path,
             request,
+            &[("Idempotency-Key", "scheduled")],
         )
         .await?;
         assert_eq!(status, StatusCode::CONFLICT, "{body}");
@@ -1993,6 +2045,11 @@ mod manifests {
             body["message"],
             "orchestration manifest pointer is missing; bootstrap refused (observed canonical snapshots: [])"
         );
+        assert_eq!(scoped_versions(&storage).await?, before);
+
+        let (status, _): (_, serde_json::Value) =
+            helpers::post_json(router, path, unscheduled).await?;
+        assert_eq!(status, StatusCode::CREATED);
         Ok(())
     }
 }
@@ -2101,6 +2158,169 @@ mod orchestration {
                 run_requests: Vec::new(),
             })
         }
+    }
+
+    #[tokio::test]
+    async fn fresh_push_submission_with_missing_pointer_does_not_stage_effects() -> Result<()> {
+        use arco_flow::orchestration_manifest_pointer_path;
+        use serde_json::{Value, json};
+
+        const MANIFESTS: &str = "/api/v1/workspaces/test-workspace/manifests";
+        const RUNS: &str = "/api/v1/workspaces/test-workspace/runs";
+        for selected in [false, true] {
+            let backend = Arc::new(MemoryBackend::new());
+            flow_workspace::provision(backend.clone());
+            let storage = ScopedStorage::new(backend.clone(), "test-tenant", "test-workspace")?;
+            let router = ServerBuilder::new()
+                .debug(true)
+                .storage_backend(backend)
+                .build()
+                .test_router();
+            let (status, body): (_, Value) = helpers::post_json(
+                router.clone(),
+                MANIFESTS,
+                json!({
+                    "manifestVersion": "1.0", "codeVersionId": "code-1",
+                    "assets": [{"key": {"namespace": "analytics", "name": "users"}, "id": "01HQXYZ123"}]
+                }),
+            )
+            .await?;
+            assert_eq!(status, StatusCode::CREATED, "{body}");
+
+            if selected {
+                let request = json!({"selection": ["analytics.users"], "runKey": "retry"});
+                let (status, created): (_, Value) =
+                    helpers::post_json(router.clone(), RUNS, request.clone()).await?;
+                assert_eq!(status, StatusCode::CREATED, "{created}");
+                let (status, replay): (_, Value) =
+                    helpers::post_json(router.clone(), RUNS, request).await?;
+                assert_eq!(status, StatusCode::OK, "{replay}");
+                assert_eq!(created["runId"], replay["runId"]);
+            }
+
+            storage
+                .delete(orchestration_manifest_pointer_path())
+                .await?;
+            let refusal = MicroCompactor::new(storage.clone())
+                .load_state()
+                .await
+                .err()
+                .context("expected the missing-pointer refusal")?
+                .to_string();
+            let before = scoped_versions(&storage).await?;
+            for key in [None, Some("fresh")] {
+                let mut request = json!({"selection": ["analytics.users"]});
+                if let Some(key) = key {
+                    request["runKey"] = json!(key);
+                }
+                let (status, body): (_, Value) =
+                    helpers::post_json(router.clone(), RUNS, request).await?;
+                assert_eq!(status, StatusCode::CONFLICT, "{body}");
+                assert_eq!(body["code"], "CONFLICT");
+                assert_eq!(body["message"], refusal);
+            }
+            assert_eq!(scoped_versions(&storage).await?, before);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn push_submission_refuses_pointer_loss_after_capability_establishment() -> Result<()> {
+        use arco_core::{OrchestrationCompactRequest, OrchestrationCompactionResponse};
+        use arco_flow::orchestration::compactor::CompactionVisibility;
+        use arco_flow::orchestration::fold_capabilities::DEPENDENCY_RELEASE_VERIFIED_OUTPUT_V1;
+        use arco_flow::orchestration::run_key::get_reservation;
+        use arco_flow::orchestration_manifest_pointer_path;
+        use axum::Json;
+        use axum::routing::post;
+        use serde_json::{Value, json};
+
+        let backend = Arc::new(MemoryBackend::new());
+        flow_workspace::provision(backend.clone());
+        let storage = ScopedStorage::new(backend.clone(), "test-tenant", "test-workspace")?;
+        let remote_storage = storage.clone();
+        let app = axum::Router::new().route(
+            "/compact",
+            post(move |Json(request): Json<OrchestrationCompactRequest>| {
+                let storage = remote_storage.clone();
+                async move {
+                    assert!(
+                        request.event_paths.is_empty(),
+                        "expected the capability barrier"
+                    );
+                    assert_eq!(
+                        request.required_fold_capabilities,
+                        [DEPENDENCY_RELEASE_VERIFIED_OUTPUT_V1],
+                    );
+                    let result = MicroCompactor::new(storage.clone())
+                        .require_fold_capabilities_fenced(
+                            &request.required_fold_capabilities.into_iter().collect(),
+                            request.fencing_token,
+                            &request.lock_path,
+                        )
+                        .await
+                        .expect("establish capability under the API fence");
+                    assert_eq!(result.visibility_status, CompactionVisibility::Visible);
+                    storage
+                        .delete(orchestration_manifest_pointer_path())
+                        .await
+                        .expect("lose pointer before the API capability readback");
+                    Json(OrchestrationCompactionResponse {
+                        events_processed: result.events_processed,
+                        delta_id: result.delta_id,
+                        manifest_id: result.manifest_id,
+                        manifest_revision: result.manifest_revision,
+                        pointer_version: result.pointer_version,
+                        visibility_status: result.visibility_status.into(),
+                        repair_pending: result.repair_pending,
+                    })
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let config = Config {
+            debug: true,
+            orchestration_compactor_url: Some(format!("http://{}", listener.local_addr()?).into()),
+            ..Config::default()
+        };
+        let server = tokio::spawn(async move { axum::serve(listener, app).await });
+        let router = Server::with_storage_backend(config, backend).test_router();
+        let (status, body): (_, Value) = helpers::post_json(
+            router.clone(),
+            "/api/v1/workspaces/test-workspace/manifests",
+            json!({
+                "manifestVersion": "1.0", "codeVersionId": "code-1",
+                "assets": [{"key": {"namespace": "analytics", "name": "users"}, "id": "01HQXYZ123"}],
+            }),
+        )
+        .await?;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+
+        let reply = helpers::post_json::<Value>(
+            router,
+            "/api/v1/workspaces/test-workspace/runs",
+            json!({"selection": ["analytics.users"], "runKey": "fresh"}),
+        )
+        .await;
+        server.abort();
+        let (status, body) = reply?;
+        assert!(
+            !storage
+                .list("state/orchestration/manifests/")
+                .await?
+                .is_empty()
+        );
+        assert!(storage.list("accepted_plans/").await?.is_empty());
+        assert!(get_reservation(&storage, "fresh").await?.is_none());
+        assert!(storage.list("ledger/orchestration/").await?.is_empty());
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert_eq!(body["code"], "CONFLICT");
+        let refusal = MicroCompactor::new(storage)
+            .visible_manifest()
+            .await
+            .unwrap_err();
+        assert_eq!(body["message"], refusal.to_string());
+        Ok(())
     }
 
     #[tokio::test]
@@ -3158,8 +3378,8 @@ mod audit {
     async fn test_audit_emits_auth_allow_on_success() -> Result<()> {
         use arco_core::audit::{AuditAction, AuditEmitter, TestAuditSink};
 
-        let sink = std::sync::Arc::new(TestAuditSink::new());
-        let emitter = std::sync::Arc::new(AuditEmitter::with_test_sink(sink.clone()));
+        let sink = Arc::new(TestAuditSink::new());
+        let emitter = Arc::new(AuditEmitter::with_test_sink(sink.clone()));
 
         let router = ServerBuilder::new()
             .debug(true)
@@ -3195,8 +3415,8 @@ mod audit {
     async fn test_audit_emits_auth_deny_on_missing_auth() -> Result<()> {
         use arco_core::audit::{AuditAction, AuditEmitter, TestAuditSink};
 
-        let sink = std::sync::Arc::new(TestAuditSink::new());
-        let emitter = std::sync::Arc::new(AuditEmitter::with_test_sink(sink.clone()));
+        let sink = Arc::new(TestAuditSink::new());
+        let emitter = Arc::new(AuditEmitter::with_test_sink(sink.clone()));
 
         let config = Config {
             debug: false,
@@ -3212,7 +3432,7 @@ mod audit {
 
         let router = ServerBuilder::new()
             .config(config)
-            .storage_backend(std::sync::Arc::new(arco_core::storage::MemoryBackend::new()))
+            .storage_backend(Arc::new(arco_core::storage::MemoryBackend::new()))
             .audit_emitter(emitter)
             .build()
             .test_router();
@@ -3265,6 +3485,8 @@ mod idempotency {
 
     fn router_with_shared_storage() -> (axum::Router, Arc<MemoryBackend>) {
         let backend = Arc::new(MemoryBackend::new());
+        let dyn_backend: Arc<dyn arco_core::storage::StorageBackend> = backend.clone();
+        futures::executor::block_on(seed_test_admin(&dyn_backend));
         let router = ServerBuilder::new()
             .debug(true)
             .storage_backend(backend.clone())

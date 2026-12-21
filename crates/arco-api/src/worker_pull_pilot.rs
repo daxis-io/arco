@@ -112,7 +112,9 @@ impl WorkerPullPilot {
             .map(|profile| profile.approve(config, &storage, snapshot_workspace.as_ref()))
             .transpose()?
             .map(Arc::new);
-        let mut host = WorkerPull::new(storage, host).map_err(|_| invalid())?;
+        let mut host = WorkerPull::new(storage, host)
+            .map_err(|_| invalid())?
+            .with_selected_terminal_replay();
         if let Some(scope) = &snapshot_workspace {
             let profile = snapshot_retention_r2.clone();
             host =
@@ -222,6 +224,13 @@ pub fn validate_api_config(config: &Config) -> Result<()> {
         ));
     }
     Ok(())
+}
+
+/// Checks pointer presence before a fresh worker-pull submission stages effects.
+pub async fn require_submission_pointer(storage: &ScopedStorage) -> ApiResult<()> {
+    arco_flow::orchestration::state::require_workspace_pointer(storage)
+        .await
+        .map_err(|error| crate::routes::orchestration::pilot_acceptance_error(&error.into()))
 }
 
 pub fn require_legacy_flow_writes(config: &Config) -> ApiResult<()> {
@@ -359,6 +368,18 @@ impl PrefixedStorage {
 
 #[async_trait::async_trait]
 impl StorageBackend for PrefixedStorage {
+    async fn get_bounded_with_meta(
+        &self,
+        path: &str,
+        max_bytes: usize,
+    ) -> Result<(Bytes, ObjectMeta)> {
+        let (bytes, meta) = self
+            .backend
+            .get_bounded_with_meta(&self.physical(path)?, max_bytes)
+            .await?;
+        Ok((bytes, self.logical_meta(meta)?))
+    }
+
     async fn get(&self, path: &str) -> Result<Bytes> {
         self.backend.get(&self.physical(path)?).await
     }
@@ -518,6 +539,18 @@ mod tests {
         assert_eq!(head.version, native.version);
         assert_eq!(head.etag, native.etag);
         assert_eq!(head.path, "dir/a");
+        let (read, bound) = root
+            .get_bounded_with_meta("dir/a", data.len())
+            .await
+            .unwrap();
+        assert_eq!(read, data);
+        assert_eq!(bound.path, head.path);
+        assert_eq!(bound.version, head.version);
+        assert!(
+            root.get_bounded_with_meta("dir/a", data.len() - 1)
+                .await
+                .is_err()
+        );
         assert!(matches!(
             root.put(
                 "dir/a",

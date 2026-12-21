@@ -139,8 +139,8 @@ async fn run_handler(
         .as_ref()
         .map(arco_core::Redacted::expose_str);
     let storage = state.ledger.storage();
-    let release = DependencyRelease::preflight(&storage, &state.compactor, url).await;
-    let (mut manifest, mut fold_state) = state.compactor.load_state().await?;
+    let release = DependencyRelease::preflight(&storage, &state.compactor, url).await?;
+    let (mut manifest, mut fold_state) = state.compactor.load_state_for_legacy_effects().await?;
     if let Some(updated) =
         refresh_lease_expiry_support(&storage, &state.compactor, url, &manifest).await
     {
@@ -226,7 +226,7 @@ async fn run_handler(
         }
     }
     if published > 0 {
-        (_, fold_state) = state.compactor.load_state().await?;
+        (_, fold_state) = state.compactor.load_state_for_legacy_effects().await?;
     }
     let deployed = tokio::sync::OnceCell::new();
     let mut admissible = HashMap::new();
@@ -430,7 +430,7 @@ async fn run_handler(
         published += count;
     }
 
-    let (run_manifest, refreshed) = state.compactor.load_state().await?;
+    let (run_manifest, refreshed) = state.compactor.load_state_for_legacy_effects().await?;
     let prepared = RunRequestProcessor::new()
         .with_partition_time_string_cutoff(state.partition_time_string_cutoff)
         .with_orphan_request_grace(state.orphan_request_grace)
@@ -503,7 +503,7 @@ async fn run_handler(
     }
     #[cfg(feature = "http-client")]
     if let Some(completion) = &state.usage_completion {
-        let (usage_manifest, usage_fold) = state.compactor.load_state().await?;
+        let (usage_manifest, usage_fold) = state.compactor.load_state_for_legacy_effects().await?;
         let report = completion
             .reconcile(&usage_manifest.watermarks, &usage_fold)
             .await;
@@ -1294,7 +1294,9 @@ mod tests {
 
     async fn establish_test_barrier(state: &AppState) {
         assert!(matches!(
-            DependencyRelease::preflight(&state.ledger.storage(), &state.compactor, None).await,
+            DependencyRelease::preflight(&state.ledger.storage(), &state.compactor, None)
+                .await
+                .unwrap(),
             DependencyRelease::Preflight(true)
         ));
     }

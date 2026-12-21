@@ -156,39 +156,11 @@ authority-provided proof that a republished manifest is layout-only.
 
 ## Toolchain and SlateDB version
 
-The probe builds with the repository toolchain, `rust-toolchain.toml` channel
-1.88 (this directory carries a copy so it also applies when Cargo runs from
-here), and declares `rust-version = "1.88"`.
-
-The brief asked for SlateDB 0.18.1. It does not build on Rust 1.88
-(`rustc 1.88.0 (6b00bc388 2025-06-23)`), and neither does 0.17.0:
-
-```text
-# slatedb = "=0.18.1"
-error[E0658]: use of unstable library feature `file_lock`
- --> .../slatedb-common-0.18.1/src/vfs.rs:8:5
-  |
-8 | use std::fs::TryLockError;
-...
-error: could not compile `slatedb-common` (lib) due to 5 previous errors
-
-# slatedb = "=0.17.0"
-error[E0658]: use of unstable library feature `duration_constructors`
-    --> .../slatedb-0.17.0/src/config.rs:1458:5
-     |
-1458 |     Duration::from_mins(15)
-error: could not compile `slatedb` (lib) due to 1 previous error
-```
-
-`File::try_lock`/`TryLockError` are stable from Rust 1.89 and
-`Duration::from_mins` from Rust 1.91. No SlateDB release declares a
-`rust-version`, so Cargo's MSRV-aware resolver cannot steer around either.
-The probe therefore pins **SlateDB 0.16.0** (`default-features = false`), the
-newest release that builds on 1.88. It is on the same object_store 0.14 line
-and has the `Db`, `DbSnapshot` and `WriteBatch` API the probe uses
-(`Db::snapshot` is `async` in 0.16; 0.18 made it synchronous). Nothing here
-was measured on 0.18.1. The root workspace, its lockfile and its toolchain
-are unchanged.
+This nested workspace selects Rust **1.95.0** in its own
+`rust-toolchain.toml` and declares `rust-version = "1.95"`. It pins
+**SlateDB 0.17.0** with default features disabled. SlateDB requires
+`object_store ^0.14.2`. The nested lockfile selects crates.io
+`object_store 0.14.3`, which requires Rust 1.95.
 
 The nested lockfile started as a copy of the root `Cargo.lock`, so the Arco
 crates resolve to the root's versions except where SlateDB's requirements
@@ -199,18 +171,19 @@ are reapplied in this workspace's `[patch.crates-io]`; the root's
 
 ## Running
 
-From the repository root (the `cargo shared` helper only sets
-`CARGO_TARGET_DIR` to the shared target):
+From the repository root, enter the probe directory so rustup selects its
+toolchain and Cargo uses its workspace and lockfile. `cargo shared` routes
+build output to Arco's shared target.
 
 ```sh
-M=experiments/moraine-slatedb-probe/Cargo.toml
-cargo shared check  --locked --tests --manifest-path $M
-cargo shared test   --locked --manifest-path $M
-cargo shared clippy --locked --all-targets --manifest-path $M -- -D warnings
-cargo shared fmt    --manifest-path $M -- --check
+cd experiments/moraine-slatedb-probe
+cargo shared check --locked --all-targets
+cargo shared test --locked
+cargo shared clippy --locked --all-targets -- -D warnings
+cargo shared fmt -- --check
 # Opt-in benchmark (release profile, prints a JSON report):
-cargo shared test --locked --release --manifest-path $M --test rename_read \
-  -- --ignored --nocapture --test-threads=1
+cargo shared test --locked --release --test rename_read -- \
+  benchmark_report --exact --ignored --nocapture --test-threads=1
 ```
 
 Benchmark size knobs (environment): `PROBE_TABLES` (default 1024),
@@ -247,7 +220,8 @@ records the tests failing with each protection removed.
 ## Benchmark
 
 See [`runs/`](runs/) for the receipt of each run: exact commit, base, command,
-toolchain, and the raw JSON report.
+toolchain, and the raw JSON report. The results below are historical. Compare
+timings only within a matched source and toolchain.
 
 ### Commit `a6312401` (after the review fixes)
 

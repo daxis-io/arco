@@ -31,6 +31,9 @@ jobs:
       CARGO_PROFILE_DEV_DEBUG: 0
       CARGO_INCREMENTAL: 0
       MEASUREMENT_BASE: 016a58907ad74e837e9fab307486f0d43c3fd434
+      # Replay the recorded harness against the pre-merge #647 source pins.
+      MEASURED_HARNESS: 059affe635a0ab13fa3870a8aec8179fc132d26a
+      MEASURED_OVERLAY_SHA256: 474e0c883d25007ad10143d2b822f4bd74f90ac273de744db46d73940dc9c20c
       REFERENCE: 2df23d99e99a054b0f739436f207499a5f198b8a
       CANDIDATE: 635a87606130dd299720f046087f74dc72c05c4c
       REVIEWED_HARNESS: 4dcee034e1ab8b06c30cd04b14ac3d008eb9b972
@@ -54,7 +57,7 @@ jobs:
           mkdir -p "$evidence"/{binaries,reference,candidate,harness}
           printf 'evidence=%s\n' "$evidence" >> "$GITHUB_OUTPUT"
           df -h "$RUNNER_TEMP" /mnt
-          rustup toolchain install "$TOOLCHAIN" --profile minimal
+          rustup toolchain install "$TOOLCHAIN" --profile minimal --component clippy
           {
             df -h "$RUNNER_TEMP" /mnt
             cat /etc/os-release
@@ -64,10 +67,12 @@ jobs:
             printf 'runner_image=%s %s\n' "${ImageOS:-}" "${ImageVersion:-}"
             printf 'workflow_commit=%s\nmain_base=%s\nreference=%s\ncandidate=%s\nreviewed_harness=%s\n' \
               "$GITHUB_SHA" "$MEASUREMENT_BASE" "$REFERENCE" "$CANDIDATE" "$REVIEWED_HARNESS"
+            printf 'measured_harness=%s\n' "$MEASURED_HARNESS"
           } | tee "$evidence/identity.txt"
           git fetch --no-tags origin refs/pull/647/head refs/pull/629/head
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-          git merge-base --is-ancestor "$MEASUREMENT_BASE" HEAD
+          git merge-base --is-ancestor "$MEASUREMENT_BASE" "$MEASURED_HARNESS"
+          git merge-base --is-ancestor "$MEASURED_HARNESS" "$GITHUB_SHA"
           test "$(git merge-base "$REFERENCE" "$CANDIDATE")" = "$REFERENCE"
           test -z "$(git status --porcelain)"
           actor_overlay=(
@@ -94,9 +99,12 @@ jobs:
           lineage="$evidence/harness-lineage"
           mkdir "$lineage"
           printf '%s\n' "${lineage_paths[@]}" > "$lineage/paths.txt"
-          for name in reviewed workflow; do
-            source="$REVIEWED_HARNESS"
-            if [[ "$name" == workflow ]]; then source="$GITHUB_SHA"; fi
+          for name in reviewed measured workflow; do
+            case "$name" in
+              reviewed) source="$REVIEWED_HARNESS" ;;
+              measured) source="$MEASURED_HARNESS" ;;
+              workflow) source="$GITHUB_SHA" ;;
+            esac
             {
               printf 'commit=%s\ntree=%s\n' "$source" "$(git rev-parse "$source^{tree}")"
               git ls-tree -r "$source" -- "${lineage_paths[@]}"
@@ -106,10 +114,13 @@ jobs:
             tee "$lineage/changes.raw"
           git diff --binary --full-index --no-renames "$REVIEWED_HARNESS" "$GITHUB_SHA" -- "${lineage_paths[@]}" > "$lineage/changes.patch"
           (cd "$evidence" && sha256sum harness-lineage/*) | tee "$evidence/harness-lineage.sha256"
-          git diff --binary "$MEASUREMENT_BASE" "$GITHUB_SHA" -- "${actor_overlay[@]}" > "$evidence/harness/actor.patch"
-          cp scripts/tests/{catalog_paired_http,moraine_one_put_loopback}.py "$evidence/harness/"
+          git -c diff.algorithm=myers diff --binary "$MEASUREMENT_BASE" "$MEASURED_HARNESS" -- "${actor_overlay[@]}" > "$evidence/harness/actor.patch"
+          for file in catalog_paired_http.py moraine_one_put_loopback.py; do
+            git show "$MEASURED_HARNESS:scripts/tests/$file" > "$evidence/harness/$file"
+          done
           test -s "$evidence/harness/actor.patch"
           (cd "$evidence/harness" && sha256sum actor.patch ./*.py) | tee "$evidence/overlay.sha256"
+          printf '%s  %s\n' "$MEASURED_OVERLAY_SHA256" "$evidence/overlay.sha256" | sha256sum --check
           sudo apt-get update
           sudo apt-get install -y protobuf-compiler
           protoc --version | tee -a "$evidence/identity.txt"
@@ -174,7 +185,7 @@ jobs:
 
           with open(sys.argv[1]) as source:
               receipt = json.load(source)
-          print("### Observed format-9 bound Catalog loopback counts")
+          print("### Observed format-9 bound Catalog loopback counts (historical pins)")
           print()
           print(receipt["observation_scope"])
           print()
@@ -191,6 +202,13 @@ jobs:
           print(json.dumps(receipt["attempt_deltas_by_family"], sort_keys=True))
           PY
           cat "$EVIDENCE/comparison.sha256" >> "$GITHUB_STEP_SUMMARY"
+      - name: Clippy for the staging actor at the workflow head
+        shell: bash
+        run: |
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          df -h "$CARGO_TARGET_DIR"
+          cargo +"$TOOLCHAIN" clippy --locked -j 2 \
+            -p arco-storage-s3 --features moraine-staging --example moraine_one_put_staging -- -D warnings
       - name: Retain synthetic fixtures, binaries and receipts
         id: artifact
         if: always() && steps.prepare.outputs.evidence != ''

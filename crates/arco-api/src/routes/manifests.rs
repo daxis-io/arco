@@ -32,7 +32,7 @@ use crate::paths::{
 };
 use crate::server::AppState;
 use arco_core::{Error as CoreError, ScopedStorage, WritePrecondition, WriteResult};
-use arco_flow::orchestration::compactor::MicroCompactor;
+use arco_flow::orchestration::compactor::{MicroCompactor, ScheduleDefinitionRow};
 use arco_flow::orchestration::events::{OrchestrationEvent, OrchestrationEventData};
 
 // ============================================================================
@@ -471,33 +471,22 @@ async fn load_idempotency_record(
 async fn upsert_schedule_definitions(
     state: &AppState,
     storage: ScopedStorage,
-    tenant_id: &str,
-    workspace_id: &str,
+    ctx: &RequestContext,
     manifest_id: &str,
     code_version_id: &str,
     schedules: &[ScheduleEntry],
+    definitions: &std::collections::HashMap<String, ScheduleDefinitionRow>,
 ) -> Result<(), ApiError> {
-    if schedules.is_empty() {
-        return Ok(());
-    }
-
     let normalize_asset_selection = |values: &[String]| -> Vec<String> {
         let mut values = values.to_vec();
         values.sort();
         values
     };
 
-    let compactor = MicroCompactor::new(storage.clone());
-    let (_, fold_state) = compactor.load_state().await.map_err(|error| {
-        crate::orchestration_compaction::map_flow_state_load_error(error, |error| {
-            ApiError::internal(format!("failed to load orchestration state: {error}"))
-        })
-    })?;
-
     let mut events: Vec<OrchestrationEvent> = Vec::new();
     for schedule in schedules {
         let schedule_cron_expression = schedule.cron.as_str();
-        let existing = fold_state.schedule_definitions.get(schedule.id.as_str());
+        let existing = definitions.get(schedule.id.as_str());
 
         let enabled = existing.is_none_or(|row| row.enabled);
         let catchup_window_minutes = existing.map_or(0, |row| row.catchup_window_minutes);
@@ -518,8 +507,8 @@ async fn upsert_schedule_definitions(
         }
 
         let mut event = OrchestrationEvent::new(
-            tenant_id,
-            workspace_id,
+            &ctx.tenant,
+            &ctx.workspace,
             OrchestrationEventData::ScheduleDefinitionUpserted {
                 schedule_id: schedule.id.clone(),
                 cron_expression: schedule.cron.clone(),
@@ -623,36 +612,56 @@ pub(crate) async fn deploy_manifest(
     let backend = state.storage_backend()?;
     let storage = ctx.scoped_storage(backend)?;
 
-    if let Some(key) = idempotency_key.as_deref()
-        && let Some(existing) = load_idempotency_record(&storage, key).await?
+    let existing = match idempotency_key.as_deref() {
+        Some(key) => load_idempotency_record(&storage, key).await?,
+        None => None,
+    };
+    if existing
+        .as_ref()
+        .is_some_and(|record| record.fingerprint != fingerprint)
     {
-        if existing.fingerprint == fingerprint {
-            upsert_schedule_definitions(
-                state.as_ref(),
-                storage.clone(),
-                &ctx.tenant,
-                &workspace_id,
-                &existing.manifest_id,
-                &existing.code_version_id,
-                &request.schedules,
-            )
-            .await?;
-
-            return Ok((
-                axum::http::StatusCode::OK,
-                Json(DeployManifestResponse {
-                    manifest_id: existing.manifest_id,
-                    workspace_id: existing.workspace_id,
-                    code_version_id: existing.code_version_id,
-                    fingerprint: existing.fingerprint,
-                    asset_count: existing.asset_count,
-                    deployed_at: existing.deployed_at,
-                }),
-            ));
-        }
-
         return Err(ApiError::conflict(
             "idempotency key already used for a different manifest",
+        ));
+    }
+
+    let definitions = if request.schedules.is_empty() {
+        std::collections::HashMap::new()
+    } else {
+        crate::worker_pull_pilot::require_legacy_flow_writes(&state.config)?;
+        let (_, fold) = MicroCompactor::new(storage.clone())
+            .load_state_for_legacy_effects()
+            .await
+            .map_err(|error| {
+                crate::orchestration_compaction::map_flow_state_load_error(error, |error| {
+                    ApiError::internal(format!("failed to load orchestration state: {error}"))
+                })
+            })?;
+        fold.schedule_definitions
+    };
+
+    if let Some(existing) = existing {
+        upsert_schedule_definitions(
+            state.as_ref(),
+            storage,
+            &ctx,
+            &existing.manifest_id,
+            &existing.code_version_id,
+            &request.schedules,
+            &definitions,
+        )
+        .await?;
+
+        return Ok((
+            axum::http::StatusCode::OK,
+            Json(DeployManifestResponse {
+                manifest_id: existing.manifest_id,
+                workspace_id: existing.workspace_id,
+                code_version_id: existing.code_version_id,
+                fingerprint: existing.fingerprint,
+                asset_count: existing.asset_count,
+                deployed_at: existing.deployed_at,
+            }),
         ));
     }
 
@@ -748,12 +757,12 @@ pub(crate) async fn deploy_manifest(
 
     upsert_schedule_definitions(
         state.as_ref(),
-        storage.clone(),
-        &ctx.tenant,
-        &workspace_id,
+        storage,
+        &ctx,
         &manifest_id,
         &request.code_version_id,
         &request.schedules,
+        &definitions,
     )
     .await?;
 

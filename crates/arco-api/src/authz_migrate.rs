@@ -81,7 +81,7 @@ pub async fn run(args: impl Iterator<Item = String>) -> Result<ExitCode> {
     if args.as_slice() == ["--help"] {
         writeln!(
             io::stdout().lock(),
-            "{USAGE}\n\nRead-only offline preview on the configured ARCO_STORAGE_BUCKET. No repair, apply, or verify."
+            "{USAGE}\n\nRead-only offline preview on the configured ARCO_STORAGE_BUCKET.\nCatalog, schema, and table history proofs require a substantiated positive --clock-skew-ms bound. The planner has no default bound.\nStorage address proofs use the settled ledger predecessor. Synthetic METASTORE targets require reconciliation."
         )?;
         return Ok(ExitCode::SUCCESS);
     }

@@ -34,7 +34,9 @@ use utoipa::ToSchema;
 
 use crate::context::{REQUEST_ID_HEADER, RequestContext};
 use crate::error::{ApiError, ApiErrorBody};
-use crate::orchestration_compaction::CompactingLedgerWriter;
+use crate::orchestration_compaction::{
+    CompactingLedgerWriter, callback_storage_error, map_flow_state_load_error,
+};
 use crate::server::AppState;
 
 use super::orchestration::{MAX_LOG_BYTES, RunLogsResponse, prepare_run_log};
@@ -46,10 +48,11 @@ use arco_core::{
 use arco_flow::metrics::{labels as metrics_labels, names as metrics_names};
 use arco_flow::orchestration::callbacks::{
     AuthorizedTaskOutput, BoundPublication, CallbackContext, CallbackError, CallbackReceipt,
-    CallbackResult, PreparedTaskOutput, ScopedStoragePublicationVerifier, TaskInputError,
-    TaskState as CallbackTaskState, TaskStateLookup, TaskTokenValidator, authorize_task_input_read,
-    authorize_task_output_upload, handle_heartbeat, handle_task_completed, handle_task_started,
-    prepare_task_output, read_task_input, resolve_task_input, store_task_output,
+    CallbackResult, CallbackStorageError, PreparedTaskOutput, ScopedStoragePublicationVerifier,
+    TaskInputError, TaskState as CallbackTaskState, TaskStateLookup, TaskTokenValidator,
+    authorize_task_input_read, authorize_task_output_upload, handle_heartbeat,
+    handle_task_completed, handle_task_started, prepare_task_output, read_task_input,
+    resolve_task_input, store_task_output,
 };
 use arco_flow::orchestration::compactor::{
     FoldState, MicroCompactor, TaskRow, TaskState as FoldTaskState,
@@ -176,13 +179,21 @@ struct ParquetTaskStateLookup {
 }
 
 impl ParquetTaskStateLookup {
-    async fn load(storage: ScopedStorage, run_id_scope: Option<String>) -> Result<Self, ApiError> {
+    async fn load(
+        storage: ScopedStorage,
+        run_id_scope: Option<String>,
+        legacy_effects: bool,
+    ) -> Result<Self, ApiError> {
         let compactor = MicroCompactor::new(storage.clone());
-        let (manifest, state) = compactor.load_state().await.map_err(|error| match error {
-            arco_flow::error::Error::MissingManifestPointer { .. } => {
-                ApiError::conflict(error.to_string())
-            }
-            error => ApiError::internal(format!("failed to load orchestration state: {error}")),
+        let result = if legacy_effects {
+            compactor.load_state_for_legacy_effects().await
+        } else {
+            compactor.load_state().await
+        };
+        let (manifest, state) = result.map_err(|error| {
+            map_flow_state_load_error(error, |error| {
+                ApiError::internal(format!("failed to load orchestration state: {error}"))
+            })
         })?;
         Ok(Self {
             state: Arc::new(state),
@@ -286,15 +297,19 @@ impl TaskStateLookup for ParquetTaskStateLookup {
         task_id: &str,
         event: &OrchestrationEvent,
         reload: bool,
-    ) -> Result<CallbackReceipt, String> {
+    ) -> Result<CallbackReceipt, CallbackStorageError> {
         let Some(storage) = self.storage.as_ref() else {
             return Err("callback projection storage is unavailable".into());
         };
         let current;
         let selected = if reload {
-            current = Self::load(storage.clone(), self.run_id_scope.clone())
+            current = Self::load(storage.clone(), self.run_id_scope.clone(), true)
                 .await
-                .map_err(|error| format!("failed to reload callback projection: {error:?}"))?;
+                .map_err(|error| {
+                    callback_storage_error(error, |error| {
+                        format!("failed to reload callback projection: {error:?}")
+                    })
+                })?;
             &current
         } else {
             self
@@ -363,7 +378,7 @@ impl TaskStateLookup for ParquetTaskStateLookup {
         let bytes = match storage.get_raw(&path).await {
             Ok(bytes) => bytes,
             Err(arco_core::Error::NotFound(_)) => return Ok(unapplied()),
-            Err(error) => return Err(format!("failed to read receipted callback: {error}")),
+            Err(error) => return Err(format!("failed to read receipted callback: {error}").into()),
         };
         let stored: OrchestrationEvent =
             serde_json::from_slice(&bytes).map_err(|e| format!("invalid receipted event: {e}"))?;
@@ -412,13 +427,20 @@ impl TaskStateLookup for ParquetTaskStateLookup {
 
     /// Reloads the visible projection: the request's snapshot predates the
     /// binding fact this handler has just made durable.
-    async fn current_task_publication(&self, task_id: &str) -> Result<BoundPublication, String> {
+    async fn current_task_publication(
+        &self,
+        task_id: &str,
+    ) -> Result<BoundPublication, CallbackStorageError> {
         let Some(storage) = self.storage.clone() else {
             return Ok(BoundPublication::Untracked);
         };
-        let current = Self::load(storage, self.run_id_scope.clone())
+        let current = Self::load(storage, self.run_id_scope.clone(), true)
             .await
-            .map_err(|error| format!("failed to reload orchestration state: {error:?}"))?;
+            .map_err(|error| {
+                callback_storage_error(error, |error| {
+                    format!("failed to reload orchestration state: {error:?}")
+                })
+            })?;
         Ok(current
             .get_task_row(task_id)?
             .and_then(|row| row.publication)
@@ -596,6 +618,9 @@ where
         CallbackResult::NotFound(error) => {
             (StatusCode::NOT_FOUND, Json(callback_error_response(error))).into_response()
         }
+        CallbackResult::MissingManifestPointer(message) => {
+            return Err(ApiError::missing_flow_pointer(message));
+        }
         CallbackResult::InternalError(message) => return Err(ApiError::internal(message)),
     };
 
@@ -611,6 +636,9 @@ fn without_payload<T>(result: CallbackResult<T>) -> CallbackResult<()> {
         CallbackResult::Gone(error) => CallbackResult::Gone(error),
         CallbackResult::Unauthorized(error) => CallbackResult::Unauthorized(error),
         CallbackResult::NotFound(error) => CallbackResult::NotFound(error),
+        CallbackResult::MissingManifestPointer(message) => {
+            CallbackResult::MissingManifestPointer(message)
+        }
         CallbackResult::InternalError(message) => CallbackResult::InternalError(message),
     }
 }
@@ -824,7 +852,7 @@ async fn build_callback_dependencies(
 > {
     let backend = state.storage_backend()?;
     let storage = ctx.scoped_storage(backend)?;
-    let lookup = ParquetTaskStateLookup::load(storage.clone(), run_id_scope).await?;
+    let lookup = ParquetTaskStateLookup::load(storage.clone(), run_id_scope, true).await?;
     let verifier = Arc::new(ScopedStoragePublicationVerifier::new(storage.clone()));
     let ledger = Arc::new(CompactingLedgerWriter::new(storage, state.config.clone()));
     let debug_allowed = state.config.debug && state.config.posture.is_dev();
@@ -1137,7 +1165,8 @@ struct TaskLogScope<'a> {
 impl TaskLogScope<'_> {
     async fn authorize(&self) -> Result<CallbackResult<TaskRow>, ApiError> {
         let lookup =
-            ParquetTaskStateLookup::load(self.storage.clone(), self.run_id_scope.clone()).await?;
+            ParquetTaskStateLookup::load(self.storage.clone(), self.run_id_scope.clone(), true)
+                .await?;
         let row = match lookup.get_task_row(self.task_id) {
             Ok(Some(row)) => row,
             Ok(None) => {
@@ -1815,7 +1844,7 @@ pub(crate) async fn inspect_publication(
     let run_id_scope = scoped_run_id_from_claims(claims.as_ref(), &task_id)
         .map_err(|error| ApiError::unauthorized(error.message))?;
     let storage = ctx.scoped_storage(state.storage_backend()?)?;
-    let lookup = ParquetTaskStateLookup::load(storage, run_id_scope).await?;
+    let lookup = ParquetTaskStateLookup::load(storage, run_id_scope, false).await?;
     let row = lookup
         .get_task_row(&task_id)
         .map_err(ApiError::bad_request)?
@@ -1943,6 +1972,28 @@ mod tests {
             },
         );
         assert!(lookup.callback_receipt("task", &event, true).await.is_err());
+
+        let storage = ScopedStorage::new(
+            Arc::new(arco_core::MemoryBackend::new()),
+            "tenant",
+            "workspace",
+        )
+        .expect("scope");
+        MicroCompactor::provision_workspace(&storage)
+            .await
+            .expect("provision");
+        let lookup = ParquetTaskStateLookup::load(storage.clone(), Some("run".into()), true)
+            .await
+            .expect("callback precheck");
+        storage
+            .delete(arco_flow::orchestration_manifest_pointer_path())
+            .await
+            .expect("remove pointer before receipt reload");
+        assert!(matches!(
+            lookup.callback_receipt("task", &event, true).await,
+            Err(CallbackStorageError::MissingManifestPointer(message))
+                if message == "orchestration manifest pointer is missing; bootstrap refused (observed canonical snapshots: [])"
+        ));
     }
 
     #[test]

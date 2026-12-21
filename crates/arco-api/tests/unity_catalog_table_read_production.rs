@@ -44,10 +44,18 @@ use sha2::{Digest, Sha256};
 use tower::ServiceExt;
 use uuid::Uuid;
 
+#[path = "support/delta_object_range.rs"]
+mod delta_object_range;
+
 #[path = "support/event_streams.rs"]
 mod event_streams;
 #[path = "support/governed_catalog_read.rs"]
 mod governed_catalog_read;
+#[cfg(all(feature = "aws", unix))]
+#[path = "support/local_governed_delta_preview.rs"]
+mod local_governed_delta_preview;
+#[path = "support/table_securable_lifecycle.rs"]
+mod table_securable_lifecycle;
 #[path = "support/table_select_admin.rs"]
 mod table_select_admin;
 #[cfg(feature = "test-utils")]
@@ -936,6 +944,30 @@ async fn exercise_worker_snapshot_retention(
         retention_versions(&fixture.storage).await,
         before_first_admission
     );
+    if r2_account.is_none() {
+        let pointer_path = arco_flow::orchestration_manifest_pointer_path();
+        let pointer = fixture.storage.get_raw(pointer_path).await.unwrap();
+        fixture.storage.delete(pointer_path).await.unwrap();
+        let before = workspace_versions(&fixture.storage).await;
+        let (status, body) = post_json(&flow, &runs, &token, request("pointer-lost")).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert_eq!(body.get("code").and_then(Value::as_str), Some("CONFLICT"));
+        assert_eq!(
+            body.get("message").and_then(Value::as_str),
+            Some(
+                "orchestration manifest pointer is missing; bootstrap refused (observed canonical snapshots: [])"
+            )
+        );
+        assert_eq!(workspace_versions(&fixture.storage).await, before);
+        assert!(matches!(
+            fixture
+                .storage
+                .put_raw(pointer_path, pointer, WritePrecondition::DoesNotExist)
+                .await
+                .unwrap(),
+            WriteResult::Success { .. },
+        ));
+    }
     let (left, right) = tokio::join!(
         post_json(&flow, &runs, &token, request("pinned-reader")),
         post_json(&flow, &runs, &token, request("pinned-reader"))
@@ -2776,7 +2808,6 @@ async fn seed_table_read_authority(
 ) {
     let (tenant, workspace) = (storage.tenant_id(), storage.workspace_id());
     let scope = ControlPlaneScope::workspace_alias(tenant, workspace).expect("scope");
-    let location_id = "location_table_read";
     let mutations = [
         (
             "table_read_principal_001",
@@ -2817,6 +2848,38 @@ async fn seed_table_read_authority(
                 identity_cut: None,
             }),
         ),
+    ];
+    let ledger = MetastoreLedger::new(storage.clone()).expect("metastore ledger");
+    for (index, (name, mutation)) in mutations
+        .into_iter()
+        .chain(table_read_storage_mutations(
+            storage_root,
+            tenant,
+            workspace,
+        ))
+        .enumerate()
+    {
+        let sequence = u64::try_from(index + 1).unwrap();
+        let event = MetastoreEvent::new_scoped(&scope, name, sequence, mutation);
+        ledger
+            .append_event(&event)
+            .await
+            .expect("append metastore event");
+    }
+    if publish_projection {
+        publish_current_metastore_projection(storage, &ProjectionRegistry::default())
+            .await
+            .expect("publish storage-governance projection");
+    }
+}
+
+fn table_read_storage_mutations(
+    storage_root: &str,
+    tenant: &str,
+    workspace: &str,
+) -> [(&'static str, MetastoreMutation); 3] {
+    let location_id = "location_table_read";
+    [
         (
             "table_read_credential_004",
             MetastoreMutation::StorageCredentialUpserted(StorageCredentialRecord {
@@ -2857,21 +2920,7 @@ async fn seed_table_read_authority(
                 properties: BTreeMap::new(),
             }),
         ),
-    ];
-    let ledger = MetastoreLedger::new(storage.clone()).expect("metastore ledger");
-    for (index, (name, mutation)) in mutations.into_iter().enumerate() {
-        let sequence = u64::try_from(index + 1).unwrap();
-        let event = MetastoreEvent::new_scoped(&scope, name, sequence, mutation);
-        ledger
-            .append_event(&event)
-            .await
-            .expect("append metastore event");
-    }
-    if publish_projection {
-        publish_current_metastore_projection(storage, &ProjectionRegistry::default())
-            .await
-            .expect("publish storage-governance projection");
-    }
+    ]
 }
 
 async fn grant_fixture_fallback_select(fixture: &TableReadFixture) {
@@ -3085,43 +3134,67 @@ async fn managed_delta_fixture(
     storage_root: &str,
     workspace: &str,
 ) -> (TableReadFixture, Router, DeltaPaths) {
-    let storage = ScopedStorage::new(Arc::clone(&backend), TENANT, workspace).unwrap();
+    let (fixture, paths) = managed_delta_fixture_with_columns(
+        backend.clone(),
+        storage_root,
+        workspace,
+        "orders",
+        "Paid orders in signed USD cents.",
+        BTreeMap::from([
+            ("arco.dataset.grain".into(), "one row per order".into()),
+            (
+                "arco.dataset.units".into(),
+                r#"{"amount_cents":"USD cents"}"#.into(),
+            ),
+        ]),
+        &[
+            ("day", "date"),
+            ("amount_cents", "long"),
+            ("status", "string"),
+        ],
+    )
+    .await;
+    (
+        fixture,
+        production_rs256_router(backend, storage_root),
+        paths,
+    )
+}
+
+async fn managed_delta_fixture_with_columns(
+    backend: Arc<dyn StorageBackend>,
+    storage_root: &str,
+    workspace: &str,
+    name: &str,
+    description: &str,
+    properties: BTreeMap<String, String>,
+    fields: &[(&str, &str)],
+) -> (TableReadFixture, DeltaPaths) {
+    let storage = ScopedStorage::new(backend, TENANT, workspace).unwrap();
     let writer = table_read_catalog(&storage).await;
-    let columns = [
-        ("day", "date"),
-        ("amount_cents", "long"),
-        ("status", "string"),
-    ]
-    .into_iter()
-    .enumerate()
-    .map(|(ordinal, (name, data_type))| ColumnDefinition {
-        name: name.to_string(),
-        data_type: data_type.to_string(),
-        is_nullable: false,
-        ordinal: i32::try_from(ordinal).unwrap(),
-        description: None,
-    })
-    .collect();
+    let columns = fields
+        .iter()
+        .copied()
+        .enumerate()
+        .map(|(ordinal, (name, data_type))| ColumnDefinition {
+            name: name.to_string(),
+            data_type: data_type.to_string(),
+            is_nullable: false,
+            ordinal: i32::try_from(ordinal).unwrap(),
+            description: None,
+        })
+        .collect();
     let table = writer
         .register_table_in_schema(
             "default",
             "analytics",
             RegisterTableInSchemaRequest {
-                name: "orders".to_string(),
-                description: Some("Paid orders in signed USD cents.".to_string()),
+                name: name.to_string(),
+                description: Some(description.to_string()),
                 location: None,
                 format: Some("delta".to_string()),
                 table_type: Some("MANAGED".to_string()),
-                properties: Some(BTreeMap::from([
-                    (
-                        "arco.dataset.grain".to_string(),
-                        "one row per order".to_string(),
-                    ),
-                    (
-                        "arco.dataset.units".to_string(),
-                        r#"{"amount_cents":"USD cents"}"#.to_string(),
-                    ),
-                ])),
+                properties: Some(properties),
                 columns,
             },
             WriteOptions::default(),
@@ -3149,11 +3222,7 @@ async fn managed_delta_fixture(
     publish_current_metastore_projection(&fixture.storage, &ProjectionRegistry::default())
         .await
         .expect("publish managed Delta fixture authority");
-    (
-        fixture,
-        production_rs256_router(backend, storage_root),
-        paths,
-    )
+    (fixture, paths)
 }
 
 async fn delta_orders_commit(
@@ -3248,16 +3317,22 @@ fn fixture_parquet(schema: Arc<Schema>, arrays: Vec<ArrayRef>) -> Bytes {
     Bytes::from(writer.into_inner().unwrap())
 }
 
-async fn commit_delta(router: &Router, table_id: &str, token: &str, version: i64, log: &str) {
+async fn commit_delta(
+    router: &Router,
+    table_id: &str,
+    token: &str,
+    version: i64,
+    log: &str,
+) -> Value {
     let path = format!("/api/v1/delta/tables/{table_id}/commits");
-    let (status, staged) = post_json(
+    let (stage_status, staged) = post_json(
         router,
         &format!("{path}/stage"),
         token,
         json!({"payload": log}),
     )
     .await;
-    assert_eq!(status, StatusCode::OK, "{staged}");
+    assert_eq!(stage_status, StatusCode::OK, "{staged}");
     let (status, committed) = post_json(
         router,
         &path,
@@ -3274,6 +3349,8 @@ async fn commit_delta(router: &Router, table_id: &str, token: &str, version: i64
         committed.get("version").and_then(Value::as_i64),
         Some(version)
     );
+    json!({"stage_http":stage_status.as_u16(),"commit_http":status.as_u16(),
+           "version":committed.get("version"),"delta_log_path":committed.get("delta_log_path")})
 }
 
 fn extension_path(extension: &str, table_id: &str) -> String {

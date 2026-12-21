@@ -33,11 +33,13 @@ use arco_catalog::idempotency::{
 use arco_catalog::manifest::SnapshotInfo;
 use arco_catalog::{CatalogAuthorityKind, CatalogReader};
 use arco_core::TableFormat;
+use arco_uc::catalog_access::CatalogAccess;
 
 use super::tables::ColumnDefinition;
 use crate::context::RequestContext;
 use crate::error::{ApiError, ApiErrorBody};
 use crate::routes::catalog_authority;
+use crate::routes::catalog_authz;
 use crate::routes::pagination::{ListPageQuery, catalog_list_request, page_by_key};
 use crate::server::AppState;
 
@@ -960,6 +962,14 @@ pub(crate) async fn register_table_in_schema(
         "Registering table in schema"
     );
 
+    catalog_authz::require(
+        &state,
+        &ctx,
+        &CatalogAccess::create_table(&catalog, &schema),
+        "create_table_denied",
+    )
+    .await?;
+
     let backend = state.storage_backend()?;
     let storage = ctx.scoped_storage(backend)?;
     let requested_format = normalize_requested_format(req.format.as_deref())?;
@@ -1235,6 +1245,7 @@ pub(crate) async fn list_tables_in_schema(
         "Listing tables in schema"
     );
 
+    let view = catalog_authz::TableReadView::resolve(&state, &ctx).await?;
     let reader = catalog_authority::resolve_read(&state, &ctx).await?;
 
     let (page_tables, next_cursor) = if reader.kind() == CatalogAuthorityKind::Legacy {
@@ -1254,6 +1265,13 @@ pub(crate) async fn list_tables_in_schema(
         let next = page.next_page_token().map(str::to_string);
         (page.into_items(), next)
     };
+    if !view.may_list(&catalog, &schema) {
+        return Err(catalog_authz::schema_not_found(&catalog, &schema));
+    }
+    let page_tables = page_tables
+        .into_iter()
+        .filter(|table| view.table_visible(&catalog, &schema, &table.id))
+        .collect::<Vec<_>>();
     let mut tables = Vec::new();
     for table in page_tables {
         tables.push(SchemaTableResponse {
@@ -1310,6 +1328,7 @@ pub(crate) async fn get_table_in_schema(
         "Getting table in schema"
     );
 
+    let view = catalog_authz::TableReadView::resolve(&state, &ctx).await?;
     let reader = catalog_authority::resolve_read(&state, &ctx).await?;
 
     let table = reader
@@ -1319,6 +1338,12 @@ pub(crate) async fn get_table_in_schema(
         .ok_or_else(|| {
             ApiError::not_found(format!("Table not found: {catalog}.{schema}.{name}"))
         })?;
+    // A hidden table answers the same not-found as a missing one.
+    if !view.table_visible(&catalog, &schema, &table.id) {
+        return Err(ApiError::not_found(format!(
+            "Table not found: {catalog}.{schema}.{name}"
+        )));
+    }
 
     Ok(Json(SchemaTableResponse {
         id: table.id,

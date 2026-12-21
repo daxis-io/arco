@@ -1,5 +1,5 @@
 //! Opt-in probe: a hot-cell read projection of one Arco catalog table-name
-//! lookup, held in a `BTreeMap` and in SlateDB 0.16.0, that answers only
+//! lookup, held in a `BTreeMap` and in SlateDB 0.17.0, that answers only
 //! when its watermark proves it may and otherwise falls back to the exact
 //! Arco read at the requested `StateToken`.
 //!

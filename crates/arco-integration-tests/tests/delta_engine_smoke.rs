@@ -105,17 +105,24 @@ async fn seed_delta_preview_grants(storage: &ScopedStorage, table_id: &str, qual
     let scope = ControlPlaneScope::workspace_alias(storage.tenant_id(), storage.workspace_id())
         .expect("control scope");
     let ledger = MetastoreLedger::new(storage.clone()).expect("metastore ledger");
+    // Allocate from the ledger watermark, as the other fixtures do: the creator
+    // grants already reserved their sequences, so fixed slots would collide.
+    let first = ledger
+        .latest_watermark()
+        .await
+        .expect("metastore watermark")
+        .map_or(1, |watermark| watermark.sequence + 1);
     let table = MetastoreEvent::new_scoped(
         &scope,
         "event_engine_smoke_table",
-        4,
+        first,
         MetastoreMutation::CatalogObjectUpserted(CatalogObjectRecord {
             object_id: table_id.to_string(),
             object_type: "TABLE".to_string(),
             qualified_name: qualified_name.to_string(),
             owner: "test-owner".to_string(),
             lifecycle_state: LifecycleState::Active,
-            updated_at_ms: 4,
+            updated_at_ms: first.cast_signed(),
             properties: BTreeMap::new(),
         }),
     );
@@ -123,7 +130,8 @@ async fn seed_delta_preview_grants(storage: &ScopedStorage, table_id: &str, qual
         .append_event(&table)
         .await
         .expect("seed table authority");
-    for (sequence, privilege) in [(5, "SELECT"), (6, "MODIFY")] {
+    for (offset, privilege) in [(1, "SELECT"), (2, "MODIFY")] {
+        let sequence = first + offset;
         let grant_id = format!("grant_engine_smoke_{}", privilege.to_ascii_lowercase());
         let event = MetastoreEvent::new_scoped(
             &scope,
@@ -334,6 +342,18 @@ async fn run_engine_flow(engine: &str) {
     let schema_id = format!("{catalog_name}.{schema_name}");
     let backend: Arc<dyn StorageBackend> = Arc::new(MemoryBackend::new());
     seed_create_table_authority(&backend, tenant, workspace, &schema_id).await;
+    let (catalog_name, schema_name) = schema_id
+        .split_once('.')
+        .expect("catalog-qualified schema id");
+    let creator_storage =
+        ScopedStorage::new(backend.clone(), tenant, workspace).expect("scoped storage");
+    arco_test_utils::seed_table_creator(
+        &creator_storage,
+        catalog_name,
+        schema_name,
+        SMOKE_PRINCIPAL,
+    )
+    .await;
     let server = ServerBuilder::new()
         .config(test_config())
         .storage_backend(backend.clone())
@@ -396,6 +416,16 @@ async fn run_engine_flow(engine: &str) {
     .await;
     assert_eq!(create_table.status, StatusCode::OK);
 
+    let catalog_storage =
+        ScopedStorage::new(backend.clone(), tenant, workspace).expect("scoped storage");
+    let uc_table = CatalogReader::new(catalog_storage.clone())
+        .get_table_in_schema(catalog_name, schema_name, &table_name)
+        .await
+        .expect("read created UC table")
+        .expect("created UC table");
+    let uc_table_id = uc_table.id;
+    seed_delta_preview_grants(&catalog_storage, &uc_table_id, &full_table_name).await;
+
     let discover = send_json(
         &router,
         Method::GET,
@@ -408,15 +438,6 @@ async fn run_engine_flow(engine: &str) {
     .await;
     assert_eq!(discover.status, StatusCode::OK);
 
-    let catalog_storage =
-        ScopedStorage::new(backend.clone(), tenant, workspace).expect("scoped storage");
-    let uc_table = CatalogReader::new(catalog_storage.clone())
-        .get_table_in_schema(&catalog_name, &schema_name, &table_name)
-        .await
-        .expect("read created UC table")
-        .expect("created UC table");
-    let uc_table_id = uc_table.id;
-    seed_delta_preview_grants(&catalog_storage, &uc_table_id, &full_table_name).await;
     let uc_table_uri = uc_table
         .location
         .unwrap_or_else(|| storage_location.clone());
@@ -457,6 +478,13 @@ async fn run_engine_flow(engine: &str) {
     .await;
 
     let native_namespace = format!("{engine}_ns");
+    arco_test_utils::seed_table_creator(
+        &catalog_storage,
+        "default",
+        &native_namespace,
+        SMOKE_PRINCIPAL,
+    )
+    .await;
     let native_create_namespace = send_json(
         &router,
         Method::POST,

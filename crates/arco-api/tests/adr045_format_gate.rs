@@ -286,6 +286,10 @@ async fn refused_keyed_native_creates_write_no_claim() {
     for case in ["higher-writer", "invalid", "foreign"] {
         let backend: Arc<dyn StorageBackend> = Arc::new(MemoryBackend::new());
         let router = router(&backend);
+        // alice may create tables in sales.raw, so an authorized request reaches
+        // the format gate under test.
+        arco_test_utils::seed_table_creator(&storage(&backend, WORKSPACE), "sales", "raw", "alice")
+            .await;
         place_refusing_marker(&backend, case).await;
         let before = objects(&backend).await;
         for attempt in 0..2 {
@@ -509,6 +513,10 @@ async fn lineage_writes_are_refused_before_the_writer_initializes() {
     for case in ["higher-writer", "invalid", "foreign"] {
         let backend: Arc<dyn StorageBackend> = Arc::new(MemoryBackend::new());
         let router = router(&backend);
+        // alice may create tables in sales.raw, so an authorized request reaches
+        // the format gate under test.
+        arco_test_utils::seed_table_creator(&storage(&backend, WORKSPACE), "sales", "raw", "alice")
+            .await;
         place_refusing_marker(&backend, case).await;
         let before = objects(&backend).await;
         let (status, body) = call(

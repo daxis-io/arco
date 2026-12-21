@@ -129,7 +129,8 @@ async fn gcs_backend_reads_fake_gcs_objects_and_pins_known_gaps() {
         ),
     };
     assert!(
-        upload_failure.contains("status 400") && upload_failure.contains("invalid uploadType"),
+        upload_failure.contains("status code: 400")
+            && upload_failure.contains("invalid uploadType"),
         "conditional create failed for a reason other than the known XML upload gap; re-probe \
          fake-gcs-server before changing this lane: {upload_failure}"
     );

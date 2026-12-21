@@ -78,7 +78,7 @@ use super::parquet_util::{
     write_tasks, write_timers,
 };
 
-use super::bootstrap;
+use super::pointer::{self, LogicalPointer, ReadPointer};
 mod replay;
 
 #[derive(Clone, Copy)]
@@ -502,7 +502,20 @@ impl MicroCompactor {
     ///
     /// Returns an error if the manifest or Parquet files cannot be read.
     pub async fn load_state(&self) -> Result<(OrchestrationManifest, FoldState)> {
-        let (manifest, _, _, _) = self.read_manifest_with_version().await?;
+        let manifest = self.load_current_manifest_only().await?;
+        let state = self.load_manifest_projection(&manifest).await?;
+        Ok((manifest, state))
+    }
+
+    /// Loads a projection for a legacy operation that can stage effects.
+    ///
+    /// # Errors
+    ///
+    /// Refuses a claimed pointer or an unreadable projection.
+    pub async fn load_state_for_legacy_effects(
+        &self,
+    ) -> Result<(OrchestrationManifest, FoldState)> {
+        let manifest = self.load_current_manifest_for_legacy_effects().await?;
         let state = self.load_manifest_projection(&manifest).await?;
         Ok((manifest, state))
     }
@@ -631,7 +644,7 @@ impl MicroCompactor {
         &self,
         rebuild_manifest: LedgerRebuildManifest,
     ) -> Result<CompactionResult> {
-        let (manifest, _, _, _) = self.read_manifest_with_version().await?;
+        let (manifest, _) = self.read_manifest_selection(true).await?;
         let event_paths = rebuild_manifest
             .event_paths_after_watermark(&manifest.watermarks)
             .map_err(|message| Error::Core(arco_core::Error::InvalidInput(message)))?;
@@ -702,7 +715,7 @@ impl MicroCompactor {
         fencing_token: u64,
         lock_path: &str,
     ) -> Result<CompactionResult> {
-        let (manifest, _, _, _) = self.read_manifest_with_version().await?;
+        let (manifest, _) = self.read_manifest_selection(true).await?;
         let event_paths = rebuild_manifest
             .event_paths_after_watermark(&manifest.watermarks)
             .map_err(|message| Error::Core(arco_core::Error::InvalidInput(message)))?;
@@ -819,9 +832,10 @@ impl MicroCompactor {
         'retry: for retry_attempt in 0..=COMPACTION_PUBLISH_RETRY_DELAYS_MS.len() {
             self.validate_fencing_lock(fencing_token, lock_path).await?;
 
-            // Load current manifest + version for CAS
-            let (mut manifest, pointer_version, previous_pointer, previous_pointer_bytes) =
-                self.read_manifest_with_version().await?;
+            // A legacy publisher cannot replace a pointer carrying a claim.
+            let (mut manifest, pointer_version, previous_pointer, previous_pointer_bytes) = self
+                .read_manifest_with_version(ReadPointer::LegacyWrite)
+                .await?;
             // Fail closed when a writer without delete-channel support stripped
             // the tombstones out of a manifest that declares them: folding it
             // forward would republish resurrected rows.
@@ -909,6 +923,12 @@ impl MicroCompactor {
                 let mut visibility_status = CompactionVisibility::Visible;
                 let mut repair_pending = false;
                 if previous_pointer.is_none() {
+                    // The pending pointer has no selected snapshot yet, so the first one has
+                    // no immutable predecessor. A manifest read from the
+                    // retired legacy root would otherwise keep that mutable
+                    // object's link, which a build before v0.1.5 set to the
+                    // legacy root itself (#500).
+                    manifest.previous_manifest_path = None;
                     if from_genesis {
                         manifest.replay = Some(self.publication_replay(mode, true, false));
                         manifest.publication_witness =
@@ -1093,14 +1113,31 @@ impl MicroCompactor {
                 .last_committed_event_id
                 .as_deref()
                 .and_then(event_id_reference_time);
+            let mut terminal_authority = pull
+                .filter(|update| update.selected_terminal_replay)
+                .map(|update| Box::new(update.state.clone()));
             for (_, event) in &events {
-                if self.tombstone_mode.emits() {
-                    advance_retention_frontier(
+                if self.tombstone_mode.emits()
+                    && let Some(reference) = advance_retention_frontier(
                         &mut state,
                         &mut retention_frontier,
                         &event.event_id,
-                        &self.retention_limits,
-                    );
+                    )
+                {
+                    let expired = expired_terminal_runs(&state, reference, &self.retention_limits);
+                    if let (Some(before), Some(authority)) =
+                        (manifest.worker_pull.as_ref(), terminal_authority.as_mut())
+                        && !expired.is_empty()
+                    {
+                        Box::pin(authority.capture_expiring_terminal(
+                            &self.storage,
+                            before,
+                            &state,
+                            &expired,
+                        ))
+                        .await;
+                    }
+                    prune_terminal_runs(&mut state, &expired);
                 }
                 let rivers_retry = match (&event.data, pull) {
                     (
@@ -1119,6 +1156,17 @@ impl MicroCompactor {
                 }
             }
             state.partition_materialization_order = false;
+
+            #[cfg(test)]
+            if let (Some(update), Some(before)) = (pull, manifest.worker_pull.as_ref())
+                && !update
+                    .state
+                    .fixture_terminal_cut_matches(before, &base_state, &state)
+            {
+                return Err(Error::configuration(
+                    "fixture terminal cut differs from the retention fold",
+                ));
+            }
 
             // Compute delta state (rows changed by this batch) and the
             // tombstones for rows deleted by this batch.
@@ -1283,6 +1331,13 @@ impl MicroCompactor {
                 false
             };
 
+            if let (Some(before), Some(authority)) =
+                (manifest.worker_pull.as_ref(), terminal_authority.as_mut())
+            {
+                // The same deletion diff proves expiry in an L0 delta or a direct base rewrite.
+                authority.retain_expired_terminal(before, storage_changed.then_some(&deletions));
+            }
+
             // Declare the delete channel only once every artifact the marker
             // promises is actually present. A workspace flipped to emission
             // while it still holds understand-only deltas keeps declaring the
@@ -1314,7 +1369,8 @@ impl MicroCompactor {
                 || (event_paths.is_empty() && (fencing_token.is_some() || replay.is_some()));
             if let Some(update) = pull {
                 manifest.promote_base_schema(super::manifest::MANIFEST_SCHEMA_VERSION_WORKER_PULL);
-                let mut authority = update.state.clone();
+                let mut authority =
+                    terminal_authority.map_or_else(|| update.state.clone(), |authority| *authority);
                 // Only the pointer-selected manifest admits inline facts. Raw ledger listings
                 // cannot discover, replay, or grant authority from an abandoned proposal.
                 authority.events.clone_from(&update.events);
@@ -1512,12 +1568,14 @@ impl MicroCompactor {
         proposal: &OrchestrationManifest,
         required_capabilities: &BTreeSet<String>,
     ) -> Result<Option<(OrchestrationManifest, String)>> {
-        let (selected, version, pointer, _) = self.read_manifest_with_version().await?;
+        let (selected, version, pointer, _) = self
+            .read_manifest_with_version(ReadPointer::LegacyWrite)
+            .await?;
         if pointer.is_some()
             && Some(selected.epoch) == fencing_token
             && selected.publication_witness == proposal.publication_witness
             && required_capabilities.is_subset(&selected.fold_capabilities)
-            // The pointer HEAD and payload GET are separate storage reads.
+            // Recheck that selection is still current before acknowledging it.
             && self.storage.head_raw(orchestration_manifest_pointer_path()).await?
                 .is_some_and(|head| head.version == version)
         {
@@ -1586,63 +1644,91 @@ impl MicroCompactor {
     /// Reads the current manifest and pointer CAS version.
     async fn read_manifest_with_version(
         &self,
+        mode: ReadPointer,
     ) -> Result<(
         OrchestrationManifest,
         String,
         Option<OrchestrationManifestPointer>,
         Option<Bytes>,
     )> {
-        let pointer_path = orchestration_manifest_pointer_path();
-        if let Some(meta) = self.storage.head_raw(pointer_path).await? {
-            let pointer_data = bootstrap::read_pointer(&self.storage).await?;
-            if pointer_data.as_ref() == bootstrap::PENDING {
-                let legacy_path = arco_core::FlowPaths::orchestration_manifest_path();
-                let manifest = if self.storage.head_raw(legacy_path).await?.is_some() {
-                    let bytes = self.storage.get_raw(legacy_path).await?;
-                    let legacy: OrchestrationManifest =
-                        serde_json::from_slice(&bytes).map_err(|e| {
-                            Error::serialization(format!("failed to parse legacy manifest: {e}"))
-                        })?;
-                    if legacy.uses_worker_pull() {
-                        return Err(arco_core::Error::PreconditionFailed {
-                            message: "worker pull requires pointer-selected authority".into(),
-                        }
-                        .into());
+        let observation = pointer::read(&self.storage, mode).await?;
+        let version = observation
+            .physical_version
+            .ok_or_else(|| Error::storage("orchestration pointer read has no physical version"))?;
+        let manifest = self
+            .manifest_for_pointer(&observation.decoded.logical)
+            .await?;
+        let LogicalPointer::Selected(pointer) = observation.decoded.logical else {
+            return Ok((manifest, version, None, None));
+        };
+        Ok((
+            manifest,
+            version,
+            Some(pointer),
+            Some(observation.decoded.logical_bytes),
+        ))
+    }
+
+    async fn read_manifest_selection(
+        &self,
+        legacy_effects: bool,
+    ) -> Result<(OrchestrationManifest, bool)> {
+        let observation =
+            pointer::read(&self.storage, ReadPointer::Manifest { legacy_effects }).await?;
+        let manifest = self
+            .manifest_for_pointer(&observation.decoded.logical)
+            .await?;
+        Ok((
+            manifest,
+            matches!(observation.decoded.logical, LogicalPointer::Selected(_)),
+        ))
+    }
+
+    async fn manifest_for_pointer(
+        &self,
+        logical: &LogicalPointer,
+    ) -> Result<OrchestrationManifest> {
+        let LogicalPointer::Selected(pointer) = logical else {
+            let legacy_path = arco_core::FlowPaths::orchestration_manifest_path();
+            let manifest = if self.storage.head_raw(legacy_path).await?.is_some() {
+                let bytes = self.storage.get_raw(legacy_path).await?;
+                let legacy: OrchestrationManifest =
+                    serde_json::from_slice(&bytes).map_err(|e| {
+                        Error::serialization(format!("failed to parse legacy manifest: {e}"))
+                    })?;
+                if legacy.uses_worker_pull() {
+                    return Err(arco_core::Error::PreconditionFailed {
+                        message: "worker pull requires pointer-selected authority".into(),
                     }
-                    legacy
-                } else {
-                    OrchestrationManifest::new(Ulid::new().to_string())
-                };
-                return Ok((manifest, meta.version, None, None));
-            }
-            let pointer: OrchestrationManifestPointer = serde_json::from_slice(&pointer_data)
-                .map_err(|e| Error::Serialization {
-                    message: format!("failed to parse manifest pointer: {e}"),
-                })?;
+                    .into());
+                }
+                legacy
+            } else {
+                OrchestrationManifest::new(Ulid::new().to_string())
+            };
+            return Ok(manifest);
+        };
 
-            let manifest_data = self.storage.get_raw(&pointer.manifest_path).await?;
-            let mut manifest: OrchestrationManifest = serde_json::from_slice(&manifest_data)
-                .map_err(|e| Error::Serialization {
-                    message: format!("failed to parse manifest: {e}"),
-                })?;
+        let manifest_data = self.storage.get_raw(&pointer.manifest_path).await?;
+        let mut manifest: OrchestrationManifest =
+            serde_json::from_slice(&manifest_data).map_err(|e| Error::Serialization {
+                message: format!("failed to parse manifest: {e}"),
+            })?;
 
-            if manifest.uses_worker_pull()
-                && (manifest.manifest_id != pointer.manifest_id
-                    || manifest.epoch != pointer.epoch
-                    || pointer.manifest_path
-                        != orchestration_manifest_snapshot_path(&pointer.manifest_id))
-            {
-                return Err(Error::serialization(
-                    "worker-pull pointer and selected manifest diverged",
-                ));
-            }
-            manifest.manifest_id.clone_from(&pointer.manifest_id);
-            manifest.epoch = manifest.epoch.max(pointer.epoch);
-
-            return Ok((manifest, meta.version, Some(pointer), Some(pointer_data)));
+        if manifest.uses_worker_pull()
+            && (manifest.manifest_id != pointer.manifest_id
+                || manifest.epoch != pointer.epoch
+                || pointer.manifest_path
+                    != orchestration_manifest_snapshot_path(&pointer.manifest_id))
+        {
+            return Err(Error::serialization(
+                "worker-pull pointer and selected manifest diverged",
+            ));
         }
+        manifest.manifest_id.clone_from(&pointer.manifest_id);
+        manifest.epoch = manifest.epoch.max(pointer.epoch);
 
-        Err(bootstrap::missing_pointer(&self.storage).await)
+        Ok(manifest)
     }
 
     async fn read_manifest_for_root_token(
@@ -1699,15 +1785,17 @@ impl MicroCompactor {
     pub(crate) async fn selected_worker_pull_manifest(
         &self,
     ) -> Result<Option<OrchestrationManifest>> {
-        let (manifest, _, pointer, _) = self.read_manifest_with_version().await?;
-        Ok((pointer.is_some() && manifest.uses_worker_pull()).then_some(manifest))
+        let (manifest, selected) = self.read_manifest_selection(true).await?;
+        Ok((selected && manifest.uses_worker_pull()).then_some(manifest))
     }
 
     pub(crate) async fn read_worker_pull_manifest(
         &self,
         published: &CompactionResult,
     ) -> Result<Option<OrchestrationManifest>> {
-        let (selected, version, _, _) = self.read_manifest_with_version().await?;
+        let (selected, version, _, _) = self
+            .read_manifest_with_version(ReadPointer::Versioned)
+            .await?;
         if published.visibility_status != CompactionVisibility::Visible
             || version != published.pointer_version
             || selected.manifest_id != published.manifest_id
@@ -1735,8 +1823,15 @@ impl MicroCompactor {
     ///
     /// Returns an error if the pointer or the manifest it selects cannot be read.
     pub async fn visible_manifest(&self) -> Result<Option<OrchestrationManifest>> {
-        let (manifest, _, pointer, _) = self.read_manifest_with_version().await?;
-        Ok(pointer.is_some().then_some(manifest))
+        let (manifest, selected) = self.read_manifest_selection(false).await?;
+        Ok(selected.then_some(manifest))
+    }
+
+    pub(crate) async fn visible_manifest_for_legacy_effects(
+        &self,
+    ) -> Result<Option<OrchestrationManifest>> {
+        let (manifest, selected) = self.read_manifest_selection(true).await?;
+        Ok(selected.then_some(manifest))
     }
 
     /// Loads the selected manifest without reading projection artifacts.
@@ -1745,14 +1840,23 @@ impl MicroCompactor {
     ///
     /// Returns an error if the pointer or manifest cannot be read or decoded.
     pub async fn load_current_manifest_only(&self) -> Result<OrchestrationManifest> {
-        let (manifest, _, _, _) = self.read_manifest_with_version().await?;
+        let (manifest, _) = self.read_manifest_selection(false).await?;
+        Ok(manifest)
+    }
+
+    /// Loads the selected manifest before a legacy operation stages effects.
+    ///
+    /// # Errors
+    ///
+    /// Refuses a claimed pointer or an unreadable selection.
+    pub async fn load_current_manifest_for_legacy_effects(&self) -> Result<OrchestrationManifest> {
+        let (manifest, _) = self.read_manifest_selection(true).await?;
         Ok(manifest)
     }
 
     #[cfg(test)]
     async fn get_or_create_manifest(&self) -> Result<OrchestrationManifest> {
-        let (manifest, _, _, _) = self.read_manifest_with_version().await?;
-        Ok(manifest)
+        self.load_current_manifest_only().await
     }
 
     /// Loads current fold state from base snapshot + L0 deltas.
@@ -2301,7 +2405,7 @@ impl MicroCompactor {
             (Some(_), Some(pointer_bytes)) => Some(sha256_prefixed(pointer_bytes)),
             (Some(_), None) => {
                 return Err(Error::Core(arco_core::Error::Validation {
-                    message: "missing raw pointer bytes for pointer succession validation"
+                    message: "missing logical pointer bytes for pointer succession validation"
                         .to_string(),
                 })
                 .into());
@@ -2988,18 +3092,15 @@ fn advance_retention_frontier(
     state: &mut FoldState,
     frontier: &mut Option<DateTime<Utc>>,
     event_id: &str,
-    limits: &RetentionLimits,
-) {
-    let Some(reference) = event_id_reference_time(event_id) else {
-        return;
-    };
+) -> Option<DateTime<Utc>> {
+    let reference = event_id_reference_time(event_id)?;
     if frontier.is_some_and(|current| reference <= current) {
-        return;
+        return None;
     }
     *frontier = Some(reference);
     prune_sensor_evals(state, reference);
     prune_idempotency_keys(state, reference);
-    prune_terminal_runs(state, reference, limits);
+    Some(reference)
 }
 
 /// Expires sensor evaluations older than the retention window.
@@ -3079,25 +3180,27 @@ fn terminal_run_age_reference(run: &super::fold::RunRow) -> DateTime<Utc> {
 /// equal to the retention window: without it a later `RunRequested` reusing
 /// the key would be idempotently swallowed into a run that no longer exists,
 /// handing the client a `run_id` that can never be found.
-fn prune_terminal_runs(
-    state: &mut FoldState,
+fn expired_terminal_runs(
+    state: &FoldState,
     retention_now: DateTime<Utc>,
     limits: &RetentionLimits,
-) {
+) -> BTreeSet<String> {
     if limits.terminal_run_days == 0 {
-        return;
+        return BTreeSet::new();
     }
     let window = chrono::Duration::days(i64::from(limits.terminal_run_days));
     let Some(cutoff) = retention_now.checked_sub_signed(window) else {
-        return;
+        return BTreeSet::new();
     };
-
-    let expired: BTreeSet<String> = state
+    state
         .runs
         .values()
         .filter(|run| run.state.is_terminal() && terminal_run_age_reference(run) < cutoff)
         .map(|run| run.run_id.clone())
-        .collect();
+        .collect()
+}
+
+fn prune_terminal_runs(state: &mut FoldState, expired: &BTreeSet<String>) {
     if expired.is_empty() {
         return;
     }
@@ -3276,7 +3379,8 @@ fn record_compaction_publish_retry(
 )]
 mod tests {
     mod selected_history;
-    use super::super::manifest::MANIFEST_SCHEMA_VERSION_LEGACY;
+    use super::super::manifest::{MANIFEST_SCHEMA_VERSION_LEGACY, parse_manifest_id};
+    use super::super::reconciler::OrchestrationReconciler;
     use super::*;
     use crate::orchestration::compactor::fold::{DispatchOutboxRow, TaskState, TimerRow};
     use crate::orchestration::events::{
@@ -4493,7 +4597,10 @@ mod tests {
             .publish_manifest(
                 &manifest,
                 None,
-                &compactor.read_manifest_with_version().await?.1,
+                &compactor
+                    .read_manifest_with_version(ReadPointer::Versioned)
+                    .await?
+                    .1,
                 None,
                 None,
                 None,
@@ -5279,7 +5386,10 @@ mod tests {
             .publish_manifest(
                 &manifest,
                 None,
-                &compactor.read_manifest_with_version().await?.1,
+                &compactor
+                    .read_manifest_with_version(ReadPointer::Versioned)
+                    .await?
+                    .1,
                 None,
                 None,
                 Some(1),
@@ -5310,7 +5420,10 @@ mod tests {
             .publish_manifest(
                 &manifest,
                 None,
-                &compactor.read_manifest_with_version().await?.1,
+                &compactor
+                    .read_manifest_with_version(ReadPointer::Versioned)
+                    .await?
+                    .1,
                 None,
                 None,
                 None,
@@ -5319,8 +5432,9 @@ mod tests {
             )
             .await?;
 
-        let (_current, version, pointer, pointer_bytes) =
-            compactor.read_manifest_with_version().await?;
+        let (_current, version, pointer, pointer_bytes) = compactor
+            .read_manifest_with_version(ReadPointer::Versioned)
+            .await?;
 
         let pointer = pointer.expect("pointer");
         let pointer_bytes = pointer_bytes.expect("pointer bytes");
@@ -5379,7 +5493,10 @@ mod tests {
             .publish_manifest(
                 &base,
                 None,
-                &persisted_a.read_manifest_with_version().await?.1,
+                &persisted_a
+                    .read_manifest_with_version(ReadPointer::Versioned)
+                    .await?
+                    .1,
                 None,
                 None,
                 None,
@@ -5395,8 +5512,9 @@ mod tests {
             panic!("base publish should be visible: {base_outcome:?}");
         };
 
-        let (stale_manifest, stale_version, stale_pointer, stale_pointer_bytes) =
-            persisted_a.read_manifest_with_version().await?;
+        let (stale_manifest, stale_version, stale_pointer, stale_pointer_bytes) = persisted_a
+            .read_manifest_with_version(ReadPointer::Versioned)
+            .await?;
 
         let stale_pointer = stale_pointer.expect("pointer");
         let stale_pointer_bytes = stale_pointer_bytes.expect("pointer bytes");
@@ -5508,6 +5626,147 @@ mod tests {
             current.watermarks.events_processed_through,
             legacy.watermarks.events_processed_through
         );
+
+        Ok(())
+    }
+
+    /// Walks the chain from the pointer and returns its length, checking that
+    /// every predecessor link names the canonical snapshot of a strictly
+    /// smaller manifest id, so the chain cannot loop.
+    async fn assert_chain_strictly_descends(storage: &ScopedStorage) -> Result<usize> {
+        let mut manifest = load_current_manifest(storage).await?;
+        let mut length = 1;
+        while let Some(previous_path) = manifest.previous_manifest_path.clone() {
+            let previous: OrchestrationManifest =
+                serde_json::from_slice(&storage.get_raw(&previous_path).await?)
+                    .expect("parse predecessor manifest");
+            assert_eq!(
+                previous_path,
+                orchestration_manifest_snapshot_path(&previous.manifest_id),
+                "a predecessor link must name an immutable snapshot"
+            );
+            assert!(
+                parse_manifest_id(&previous.manifest_id).expect("predecessor id")
+                    < parse_manifest_id(&manifest.manifest_id).expect("manifest id"),
+                "{} links to {}",
+                manifest.manifest_id,
+                previous.manifest_id
+            );
+            manifest = previous;
+            length += 1;
+        }
+        Ok(length)
+    }
+
+    /// Issue #500: a legacy root copied from the first pointer-layout publish
+    /// of a build before v0.1.5 names itself as its predecessor. Neither
+    /// bootstrap may carry that link into an immutable snapshot.
+    #[tokio::test]
+    async fn bootstrap_from_the_legacy_root_never_links_a_snapshot_to_it() -> Result<()> {
+        for with_events in [false, true] {
+            let (compactor, storage) = create_test_compactor().await?;
+            let legacy_root = arco_core::FlowPaths::orchestration_manifest_path();
+            let mut legacy = OrchestrationManifest::new("01HQLEGACYREV00000000000001");
+            legacy.manifest_id = "00000000000000000001".to_string();
+            legacy.previous_manifest_path = Some(legacy_root.to_string());
+            storage
+                .put_raw(
+                    legacy_root,
+                    Bytes::from(serde_json::to_vec(&legacy).expect("serialize legacy manifest")),
+                    WritePrecondition::DoesNotExist,
+                )
+                .await?;
+
+            let paths = if with_events {
+                write_events(&storage, make_history_run_events(0)).await?
+            } else {
+                Vec::new()
+            };
+            compactor.compact_events(paths).await?;
+            let first = load_current_manifest(&storage).await?;
+            assert_eq!(
+                first.previous_manifest_path, None,
+                "with_events={with_events}: the first snapshot has no immutable predecessor"
+            );
+
+            for index in 1..3 {
+                let paths = write_events(&storage, make_history_run_events(index)).await?;
+                compactor.compact_events(paths).await?;
+            }
+            assert_eq!(assert_chain_strictly_descends(&storage).await?, 3);
+            OrchestrationReconciler::new(storage).check().await?;
+        }
+
+        Ok(())
+    }
+
+    /// Issue #500: the current writer extends a chain that a build before
+    /// v0.1.5 started, and the reconciler check keeps passing on it.
+    #[tokio::test]
+    async fn compaction_over_a_pre_v0_1_5_chain_keeps_reconciliation_passing() -> Result<()> {
+        let (compactor, storage) = create_test_compactor().await?;
+        let legacy_root = arco_core::FlowPaths::orchestration_manifest_path();
+
+        // What the first pointer-layout publish of such a build left behind:
+        // a snapshot that names the legacy root as its predecessor, a pointer
+        // that selects it, and a copy of it at the legacy root.
+        let mut first = OrchestrationManifest::new("01HQLEGACYREV00000000000001");
+        first.manifest_id = "00000000000000000001".to_string();
+        first.previous_manifest_path = Some(legacy_root.to_string());
+        let first_path = orchestration_manifest_snapshot_path(&first.manifest_id);
+        let first_json = Bytes::from(serde_json::to_vec(&first).expect("serialize manifest"));
+        storage
+            .put_raw(
+                &first_path,
+                first_json.clone(),
+                WritePrecondition::DoesNotExist,
+            )
+            .await?;
+        storage
+            .put_raw(legacy_root, first_json, WritePrecondition::DoesNotExist)
+            .await?;
+        let pointer = OrchestrationManifestPointer {
+            manifest_id: first.manifest_id.clone(),
+            manifest_path: first_path.clone(),
+            epoch: 0,
+            parent_pointer_hash: None,
+            updated_at: Utc::now(),
+        };
+        let pending = storage
+            .head_raw(orchestration_manifest_pointer_path())
+            .await?
+            .expect("provisioned pending pointer");
+        let result = storage
+            .put_raw(
+                orchestration_manifest_pointer_path(),
+                Bytes::from(serde_json::to_vec(&pointer).expect("serialize pointer")),
+                WritePrecondition::MatchesVersion(pending.version),
+            )
+            .await?;
+        assert!(matches!(result, WriteResult::Success { .. }));
+
+        for index in 0..2 {
+            let paths = write_events(&storage, make_history_run_events(index)).await?;
+            compactor.compact_events(paths).await?;
+        }
+        let head = load_current_manifest(&storage).await?;
+        let head_path = orchestration_manifest_snapshot_path("00000000000000000003");
+        let second_path = orchestration_manifest_snapshot_path("00000000000000000002");
+        assert_eq!(head.manifest_id, "00000000000000000003");
+        assert_eq!(head.previous_manifest_path, Some(second_path.clone()));
+        let second: OrchestrationManifest =
+            serde_json::from_slice(&storage.get_raw(&second_path).await?)
+                .expect("parse second manifest");
+        assert_eq!(second.previous_manifest_path, Some(first_path));
+
+        let report = OrchestrationReconciler::new(storage.clone())
+            .check()
+            .await
+            .unwrap_or_else(|error| panic!("check over a pre-v0.1.5 chain failed: {error}"));
+        assert_eq!(report.current_manifest_path, Some(head_path));
+        assert!(report.orphan_manifest_snapshots.is_empty(), "{report:?}");
+        assert!(report.orphan_base_dirs.is_empty(), "{report:?}");
+        assert!(report.orphan_l0_dirs.is_empty(), "{report:?}");
 
         Ok(())
     }
@@ -6258,7 +6517,10 @@ mod tests {
             .publish_manifest(
                 &manifest,
                 None,
-                &compactor.read_manifest_with_version().await?.1,
+                &compactor
+                    .read_manifest_with_version(ReadPointer::Versioned)
+                    .await?
+                    .1,
                 None,
                 None,
                 None,
@@ -7223,7 +7485,8 @@ mod tests {
         let limits = RetentionLimits {
             terminal_run_days: 30,
         };
-        prune_terminal_runs(&mut state, now, &limits);
+        let expired = expired_terminal_runs(&state, now, &limits);
+        prune_terminal_runs(&mut state, &expired);
 
         assert!(!state.runs.contains_key("run_expired"));
         assert!(!state.runs.contains_key("run_no_completion"));
@@ -7274,13 +7537,14 @@ mod tests {
                 Some(now - chrono::Duration::days(400)),
             ),
         );
-        prune_terminal_runs(
-            &mut disabled_state,
+        let expired = expired_terminal_runs(
+            &disabled_state,
             now,
             &RetentionLimits {
                 terminal_run_days: 0,
             },
         );
+        prune_terminal_runs(&mut disabled_state, &expired);
         assert!(disabled_state.runs.contains_key("run_expired"));
     }
 

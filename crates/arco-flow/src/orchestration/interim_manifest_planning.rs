@@ -1817,12 +1817,15 @@ pub enum DependencyRelease<'a> {
 impl DependencyRelease<'static> {
     /// Checks the selected barrier once before an automation activation reads its planning cut.
     /// A remote compactor owns the refresh lock so an older server can refuse without opening a fence.
+    ///
+    /// # Errors
+    /// Returns an error if a pointer envelope refuses legacy effects.
     pub async fn preflight(
         storage: &ScopedStorage,
         compactor: &MicroCompactor,
         orch_compactor_url: Option<&str>,
-    ) -> Self {
-        let ready = verified_output_ready(compactor, async {
+    ) -> Result<Self> {
+        let readiness = verified_output_ready(compactor, async {
             if let Some(url) = orch_compactor_url {
                 crate::compaction_client::refresh_remote_capability(url, "refresh-verified-output")
                     .await
@@ -1831,7 +1834,31 @@ impl DependencyRelease<'static> {
             }
         })
         .await;
-        Self::Preflight(ready)
+        verified_output_or_legacy(readiness).map(Self::Preflight)
+    }
+
+    /// Checks pointer authority before a fresh push submission can freeze a plan,
+    /// using the same selected manifest to check the dependency-release barrier.
+    ///
+    /// # Errors
+    /// Returns a refusal if either read observes pointer loss or an envelope
+    /// that refuses legacy effects.
+    /// Loss after preflight can leave staged artifacts; fenced publication
+    /// still requires pointer authority.
+    pub async fn preflight_push_submission(
+        storage: &ScopedStorage,
+        compactor: &MicroCompactor,
+        orch_compactor_url: Option<&str>,
+    ) -> Result<Self> {
+        let readiness = verified_output_ready(
+            compactor,
+            establish_verified_output(storage, compactor, orch_compactor_url),
+        )
+        .await;
+        match readiness {
+            Err(error) if error.missing_manifest_pointer_message().is_some() => Err(error),
+            readiness => verified_output_or_legacy(readiness).map(Self::Preflight),
+        }
     }
 }
 
@@ -1855,33 +1882,37 @@ async fn establish_verified_output(
 async fn verified_output_ready(
     compactor: &MicroCompactor,
     establish: impl Future<Output = Result<()>>,
-) -> bool {
+) -> Result<bool> {
     use super::fold_capabilities::{
         DEPENDENCY_RELEASE_VERIFIED_OUTPUT_V1 as CAPABILITY, manifest_supports,
     };
-    let check = async {
-        if let Some(manifest) = compactor.visible_manifest().await? {
-            if manifest_supports(&manifest, CAPABILITY) {
-                return Ok(true);
-            }
-            if manifest.uses_worker_pull() {
-                return Ok(false);
-            }
+    if let Some(manifest) = compactor.visible_manifest_for_legacy_effects().await? {
+        if manifest_supports(&manifest, CAPABILITY) {
+            return Ok(true);
         }
-        establish.await?;
-        Ok::<_, Error>(
-            compactor
-                .visible_manifest()
-                .await?
-                .is_some_and(|manifest| manifest_supports(&manifest, CAPABILITY)),
-        )
-    };
-    match check.await {
-        Ok(ready) => ready,
+        if manifest.uses_worker_pull() {
+            return Ok(false);
+        }
+    }
+    establish.await?;
+    Ok(compactor
+        .visible_manifest_for_legacy_effects()
+        .await?
+        .is_some_and(|manifest| manifest_supports(&manifest, CAPABILITY)))
+}
+
+fn verified_output_or_legacy(readiness: Result<bool>) -> Result<bool> {
+    match readiness {
+        Err(error) if error.refuses_legacy_pointer_effects() => Err(error),
         Err(error) => {
-            tracing::warn!(%error, capability = CAPABILITY, "fold-capability barrier unavailable; the run keeps the legacy rule");
-            false
+            tracing::warn!(
+                %error,
+                capability = super::fold_capabilities::DEPENDENCY_RELEASE_VERIFIED_OUTPUT_V1,
+                "fold-capability barrier unavailable; the run keeps the legacy rule"
+            );
+            Ok(false)
         }
+        Ok(ready) => Ok(ready),
     }
 }
 
@@ -1892,9 +1923,7 @@ async fn bind_dependency_release(
     plan: &mut AcceptedRunPlan,
     release: DependencyRelease<'_>,
 ) -> Result<()> {
-    if plan.binds_verified_output_release() {
-        return Ok(());
-    }
+    let already_bound = plan.binds_verified_output_release();
     let bind = match release {
         DependencyRelease::Atomic => true,
         DependencyRelease::Preflight(ready) => ready,
@@ -1902,14 +1931,21 @@ async fn bind_dependency_release(
             compactor,
             orch_compactor_url,
         } => {
-            verified_output_ready(
+            if already_bound {
+                return match compactor.visible_manifest_for_legacy_effects().await {
+                    Err(error) if error.refuses_legacy_pointer_effects() => Err(error),
+                    _ => Ok(()),
+                };
+            }
+            let readiness = verified_output_ready(
                 compactor,
                 establish_verified_output(storage, compactor, orch_compactor_url),
             )
-            .await
+            .await;
+            verified_output_or_legacy(readiness)?
         }
     };
-    if bind {
+    if bind && !already_bound {
         plan.bind_verified_output_release()?;
     }
     Ok(())

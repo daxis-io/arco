@@ -1,0 +1,76 @@
+name: Storage Emulator Acceptance
+
+on:
+  pull_request:
+    branches: [main]
+    paths: &acceptance-paths
+      - '.github/workflows/minio-acceptance.yml'
+      - '.cargo/**'
+      - 'crates/**'
+      - 'docker-compose.yml'
+      - 'proto/**'
+      - 'scripts/storage-emulators/**'
+      - 'scripts/tests/test_minio_acceptance.py'
+      - 'vendor/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'rust-toolchain.toml'
+  push:
+    branches: [main]
+    paths: *acceptance-paths
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.head_ref || github.run_id }}
+  cancel-in-progress: true
+
+jobs:
+  minio-acceptance:
+    name: Unity Catalog acceptance (MinIO)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      CARGO_PROFILE_DEV_DEBUG: 0
+      CARGO_PROFILE_TEST_DEBUG: 0
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@4be9e76fd7c4901c61fb841f559994984270fce7 # stable
+        with:
+          toolchain: 1.95.0
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          key: minio-acceptance
+          cache-targets: 'false'
+      - name: Install protoc
+        run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12.13'
+      - name: Set up the pinned Delta reader
+        run: |
+          python -m venv "$RUNNER_TEMP/delta-reader"
+          "$RUNNER_TEMP/delta-reader/bin/python" -m pip install --only-binary=:all: --no-deps \
+            -r scripts/storage-emulators/delta-reader-requirements.txt
+          "$RUNNER_TEMP/delta-reader/bin/python" -m pip check
+      - name: Check the acceptance harness
+        run: python -m unittest discover -s scripts/tests -p test_minio_acceptance.py -v
+      - name: Build the acceptance test binary
+        run: |
+          cargo test --locked -p arco-api --features aws,test-utils \
+            --test unity_catalog_table_read_production --no-run --message-format=json-render-diagnostics \
+            > "$RUNNER_TEMP/uc-acceptance-build.jsonl"
+      - name: Run the ignored acceptance cases
+        id: proofs
+        run: |
+          "$RUNNER_TEMP/delta-reader/bin/python" scripts/storage-emulators/minio_acceptance.py \
+            "$RUNNER_TEMP/uc-acceptance-build.jsonl" "$RUNNER_TEMP/uc-minio-acceptance"
+      - name: Retain case logs and decode evidence
+        if: always() && (steps.proofs.outcome == 'success' || steps.proofs.outcome == 'failure')
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: uc-minio-acceptance
+          path: ${{ runner.temp }}/uc-minio-acceptance
+          if-no-files-found: error

@@ -599,8 +599,7 @@ mod tests {
             Err(CatalogError::CasFailed { .. })
         ));
 
-        let mut bad_witness = token.clone();
-        bad_witness.expected_manifest_sha256 = Some("0".repeat(64));
+        let bad_witness = token.clone().with_manifest_witness("0".repeat(64));
         assert!(store.read_at(bad_witness).await.is_err());
         let legacy_scope: StateScope = serde_json::from_value(serde_json::json!({
             "tenant_id": "acme",

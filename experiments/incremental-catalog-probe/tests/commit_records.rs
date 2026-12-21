@@ -91,11 +91,14 @@ async fn production_bound_receipt_audit_and_expiry_publish_together_and_replay_a
     assert_eq!(audit["actor"], "alice");
     authority.pack().await.unwrap();
     let fresh = Authority::new(storage.clone());
-    for (key, bytes, expiry) in records {
-        assert_eq!(
-            fresh.get_at(&first.token, &key).await.unwrap().0.unwrap(),
-            bytes
-        );
+    let keys: Vec<_> = records.iter().map(|(key, _, _)| key.as_str()).collect();
+    backend.counts.reset();
+    let (values, work) = fresh.get_many_at(&first.token, &keys).await.unwrap();
+    assert_eq!(work.head_reads, 1);
+    assert_eq!(backend.counts.snapshot()[0], 1);
+    assert_eq!(backend.counts.snapshot()[4], 0);
+    for ((key, bytes, expiry), value) in records.into_iter().zip(values) {
+        assert_eq!(value.unwrap(), bytes);
         let mut txn = fresh.begin_points().await.unwrap();
         assert_eq!(txn.get_with_expiry(&key).await.unwrap().unwrap().2, expiry);
     }

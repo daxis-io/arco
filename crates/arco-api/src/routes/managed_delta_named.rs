@@ -47,7 +47,7 @@ pub fn routes() -> Router<Arc<AppState>> {
 /// derived by Arco, so they are not accepted here.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct NamedManagedDeltaEnsureRequest {
+pub struct NamedManagedDeltaEnsureRequest {
     /// Caller operation `UUIDv7`, reused for an identical retry.
     operation_id: Uuid,
     /// Stable caller fingerprint for the provisioning intent.
@@ -80,7 +80,7 @@ pub(crate) struct NamedManagedDeltaEnsureRequest {
     ),
     security(("bearerAuth" = []))
 )]
-pub(crate) async fn ensure_named_managed_delta(
+pub async fn ensure_named_managed_delta(
     ctx: RequestContext,
     State(state): State<Arc<AppState>>,
     Path((catalog, schema, table)): Path<(String, String, String)>,

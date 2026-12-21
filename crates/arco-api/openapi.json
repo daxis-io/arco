@@ -784,6 +784,116 @@
         ]
       }
     },
+    "/api/v1/catalogs/{catalog}/schemas/{schema}/tables/{table}/managed-delta/ensure": {
+      "post": {
+        "tags": [
+          "Delta"
+        ],
+        "summary": "Allocates, or replays, a managed Delta table under a caller-named target.",
+        "description": "Order of effects: the control/v1 refusal, the configured root, CREATE\nadmission on the qualified schema, target and intent validation, the format\ngate, and only then the catalog authority, which opens the writer. The\nreceipt is exposed only after admission is rechecked.",
+        "operationId": "ensure_named_managed_delta",
+        "parameters": [
+          {
+            "name": "catalog",
+            "in": "path",
+            "description": "Catalog name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "schema",
+            "in": "path",
+            "description": "Schema name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "table",
+            "in": "path",
+            "description": "Table name to allocate",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "description": "UUIDv7 operation_id and provisioning_fingerprint; no owner, location, columns, or format",
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Allocated managed Delta table or identical replay"
+          },
+          "400": {
+            "description": "Invalid allocation intent or target name",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid authentication",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Create-table privilege or managed root denied",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Intent, table incarnation, or idempotency conflict",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Approved analytical storage or governance unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ]
+      }
+    },
     "/api/v1/catalogs/{name}": {
       "get": {
         "tags": [

@@ -6,6 +6,7 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
+use arco_catalog::authz::decision::IdentityBinding;
 use arco_catalog::{CatalogAuthorityBinding, CatalogAuthorityBindings};
 pub use arco_core::TaskTokenConfig;
 use arco_core::{Error, MAX_TASK_TOKEN_TTL_SECONDS, Redacted, Result};
@@ -1418,6 +1419,59 @@ pub struct JwtConfig {
     /// When absent, the request principal has no groups.
     #[serde(default = "default_groups_claim")]
     pub groups_claim: String,
+}
+
+impl JwtConfig {
+    /// Validates the JWT verifier and required claim configuration for offline cutover.
+    ///
+    /// # Errors
+    /// Refuses missing or invalid identity configuration.
+    pub fn validate_cutover_identity(&self) -> Result<IdentityBinding> {
+        let invalid = || Error::InvalidInput("cutover_identity_invalid".into());
+        let valid = |value: &str| {
+            !value.is_empty() && value == value.trim() && !value.chars().any(char::is_control)
+        };
+        let issuer = self
+            .issuer
+            .as_deref()
+            .filter(|value| valid(value))
+            .ok_or_else(invalid)?;
+        if !self.audience.as_deref().is_some_and(valid)
+            || !valid(&self.tenant_claim)
+            || !valid(&self.workspace_claim)
+            || !valid(&self.user_claim)
+            || self
+                .hs256_secret
+                .as_ref()
+                .is_some_and(|key| key.expose_str().trim().is_empty())
+        {
+            return Err(invalid());
+        }
+        self.decoding_key().map_err(|_| invalid())?;
+        Ok(IdentityBinding::new(issuer, &self.user_claim))
+    }
+
+    pub(crate) fn decoding_key(
+        &self,
+    ) -> std::result::Result<(jsonwebtoken::DecodingKey, jsonwebtoken::Algorithm), String> {
+        use jsonwebtoken::{Algorithm, DecodingKey};
+
+        match (&self.hs256_secret, &self.rs256_public_key_pem) {
+            (Some(secret), None) => Ok((
+                DecodingKey::from_secret(secret.expose_str().as_bytes()),
+                Algorithm::HS256,
+            )),
+            (None, Some(pem)) => DecodingKey::from_rsa_pem(pem.expose_str().as_bytes())
+                .map(|key| (key, Algorithm::RS256))
+                .map_err(|err| format!("failed to parse jwt.rs256_public_key_pem: {err}")),
+            (Some(_), Some(_)) => {
+                Err("jwt.hs256_secret and jwt.rs256_public_key_pem are mutually exclusive".into())
+            }
+            (None, None) => Err(
+                "jwt.hs256_secret or jwt.rs256_public_key_pem is required when debug=false".into(),
+            ),
+        }
+    }
 }
 
 impl Default for JwtConfig {

@@ -115,7 +115,7 @@ pub(super) async fn run(
             return Err("fixture already activated".into());
         };
         let fixture = schema_fixture_rows(100)?;
-        let seed_sha256 = format!(
+        let seed_generator_input_sha256 = format!(
             "{:x}",
             Sha256::digest(serde_json::to_vec(&fixture.iter().collect::<Vec<_>>())?)
         );
@@ -133,7 +133,7 @@ pub(super) async fn run(
         samples.push(sample(
             "activation",
             start.elapsed(),
-            json!({"seed_schemas": 100, "logical_seed_sha256": seed_sha256}),
+            json!({"seed_schemas": 100, "seed_generator_input_sha256": seed_generator_input_sha256}),
         ));
         let mut next = None;
         for index in 0..COUNT {

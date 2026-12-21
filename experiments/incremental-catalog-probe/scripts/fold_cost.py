@@ -16,7 +16,8 @@ from moraine_one_put_loopback import Actor, Fixture  # noqa: E402
 
 BASE = "e4dbb343c8543aaf39edbce2a166eac5d3388191"
 MARKER = "/manifests/format-capability-marker.json"
-PACK_LIMIT = 4
+WORKSPACE_ALIASES = {"stock": "fold-stock", "inline": "fold-index"}
+DRIVER_PACK_HEURISTIC = {"slot_limit": 4, "adjacent_pair_span_exclusive": 8}
 INDEXED_HEAD = "/experiments/indexed-journal-v3/head.json"
 STOCK_HEAD = "/control/v1/domains/catalog/head/current.json"
 MAINTENANCE = {"pack", "consolidation", "checkpoint", "terminal-checkpoint", "stock-consolidation"}
@@ -45,14 +46,15 @@ class FoldFixture(Fixture):
                 ),
                 "inline_base64_bytes": sum(map(len, head["inline"].values())),
                 "packs": [pack["path"] for pack in head["packs"]],
+                "active_pack_count": len(head["packs"]),
                 "active_pack_bytes": sum(pack["bytes"] for pack in head["packs"]),
                 "active_pack_index_bytes": sum(pack["index_bytes"] for pack in head["packs"]),
                 "active_pack_roots": sum(pack["last"] - pack["first"] + 1 for pack in head["packs"]),
-                "eligible_adjacent_pairs": sum(
-                    right["last"] - left["first"] < 8
+                "driver_adjacent_pairs_under_span": sum(
+                    right["last"] - left["first"] < DRIVER_PACK_HEURISTIC["adjacent_pair_span_exclusive"]
                     for left, right in zip(head["packs"], head["packs"][1:])
                 ),
-                "available_pack_slots": PACK_LIMIT - len(head["packs"]),
+                "driver_slots_below_limit": DRIVER_PACK_HEURISTIC["slot_limit"] - len(head["packs"]),
                 "archived_through": (archive or {}).get("through"),
                 "archive_root_object_bytes": archive_root_bytes,
             }
@@ -81,7 +83,7 @@ class FoldFixture(Fixture):
 
 
 def phases(fixture, executable, source, arm, command, *args):
-    workspace = {"stock": "fold-stock", "inline": "fold-index"}[arm]
+    workspace = WORKSPACE_ALIASES[arm]
     with Actor(fixture, executable, f"{arm}-{command}", workspace, command, args) as actor:
         result, rows = actor.collect()
     assert result["status"] == "passed", result
@@ -112,7 +114,7 @@ def exercise(executable, source, order):
         commits = [sample for sample in run if sample["phase"] == "foreground"]
         assert len(commits) == 16
         assert run[0]["result"]["seed_schemas"] == 100
-        seeds[arm] = run[0]["result"]["logical_seed_sha256"]
+        seeds[arm] = run[0]["result"]["seed_generator_input_sha256"]
         for index, sample in enumerate(commits):
             writes, head = applied_cas(sample["requests"], STOCK_HEAD if arm == "stock" else INDEXED_HEAD)
             sample["selected_layout_at_ack"] = head["selected"]
@@ -163,7 +165,7 @@ def exercise(executable, source, order):
                     if sample["phase"] in {"checkpoint", "terminal-checkpoint"}:
                         assert selected["archived_through"] is not None
             assert selected["revision"] == 16 and selected["inline_pages"] == selected["recent_roots"] == 0
-            assert selected["available_pack_slots"] == 1
+            assert selected["active_pack_count"] == 3
             assert selected["active_pack_roots"] + selected["archived_through"] + 1 == 17
             assert run[-1]["phase"] == "terminal-checkpoint"
         else:
@@ -195,7 +197,7 @@ def exercise(executable, source, order):
             assert response["value"]["ownerPrincipalId"] == "alice"
         assert a == b, (a, b)
     return {"order": order, "arms": arms, "actors": fixture.actors,
-            "logical_seed_sha256": seeds["stock"], "terminal_layout": terminal_layout}
+            "seed_generator_input_sha256": seeds["stock"], "terminal_layout": terminal_layout}
 
 
 def tally(samples):
@@ -273,15 +275,22 @@ def main():
             pairs.append(pair)
     for first, repeated in zip(pairs[:2], pairs[2:]):
         assert first["order"] == repeated["order"]
-        assert first["logical_seed_sha256"] == repeated["logical_seed_sha256"]
         assert stable_work(first) == stable_work(repeated), (stable_work(first), stable_work(repeated))
     assert hashlib.sha256(args.executable.read_bytes()).hexdigest() == digest
     assert not git("status", "--porcelain", "--untracked-files=no"), "tracked checkout changed"
     print(json.dumps({
-        "status": "passed", "protocol": "fold-cost-v2", "binary_sha256": digest,
+        "status": "passed", "protocol": "fold-cost-v3", "binary_sha256": digest,
         "source_sha": source, "source_tree": tree, "fixture_base_sha": BASE,
         "fixture_diff_sha256": hashlib.sha256(diff).hexdigest(),
         "repeated_request_and_write_counts_match": True,
+        "driver_pack_heuristic": DRIVER_PACK_HEURISTIC,
+        "fixture_scope": {
+            "workspace_aliases": WORKSPACE_ALIASES,
+            "observed_schema_owner_principal_id": "alice",
+            "policy_scope": "active-marker caller identity and caller-bound receipt admission",
+            "unmeasured": ["API authorization", "production governance", "operational writer drain",
+                           "projection delivery and backlog"],
+        },
         "python": platform.python_version(), "platform": platform.platform(),
         "pairs": pairs,
         "pooled": {arm: summary([sample for pair in pairs for sample in pair["arms"][arm]])

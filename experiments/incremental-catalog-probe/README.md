@@ -694,15 +694,18 @@ at `e4dbb343c8543aaf39edbce2a166eac5d3388191`, the main base that incorporates
 the stock loopback harness and the checkpoint-capable successor to #680.
 The receipt identifies the executed commit and tree, actor SHA-256, and
 SHA-256 of the binary Git diff from that base to the executed commit. The
-workflow verifies the checkout against the event's head and attaches the
-diff and compiler identity. #685 addresses retention separately.
+workflow verifies the checkout against the event's head and uploads an archive
+with the raw receipt, diff, checksums, and `rustc -vV` output.
+#685 addresses retention separately.
 
 Each arm writes the same 100-schema fixture and runs 16 serial keyed creates
-with the same frozen identifiers, request fields, timestamps and caller.
-The seed digest and every complete schema response must match. Stock loads
-through a format-9 transaction, which offsets its sequence by one. Each arm
-uses a fresh workspace on the same loopback harness with identical HTTP
-settings. Two blocks each run both arm orders in fresh fixtures. The driver
+with the same frozen identifiers, request fields, timestamps and principal
+`alice`. `seed_generator_input_sha256` hashes the serialized generator rows
+before storage and checks common input only. Every complete create response
+must match. Stock loads through a format-9 transaction, which offsets its
+sequence by one. Stock uses workspace alias `fold-stock` and indexed uses
+`fold-index`, each in a fresh scope on the same loopback harness with identical
+HTTP settings. Two blocks each run both arm orders in fresh fixtures. The driver
 requires phase and admission-path counts, HTTP attempts and applied writes
 to repeat for the corresponding arm order. Byte totals and timings are
 observations.
@@ -724,6 +727,19 @@ observations.
   journal, and does not invoke a notifier. Neither arm runs API authorization,
   owner/governance policy enforcement, or a projection worker. Projection
   delivery and delivery backlog are unmeasured.
+- Stock derives the owner from the active scope-bound marker and caller, then
+  passes `owner` and `owners_allowed` to `apply_command`. The
+  [CreateSchema dispatch](https://github.com/daxis-io/arco/blob/9dff7437bfb17ad308a99d9f7d23a71105708ed3/crates/arco-catalog/src/catalog_authority.rs#L4593-L4613)
+  forwards only `owner` to the shared interpreter. The
+  [indexed fixture](https://github.com/daxis-io/arco/blob/9dff7437bfb17ad308a99d9f7d23a71105708ed3/crates/arco-catalog/src/catalog_authority/commit_records/fixture.rs#L172-L190)
+  invokes that interpreter directly and additionally refuses a nonempty owner
+  without a format permit. Both use
+  [`owner_for_create`](https://github.com/daxis-io/arco/blob/9dff7437bfb17ad308a99d9f7d23a71105708ed3/crates/arco-catalog/src/authz/ownership.rs#L103-L122),
+  which requires both a principal and a format permit for the scope. The
+  benchmark observes `ownerPrincipalId: alice` in the create responses and
+  caller-bound receipt acceptance and refusal. The receipt records that
+  scope of observation. API authorization and production governance remain
+  outside it.
 - Each indexed first pin and post-maintenance pin uses a fresh HEAD GET.
   A genuinely continued create uses the predecessor capability. The driver
   distinguishes the actual suffix path from an offered continuation that
@@ -743,19 +759,19 @@ observations.
 
 Indexed packs every two creates, consolidates before packs five through seven,
 and checkpoints before pack eight. This cadence is controlled by the test.
-After the eighth pack, a charged terminal checkpoint restores one free pack
-slot and leaves zero inline pages. Stock uses its normal L0 threshold and
-runs one admitted durable consolidation after create 16, leaving no L0 refs
-or selected maintenance intent. The stopping rule drains foreground staging
-and clears current capacity pressure under each layout. Active indexed packs,
-archived roots, selectable older stock revisions and live L1 segments represent
-different physical history and remain retained. Adjacent compactable pack
-pairs are reported as eligible layout work. A free slot provides a bound on
-immediate capacity pressure and does not imply equal layout debt.
+After the eighth pack, a charged terminal checkpoint leaves three selected
+packs and zero inline pages. Stock uses its normal L0 threshold and runs one
+admitted durable consolidation after create 16, leaving no L0 refs or
+selected maintenance intent. This is the measured stopping rule. Active
+indexed packs, archived roots, selectable older stock revisions and live
+L1 segments represent distinct physical history and remain retained.
 
-The receipt records selected inline bytes, active pack/index bytes and root
-counts, archive coverage and root object bytes, free slots and adjacent-pair
-eligibility. The stock view records selected pointer and manifest lengths,
+The receipt records selected inline bytes, active pack counts and pack/index
+bytes, root counts, archive coverage and root object bytes. Separately, the
+driver records its four-slot reference limit and counts adjacent pairs with
+a revision span strictly below eight. These heuristics describe the selected
+layout. The driver performs no follow-on admission probe or estimate of
+remaining maintenance work. The stock view records selected pointer and manifest lengths,
 L0 transaction references/bytes, L1 segment/index references/bytes and the
 selected intent. These metrics describe the selected cut and do not enumerate
 the full retained object closure. Exact-read samples report the transport
@@ -765,8 +781,9 @@ indexed point lookups and the stock authenticated manifest walk, respectively.
 Fresh actors check row, name, receipt and intent at the first two revisions.
 They then replay the original requests through the indexed receipt path and
 the stock mutation loop and refuse both a changed digest and a changed
-caller. Each arm must return its original complete response. Exact reads
-and all retries must attempt zero PUTs. Stock verification uses the test-utils
+caller. Each arm must return its original complete response. The cold stock replay
+runs through the stock mutation loop and compares its full response to the
+original. Exact reads and all retries must attempt zero PUTs. Stock verification uses the test-utils
 `verify_stock` helper and layout uses `DurableMaintenanceWorker::consolidate_fixture`,
 which drives the existing bounded fixture orchestration of the durable worker.
 
@@ -793,11 +810,17 @@ mutations include every foreground and scheduled layout sample, including
 terminal work. Whole-workload totals also include activation, exact reads,
 and recovery. p50/p99 use nearest rank and include sample counts. Mixed
 phases contain different operations. Summed actor time excludes process
-launch overhead. The measurements apply to this bounded schedule, debug
-binaries, and process-memory S3 fixture. Provider durability, sustained
+launch overhead. Body byte and latency observations apply to this bounded schedule and
+stopping rule, debug binaries, and process-memory S3 fixture. Provider durability, sustained
 throughput, policy admission, and provider costs remain unmeasured.
 
 The original `fold-cost-v1` run observed commit
 `fa1b071a2d72fd10d44581a4d8d0202264ad5269` under the earlier stopping rule.
 Its [immutable hosted receipt](https://github.com/daxis-io/arco/actions/runs/50816092362/artifacts/17444838163)
 has JSON SHA-256 `582372f2b2448d236d49a1df4a565356d0f6ab5917890c3a936d68674c22741f`.
+
+
+The historical `fold-cost-v2` run observed commit
+`9dff7437bfb17ad308a99d9f7d23a71105708ed3`.
+Its [immutable hosted receipt](https://github.com/daxis-io/arco/actions/runs/50822862446/artifacts/17447389286)
+has JSON SHA-256 `30a72f74b02e6ea6e96bdbbd1b2bf6599a6d370e5bf1a3457267c01129fcafd1`.

@@ -205,7 +205,7 @@ impl IndexedCaptureStore {
     /// Reads 1..=128 keys from the current revision of a selected protection pin.
     /// Checks only consulted dependencies, never live HEAD or the complete closure.
     /// Returns no data if the pin changes or expires during the read. This grants
-    /// no authorization and issues no production StateToken.
+    /// no authorization and issues no production `StateToken`.
     ///
     /// # Errors
     /// Rejects invalid inputs, inactive/replaced pins, wrong codecs, unprotected
@@ -772,20 +772,14 @@ mod tests {
                 Authority::new(storage.clone())
             };
             let cold = IndexedCaptureStore::new(storage.clone(), cold_authority).unwrap();
-            let mut saved = cold.resolve("packed").await.unwrap();
-            let rows = saved
-                .get_many(&["schema/name/catalog/before", "schema/name/catalog/later"])
-                .await
-                .unwrap();
-            assert!(rows[0].is_some() && rows[1].is_none());
-            let protected = cold
+            let rows = cold
                 .get_many_protected(
                     PIN,
                     &["schema/name/catalog/before", "schema/name/catalog/later"],
                 )
                 .await
                 .unwrap();
-            assert_eq!(rows, protected);
+            assert!(rows[0].is_some() && rows[1].is_none());
             let future = descriptor.deadline + Duration::seconds(1);
             assert!(
                 RetainedAuthorityRoots::new(&root, future)

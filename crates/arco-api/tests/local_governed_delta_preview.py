@@ -11,6 +11,19 @@ join on provider_request_id with the recorder, including matching statuses. Reje
 missing or duplicate IDs and unmatched recorder traffic. Attempt intervals end at
 response headers. The recorder measures the body separately. The count command remains
 the process-lifetime analytical-attempt total, including pre-admission fixture checks.
+
+For campaign admission on Linux, supply --campaign-nonce with the collector's 32-digit
+lowercase hex nonce. After receipt.json appears, read benchmark-setup.json from the same
+private directory. Verify mode 0600, campaign nonce, boot ID, time namespace, packet
+pins and the hash of the raw receipt.json bytes. The seed interval covers the actor's
+fixture storage setup through the final seed readbacks. It excludes MinIO provisioning
+and readiness probes. Keep the preparation handle in the private handoff.
+
+Reader A can list on the same preparation before its expiry using the bound identity
+and exact snapshot. The service returns a TTL, so the handoff brackets expiry using the
+real prepare call. If the caller differs or time runs out, readiness preparations are
+guaranteed expired at readiness_capacity_clear_by_ns. Wait until that bound before
+counting on full capacity, and account explicitly for any new control preparation.
 """
 
 import argparse
@@ -25,6 +38,7 @@ import secrets
 import signal
 import socket
 import subprocess
+import sys
 import tempfile
 import time
 from urllib.error import HTTPError, URLError
@@ -149,9 +163,18 @@ def fixture_actor(orders_fixture, benchmark_packet):
     return TEST, {"ARCO_PREVIEW_ORDERS": "1"} if orders_fixture else {}
 
 
-def run(actor, axon, orders_fixture, serve, storage_parent, benchmark_packet=None, observer=False):
+def observer_options(benchmark_packet, serve, observer, campaign_nonce):
     if observer and not (benchmark_packet and serve):
         raise ValueError("--observer requires --benchmark-orders-packet and --serve")
+    if campaign_nonce is not None and (
+        not observer or sys.platform != "linux" or not re.fullmatch(r"[0-9a-f]{32}", campaign_nonce)
+    ):
+        raise ValueError("--campaign-nonce requires Linux, --observer, and 32 lowercase hex digits")
+
+
+def run(actor, axon, orders_fixture, serve, storage_parent, benchmark_packet=None,
+        observer=False, campaign_nonce=None):
+    observer_options(benchmark_packet, serve, observer, campaign_nonce)
     repo = Path(__file__).resolve().parents[3]
     subprocess.run(["git", "-C", str(repo), "merge-base", "--is-ancestor", ARCO_BASE, "HEAD"],
                    check=True)
@@ -226,6 +249,8 @@ def run(actor, axon, orders_fixture, serve, storage_parent, benchmark_packet=Non
         actor_env.update(fixture_env)
         if observer:
             actor_env["ARCO_PREVIEW_OBSERVER"] = "1"
+        if campaign_nonce is not None:
+            actor_env["ARCO_PREVIEW_CAMPAIGN_NONCE"] = campaign_nonce
         if serve:
             actor_env["ARCO_PREVIEW_SERVE"] = "1"
         actor_log = directory / "owner.log"
@@ -286,6 +311,7 @@ def main():
     launch.add_argument("--serve", action="store_true")
     launch.add_argument("--observer", action="store_true",
                         help="allow loopback observer handoff after benchmark admission")
+    launch.add_argument("--campaign-nonce", help="external campaign nonce for the private Linux handoff")
     launch.add_argument("--storage-parent", type=Path, help="filesystem for retained MinIO data")
     command = sub.add_parser("control")
     command.add_argument("socket", type=Path)
@@ -293,8 +319,10 @@ def main():
     command.add_argument("origin", nargs="?")
     args = parser.parse_args()
     if args.mode == "run":
-        if args.observer and not (args.benchmark_orders_packet and args.serve):
-            parser.error("--observer requires --benchmark-orders-packet and --serve")
+        try:
+            observer_options(args.benchmark_orders_packet, args.serve, args.observer, args.campaign_nonce)
+        except ValueError as error:
+            parser.error(str(error))
 
         def shutdown(_signal, _frame):
             raise SystemExit(143)
@@ -302,7 +330,7 @@ def main():
         signal.signal(signal.SIGTERM, shutdown)
         run(args.actor.resolve(strict=True), args.axon.resolve(strict=True) if args.axon else None,
             args.orders_fixture.resolve(strict=True) if args.orders_fixture else None,
-            args.serve, args.storage_parent, args.benchmark_orders_packet, args.observer)
+            args.serve, args.storage_parent, args.benchmark_orders_packet, args.observer, args.campaign_nonce)
     else:
         try:
             control(args.socket, args.command, args.origin)

@@ -1,6 +1,6 @@
 //! Recorder handoff for the opt-in benchmark fixture.
 
-use std::fs::{File, OpenOptions};
+use std::fs::{self, File, OpenOptions};
 use std::io::Write as _;
 use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::Path;
@@ -62,9 +62,44 @@ pub(super) fn activate(origin: &str, journal: &Path) -> bool {
         .is_ok()
 }
 
-fn monotonic_ns() -> u64 {
+pub(super) fn monotonic_ns() -> u64 {
     let time = rustix::time::clock_gettime(rustix::time::ClockId::Monotonic);
     u64::try_from(time.tv_sec).unwrap() * 1_000_000_000 + u64::try_from(time.tv_nsec).unwrap()
+}
+
+pub(super) fn campaign_identity(nonce: &str) -> Value {
+    assert!(
+        nonce.len() == 32
+            && nonce
+                .bytes()
+                .all(|byte| { byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte) })
+    );
+    let boot_id = fs::read_to_string("/proc/sys/kernel/random/boot_id").unwrap();
+    let boot_id = uuid::Uuid::parse_str(boot_id.trim()).unwrap();
+    let time_namespace = fs::read_link("/proc/self/ns/time").unwrap();
+    json!({
+        "nonce":nonce, "clock":"CLOCK_MONOTONIC", "unit":"ns",
+        "boot_id":boot_id, "time_namespace":time_namespace
+    })
+}
+
+pub(super) fn preparation_ttl_ns(prepared: &Value) -> u64 {
+    let seconds = prepared
+        .get("expires_in_seconds")
+        .and_then(Value::as_u64)
+        .unwrap();
+    assert_eq!(seconds, 60);
+    seconds * 1_000_000_000
+}
+
+pub(super) fn write_setup_handoff(directory: &Path, handoff: &Value) {
+    let file = OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .mode(0o600)
+        .open(directory.join("benchmark-setup.json"))
+        .unwrap();
+    serde_json::to_writer(file, handoff).unwrap();
 }
 
 fn record(event: &Value) {
@@ -406,4 +441,24 @@ async fn call_owner(app: &axum::Router, path: &str) -> Response {
         )
         .await
         .unwrap()
+}
+
+#[test]
+fn setup_handoff_is_private_and_uses_the_reported_ttl() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let directory = tempfile::tempdir().unwrap();
+    let ttl_ns = preparation_ttl_ns(&json!({"expires_in_seconds":60}));
+    assert_eq!(ttl_ns, 60_000_000_000);
+    let handoff = json!({"reader_a":{"preparation_id":"fixture-handle","ttl_ns":ttl_ns}});
+    write_setup_handoff(directory.path(), &handoff);
+    let file = directory.path().join("benchmark-setup.json");
+    assert_eq!(
+        fs::metadata(&file).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    assert_eq!(
+        serde_json::from_slice::<Value>(&fs::read(file).unwrap()).unwrap(),
+        handoff
+    );
 }

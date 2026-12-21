@@ -676,6 +676,11 @@ async fn run_preview(benchmark: bool) {
     let serve = env::var_os("ARCO_PREVIEW_SERVE").is_some();
     let observed = env::var_os("ARCO_PREVIEW_OBSERVER").is_some();
     assert!(!observed || (benchmark && serve));
+    let campaign = env::var_os("ARCO_PREVIEW_CAMPAIGN_NONCE").map(|nonce| {
+        assert!(observed && cfg!(target_os = "linux"));
+        observer::campaign_identity(nonce.to_str().unwrap())
+    });
+    let clock_ns = || campaign.as_ref().map(|_| observer::monotonic_ns());
     if observed {
         object_store::QUALIFICATION_LOOPBACK_ATTEMPT
             .set(observer::select_attempt)
@@ -728,6 +733,7 @@ async fn run_preview(benchmark: bool) {
         jsonwebtoken::EncodingKey::from_rsa_pem(TEST_RSA_PRIVATE_KEY_PEM.as_bytes()).unwrap();
     let untrusted = jwt(&workspace, READER, exp, &wrong_key);
     let backend = arco_storage::from_bucket(&root).unwrap();
+    let seed_start_ns = clock_ns();
     let (fixture, paths) = managed_delta_fixture_with_columns(
         backend.clone(),
         &root,
@@ -768,6 +774,7 @@ async fn run_preview(benchmark: bool) {
     };
     let data_meta = fixture.storage.head_raw(&data_key).await.unwrap().unwrap();
     let log_meta = fixture.storage.head_raw(&log_key).await.unwrap().unwrap();
+    let seed_end_ns = clock_ns();
 
     config.governed_catalog_read = Some(serde_json::from_value(json!({
         "tenant_id":TENANT,"workspace_id":workspace,"table_ids":[table],"delta_preview_table_ids":[table]
@@ -826,9 +833,11 @@ async fn run_preview(benchmark: bool) {
         )
         .await;
     let started = Instant::now();
+    let reader_prepare_start_ns = clock_ns();
     let prepared = preview
         .post("prepare", &reader, &prepare, StatusCode::OK)
         .await;
+    let reader_prepare_end_ns = clock_ns();
     assert_eq!(prepared["expires_in_seconds"], 60);
     let identity = &prepared["input_identity"];
     assert_eq!(identity["table_id"], *table);
@@ -844,6 +853,7 @@ async fn run_preview(benchmark: bool) {
     let activation_pin = preview
         .post("prepare", &activation, &prepare, StatusCode::OK)
         .await;
+    let activation_prepare_end_ns = clock_ns();
     assert_eq!(activation_pin["input_identity"], *identity);
     let mut request = json!({"preparation_id":prepared["preparation_id"], "delta_version":0,
         "expected_snapshot_id":identity["snapshot_id"],"request":{"action":"list"}});
@@ -987,6 +997,31 @@ async fn run_preview(benchmark: bool) {
         });
     }
     let receipt = write_proof_json(&directory, "receipt.pending.json", &evidence);
+    if let Some(campaign) = campaign {
+        let reader_ttl_ns = observer::preparation_ttl_ns(&prepared);
+        let activation_ttl_ns = observer::preparation_ttl_ns(&activation_pin);
+        let reader_expires_by_ns = reader_prepare_end_ns.unwrap() + reader_ttl_ns;
+        observer::write_setup_handoff(
+            &directory,
+            &json!({
+                "schema_version":1, "campaign":campaign,
+                "fixture_run_id":env::var("ARCO_PREVIEW_RUN").unwrap(),
+                "fixture_manifest_sha256":BENCHMARK_MANIFEST_SHA,
+                "fixture_files_sha256":BENCHMARK_FILES_SHA,
+                "owner_receipt_sha256":digest(&fs::read(&receipt).unwrap()),
+                "seed":{"start_ns":seed_start_ns.unwrap(),"end_ns":seed_end_ns.unwrap()},
+                "reader_a":{
+                    "preparation_id":prepared["preparation_id"], "principal":READER,
+                    "input_identity":identity, "ttl_ns":reader_ttl_ns,
+                    "expires_no_earlier_than_ns":reader_prepare_start_ns.unwrap() + reader_ttl_ns,
+                    "expires_no_later_than_ns":reader_expires_by_ns
+                },
+                "readiness_capacity_clear_by_ns":reader_expires_by_ns.max(
+                    activation_prepare_end_ns.unwrap() + activation_ttl_ns
+                )
+            }),
+        );
+    }
     fs::rename(receipt, directory.join("receipt.json")).unwrap();
     if let Some(control) = control {
         let expires = UNIX_EPOCH + Duration::from_secs(exp);

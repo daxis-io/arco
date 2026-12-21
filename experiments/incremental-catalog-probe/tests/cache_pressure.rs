@@ -18,7 +18,7 @@ use arco_incremental_catalog_probe::Authority;
 use serde_json::json;
 use std::sync::Arc;
 
-async fn exercise(combined: bool) -> Vec<serde_json::Value> {
+async fn exercise(combined: bool, reuse: bool) -> Vec<serde_json::Value> {
     let backend = Arc::new(support::Backend::default());
     let storage = ScopedStorage::new(backend.clone(), "bench", "diagnostic").unwrap();
     let marker = FormatCapabilityMarkerV1::new(
@@ -90,12 +90,18 @@ async fn exercise(combined: bool) -> Vec<serde_json::Value> {
                 phases.push(json!({"phase":format!("checkpoint-{i:02}"),"work":work,"before":before,"after":authority.cache_stats().unwrap()}));
             }
             let before = authority.cache_stats().unwrap();
-            let work = if combined {
+            let work = if reuse {
+                let (work, next) = authority.pack_with_checkpoint_successor().await.unwrap();
+                successor = next;
+                work
+            } else if combined {
                 authority.pack_with_checkpoint().await.unwrap()
             } else {
                 authority.pack().await.unwrap()
             };
-            successor = None;
+            if !reuse {
+                successor = None;
+            }
             phases.push(json!({"phase":format!("pack-{i:02}"),"work":work,"before":before,"after":authority.cache_stats().unwrap()}));
         }
         assert!(authority.cached_bytes().unwrap() <= 2 * 1024 * 1024);
@@ -110,7 +116,7 @@ async fn exercise(combined: bool) -> Vec<serde_json::Value> {
 
 #[tokio::test]
 async fn regional_shape_records_capacity_events_and_cold_reads() {
-    let phases = exercise(false).await;
+    let phases = exercise(false, false).await;
     if let Ok(path) = std::env::var("ARCO_CACHE_PRESSURE_REPORT") {
         std::fs::write(path,serde_json::to_vec_pretty(&json!({"scope":"memory backend; regional fixture; separate maintenance; LRU","phases":phases})).unwrap()).unwrap();
     }
@@ -118,7 +124,7 @@ async fn regional_shape_records_capacity_events_and_cold_reads() {
 
 #[tokio::test]
 async fn combined_regional_shape_keeps_warm_reads_and_one_selection_per_pack() {
-    let phases = exercise(true).await;
+    let phases = exercise(true, false).await;
     let packs: Vec<_> = phases
         .iter()
         .filter(|p| p["phase"].as_str().unwrap().starts_with("pack-"))
@@ -140,5 +146,37 @@ async fn combined_regional_shape_keeps_warm_reads_and_one_selection_per_pack() {
     );
     if let Ok(path) = std::env::var("ARCO_COMBINED_CACHE_PRESSURE_REPORT") {
         std::fs::write(path,serde_json::to_vec_pretty(&json!({"scope":"memory backend; regional fixture; combined maintenance; LRU","phases":phases})).unwrap()).unwrap();
+    }
+}
+
+#[tokio::test]
+async fn maintenance_successor_removes_all_twenty_three_foreground_head_reads() {
+    let phases = exercise(true, true).await;
+    let foreground: Vec<_> = phases
+        .iter()
+        .filter(|p| p["phase"].as_str().unwrap().starts_with("schema-"))
+        .collect();
+    assert_eq!(foreground.len(), 48);
+    assert!(
+        foreground
+            .iter()
+            .all(|p| p["work"]["head_reads"] == 0 && p["work"]["put_attempts"] == 1)
+    );
+    assert_eq!(
+        phases
+            .iter()
+            .map(|p| p["work"]["put_attempts"].as_u64().unwrap())
+            .sum::<u64>(),
+        116
+    );
+    assert_eq!(
+        phases
+            .iter()
+            .map(|p| p["work"]["head_reads"].as_u64().unwrap())
+            .sum::<u64>(),
+        24
+    );
+    if let Ok(path) = std::env::var("ARCO_MAINTENANCE_SUCCESSOR_REPORT") {
+        std::fs::write(path, serde_json::to_vec_pretty(&json!({"scope":"memory backend; regional fixture; combined maintenance successor; LRU","phases":phases})).unwrap()).unwrap();
     }
 }

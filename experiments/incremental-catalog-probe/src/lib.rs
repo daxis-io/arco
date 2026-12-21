@@ -1286,7 +1286,9 @@ impl Authority {
             .work
             .add(&self.immutable(&reference.path, bytes).await?);
         self.cache_index(&reference, Arc::new(index))?;
-        self.select_pack(session, reference, None).await
+        self.select_pack(session, reference, None)
+            .await
+            .map(|(work, _)| work)
     }
 
     fn stage_pack(&self, head: &mut Head) -> Result<(PackRef, Vec<u8>, PackIndex)> {
@@ -1371,7 +1373,7 @@ impl Authority {
         mut session: Session,
         reference: PackRef,
         checkpoint: Option<(checkpoint::Archive, String)>,
-    ) -> Result<Work> {
+    ) -> Result<(Work, Option<Successor>)> {
         let bytes = self.head_bytes(&session.head)?;
         session.work.put_attempts += 1;
         session.work.put_bytes += bytes.len() as u64;
@@ -1385,7 +1387,10 @@ impl Authority {
             )
             .await
         {
-            Ok(WriteResult::Success { .. }) => Ok(session.work),
+            Ok(WriteResult::Success { version }) => Ok((
+                session.work,
+                Successor::selected(self.context.clone(), session.head, version),
+            )),
             Ok(WriteResult::PreconditionFailed { .. }) => Err(Error::Conflict),
             Err(_) => {
                 let current = self.pin().await?;
@@ -1396,7 +1401,9 @@ impl Authority {
                             && current.head.packs.iter().all(|pack| &pack.path != retired)
                     })
                 {
-                    Ok(session.work)
+                    // Recovery witnesses prove maintenance, not a direct versioned ACK.
+                    // Require the next mutation to re-pin rather than mint a continuation.
+                    Ok((session.work, None))
                 } else {
                     Err(Error::Ambiguous)
                 }
@@ -1466,7 +1473,9 @@ impl Authority {
             .work
             .add(&self.immutable(&reference.path, bytes).await?);
         self.cache_index(&reference, Arc::new(index))?;
-        self.select_pack(session, reference, None).await
+        self.select_pack(session, reference, None)
+            .await
+            .map(|(work, _)| work)
     }
 
     /// Observes cache pressure without changing recency, authority or read freshness.

@@ -157,6 +157,7 @@ pub struct AppState {
     pub(crate) inline_catalog_fixture:
         Option<Arc<dyn arco_catalog::catalog_authority::InlineCatalogFixture>>,
     worker_pull_pilot: Option<Arc<crate::worker_pull_pilot::WorkerPullPilot>>,
+    s3_table_read: Option<arco_uc::s3_table_read::S3TableReadVending>,
     /// Permits for concurrent task output uploads and task input reads in
     /// this process, which buffer task data in memory.
     task_transfer_permits: Arc<tokio::sync::Semaphore>,
@@ -186,6 +187,7 @@ impl std::fmt::Debug for AppState {
             .field("durable_audit", &"<DurableAuditSink>")
             .field("catalog_authority_bindings", &"<exact-root bindings>")
             .field("worker_pull_pilot", &self.worker_pull_pilot.is_some())
+            .field("s3_table_read", &self.s3_table_read.is_some())
             .field(
                 "task_transfer_permits",
                 &self.task_transfer_permits.available_permits(),
@@ -263,6 +265,7 @@ impl AppState {
             #[cfg(feature = "test-utils")]
             inline_catalog_fixture: None,
             worker_pull_pilot: None,
+            s3_table_read: None,
             task_transfer_permits,
             task_log_upload_permits,
         }
@@ -945,6 +948,12 @@ impl Server {
                 .transpose()?,
         };
         state.worker_pull_pilot = worker_pull_pilot;
+        #[cfg(feature = "aws")]
+        if let Some(binding) = &self.config.unity_catalog.s3_table_read {
+            use arco_uc::s3_table_read::{AwsStsTableReadIssuer, S3TableReadVending};
+            let issuer = Arc::new(AwsStsTableReadIssuer::new(binding.region.clone()));
+            state.s3_table_read = Some(S3TableReadVending::new(binding.clone(), issuer)?);
+        }
         Ok(Arc::new(state))
     }
 
@@ -996,8 +1005,10 @@ impl Server {
         let uc = UnityCatalogState::with_config(Arc::clone(&state.storage), config)
             .with_catalog_authority_bindings(state.catalog_authority_bindings())
             .with_audit_emitter(state.audit().clone())
+            .with_durable_audit(Arc::clone(&state.durable_audit))
             .with_decision_sink(state.catalog_decision_sink())
             .with_managed_delta_storage(state.managed_delta_storage.clone())
+            .with_s3_table_read(state.s3_table_read.clone())
             .with_permission_source(Arc::clone(&state.catalog_permissions));
         if let Some(pilot) = &state.worker_pull_pilot
             && pilot.native_delta_table_id.is_some()
@@ -1705,6 +1716,19 @@ impl Server {
         self.config.catalog_authority_bindings()?;
         self.config.event_stream_bindings()?;
         let governed = self.config.governed_catalog_read.as_ref();
+        if let Some(binding) = &self.config.unity_catalog.s3_table_read {
+            if !cfg!(feature = "aws")
+                || !self.config.unity_catalog.enabled
+                || self.config.debug
+                || governed.is_some()
+            {
+                return Err(arco_core::Error::InvalidInput(
+                    "UC S3 table READ sessions require the aws feature and authenticated UC facade"
+                        .into(),
+                ));
+            }
+            binding.validate()?;
+        }
         if let Some(profile) = governed {
             profile.validate()?;
             if !profile.delta_preview_table_ids.is_empty()

@@ -26,6 +26,7 @@ pub mod openapi;
 pub mod permissions;
 pub mod router;
 pub mod routes;
+pub mod s3_table_read;
 pub mod state;
 pub mod support;
 

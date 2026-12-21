@@ -279,6 +279,11 @@ impl CatalogReadModel {
         Ok(tables.into_iter().find(|candidate| candidate.name == table))
     }
 
+    /// Returns the registered tables at this snapshot's single catalog cut.
+    pub(crate) fn tables(&self) -> impl Iterator<Item = &Table> {
+        self.tables_by_namespace_id.values().flatten()
+    }
+
     /// Gets a table by stable table identifier.
     #[must_use]
     pub fn get_table_by_id(&self, table_id: &str) -> Option<Table> {

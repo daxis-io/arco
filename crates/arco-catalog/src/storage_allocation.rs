@@ -289,7 +289,7 @@ impl CatalogStorageProvisioner {
     }
 
     #[cfg(feature = "experimental-indexed-capture")]
-    async fn validate_indexed_state(&self) -> Result<()> {
+    async fn verify_indexed_head(&self, max_bytes: usize) -> Result<(Bytes, ObjectMeta)> {
         if self
             .catalog
             .head_raw(CatalogPaths::ROOT_MANIFEST)
@@ -313,16 +313,18 @@ impl CatalogStorageProvisioner {
         }
         let authority = arco_indexed_state::Authority::new_framed(self.catalog.clone());
         authority
-            .verify_current_root()
+            .verified_head_snapshot(max_bytes)
             .await
-            .map_err(|e| Error::storage(e.to_string()))?;
-        Ok(())
+            .map_err(|e| Error::storage(e.to_string()))
     }
 
     #[cfg(not(feature = "experimental-indexed-capture"))]
     // Preserve the shared method call while disabled builds always refuse.
     #[allow(clippy::unused_self)]
-    fn validate_indexed_state(&self) -> std::future::Ready<Result<()>> {
+    fn verify_indexed_head(
+        &self,
+        _max_bytes: usize,
+    ) -> std::future::Ready<Result<(Bytes, ObjectMeta)>> {
         std::future::ready(Err(refusal()))
     }
 
@@ -466,7 +468,7 @@ impl CatalogStorageProvisioner {
                         failure("initialize_indexed_catalog", Error::storage(e.to_string()))
                     })?;
             }
-            self.validate_indexed_state().await?;
+            self.verify_indexed_head(usize::MAX).await?;
         } else {
             Tier1Writer::new(self.catalog.clone())
                 .initialize()
@@ -520,7 +522,7 @@ impl CatalogStorageProvisioner {
             ));
         }
         if self.layout.is_some() {
-            return self.validate_indexed_state().await;
+            return self.verify_indexed_head(usize::MAX).await.map(|_| ());
         }
         if self
             .catalog
@@ -569,6 +571,17 @@ struct CheckedCatalogBackend {
 
 impl CheckedCatalogBackend {
     async fn check(&self, path: &str, mutation: bool) -> Result<()> {
+        self.check_with_head_snapshot(path, mutation, None)
+            .await
+            .map(|_| ())
+    }
+
+    async fn check_with_head_snapshot(
+        &self,
+        path: &str,
+        mutation: bool,
+        max_bytes: Option<usize>,
+    ) -> Result<Option<(Bytes, ObjectMeta)>> {
         let prefix = format!("{}/", self.owner.catalog.scope().prefix());
         let relative = path.strip_prefix(&prefix).ok_or_else(refusal)?;
         if relative.split('/').any(|part| part == "." || part == "..")
@@ -590,7 +603,15 @@ impl CheckedCatalogBackend {
             {
                 return Err(refusal());
             }
-            self.owner.validate_indexed_state().await?;
+            let requested_head = if relative == INDEXED_HEAD {
+                max_bytes
+            } else {
+                None
+            };
+            let verified = self
+                .owner
+                .verify_indexed_head(requested_head.unwrap_or(usize::MAX))
+                .await?;
             if mutation
                 && !relative.starts_with("experiments/indexed-journal-v3/")
                 && !relative.starts_with("retention/")
@@ -598,7 +619,7 @@ impl CheckedCatalogBackend {
             {
                 return Err(refusal());
             }
-            return Ok(());
+            return Ok(requested_head.map(|_| verified));
         }
         // Keep registry validation first, then overlap independent local reads.
         // Joining (rather than spawning or short-circuiting) keeps cancellation
@@ -615,7 +636,7 @@ impl CheckedCatalogBackend {
         if bootstrap?.as_ref() != b"\"initialized\"" || root?.is_none() {
             return Err(refusal());
         }
-        Ok(())
+        Ok(None)
     }
 }
 
@@ -630,7 +651,12 @@ impl StorageBackend for CheckedCatalogBackend {
         path: &str,
         max_bytes: usize,
     ) -> Result<(Bytes, ObjectMeta)> {
-        self.check(path, false).await?;
+        if let Some(snapshot) = self
+            .check_with_head_snapshot(path, false, Some(max_bytes))
+            .await?
+        {
+            return Ok(snapshot);
+        }
         self.owner
             .catalog
             .backend()

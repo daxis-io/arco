@@ -219,3 +219,29 @@ This is a library entry point; existing CLI configuration remains workspace-only
 Bootstrap still uses the existing Tier-1 writer. This does not activate an indexed
 layout or issue indexed tokens. It supplies the allocation boundary for the
 subsequent new-metastore indexed admission work.
+
+## Opt-in indexed metastore bootstrap
+
+With `experimental-indexed-capture`, library embedders may explicitly select
+`CatalogStorageProvisioner::new_indexed_metastore`. It uses the same fenced
+provisioning operation, independent registry and immutable identity claim. The
+version-3 allocation binds `layout: "indexed_framed_v3"`; workspace and Tier-1
+metastore constructors cannot open it. Binaries without the feature refuse it.
+Version-1 and version-2 records retain their encoding.
+
+Only unused roots qualify. Existing Tier-1 bootstrap/root state, the catalog
+control-v1 HEAD, or an indexed HEAD prevent reservation. Under the provisioning
+fence, an empty authenticated root is published inline in one create-only framed
+journal HEAD write. Retries keep that original HEAD. A ready allocation with a
+missing or invalid HEAD requires recovery; it cannot recreate empty state.
+
+The checked backend verifies allocation, claim and selected indexed state before
+each operation. It refuses legacy mutations and accepts indexed writes only in
+the journal, retention and lock namespaces. These fresh validation reads remain
+part of request cost. One engine publication PUT does not imply one total storage
+request or a qualified latency improvement through this wrapper.
+
+This is opt-in library bootstrap, not catalog serving admission. Existing CLI,
+API command dispatch, production tokens, authorization, retention and GC still
+need reviewed indexed composition. Existing metastores are not migrated, and no
+deployed metastore permission grant is introduced.

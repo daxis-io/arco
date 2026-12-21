@@ -3,7 +3,7 @@ name: Incremental Catalog Probe
 on:
   workflow_dispatch:
   pull_request:
-    branches: [main, experiment/incremental-catalog-state, experiment/indexed-production-schema, experiment/indexed-schema-commit-records, perf/indexed-marker-reuse-s3, experiment/put-path-isolation, experiment/compact-indexed-v3, experiment/bounded-pack-consolidation, experiment/consolidation-s3, experiment/indexed-history-checkpoint, perf/combined-maintenance-cache, perf/maintenance-successor, perf/payload-matched-put-controls, refactor/authority-token-evidence, experiment/framed-head-envelope, test/catalog-optimization-correctness, perf/framed-head-single-validation, perf/indexed-exact-batch-reads, refactor/indexed-state-library, experiment/indexed-coordinated-capture, experiment/indexed-capture-dependencies, experiment/indexed-resumable-inventory, perf/consume-validated-catalog-state]
+    branches: [main, experiment/incremental-catalog-state, experiment/indexed-production-schema, experiment/indexed-schema-commit-records, perf/indexed-marker-reuse-s3, experiment/put-path-isolation, experiment/compact-indexed-v3, experiment/bounded-pack-consolidation, experiment/consolidation-s3, experiment/indexed-history-checkpoint, perf/combined-maintenance-cache, perf/maintenance-successor, perf/payload-matched-put-controls, refactor/authority-token-evidence, experiment/framed-head-envelope, test/catalog-optimization-correctness, perf/framed-head-single-validation, perf/indexed-exact-batch-reads, refactor/indexed-state-library, experiment/indexed-coordinated-capture, experiment/indexed-capture-dependencies, experiment/indexed-resumable-inventory, perf/consume-validated-catalog-state, feat/metastore-catalog-allocation]
     paths:
       - '.github/workflows/incremental-catalog-probe.yml'
       - 'experiments/incremental-catalog-probe/**'
@@ -65,6 +65,10 @@ jobs:
           cargo clippy --locked -p arco-catalog --features test-utils,experimental-indexed-capture --lib --tests -j 2 -- -D warnings
           cargo test --locked -p arco-catalog --features test-utils,experimental-indexed-capture --lib -j 2 \
             2>&1 | tee receipts/catalog-unit.log
+          cargo test --locked -p arco-catalog --features experimental-indexed-capture \
+            --test storage_allocation_io -j 2 2>&1 | tee receipts/indexed-allocation.log
+          cargo test --locked -p arco-catalog --test storage_allocation_io -j 2 \
+            2>&1 | tee receipts/legacy-allocation.log
           cargo test --locked -p arco-catalog --features test-utils,experimental-parallel-publication \
             --lib parallel_publication -j 2 2>&1 | tee receipts/parallel-publication.log
           cargo test --locked -p arco-catalog --features test-utils --lib \

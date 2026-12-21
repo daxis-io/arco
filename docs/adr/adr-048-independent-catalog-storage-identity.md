@@ -215,3 +215,13 @@ machine-readable access contract records this limitation. Metastore serving
 and indexed layout activation require explicit reviewed composition. Rewriting
 a version-1 record as version 2 is not migration. Ready roots are never
 reinitialized.
+
+The feature-gated `new_indexed_metastore` library constructor binds the framed
+indexed journal in a version-3 allocation and claim. It retains the same operation,
+fence, pending/ready reconciliation and runtime credential restrictions. It only
+bootstraps unused metastore roots; existing Tier-1, catalog control-v1 or indexed
+selection objects are not adopted. A pending retry can reconcile the original
+genesis publication, while ready state is validated without reinitialization.
+Older allocation versions retain their encoding, and incapable readers refuse
+version 3. This is an opt-in bootstrap boundary, not production catalog dispatch,
+token/retention admission, migration or a new deployed permission grant.

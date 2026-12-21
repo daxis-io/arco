@@ -346,5 +346,12 @@ The experimental capture adapter's `dependency_paths` operation returns a
 conservative, sorted inventory for reads of the captured current revision.
 It uses a fresh cache, fails on missing dependencies or exhausted budgets, and
 creates no protection. Its 32-range/512-KiB and 256-page limits deliberately reject
-larger inventories until resumable protection is implemented. Do not use this
-read-only list to authorize production deletion or infer retention admission.
+larger inventories. For larger sources, `inventory(id)` starts an in-process
+cursor; call `advance().await` until `paths()` returns the complete inventory.
+Each step visits at most eight new pages within the normal 32-range/512-KiB
+budget, with a 100,000-page total limit. The adapter checks the original record
+bytes/version and deadline between steps and rejects expiry before committing
+progress. Reads never renew retention. Process death requires restarting this
+preparation. Neither operation registers protection; the existing GC owner still
+needs coordinated closure publication and revalidation before production
+admission. Do not use an inventory to authorize deletion.

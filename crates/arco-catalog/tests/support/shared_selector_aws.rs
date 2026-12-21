@@ -1,7 +1,14 @@
 //! Admission checks and pre-send PUT limits for the staged selector actor.
 
+use std::ffi::OsStr;
+
 use super::*;
 
+const CREDENTIALS: [&str; 3] = [
+    "AWS_ACCESS_KEY_ID",
+    "AWS_SECRET_ACCESS_KEY",
+    "AWS_SESSION_TOKEN",
+];
 const MUTATION: [&str; 4] = ["transaction", "segment", "index", "manifest"];
 
 fn launch_record() -> Value {
@@ -75,25 +82,26 @@ pub(super) fn admit() -> (String, String, String) {
     for (key, value) in settings {
         assert_eq!(std::env::var(key).as_deref(), Ok(value));
     }
-    let credentials = [
-        "AWS_ACCESS_KEY_ID",
-        "AWS_SECRET_ACCESS_KEY",
-        "AWS_SESSION_TOKEN",
-    ];
     assert!(
-        credentials
+        CREDENTIALS
             .iter()
             .all(|name| std::env::var(name).is_ok_and(|value| !value.is_empty()))
     );
     assert!(
-        std::env::vars_os().all(|(key, _)| key.to_str().is_some_and(|key| {
-            matches!(key, ADMISSION | DIRECTORY | PHASE)
-                || credentials.contains(&key)
-                || settings.iter().any(|(name, _)| *name == key)
-        })),
+        std::env::vars_os().all(|(key, _)| allowed_environment_key(&key, &settings)),
         "staging requires an isolated signed client environment"
     );
     (host, bucket.into(), prefix.into())
+}
+
+fn allowed_environment_key(key: &OsStr, settings: &[(&str, &str)]) -> bool {
+    key.to_str().is_some_and(|key| {
+        matches!(key, ADMISSION | DIRECTORY | PHASE)
+            || CREDENTIALS.contains(&key)
+            || settings.iter().any(|(name, _)| *name == key)
+            // Foundation can add this variable after the macOS launcher clears its environment.
+            || (cfg!(target_os = "macos") && key == "__CF_USER_TEXT_ENCODING")
+    })
 }
 
 fn identifier(value: &str) -> bool {
@@ -180,6 +188,34 @@ pub(super) fn budget(selector: &str, phase: &str, child: Option<&str>) -> Vec<&'
             [MUTATION.as_slice(), &["slot"]].concat()
         }
         _ => vec![],
+    }
+}
+
+#[test]
+fn staging_environment_is_strict() {
+    let allowed = |key| allowed_environment_key(key, &[("AWS_REGION", "us-west-2")]);
+    assert!(allowed(OsStr::new(ADMISSION)));
+    assert!(allowed(OsStr::new("AWS_ACCESS_KEY_ID")));
+    assert!(allowed(OsStr::new("AWS_REGION")));
+    assert_eq!(
+        allowed(OsStr::new("__CF_USER_TEXT_ENCODING")),
+        cfg!(target_os = "macos")
+    );
+    for key in [
+        "__CF_USER_TEXT_ENCODING_",
+        "__CF_USER_TEXT_encoding",
+        "AWS_ENDPOINT_URL_S3",
+        "HTTPS_PROXY",
+        "",
+        "AWS_REGION=",
+    ] {
+        assert!(!allowed(OsStr::new(key)), "accepted {key:?}");
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt as _;
+
+        assert!(!allowed(OsStr::from_bytes(b"__CF_USER_TEXT_ENCODING\xff")));
     }
 }
 

@@ -8,7 +8,7 @@ use super::{
 };
 use crate::authz::decision::IdentityBinding;
 use crate::authz::formats::load_format_marker;
-use crate::error::{CatalogError, Result};
+use crate::error::Result;
 use crate::metastore::ledger::{
     METASTORE_LEDGER_LATEST_WATERMARK, METASTORE_LEDGER_PENDING_WATERMARK,
     MetastoreLedgerHeadStatus, MetastoreLedgerWatermark,
@@ -134,17 +134,18 @@ impl MetastoreLedger {
         if receipt.phase != Phase::Committed || receipt.bound || !valid_label(&receipt.operator) {
             return Err(refusal("cutover_bootstrap_receipt_incomplete"));
         }
-        if receipt
-            .spec
-            .binding
-            .as_ref()
-            .is_some_and(|binding| binding != identity)
-        {
-            return Err(refusal("cutover_bootstrap_identity_mismatch"));
+        // The receipt records the intended identity. The marker and binding step
+        // still govern when the principal becomes bound.
+        match receipt.spec.binding.as_ref() {
+            None => return Err(refusal("cutover_bootstrap_identity_missing")),
+            Some(binding) if binding != identity => {
+                return Err(refusal("cutover_bootstrap_identity_mismatch"));
+            }
+            Some(_) => {}
         }
         let attempt = self.bootstrap_attempt(receipt).await?;
         if !self.audit_was_completed(&attempt).await? {
-            return Err(CatalogError::AuditUnavailable);
+            return Err(refusal("cutover_bootstrap_audit_incomplete"));
         }
         self.verify_bootstrap(receipt, false).await?;
 

@@ -6,9 +6,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use arco_api::config::{ControlV1CatalogRootConfig, ControlV1CursorKeyConfig};
+use arco_catalog::authz::decision::IdentityBinding;
 use arco_catalog::authz::formats::{
     FORMAT_MARKER_PATH, FormatCapabilityMarkerV1, MarkerAttestation,
 };
+use arco_catalog::manifest::compute_manifest_hash;
 use arco_catalog::metastore::events::MetastoreEvent;
 use arco_catalog::metastore::ledger::MetastoreLedgerWatermark;
 use arco_catalog::metastore::ledger::bootstrap::{BOOTSTRAP_RECEIPT_PATH, BootstrapSpec};
@@ -35,6 +37,7 @@ const TENANT: &str = "tenant-a";
 const WORKSPACE: &str = "alpha";
 const REGISTRY: &str = "example-registry";
 const CATALOG: &str = "example-catalog";
+const ISSUER: &str = "private-issuer";
 const PROBE_PREFIX: &str = "tenant=tenant-a/workspace=alpha/decision-audit/v1/probes/";
 const PENDING: &str = "ledger/metastore-latest/pending.json";
 const RECEIPT: &str = "tenant=tenant-a/workspace=alpha/admin/metastore-bootstrap/initial.json";
@@ -194,6 +197,10 @@ struct Fixture {
 
 impl Fixture {
     async fn new(probe: Probe) -> Result<Self> {
+        Self::with_binding(probe, Some(IdentityBinding::new(ISSUER, "sub"))).await
+    }
+
+    async fn with_binding(probe: Probe, binding: Option<IdentityBinding>) -> Result<Self> {
         let backend = Arc::new(Catalog {
             probe,
             ..Catalog::default()
@@ -217,7 +224,7 @@ impl Fixture {
                     probe_principals: Vec::new(),
                     starter_grants: Vec::new(),
                     identity_cut: None,
-                    binding: None,
+                    binding,
                 },
                 "private-operator",
                 false,
@@ -228,7 +235,7 @@ impl Fixture {
             ..Config::default()
         };
         config.storage.bucket = Some("gs://example-catalog".into());
-        config.jwt.issuer = Some("private-issuer".into());
+        config.jwt.issuer = Some(ISSUER.into());
         config.jwt.audience = Some("private-audience".into());
         config.jwt.hs256_secret = Some(Redacted::new("private-test-key".into()));
         Ok(Self {
@@ -275,6 +282,14 @@ impl Fixture {
         )?)
     }
 
+    async fn first_bootstrap_event(&self) -> Result<MetastoreEvent> {
+        Ok(serde_json::from_str(
+            self.receipt().await?["batch"]["events"][0]
+                .as_str()
+                .unwrap(),
+        )?)
+    }
+
     async fn put(&self, path: &str, data: &(impl Serialize + Sync)) -> Result<()> {
         let result = self
             .storage
@@ -293,10 +308,24 @@ impl Fixture {
 async fn reports_pre_marker_evidence_with_only_a_probe_write_and_delete() -> Result<()> {
     let fixture = Fixture::new(Probe::Healthy).await?;
     let deployment = Deployment::start("steady").await?;
+    let started_at_ms = chrono::Utc::now().timestamp_millis();
     let report = fixture.assess(&deployment).await?;
+    let observed = serde_json::to_value(&report)?;
+    assert_eq!(observed["authority"], "none");
+    assert!(
+        (started_at_ms..=chrono::Utc::now().timestamp_millis())
+            .contains(&observed["observed_at_ms"].as_i64().unwrap())
+    );
     assert!(report.eligible && report.scope.is(fixture.storage.scope()));
     assert_eq!(report.activation_id, fixture.activation.activation_id);
-    assert_eq!(report.receipt_id, fixture.receipt().await?["id"]);
+    let receipt = fixture.receipt().await?;
+    assert_eq!(report.receipt_id, receipt["id"]);
+    assert_eq!(receipt["phase"], "committed");
+    assert_eq!(receipt["bound"], false);
+    assert_eq!(
+        receipt["spec"]["binding"],
+        json!({"issuer": ISSUER, "principal_claim": "sub"})
+    );
     let verified = deployment
         .approved
         .verify(
@@ -307,7 +336,7 @@ async fn reports_pre_marker_evidence_with_only_a_probe_write_and_delete() -> Res
         )
         .await?;
     assert_eq!(
-        report.registry_revision_sha256,
+        format!("sha256:{}", report.registry_revision_sha256),
         compute_manifest_hash(verified.registry_version().as_str().as_bytes())
     );
     assert_eq!(report.deployment_attempt, deployment.expected.attempt_id);
@@ -319,11 +348,22 @@ async fn reports_pre_marker_evidence_with_only_a_probe_write_and_delete() -> Res
         .unwrap();
     assert_eq!(report.watermark.sequence, head.sequence);
     assert_eq!(
-        report.watermark.event_id_sha256,
+        format!("sha256:{}", report.watermark.event_id_sha256),
         compute_manifest_hash(head.event_id.as_bytes())
     );
     let output = serde_json::to_string(&report)?;
     assert!(!output.contains("private-"));
+    for digest in [
+        &report.registry_revision_sha256,
+        &report.watermark.event_id_sha256,
+    ] {
+        assert_eq!(digest.len(), 64);
+        assert!(
+            digest
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+        );
+    }
     let writes = fixture.writes();
     assert_eq!(writes.len(), 2);
     assert_eq!(writes[0].0, "put");
@@ -420,39 +460,58 @@ async fn refuses_missing_mismatched_or_incomplete_bootstrap() -> Result<()> {
     let deployment = Deployment::start("steady").await?;
     let missing = Fixture::new(Probe::Healthy).await?;
     missing.storage.delete(BOOTSTRAP_RECEIPT_PATH).await?;
-    assert!(missing.assess(&deployment).await.is_err());
+    assert_eq!(
+        missing.assess(&deployment).await.unwrap_err().to_string(),
+        "cutover_bootstrap_receipt_missing"
+    );
     assert!(missing.writes().is_empty());
-    for (field, value) in [
-        ("activation_id", json!("stale")),
-        ("deployment_id", json!("stale")),
+    for (field, value, code) in [
+        (
+            "activation_id",
+            json!("stale"),
+            "bootstrap_receipt_mismatch",
+        ),
+        (
+            "deployment_id",
+            json!("stale"),
+            "bootstrap_receipt_mismatch",
+        ),
         (
             "scope",
             serde_json::to_value(BoundScope::from_authority_scope(
                 &AuthorityScope::workspace(TENANT, "beta")?,
             )?)?,
+            "bootstrap_receipt_mismatch",
         ),
-        ("phase", json!("events_committed")),
         (
-            "spec",
-            json!({
-                "principal": "private-admin",
-                "binding": {"issuer": "another-issuer", "principal_claim": "sub"},
-            }),
+            "phase",
+            json!("events_committed"),
+            "cutover_bootstrap_receipt_incomplete",
         ),
-        ("attempt", json!("no-audit-attempt")),
-        ("batch", json!({ "events": [], "applied": 1 })),
+        (
+            "attempt",
+            json!("no-audit-attempt"),
+            "cutover_ledger_or_bootstrap_unproven",
+        ),
+        (
+            "batch",
+            json!({ "events": [], "applied": 1 }),
+            "cutover_ledger_or_bootstrap_unproven",
+        ),
     ] {
         let fixture = Fixture::new(Probe::Healthy).await?;
         let mut receipt = fixture.receipt().await?;
         receipt[field] = value;
         fixture.put(BOOTSTRAP_RECEIPT_PATH, &receipt).await?;
-        assert!(fixture.assess(&deployment).await.is_err(), "{field}");
+        assert_eq!(
+            fixture.assess(&deployment).await.unwrap_err().to_string(),
+            code,
+            "{field}"
+        );
         assert!(fixture.writes().is_empty(), "{field}");
     }
     let fixture = Fixture::new(Probe::Healthy).await?;
-    let receipt = fixture.receipt().await?;
-    let event: MetastoreEvent =
-        serde_json::from_str(receipt["batch"]["events"][0].as_str().unwrap())?;
+    let event = fixture.first_bootstrap_event().await?;
     fixture
         .put(
             &format!("ledger/metastore/{}.json", event.event_id),
@@ -461,6 +520,93 @@ async fn refuses_missing_mismatched_or_incomplete_bootstrap() -> Result<()> {
         .await?;
     assert!(fixture.assess(&deployment).await.is_err());
     assert!(fixture.writes().is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn refuses_committed_bootstraps_without_the_configured_identity() -> Result<()> {
+    let deployment = Deployment::start("steady").await?;
+    for (binding, code) in [
+        (None, "cutover_bootstrap_identity_missing"),
+        (
+            Some(IdentityBinding::new("another-issuer", "sub")),
+            "cutover_bootstrap_identity_mismatch",
+        ),
+    ] {
+        let fixture = Fixture::with_binding(Probe::Healthy, binding.clone()).await?;
+        let receipt = fixture.receipt().await?;
+        assert_eq!(receipt["phase"], "committed");
+        assert_eq!(receipt["spec"]["binding"], serde_json::to_value(binding)?);
+        assert_eq!(
+            fixture.assess(&deployment).await.unwrap_err().to_string(),
+            code
+        );
+        assert!(fixture.writes().is_empty());
+        assert_eq!(fixture.receipt().await?, receipt);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn refuses_committed_receipt_with_present_attempt_and_missing_outcome() -> Result<()> {
+    let deployment = Deployment::start("steady").await?;
+    let fixture = Fixture::new(Probe::Healthy).await?;
+    let receipt = fixture.receipt().await?;
+    assert_eq!(receipt["phase"], "committed");
+    let attempt_id = receipt["attempt"].as_str().unwrap();
+    let sink = DurableAuditSink::new(fixture.backend.clone());
+    let attempt = sink
+        .load_attempt(
+            &DecisionAuditScope::new(fixture.storage.scope()),
+            attempt_id,
+        )
+        .await?;
+    assert!(sink.attempt_outcome(&attempt).await?.is_some());
+    fixture
+        .storage
+        .delete(&format!("decision-audit/v1/outcomes/{attempt_id}.json"))
+        .await?;
+    assert!(sink.attempt_outcome(&attempt).await?.is_none());
+    assert_eq!(
+        fixture.assess(&deployment).await.unwrap_err().to_string(),
+        "cutover_bootstrap_audit_incomplete"
+    );
+    assert!(fixture.writes().is_empty());
+    assert_eq!(fixture.receipt().await?, receipt);
+    assert!(sink.attempt_outcome(&attempt).await?.is_none());
+    Ok(())
+}
+
+#[tokio::test]
+async fn older_pending_pointer_must_match_its_committed_reservation() -> Result<()> {
+    let deployment = Deployment::start("steady").await?;
+    for agrees in [true, false] {
+        let fixture = Fixture::new(Probe::Healthy).await?;
+        let event = fixture.first_bootstrap_event().await?;
+        let ledger = MetastoreLedger::new(fixture.storage.clone())?;
+        assert!(ledger.inspect_head().await?.watermark.unwrap().sequence > event.sequence);
+        let event_id = if agrees {
+            event.event_id
+        } else {
+            "other-event".into()
+        };
+        fixture
+            .put(
+                PENDING,
+                &MetastoreLedgerWatermark {
+                    sequence: event.sequence,
+                    event_id,
+                },
+            )
+            .await?;
+        let result = fixture.assess(&deployment).await;
+        if agrees {
+            assert!(result?.eligible);
+        } else {
+            assert_eq!(result.unwrap_err().to_string(), "cutover_head_unsettled");
+            assert!(fixture.writes().is_empty());
+        }
+    }
     Ok(())
 }
 
@@ -474,9 +620,18 @@ async fn refuses_a_next_slot_intent_or_unsettled_head() -> Result<()> {
             .await?
             .watermark
             .unwrap();
-        let receipt = fixture.receipt().await?;
-        let mut event: MetastoreEvent =
-            serde_json::from_str(receipt["batch"]["events"][0].as_str().unwrap())?;
+        let mut event = fixture.first_bootstrap_event().await?;
+        if intent_only {
+            fixture
+                .put(
+                    PENDING,
+                    &MetastoreLedgerWatermark {
+                        sequence: event.sequence,
+                        event_id: event.event_id.clone(),
+                    },
+                )
+                .await?;
+        }
         event.sequence = head.sequence + 1;
         event.event_id = ulid::Ulid::new().to_string();
         if intent_only {
@@ -499,7 +654,10 @@ async fn refuses_a_next_slot_intent_or_unsettled_head() -> Result<()> {
                 )
                 .await?;
         }
-        assert!(fixture.assess(&deployment).await.is_err());
+        assert_eq!(
+            fixture.assess(&deployment).await.unwrap_err().to_string(),
+            "cutover_head_unsettled"
+        );
         assert!(fixture.writes().is_empty());
     }
     Ok(())
@@ -523,7 +681,12 @@ async fn refuses_probe_failure_and_evidence_rewritten_during_probe() -> Result<(
             fixture.assess(&deployment).await.unwrap_err().to_string(),
             error
         );
-        assert_eq!(fixture.writes().len(), writes);
+        let trace = fixture.writes();
+        assert_eq!(trace.len(), writes);
+        assert_eq!(
+            fixture.backend.head(&trace[0].1).await?.is_some(),
+            writes == 1
+        );
     }
     Ok(())
 }

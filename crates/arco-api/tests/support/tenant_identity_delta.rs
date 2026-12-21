@@ -244,6 +244,7 @@ fn tenant_read_router(
         tenant_id: TENANT.into(),
         workspace_id: WORKSPACE.into(),
         table_ids: vec![table.into()],
+        delta_preview_table_ids: Vec::new(),
     });
     ServerBuilder::new()
         .config(config)

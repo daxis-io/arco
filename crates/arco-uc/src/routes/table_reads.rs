@@ -7,6 +7,7 @@ pub(super) mod delta;
 mod discovery;
 
 pub use delta::{
+    DeltaObjectRangeRequest, VerifiedDeltaRangeSnapshot, prepare_delta_range_snapshot,
     read_managed_delta_input, retain_managed_delta_input, validate_native_delta_append,
 };
 
@@ -40,6 +41,7 @@ use crate::routes::common::{authoritative_catalog_reader, map_catalog_error, sco
 use crate::routes::credentials::{authorize_path_access, authorize_table_access};
 use crate::state::{GovernedCatalogReadConfig, UnityCatalogState};
 
+pub(crate) use delta::preview_routes;
 pub(crate) use discovery::discovery_routes;
 
 const MAX_TABLE_READ_BYTES: u64 = 8 * 1024 * 1024;

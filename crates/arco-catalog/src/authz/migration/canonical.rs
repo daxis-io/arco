@@ -63,7 +63,7 @@ fn encode(value: &Value, bytes: &mut Vec<u8>) -> Result<()> {
     Ok(())
 }
 
-fn json_error(error: &serde_json::Error) -> CatalogError {
+pub(super) fn json_error(error: &serde_json::Error) -> CatalogError {
     CatalogError::Serialization {
         message: format!("canonical plan JSON: {error}"),
     }

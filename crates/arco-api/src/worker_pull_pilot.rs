@@ -116,7 +116,9 @@ impl WorkerPullPilot {
             .map(|profile| profile.approve(config, &storage, snapshot_workspace.as_ref()))
             .transpose()?
             .map(Arc::new);
-        let mut host = WorkerPull::new(storage, host).map_err(|_| invalid())?;
+        let mut host = WorkerPull::new(storage, host)
+            .map_err(|_| invalid())?
+            .with_selected_terminal_replay();
         if durable_wake_draft {
             host = host.with_durable_wake_draft();
         }

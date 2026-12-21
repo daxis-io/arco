@@ -1,0 +1,45 @@
+[package]
+name = "arco-incremental-catalog-probe"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.95"
+publish = false
+license = "Apache-2.0"
+description = "Experimental authenticated indexed schema mutations over a bounded HEAD journal"
+
+[workspace]
+
+[dependencies]
+arco-indexed-state = { path = "../../crates/arco-indexed-state" }
+base64 = "0.22"
+arco-core = { path = "../../crates/arco-core" }
+bytes = { version = "1.12", features = ["serde"] }
+hex = "0.4"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["raw_value"] }
+sha2 = "0.10"
+
+[dev-dependencies]
+object_store = { version = "0.14.3", features = ["aws", "qualification-http-observer"] }
+arco-catalog = { path = "../../crates/arco-catalog", default-features = false, features = ["test-utils"] }
+arco-storage-s3 = { path = "../../crates/arco-storage-s3" }
+async-trait = "0.1"
+tokio = { version = "1.52", features = ["full"] }
+
+[patch.crates-io]
+object_store = { path = "../../vendor/object_store-0.14.3" }
+thrift = { path = "../../vendor/thrift-0.17.1" }
+arrow-data-54 = { package = "arrow-data", path = "../../vendor/arrow-data-54.3.1" }
+
+[lints.rust]
+unsafe_code = "forbid"
+missing_docs = "deny"
+
+[lints.clippy]
+all = { level = "deny", priority = -1 }
+unwrap_used = "deny"
+expect_used = "deny"
+
+[[example]]
+name = "s3_diagnostic"
+test = true

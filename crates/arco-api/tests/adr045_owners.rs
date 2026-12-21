@@ -121,6 +121,12 @@ fn iceberg_table(name: &str) -> Value {
     })
 }
 
+/// Grants `creator` the table-create privileges on `native_cat.raw` (`USE_CATALOG`,
+/// `USE_SCHEMA`, `CREATE_TABLE`) so the table protocols record it as the owner.
+async fn seed_native_creator(backend: &Arc<dyn StorageBackend>, creator: &str) {
+    arco_test_utils::seed_table_creator(&storage(backend), "native_cat", "raw", creator).await;
+}
+
 /// Creates one object per protocol as `principal` and returns their owners:
 /// native catalog, schema and table; UC catalog and schema; Iceberg
 /// namespace and table.
@@ -272,6 +278,7 @@ async fn table_owner(
 async fn after_the_marker_every_protocol_records_the_creating_principal_as_owner() {
     let backend: Arc<dyn StorageBackend> = Arc::new(MemoryBackend::new());
     publish_marker(&backend).await;
+    seed_native_creator(&backend, "alice").await;
     for (object, owner) in create_on_every_protocol(&backend, Some("alice")).await {
         assert_eq!(owner.as_deref(), Some("alice"), "{object}");
     }
@@ -281,6 +288,7 @@ async fn after_the_marker_every_protocol_records_the_creating_principal_as_owner
 #[tokio::test]
 async fn before_the_marker_no_protocol_records_an_owner() {
     let backend: Arc<dyn StorageBackend> = Arc::new(MemoryBackend::new());
+    seed_native_creator(&backend, "alice").await;
     for (object, owner) in create_on_every_protocol(&backend, Some("alice")).await {
         assert_eq!(owner, None, "{object}");
     }
@@ -288,13 +296,23 @@ async fn before_the_marker_no_protocol_records_an_owner() {
 
 /// A dev-posture create without a principal stays unowned after the marker
 /// (its `would_deny` goes to the decision sink; see the catalog tests).
+/// A table create without an authenticated principal is refused before any
+/// durable effect, so no unowned table is created. Table DDL is authorized
+/// against the caller's grants, and an absent principal holds none.
 #[tokio::test]
-async fn after_the_marker_a_dev_create_without_a_principal_stays_unowned() {
+async fn after_the_marker_a_table_create_without_a_principal_is_refused() {
     let backend: Arc<dyn StorageBackend> = Arc::new(MemoryBackend::new());
     publish_marker(&backend).await;
-    for (object, owner) in create_on_every_protocol(&backend, None).await {
-        assert_eq!(owner, None, "{object}");
-    }
+    let router = router(&backend);
+    let (status, body) = post(
+        &router,
+        "/api/v1/catalogs/native_cat/schemas/raw/tables",
+        None,
+        None,
+        json!({"name": "events", "format": "delta", "columns": columns()}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
 }
 
 /// Contract item 4 through the native adapter claim: a replay by a

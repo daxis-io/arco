@@ -93,6 +93,99 @@ is safe. The proven-replay and sequence-progress
 controls are unchanged. Data-file writer handoff, provider recovery,
 multi-table transactions and activation remain outside this qualification.
 
+## Selected publication receipts
+
+The internal `IcebergState::with_selected_publication_receipts` opt-in covers
+fresh single-table REST commits. It defaults off and has no deployment setting.
+The writer stages one create-only receipt after writing metadata. The metadata
+pointer CAS selects the receipt's event ID and SHA-256 in the same write that
+advances the metadata location. The receipt binds the table, permit and marker
+attempt, key and request hashes, base and target locations, target bytes, and
+the previous selected receipt reference.
+
+The API accesses receipts through request-scoped storage at
+`tenant={tenant}/workspace={workspace}/_catalog/iceberg_idempotency/{table_uuid}/publication/v1/{event_id}.receipt`.
+The single-table route uses create-only PUT and direct versioned GET. Receipt
+paths are derived from the scoped table UUID and typed event ID. The existing
+marker GC processes `.json` markers and ignores these receipt objects. There is
+no receipt cleanup or retention guarantee in this mode.
+
+The participating service uses one backend response for both bytes and version
+on the initial pointer load, its retry refresh, and a reload after a lost
+takeover fence. Pending handling and the first fence use the initial version.
+A successful fence supplies the next CAS version. A conflict's reported
+version is never paired with previously loaded bytes. The legacy split-read
+fallback and the read-only table lookup provide no selected receipt evidence.
+[Pointer store](../crates/arco-iceberg/src/pointer.rs)
+[Commit and fence](../crates/arco-iceberg/src/commit.rs)
+
+Replay starts from that coherent pointer. It follows at most 32 selected receipts, checking the table, digest
+and metadata-location links. It skips the selected path while the pointer has a
+pending transaction. The retry verifies the matching Publishing permit and
+target metadata bytes, then uses a version-bound CAS to finalize the exact
+in-progress marker. It returns the original metadata and projects the original
+event ID. A fresh writer extends the selected suffix. An ordinary metadata
+advance without participation, including a stale takeover, or committed
+transaction finalization cuts coverage. A fence-only rewrite or an aborted
+pending clear can preserve it.
+
+A selected link that is unreadable, corrupt or inconsistent stops replay
+with HTTP 503 and `Retry-After: 600`. A selected receipt for the same key
+but a different attempt also stops with 503, even when its location is in the
+metadata log. A well-formed suffix ending at a gap, or the 32-hop limit,
+leaves the legacy check in force. It may prove publication independently
+through the current location or retained log. If the log was pruned and the
+permit is still Publishing, that check returns 503 with no writes. Pending
+pointers also use the existing transaction-aware visibility rules. Missing
+coverage provides no evidence of nonpublication, and the equal-sequence and
+stale-takeover rules still apply.
+
+The REST route checks the request shape, identifier, guardrails and key
+before calling the commit service. The service checks the marker's table,
+key and request hash before dispatching by marker status. The one-table transaction
+route uses the same marker check with its existing transaction request hash.
+The multi-table coordinator checks the transaction request and binding before
+returning a cached transaction result. The fixture submits a different valid
+body before recovering a pruned publication and verifies a read-only 409
+followed by the original 200 for the identical body.
+
+The writer moves the permit to Publishing before the pointer CAS. On
+success it attempts the create-only committed event, then finalizes the
+marker. A selected replayer verifies the Publishing permit and exact marker,
+finalizes the marker by CAS, then attempts the same event object. If that
+replayer wins the marker CAS, the writer accepts the Committed marker and
+returns 200. If the writer wins, a replayer that already entered the selected path
+returns 503 when its marker recheck sees Committed or its marker CAS loses.
+The next identical request reads the Committed marker and returns 200.
+Both projections use the original event ID and the metadata timestamp to
+derive one create-only event key. With v1's `-1` sentinel, the selected
+committed event omits its snapshot ID while the REST response retains the
+sentinel in the original metadata.
+
+A definitive pointer CAS refusal still returns the existing 409, even if
+the backend reports the version the caller expected. The staged receipt
+stays unselected and the Failed marker makes identical retries read-only.
+If that marker expires while the base is unchanged, the new event reaches
+the create-only metadata collision before it can stage a receipt. These
+schedules are synthetic storage tests through the real REST route.
+
+Committed and Failed markers bypass permit reads on retries. The legacy
+takeover walk and retirement only inspect an in-progress claim and its
+linked attempts. Marker GC evaluates marker status and effective pointer
+location independently of publication permits and selected receipts. Its
+per-table and workspace scans list the existing prefix and skip the nested
+non-`.json` objects before GET. Tests trace both scans against staged
+receipts and permits.
+
+Activation still requires per-object byte safeguards and lifecycle policy.
+The 32-hop limit bounds the number of receipt reads. Selected pointer,
+receipt, permit and marker reads currently use the addressable byte limit,
+and the target metadata is read in full. Coherent byte limits need to cover
+the supported provider adapters and valid payload sizes. Receipt retention
+must account for selected links, unselected candidates, metadata and marker
+lifetimes, and the cost of prefix listings. This fixture does not qualify
+provider recovery, retention, or cleanup.
+
 ## Reproduce
 
 Run from the PR checkout with the repository's pinned Rust toolchain.

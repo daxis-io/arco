@@ -135,6 +135,9 @@ async fn local_pipeline_uat_writes_delta_catalogs_and_completes_run() {
     .await;
     assert_eq!(raw_table.format, "parquet");
     assert_eq!(raw_table.location.as_deref(), Some(RAW_PARQUET_PATH));
+    arco_test_utils::seed_securable_owner(&app.storage, &raw_table.id, "TABLE", "fixture_owner")
+        .await;
+    arco_test_utils::seed_grant(&app.storage, &raw_table.id, "TABLE", DELTA_WRITER, "SELECT").await;
 
     let raw_table_read: Value = get_json(
         &app.router,
@@ -271,6 +274,7 @@ impl TestApp {
         MicroCompactor::provision_workspace(&storage)
             .await
             .expect("provision workspace");
+        arco_test_utils::seed_table_creator(&storage, CATALOG, SCHEMA_NAME, DELTA_WRITER).await;
         Self { router, storage }
     }
 }

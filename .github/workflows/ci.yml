@@ -215,6 +215,153 @@ jobs:
       - run: cargo test -p arco-flow --features test-utils --test orchestration_parity_gates_m3
       - run: scripts/run_user_acceptance_pipeline_uat.sh --deterministic
         if: github.event_name == 'push'
+      - name: Check out the exact head for the S3 qualification
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          clean: false
+      - name: Start the versioned loopback S3 fixture
+        run: |
+          docker compose up --detach --wait --wait-timeout 180 minio-init
+          docker compose exec -T minio-init mc version enable emulator/arco-conformance
+      - name: Keyed terminal replay across packaged API restart
+        id: terminal-restart
+        env:
+          SOURCE_HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
+          AWS_ENDPOINT: http://127.0.0.1:9000
+          AWS_ACCESS_KEY_ID: arco-emulator
+          AWS_SECRET_ACCESS_KEY: arco-emulator-password
+        run: |
+          set -o pipefail
+          umask 077
+          test "$(git rev-parse HEAD)" = "$SOURCE_HEAD"
+          actor="$(cargo test --locked -p arco-api --all-features --lib --no-run --message-format=json |
+            jq -er 'select(.reason == "compiler-artifact" and .target.name == "arco_api" and .executable != null) | .executable')"
+          actor_digest="$(sha256sum "$actor" | cut -d ' ' -f 1)"
+          binary="$(cargo build --locked -p arco-api --features full --bin arco-api --message-format=json |
+            jq -er 'select(.reason == "compiler-artifact" and .target.name == "arco-api" and .executable != null) | .executable')"
+          digest="$(sha256sum "$binary" | cut -d ' ' -f 1)"
+          root="$(mktemp -d "$RUNNER_TEMP/worker-pull-terminal.XXXXXX")"
+          python3 -B crates/arco-api/tests/worker_pull_terminal_restart_proof.py \
+            "$binary" "$digest" "$actor" "$root" "conformance/s3/terminal-restart-${{ github.run_id }}-${{ github.run_attempt }}"
+          printf 'binary=%s\ndigest=%s\nactor=%s\nactor_digest=%s\n' "$binary" "$digest" "$actor" "$actor_digest" >> "$GITHUB_OUTPUT"
+      - name: Rehearse catalog reconciliation against versioned loopback S3
+        id: recovery-s3-proof
+        env:
+          SOURCE_HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
+          ARCO_RECOVERY_S3_BUCKET: arco-conformance
+          ARCO_RECOVERY_S3_PREFIX: recovery-${{ github.run_id }}-${{ github.run_attempt }}
+          ARCO_RECOVERY_S3_HOST: 127.0.0.1
+          AWS_ENDPOINT: http://127.0.0.1:9000
+          AWS_ALLOW_HTTP: 'true'
+          AWS_REGION: us-east-1
+          AWS_ACCESS_KEY_ID: arco-emulator
+          AWS_SECRET_ACCESS_KEY: arco-emulator-password
+          AWS_EC2_METADATA_DISABLED: 'true'
+        run: |
+          set -o pipefail
+          umask 077
+          test "$(git rev-parse HEAD)" = "$SOURCE_HEAD"
+          test -z "$(git status --porcelain --untracked-files=all)"
+          EMULATOR_IMAGE="$(docker inspect "$(docker compose ps -q minio)" --format '{{.Config.Image}}')"
+          export EMULATOR_IMAGE
+          ARCO_RECOVERY_PROCESS_TRACE_DIR="$(mktemp -d "$RUNNER_TEMP/recovery-s3.XXXXXX")"
+          export ARCO_RECOVERY_PROCESS_TRACE_DIR
+          actor="$(cargo test --locked -p arco-api --all-features --lib --no-run --message-format=json |
+            jq -er 'select(.reason == "compiler-artifact" and .target.name == "arco_api" and .executable != null) | .executable')"
+          ACTOR_SHA256="$(sha256sum "$actor" | cut -d ' ' -f 1)"
+          export ACTOR_SHA256
+          actor_status=0
+          PYTHONDONTWRITEBYTECODE=1 python3 .github/scripts/catalog_recovery_s3_wire.py "$actor" \
+            > "$ARCO_RECOVERY_PROCESS_TRACE_DIR/log" 2>&1 || actor_status=$?
+          if [ "$actor_status" != 0 ]; then
+            sed -nE 's|^thread .* panicked at (crates/[^:]+:[0-9]+:[0-9]+):$|\1|p' "$ARCO_RECOVERY_PROCESS_TRACE_DIR/log"
+          fi
+          printf '[default]\ns3 =\n    addressing_style = path\n' > "$ARCO_RECOVERY_PROCESS_TRACE_DIR/aws-config"
+          export AWS_CONFIG_FILE="$ARCO_RECOVERY_PROCESS_TRACE_DIR/aws-config"
+          export AWS_SHARED_CREDENTIALS_FILE=/dev/null
+          for case in exact-witness wire-applied wire-unforwarded; do
+            aws --endpoint-url "$AWS_ENDPOINT" --region "$AWS_REGION" --no-cli-pager --output json \
+              s3api list-object-versions --bucket "$ARCO_RECOVERY_S3_BUCKET" --no-paginate \
+              --prefix "$ARCO_RECOVERY_S3_PREFIX/$case/" > "$ARCO_RECOVERY_PROCESS_TRACE_DIR/$case.versions.json"
+          done
+          RECOVERY_ACTOR_STATUS="$actor_status" PYTHONDONTWRITEBYTECODE=1 python3 .github/scripts/catalog_recovery_s3_evidence.py \
+            "$ARCO_RECOVERY_PROCESS_TRACE_DIR" "$actor" "$RUNNER_TEMP/recovery-s3-evidence"
+      - name: Upload catalog recovery evidence
+        if: always() && (steps.recovery-s3-proof.outcome == 'success' || steps.recovery-s3-proof.outcome == 'failure')
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: catalog-recovery-s3-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/recovery-s3-evidence/manifest.json
+            ${{ runner.temp }}/recovery-s3-evidence/qualification.json
+            ${{ runner.temp }}/recovery-s3-evidence/wire-observations.json
+          if-no-files-found: warn
+          retention-days: 30
+      - name: Keyed terminal replay across packaged API rollback and old writer update
+        id: terminal-rollback
+        env:
+          SOURCE_HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
+          # Pre-#751 mainline source, above the #548 fold-capability floor.
+          ROLLBACK_HEAD: 3585e83c832bdbc03a94f8e16cc956a6e544c639
+          ROLLBACK_TREE: 2d053fbd43547d624b1119faaa3f0114443abbb4
+          CURRENT_BINARY: ${{ steps.terminal-restart.outputs.binary }}
+          CURRENT_DIGEST: ${{ steps.terminal-restart.outputs.digest }}
+          FIXTURE_ACTOR: ${{ steps.terminal-restart.outputs.actor }}
+          AWS_ENDPOINT: http://127.0.0.1:9000
+          AWS_ACCESS_KEY_ID: arco-emulator
+          AWS_SECRET_ACCESS_KEY: arco-emulator-password
+        run: |
+          set -o pipefail
+          umask 077
+          test "$(git rev-parse HEAD)" = "$SOURCE_HEAD"
+          test -z "$(git status --porcelain --untracked-files=all)"
+          root="$(mktemp -d "$RUNNER_TEMP/worker-pull-rollback.XXXXXX")"
+          # Cargo reuses the target directory and will replace its arco-api output.
+          install -m 500 "$CURRENT_BINARY" "$root/arco-api-current"
+          test "$(sha256sum "$root/arco-api-current" | cut -d ' ' -f 1)" = "$CURRENT_DIGEST"
+          git fetch --no-tags --depth=1 origin "$ROLLBACK_HEAD"
+          git worktree add --detach "$root/old-source" "$ROLLBACK_HEAD"
+          test "$(git -C "$root/old-source" rev-parse HEAD)" = "$ROLLBACK_HEAD"
+          test "$(git -C "$root/old-source" rev-parse 'HEAD^{tree}')" = "$ROLLBACK_TREE"
+          test -z "$(git -C "$root/old-source" status --porcelain --untracked-files=all)"
+          rustc -vV
+          cargo --version
+          printf 'current source=%s tree=%s lock_sha256=%s binary_sha256=%s actor_sha256=%s\n' \
+            "$SOURCE_HEAD" "$(git rev-parse 'HEAD^{tree}')" "$(sha256sum Cargo.lock | cut -d ' ' -f 1)" \
+            "$CURRENT_DIGEST" "$(sha256sum "$FIXTURE_ACTOR" | cut -d ' ' -f 1)"
+          printf 'old source=%s tree=%s lock_sha256=%s\n' "$ROLLBACK_HEAD" "$ROLLBACK_TREE" \
+            "$(sha256sum "$root/old-source/Cargo.lock" | cut -d ' ' -f 1)"
+          old_binary="$(cd "$root/old-source" &&
+            cargo build --locked -p arco-api --features full --bin arco-api --message-format=json |
+              jq -er 'select(.reason == "compiler-artifact" and .target.name == "arco-api" and .executable != null) | .executable')"
+          old_digest="$(sha256sum "$old_binary" | cut -d ' ' -f 1)"
+          printf 'old binary_sha256=%s\n' "$old_digest"
+          python3 -B crates/arco-api/tests/worker_pull_terminal_restart_proof.py \
+            "$root/arco-api-current" "$CURRENT_DIGEST" "$FIXTURE_ACTOR" "$root" \
+            "conformance/s3/terminal-rollback-${{ github.run_id }}-${{ github.run_attempt }}" "$old_binary" "$old_digest"
+          printf 'current=%s\nold=%s\nold_digest=%s\n' "$root/arco-api-current" "$old_binary" "$old_digest" >> "$GITHUB_OUTPUT"
+      - name: Keyed terminal replay across direct base rewrites by the expiry actor and old packaged API
+        id: terminal-rollback-direct-base
+        env:
+          SOURCE_HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
+          CURRENT_BINARY: ${{ steps.terminal-rollback.outputs.current }}
+          CURRENT_DIGEST: ${{ steps.terminal-restart.outputs.digest }}
+          FIXTURE_ACTOR: ${{ steps.terminal-restart.outputs.actor }}
+          FIXTURE_ACTOR_SHA256: ${{ steps.terminal-restart.outputs.actor_digest }}
+          OLD_BINARY: ${{ steps.terminal-rollback.outputs.old }}
+          OLD_DIGEST: ${{ steps.terminal-rollback.outputs.old_digest }}
+          AWS_ENDPOINT: http://127.0.0.1:9000
+          AWS_ACCESS_KEY_ID: arco-emulator
+          AWS_SECRET_ACCESS_KEY: arco-emulator-password
+        run: |
+          umask 077
+          test "$(git rev-parse HEAD)" = "$SOURCE_HEAD"
+          root="$(mktemp -d "$RUNNER_TEMP/worker-pull-rollback-base.XXXXXX")"
+          timeout 180s python3 -B crates/arco-api/tests/worker_pull_terminal_restart_proof.py \
+            "$CURRENT_BINARY" "$CURRENT_DIGEST" "$FIXTURE_ACTOR" "$root" \
+            "conformance/s3/terminal-rollback-base-${{ github.run_id }}-${{ github.run_attempt }}" \
+            "$OLD_BINARY" "$OLD_DIGEST" --direct-base
 
   test:
     name: Test

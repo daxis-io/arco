@@ -15,6 +15,9 @@ authors.workspace = true
 [lints]
 workspace = true
 
+[features]
+test-utils = []
+
 [dependencies]
 arco-core = { path = "../arco-core", default-features = false }
 arco-storage-object-store = { path = "../arco-storage-object-store" }
@@ -26,6 +29,9 @@ serde_json = { workspace = true }
 url = { workspace = true }
 
 [dev-dependencies]
+aws-lc-rs = { version = "1", default-features = false }
+futures = { workspace = true }
+pem = "3"
 tempfile = { workspace = true }
 tokio = { workspace = true }
 ulid = { workspace = true }

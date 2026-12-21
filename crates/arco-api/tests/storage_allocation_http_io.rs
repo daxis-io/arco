@@ -11,6 +11,7 @@ use axum::http::{Method, StatusCode};
 use bytes::Bytes;
 use std::collections::BTreeMap;
 use std::ops::Range;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tower::ServiceExt;
@@ -25,6 +26,7 @@ type Calls = BTreeMap<(String, String), usize>;
 struct ObservedBackend {
     inner: tokio::sync::Mutex<MemoryBackend>,
     calls: Mutex<Calls>,
+    audit_records_written: AtomicUsize,
     audit_written: tokio::sync::Notify,
 }
 
@@ -89,8 +91,17 @@ impl StorageBackend for ObservedBackend {
         condition: WritePrecondition,
     ) -> Result<WriteResult> {
         self.record("put", path);
+        let audit_records = if path.contains("/decision-audit/v1/records/") {
+            serde_json::from_slice::<Vec<serde::de::IgnoredAny>>(&bytes)
+                .unwrap()
+                .len()
+        } else {
+            0
+        };
         let result = self.inner.lock().await.put(path, bytes, condition).await;
-        if path.contains("/decision-audit/") && result.is_ok() {
+        if audit_records > 0 && matches!(&result, Ok(WriteResult::Success { .. })) {
+            self.audit_records_written
+                .fetch_add(audit_records, Ordering::Relaxed);
             self.audit_written.notify_one();
         }
         result
@@ -147,6 +158,7 @@ async fn namespace_http_trace_separates_enrollment_from_catalog_work() -> anyhow
             .build()
             .test_router();
         let mut created = Vec::new();
+        let mut expected_audit_records = 0;
         for (phase, method, name) in [
             ("seed", Method::POST, Some("seed")),
             ("create", Method::POST, Some("first")),
@@ -156,7 +168,7 @@ async fn namespace_http_trace_separates_enrollment_from_catalog_work() -> anyhow
         ] {
             data.take_calls();
             registry.take_calls();
-            let request = support::helpers::make_request(
+            let request = support::helpers::make_anonymous_request(
                 method,
                 "/api/v1/namespaces",
                 name.map(|name| serde_json::json!({"name": name})),
@@ -175,8 +187,17 @@ async fn namespace_http_trace_separates_enrollment_from_catalog_work() -> anyhow
             if let Some(name) = name {
                 assert_eq!(body["name"], name);
                 created.push(body);
-                // Class-D audit persists after the response; attribute it to this write.
-                tokio::time::timeout(Duration::from_secs(5), data.audit_written.notified()).await?;
+                // The seed creates both the default catalog and schema. Their audit
+                // records may share a PUT or arrive in separate batches.
+                expected_audit_records += if phase == "seed" { 2 } else { 1 };
+                tokio::time::timeout(Duration::from_secs(5), async {
+                    while data.audit_records_written.load(Ordering::Relaxed)
+                        < expected_audit_records
+                    {
+                        data.audit_written.notified().await;
+                    }
+                })
+                .await?;
             } else {
                 let mut actual = body["namespaces"].as_array().unwrap().clone();
                 let mut expected = created.clone();
@@ -191,6 +212,11 @@ async fn namespace_http_trace_separates_enrollment_from_catalog_work() -> anyhow
                 continue;
             }
             let mut calls = data.take_calls();
+            assert_eq!(
+                calls.get(&("put".into(), "decision-audit".into())).copied(),
+                name.map(|_| 1),
+                "audit PUTs for {phase}"
+            );
             let registry_calls = registry.take_calls();
             let guards: usize = registry_calls.values().sum();
             let total = guards + calls.values().sum::<usize>();

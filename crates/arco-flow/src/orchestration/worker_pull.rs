@@ -7,9 +7,14 @@
 
 mod advance;
 mod callbacks;
+#[cfg(test)]
+mod history_budget;
 mod http;
 mod native_delta;
+mod selected_terminal;
 mod snapshot_read;
+#[cfg(test)]
+mod terminal_replay;
 #[cfg(test)]
 mod tests;
 
@@ -255,7 +260,35 @@ impl Receipt {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+// A single numeric discriminator in the existing identity, absent in legacy wire state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "u8", into = "u8")]
+enum SelectedTerminal {
+    Succeeded = 1,
+    Failed = 2,
+    Cancelled = 3,
+}
+
+impl TryFrom<u8> for SelectedTerminal {
+    type Error = &'static str;
+
+    fn try_from(value: u8) -> Result<Self, Self::Error> {
+        match value {
+            1 => Ok(Self::Succeeded),
+            2 => Ok(Self::Failed),
+            3 => Ok(Self::Cancelled),
+            _ => Err("invalid selected terminal state"),
+        }
+    }
+}
+
+impl From<SelectedTerminal> for u8 {
+    fn from(value: SelectedTerminal) -> Self {
+        value as Self
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct AcceptedIdentity {
     plan_id: String,
     sha256: String,
@@ -267,6 +300,8 @@ struct AcceptedIdentity {
     snapshot_bound: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     native_delta: Option<NativeDeltaTarget>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    terminal: Option<SelectedTerminal>,
     // Marks an acceptance made under the draft immediate-wake mode. A marked entry
     // without its binding is incomplete evidence and fails closed.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -277,7 +312,7 @@ struct AcceptedIdentity {
 
 /// Pending immediate-wake obligation kept on the accepted-run entry. The entry
 /// keeps these values across successor revisions; the draft issues no arm.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ImmediateWake {
     generation: u64,
@@ -325,6 +360,12 @@ pub(crate) struct PullState {
     receipts: BTreeMap<String, Receipt>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     native_delta_admission_closed: bool,
+    #[cfg(test)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    fixture_terminal_wave: Option<terminal_replay::TerminalRef>,
+    #[cfg(test)]
+    #[serde(skip)]
+    fixture_terminal_runs: BTreeMap<String, terminal_replay::TerminalRun>,
     // Exact events accepted by this immutable successor.
     pub(crate) events: Vec<OrchestrationEvent>,
 }
@@ -508,6 +549,7 @@ pub(crate) struct PullUpdate<'a> {
     pub(crate) valid_before: Option<DateTime<Utc>>,
     pub(crate) clock: Clock,
     pub(super) pointer_claim: Option<&'a ClaimedPointer<'a>>,
+    pub(crate) selected_terminal_replay: bool,
 }
 
 impl PullUpdate<'_> {
@@ -548,6 +590,8 @@ struct Decision<T> {
     changed: bool,
     valid_before: Option<DateTime<Utc>>,
     readback: Readback,
+    #[cfg(test)]
+    fixture_terminal_cut: Option<terminal_replay::TerminalRef>,
 }
 
 impl<T> Decision<T> {
@@ -558,6 +602,8 @@ impl<T> Decision<T> {
             changed: false,
             valid_before: None,
             readback: Readback::Projection,
+            #[cfg(test)]
+            fixture_terminal_cut: None,
         }
     }
 
@@ -572,6 +618,8 @@ impl<T> Decision<T> {
             changed: true,
             valid_before,
             readback: Readback::Projection,
+            #[cfg(test)]
+            fixture_terminal_cut: None,
         }
     }
 
@@ -582,6 +630,8 @@ impl<T> Decision<T> {
             changed: self.changed,
             valid_before: self.valid_before,
             readback: self.readback,
+            #[cfg(test)]
+            fixture_terminal_cut: self.fixture_terminal_cut,
         }
     }
 
@@ -612,6 +662,7 @@ impl<T> SelectedPull<T> {
 }
 
 /// Local Flow authority and host for one tenant/workspace.
+#[cfg_attr(test, allow(clippy::struct_excessive_bools))] // Independent production and fixture switches.
 #[derive(Clone)]
 pub struct WorkerPull {
     storage: ScopedStorage,
@@ -623,6 +674,11 @@ pub struct WorkerPull {
     native_delta_table: Option<String>,
     snapshot_hold: Option<(SnapshotWorkspaceScope, CheckSnapshotHold)>,
     durable_wake_draft: bool,
+    #[cfg(test)]
+    fixture_split_history: bool,
+    #[cfg(test)]
+    fixture_terminal_replay: bool,
+    selected_terminal_replay: bool,
 }
 
 impl WorkerPull {
@@ -674,6 +730,11 @@ impl WorkerPull {
             native_delta_table: None,
             snapshot_hold: None,
             durable_wake_draft: false,
+            #[cfg(test)]
+            fixture_split_history: false,
+            #[cfg(test)]
+            fixture_terminal_replay: false,
+            selected_terminal_replay: false,
         })
     }
 
@@ -731,6 +792,10 @@ impl WorkerPull {
             accepted_runs: BTreeMap::new(),
             receipts: BTreeMap::new(),
             native_delta_admission_closed: false,
+            #[cfg(test)]
+            fixture_terminal_wave: None,
+            #[cfg(test)]
+            fixture_terminal_runs: BTreeMap::new(),
             events: Vec::new(),
         }
     }
@@ -801,8 +866,13 @@ impl WorkerPull {
         }
         let selected = self
             .transact(deadline, false, None, |fold, state, _, _| {
+                #[cfg(test)]
+                if state.fixture_terminal_replay(run_id, plan_id, &hash, key)? {
+                    return Ok(Decision::unchanged(()));
+                }
                 if let Some(existing) = state.accepted_runs.get(run_id) {
-                    if existing.plan_id == plan_id && existing.sha256 == hash {
+                    if existing.plan_id == plan_id && existing.sha256 == hash && existing.key == key
+                    {
                         // A same-key retry must name the same accepting event as its wake.
                         if existing
                             .wake
@@ -828,7 +898,11 @@ impl WorkerPull {
                     return Err(PullError::Conflict("run key has a different accepted plan"));
                 }
                 let admitted: usize = state.accepted_runs.values().map(|run| run.tasks).sum();
-                if admitted + task_count > MAX_TASKS {
+                #[cfg(test)]
+                let enforce_existing_budget = !self.fixture_split_history;
+                #[cfg(not(test))]
+                let enforce_existing_budget = true;
+                if enforce_existing_budget && admitted + task_count > MAX_TASKS {
                     return Err(PullError::Conflict("local workspace task budget exhausted"));
                 }
                 state.accepted_runs.insert(
@@ -841,6 +915,7 @@ impl WorkerPull {
                         retry_policy: retry_policy.map(str::to_owned),
                         snapshot_bound: Some(snapshot_bound),
                         native_delta: plan.native_delta.clone(),
+                        terminal: None,
                         wake_marked: durable_wake,
                         wake: durable_wake.then(|| ImmediateWake {
                             generation: DRAFT_WAKE_GENERATION,
@@ -1400,10 +1475,17 @@ impl WorkerPull {
                 "worker-pull host configuration changed",
             ));
         }
-        if fold.tasks.len() > MAX_TASKS
+        let history_scan_budget = MAX_TASKS;
+        #[cfg(test)]
+        let history_scan_budget = if self.fixture_split_history {
+            history_budget::FIXTURE_HISTORY_TASKS
+        } else {
+            history_scan_budget
+        };
+        if fold.tasks.len() > history_scan_budget
             || authority.receipts.len() > MAX_RECEIPTS
-            || authority.accepted_runs.len() > MAX_TASKS
-            || fold.dispatch_outbox.len() > MAX_TASKS
+            || authority.accepted_runs.len() > history_scan_budget
+            || fold.dispatch_outbox.len() > history_scan_budget
         {
             return Err(PullError::Retryable(
                 "worker-pull authority exceeded its scan budget",
@@ -1464,18 +1546,15 @@ impl WorkerPull {
         self.validate_authority(&fold, &authority)?;
         // Fail closed on a marked acceptance whose selected wake binding is incomplete.
         authority.validate_wakes(&self.storage, &manifest).await?;
+        #[cfg(test)]
+        self.load_fixture_terminal_runs(&fold, &mut authority)
+            .await?;
         let now = (self.clock)();
         let mut decision = decide(&fold, &mut authority, now, fence)?;
-        if crate::orchestration::compactor::manifest_supports(
-            &manifest,
-            crate::orchestration::compactor::LEASE_EXPIRY_V1,
-        ) {
-            for event in &mut decision.events {
-                if matches!(event.data, OrchestrationEventData::TaskHeartbeat { .. }) {
-                    event.server_heartbeat_version = Some(2);
-                }
-            }
-        }
+        #[cfg(test)]
+        self.check_fixture_update(&manifest, &fold, &mut authority, &mut decision)
+            .await?;
+        set_heartbeat_version(&manifest, &mut decision.events);
         if !decision.changed && manifest.uses_worker_pull() {
             if let Some(claim) = claim {
                 claim.verify(&self.storage, &claim.version).await?;
@@ -1501,6 +1580,7 @@ impl WorkerPull {
             valid_before: decision.valid_before,
             clock: self.clock.clone(),
             pointer_claim: claim,
+            selected_terminal_replay: self.selected_terminal_replay,
         };
         let (published, compacted_projection) = self
             .compactor
@@ -1651,6 +1731,19 @@ fn pull_retry_policy(
         (1, None) => Ok(None),
         (2, Some(RIVERS_RETRY_PROFILE)) => Ok(Some(RIVERS_RETRY_PROFILE)),
         _ => Err(PullError::Invalid("unsupported worker-pull retry policy")),
+    }
+}
+
+fn set_heartbeat_version(manifest: &OrchestrationManifest, events: &mut [OrchestrationEvent]) {
+    if crate::orchestration::compactor::manifest_supports(
+        manifest,
+        crate::orchestration::compactor::LEASE_EXPIRY_V1,
+    ) {
+        for event in events {
+            if matches!(event.data, OrchestrationEventData::TaskHeartbeat { .. }) {
+                event.server_heartbeat_version = Some(2);
+            }
+        }
     }
 }
 

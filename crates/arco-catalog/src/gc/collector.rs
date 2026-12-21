@@ -718,6 +718,14 @@ impl GarbageCollector {
                     .await?;
                     delta_paths.extend(paths);
                 }
+                #[cfg(feature = "experimental-indexed-capture")]
+                RetentionTarget::ExperimentalIndexedCapture(_) => {
+                    let root = crate::state_store::indexed_capture::protection::retention_root(
+                        &retention, selected,
+                    )
+                    .await?;
+                    delta_paths.extend(root.required_paths);
+                }
                 RetentionTarget::Maintenance(id) => {
                     // Generic GC only deletes legacy catalog namespaces. Validate
                     // each complete control closure, then discard it before the next

@@ -25,7 +25,7 @@ use super::{
     table_read_rs256_jwt,
 };
 
-const OWNER: &str = "owner";
+pub const OWNER: &str = "owner";
 
 #[tokio::test]
 async fn production_table_select_admin_revokes_and_restores_an_existing_delta_pin() {
@@ -186,9 +186,10 @@ async fn assert_reader_select_assignment(router: &Router, owner: &str) -> Value 
     permissions
 }
 
-async fn seed_owner(storage: &ScopedStorage) -> MetastoreLedger {
+pub async fn seed_owner(storage: &ScopedStorage) -> MetastoreLedger {
     let ledger = MetastoreLedger::new(storage.clone()).unwrap();
-    let scope = ControlPlaneScope::workspace_alias(TENANT, WORKSPACE).unwrap();
+    let scope =
+        ControlPlaneScope::workspace_alias(storage.tenant_id(), storage.workspace_id()).unwrap();
     ledger
         .append_event(&MetastoreEvent::new_scoped(
             &scope,

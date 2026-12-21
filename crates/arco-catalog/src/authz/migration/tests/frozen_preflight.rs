@@ -19,7 +19,7 @@ async fn check(
     backend.assert_read_only();
     // Includes reservations, intents, watermarks and both marker objects.
     assert_eq!(before, inventory(fixture.backend.list("").await.unwrap()));
-    result
+    result.map(|_| ())
 }
 
 fn rehash(report: &mut Value) {
@@ -53,6 +53,13 @@ async fn frozen_preflight_accepts_legacy_and_rejects_invalid_reports() {
             ADMISSION,
         )
         .await;
+    fixture
+        .grant(
+            "direct",
+            grant("direct", X, Type::Table, "MODIFY", ADMISSION),
+            ADMISSION,
+        )
+        .await;
     let report = serde_json::to_value(fixture.report(options()).await).unwrap();
     let (storage, backend) = fixture.reader(None);
     check(&fixture, storage.clone(), &backend, options(), &report)
@@ -73,6 +80,12 @@ async fn frozen_preflight_accepts_legacy_and_rejects_invalid_reports() {
             json!("control/v1"),
             true,
             "authority mismatch",
+        ),
+        (
+            "/plan/direct_immutable_id_grants/0/admission_event_sha256",
+            json!("changed"),
+            true,
+            "evidence mismatch",
         ),
         (
             "/plan/history_derived_mappings/0/admission_event_sha256",

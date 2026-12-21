@@ -20,12 +20,44 @@ pub const CATALOG: &str = "turntable";
 pub const SCHEMA: &str = "verification";
 /// Name of the owner verification fixture.
 pub const TABLE: &str = "managed_delta_fixture";
-/// Non-null BIGINT columns in the owner verification fixture.
+/// Non-null BIGINT columns used by the managed Delta allocator.
 pub const TABLE_COLUMNS: [&str; 2] = ["id", "amount"];
 /// Denial marker for catalog rows that require a placement.
 pub const PLACEMENT_PROPERTY: &str = "arco.managed_delta.placement";
 pub(crate) const PLACEMENT_VERSION: &str = "v1";
 const MAX_PLACEMENT_BYTES: u64 = 4096;
+
+/// Validated catalog, schema, and table names for a managed Delta allocation.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ManagedDeltaTarget<'a> {
+    pub(crate) catalog: &'a str,
+    pub(crate) schema: &'a str,
+    pub(crate) table: &'a str,
+}
+
+impl<'a> ManagedDeltaTarget<'a> {
+    /// Validates each component without changing its spelling.
+    ///
+    /// # Errors
+    /// Returns a validation error for a blank name, a name longer than 255 bytes,
+    /// or a name containing control characters.
+    pub(crate) fn new(catalog: &'a str, schema: &'a str, table: &'a str) -> Result<Self> {
+        for (kind, name) in [("catalog", catalog), ("schema", schema), ("table", table)] {
+            if name.trim().is_empty() || name.len() > 255 || name.chars().any(char::is_control) {
+                return Err(CatalogError::Validation {
+                    message: format!(
+                        "{kind} name must be nonblank, at most 255 bytes, and contain no control characters"
+                    ),
+                });
+            }
+        }
+        Ok(Self {
+            catalog,
+            schema,
+            table,
+        })
+    }
+}
 
 /// Owner intent. Location, table ID, format, and schema are selected by Arco.
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
@@ -160,7 +192,7 @@ pub struct ManagedDeltaPlacement {
     pub table_id: Uuid,
     /// Exact S3 URI of the Delta table.
     pub location: String,
-    /// Schema digest of the fixed owner verification fixture.
+    /// Schema digest of the fixed `id` and `amount` columns.
     pub schema_digest: String,
     /// Original owner allocation intent.
     pub allocation: ManagedDeltaAllocation,

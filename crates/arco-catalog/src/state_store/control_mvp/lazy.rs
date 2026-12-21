@@ -123,6 +123,7 @@ pub(super) enum TransactionBase {
         manifest: Box<ControlMvpManifest>,
         digest: String,
         head_version: String,
+        native_head: bool,
         writer_epoch: u64,
         reclamation_generation: u64,
     },
@@ -183,9 +184,14 @@ impl TransactionBase {
     pub(super) async fn materialize_for_commit(
         &self,
         store: &ControlMvpStateStore,
+        directories: &mut Vec<super::read_cache::CommitDirectory>,
     ) -> Result<ControlMvpBase> {
+        let mut replay_directories = None;
         if let Self::Manifest {
-            manifest, digest, ..
+            manifest,
+            digest,
+            native_head,
+            ..
         } = self
         {
             // Pins are nondurable. The selected authority itself must still be
@@ -193,11 +199,18 @@ impl TransactionBase {
             store
                 .load_manifest_with_expected_checksum(&manifest.manifest_id, Some(digest))
                 .await?;
+            if *native_head && store.read_cache.is_some() && store.scope.domain() == "catalog" {
+                replay_directories = Some(directories);
+            }
         }
-        self.materialize(store).await
+        self.materialize(store, replay_directories).await
     }
 
-    pub(super) async fn materialize(&self, store: &ControlMvpStateStore) -> Result<ControlMvpBase> {
+    pub(super) async fn materialize(
+        &self,
+        store: &ControlMvpStateStore,
+        directories: Option<&mut Vec<super::read_cache::CommitDirectory>>,
+    ) -> Result<ControlMvpBase> {
         if matches!(self, Self::Bounded(_)) {
             return Err(CatalogError::UnsupportedAuthorityFormat {
                 message: "authority-8 cannot materialize format-9 state".into(),
@@ -211,7 +224,9 @@ impl TransactionBase {
                 Vec::new(),
             ),
             Some(manifest) => {
-                let state = store.replay_for_successor(manifest).await?;
+                let state = store
+                    .replay_for_successor_with_directories(manifest, directories)
+                    .await?;
                 let (base_states, tx_refs) = manifest.successor_anchor();
                 (
                     state,
@@ -250,7 +265,9 @@ impl ControlMvpStateStore {
                     .with_transaction_selection(),
             )));
         }
-        let Some((pointer, head_version, _)) = self.load_pinned_pointer().await? else {
+        let Some((pointer, head_version, _, native_head)) =
+            self.load_pinned_pointer_with_binding().await?
+        else {
             return Ok(TransactionBase::Genesis);
         };
         let manifest = self.load_manifest_for_pointer(&pointer).await?;
@@ -258,6 +275,7 @@ impl ControlMvpStateStore {
             manifest: Box::new(manifest),
             digest: pointer.manifest_checksum_sha256,
             head_version,
+            native_head,
             writer_epoch: pointer.writer_epoch,
             reclamation_generation: pointer.reclamation_generation,
         })
@@ -294,7 +312,7 @@ impl ControlMvpStateStore {
     #[doc(hidden)]
     pub async fn begin_eager_reference(&self, opts: TxnOptions) -> Result<ControlMvpTxn> {
         let mut txn = self.begin_control_txn(opts).await?;
-        txn.eager_base = Some(txn.base.materialize(self).await?);
+        txn.eager_base = Some(txn.base.materialize(self, None).await?);
         Ok(txn)
     }
 

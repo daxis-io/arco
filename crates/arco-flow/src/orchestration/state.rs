@@ -1,5 +1,8 @@
 //! Flow-owned orchestration read models.
 
+#[cfg(feature = "test-utils")]
+pub mod test_support;
+
 use std::collections::{HashMap, HashSet};
 
 use arco_core::lock::{DEFAULT_LOCK_TTL, DistributedLock};

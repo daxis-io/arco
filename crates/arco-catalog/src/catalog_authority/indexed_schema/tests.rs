@@ -93,9 +93,11 @@ fn authorizer(allowed: bool) -> CatalogAuthorizer {
     )
 }
 
-fn permitted(request: ControlPlaneScope) -> std::future::Ready<Result<CatalogAuthorizer>> {
-    assert_eq!(request, scope());
-    std::future::ready(Ok(authorizer(true)))
+fn permitted() -> impl Fn(ControlPlaneScope) -> std::future::Ready<Result<CatalogAuthorizer>> {
+    |request| {
+        assert_eq!(request, scope());
+        std::future::ready(Ok(authorizer(true)))
+    }
 }
 
 async fn activate(storage: &ScopedStorage) {
@@ -125,13 +127,20 @@ async fn assert_commit_records(storage: ScopedStorage, created: &IndexedSchemaCo
         .unwrap();
     assert_eq!(outbox.entries.len(), 1);
     let (_, bytes) = outbox.entries.first().unwrap();
-    let intent: ProjectionIntentV1 = serde_json::from_slice(bytes).unwrap();
-    assert_eq!(intent.source_logical_sequence(), source.revision());
-    assert_eq!(intent.source_authority_manifest_id(), source.logical_id());
-    let audit: serde_json::Value = serde_json::from_slice(intent.payload()).unwrap();
+    let intent: serde_json::Value = serde_json::from_slice(bytes).unwrap();
     assert_eq!(
-        audit
-            .pointer("/decisionAudit/fields/principal")
+        intent["contractVersion"],
+        ProjectionIntentV1::CONTRACT_VERSION
+    );
+    assert_eq!(
+        intent["projectionKind"],
+        CATALOG_PARQUET_PROJECTION_CONSUMER_ID
+    );
+    assert_eq!(intent["sourceLogicalSequence"], source.revision());
+    assert_eq!(intent["sourceAuthorityManifestId"], source.logical_id());
+    assert_eq!(
+        intent
+            .pointer("/payload/decisionAudit/fields/principal")
             .and_then(serde_json::Value::as_str),
         Some("alice")
     );
@@ -162,20 +171,24 @@ async fn allocated_command_recovers_original_ack_and_reauthorizes_replay() {
     let task = Arc::clone(&writer);
     let (selected, release) = backend.arm("/head.json", true);
     backend.counts.reset();
-    let active = tokio::spawn(async move {
+    let mut active = tokio::spawn(async move {
         task.create_schema(
             "parent",
             "sales",
             Some("first"),
             options("alice", "sale"),
-            permitted,
+            permitted(),
         )
         .await
     });
-    tokio::time::timeout(Duration::from_secs(5), selected)
-        .await
-        .unwrap()
-        .unwrap();
+    tokio::select! {
+        reached = tokio::time::timeout(Duration::from_secs(5), selected) => {
+            reached.unwrap().unwrap();
+        }
+        finished = &mut active => {
+            panic!("schema command completed before its HEAD publication: {:?}", finished.unwrap().err());
+        }
+    }
     release.send(()).unwrap();
     let created = active.await.unwrap().unwrap();
     assert_eq!(created.work.put_attempts, 1);
@@ -191,7 +204,7 @@ async fn allocated_command_recovers_original_ack_and_reauthorizes_replay() {
             "sales",
             Some("first"),
             options("alice", "sale"),
-            permitted,
+            permitted(),
         )
         .await
         .unwrap();
@@ -206,7 +219,7 @@ async fn allocated_command_recovers_original_ack_and_reauthorizes_replay() {
             "sales",
             Some("different"),
             options("alice", "sale"),
-            permitted,
+            permitted(),
         )
         .await;
     assert!(changed.is_err());
@@ -216,7 +229,7 @@ async fn allocated_command_recovers_original_ack_and_reauthorizes_replay() {
             "sales",
             Some("first"),
             options("bob", "sale"),
-            permitted,
+            permitted(),
         )
         .await;
     assert!(different_caller.is_err());
@@ -298,13 +311,17 @@ async fn stale_candidate_reloads_permissions_before_retrying() {
     let (winner, _) = competitor.publish().await.unwrap();
     resume.add_permits(1);
     let denied = task.await.unwrap();
-    assert!(matches!(
-        denied,
-        Err(CatalogError::RequestFailed {
-            http_status: 403,
-            ..
-        })
-    ));
+    assert!(
+        matches!(
+            &denied,
+            Err(CatalogError::RequestFailed {
+                http_status: 403,
+                ..
+            })
+        ),
+        "expected the new view to deny retry, got {:?}",
+        denied.err()
+    );
     assert_eq!(calls.load(Ordering::SeqCst), 2);
     assert_eq!(
         backend.counts.snapshot()[4],
@@ -330,7 +347,7 @@ async fn schema_command_reads_and_publishes_bounded_work_across_cardinalities() 
                 "new",
                 None,
                 options("alice", "creation"),
-                permitted,
+                permitted(),
             )
             .await
             .unwrap();

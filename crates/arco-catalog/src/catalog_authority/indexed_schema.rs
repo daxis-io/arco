@@ -7,6 +7,8 @@ use arco_core::audit::{
     DecisionAuditFields, DecisionAuditKind, DecisionAuditRecord, DecisionAuditScope,
 };
 use arco_indexed_state::{Authority, Error, PointTxn, Token, Work};
+use serde::Serialize;
+use serde_json::value::RawValue;
 
 use super::commit_records::CommitSource;
 use super::{
@@ -378,11 +380,44 @@ async fn stage(
     )?;
     let intent_key = format!("outbox/{}", intent.intent_id());
     txn.assert_absent(&intent_key).await.map_err(engine_error)?;
-    let bytes = encode_json(&intent, "indexed schema projection intent")?;
+    let bytes = encode_indexed_audit_intent(&intent)?;
     txn.put(&intent_key, bytes.to_vec())
         .await
         .map_err(engine_error)?;
     Ok(response)
+}
+
+/// Indexed storage keeps the JSON audit payload inline to fit the point-value
+/// budget. The logical intent retains the existing projection contract.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct IndexedAuditIntent<'a> {
+    contract_version: u32,
+    intent_id: &'a str,
+    projection_kind: &'a str,
+    source_scope: &'a StateScope,
+    source_logical_sequence: u64,
+    source_authority_manifest_id: &'a str,
+    payload: &'a RawValue,
+}
+
+fn encode_indexed_audit_intent(intent: &ProjectionIntentV1) -> Result<Bytes> {
+    let payload =
+        serde_json::from_slice(intent.payload()).map_err(|error| CatalogError::Serialization {
+            message: format!("indexed schema audit payload: {error}"),
+        })?;
+    encode_json(
+        &IndexedAuditIntent {
+            contract_version: intent.contract_version(),
+            intent_id: intent.intent_id(),
+            projection_kind: intent.projection_kind(),
+            source_scope: intent.source_scope(),
+            source_logical_sequence: intent.source_logical_sequence(),
+            source_authority_manifest_id: intent.source_authority_manifest_id(),
+            payload,
+        },
+        "indexed schema projection intent",
+    )
 }
 
 async fn replay(

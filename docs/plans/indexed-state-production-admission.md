@@ -114,7 +114,9 @@ receipt and projection codecs. A trusted embedder must supply the latest
 enforcing authorizer for the exact caller metastore on every attempt. The
 schema, name index, bound receipt, and audit projection intent publish through
 one conditional HEAD PUT. A lost response requires a fresh allow and the exact
-original receipt and selected revision before it can return success.
+original receipt and selected revision before it can return success. The indexed
+intent stores the audit payload as inline JSON within the point-value bound.
+It retains the source identity and existing logical projection contract.
 
 This library command requires an existing parent catalog and active format
 marker. Tests arrange those through fixture setup. HTTP routing, a production

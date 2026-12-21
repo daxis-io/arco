@@ -2600,14 +2600,8 @@ impl ControlCatalogAuthority {
 
     /// The scope's format gate for a write, caching an active marker.
     async fn write_format_gate(&self) -> Result<FormatGate> {
-        if let Some(marker) = self.active_format_marker.get() {
-            return Ok(FormatGate::Active(marker.clone()));
-        }
-        let gate = load_format_gate(&self.storage, FormatAccess::Write).await?;
-        if let FormatGate::Active(marker) = &gate {
-            let _ = self.active_format_marker.set(marker.clone());
-        }
-        Ok(gate)
+        crate::authz::formats::cached_write_format_gate(&self.storage, &self.active_format_marker)
+            .await
     }
 
     /// Enables atomic decision auditing for release-2 control mutations.

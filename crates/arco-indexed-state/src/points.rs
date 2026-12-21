@@ -14,11 +14,50 @@ pub struct PointTxn {
     operations: usize,
 }
 
+/// Consumed, authority-bound preparation state from a versioned publication.
+/// This is speculative write input, never a current-read or authorization capability.
+pub struct Successor {
+    owner: Arc<Context>,
+    head: Head,
+    version: String,
+}
+
+impl Successor {
+    pub(super) fn selected(owner: Arc<Context>, head: Head, version: String) -> Option<Self> {
+        (!version.is_empty()).then_some(Self {
+            owner,
+            head,
+            version,
+        })
+    }
+}
+
 impl Authority {
     /// Pins one revision for production-interpreter qualification.
     /// This is not a production catalog write entry point.
     pub async fn begin_points(&self) -> Result<PointTxn> {
         let session = self.pin().await?;
+        self.points_session(session)
+    }
+
+    /// Prepares against the last successful publication without a new authority GET.
+    /// Reads/errors are speculative until CAS; refresh before reporting validation or replay.
+    pub fn begin_successor(&self, successor: Successor) -> Result<PointTxn> {
+        if !Arc::ptr_eq(&self.context, &successor.owner) {
+            return Err(invalid("successor belongs to another authority"));
+        }
+        self.points_session(Session {
+            read_paths: None,
+            head: successor.head,
+            version: successor.version,
+            pending: BTreeMap::new(),
+            indexes: BTreeMap::new(),
+            checkpoints: BTreeMap::new(),
+            work: Work::default(),
+        })
+    }
+
+    fn points_session(&self, session: Session) -> Result<PointTxn> {
         let revision = session
             .head
             .current
@@ -52,25 +91,12 @@ impl PointTxn {
         let result = async {
             self.ready("source-token")?;
             if let Some(token) = self
-                .session
-                .head
-                .recent
-                .iter()
-                .find(|t| t.logical_id == id && t.revision == revision)
+                .authority
+                .selected_token(revision, &mut self.session)
+                .await?
+                && token.logical_id == id
             {
-                return Ok(token.clone());
-            }
-            for pack in self.session.head.packs.clone() {
-                if (pack.first..=pack.last).contains(&revision) {
-                    let index = self.authority.pack_index(&pack, &mut self.session).await?;
-                    if let Some(token) = index
-                        .roots
-                        .iter()
-                        .find(|t| t.logical_id == id && t.revision == revision)
-                    {
-                        return Ok(token.clone());
-                    }
-                }
+                return Ok(token);
             }
             Err(invalid("receipt source is not selected"))
         }
@@ -214,11 +240,29 @@ impl PointTxn {
 
     /// Returns all attempted index work even if publication fails.
     pub async fn publish_tracked(mut self) -> (Result<Token>, Work) {
-        let result = self.publish_inner().await;
+        let result = self.publish_inner().await.map(|(token, _)| token);
         (result, self.session.work)
     }
 
-    async fn publish_inner(&mut self) -> Result<Token> {
+    /// Publishes and returns a consumed continuation only after a successful versioned CAS.
+    /// Conflict or ambiguity drops the continuation; recover through a fresh authority read.
+    pub async fn publish_successor(mut self) -> Result<(Token, Work, Successor)> {
+        let (token, version) = self.publish_inner().await?;
+        if version.is_empty() {
+            return Err(Error::Ambiguous);
+        }
+        Ok((
+            token,
+            self.session.work,
+            Successor {
+                owner: self.authority.context,
+                head: self.session.head,
+                version,
+            },
+        ))
+    }
+
+    async fn publish_inner(&mut self) -> Result<(Token, String)> {
         if self.poisoned {
             return Err(invalid("poisoned transaction"));
         }
@@ -242,6 +286,7 @@ impl PointTxn {
         self.session.head.recent.push(token.clone());
         let bytes = self.authority.head_bytes(&self.session.head)?;
         self.session.work.put_attempts += 1;
+        self.session.work.put_bytes += bytes.len() as u64;
         match self
             .authority
             .context
@@ -253,7 +298,7 @@ impl PointTxn {
             )
             .await
         {
-            Ok(WriteResult::Success { .. }) => Ok(token),
+            Ok(WriteResult::Success { version }) => Ok((token, version)),
             Ok(WriteResult::PreconditionFailed { .. }) => Err(Error::Conflict),
             Err(_) => Err(Error::Ambiguous),
         }

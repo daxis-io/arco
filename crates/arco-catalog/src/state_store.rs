@@ -29,6 +29,8 @@ pub mod control_mvp;
 pub(crate) mod external_location_metadata;
 #[cfg(feature = "test-utils")]
 pub mod identity_probe;
+#[cfg(feature = "experimental-indexed-capture")]
+pub mod indexed_capture;
 pub mod model;
 pub(crate) mod path_governance_metadata;
 pub(crate) mod principal_authority;
@@ -135,10 +137,17 @@ fn validate_metadata_timestamp(updated_at_ms: i64) -> Result<()> {
 /// ```
 #[derive(Debug, Clone, Eq)]
 pub struct StateToken {
-    expected_manifest_sha256: Option<String>,
+    authority_evidence: Option<AuthenticatedAuthorityEvidence>,
     scope: StateScope,
     logical_sequence: u64,
     authority_manifest_id: String,
+}
+
+// Implementation-tagged evidence remains private and non-serializable. Indexed
+// authority has no variant or issuer until its retained-reader contract exists.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum AuthenticatedAuthorityEvidence {
+    ControlManifest { sha256: String },
 }
 
 impl PartialEq for StateToken {
@@ -151,16 +160,22 @@ impl PartialEq for StateToken {
 
 impl StateToken {
     fn with_manifest_witness(mut self, digest: String) -> Self {
-        self.expected_manifest_sha256 = Some(digest);
+        self.authority_evidence =
+            Some(AuthenticatedAuthorityEvidence::ControlManifest { sha256: digest });
         self
     }
 
     pub(crate) fn manifest_witness(&self) -> Result<&str> {
-        self.expected_manifest_sha256
-            .as_deref()
+        self.control_manifest_witness()
             .ok_or_else(|| CatalogError::InvariantViolation {
                 message: "StateToken has no authenticated manifest witness".to_string(),
             })
+    }
+
+    fn control_manifest_witness(&self) -> Option<&str> {
+        let AuthenticatedAuthorityEvidence::ControlManifest { sha256 } =
+            self.authority_evidence.as_ref()?;
+        Some(sha256)
     }
     /// Creates a state token value for crate-local tests.
     #[cfg(test)]
@@ -174,7 +189,9 @@ impl StateToken {
             scope,
             logical_sequence,
             authority_manifest_id: authority_manifest_id.into(),
-            expected_manifest_sha256: Some("0".repeat(64)),
+            authority_evidence: Some(AuthenticatedAuthorityEvidence::ControlManifest {
+                sha256: "0".repeat(64),
+            }),
         }
     }
 
@@ -1468,7 +1485,9 @@ impl ScanContinuation {
                 scope: scope.clone(),
                 logical_sequence,
                 authority_manifest_id: manifest_id,
-                expected_manifest_sha256: Some(manifest_sha256),
+                authority_evidence: Some(AuthenticatedAuthorityEvidence::ControlManifest {
+                    sha256: manifest_sha256,
+                }),
             }),
             scope,
             prefix,
@@ -1715,8 +1734,7 @@ pub(crate) fn build_scan_page(
     request.validate_for_scope(scope)?;
     if let Some(continued) = request.continuation_token()
         && observed_token.as_ref().is_none_or(|observed| {
-            observed != continued
-                || observed.expected_manifest_sha256 != continued.expected_manifest_sha256
+            observed != continued || observed.authority_evidence != continued.authority_evidence
         })
     {
         return Err(CatalogError::Validation {

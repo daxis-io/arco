@@ -246,6 +246,7 @@ version = "0.3.0"
 dependencies = [
  "allocation-counter",
  "arco-core",
+ "arco-indexed-state",
  "arco-proto",
  "arco-storage-s3",
  "arrow",
@@ -457,6 +458,21 @@ dependencies = [
  "ulid",
  "utoipa",
  "uuid",
+]
+
+[[package]]
+name = "arco-indexed-state"
+version = "0.3.0"
+dependencies = [
+ "arco-core",
+ "async-trait",
+ "base64 0.22.1",
+ "bytes",
+ "hex",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tokio",
 ]
 
 [[package]]
@@ -1394,6 +1410,9 @@ name = "bytes"
 version = "1.12.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "776dfebd015e2d8732c684a2c71003674ccb49457b539b9e82151ba38e96dd7c"
+dependencies = [
+ "serde",
+]
 
 [[package]]
 name = "cast"

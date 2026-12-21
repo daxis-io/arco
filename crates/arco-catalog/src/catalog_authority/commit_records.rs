@@ -32,5 +32,6 @@ impl CommitSource {
 mod fixture;
 #[cfg(feature = "test-utils")]
 pub use fixture::{
-    FrozenSchemaCommit, SchemaCommitPreparation, freeze_schema_commit, prepare_schema_commit,
+    FrozenSchemaCommit, SchemaCommitContext, SchemaCommitPreparation, freeze_schema_commit,
+    prepare_schema_commit,
 };

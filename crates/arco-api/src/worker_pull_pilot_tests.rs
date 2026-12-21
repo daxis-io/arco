@@ -1478,9 +1478,9 @@ fn spawn_conflict_submission(
     let router = router.clone();
     let jwt = jwt.to_owned();
     let body = conflict_submission(label);
-    tokio::spawn(async move {
-        call(&router, Method::POST, RUNS, &jwt, Some(CONFLICT_KEY), body).await
-    })
+    tokio::spawn(
+        async move { call(&router, Method::POST, RUNS, &jwt, Some(CONFLICT_KEY), body).await },
+    )
 }
 
 async fn stored(backend: &PointerFaultBackend, path: &str) -> StoredObject {
@@ -1537,8 +1537,7 @@ fn assert_fingerprint_conflict(status: StatusCode, body: &Value, winner: &RunKey
     assert_eq!(status, StatusCode::CONFLICT, "{body}");
     let details = &body["details"];
     assert_eq!(
-        details["conflictType"],
-        "RUN_KEY_FINGERPRINT_MISMATCH",
+        details["conflictType"], "RUN_KEY_FINGERPRINT_MISMATCH",
         "{body}"
     );
     assert_eq!(details["runKey"], CONFLICT_KEY, "{body}");
@@ -1550,8 +1549,7 @@ fn assert_fingerprint_conflict(status: StatusCode, body: &Value, winner: &RunKey
         "{body}"
     );
     assert_ne!(
-        details["requestedFingerprint"],
-        details["existingFingerprint"],
+        details["requestedFingerprint"], details["existingFingerprint"],
         "{body}"
     );
     let created: DateTime<Utc> = details["existingCreatedAt"]
@@ -1718,15 +1716,8 @@ async fn keyed_reservation_conflict_loser_is_fenced_before_selection() {
 
     // Reopen over the same store and replay exact A.
     drop(first);
-    assert_reopened_replay_binds_winner(
-        &fixture,
-        &jwt,
-        &paths,
-        &winner,
-        &durable,
-        &loser_run,
-    )
-    .await;
+    assert_reopened_replay_binds_winner(&fixture, &jwt, &paths, &winner, &durable, &loser_run)
+        .await;
 }
 
 #[tokio::test]

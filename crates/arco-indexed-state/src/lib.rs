@@ -25,7 +25,8 @@ use serde::{Deserialize, Serialize};
 use index::{Cell, MAX_NODE_BYTES, Node, Ref, WIDTH};
 
 const FORMAT: &str = "arco-indexed-journal-probe-v3";
-const HEAD: &str = "experiments/indexed-journal-v3/head.json";
+/// Scope-relative selection object for the experimental indexed authority.
+pub const HEAD: &str = "experiments/indexed-journal-v3/head.json";
 const MAX_HEAD_BYTES: usize = 256 * 1024;
 const MAX_PACK_BYTES: usize = 4 * 1024 * 1024;
 const MAX_PACK_INDEX_BYTES: usize = 128 * 1024;
@@ -405,7 +406,24 @@ impl Authority {
     /// use this constructor; codec mismatches fail closed at the same HEAD key.
     /// Logical pages, tokens, packs and checkpoint formats remain unchanged.
     pub fn new_framed_fixture(storage: ScopedStorage) -> Self {
+        Self::new_framed(storage)
+    }
+
+    /// Binds one explicitly selected framed authority; never converts an existing root.
+    pub fn new_framed(storage: ScopedStorage) -> Self {
         Self::with_head_codec(storage, true)
+    }
+
+    /// Publishes an empty initial revision in one create-only HEAD write.
+    /// Existing state is never adopted or overwritten; the allocation owner
+    /// reconciles unknown outcomes under its own provisioning fence.
+    pub async fn initialize_empty(&self) -> Result<Token> {
+        let (root, pages) = index::bulk(&self.context.scope, BTreeMap::new())?;
+        let inline = pages
+            .into_iter()
+            .map(|(key, bytes)| (key, byte_string::encode(&bytes)))
+            .collect();
+        self.publish_genesis(root, inline).await
     }
 
     fn with_head_codec(storage: ScopedStorage, framed: bool) -> Self {
@@ -516,6 +534,10 @@ impl Authority {
         for (digest, bytes) in pages {
             self.immutable(&page_path(&digest), bytes).await?;
         }
+        self.publish_genesis(root, BTreeMap::new()).await
+    }
+
+    async fn publish_genesis(&self, root: Ref, inline: BTreeMap<String, String>) -> Result<Token> {
         let token = Token {
             scope: self.context.scope.clone(),
             revision: 0,
@@ -531,7 +553,7 @@ impl Authority {
             scope: self.context.scope.clone(),
             current: token.clone(),
             recent: vec![token.clone()],
-            inline: BTreeMap::new(),
+            inline,
             packs: Vec::new(),
             archive: None,
         };
@@ -1569,6 +1591,40 @@ mod cache_test_support;
 #[cfg(test)]
 mod cache_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn empty_bootstrap_is_one_create_only_publication_and_remains_readable() -> Result<()> {
+        for framed in [false, true] {
+            let backend = Arc::new(cache_test_support::Backend::default());
+            let storage = backend.storage("empty");
+            let authority = Authority::with_head_codec(storage.clone(), framed);
+            let token = authority.initialize_empty().await?;
+            assert_eq!(token.revision(), 0);
+            let counts = backend.counts.snapshot();
+            assert_eq!(counts[..5], [0, 0, 0, 0, 1]);
+            let before = storage.get_raw(HEAD).await?;
+            assert!(matches!(
+                authority.initialize_empty().await,
+                Err(Error::Conflict)
+            ));
+            assert_eq!(storage.get_raw(HEAD).await?, before);
+            let reopened = Authority::with_head_codec(storage, framed);
+            let (value, work) = reopened.get_at(&token, "missing").await?;
+            assert_eq!(value, None);
+            assert_eq!(work.range_reads, 0, "empty root is inline");
+            let mut txn = reopened.begin_points().await?;
+            txn.put("key", b"value".to_vec()).await?;
+            let (next, work) = txn.publish().await?;
+            assert_eq!(next.revision(), 1);
+            assert_eq!(work.put_attempts, 1);
+            assert_eq!(reopened.get_at(&token, "key").await?.0, None);
+            assert_eq!(
+                reopened.get_at(&next, "key").await?.0,
+                Some(b"value".to_vec())
+            );
+        }
+        Ok(())
+    }
 
     #[tokio::test]
     async fn shared_budget_evicts_pages_and_directories_and_cold_reads_recover() -> Result<()> {

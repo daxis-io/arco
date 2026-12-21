@@ -22,6 +22,8 @@ pub const ALLOCATION_RECORD: &str = "admin/catalog-storage-allocation.json";
 /// Scope-relative claim in the catalog backend, owned by the provisioner.
 pub const IDENTITY_CLAIM: &str = "manifests/storage-identity.json";
 const MAX_RECORD_BYTES: usize = 4096;
+// Inspect this authority even when the optional indexed reader is disabled.
+const INDEXED_HEAD: &str = "experiments/indexed-journal-v3/head.json";
 
 /// One explicit operation, retained unchanged across retries.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -66,12 +68,20 @@ impl AllocationIdentity {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum AllocationLayout {
+    IndexedFramedV3,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Record {
     version: u32,
     allocation: AllocationIdentity,
     ready: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    layout: Option<AllocationLayout>,
 }
 
 fn refusal() -> Error {
@@ -124,7 +134,16 @@ async fn read(storage: &ScopedStorage, path: &str) -> Result<(Record, String)> {
         return Err(refusal());
     }
     let record: Record = serde_json::from_slice(&bytes).map_err(|_| refusal())?;
-    if record.version != record.allocation.version() {
+    let expected = if record.layout.is_some() {
+        3
+    } else {
+        record.allocation.version()
+    };
+    if record.version != expected
+        || (record.layout.is_some()
+            && (!cfg!(feature = "experimental-indexed-capture")
+                || matches!(record.allocation, AllocationIdentity::Workspace(_))))
+    {
         return Err(refusal());
     }
     Ok((record, meta.version))
@@ -139,6 +158,7 @@ pub struct CatalogStorageProvisioner {
     registry: ScopedStorage,
     catalog: ScopedStorage,
     allocation: AllocationIdentity,
+    layout: Option<AllocationLayout>,
 }
 
 impl CatalogStorageProvisioner {
@@ -163,6 +183,7 @@ impl CatalogStorageProvisioner {
             registry,
             catalog,
             allocation: AllocationIdentity::Workspace(allocation),
+            layout: None,
         })
     }
 
@@ -199,7 +220,67 @@ impl CatalogStorageProvisioner {
                 storage_bucket,
                 operation_id,
             },
+            layout: None,
         })
+    }
+
+    /// Reserves a fresh metastore for the opt-in framed indexed journal layout.
+    /// Uses the same fenced allocation owner and operation identity as enrollment.
+    /// This supplies a checked raw backend, not production catalog dispatch or tokens.
+    ///
+    /// # Errors
+    /// Rejects invalid allocation arguments; provisioning rejects existing state.
+    #[cfg(feature = "experimental-indexed-capture")]
+    pub fn new_indexed_metastore(
+        registry: Arc<dyn StorageBackend>,
+        catalog: Arc<dyn StorageBackend>,
+        scope: &ControlPlaneScope,
+        storage_bucket: impl Into<String>,
+        operation_id: Uuid,
+    ) -> Result<Self> {
+        let mut owner =
+            Self::new_metastore(registry, catalog, scope, storage_bucket, operation_id)?;
+        owner.layout = Some(AllocationLayout::IndexedFramedV3);
+        Ok(owner)
+    }
+
+    async fn validate_indexed_state(&self) -> Result<()> {
+        #[cfg(feature = "experimental-indexed-capture")]
+        {
+            if self
+                .catalog
+                .head_raw(CatalogPaths::ROOT_MANIFEST)
+                .await?
+                .is_some()
+                || self
+                    .catalog
+                    .head_raw(CatalogPaths::BOOTSTRAP)
+                    .await?
+                    .is_some()
+                || self
+                    .catalog
+                    .head_raw(
+                        &crate::state_store::control_mvp::ControlMvpPaths::new("catalog")
+                            .current_pointer(),
+                    )
+                    .await?
+                    .is_some()
+            {
+                return Err(refusal());
+            }
+            let authority = arco_indexed_state::Authority::new_framed(self.catalog.clone());
+            let mut selected = authority
+                .capture_current()
+                .await
+                .map_err(|e| Error::storage(e.to_string()))?;
+            selected
+                .get_many(&[""])
+                .await
+                .map_err(|e| Error::storage(e.to_string()))?;
+            Ok(())
+        }
+        #[cfg(not(feature = "experimental-indexed-capture"))]
+        Err(refusal())
     }
 
     /// Provisions or enrolls one root under the deployment's exclusive fence.
@@ -215,9 +296,14 @@ impl CatalogStorageProvisioner {
     #[allow(clippy::too_many_lines)]
     pub async fn provision(&self) -> Result<()> {
         let pending = Record {
-            version: self.allocation.version(),
+            version: if self.layout.is_some() {
+                3
+            } else {
+                self.allocation.version()
+            },
             allocation: self.allocation.clone(),
             ready: false,
+            layout: self.layout,
         };
         if self
             .registry
@@ -261,6 +347,21 @@ impl CatalogStorageProvisioner {
                     Error::storage("catalog state already exists"),
                 ));
             }
+            if self.catalog.head_raw(INDEXED_HEAD).await?.is_some() {
+                return Err(failure("inspect_unused_indexed_root", refusal()));
+            }
+            if self.layout.is_some()
+                && self
+                    .catalog
+                    .head_raw(
+                        &crate::state_store::control_mvp::ControlMvpPaths::new("catalog")
+                            .current_pointer(),
+                    )
+                    .await?
+                    .is_some()
+            {
+                return Err(failure("inspect_unused_control_root", refusal()));
+            }
             self.registry
                 .put_raw(
                     ALLOCATION_RECORD,
@@ -273,7 +374,7 @@ impl CatalogStorageProvisioner {
         let (record, version) = read(&self.registry, ALLOCATION_RECORD)
             .await
             .map_err(|error| failure("read_allocation", error))?;
-        if record.allocation != self.allocation {
+        if record.allocation != self.allocation || record.layout != self.layout {
             return Err(failure(
                 "validate_allocation",
                 Error::storage("allocation differs from the configured operation"),
@@ -307,10 +408,28 @@ impl CatalogStorageProvisioner {
                 Error::storage("claim differs from the pending allocation"),
             ));
         }
-        Tier1Writer::new(self.catalog.clone())
-            .initialize()
-            .await
-            .map_err(|error| failure("initialize_catalog", error))?;
+        if self.layout.is_some() {
+            #[cfg(feature = "experimental-indexed-capture")]
+            if self
+                .catalog
+                .head_raw(arco_indexed_state::HEAD)
+                .await?
+                .is_none()
+            {
+                arco_indexed_state::Authority::new_framed(self.catalog.clone())
+                    .initialize_empty()
+                    .await
+                    .map_err(|e| {
+                        failure("initialize_indexed_catalog", Error::storage(e.to_string()))
+                    })?;
+            }
+            self.validate_indexed_state().await?;
+        } else {
+            Tier1Writer::new(self.catalog.clone())
+                .initialize()
+                .await
+                .map_err(|error| failure("initialize_catalog", error))?;
+        }
         let ready = Record {
             ready: true,
             ..pending
@@ -342,7 +461,7 @@ impl CatalogStorageProvisioner {
     }
 
     async fn validate_ready(&self, record: &Record) -> Result<()> {
-        if !record.ready || record.allocation != self.allocation {
+        if !record.ready || record.allocation != self.allocation || record.layout != self.layout {
             return Err(failure(
                 "validate_ready_allocation",
                 Error::storage("allocation is pending or differs from the configured operation"),
@@ -361,6 +480,9 @@ impl CatalogStorageProvisioner {
                 "validate_ready_identity_claim",
                 Error::storage("claim differs from the ready allocation"),
             ));
+        }
+        if self.layout.is_some() {
+            return self.validate_indexed_state().await;
         }
         if self
             .catalog
@@ -419,6 +541,26 @@ impl CheckedCatalogBackend {
         let (current, _) = read(&self.owner.registry, ALLOCATION_RECORD).await?;
         if current != self.expected {
             return Err(refusal());
+        }
+        if self.owner.layout.is_some() {
+            let (claim, _) = read(&self.owner.catalog, IDENTITY_CLAIM).await?;
+            if claim
+                != (Record {
+                    ready: false,
+                    ..current
+                })
+            {
+                return Err(refusal());
+            }
+            self.owner.validate_indexed_state().await?;
+            if mutation
+                && !relative.starts_with("experiments/indexed-journal-v3/")
+                && !relative.starts_with("retention/")
+                && !relative.starts_with("locks/")
+            {
+                return Err(refusal());
+            }
+            return Ok(());
         }
         // Keep registry validation first, then overlap independent local reads.
         // Joining (rather than spawning or short-circuiting) keeps cancellation

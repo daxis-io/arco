@@ -761,6 +761,89 @@ mod indexed {
     }
 
     #[tokio::test]
+    async fn checked_head_returns_one_verified_snapshot_with_its_cas_version() {
+        let fixture = Fixture::new();
+        fixture.owner().provision().await.unwrap();
+        let raw = fixture.storage(false);
+        let checked = ScopedStorage::new_metastore_scoped(
+            fixture.owner().open().await.unwrap(),
+            &fixture.scope,
+        )
+        .unwrap();
+        let (original, original_meta) = raw.get_bounded_with_meta(HEAD, 256 * 1024).await.unwrap();
+        fixture.data.take_calls();
+        fixture.registry.take_calls();
+        let (selected, meta) = checked
+            .get_bounded_with_meta(HEAD, original.len())
+            .await
+            .unwrap();
+        assert_eq!(selected, original);
+        assert_eq!(meta.version, original_meta.version);
+        let calls = fixture.data.take_calls();
+        assert_eq!(
+            calls.get(&("snapshot".into(), "experiments".into())),
+            Some(&1)
+        );
+        assert_eq!(
+            calls.values().sum::<usize>() + fixture.registry.take_calls().values().sum::<usize>(),
+            6
+        );
+        assert!(
+            checked
+                .get_bounded_with_meta(HEAD, selected.len() - 1)
+                .await
+                .is_err()
+        );
+
+        let authority = Authority::new_framed(raw.clone());
+        let mut writer = authority.begin_points().await.unwrap();
+        writer.put("key", b"new head".to_vec()).await.unwrap();
+        writer.publish().await.unwrap();
+        assert!(matches!(
+            checked
+                .put_raw(
+                    HEAD,
+                    selected,
+                    WritePrecondition::MatchesVersion(meta.version)
+                )
+                .await
+                .unwrap(),
+            WriteResult::PreconditionFailed { .. }
+        ));
+
+        fixture.data.take_calls();
+        fixture.registry.unavailable.store(true, Ordering::SeqCst);
+        assert!(
+            checked
+                .get_bounded_with_meta(HEAD, 256 * 1024)
+                .await
+                .is_err()
+        );
+        assert!(
+            fixture.data.take_calls().is_empty(),
+            "registry refusal precedes data reads"
+        );
+        fixture.registry.unavailable.store(false, Ordering::SeqCst);
+
+        authority.pack().await.unwrap();
+        let packs = raw
+            .list("experiments/indexed-journal-v3/packs/")
+            .await
+            .unwrap();
+        assert_eq!(packs.len(), 1);
+        for pack in packs {
+            raw.delete(pack.as_str()).await.unwrap();
+        }
+        assert!(
+            checked
+                .get_bounded_with_meta(HEAD, 256 * 1024)
+                .await
+                .is_err(),
+            "the selected root must be readable"
+        );
+    }
+
+    #[tokio::test]
     async fn allocation_binds_layout_and_checked_runtime_preserves_history() {
         let fixture = Fixture::new();
         fixture.owner().provision().await.unwrap();

@@ -18,6 +18,7 @@ use std::collections::BTreeMap;
 use std::ops::Range;
 use std::sync::{Arc, Mutex};
 
+use arco_core::storage::ObjectMeta;
 use arco_core::{AuthorityWritePrecondition, ScopedAuthorityStore, ScopedStorage, WriteResult};
 use bytes::Bytes;
 use serde::{Deserialize, Serialize};
@@ -448,10 +449,25 @@ impl Authority {
     /// Reads a fresh selection and authenticates its root page, including empty roots.
     /// This checks the root's availability, not every descendant or retained revision.
     pub async fn verify_current_root(&self) -> Result<Work> {
-        let mut session = self.pin().await?;
+        self.verify_head_snapshot(MAX_HEAD_BYTES)
+            .await
+            .map(|(_, work)| work)
+    }
+
+    /// Returns the original bounded HEAD bytes and version after verifying their root.
+    /// A later mutation must still compare against this exact version.
+    pub async fn verified_head_snapshot(&self, max_bytes: usize) -> Result<(Bytes, ObjectMeta)> {
+        self.verify_head_snapshot(max_bytes)
+            .await
+            .map(|(snapshot, _)| snapshot)
+    }
+
+    async fn verify_head_snapshot(&self, max_bytes: usize) -> Result<((Bytes, ObjectMeta), Work)> {
+        let (bytes, meta) = self.read_head_snapshot(max_bytes).await?;
+        let mut session = self.head_session(&bytes, meta.version.clone())?;
         let root = session.head.current.state.clone();
         self.node(&root, &mut session).await?;
-        Ok(session.work)
+        Ok(((bytes, meta), session.work))
     }
 
     fn with_head_codec(storage: ScopedStorage, framed: bool) -> Self {
@@ -690,24 +706,34 @@ impl Authority {
     }
 
     async fn pin(&self) -> Result<Session> {
+        let (bytes, meta) = self.read_head_snapshot(MAX_HEAD_BYTES).await?;
+        self.head_session(&bytes, meta.version)
+    }
+
+    async fn read_head_snapshot(&self, max_bytes: usize) -> Result<(Bytes, ObjectMeta)> {
+        let limit = max_bytes.min(MAX_HEAD_BYTES);
         let (bytes, meta) = self
             .context
             .store
-            .get_bounded_with_meta(HEAD, MAX_HEAD_BYTES)
+            .get_bounded_with_meta(HEAD, limit)
             .await?;
-        if bytes.len() != meta.size as usize || meta.version.is_empty() {
+        if bytes.len() > limit || bytes.len() as u64 != meta.size || meta.version.is_empty() {
             return Err(invalid("HEAD byte/version binding"));
         }
+        Ok((bytes, meta))
+    }
+
+    fn head_session(&self, bytes: &[u8], version: String) -> Result<Session> {
         let head: Head = if self.context.framed {
-            head_frame::decode_head(&bytes)?
+            head_frame::decode_head(bytes)?
         } else {
-            serde_json::from_slice(&bytes)?
+            serde_json::from_slice(bytes)?
         };
         self.validate_head(&head)?;
         Ok(Session {
             read_paths: None,
             head,
-            version: meta.version,
+            version,
             pending: BTreeMap::new(),
             indexes: BTreeMap::new(),
             checkpoints: BTreeMap::new(),

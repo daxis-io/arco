@@ -1198,6 +1198,21 @@ impl BoundedCatalogTestCommand {
 
 #[cfg(any(test, feature = "test-utils"))]
 impl ControlCatalogAuthority {
+    /// Authenticates complete replay on the bound store to prime its read cache.
+    #[cfg(feature = "test-utils")]
+    #[doc(hidden)]
+    pub async fn test_prime_format9_replay(&self) -> Result<usize> {
+        Ok(self.store.current_projection_outbox().await?.len())
+    }
+
+    /// Returns directory, certificate and block residency in the bound cache.
+    #[cfg(feature = "test-utils")]
+    #[doc(hidden)]
+    #[must_use]
+    pub fn test_format9_replay_residency(&self) -> Option<[usize; 3]> {
+        self.store.read_cache().map(|cache| cache.test_residency())
+    }
+
     /// Prepares an exact synthetic authority-8 command before cost measurement.
     ///
     /// # Errors

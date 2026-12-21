@@ -55,6 +55,12 @@ def assert_base_rewrite(before_path, before, after_path, after):
 
 def keyed_terminal_replay_survives_packaged_api_restart(binary, digest, actor, root, prefix,
                                                        rollback=None, direct_base=False):
+    expiry_producer = {"kind": "rust-test-executable", "test": ACTOR}
+    if direct_base:
+        expected_actor_digest = os.environ["FIXTURE_ACTOR_SHA256"]
+        actor_digest = pilot.sha256(actor)
+        assert actor_digest == expected_actor_digest, (actor, expected_actor_digest, actor_digest)
+        expiry_producer.update(sourceHead=os.environ["SOURCE_HEAD"], sha256=actor_digest)
     endpoint = os.environ["AWS_ENDPOINT"]
     assert endpoint == "http://127.0.0.1:9000"
     aws = shutil.which("aws")
@@ -76,7 +82,7 @@ def keyed_terminal_replay_survives_packaged_api_restart(binary, digest, actor, r
     workspace = f"{prefix}/tenant={pilot.TENANT}/workspace={pilot.WORKSPACE}/"
     pointer = workspace + "state/orchestration/manifest.pointer.json"
 
-    def read_selected(label, inventory):
+    def read_selected(label, inventory, **details):
         def fetch(kind, key):
             [(version, etag)] = [(version, etag) for entry, obj, version, latest, etag in inventory
                                  if obj == key and latest and entry == "Versions"]
@@ -94,7 +100,7 @@ def keyed_terminal_replay_survives_packaged_api_restart(binary, digest, actor, r
                 revision=manifest["revision_ulid"], schema=manifest["schema_version"],
                 foldCapabilities=manifest.get("fold_capabilities", []), l0Count=manifest["l0_count"],
                 l0Limit=manifest["l0_limits"]["max_count"],
-                baseSnapshotId=manifest["base_snapshot"].get("snapshot_id"))
+                baseSnapshotId=manifest["base_snapshot"].get("snapshot_id"), **details)
         return path, manifest
 
     def versions():
@@ -207,7 +213,7 @@ def keyed_terminal_replay_survives_packaged_api_restart(binary, digest, actor, r
             assert versions() == durable, "current replay after expiry changed durable state"
 
     if rollback:
-        before_path, before = read_selected("current-expiry", durable)
+        before_path, before = read_selected("current-expiry", durable, producer=expiry_producer)
         if direct_base:
             assert_base_rewrite(pre_expiry_path, pre_expiry, before_path, before)
         authority = before["worker_pull"]
@@ -220,7 +226,7 @@ def keyed_terminal_replay_survives_packaged_api_restart(binary, digest, actor, r
         receipt("current-settled", pid=initial_pid, accept=created, replay=expired_replay,
                 httpStatus=200, projectionStatus=404, selectedTerminal=identity["terminal"],
                 attemptId=envelope["attemptId"], store=f"{endpoint}/{BUCKET}/{prefix}",
-                binarySha256=digest, directBaseRewrite=direct_base,
+                binarySha256=digest, apiRole="settlement-and-replay",
                 fillCount=len(current_fill) if direct_base else 0)
 
         old_binary, old_digest = rollback
@@ -258,7 +264,9 @@ def keyed_terminal_replay_survives_packaged_api_restart(binary, digest, actor, r
             advanced = versions()
             assert any(kind == "Versions" and key == pointer and latest and version != head["VersionId"]
                        for kind, key, version, latest, _ in advanced), "old API did not advance the pointer"
-            after_path, after = read_selected("old-publication", advanced)
+            after_path, after = read_selected("old-publication", advanced, producer={
+                "kind": "old-packaged-api", "pid": old_pid, "sha256": old_digest,
+            })
             if direct_base:
                 assert_base_rewrite(parent_path, parent, after_path, after)
                 fixture(ARCO_TERMINAL_FIXTURE_RUN_ID=run_id,

@@ -159,13 +159,30 @@ pub struct ExpectedGeneration {
     pub generation: Uuid,
 }
 
-/// Evidence for the reviewed registry's current object and one workspace allocation.
-/// The token is valid only as a precondition on `CURRENT` through this registry.
+/// Opaque version observed for one object in the reviewed GCS registry.
+pub struct ObservedRegistryVersion<'a> {
+    bucket: &'a str,
+    token: String,
+}
+
+impl ObservedRegistryVersion<'_> {
+    /// The exact registry bucket and object key this version identifies.
+    pub fn object(&self) -> (&str, &'static str) {
+        (self.bucket, CURRENT)
+    }
+
+    /// The unchanged provider token. A future conditional claim needs separate write authority.
+    pub fn as_str(&self) -> &str {
+        &self.token
+    }
+}
+
+/// Read evidence for the reviewed deployment and one workspace allocation.
 pub struct VerifiedDeployment<'a> {
-    registry: &'a GcsStorageBackend,
+    registry_version: ObservedRegistryVersion<'a>,
+    identity_sha256: &'a str,
     allocation: CatalogAllocation,
     expected: ExpectedGeneration,
-    cas_token: String,
 }
 
 impl VerifiedDeployment<'_> {
@@ -179,9 +196,14 @@ impl VerifiedDeployment<'_> {
         self.expected
     }
 
-    /// The registry client, object key, and opaque token for a later conditional claim.
-    pub fn registry_cas(&self) -> (&GcsStorageBackend, &'static str, &str) {
-        (self.registry, CURRENT, &self.cas_token)
+    /// The digest of the reviewed deployment identity projection.
+    pub fn identity_sha256(&self) -> &str {
+        self.identity_sha256
+    }
+
+    /// The registry object version from the same bounded read as the record.
+    pub fn registry_version(&self) -> &ObservedRegistryVersion<'_> {
+        &self.registry_version
     }
 }
 
@@ -288,7 +310,7 @@ impl ReviewedDeployment {
         &'a self,
         scope: &AuthorityScope,
         expected: ExpectedGeneration,
-        registry: &'a GcsStorageBackend,
+        registry: &GcsStorageBackend,
         catalog: &GcsStorageBackend,
     ) -> Result<VerifiedDeployment<'a>> {
         let binding = self.binding_for(scope)?;
@@ -312,10 +334,13 @@ impl ReviewedDeployment {
             })
             .await?;
         Ok(VerifiedDeployment {
-            registry,
+            registry_version: ObservedRegistryVersion {
+                bucket: &self.identity.registry_bucket,
+                token: cas_token,
+            },
+            identity_sha256: &self.digest,
             allocation,
             expected,
-            cas_token,
         })
     }
 

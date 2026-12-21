@@ -32,12 +32,23 @@
         },
         "storageBucket": "example-other",
         "allocationId": "aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa"
+      },
+      {
+        "scope": {
+          "tenantId": "tenant-c",
+          "root": {
+            "kind": "workspace",
+            "workspaceId": "gamma"
+          }
+        },
+        "storageBucket": "example-zeta",
+        "allocationId": "01010101-0101-4101-8101-010101010101"
       }
     ]
   },
   "current": {
     "version": 3,
-    "identitySha256": "a9b6a0722a06f9c07e4a4cb17c67b559a216961d5dea74ac3ca14ec4725a6479",
+    "identitySha256": "adfb30a2c9d963f21484d964d245b165df50663b1015e2df17aaed7a5c6a735e",
     "state": "steady",
     "attemptId": "12345678-1234-4321-8765-1234567890ab",
     "operation": "rollout",
@@ -81,6 +92,20 @@
           "allocationId": "aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa"
         },
         "generation": "22222222-2222-4222-8222-222222222222"
+      },
+      {
+        "binding": {
+          "scope": {
+            "tenantId": "tenant-c",
+            "root": {
+              "kind": "workspace",
+              "workspaceId": "gamma"
+            }
+          },
+          "storageBucket": "example-zeta",
+          "allocationId": "01010101-0101-4101-8101-010101010101"
+        },
+        "generation": "33333333-3333-4333-8333-333333333333"
       }
     ]
   },

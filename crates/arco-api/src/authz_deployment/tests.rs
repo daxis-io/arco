@@ -1,3 +1,4 @@
+use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 
 use arco_storage_object_store::ObjectStoreBackend;
@@ -86,7 +87,7 @@ impl Registry {
 async fn with_registry<T>(
     registry: Registry,
     reads: usize,
-    run: impl AsyncFnOnce(&str) -> Result<T>,
+    run: impl AsyncFnOnce(SocketAddr) -> Result<T>,
 ) -> Result<Result<T>> {
     let registry = Arc::new(registry);
     let requests = Arc::new(Mutex::new(Vec::new()));
@@ -115,13 +116,9 @@ async fn with_registry<T>(
         }
     });
     let listener = TcpListener::bind("127.0.0.1:0").await?;
-    let key = json!({
-        "gcs_base_url": format!("http://{}", listener.local_addr()?),
-        "disable_oauth": true, "client_email": "", "private_key": "", "private_key_id": ""
-    })
-    .to_string();
+    let addr = listener.local_addr()?;
     let server = tokio::spawn(async move { axum::serve(listener, app).await });
-    let result = tokio::time::timeout(std::time::Duration::from_secs(5), run(&key)).await;
+    let result = tokio::time::timeout(std::time::Duration::from_secs(5), run(addr)).await;
     server.abort();
     let trace = requests
         .lock()
@@ -147,14 +144,19 @@ async fn verify(
     expected: ExpectedGeneration,
     reads: usize,
 ) -> Result<Result<String>> {
-    with_registry(registry, reads, async |key| {
+    with_registry(registry, reads, async |addr| {
         let binding = approved.binding_for(scope)?;
+        let key = json!({
+            "gcs_base_url": format!("http://{addr}"),
+            "disable_oauth": true, "client_email": "", "private_key": "", "private_key_id": ""
+        })
+        .to_string();
         approved
             .verify_with(scope, binding, expected, async |bucket, path, limit| {
                 let gcs = Arc::new(
                     GoogleCloudStorageBuilder::new()
                         .with_bucket_name(bucket)
-                        .with_service_account_key(key)
+                        .with_service_account_key(&key)
                         .with_client_options(ClientOptions::new().with_allow_http(true))
                         .build()?,
                 );
@@ -175,18 +177,25 @@ async fn verify(
 async fn entrypoint_binds_real_gcs_token_to_exact_workspace() -> Result<()> {
     let fixture = Fixture::new()?;
     let approved = fixture.reviewed()?;
+    let identity = fixture.current["identitySha256"]
+        .as_str()
+        .context("identity digest")?
+        .to_owned();
     let scope = AuthorityScope::workspace("tenant-a", "alpha")?;
     let expected = expected()?;
-    with_registry(registry(fixture), 3, async |key| {
-        let registry = GcsStorageBackend::with_service_account_key(REGISTRY, key)?;
-        let catalog = GcsStorageBackend::with_service_account_key(CATALOG, key)?;
+    with_registry(registry(fixture), 3, async |addr| {
+        let registry = GcsStorageBackend::for_loopback_tests(REGISTRY, addr)?;
+        let catalog = GcsStorageBackend::for_loopback_tests(CATALOG, addr)?;
         let verified = approved
             .verify(&scope, expected, &registry, &catalog)
             .await?;
-        let (registry_client, object_key, token) = verified.registry_cas();
-        assert!(std::ptr::eq(registry_client, &raw const registry));
-        assert_eq!(object_key, CURRENT);
-        assert_eq!(token, r#"{"e_tag":"\"constant\"","version":"42"}"#);
+        let observed = verified.registry_version();
+        assert_eq!(observed.object(), (REGISTRY, CURRENT));
+        assert_eq!(
+            observed.as_str(),
+            r#"{"e_tag":"\"constant\"","version":"42"}"#
+        );
+        assert_eq!(verified.identity_sha256(), identity);
         let allocation = verified.allocation();
         assert_eq!(allocation.tenant, scope.tenant_id());
         assert_eq!(Some(allocation.workspace.as_str()), scope.workspace_id());
@@ -221,9 +230,9 @@ async fn entrypoint_refuses_busy_or_oversized_deployment_through_real_gcs() -> R
             .pointer_mut(pointer)
             .context("fixture pointer")? = value;
         let approved = fixture.reviewed()?;
-        let error = with_registry(registry(fixture), 3, async |key| {
-            let registry = GcsStorageBackend::with_service_account_key(REGISTRY, key)?;
-            let catalog = GcsStorageBackend::with_service_account_key(CATALOG, key)?;
+        let error = with_registry(registry(fixture), 3, async |addr| {
+            let registry = GcsStorageBackend::for_loopback_tests(REGISTRY, addr)?;
+            let catalog = GcsStorageBackend::for_loopback_tests(CATALOG, addr)?;
             approved
                 .verify(&scope, expected, &registry, &catalog)
                 .await
@@ -239,14 +248,50 @@ async fn entrypoint_refuses_busy_or_oversized_deployment_through_real_gcs() -> R
 }
 
 #[tokio::test]
+async fn entrypoint_bounds_allocation_and_claim_through_real_gcs() -> Result<()> {
+    let scope = AuthorityScope::workspace("tenant-a", "alpha")?;
+    let expected = expected()?;
+    for (reads, stage) in [
+        (1, "read independent workspace allocation"),
+        (2, "read workspace identity claim"),
+    ] {
+        let mut fixture = Fixture::new()?;
+        let record = if reads == 1 {
+            &mut fixture.allocation
+        } else {
+            &mut fixture.claim
+        };
+        record["allocation"]["storage_bucket"] = json!("x".repeat(MAX_ALLOCATION_BYTES));
+        let approved = fixture.reviewed()?;
+        let error = with_registry(registry(fixture), reads, async |addr| {
+            let registry = GcsStorageBackend::for_loopback_tests(REGISTRY, addr)?;
+            let catalog = GcsStorageBackend::for_loopback_tests(CATALOG, addr)?;
+            approved
+                .verify(&scope, expected, &registry, &catalog)
+                .await
+                .map(|_| ())
+        })
+        .await?
+        .err()
+        .context("oversized allocation evidence was accepted")?;
+        assert_eq!(error.to_string(), stage);
+        assert_eq!(
+            error.source().context("bounded GCS failure")?.to_string(),
+            "storage error: object exceeds bounded read limit"
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn entrypoint_refuses_unbound_clients_before_io() -> Result<()> {
     let fixture = Fixture::new()?;
     let approved = fixture.reviewed()?;
     let scope = AuthorityScope::workspace("tenant-a", "alpha")?;
-    with_registry(registry(fixture), 0, async |key| {
-        let registry = GcsStorageBackend::with_service_account_key(REGISTRY, key)?;
-        let catalog = GcsStorageBackend::with_service_account_key(CATALOG, key)?;
-        let other = GcsStorageBackend::with_service_account_key("example-other", key)?;
+    with_registry(registry(fixture), 0, async |addr| {
+        let registry = GcsStorageBackend::for_loopback_tests(REGISTRY, addr)?;
+        let catalog = GcsStorageBackend::for_loopback_tests(CATALOG, addr)?;
+        let other = GcsStorageBackend::for_loopback_tests("example-other", addr)?;
         for (registry, catalog, message) in [
             (
                 &other,
@@ -278,6 +323,36 @@ fn registry(fixture: Fixture) -> Registry {
         generation: Some("42"),
         duplicate_key_at: None,
     }
+}
+
+#[test]
+fn producer_vector_distinguishes_canonical_scope_order_from_wrong_sorts() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let approved = fixture.reviewed()?;
+    assert_eq!(
+        Some(approved.digest.as_str()),
+        fixture.current["identitySha256"].as_str()
+    );
+    let scopes = &approved.identity.scopes;
+    for keys in [
+        scopes
+            .iter()
+            .map(|binding| binding.scope.tenant_id.as_str())
+            .collect::<Vec<_>>(),
+        scopes
+            .iter()
+            .map(|binding| binding.storage_bucket.as_str())
+            .collect(),
+        scopes
+            .iter()
+            .map(|binding| bucket_name(&binding.storage_bucket))
+            .collect(),
+    ] {
+        let mut wrong_order = keys.clone();
+        wrong_order.sort_unstable();
+        assert_ne!(keys, wrong_order);
+    }
+    Ok(())
 }
 
 #[tokio::test]
@@ -344,7 +419,7 @@ async fn refuses_invalid_deployment_records_without_writes_or_split_reads() -> R
         ),
         (
             "/scopes/0/generation",
-            json!("33333333-3333-4333-8333-333333333333"),
+            json!("44444444-4444-4444-8444-444444444444"),
             "stale workspace",
         ),
         (
@@ -463,6 +538,9 @@ async fn refuses_ambiguous_records_and_invalid_tokens_without_fallback() -> Resu
 
 #[tokio::test]
 async fn refuses_missing_conflicting_or_uncommissioned_allocations_without_writes() -> Result<()> {
+    const INVALID: &str =
+        "storage error: catalog allocation requires recovery; refusing storage access";
+    const MISMATCH: &str = "workspace allocation differs from the reviewed deployment binding";
     let approved = Fixture::new()?.reviewed()?;
     let evidence = expected()?;
     for scope in [
@@ -476,32 +554,47 @@ async fn refuses_missing_conflicting_or_uncommissioned_allocations_without_write
         );
     }
     let scope = AuthorityScope::workspace("tenant-a", "alpha")?;
-    for (side, pointer, value, reads) in [
-        ("registry", "", Value::Null, 1),
-        ("local", "", Value::Null, 2),
-        ("registry", "/ready", json!(false), 2),
-        ("local", "/ready", json!(true), 2),
-        ("registry", "/version", json!(2), 2),
-        ("local", "/allocation/adopt_existing", json!(false), 2),
-        ("both", "/allocation/tenant", json!("tenant-b"), 2),
-        ("both", "/allocation/workspace", json!("beta"), 2),
+    for (side, pointer, value, reads, reason) in [
+        (
+            "registry",
+            "",
+            Value::Null,
+            1,
+            "read independent workspace allocation",
+        ),
+        ("local", "", Value::Null, 2, "read workspace identity claim"),
+        ("registry", "/ready", json!(false), 2, INVALID),
+        ("local", "/ready", json!(true), 2, INVALID),
+        ("registry", "/version", json!(2), 2, INVALID),
+        (
+            "local",
+            "/allocation/adopt_existing",
+            json!(false),
+            2,
+            INVALID,
+        ),
+        ("both", "/allocation/tenant", json!("tenant-b"), 2, MISMATCH),
+        ("both", "/allocation/workspace", json!("beta"), 2, MISMATCH),
         (
             "both",
             "/allocation/storage_bucket",
             json!("example-catalog"),
             2,
+            MISMATCH,
         ),
         (
             "both",
             "/allocation/operation_id",
             json!("aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa"),
             2,
+            MISMATCH,
         ),
         (
             "both",
             "/allocation/operation_id",
             json!("BBBBBBBB-BBBB-4BBB-BBBB-BBBBBBBBBBBB"),
             2,
+            INVALID,
         ),
     ] {
         let mut fixture = Fixture::new()?;
@@ -517,12 +610,11 @@ async fn refuses_missing_conflicting_or_uncommissioned_allocations_without_write
                 .pointer_mut(pointer)
                 .context("claim pointer")? = value;
         }
-        assert!(
-            verify(registry(fixture), &approved, &scope, evidence, reads)
-                .await?
-                .is_err(),
-            "{side}: {pointer}"
-        );
+        let error = verify(registry(fixture), &approved, &scope, evidence, reads)
+            .await?
+            .err()
+            .context("invalid allocation evidence was accepted")?;
+        assert_eq!(error.to_string(), reason, "{side}: {pointer}");
     }
     Ok(())
 }

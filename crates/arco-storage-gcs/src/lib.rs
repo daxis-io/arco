@@ -15,7 +15,7 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use object_store::gcp::{GoogleCloudStorageBuilder, GoogleConfigKey};
 use object_store::signer::Signer as ObjectStoreSigner;
-use object_store::{ClientConfigKey, DynObjectStore};
+use object_store::{ClientConfigKey, ClientOptions, DynObjectStore};
 
 /// Google Cloud Storage implementation of the Arco storage contract.
 #[derive(Debug, Clone)]
@@ -67,24 +67,68 @@ impl GcsStorageBackend {
         )
     }
 
-    /// Creates a bucket-bound adapter with an explicit service-account key.
+    /// Creates a bucket-bound adapter with an explicit production service-account key.
     ///
-    /// Uses the same key and endpoint checks as the environment opt-in.
-    /// Supplying a key skips discovery of application default credentials.
+    /// Uses authenticated HTTPS with certificate validation and skips discovery
+    /// of application default credentials.
     ///
     /// # Errors
     ///
-    /// Returns an error for an invalid bucket, key, or endpoint configuration.
+    /// Rejects invalid buckets, malformed keys, endpoint overrides, and insecure options.
     pub fn with_service_account_key(bucket: &str, key: &str) -> Result<Self> {
+        let inspection = inspect_service_account_key(key)?;
+        if inspection.endpoint.is_some()
+            || inspection.disable_oauth
+            || inspection.insecure_client_options
+        {
+            return Err(Error::InvalidInput(
+                "explicit GCS service-account keys forbid endpoint overrides and insecure options"
+                    .into(),
+            ));
+        }
         let bucket = normalize_bucket(bucket)?;
-        let builder = configured_gcs_builder(
-            &bucket,
-            &[GoogleSetting {
-                name: "GOOGLE_SERVICE_ACCOUNT_KEY".into(),
-                key: GoogleConfigKey::ServiceAccountKey,
-                value: key.into(),
-            }],
-        )?;
+        let builder = GoogleCloudStorageBuilder::new()
+            .with_bucket_name(&bucket)
+            .with_service_account_key(key)
+            .with_client_options(
+                ClientOptions::new()
+                    .with_allow_http(false)
+                    .with_no_redirects(),
+            );
+        Self::build(bucket, builder)
+    }
+
+    /// Creates an unauthenticated HTTP adapter for a numeric loopback test endpoint.
+    ///
+    /// Available to tests via the `test-utils` feature. The caller supplies a
+    /// listener address and the adapter uses a synthetic, non-signing key.
+    ///
+    /// # Errors
+    ///
+    /// Rejects non-loopback addresses, port zero, and invalid bucket configuration.
+    #[cfg(any(test, feature = "test-utils"))]
+    pub fn for_loopback_tests(bucket: &str, addr: std::net::SocketAddr) -> Result<Self> {
+        if !addr.ip().is_loopback() || addr.port() == 0 {
+            return Err(Error::InvalidInput(
+                "GCS test endpoint must be a loopback address with a nonzero port".into(),
+            ));
+        }
+        let key = serde_json::json!({
+            "gcs_base_url": format!("http://{addr}"),
+            "disable_oauth": true,
+            "client_email": "",
+            "private_key": "",
+            "private_key_id": ""
+        });
+        let bucket = normalize_bucket(bucket)?;
+        let builder = GoogleCloudStorageBuilder::new()
+            .with_bucket_name(&bucket)
+            .with_service_account_key(key.to_string())
+            .with_client_options(
+                ClientOptions::new()
+                    .with_allow_http(true)
+                    .with_no_redirects(),
+            );
         Self::build(bucket, builder)
     }
 
@@ -337,6 +381,7 @@ fn service_account_key(settings: &[GoogleSetting]) -> Result<Option<String>> {
 #[derive(Debug, Default)]
 struct KeyInspection {
     disable_oauth: bool,
+    insecure_client_options: bool,
     endpoint: Option<GcsEndpoint>,
     /// The key re-serialized with its trailing-slash-free `gcs_base_url`,
     /// when the original `gcs_base_url` ended with one `/`.
@@ -427,8 +472,18 @@ fn inspect_service_account_key(key: &str) -> Result<KeyInspection> {
         }
         Some(_) => return Err(invalid("field gcs_base_url must be a string")),
     };
+    // These JSON fields do not configure the upstream client. Refuse them on
+    // the explicit production path to keep this key format fail-closed.
+    let insecure_client_options = ["allow_http", "allow_invalid_certificates"]
+        .into_iter()
+        .any(|name| {
+            fields
+                .get(name)
+                .is_some_and(|value| value.as_bool() != Some(false))
+        });
     Ok(KeyInspection {
         disable_oauth,
+        insecure_client_options,
         endpoint,
         rewritten_key,
     })
@@ -1329,6 +1384,88 @@ mod tests {
                 message.contains("repeats field 'disable_oauth'"),
                 "{key}: {message}"
             );
+        }
+    }
+
+    #[test]
+    fn explicit_production_key_rejects_endpoint_and_insecure_options() {
+        for (field, value) in [
+            ("gcs_base_url", serde_json::json!("http://127.0.0.1:1")),
+            ("gcs_base_url", serde_json::json!("https://example.invalid")),
+            (
+                "gcs_base_url",
+                serde_json::json!("https://storage.googleapis.com"),
+            ),
+            ("disable_oauth", serde_json::json!(true)),
+            ("allow_http", serde_json::json!(true)),
+            ("allow_invalid_certificates", serde_json::json!(true)),
+        ] {
+            // The guard must refuse before client construction reaches credential parsing.
+            let key = serde_json::json!({field: value});
+            let error = GcsStorageBackend::with_service_account_key("authority", &key.to_string())
+                .expect_err("production key must refuse this field");
+            assert!(
+                matches!(
+                    error,
+                    arco_core::Error::InvalidInput(message)
+                        if message == "explicit GCS service-account keys forbid endpoint overrides and insecure options"
+                ),
+                "{field}"
+            );
+        }
+    }
+
+    #[test]
+    fn explicit_production_key_rejects_duplicate_and_malformed_guard_fields() {
+        for (key, expected) in [
+            (POSITIONAL_DISABLE_OAUTH_KEY, "must be a JSON object"),
+            ("{", "must be a JSON object"),
+            (
+                r#"{"gcs_base_url":42}"#,
+                "field gcs_base_url must be a string",
+            ),
+            (
+                r#"{"disable_oauth":"false"}"#,
+                "field disable_oauth must be a boolean",
+            ),
+            (
+                r#"{"disable_oauth":true,"disable_oauth":false}"#,
+                "repeats field 'disable_oauth'",
+            ),
+            (
+                r#"{"gcs_base_url":"http://127.0.0.1:1","gcs_base_url":null}"#,
+                "repeats field 'gcs_base_url'",
+            ),
+        ] {
+            let error = GcsStorageBackend::with_service_account_key("authority", key)
+                .expect_err("production key must refuse malformed configuration");
+            assert!(
+                matches!(error, arco_core::Error::InvalidInput(ref reason) if reason.contains(expected)),
+                "{error}"
+            );
+        }
+    }
+
+    #[test]
+    fn explicit_production_key_constructs_with_synthetic_signing_key() -> arco_core::Result<()> {
+        // Reuses test key material with a reserved, unprovisioned account name.
+        // Constructing the client only parses the key. The test never sends a request.
+        let key = include_str!("test_fixtures/synthetic-service-account.json");
+        let backend = GcsStorageBackend::with_service_account_key("gs://authority", key)?;
+        assert_eq!(backend.bucket_name(), "authority");
+        Ok(())
+    }
+
+    #[test]
+    fn loopback_fixture_rejects_external_addresses_and_unbound_port() {
+        for addr in [([192, 0, 2, 1], 80).into(), ([127, 0, 0, 1], 0).into()] {
+            let error = GcsStorageBackend::for_loopback_tests("authority", addr)
+                .expect_err("test client requires a bound loopback address");
+            assert!(matches!(
+                error,
+                arco_core::Error::InvalidInput(message)
+                    if message == "GCS test endpoint must be a loopback address with a nonzero port"
+            ));
         }
     }
 

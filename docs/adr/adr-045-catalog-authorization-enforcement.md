@@ -518,15 +518,16 @@ and allocated workspace storage. The reader matches both client bucket names
 against that projection before reading, checks the ready ADR-048 allocation
 against the local claim, and verifies the expected attempt and workspace
 generation on the current steady record. One bounded GCS GET supplies both the
-record and its opaque CAS token, which the result binds to the registry and
-workspace allocation.
+record and the opaque token that versions that registry object. The broader
+evidence carries the reviewed identity, workspace allocation, deployment
+attempt, and workspace generation.
 
-Activation still needs a trusted way to load the reviewed projection, an
-authorized drain attestation bound to the exact workspace allocation and
-deployment attempt and generation, and an activation protocol that claims the
-registry record with the returned token before touching the ledger. A successful
-read is evidence for one snapshot. The caller must fail closed if the record
-changes before the claim or the drain ceases to hold.
+Activation still needs a trusted way to load the reviewed projection, separate
+registry write authority, and an authorized drain attestation for the exact
+workspace allocation, deployment attempt, and generation. The future caller
+must conditionally claim the registry object with the observed version before
+touching the ledger and fail closed if the record changes or the drain ceases
+to hold.
 
 Exact settlement of an already-claimed owned event can use a legacy prefix with
 an explicit version 2 first activation. While the scope is drained, this

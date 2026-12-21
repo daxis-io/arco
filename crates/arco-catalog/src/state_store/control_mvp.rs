@@ -167,6 +167,7 @@ pub(crate) use retained::{RetainedSourcePublication, VerifiedRetainedPointer};
 #[cfg(all(test, feature = "test-utils"))]
 mod authority8_tests;
 mod read_cache;
+mod replay_checksum;
 pub use read_cache::{
     ControlMvpReadCache, ControlMvpReadCacheConfig, ControlMvpReadCachePoolStatistics,
     ControlMvpReadCacheStatistics,
@@ -1274,7 +1275,10 @@ impl ControlMvpStateStore {
     }
 
     async fn load_current_base_state(&self) -> Result<ControlMvpBase> {
-        self.pin_transaction_base().await?.materialize(self).await
+        self.pin_transaction_base()
+            .await?
+            .materialize(self, None)
+            .await
     }
 
     async fn load_state_at_token(&self, token: &StateToken) -> Result<ReplayState> {
@@ -1308,6 +1312,15 @@ impl ControlMvpStateStore {
     }
 
     async fn load_pinned_pointer(&self) -> Result<Option<(ControlMvpPointer, String, Bytes)>> {
+        Ok(self
+            .load_pinned_pointer_with_binding()
+            .await?
+            .map(|(pointer, version, bytes, _)| (pointer, version, bytes)))
+    }
+
+    async fn load_pinned_pointer_with_binding(
+        &self,
+    ) -> Result<Option<(ControlMvpPointer, String, Bytes, bool)>> {
         let path = self.paths.current_pointer();
         // Recovery retains its existing pre-I/O byte reservation and retry accounting.
         if self.bounded_recovery_bytes.is_none() {
@@ -1324,7 +1337,7 @@ impl ControlMvpStateStore {
                         return Err(invariant_violation("invalid native HEAD metadata or size"));
                     }
                     let pointer = self.decode_pinned_pointer(&bytes)?;
-                    return Ok(Some((pointer, meta.version, bytes)));
+                    return Ok(Some((pointer, meta.version, bytes, true)));
                 }
                 Err(arco_core::Error::UnsupportedOperation {
                     operation: "get_bounded_with_meta",
@@ -1374,7 +1387,7 @@ impl ControlMvpStateStore {
                 return Err(invariant_violation("HEAD size differs from pinned bytes"));
             }
             let pointer = self.decode_pinned_pointer(&bytes)?;
-            return Ok(Some((pointer, before.version, bytes)));
+            return Ok(Some((pointer, before.version, bytes, false)));
         }
         if self.authority_format == CONTROL_MVP_FORMAT_VERSION {
             // Preserve the current-format restore preflight conflict classification.
@@ -1455,8 +1468,16 @@ impl ControlMvpStateStore {
     }
 
     async fn replay_manifest(&self, manifest: &ControlMvpManifest) -> Result<ReplayState> {
+        self.replay_manifest_with_directories(manifest, None).await
+    }
+
+    async fn replay_manifest_with_directories(
+        &self,
+        manifest: &ControlMvpManifest,
+        directories: Option<&mut Vec<read_cache::CommitDirectory>>,
+    ) -> Result<ReplayState> {
         let started = std::time::Instant::now();
-        let replayed = self.replay_manifest_inner(manifest).await;
+        let replayed = self.replay_manifest_inner(manifest, directories).await;
         let declared_bytes = manifest
             .base_states
             .iter()
@@ -1475,7 +1496,11 @@ impl ControlMvpStateStore {
         replayed
     }
 
-    async fn replay_manifest_inner(&self, manifest: &ControlMvpManifest) -> Result<ReplayState> {
+    async fn replay_manifest_inner(
+        &self,
+        manifest: &ControlMvpManifest,
+        mut directories: Option<&mut Vec<read_cache::CommitDirectory>>,
+    ) -> Result<ReplayState> {
         let mut state = self.load_state_snapshots(&manifest.base_states).await?;
         state.history_root.clone_from(&manifest.history_anchor.root);
         if let Some(render) = manifest
@@ -1490,7 +1515,9 @@ impl ControlMvpStateStore {
             ));
         }
         for tx_ref in &manifest.tx_refs {
-            let tx = self.load_tx(tx_ref).await?;
+            let tx = self
+                .load_tx_for_replay(tx_ref, directories.as_deref_mut())
+                .await?;
             state.apply_tx(&tx)?;
         }
 
@@ -1520,7 +1547,18 @@ impl ControlMvpStateStore {
     }
 
     async fn replay_for_successor(&self, manifest: &ControlMvpManifest) -> Result<ReplayState> {
-        let state = self.replay_manifest(manifest).await?;
+        self.replay_for_successor_with_directories(manifest, None)
+            .await
+    }
+
+    async fn replay_for_successor_with_directories(
+        &self,
+        manifest: &ControlMvpManifest,
+        directories: Option<&mut Vec<read_cache::CommitDirectory>>,
+    ) -> Result<ReplayState> {
+        let state = self
+            .replay_manifest_with_directories(manifest, directories)
+            .await?;
         if !manifest.anchor_states.is_empty() {
             self.verify_materialized_state(&manifest.anchor_states, &state)
                 .await?;
@@ -1554,7 +1592,8 @@ impl ControlMvpStateStore {
     ) -> Result<ControlMvpStateObject> {
         let segment_reference = state_segment_reference(reference);
         let rows = if self.read_cache.is_some() {
-            Box::pin(self.cached_complete_rows(&segment_reference, index_bytes, index)).await?
+            Box::pin(self.cached_complete_rows(&segment_reference, index_bytes, index, None))
+                .await?
         } else {
             let bytes = self.load_complete_segment(&segment_reference).await?;
             decode_segment_rows(&bytes, index_bytes, &segment_reference, &self.scope)?
@@ -1650,25 +1689,33 @@ impl ControlMvpStateStore {
                     0..probe_end,
                 )
                 .await?;
-            if index_bytes.len() as u64 != reference.index_size_bytes {
-                return Err(invariant_violation(
-                    "directory length differs from owning reference",
-                ));
-            }
-            validate_raw_checksum_for(
-                self.scope.domain(),
-                &index_bytes,
-                Some(&reference.index_checksum_sha256),
-                "control MVP segment index reference checksum",
-            )?;
-            validate_version_header(&index_bytes, SEGMENT_FORMAT_VERSION, "segment directory")?;
-            let index: ControlMvpSegmentIndex =
-                decode_json(&index_bytes, "control MVP segment index")?;
-            validate_segment_index_identity(&index, reference, &self.scope)?;
-            validate_segment_index_key_metadata(&index)?;
+            let index = self.decode_segment_index(reference, &index_bytes)?;
             Ok((index_bytes, index))
         })
         .await
+    }
+
+    fn decode_segment_index(
+        &self,
+        reference: &ControlMvpSegmentRef,
+        index_bytes: &[u8],
+    ) -> Result<ControlMvpSegmentIndex> {
+        if index_bytes.len() as u64 != reference.index_size_bytes {
+            return Err(invariant_violation(
+                "directory length differs from owning reference",
+            ));
+        }
+        validate_raw_checksum_for(
+            self.scope.domain(),
+            index_bytes,
+            Some(&reference.index_checksum_sha256),
+            "control MVP segment index reference checksum",
+        )?;
+        validate_version_header(index_bytes, SEGMENT_FORMAT_VERSION, "segment directory")?;
+        let index: ControlMvpSegmentIndex = decode_json(index_bytes, "control MVP segment index")?;
+        validate_segment_index_identity(&index, reference, &self.scope)?;
+        validate_segment_index_key_metadata(&index)?;
+        Ok(index)
     }
 
     async fn load_l1_indexes(
@@ -1937,14 +1984,79 @@ impl ControlMvpStateStore {
     async fn load_l0_segment_rows(
         &self,
         reference: &ControlMvpSegmentRef,
+        directories: Option<&mut Vec<read_cache::CommitDirectory>>,
     ) -> Result<Vec<ControlMvpSegmentRow>> {
+        if let Some(directories) = directories {
+            // The commit already accounts for replay and its metadata reads.
+            let (index_bytes, index, observation) =
+                Box::pin(self.cached_commit_directory(reference)).await?;
+            let rows = Box::pin(self.cached_complete_rows(
+                reference,
+                &index_bytes,
+                &index,
+                Some(observation.version()),
+            ))
+            .await?;
+            directories.push(observation);
+            return Ok(rows);
+        }
         if self.read_cache.is_some() {
             let (index_bytes, index) = self.load_segment_index(reference).await?;
-            return Box::pin(self.cached_complete_rows(reference, &index_bytes, &index)).await;
+            return Box::pin(self.cached_complete_rows(reference, &index_bytes, &index, None))
+                .await;
         }
         let bytes = self.load_complete_segment(reference).await?;
         let (index_bytes, _) = self.load_segment_index(reference).await?;
         decode_segment_rows(&bytes, &index_bytes, reference, &self.scope)
+    }
+
+    async fn classify_commit_directory_error(
+        &self,
+        base: &TransactionBase,
+        error: CatalogError,
+    ) -> CatalogError {
+        let CatalogError::NotFound { entity, name } = &error else {
+            return error;
+        };
+        if entity != read_cache::CommitDirectory::ENTITY {
+            return error;
+        }
+        let missing = invariant_violation("selected L0 replay directory is missing");
+        let Some(pinned_version) = base.pointer_version() else {
+            return missing;
+        };
+        // GC fences the HEAD before deleting. Prove that the new cut no longer
+        // selects this key before letting the caller retry against that authority.
+        let (pointer, version, _) = match self.load_pinned_pointer().await {
+            Ok(Some(pinned)) => pinned,
+            Ok(None) => return missing,
+            Err(error) => return error,
+        };
+        if version == pinned_version
+            || pointer.reclamation_generation <= base.reclamation_generation()
+        {
+            return missing;
+        }
+        let manifest = match self.load_manifest_for_pointer(&pointer).await {
+            Ok(manifest) => manifest,
+            Err(error) => return error,
+        };
+        if manifest
+            .tx_refs
+            .iter()
+            .any(|tx| self.paths.segment_index(&tx.tx_id) == *name)
+            || manifest
+                .owning_states()
+                .any(|state| self.paths.segment_index(&state.state_id) == *name)
+        {
+            return missing;
+        }
+        if pointer.writer_epoch > self.writer_epoch {
+            return stale_writer_epoch(self.writer_epoch, pointer.writer_epoch);
+        }
+        CatalogError::CasFailed {
+            message: "control MVP HEAD advanced and retired the replay directory".into(),
+        }
     }
 
     async fn load_complete_segment(&self, reference: &ControlMvpSegmentRef) -> Result<Bytes> {
@@ -1971,8 +2083,18 @@ impl ControlMvpStateStore {
     }
 
     async fn load_tx(&self, tx_ref: &ControlMvpTxRef) -> Result<ControlMvpTxObject> {
+        self.load_tx_for_replay(tx_ref, None).await
+    }
+
+    async fn load_tx_for_replay(
+        &self,
+        tx_ref: &ControlMvpTxRef,
+        directories: Option<&mut Vec<read_cache::CommitDirectory>>,
+    ) -> Result<ControlMvpTxObject> {
         let mut tx = self.load_tx_metadata(tx_ref).await?;
-        let rows = self.load_l0_segment_rows(&tx.l0_segment).await?;
+        let rows = self
+            .load_l0_segment_rows(&tx.l0_segment, directories)
+            .await?;
         tx.hydrate_from_segment_rows(rows)?;
         Ok(tx)
     }
@@ -6622,25 +6744,37 @@ impl ControlMvpTxn {
         self.store.reject_bounded_v1("V1 commit")?;
         // Preparation observations never substitute for publication-time liveness checks.
         self.store.transaction_versions = None;
+        let mut directories = Vec::new();
         // This is the complete Gate 3 publication boundary. Selective caches
         // never substitute for replay or redundant-anchor equivalence checks.
         #[cfg(any(test, feature = "test-utils"))]
         let base = match self.eager_base.take() {
-            Some(base) => base,
+            Some(base) => Ok(base),
             None => {
                 cost::phase(
                     "commit_replay",
-                    self.base.materialize_for_commit(&self.store),
+                    self.base
+                        .materialize_for_commit(&self.store, &mut directories),
                 )
-                .await?
+                .await
             }
         };
         #[cfg(not(any(test, feature = "test-utils")))]
         let base = cost::phase(
             "commit_replay",
-            self.base.materialize_for_commit(&self.store),
+            self.base
+                .materialize_for_commit(&self.store, &mut directories),
         )
-        .await?;
+        .await;
+        let base = match base {
+            Ok(base) => base,
+            Err(error) => {
+                return Err(self
+                    .store
+                    .classify_commit_directory_error(&self.base, error)
+                    .await);
+            }
+        };
         self.reads.validate(&base.state)?;
         for precondition in &self.preconditions {
             base.state.validate_precondition(precondition)?;
@@ -6753,10 +6887,11 @@ impl ControlMvpTxn {
             sequence: next_sequence,
             checksum_sha256: tx_checksum.clone(),
         };
-        let mut candidate_state = base.state.clone();
+        let age_anchor = age_anchor_for_child(committed_at_ms, base.anchor_parent());
+        let mut candidate_state = base.state;
         candidate_state.apply_tx(&tx)?;
 
-        let mut tx_refs = base.tx_refs.clone();
+        let mut tx_refs = base.tx_refs;
         tx_refs.push(candidate_tx_ref.clone());
         crate::metrics::record_state_store_l0_segments(
             self.store.scope.domain(),
@@ -6804,7 +6939,6 @@ impl ControlMvpTxn {
             tx_refs.len(),
         )?;
 
-        let age_anchor = age_anchor_for_child(committed_at_ms, base.anchor_parent());
         let mut manifest = ControlMvpManifest {
             history_anchor: base.history_anchor.clone(),
             history_root: candidate_state.history_root.clone(),
@@ -6925,6 +7059,19 @@ impl ControlMvpTxn {
             Ok::<(), CatalogError>(())
         })
         .await?;
+        // Check the consumed directories after candidate writes, just before dispatching HEAD.
+        if !directories.is_empty()
+            && let Err(error) = cost::phase(
+                "commit_replay",
+                self.store.check_commit_directories(&directories),
+            )
+            .await
+        {
+            return Err(self
+                .store
+                .classify_commit_directory_error(&self.base, error)
+                .await);
+        }
         let pointer_write = cost::phase(
             "head_cas",
             self.store.storage.put(
@@ -8624,28 +8771,7 @@ impl ReplayState {
     fn checksum(&self) -> Result<String> {
         #[cfg(feature = "test-utils")]
         cost::record(9, 1);
-        let digest = ReplayStateDigest {
-            logical_sequence: self.logical_sequence,
-            entries: self
-                .kv
-                .iter()
-                .map(|(key, value)| ReplayStateDigestEntry {
-                    key: key.clone(),
-                    generation: value.generation,
-                    value: (!value.tombstone).then(|| value.bytes.to_vec()),
-                    expires_at_ms: value.expires_at_ms,
-                })
-                .collect(),
-            outbox: self
-                .outbox
-                .iter()
-                .map(ControlMvpOutboxStateEntry::from_record)
-                .collect(),
-        };
-        let bytes = encode_json_vec(&digest, "control MVP replay digest")?;
-        #[cfg(feature = "test-utils")]
-        cost::record(12, bytes.len());
-        Ok(sha256_hex(&bytes))
+        replay_checksum::checksum(self)
     }
 }
 
@@ -10904,6 +11030,7 @@ fn segment_serialization_error(context: &str, error: impl fmt::Display) -> Catal
     }
 }
 
+#[cfg(test)]
 #[derive(Debug, Serialize, Deserialize)]
 struct ReplayStateDigest {
     logical_sequence: u64,

@@ -31,6 +31,9 @@ pub struct GovernedCatalogReadConfig {
     pub workspace_id: String,
     /// Stable IDs of tables approved for whole-table delivery.
     pub table_ids: Vec<String>,
+    /// Subset explicitly approved for raw Delta snapshot preview.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub delta_preview_table_ids: Vec<String>,
 }
 
 impl GovernedCatalogReadConfig {
@@ -52,6 +55,14 @@ impl GovernedCatalogReadConfig {
             {
                 return Err(Error::InvalidInput(
                     "governed catalog read requires distinct canonical table UUIDs".to_string(),
+                ));
+            }
+        }
+        let mut preview = std::collections::BTreeSet::new();
+        for id in &self.delta_preview_table_ids {
+            if !unique.contains(id) || !preview.insert(id) {
+                return Err(Error::InvalidInput(
+                    "Delta preview requires distinct IDs from the governed table allowlist".into(),
                 ));
             }
         }

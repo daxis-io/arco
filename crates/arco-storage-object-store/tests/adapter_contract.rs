@@ -19,8 +19,8 @@ use futures::{FutureExt as _, stream::BoxStream};
 use object_store::memory::InMemory;
 use object_store::path::Path as ObjectStorePath;
 use object_store::{
-    DynObjectStore, GetOptions, GetResult, ListResult, MultipartUpload, ObjectStore, PutMode,
-    PutMultipartOpts, PutOptions, PutPayload, PutResult, UpdateVersion,
+    CopyOptions, DynObjectStore, GetOptions, GetResult, ListResult, MultipartUpload, ObjectStore,
+    ObjectStoreExt, PutMode, PutMultipartOptions, PutOptions, PutPayload, PutResult, UpdateVersion,
 };
 
 #[derive(Debug, Default)]
@@ -34,8 +34,11 @@ struct TestStore {
     reads: Mutex<Vec<GetOptions>>,
     extra_range_body: Option<Bytes>,
     extra_full_body: Option<Bytes>,
-    range_size_override: Option<usize>,
-    full_size_override: Option<usize>,
+    range_size_override: Option<u64>,
+    range_version_override: Option<String>,
+    range_override: Option<std::ops::Range<u64>>,
+    range_etag_override: Option<String>,
+    full_size_override: Option<u64>,
     omit_etag: bool,
 }
 
@@ -72,7 +75,7 @@ impl ObjectStore for TestStore {
     async fn put_multipart_opts(
         &self,
         location: &ObjectStorePath,
-        options: PutMultipartOpts,
+        options: PutMultipartOptions,
     ) -> object_store::Result<Box<dyn MultipartUpload>> {
         self.inner.put_multipart_opts(location, options).await
     }
@@ -93,7 +96,7 @@ impl ObjectStore for TestStore {
         } {
             let bytes = result.bytes().await?;
             result = self.inner.get_opts(location, GetOptions::default()).await?;
-            result.range = 0..bytes.len();
+            result.range = 0..bytes.len() as u64;
             result.payload =
                 object_store::GetResultPayload::Stream(Box::pin(futures::stream::iter([
                     Ok(bytes),
@@ -110,20 +113,34 @@ impl ObjectStore for TestStore {
             result.meta.size = size;
             result.range = 0..size;
         }
+        if range {
+            if let Some(range) = &self.range_override {
+                result.range = range.clone();
+            }
+            if let Some(version) = &self.range_version_override {
+                result.meta.version = Some(version.clone());
+            }
+            if let Some(etag) = &self.range_etag_override {
+                result.meta.e_tag = Some(etag.clone());
+            }
+        }
         if self.omit_etag {
             result.meta.e_tag = None;
         }
         Ok(result)
     }
 
-    async fn delete(&self, location: &ObjectStorePath) -> object_store::Result<()> {
-        self.inner.delete(location).await
+    fn delete_stream(
+        &self,
+        locations: BoxStream<'static, object_store::Result<ObjectStorePath>>,
+    ) -> BoxStream<'static, object_store::Result<ObjectStorePath>> {
+        self.inner.delete_stream(locations)
     }
 
     fn list(
         &self,
         prefix: Option<&ObjectStorePath>,
-    ) -> BoxStream<'_, object_store::Result<object_store::ObjectMeta>> {
+    ) -> BoxStream<'static, object_store::Result<object_store::ObjectMeta>> {
         self.inner.list(prefix)
     }
 
@@ -134,16 +151,13 @@ impl ObjectStore for TestStore {
         self.inner.list_with_delimiter(prefix).await
     }
 
-    async fn copy(&self, from: &ObjectStorePath, to: &ObjectStorePath) -> object_store::Result<()> {
-        self.inner.copy(from, to).await
-    }
-
-    async fn copy_if_not_exists(
+    async fn copy_opts(
         &self,
         from: &ObjectStorePath,
         to: &ObjectStorePath,
+        options: CopyOptions,
     ) -> object_store::Result<()> {
-        self.inner.copy_if_not_exists(from, to).await
+        self.inner.copy_opts(from, to, options).await
     }
 }
 
@@ -500,6 +514,82 @@ async fn generation_preconditions_send_only_tokens_with_a_generation() {
 }
 
 #[tokio::test]
+async fn conditional_range_uses_if_match_and_rejects_changed_provider_evidence() {
+    for (store, valid) in [
+        (TestStore::default(), true),
+        (
+            TestStore {
+                range_override: Some(1..3),
+                ..TestStore::default()
+            },
+            false,
+        ),
+        (
+            TestStore {
+                range_version_override: Some("new-version".into()),
+                ..TestStore::default()
+            },
+            false,
+        ),
+        (
+            TestStore {
+                range_etag_override: Some("different-etag".into()),
+                ..TestStore::default()
+            },
+            false,
+        ),
+        (
+            TestStore {
+                range_size_override: Some(3),
+                ..TestStore::default()
+            },
+            false,
+        ),
+        (
+            TestStore {
+                extra_range_body: Some(Bytes::from_static(b"extra")),
+                ..TestStore::default()
+            },
+            false,
+        ),
+    ] {
+        let store = Arc::new(store);
+        // Even with ETag-only CAS tokens the read must check the provider version.
+        let backend = ObjectStoreBackend::new_with_conditional_write_store(
+            store.clone(),
+            store.clone(),
+            None,
+        )
+        .with_etag_version_tokens();
+        backend
+            .put(
+                "object",
+                Bytes::from_static(b"abcdef"),
+                WritePrecondition::None,
+            )
+            .await
+            .unwrap();
+        let (_, identity) = backend
+            .get_bounded_for_conditional_range("object", 6)
+            .await
+            .unwrap();
+        let result = backend.get_range_if_match("object", 0..2, &identity).await;
+        if valid {
+            assert_eq!(result.unwrap(), Bytes::from_static(b"ab"));
+        } else {
+            assert!(result.is_err());
+        }
+
+        let reads = store.reads.lock().unwrap();
+        assert_eq!(reads.len(), 2);
+        assert_eq!(reads[1].range, Some(object_store::GetRange::Bounded(0..2)));
+        assert_eq!(reads[1].if_match, identity.etag);
+        assert!(reads[1].version.is_none());
+        drop(reads);
+    }
+}
+
+#[tokio::test]
 async fn bounded_ranges_use_one_native_get_without_preliminary_head() {
     let store = Arc::new(TestStore::default());
     store
@@ -586,7 +676,7 @@ async fn bounded_ranges_preserve_arco_eof_and_invalid_input_contract() {
 
 #[tokio::test]
 async fn bounded_ranges_do_not_allocate_from_untrusted_reported_size() {
-    for reported in [Some(usize::MAX), None] {
+    for reported in [Some(u64::MAX), None] {
         let store = Arc::new(TestStore {
             range_size_override: reported,
             ..Default::default()
@@ -705,8 +795,7 @@ async fn bounded_read_rejects_a_body_longer_than_its_metadata() {
 
 #[tokio::test]
 async fn bounded_read_rejects_short_body_oversize_metadata_and_missing_etag() {
-    for (full_size_override, omit_etag) in
-        [(Some(8), false), (Some(usize::MAX), false), (None, true)]
+    for (full_size_override, omit_etag) in [(Some(8), false), (Some(u64::MAX), false), (None, true)]
     {
         let store = Arc::new(TestStore {
             full_size_override,

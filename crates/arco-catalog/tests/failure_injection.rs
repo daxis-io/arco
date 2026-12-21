@@ -1056,6 +1056,32 @@ async fn tier1_initialize_preserves_state_on_read_failure() {
             root
         );
         writer.initialize().await.expect("retry read");
+
+        let before = backend.list("").await.expect("inventory");
+        backend.fail_on_read(&scoped_path(TEST_TENANT, TEST_WORKSPACE, &path));
+        let open = || {
+            arco_catalog::CatalogAuthority::legacy(
+                storage.clone(),
+                Arc::new(Tier1Compactor::new(storage.clone())),
+            )
+        };
+        assert!(
+            open().await.is_err(),
+            "authority must refuse read failure at {path}"
+        );
+        let after = backend.list("").await.expect("inventory");
+        assert_eq!(
+            before
+                .iter()
+                .map(|o| (&o.path, &o.version))
+                .collect::<Vec<_>>(),
+            after
+                .iter()
+                .map(|o| (&o.path, &o.version))
+                .collect::<Vec<_>>(),
+            "authority refusal must not mutate storage"
+        );
+        assert!(open().await.is_ok(), "fresh retry recovers");
     }
 }
 

@@ -674,6 +674,7 @@ async fn metastore_pending_retry_and_workspace_record_compatibility() {
     let data_scope = ScopedStorage::new_metastore_scoped(data.clone(), &scope).unwrap();
     let ready = registry_scope.get_raw(ALLOCATION_RECORD).await.unwrap();
     let pending = data_scope.get_raw(IDENTITY_CLAIM).await.unwrap();
+    assert!(arco_catalog::storage_allocation::verify_ready_claim(&ready, &pending).is_err());
     // Rehearse retry after initialization but before ready selection.
     registry_scope
         .put_raw(ALLOCATION_RECORD, pending, WritePrecondition::None)

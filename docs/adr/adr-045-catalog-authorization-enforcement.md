@@ -511,6 +511,24 @@ bootstrap, the grant and principal services, migration and repair.
   certifies a later drain. How the record identifies its deployment is a
   phase criterion.
 
+The offline admin binary has an internal reader for deployment-registry v3
+evidence. Its future caller must load the reviewed deployment identity projection
+and pass explicitly configured, trusted GCS clients for the independent registry
+and allocated workspace storage. The reader matches both client bucket names
+against that projection before reading, checks the ready ADR-048 allocation
+against the local claim, and verifies the expected attempt and workspace
+generation on the current steady record. One bounded GCS GET supplies both the
+record and the opaque token that versions that registry object. The broader
+evidence carries the reviewed identity, workspace allocation, deployment
+attempt, and workspace generation.
+
+Activation still needs a trusted way to load the reviewed projection, separate
+registry write authority, and an authorized drain attestation for the exact
+workspace allocation, deployment attempt, and generation. The future caller
+must conditionally claim the registry object with the observed version before
+touching the ledger and fail closed if the record changes or the drain ceases
+to hold.
+
 Exact settlement of an already-claimed owned event can use a legacy prefix with
 an explicit version 2 first activation. While the scope is drained, this
 opt-in requires a clean settled watermark and refuses an outstanding pending

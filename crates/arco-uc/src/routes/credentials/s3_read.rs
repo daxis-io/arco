@@ -326,7 +326,8 @@ fn overlaps_s3(path: &str, scope: &GovernedPath, url: &str) -> bool {
             return true;
         };
         let host = host.trim_end_matches('.').to_ascii_lowercase();
-        let key = uri.path().strip_prefix('/').unwrap_or(uri.path());
+        let uri_path = uri.path();
+        let key = uri_path.strip_prefix('/').unwrap_or(uri_path);
         let (bucket, key) = match s3_http_namespace(&host, key) {
             Ok(Some(namespace)) => namespace,
             Ok(None) if bound_bucket == Some(host.as_str()) => (host.as_str(), key),
@@ -395,7 +396,7 @@ fn s3_http_namespace<'a>(host: &'a str, key: &'a str) -> Result<Option<(&'a str,
     if service != "s3" && !service.starts_with("s3-") {
         return Ok(None);
     }
-    if endpoint.ends_with(".vpce") {
+    if endpoint.rsplit('.').next() == Some("vpce") {
         return Err(());
     }
     if !matches!(

@@ -185,7 +185,7 @@ struct RegistrySnapshot {
 }
 
 /// A single conditional rewrite of a verified, canonical steady v3 record.
-pub(super) struct RegistryCas {
+pub struct RegistryCas {
     writer: GcsStorageBackend,
     token: String,
     bytes: Bytes,

@@ -511,6 +511,21 @@ bootstrap, the grant and principal services, migration and repair.
   certifies a later drain. How the record identifies its deployment is a
   phase criterion.
 
+The offline admin binary has an internal reader for deployment-registry v3
+evidence. Its future caller must load the reviewed deployment identity projection
+and configure trusted GCS clients with read access to the independent registry
+and allocated workspace storage. The reader selects storage from that projection,
+checks the ready ADR-048 allocation against the local claim, and verifies the
+expected attempt and workspace generation on the current steady record. One
+bounded GCS GET supplies both the record and its opaque CAS token.
+
+Activation still needs a trusted way to load the reviewed projection, an
+authorized drain attestation bound to the exact workspace allocation and
+deployment attempt and generation, and an activation protocol that claims the
+registry record with the returned token before touching the ledger. A successful
+read is evidence for one snapshot. The caller must fail closed if the record
+changes before the claim or the drain ceases to hold.
+
 Exact settlement of an already-claimed owned event can use a legacy prefix with
 an explicit version 2 first activation. While the scope is drained, this
 opt-in requires a clean settled watermark and refuses an outstanding pending

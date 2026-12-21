@@ -1,0 +1,109 @@
+{
+  "projection": {
+    "version": 1,
+    "environment": "dev",
+    "project": "example-project",
+    "region": "test-region1",
+    "registryBucket": "example-registry",
+    "owner": "example-owner",
+    "services": [
+      "worker-example",
+      "api-example"
+    ],
+    "scopes": [
+      {
+        "scope": {
+          "tenantId": "tenant-b",
+          "root": {
+            "kind": "workspace",
+            "workspaceId": "alpha"
+          }
+        },
+        "storageBucket": "example-other",
+        "allocationId": "bbbbbbbb-bbbb-4bbb-bbbb-bbbbbbbbbbbb"
+      },
+      {
+        "scope": {
+          "tenantId": "tenant-a",
+          "root": {
+            "kind": "workspace",
+            "workspaceId": "alpha"
+          }
+        },
+        "storageBucket": "gs://example-catalog",
+        "allocationId": "aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa"
+      }
+    ]
+  },
+  "current": {
+    "version": 3,
+    "identitySha256": "4ec6c0878fc82ecdc3eea70843a5f05c108422003f7c1ef3d28214de889c5072",
+    "state": "steady",
+    "attemptId": "12345678-1234-4321-8765-1234567890ab",
+    "operation": "rollout",
+    "intended": [
+      {
+        "service": "api-example",
+        "image": "example.invalid/release@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "revision": "api-example-123456781234432187651234"
+      },
+      {
+        "service": "worker-example",
+        "image": "example.invalid/release@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "revision": "worker-example-123456781234432187651234"
+      }
+    ],
+    "scopes": [
+      {
+        "binding": {
+          "scope": {
+            "tenantId": "tenant-a",
+            "root": {
+              "kind": "workspace",
+              "workspaceId": "alpha"
+            }
+          },
+          "storageBucket": "gs://example-catalog",
+          "allocationId": "aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa"
+        },
+        "generation": "11111111-1111-4111-8111-111111111111"
+      },
+      {
+        "binding": {
+          "scope": {
+            "tenantId": "tenant-b",
+            "root": {
+              "kind": "workspace",
+              "workspaceId": "alpha"
+            }
+          },
+          "storageBucket": "example-other",
+          "allocationId": "bbbbbbbb-bbbb-4bbb-bbbb-bbbbbbbbbbbb"
+        },
+        "generation": "22222222-2222-4222-8222-222222222222"
+      }
+    ]
+  },
+  "allocation": {
+    "version": 1,
+    "ready": true,
+    "allocation": {
+      "tenant": "tenant-a",
+      "workspace": "alpha",
+      "operation_id": "aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa",
+      "storage_bucket": "gs://example-catalog",
+      "adopt_existing": true
+    }
+  },
+  "claim": {
+    "version": 1,
+    "ready": false,
+    "allocation": {
+      "tenant": "tenant-a",
+      "workspace": "alpha",
+      "operation_id": "aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa",
+      "storage_bucket": "gs://example-catalog",
+      "adopt_existing": true
+    }
+  }
+}

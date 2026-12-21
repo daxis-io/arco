@@ -11,6 +11,11 @@
 #![forbid(unsafe_code)]
 #![deny(rust_2018_idioms)]
 
+#[allow(
+    dead_code,
+    reason = "offline activation has no reviewed authority input yet"
+)]
+mod authz_deployment;
 mod authz_migrate;
 mod bootstrap;
 mod catalog_storage;

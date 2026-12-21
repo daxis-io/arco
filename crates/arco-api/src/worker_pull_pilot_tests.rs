@@ -9,10 +9,9 @@ use arco_core::storage::{
     MemoryBackend, ObjectMeta, StorageBackend, WritePrecondition, WriteResult,
 };
 use arco_flow::orchestration::accepted_plan::AcceptedRunPlan;
-use arco_flow::orchestration::compactor::MicroCompactor;
-use arco_flow::orchestration::compactor::fold::TaskState;
 use arco_flow::orchestration::events::OrchestrationEventData;
 use arco_flow::orchestration::run_key::{RunKeyReservation, get_reservation, reservation_path};
+use arco_flow::orchestration::state::test_support::{has_selected_manifest, load_selected_fold};
 use arco_flow::{orchestration_compaction_lock_path, orchestration_manifest_pointer_path};
 use axum::Router;
 use axum::body::{Body, to_bytes};
@@ -1237,13 +1236,7 @@ async fn keyed_acceptance_without_selected_workspace_arm() {
         fixture.storage().get_raw(pointer_path).await.unwrap(),
         pending
     );
-    assert!(
-        MicroCompactor::new(fixture.storage())
-            .visible_manifest()
-            .await
-            .unwrap()
-            .is_none()
-    );
+    assert!(!has_selected_manifest(fixture.storage()).await.unwrap());
     assert!(!fixture.backend.pointer_reply_dropped.load(Ordering::SeqCst));
 
     fixture.backend.fault.store(2, Ordering::SeqCst);
@@ -1260,17 +1253,14 @@ async fn keyed_acceptance_without_selected_workspace_arm() {
     let path = format!("{RUNS}/{}", reservation.run_id);
     let (status, run) = call(&restarted, Method::GET, &path, &user, None, Value::Null).await;
     assert_eq!(status, StatusCode::OK, "{run}");
-    let (manifest, fold) = MicroCompactor::new(fixture.storage())
-        .load_state()
-        .await
-        .unwrap();
+    let fold = load_selected_fold(fixture.storage()).await.unwrap();
     let selected = selected_manifest(&fixture).await;
     let digest = assert_recovered_plan_storage(&fixture, &scope, &reservation).await;
     assert_eq!(digest, staged_digest);
-    assert!(manifest.uses_worker_pull());
-    assert_eq!(selected["revision_ulid"], manifest.revision_ulid);
-    assert_eq!(selected["manifest_id"], manifest.manifest_id);
-    assert_eq!(selected_pointer["manifest_id"], manifest.manifest_id);
+    assert!(fold.uses_worker_pull);
+    assert_eq!(selected["revision_ulid"], fold.revision_ulid);
+    assert_eq!(selected["manifest_id"], fold.manifest_id);
+    assert_eq!(selected_pointer["manifest_id"], fold.manifest_id);
     let pull = &selected["worker_pull"];
     let accepted = pull["accepted_runs"].as_object().unwrap();
     assert_eq!(accepted.len(), 1);
@@ -1287,11 +1277,8 @@ async fn keyed_acceptance_without_selected_workspace_arm() {
         plan["event_id"],
         reservation.plan_event_id.as_deref().unwrap()
     );
-    assert_eq!(fold.runs.len(), 1);
-    assert_eq!(fold.runs[&reservation.run_id].run_key.as_deref(), Some(key));
-    assert_eq!(fold.tasks.len(), 1);
-    let task_state = fold.tasks.values().next().unwrap().state;
-    assert_eq!(task_state, TaskState::Ready);
+    assert_eq!(fold.only_run_key(&reservation.run_id), Some(key));
+    assert!(fold.has_one_ready_task());
     assert_eq!(trigger["data"]["labels"]["intent"], "fixture label");
     let authority = json!({"pointer": &selected_pointer, "manifest": &selected});
     check_selected_acceptance_schema(&authority).unwrap();
@@ -1299,8 +1286,8 @@ async fn keyed_acceptance_without_selected_workspace_arm() {
     assert_eq!(pull["last_generation"], 0);
     assert_eq!(pull["permits"], json!([null, null]));
     assert_eq!(pull["receipts"], json!({}));
-    assert!(fold.timers.is_empty());
-    assert!(fold.dispatch_outbox.is_empty());
+    assert_eq!(fold.timer_count(), 0);
+    assert_eq!(fold.dispatch_count(), 0);
 
     let (rejected_intent_paths, rejected_missing_paths) =
         assert_selected_acceptance_schema_controls(&authority, &reservation.run_id);
@@ -1310,11 +1297,8 @@ async fn keyed_acceptance_without_selected_workspace_arm() {
     assert_eq!(reply["runId"], reservation.run_id);
     assert_eq!(reply["planId"], reservation.plan_id);
     assert_eq!(reply["created"], false);
-    let (replayed, replayed_fold) = MicroCompactor::new(fixture.storage())
-        .load_state()
-        .await
-        .unwrap();
-    assert_eq!(replayed.revision_ulid, manifest.revision_ulid);
+    let replayed_fold = load_selected_fold(fixture.storage()).await.unwrap();
+    assert_eq!(replayed_fold.revision_ulid, fold.revision_ulid);
     assert_eq!(
         fixture.storage().get_raw(pointer_path).await.unwrap(),
         selected_pointer_bytes
@@ -1328,15 +1312,15 @@ async fn keyed_acceptance_without_selected_workspace_arm() {
     println!(
         "{}",
         json!({
-            "beforeSelection": pending_pointer["bootstrap"], "manifestId": manifest.manifest_id,
+            "beforeSelection": pending_pointer["bootstrap"], "manifestId": fold.manifest_id,
             "manifestPath": selected_pointer["manifest_path"], "pointerReplyDroppedAfterWrite": pointer_reply_dropped,
-            "acceptedRevision": manifest.revision_ulid, "replayedRevision": replayed.revision_ulid,
+            "acceptedRevision": fold.revision_ulid, "replayedRevision": replayed_fold.revision_ulid,
             "runKey": key, "selectedIdempotencyKey": identity["key"],
             "requestFingerprint": reservation.request_fingerprint.as_ref().unwrap(),
             "runId": reservation.run_id, "planId": reservation.plan_id, "planSha256": digest,
-            "taskState": task_state, "rejectedIntentPaths": rejected_intent_paths,
+            "taskState": "READY", "rejectedIntentPaths": rejected_intent_paths,
             "rejectedMissingFieldPaths": rejected_missing_paths,
-            "taskTimers": fold.timers.len(), "dispatches": fold.dispatch_outbox.len()
+            "taskTimers": fold.timer_count(), "dispatches": fold.dispatch_count()
         })
     );
 }

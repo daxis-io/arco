@@ -1,9 +1,26 @@
-# Measurement only. Dispatch-only. Changes no source and publishes nothing
-# outside this run's own artifact and job summary.
+# Measurement only. Builds arco_flow_worker the way the Dockerfile worker
+# stage does and records the dependency graph, build timing, binary size and
+# identity, and toolchain metadata. No source change. Read-only permissions.
+# Publishes only this run's own artifact and job summary.
+#
+# Triggers:
+# - push to polly/worker-baseline: runs the measurement automatically on every
+#   push to this branch. This is the intended baseline trigger. GitHub only
+#   starts a workflow_dispatch run for a workflow file that already exists on
+#   the default branch, so dispatch cannot start a run from this branch until
+#   the file lands on main; the push trigger covers that gap.
+# - workflow_dispatch: kept for manual reruns once the file is on main.
+# No pull_request or schedule trigger.
+#
+# The source-pin step requires a9e62b76 to be an ancestor of HEAD and that
+# only this workflow file differs from it, so the same check works for the
+# branch's later commits.
 name: Worker baseline (measurement)
 
 on:
   workflow_dispatch:
+  push:
+    branches: [polly/worker-baseline]
 
 permissions:
   contents: read
@@ -23,18 +40,40 @@ jobs:
       - name: Check out branch
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          fetch-depth: 2
+          fetch-depth: 0
           persist-credentials: false
 
-      - name: Assert pinned source plus this one workflow commit
+      - name: Assert pinned source and only this workflow file changed
         run: |
           set -eu
-          test "$(git rev-parse HEAD^)" = "a9e62b76853f5ecbaa24222d17fbd9dd11e7a86b" \
-            || { echo "HEAD^ is not the pinned source a9e62b76" >&2; exit 1; }
-          changed="$(git diff --name-only HEAD^ HEAD)"
+          git merge-base --is-ancestor a9e62b76853f5ecbaa24222d17fbd9dd11e7a86b HEAD \
+            || { echo "pinned source a9e62b76 is not an ancestor of HEAD" >&2; exit 1; }
+          changed="$(git diff --name-only a9e62b76853f5ecbaa24222d17fbd9dd11e7a86b HEAD)"
           test "$changed" = ".github/workflows/worker-baseline.yml" \
-            || { echo "unexpected changed files: $changed" >&2; exit 1; }
-          echo "source pin ok: HEAD^ = a9e62b76, only worker-baseline.yml changed"
+            || { echo "unexpected changes since pin: $changed" >&2; exit 1; }
+          echo "source pin ok: a9e62b76 is an ancestor and only worker-baseline.yml differs"
+
+      - name: Free preinstalled runner disk (unused paths only)
+        run: |
+          set -u
+          avail() { df -B1 --output=avail / | tail -n 1 | tr -d ' '; }
+          echo "--- df -h / before"; df -h /
+          before="$(avail)"
+          for p in /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/share/boost /opt/hostedtoolcache/CodeQL; do
+            echo "removing $p"
+            sudo rm -rf "$p" || true
+          done
+          after="$(avail)"
+          echo "--- df -h / after"; df -h /
+          freed=$((after - before))
+          echo "avail before=$before after=$after freed=$freed bytes"
+          {
+            echo "## Runner disk freed before build"
+            echo
+            echo "- avail before: $before bytes"
+            echo "- avail after: $after bytes"
+            echo "- freed: $freed bytes"
+          } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@4be9e76fd7c4901c61fb841f559994984270fce7 # stable

@@ -88,6 +88,19 @@ pub enum Error {
         message: String,
     },
 
+    /// Another holder kept the distributed lock for the whole bounded wait.
+    ///
+    /// Nothing was applied, and retrying later can succeed. It is distinct from
+    /// [`Error::PreconditionFailed`], which reports a stale version or a
+    /// failed compare-and-set.
+    #[error("lock held by {holder} after {retries} retries")]
+    LockContended {
+        /// The current lock holder, as recorded on the lock object.
+        holder: String,
+        /// How many acquisition attempts were made before giving up.
+        retries: u32,
+    },
+
     /// An internal error occurred that should not happen in normal operation.
     #[error("internal error: {message}")]
     Internal {

@@ -62,6 +62,7 @@ pub enum StorageOp {
 pub struct TracingMemoryBackend {
     data: Arc<Mutex<HashMap<String, StoredObject>>>,
     operations: Arc<Mutex<Vec<StorageOp>>>,
+    next_version: Arc<std::sync::atomic::AtomicI64>,
     fail_paths: Arc<Mutex<Vec<String>>>,
     latency: Option<Duration>,
 }
@@ -125,6 +126,36 @@ impl TracingMemoryBackend {
     #[must_use]
     pub fn paths(&self) -> Vec<String> {
         self.data.lock().expect("lock").keys().cloned().collect()
+    }
+
+    /// Test-only snapshot of bytes and version under the same storage lock.
+    /// # Errors
+    /// Returns an error for injected failures, missing objects or an exceeded bound.
+    pub async fn get_snapshot(&self, path: &str, max_bytes: usize) -> Result<(Bytes, ObjectMeta)> {
+        self.maybe_delay().await;
+        self.check_failure(path)?;
+        self.record(StorageOp::Get {
+            path: path.to_string(),
+        });
+        let store = self.data.lock().expect("lock");
+        let object = store
+            .get(path)
+            .ok_or_else(|| Error::NotFound(format!("object not found: {path}")))?;
+        if object.data.len() > max_bytes {
+            return Err(Error::InvalidInput(format!(
+                "object read exceeds {max_bytes} bytes"
+            )));
+        }
+        Ok((
+            object.data.clone(),
+            ObjectMeta {
+                path: path.to_owned(),
+                size: object.data.len() as u64,
+                version: object.version.to_string(),
+                last_modified: Some(object.last_modified),
+                etag: Some(format!("\"{}\"", object.version)),
+            },
+        ))
     }
 
     fn record(&self, op: StorageOp) {
@@ -258,7 +289,11 @@ impl StorageBackend for TracingMemoryBackend {
             }
         }
 
-        let new_version = existing.map_or(1, |o| o.version + 1);
+        // A delete and recreate must not select a previously acknowledged version.
+        let new_version = self
+            .next_version
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            + 1;
 
         store.insert(
             path.to_string(),

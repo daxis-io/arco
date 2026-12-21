@@ -961,6 +961,9 @@ impl Server {
         let router = if let Some(profile) = state.config.governed_catalog_read.as_ref() {
             let uc_config = arco_uc::UnityCatalogConfig {
                 request_timeout: Some(Duration::from_secs(15)),
+                table_reads_enabled: state.config.unity_catalog.table_reads_enabled
+                    && state.config.posture == crate::config::Posture::Private
+                    && !state.config.debug,
                 table_read_storage_root: table_read_storage_root(
                     state.config.storage.bucket.as_deref(),
                 ),
@@ -1704,6 +1707,13 @@ impl Server {
         let governed = self.config.governed_catalog_read.as_ref();
         if let Some(profile) = governed {
             profile.validate()?;
+            if !profile.delta_preview_table_ids.is_empty()
+                && self.config.posture != crate::config::Posture::Private
+            {
+                return Err(arco_core::Error::InvalidInput(
+                    "Delta preview requires private posture".into(),
+                ));
+            }
             if self.config.debug
                 || self.config.catalog_control_v1_root.is_some()
                 || !table_read_storage_root(self.config.storage.bucket.as_deref())
@@ -2180,6 +2190,7 @@ mod tests {
             tenant_id: "pilot".to_string(),
             workspace_id: "analytics".to_string(),
             table_ids: vec![uuid::Uuid::now_v7().to_string()],
+            delta_preview_table_ids: Vec::new(),
         };
         let mut config = Config {
             posture: Posture::Private,
@@ -2192,6 +2203,19 @@ mod tests {
         config.jwt.audience = Some("reader-test-audience".to_string());
         let validate = |config: &Config| Server::new(config.clone()).validate_config();
         validate(&config)?;
+        let mut preview = profile.clone();
+        preview.delta_preview_table_ids = vec![uuid::Uuid::now_v7().to_string()];
+        config.governed_catalog_read = Some(preview.clone());
+        assert!(validate(&config).is_err());
+        preview
+            .delta_preview_table_ids
+            .clone_from(&profile.table_ids);
+        config.governed_catalog_read = Some(preview);
+        validate(&config)?;
+        config.posture = Posture::Public;
+        assert!(validate(&config).is_err());
+        config.posture = Posture::Private;
+        config.governed_catalog_read = Some(profile.clone());
         config.debug = true;
         assert!(validate(&config).is_err());
         config.debug = false;

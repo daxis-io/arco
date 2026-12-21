@@ -63,10 +63,11 @@ pub fn governed_catalog_read_router(
     state: UnityCatalogState,
     profile: GovernedCatalogReadConfig,
 ) -> Router {
-    let router = routes::table_reads::routes()
-        .merge(routes::table_reads::discovery_routes())
-        .layer(Extension(std::sync::Arc::new(profile)));
-    with_common_layers(router, state)
+    let mut router = routes::table_reads::routes().merge(routes::table_reads::discovery_routes());
+    if state.config.table_reads_enabled && !profile.delta_preview_table_ids.is_empty() {
+        router = router.merge(routes::table_reads::preview_routes());
+    }
+    with_common_layers(router.layer(Extension(std::sync::Arc::new(profile))), state)
 }
 
 fn with_common_layers(router: Router<UnityCatalogState>, state: UnityCatalogState) -> Router {

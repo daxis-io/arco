@@ -110,7 +110,7 @@ impl KvBackend for MapBackend {
     }
 }
 
-/// SlateDB 0.16.0 database on an injected object store.
+/// SlateDB 0.17.0 database on an injected object store.
 ///
 /// Reads use SlateDB's default `ReadOptions` (`DurabilityLevel::Memory`), so a
 /// read can observe a batch that is in the WAL buffer or memtable but not yet

@@ -658,7 +658,7 @@ async fn discards_provider_session_after_concurrent_grant_binding_or_catalog_cha
             "READ",
             1200,
         ));
-        tokio::time::timeout(std::time::Duration::from_secs(10), issuer.called.notified())
+        tokio::time::timeout(Duration::from_secs(10), issuer.called.notified())
             .await
             .unwrap();
         match change {

@@ -1,5 +1,5 @@
 //! Scratch writes through one single-attempt client, with paired existing keys.
-use object_store::{ObjectStore, PutMode, PutOptions, UpdateVersion, path::Path};
+use object_store::{ObjectStore, ObjectStoreExt, PutMode, PutOptions, UpdateVersion, path::Path};
 use serde_json::{Value, json};
 use std::time::Instant;
 

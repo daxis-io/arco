@@ -6,9 +6,6 @@ on:
     tags: ['v*']
   pull_request:
     branches: [main]
-  # Manual run for a stacked PR whose base is not main (pull_request does not fire
-  # for those bases). Same jobs and gates; dispatch it on the PR's head branch.
-  workflow_dispatch:
 
 # Explicit permissions - principle of least privilege
 permissions:

@@ -44,6 +44,29 @@ pub mod helpers {
         make_request_with_scope(method, uri, "test-tenant", "test-workspace", body)
     }
 
+    /// Builds a scoped request with no principal, so a create takes the ownerless
+    /// path that records its `would_deny` (ADR-045 section 4.1).
+    pub fn make_anonymous_request(
+        method: Method,
+        uri: &str,
+        body: Option<serde_json::Value>,
+    ) -> Result<Request<Body>> {
+        let body = match body {
+            Some(value) => {
+                Body::from(serde_json::to_vec(&value).context("serialize request body")?)
+            }
+            None => Body::empty(),
+        };
+        Request::builder()
+            .method(method)
+            .uri(uri)
+            .header("X-Tenant-Id", "test-tenant")
+            .header("X-Workspace-Id", "test-workspace")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(body)
+            .context("build request")
+    }
+
     pub fn make_request_with_scope(
         method: Method,
         uri: &str,

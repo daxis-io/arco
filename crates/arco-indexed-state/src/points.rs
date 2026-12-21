@@ -47,6 +47,7 @@ impl Authority {
             return Err(invalid("successor belongs to another authority"));
         }
         self.points_session(Session {
+            read_paths: None,
             head: successor.head,
             version: successor.version,
             pending: BTreeMap::new(),

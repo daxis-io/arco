@@ -318,6 +318,7 @@ pub struct Authority {
 }
 
 struct Session {
+    read_paths: Option<std::collections::BTreeSet<String>>,
     head: Head,
     version: String,
     pending: BTreeMap<String, Vec<u8>>,
@@ -655,6 +656,7 @@ impl Authority {
         };
         self.validate_head(&head)?;
         Ok(Session {
+            read_paths: None,
             head,
             version: meta.version,
             pending: BTreeMap::new(),
@@ -680,6 +682,9 @@ impl Authority {
         }
         session.work.range_reads += 1;
         let bytes = self.context.store.get_range(path, range).await?;
+        if let Some(paths) = &mut session.read_paths {
+            paths.insert(path.to_owned());
+        }
         session.work.bytes_read += bytes.len() as u64;
         Ok(bytes)
     }

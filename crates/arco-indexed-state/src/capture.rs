@@ -36,6 +36,7 @@ impl Authority {
         Ok(CapturedRevision {
             authority: self.clone(),
             session: Session {
+                read_paths: None,
                 head,
                 version: String::new(),
                 pending: BTreeMap::new(),
@@ -49,6 +50,53 @@ impl Authority {
 }
 
 impl CapturedRevision {
+    /// Inventories object paths needed to read this current revision under a frozen HEAD.
+    ///
+    /// Traverses every current-state page using a fresh cache and the existing
+    /// 32-range/512-KiB session budget and a 256-page traversal limit.
+    /// Errors return no partial inventory.
+    /// Paths can conservatively include directories searched during resolution.
+    /// This neither registers protection nor inventories other historical tokens.
+    pub async fn dependency_paths(&self) -> Result<(Vec<String>, Work)> {
+        let cold = Authority::with_head_codec(
+            self.authority.context.storage.clone(),
+            self.authority.context.framed,
+        );
+        let mut captured = cold.decode_capture(&self.encoded)?;
+        captured.session.read_paths = Some(Default::default());
+        let token = captured.token().clone();
+        cold.token(&token, &mut captured.session).await?;
+        let mut pending = vec![token.state];
+        let mut seen = BTreeMap::new();
+        while let Some(reference) = pending.pop() {
+            if let Some(previous) = seen.get(&reference.digest) {
+                if previous != &reference {
+                    return Err(invalid("inventory page reference differs"));
+                }
+                continue;
+            }
+            // Inline pages are bounded by HEAD; external pages by the read budget.
+            if seen.len() >= 256 {
+                return Err(Error::Backpressure("capture inventory page budget"));
+            }
+            let node = cold.node(&reference, &mut captured.session).await?;
+            seen.insert(reference.digest.clone(), reference);
+            if let Node::Branch(children) = node.as_ref() {
+                pending.extend(children.iter().cloned());
+            }
+        }
+        Ok((
+            captured
+                .session
+                .read_paths
+                .take()
+                .unwrap_or_default()
+                .into_iter()
+                .collect(),
+            captured.session.work,
+        ))
+    }
+
     /// Returns the exact experimental revision; never a production StateToken.
     pub fn token(&self) -> &Token {
         &self.session.head.current

@@ -29,15 +29,16 @@ cargo check --workspace --all-features
 ### Editor checks and the shared Cargo target
 
 Point rust-analyzer checks in all Git worktrees to the main checkout's
-`target/` directory so each new worktree can reuse compiled dependencies.
-Run this from any worktree to get the shared path.
+`target/` directory so each new worktree can reuse compiled dependencies that
+match its toolchain and features. Run this from any worktree to get the shared
+path. The command requires Git 2.31 or later.
 
 ```bash
 echo "$(dirname "$(git rev-parse --path-format=absolute --git-common-dir)")/target"
 ```
 
 Set `CARGO_TARGET_DIR` to that path in `rust-analyzer.cargo.extraEnv` in your
-per-user or local editor settings. Keep the absolute path out of committed
+per-user (user-level) editor settings. Keep the absolute path out of committed
 config because it is specific to your machine.
 
 An explicit `CARGO_TARGET_DIR` or `--target-dir` overrides the shared default.

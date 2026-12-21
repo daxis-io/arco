@@ -345,6 +345,39 @@ async fn governed_root(catalog: &ScopedStorage, uri: &str) -> Result<String> {
     }
 }
 
+/// Validates a caller-named allocation target and intent without touching storage,
+/// so a malformed request is refused before any catalog authority opens.
+///
+/// # Errors
+///
+/// Returns a validation error for a malformed name or allocation intent.
+pub fn validate_named_allocation(
+    catalog: &str,
+    schema: &str,
+    table: &str,
+    allocation: &ManagedDeltaAllocation,
+) -> Result<()> {
+    ManagedDeltaTarget::new(catalog, schema, table)?;
+    allocation.validate()
+}
+
+/// Refuses unless the scope's analytical prefix under `root` is governed by a
+/// managed root. Named allocation runs this before the writer claims the
+/// operation key, so a refused root leaves no durable reservation.
+///
+/// # Errors
+///
+/// Returns `403` `managed_delta_root_not_governed` for an ungoverned or revoked root,
+/// and governance read errors otherwise.
+pub(crate) async fn require_governed_workspace_root(
+    catalog: &ScopedStorage,
+    root: &ManagedDeltaStorage,
+) -> Result<()> {
+    governed_root(catalog, &root.workspace_uri(catalog))
+        .await
+        .map(|_| ())
+}
+
 /// Tests whether the table has an allocation record, including after a catalog drop.
 ///
 /// # Errors

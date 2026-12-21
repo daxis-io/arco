@@ -5,11 +5,14 @@ use arco_catalog::authz::enforce::CatalogCaller;
 use arco_catalog::authz::formats::{
     FORMAT_MARKER_PATH, FormatCapabilityMarkerV1, MarkerAttestation,
 };
+use arco_catalog::catalog_authority::CatalogAuthorityBindings;
 use arco_catalog::event_writer::EventWriter;
+use arco_catalog::metastore::events::TableSecurableRecord;
 use arco_catalog::metastore::ledger::protocol::{
     LEDGER_PROTOCOL_ACTIVATION_PATH, LedgerDrainAttestation, LedgerProtocolActivationV1,
 };
 use arco_catalog::tier1_events::CatalogDdlEvent;
+use arco_catalog::tier1_writer::table_securable_delivery::deliver_selected_table_securables;
 use arco_catalog::{CatalogAuthority, Tier1Writer};
 use arco_core::{CatalogDomain, EventId};
 use arco_uc::{CompiledPermissionSource, MetastorePermissionSource};
@@ -21,7 +24,7 @@ const ADMIN: &str = "explicit-admin";
     clippy::too_many_lines,
     reason = "keep the lifecycle assertions in commit order"
 )]
-async fn registered_table_can_receive_select_and_read_without_a_fixture_table_securable() {
+async fn retirement_preserves_grants_on_other_enrolled_tables() {
     let backend = Arc::new(MemoryBackend::new());
     let storage = ScopedStorage::new(backend.clone(), TENANT, WORKSPACE).unwrap();
     activate_owned_ledger(&storage).await;
@@ -49,10 +52,7 @@ async fn registered_table_can_receive_select_and_read_without_a_fixture_table_se
     let replay = create(&restarted, "orders", opts()).await;
     assert_eq!(replay.id, table.id);
     assert_eq!(selected_event(&storage).await, create_event);
-    restarted
-        .reconcile_table_securable(create_event)
-        .await
-        .unwrap();
+    model_previous_enrollment(&storage, &table.id).await;
     let registered_at = ledger.latest_watermark().await.unwrap();
     restarted
         .reconcile_table_securable(create_event)
@@ -127,6 +127,15 @@ async fn registered_table_can_receive_select_and_read_without_a_fixture_table_se
         parquet
     );
 
+    let unaffected = create(&restarted, "unaffected", WriteOptions::default()).await;
+    model_previous_enrollment(&storage, &unaffected.id).await;
+    append(
+        &storage,
+        [explicit_grant(&unaffected.id, "TABLE", READER, "SELECT")],
+    )
+    .await;
+    publish(&storage).await;
+
     let renamed = restarted
         .rename_table(
             "default",
@@ -174,11 +183,11 @@ async fn registered_table_can_receive_select_and_read_without_a_fixture_table_se
         .drop_table("default", "analytics", "renamed", WriteOptions::default())
         .await
         .unwrap();
-    let drop_event = selected_event(&storage).await;
-    restarted
-        .reconcile_table_securable(drop_event)
+    let bindings = CatalogAuthorityBindings::default();
+    let report = deliver_selected_table_securables(&storage, &bindings, 32)
         .await
         .unwrap();
+    assert_eq!(report.retired, 1);
     restarted
         .reconcile_table_securable(create_event)
         .await
@@ -211,11 +220,17 @@ async fn registered_table_can_receive_select_and_read_without_a_fixture_table_se
 
     let replacement = create(&restarted, "renamed", WriteOptions::default()).await;
     assert_ne!(replacement.id, table.id);
-    restarted
-        .reconcile_table_securable(selected_event(&storage).await)
-        .await
-        .unwrap();
+    model_previous_enrollment(&storage, &replacement.id).await;
     publish(&storage).await;
+    assert_eq!(
+        router
+            .clone()
+            .oneshot(read(&unaffected.id))
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
     assert_eq!(
         router
             .oneshot(read(&replacement.id))
@@ -227,7 +242,7 @@ async fn registered_table_can_receive_select_and_read_without_a_fixture_table_se
 }
 
 #[tokio::test]
-async fn cascade_drop_witness_retires_even_if_create_delivery_is_late() {
+async fn schema_cascade_uses_its_selected_table_drop_witness() {
     let backend = Arc::new(MemoryBackend::new());
     let storage = ScopedStorage::new(backend, TENANT, WORKSPACE).unwrap();
     activate_owned_ledger(&storage).await;
@@ -235,30 +250,17 @@ async fn cascade_drop_witness_retires_even_if_create_delivery_is_late() {
     let authority = open(&storage);
     let table = create(&authority, "orders", WriteOptions::default()).await;
     let registered = selected_event(&storage).await;
-    let writer = EventWriter::new(storage.clone());
-    let before = writer.list_events(CatalogDomain::Catalog).await.unwrap();
+    model_previous_enrollment(&storage, &table.id).await;
     authority
         .delete_schema("default", "analytics", true, WriteOptions::default())
         .await
         .unwrap();
-    for path in writer.list_events(CatalogDomain::Catalog).await.unwrap() {
-        if before.contains(&path) {
-            continue;
-        }
-        let bytes = writer.read_event_file(&path).await.unwrap();
-        let value: Value = serde_json::from_slice(&bytes).unwrap();
-        if value["payload"]["kind"] == "table_dropped" {
-            let id = path
-                .rsplit('/')
-                .next()
-                .unwrap()
-                .strip_suffix(".json")
-                .unwrap()
-                .parse()
-                .unwrap();
-            authority.reconcile_table_securable(id).await.unwrap();
-        }
-    }
+    let report =
+        deliver_selected_table_securables(&storage, &CatalogAuthorityBindings::default(), 32)
+            .await
+            .unwrap();
+    assert_eq!(report.retired, 1);
+    let writer = EventWriter::new(storage.clone());
     // An event file on its own is not a commit.
     let unwitnessed = writer
         .append(
@@ -363,6 +365,26 @@ async fn provision_scope(storage: &ScopedStorage, authority: &CatalogAuthority) 
     }
     append(storage, provision).await;
     publish(storage).await;
+}
+
+async fn model_previous_enrollment(storage: &ScopedStorage, table_id: &str) {
+    let manifest = Tier1Writer::new(storage.clone())
+        .read_manifest()
+        .await
+        .unwrap()
+        .catalog;
+    append(
+        storage,
+        [MetastoreMutation::TableSecurableChanged(
+            TableSecurableRecord {
+                table_id: table_id.into(),
+                catalog_event_id: manifest.watermark_event_id.unwrap().parse().unwrap(),
+                catalog_snapshot_version: manifest.snapshot_version,
+                retired: false,
+            },
+        )],
+    )
+    .await;
 }
 
 async fn selected_event(storage: &ScopedStorage) -> EventId {

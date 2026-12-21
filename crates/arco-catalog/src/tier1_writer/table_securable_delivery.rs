@@ -1,7 +1,8 @@
 //! Bounded off-request delivery from the pointer-selected legacy catalog history.
 
 use bytes::Bytes;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde_json::Value;
 
 use arco_core::storage::{StorageBackend, WritePrecondition, WriteResult};
 use arco_core::storage_keys::LedgerKey;
@@ -19,13 +20,13 @@ use crate::parquet_util::{
     CatalogCommitEventWitness, CatalogCommitRecord, decode_catalog_commit_event_witnesses,
 };
 use crate::tier1_events::{
-    CatalogDdlEvent, CatalogDdlEventV2, CatalogDdlEventV3, CatalogDdlEventV4,
+    CatalogDdlEvent, CatalogDdlEventV2, CatalogDdlEventV3, CatalogDdlEventV4, keeps_every_field,
 };
 use crate::{CatalogWriter, Tier1Writer};
 
 use super::{SelectedCatalogCommitHistoryAvailability, SelectedCatalogTransactionPublication};
 
-const CURSOR_PATH: &str = "admin/table-securable-retirement/v1/cursor.json";
+const CURSOR_PATH: &str = "admin/table-securable-retirement/v2/cursor.json";
 const MAX_EVENTS: usize = 32;
 
 #[derive(Deserialize, Serialize)]
@@ -54,7 +55,8 @@ pub struct DeliveryReport {
     pub non_parquet_updates: usize,
     /// Non-Parquet registrations outside this delivery contract.
     pub unsupported_registrations: usize,
-    /// More work exists at the selected snapshot.
+    /// This run left witnesses in its selected snapshot, or observed a different
+    /// selected snapshot during its final check.
     pub more: bool,
 }
 
@@ -114,6 +116,8 @@ pub async fn deliver_selected_table_securables(
 
     let mut report = DeliveryReport::default();
     let writer = CatalogWriter::new(storage.clone());
+    // Commit witnesses sort by ID within each revision. The catalog publisher
+    // admits events above the preceding revision's watermark.
     let mut previous_id = cursor
         .as_ref()
         .map(|cursor| cursor.witness.event_id.clone());
@@ -163,8 +167,11 @@ pub async fn deliver_selected_table_securables(
             }
         }
     }
-    let (_, current_version) = tier1.load_stable_catalog_manifest_pointer().await?;
-    report.more = current_version != history.pointer_version;
+    let (current, _) = tier1.load_selected_catalog_manifest().await?;
+    let scanned = &history.current.value;
+    report.more = current.value.snapshot_version != scanned.snapshot_version
+        || current.value.snapshot_path != scanned.snapshot_path
+        || current.value.watermark_event_id != scanned.watermark_event_id;
     Ok(report)
 }
 
@@ -297,7 +304,13 @@ async fn recover_event(
             }
             report.retired += 1;
         }
-        _ => {}
+        Some(
+            CatalogDdlEvent::NamespaceCreated { .. }
+            | CatalogDdlEvent::NamespaceUpdated { .. }
+            | CatalogDdlEvent::NamespaceDeleted { .. }
+            | CatalogDdlEvent::TableRenamed { .. },
+        )
+        | None => {}
     }
     Ok(())
 }
@@ -308,35 +321,43 @@ fn invalid_ddl(error: &serde_json::Error) -> CatalogError {
     }
 }
 
-fn decode_ddl(bytes: &[u8]) -> Result<Option<CatalogDdlEvent>> {
-    let envelope: CatalogEvent<serde_json::Value> =
-        serde_json::from_slice(bytes).map_err(|error| invalid_ddl(&error))?;
+pub(super) fn decode_ddl(bytes: &[u8]) -> Result<Option<CatalogDdlEvent>> {
+    let raw = serde_json::from_slice(bytes).map_err(|error| invalid_ddl(&error))?;
+    let envelope: CatalogEvent<Value> = decode_known_fields(&raw)?;
     envelope.validate()?;
     if envelope.event_type != CatalogDdlEvent::EVENT_TYPE {
         return Err(history_gap("unsupported selected event type"));
     }
-    let payload = envelope.payload;
+    let payload = &envelope.payload;
     match envelope.event_version {
-        CatalogDdlEvent::EVENT_VERSION => {
-            return serde_json::from_value(payload)
-                .map(Some)
-                .map_err(|error| invalid_ddl(&error));
-        }
-        CatalogDdlEventV2::EVENT_VERSION => {
-            serde_json::from_value::<CatalogDdlEventV2>(payload)
-                .map_err(|error| invalid_ddl(&error))?;
-        }
-        CatalogDdlEventV3::EVENT_VERSION => {
-            serde_json::from_value::<CatalogDdlEventV3>(payload)
-                .map_err(|error| invalid_ddl(&error))?;
-        }
-        CatalogDdlEventV4::EVENT_VERSION => {
-            serde_json::from_value::<CatalogDdlEventV4>(payload)
-                .map_err(|error| invalid_ddl(&error))?;
-        }
-        _ => return Err(history_gap("unsupported selected DDL version")),
+        CatalogDdlEvent::EVENT_VERSION => decode_known_fields(payload).map(Some),
+        CatalogDdlEventV2::EVENT_VERSION => match decode_known_fields(payload)? {
+            CatalogDdlEventV2::CatalogCreated { .. } => Ok(None),
+        },
+        CatalogDdlEventV3::EVENT_VERSION => match decode_known_fields(payload)? {
+            // The catalog-delete event only removes an empty parent. Force
+            // deletes publish each table drop as a distinct v1 witness.
+            CatalogDdlEventV3::CatalogUpdated { .. } | CatalogDdlEventV3::CatalogDeleted { .. } => {
+                Ok(None)
+            }
+        },
+        CatalogDdlEventV4::EVENT_VERSION => match decode_known_fields(payload)? {
+            CatalogDdlEventV4::CatalogRenamed { .. }
+            | CatalogDdlEventV4::NamespaceRenamed { .. } => Ok(None),
+        },
+        version => Err(history_gap(format!(
+            "unsupported selected DDL version {version}"
+        ))),
     }
-    Ok(None)
+}
+
+fn decode_known_fields<T: DeserializeOwned + Serialize>(payload: &Value) -> Result<T> {
+    let decoded = T::deserialize(payload).map_err(|error| invalid_ddl(&error))?;
+    let known = serde_json::to_value(&decoded).map_err(|error| invalid_ddl(&error))?;
+    if !keeps_every_field(payload, &known) {
+        return Err(history_gap("unsupported selected DDL fields or values"));
+    }
+    Ok(decoded)
 }
 
 async fn load_cursor(storage: &ScopedStorage) -> Result<(Option<Cursor>, WritePrecondition)> {

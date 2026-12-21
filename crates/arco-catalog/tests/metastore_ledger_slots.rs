@@ -20,6 +20,7 @@ use arco_catalog::authz::formats::{
 };
 use arco_catalog::metastore::events::{
     LifecycleState, MetastoreEvent, MetastoreMutation, PrincipalKind, PrincipalRecord,
+    TableSecurableRecord,
 };
 use arco_catalog::metastore::ledger::protocol::{
     LEDGER_PROTOCOL_ACTIVATION_PATH, LEDGER_PROTOCOL_NOT_ACTIVE, LedgerDrainAttestation,
@@ -733,11 +734,37 @@ async fn adopting_an_in_flight_intent_produces_identical_bytes() {
     }
 }
 
+// Historical #780 enrollment fixture. New reconciliation cannot create this record.
+async fn historical_registration(
+    storage: &ScopedStorage,
+    table_id: String,
+    sequence: u64,
+) -> arco_catalog::Result<MetastoreEvent> {
+    let manifest = arco_catalog::Tier1Writer::new(storage.clone())
+        .read_manifest()
+        .await?
+        .catalog;
+    let event_id = manifest
+        .watermark_event_id
+        .expect("registration witness")
+        .parse()?;
+    let scope = ControlPlaneScope::workspace_alias(storage.tenant_id(), storage.workspace_id())?;
+    Ok(MetastoreEvent::new_scoped(
+        &scope,
+        format!("catalog-table-{event_id}"),
+        sequence,
+        MetastoreMutation::TableSecurableChanged(TableSecurableRecord {
+            table_id,
+            catalog_event_id: event_id,
+            catalog_snapshot_version: manifest.snapshot_version,
+            retired: false,
+        }),
+    ))
+}
+
 #[tokio::test]
 async fn table_registration_retries_after_the_slot_intent_lands() {
-    use arco_catalog::{
-        CatalogAuthority, RegisterTableRequest, Tier1Compactor, Tier1Writer, WriteOptions,
-    };
+    use arco_catalog::{CatalogAuthority, RegisterTableRequest, Tier1Compactor, WriteOptions};
 
     let fixture = fixture();
     activate(&fixture.storage).await;
@@ -768,17 +795,15 @@ async fn table_registration_retries_after_the_slot_intent_lands() {
         )
         .await
         .expect("table");
-    let event_id = Tier1Writer::new(fixture.storage.clone())
-        .read_manifest()
+    let event = historical_registration(&fixture.storage, table.id.clone(), 1)
         .await
-        .expect("selected manifest")
-        .catalog
-        .watermark_event_id
-        .expect("table event")
-        .parse()
-        .expect("event ID");
+        .expect("historical enrollment");
+    let MetastoreMutation::TableSecurableChanged(record) = &event.mutation else {
+        panic!("historical registration fixture");
+    };
+    let event_id = record.catalog_event_id;
     assert!(matches!(
-        open().reconcile_table_securable(event_id).await,
+        fixture.ledger.append_owned(&event).await,
         Err(CatalogError::UnsupportedAuthorityFormat { .. })
     ));
     assert!(
@@ -788,8 +813,8 @@ async fn table_registration_retries_after_the_slot_intent_lands() {
     );
     publish_marker(&fixture.storage).await;
     let mut paused = fixture.backend.pause_put(&reservation_key(1));
-    let authority = open();
-    let delivery = tokio::spawn(async move { authority.reconcile_table_securable(event_id).await });
+    let ledger = fixture.ledger.clone();
+    let delivery = tokio::spawn(async move { ledger.append_owned(&event).await });
     tokio::time::timeout(Duration::from_secs(10), paused.arrived())
         .await
         .expect("delivery reached reservation after committing its slot intent");
@@ -829,10 +854,7 @@ async fn selected_drop_recovers_publication_after_tombstone_commit() -> arco_cat
         load_published_storage_governance, publish_current_metastore_projection,
     };
     use arco_catalog::tier1_writer::table_securable_delivery::deliver_selected_table_securables;
-    use arco_catalog::{
-        CatalogAuthority, CatalogWriter, RegisterTableRequest, Tier1Compactor, Tier1Writer,
-        WriteOptions,
-    };
+    use arco_catalog::{CatalogWriter, RegisterTableRequest, Tier1Compactor, WriteOptions};
 
     let fixture = fixture();
     let storage = &fixture.storage;
@@ -863,20 +885,8 @@ async fn selected_drop_recovers_publication_after_tombstone_commit() -> arco_cat
             WriteOptions::default(),
         )
         .await?;
-    // Model an existing #780 enrollment, created from its actual selected DDL
-    // before the retirement maintenance path is invoked.
-    let manifest = Tier1Writer::new(storage.clone()).read_manifest().await?;
-    let event_id = manifest
-        .catalog
-        .watermark_event_id
-        .expect("registration witness")
-        .parse()?;
-    CatalogAuthority::legacy_existing(
-        storage.clone(),
-        Arc::new(Tier1Compactor::new(storage.clone())),
-    )
-    .reconcile_table_securable(event_id)
-    .await?;
+    let previous = historical_registration(storage, table.id.clone(), 2).await?;
+    fixture.ledger.append_owned(&previous).await?;
     publish_current_metastore_projection(storage, &ProjectionRegistry::default()).await?;
     let bindings = CatalogAuthorityBindings::default();
     let scanned = deliver_selected_table_securables(storage, &bindings, 32).await?;
@@ -912,8 +922,19 @@ async fn selected_drop_recovers_publication_after_tombstone_commit() -> arco_cat
     ));
 
     let resumed = ScopedStorage::new(fixture.backend.clone(), TENANT, WORKSPACE)?;
-    let report = deliver_selected_table_securables(&resumed, &bindings, 32).await?;
-    assert_eq!(report.retired, 1);
+    fixture.backend.inject(
+        Fault::FailPut,
+        "admin/table-securable-retirement/v2/cursor.json",
+    );
+    assert!(
+        deliver_selected_table_securables(&resumed, &bindings, 32)
+            .await
+            .is_err()
+    );
+    assert!(fixture.backend.unconsumed_fault_suffixes().is_empty());
+    assert_eq!(fixture.ledger.latest_watermark().await?, watermark);
+    load_published_storage_governance(storage).await?;
+    retry_drop_while_catalog_pointer_refreshes(&fixture, resumed).await?;
     assert_eq!(fixture.ledger.latest_watermark().await?, watermark);
     assert_eq!(fixture.ledger.load_events().await?.len(), 3);
     load_published_storage_governance(storage).await?;
@@ -923,6 +944,37 @@ async fn selected_drop_recovers_publication_after_tombstone_commit() -> arco_cat
             .examined,
         0
     );
+    Ok(())
+}
+
+async fn retry_drop_while_catalog_pointer_refreshes(
+    fixture: &Fixture,
+    resumed: ScopedStorage,
+) -> arco_catalog::Result<()> {
+    use arco_catalog::catalog_authority::CatalogAuthorityBindings;
+    use arco_catalog::tier1_writer::table_securable_delivery::deliver_selected_table_securables;
+    let bindings = CatalogAuthorityBindings::default();
+    let mut paused = fixture
+        .backend
+        .pause_put("admin/table-securable-retirement/v2/cursor.json");
+    let delivery =
+        tokio::spawn(
+            async move { deliver_selected_table_securables(&resumed, &bindings, 32).await },
+        );
+    tokio::time::timeout(Duration::from_secs(10), paused.arrived())
+        .await
+        .expect("publication completed before checkpoint");
+    let tier1 = arco_catalog::Tier1Writer::new(fixture.storage.clone());
+    let guard = tier1.acquire_lock(Duration::from_secs(30), 1).await?;
+    tier1.update_locked(&guard, |_| Ok(())).await?;
+    guard.release().await?;
+    paused.release();
+    let report = delivery.await.expect("maintenance joins")?;
+    assert!(
+        !report.more,
+        "pointer-only publication leaves the selected snapshot unchanged"
+    );
+    assert_eq!(report.retired, 1);
     Ok(())
 }
 

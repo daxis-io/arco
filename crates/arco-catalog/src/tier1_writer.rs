@@ -1322,8 +1322,6 @@ impl Tier1Writer {
         &self,
         event_id: EventId,
     ) -> Result<(crate::tier1_events::CatalogDdlEvent, u64)> {
-        use crate::tier1_events::CatalogDdlEvent;
-
         let id = event_id.to_string();
         let path = LedgerKey::event(CatalogDomain::Catalog, &id);
         let bytes = self.storage.get_raw(path.as_ref()).await?;
@@ -1334,19 +1332,12 @@ impl Tier1Writer {
                 message: "table securable requires a selected catalog DDL witness".into(),
             });
         };
-        let event: CatalogEvent<CatalogDdlEvent> =
-            serde_json::from_slice(&bytes).map_err(|error| CatalogError::Serialization {
-                message: format!("invalid table DDL event: {error}"),
-            })?;
-        event.validate()?;
-        if event.event_type != CatalogDdlEvent::EVENT_TYPE
-            || event.event_version != CatalogDdlEvent::EVENT_VERSION
-        {
-            return Err(CatalogError::Validation {
-                message: "unsupported table DDL envelope".into(),
-            });
-        }
-        Ok((event.payload, publication.manifest.snapshot_version))
+        let ddl = table_securable_delivery::decode_ddl(&bytes)?.ok_or_else(|| {
+            CatalogError::UnsupportedOperation {
+                message: "selected catalog event carries no table DDL".into(),
+            }
+        })?;
+        Ok((ddl, publication.manifest.snapshot_version))
     }
 
     async fn find_published_catalog_transaction_event_in_history(

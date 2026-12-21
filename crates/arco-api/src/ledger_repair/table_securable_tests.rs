@@ -4,15 +4,61 @@ use arco_catalog::authz::formats::{
     FormatCapabilityMarkerV1, MarkerAttestation, publish_format_marker,
 };
 use arco_catalog::event_writer::EventWriter;
+use arco_catalog::metastore::events::{
+    CatalogObjectRecord, LifecycleState, MetastoreEvent, MetastoreMutation, TableSecurableRecord,
+};
 use arco_catalog::metastore::ledger::protocol::{LedgerDrainAttestation, activate_ledger_protocol};
 use arco_catalog::tier1_events::CatalogDdlEvent;
 use arco_catalog::{
-    CatalogAuthority, CatalogError, CatalogWriter, RegisterTableRequest, Table, TablePatch,
-    Tier1Compactor, Tier1Writer, WriteOptions,
+    CatalogAuthority, CatalogError, CatalogPatch, CatalogWriter, RegisterTableInSchemaRequest,
+    RegisterTableRequest, SchemaPatch, Table, TablePatch, Tier1Compactor, Tier1Writer,
+    WriteOptions,
 };
 use arco_core::storage_keys::LedgerKey;
-use arco_core::{CatalogDomain, MemoryBackend};
+use arco_core::{CatalogDomain, EventId, MemoryBackend, WritePrecondition};
+use serde_json::json;
+use std::collections::BTreeMap;
 use std::sync::Arc;
+
+const CURSOR: &str = "admin/table-securable-retirement/v2/cursor.json";
+
+fn authority(storage: &ScopedStorage) -> CatalogAuthority {
+    CatalogAuthority::legacy_existing(
+        storage.clone(),
+        Arc::new(Tier1Compactor::new(storage.clone())),
+    )
+}
+
+async fn registration(storage: &ScopedStorage, table_id: &str) -> Result<TableSecurableRecord> {
+    let manifest = Tier1Writer::new(storage.clone())
+        .read_manifest()
+        .await?
+        .catalog;
+    Ok(TableSecurableRecord {
+        table_id: table_id.into(),
+        catalog_event_id: manifest
+            .watermark_event_id
+            .context("registration witness")?
+            .parse()?,
+        catalog_snapshot_version: manifest.snapshot_version,
+        retired: false,
+    })
+}
+
+async fn append_previous(storage: &ScopedStorage, mutation: MetastoreMutation) -> Result<()> {
+    let scope = ControlPlaneScope::workspace_alias(storage.tenant_id(), storage.workspace_id())?;
+    let ledger = MetastoreLedger::new(storage.clone())?;
+    let (_, sequence) = ledger.governance_mutation_view().await?;
+    ledger
+        .append_owned(&MetastoreEvent::new_scoped(
+            &scope,
+            format!("old-event-{sequence}"),
+            sequence,
+            mutation,
+        ))
+        .await?;
+    Ok(())
+}
 
 async fn prepare(storage: &ScopedStorage) -> Result<CatalogWriter> {
     activate_ledger_protocol(
@@ -87,6 +133,19 @@ async fn maintenance_discovers_and_resumes_without_enrolling_uuids() -> Result<(
     writer
         .drop_table("sales", "delta_orders", WriteOptions::default())
         .await?;
+    let delta_drop = Tier1Writer::new(storage.clone())
+        .read_manifest()
+        .await?
+        .catalog
+        .watermark_event_id
+        .context("Delta drop witness")?
+        .parse()?;
+    assert!(matches!(
+        authority(&storage)
+            .reconcile_table_securable(delta_drop)
+            .await,
+        Err(CatalogError::UnsupportedOperation { .. })
+    ));
     for format in ["delta", "parquet"] {
         let current = writer
             .update_table(
@@ -203,19 +262,10 @@ async fn maintenance_stops_at_a_missing_selected_event() -> Result<()> {
     let storage = ScopedStorage::new(Arc::new(MemoryBackend::new()), "acme", "ws")?;
     let writer = prepare(&storage).await?;
     let table = register(&writer, "orders", "parquet").await?;
-    let manifest = Tier1Writer::new(storage.clone()).read_manifest().await?;
-    let registered = manifest
-        .catalog
-        .watermark_event_id
-        .context("registration watermark")?
-        .parse()?;
-    CatalogAuthority::legacy_existing(
-        storage.clone(),
-        Arc::new(Tier1Compactor::new(storage.clone())),
-    )
-    .reconcile_table_securable(registered)
-    .await?;
+    let previous = registration(&storage, &table.id).await?;
+    append_previous(&storage, MetastoreMutation::TableSecurableChanged(previous)).await?;
     repair(&storage, 32).await?;
+    let cursor = storage.get_raw(CURSOR).await?;
     writer
         .drop_table("sales", "orders", WriteOptions::default())
         .await?;
@@ -236,6 +286,7 @@ async fn maintenance_stops_at_a_missing_selected_event() -> Result<()> {
         Some(CatalogError::InvariantViolation { .. })
     ));
     assert!(error.to_string().contains("selected event"));
+    assert_eq!(storage.get_raw(CURSOR).await?, cursor);
     let ledger = MetastoreLedger::new(storage.clone())?;
     let before = ledger.latest_watermark().await?;
     assert!(
@@ -248,11 +299,7 @@ async fn maintenance_stops_at_a_missing_selected_event() -> Result<()> {
     );
 
     storage
-        .put_raw(
-            path.as_ref(),
-            bytes,
-            arco_core::WritePrecondition::DoesNotExist,
-        )
+        .put_raw(path.as_ref(), bytes, WritePrecondition::DoesNotExist)
         .await?;
     assert_eq!(repair(&storage, 32).await?["retired"], 1);
     let after = ledger.latest_watermark().await?;
@@ -267,5 +314,256 @@ async fn maintenance_stops_at_a_missing_selected_event() -> Result<()> {
     );
     assert_eq!(repair(&storage, 32).await?["examined"], 0);
     assert_eq!(ledger.latest_watermark().await?, after);
+    Ok(())
+}
+
+#[tokio::test]
+async fn maintenance_refuses_generic_table_collisions_before_skipping_a_drop() -> Result<()> {
+    for lifecycle_state in [
+        LifecycleState::Active,
+        LifecycleState::Disabled,
+        LifecycleState::Deleted,
+    ] {
+        let storage = ScopedStorage::new(Arc::new(MemoryBackend::new()), "acme", "ws")?;
+        let writer = prepare(&storage).await?;
+        let table = register(&writer, "orders", "parquet").await?;
+        repair(&storage, 32).await?;
+        let cursor = storage.get_raw(CURSOR).await?;
+        append_previous(
+            &storage,
+            MetastoreMutation::CatalogObjectUpserted(CatalogObjectRecord {
+                object_id: table.id,
+                object_type: "Table".into(),
+                qualified_name: "default.sales.orders".into(),
+                owner: "operator".into(),
+                lifecycle_state,
+                updated_at_ms: 1,
+                properties: BTreeMap::new(),
+            }),
+        )
+        .await?;
+        writer
+            .drop_table("sales", "orders", WriteOptions::default())
+            .await?;
+
+        let error = repair(&storage, 32)
+            .await
+            .err()
+            .context("generic TABLE overlap must block")?;
+        assert!(matches!(
+            error.downcast_ref::<CatalogError>(),
+            Some(CatalogError::PreconditionFailed { message }) if message.contains("requires migration")
+        ));
+        assert_eq!(storage.get_raw(CURSOR).await?, cursor);
+        let ledger = MetastoreLedger::new(storage)?;
+        assert_eq!(ledger.load_events().await?.len(), 1);
+        assert!(ledger.replay().await?.table_securables.is_empty());
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn late_enrollment_is_fenced_and_old_cursor_is_replayed() -> Result<()> {
+    let storage = ScopedStorage::new(Arc::new(MemoryBackend::new()), "acme", "ws")?;
+    let writer = prepare(&storage).await?;
+    let table = register(&writer, "orders", "parquet").await?;
+    let previous = registration(&storage, &table.id).await?;
+    writer
+        .drop_table("sales", "orders", WriteOptions::default())
+        .await?;
+    assert_eq!(repair(&storage, 32).await?["unenrolled_drops"], 1);
+
+    let refused = authority(&storage)
+        .reconcile_table_securable(previous.catalog_event_id)
+        .await;
+    assert!(matches!(
+        refused,
+        Err(CatalogError::UnsupportedOperation { .. })
+    ));
+    let ledger = MetastoreLedger::new(storage.clone())?;
+    assert!(ledger.load_events().await?.is_empty());
+
+    // Reproduce a v1 checkpoint that consumed the drop before an older
+    // enrollment caller committed the registration.
+    let v1 = "admin/table-securable-retirement/v1/cursor.json";
+    let old_cursor = storage.get_raw(CURSOR).await?;
+    storage
+        .put_raw(v1, old_cursor.clone(), WritePrecondition::DoesNotExist)
+        .await?;
+    storage.delete(CURSOR).await?;
+    append_previous(&storage, MetastoreMutation::TableSecurableChanged(previous)).await?;
+
+    assert_eq!(repair(&storage, 32).await?["retired"], 1);
+    assert!(
+        ledger
+            .replay()
+            .await?
+            .table_securables
+            .get(&table.id)
+            .is_some_and(|record| record.retired)
+    );
+    assert_eq!(storage.get_raw(v1).await?, old_cursor);
+    Ok(())
+}
+
+#[tokio::test]
+async fn catalog_cascade_retires_v1_drops_and_consumes_only_neutral_v2_to_v4_records() -> Result<()>
+{
+    let storage = ScopedStorage::new(Arc::new(MemoryBackend::new()), "acme", "ws")?;
+    prepare(&storage).await?;
+    let catalog = authority(&storage);
+    catalog
+        .create_catalog_with_metadata("project", None, None, None, WriteOptions::default())
+        .await?;
+    catalog
+        .create_schema_with_metadata(
+            "project",
+            "sales",
+            None,
+            None,
+            None,
+            WriteOptions::default(),
+        )
+        .await?;
+    let mut table_ids = Vec::new();
+    for name in ["a", "b"] {
+        let table = catalog
+            .register_table(
+                "project",
+                "sales",
+                RegisterTableInSchemaRequest {
+                    name: name.into(),
+                    description: None,
+                    location: None,
+                    format: Some("parquet".into()),
+                    table_type: None,
+                    properties: None,
+                    columns: Vec::new(),
+                },
+                WriteOptions::default(),
+            )
+            .await?;
+        let previous = registration(&storage, &table.id).await?;
+        append_previous(&storage, MetastoreMutation::TableSecurableChanged(previous)).await?;
+        table_ids.push(table.id);
+    }
+    catalog
+        .patch_catalog(
+            "project",
+            CatalogPatch {
+                description: Some(Some("v3 metadata update".into())),
+                ..CatalogPatch::default()
+            },
+            WriteOptions::default(),
+        )
+        .await?;
+    catalog
+        .patch_catalog(
+            "project",
+            CatalogPatch {
+                new_name: Some("renamed".into()),
+                ..CatalogPatch::default()
+            },
+            WriteOptions::default(),
+        )
+        .await?;
+    catalog
+        .patch_schema(
+            "renamed",
+            "sales",
+            SchemaPatch {
+                new_name: Some("north".into()),
+                ..SchemaPatch::default()
+            },
+            WriteOptions::default(),
+        )
+        .await?;
+    assert_eq!(repair(&storage, 32).await?["deferred_registrations"], 2);
+    let ledger = MetastoreLedger::new(storage.clone())?;
+    assert_eq!(ledger.load_events().await?.len(), 2);
+
+    catalog
+        .delete_catalog("renamed", true, WriteOptions::default())
+        .await?;
+    for expected in [1, 1, 0, 0] {
+        let report = repair(&storage, 1).await?;
+        assert_eq!(report["examined"], 1);
+        assert_eq!(report["retired"], expected);
+    }
+    assert_eq!(repair(&storage, 32).await?["examined"], 0);
+    let state = ledger.replay().await?;
+    assert!(table_ids.iter().all(|id| {
+        state
+            .table_securables
+            .get(id)
+            .is_some_and(|record| record.retired)
+    }));
+    assert_eq!(ledger.load_events().await?.len(), 4);
+    Ok(())
+}
+
+#[tokio::test]
+async fn maintenance_refuses_a_selected_compound_extension_without_moving_cursor() -> Result<()> {
+    let storage = ScopedStorage::new(Arc::new(MemoryBackend::new()), "acme", "ws")?;
+    prepare(&storage).await?;
+    repair(&storage, 32).await?;
+    let before = storage.get_raw(CURSOR).await?;
+    let tier1 = Tier1Writer::new(storage.clone());
+    let current = tier1.read_manifest().await?.catalog;
+    let event_id = EventId::generate_after(
+        current
+            .watermark_event_id
+            .map(|id| id.parse())
+            .transpose()?,
+    )?;
+    let path = LedgerKey::event(CatalogDomain::Catalog, &event_id.to_string());
+    let bytes = serde_json::to_vec(&json!({
+        "event_type": "catalog.ddl",
+        "event_version": 2,
+        "idempotency_key": "compound",
+        "occurred_at": "2026-12-21T00:00:00Z",
+        "source": "extension-fixture",
+        "payload": {
+            "kind": "catalog_created",
+            "catalog": {
+                "id": "01924a7c-8d9f-7000-8000-0000000000de",
+                "name": "extension",
+                "created_at": 1,
+                "updated_at": 1,
+                "table_drops": ["01924a7c-8d9f-7000-8000-0000000000ff"]
+            }
+        }
+    }))?;
+    let guard = tier1
+        .acquire_lock(std::time::Duration::from_secs(30), 1)
+        .await?;
+    storage
+        .put_raw(path.as_ref(), bytes.into(), WritePrecondition::DoesNotExist)
+        .await?;
+    Tier1Compactor::new(storage.clone())
+        .sync_compact(
+            "catalog",
+            vec![path.as_ref().to_owned()],
+            guard.fencing_token().sequence(),
+        )
+        .await?;
+    guard.release().await?;
+
+    let error = repair(&storage, 32)
+        .await
+        .err()
+        .context("compound event must block")?;
+    assert!(
+        error
+            .to_string()
+            .contains("unsupported selected DDL fields or values")
+    );
+    assert_eq!(storage.get_raw(CURSOR).await?, before);
+    assert!(
+        MetastoreLedger::new(storage)?
+            .load_events()
+            .await?
+            .is_empty()
+    );
     Ok(())
 }

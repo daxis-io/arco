@@ -1168,7 +1168,7 @@ impl Tier1Writer {
         ))
     }
 
-    async fn validate_selected_catalog_transaction_commit(
+    async fn validate_selected_catalog_event_commit(
         &self,
         event_bytes: &[u8],
         history: &SelectedCatalogCommitHistory,
@@ -1227,7 +1227,7 @@ impl Tier1Writer {
         }
         if witness.event_sha256 != sha256_prefixed(event_bytes) {
             return Err(CatalogError::InvariantViolation {
-                message: "published catalog transaction event differs from its intent".to_string(),
+                message: "published catalog event differs from its selected witness".to_string(),
             });
         }
         let is_current_pointer = manifest_id == history.current.value.manifest_id;
@@ -1306,12 +1306,7 @@ impl Tier1Writer {
                 }
             })?;
             return self
-                .validate_selected_catalog_transaction_commit(
-                    event_bytes,
-                    &history,
-                    commit,
-                    &witness,
-                )
+                .validate_selected_catalog_event_commit(event_bytes, &history, commit, &witness)
                 .await;
         }
         if legacy_match {
@@ -1698,7 +1693,10 @@ impl Tier1Writer {
                     message: "catalog transaction event intent is missing".to_string(),
                 })?;
             match self
-                .find_selected_catalog_transaction_event(&stored.value)
+                .find_selected_catalog_event(
+                    &stored.value.event_ids,
+                    stored.value.event_json.as_bytes(),
+                )
                 .await?
             {
                 SelectedCatalogTransactionPublication::Published(published) => {

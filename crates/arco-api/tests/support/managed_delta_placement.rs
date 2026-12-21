@@ -890,9 +890,9 @@ fn named_ensure_path(catalog: &str, schema: &str, table: &str) -> String {
     format!("/api/v1/catalogs/{catalog}/schemas/{schema}/tables/{table}/managed-delta/ensure")
 }
 
-/// Seeds one workspace's `sales.orders` target. READER holds the USE_CATALOG,
-/// USE_SCHEMA, and CREATE_TABLE admission the named route checks, and the
-/// approved root is governed when `root` is given.
+/// Seeds the workspace's `sales.orders` target and grants `READER` the
+/// `USE_CATALOG`, `USE_SCHEMA`, and `CREATE_TABLE` privileges. When given,
+/// `root` is seeded as an approved managed root.
 async fn seed_named_target(
     backend: &Arc<dyn StorageBackend>,
     tenant: &str,
@@ -1003,7 +1003,7 @@ async fn named_allocate_overlapping(
 }
 
 /// The named route allocates a non-fixture qualified target with an Arco-chosen
-/// UUIDv7 and root, replays it with the same receipt, and leaves the fixture
+/// `UUIDv7` and root, replays it with the same receipt, and leaves the fixture
 /// route's table and receipt intact in the same workspace.
 #[tokio::test]
 async fn named_managed_delta_allocates_a_qualified_target_beside_the_fixture_route() {

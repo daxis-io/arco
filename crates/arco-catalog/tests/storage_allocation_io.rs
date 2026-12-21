@@ -492,3 +492,210 @@ async fn local_validation_retains_claim_error_precedence_and_waits_for_all_reads
     );
     assert_eq!(data.writes.load(Ordering::SeqCst), 0);
 }
+
+#[tokio::test]
+async fn metastore_allocation_binds_root_and_retries_across_workspace_contexts() {
+    use arco_core::{CatalogPaths, ControlPlaneScope, ScopedStorage};
+    let registry = Arc::new(ObservedBackend::default());
+    let data = Arc::new(ObservedBackend::default());
+    let operation = uuid::Uuid::new_v4();
+    let scope = ControlPlaneScope::new("acme", "request-a", "catalog-one").unwrap();
+    let owner = || {
+        CatalogStorageProvisioner::new_metastore(
+            registry.clone(),
+            data.clone(),
+            &scope,
+            "s3://catalog",
+            operation,
+        )
+        .unwrap()
+    };
+    owner().provision().await.unwrap();
+    let scoped = ScopedStorage::new_metastore_scoped(registry.clone(), &scope).unwrap();
+    let before = scoped
+        .get_raw(arco_catalog::storage_allocation::ALLOCATION_RECORD)
+        .await
+        .unwrap();
+    let record: serde_json::Value = serde_json::from_slice(&before).unwrap();
+    assert_eq!(record["version"], 2);
+    assert_eq!(record["allocation"]["metastore"], "catalog-one");
+    assert!(record["allocation"].get("workspace").is_none());
+    let context = ControlPlaneScope::new("acme", "request-b", "catalog-one").unwrap();
+    let retry = CatalogStorageProvisioner::new_metastore(
+        registry.clone(),
+        data.clone(),
+        &context,
+        "s3://catalog",
+        operation,
+    )
+    .unwrap();
+    retry.provision().await.unwrap();
+    let checked = retry.open().await.unwrap();
+    assert_eq!(
+        scoped
+            .get_raw(arco_catalog::storage_allocation::ALLOCATION_RECORD)
+            .await
+            .unwrap(),
+        before
+    );
+    let root = format!(
+        "{}{}",
+        scope.metastore_prefix(),
+        CatalogPaths::ROOT_MANIFEST
+    );
+    assert!(checked.head(&root).await.unwrap().is_some());
+    assert!(checked.head(ROOT).await.is_err());
+    assert!(
+        checked
+            .head("tenant=acme/metastore=other/manifests/root.manifest.json")
+            .await
+            .is_err()
+    );
+    assert!(
+        checked
+            .head("tenant=other/metastore=catalog-one/manifests/root.manifest.json")
+            .await
+            .is_err()
+    );
+    assert!(
+        CatalogStorageProvisioner::new_metastore(
+            registry.clone(),
+            data.clone(),
+            &scope,
+            "s3://other",
+            operation
+        )
+        .unwrap()
+        .provision()
+        .await
+        .is_err()
+    );
+    assert!(
+        CatalogStorageProvisioner::new_metastore(
+            registry.clone(),
+            data.clone(),
+            &scope,
+            "s3://catalog",
+            uuid::Uuid::new_v4()
+        )
+        .unwrap()
+        .provision()
+        .await
+        .is_err()
+    );
+    let claim = format!(
+        "{}{}",
+        scope.metastore_prefix(),
+        arco_catalog::storage_allocation::IDENTITY_CLAIM
+    );
+    assert!(checked.delete(&claim).await.is_err());
+    registry.unavailable.store(true, Ordering::SeqCst);
+    assert!(checked.head(&root).await.is_err());
+}
+
+#[tokio::test]
+async fn metastore_allocation_rejects_existing_state_and_does_not_recreate_ready_data() {
+    use arco_core::{CatalogPaths, ControlPlaneScope, ScopedStorage};
+    let registry = Arc::new(MemoryBackend::new());
+    let data = Arc::new(MemoryBackend::new());
+    let scope = ControlPlaneScope::new("acme", "request", "catalog-one").unwrap();
+    let scoped = ScopedStorage::new_metastore_scoped(data.clone(), &scope).unwrap();
+    arco_catalog::Tier1Writer::new(scoped.clone())
+        .initialize()
+        .await
+        .unwrap();
+    let operation = uuid::Uuid::new_v4();
+    let owner = || {
+        CatalogStorageProvisioner::new_metastore(
+            registry.clone(),
+            data.clone(),
+            &scope,
+            "s3://catalog",
+            operation,
+        )
+        .unwrap()
+    };
+    assert!(owner().provision().await.is_err());
+    assert!(registry.list("").await.unwrap().is_empty());
+    assert!(
+        scoped
+            .head_raw(arco_catalog::storage_allocation::IDENTITY_CLAIM)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    // Use a separate empty root; a ready allocation may never recreate lost data.
+    let fresh = ControlPlaneScope::new("acme", "request", "fresh").unwrap();
+    let fresh_owner = || {
+        CatalogStorageProvisioner::new_metastore(
+            registry.clone(),
+            data.clone(),
+            &fresh,
+            "s3://catalog",
+            operation,
+        )
+        .unwrap()
+    };
+    fresh_owner().provision().await.unwrap();
+    let fresh_storage = ScopedStorage::new_metastore_scoped(data.clone(), &fresh).unwrap();
+    fresh_storage
+        .delete(CatalogPaths::ROOT_MANIFEST)
+        .await
+        .unwrap();
+    assert!(fresh_owner().provision().await.is_err());
+    assert!(fresh_owner().open().await.is_err());
+    assert!(
+        fresh_storage
+            .head_raw(CatalogPaths::ROOT_MANIFEST)
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn metastore_pending_retry_and_workspace_record_compatibility() {
+    use arco_catalog::storage_allocation::{ALLOCATION_RECORD, IDENTITY_CLAIM};
+    use arco_core::{ControlPlaneScope, ScopedStorage};
+    let registry = Arc::new(MemoryBackend::new());
+    let data = Arc::new(MemoryBackend::new());
+    let scope = ControlPlaneScope::new("acme", "request", "catalog-one").unwrap();
+    let operation = uuid::Uuid::new_v4();
+    let owner = || {
+        CatalogStorageProvisioner::new_metastore(
+            registry.clone(),
+            data.clone(),
+            &scope,
+            "s3://catalog",
+            operation,
+        )
+        .unwrap()
+    };
+    owner().provision().await.unwrap();
+    let registry_scope = ScopedStorage::new_metastore_scoped(registry.clone(), &scope).unwrap();
+    let data_scope = ScopedStorage::new_metastore_scoped(data.clone(), &scope).unwrap();
+    let ready = registry_scope.get_raw(ALLOCATION_RECORD).await.unwrap();
+    let pending = data_scope.get_raw(IDENTITY_CLAIM).await.unwrap();
+    // Rehearse retry after initialization but before ready selection.
+    registry_scope
+        .put_raw(ALLOCATION_RECORD, pending, WritePrecondition::None)
+        .await
+        .unwrap();
+    owner().provision().await.unwrap();
+    assert_eq!(
+        registry_scope.get_raw(ALLOCATION_RECORD).await.unwrap(),
+        ready
+    );
+    let workspace_registry = Arc::new(ObservedBackend::default());
+    let workspace_data = Arc::new(ObservedBackend::default());
+    enrolled(workspace_registry.clone(), workspace_data).await;
+    let bytes = workspace_registry.get(REGISTRY).await.unwrap();
+    let record: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(record["version"], 1);
+    let original: CatalogAllocation = serde_json::from_value(record["allocation"].clone()).unwrap();
+    assert_eq!(original.workspace, "production");
+    assert_eq!(record.as_object().unwrap().len(), 3);
+    // Old workspace-only record readers reject the metastore shape.
+    let new: serde_json::Value = serde_json::from_slice(&ready).unwrap();
+    assert!(serde_json::from_value::<CatalogAllocation>(new["allocation"].clone()).is_err());
+}

@@ -168,6 +168,7 @@ pub(crate) use retained::{RetainedSourcePublication, VerifiedRetainedPointer};
 mod authority8_tests;
 mod read_cache;
 mod read_evidence;
+mod replay_checksum;
 pub use read_cache::{
     ControlMvpReadCache, ControlMvpReadCacheConfig, ControlMvpReadCachePoolStatistics,
     ControlMvpReadCacheStatistics,
@@ -8613,28 +8614,7 @@ impl ReplayState {
     fn checksum(&self) -> Result<String> {
         #[cfg(feature = "test-utils")]
         cost::record(9, 1);
-        let digest = ReplayStateDigest {
-            logical_sequence: self.logical_sequence,
-            entries: self
-                .kv
-                .iter()
-                .map(|(key, value)| ReplayStateDigestEntry {
-                    key: key.clone(),
-                    generation: value.generation,
-                    value: (!value.tombstone).then(|| value.bytes.to_vec()),
-                    expires_at_ms: value.expires_at_ms,
-                })
-                .collect(),
-            outbox: self
-                .outbox
-                .iter()
-                .map(ControlMvpOutboxStateEntry::from_record)
-                .collect(),
-        };
-        let bytes = encode_json_vec(&digest, "control MVP replay digest")?;
-        #[cfg(feature = "test-utils")]
-        cost::record(12, bytes.len());
-        Ok(sha256_hex(&bytes))
+        replay_checksum::checksum(self)
     }
 }
 
@@ -10893,6 +10873,7 @@ fn segment_serialization_error(context: &str, error: impl fmt::Display) -> Catal
     }
 }
 
+#[cfg(test)]
 #[derive(Debug, Serialize, Deserialize)]
 struct ReplayStateDigest {
     logical_sequence: u64,

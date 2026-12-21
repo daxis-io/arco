@@ -171,6 +171,10 @@ def keyed_terminal_replay_survives_packaged_api_restart(binary, digest, actor, r
         durable = versions()
         head = s3("head-object", "--key", pointer)
         assert ("Versions", pointer, head["VersionId"], True, head["ETag"]) in durable
+        if rollback:
+            expired_replay = keyed(intent, 200)
+            assert expired_replay == expected
+            assert versions() == durable, "current replay after expiry changed durable state"
 
     if rollback:
         before_path, before = read_selected("current-expiry", durable)
@@ -178,8 +182,8 @@ def keyed_terminal_replay_survives_packaged_api_restart(binary, digest, actor, r
         identity = authority["accepted_runs"][run_id]
         assert (identity["plan_id"], identity["terminal"]) == (expected["planId"], 1)
         assert authority["permits"] == [None, None]
-        receipt("current-settled", pid=initial_pid, accept=created, replay=expected,
-                projectionStatus=404, selectedTerminal=identity["terminal"],
+        receipt("current-settled", pid=initial_pid, accept=created, replay=expired_replay,
+                httpStatus=200, projectionStatus=404, selectedTerminal=identity["terminal"],
                 attemptId=envelope["attemptId"], store=f"{endpoint}/{BUCKET}/{prefix}")
 
         old_binary, old_digest = rollback

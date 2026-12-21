@@ -12,7 +12,7 @@
     reason = "integration tests assert concrete JSON wire shapes and multi-step loopback flows"
 )]
 
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
@@ -178,7 +178,7 @@ struct ExternalOutput {
 }
 
 async fn run_external_reader(
-    python: &OsString,
+    python: &OsStr,
     base_url: &str,
     token_file: &Path,
     delta_version: i64,
@@ -248,7 +248,7 @@ async fn seed_orders_v0(
     probe: &Arc<RangeProbe>,
 ) -> (Arc<TableReadFixture>, Router, DeltaPaths, Config, String) {
     let (fixture, owner, paths) =
-        managed_delta_fixture(Arc::clone(probe), STORAGE_ROOT, WORKSPACE).await;
+        managed_delta_fixture(probe.clone(), STORAGE_ROOT, WORKSPACE).await;
     let reader_jwt = table_read_rs256_jwt(TENANT, WORKSPACE, READER);
     let log = delta_orders_commit(&fixture, &paths, 0, &[1_000, -200], None).await;
     commit_delta(&owner, &fixture.table_id, &reader_jwt, 0, &log).await;

@@ -13,6 +13,7 @@ use arco_catalog::{CatalogAuthorityBindings, CatalogProjectionMaterializer};
 use arco_core::ScopedStorage;
 use arco_core::storage::{MemoryBackend, StorageBackend};
 use arco_iceberg::{IcebergConfig, IcebergState, iceberg_router};
+use arco_uc::context::UnityCatalogRequestContext;
 use arco_uc::{UnityCatalogState, unity_catalog_router};
 use axum::Router;
 use axum::body::{Body, Bytes};
@@ -104,6 +105,24 @@ fn request_in_scope(
     };
     let body = body.map_or_else(Body::empty, |value| Body::from(value.to_string()));
     builder.body(body).context("build request")
+}
+
+/// Mounts the standalone UC router behind the trusted request context that a
+/// production authenticator injects. UC reads the principal from that extension,
+/// never from headers, so pilot UC requests act as `PILOT_ADMIN`.
+fn pilot_unity_catalog_router(state: UnityCatalogState) -> Router {
+    unity_catalog_router(state).layer(axum::middleware::from_fn(
+        |mut request: axum::extract::Request, next: axum::middleware::Next| async move {
+            request.extensions_mut().insert(UnityCatalogRequestContext {
+                tenant: TENANT.to_string(),
+                workspace: WORKSPACE.to_string(),
+                request_id: "request-pilot-uc".to_string(),
+                user_id: Some(PILOT_ADMIN.to_string()),
+                idempotency_key: None,
+            });
+            next.run(request).await
+        },
+    ))
 }
 
 async fn call_request(
@@ -313,7 +332,7 @@ async fn native_uc_and_iceberg_reads_resolve_one_control_v1_authority() -> Resul
     assert_eq!(status, StatusCode::OK);
     assert!(!String::from_utf8_lossy(&catalogs_body).contains("legacy-bypass"));
 
-    let uc = unity_catalog_router(
+    let uc = pilot_unity_catalog_router(
         UnityCatalogState::new(backend.clone()).with_catalog_authority_bindings(bindings.clone()),
     );
     let (status, uc_body) = call(
@@ -377,7 +396,7 @@ async fn iceberg_parent_filtered_pages_retain_the_parent_cut_and_bind_the_filter
         );
     }
 
-    let uc = unity_catalog_router(
+    let uc = pilot_unity_catalog_router(
         UnityCatalogState::new(backend.clone()).with_catalog_authority_bindings(bindings.clone()),
     );
     let iceberg = iceberg_router(
@@ -507,7 +526,7 @@ async fn every_protocol_mutates_one_authority_while_unbound_roots_remain_legacy(
     let config = pilot_config();
     let bindings = protocol_bindings(&config);
     let native = Server::with_storage_backend(config, backend.clone()).test_router();
-    let uc = unity_catalog_router(
+    let uc = pilot_unity_catalog_router(
         UnityCatalogState::new(backend.clone()).with_catalog_authority_bindings(bindings.clone()),
     );
     let iceberg = iceberg_router(
@@ -923,7 +942,7 @@ async fn internal_state_token_is_absent_from_structured_protocol_logs() -> Resul
         .as_str()
         .context("catalog pointer manifest id")?;
 
-    let uc = unity_catalog_router(
+    let uc = pilot_unity_catalog_router(
         UnityCatalogState::new(backend).with_catalog_authority_bindings(bindings),
     );
     let (status, headers, page_body) = call_request(
@@ -1092,7 +1111,7 @@ async fn native_warmth_is_reused_by_first_uc_and_iceberg_requests() -> Result<()
             arco_api::context::auth_middleware,
         ))
         .with_state(state);
-    let uc = unity_catalog_router(
+    let uc = pilot_unity_catalog_router(
         UnityCatalogState::new(backend.clone()).with_catalog_authority_bindings(bindings.clone()),
     );
     let iceberg = iceberg_router(

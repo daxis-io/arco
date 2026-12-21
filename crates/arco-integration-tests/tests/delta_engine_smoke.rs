@@ -423,7 +423,7 @@ async fn run_engine_flow(engine: &str) {
     let catalog_storage =
         ScopedStorage::new(backend.clone(), tenant, workspace).expect("scoped storage");
     let uc_table = CatalogReader::new(catalog_storage.clone())
-        .get_table_in_schema(&catalog_name, &schema_name, &table_name)
+        .get_table_in_schema(catalog_name, schema_name, &table_name)
         .await
         .expect("read created UC table")
         .expect("created UC table");

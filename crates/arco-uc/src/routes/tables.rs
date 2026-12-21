@@ -681,6 +681,10 @@ mod tests {
     use crate::router::unity_catalog_router;
 
     #[tokio::test]
+    #[allow(
+        clippy::too_many_lines,
+        reason = "end-to-end delete fixture keeps its setup and assertions in one place"
+    )]
     async fn delete_iceberg_table_removes_pointer() {
         let backend = Arc::new(MemoryBackend::new());
         let storage_backend: Arc<dyn StorageBackend> = backend.clone();

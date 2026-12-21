@@ -121,6 +121,12 @@ fn iceberg_table(name: &str) -> Value {
     })
 }
 
+/// Grants `creator` the table-create privileges on `native_cat.raw` (USE_CATALOG,
+/// USE_SCHEMA, CREATE_TABLE) so the table protocols record it as the owner.
+async fn seed_native_creator(backend: &Arc<dyn StorageBackend>, creator: &str) {
+    arco_test_utils::seed_table_creator(&storage(backend), "native_cat", "raw", creator).await;
+}
+
 /// Creates one object per protocol as `principal` and returns their owners:
 /// native catalog, schema and table; UC catalog and schema; Iceberg
 /// namespace and table.
@@ -129,11 +135,6 @@ async fn create_on_every_protocol(
     principal: Option<&str>,
 ) -> Vec<(&'static str, Option<String>)> {
     let router = router(backend);
-    if let Some(creator) = principal {
-        // The creator may create tables in native_cat.raw (USE_CATALOG, USE_SCHEMA,
-        // CREATE_TABLE), so the table protocols below record it as the owner.
-        arco_test_utils::seed_table_creator(&storage(backend), "native_cat", "raw", creator).await;
-    }
     let created = |status: StatusCode, body: &Value, what: &str| {
         assert!(status.is_success(), "{what} failed with {status}: {body}");
     };
@@ -277,6 +278,7 @@ async fn table_owner(
 async fn after_the_marker_every_protocol_records_the_creating_principal_as_owner() {
     let backend: Arc<dyn StorageBackend> = Arc::new(MemoryBackend::new());
     publish_marker(&backend).await;
+    seed_native_creator(&backend, "alice").await;
     for (object, owner) in create_on_every_protocol(&backend, Some("alice")).await {
         assert_eq!(owner.as_deref(), Some("alice"), "{object}");
     }
@@ -286,6 +288,7 @@ async fn after_the_marker_every_protocol_records_the_creating_principal_as_owner
 #[tokio::test]
 async fn before_the_marker_no_protocol_records_an_owner() {
     let backend: Arc<dyn StorageBackend> = Arc::new(MemoryBackend::new());
+    seed_native_creator(&backend, "alice").await;
     for (object, owner) in create_on_every_protocol(&backend, Some("alice")).await {
         assert_eq!(owner, None, "{object}");
     }

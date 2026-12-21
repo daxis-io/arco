@@ -38,7 +38,7 @@ pub struct IndexedSchemaWriter {
 pub struct IndexedSchemaCommit {
     /// The original catalog response.
     pub schema: Schema,
-    /// Exact indexed revision for readback. This is not a production StateToken.
+    /// Exact indexed revision for experimental readback.
     pub revision: Token,
     /// Engine work across attempted publications and fresh reconciliation.
     pub work: Work,
@@ -183,7 +183,7 @@ impl IndexedSchemaWriter {
                     });
                 }
                 Err(Error::Conflict) if started.elapsed() < RETRY_BUDGET => {
-                    sleep(conflict_backoff(attempts)).await
+                    sleep(conflict_backoff(attempts)).await;
                 }
                 Err(Error::Conflict) => {
                     return Err(conflict_budget_exhausted(

@@ -854,6 +854,11 @@ fn copy_error_direct(error: &CatalogError) -> CatalogError {
         CatalogError::LockContended { message } => CatalogError::LockContended {
             message: message.clone(),
         },
+        CatalogError::ConflictBudgetExhausted { message } => {
+            CatalogError::ConflictBudgetExhausted {
+                message: message.clone(),
+            }
+        }
         CatalogError::UnsupportedAuthorityFormat { message } => {
             CatalogError::UnsupportedAuthorityFormat {
                 message: message.clone(),

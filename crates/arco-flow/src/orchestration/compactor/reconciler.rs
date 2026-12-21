@@ -73,7 +73,8 @@ use crate::paths::{
     orchestration_base_snapshot_dir, orchestration_l0_dir, orchestration_manifest_pointer_path,
 };
 
-use super::manifest::{OrchestrationManifest, OrchestrationManifestPointer, parse_manifest_id};
+use super::manifest::{OrchestrationManifest, parse_manifest_id};
+use super::pointer::{self, LogicalPointer, ReadPointer};
 
 const ORCHESTRATION_BASE_PREFIX: &str = "state/orchestration/base";
 const ORCHESTRATION_L0_PREFIX: &str = "state/orchestration/l0";
@@ -671,7 +672,7 @@ impl OrchestrationReconciler {
     /// [`OrchestrationManifestChainLegacyRootLink`]; see the module
     /// documentation.
     pub async fn check(&self) -> Result<OrchestrationReconciliationReport> {
-        let protected = self.current_references().await?;
+        let protected = self.current_references(ReadPointer::Logical).await?;
         let manifest_paths = self.list_paths(ORCHESTRATION_MANIFEST_PREFIX).await?;
         let settled_before = self.settled_before();
         if let Some(error) = protected.missing_selected_snapshot(
@@ -768,7 +769,7 @@ impl OrchestrationReconciler {
         report: &OrchestrationReconciliationReport,
         scope: OrchestrationRepairScope,
     ) -> Result<OrchestrationRepairResult> {
-        let protected = self.current_references().await?;
+        let protected = self.current_references(ReadPointer::LegacyEffects).await?;
         let report_ready_for_delete = self.report_ready_for_delete(report);
         // A report inside the quarantine, or a scope without generic cleanup,
         // deletes nothing, so a first publish whose pointer has not landed
@@ -996,9 +997,9 @@ impl OrchestrationReconciler {
 
     /// Walks the manifest chain; the module documentation describes the
     /// legacy root and cycle handling.
-    async fn current_references(&self) -> Result<ProtectedReferences> {
+    async fn current_references(&self, mode: ReadPointer) -> Result<ProtectedReferences> {
         let mut protected = ProtectedReferences::default();
-        let Some((current_manifest_path, mut manifest)) = self.read_current_manifest().await?
+        let Some((current_manifest_path, mut manifest)) = self.read_current_manifest(mode).await?
         else {
             protected.pointer_missing = true;
             self.protect_legacy_root_manifest(&mut protected).await?;
@@ -1080,21 +1081,17 @@ impl OrchestrationReconciler {
     /// Reads the selected snapshot as stored. A pending pointer selects no snapshot.
     async fn read_current_manifest(
         &self,
+        mode: ReadPointer,
     ) -> Result<Option<(Option<String>, OrchestrationManifest)>> {
-        let Some(pointer_bytes) = super::bootstrap::read_pointer_if_present(&self.storage).await?
-        else {
+        let Some(pointer) = pointer::read_if_present(&self.storage, mode).await? else {
             return Ok(None);
         };
-        if pointer_bytes.as_ref() == super::bootstrap::PENDING {
+        let LogicalPointer::Selected(pointer) = pointer.decoded.logical else {
             return Ok(Some((
                 None,
                 OrchestrationManifest::new(ulid::Ulid::new().to_string()),
             )));
-        }
-        let pointer: OrchestrationManifestPointer = serde_json::from_slice(&pointer_bytes)
-            .map_err(|e| Error::Serialization {
-                message: format!("failed to parse manifest pointer: {e}"),
-            })?;
+        };
         let manifest_bytes = self.storage.get_raw(&pointer.manifest_path).await?;
         let manifest: OrchestrationManifest =
             serde_json::from_slice(&manifest_bytes).map_err(|e| Error::Serialization {
@@ -1159,6 +1156,7 @@ impl OrchestrationReconciler {
 // lints conflict with test ergonomics here; production code keeps them active.
 #[allow(clippy::default_trait_access)]
 mod tests {
+    use super::super::manifest::OrchestrationManifestPointer;
     use super::*;
 
     use std::ops::Range;

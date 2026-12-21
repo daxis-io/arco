@@ -57,6 +57,16 @@ fn unity_catalog_error_for_status(http_status: u16, message: String) -> UnityCat
     }
 }
 
+/// The retryable busy refusal shared by lock contention and an exhausted
+/// conflict retry budget: nothing was applied and repeating the request can succeed.
+fn write_busy(message: &str, retry_after_seconds: u64) -> UnityCatalogError {
+    UnityCatalogError::CatalogAuthorityUnavailable {
+        error_code: "CATALOG_WRITE_BUSY",
+        message: message.to_string(),
+        retry_after_seconds,
+    }
+}
+
 #[allow(clippy::cognitive_complexity)]
 pub(crate) fn map_catalog_error(err: CatalogError) -> UnityCatalogError {
     match err {
@@ -96,11 +106,14 @@ pub(crate) fn map_catalog_error(err: CatalogError) -> UnityCatalogError {
         }
         CatalogError::LockContended { message } => {
             tracing::warn!(internal_error = %message, "UC catalog write lock busy");
-            UnityCatalogError::CatalogAuthorityUnavailable {
-                error_code: "CATALOG_WRITE_BUSY",
-                message: "Another catalog write holds the lock; retry shortly".to_string(),
-                retry_after_seconds: 5,
-            }
+            write_busy("Another catalog write holds the lock; retry shortly", 5)
+        }
+        CatalogError::ConflictBudgetExhausted { message } => {
+            tracing::warn!(internal_error = %message, "UC catalog conflict retry budget exhausted");
+            write_busy(
+                "Concurrent catalog writes kept this request from committing; retry shortly",
+                1,
+            )
         }
         CatalogError::UnsupportedAuthorityFormat { message } => {
             tracing::warn!(internal_error = %message, "unsupported UC catalog authority format");
@@ -636,5 +649,32 @@ mod tests {
                 "{error:?}"
             );
         }
+    }
+
+    #[test]
+    fn conflict_budget_exhaustion_is_retryable_unavailable_and_not_a_conflict() {
+        match map_catalog_error(CatalogError::ConflictBudgetExhausted {
+            message:
+                "control catalog conflict retry budget exhausted after 1.5 seconds: head moved"
+                    .to_string(),
+        }) {
+            UnityCatalogError::CatalogAuthorityUnavailable {
+                error_code,
+                message,
+                retry_after_seconds,
+            } => {
+                assert_eq!(error_code, "CATALOG_WRITE_BUSY");
+                assert!(!message.contains("head moved"));
+                assert_eq!(retry_after_seconds, 1);
+            }
+            other => panic!("unexpected error: {other:?}"),
+        }
+
+        assert!(matches!(
+            map_catalog_error(CatalogError::CasFailed {
+                message: "head moved".to_string(),
+            }),
+            UnityCatalogError::Conflict { .. }
+        ));
     }
 }

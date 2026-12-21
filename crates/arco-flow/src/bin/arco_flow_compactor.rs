@@ -383,7 +383,10 @@ async fn refresh_fold_capability_handler(
         return Ok(StatusCode::NO_CONTENT);
     }
 
-    let manifest = state.compactor.load_current_manifest_only().await?;
+    let manifest = state
+        .compactor
+        .load_current_manifest_for_legacy_effects()
+        .await?;
     if manifest.uses_worker_pull() {
         return Err(ApiError {
             status: StatusCode::CONFLICT,
@@ -402,7 +405,10 @@ async fn refresh_verified_output_handler(
     use arco_flow::orchestration::fold_capabilities::{
         DEPENDENCY_RELEASE_VERIFIED_OUTPUT_V1 as CAPABILITY, manifest_supports,
     };
-    let manifest = state.compactor.load_current_manifest_only().await?;
+    let manifest = state
+        .compactor
+        .load_current_manifest_for_legacy_effects()
+        .await?;
     if manifest.uses_worker_pull() {
         return Err(ApiError {
             status: StatusCode::CONFLICT,

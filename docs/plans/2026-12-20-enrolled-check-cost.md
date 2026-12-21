@@ -47,30 +47,49 @@ below must keep both statements true.
 - Enrolled serving has not been measured in the bucket's region or with a release build. The
   in-region run (arco-ops `2026-12-20-in-region-architecture-comparison.md`) was plain mode only,
   so the real production cost of the check is unknown.
-- The number of checked operations per create has not been counted in a retained artifact.
+- Request counts, from the existing deterministic test
+  `namespace_trace_separates_guard_reads_from_catalog_operations`
+  (`crates/arco-catalog/tests/storage_allocation_io.rs`, in-memory, run on main at
+  `055dd4b7`): one namespace create makes 67 delegated storage operations unguarded. Guarded, the
+  same create makes 335 backend calls: the 67 real ones plus 268 guard requests (4 per operation).
+  Guard requests are 80% of backend traffic. A list makes 6 operations, 30 guarded calls.
+- A latency model, not a measurement: if request latency dominated and each operation were serial,
+  the guard adds two sequential round trips per operation (registry, then the parallel local
+  reads) to the one the operation already costs, so a create goes from about 67 to about 201
+  sequential round trips. That is the same order as the measured 11 s against 3.4-4.7 s. Option A
+  would remove one of the two guard round trips, bringing it to about 134, roughly a third less.
+  The model ignores parallelism inside the create and per-request cost differences; only an
+  in-region enrolled run can confirm it.
 
 ## Options
 
 | | Change | Requests per op | Sequential stages | Freshness | Risk |
 | --- | --- | --- | --- | --- | --- |
-| A | Start the registry read in the same `join` as the other three, then evaluate results in the existing order | 4 | 1 | unchanged: every operation | Reads of local state happen even when the registry will refuse. Error precedence must stay identical. |
+| A | Start the registry read in the same `join` as the other three, then evaluate results in the existing order | 4 | 1 | unchanged: every operation | Reverses the registry-first ordering that #645 pins in a test: local reads would start before the registry has answered, including when it will refuse. Error precedence must stay identical. |
 | B | Validate once per API request, plus a fresh check immediately before each operation that publishes authority | about 4 per request, plus per publish | n/a | per request and at publish | Needs a request scope in the storage layer. A request already running can keep reading for its own duration after revocation. |
 | C | Cache the validated result for a short time | about 0 amortized | 1 | bounded staleness | Conflicts with ADR-048 unless an external drain bounds the window. Not recommended alone. |
 | D | Check only the registry per operation; check claim, bootstrap and root at open and before publish | 1 | 1 | registry fresh, rest at publish | Loses next-operation detection of a removed prefix for reads. |
 
 ## Recommendation
 
-1. **Count first.** Add a counting backend test that runs one namespace create through the checked
-   backend and records operations and requests. It runs locally in memory, needs no AWS, and turns
-   "about 7 of 11 s" into a request count the rest of this note can be judged against.
-2. **Then A.** It changes no guarantee: every operation still reads all four pieces of evidence, in
-   the same precedence. It removes one sequential stage per operation. Its gain is bounded by the
-   share of the check that is latency rather than request count, which the in-region enrolled run
-   will show.
+1. **Counting is done.** The test above already records operations and requests, and its numbers
+   are in "Measured cost". No new test is needed to start.
+2. **A, if the owner accepts its ordering change.** A keeps every operation reading all four pieces
+   of evidence, with the same error precedence, and removes one sequential stage. It is not a free
+   optimization: #645 deliberately made the local reads start only after the registry read returns,
+   and pins that in `local_validation_reads_overlap_after_registry_and_gate_every_operation`
+   (`crates/arco-catalog/tests/storage_allocation_io.rs`, assertion "registry must finish first":
+   zero data-bucket reads until the registry read completes). A reverses that property, so it needs
+   the owner's agreement and a changed test, not only a faster implementation. Its gain is bounded
+   by the share of the check that is latency rather than request count, which an in-region enrolled
+   run would show.
 3. **Then qualify B** only if A is not enough. B changes the freshness guarantee from per operation
    to per request and at publish, so it needs an ADR-048 amendment, not only a code change.
 
 ## Questions for the owner
+
+- Is registry-first ordering a required property (for example, no data-bucket read while the
+  registry is unavailable or refusing), or an implementation detail of #645? Option A depends on it.
 
 - Is request-granularity revocation acceptable for reads, if every operation that publishes
   authority still validates fresh? Which operations count as publishing authority (head CAS,

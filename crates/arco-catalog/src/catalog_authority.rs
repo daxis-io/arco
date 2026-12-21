@@ -121,6 +121,34 @@ fn record_conflict_exhausted(path: &'static str, attempts: u32, started: Instant
     );
 }
 
+/// The refusal returned when the conflict retry budget runs out, with the
+/// attempts recorded. It is a retryable service condition and not a
+/// `CasFailed`: `CasFailed` has many other sources, and callers must be able to
+/// tell "the catalog was busy; repeat the request unchanged" from "your request
+/// conflicts with current state". The message text is unchanged.
+fn conflict_budget_exhausted(
+    path: &'static str,
+    attempts: u32,
+    started: Instant,
+    detail: Option<&str>,
+) -> CatalogError {
+    record_conflict_exhausted(path, attempts, started);
+    let label = if path == "bounded_v2" {
+        "bounded"
+    } else {
+        "control"
+    };
+    let mut message = format!(
+        "{label} catalog conflict retry budget exhausted after {:.1} seconds",
+        RETRY_BUDGET.as_secs_f64()
+    );
+    if let Some(detail) = detail {
+        message.push_str(": ");
+        message.push_str(detail);
+    }
+    CatalogError::ConflictBudgetExhausted { message }
+}
+
 /// Records a commit that needed more than one attempt. First-attempt successes
 /// are the common case and stay silent.
 fn record_conflict_recovered(path: &'static str, attempts: u32, started: Instant) {
@@ -6043,7 +6071,10 @@ impl ControlCatalogAuthority {
     }
 
     fn execute(&self, frozen: FrozenMutation) -> impl Future<Output = Result<MutationResponseV1>> {
+        #[cfg(not(feature = "test-utils"))]
         let execution = self.execute_mutation(frozen);
+        #[cfg(feature = "test-utils")]
+        let execution = self.execute_mutation(frozen, None);
         // Keep qualification state out of every caller's async stack frame.
         #[cfg(feature = "test-utils")]
         let execution = Box::pin(execution);
@@ -6051,7 +6082,11 @@ impl ControlCatalogAuthority {
     }
 
     #[allow(clippy::too_many_lines)]
-    async fn execute_mutation(&self, frozen: FrozenMutation) -> Result<MutationResponseV1> {
+    async fn execute_mutation(
+        &self,
+        frozen: FrozenMutation,
+        #[cfg(feature = "test-utils")] fixture_schema_time: Option<i64>,
+    ) -> Result<MutationResponseV1> {
         match (self.class_b_enabled, frozen.decision_audit.as_ref()) {
             (true, Some(record))
                 if record.kind() == &arco_core::audit::DecisionAuditKind::Allow
@@ -6151,12 +6186,12 @@ impl ControlCatalogAuthority {
                     continue;
                 }
                 Err(CatalogError::CasFailed { message }) => {
-                    record_conflict_exhausted("control_v1", attempt, started);
-                    return Err(CatalogError::CasFailed {
-                        message: format!(
-                            "control catalog conflict retry budget exhausted after 1.5 seconds: {message}"
-                        ),
-                    });
+                    return Err(conflict_budget_exhausted(
+                        "control_v1",
+                        attempt,
+                        started,
+                        Some(&message),
+                    ));
                 }
                 Err(error) => return Err(error),
             };
@@ -6170,10 +6205,13 @@ impl ControlCatalogAuthority {
                     message: "no selected receipt; the activation winner may still publish".into(),
                 });
             }
+            let occurred_at_ms = Utc::now().timestamp_millis();
+            #[cfg(feature = "test-utils")]
+            let occurred_at_ms = fixture_schema_time.unwrap_or(occurred_at_ms);
             let response = apply_command(
                 &mut txn,
                 &frozen.command,
-                Utc::now().timestamp_millis(),
+                occurred_at_ms,
                 owner.as_deref(),
                 owners_allowed,
             )
@@ -6231,12 +6269,12 @@ impl ControlCatalogAuthority {
                     sleep(conflict_backoff(attempt)).await;
                 }
                 Err(CatalogError::CasFailed { .. }) => {
-                    record_conflict_exhausted("control_v1", attempt, started);
-                    return Err(CatalogError::CasFailed {
-                        message:
-                            "control catalog conflict retry budget exhausted after 1.5 seconds"
-                                .to_string(),
-                    });
+                    return Err(conflict_budget_exhausted(
+                        "control_v1",
+                        attempt,
+                        started,
+                        None,
+                    ));
                 }
                 Err(error) => return Err(error),
             }
@@ -6278,12 +6316,12 @@ impl ControlCatalogAuthority {
                     CatalogError::CasFailed { message }
                     | CatalogError::AmbiguousAuthorityOutcome { message },
                 ) => {
-                    record_conflict_exhausted("bounded_v2", attempt, started);
-                    return Err(CatalogError::CasFailed {
-                        message: format!(
-                            "bounded catalog conflict retry budget exhausted after 1.5 seconds: {message}"
-                        ),
-                    });
+                    return Err(conflict_budget_exhausted(
+                        "bounded_v2",
+                        attempt,
+                        started,
+                        Some(&message),
+                    ));
                 }
                 Err(error) => return Err(error),
             };
@@ -6342,12 +6380,12 @@ impl ControlCatalogAuthority {
                     sleep(conflict_backoff(attempt)).await;
                 }
                 Err(CatalogError::CasFailed { .. }) => {
-                    record_conflict_exhausted("bounded_v2", attempt, started);
-                    return Err(CatalogError::CasFailed {
-                        message:
-                            "bounded catalog conflict retry budget exhausted after 1.5 seconds"
-                                .to_string(),
-                    });
+                    return Err(conflict_budget_exhausted(
+                        "bounded_v2",
+                        attempt,
+                        started,
+                        None,
+                    ));
                 }
                 Err(error) => return Err(error),
             }
@@ -8485,6 +8523,32 @@ mod conflict_retry_observability_tests {
             .and_then(|value| value.parse::<u64>().ok())
             .unwrap_or_else(|| panic!("no elapsed_ms in {rendered}"));
         assert!((1_700..2_700).contains(&elapsed), "{rendered}");
+    }
+
+    #[test]
+    fn exhaustion_is_a_distinct_error_that_keeps_the_established_message() {
+        let started = Instant::now();
+        let control = conflict_budget_exhausted("control_v1", 2, started, None);
+        assert!(
+            matches!(&control, CatalogError::ConflictBudgetExhausted { message }
+                if message == "control catalog conflict retry budget exhausted after 1.5 seconds"),
+            "{control:?}"
+        );
+        let bounded = conflict_budget_exhausted("bounded_v2", 2, started, Some("head moved"));
+        assert!(
+            matches!(&bounded, CatalogError::ConflictBudgetExhausted { message }
+                if message == "bounded catalog conflict retry budget exhausted after 1.5 seconds: head moved"),
+            "{bounded:?}"
+        );
+    }
+
+    #[test]
+    fn building_the_exhaustion_error_also_records_the_attempts() {
+        let rendered = captured(|| {
+            let _ = conflict_budget_exhausted("control_v1", 2, Instant::now(), None);
+        });
+        assert!(rendered.contains("attempts=2"), "{rendered}");
+        assert!(rendered.contains("path=\"control_v1\""), "{rendered}");
     }
 
     #[test]

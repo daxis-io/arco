@@ -824,6 +824,89 @@ mod indexed {
     }
 
     #[tokio::test]
+    async fn checked_head_returns_one_verified_snapshot_with_its_cas_version() {
+        let fixture = Fixture::new();
+        fixture.owner().provision().await.unwrap();
+        let raw = fixture.storage(false);
+        let checked = ScopedStorage::new_metastore_scoped(
+            fixture.owner().open().await.unwrap(),
+            &fixture.scope,
+        )
+        .unwrap();
+        let (original, original_meta) = raw.get_bounded_with_meta(HEAD, 256 * 1024).await.unwrap();
+        fixture.data.take_calls();
+        fixture.registry.take_calls();
+        let (selected, meta) = checked
+            .get_bounded_with_meta(HEAD, original.len())
+            .await
+            .unwrap();
+        assert_eq!(selected, original);
+        assert_eq!(meta.version, original_meta.version);
+        let calls = fixture.data.take_calls();
+        assert_eq!(
+            calls.get(&("snapshot".into(), "experiments".into())),
+            Some(&1)
+        );
+        assert_eq!(
+            calls.values().sum::<usize>() + fixture.registry.take_calls().values().sum::<usize>(),
+            6
+        );
+        assert!(
+            checked
+                .get_bounded_with_meta(HEAD, selected.len() - 1)
+                .await
+                .is_err()
+        );
+
+        let authority = Authority::new_framed(raw.clone());
+        let mut writer = authority.begin_points().await.unwrap();
+        writer.put("key", b"new head".to_vec()).await.unwrap();
+        writer.publish().await.unwrap();
+        assert!(matches!(
+            checked
+                .put_raw(
+                    HEAD,
+                    selected,
+                    WritePrecondition::MatchesVersion(meta.version)
+                )
+                .await
+                .unwrap(),
+            WriteResult::PreconditionFailed { .. }
+        ));
+
+        fixture.data.take_calls();
+        fixture.registry.unavailable.store(true, Ordering::SeqCst);
+        assert!(
+            checked
+                .get_bounded_with_meta(HEAD, 256 * 1024)
+                .await
+                .is_err()
+        );
+        assert!(
+            fixture.data.take_calls().is_empty(),
+            "registry refusal precedes data reads"
+        );
+        fixture.registry.unavailable.store(false, Ordering::SeqCst);
+
+        authority.pack().await.unwrap();
+        let packs = raw
+            .list("experiments/indexed-journal-v3/packs/")
+            .await
+            .unwrap();
+        assert_eq!(packs.len(), 1);
+        for pack in packs {
+            raw.delete(pack.as_str()).await.unwrap();
+        }
+        assert!(
+            checked
+                .get_bounded_with_meta(HEAD, 256 * 1024)
+                .await
+                .is_err(),
+            "the selected root must be readable"
+        );
+    }
+
+    #[tokio::test]
     async fn allocation_binds_layout_and_checked_runtime_preserves_history() {
         let fixture = Fixture::new();
         fixture.owner().provision().await.unwrap();
@@ -1024,6 +1107,87 @@ mod indexed {
                 assert_eq!(raw.get_raw(HEAD).await.unwrap(), before);
             }
         }
+    }
+
+    #[tokio::test]
+    async fn timed_revisions_need_no_pin_and_keep_their_time_after_checkpoint() {
+        use arco_catalog::state_store::indexed_capture::IndexedCaptureStore;
+
+        let fixture = Fixture::new();
+        fixture.owner().provision().await.unwrap();
+        let checked_storage = || async {
+            ScopedStorage::new_metastore_scoped(
+                fixture.owner().open().await.unwrap(),
+                &fixture.scope,
+            )
+            .unwrap()
+        };
+        let authority = Authority::new_framed(checked_storage().await);
+        let genesis = authority.capture_current().await.unwrap().token().clone();
+        let mut first = authority.begin_points().await.unwrap();
+        first.put("key", b"before".to_vec()).await.unwrap();
+        let mut stale = authority.begin_points().await.unwrap();
+        stale.put("key", b"stale".to_vec()).await.unwrap();
+        let time = chrono::Utc::now().timestamp_millis();
+        fixture.data.take_calls();
+        let (before, work, successor) = first.publish_successor_at(time).await.unwrap();
+        assert_eq!(before.committed_at_ms(), Some(time));
+        assert_eq!(work.put_attempts, 1);
+        let writes: Vec<_> = fixture
+            .data
+            .take_calls()
+            .into_iter()
+            .filter(|((verb, _), _)| verb == "put")
+            .collect();
+        assert_eq!(writes, vec![(("put".into(), "experiments".into()), 1)]);
+        assert!(matches!(
+            stale.publish_successor_at(time).await,
+            Err(arco_indexed_state::Error::Conflict)
+        ));
+
+        let mut next = authority.begin_successor(successor).unwrap();
+        next.put("key", b"after".to_vec()).await.unwrap();
+        next.publish_successor_at(time).await.unwrap();
+        authority.pack().await.unwrap();
+        authority.checkpoint().await.unwrap();
+        drop(authority);
+
+        let reopened = checked_storage().await;
+        let reader =
+            IndexedCaptureStore::new(reopened.clone(), Authority::new_framed(reopened)).unwrap();
+        fixture.data.take_calls();
+        let (values, work) = reader
+            .get_many_in_token_window(&before, &["key"])
+            .await
+            .unwrap();
+        assert_eq!(values, vec![Some(b"before".to_vec())]);
+        assert_eq!(work.head_reads, 1);
+        assert_eq!(work.put_attempts, 0);
+        let mut altered = serde_json::to_value(&before).unwrap();
+        altered
+            .as_object_mut()
+            .unwrap()
+            .insert("committed_at_ms".into(), (time - 1).into());
+        let altered = serde_json::from_value(altered).unwrap();
+        assert!(
+            reader
+                .get_many_in_token_window(&altered, &["key"])
+                .await
+                .is_err()
+        );
+        assert!(
+            reader
+                .get_many_in_token_window(&genesis, &["key"])
+                .await
+                .is_err()
+        );
+        assert!(
+            fixture
+                .data
+                .take_calls()
+                .keys()
+                .all(|(verb, _)| verb != "put")
+        );
     }
 }
 

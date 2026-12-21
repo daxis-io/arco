@@ -78,7 +78,7 @@ use super::parquet_util::{
     write_tasks, write_timers,
 };
 
-use super::bootstrap;
+use super::pointer::{self, DecodedPointer, LogicalPointer, ReadPointer, claim::ClaimedPointer};
 mod replay;
 
 #[derive(Clone, Copy)]
@@ -502,7 +502,20 @@ impl MicroCompactor {
     ///
     /// Returns an error if the manifest or Parquet files cannot be read.
     pub async fn load_state(&self) -> Result<(OrchestrationManifest, FoldState)> {
-        let (manifest, _, _, _) = self.read_manifest_with_version().await?;
+        let manifest = self.load_current_manifest_only().await?;
+        let state = self.load_manifest_projection(&manifest).await?;
+        Ok((manifest, state))
+    }
+
+    /// Loads a projection for a legacy operation that can stage effects.
+    ///
+    /// # Errors
+    ///
+    /// Refuses a claimed pointer or an unreadable projection.
+    pub async fn load_state_for_legacy_effects(
+        &self,
+    ) -> Result<(OrchestrationManifest, FoldState)> {
+        let manifest = self.load_current_manifest_for_legacy_effects().await?;
         let state = self.load_manifest_projection(&manifest).await?;
         Ok((manifest, state))
     }
@@ -631,7 +644,7 @@ impl MicroCompactor {
         &self,
         rebuild_manifest: LedgerRebuildManifest,
     ) -> Result<CompactionResult> {
-        let (manifest, _, _, _) = self.read_manifest_with_version().await?;
+        let (manifest, _) = self.read_manifest_selection(true).await?;
         let event_paths = rebuild_manifest
             .event_paths_after_watermark(&manifest.watermarks)
             .map_err(|message| Error::Core(arco_core::Error::InvalidInput(message)))?;
@@ -702,7 +715,7 @@ impl MicroCompactor {
         fencing_token: u64,
         lock_path: &str,
     ) -> Result<CompactionResult> {
-        let (manifest, _, _, _) = self.read_manifest_with_version().await?;
+        let (manifest, _) = self.read_manifest_selection(true).await?;
         let event_paths = rebuild_manifest
             .event_paths_after_watermark(&manifest.watermarks)
             .map_err(|message| Error::Core(arco_core::Error::InvalidInput(message)))?;
@@ -816,12 +829,20 @@ impl MicroCompactor {
             }));
         }
         let ack_started = Instant::now();
+        let claim = pull.and_then(|update| update.pointer_claim);
         'retry: for retry_attempt in 0..=COMPACTION_PUBLISH_RETRY_DELAYS_MS.len() {
-            self.validate_fencing_lock(fencing_token, lock_path).await?;
+            self.validate_publication_lock(fencing_token, lock_path, claim)
+                .await?;
 
-            // Load current manifest + version for CAS
+            // A claimed publisher keeps the token and predecessor captured before its decision.
             let (mut manifest, pointer_version, previous_pointer, previous_pointer_bytes) =
-                self.read_manifest_with_version().await?;
+                if let Some(claim) = claim {
+                    self.manifest_with_pointer_version(&claim.decoded, claim.version.clone())
+                        .await?
+                } else {
+                    self.read_manifest_with_version(ReadPointer::LegacyWrite)
+                        .await?
+                };
             // Fail closed when a writer without delete-channel support stripped
             // the tombstones out of a manifest that declares them: folding it
             // forward would republish resurrected rows.
@@ -1554,18 +1575,32 @@ impl MicroCompactor {
         proposal: &OrchestrationManifest,
         required_capabilities: &BTreeSet<String>,
     ) -> Result<Option<(OrchestrationManifest, String)>> {
-        let (selected, version, pointer, _) = self.read_manifest_with_version().await?;
+        let (selected, version, pointer, _) = self
+            .read_manifest_with_version(ReadPointer::LegacyWrite)
+            .await?;
         if pointer.is_some()
             && Some(selected.epoch) == fencing_token
             && selected.publication_witness == proposal.publication_witness
             && required_capabilities.is_subset(&selected.fold_capabilities)
-            // The pointer HEAD and payload GET are separate storage reads.
+            // Recheck that selection is still current before acknowledging it.
             && self.storage.head_raw(orchestration_manifest_pointer_path()).await?
                 .is_some_and(|head| head.version == version)
         {
             return Ok(Some((selected, version)));
         }
         Ok(None)
+    }
+
+    async fn validate_publication_lock(
+        &self,
+        fencing_token: Option<u64>,
+        lock_path: Option<&str>,
+        claim: Option<&ClaimedPointer<'_>>,
+    ) -> Result<()> {
+        if let Some(claim) = claim {
+            return claim.validate_lock(&self.storage).await;
+        }
+        self.validate_fencing_lock(fencing_token, lock_path).await
     }
 
     async fn validate_fencing_lock(
@@ -1628,63 +1663,103 @@ impl MicroCompactor {
     /// Reads the current manifest and pointer CAS version.
     async fn read_manifest_with_version(
         &self,
+        mode: ReadPointer,
     ) -> Result<(
         OrchestrationManifest,
         String,
         Option<OrchestrationManifestPointer>,
         Option<Bytes>,
     )> {
-        let pointer_path = orchestration_manifest_pointer_path();
-        if let Some(meta) = self.storage.head_raw(pointer_path).await? {
-            let pointer_data = bootstrap::read_pointer(&self.storage).await?;
-            if pointer_data.as_ref() == bootstrap::PENDING {
-                let legacy_path = arco_core::FlowPaths::orchestration_manifest_path();
-                let manifest = if self.storage.head_raw(legacy_path).await?.is_some() {
-                    let bytes = self.storage.get_raw(legacy_path).await?;
-                    let legacy: OrchestrationManifest =
-                        serde_json::from_slice(&bytes).map_err(|e| {
-                            Error::serialization(format!("failed to parse legacy manifest: {e}"))
-                        })?;
-                    if legacy.uses_worker_pull() {
-                        return Err(arco_core::Error::PreconditionFailed {
-                            message: "worker pull requires pointer-selected authority".into(),
-                        }
-                        .into());
+        let observation = pointer::read(&self.storage, mode).await?;
+        let version = observation
+            .physical_version
+            .ok_or_else(|| Error::storage("orchestration pointer read has no physical version"))?;
+        self.manifest_with_pointer_version(&observation.decoded, version)
+            .await
+    }
+
+    async fn manifest_with_pointer_version(
+        &self,
+        decoded: &DecodedPointer,
+        version: String,
+    ) -> Result<(
+        OrchestrationManifest,
+        String,
+        Option<OrchestrationManifestPointer>,
+        Option<Bytes>,
+    )> {
+        let manifest = self.manifest_for_pointer(&decoded.logical).await?;
+        let LogicalPointer::Selected(pointer) = &decoded.logical else {
+            return Ok((manifest, version, None, None));
+        };
+        Ok((
+            manifest,
+            version,
+            Some(pointer.clone()),
+            Some(decoded.logical_bytes.clone()),
+        ))
+    }
+
+    async fn read_manifest_selection(
+        &self,
+        legacy_effects: bool,
+    ) -> Result<(OrchestrationManifest, bool)> {
+        let observation =
+            pointer::read(&self.storage, ReadPointer::Manifest { legacy_effects }).await?;
+        let manifest = self
+            .manifest_for_pointer(&observation.decoded.logical)
+            .await?;
+        Ok((
+            manifest,
+            matches!(observation.decoded.logical, LogicalPointer::Selected(_)),
+        ))
+    }
+
+    pub(in crate::orchestration) async fn manifest_for_pointer(
+        &self,
+        logical: &LogicalPointer,
+    ) -> Result<OrchestrationManifest> {
+        let LogicalPointer::Selected(pointer) = logical else {
+            let legacy_path = arco_core::FlowPaths::orchestration_manifest_path();
+            let manifest = if self.storage.head_raw(legacy_path).await?.is_some() {
+                let bytes = self.storage.get_raw(legacy_path).await?;
+                let legacy: OrchestrationManifest =
+                    serde_json::from_slice(&bytes).map_err(|e| {
+                        Error::serialization(format!("failed to parse legacy manifest: {e}"))
+                    })?;
+                if legacy.uses_worker_pull() {
+                    return Err(arco_core::Error::PreconditionFailed {
+                        message: "worker pull requires pointer-selected authority".into(),
                     }
-                    legacy
-                } else {
-                    OrchestrationManifest::new(Ulid::new().to_string())
-                };
-                return Ok((manifest, meta.version, None, None));
-            }
-            let pointer: OrchestrationManifestPointer = serde_json::from_slice(&pointer_data)
-                .map_err(|e| Error::Serialization {
-                    message: format!("failed to parse manifest pointer: {e}"),
-                })?;
+                    .into());
+                }
+                legacy
+            } else {
+                OrchestrationManifest::new(Ulid::new().to_string())
+            };
+            return Ok(manifest);
+        };
 
-            let manifest_data = self.storage.get_raw(&pointer.manifest_path).await?;
-            let mut manifest: OrchestrationManifest = serde_json::from_slice(&manifest_data)
-                .map_err(|e| Error::Serialization {
-                    message: format!("failed to parse manifest: {e}"),
-                })?;
+        let manifest_data = self.storage.get_raw(&pointer.manifest_path).await?;
+        let mut manifest: OrchestrationManifest =
+            serde_json::from_slice(&manifest_data).map_err(|e| Error::Serialization {
+                message: format!("failed to parse manifest: {e}"),
+            })?;
 
-            if manifest.uses_worker_pull()
-                && (manifest.manifest_id != pointer.manifest_id
-                    || manifest.epoch != pointer.epoch
-                    || pointer.manifest_path
-                        != orchestration_manifest_snapshot_path(&pointer.manifest_id))
-            {
-                return Err(Error::serialization(
-                    "worker-pull pointer and selected manifest diverged",
-                ));
-            }
-            manifest.manifest_id.clone_from(&pointer.manifest_id);
-            manifest.epoch = manifest.epoch.max(pointer.epoch);
-
-            return Ok((manifest, meta.version, Some(pointer), Some(pointer_data)));
+        if manifest.uses_worker_pull()
+            && (manifest.manifest_id != pointer.manifest_id
+                || manifest.epoch != pointer.epoch
+                || pointer.manifest_path
+                    != orchestration_manifest_snapshot_path(&pointer.manifest_id))
+        {
+            return Err(Error::serialization(
+                "worker-pull pointer and selected manifest diverged",
+            ));
         }
+        manifest.manifest_id.clone_from(&pointer.manifest_id);
+        manifest.epoch = manifest.epoch.max(pointer.epoch);
 
-        Err(bootstrap::missing_pointer(&self.storage).await)
+        Ok(manifest)
     }
 
     async fn read_manifest_for_root_token(
@@ -1741,17 +1816,33 @@ impl MicroCompactor {
     pub(crate) async fn selected_worker_pull_manifest(
         &self,
     ) -> Result<Option<OrchestrationManifest>> {
-        let (manifest, _, pointer, _) = self.read_manifest_with_version().await?;
-        Ok((pointer.is_some() && manifest.uses_worker_pull()).then_some(manifest))
+        let (manifest, selected) = self.read_manifest_selection(true).await?;
+        Ok((selected && manifest.uses_worker_pull()).then_some(manifest))
     }
 
-    pub(crate) async fn read_worker_pull_manifest(
+    pub(in crate::orchestration) async fn read_worker_pull_manifest(
         &self,
         published: &CompactionResult,
+        claim: Option<&ClaimedPointer<'_>>,
     ) -> Result<Option<OrchestrationManifest>> {
-        let (selected, version, _, _) = self.read_manifest_with_version().await?;
+        let selected = if let Some(claim) = claim {
+            if published.pointer_version == claim.version {
+                return Ok(None);
+            }
+            let decoded = claim
+                .verify(&self.storage, &published.pointer_version)
+                .await?;
+            self.manifest_for_pointer(&decoded.logical).await?
+        } else {
+            let (selected, version, _, _) = self
+                .read_manifest_with_version(ReadPointer::Versioned)
+                .await?;
+            if version != published.pointer_version {
+                return Ok(None);
+            }
+            selected
+        };
         if published.visibility_status != CompactionVisibility::Visible
-            || version != published.pointer_version
             || selected.manifest_id != published.manifest_id
             || selected.revision_ulid != published.manifest_revision
         {
@@ -1777,8 +1868,15 @@ impl MicroCompactor {
     ///
     /// Returns an error if the pointer or the manifest it selects cannot be read.
     pub async fn visible_manifest(&self) -> Result<Option<OrchestrationManifest>> {
-        let (manifest, _, pointer, _) = self.read_manifest_with_version().await?;
-        Ok(pointer.is_some().then_some(manifest))
+        let (manifest, selected) = self.read_manifest_selection(false).await?;
+        Ok(selected.then_some(manifest))
+    }
+
+    pub(crate) async fn visible_manifest_for_legacy_effects(
+        &self,
+    ) -> Result<Option<OrchestrationManifest>> {
+        let (manifest, selected) = self.read_manifest_selection(true).await?;
+        Ok(selected.then_some(manifest))
     }
 
     /// Loads the selected manifest without reading projection artifacts.
@@ -1787,14 +1885,23 @@ impl MicroCompactor {
     ///
     /// Returns an error if the pointer or manifest cannot be read or decoded.
     pub async fn load_current_manifest_only(&self) -> Result<OrchestrationManifest> {
-        let (manifest, _, _, _) = self.read_manifest_with_version().await?;
+        let (manifest, _) = self.read_manifest_selection(false).await?;
+        Ok(manifest)
+    }
+
+    /// Loads the selected manifest before a legacy operation stages effects.
+    ///
+    /// # Errors
+    ///
+    /// Refuses a claimed pointer or an unreadable selection.
+    pub async fn load_current_manifest_for_legacy_effects(&self) -> Result<OrchestrationManifest> {
+        let (manifest, _) = self.read_manifest_selection(true).await?;
         Ok(manifest)
     }
 
     #[cfg(test)]
     async fn get_or_create_manifest(&self) -> Result<OrchestrationManifest> {
-        let (manifest, _, _, _) = self.read_manifest_with_version().await?;
-        Ok(manifest)
+        self.load_current_manifest_only().await
     }
 
     /// Loads current fold state from base snapshot + L0 deltas.
@@ -2343,7 +2450,7 @@ impl MicroCompactor {
             (Some(_), Some(pointer_bytes)) => Some(sha256_prefixed(pointer_bytes)),
             (Some(_), None) => {
                 return Err(Error::Core(arco_core::Error::Validation {
-                    message: "missing raw pointer bytes for pointer succession validation"
+                    message: "missing logical pointer bytes for pointer succession validation"
                         .to_string(),
                 })
                 .into());
@@ -2359,11 +2466,17 @@ impl MicroCompactor {
             updated_at: Utc::now(),
         };
         let pointer_json =
-            serde_json::to_string_pretty(&pointer).map_err(|e| Error::Serialization {
+            serde_json::to_vec_pretty(&pointer).map_err(|e| Error::Serialization {
                 message: format!("failed to serialize manifest pointer: {e}"),
             })?;
+        let claim = pull.and_then(|update| update.pointer_claim);
+        let pointer_bytes = match claim {
+            Some(claim) => claim.wrap(&pointer_json)?,
+            None => Bytes::from(pointer_json),
+        };
 
-        self.validate_fencing_lock(fencing_token, lock_path).await?;
+        self.validate_publication_lock(fencing_token, lock_path, claim)
+            .await?;
 
         if let (Some(previous_manifest), Some(previous_pointer), Some(previous_pointer_hash)) = (
             previous_manifest,
@@ -2387,13 +2500,13 @@ impl MicroCompactor {
             &snapshot_path,
             Bytes::from(manifest_json.clone()),
             pointer_path,
-            Bytes::from(pointer_json),
+            pointer_bytes,
             Some(current_pointer_version),
             None,
             durability,
             async {
                 if let Some(update) = pull {
-                    self.validate_fencing_lock(fencing_token, lock_path)
+                    self.validate_publication_lock(fencing_token, lock_path, claim)
                         .await
                         .map_err(|error| arco_core::Error::storage(error.to_string()))?;
                     if update
@@ -4535,7 +4648,10 @@ mod tests {
             .publish_manifest(
                 &manifest,
                 None,
-                &compactor.read_manifest_with_version().await?.1,
+                &compactor
+                    .read_manifest_with_version(ReadPointer::Versioned)
+                    .await?
+                    .1,
                 None,
                 None,
                 None,
@@ -5321,7 +5437,10 @@ mod tests {
             .publish_manifest(
                 &manifest,
                 None,
-                &compactor.read_manifest_with_version().await?.1,
+                &compactor
+                    .read_manifest_with_version(ReadPointer::Versioned)
+                    .await?
+                    .1,
                 None,
                 None,
                 Some(1),
@@ -5352,7 +5471,10 @@ mod tests {
             .publish_manifest(
                 &manifest,
                 None,
-                &compactor.read_manifest_with_version().await?.1,
+                &compactor
+                    .read_manifest_with_version(ReadPointer::Versioned)
+                    .await?
+                    .1,
                 None,
                 None,
                 None,
@@ -5361,8 +5483,9 @@ mod tests {
             )
             .await?;
 
-        let (_current, version, pointer, pointer_bytes) =
-            compactor.read_manifest_with_version().await?;
+        let (_current, version, pointer, pointer_bytes) = compactor
+            .read_manifest_with_version(ReadPointer::Versioned)
+            .await?;
 
         let pointer = pointer.expect("pointer");
         let pointer_bytes = pointer_bytes.expect("pointer bytes");
@@ -5421,7 +5544,10 @@ mod tests {
             .publish_manifest(
                 &base,
                 None,
-                &persisted_a.read_manifest_with_version().await?.1,
+                &persisted_a
+                    .read_manifest_with_version(ReadPointer::Versioned)
+                    .await?
+                    .1,
                 None,
                 None,
                 None,
@@ -5437,8 +5563,9 @@ mod tests {
             panic!("base publish should be visible: {base_outcome:?}");
         };
 
-        let (stale_manifest, stale_version, stale_pointer, stale_pointer_bytes) =
-            persisted_a.read_manifest_with_version().await?;
+        let (stale_manifest, stale_version, stale_pointer, stale_pointer_bytes) = persisted_a
+            .read_manifest_with_version(ReadPointer::Versioned)
+            .await?;
 
         let stale_pointer = stale_pointer.expect("pointer");
         let stale_pointer_bytes = stale_pointer_bytes.expect("pointer bytes");
@@ -6441,7 +6568,10 @@ mod tests {
             .publish_manifest(
                 &manifest,
                 None,
-                &compactor.read_manifest_with_version().await?.1,
+                &compactor
+                    .read_manifest_with_version(ReadPointer::Versioned)
+                    .await?
+                    .1,
                 None,
                 None,
                 None,

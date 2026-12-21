@@ -271,7 +271,7 @@ async fn run_activation(
     state: &DispatcherServiceState,
     now: DateTime<Utc>,
 ) -> Result<Json<RunSummary>, ApiError> {
-    let (manifest, fold_state) = state.compactor.load_state().await?;
+    let (manifest, fold_state) = state.compactor.load_state_for_legacy_effects().await?;
     if manifest.uses_worker_pull() {
         return Err(Error::configuration("use the worker-pull host for this workspace").into());
     }

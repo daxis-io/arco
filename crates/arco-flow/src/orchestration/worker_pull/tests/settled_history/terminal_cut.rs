@@ -27,6 +27,7 @@ async fn cut_once(host: &WorkerPull, reference: &TerminalRef) -> PullResult<Orch
         true,
         guard.fencing_token().sequence(),
         None,
+        None,
         &mut |fold, state, now, _| {
             if let Some(selected) = &state.fixture_terminal_wave {
                 if selected == reference {

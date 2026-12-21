@@ -79,7 +79,7 @@ jobs:
         run: |
           set -euo pipefail
           export CARGO_TARGET_DIR="$RUNNER_TEMP/indexed-catalog-target"
-          ARCO_INDEXED_SCHEMA_COMMAND_REPORT="$PWD/receipts/indexed-schema-command.json" \
+          ARCO_INDEXED_SCHEMA_REPORT_DIR="$PWD/receipts" \
             cargo test --locked -p arco-catalog --features test-utils,experimental-indexed-capture \
               --lib -j 2 catalog_authority::indexed_schema::tests 2>&1 | tee receipts/indexed-schema-command.log
       - name: Check the experimental protocol

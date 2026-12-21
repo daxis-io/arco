@@ -129,15 +129,29 @@ async fn assert_commit_records(storage: ScopedStorage, created: &IndexedSchemaCo
     let (_, bytes) = outbox.entries.first().unwrap();
     let intent: serde_json::Value = serde_json::from_slice(bytes).unwrap();
     assert_eq!(
-        intent["contractVersion"],
-        ProjectionIntentV1::CONTRACT_VERSION
+        intent
+            .get("contractVersion")
+            .and_then(serde_json::Value::as_u64),
+        Some(u64::from(ProjectionIntentV1::CONTRACT_VERSION))
     );
     assert_eq!(
-        intent["projectionKind"],
-        CATALOG_PARQUET_PROJECTION_CONSUMER_ID
+        intent
+            .get("projectionKind")
+            .and_then(serde_json::Value::as_str),
+        Some(CATALOG_PARQUET_PROJECTION_CONSUMER_ID)
     );
-    assert_eq!(intent["sourceLogicalSequence"], source.revision());
-    assert_eq!(intent["sourceAuthorityManifestId"], source.logical_id());
+    assert_eq!(
+        intent
+            .get("sourceLogicalSequence")
+            .and_then(serde_json::Value::as_u64),
+        Some(source.revision())
+    );
+    assert_eq!(
+        intent
+            .get("sourceAuthorityManifestId")
+            .and_then(serde_json::Value::as_str),
+        Some(source.logical_id())
+    );
     assert_eq!(
         intent
             .pointer("/payload/decisionAudit/fields/principal")
@@ -151,7 +165,7 @@ async fn allocated_command_recovers_original_ack_and_reauthorizes_replay() {
     let registry = Arc::new(Backend::default());
     let backend = Arc::new(Backend::default());
     let owner = CatalogStorageProvisioner::new_indexed_metastore(
-        registry,
+        registry.clone(),
         backend.clone(),
         &scope(),
         "s3://catalog",
@@ -250,6 +264,71 @@ async fn allocated_command_recovers_original_ack_and_reauthorizes_replay() {
         })
     ));
     assert_eq!(backend.counts.snapshot()[4], 1);
+    measure_checked_command(&writer, &registry, &backend).await;
+}
+
+fn backend_counts(counts: [u64; 7]) -> serde_json::Value {
+    let [
+        bounded_get,
+        range_get,
+        get,
+        head,
+        put,
+        bytes_read,
+        bytes_written,
+    ] = counts;
+    serde_json::json!({
+        "bounded_get": bounded_get, "range_get": range_get, "get": get, "head": head,
+        "put": put, "bytes_read": bytes_read, "bytes_written": bytes_written,
+    })
+}
+
+fn save_report(name: &str, sample: &serde_json::Value) {
+    if let Some(dir) = std::env::var_os("ARCO_INDEXED_SCHEMA_REPORT_DIR") {
+        std::fs::write(
+            std::path::Path::new(&dir).join(name),
+            serde_json::to_vec_pretty(sample).unwrap(),
+        )
+        .unwrap();
+    }
+}
+
+async fn measure_checked_command(
+    writer: &IndexedSchemaWriter,
+    registry: &Backend,
+    catalog: &Backend,
+) {
+    registry.counts.reset();
+    catalog.counts.reset();
+    let started = Instant::now();
+    let result = writer
+        .create_schema(
+            "parent",
+            "inventory",
+            None,
+            options("alice", "inventory"),
+            permitted(),
+        )
+        .await
+        .unwrap();
+    let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
+    assert_eq!(result.work.head_reads, 1);
+    assert_eq!(result.work.put_attempts, 1);
+    let registry_calls = registry.counts.snapshot();
+    let catalog_calls = catalog.counts.snapshot();
+    assert_eq!(registry_calls[4], 0);
+    assert_eq!(catalog_calls[4], 1);
+    save_report(
+        "indexed-schema-checked-command.json",
+        &serde_json::json!({
+            "backend": "memory",
+            "workload": "one schema create with a reused checked allocation",
+            "elapsed_ms": elapsed_ms,
+            "engine_work": result.work,
+            "registry_backend_calls": backend_counts(registry_calls),
+            "catalog_backend_calls": backend_counts(catalog_calls),
+        }),
+    );
 }
 
 async fn seeded_writer(count: usize) -> (Arc<Backend>, IndexedSchemaWriter) {
@@ -370,22 +449,15 @@ async fn schema_command_reads_and_publishes_bounded_work_across_cardinalities() 
             "unrelated_schemas": count,
             "elapsed_ms": elapsed_ms,
             "engine_work": outcome.work,
-            "backend_calls": {
-                "bounded_get": calls[0], "range_get": calls[1], "get": calls[2],
-                "head": calls[3], "put": calls[4], "bytes_read": calls[5], "bytes_written": calls[6],
-            },
+            "backend_calls": backend_counts(calls),
         }));
     }
-    if let Some(path) = std::env::var_os("ARCO_INDEXED_SCHEMA_COMMAND_REPORT") {
-        std::fs::write(
-            path,
-            serde_json::to_vec_pretty(&serde_json::json!({
-                "backend": "memory",
-                "workload": "one cold indexed create per preloaded catalog",
-                "samples": report,
-            }))
-            .unwrap(),
-        )
-        .unwrap();
-    }
+    save_report(
+        "indexed-schema-command.json",
+        &serde_json::json!({
+            "backend": "memory",
+            "workload": "one cold indexed create per preloaded catalog",
+            "samples": report,
+        }),
+    );
 }

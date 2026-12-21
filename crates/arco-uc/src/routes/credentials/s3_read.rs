@@ -341,26 +341,24 @@ fn overlaps_s3(path: &str, scope: &GovernedPath, url: &str) -> bool {
     let Some((scheme, rest)) = path.split_once(':') else {
         return false;
     };
-    // WHATWG URL parsers drop tabs and newlines before parsing the scheme.
-    let (scheme, stripped_controls) = if scheme.contains(['\t', '\n', '\r']) {
-        (
-            std::borrow::Cow::Owned(scheme.replace(['\t', '\n', '\r'], "")),
-            true,
-        )
+    // Recognize schemes that URL clients would recover by dropping controls.
+    let name = scheme.trim_start_matches(|ch| ch <= ' ');
+    let name = if name.contains(['\t', '\n', '\r']) {
+        std::borrow::Cow::Owned(name.replace(['\t', '\n', '\r'], ""))
     } else {
-        (std::borrow::Cow::Borrowed(scheme), false)
+        std::borrow::Cow::Borrowed(name)
     };
     let http = ["http", "https"]
         .iter()
-        .any(|name| scheme.eq_ignore_ascii_case(name));
+        .any(|candidate| name.eq_ignore_ascii_case(candidate));
     if !http
         && !["s3", "s3a", "s3n"]
             .iter()
-            .any(|name| scheme.eq_ignore_ascii_case(name))
+            .any(|candidate| name.eq_ignore_ascii_case(candidate))
     {
         return false;
     }
-    let Some(rest) = rest.strip_prefix("//").filter(|_| !stripped_controls) else {
+    let Some(rest) = rest.strip_prefix("//").filter(|_| scheme == name) else {
         return true;
     };
     let bound_bucket = url

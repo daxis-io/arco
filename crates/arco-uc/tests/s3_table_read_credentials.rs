@@ -1041,6 +1041,7 @@ async fn rejects_ambiguous_registered_s3_keys_before_minting() {
         "https://example-bucket.s3.amazonaws.com/warehouse//orders/",
         "https://%65xample-bucket.s3.amazonaws.com/warehouse/orders/",
         "ht\ttps://example-bucket.s3.amazonaws.com/warehouse/orders/",
+        "\u{1}https://example-bucket.s3.amazonaws.com/warehouse/orders/",
         "https://s3.us-east-2.amazonaws.com/%65xample-bucket/warehouse/orders/",
         "https://s3.us-east-2.amazonaws.com/another-bucket/../example-bucket/warehouse/orders/",
         "https://s3.us-east-2.amazonaws.com//example-bucket/warehouse/orders/",

@@ -11,13 +11,16 @@ pub mod head_frame;
 mod index;
 pub mod journal_bytes;
 mod points;
+mod retention;
 pub use capture::{CapturedRevision, DependencyInventory, ObservedRead};
 pub use points::{PointTxn, Successor};
+pub use retention::{FoldIntent, Protection, Refusal, RetentionPlan};
 
 use std::collections::BTreeMap;
 use std::ops::Range;
 use std::sync::{Arc, Mutex};
 
+use arco_core::storage::ObjectMeta;
 use arco_core::{AuthorityWritePrecondition, ScopedAuthorityStore, ScopedStorage, WriteResult};
 use bytes::Bytes;
 use serde::{Deserialize, Serialize};
@@ -150,6 +153,8 @@ pub struct Token {
     revision: u64,
     logical_id: String,
     state: Ref,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    committed_at_ms: Option<i64>,
 }
 impl Token {
     /// Stable commit identity independent of the final state hash.
@@ -163,6 +168,23 @@ impl Token {
     /// Authenticated state root, stable across packing.
     pub fn state_digest(&self) -> &str {
         &self.state.digest
+    }
+
+    /// Trusted writer time sampled before the original publication, in Unix milliseconds.
+    /// This field only supplies evidence after the entire token matches selected history.
+    pub fn committed_at_ms(&self) -> Option<i64> {
+        self.committed_at_ms
+    }
+
+    fn validate(&self, scope: &str) -> Result<()> {
+        index::validate_ref(&self.state)?;
+        if self.scope != scope
+            || !hex_hash(&self.logical_id)
+            || self.committed_at_ms.is_some_and(|time| time <= 0)
+        {
+            return Err(invalid("revision token scope, identity or time"));
+        }
+        Ok(())
     }
 }
 
@@ -429,10 +451,25 @@ impl Authority {
     /// Reads a fresh selection and authenticates its root page, including empty roots.
     /// This checks the root's availability, not every descendant or retained revision.
     pub async fn verify_current_root(&self) -> Result<Work> {
-        let mut session = self.pin().await?;
+        self.verify_head_snapshot(MAX_HEAD_BYTES)
+            .await
+            .map(|(_, work)| work)
+    }
+
+    /// Returns the original bounded HEAD bytes and version after verifying their root.
+    /// A later mutation must still compare against this exact version.
+    pub async fn verified_head_snapshot(&self, max_bytes: usize) -> Result<(Bytes, ObjectMeta)> {
+        self.verify_head_snapshot(max_bytes)
+            .await
+            .map(|(snapshot, _)| snapshot)
+    }
+
+    async fn verify_head_snapshot(&self, max_bytes: usize) -> Result<((Bytes, ObjectMeta), Work)> {
+        let (bytes, meta) = self.read_head_snapshot(max_bytes).await?;
+        let mut session = self.head_session(&bytes, meta.version.clone())?;
         let root = session.head.current.state.clone();
         self.node(&root, &mut session).await?;
-        Ok(session.work)
+        Ok(((bytes, meta), session.work))
     }
 
     fn with_head_codec(storage: ScopedStorage, framed: bool) -> Self {
@@ -556,6 +593,7 @@ impl Authority {
                 root.digest.as_bytes(),
             ),
             state: root,
+            committed_at_ms: None,
         };
         let head = Head {
             format: FORMAT.into(),
@@ -617,14 +655,12 @@ impl Authority {
     fn validate_head(&self, head: &Head) -> Result<()> {
         if !checkpoint::valid_format(head)
             || head.scope != self.context.scope
-            || head.current.scope != head.scope
-            || !hex_hash(&head.current.logical_id)
             || head.recent.len() > MAX_RECENT
             || head.packs.len() > MAX_PACKS
         {
             return Err(invalid("HEAD format, scope or inventory bound"));
         }
-        index::validate_ref(&head.current.state)?;
+        head.current.validate(&head.scope)?;
         let mut next = if let Some(archive) = &head.archive {
             checkpoint::validate_archive(archive)?;
             archive.through + 1
@@ -642,8 +678,8 @@ impl Authority {
                 .ok_or_else(|| invalid("revision overflow"))?;
         }
         for token in &head.recent {
-            index::validate_ref(&token.state)?;
-            if token.scope != head.scope || token.revision != next || !hex_hash(&token.logical_id) {
+            token.validate(&head.scope)?;
+            if token.revision != next {
                 return Err(invalid("recent revision continuity"));
             }
             next = next
@@ -672,24 +708,34 @@ impl Authority {
     }
 
     async fn pin(&self) -> Result<Session> {
+        let (bytes, meta) = self.read_head_snapshot(MAX_HEAD_BYTES).await?;
+        self.head_session(&bytes, meta.version)
+    }
+
+    async fn read_head_snapshot(&self, max_bytes: usize) -> Result<(Bytes, ObjectMeta)> {
+        let limit = max_bytes.min(MAX_HEAD_BYTES);
         let (bytes, meta) = self
             .context
             .store
-            .get_bounded_with_meta(HEAD, MAX_HEAD_BYTES)
+            .get_bounded_with_meta(HEAD, limit)
             .await?;
-        if bytes.len() != meta.size as usize || meta.version.is_empty() {
+        if bytes.len() > limit || bytes.len() as u64 != meta.size || meta.version.is_empty() {
             return Err(invalid("HEAD byte/version binding"));
         }
+        Ok((bytes, meta))
+    }
+
+    fn head_session(&self, bytes: &[u8], version: String) -> Result<Session> {
         let head: Head = if self.context.framed {
-            head_frame::decode_head(&bytes)?
+            head_frame::decode_head(bytes)?
         } else {
-            serde_json::from_slice(&bytes)?
+            serde_json::from_slice(bytes)?
         };
         self.validate_head(&head)?;
         Ok(Session {
             read_paths: None,
             head,
-            version: meta.version,
+            version,
             pending: BTreeMap::new(),
             indexes: BTreeMap::new(),
             checkpoints: BTreeMap::new(),
@@ -776,11 +822,8 @@ impl Authority {
         }
         let mut next = reference.first;
         for root in &index.roots {
-            index::validate_ref(&root.state)?;
-            if root.scope != self.context.scope
-                || root.revision != next
-                || !hex_hash(&root.logical_id)
-            {
+            root.validate(&self.context.scope)?;
+            if root.revision != next {
                 return Err(invalid("pack root continuity"));
             }
             next = next
@@ -1172,6 +1215,7 @@ impl Authority {
             revision,
             logical_id: logical_id(&self.context.scope, &session.version, revision)?,
             state: root,
+            committed_at_ms: None,
         };
         let mut reachable = BTreeMap::new();
         self.reachable_pending(&token.state, &mut session, &mut reachable)?;
@@ -1269,6 +1313,19 @@ impl Authority {
         token: &Token,
         keys: &[&str],
     ) -> Result<(Vec<Option<Vec<u8>>>, Work)> {
+        self.get_many_at_with(token, keys, |_| Ok(())).await
+    }
+
+    /// Applies the caller's read policy to one authenticated selection.
+    ///
+    /// The policy receives whether the exact token was current in the pinned HEAD.
+    /// It runs after membership validation and again before values are returned.
+    pub async fn get_many_at_with(
+        &self,
+        token: &Token,
+        keys: &[&str],
+        mut check: impl FnMut(bool) -> Result<()> + Send,
+    ) -> Result<(Vec<Option<Vec<u8>>>, Work)> {
         if keys.is_empty() || keys.len() > 128 {
             return Err(invalid("lookup key count bound"));
         }
@@ -1280,10 +1337,13 @@ impl Authority {
         }
         let mut session = self.pin().await?;
         self.token(token, &mut session).await?;
+        let is_current = &session.head.current == token;
+        check(is_current)?;
         let mut values = Vec::with_capacity(keys.len());
         for key in keys {
             values.push(self.value(&token.state, key, &mut session).await?);
         }
+        check(is_current)?;
         Ok((values, session.work))
     }
 
@@ -1506,6 +1566,15 @@ impl Authority {
     /// Reads at most two 4-MiB packs plus one byte each; writes one pack and one CAS.
     /// No deletion occurs. Eight-root packs and four selected packs remain hard bounds.
     pub async fn consolidate(&self) -> Result<Work> {
+        self.consolidate_observed(None).await
+    }
+
+    /// Same operation; `seen` records the pinned HEAD version and selected pair
+    /// before any read of an input or any PUT, for fixture-only attempt binding.
+    async fn consolidate_observed(
+        &self,
+        seen: Option<&Mutex<Option<retention::Base>>>,
+    ) -> Result<Work> {
         let mut session = self.pin().await?;
         let pair = session
             .head
@@ -1521,6 +1590,13 @@ impl Authority {
                 "no adjacent packs fit retained-root bound",
             ))?;
         let selected = session.head.packs[pair..pair + 2].to_vec();
+        if let Some(seen) = seen {
+            *seen.lock().map_err(|_| invalid("observer lock"))? = Some(retention::Base {
+                version: session.version.clone(),
+                inputs: selected.iter().map(|pack| pack.path.clone()).collect(),
+                output: None,
+            });
+        }
         let mut roots = Vec::new();
         let mut pages: BTreeMap<String, Vec<u8>> = BTreeMap::new();
         for reference in selected {
@@ -1554,6 +1630,11 @@ impl Authority {
             }
         }
         let (reference, bytes, index) = self.render_pack(roots, pages)?;
+        if let Some(seen) = seen
+            && let Some(base) = seen.lock().map_err(|_| invalid("observer lock"))?.as_mut()
+        {
+            base.output = Some(reference.path.clone());
+        }
         // Render and bound the selected layout before uploading any candidate.
         session
             .head

@@ -132,6 +132,24 @@ production reclamation integration remain necessary before production issuance.
 
 ## Performance interpretation
 
+### Publication time for ordinary token reads
+
+The opt-in indexed point writer can record its clock sample in the selected
+revision token in the same conditional HEAD PUT. The sample comes from the
+trusted writer immediately before publication. Full token membership binds the
+time to that revision. Packing and checkpointing carry the original token
+forward unchanged. Untimed records keep their wire encoding and cannot supply
+historical time evidence. Older readers reject the new field when they encounter
+a timed token.
+
+The indexed point reader can apply the existing control source window to a
+historical token using one coherent journal selection and bounded point reads.
+It checks the window before reading values and rechecks it before returning
+them. A token that was current in the selected HEAD remains readable under the
+current-state rule. The read creates no pin and does no dependency inventory.
+Maintenance still retains all indexed history. Production issuance needs
+reclamation to honor the same window, including clock skew and explicit pins.
+
 The experimental write and maintenance changes have bounded provider evidence,
 but have not replaced the production format-9 materialization/clone/checksum
 path. Keep those two performance inventories separate. At the current warm

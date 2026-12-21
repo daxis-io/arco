@@ -163,7 +163,12 @@ impl IndexedCaptureStore {
         if bytes.len() as u64 != meta.size || meta.version.is_empty() {
             return Err(invalid("capture record byte/version binding"));
         }
-        let record: Record = serde_json::from_slice(&bytes).map_err(|e| invalid(e.to_string()))?;
+        let record = self.decode_record(id, now, &bytes)?;
+        Ok((record, bytes, meta.version))
+    }
+
+    fn decode_record(&self, id: &str, now: DateTime<Utc>, bytes: &[u8]) -> Result<Record> {
+        let record: Record = serde_json::from_slice(bytes).map_err(|e| invalid(e.to_string()))?;
         if record.version != 1
             || record.epoch == 0
             || record.capture_id != id
@@ -172,7 +177,7 @@ impl IndexedCaptureStore {
         {
             return Err(invalid("capture record identity, scope or expiry"));
         }
-        Ok((record, bytes, meta.version))
+        Ok(record)
     }
 
     fn decode(&self, record: &Record) -> Result<CapturedRevision> {

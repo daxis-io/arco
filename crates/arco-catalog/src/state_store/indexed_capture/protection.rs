@@ -222,10 +222,11 @@ impl IndexedCaptureStore {
             return Err(invalid("indexed protection pin is inactive"));
         }
         let (descriptor, _) = load_descriptor(&root, &initial, &latest, &mut budget).await?;
-        let (record, bytes, version) = self
-            .read_record_bound(&descriptor.capture_id, Utc::now())
-            .await?;
         let capture_path = path(&descriptor.capture_id)?;
+        let (bytes, version) = budget
+            .read_exact_stable_record(&root, &capture_path, RECORD_LIMIT)
+            .await?;
+        let record = self.decode_record(&descriptor.capture_id, Utc::now(), &bytes)?;
         let capture = descriptor
             .objects
             .iter()

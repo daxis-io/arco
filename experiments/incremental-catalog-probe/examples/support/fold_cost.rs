@@ -17,6 +17,7 @@ use arco_core::storage::{WritePrecondition, WriteResult};
 use arco_core::{ControlPlaneScope, ScopedStorage};
 use arco_incremental_catalog_probe::{Authority, Token};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::sync::{
     Arc,
     atomic::{AtomicUsize, Ordering},
@@ -43,7 +44,12 @@ fn sample(phase: &str, elapsed: Duration, result: Value) -> Value {
     json!({"phase":phase,"elapsed_ns":elapsed.as_nanos(),"attempt_end":ATTEMPTS.load(Ordering::Relaxed),"result":result})
 }
 
-fn schema(scope: &ControlPlaneScope, index: usize, changed: bool) -> Result<FrozenSchemaCommit> {
+fn schema(
+    scope: &ControlPlaneScope,
+    index: usize,
+    principal: &str,
+    changed: bool,
+) -> Result<FrozenSchemaCommit> {
     let name = format!("n{index:02}");
     let id = format!("schema-{index:02}");
     let mut command = production::command(&name, None);
@@ -55,7 +61,7 @@ fn schema(scope: &ControlPlaneScope, index: usize, changed: bool) -> Result<Froz
     Ok(freeze_schema_commit(
         command,
         WriteOptions::with_idempotency(&name).with_caller(CatalogCaller::new(
-            "alice",
+            principal,
             scope.clone(),
             None,
         )),
@@ -109,6 +115,10 @@ pub(super) async fn run(
             return Err("fixture already activated".into());
         };
         let fixture = schema_fixture_rows(100)?;
+        let seed_sha256 = format!(
+            "{:x}",
+            Sha256::digest(serde_json::to_vec(&fixture.iter().collect::<Vec<_>>())?)
+        );
         if inline {
             indexed
                 .initialize_rows_fixture(production::rows(&fixture))
@@ -120,12 +130,17 @@ pub(super) async fn run(
             }
             txn.commit().await?;
         }
-        samples.push(sample("activation", start.elapsed(), json!(100)));
+        samples.push(sample(
+            "activation",
+            start.elapsed(),
+            json!({"seed_schemas": 100, "logical_seed_sha256": seed_sha256}),
+        ));
         let mut next = None;
         for index in 0..COUNT {
             let start = Instant::now();
-            let request = schema(&caller, index, false)?;
+            let request = schema(&caller, index, "alice", false)?;
             let (elapsed, result) = if inline {
+                let offered_successor = next.is_some();
                 let mut pending = match next.take() {
                     Some(previous) => {
                         commit::prepare_successor(&indexed, &context, &request, previous).await?
@@ -139,17 +154,23 @@ pub(super) async fn run(
                 };
                 let (outcome, successor) = pending.publish_successor().await?;
                 let elapsed = start.elapsed();
+                let path = match (offered_successor, outcome.work.head_reads) {
+                    (true, 0) => "indexed-successor",
+                    (true, _) => "indexed-successor-fallback",
+                    (false, _) if index == 0 => "indexed-first-pin",
+                    (false, _) => "indexed-repin",
+                };
                 next = Some(successor);
                 assert!(!outcome.duplicate && outcome.token.revision() == index as u64 + 1);
                 (
                     elapsed,
-                    json!({"response": serde_json::from_slice::<Value>(&outcome.response)?, "token":outcome.token,"work":outcome.work,"records":records}),
+                    json!({"path":path,"response": serde_json::from_slice::<Value>(&outcome.response)?, "token":outcome.token,"work":outcome.work,"records":records}),
                 )
             } else {
                 let response = request.execute_stock(&stock).await?;
                 (
                     start.elapsed(),
-                    json!({"response":serde_json::from_slice::<Value>(&response)?}),
+                    json!({"path":if index == 0 {"stock-first-pin"} else {"stock-repin"},"response":serde_json::from_slice::<Value>(&response)?}),
                 )
             };
             samples.push(sample("foreground", elapsed, result));
@@ -170,13 +191,17 @@ pub(super) async fn run(
                 next = None;
             }
         }
-        if !inline {
+        if inline {
+            let start = Instant::now();
+            let work = indexed.checkpoint().await?;
+            samples.push(sample("terminal-checkpoint", start.elapsed(), json!(work)));
+        } else {
+            let start = Instant::now();
             let worker = DurableMaintenanceWorker::new(
                 storage,
                 scope,
                 DurableAuthorityBinding::new([17; 32]),
             )?;
-            let start = Instant::now();
             let outcome = worker
                 .consolidate_fixture()
                 .await?
@@ -194,7 +219,7 @@ pub(super) async fn run(
     } else {
         let plan: [Value; 2] = serde_json::from_str(&plan.ok_or("missing exact read plan")?)?;
         for (index, ack) in plan.into_iter().enumerate() {
-            let request = schema(&caller, index, false)?;
+            let request = schema(&caller, index, "alice", false)?;
             let token: Option<Token> = inline
                 .then(|| serde_json::from_value(ack["token"].clone()))
                 .transpose()?;
@@ -228,20 +253,25 @@ pub(super) async fn run(
             assert_eq!(serde_json::from_slice::<Value>(&response)?, ack["response"]);
             samples.push(sample("replay", elapsed, json!(index)));
         }
-        let changed = schema(&caller, 0, true)?;
-        let start = Instant::now();
-        let error = if inline {
-            commit::execute_cached(&indexed, &context, &changed)
-                .await
-                .err()
-        } else {
-            changed.execute_stock(&stock).await.err()
-        };
-        assert!(
-            matches!(error, Some(arco_catalog::CatalogError::PreconditionFailed { message })
-            if message == "idempotency key was already used for a different catalog request")
-        );
-        samples.push(sample("changed-digest", start.elapsed(), json!(true)));
+        for (phase, principal, changed) in [
+            ("changed-digest", "alice", true),
+            ("changed-caller", "bob", false),
+        ] {
+            let request = schema(&caller, 0, principal, changed)?;
+            let start = Instant::now();
+            let error = if inline {
+                commit::execute_cached(&indexed, &context, &request)
+                    .await
+                    .err()
+            } else {
+                request.execute_stock(&stock).await.err()
+            };
+            assert!(
+                matches!(error, Some(arco_catalog::CatalogError::PreconditionFailed { message })
+                if message == "idempotency key was already used for a different catalog request")
+            );
+            samples.push(sample(phase, start.elapsed(), json!(true)));
+        }
     }
     Ok(json!({"source_sha":source,"samples":samples}))
 }

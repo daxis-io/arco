@@ -689,52 +689,90 @@ Six independent Python/Rust vectors pin the physical bytes.
 
 ## Matched stock and inline fold cost
 
-Both arms run from the same checkout pinned to `e4dbb343c8543aaf39edbce2a166eac5d3388191`
-plus the qualification harness. That main commit contains the experiment code
-descended from #680's consolidation diagnostic, including #684's checkpoint,
-and #629's stock loopback fixture. The stock path uses the actual format-9
-writer with the existing conflict retry loop. The indexed path uses the
-production-schema commit-record bridge with cached admission and warm
-continuations. The historical S3 results from #680, retention proof #685,
-read-reuse comparison #687 and production bootstrap #777 cover separate work.
+The driver builds both arms from one source tree. The fixture delta starts
+at `e4dbb343c8543aaf39edbce2a166eac5d3388191`, the main base that incorporates
+the stock loopback harness and the checkpoint-capable successor to #680.
+The receipt identifies the executed commit and tree, actor SHA-256, and
+SHA-256 of the binary Git diff from that base to the executed commit. The
+workflow verifies the checkout against the event's head and attaches the
+diff and compiler identity. #685 addresses retention separately.
 
-Each arm activates its own empty workspace on the same HTTP fixture and loads
-the same 100 deterministic schema records and parent. It runs 16 serial keyed
-schema creates with identical IDs, inputs, frozen timestamps and caller. The
-driver requires complete equality of the two arms' schema responses. Both
-acknowledge conditional selection and bind the result and
-projection intent atomically. No projection worker runs. Stock initialization
-is a single format-9 transaction, so its schema revision numbers are shifted by
-one. Physical formats, cache behavior and read plans differ. Neither arm
-encounters a competing writer or a dropped transport reply. Stock retries CAS
-conflicts internally. The indexed continuation surfaces a conflict to its
-caller. This comparison qualifies original-result replay and changed-digest
-refusal under equal acknowledged-write conditions.
+Each arm writes the same 100-schema fixture and runs 16 serial keyed creates
+with the same frozen identifiers, request fields, timestamps and caller.
+The seed digest and every complete schema response must match. Stock loads
+through a format-9 transaction, which offsets its sequence by one. Each arm
+uses a fresh workspace on the same loopback harness with identical HTTP
+settings. Two blocks each run both arm orders in fresh fixtures. The driver
+requires phase and admission-path counts, HTTP attempts and applied writes
+to repeat for the corresponding arm order. Byte totals and timings are
+observations.
 
-The indexed arm packs every two creates, consolidates before the fifth,
-sixth and seventh packs, then checkpoints before the eighth. The stock arm retains its normal L0
-threshold and runs its admitted durable consolidation after create 16. Every pair
-runs one uninterrupted 16-create history in each arm. The driver runs two
-pairs with reversed arm order and separate fixtures. Each indexed ACK must
-apply exactly one attempted HEAD CAS with no other PUT. The second create
-must issue only that PUT. The raw ACK records show the selected inline page
-count and decoded/base64 bytes, recent roots and active packs. The next
-scheduled pack can also require consolidation or a checkpoint to free a slot.
-The final pack discharges the selected inline tail. Each stock acknowledgement
-records the selected manifest's L0 count, transaction-object bytes and pending
-maintenance intent. The measured stock consolidation discharges that intent and
-its entire L0 backlog. Both arms still have 16 projection intents pending. The
-comparison retains all immutable objects and excludes reclaim and delivery.
+### Admission and acknowledgement
 
-Fresh processes verify the first two exact revisions and replay both original
-responses after the workload. The indexed arm checks all four staged records
-and the original receipt token. Stock resolves both revisions through
-authenticated history and checks their schema, name entry, receipt and
-intent. Both arms refuse a changed request on the original key. The trace
-requires zero PUT attempts over exact reads and recovery. Stock history walk
-and indexed point reads have different verification costs, shown separately.
+- Both actors directly seed an active scope-bound marker with a synthetic
+  attestation, bypassing the operational drain. Both validate the marker
+  on first use and hold the active marker in process. The trace distinguishes
+  the initial marker HEAD/GET from resident-marker calls.
+- The stock test-utils `FrozenSchemaCommit::execute_stock` invokes the real
+  format-9 mutation loop with a fixture timestamp override. The default
+  Class B check takes its disabled/no-decision branch. Format-9 transactions
+  stage the bound receipt and projection intent and invoke the injected
+  no-op notifier after publication. The indexed fixture directly pins and
+  prepares through `SchemaCommitContext`, using the production schema
+  interpreter, write identity, receipt and intent codecs. It rejects Class B
+  audit inputs and decision sinks at freeze, stores the intent in the indexed
+  journal, and does not invoke a notifier. Neither arm runs API authorization,
+  owner/governance policy enforcement, or a projection worker. Projection
+  delivery and delivery backlog are unmeasured.
+- Each indexed first pin and post-maintenance pin uses a fresh HEAD GET.
+  A genuinely continued create uses the predecessor capability. The driver
+  distinguishes the actual suffix path from an offered continuation that
+  fell back to pinning and requires the scheduled alternation to pass.
+  Every indexed create must attempt and apply exactly one HEAD CAS with no
+  other PUT. Each actual successor must issue only that CAS. The stock
+  arm follows its ordinary format-9 pin and conditional publication loop.
+  This qualifies result visibility after acknowledged conditional selection
+  within the fixture. Conflicts and lost replies are outside the schedule.
+- Foreground timing runs from request freeze through an encoded response.
+  Stock serializes its fixture response after the writer returns. Indexed
+  preparation encodes the response before its publication call. The driver
+  accounts for both, including any repin and marker I/O. Parsing and packaging
+  the receipt occur outside the timed operation.
 
-From this directory's repository root:
+### Maintenance and readback
+
+Indexed packs every two creates, consolidates before packs five through seven,
+and checkpoints before pack eight. This cadence is controlled by the test.
+After the eighth pack, a charged terminal checkpoint restores one free pack
+slot and leaves zero inline pages. Stock uses its normal L0 threshold and
+runs one admitted durable consolidation after create 16, leaving no L0 refs
+or selected maintenance intent. The stopping rule drains foreground staging
+and clears current capacity pressure under each layout. Active indexed packs,
+archived roots, selectable older stock revisions and live L1 segments represent
+different physical history and remain retained. Adjacent compactable pack
+pairs are reported as eligible layout work. A free slot provides a bound on
+immediate capacity pressure and does not imply equal layout debt.
+
+The receipt records selected inline bytes, active pack/index bytes and root
+counts, archive coverage and root object bytes, free slots and adjacent-pair
+eligibility. The stock view records selected pointer and manifest lengths,
+L0 transaction references/bytes, L1 segment/index references/bytes and the
+selected intent. These metrics describe the selected cut and do not enumerate
+the full retained object closure. Exact-read samples report the transport
+cost of reaching the first two revisions after maintenance. Those reads use
+indexed point lookups and the stock authenticated manifest walk, respectively.
+
+Fresh actors check row, name, receipt and intent at the first two revisions.
+They then replay the original requests through the indexed receipt path and
+the stock mutation loop and refuse both a changed digest and a changed
+caller. Each arm must return its original complete response. Exact reads
+and all retries must attempt zero PUTs. Stock verification uses the test-utils
+`verify_stock` helper and layout uses `DurableMaintenanceWorker::consolidate_fixture`,
+which drives the existing bounded fixture orchestration of the durable worker.
+
+### Reproduce
+
+From the repository root on a clean tracked checkout:
 
 ```sh
 manifest=experiments/incremental-catalog-probe/Cargo.toml
@@ -743,21 +781,23 @@ ARCO_FOLD_BUILD_SHA="$(git rev-parse HEAD)" cargo shared build --locked \
 target="$(cargo shared metadata --locked --manifest-path "$manifest" --no-deps --format-version 1 |
   python3 -c 'import json, sys; print(json.load(sys.stdin)["target_directory"])')"
 python3 -B experiments/incremental-catalog-probe/scripts/fold_cost.py \
-  --executable "$target/debug/examples/loopback" > fold-cost.json
-shasum -a 256 fold-cost.json
+  --executable "$target/debug/examples/loopback" --fixture-diff fold-cost-fixture.patch > fold-cost.json
+shasum -a 256 fold-cost.json fold-cost-fixture.patch
 ```
 
-The existing **Incremental Catalog Probe** workflow runs the same debug actor
-and archives the raw per-operation HTTP trace, source pin, binary checksum
-and JSON checksum. Request and response bytes are HTTP bodies only. The
-ledger reports all HTTP attempts, PUT attempts and applied PUTs, with
-activation, foreground, pack, consolidation, checkpoint, exact reads and
-recovery visible separately. `charged_mutations` adds maintenance to
-foreground and `whole_workload` also charges activation and verification.
-Latency uses operation wall time inside the actor and nearest-rank p50/p99.
-Combined phase percentiles describe heterogeneous operations. Use summed
-operation time for the full charged workload. Small samples, loopback fixture
-storage in process memory, debug binaries and the fixed maintenance cadence
-limit the result to this workload and process-restart visibility. Disk or
-provider durability, sustained throughput, production authorization, live
-costs and faulted transport equivalence remain unmeasured.
+The **Incremental Catalog Probe** workflow archives the raw HTTP trace and
+checksums. The request and response metrics count HTTP body bytes and retain
+separate maxima for authority HEAD PUT request bodies and HEAD-object GET
+response bodies. The receipt retains each selected HEAD length. Charged
+mutations include every foreground and scheduled layout sample, including
+terminal work. Whole-workload totals also include activation, exact reads,
+and recovery. p50/p99 use nearest rank and include sample counts. Mixed
+phases contain different operations. Summed actor time excludes process
+launch overhead. The measurements apply to this bounded schedule, debug
+binaries, and process-memory S3 fixture. Provider durability, sustained
+throughput, policy admission, and provider costs remain unmeasured.
+
+The original `fold-cost-v1` run observed commit
+`fa1b071a2d72fd10d44581a4d8d0202264ad5269` under the earlier stopping rule.
+Its [immutable hosted receipt](https://github.com/daxis-io/arco/actions/runs/50816092362/artifacts/17444838163)
+has JSON SHA-256 `582372f2b2448d236d49a1df4a565356d0f6ab5917890c3a936d68674c22741f`.

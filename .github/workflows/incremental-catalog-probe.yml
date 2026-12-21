@@ -50,11 +50,15 @@ jobs:
       - name: Install protobuf compiler
         run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
       - name: Measure matched Catalog fold cost and verify HTTP shape
+        env:
+          EXPECTED_HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
         run: |
           set -euo pipefail
           export CARGO_TARGET_DIR="$RUNNER_TEMP/indexed-catalog-target"
           mkdir -p receipts
+          test "$(git rev-parse HEAD)" = "$EXPECTED_HEAD"
           git rev-parse HEAD | tee receipts/source-sha.txt
+          rustc -vV > receipts/fold-cost-rustc.txt
           ARCO_FOLD_BUILD_SHA="$(cat receipts/source-sha.txt)" \
             cargo build --locked --manifest-path "$MANIFEST" -j 2 --example loopback
           target="$(cargo metadata --locked --manifest-path "$MANIFEST" --no-deps --format-version 1 |
@@ -65,8 +69,9 @@ jobs:
           python3 -B experiments/incremental-catalog-probe/scripts/loopback.py --framed \
             --executable "$target/debug/examples/loopback" > receipts/loopback-framed.json
           python3 -B experiments/incremental-catalog-probe/scripts/fold_cost.py \
-            --executable "$target/debug/examples/loopback" > receipts/fold-cost.json
-          sha256sum receipts/fold-cost.json > receipts/fold-cost.sha256
+            --executable "$target/debug/examples/loopback" \
+            --fixture-diff receipts/fold-cost-fixture.patch > receipts/fold-cost.json
+          sha256sum receipts/fold-cost.json receipts/fold-cost-fixture.patch > receipts/fold-cost.sha256
           sha256sum --check receipts/binary.sha256 receipts/fold-cost.sha256
           git diff --exit-code
       - name: Check the experimental protocol

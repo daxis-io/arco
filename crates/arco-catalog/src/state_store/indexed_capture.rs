@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use arco_core::lock::DistributedLock;
 use arco_core::{RootStorage, ScopedAuthorityStore, ScopedStorage};
-use arco_indexed_state::{Authority, CapturedRevision, Token, Work};
+use arco_indexed_state::{Authority, CapturedRevision};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
@@ -155,19 +155,19 @@ impl IndexedCaptureStore {
     /// Rejects unselected, expired and untimed historical revisions and missing data.
     pub async fn get_many_in_token_window(
         &self,
-        token: &Token,
+        token: &arco_indexed_state::Token,
         keys: &[&str],
-    ) -> Result<(Vec<Option<Vec<u8>>>, Work)> {
+    ) -> Result<(Vec<Option<Vec<u8>>>, arco_indexed_state::Work)> {
         self.get_many_in_token_window_with_clock(token, keys, Utc::now)
             .await
     }
 
     async fn get_many_in_token_window_with_clock(
         &self,
-        token: &Token,
+        token: &arco_indexed_state::Token,
         keys: &[&str],
         now: impl Fn() -> DateTime<Utc>,
-    ) -> Result<(Vec<Option<Vec<u8>>>, Work)> {
+    ) -> Result<(Vec<Option<Vec<u8>>>, arco_indexed_state::Work)> {
         self.authority
             .get_many_at_with(token, keys, |is_current| {
                 if is_current {

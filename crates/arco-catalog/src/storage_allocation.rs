@@ -320,6 +320,8 @@ impl CatalogStorageProvisioner {
     }
 
     #[cfg(not(feature = "experimental-indexed-capture"))]
+    // Preserve the shared method call while disabled builds always refuse.
+    #[allow(clippy::unused_self)]
     fn validate_indexed_state(&self) -> std::future::Ready<Result<()>> {
         std::future::ready(Err(refusal()))
     }

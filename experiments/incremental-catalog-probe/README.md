@@ -43,9 +43,9 @@ corrupt or over-budget inputs fail rather than manufacture absence.
 
 ## Wire format and bounded resources
 
-All objects are below `experiments/indexed-journal-v2/`, using format tag
-`arco-indexed-journal-probe-v2`. They are incompatible with production objects.
-SHA-256 commitments frame the fixed prefix `arco/incremental-catalog-probe/v1`,
+All objects are below `experiments/indexed-journal-v3/`, using format tag
+`arco-indexed-journal-probe-v3`. They are incompatible with production objects.
+SHA-256 commitments frame the fixed prefix `arco/incremental-catalog-probe/v3`,
 then the domain length, domain, scope length, UTF-8 scope, byte length and bytes.
 Lengths are unsigned big-endian 64-bit integers. Domains distinguish pages,
 pack indexes, packs and schema identities. Pages use compact serde JSON with
@@ -99,7 +99,7 @@ bounded HEAD read (and a second HEAD read if publication recovery is needed).
 The extra byte detects a longer object. Fixture-page collision verification
 uses the same helper with a page-sized request. It is not part of the foreground
 32-range / 512-KiB budget. Current inline HEAD sizing further constrains generated
-pack payloads to less than 128 KiB; the pack format's 4-MiB cap is an outer limit.
+pack payloads to less than 192 KiB; the pack format's 4-MiB cap is an outer limit.
 There is no reclamation of orphans.
 Packing several revisions therefore costs two PUTs total, rather than emitting
 four deferred objects per revision. This is not an unbounded maintenance system:
@@ -201,7 +201,7 @@ the indexed transaction returns `UnsupportedAuthorityFormat` and poisons it befo
 eligibility difference, not validation-error parity.
 
 
-## Complete-record qualification owner (journal v2)
+## Complete-record qualification owner
 
 The new qualification owner in `examples/support/commit.rs` stages a production
 schema object, name index, receipt with expiry, and audit projection envelope in
@@ -211,12 +211,12 @@ The production writer calls that same encoder; its publication path is unchanged
 No external code gains a StateToken constructor. `CommitSource` is codec metadata,
 not a read capability. All four records are selected in the same conditional PUT.
 
-Journal v2 adds a stable logical ID to every revision, selected by HEAD and pack
+V3 retains the stable logical ID introduced in V2 to every revision, selected by HEAD and pack
 directories. Its identity commits to scope, the pinned HEAD version and next
 revision, before hashing the new state. Receipts and intents can therefore refer
 to the successful revision without a self-referential root hash. Bootstrap uses
-a separate identity domain. V2 paths and wire tags fail closed for V1 readers;
-there is no migration. Page hashing keeps its independently qualified v1 domain.
+a separate identity domain. V3 paths and wire tags are distinct from V1/V2;
+there is no migration. V3 changes the commitment prefix and byte encoding; independent v3 vectors bind them.
 
 Preparation reloads the real format marker, validates caller scope and applies
 existing pre-marker/active-marker owner and replay rules. Release-1 ownership
@@ -382,3 +382,30 @@ No objects are deleted. These are scratch keys in the reserved diagnostic prefix
 not authority writes. The direct object-store client bypasses the Arco adapter to
 isolate shared transport, and does not measure TLS/upload/service time separately.
 The original adapter controls remain available for comparison.
+
+
+## Compact journal v3 experiment
+
+Values are canonical padded base64 strings inside JSON pages; complete inline
+pages use the same encoding inside HEAD. Empty live bytes encode as an empty
+string, while tombstones remain null. Decoders reject integer arrays, noncanonical
+base64 and values/pages exceeding decoded bounds. Every page still validates its
+digest, canonical encoding and parent reference. Logical KV keys remain hex.
+
+V3 uses new object paths, a new format tag and a new commitment prefix; it does
+not read, rewrite or migrate V2/production objects. Older vectors remain retained
+as historical artifacts. V3 vectors are independently generated with Python JSON,
+base64 and SHA-256, covering scope, generations, tombstones and expiry.
+
+Set `ARCO_CODEC_CAPACITY_REPORT` when running the capacity ledger test to record
+full HEAD bytes, encoded inline bytes, decoded page bytes, page count, nonpayload
+metadata, new record bytes and packing work. It attempts eight complete writes
+without intermediate packing, stops on byte backpressure before PUT, then verifies
+every admitted record from fresh authorities before and after packing. This is
+local memory-backend capacity evidence, not a latency or sustained-service claim.
+
+Recompute the checked-in V3 vectors without Rust using the standard library:
+
+```sh
+python3 -B experiments/incremental-catalog-probe/vectors/check_v3.py
+```

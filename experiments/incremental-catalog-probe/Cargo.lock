@@ -127,6 +127,7 @@ dependencies = [
  "arco-core",
  "arco-storage-s3",
  "async-trait",
+ "base64 0.22.1",
  "bytes",
  "hex",
  "object_store",

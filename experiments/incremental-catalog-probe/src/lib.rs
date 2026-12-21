@@ -4,6 +4,7 @@
 //! publish together in HEAD; packing relocates pages without changing revisions.
 //! This crate intentionally does not implement production authorization or GC.
 
+mod byte_string;
 mod index;
 mod points;
 pub use points::{PointTxn, Successor};
@@ -18,8 +19,8 @@ use serde::{Deserialize, Serialize};
 
 use index::{Cell, MAX_NODE_BYTES, Node, Ref, WIDTH};
 
-const FORMAT: &str = "arco-indexed-journal-probe-v2";
-const HEAD: &str = "experiments/indexed-journal-v2/head.json";
+const FORMAT: &str = "arco-indexed-journal-probe-v3";
+const HEAD: &str = "experiments/indexed-journal-v3/head.json";
 const MAX_HEAD_BYTES: usize = 256 * 1024;
 const MAX_PACK_BYTES: usize = 4 * 1024 * 1024;
 const MAX_PACK_INDEX_BYTES: usize = 128 * 1024;
@@ -300,7 +301,7 @@ fn row_key(id: &str) -> String {
     format!("schema/row/{id}")
 }
 fn page_path(digest: &str) -> String {
-    format!("experiments/indexed-journal-v2/pages/{digest}.json")
+    format!("experiments/indexed-journal-v3/pages/{digest}.json")
 }
 fn hex_hash(value: &str) -> bool {
     value.len() == 64
@@ -480,7 +481,7 @@ impl Authority {
         let mut next = 0_u64;
         for pack in &head.packs {
             let path = format!(
-                "experiments/indexed-journal-v2/packs/{}.bin",
+                "experiments/indexed-journal-v3/packs/{}.bin",
                 pack.path
                     .rsplit('/')
                     .next()
@@ -490,7 +491,7 @@ impl Authority {
             if pack.path != path
                 || !pack
                     .path
-                    .strip_prefix("experiments/indexed-journal-v2/packs/")
+                    .strip_prefix("experiments/indexed-journal-v3/packs/")
                     .and_then(|p| p.strip_suffix(".bin"))
                     .is_some_and(hex_hash)
                 || !hex_hash(&pack.index_digest)
@@ -681,10 +682,10 @@ impl Authority {
             }
         }
         let bytes = if let Some(bytes) = session.head.inline.get(&reference.digest) {
-            if bytes.len() > 2 * MAX_NODE_BYTES {
+            if bytes.len() > MAX_NODE_BYTES.div_ceil(3) * 4 {
                 return Err(invalid("inline page byte bound"));
             }
-            hex::decode(bytes).map_err(|_| invalid("inline page encoding"))?
+            byte_string::decode(bytes, MAX_NODE_BYTES)?
         } else {
             let mut selected = None;
             for pack in session.head.packs.clone().iter().rev() {
@@ -865,7 +866,7 @@ impl Authority {
         let node = index::decode(&self.context.scope, reference, &bytes, &mut session.work)?;
         // Candidate bytes are reusable by digest; only selected roots grant read authority.
         self.cache_node(reference, Arc::new(node.clone()), bytes.len())?;
-        out.insert(reference.digest.clone(), hex::encode(bytes));
+        out.insert(reference.digest.clone(), byte_string::encode(&bytes));
         if let Node::Branch(children) = node {
             for child in children {
                 self.reachable_pending(&child, session, out)?;
@@ -1197,10 +1198,10 @@ impl Authority {
         let mut payload = Vec::new();
         let mut spans = BTreeMap::new();
         for (digest, value) in &session.head.inline {
-            if value.len() > MAX_NODE_BYTES * 2 {
+            if value.len() > MAX_NODE_BYTES.div_ceil(3) * 4 {
                 return Err(invalid("inline page byte bound"));
             }
-            let bytes = hex::decode(value).map_err(|_| invalid("inline page encoding"))?;
+            let bytes = byte_string::decode(value, MAX_NODE_BYTES)?;
             if index::digest(&self.context.scope, &bytes) != *digest {
                 return Err(invalid("inline page digest"));
             }
@@ -1227,7 +1228,7 @@ impl Authority {
         let index_digest = index::commitment(&self.context.scope, b"pack-index", &bytes);
         bytes.extend(payload);
         let path = format!(
-            "experiments/indexed-journal-v2/packs/{}.bin",
+            "experiments/indexed-journal-v3/packs/{}.bin",
             index::commitment(&self.context.scope, b"pack", &bytes)
         );
         let reference = PackRef {

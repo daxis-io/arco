@@ -15,7 +15,9 @@ use crate::metastore::projections::ProjectionRegistry;
 use crate::metastore::publish::{
     MetastoreProjectionPublication, publish_current_metastore_projection,
 };
-use crate::parquet_util::{CatalogCommitEventWitness, decode_catalog_commit_event_witnesses};
+use crate::parquet_util::{
+    CatalogCommitEventWitness, CatalogCommitRecord, decode_catalog_commit_event_witnesses,
+};
 use crate::tier1_events::{
     CatalogDdlEvent, CatalogDdlEventV2, CatalogDdlEventV3, CatalogDdlEventV4,
 };
@@ -117,23 +119,7 @@ pub async fn deliver_selected_table_securables(
         .map(|cursor| cursor.witness.event_id.clone());
     for (index, commit) in history.commits.iter().enumerate().skip(start - 1) {
         let revision = index + 1;
-        if i64::try_from(revision).ok() != Some(commit.snapshot_version) {
-            return Err(history_gap(format!("missing selected revision {revision}")));
-        }
-        let manifest_id = commit
-            .manifest_id
-            .as_ref()
-            .ok_or_else(|| history_gap(format!("revision {revision} lacks a manifest witness")))?;
-        let encoded = commit
-            .event_witnesses_json
-            .as_deref()
-            .ok_or_else(|| history_gap(format!("revision {revision} lacks event witnesses")))?;
-        let witnesses = decode_catalog_commit_event_witnesses(encoded)?;
-        if commit.watermark_event_id.as_deref() != witnesses.last().map(|w| w.event_id.as_str()) {
-            return Err(history_gap(format!(
-                "revision {revision} witness watermark diverges"
-            )));
-        }
+        let (manifest_id, witnesses) = selected_commit_witnesses(commit, revision)?;
         let offset = resume_offset(cursor.as_ref(), revision, manifest_id, &witnesses)?;
 
         for witness in witnesses.into_iter().skip(offset) {
@@ -158,9 +144,9 @@ pub async fn deliver_selected_table_securables(
                 storage,
                 precondition,
                 &Cursor {
-                    scope: storage.scope().prefix().to_string(),
+                    scope: storage.scope().prefix().clone(),
                     snapshot_version: revision,
-                    manifest_id: manifest_id.clone(),
+                    manifest_id: manifest_id.to_owned(),
                     witness,
                 },
             )
@@ -198,6 +184,30 @@ fn validate_history_coverage(history: &super::SelectedCatalogCommitHistory) -> R
     Ok(())
 }
 
+fn selected_commit_witnesses(
+    commit: &CatalogCommitRecord,
+    revision: usize,
+) -> Result<(&str, Vec<CatalogCommitEventWitness>)> {
+    if i64::try_from(revision).ok() != Some(commit.snapshot_version) {
+        return Err(history_gap(format!("missing selected revision {revision}")));
+    }
+    let manifest_id = commit
+        .manifest_id
+        .as_deref()
+        .ok_or_else(|| history_gap(format!("revision {revision} lacks a manifest witness")))?;
+    let encoded = commit
+        .event_witnesses_json
+        .as_deref()
+        .ok_or_else(|| history_gap(format!("revision {revision} lacks event witnesses")))?;
+    let witnesses = decode_catalog_commit_event_witnesses(encoded)?;
+    if commit.watermark_event_id.as_deref() != witnesses.last().map(|w| w.event_id.as_str()) {
+        return Err(history_gap(format!(
+            "revision {revision} witness watermark diverges"
+        )));
+    }
+    Ok((manifest_id, witnesses))
+}
+
 fn resume_offset(
     cursor: Option<&Cursor>,
     revision: usize,
@@ -220,7 +230,7 @@ fn resume_offset(
 async fn read_witnessed_event(
     tier1: &Tier1Writer,
     history: &super::SelectedCatalogCommitHistory,
-    commit: &crate::parquet_util::CatalogCommitRecord,
+    commit: &CatalogCommitRecord,
     witness: &CatalogCommitEventWitness,
 ) -> Result<Bytes> {
     let path = LedgerKey::event(CatalogDomain::Catalog, &witness.event_id);
@@ -292,7 +302,7 @@ async fn recover_event(
     Ok(())
 }
 
-fn invalid_ddl(error: serde_json::Error) -> CatalogError {
+fn invalid_ddl(error: &serde_json::Error) -> CatalogError {
     CatalogError::Serialization {
         message: format!("invalid selected catalog DDL: {error}"),
     }
@@ -300,7 +310,7 @@ fn invalid_ddl(error: serde_json::Error) -> CatalogError {
 
 fn decode_ddl(bytes: &[u8]) -> Result<Option<CatalogDdlEvent>> {
     let envelope: CatalogEvent<serde_json::Value> =
-        serde_json::from_slice(bytes).map_err(invalid_ddl)?;
+        serde_json::from_slice(bytes).map_err(|error| invalid_ddl(&error))?;
     envelope.validate()?;
     if envelope.event_type != CatalogDdlEvent::EVENT_TYPE {
         return Err(history_gap("unsupported selected event type"));
@@ -310,16 +320,19 @@ fn decode_ddl(bytes: &[u8]) -> Result<Option<CatalogDdlEvent>> {
         CatalogDdlEvent::EVENT_VERSION => {
             return serde_json::from_value(payload)
                 .map(Some)
-                .map_err(invalid_ddl);
+                .map_err(|error| invalid_ddl(&error));
         }
         CatalogDdlEventV2::EVENT_VERSION => {
-            serde_json::from_value::<CatalogDdlEventV2>(payload).map_err(invalid_ddl)?;
+            serde_json::from_value::<CatalogDdlEventV2>(payload)
+                .map_err(|error| invalid_ddl(&error))?;
         }
         CatalogDdlEventV3::EVENT_VERSION => {
-            serde_json::from_value::<CatalogDdlEventV3>(payload).map_err(invalid_ddl)?;
+            serde_json::from_value::<CatalogDdlEventV3>(payload)
+                .map_err(|error| invalid_ddl(&error))?;
         }
         CatalogDdlEventV4::EVENT_VERSION => {
-            serde_json::from_value::<CatalogDdlEventV4>(payload).map_err(invalid_ddl)?;
+            serde_json::from_value::<CatalogDdlEventV4>(payload)
+                .map_err(|error| invalid_ddl(&error))?;
         }
         _ => return Err(history_gap("unsupported selected DDL version")),
     }

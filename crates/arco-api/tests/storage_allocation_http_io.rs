@@ -302,7 +302,7 @@ async fn enrolled_catalog_accepts_an_older_cut_with_the_original_claim() -> anyh
     let live_router = Server::with_storage_backend(config.clone(), checked_live).test_router();
     let original = namespace_request(&live_router, Some("original")).await?;
     let before = namespace_request(&live_router, None).await?;
-    assert_eq!(before["namespaces"], serde_json::json!([original]));
+    assert_eq!(before, serde_json::json!({ "namespaces": [original] }));
     let old_cut = live_reader.get_catalog_snapshot_descriptor().await?;
 
     // Copy the data backend at the acknowledged cut, including its original claim.
@@ -322,8 +322,8 @@ async fn enrolled_catalog_accepts_an_older_cut_with_the_original_claim() -> anyh
     let successor = namespace_request(&live_router, Some("successor")).await?;
     let advanced = namespace_request(&live_router, None).await?;
     assert_eq!(
-        advanced["namespaces"],
-        serde_json::json!([original, successor])
+        advanced,
+        serde_json::json!({ "namespaces": [original, successor] })
     );
     let live_cut = live_reader.get_catalog_snapshot_descriptor().await?;
     assert_ne!(live_cut.manifest_id, old_cut.manifest_id);
@@ -398,7 +398,10 @@ async fn namespace_request(
     let body: serde_json::Value = serde_json::from_slice(&bytes)?;
     assert_eq!(actual_status, status, "{body}");
     if let Some(name) = name {
-        assert_eq!(body["name"], name);
+        assert_eq!(
+            body.get("name").and_then(serde_json::Value::as_str),
+            Some(name)
+        );
     }
     Ok(body)
 }

@@ -215,7 +215,7 @@ async fn seed_workspace(router: &Router, user: &str, count: usize) -> String {
     let mut assets = vec![prototype.clone()];
     let mut selection = vec!["proof/alpha".to_owned()];
     for slot in 2..=count {
-        let name = format!("task-{slot}");
+        let name = format!("task_{slot}");
         let mut asset = prototype.clone();
         asset["key"]["name"] = json!(name);
         asset["id"] = json!(format!("00000000-0000-4000-8000-{slot:012}"));
@@ -353,7 +353,7 @@ async fn assert_race_replay(router: &Router, user: &str, winner: &RunKeyReservat
         RUNS,
         user,
         Some(WINNER),
-        json!({"selection": ["proof/task-2"]}),
+        json!({"selection": ["proof/task_2"]}),
     )
     .await;
     assert_eq!(status, StatusCode::CONFLICT, "{conflict}");

@@ -383,3 +383,11 @@ reject it. Keep capable GC/readers deployed while any experimental pin metadata
 exists, including expired selectors; disabling the feature is not a rollback or
 a metadata migration. Retire that metadata under retention coordination before
 removing the reader capability. Default feature consumers gain no new variant.
+
+With that experimental feature, `get_many_protected(pin_id, keys).await` reads up
+to 128 indexed keys from the selected pin's captured current revision. It checks
+the pin before and after the read and verifies only the immutable objects used
+by those point lookups. It works with live HEAD absent, does not renew retention,
+and returns an error for expiry, changed evidence, missing data or a wrong codec.
+The read remains bounded by the engine's normal range/byte limits plus the
+workspace metadata budget. It grants no permission or production StateToken.

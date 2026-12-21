@@ -63,12 +63,12 @@ async fn read_root(
 
 type ObjectVersions = Vec<(String, String, u64)>;
 
-async fn load_root(
+async fn load_descriptor(
     storage: &RootStorage,
     initial: &RetentionPinRevision,
     latest: &RetentionPinRevision,
     budget: &mut WorkspaceIoBudget,
-) -> Result<(Descriptor, BTreeSet<String>, ObjectVersions)> {
+) -> Result<(Descriptor, ObjectVersions)> {
     let RetentionTarget::ExperimentalIndexedCapture(id) = latest.target() else {
         return Err(invalid("indexed root target differs"));
     };
@@ -83,7 +83,7 @@ async fn load_root(
         return Err(invalid("indexed descriptor byte/version binding"));
     }
     budget.reserve_bytes(descriptor_key.len() + version.len() + 128)?;
-    let mut versions = vec![(descriptor_key, version, bytes.len() as u64)];
+    let versions = vec![(descriptor_key, version, bytes.len() as u64)];
     let descriptor: Descriptor =
         serde_json::from_slice(&bytes).map_err(|e| invalid(e.to_string()))?;
     if descriptor.version != 1
@@ -97,7 +97,6 @@ async fn load_root(
             "indexed descriptor scope, lifecycle or object bound",
         ));
     }
-    let capture_path = path(&descriptor.capture_id)?;
     let mut paths = BTreeSet::new();
     for object in &descriptor.objects {
         ScopedStorage::validate_path(&object.path)?;
@@ -108,6 +107,24 @@ async fn load_root(
         {
             return Err(invalid("indexed descriptor object identity"));
         }
+    }
+    Ok((descriptor, versions))
+}
+
+async fn load_root(
+    storage: &RootStorage,
+    initial: &RetentionPinRevision,
+    latest: &RetentionPinRevision,
+    budget: &mut WorkspaceIoBudget,
+) -> Result<(Descriptor, BTreeSet<String>, ObjectVersions)> {
+    let (descriptor, mut versions) = load_descriptor(storage, initial, latest, budget).await?;
+    let RetentionTarget::ExperimentalIndexedCapture(id) = latest.target() else {
+        return Err(invalid("indexed root target differs"));
+    };
+    let capture_path = path(&descriptor.capture_id)?;
+    let mut paths = BTreeSet::new();
+    for object in &descriptor.objects {
+        paths.insert(object.path.clone());
         let current = budget
             .head(storage, &object.path)
             .await?
@@ -182,6 +199,77 @@ pub async fn retention_root_bounded(
         },
         versions,
     ))
+}
+
+impl IndexedCaptureStore {
+    /// Reads 1..=128 keys from the current revision of a selected protection pin.
+    /// Checks only consulted dependencies, never live HEAD or the complete closure.
+    /// Returns no data if the pin changes or expires during the read. This grants
+    /// no authorization and issues no production StateToken.
+    ///
+    /// # Errors
+    /// Rejects invalid inputs, inactive/replaced pins, wrong codecs, unprotected
+    /// dependencies, missing or corrupt records and exhausted read budgets.
+    pub async fn get_many_protected(
+        &self,
+        pin_id: &str,
+        keys: &[&str],
+    ) -> Result<Vec<Option<Vec<u8>>>> {
+        let root: RootStorage = self.storage.clone().into();
+        let mut budget = WorkspaceIoBudget::new();
+        let (initial, latest) = budget.read_pin(&self.storage, pin_id).await?;
+        if latest.status_at(Utc::now())? != crate::workspace_snapshot::RetentionStatus::Active {
+            return Err(invalid("indexed protection pin is inactive"));
+        }
+        let (descriptor, _) = load_descriptor(&root, &initial, &latest, &mut budget).await?;
+        let (record, bytes, version) = self
+            .read_record_bound(&descriptor.capture_id, Utc::now())
+            .await?;
+        let capture_path = path(&descriptor.capture_id)?;
+        let capture = descriptor
+            .objects
+            .iter()
+            .find(|object| object.path == capture_path)
+            .ok_or_else(|| invalid("indexed closure omits its capture"))?;
+        if digest(&bytes) != descriptor.capture_sha256
+            || record.deadline != descriptor.deadline
+            || version != capture.version
+            || bytes.len() as u64 != capture.size
+        {
+            return Err(invalid("indexed protected capture differs"));
+        }
+        let observed = self
+            .decode(&record)?
+            .get_many_cold(keys)
+            .await
+            .map_err(super::engine_error)?;
+        for used in &observed.paths {
+            let expected = descriptor
+                .objects
+                .iter()
+                .find(|object| &object.path == used)
+                .ok_or_else(|| invalid("indexed read used an unprotected object"))?;
+            let current = budget
+                .head(&root, used)
+                .await?
+                .ok_or_else(|| invalid("indexed read dependency disappeared"))?;
+            if current.version != expected.version || current.size != expected.size {
+                return Err(invalid("indexed read dependency changed"));
+            }
+        }
+        let current_capture = budget
+            .head(&root, &capture_path)
+            .await?
+            .ok_or_else(|| invalid("indexed protected capture disappeared"))?;
+        if current_capture.version != capture.version || current_capture.size != capture.size {
+            return Err(invalid("indexed protected capture changed during read"));
+        }
+        let (_, after) = budget.read_pin(&self.storage, pin_id).await?;
+        if after != latest || descriptor.deadline <= Utc::now() {
+            return Err(invalid("indexed protection changed or expired during read"));
+        }
+        Ok(observed.values)
+    }
 }
 
 impl IndexedCaptureStore {
@@ -397,6 +485,213 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn protected_point_reads_are_cold_bounded_and_leave_retention_unchanged() {
+        for (framed, schemas) in [(false, 100), (true, 100), (true, 1_000)] {
+            let backend = Arc::new(Backend::default());
+            let storage = backend.storage("point-read");
+            let authority = if framed {
+                Authority::new_framed_fixture(storage.clone())
+            } else {
+                Authority::new(storage.clone())
+            };
+            authority
+                .initialize_fixture("catalog", schemas)
+                .await
+                .unwrap();
+            let store = IndexedCaptureStore::new(storage.clone(), authority).unwrap();
+            store
+                .capture("point", Utc::now() + Duration::hours(1))
+                .await
+                .unwrap();
+            store.protect("point", PIN).await.unwrap();
+            let selector = storage
+                .get_raw(&retention_pin_latest_path(PIN).unwrap())
+                .await
+                .unwrap();
+            let epoch = storage
+                .get_raw(crate::retention_coordination::RETENTION_MUTATION_EPOCH_PATH)
+                .await
+                .unwrap();
+            store
+                .authority
+                .create_schema("catalog", "later", "later")
+                .await
+                .unwrap();
+            storage
+                .delete("experiments/indexed-journal-v3/head.json")
+                .await
+                .unwrap();
+            backend.counts.reset();
+            let values = store
+                .get_many_protected(
+                    PIN,
+                    &[
+                        "schema/name/catalog/existing_000000",
+                        "schema/name/catalog/later",
+                        "schema/name/catalog/existing_000000",
+                    ],
+                )
+                .await
+                .unwrap();
+            assert!(values[0].is_some() && values[1].is_none());
+            assert_eq!(values[0], values[2]);
+            let counts = backend.counts.snapshot();
+            assert_eq!(counts[4], 0);
+            // Metadata plus a few indexed paths, independent of unrelated object count.
+            assert!(counts[3] < 20 && counts[1] < 20, "{schemas}: {counts:?}");
+            assert_eq!(
+                storage
+                    .get_raw(&retention_pin_latest_path(PIN).unwrap())
+                    .await
+                    .unwrap(),
+                selector
+            );
+            assert_eq!(
+                storage
+                    .get_raw(crate::retention_coordination::RETENTION_MUTATION_EPOCH_PATH)
+                    .await
+                    .unwrap(),
+                epoch
+            );
+            assert!(store.get_many_protected(PIN, &[]).await.is_err());
+            assert!(
+                store
+                    .get_many_protected(PIN, &vec!["catalog/catalog"; 129])
+                    .await
+                    .is_err()
+            );
+            assert!(
+                store
+                    .get_many_protected(PIN, &[&"x".repeat(1025)])
+                    .await
+                    .is_err()
+            );
+            assert!(
+                store
+                    .get_many_protected(OTHER_PIN, &["catalog/catalog"])
+                    .await
+                    .is_err()
+            );
+            let drift = backend.storage("different-workspace");
+            let other_authority = if framed {
+                Authority::new_framed_fixture(drift.clone())
+            } else {
+                Authority::new(drift.clone())
+            };
+            let other_store = IndexedCaptureStore::new(drift.clone(), other_authority).unwrap();
+            for object in storage.list("retention/pins/").await.unwrap() {
+                drift
+                    .put_raw(
+                        object.as_str(),
+                        storage.get_raw(object.as_str()).await.unwrap(),
+                        WritePrecondition::DoesNotExist,
+                    )
+                    .await
+                    .unwrap();
+            }
+            let root: RootStorage = storage.clone().into();
+            let selected = load_selected_retention_pin(&root, PIN).await.unwrap();
+            let RetentionTarget::ExperimentalIndexedCapture(id) =
+                selected.latest_revision().unwrap().target()
+            else {
+                unreachable!()
+            };
+            let descriptor_key = descriptor_path(id);
+            drift
+                .put_raw(
+                    &descriptor_key,
+                    storage.get_raw(&descriptor_key).await.unwrap(),
+                    WritePrecondition::DoesNotExist,
+                )
+                .await
+                .unwrap();
+            assert!(
+                other_store
+                    .get_many_protected(PIN, &["catalog/catalog"])
+                    .await
+                    .is_err()
+            );
+            let wrong = if framed {
+                Authority::new(storage.clone())
+            } else {
+                Authority::new_framed_fixture(storage.clone())
+            };
+            assert!(
+                IndexedCaptureStore::new(storage.clone(), wrong)
+                    .unwrap()
+                    .get_many_protected(PIN, &["catalog/catalog"])
+                    .await
+                    .is_err()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn protected_reads_reject_replaced_or_missing_consulted_objects_after_warming() {
+        let (_, storage, store) = fixture(true).await;
+        store.protect("saved", PIN).await.unwrap();
+        let keys = ["schema/name/catalog/existing_000000"];
+        store.get_many_protected(PIN, &keys).await.unwrap();
+        let record = store.read_record("saved", Utc::now()).await.unwrap();
+        let observed = store
+            .decode(&record)
+            .unwrap()
+            .get_many_cold(&keys)
+            .await
+            .unwrap();
+        let used = observed.paths.last().unwrap();
+        let bytes = storage.get_raw(used).await.unwrap();
+        storage.delete(used).await.unwrap();
+        assert!(store.get_many_protected(PIN, &keys).await.is_err());
+        storage
+            .put_raw(used, bytes, WritePrecondition::DoesNotExist)
+            .await
+            .unwrap();
+        assert!(store.get_many_protected(PIN, &keys).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn protected_read_rechecks_capture_pin_and_deadline_after_point_io() {
+        for changed in ["capture", "pin", "deadline"] {
+            let (backend, storage, store) = fixture(true).await;
+            let source = if changed == "deadline" {
+                store
+                    .capture("brief", Utc::now() + Duration::seconds(2))
+                    .await
+                    .unwrap();
+                "brief"
+            } else {
+                "saved"
+            };
+            store.protect(source, PIN).await.unwrap();
+            let (reached, resume) = backend.arm("read:/pages/", false);
+            let mut read =
+                Box::pin(store.get_many_protected(PIN, &["schema/name/catalog/existing_000000"]));
+            tokio::select! {
+                result = &mut read => panic!("point read did not pause: {result:?}"),
+                _ = reached => {}
+            }
+            match changed {
+                "capture" => {
+                    let object = path(source).unwrap();
+                    let bytes = storage.get_raw(&object).await.unwrap();
+                    storage
+                        .put_raw(&object, bytes, WritePrecondition::None)
+                        .await
+                        .unwrap();
+                }
+                "pin" => storage
+                    .delete(&retention_pin_latest_path(PIN).unwrap())
+                    .await
+                    .unwrap(),
+                _ => tokio::time::sleep(std::time::Duration::from_secs(3)).await,
+            }
+            resume.send(()).unwrap();
+            assert!(read.await.is_err(), "{changed}");
+        }
+    }
+
+    #[tokio::test]
     async fn indexed_pin_protects_complete_closure_and_expires_without_renewal() {
         for framed in [false, true] {
             let (_, storage, store) = fixture(framed).await;
@@ -478,6 +773,14 @@ mod tests {
                 .await
                 .unwrap();
             assert!(rows[0].is_some() && rows[1].is_none());
+            let protected = cold
+                .get_many_protected(
+                    PIN,
+                    &["schema/name/catalog/before", "schema/name/catalog/later"],
+                )
+                .await
+                .unwrap();
+            assert_eq!(rows, protected);
             let future = descriptor.deadline + Duration::seconds(1);
             assert!(
                 RetainedAuthorityRoots::new(&root, future)

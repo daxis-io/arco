@@ -141,6 +141,23 @@ impl StorageBackend for Backend {
         self.counts
             .read_bytes
             .fetch_add(bytes.len() as u64, Ordering::SeqCst);
+        drop(_gate);
+        let pause = {
+            let mut pause = self.pause.lock().unwrap();
+            if pause.as_ref().is_some_and(|p| {
+                p.path
+                    .strip_prefix("read:")
+                    .is_some_and(|needle| path.contains(needle))
+            }) {
+                pause.take()
+            } else {
+                None
+            }
+        };
+        if let Some(pause) = pause {
+            pause.reached.send(()).unwrap();
+            let _ = pause.release.await;
+        }
         Ok(bytes)
     }
     async fn head(&self, path: &str) -> arco_core::Result<Option<ObjectMeta>> {

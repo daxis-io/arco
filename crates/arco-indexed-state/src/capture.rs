@@ -86,6 +86,17 @@ impl DependencyInventory {
     }
 }
 
+/// Cold exact point-read results and the immutable objects consulted.
+/// Object liveness and retention remain the catalog owner's responsibility.
+pub struct ObservedRead {
+    /// Results in requested order, including absence and duplicate keys.
+    pub values: Vec<Option<Vec<u8>>>,
+    /// Conservative sorted immutable object paths, including searched directories.
+    pub paths: Vec<String>,
+    /// Work for this cold request only.
+    pub work: Work,
+}
+
 impl Authority {
     /// Selects one coherent current HEAD for an externally coordinated capture.
     /// This does not publish a retained root or protect any dependency.
@@ -185,6 +196,29 @@ impl CapturedRevision {
             seen: BTreeMap::new(),
             paths: Default::default(),
         }
+    }
+
+    /// Reads requested keys through cold caches and reports every consulted object.
+    /// The source remains frozen; no live HEAD selection or retention mutation occurs.
+    pub async fn get_many_cold(&self, keys: &[&str]) -> Result<ObservedRead> {
+        let cold = Authority::with_head_codec(
+            self.authority.context.storage.clone(),
+            self.authority.context.framed,
+        );
+        let mut captured = cold.decode_capture(&self.encoded)?;
+        captured.session.read_paths = Some(Default::default());
+        let values = captured.get_many(keys).await?;
+        Ok(ObservedRead {
+            values,
+            paths: captured
+                .session
+                .read_paths
+                .take()
+                .unwrap_or_default()
+                .into_iter()
+                .collect(),
+            work: captured.session.work,
+        })
     }
 
     /// Returns the exact experimental revision; never a production StateToken.

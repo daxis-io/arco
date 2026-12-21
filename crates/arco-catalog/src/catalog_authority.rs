@@ -3830,6 +3830,24 @@ impl CatalogAuthority {
         }
     }
 
+    /// Reconciles a selected legacy table DDL event into the permission ledger.
+    ///
+    /// Intended for explicit delivery in a workspace with the owned ledger protocol
+    /// active. Successful delivery advances the permission ledger only.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for unsupported authorities or unverified or unsettled delivery.
+    pub async fn reconcile_table_securable(&self, event_id: arco_core::EventId) -> Result<()> {
+        match self {
+            Self::Legacy { writer, .. } => writer.reconcile_table_securable(event_id).await,
+            Self::ControlV1(_) => Err(CatalogError::UnsupportedOperation {
+                message: "control/v1 table securable reconciliation requires a catalog intent"
+                    .into(),
+            }),
+        }
+    }
+
     /// Registers a table and its columns.
     ///
     /// # Errors

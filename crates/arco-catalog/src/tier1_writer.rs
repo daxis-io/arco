@@ -36,7 +36,7 @@ use crate::manifest::{
     compute_manifest_hash, next_manifest_id, parse_manifest_id,
 };
 use crate::parquet_util::{CatalogCommitEventWitness, decode_catalog_commit_event_witnesses};
-use crate::tier1_events::LedgerPayloadFormat;
+use crate::tier1_events::{CatalogDdlEvent, LedgerPayloadFormat};
 use crate::tier1_state;
 use crate::write_options::CatalogTransactionIdentity;
 
@@ -1170,7 +1170,7 @@ impl Tier1Writer {
 
     async fn validate_selected_catalog_transaction_commit(
         &self,
-        intent: &CatalogTransactionEventIntent,
+        event_bytes: &[u8],
         history: &SelectedCatalogCommitHistory,
         commit: &crate::parquet_util::CatalogCommitRecord,
         witness: &CatalogCommitEventWitness,
@@ -1225,9 +1225,7 @@ impl Tier1Writer {
                     .to_string(),
             });
         }
-        if !intent.event_ids.contains(&witness.event_id)
-            || witness.event_sha256 != sha256_prefixed(intent.event_json.as_bytes())
-        {
+        if witness.event_sha256 != sha256_prefixed(event_bytes) {
             return Err(CatalogError::InvariantViolation {
                 message: "published catalog transaction event differs from its intent".to_string(),
             });
@@ -1248,9 +1246,10 @@ impl Tier1Writer {
         )))
     }
 
-    async fn find_selected_catalog_transaction_event(
+    async fn find_selected_catalog_event(
         &self,
-        intent: &CatalogTransactionEventIntent,
+        event_ids: &[String],
+        event_bytes: &[u8],
     ) -> Result<SelectedCatalogTransactionPublication> {
         let history = match self.load_selected_catalog_commit_history().await? {
             SelectedCatalogCommitHistoryAvailability::Available(history) => *history,
@@ -1275,7 +1274,7 @@ impl Tier1Writer {
                     });
                 }
                 for witness in witnesses {
-                    if intent.event_ids.contains(&witness.event_id) {
+                    if event_ids.contains(&witness.event_id) {
                         if witnessed_match.is_some() || legacy_match {
                             return Err(CatalogError::InvariantViolation {
                                 message:
@@ -1289,7 +1288,7 @@ impl Tier1Writer {
             } else if commit
                 .watermark_event_id
                 .as_ref()
-                .is_some_and(|event_id| intent.event_ids.contains(event_id))
+                .is_some_and(|event_id| event_ids.contains(event_id))
             {
                 if witnessed_match.is_some() || legacy_match {
                     return Err(CatalogError::InvariantViolation {
@@ -1307,7 +1306,12 @@ impl Tier1Writer {
                 }
             })?;
             return self
-                .validate_selected_catalog_transaction_commit(intent, &history, commit, &witness)
+                .validate_selected_catalog_transaction_commit(
+                    event_bytes,
+                    &history,
+                    commit,
+                    &witness,
+                )
                 .await;
         }
         if legacy_match {
@@ -1315,6 +1319,35 @@ impl Tier1Writer {
         } else {
             Ok(SelectedCatalogTransactionPublication::Unpublished)
         }
+    }
+
+    pub(crate) async fn selected_table_ddl(
+        &self,
+        event_id: EventId,
+    ) -> Result<(CatalogDdlEvent, u64)> {
+        let id = event_id.to_string();
+        let path = LedgerKey::event(CatalogDomain::Catalog, &id);
+        let bytes = self.storage.get_raw(path.as_ref()).await?;
+        let SelectedCatalogTransactionPublication::Published(publication) =
+            self.find_selected_catalog_event(&[id], &bytes).await?
+        else {
+            return Err(CatalogError::PreconditionFailed {
+                message: "table securable requires a selected catalog DDL witness".into(),
+            });
+        };
+        let event: CatalogEvent<CatalogDdlEvent> =
+            serde_json::from_slice(&bytes).map_err(|error| CatalogError::Serialization {
+                message: format!("invalid table DDL event: {error}"),
+            })?;
+        event.validate()?;
+        if event.event_type != CatalogDdlEvent::EVENT_TYPE
+            || event.event_version != CatalogDdlEvent::EVENT_VERSION
+        {
+            return Err(CatalogError::Validation {
+                message: "unsupported table DDL envelope".into(),
+            });
+        }
+        Ok((event.payload, publication.manifest.snapshot_version))
     }
 
     async fn find_published_catalog_transaction_event_in_history(
@@ -1396,7 +1429,10 @@ impl Tier1Writer {
         &self,
         intent: &CatalogTransactionEventIntent,
     ) -> Result<Option<PublishedCatalogTransactionEvent>> {
-        match self.find_selected_catalog_transaction_event(intent).await? {
+        match self
+            .find_selected_catalog_event(&intent.event_ids, intent.event_json.as_bytes())
+            .await?
+        {
             SelectedCatalogTransactionPublication::Published(published) => Ok(Some(*published)),
             SelectedCatalogTransactionPublication::Unpublished => Ok(None),
             SelectedCatalogTransactionPublication::RequiresHistoryScan => {

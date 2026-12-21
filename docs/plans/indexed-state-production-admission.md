@@ -139,3 +139,18 @@ experimental boundary, request-to-response-header waits dominate ACK time;
 shared-client, paired-key, payload-length-matched controls investigate that
 remaining cost. They do not establish an immutable S3 floor or a Moraine win.
 Preserve the [matched qualification requirements](../spec/moraine-performance-qualification.md).
+
+## Shared engine ownership
+
+The indexed protocol now lives in `crates/arco-indexed-state`, an unpublished,
+experimental library. The harness re-exports its public interface. Engine
+sources, fixed JSON vectors and the shared synthetic backend move unchanged;
+canonical vector checkers and unit/CPU gates follow their new owner. Existing
+wire tags, paths, tokens, authority behavior and bounds are preserved.
+
+This removes the need for a catalog adapter to depend on the benchmark harness
+(which itself uses CatalogAuthority fixtures). It does not implement protected
+root capture, production token issuance, reclamation or layout selection.
+The next adapter must call the existing catalog retention coordinator and use
+this engine's selected-state validation; do not fork the engine or turn its
+experimental Token into a production capability by relabeling fields.

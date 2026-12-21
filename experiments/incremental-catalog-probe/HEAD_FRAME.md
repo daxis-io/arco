@@ -115,7 +115,10 @@ production StateToken issuance or production traffic are enabled by this codec.
 
 ### Encoding CPU diagnostic
 
-The ignored `head_frame::tests::framed_publication_cpu` test compares the frozen
+The ignored `head_frame::tests::framed_publication_cpu` test now belongs to the
+shared engine crate. Run it with `cargo shared test --locked --release
+-p arco-indexed-state --lib head_frame::tests::framed_publication_cpu -- --ignored --exact`.
+It compares the frozen
 pre-optimization publication caller with the current caller in one release
 process. Each uses the same frame encoder and validates the same inventory;
 only the redundant full logical-HEAD serialization is removed. A regular test

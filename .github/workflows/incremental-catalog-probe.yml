@@ -3,11 +3,12 @@ name: Incremental Catalog Probe
 on:
   workflow_dispatch:
   pull_request:
-    branches: [main, experiment/incremental-catalog-state, experiment/indexed-production-schema, experiment/indexed-schema-commit-records, perf/indexed-marker-reuse-s3, experiment/put-path-isolation, experiment/compact-indexed-v3, experiment/bounded-pack-consolidation, experiment/consolidation-s3, experiment/indexed-history-checkpoint, perf/combined-maintenance-cache, perf/maintenance-successor, perf/payload-matched-put-controls, refactor/authority-token-evidence, experiment/framed-head-envelope, test/catalog-optimization-correctness, perf/framed-head-single-validation, perf/consume-validated-catalog-state]
+    branches: [main, experiment/incremental-catalog-state, experiment/indexed-production-schema, experiment/indexed-schema-commit-records, perf/indexed-marker-reuse-s3, experiment/put-path-isolation, experiment/compact-indexed-v3, experiment/bounded-pack-consolidation, experiment/consolidation-s3, experiment/indexed-history-checkpoint, perf/combined-maintenance-cache, perf/maintenance-successor, perf/payload-matched-put-controls, refactor/authority-token-evidence, experiment/framed-head-envelope, test/catalog-optimization-correctness, perf/framed-head-single-validation, perf/consume-validated-catalog-state, perf/indexed-exact-batch-reads]
     paths:
       - '.github/workflows/incremental-catalog-probe.yml'
       - 'experiments/incremental-catalog-probe/**'
       - 'crates/arco-catalog/**'
+      - 'crates/arco-indexed-state/**'
       - 'crates/arco-proto/**'
       - 'proto/**'
       - 'crates/arco-core/**'
@@ -59,6 +60,8 @@ jobs:
           python3 -B experiments/incremental-catalog-probe/vectors/check_head_frame.py
           cargo fmt --manifest-path "$MANIFEST" -- --check
           cargo fmt --all -- --check
+          cargo clippy --locked -p arco-indexed-state --all-targets -j 2 -- -D warnings
+          cargo test --locked -p arco-indexed-state --lib -j 2 2>&1 | tee receipts/indexed-unit.log
           cargo clippy --locked -p arco-catalog --features test-utils --lib --tests -j 2 -- -D warnings
           cargo test --locked -p arco-catalog --features test-utils --lib -j 2 \
             2>&1 | tee receipts/catalog-unit.log
@@ -124,7 +127,7 @@ jobs:
           rustc -vV > receipts/rustc.txt
           lscpu > receipts/cpu.txt
           ARCO_HEAD_ENCODE_CPU_REPORT="$PWD/receipts/head-encode-cpu.json" \
-            cargo test --locked --release --manifest-path experiments/incremental-catalog-probe/Cargo.toml \
+            cargo test --locked --release -p arco-indexed-state \
               --lib head_frame::tests::framed_publication_cpu -j 2 -- --ignored --exact --nocapture \
               2>&1 | tee receipts/cpu-test.log
           test -s receipts/head-encode-cpu.json

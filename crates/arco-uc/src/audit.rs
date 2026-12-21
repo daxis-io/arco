@@ -132,7 +132,7 @@ pub(crate) async fn admit_s3_table_read(
     table_id: &str,
     watermark: &str,
     identity_cut: Option<&StateToken>,
-) -> UnityCatalogResult<String> {
+) -> UnityCatalogResult<()> {
     let storage = ctx.scoped_storage(state.storage.clone())?;
     let attempt = DecisionAuditRecord::new(
         DecisionAuditKind::Attempt,
@@ -156,7 +156,7 @@ pub(crate) async fn admit_s3_table_read(
             .await,
         Ok(DecisionAuditSubmission::Accepted)
     ) {
-        return Ok(attempt.id().to_owned());
+        return Ok(());
     }
     emit_credentials_deny(state, ctx, table_id, "audit_unavailable");
     Err(UnityCatalogError::ServiceUnavailable {

@@ -97,7 +97,7 @@ impl S3TableReadIssuer for Issuer {
             + TimeDelta::seconds(match self.reply {
                 Reply::Failed => return Err(S3TableReadIssueError),
                 Reply::Expired => -1,
-                Reply::Overlong => 7200,
+                Reply::Overlong => i64::from(request.duration_seconds) + 1,
                 _ => i64::from(request.duration_seconds),
             });
         self.expiration_ms
@@ -790,7 +790,8 @@ async fn mint_requires_a_durable_attempt_before_the_issuer() {
     assert!(body.get("aws_temp_credentials").is_some());
     assert_eq!(issuer.calls.lock().unwrap()[0].2, 900);
     let delivery = fixture.audit.events().pop().unwrap();
-    assert_eq!(delivery.event_id, id);
+    assert_ne!(delivery.event_id, id);
+    assert_eq!(delivery.request_id, audit.fields().request_id);
     assert_eq!(delivery.decision_reason, "s3_table_read_delivered");
 }
 
@@ -897,6 +898,66 @@ async fn rejects_registered_s3_uri_and_http_aliases_before_minting() {
                 "analytics",
                 "sales",
                 "shared",
+                WriteOptions::default(),
+            )
+            .await
+            .unwrap();
+        fixture.publish().await;
+    }
+    assert!(issuer.calls.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn rejects_relative_table_and_property_aliases_in_the_configured_s3_namespace() {
+    let fixture = Fixture::new(DIRECTORY, "EXTERNAL", "s3", true, true).await;
+    let issuer = Issuer::new(Reply::Valid, false);
+    let mut state = fixture.state(Some((fixture.binding.clone(), issuer.clone())));
+    state.config.table_read_storage_root = Some("s3://example-bucket".into());
+    let router = unity_catalog_router(state);
+    for (location, properties) in [
+        ("warehouse/orders/", None),
+        (
+            "gs://other-bucket/sales/",
+            Some(BTreeMap::from([(
+                "write.data.path".into(),
+                "warehouse/orders/day=1".into(),
+            )])),
+        ),
+    ] {
+        fixture
+            .writer
+            .register_table_in_schema(
+                "analytics",
+                "sales",
+                RegisterTableInSchemaRequest {
+                    name: "relative".into(),
+                    description: None,
+                    location: Some(location.into()),
+                    format: Some("parquet".into()),
+                    table_type: Some("EXTERNAL".into()),
+                    properties,
+                    columns: vec![],
+                },
+                WriteOptions::default(),
+            )
+            .await
+            .unwrap();
+        let (status, _, body) = request(
+            router.clone(),
+            fixture.binding.table_id,
+            "workspace",
+            "READ",
+            1200,
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert!(body.get("aws_temp_credentials").is_none());
+        fixture
+            .writer
+            .drop_table_in_schema_transaction(
+                "analytics",
+                "sales",
+                "relative",
                 WriteOptions::default(),
             )
             .await

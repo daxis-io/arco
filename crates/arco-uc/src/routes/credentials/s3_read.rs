@@ -68,7 +68,7 @@ pub(super) async fn vend(
     fence_catalog(state, ctx, table_id, &catalog, &cut).await?;
     let ttl = requested_ttl.as_secs().min(binding.max_ttl_seconds);
     check_window(state, ctx, table_id, &authorization, ttl)?;
-    let attempt_id = audit::admit_s3_table_read(
+    audit::admit_s3_table_read(
         state,
         ctx,
         table_id,
@@ -116,7 +116,6 @@ pub(super) async fn vend(
         .into_response();
     let mut decision = authorization.decision;
     decision.reason_code = "s3_table_read_delivered".into();
-    decision.audit_event_id = attempt_id;
     audit::emit_credentials_decision(state, ctx, table_id, &decision);
     Ok(response)
 }
@@ -206,15 +205,7 @@ async fn verify_binding(
             .as_ref()
             .is_some_and(|properties| properties.contains_key(PLACEMENT_PROPERTY))
         || tables.iter().any(|other| {
-            other.id != table_id
-                && (overlapping_location(state, ctx, other, &scope, url)
-                    || other.properties.as_ref().is_some_and(|properties| {
-                        LOCATION_BEARING_TABLE_PROPERTIES.iter().any(|key| {
-                            properties
-                                .get(*key)
-                                .is_some_and(|path| overlaps_s3(path, &scope, url))
-                        })
-                    }))
+            other.id != table_id && overlapping_locations(state, ctx, other, &scope, url)
         })
     {
         return Err(deny());
@@ -236,36 +227,74 @@ async fn verify_binding(
     Ok((catalog, cut))
 }
 
-fn overlapping_location(
+fn overlapping_locations(
     state: &UnityCatalogState,
     ctx: &UnityCatalogRequestContext,
     table: &Table,
     scope: &GovernedPath,
     url: &str,
 ) -> bool {
+    let root = state
+        .config
+        .table_read_storage_root
+        .as_deref()
+        .filter(|root| root.starts_with("s3://"));
+    let workspace = root.map(|root| {
+        format!(
+            "{}/tenant={}/workspace={}/",
+            root.trim_end_matches('/'),
+            ctx.tenant,
+            ctx.workspace
+        )
+    });
+    let overlaps = |path: &str| {
+        if overlaps_s3(path, scope, url) {
+            return true;
+        }
+        let path = path.trim();
+        if path.contains("://") || path.starts_with("//") {
+            return false;
+        }
+        // Relative catalog locations can name keys from the configured bucket
+        // root or the workspace prefix. Refuse either overlapping interpretation.
+        [root, workspace.as_deref()]
+            .into_iter()
+            .flatten()
+            .any(|base| {
+                overlaps_s3(
+                    &format!(
+                        "{}/{}",
+                        base.trim_end_matches('/'),
+                        path.trim_start_matches('/')
+                    ),
+                    scope,
+                    url,
+                )
+            })
+    };
     let location = table.location.as_deref();
-    if location.is_some_and(|path| overlaps_s3(path, scope, url)) {
+    if location.is_some_and(overlaps)
+        || table.properties.as_ref().is_some_and(|properties| {
+            LOCATION_BEARING_TABLE_PROPERTIES
+                .iter()
+                .any(|key| properties.get(*key).is_some_and(|path| overlaps(path)))
+        })
+    {
         return true;
     }
-    let Some(root) = state.config.table_read_storage_root.as_deref() else {
+    let Some(workspace) = workspace else {
         return false;
     };
-    if !root.starts_with("s3://")
-        || TableFormat::effective(table.format.as_deref()).ok() != Some(TableFormat::Delta)
-        || location.is_some_and(|path| path.contains("://"))
+    if TableFormat::effective(table.format.as_deref()).ok() != Some(TableFormat::Delta)
+        || table
+            .properties
+            .as_ref()
+            .is_some_and(|properties| properties.contains_key(PLACEMENT_PROPERTY))
+        || !overlaps_s3(&workspace, scope, url)
     {
         return false;
     }
-    // Legacy Delta locations may be relative to the configured workspace store.
-    let workspace = format!(
-        "{}/tenant={}/workspace={}/",
-        root.trim_end_matches('/'),
-        ctx.tenant,
-        ctx.workspace
-    );
-    if !overlaps_s3(&workspace, scope, url) {
-        return false;
-    }
+    // The legacy Delta coordinator maps registered paths into the workspace store.
     let Ok(id) = uuid::Uuid::parse_str(&table.id) else {
         return true;
     };
@@ -548,7 +577,10 @@ mod tests {
         let actual_expiry = issuer_returned + TimeDelta::seconds(900);
         assert!(window.accepts(issuer_returned, actual_expiry));
         assert!(!window.accepts(issuer_returned, actual_expiry + TimeDelta::milliseconds(1)));
-        assert!(!window.accepts(actual_expiry, actual_expiry));
+        let last_issuer_return = clock + TimeDelta::seconds(10);
+        assert!(window.accepts(last_issuer_return, deadline));
+        // The same provider expiry must be checked again at disclosure.
+        assert!(!window.accepts(deadline, deadline));
         let late = clock + TimeDelta::seconds(11);
         assert!(!window.accepts(late, late + TimeDelta::seconds(900)));
     }

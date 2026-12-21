@@ -121,7 +121,8 @@ for the lifetime of any issued session. Arco rejects overlap with other
 registered S3 table paths in the current workspace catalog and with other
 active authorities in the current governance projection. Catalog overlap
 checks include S3 URI aliases, AWS virtual-hosted and path-style HTTP(S)
-URLs, known location-bearing properties, and legacy Delta paths mapped to
+URLs, known location-bearing properties, and relative paths in the configured
+S3 bucket or workspace prefix. They also cover legacy Delta paths mapped to
 the configured S3 workspace store. Arco denies an ambiguous AWS endpoint
 when it cannot identify the underlying bucket. The operator must ensure the
 directory is exclusive across workspaces and external systems, including

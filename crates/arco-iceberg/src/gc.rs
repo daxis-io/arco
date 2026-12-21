@@ -2452,7 +2452,11 @@ mod tests {
 
     #[tokio::test]
     async fn test_clean_in_progress_marker_retained_without_version_bound_read() {
-        let storage = Arc::new(MemoryBackend::new());
+        let storage = Arc::new(MarkerRecheckBackend {
+            inner: MemoryBackend::new(),
+            takeover: None,
+            unsupported_operation: Some("get_bounded_with_meta"),
+        });
         let marker = expired_in_progress_marker(Uuid::new_v4(), "same_metadata.json");
         let path = put_marker(storage.as_ref(), &marker).await;
         let before = storage.get(&path).await.expect("marker before GC");

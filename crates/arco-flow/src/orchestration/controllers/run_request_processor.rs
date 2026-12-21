@@ -129,7 +129,7 @@ impl RunRequestProcessor {
             &MicroCompactor::new(storage.clone()),
             self.orch_compactor_url.as_deref(),
         )
-        .await;
+        .await?;
         self.reconcile_checked(storage, state, &tokio::sync::OnceCell::new(), None, release)
             .await
     }

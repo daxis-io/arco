@@ -1333,6 +1333,14 @@ impl ControlMvpStateStore {
                     operation: "get_bounded_with_meta",
                 }) => {}
                 Err(arco_core::Error::NotFound(_)) => return Ok(None),
+                Err(arco_core::Error::Storage {
+                    message,
+                    source: None,
+                }) if message == "object exceeds bounded read limit" => {
+                    return Err(invariant_violation(format!(
+                        "control MVP mutable head exceeds {MAX_HEAD_JSON_BYTES} bytes"
+                    )));
+                }
                 Err(error) => return Err(error.into()),
             }
         }

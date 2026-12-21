@@ -1270,7 +1270,7 @@ impl WorkerPull {
             };
             Ok((current, fold))
         } else {
-            self.compactor.load_state().await
+            self.compactor.load_state_for_legacy_effects().await
         }
     }
 

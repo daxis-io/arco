@@ -19,6 +19,15 @@ fn main() {
         .build()
         .expect("runtime");
     #[cfg(feature = "test-utils")]
+    if std::env::args().any(|argument| argument == "--schema-commits") {
+        let report = runtime.block_on(Box::pin(control_cost::schema_commit_profile::run()));
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&report).expect("schema profile")
+        );
+        return;
+    }
+    #[cfg(feature = "test-utils")]
     if std::env::args().any(|argument| argument == "--scaling") {
         let report = runtime.block_on(Box::pin(control_cost::run_scaling()));
         println!(

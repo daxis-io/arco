@@ -167,11 +167,13 @@ pub(crate) use retained::{RetainedSourcePublication, VerifiedRetainedPointer};
 #[cfg(all(test, feature = "test-utils"))]
 mod authority8_tests;
 mod read_cache;
+mod read_evidence;
 mod replay_checksum;
 pub use read_cache::{
     ControlMvpReadCache, ControlMvpReadCacheConfig, ControlMvpReadCachePoolStatistics,
     ControlMvpReadCacheStatistics,
 };
+use read_evidence::{ControlReadInput, ControlReadLayout};
 pub(crate) mod maintenance;
 use integrity::{
     AgeAnchorV1, AnchorParent, CheckpointValidation, HistoryAnchor, HistoryLink, PinnedSequenceV1,
@@ -504,15 +506,9 @@ impl ControlMvpStateStore {
             .ok_or_else(|| validation_failed("identity root lifecycle is not admitted"))
     }
 
-    async fn authenticated_token_format(&self, token: &StateToken) -> Result<u32> {
-        #[derive(Deserialize)]
-        struct Format {
-            format_version: u32,
-        }
-        if token.scope() != &self.scope {
-            return Err(validation_failed("retained token scope mismatch"));
-        }
-        let witness = token.manifest_witness()?;
+    async fn authenticated_token_layout(&self, token: &StateToken) -> Result<ControlReadLayout> {
+        let input = ControlReadInput::bind(self, token)?;
+        let (token, witness) = input.for_store(self)?;
         let bytes = self
             .get_json(
                 &self.paths.manifest_object(token.authority_manifest_id()),
@@ -525,13 +521,7 @@ impl ControlMvpStateStore {
             Some(witness),
             "retained manifest format witness",
         )?;
-        let header: Format = decode_json(&bytes, "retained manifest format")?;
-        if !matches!(header.format_version, CONTROL_MVP_FORMAT_VERSION | 8) {
-            return Err(CatalogError::UnsupportedAuthorityFormat {
-                message: "unsupported retained authority format".into(),
-            });
-        }
-        Ok(header.format_version)
+        ControlReadLayout::decode(&bytes)
     }
 
     async fn scan_bounded_base(
@@ -1275,7 +1265,10 @@ impl ControlMvpStateStore {
     }
 
     async fn load_current_base_state(&self) -> Result<ControlMvpBase> {
-        self.pin_transaction_base().await?.materialize(self).await
+        self.pin_transaction_base()
+            .await?
+            .materialize(self, None)
+            .await
     }
 
     async fn load_state_at_token(&self, token: &StateToken) -> Result<ReplayState> {
@@ -1309,6 +1302,15 @@ impl ControlMvpStateStore {
     }
 
     async fn load_pinned_pointer(&self) -> Result<Option<(ControlMvpPointer, String, Bytes)>> {
+        Ok(self
+            .load_pinned_pointer_with_binding()
+            .await?
+            .map(|(pointer, version, bytes, _)| (pointer, version, bytes)))
+    }
+
+    async fn load_pinned_pointer_with_binding(
+        &self,
+    ) -> Result<Option<(ControlMvpPointer, String, Bytes, bool)>> {
         let path = self.paths.current_pointer();
         // Recovery retains its existing pre-I/O byte reservation and retry accounting.
         if self.bounded_recovery_bytes.is_none() {
@@ -1325,7 +1327,7 @@ impl ControlMvpStateStore {
                         return Err(invariant_violation("invalid native HEAD metadata or size"));
                     }
                     let pointer = self.decode_pinned_pointer(&bytes)?;
-                    return Ok(Some((pointer, meta.version, bytes)));
+                    return Ok(Some((pointer, meta.version, bytes, true)));
                 }
                 Err(arco_core::Error::UnsupportedOperation {
                     operation: "get_bounded_with_meta",
@@ -1375,7 +1377,7 @@ impl ControlMvpStateStore {
                 return Err(invariant_violation("HEAD size differs from pinned bytes"));
             }
             let pointer = self.decode_pinned_pointer(&bytes)?;
-            return Ok(Some((pointer, before.version, bytes)));
+            return Ok(Some((pointer, before.version, bytes, false)));
         }
         if self.authority_format == CONTROL_MVP_FORMAT_VERSION {
             // Preserve the current-format restore preflight conflict classification.
@@ -1456,8 +1458,16 @@ impl ControlMvpStateStore {
     }
 
     async fn replay_manifest(&self, manifest: &ControlMvpManifest) -> Result<ReplayState> {
+        self.replay_manifest_with_directories(manifest, None).await
+    }
+
+    async fn replay_manifest_with_directories(
+        &self,
+        manifest: &ControlMvpManifest,
+        directories: Option<&mut Vec<read_cache::CommitDirectory>>,
+    ) -> Result<ReplayState> {
         let started = std::time::Instant::now();
-        let replayed = self.replay_manifest_inner(manifest).await;
+        let replayed = self.replay_manifest_inner(manifest, directories).await;
         let declared_bytes = manifest
             .base_states
             .iter()
@@ -1476,7 +1486,11 @@ impl ControlMvpStateStore {
         replayed
     }
 
-    async fn replay_manifest_inner(&self, manifest: &ControlMvpManifest) -> Result<ReplayState> {
+    async fn replay_manifest_inner(
+        &self,
+        manifest: &ControlMvpManifest,
+        mut directories: Option<&mut Vec<read_cache::CommitDirectory>>,
+    ) -> Result<ReplayState> {
         let mut state = self.load_state_snapshots(&manifest.base_states).await?;
         state.history_root.clone_from(&manifest.history_anchor.root);
         if let Some(render) = manifest
@@ -1491,7 +1505,9 @@ impl ControlMvpStateStore {
             ));
         }
         for tx_ref in &manifest.tx_refs {
-            let tx = self.load_tx(tx_ref).await?;
+            let tx = self
+                .load_tx_for_replay(tx_ref, directories.as_deref_mut())
+                .await?;
             state.apply_tx(&tx)?;
         }
 
@@ -1521,7 +1537,18 @@ impl ControlMvpStateStore {
     }
 
     async fn replay_for_successor(&self, manifest: &ControlMvpManifest) -> Result<ReplayState> {
-        let state = self.replay_manifest(manifest).await?;
+        self.replay_for_successor_with_directories(manifest, None)
+            .await
+    }
+
+    async fn replay_for_successor_with_directories(
+        &self,
+        manifest: &ControlMvpManifest,
+        directories: Option<&mut Vec<read_cache::CommitDirectory>>,
+    ) -> Result<ReplayState> {
+        let state = self
+            .replay_manifest_with_directories(manifest, directories)
+            .await?;
         if !manifest.anchor_states.is_empty() {
             self.verify_materialized_state(&manifest.anchor_states, &state)
                 .await?;
@@ -1555,7 +1582,8 @@ impl ControlMvpStateStore {
     ) -> Result<ControlMvpStateObject> {
         let segment_reference = state_segment_reference(reference);
         let rows = if self.read_cache.is_some() {
-            Box::pin(self.cached_complete_rows(&segment_reference, index_bytes, index)).await?
+            Box::pin(self.cached_complete_rows(&segment_reference, index_bytes, index, None))
+                .await?
         } else {
             let bytes = self.load_complete_segment(&segment_reference).await?;
             decode_segment_rows(&bytes, index_bytes, &segment_reference, &self.scope)?
@@ -1651,25 +1679,33 @@ impl ControlMvpStateStore {
                     0..probe_end,
                 )
                 .await?;
-            if index_bytes.len() as u64 != reference.index_size_bytes {
-                return Err(invariant_violation(
-                    "directory length differs from owning reference",
-                ));
-            }
-            validate_raw_checksum_for(
-                self.scope.domain(),
-                &index_bytes,
-                Some(&reference.index_checksum_sha256),
-                "control MVP segment index reference checksum",
-            )?;
-            validate_version_header(&index_bytes, SEGMENT_FORMAT_VERSION, "segment directory")?;
-            let index: ControlMvpSegmentIndex =
-                decode_json(&index_bytes, "control MVP segment index")?;
-            validate_segment_index_identity(&index, reference, &self.scope)?;
-            validate_segment_index_key_metadata(&index)?;
+            let index = self.decode_segment_index(reference, &index_bytes)?;
             Ok((index_bytes, index))
         })
         .await
+    }
+
+    fn decode_segment_index(
+        &self,
+        reference: &ControlMvpSegmentRef,
+        index_bytes: &[u8],
+    ) -> Result<ControlMvpSegmentIndex> {
+        if index_bytes.len() as u64 != reference.index_size_bytes {
+            return Err(invariant_violation(
+                "directory length differs from owning reference",
+            ));
+        }
+        validate_raw_checksum_for(
+            self.scope.domain(),
+            index_bytes,
+            Some(&reference.index_checksum_sha256),
+            "control MVP segment index reference checksum",
+        )?;
+        validate_version_header(index_bytes, SEGMENT_FORMAT_VERSION, "segment directory")?;
+        let index: ControlMvpSegmentIndex = decode_json(index_bytes, "control MVP segment index")?;
+        validate_segment_index_identity(&index, reference, &self.scope)?;
+        validate_segment_index_key_metadata(&index)?;
+        Ok(index)
     }
 
     async fn load_l1_indexes(
@@ -1938,14 +1974,79 @@ impl ControlMvpStateStore {
     async fn load_l0_segment_rows(
         &self,
         reference: &ControlMvpSegmentRef,
+        directories: Option<&mut Vec<read_cache::CommitDirectory>>,
     ) -> Result<Vec<ControlMvpSegmentRow>> {
+        if let Some(directories) = directories {
+            // The commit already accounts for replay and its metadata reads.
+            let (index_bytes, index, observation) =
+                Box::pin(self.cached_commit_directory(reference)).await?;
+            let rows = Box::pin(self.cached_complete_rows(
+                reference,
+                &index_bytes,
+                &index,
+                Some(observation.version()),
+            ))
+            .await?;
+            directories.push(observation);
+            return Ok(rows);
+        }
         if self.read_cache.is_some() {
             let (index_bytes, index) = self.load_segment_index(reference).await?;
-            return Box::pin(self.cached_complete_rows(reference, &index_bytes, &index)).await;
+            return Box::pin(self.cached_complete_rows(reference, &index_bytes, &index, None))
+                .await;
         }
         let bytes = self.load_complete_segment(reference).await?;
         let (index_bytes, _) = self.load_segment_index(reference).await?;
         decode_segment_rows(&bytes, &index_bytes, reference, &self.scope)
+    }
+
+    async fn classify_commit_directory_error(
+        &self,
+        base: &TransactionBase,
+        error: CatalogError,
+    ) -> CatalogError {
+        let CatalogError::NotFound { entity, name } = &error else {
+            return error;
+        };
+        if entity != read_cache::CommitDirectory::ENTITY {
+            return error;
+        }
+        let missing = invariant_violation("selected L0 replay directory is missing");
+        let Some(pinned_version) = base.pointer_version() else {
+            return missing;
+        };
+        // GC fences the HEAD before deleting. Prove that the new cut no longer
+        // selects this key before letting the caller retry against that authority.
+        let (pointer, version, _) = match self.load_pinned_pointer().await {
+            Ok(Some(pinned)) => pinned,
+            Ok(None) => return missing,
+            Err(error) => return error,
+        };
+        if version == pinned_version
+            || pointer.reclamation_generation <= base.reclamation_generation()
+        {
+            return missing;
+        }
+        let manifest = match self.load_manifest_for_pointer(&pointer).await {
+            Ok(manifest) => manifest,
+            Err(error) => return error,
+        };
+        if manifest
+            .tx_refs
+            .iter()
+            .any(|tx| self.paths.segment_index(&tx.tx_id) == *name)
+            || manifest
+                .owning_states()
+                .any(|state| self.paths.segment_index(&state.state_id) == *name)
+        {
+            return missing;
+        }
+        if pointer.writer_epoch > self.writer_epoch {
+            return stale_writer_epoch(self.writer_epoch, pointer.writer_epoch);
+        }
+        CatalogError::CasFailed {
+            message: "control MVP HEAD advanced and retired the replay directory".into(),
+        }
     }
 
     async fn load_complete_segment(&self, reference: &ControlMvpSegmentRef) -> Result<Bytes> {
@@ -1972,8 +2073,18 @@ impl ControlMvpStateStore {
     }
 
     async fn load_tx(&self, tx_ref: &ControlMvpTxRef) -> Result<ControlMvpTxObject> {
+        self.load_tx_for_replay(tx_ref, None).await
+    }
+
+    async fn load_tx_for_replay(
+        &self,
+        tx_ref: &ControlMvpTxRef,
+        directories: Option<&mut Vec<read_cache::CommitDirectory>>,
+    ) -> Result<ControlMvpTxObject> {
         let mut tx = self.load_tx_metadata(tx_ref).await?;
-        let rows = self.load_l0_segment_rows(&tx.l0_segment).await?;
+        let rows = self
+            .load_l0_segment_rows(&tx.l0_segment, directories)
+            .await?;
         tx.hydrate_from_segment_rows(rows)?;
         Ok(tx)
     }
@@ -2894,8 +3005,7 @@ impl ControlMvpStateStore {
                         && reference.logical_sequence() == token.logical_sequence()
                         && reference.manifest_sha256() == checksum
                         && token
-                            .expected_manifest_sha256
-                            .as_ref()
+                            .control_manifest_witness()
                             .is_some_and(|witness| checksum == format!("sha256:{witness}"))
                 })
                 .await?
@@ -2963,7 +3073,7 @@ impl ControlMvpStateStore {
 
     fn token(&self, manifest_id: String, logical_sequence: u64) -> StateToken {
         StateToken {
-            expected_manifest_sha256: None,
+            authority_evidence: None,
             scope: self.scope.clone(),
             logical_sequence,
             authority_manifest_id: manifest_id,
@@ -3916,7 +4026,7 @@ fn layout_maintenance_intent_for_manifest(
         invariant_violation("control MVP layout generation cannot advance beyond u64::MAX")
     })?;
     let token = StateToken {
-        expected_manifest_sha256: None,
+        authority_evidence: None,
         scope: scope.clone(),
         logical_sequence,
         authority_manifest_id: manifest_id.to_string(),
@@ -3949,7 +4059,7 @@ pub struct ControlMvpMaintenanceWorker {
 
 const CONTROL_MVP_GC_PAGE_SIZE: usize = 256;
 const CONTROL_MVP_ORPHAN_MIN_AGE_DAYS: i64 = 7;
-const CONTROL_MVP_TOKEN_RETENTION_DAYS: i64 = 30;
+pub(super) const CONTROL_MVP_TOKEN_RETENTION_DAYS: i64 = 30;
 /// Clock-skew margin the retention horizon adds to the token-retention floor.
 /// Token validity and GC judge age by backend object time; the horizon judges
 /// it by writer stamps, and the two clocks can disagree by up to this much
@@ -6623,25 +6733,37 @@ impl ControlMvpTxn {
         self.store.reject_bounded_v1("V1 commit")?;
         // Preparation observations never substitute for publication-time liveness checks.
         self.store.transaction_versions = None;
+        let mut directories = Vec::new();
         // This is the complete Gate 3 publication boundary. Selective caches
         // never substitute for replay or redundant-anchor equivalence checks.
         #[cfg(any(test, feature = "test-utils"))]
         let base = match self.eager_base.take() {
-            Some(base) => base,
+            Some(base) => Ok(base),
             None => {
                 cost::phase(
                     "commit_replay",
-                    self.base.materialize_for_commit(&self.store),
+                    self.base
+                        .materialize_for_commit(&self.store, &mut directories),
                 )
-                .await?
+                .await
             }
         };
         #[cfg(not(any(test, feature = "test-utils")))]
         let base = cost::phase(
             "commit_replay",
-            self.base.materialize_for_commit(&self.store),
+            self.base
+                .materialize_for_commit(&self.store, &mut directories),
         )
-        .await?;
+        .await;
+        let base = match base {
+            Ok(base) => base,
+            Err(error) => {
+                return Err(self
+                    .store
+                    .classify_commit_directory_error(&self.base, error)
+                    .await);
+            }
+        };
         self.reads.validate(&base.state)?;
         for precondition in &self.preconditions {
             base.state.validate_precondition(precondition)?;
@@ -6839,7 +6961,7 @@ impl ControlMvpTxn {
             "control MVP manifest",
         )?;
         let manifest_checksum = sha256_hex(&manifest_bytes);
-        committed_token.expected_manifest_sha256 = Some(manifest_checksum.clone());
+        committed_token = committed_token.with_manifest_witness(manifest_checksum.clone());
         let pointer = ControlMvpPointer {
             reclamation_generation: base.reclamation_generation,
             format_version: CONTROL_MVP_FORMAT_VERSION,
@@ -6926,6 +7048,19 @@ impl ControlMvpTxn {
             Ok::<(), CatalogError>(())
         })
         .await?;
+        // Check the consumed directories after candidate writes, just before dispatching HEAD.
+        if !directories.is_empty()
+            && let Err(error) = cost::phase(
+                "commit_replay",
+                self.store.check_commit_directories(&directories),
+            )
+            .await
+        {
+            return Err(self
+                .store
+                .classify_commit_directory_error(&self.base, error)
+                .await);
+        }
         let pointer_write = cost::phase(
             "head_cas",
             self.store.storage.put(
@@ -7029,7 +7164,7 @@ impl ArcoStateReader for ControlMvpStateStore {
     async fn scan(&self, request: ScanRequest) -> Result<ScanPage> {
         request.validate_for_scope(&self.scope)?;
         if let Some(token) = request.continuation_token() {
-            if self.authenticated_token_format(token).await? == 8 {
+            if self.authenticated_token_layout(token).await? == ControlReadLayout::BoundedV8 {
                 let base = self.read_bounded_token(token).await?;
                 return self.scan_bounded_base(&base, request).await;
             }
@@ -7229,7 +7364,7 @@ impl ControlMvpStateStore {
                 "StateToken scope does not match control MVP store",
             ));
         }
-        if self.authenticated_token_format(&token).await? == 8 {
+        if self.authenticated_token_layout(&token).await? == ControlReadLayout::BoundedV8 {
             let base = self.read_bounded_token(&token).await?;
             return Ok(ControlMvpRetainedReader {
                 scope: self.scope.clone(),
@@ -11618,6 +11753,7 @@ fn segment_capacity_error(level: ControlMvpSegmentLevel, message: &str) -> Catal
 #[cfg(test)]
 mod tests {
     mod parallel_publication;
+    mod token_evidence;
 
     use std::ops::Range;
     use std::panic::{AssertUnwindSafe, catch_unwind};

@@ -1,22 +1,34 @@
 """Run the ignored Unity Catalog acceptance cases against disposable, loopback MinIO."""
 
 from contextlib import contextmanager
+from hashlib import sha256
 import json
 import os
 from pathlib import Path
 import re
 import subprocess
 import sys
+from tempfile import TemporaryDirectory
 import time
 from uuid import uuid4
 
 
 TARGET = "unity_catalog_table_read_production"
+LOGFOOD_SEED = "packaged_logfood::packaged_logfood_seed"
+LOGFOOD_PUT = "packaged_logfood::packaged_logfood_put_output"
+R2_RETENTION = "worker_pull_freezes_the_exact_managed_delta_snapshot_on_r2_profile_minio"
+RETENTION_DRIVER = (
+    Path(__file__).resolve().parents[2] / "crates/arco-api/tests/hosted_delta_reader_retention_minio.py"
+)
 EXCLUSIONS = (
     ("event_streams::performance::event_stream_append_cost",
      "Performance measurement, not a correctness proof."),
     ("event_streams::production_event_stream_replays_legacy_logfood_minio",
      "Requires a pre-event-stream Logfood snapshot and its recorded table and event IDs."),
+    ("local_governed_delta_preview::local_governed_delta_preview_minio",
+     "The local_governed_delta_preview.py launcher supplies the issuer and Axon oracle fixture."),
+    ("local_governed_delta_preview::local_governed_delta_preview_benchmark_orders_minio",
+     "The preview launcher requires the reviewed private benchmark orders packet."),
 )
 DELTA_DECODE = ("v0-observed.json", "v1-observed.json")
 REQUIRED_EVIDENCE = {
@@ -151,29 +163,85 @@ def minio(service, directory):
         run("docker", "rm", "--force", "--volumes", container, check=True)
 
 
-def run_case(binary, name, directory, service):
-    directory.mkdir()
-    with minio(service, directory) as s3, (directory / "test.log").open("w") as log:
+def run_test(command, name, directory, env):
+    with (directory / "test.log").open("w") as log:
         result = subprocess.run(
-            (binary, "--ignored", "--exact", name, "--color", "never", "--show-output"),
-            stdout=log, stderr=subprocess.STDOUT, timeout=180,
-            env={
-                "PATH": os.defpath,
-                "RUST_BACKTRACE": "1",
-                "AWS_ALLOW_HTTP": "true",
-                "AWS_REGION": "us-east-1",
-                "AWS_EC2_METADATA_DISABLED": "true",
-                "ARCO_DELTA_PROOF_BUCKET": f"s3://{BUCKETS[0]}",
-                "ARCO_DELTA_PROOF_ANALYTICAL_BUCKET": f"s3://{BUCKETS[1]}",
-                "ARCO_DELTA_PROOF_EVIDENCE": str(directory),
-                "ARCO_DELTA_PROOF_PYTHON": sys.executable,
-                **s3,
-            },
+            command, stdout=log, stderr=subprocess.STDOUT, timeout=180, env=env,
         )
     output = (directory / "test.log").read_text(errors="replace")
     print(output.rstrip(), flush=True)
     result.check_returncode()
     verify_execution(name, output)
+
+
+def run_retention(binary, directory, service):
+    with TemporaryDirectory() as tmp:
+        # Use the same pinned MinIO build as the disposable containers. The driver owns TLS.
+        minio_binary = Path(tmp) / "minio"
+        with minio_binary.open("wb") as stream:
+            subprocess.run(
+                ("docker", "run", "--rm", "--network", "none", "--entrypoint", "sh", service["image"],
+                 "-ec", 'cat "$(command -v minio)"'),
+                stdout=stream, check=True, timeout=120,
+            )
+        minio_binary.chmod(0o700)
+        run_test((sys.executable, RETENTION_DRIVER, binary), R2_RETENTION, directory,
+                 {"PATH": f"{tmp}{os.pathsep}{os.environ['PATH']}"})
+
+
+def run_s3_case(binary, name, directory, service):
+    with minio(service, directory) as s3, TemporaryDirectory() as tmp:
+        scratch = Path(tmp)
+        env = {
+            "PATH": os.defpath,
+            "RUST_BACKTRACE": "1",
+            "AWS_ALLOW_HTTP": "true",
+            "AWS_REGION": "us-east-1",
+            "AWS_EC2_METADATA_DISABLED": "true",
+            "ARCO_DELTA_PROOF_BUCKET": f"s3://{BUCKETS[0]}",
+            "ARCO_DELTA_PROOF_ANALYTICAL_BUCKET": f"s3://{BUCKETS[1]}",
+            "ARCO_DELTA_PROOF_EVIDENCE": str(directory),
+            "ARCO_DELTA_PROOF_PYTHON": sys.executable,
+            **s3,
+        }
+        if name == LOGFOOD_SEED:
+            env["ARCO_LOGFOOD_SEED_DIR"] = tmp
+        if name == LOGFOOD_PUT:
+            import pyarrow as pa
+            import pyarrow.parquet as pq
+
+            parquet = scratch / "output.parquet"
+            pq.write_table(pa.table({"executed": [2]}), parquet)
+            evidence = directory / "output.json"
+            env.update(ARCO_LOGFOOD_RUN_ID="acceptance",
+                       ARCO_LOGFOOD_PARQUET_FILE=str(parquet),
+                       ARCO_LOGFOOD_OUTPUT_JSON=str(evidence))
+
+        run_test((binary, "--ignored", "--exact", name, "--color", "never", "--show-output"),
+                 name, directory, env)
+
+        if name == LOGFOOD_SEED:
+            # The manifest contains fixture tokens. Check it in scratch and keep only test logs.
+            verify_evidence(scratch, ("seed-manifest.json", "fixture-v2.parquet", "fixture-v3.parquet"))
+        if name == LOGFOOD_PUT:
+            verify_evidence(directory, (evidence.name,))
+            observed = json.loads(evidence.read_text())
+            data = parquet.read_bytes()
+            if (
+                observed.get("objectPath") != "outputs/usage/acceptance.parquet"
+                or observed.get("readBackByteSize") != len(data)
+                or observed.get("readBackSha256") != sha256(data).hexdigest()
+                or not observed.get("objectVersion")
+            ):
+                raise ValueError("Logfood output readback does not match the staged Parquet")
+
+
+def run_case(binary, name, directory, service):
+    directory.mkdir()
+    if name == R2_RETENTION:
+        run_retention(binary, directory, service)
+    else:
+        run_s3_case(binary, name, directory, service)
     verify_evidence(directory, REQUIRED_EVIDENCE.get(name, ()))
     files = sorted(path.name for path in directory.iterdir() if path.stat().st_size)
     return ", ".join(f"`{directory.name}/{name}`" for name in files)
@@ -188,8 +256,9 @@ def main(messages, output):
         binary = executable(messages.read_text())
         names = discover(run(binary, "--ignored", "--list", "--color", "never", check=True))
         excluded = select(names, EXCLUSIONS)
-        if unknown := REQUIRED_EVIDENCE.keys() - (set(names) - excluded.keys()):
-            raise ValueError(f"evidence configured for unknown or excluded cases: {sorted(unknown)}")
+        fixture_cases = REQUIRED_EVIDENCE.keys() | {LOGFOOD_SEED, LOGFOOD_PUT, R2_RETENTION}
+        if unknown := fixture_cases - (set(names) - excluded.keys()):
+            raise ValueError(f"fixture configured for unknown or excluded cases: {sorted(unknown)}")
         services = json.loads(run("docker", "compose", "config", "--format", "json", check=True))["services"]
         service = services["minio"]
         if not re.search(r"@sha256:[0-9a-f]{64}$", service["image"]):

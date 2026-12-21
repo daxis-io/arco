@@ -1481,6 +1481,8 @@ impl ControlMvpMaintenanceWorker {
             let kind = match root.kind {
                 RetainedRootKind::Snapshot => "snapshot",
                 RetainedRootKind::Export => "export",
+                #[cfg(feature = "experimental-indexed-capture")]
+                RetainedRootKind::ExperimentalIndexedCapture => continue,
                 // A job's own source protection is not a reader pin.
                 RetainedRootKind::Maintenance | RetainedRootKind::ManagedDeltaSnapshot => continue,
             };

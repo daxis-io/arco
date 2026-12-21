@@ -1,4 +1,5 @@
 use super::*;
+#[cfg(feature = "test-utils")]
 use crate::state_store::principal_authority::IdentityMutation;
 
 async fn check(
@@ -19,7 +20,7 @@ async fn check(
     backend.assert_read_only();
     // Includes reservations, intents, watermarks and both marker objects.
     assert_eq!(before, inventory(fixture.backend.list("").await.unwrap()));
-    result
+    result.map(|_| ())
 }
 
 fn rehash(report: &mut Value) {
@@ -191,6 +192,7 @@ async fn frozen_preflight_rejects_ledger_movement() {
     assert_pre_state_mismatch(&error);
 }
 
+#[cfg(feature = "test-utils")]
 #[tokio::test]
 async fn frozen_preflight_rejects_identity_movement() {
     let fixture = Fixture::default();

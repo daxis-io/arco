@@ -21,6 +21,39 @@ class MinioAcceptanceTest(unittest.TestCase):
         self.assertEqual(acceptance.select(names, [("case", "fixture not available")]),
                          {"case": "fixture not available"})
 
+    def test_discovery_selects_the_fixture_backed_and_generic_cases(self):
+        skipped = (
+            "local_governed_delta_preview::local_governed_delta_preview_benchmark_orders_minio",
+            "local_governed_delta_preview::local_governed_delta_preview_minio",
+            "event_streams::performance::event_stream_append_cost",
+            "event_streams::production_event_stream_replays_legacy_logfood_minio",
+        )
+        runnable = (
+            "packaged_logfood::packaged_logfood_put_output",
+            "packaged_logfood::packaged_logfood_seed",
+            "worker_pull_freezes_the_exact_managed_delta_snapshot_on_r2_profile_minio",
+            "usage::production_usage_completion_owner_minio",
+        )
+        names = acceptance.discover("\n".join([
+            *(f"{name}: test" for name in (*skipped, *runnable)),
+            "",
+            "8 tests, 0 benchmarks",
+        ]))
+        excluded = acceptance.select(names, acceptance.EXCLUSIONS)
+        self.assertEqual(set(names) - excluded.keys(), set(runnable))
+
+    def test_only_the_exact_retention_case_uses_the_dedicated_driver(self):
+        binary = Path("test-binary")
+        service = {"image": "pinned-minio"}
+        with TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            with patch.object(acceptance, "run_retention") as retention, patch.object(acceptance, "run_s3_case") as s3:
+                acceptance.run_case(binary, acceptance.R2_RETENTION, directory / "retention", service)
+                similarly_named = acceptance.R2_RETENTION + "_other"
+                acceptance.run_case(binary, similarly_named, directory / "generic", service)
+                retention.assert_called_once_with(binary, directory / "retention", service)
+                s3.assert_called_once_with(binary, similarly_named, directory / "generic", service)
+
     def test_discovery_rejects_zero_duplicates_and_incomplete_listing(self):
         for listing in ("0 tests, 0 benchmarks", "case: test\ncase: test\n2 tests, 0 benchmarks",
                         "case: test\n2 tests, 0 benchmarks", "case: benchmark\n1 test, 0 benchmarks"):

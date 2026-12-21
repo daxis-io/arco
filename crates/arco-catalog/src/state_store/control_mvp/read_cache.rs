@@ -71,6 +71,35 @@ impl TransactionVersions {
     }
 }
 
+/// Consumed only by the commit that authenticated and replayed the owning manifest.
+pub(super) struct CommitDirectory {
+    path: String,
+    size: u64,
+    version: String,
+}
+
+impl CommitDirectory {
+    pub(super) const ENTITY: &str = "selected L0 replay directory";
+
+    fn missing(path: &str) -> CatalogError {
+        CatalogError::NotFound {
+            entity: Self::ENTITY.into(),
+            name: path.into(),
+        }
+    }
+
+    pub(super) fn version(&self) -> &str {
+        &self.version
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DirectoryLoad {
+    Checked,
+    CallerBound,
+    Commit,
+}
+
 /// Byte capacities include reservations and evicted entries with live leases.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub struct ControlMvpReadCacheConfig {
@@ -191,6 +220,7 @@ impl fmt::Debug for ControlMvpReadCache {
 struct Inner {
     binding: StateStoreBindingIdentity,
     physical: arco_core::AuthorityScope,
+    scoped_root_key: Option<String>,
     scope: StateScope,
     ledger: Arc<Mutex<ControlMvpReadCacheStatistics>>,
     directory: Mutex<Directory>,
@@ -204,6 +234,7 @@ struct Directory {
 }
 struct Flight {
     key: Arc<String>,
+    commit_directory: bool,
     generation: u64,
     future: WeakShared<LoadFuture>,
     participants: Arc<AtomicUsize>,
@@ -339,6 +370,8 @@ impl Drop for Entry {
 }
 struct Request {
     key: Arc<String>,
+    // The commit's paired read and deferred check cannot share a legacy in-flight loader.
+    commit_directory: bool,
     pool: Pool,
     reservation: usize,
 }
@@ -347,6 +380,7 @@ impl Request {
     fn test(key: &str, pool: Pool, reservation: usize) -> Self {
         Self {
             key: Arc::new(key.to_string()),
+            commit_directory: false,
             pool,
             reservation,
         }
@@ -472,9 +506,14 @@ impl ControlMvpReadCache {
         store: &ControlMvpStateStore,
         config: ControlMvpReadCacheConfig,
     ) -> Option<Self> {
+        let scoped_root_key = store
+            .retention
+            .as_legacy_scoped()
+            .map(arco_core::ScopedStorage::manifest_root);
         let identity_bytes = 2 * heap(store.scope.tenant_id().len())
             + 2 * heap(scope_root_id_len(&store.scope))
-            + heap(store.scope.domain().len());
+            + heap(store.scope.domain().len())
+            + optional(scoped_root_key.as_ref());
         let administration = ADMIN.saturating_add(identity_bytes);
         if config.metadata_bytes < administration || config.decoded_bytes == 0 {
             return None;
@@ -487,6 +526,7 @@ impl ControlMvpReadCache {
         Some(Self(Arc::new(Inner {
             binding: store.binding_identity.clone(),
             physical: store.retention.scope().clone(),
+            scoped_root_key,
             scope: store.scope.clone(),
             ledger: Arc::new(Mutex::new(stats)),
             directory: Mutex::new(Directory::default()),
@@ -671,7 +711,7 @@ impl ControlMvpReadCache {
             for (index, slot) in d.flights.iter_mut().enumerate() {
                 if let Some(f) = slot {
                     if let Some(shared) = f.future.upgrade() {
-                        if f.key == request.key {
+                        if f.key == request.key && f.commit_directory == request.commit_directory {
                             joined = Some((shared, f.participants.clone()));
                             break;
                         }
@@ -730,6 +770,7 @@ impl ControlMvpReadCache {
                         .shared();
                         d.flights[slot] = Some(Flight {
                             key: request.key,
+                            commit_directory: request.commit_directory,
                             generation,
                             future: future
                                 .downgrade()
@@ -863,6 +904,11 @@ impl ControlMvpStateStore {
         if cache.0.binding != self.binding_identity
             || cache.0.physical != *self.retention.scope()
             || cache.0.scope != self.scope
+            || cache.0.scoped_root_key
+                != self
+                    .retention
+                    .as_legacy_scoped()
+                    .map(arco_core::ScopedStorage::manifest_root)
         {
             return Err(validation_failed("read cache backend or scope mismatch"));
         }
@@ -974,6 +1020,7 @@ impl ControlMvpStateStore {
             .saturating_add(captures);
         Ok(Request {
             key,
+            commit_directory: false,
             pool,
             reservation,
         })
@@ -998,7 +1045,6 @@ impl ControlMvpStateStore {
         lock(&cache.0.ledger).demands += 1;
         validate_owner(reference)?;
         let path = self.paths.segment_index(&reference.segment_id);
-        let bound = bound_version.is_some();
         let version = match bound_version {
             Some(version) if !version.is_empty() => version.into(),
             Some(_) => return Err(invariant_violation("empty bound directory version")),
@@ -1010,38 +1056,184 @@ impl ControlMvpStateStore {
                 None => return self.load_segment_index_direct(reference).await,
             },
         };
-        let request = self.cache_request(
+        let mode = if bound_version.is_some() {
+            DirectoryLoad::CallerBound
+        } else {
+            DirectoryLoad::Checked
+        };
+        self.cached_directory_for_version(cache, reference, &path, &version, mode)
+            .await
+    }
+
+    pub(super) async fn cached_commit_directory(
+        &self,
+        reference: &ControlMvpSegmentRef,
+    ) -> Result<(Bytes, ControlMvpSegmentIndex, CommitDirectory)> {
+        let cache = self
+            .read_cache
+            .as_ref()
+            .ok_or_else(|| invariant_violation("commit directory cache is unavailable"))?;
+        lock(&cache.0.ledger).demands += 1;
+        validate_owner(reference)?;
+        let path = self.paths.segment_index(&reference.segment_id);
+        let size = reference.index_size_bytes;
+        let version: String = self
+            .commit_directory_meta(&path, size)
+            .await?
+            .version
+            .into_boxed_str()
+            .into();
+        let (bytes, index) = self
+            .cached_directory_for_version(cache, reference, &path, &version, DirectoryLoad::Commit)
+            .await
+            .map_err(|error| match error {
+                CatalogError::NotFound { .. } => CommitDirectory::missing(&path),
+                error => error,
+            })?;
+        Ok((
+            bytes,
+            index,
+            CommitDirectory {
+                path,
+                size,
+                version,
+            },
+        ))
+    }
+
+    async fn commit_directory_meta(
+        &self,
+        path: &str,
+        size: u64,
+    ) -> Result<arco_core::storage::ObjectMeta> {
+        let meta = match self.storage.head(path).await {
+            Ok(Some(meta)) => meta,
+            Ok(None) | Err(arco_core::Error::NotFound(_)) => {
+                return Err(CommitDirectory::missing(path));
+            }
+            Err(error) => return Err(error.into()),
+        };
+        if meta.size != size || meta.version.is_empty() {
+            return Err(invariant_violation(
+                "invalid selected L0 replay directory metadata",
+            ));
+        }
+        Ok(meta)
+    }
+
+    pub(super) async fn check_commit_directories(
+        &self,
+        directories: &[CommitDirectory],
+    ) -> Result<()> {
+        for directory in directories {
+            self.check_commit_directory_version(
+                &directory.path,
+                directory.size,
+                &directory.version,
+            )
+            .await?;
+        }
+        Ok(())
+    }
+
+    async fn check_commit_directory_version(
+        &self,
+        path: &str,
+        size: u64,
+        version: &str,
+    ) -> Result<()> {
+        let meta = self.commit_directory_meta(path, size).await?;
+        if meta.version != version {
+            return Err(invariant_violation(
+                "selected L0 replay directory version changed",
+            ));
+        }
+        Ok(())
+    }
+
+    async fn cached_directory_for_version(
+        &self,
+        cache: &ControlMvpReadCache,
+        reference: &ControlMvpSegmentRef,
+        path: &str,
+        version: &str,
+        mode: DirectoryLoad,
+    ) -> Result<(Bytes, ControlMvpSegmentIndex)> {
+        let mut request = self.cache_request(
             "directory",
-            &path,
+            path,
             reference,
-            &version,
+            version,
             Pool::Metadata,
             (bounded_size(reference.index_size_bytes)).saturating_mul(16),
         )?;
+        request.commit_directory = mode == DirectoryLoad::Commit;
         let store = self.clone().without_read_cache();
         let owner = reference.clone();
+        let load_path = path.to_owned();
+        let load_version = version.to_owned();
         let loaded = cache
             .load(request, move || async move {
-                let (bytes, index) = store.load_segment_index_direct(&owner).await?;
+                let (bytes, index) = store
+                    .load_directory_for_version(&owner, &load_path, &load_version, mode)
+                    .await?;
                 let encoded = cost::allocated(34, || Bytes::copy_from_slice(&bytes));
-                let eligible = bound
+                let eligible = mode != DirectoryLoad::Checked
                     || store
-                        .cache_version_matches(&path, owner.index_size_bytes, &version)
+                        .cache_version_matches(&load_path, owner.index_size_bytes, &load_version)
                         .await;
                 Ok((Value::Directory(encoded, index), eligible))
             })
             .await?;
-        if let Some(entry) = loaded {
-            if let Value::Directory(bytes, index) = &entry.value {
-                // Request-owned copies may outlive the lease and are not cache ownership.
-                return Ok(cost::allocated(26, || {
-                    (Bytes::copy_from_slice(bytes), index.clone())
-                }));
+        match loaded.as_deref().map(|entry| &entry.value) {
+            // Request-owned copies may outlive the lease and are not cache ownership.
+            Some(Value::Directory(bytes, index)) => Ok(cost::allocated(26, || {
+                (Bytes::copy_from_slice(bytes), index.clone())
+            })),
+            Some(_) => Err(invariant_violation("read cache directory type mismatch")),
+            None => {
+                self.load_directory_for_version(reference, path, version, mode)
+                    .await
             }
-            return Err(invariant_violation("read cache directory type mismatch"));
         }
-        self.load_segment_index_direct(reference).await
     }
+
+    async fn load_directory_for_version(
+        &self,
+        reference: &ControlMvpSegmentRef,
+        path: &str,
+        version: &str,
+        mode: DirectoryLoad,
+    ) -> Result<(Bytes, ControlMvpSegmentIndex)> {
+        if mode != DirectoryLoad::Commit {
+            return self.load_segment_index_direct(reference).await;
+        }
+        let (bytes, meta) = match self
+            .storage
+            .get_bounded_with_meta(path, bounded_size(reference.index_size_bytes))
+            .await
+        {
+            Ok(loaded) => loaded,
+            Err(arco_core::Error::UnsupportedOperation {
+                operation: "get_bounded_with_meta",
+            }) => {
+                // Authenticate the fallback bytes before completing the bracketed version check.
+                let directory = self.load_segment_index_direct(reference).await?;
+                self.check_commit_directory_version(path, reference.index_size_bytes, version)
+                    .await?;
+                return Ok(directory);
+            }
+            Err(error) => return Err(error.into()),
+        };
+        if meta.version != version || meta.size != reference.index_size_bytes {
+            return Err(invariant_violation(
+                "L0 replay directory changed during its bounded read",
+            ));
+        }
+        let index = self.decode_segment_index(reference, &bytes)?;
+        Ok((bytes, index))
+    }
+
     pub(super) async fn cached_transaction(
         &self,
         reference: &ControlMvpTxRef,
@@ -1302,6 +1494,7 @@ impl ControlMvpStateStore {
         reference: &ControlMvpSegmentRef,
         index_bytes: &[u8],
         index: &ControlMvpSegmentIndex,
+        bound_directory_version: Option<&str>,
     ) -> Result<Vec<ControlMvpSegmentRow>> {
         let direct = async {
             let bytes = self.load_complete_segment(reference).await?;
@@ -1320,15 +1513,20 @@ impl ControlMvpStateStore {
         else {
             return direct.await;
         };
-        let Some(directory_version) = self
-            .cache_version(cache, &directory_path, reference.index_size_bytes)
-            .await
-        else {
-            return direct.await;
+        let directory_bound = bound_directory_version.is_some();
+        let directory_version = match bound_directory_version {
+            Some(version) => version.to_owned(),
+            None => match self
+                .cache_version(cache, &directory_path, reference.index_size_bytes)
+                .await
+            {
+                Some(version) => version,
+                None => return direct.await,
+            },
         };
         validate_segment_index_identity(index, reference, &self.scope)?;
         let index = index.clone();
-        let request = self.cache_request(
+        let mut request = self.cache_request(
             "complete",
             &path,
             &(reference, &directory_version),
@@ -1338,6 +1536,7 @@ impl ControlMvpStateStore {
                 .saturating_mul(16)
                 .saturating_add(heap(directory_version.len())),
         )?;
+        request.commit_directory = directory_bound;
         let store = self.clone().without_read_cache();
         let owner = reference.clone();
         let directory_bytes = Bytes::copy_from_slice(index_bytes);
@@ -1371,13 +1570,14 @@ impl ControlMvpStateStore {
                 let eligible = store
                     .cache_version_matches(&path, owner.segment_size_bytes, &version)
                     .await
-                    && store
-                        .cache_version_matches(
-                            &directory_path,
-                            owner.index_size_bytes,
-                            &directory_version,
-                        )
-                        .await;
+                    && (directory_bound
+                        || store
+                            .cache_version_matches(
+                                &directory_path,
+                                owner.index_size_bytes,
+                                &directory_version,
+                            )
+                            .await);
                 let mut cursor = 0;
                 let mut blocks = Vec::with_capacity(index.blocks.len());
                 for (descriptor, (request, reservation)) in index.blocks.iter().zip(reservations) {

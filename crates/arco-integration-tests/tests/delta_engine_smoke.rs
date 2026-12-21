@@ -408,6 +408,16 @@ async fn run_engine_flow(engine: &str) {
     .await;
     assert_eq!(create_table.status, StatusCode::OK);
 
+    let catalog_storage =
+        ScopedStorage::new(backend.clone(), tenant, workspace).expect("scoped storage");
+    let uc_table = CatalogReader::new(catalog_storage.clone())
+        .get_table_in_schema(catalog_name, schema_name, &table_name)
+        .await
+        .expect("read created UC table")
+        .expect("created UC table");
+    let uc_table_id = uc_table.id;
+    seed_delta_preview_grants(&catalog_storage, &uc_table_id, &full_table_name).await;
+
     let discover = send_json(
         &router,
         Method::GET,
@@ -420,15 +430,6 @@ async fn run_engine_flow(engine: &str) {
     .await;
     assert_eq!(discover.status, StatusCode::OK);
 
-    let catalog_storage =
-        ScopedStorage::new(backend.clone(), tenant, workspace).expect("scoped storage");
-    let uc_table = CatalogReader::new(catalog_storage.clone())
-        .get_table_in_schema(catalog_name, schema_name, &table_name)
-        .await
-        .expect("read created UC table")
-        .expect("created UC table");
-    let uc_table_id = uc_table.id;
-    seed_delta_preview_grants(&catalog_storage, &uc_table_id, &full_table_name).await;
     let uc_table_uri = uc_table
         .location
         .unwrap_or_else(|| storage_location.clone());

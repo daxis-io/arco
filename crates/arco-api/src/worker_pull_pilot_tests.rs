@@ -1,3 +1,4 @@
+use std::future::Future;
 use std::io::Write as _;
 use std::ops::Range;
 use std::sync::Arc;
@@ -7,8 +8,10 @@ use std::time::Duration;
 use arco_core::storage::{
     MemoryBackend, ObjectMeta, StorageBackend, WritePrecondition, WriteResult,
 };
+use arco_flow::orchestration::accepted_plan::AcceptedRunPlan;
 use arco_flow::orchestration::compactor::MicroCompactor;
 use arco_flow::orchestration::compactor::fold::TaskState;
+use arco_flow::orchestration::events::OrchestrationEventData;
 use arco_flow::orchestration::run_key::{RunKeyReservation, get_reservation, reservation_path};
 use arco_flow::{orchestration_compaction_lock_path, orchestration_manifest_pointer_path};
 use axum::Router;
@@ -16,10 +19,11 @@ use axum::body::{Body, to_bytes};
 use axum::http::{Method, Request, StatusCode};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use bytes::Bytes;
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use jsonwebtoken::{EncodingKey, Header, encode};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+use tokio::sync::oneshot;
 use tower::ServiceExt;
 
 use crate::config::Config;
@@ -47,6 +51,19 @@ tokio::task_local! {
     pub(crate) static REPLAY_STATUS_LOOKUP: ();
 }
 
+/// One-shot hold on the first create-only write of one exact reservation object.
+struct RunKeyCreateHold {
+    object: String,
+    reached: oneshot::Sender<()>,
+    release: oneshot::Receiver<()>,
+}
+
+/// Test-side ends of a [`RunKeyCreateHold`].
+struct RunKeyCreateGate {
+    reached: oneshot::Receiver<()>,
+    release: oneshot::Sender<()>,
+}
+
 #[derive(Default)]
 struct PointerFaultBackend {
     inner: MemoryBackend,
@@ -62,6 +79,39 @@ struct PointerFaultBackend {
     lose_reply_after_put: std::sync::Mutex<Option<String>>,
     bind_pointer_reads: AtomicBool,
     pause_reservation: std::sync::Mutex<Option<capacity_refusal::ReservationPause>>,
+    /// Exact scoped reservation object whose next create-only write parks until released.
+    hold_next_run_key_create: std::sync::Mutex<Option<RunKeyCreateHold>>,
+}
+
+impl PointerFaultBackend {
+    fn hold_next_run_key_create(&self, object: &str) -> RunKeyCreateGate {
+        let (reached_tx, reached_rx) = oneshot::channel();
+        let (release_tx, release_rx) = oneshot::channel();
+        *self.hold_next_run_key_create.lock().unwrap() = Some(RunKeyCreateHold {
+            object: object.to_owned(),
+            reached: reached_tx,
+            release: release_rx,
+        });
+        RunKeyCreateGate {
+            reached: reached_rx,
+            release: release_tx,
+        }
+    }
+
+    fn take_run_key_create_hold(
+        &self,
+        path: &str,
+        condition: &WritePrecondition,
+    ) -> Option<RunKeyCreateHold> {
+        let mut armed = self.hold_next_run_key_create.lock().unwrap();
+        if matches!(condition, WritePrecondition::DoesNotExist)
+            && armed.as_ref().is_some_and(|hold| hold.object == path)
+        {
+            armed.take()
+        } else {
+            None
+        }
+    }
 }
 
 #[async_trait::async_trait]
@@ -101,6 +151,12 @@ impl StorageBackend for PointerFaultBackend {
         data: Bytes,
         condition: WritePrecondition,
     ) -> arco_core::Result<WriteResult> {
+        if let Some(hold) = self.take_run_key_create_hold(path, &condition) {
+            // Park this create-only write until the test releases it. The inner store then decides
+            // the outcome, so the held request meets the real reservation precondition failure.
+            let _ = hold.reached.send(());
+            let _ = hold.release.await;
+        }
         let pointer_key = format!(
             "{PREFIX}/tenant={TENANT}/workspace={WORKSPACE}/{}",
             orchestration_manifest_pointer_path()
@@ -1695,14 +1751,11 @@ async fn assert_frozen_partition_proof(
         fixture.backend.inner.get(plan_path).await.unwrap(),
         *plan_bytes
     );
-    let plan: arco_flow::orchestration::accepted_plan::AcceptedRunPlan =
-        serde_json::from_slice(plan_bytes).unwrap();
+    let plan: AcceptedRunPlan = serde_json::from_slice(plan_bytes).unwrap();
     let [_, planned] = plan.events.as_slice() else {
         panic!("two accepted events");
     };
-    let arco_flow::orchestration::events::OrchestrationEventData::PlanCreated { tasks, .. } =
-        &planned.data
-    else {
+    let OrchestrationEventData::PlanCreated { tasks, .. } = &planned.data else {
         panic!("plan created");
     };
     assert_eq!(tasks[0].partition_key.as_deref(), Some(partition_key));
@@ -1824,23 +1877,18 @@ async fn assert_recovered_plan_storage(
         reservation.accepted_plan_sha256.as_deref(),
         Some(sha.as_str())
     );
-    let plan: arco_flow::orchestration::accepted_plan::AcceptedRunPlan =
-        serde_json::from_slice(&plan).unwrap();
+    let plan: AcceptedRunPlan = serde_json::from_slice(&plan).unwrap();
     assert_eq!(plan.version, 2);
     let [run, planned] = plan.events.as_slice() else {
         panic!("two accepted events");
     };
     assert_eq!(run.event_id, reservation.event_id);
     assert_eq!(Some(&planned.event_id), reservation.plan_event_id.as_ref());
-    let arco_flow::orchestration::events::OrchestrationEventData::RunTriggered { labels, .. } =
-        &run.data
-    else {
+    let OrchestrationEventData::RunTriggered { labels, .. } = &run.data else {
         panic!("run trigger");
     };
     assert_eq!(labels["arco.retry_policy"], "rivers-d7cbc206-compat-v1");
-    let arco_flow::orchestration::events::OrchestrationEventData::PlanCreated { tasks, .. } =
-        &planned.data
-    else {
+    let OrchestrationEventData::PlanCreated { tasks, .. } = &planned.data else {
         panic!("plan created");
     };
     assert_eq!(
@@ -1861,6 +1909,299 @@ async fn assert_recovered_plan_storage(
             .any(|meta| meta.path == format!("{PREFIX}/{}", orchestration_compaction_lock_path()))
     );
     sha
+}
+
+const CONFLICT_KEY: &str = "conflict-race-key";
+
+#[derive(Debug, PartialEq)]
+struct StoredObject {
+    bytes: Bytes,
+    version: String,
+}
+
+#[derive(Debug, PartialEq)]
+struct Authority {
+    reservation: StoredObject,
+    pointer: StoredObject,
+}
+
+struct KeyedPaths {
+    scope: String,
+    reservation: String,
+    pointer: String,
+}
+
+impl KeyedPaths {
+    fn new(key: &str) -> Self {
+        let scope = format!("{PREFIX}/tenant={TENANT}/workspace={WORKSPACE}");
+        Self {
+            reservation: format!("{scope}/{}", reservation_path(key)),
+            pointer: format!("{scope}/{}", orchestration_manifest_pointer_path()),
+            scope,
+        }
+    }
+}
+
+fn conflict_submission(label: &str) -> Value {
+    json!({"selection": ["proof/alpha"], "labels": {"ticket": label}})
+}
+
+/// Bounds a wait so a broken schedule fails the test instead of hanging it.
+async fn bounded<T>(what: &str, future: impl Future<Output = T>) -> T {
+    tokio::time::timeout(Duration::from_secs(30), future)
+        .await
+        .unwrap_or_else(|_| panic!("timed out waiting for {what}"))
+}
+
+fn spawn_conflict_submission(
+    router: &Router,
+    jwt: &str,
+    label: &str,
+) -> tokio::task::JoinHandle<(StatusCode, Value)> {
+    let router = router.clone();
+    let jwt = jwt.to_owned();
+    let body = conflict_submission(label);
+    tokio::spawn(
+        async move { call(&router, Method::POST, RUNS, &jwt, Some(CONFLICT_KEY), body).await },
+    )
+}
+
+async fn stored(backend: &PointerFaultBackend, path: &str) -> StoredObject {
+    let bytes = backend.inner.get(path).await.unwrap();
+    let version = backend.inner.head(path).await.unwrap().unwrap().version;
+    StoredObject { bytes, version }
+}
+
+async fn authority(backend: &PointerFaultBackend, paths: &KeyedPaths) -> Authority {
+    Authority {
+        reservation: stored(backend, &paths.reservation).await,
+        pointer: stored(backend, &paths.pointer).await,
+    }
+}
+
+/// Run ids named by every frozen accepted plan in the scope, selected or not.
+async fn frozen_run_ids(backend: &PointerFaultBackend, scope: &str) -> Vec<String> {
+    let mut run_ids = Vec::new();
+    for meta in backend
+        .inner
+        .list(&format!("{scope}/accepted_plans/"))
+        .await
+        .unwrap()
+    {
+        let bytes = backend.inner.get(&meta.path).await.unwrap();
+        let plan: AcceptedRunPlan = serde_json::from_slice(&bytes).unwrap();
+        let [run, _] = plan.events.as_slice() else {
+            panic!("two accepted events");
+        };
+        let OrchestrationEventData::RunTriggered { run_id, .. } = &run.data else {
+            panic!("run trigger");
+        };
+        run_ids.push(run_id.clone());
+    }
+    run_ids
+}
+
+async fn assert_runs_not_visible(router: &Router, jwt: &str, run_ids: &[String]) {
+    for run_id in run_ids {
+        let (status, body) = call(
+            router,
+            Method::GET,
+            &format!("{RUNS}/{run_id}"),
+            jwt,
+            None,
+            Value::Null,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    }
+}
+
+fn assert_fingerprint_conflict(status: StatusCode, body: &Value, winner: &RunKeyReservation) {
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    let details = &body["details"];
+    assert_eq!(
+        details["conflictType"], "RUN_KEY_FINGERPRINT_MISMATCH",
+        "{body}"
+    );
+    assert_eq!(details["runKey"], CONFLICT_KEY, "{body}");
+    assert_eq!(details["existingRunId"], winner.run_id, "{body}");
+    assert_eq!(details["existingPlanId"], winner.plan_id, "{body}");
+    assert_eq!(
+        details["existingFingerprint"],
+        json!(winner.request_fingerprint),
+        "{body}"
+    );
+    assert_ne!(
+        details["requestedFingerprint"], details["existingFingerprint"],
+        "{body}"
+    );
+    let created: DateTime<Utc> = details["existingCreatedAt"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert_eq!(created, winner.created_at);
+}
+
+/// The selected pointer's authority names exactly the winner's identity and frozen digest.
+async fn assert_selected_binding(fixture: &Fixture, winner: &RunKeyReservation, loser: &str) {
+    let manifest = selected_manifest(fixture).await;
+    let accepted = &manifest["worker_pull"]["accepted_runs"];
+    assert_eq!(
+        accepted.as_object().map(serde_json::Map::len),
+        Some(1),
+        "{accepted}"
+    );
+    let identity = &accepted[&winner.run_id];
+    assert_eq!(identity["plan_id"], winner.plan_id, "{accepted}");
+    assert_eq!(
+        identity["sha256"],
+        json!(winner.accepted_plan_sha256),
+        "{accepted}"
+    );
+    let run_key = format!("run:{CONFLICT_KEY}");
+    assert_eq!(identity["key"], run_key, "{accepted}");
+    assert!(accepted.get(loser).is_none(), "{accepted}");
+}
+
+/// Runs request A to its durable reservation and its refused selection while B is parked at
+/// its create-only write. Returns A's identity and the authority snapshot after the 503.
+async fn winner_commits_then_selection_fails(
+    fixture: &Fixture,
+    router: &Router,
+    jwt: &str,
+    paths: &KeyedPaths,
+    reached: oneshot::Receiver<()>,
+) -> (RunKeyReservation, Authority) {
+    bounded("the loser to reach the reservation write", reached)
+        .await
+        .expect("loser reached the reservation write");
+    assert!(
+        fixture
+            .backend
+            .inner
+            .head(&paths.reservation)
+            .await
+            .unwrap()
+            .is_none(),
+        "no reservation exists while the loser is parked"
+    );
+
+    // A's real create-only write applies, then the pointer write is refused before selection.
+    fixture.backend.fault.store(1, Ordering::SeqCst);
+    let winner_call = call(
+        router,
+        Method::POST,
+        RUNS,
+        jwt,
+        Some(CONFLICT_KEY),
+        conflict_submission("request-a"),
+    );
+    let (status, reply) = bounded("the winner submission", winner_call).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{reply}");
+    let durable = authority(&fixture.backend, paths).await;
+    let winner: RunKeyReservation = serde_json::from_slice(&durable.reservation.bytes).unwrap();
+    let run_path = format!("{RUNS}/{}", winner.run_id);
+    assert_eq!(
+        call(router, Method::GET, &run_path, jwt, None, Value::Null)
+            .await
+            .0,
+        StatusCode::NOT_FOUND
+    );
+    (winner, durable)
+}
+
+/// After a cold reopen over the same store, replaying exact A selects only A's binding.
+async fn assert_reopened_replay_binds_winner(
+    fixture: &Fixture,
+    jwt: &str,
+    paths: &KeyedPaths,
+    winner: &RunKeyReservation,
+    durable: &Authority,
+    loser_run: &str,
+) {
+    let restarted = fixture.router(true);
+    let replay = assert_reserved_run_replay(
+        &restarted,
+        jwt,
+        CONFLICT_KEY,
+        conflict_submission("request-a"),
+        winner,
+    )
+    .await;
+    let selected = stored(&fixture.backend, &paths.pointer).await;
+    assert_ne!(selected, durable.pointer, "the replay selects A's binding");
+    let run_path = format!("{RUNS}/{}", winner.run_id);
+    let (status, run) = call(&restarted, Method::GET, &run_path, jwt, None, Value::Null).await;
+    assert_eq!(status, StatusCode::OK, "{run}");
+    assert_eq!(run["runId"], winner.run_id);
+    assert_selected_binding(fixture, winner, loser_run).await;
+    assert_recovered_plan_storage(fixture, &paths.scope, winner).await;
+    assert_runs_not_visible(&restarted, jwt, &[loser_run.to_owned()]).await;
+
+    // A repeated replay keeps the identity and the selected pointer.
+    let (status, repeat) = call(
+        &restarted,
+        Method::POST,
+        RUNS,
+        jwt,
+        Some(CONFLICT_KEY),
+        conflict_submission("request-a"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{repeat}");
+    assert_eq!(repeat["created"], false);
+    assert_eq!(repeat["runId"], replay["runId"]);
+    assert_eq!(repeat["planId"], replay["planId"]);
+    assert_eq!(repeat["createdAt"], replay["createdAt"]);
+    assert_eq!(stored(&fixture.backend, &paths.pointer).await, selected);
+}
+
+/// Keyed submissions A and B share one run key and carry different labels, so their
+/// request fingerprints differ. B clears its preflight and freeze, then parks at the exact
+/// create-only reservation write. A wins that write and fails before selection (503). The
+/// released B then meets A's reservation in the real store and returns the typed conflict.
+#[tokio::test]
+async fn keyed_reservation_conflict_loser_is_fenced_before_selection() {
+    let fixture = Fixture::new();
+    let first = fixture.router(true);
+    let jwt = jwt(WORKSPACE);
+    let paths = KeyedPaths::new(CONFLICT_KEY);
+    assert_eq!(
+        call(&first, Method::POST, MANIFESTS, &jwt, None, manifest())
+            .await
+            .0,
+        StatusCode::CREATED
+    );
+    let pointer_before = stored(&fixture.backend, &paths.pointer).await;
+
+    let gate = fixture.backend.hold_next_run_key_create(&paths.reservation);
+    let loser = spawn_conflict_submission(&first, &jwt, "request-b");
+    let (winner, durable) =
+        winner_commits_then_selection_fails(&fixture, &first, &jwt, &paths, gate.reached).await;
+    assert_eq!(durable.pointer, pointer_before, "nothing selected");
+
+    // Release the loser. Its write now fails the real precondition against A's reservation.
+    gate.release.send(()).expect("loser is parked");
+    let (status, conflict) = bounded("the loser reply", loser)
+        .await
+        .expect("loser task completes");
+    assert_fingerprint_conflict(status, &conflict, &winner);
+    assert_eq!(authority(&fixture.backend, &paths).await, durable);
+    let run_ids = frozen_run_ids(&fixture.backend, &paths.scope).await;
+    assert_eq!(run_ids.len(), 2, "A's plan and B's unselected frozen plan");
+    assert!(run_ids.contains(&winner.run_id));
+    assert_runs_not_visible(&first, &jwt, &run_ids).await;
+    let loser_run = run_ids
+        .iter()
+        .find(|run_id| **run_id != winner.run_id)
+        .expect("loser's frozen plan")
+        .clone();
+
+    // Reopen over the same store and replay exact A.
+    drop(first);
+    assert_reopened_replay_binds_winner(&fixture, &jwt, &paths, &winner, &durable, &loser_run)
+        .await;
 }
 
 #[tokio::test]

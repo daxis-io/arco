@@ -189,3 +189,107 @@ and `CommittedNeverRejected` is violated.
 
 These are facts about this model under these bounds. They are not a claim about any
 deployed system.
+
+## Companion: the loser race of two requests with one run key
+
+`KeyedSubmissionConflict.tla` covers what the reference model does not: two keyed
+submissions with the same run key and the same deployment, but different bodies. Request A
+is `1` and request B is `2`. Their fingerprints are the two allowed values in `FP`, so the
+two requests never match each other. The reference module stays unchanged. The companion
+adds separate preflight reads, create-only reservation arbitration, and plan-pointer
+selection with replay. It does not repeat the deployment switch, which the reference model
+covers.
+
+The Rust test for the same schedule is
+`keyed_reservation_conflict_loser_is_fenced_before_selection` in
+`crates/arco-api/src/worker_pull_pilot_tests.rs`. It parks B at the exact reservation write
+with the test-only hold `PointerFaultBackend::hold_next_run_key_create`.
+
+### Configs
+
+| Config | Root module | Checks | Expected exit |
+|---|---|---|---|
+| `KeyedSubmissionConflict.cfg` | `KeyedSubmissionConflict.tla` | Exhaustive safety and action properties, `MaxTries = 2` | 0 |
+| `KeyedSubmissionConflict.tries3.cfg` | `KeyedSubmissionConflict.tla` | Same, `MaxTries = 3` | 0 |
+| `KeyedSubmissionConflict.witness.cfg` | `KeyedSubmissionConflictWitness.tla` | Witness: the labelled schedule below | 12 |
+| `KeyedSubmissionConflictControl.cfg` | `KeyedSubmissionConflictControl.tla` | Control: wrong branch, `SuccessOnlyBinding` must be violated | 12 |
+
+`KeyedSubmissionConflictWitness.tla` extends the companion. Its `NoWitness` is the negation
+of the schedule, so the violation trace is the witness. `KeyedSubmissionConflictControl.tla`
+is a self-contained copy with one altered action, `WriteMismatch`. In the control, a
+loser's mismatch answers 200 with the committed identity and selects the committed binding.
+The only difference from the companion is the module name, a comment, and that action.
+
+The witness schedule, with `A = 1` and `B = 2`:
+
+1. B preflights (no reservation), freezes its plan, and is parked at its create-only write
+   (`parkedLoser`).
+2. A preflights, freezes, and wins the write (reservation committed, nothing selected).
+3. A's pointer write is refused before it applies: 503, `selectFailed`.
+4. B's write loses to A's reservation: 409, with no plan selected
+   (`writeLostUnselected`).
+5. A resends. Its preflight sees its own reservation, and the replay selects A's binding and
+   answers 200.
+
+### Checked properties
+
+Safety (`KeyedSubmissionConflict.cfg`):
+
+- `TypeOK`
+- `SuccessOnlyBinding`: a 201 or 200 reply names the committed reservation and only once it
+  is selected. A losing request never claims success.
+- `SelectionBoundToWinner`: a selection is always the committed reservation's plan.
+- `RevisionTracksSelection`
+
+Action properties (same cfg):
+
+- `ReservationNeverRebound`
+- `SelectionStable`
+- `MismatchIsNoOp`: a 409 changes no reservation, selection, pointer revision or frozen set.
+  The loser's speculative frozen blob is allowed, and it is added before the write.
+
+### Bounds and assumptions
+
+- Two requests, one run key, one deployment (`A` admits the body, `B` is the loser). A loser
+  can only meet a different fingerprint, because two distinct requests never match in this
+  model. The same-body AlreadyExists path is out of scope here.
+- `MaxTries = 2` is the standard bound. `MaxTries = 3` gives the same 155 reachable states,
+  because a second 503 cannot happen: a request can only be refused once at selection.
+- Each request resends only after a 503. A cold reopen is folded into that resend. A lost
+  acknowledgement with a committed reservation is the reference model's `FreshCommitLostAckA`.
+- The reservation write is abstract: a write wins when no reservation exists, and otherwise
+  it loses and compares fingerprints. Storage faults on the plan blob, the readback, or the
+  write itself are not modelled.
+- The pointer is abstract (`sel` and `ver`), and a selection is one pointer write. The
+  pointer compare-and-swap and its retries are covered by other tests.
+- Liveness is not checked here. The reference model's `FairSpec` covers the healthy retry.
+- Ghost marks (`parkedLoser`, `selectFailed`, `writeLostUnselected`) only record which
+  schedule events happened. They do not change any transition.
+
+### Mapping to Rust (base e4dbb343)
+
+| Model action | Real code |
+|---|---|
+| `Preflight` | `get_reservation` before any write, `crates/arco-api/src/routes/orchestration.rs` 4466-4500 and 4517-4550 |
+| `Freeze` | `persist_plan`, routes 4746 (`accepted_plans/<plan>.json`, speculative until selected) |
+| `WriteWins` | `reserve_run_key` create-only success, `crates/arco-flow/src/orchestration/run_key.rs` 168, called at routes 4771 |
+| `WriteMismatch` | `reserve_run_key` precondition failure, existing reservation with another fingerprint, `FingerprintMismatch` at run_key.rs 241, then `run_key_conflict_error` (routes 3661, 4803) |
+| `Select` / `SelectFails` | `publish_accepted_plan` 4213 and `WorkerPull::accept_plan` 645. A refused pointer write maps to 503 through `pilot_acceptance_error` |
+| `ReplaySame` / `ReplayMismatch` | the top-of-handler fingerprint check and replay branch (4517-4550), `reconcile_reserved_plan` 4264 |
+| `Resend` | the client's same-key retry after a 503 |
+
+### Expected results
+
+These are the TLC results on this model, not facts about a deployed system. Run paths
+are local receipts. The inputs' SHA-256 values are recorded beside each run's log.
+
+| Run | Exit | Result |
+|---|---|---|
+| `kc-safety-b2` | 0 | No error. 209 generated, 155 distinct, depth 11 |
+| `kc-safety-b3` | 0 | No error. 209 generated, 155 distinct, depth 11 |
+| `kc-witness` | 12 | Witness reached: `NoWitness` violated after 201 generated, 151 distinct. Trace is the schedule above |
+| `kc-control-wrong-branch` | 12 | Control: `SuccessOnlyBinding` violated at B's 200 (state 7, depth 7) |
+
+The existing reference configs were rerun with the same results, so earlier checks stay
+green: `ksr-safety` 115/63, `ksr-reopen2` 200/99, `ksr-live` 0, `ksr-nofair-control` 13,
+four reference witnesses 12, `ksr-control-b-replay` 12, and `ksr-control-b-replay-live` 13.

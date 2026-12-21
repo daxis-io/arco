@@ -686,3 +686,191 @@ Set `ARCO_HEAD_FRAME_REPORT` when running `--test head_frame` to retain two loca
 supplemental captures/fresh reads/retries separately reconciled. Comparisons
 include all frame overhead and compare both representations of each same HEAD.
 Six independent Python/Rust vectors pin the physical bytes.
+
+## Matched stock and inline fold cost
+
+The driver builds both arms from one source tree. The fixture delta starts
+at `e4dbb343c8543aaf39edbce2a166eac5d3388191`, the main base that incorporates
+the stock loopback harness and the checkpoint-capable successor to #680.
+The receipt identifies the executed commit and tree, actor SHA-256, and
+SHA-256 of the binary Git diff from that base to the executed commit. The
+workflow verifies the checkout against the event's head and uploads an archive
+with the raw receipt, diff, checksums, and `rustc -vV` output.
+#685 addresses retention separately.
+
+Each arm writes the same 100-schema fixture and runs 16 serial keyed creates
+with the same frozen identifiers, request fields, timestamps and principal
+`alice`. `seed_generator_input_sha256` hashes the serialized generator rows
+before storage and checks common input only. Every complete create response
+must match. Stock loads through a format-9 transaction, which offsets its
+sequence by one. Stock uses workspace alias `fold-stock` and indexed uses
+`fold-index`, each in a fresh scope on the same loopback harness with identical
+HTTP settings. Two blocks each run both arm orders in fresh fixtures. The driver
+requires phase and admission-path counts, HTTP attempts and applied writes
+to repeat for the corresponding arm order. Byte totals and timings are
+observations.
+
+### Admission and acknowledgement
+
+- Both actors directly seed an active scope-bound marker with a synthetic
+  attestation, bypassing the operational drain. Both validate the marker
+  on first use and hold the active marker in process. The trace distinguishes
+  the initial marker HEAD/GET from resident-marker calls.
+- The stock test-utils `FrozenSchemaCommit::execute_stock` invokes the real
+  format-9 mutation loop with a fixture timestamp override. The default
+  Class B check takes its disabled/no-decision branch. Format-9 transactions
+  stage the bound receipt and projection intent and invoke the injected
+  no-op notifier after publication. The indexed fixture directly pins and
+  prepares through `SchemaCommitContext`, using the production schema
+  interpreter, write identity, receipt and intent codecs. It rejects Class B
+  audit inputs and decision sinks at freeze, stores the intent in the indexed
+  journal, and does not invoke a notifier. The benchmark excludes API
+  authorization, production governance, and projection delivery. The fixture
+  exercises owner derivation and records the resulting owner. Projection
+  delivery backlog is unmeasured.
+- Stock derives the owner from the active scope-bound marker and caller, then
+  passes `owner` and `owners_allowed` to `apply_command`. The
+  [CreateSchema dispatch](https://github.com/daxis-io/arco/blob/9dff7437bfb17ad308a99d9f7d23a71105708ed3/crates/arco-catalog/src/catalog_authority.rs#L4593-L4613)
+  forwards only `owner` to the shared interpreter. The
+  [indexed fixture](https://github.com/daxis-io/arco/blob/9dff7437bfb17ad308a99d9f7d23a71105708ed3/crates/arco-catalog/src/catalog_authority/commit_records/fixture.rs#L172-L190)
+  invokes that interpreter directly and additionally refuses a nonempty owner
+  without a format permit. That defensive refusal branch is unmeasured.
+  Both use
+  [`owner_for_create`](https://github.com/daxis-io/arco/blob/9dff7437bfb17ad308a99d9f7d23a71105708ed3/crates/arco-catalog/src/authz/ownership.rs#L103-L122),
+  which requires both a principal and a format permit for the scope. The
+  benchmark observes `ownerPrincipalId: alice` in the create responses and
+  caller-bound receipt acceptance and refusal. The
+  [v3 hosted receipt](https://github.com/daxis-io/arco/actions/runs/50828726302/artifacts/17451807557)
+  records those observations at measurement head
+  `42a57b33030eaf249dcab227262af7b54af78a43`. API authorization and
+  production governance remain outside that scope.
+- Each indexed first pin and post-maintenance pin uses a fresh HEAD GET.
+  A genuinely continued create uses the predecessor capability. The driver
+  distinguishes the actual suffix path from an offered continuation that
+  fell back to pinning and requires the scheduled alternation to pass.
+  Every indexed create must attempt and apply exactly one HEAD CAS with no
+  other PUT. Each actual successor must issue only that CAS. The stock
+  arm follows its ordinary format-9 pin and conditional publication loop.
+  This qualifies result visibility after acknowledged conditional selection
+  within the fixture. Conflicts and lost replies are outside the schedule.
+- Foreground timing runs from request freeze through an encoded response.
+  Stock serializes its fixture response after the writer returns. Indexed
+  preparation encodes the response before its publication call. The driver
+  accounts for both, including any repin and marker I/O. Parsing and packaging
+  the receipt occur outside the timed operation.
+
+### Maintenance and readback
+
+Indexed packs every two creates, consolidates before packs five through seven,
+and checkpoints before pack eight. This cadence is controlled by the test.
+After the eighth pack, a charged terminal checkpoint leaves three selected
+packs and zero inline pages. Stock uses its normal L0 threshold and runs one
+admitted durable consolidation after create 16, leaving no L0 refs or
+selected maintenance intent. This is the measured stopping rule. Active
+indexed packs, archived roots, selectable older stock revisions and live
+L1 segments represent distinct physical history and remain retained.
+
+The receipt records selected inline bytes, active pack counts and pack/index
+bytes, root counts, archive coverage and root object bytes. Separately, the
+driver records its four-slot reference limit and counts adjacent pairs with
+a revision span strictly below eight. These heuristics describe the selected
+layout. The driver performs no follow-on admission probe or estimate of
+remaining maintenance work. The stock view records selected pointer and manifest lengths,
+L0 transaction references/bytes, L1 segment/index references/bytes and the
+selected intent. These metrics describe the selected cut and do not enumerate
+the full retained object closure. Exact-read samples report the transport
+cost of reaching the first two revisions after maintenance. Those reads use
+indexed point lookups and the stock authenticated manifest walk, respectively.
+
+Fresh actors check row, name, receipt and intent at the first two revisions.
+They then replay the original requests through the indexed receipt path and
+the stock mutation loop and refuse both a changed digest and a changed
+caller. Each arm must return its original complete response. The cold stock replay
+runs through the stock mutation loop and compares its full response to the
+original. Exact reads and all retries must attempt zero PUTs. Stock verification uses the test-utils
+`verify_stock` helper and layout uses `DurableMaintenanceWorker::consolidate_fixture`,
+which drives the existing bounded fixture orchestration of the durable worker.
+
+### Reproduce
+
+From the repository root on a clean tracked checkout:
+
+```sh
+manifest=experiments/incremental-catalog-probe/Cargo.toml
+ARCO_FOLD_BUILD_SHA="$(git rev-parse HEAD)" cargo shared build --locked \
+  --manifest-path "$manifest" --example loopback -j 2
+target="$(cargo shared metadata --locked --manifest-path "$manifest" --no-deps --format-version 1 |
+  python3 -c 'import json, sys; print(json.load(sys.stdin)["target_directory"])')"
+python3 -B experiments/incremental-catalog-probe/scripts/fold_cost.py \
+  --executable "$target/debug/examples/loopback" --fixture-diff fold-cost-fixture.patch > fold-cost.json
+shasum -a 256 fold-cost.json fold-cost-fixture.patch
+```
+
+The **Incremental Catalog Probe** workflow archives the raw HTTP trace and
+checksums. The request and response metrics count HTTP body bytes and retain
+separate maxima for authority HEAD PUT request bodies and HEAD-object GET
+response bodies. The receipt retains each selected HEAD length. Charged
+mutations include every foreground and scheduled layout sample, including
+terminal work. Whole-workload totals also include activation, exact reads,
+and recovery. p50/p99 use nearest rank and include sample counts. Mixed
+phases contain different operations. Summed actor time excludes process
+launch overhead. Body byte and latency observations apply to this bounded schedule and
+stopping rule, debug binaries, and process-memory S3 fixture. Provider durability, sustained
+throughput, policy admission, and provider costs remain unmeasured.
+
+The original `fold-cost-v1` run observed commit
+`fa1b071a2d72fd10d44581a4d8d0202264ad5269` under the earlier stopping rule.
+Its [immutable hosted receipt](https://github.com/daxis-io/arco/actions/runs/50816092362/artifacts/17444838163)
+has JSON SHA-256 `582372f2b2448d236d49a1df4a565356d0f6ab5917890c3a936d68674c22741f`.
+
+
+The historical `fold-cost-v2` run observed commit
+`9dff7437bfb17ad308a99d9f7d23a71105708ed3`.
+Its [immutable hosted receipt](https://github.com/daxis-io/arco/actions/runs/50822862446/artifacts/17447389286)
+has JSON SHA-256 `30a72f74b02e6ea6e96bdbbd1b2bf6599a6d370e5bf1a3457267c01129fcafd1`.
+
+## Advisory fold-retention reachability (simulated)
+
+`Authority::plan_fold_retention(pins, intents)` is a read-only dry run in
+`crates/arco-indexed-state/src/retention.rs`. It never writes, deletes or grants
+reclamation authority. It pins HEAD, lists the `experiments/indexed-journal-v3`
+inventory, and walks every page reachable from recent roots, selected-pack roots and
+the supplied pins, protecting HEAD, selected packs and standalone pages. Each unselected
+pack is reported in `reclaimable` only if its name matches its digest and all of its
+roots and pages are already retained by the selection. Anything else lands in
+`unverified`, including checkpoint archive objects. The plan re-pins HEAD last. It
+returns no keys when HEAD is missing or unreadable, a pin is not retained, listing
+fails or omits HEAD, a selected pack or a reachable page, HEAD moves during
+determination, or a `FoldIntent` is open.
+
+Limits: there is no durable pin or publisher registry. Pins and `FoldIntent` are
+fixture-local, in-process evidence, not an authoritative registry. Only folds are
+modelled, so `pack()` or fixture uploads in flight are not protected. A `FoldIntent` is
+single-use across all clones and bound to one authority. `consolidate` atomically claims
+`Running` before its first await and records the pinned HEAD version, input pair,
+intended output and outcome once. Overlap and any later call are rejected without
+storage effects, and a cancelled call stays open permanently. `release` works only for
+the bound authority (including the idempotent closed answer), and only after the attempt
+is recorded. It closes only on read-only HEAD evidence for an outcome the attempt itself
+returned: a `Conflict` after HEAD moved, or `Ok` (including replay-acknowledged) with the
+exact intended output selected and the inputs unselected. An unresolved
+(`Ambiguous`/failed) intent never closes. A later, distinct fold can select the identical
+content-addressed output, but that proves reachability only. It does not show whether the
+original CAS applied or lost, and this fixture has no attempt-specific evidence. The
+planner refuses whenever such an intent is supplied. An independent fresh intent closes
+only on its own evidence and never clears the original.
+
+Porting note: the reviewed behavior from #685 at `dd65c99a` is carried onto the moved
+engine (`arco-indexed-state`) with one additive seam. `consolidate` delegates to a private
+observed variant, and the planner's types are re-exported. No storage format, commit,
+replay or production path changes. Checkpoint archive objects are never reported
+reclaimable by construction, because they are not packs. No fixture exercises archived
+history.
+
+`tests/fold_retention.rs` covers: pre-fold tokens resolving exact results and receipts from
+the folded pack without touching its inputs (and excluding newer schemas); a held-CAS
+overlap; a staged-before-CAS barrier with a forced conflict whose revalidation preserves
+the winner and receipt; replay-acknowledged lost ACKs with a single applied HEAD
+publication; unrelated outcomes not releasing an unresolved fold; every refusal, including
+omitted HEAD/page/pack listings and an unreadable selected payload; and zero PUT attempts
+and deletes around every plan. Output is advisory and makes no latency or provider claim.

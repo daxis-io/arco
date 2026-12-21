@@ -602,13 +602,22 @@ impl Authority {
         let bytes = self
             .range(&reference.path, 0..reference.index_bytes as u64, session)
             .await?;
+        let index = self.decode_pack_index(reference, &bytes)?;
+        self.cache_index(reference, index.clone())?;
+        session
+            .indexes
+            .insert(reference.index_digest.clone(), index.clone());
+        Ok(index)
+    }
+
+    fn decode_pack_index(&self, reference: &PackRef, bytes: &[u8]) -> Result<Arc<PackIndex>> {
         if bytes.len() != reference.index_bytes
-            || index::commitment(&self.context.scope, b"pack-index", &bytes)
+            || index::commitment(&self.context.scope, b"pack-index", bytes)
                 != reference.index_digest
         {
             return Err(invalid("pack index digest"));
         }
-        let index: PackIndex = serde_json::from_slice(&bytes)?;
+        let index: PackIndex = serde_json::from_slice(bytes)?;
         if index.format != FORMAT
             || index.scope != self.context.scope
             || index.roots.is_empty()
@@ -649,12 +658,7 @@ impl Authority {
         if offset + reference.index_bytes as u64 != reference.bytes {
             return Err(invalid("pack byte coverage"));
         }
-        let index = Arc::new(index);
-        self.cache_index(reference, index.clone())?;
-        session
-            .indexes
-            .insert(reference.index_digest.clone(), index.clone());
-        Ok(index)
+        Ok(Arc::new(index))
     }
 
     async fn node(&self, reference: &Ref, session: &mut Session) -> Result<Arc<Node>> {
@@ -1195,18 +1199,43 @@ impl Authority {
                 "selected pack limit; checkpoint not implemented",
             ));
         }
+        let mut pages = BTreeMap::new();
+        for (digest, value) in &session.head.inline {
+            pages.insert(digest.clone(), byte_string::decode(value, MAX_NODE_BYTES)?);
+        }
+        let (reference, bytes, index) = self.render_pack(session.head.recent.clone(), pages)?;
+        session
+            .work
+            .add(&self.immutable(&reference.path, bytes).await?);
+        self.cache_index(&reference, Arc::new(index))?;
+        session.head.packs.push(reference.clone());
+        session.head.recent.clear();
+        session.head.inline.clear();
+        self.select_pack(session, reference).await
+    }
+
+    fn render_pack(
+        &self,
+        roots: Vec<Token>,
+        pages: BTreeMap<String, Vec<u8>>,
+    ) -> Result<(PackRef, Vec<u8>, PackIndex)> {
+        if roots.is_empty() || roots.len() > MAX_RECENT || pages.len() > 2048 {
+            return Err(Error::Backpressure("merged pack inventory limit"));
+        }
         let mut payload = Vec::new();
         let mut spans = BTreeMap::new();
-        for (digest, value) in &session.head.inline {
-            if value.len() > MAX_NODE_BYTES.div_ceil(3) * 4 {
-                return Err(invalid("inline page byte bound"));
+        for (digest, bytes) in pages {
+            if bytes.is_empty()
+                || bytes.len() > MAX_NODE_BYTES
+                || index::digest(&self.context.scope, &bytes) != digest
+            {
+                return Err(invalid("packed page digest or byte bound"));
             }
-            let bytes = byte_string::decode(value, MAX_NODE_BYTES)?;
-            if index::digest(&self.context.scope, &bytes) != *digest {
-                return Err(invalid("inline page digest"));
+            if payload.len() + bytes.len() > MAX_PACK_BYTES {
+                return Err(Error::Backpressure("pack byte limit"));
             }
             spans.insert(
-                digest.clone(),
+                digest,
                 Span {
                     offset: payload.len() as u64,
                     bytes: bytes.len(),
@@ -1217,7 +1246,7 @@ impl Authority {
         let index = PackIndex {
             format: FORMAT.into(),
             scope: self.context.scope.clone(),
-            roots: session.head.recent.clone(),
+            roots,
             nodes: spans,
         };
         let mut bytes = encode(&index)?;
@@ -1247,11 +1276,10 @@ impl Authority {
                 .ok_or_else(|| invalid("empty pack roots"))?
                 .revision,
         };
-        session.work.add(&self.immutable(&path, bytes).await?);
-        self.cache_index(&reference, Arc::new(index))?;
-        session.head.packs.push(reference.clone());
-        session.head.recent.clear();
-        session.head.inline.clear();
+        Ok((reference, bytes, index))
+    }
+
+    async fn select_pack(&self, mut session: Session, reference: PackRef) -> Result<Work> {
         let bytes = self.head_bytes(&session.head)?;
         session.work.put_attempts += 1;
         session.work.put_bytes += bytes.len() as u64;
@@ -1282,6 +1310,71 @@ impl Authority {
                 }
             }
         }
+    }
+
+    /// Merges one eligible adjacent pair, retaining all exact roots and page bytes.
+    /// Reads at most two 4-MiB packs plus one byte each; writes one pack and one CAS.
+    /// No deletion occurs. Eight-root packs and four selected packs remain hard bounds.
+    pub async fn consolidate(&self) -> Result<Work> {
+        let mut session = self.pin().await?;
+        let pair = session
+            .head
+            .packs
+            .windows(2)
+            .position(|packs| {
+                packs[1]
+                    .last
+                    .checked_sub(packs[0].first)
+                    .is_some_and(|span| span < MAX_RECENT as u64)
+            })
+            .ok_or(Error::Backpressure(
+                "no adjacent packs fit retained-root bound",
+            ))?;
+        let selected = session.head.packs[pair..pair + 2].to_vec();
+        let mut roots = Vec::new();
+        let mut pages: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+        for reference in selected {
+            session.work.range_reads += 1;
+            let bytes = self
+                .context
+                .store
+                .get_range(&reference.path, 0..reference.bytes + 1)
+                .await?;
+            session.work.bytes_read += bytes.len() as u64;
+            if bytes.len() as u64 != reference.bytes
+                || format!(
+                    "experiments/indexed-journal-v3/packs/{}.bin",
+                    index::commitment(&self.context.scope, b"pack", &bytes)
+                ) != reference.path
+            {
+                return Err(invalid("consolidation pack digest or extent"));
+            }
+            let index = self.decode_pack_index(&reference, &bytes[..reference.index_bytes])?;
+            roots.extend(index.roots.iter().cloned());
+            for (digest, span) in &index.nodes {
+                let start = reference.index_bytes + span.offset as usize;
+                let value = bytes[start..start + span.bytes].to_vec();
+                if let Some(previous) = pages.get(digest) {
+                    if previous != &value {
+                        return Err(invalid("consolidation page collision"));
+                    }
+                } else {
+                    pages.insert(digest.clone(), value);
+                }
+            }
+        }
+        let (reference, bytes, index) = self.render_pack(roots, pages)?;
+        // Render and bound the selected layout before uploading any candidate.
+        session
+            .head
+            .packs
+            .splice(pair..pair + 2, [reference.clone()]);
+        self.head_bytes(&session.head)?;
+        session
+            .work
+            .add(&self.immutable(&reference.path, bytes).await?);
+        self.cache_index(&reference, Arc::new(index))?;
+        self.select_pack(session, reference).await
     }
 
     /// Encoded page and directory ownership charged to this cache (not process RSS).

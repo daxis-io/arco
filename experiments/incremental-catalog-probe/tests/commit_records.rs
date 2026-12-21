@@ -809,3 +809,38 @@ async fn capacity_ledger_preserves_every_admitted_revision_across_packing() {
         std::fs::write(path, serde_json::to_vec_pretty(&report).unwrap()).unwrap();
     }
 }
+
+#[tokio::test]
+async fn consolidation_preserves_complete_records_and_bound_original_result_replay() {
+    use arco_catalog::catalog_authority::commit_records::SchemaCommitContext;
+    let (_, storage, authority) = fixture(true, 100).await;
+    let context = SchemaCommitContext::new(storage.clone());
+    let mut revisions = Vec::new();
+    for i in 0..12 {
+        let name = format!("merge-{i}");
+        let request = continuation_request(&name, &name, Some("alice"));
+        let pending = commit::prepare_cached(&authority, &context, &request)
+            .await
+            .unwrap();
+        let records = pending.records.clone();
+        let outcome = pending.publish().await.unwrap();
+        revisions.push((outcome.token, records, request));
+        if i % 2 == 1 {
+            if i >= 9 {
+                authority.consolidate().await.unwrap();
+            }
+            authority.pack().await.unwrap();
+        }
+    }
+    let fresh = Authority::new(storage);
+    for (token, rows, request) in revisions {
+        for (key, bytes, _) in rows {
+            assert_eq!(fresh.get_at(&token, &key).await.unwrap().0.unwrap(), bytes);
+        }
+        let replay = commit::execute_cached(&fresh, &context, &request)
+            .await
+            .unwrap();
+        assert!(replay.duplicate);
+        assert_eq!(replay.token, token);
+    }
+}

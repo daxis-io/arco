@@ -20,6 +20,7 @@ use object_store::{ClientConfigKey, DynObjectStore};
 /// Google Cloud Storage implementation of the Arco storage contract.
 #[derive(Debug, Clone)]
 pub struct GcsStorageBackend {
+    bucket: String,
     inner: ObjectStoreBackend,
 }
 
@@ -66,6 +67,32 @@ impl GcsStorageBackend {
         )
     }
 
+    /// Creates a bucket-bound adapter with an explicit service-account key.
+    ///
+    /// Uses the same key and endpoint checks as the environment opt-in.
+    /// Supplying a key skips discovery of application default credentials.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for an invalid bucket, key, or endpoint configuration.
+    pub fn with_service_account_key(bucket: &str, key: &str) -> Result<Self> {
+        let bucket = normalize_bucket(bucket)?;
+        let builder = configured_gcs_builder(
+            &bucket,
+            &[GoogleSetting {
+                name: "GOOGLE_SERVICE_ACCOUNT_KEY".into(),
+                key: GoogleConfigKey::ServiceAccountKey,
+                value: key.into(),
+            }],
+        )?;
+        Self::build(bucket, builder)
+    }
+
+    /// Returns the bucket name this adapter is configured to access.
+    pub fn bucket_name(&self) -> &str {
+        &self.bucket
+    }
+
     /// Reads a complete object up to `max_bytes` and its generation from one GET.
     ///
     /// Pass the returned `ObjectMeta::version` unchanged to
@@ -91,7 +118,12 @@ impl GcsStorageBackend {
         I: IntoIterator<Item = (OsString, OsString)>,
     {
         let bucket = normalize_bucket(bucket)?;
-        let builder = per_key_delete(gcs_builder_from_env(&bucket, opt_in, vars)?);
+        let builder = gcs_builder_from_env(&bucket, opt_in, vars)?;
+        Self::build(bucket, builder)
+    }
+
+    fn build(bucket: String, builder: GoogleCloudStorageBuilder) -> Result<Self> {
+        let builder = per_key_delete(builder);
         let gcs = Arc::new(builder.clone().build().map_err(|error| {
             Error::storage_with_source(format!("failed to configure GCS bucket '{bucket}'"), error)
         })?);
@@ -110,6 +142,7 @@ impl GcsStorageBackend {
         let conditional_write_store: Arc<DynObjectStore> = conditional_gcs;
         let signer: Arc<dyn ObjectStoreSigner> = gcs;
         Ok(Self {
+            bucket,
             inner: ObjectStoreBackend::new_with_ordered_listing_and_conditional_write_store(
                 store,
                 conditional_write_store,

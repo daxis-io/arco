@@ -1,19 +1,20 @@
 //! Read-only evidence for a future offline ADR-045 activation caller.
 //!
 //! The caller owns approval of the deployment identity projection and of the
-//! GCS client environment. Inputs obtained from requests, ordinary migration
-//! plans, or the registry itself cannot confer that authority. The entry point
-//! stays internal pending those trusted inputs.
+//! configured GCS clients. The internal entry point accepts them from the
+//! trusted offline caller, which must establish approval and client provenance
+//! independently of requests, migration plans, and registry evidence.
 
 use std::collections::HashSet;
 
 use anyhow::{Context, Result, ensure};
 use arco_catalog::storage_allocation::{
-    ALLOCATION_RECORD, IDENTITY_CLAIM, MAX_RECORD_BYTES as MAX_ALLOCATION_BYTES, verify_ready_claim,
+    ALLOCATION_RECORD, CatalogAllocation, IDENTITY_CLAIM, MAX_RECORD_BYTES as MAX_ALLOCATION_BYTES,
+    verify_ready_claim,
 };
 use arco_core::canonical_json::to_canonical_bytes;
 use arco_core::{AuthorityScope, BoundScope};
-use arco_storage::GcsStorageBackend;
+use arco_storage_gcs::GcsStorageBackend;
 use bytes::Bytes;
 use serde::{Deserialize, Deserializer, Serialize, de};
 use sha2::{Digest, Sha256};
@@ -44,7 +45,7 @@ struct ScopeBinding {
     allocation_id: Uuid,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct DeploymentRecord {
     version: u32,
@@ -57,21 +58,21 @@ struct DeploymentRecord {
     scopes: Vec<ScopeGeneration>,
 }
 
-#[derive(Deserialize, PartialEq, Eq)]
+#[derive(Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 enum State {
     Steady,
     Transitioning,
 }
 
-#[derive(Deserialize, PartialEq, Eq)]
+#[derive(Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 enum Operation {
     Rollout,
     Rollback,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct IntendedService {
     service: String,
@@ -79,12 +80,23 @@ struct IntendedService {
     revision: String,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct ScopeGeneration {
     binding: ScopeBinding,
     #[serde(deserialize_with = "canonical_uuid")]
     generation: Uuid,
+}
+
+fn decode_wire<T: de::DeserializeOwned + Serialize>(bytes: &[u8]) -> Result<T> {
+    let decoded: T = serde_json::from_slice(bytes)?;
+    // Struct deserialization also accepts positional arrays. The producer's
+    // wire requires named JSON objects at every level.
+    ensure!(
+        serde_json::from_slice::<serde_json::Value>(bytes)? == serde_json::to_value(&decoded)?,
+        "deployment evidence does not use the required JSON wire shape"
+    );
+    Ok(decoded)
 }
 
 fn canonical_uuid<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Uuid, D::Error> {
@@ -141,10 +153,36 @@ pub struct ReviewedDeployment {
 }
 
 /// The evidence must name the current attempt and this workspace's generation.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ExpectedGeneration {
     pub attempt_id: Uuid,
     pub generation: Uuid,
+}
+
+/// Evidence for the reviewed registry's current object and one workspace allocation.
+/// The token is valid only as a precondition on `CURRENT` through this registry.
+pub struct VerifiedDeployment<'a> {
+    registry: &'a GcsStorageBackend,
+    allocation: CatalogAllocation,
+    expected: ExpectedGeneration,
+    cas_token: String,
+}
+
+impl VerifiedDeployment<'_> {
+    /// The exact ready workspace allocation corroborated by the local claim.
+    pub fn allocation(&self) -> &CatalogAllocation {
+        &self.allocation
+    }
+
+    /// The attempt and workspace generation checked against the steady record.
+    pub fn deployment(&self) -> ExpectedGeneration {
+        self.expected
+    }
+
+    /// The registry client, object key, and opaque token for a later conditional claim.
+    pub fn registry_cas(&self) -> (&GcsStorageBackend, &'static str, &str) {
+        (self.registry, CURRENT, &self.cas_token)
+    }
 }
 
 impl ReviewedDeployment {
@@ -157,7 +195,7 @@ impl ReviewedDeployment {
             "deployment identity projection is oversized"
         );
         let mut identity: IdentityProjection =
-            serde_json::from_slice(bytes).context("invalid deployment identity projection")?;
+            decode_wire(bytes).context("invalid deployment identity projection")?;
         ensure!(
             identity.version == 1
                 && matches!(identity.environment.as_str(), "dev" | "staging")
@@ -218,10 +256,16 @@ impl ReviewedDeployment {
             ensure!(
                 binding.scope.authority_scope()?.workspace_id().is_some()
                     && valid_bucket(name)
-                    && name != identity.registry_bucket
-                    && scopes.insert(&binding.scope)
-                    && operations.insert(binding.allocation_id),
-                "invalid or conflicting commissioned workspace binding"
+                    && name != identity.registry_bucket,
+                "invalid commissioned workspace binding"
+            );
+            ensure!(
+                scopes.insert(&binding.scope),
+                "duplicate commissioned workspace scope"
+            );
+            ensure!(
+                operations.insert(binding.allocation_id),
+                "duplicate commissioned allocation operation"
             );
         }
         // Validated identity strings are ASCII. Canonical object key order and
@@ -237,38 +281,66 @@ impl ReviewedDeployment {
         Ok(Self { identity, digest })
     }
 
-    /// Returns the unchanged GCS CAS token for `CURRENT` in the reviewed registry.
-    /// It identifies only this snapshot. Any later activation must use it as a
-    /// precondition on that same object and separately establish drain authority.
-    pub async fn verify(
-        &self,
+    /// Reads evidence for one commissioned workspace. The offline caller must
+    /// supply trusted clients for the reviewed registry and this workspace.
+    /// The result identifies one snapshot and carries no drain authority.
+    pub async fn verify<'a>(
+        &'a self,
         scope: &AuthorityScope,
         expected: ExpectedGeneration,
-    ) -> Result<String> {
-        self.verify_with(scope, expected, async |bucket, key, limit| {
-            let (bytes, meta) = GcsStorageBackend::new(bucket)?
-                .get_bounded_with_generation(key, limit)
-                .await?;
-            Ok((bytes, meta.version))
+        registry: &'a GcsStorageBackend,
+        catalog: &GcsStorageBackend,
+    ) -> Result<VerifiedDeployment<'a>> {
+        let binding = self.binding_for(scope)?;
+        ensure!(
+            registry.bucket_name() == self.identity.registry_bucket,
+            "registry client differs from the reviewed deployment binding"
+        );
+        ensure!(
+            catalog.bucket_name() == bucket_name(&binding.storage_bucket),
+            "catalog client differs from the reviewed workspace binding"
+        );
+        let (allocation, cas_token) = self
+            .verify_with(scope, binding, expected, async |bucket, key, limit| {
+                let client = if bucket == registry.bucket_name() {
+                    registry
+                } else {
+                    catalog
+                };
+                let (bytes, meta) = client.get_bounded_with_generation(key, limit).await?;
+                Ok((bytes, meta.version))
+            })
+            .await?;
+        Ok(VerifiedDeployment {
+            registry,
+            allocation,
+            expected,
+            cas_token,
         })
-        .await
+    }
+
+    fn binding_for(&self, scope: &AuthorityScope) -> Result<&ScopeBinding> {
+        ensure!(
+            scope.workspace_id().is_some(),
+            "expected a workspace authority scope"
+        );
+        self.identity
+            .scopes
+            .iter()
+            .find(|binding| binding.scope.is(scope))
+            .context("workspace is absent from the reviewed deployment identity")
     }
 
     async fn verify_with(
         &self,
         scope: &AuthorityScope,
+        binding: &ScopeBinding,
         expected: ExpectedGeneration,
         read: impl AsyncFn(&str, &str, usize) -> Result<(Bytes, String)>,
-    ) -> Result<String> {
+    ) -> Result<(CatalogAllocation, String)> {
         let workspace = scope
             .workspace_id()
             .context("expected a workspace authority scope")?;
-        let binding = self
-            .identity
-            .scopes
-            .iter()
-            .find(|binding| binding.scope.is(scope))
-            .context("workspace is absent from the reviewed deployment identity")?;
         let registry = &self.identity.registry_bucket;
         let prefix = scope.prefix();
         let (allocation, _) = read(
@@ -298,7 +370,7 @@ impl ReviewedDeployment {
             .await
             .context("read current deployment with its GCS generation")?;
         self.verify_record(&bytes, binding, expected)?;
-        Ok(token)
+        Ok((allocation, token))
     }
 
     fn verify_record(
@@ -311,8 +383,7 @@ impl ReviewedDeployment {
             bytes.len() <= MAX_RECORD_BYTES,
             "deployment record is oversized"
         );
-        let record: DeploymentRecord =
-            serde_json::from_slice(bytes).context("invalid deployment record")?;
+        let record: DeploymentRecord = decode_wire(bytes).context("invalid deployment record")?;
         ensure!(record.version == 3, "unsupported deployment record version");
         ensure!(
             record.identity_sha256 == self.digest,

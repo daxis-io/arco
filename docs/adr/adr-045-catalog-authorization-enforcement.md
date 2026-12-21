@@ -513,11 +513,13 @@ bootstrap, the grant and principal services, migration and repair.
 
 The offline admin binary has an internal reader for deployment-registry v3
 evidence. Its future caller must load the reviewed deployment identity projection
-and configure trusted GCS clients with read access to the independent registry
-and allocated workspace storage. The reader selects storage from that projection,
-checks the ready ADR-048 allocation against the local claim, and verifies the
-expected attempt and workspace generation on the current steady record. One
-bounded GCS GET supplies both the record and its opaque CAS token.
+and pass explicitly configured, trusted GCS clients for the independent registry
+and allocated workspace storage. The reader matches both client bucket names
+against that projection before reading, checks the ready ADR-048 allocation
+against the local claim, and verifies the expected attempt and workspace
+generation on the current steady record. One bounded GCS GET supplies both the
+record and its opaque CAS token, which the result binds to the registry and
+workspace allocation.
 
 Activation still needs a trusted way to load the reviewed projection, an
 authorized drain attestation bound to the exact workspace allocation and

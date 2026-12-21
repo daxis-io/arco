@@ -197,6 +197,7 @@ dependencies = [
  "arco-iceberg",
  "arco-proto",
  "arco-storage",
+ "arco-storage-gcs",
  "arco-storage-object-store",
  "arco-storage-s3",
  "arco-test-utils",

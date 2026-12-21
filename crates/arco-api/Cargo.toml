@@ -54,6 +54,7 @@ arco-uc = { path = "../arco-uc", default-features = false }
 arco-proto = { path = "../arco-proto" }
 arco-worker-contract = { path = "../arco-worker-contract" }
 arco-storage = { path = "../arco-storage" }
+arco-storage-gcs = { path = "../arco-storage-gcs" }
 
 # Async runtime
 tokio = { workspace = true }

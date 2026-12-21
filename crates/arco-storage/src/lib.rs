@@ -11,7 +11,7 @@ use arco_core::{Error, Result};
 #[cfg(feature = "azure")]
 use arco_storage_azure::AzureStorageBackend;
 #[cfg(feature = "gcp")]
-pub use arco_storage_gcs::GcsStorageBackend;
+use arco_storage_gcs::GcsStorageBackend;
 #[cfg(feature = "aws")]
 use arco_storage_s3::S3StorageBackend;
 

@@ -44,7 +44,7 @@ fn expected() -> Result<ExpectedGeneration> {
 struct Registry {
     fixture: Fixture,
     generation: Option<&'static str>,
-    duplicate_field: bool,
+    duplicate_key_at: Option<&'static str>,
 }
 
 impl Registry {
@@ -59,8 +59,16 @@ impl Registry {
             return StatusCode::NOT_FOUND.into_response();
         }
         let mut body = value.to_string();
-        if key == CURRENT && self.duplicate_field {
-            body.insert_str(1, r#""state":"steady","#);
+        if self.duplicate_key_at == Some(key) {
+            if key == CURRENT {
+                body.insert_str(1, r#""state":"steady","#);
+            } else {
+                body = body.replacen(
+                    r#""adopt_existing":true"#,
+                    r#""adopt_existing":true,"adopt_existing":true"#,
+                    1,
+                );
+            }
         }
         let mut response = Response::builder()
             .header("etag", "\"constant\"")
@@ -74,15 +82,12 @@ impl Registry {
     }
 }
 
-// Exercise the same coherent adapter primitive on every path, with a request
-// trace that detects writes, retries, split reads, or an unexpected bucket.
-async fn verify(
+// Trace every request including unexpected methods, buckets, or keys.
+async fn with_registry<T>(
     registry: Registry,
-    approved: &ReviewedDeployment,
-    scope: &AuthorityScope,
-    expected: ExpectedGeneration,
     reads: usize,
-) -> Result<Result<String>> {
+    run: impl AsyncFnOnce(&str) -> Result<T>,
+) -> Result<Result<T>> {
     let registry = Arc::new(registry);
     let requests = Arc::new(Mutex::new(Vec::new()));
     let trace = Arc::clone(&requests);
@@ -116,25 +121,7 @@ async fn verify(
     })
     .to_string();
     let server = tokio::spawn(async move { axum::serve(listener, app).await });
-    let result = tokio::time::timeout(
-        std::time::Duration::from_secs(5),
-        approved.verify_with(scope, expected, async |bucket, path, limit| {
-            let gcs = Arc::new(
-                GoogleCloudStorageBuilder::new()
-                    .with_bucket_name(bucket)
-                    .with_service_account_key(&key)
-                    .with_client_options(ClientOptions::new().with_allow_http(true))
-                    .build()?,
-            );
-            let (bytes, meta) =
-                ObjectStoreBackend::new_with_conditional_write_store(gcs.clone(), gcs, None)
-                    .with_generation_preconditions()
-                    .get_bounded_with_generation(path, limit)
-                    .await?;
-            Ok((bytes, meta.version))
-        }),
-    )
-    .await;
+    let result = tokio::time::timeout(std::time::Duration::from_secs(5), run(&key)).await;
     server.abort();
     let trace = requests
         .lock()
@@ -148,16 +135,148 @@ async fn verify(
     .take(reads)
     .map(|(bucket, key)| (Method::GET, None, false, bucket.to_owned(), key.to_owned()))
     .collect();
-    assert_eq!(*trace, expected_requests, "{result:?}");
+    assert_eq!(*trace, expected_requests);
     drop(trace);
     Ok(result?)
+}
+
+async fn verify(
+    registry: Registry,
+    approved: &ReviewedDeployment,
+    scope: &AuthorityScope,
+    expected: ExpectedGeneration,
+    reads: usize,
+) -> Result<Result<String>> {
+    with_registry(registry, reads, async |key| {
+        let binding = approved.binding_for(scope)?;
+        approved
+            .verify_with(scope, binding, expected, async |bucket, path, limit| {
+                let gcs = Arc::new(
+                    GoogleCloudStorageBuilder::new()
+                        .with_bucket_name(bucket)
+                        .with_service_account_key(key)
+                        .with_client_options(ClientOptions::new().with_allow_http(true))
+                        .build()?,
+                );
+                let (bytes, meta) =
+                    ObjectStoreBackend::new_with_conditional_write_store(gcs.clone(), gcs, None)
+                        .with_generation_preconditions()
+                        .get_bounded_with_generation(path, limit)
+                        .await?;
+                Ok((bytes, meta.version))
+            })
+            .await
+            .map(|(_, token)| token)
+    })
+    .await
+}
+
+#[tokio::test]
+async fn entrypoint_binds_real_gcs_token_to_exact_workspace() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let approved = fixture.reviewed()?;
+    let scope = AuthorityScope::workspace("tenant-a", "alpha")?;
+    let expected = expected()?;
+    with_registry(registry(fixture), 3, async |key| {
+        let registry = GcsStorageBackend::with_service_account_key(REGISTRY, key)?;
+        let catalog = GcsStorageBackend::with_service_account_key(CATALOG, key)?;
+        let verified = approved
+            .verify(&scope, expected, &registry, &catalog)
+            .await?;
+        let (registry_client, object_key, token) = verified.registry_cas();
+        assert!(std::ptr::eq(registry_client, &raw const registry));
+        assert_eq!(object_key, CURRENT);
+        assert_eq!(token, r#"{"e_tag":"\"constant\"","version":"42"}"#);
+        let allocation = verified.allocation();
+        assert_eq!(allocation.tenant, scope.tenant_id());
+        assert_eq!(Some(allocation.workspace.as_str()), scope.workspace_id());
+        assert_eq!(allocation.storage_bucket, "gs://example-catalog");
+        assert_eq!(
+            allocation.operation_id,
+            Uuid::parse_str("bbbbbbbb-bbbb-4bbb-bbbb-bbbbbbbbbbbb")?
+        );
+        assert_eq!(verified.deployment(), expected);
+        Ok(())
+    })
+    .await??;
+    Ok(())
+}
+
+#[tokio::test]
+async fn entrypoint_refuses_busy_or_oversized_deployment_through_real_gcs() -> Result<()> {
+    let scope = AuthorityScope::workspace("tenant-a", "alpha")?;
+    let expected = expected()?;
+    for (pointer, value, reason, cause) in [
+        ("/state", json!("transitioning"), "deployment is busy", None),
+        (
+            "/intended/0/revision",
+            json!("x".repeat(MAX_RECORD_BYTES)),
+            "read current deployment with its GCS generation",
+            Some("storage error: object exceeds bounded read limit"),
+        ),
+    ] {
+        let mut fixture = Fixture::new()?;
+        *fixture
+            .current
+            .pointer_mut(pointer)
+            .context("fixture pointer")? = value;
+        let approved = fixture.reviewed()?;
+        let error = with_registry(registry(fixture), 3, async |key| {
+            let registry = GcsStorageBackend::with_service_account_key(REGISTRY, key)?;
+            let catalog = GcsStorageBackend::with_service_account_key(CATALOG, key)?;
+            approved
+                .verify(&scope, expected, &registry, &catalog)
+                .await
+                .map(|_| ())
+        })
+        .await?
+        .err()
+        .context("invalid deployment was accepted")?;
+        assert_eq!(error.to_string(), reason);
+        assert_eq!(error.source().map(ToString::to_string).as_deref(), cause);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn entrypoint_refuses_unbound_clients_before_io() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let approved = fixture.reviewed()?;
+    let scope = AuthorityScope::workspace("tenant-a", "alpha")?;
+    with_registry(registry(fixture), 0, async |key| {
+        let registry = GcsStorageBackend::with_service_account_key(REGISTRY, key)?;
+        let catalog = GcsStorageBackend::with_service_account_key(CATALOG, key)?;
+        let other = GcsStorageBackend::with_service_account_key("example-other", key)?;
+        for (registry, catalog, message) in [
+            (
+                &other,
+                &catalog,
+                "registry client differs from the reviewed deployment binding",
+            ),
+            (
+                &registry,
+                &other,
+                "catalog client differs from the reviewed workspace binding",
+            ),
+        ] {
+            let error = approved
+                .verify(&scope, expected()?, registry, catalog)
+                .await
+                .err()
+                .context("unbound client was accepted")?;
+            assert_eq!(error.to_string(), message);
+        }
+        Ok(())
+    })
+    .await??;
+    Ok(())
 }
 
 fn registry(fixture: Fixture) -> Registry {
     Registry {
         fixture,
         generation: Some("42"),
-        duplicate_field: false,
+        duplicate_key_at: None,
     }
 }
 
@@ -235,7 +354,7 @@ async fn refuses_invalid_deployment_records_without_writes_or_split_reads() -> R
         ),
         (
             "/scopes/0/binding/allocationId",
-            json!("bbbbbbbb-bbbb-4bbb-bbbb-bbbbbbbbbbbb"),
+            json!("aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa"),
             "ambiguous or changed",
         ),
         (
@@ -294,19 +413,41 @@ async fn refuses_ambiguous_records_and_invalid_tokens_without_fallback() -> Resu
     let scope = AuthorityScope::workspace("tenant-a", "alpha")?;
     let approved = Fixture::new()?.reviewed()?;
     let mut fixture = Fixture::new()?;
-    fixture.current["scopes"][1] = fixture.current["scopes"][0].clone();
-    assert!(
-        verify(registry(fixture), &approved, &scope, expected()?, 3)
-            .await?
-            .is_err()
+    fixture.current["scopes"][1]["binding"] = fixture.current["scopes"][0]["binding"].clone();
+    let error = verify(registry(fixture), &approved, &scope, expected()?, 3)
+        .await?
+        .err()
+        .context("duplicate scope binding was accepted")?;
+    assert_eq!(
+        error.to_string(),
+        "ambiguous or changed deployment scope bindings"
     );
+
     let mut duplicate = registry(Fixture::new()?);
-    duplicate.duplicate_field = true;
-    assert!(
-        verify(duplicate, &approved, &scope, expected()?, 3)
-            .await?
-            .is_err()
+    duplicate.duplicate_key_at = Some(CURRENT);
+    let error = verify(duplicate, &approved, &scope, expected()?, 3)
+        .await?
+        .err()
+        .context("duplicate JSON key was accepted")?;
+    assert_eq!(error.to_string(), "invalid deployment record");
+    let cause = error.source().context("JSON error")?.to_string();
+    assert_eq!(
+        cause.split(" at line ").next(),
+        Some("duplicate field `state`")
     );
+    for key in [ALLOCATION, CLAIM] {
+        let mut duplicate = registry(Fixture::new()?);
+        duplicate.duplicate_key_at = Some(key);
+        let error = verify(duplicate, &approved, &scope, expected()?, 2)
+            .await?
+            .err()
+            .context("duplicate allocation or claim field was accepted")?;
+        assert_eq!(
+            error.to_string(),
+            "storage error: catalog allocation requires recovery; refusing storage access"
+        );
+    }
+
     for generation in [None, Some("0"), Some("-1"), Some("invalid")] {
         let mut registry = registry(Fixture::new()?);
         registry.generation = generation;
@@ -353,13 +494,13 @@ async fn refuses_missing_conflicting_or_uncommissioned_allocations_without_write
         (
             "both",
             "/allocation/operation_id",
-            json!("bbbbbbbb-bbbb-4bbb-bbbb-bbbbbbbbbbbb"),
+            json!("aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa"),
             2,
         ),
         (
             "both",
             "/allocation/operation_id",
-            json!("AAAAAAAA-AAAA-4AAA-AAAA-AAAAAAAAAAAA"),
+            json!("BBBBBBBB-BBBB-4BBB-BBBB-BBBBBBBBBBBB"),
             2,
         ),
     ] {
@@ -393,11 +534,6 @@ fn rejects_invalid_reviewed_identity_at_the_authority_boundary() -> Result<()> {
         ("/version", json!(2)),
         ("/registryBucket", json!("gs://example-registry")),
         ("/scopes/0/storageBucket", json!("gs://example-registry")),
-        ("/scopes/0/scope/tenantId", json!("tenant-a")),
-        (
-            "/scopes/0/allocationId",
-            json!("aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa"),
-        ),
         ("/services", json!(["api-example", "api-example"])),
     ] {
         let mut fixture = Fixture::new()?;
@@ -406,6 +542,78 @@ fn rejects_invalid_reviewed_identity_at_the_authority_boundary() -> Result<()> {
             .pointer_mut(pointer)
             .context("projection pointer")? = value;
         assert!(fixture.reviewed().is_err(), "{pointer}");
+    }
+    Ok(())
+}
+
+#[test]
+fn rejects_duplicate_scope_or_allocation_and_unsupported_environments() -> Result<()> {
+    let mut fixture = Fixture::new()?;
+    fixture.projection["scopes"][1]["scope"] = fixture.projection["scopes"][0]["scope"].clone();
+    let error = fixture
+        .reviewed()
+        .err()
+        .context("duplicate commissioned workspace was accepted")?;
+    assert_eq!(error.to_string(), "duplicate commissioned workspace scope");
+
+    let mut fixture = Fixture::new()?;
+    fixture.projection["scopes"][1]["allocationId"] =
+        fixture.projection["scopes"][0]["allocationId"].clone();
+    let error = fixture
+        .reviewed()
+        .err()
+        .context("duplicate allocation operation was accepted")?;
+    assert_eq!(
+        error.to_string(),
+        "duplicate commissioned allocation operation"
+    );
+
+    for environment in ["prod", "production", "test"] {
+        let mut fixture = Fixture::new()?;
+        fixture.projection["environment"] = json!(environment);
+        let error = fixture
+            .reviewed()
+            .err()
+            .context("unsupported environment was accepted")?;
+        assert_eq!(error.to_string(), "unsupported deployment identity");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn refuses_positional_structs_and_unknown_nested_fields() -> Result<()> {
+    let scope = AuthorityScope::workspace("tenant-a", "alpha")?;
+    let approved = Fixture::new()?.reviewed()?;
+    let mut fixture = Fixture::new()?;
+    let intent = &fixture.current["intended"][0];
+    fixture.current["intended"][0] =
+        json!([intent["service"], intent["image"], intent["revision"]]);
+    let error = verify(registry(fixture), &approved, &scope, expected()?, 3)
+        .await?
+        .err()
+        .context("positional service was accepted")?;
+    assert_eq!(error.to_string(), "invalid deployment record");
+    assert_eq!(
+        error.source().context("wire shape cause")?.to_string(),
+        "deployment evidence does not use the required JSON wire shape"
+    );
+
+    for pointer in ["/scopes/0/binding/scope", "/scopes/0/binding/scope/root"] {
+        let mut fixture = Fixture::new()?;
+        fixture
+            .current
+            .pointer_mut(pointer)
+            .context("scope pointer")?["extra"] = json!(true);
+        let bound = fixture.current["scopes"][0]["binding"]["scope"].clone();
+        assert!(
+            serde_json::from_value::<BoundScope>(bound).is_err(),
+            "{pointer}"
+        );
+        let error = verify(registry(fixture), &approved, &scope, expected()?, 3)
+            .await?
+            .err()
+            .context("unknown scope field was accepted")?;
+        assert_eq!(error.to_string(), "invalid deployment record");
     }
     Ok(())
 }

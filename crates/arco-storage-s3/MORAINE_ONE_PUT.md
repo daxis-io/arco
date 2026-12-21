@@ -339,6 +339,17 @@ if the process exits before the witness lands. If the witness landed and its
 acknowledgement was lost, a fresh request can use it after pinning the exact
 witness version.
 
+Every durable retry record carries the pinned pointer digest, the original
+create binding, and a `generation` that advances on each transition. A spend
+keeps both bindings. A bare `{"state":"spent"}` record has no binding, parses
+as closed, and never grants a permit. The loopback operator moves a bound
+spent record to a `fenced` record with a one-shot `decision`, and then that
+exact fenced record to one `ready` permit. Each step is a conditional write on
+the HEAD bytes and version read together. A stale version loses with 412. A
+current version that fails validation is refused with no PUT. The fixture
+never reuses an earlier version token, because the generation advances on each
+step.
+
 After a lost spend acknowledgement, a fresh request can try the spend if the
 ready witness is still selected. An applied spend can permanently exhaust the
 retry if its acknowledgement is lost, the claimant exits before the create

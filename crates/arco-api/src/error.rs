@@ -46,6 +46,7 @@ pub struct ApiError {
     request_id: Option<String>,
     details: Option<Value>,
     retry_after_secs: Option<u64>,
+    missing_flow_pointer: bool,
 }
 
 impl ApiError {
@@ -106,6 +107,21 @@ impl ApiError {
     /// Returns an error response for conflict (already exists / CAS).
     pub fn conflict(message: impl Into<String>) -> Self {
         Self::new(StatusCode::CONFLICT, "CONFLICT", message)
+    }
+
+    pub(crate) fn missing_flow_pointer(message: String) -> Self {
+        Self {
+            missing_flow_pointer: true,
+            ..Self::conflict(message)
+        }
+    }
+
+    pub(crate) fn into_missing_flow_pointer(self) -> Result<String, Self> {
+        if self.missing_flow_pointer {
+            Ok(self.message)
+        } else {
+            Err(self)
+        }
     }
 
     /// Refuses to cancel a run that has finished executing and only awaits
@@ -245,6 +261,20 @@ impl ApiError {
         .with_retry_after(1)
     }
 
+    /// Reports that another writer held the catalog lock for the whole bounded wait.
+    ///
+    /// Nothing was applied and a later retry can succeed. It is distinct from
+    /// the 412 for a stale version, which needs a reload and not a retry.
+    #[must_use]
+    pub fn catalog_write_busy() -> Self {
+        Self::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "CATALOG_WRITE_BUSY",
+            "Another catalog write holds the lock; retry shortly",
+        )
+        .with_retry_after(5)
+    }
+
     /// Rejects table-format commit coordination for the `control/v1` pilot.
     #[must_use]
     pub fn catalog_table_commit_disabled() -> Self {
@@ -339,6 +369,7 @@ impl ApiError {
             request_id: None,
             details: None,
             retry_after_secs: None,
+            missing_flow_pointer: false,
         }
     }
 
@@ -442,6 +473,10 @@ impl From<CatalogError> for ApiError {
                     "Catalog authority maintenance is catching up",
                 )
                 .with_retry_after(5)
+            }
+            CatalogError::LockContended { message } => {
+                tracing::warn!(internal_error = %redact_diagnostic(&message), "catalog write lock busy");
+                Self::catalog_write_busy()
             }
             CatalogError::UnsupportedAuthorityFormat { message } => {
                 tracing::warn!(internal_error = %redact_diagnostic(&message), "unsupported catalog authority format");
@@ -599,6 +634,33 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn test_lock_contention_is_a_retryable_503_distinct_from_a_stale_version() {
+        let busy = ApiError::from(CatalogError::LockContended {
+            message: "lock held by 01HOLDER after 10 retries".to_string(),
+        });
+        assert_eq!(busy.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(busy.code(), "CATALOG_WRITE_BUSY");
+        assert!(!busy.message().contains("01HOLDER"));
+        let response = busy.into_response();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            response
+                .headers()
+                .get("retry-after")
+                .expect("Retry-After header should be present")
+                .to_str()
+                .unwrap(),
+            "5"
+        );
+
+        let stale = ApiError::from(CatalogError::PreconditionFailed {
+            message: "version mismatch".to_string(),
+        });
+        assert_eq!(stale.status(), StatusCode::PRECONDITION_FAILED);
+        assert_ne!(stale.code(), "CATALOG_WRITE_BUSY");
     }
 
     #[test]

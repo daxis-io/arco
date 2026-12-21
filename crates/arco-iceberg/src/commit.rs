@@ -4,6 +4,8 @@
 
 use bytes::Bytes;
 use chrono::{Duration, Utc};
+use iceberg::TableRequirement;
+use sha2::{Digest, Sha256};
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -21,8 +23,9 @@ use crate::idempotency::{
 use crate::metrics;
 use crate::paths::{iceberg_idempotency_table_prefix, resolve_metadata_path};
 use crate::pointer::{
-    CasResult, EffectivePointer, IcebergTablePointer, PointerStore, PointerStoreImpl, SnapshotRef,
-    SnapshotRefType, UpdateSource, resolve_effective_metadata_location,
+    CasResult, EffectivePointer, IcebergTablePointer, PointerStore, PointerStoreImpl,
+    PublicationReceiptRef, SnapshotRef, SnapshotRefType, UpdateSource,
+    resolve_effective_metadata_location,
 };
 use crate::transactions::{
     DEFAULT_TRANSACTION_TIMEOUT, TransactionCasResult, TransactionStatus, TransactionStore,
@@ -37,6 +40,23 @@ use crate::types::{
     TableMetadata, TableUuid,
 };
 
+pub(crate) fn decode_commit_metadata(bytes: &[u8]) -> serde_json::Result<TableMetadata> {
+    serde_json::from_slice(bytes).or_else(|strict_error| {
+        let (object, trailing) = bytes.split_at(bytes.trim_ascii_end().len());
+        let Some(prefix) = object.strip_suffix(b"}") else {
+            return Err(strict_error);
+        };
+        // Keep the original fields so Serde still detects duplicate keys on retry.
+        let mut normalized = prefix.to_vec();
+        normalized.extend_from_slice(br#","properties":{}}"#);
+        normalized.extend_from_slice(trailing);
+        let metadata = serde_json::from_slice(&normalized).map_err(|_| strict_error)?;
+        // Only the new compatibility path requires upstream semantic validation.
+        serde_json::from_slice::<iceberg::spec::TableMetadata>(&normalized)?;
+        Ok(metadata)
+    })
+}
+
 /// Validates update requirements against current table metadata.
 ///
 /// # Errors
@@ -50,6 +70,101 @@ pub fn validate_requirements(
         validate_requirement(metadata, requirement)?;
     }
     Ok(())
+}
+
+pub(crate) fn validate_commit_requirements(
+    metadata: &TableMetadata,
+    bytes: &[u8],
+    requirements: &[UpdateRequirement],
+) -> IcebergResult<()> {
+    if requirements.is_empty() {
+        return Ok(());
+    }
+    let upstream = match requirement_metadata(metadata, bytes) {
+        Ok(upstream) => upstream,
+        Err(reason) => {
+            metrics::record_commit_requirement_fallback(reason);
+            return validate_requirements(metadata, requirements);
+        }
+    };
+    for requirement in requirements {
+        let upstream_requirement = match requirement {
+            UpdateRequirement::AssertTableUuid { uuid } => {
+                TableRequirement::UuidMatch { uuid: *uuid }
+            }
+            UpdateRequirement::AssertRefSnapshotId {
+                ref_name,
+                snapshot_id,
+            } => TableRequirement::RefSnapshotIdMatch {
+                r#ref: ref_name.clone(),
+                snapshot_id: *snapshot_id,
+            },
+            UpdateRequirement::AssertCurrentSchemaId { current_schema_id } => {
+                TableRequirement::CurrentSchemaIdMatch {
+                    current_schema_id: *current_schema_id,
+                }
+            }
+            UpdateRequirement::AssertLastAssignedFieldId {
+                last_assigned_field_id,
+            } => TableRequirement::LastAssignedFieldIdMatch {
+                last_assigned_field_id: *last_assigned_field_id,
+            },
+            UpdateRequirement::AssertDefaultSpecId { default_spec_id } => {
+                TableRequirement::DefaultSpecIdMatch {
+                    default_spec_id: *default_spec_id,
+                }
+            }
+            UpdateRequirement::AssertDefaultSortOrderId {
+                default_sort_order_id,
+            } => TableRequirement::DefaultSortOrderIdMatch {
+                default_sort_order_id: i64::from(*default_sort_order_id),
+            },
+            UpdateRequirement::AssertLastAssignedPartitionId {
+                last_assigned_partition_id,
+            } => TableRequirement::LastAssignedPartitionIdMatch {
+                last_assigned_partition_id: *last_assigned_partition_id,
+            },
+        };
+        if let Err(error) = upstream_requirement.check(Some(&upstream)) {
+            // Reuse the REST conflict wording. An upstream rejection is final.
+            validate_requirement(metadata, requirement)?;
+            return Err(IcebergError::commit_conflict(error.to_string()));
+        }
+    }
+    Ok(())
+}
+
+fn requirement_metadata(
+    metadata: &TableMetadata,
+    bytes: &[u8],
+) -> Result<iceberg::spec::TableMetadata, &'static str> {
+    match metadata.format_version {
+        // Upstream v1 decoding rebuilds refs and can discard stored branch and tag IDs.
+        1 => return Err("v1"),
+        2 | 3 => {}
+        _ => return Err("unsupported_format"),
+    }
+    // Upstream treats -1 as no snapshot. Arco's implicit main ref still uses -1.
+    if metadata.current_snapshot_id == Some(-1) {
+        return Err("snapshot_sentinel");
+    }
+    // The writer admits more than the frozen corpus, such as arbitrary field types in add-schema.
+    // Retire the remaining fallback after these heads and their rollback readers are qualified.
+    serde_json::from_slice(bytes).map_err(|_| {
+        if metadata.schemas.is_empty() {
+            "schemaless"
+        } else if metadata.format_version == 3 && !metadata.extra.contains_key("next-row-id") {
+            "v3_missing_next_row_id"
+        } else if metadata
+            .snapshots
+            .iter()
+            .any(|snapshot| !snapshot.summary.contains_key("operation"))
+        {
+            "snapshot_missing_operation"
+        } else {
+            "other_decode_rejection"
+        }
+    })
 }
 
 fn validate_requirement(
@@ -169,7 +284,7 @@ enum PermitState {
     Retired,
 }
 
-#[derive(Clone, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 struct Attempt {
     event_id: ulid::Ulid,
     base: String,
@@ -233,6 +348,33 @@ impl PublicationPermit {
         let prefix = iceberg_idempotency_table_prefix(&table);
         format!("{prefix}publication/v1/{event}.permit")
     }
+}
+
+const MAX_SELECTED_RECEIPTS: usize = 32;
+
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PublicationReceipt {
+    table_uuid: Uuid,
+    idempotency_key_hash: String,
+    request_hash: String,
+    attempt: Attempt,
+    metadata_sha256: String,
+    // An explicit null ends selected coverage at this base.
+    #[serde(deserialize_with = "serde::Deserialize::deserialize")]
+    previous: Option<PublicationReceiptRef>,
+    source: UpdateSource,
+}
+
+impl PublicationReceipt {
+    fn path(table: Uuid, event: ulid::Ulid) -> String {
+        let prefix = iceberg_idempotency_table_prefix(&table);
+        format!("{prefix}publication/v1/{event}.receipt")
+    }
+}
+
+fn sha256(bytes: &[u8]) -> String {
+    hex::encode(Sha256::digest(bytes))
 }
 
 /// Inputs for settling an in-progress idempotency marker for this request:
@@ -349,6 +491,7 @@ impl From<IcebergError> for CommitError {
 pub struct CommitService<S> {
     storage: Arc<S>,
     in_progress_timeout: Duration,
+    selected_publication_receipts: bool,
     governance: TableLocationGovernance,
     tx_store: TransactionStoreImpl<S>,
 }
@@ -370,9 +513,15 @@ impl CommitService<arco_core::ScopedStorage> {
         Self {
             storage,
             in_progress_timeout: IN_PROGRESS_TIMEOUT,
+            selected_publication_receipts: false,
             governance,
             tx_store,
         }
+    }
+
+    pub(crate) fn with_selected_publication_receipts(mut self, enabled: bool) -> Self {
+        self.selected_publication_receipts = enabled;
+        self
     }
 }
 
@@ -397,7 +546,8 @@ impl<S: StorageBackend> CommitService<S> {
         tenant: &str,
         workspace: &str,
     ) -> Result<CommitTableResponse, CommitError> {
-        let pointer_store = PointerStoreImpl::new(Arc::clone(&self.storage));
+        let pointer_store = PointerStoreImpl::new(Arc::clone(&self.storage))
+            .require_coherent_read(self.selected_publication_receipts);
         let idempotency_store = IdempotencyStoreImpl::new(Arc::clone(&self.storage));
         let idempotency_key_hash = IdempotencyMarker::hash_key(&idempotency_key);
 
@@ -438,7 +588,7 @@ impl<S: StorageBackend> CommitService<S> {
                     }
                 }
             }
-            let base_metadata = self
+            let (base_metadata, base_bytes) = self
                 .load_metadata(&pointer.current_metadata_location, tenant, workspace)
                 .await?;
 
@@ -515,6 +665,15 @@ impl<S: StorageBackend> CommitService<S> {
                             .load(&table_uuid)
                             .await?
                             .ok_or_else(|| IcebergError::table_not_found(namespace, table))?;
+                        if self.selected_publication_receipts
+                            && pointer.pending.is_none()
+                            && current.pending.is_none()
+                            && let Some(response) = self
+                                .replay_selected_publication(&in_progress, &current)
+                                .await?
+                        {
+                            return Ok(response);
+                        }
                         if let Some(response) = self
                             .reconcile_in_progress_marker(&in_progress, &current)
                             .await?
@@ -543,7 +702,10 @@ impl<S: StorageBackend> CommitService<S> {
             }
 
             // Step 5: Validate update requirements
-            if let Err(err) = validate_requirements(&base_metadata, &request.requirements) {
+            let validation =
+                validate_commit_requirements(&base_metadata, &base_bytes, &request.requirements);
+            drop(base_bytes);
+            if let Err(err) = validation {
                 self.finalize_failed_marker(&idempotency_store, &marker, &marker_version, &err)
                     .await?;
                 return Err(err.into());
@@ -588,6 +750,8 @@ impl<S: StorageBackend> CommitService<S> {
                 serde_json::to_vec(&new_metadata).map_err(|e| IcebergError::Internal {
                     message: format!("Failed to serialize table metadata: {e}"),
                 })?;
+            let metadata_digest = (self.selected_publication_receipts && permit.previous.is_none())
+                .then(|| sha256(&metadata_bytes));
             match self
                 .storage
                 .put(
@@ -628,7 +792,13 @@ impl<S: StorageBackend> CommitService<S> {
                 .await;
 
             // Step 9: Pointer CAS
-            let new_pointer = pointer_from_metadata(&pointer, &new_metadata, &marker, &source)?;
+            let mut new_pointer = pointer_from_metadata(&pointer, &new_metadata, &marker, &source)?;
+            if let Some(digest) = metadata_digest {
+                new_pointer.selected_publication = Some(
+                    self.stage_publication_receipt(&pointer, &permit, digest, &source)
+                        .await?,
+                );
+            }
             permit.state = PermitState::Publishing;
             self.write_permit(&permit, WritePrecondition::MatchesVersion(permit_version))
                 .await?;
@@ -657,8 +827,14 @@ impl<S: StorageBackend> CommitService<S> {
                     &marker,
                     &metadata_location,
                     new_pointer.previous_metadata_location.clone(),
-                    new_metadata.current_snapshot_id,
+                    new_metadata
+                        .current_snapshot_id
+                        .filter(|id| new_pointer.selected_publication.is_none() || *id != -1),
                     source.clone(),
+                    new_pointer
+                        .selected_publication
+                        .as_ref()
+                        .map(|_| new_metadata.last_updated_ms),
                 )
                 .await;
 
@@ -793,7 +969,7 @@ impl<S: StorageBackend> CommitService<S> {
         location: &str,
         tenant: &str,
         workspace: &str,
-    ) -> IcebergResult<TableMetadata> {
+    ) -> IcebergResult<(TableMetadata, Bytes)> {
         let path = resolve_metadata_path(location, tenant, workspace)?;
         let bytes = self
             .storage
@@ -802,9 +978,10 @@ impl<S: StorageBackend> CommitService<S> {
             .map_err(|err| IcebergError::Internal {
                 message: err.to_string(),
             })?;
-        serde_json::from_slice(&bytes).map_err(|err| IcebergError::Internal {
+        let metadata = decode_commit_metadata(&bytes).map_err(|err| IcebergError::Internal {
             message: format!("Failed to parse table metadata: {err}"),
-        })
+        })?;
+        Ok((metadata, bytes))
     }
 
     async fn response_from_marker(
@@ -845,6 +1022,179 @@ impl<S: StorageBackend> CommitService<S> {
         })
     }
 
+    async fn stage_publication_receipt(
+        &self,
+        pointer: &IcebergTablePointer,
+        permit: &PublicationPermit,
+        metadata_sha256: String,
+        source: &UpdateSource,
+    ) -> Result<PublicationReceiptRef, CommitError> {
+        if pointer.table_uuid != permit.table_uuid
+            || pointer.pending.is_some()
+            || pointer.current_metadata_location != permit.attempt.base
+        {
+            return Err(self.retry());
+        }
+        let receipt = PublicationReceipt {
+            table_uuid: permit.table_uuid,
+            idempotency_key_hash: permit.idempotency_key_hash.clone(),
+            request_hash: permit.request_hash.clone(),
+            attempt: permit.attempt.clone(),
+            metadata_sha256,
+            previous: pointer.selected_publication.clone(),
+            source: source.clone(),
+        };
+        let bytes = serde_json::to_vec(&receipt).map_err(|_| self.retry())?;
+        let reference = PublicationReceiptRef {
+            event_id: receipt.attempt.event_id,
+            sha256: sha256(&bytes),
+        };
+        let path = PublicationReceipt::path(receipt.table_uuid, reference.event_id);
+        match self
+            .storage
+            .put(&path, Bytes::from(bytes), WritePrecondition::DoesNotExist)
+            .await
+        {
+            Ok(WriteResult::Success { .. }) => Ok(reference),
+            _ => Err(self.retry()),
+        }
+    }
+
+    /// Follow only the digest-linked suffix selected by a coherent pointer read.
+    /// Exhausting coverage leaves the existing history and takeover rules in force.
+    async fn replay_selected_publication(
+        &self,
+        context: &StaleTakeoverContext<'_>,
+        pointer: &IcebergTablePointer,
+    ) -> Result<Option<CommitTableResponse>, CommitError> {
+        let marker = context.existing_marker;
+        pointer.validate_version().map_err(|_| self.retry())?;
+        let mut next = pointer.selected_publication.clone();
+        let mut target = pointer.current_metadata_location.clone();
+        let mut seen = HashSet::new();
+        for _ in 0..MAX_SELECTED_RECEIPTS {
+            let Some(reference) = next else { break };
+            if pointer.table_uuid != marker.table_uuid || !seen.insert(reference.event_id) {
+                return Err(self.retry());
+            }
+            let path = PublicationReceipt::path(marker.table_uuid, reference.event_id);
+            let (bytes, _) = self
+                .storage
+                .get_bounded_with_meta(&path, usize::MAX)
+                .await
+                .map_err(|_| self.retry())?;
+            if sha256(&bytes) != reference.sha256 {
+                return Err(self.retry());
+            }
+            let receipt: PublicationReceipt =
+                serde_json::from_slice(&bytes).map_err(|_| self.retry())?;
+            if receipt.table_uuid != marker.table_uuid
+                || receipt.attempt.event_id != reference.event_id
+                || receipt.attempt.target != target
+                || receipt.attempt.base == target
+                || (seen.len() == 1
+                    && pointer.previous_metadata_location.as_deref()
+                        != Some(receipt.attempt.base.as_str()))
+            {
+                return Err(self.retry());
+            }
+            if receipt.attempt.event_id == marker.event_id
+                || target == marker.metadata_location
+                || receipt.idempotency_key_hash == marker.idempotency_key_hash
+            {
+                if receipt.idempotency_key_hash != marker.idempotency_key_hash
+                    || receipt.request_hash != marker.request_hash
+                    || receipt.attempt != Attempt::from_marker(marker)
+                {
+                    return Err(self.retry());
+                }
+                return self
+                    .finalize_selected_publication(context, &receipt)
+                    .await
+                    .map(Some);
+            }
+            target = receipt.attempt.base;
+            next = receipt.previous;
+        }
+        Ok(None)
+    }
+
+    async fn finalize_selected_publication(
+        &self,
+        context: &StaleTakeoverContext<'_>,
+        receipt: &PublicationReceipt,
+    ) -> Result<CommitTableResponse, CommitError> {
+        let marker = context.existing_marker;
+        let permit_path = PublicationPermit::path(marker.table_uuid, marker.event_id);
+        let (bytes, _) = self
+            .storage
+            .get_bounded_with_meta(&permit_path, usize::MAX)
+            .await
+            .map_err(|_| self.retry())?;
+        let permit: PublicationPermit = serde_json::from_slice(&bytes).map_err(|_| self.retry())?;
+        if !permit.matches(marker)
+            || permit.attempt != receipt.attempt
+            || permit.previous.is_some()
+            || !matches!(permit.state, PermitState::Publishing)
+        {
+            return Err(self.retry());
+        }
+        let location = &receipt.attempt.target;
+        let path = resolve_metadata_path(location, context.tenant, context.workspace)?;
+        let bytes = self.storage.get(&path).await.map_err(|_| self.retry())?;
+        if sha256(&bytes) != receipt.metadata_sha256 {
+            return Err(self.retry());
+        }
+        let metadata: serde_json::Value =
+            serde_json::from_slice(&bytes).map_err(|_| self.retry())?;
+
+        let marker_path =
+            IdempotencyMarker::storage_path(&marker.table_uuid, &marker.idempotency_key_hash);
+        let (bytes, meta) = self
+            .storage
+            .get_bounded_with_meta(&marker_path, usize::MAX)
+            .await
+            .map_err(|_| self.retry())?;
+        let current: IdempotencyMarker =
+            serde_json::from_slice(&bytes).map_err(|_| self.retry())?;
+        if current.status != IdempotencyStatus::InProgress
+            || !permit.matches(&current)
+            || Attempt::from_marker(&current) != receipt.attempt
+        {
+            return Err(self.retry());
+        }
+
+        let finalized = current.finalize_committed(location.clone());
+        let store = IdempotencyStoreImpl::new(Arc::clone(&self.storage));
+        if !matches!(
+            store
+                .finalize(&finalized, &ObjectVersion::new(meta.version))
+                .await?,
+            FinalizeResult::Success { .. }
+        ) {
+            return Err(self.retry());
+        }
+        let _ = self
+            .write_committed_receipt(
+                &finalized,
+                location,
+                Some(receipt.attempt.base.clone()),
+                metadata
+                    .get("current-snapshot-id")
+                    .and_then(serde_json::Value::as_i64)
+                    .filter(|id| *id != -1),
+                receipt.source.clone(),
+                metadata
+                    .get("last-updated-ms")
+                    .and_then(serde_json::Value::as_i64),
+            )
+            .await;
+        Ok(CommitTableResponse {
+            metadata_location: location.clone(),
+            metadata,
+        })
+    }
+
     async fn write_pending_receipt(
         &self,
         marker: &IdempotencyMarker,
@@ -880,6 +1230,7 @@ impl<S: StorageBackend> CommitService<S> {
         previous_metadata_location: Option<String>,
         snapshot_id: Option<i64>,
         source: UpdateSource,
+        published_at_ms: Option<i64>,
     ) -> IcebergResult<()> {
         let receipt = CommittedReceipt {
             table_uuid: marker.table_uuid,
@@ -889,9 +1240,12 @@ impl<S: StorageBackend> CommitService<S> {
             snapshot_id,
             previous_metadata_location,
             source,
-            committed_at: Utc::now(),
+            committed_at: published_at_ms
+                .and_then(chrono::DateTime::from_timestamp_millis)
+                .unwrap_or_else(Utc::now),
         };
-        let path = CommittedReceipt::storage_path(Utc::now().date_naive(), &receipt.commit_key);
+        let path =
+            CommittedReceipt::storage_path(receipt.committed_at.date_naive(), &receipt.commit_key);
         let bytes = serde_json::to_vec(&receipt).map_err(|e| IcebergError::Internal {
             message: format!("Failed to serialize committed receipt: {e}"),
         })?;
@@ -1151,7 +1505,7 @@ impl<S: StorageBackend> CommitService<S> {
                 return Err(self.retry());
             }
             // Read only the pointer-anchored predecessor, never walk the log.
-            predecessor = self
+            (predecessor, _) = self
                 .load_metadata(base, tenant, workspace)
                 .await
                 .map_err(|_| self.retry())?;
@@ -1267,7 +1621,8 @@ impl<S: StorageBackend> CommitService<S> {
         context: StaleTakeoverContext<'_>,
         takeover_marker: &IdempotencyMarker,
     ) -> Result<FenceOutcome, CommitError> {
-        let pointer_store = PointerStoreImpl::new(Arc::clone(&self.storage));
+        let pointer_store = PointerStoreImpl::new(Arc::clone(&self.storage))
+            .require_coherent_read(self.selected_publication_receipts);
         let mut base = context.pointer.clone();
         let mut base_version = context.pointer_version.clone();
         for _ in 0..MAX_TAKEOVER_FENCE_ATTEMPTS {
@@ -1413,6 +1768,7 @@ impl<S: StorageBackend> CommitService<S> {
                 previous_metadata_location,
                 snapshot_id,
                 source,
+                None,
             )
             .await;
         Ok(response)
@@ -1437,7 +1793,7 @@ impl<S: StorageBackend> CommitService<S> {
             return Ok(Cow::Borrowed(base_metadata));
         }
         Ok(Cow::Owned(
-            self.load_metadata(location, tenant, workspace).await?,
+            self.load_metadata(location, tenant, workspace).await?.0,
         ))
     }
 
@@ -1980,6 +2336,7 @@ fn pointer_from_metadata(
         updated_at: Utc::now(),
         updated_by: source.clone(),
         pending: None,
+        selected_publication: None,
     })
 }
 
@@ -1992,6 +2349,281 @@ mod tests {
     use crate::types::{SnapshotRefMetadata, TableUuid};
     use std::collections::HashMap;
     use uuid::Uuid;
+
+    #[test]
+    fn commit_metadata_defaults_only_omitted_properties() {
+        use serde_json::{Value, json};
+
+        let mut metadata: Value = serde_json::from_slice(include_bytes!(
+            "../tests/fixtures/metadata-corpus/create-unpartitioned.metadata.json"
+        ))
+        .unwrap();
+        for invalid in [
+            Value::Null,
+            json!("owner"),
+            json!([]),
+            json!(true),
+            json!({"owner": 42}),
+            json!({"owner": null}),
+            json!({"owner": {}}),
+            json!({"owner": []}),
+        ] {
+            metadata["properties"] = invalid.clone();
+            let bytes = serde_json::to_vec(&metadata).unwrap();
+            assert!(decode_commit_metadata(&bytes).is_err(), "{invalid}");
+        }
+
+        metadata.as_object_mut().unwrap().remove("properties");
+        let omitted = metadata.to_string();
+        assert!(serde_json::from_str::<TableMetadata>(&omitted).is_err());
+        let decoded = decode_commit_metadata(omitted.as_bytes()).unwrap();
+        assert!(decoded.properties.is_empty());
+        assert_eq!(
+            serde_json::to_value(decoded).unwrap()["properties"],
+            json!({})
+        );
+
+        let prefix = omitted.strip_suffix('}').unwrap();
+        for invalid in [
+            format!("{prefix},\"location\":\"warehouse/table\"}}"),
+            format!("{omitted}\x0c"),
+        ] {
+            assert!(
+                decode_commit_metadata(invalid.as_bytes()).is_err(),
+                "{invalid:?}"
+            );
+        }
+        metadata.as_object_mut().unwrap().remove("metadata-log");
+        assert!(decode_commit_metadata(metadata.to_string().as_bytes()).is_err());
+    }
+
+    #[test]
+    fn compatible_v2_and_v3_commit_requirements_follow_upstream_in_both_directions() {
+        use serde_json::{Value, json};
+
+        let mut raw: Value = serde_json::from_slice(include_bytes!(
+            "../tests/fixtures/metadata-corpus/commit-branch-and-tag.metadata.json"
+        ))
+        .unwrap();
+        for version in [2, 3] {
+            raw["format-version"] = json!(version);
+            if version == 3 {
+                raw["next-row-id"] = json!(0);
+            }
+            let bytes = serde_json::to_vec(&raw).unwrap();
+            let mut local = decode_commit_metadata(&bytes).unwrap();
+            let uuid = *local.table_uuid.as_uuid();
+            let other_uuid = Uuid::nil();
+            // Deliberately disagree with the selected bytes so a local-only evaluator fails.
+            local.table_uuid = TableUuid::new(other_uuid);
+            local.refs.remove("audit");
+            local.current_schema_id = 10;
+            local.last_column_id = 20;
+            local.default_spec_id = 30;
+            local.default_sort_order_id = 40;
+            local.last_partition_id = 50;
+
+            for (kind, field, matching, stale) in [
+                ("assert-table-uuid", "uuid", json!(uuid), json!(other_uuid)),
+                (
+                    "assert-ref-snapshot-id",
+                    "snapshot-id",
+                    json!(1),
+                    Value::Null,
+                ),
+                (
+                    "assert-current-schema-id",
+                    "current-schema-id",
+                    json!(0),
+                    json!(10),
+                ),
+                (
+                    "assert-last-assigned-field-id",
+                    "last-assigned-field-id",
+                    json!(6),
+                    json!(20),
+                ),
+                (
+                    "assert-default-spec-id",
+                    "default-spec-id",
+                    json!(0),
+                    json!(30),
+                ),
+                (
+                    "assert-default-sort-order-id",
+                    "default-sort-order-id",
+                    json!(1),
+                    json!(40),
+                ),
+                (
+                    "assert-last-assigned-partition-id",
+                    "last-assigned-partition-id",
+                    json!(0),
+                    json!(50),
+                ),
+            ] {
+                let make_requirement = |value| {
+                    let mut wire = json!({"type": kind});
+                    if kind == "assert-ref-snapshot-id" {
+                        wire["ref"] = json!("audit");
+                    }
+                    wire[field] = value;
+                    serde_json::from_value::<UpdateRequirement>(wire).unwrap()
+                };
+                let matching = [make_requirement(matching)];
+                let stale = [make_requirement(stale)];
+                assert!(validate_requirements(&local, &matching).is_err(), "{kind}");
+                assert!(validate_requirements(&local, &stale).is_ok(), "{kind}");
+                assert!(
+                    validate_commit_requirements(&local, &bytes, &matching).is_ok(),
+                    "v{version} {kind}"
+                );
+                assert!(
+                    matches!(
+                        validate_commit_requirements(&local, &bytes, &stale),
+                        Err(IcebergError::Conflict {
+                            error_type: "CommitFailedException",
+                            ..
+                        })
+                    ),
+                    "v{version} {kind}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn commit_requirements_classify_known_legacy_heads() {
+        let v1 = include_bytes!(
+            "../tests/fixtures/metadata-corpus/commit-v1-append-and-branch.metadata.json"
+        );
+        let audit = UpdateRequirement::AssertRefSnapshotId {
+            ref_name: "audit".to_string(),
+            snapshot_id: Some(3),
+        };
+        let upstream: iceberg::spec::TableMetadata = serde_json::from_slice(v1).unwrap();
+        assert!(
+            TableRequirement::RefSnapshotIdMatch {
+                r#ref: "audit".to_string(),
+                snapshot_id: Some(3),
+            }
+            .check(Some(&upstream))
+            .is_err()
+        );
+        let local = decode_commit_metadata(v1).unwrap();
+        assert!(validate_commit_requirements(&local, v1, &[audit]).is_ok());
+
+        for (bytes, reason) in [
+            (v1.as_slice(), "v1"),
+            (
+                include_bytes!(
+                    "../tests/fixtures/metadata-corpus/register-schemaless.metadata.json"
+                )
+                .as_slice(),
+                "schemaless",
+            ),
+            (
+                include_bytes!("../tests/fixtures/metadata-corpus/register-v3.metadata.json")
+                    .as_slice(),
+                "v3_missing_next_row_id",
+            ),
+            (
+                include_bytes!(
+                    "../tests/fixtures/metadata-corpus/commit-upgrade-to-v3.metadata.json"
+                )
+                .as_slice(),
+                "v3_missing_next_row_id",
+            ),
+            (
+                include_bytes!(
+                    "../tests/fixtures/metadata-corpus/commit-empty-summary.metadata.json"
+                )
+                .as_slice(),
+                "snapshot_missing_operation",
+            ),
+        ] {
+            let local = decode_commit_metadata(bytes).unwrap();
+            assert_eq!(requirement_metadata(&local, bytes).unwrap_err(), reason);
+            let matching = UpdateRequirement::AssertTableUuid {
+                uuid: *local.table_uuid.as_uuid(),
+            };
+            let stale = UpdateRequirement::AssertTableUuid { uuid: Uuid::nil() };
+            assert!(
+                validate_commit_requirements(&local, bytes, &[matching]).is_ok(),
+                "{reason}"
+            );
+            assert!(
+                validate_commit_requirements(&local, bytes, &[stale]).is_err(),
+                "{reason}"
+            );
+        }
+    }
+
+    #[test]
+    fn commit_requirements_classify_other_heads_written_by_arco() {
+        let mut local = decode_commit_metadata(include_bytes!(
+            "../tests/fixtures/metadata-corpus/create-unpartitioned.metadata.json"
+        ))
+        .unwrap();
+        let update = serde_json::from_value(serde_json::json!({
+            "action": "add-schema",
+            "schema": {"schema-id": 1, "type": "struct", "fields": [
+                {"id": 3, "name": "example", "required": false, "type": "unknown-type"}
+            ]}
+        }))
+        .unwrap();
+        apply_updates(&mut local, &[update]).unwrap();
+        let bytes = serde_json::to_vec(&local).unwrap();
+        let local = decode_commit_metadata(&bytes).unwrap();
+        assert_eq!(
+            requirement_metadata(&local, &bytes).unwrap_err(),
+            "other_decode_rejection"
+        );
+        assert!(validate_commit_requirements(&local, &bytes, &[]).is_ok());
+        let requirement = UpdateRequirement::AssertLastAssignedFieldId {
+            last_assigned_field_id: 3,
+        };
+        assert!(validate_commit_requirements(&local, &bytes, &[requirement]).is_ok());
+    }
+
+    #[test]
+    fn commit_requirements_keep_main_sentinel_conflict_on_upstream_readable_v2() {
+        use serde_json::{Value, json};
+
+        let mut raw: Value = serde_json::from_slice(include_bytes!(
+            "../tests/fixtures/metadata-corpus/create-unpartitioned.metadata.json"
+        ))
+        .expect("frozen metadata");
+        raw["current-snapshot-id"] = json!(-1);
+        let bytes = serde_json::to_vec(&raw).expect("metadata bytes");
+        let metadata = decode_commit_metadata(&bytes).expect("Arco metadata");
+        assert_eq!(
+            requirement_metadata(&metadata, &bytes).unwrap_err(),
+            "snapshot_sentinel"
+        );
+        let upstream: iceberg::spec::TableMetadata =
+            serde_json::from_slice(&bytes).expect("upstream reads the same metadata");
+        TableRequirement::RefSnapshotIdMatch {
+            r#ref: "main".to_string(),
+            snapshot_id: None,
+        }
+        .check(Some(&upstream))
+        .expect("upstream normalizes the sentinel to no current snapshot");
+
+        let requirement = UpdateRequirement::AssertRefSnapshotId {
+            ref_name: "main".to_string(),
+            snapshot_id: None,
+        };
+        let error = validate_commit_requirements(&metadata, &bytes, &[requirement])
+            .expect_err("Arco still compares against the stored sentinel");
+        assert!(matches!(
+            error,
+            IcebergError::Conflict {
+                message,
+                error_type: "CommitFailedException",
+            } if message == "Ref 'main' snapshot mismatch: expected None, found Some(-1)"
+        ));
+    }
 
     fn test_metadata() -> TableMetadata {
         TableMetadata {

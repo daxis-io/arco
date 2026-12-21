@@ -4519,7 +4519,7 @@
         },
         "responses": {
           "200": {
-            "description": "Existing run returned (run_key match)",
+            "description": "Existing run returned (run_key match). A worker-pull replay with unavailable run state returns PENDING with stateUnavailable true.",
             "content": {
               "application/json": {
                 "schema": {
@@ -10826,6 +10826,10 @@
           "state": {
             "$ref": "#/components/schemas/RunStateResponse",
             "description": "Current run state."
+          },
+          "stateUnavailable": {
+            "type": "boolean",
+            "description": "True when an accepted keyed worker-pull replay could not observe run state and returned the legacy PENDING fallback."
           }
         }
       },

@@ -104,6 +104,7 @@ impl IcebergConfig {
 /// Shared state for Iceberg REST handlers.
 #[derive(Clone)]
 pub struct IcebergState {
+    pub(crate) selected_publication_receipts: bool,
     /// The storage backend for reading pointers and metadata.
     pub storage: Arc<dyn StorageBackend>,
     /// Server-side configuration.
@@ -127,6 +128,7 @@ impl IcebergState {
     #[must_use]
     pub fn new(storage: Arc<dyn StorageBackend>) -> Self {
         Self {
+            selected_publication_receipts: false,
             storage,
             config: IcebergConfig::default(),
             credential_provider: None,
@@ -141,6 +143,7 @@ impl IcebergState {
     #[must_use]
     pub fn with_config(storage: Arc<dyn StorageBackend>, config: IcebergConfig) -> Self {
         Self {
+            selected_publication_receipts: false,
             storage,
             config,
             credential_provider: None,
@@ -149,6 +152,13 @@ impl IcebergState {
             decision_sink: None,
             catalog_authority_bindings: Arc::new(CatalogAuthorityBindings::default()),
         }
+    }
+
+    /// Enables the internal single-table selected-publication receipt mode.
+    #[must_use]
+    pub fn with_selected_publication_receipts(mut self) -> Self {
+        self.selected_publication_receipts = true;
+        self
     }
 
     /// Attaches a credential provider.

@@ -31,6 +31,11 @@ use serde::Serialize;
 #[allow(dead_code)]
 pub mod read_cache_cost;
 
+#[cfg(feature = "test-utils")]
+#[path = "schema_commit_profile.rs"]
+#[allow(dead_code)]
+pub mod schema_commit_profile;
+
 #[path = "durable_maintenance.rs"]
 mod durable_maintenance;
 #[cfg(feature = "test-utils")]

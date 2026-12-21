@@ -393,6 +393,21 @@ pub async fn load_format_gate(storage: &ScopedStorage, access: FormatAccess) -> 
     )?)
 }
 
+/// Shares the production writer's scope-owned immutable active-marker cache.
+pub(crate) async fn cached_write_format_gate(
+    storage: &ScopedStorage,
+    active: &std::sync::OnceLock<Box<FormatCapabilityMarkerV1>>,
+) -> Result<FormatGate> {
+    if let Some(marker) = active.get() {
+        return Ok(FormatGate::Active(marker.clone()));
+    }
+    let gate = load_format_gate(storage, FormatAccess::Write).await?;
+    if let FormatGate::Active(marker) = &gate {
+        let _ = active.set(marker.clone());
+    }
+    Ok(gate)
+}
+
 /// Proof that a write may emit new-format state (ADR-045 section 14.3):
 /// an owner, a binding, or any other field of format level 1.
 ///

@@ -283,6 +283,10 @@ async fn fixture(marker: bool) -> Fixture {
         faults: Arc::clone(&faults),
     });
     let storage = ScopedStorage::new(Arc::clone(&backend), TENANT, WORKSPACE).expect("storage");
+    // alice creates the namespace and the table, so she administers this
+    // fixture's metastore. The commit path below stays authorized by the
+    // table ownership and MODIFY grants this fixture seeds.
+    arco_test_utils::seed_metastore_admin(&storage, "alice").await;
     let router = ServerBuilder::new()
         .debug(true)
         .storage_backend(backend)

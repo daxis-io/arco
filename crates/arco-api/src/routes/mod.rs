@@ -2,6 +2,7 @@
 
 pub mod browser;
 pub(crate) mod catalog_authority;
+pub(crate) mod catalog_authz;
 pub mod catalogs;
 pub mod control_store;
 pub mod delta;

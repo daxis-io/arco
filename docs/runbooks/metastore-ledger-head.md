@@ -485,8 +485,8 @@ selected table drop, including when the explicit registration has yet to
 arrive, then publishes the storage-governance projection. A late explicit
 create cannot activate a retired UUID. A generic TABLE record for the same
 UUID stops this command at that witness even when the record is disabled or
-deleted. Resume after resolving the collision through a separately supported
-migration.
+deleted. Resume only after an approved migration clears the collision. That
+migration remains a separate deliverable.
 
 The operator credential needs reads for selected manifests, snapshot history
 and event objects, access for owned-slot delivery and projection publication,
@@ -517,17 +517,18 @@ catalog deletion selects one v1 drop per table before deleting the parents.
 The cursor resumes within the commit's canonical EventId-sorted witness list.
 Both schema and catalog drop producers allocate increasing EventIds, and the
 compactor admits each revision's events above its predecessor's watermark.
-Historical v1 table records may omit the later optional `table_type`,
-`properties_json`, and `owner_principal_id` fields. Producer source and
-selected-compaction fixtures establish this format compatibility. Replay in a
-provider scope also requires complete, readable retained witnesses.
+Source-derived compaction fixtures cover v1 table records that omit
+`table_type`, `properties_json`, and `owner_principal_id`. Deployed history
+still needs verification. Replay requires complete, readable retained
+witnesses.
 
 The cursor stops at an unknown version, event kind, or non-null field,
 including fields inside nested objects and array items. A missing event or
 incomplete witness history also blocks advancement. Restore the original
-authoritative history or resolve the unsupported encoding before retrying. After a ledger, publication, or cursor write error, rerun the same
-command. An already retired UUID still goes through publication before the
-cursor advances.
+authoritative history or resolve the unsupported encoding before retrying.
+After a ledger, publication, or cursor write error, rerun the same command.
+An already retired UUID still goes through publication before the cursor
+advances.
 
 ## Blocked states that need escalation
 

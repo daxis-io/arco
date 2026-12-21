@@ -3,7 +3,7 @@ name: Incremental Catalog Probe
 on:
   workflow_dispatch:
   pull_request:
-    branches: [main, experiment/incremental-catalog-state, experiment/indexed-production-schema, experiment/indexed-schema-commit-records, perf/indexed-marker-reuse-s3, experiment/put-path-isolation, experiment/compact-indexed-v3, experiment/bounded-pack-consolidation, experiment/consolidation-s3, experiment/indexed-history-checkpoint, perf/combined-maintenance-cache, perf/maintenance-successor, perf/payload-matched-put-controls, refactor/authority-token-evidence, experiment/framed-head-envelope, test/catalog-optimization-correctness, perf/framed-head-single-validation]
+    branches: [main, experiment/incremental-catalog-state, experiment/indexed-production-schema, experiment/indexed-schema-commit-records, perf/indexed-marker-reuse-s3, experiment/put-path-isolation, experiment/compact-indexed-v3, experiment/bounded-pack-consolidation, experiment/consolidation-s3, experiment/indexed-history-checkpoint, perf/combined-maintenance-cache, perf/maintenance-successor, perf/payload-matched-put-controls, refactor/authority-token-evidence, experiment/framed-head-envelope, test/catalog-optimization-correctness, perf/framed-head-single-validation, perf/consume-validated-catalog-state]
     paths:
       - '.github/workflows/incremental-catalog-probe.yml'
       - 'experiments/incremental-catalog-probe/**'
@@ -173,6 +173,11 @@ jobs:
           sha256sum "${binaries[0]}" > receipts/binary.sha256
           "${binaries[0]}" --schema-commits > receipts/schema-profile.json
           sha256sum --check receipts/binary.sha256
+          ARCO_CHECKSUM_CPU_REPORT="$PWD/receipts/checksum-cpu.json" \
+            cargo test --locked --release -p arco-catalog \
+              --lib state_store::control_mvp::replay_checksum::tests::paired_checksum_cpu \
+              -j 2 -- --ignored --exact --nocapture 2>&1 | tee receipts/checksum-cpu.log
+          test -s receipts/checksum-cpu.json
           git diff --exit-code
       - name: Retain production schema profile
         if: always()

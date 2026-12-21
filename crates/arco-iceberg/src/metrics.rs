@@ -23,6 +23,8 @@ pub const ICEBERG_REQUEST_ERROR_TOTAL: &str = "iceberg_request_error_total";
 /// Iceberg CAS conflict counter for write operations.
 pub const ICEBERG_CAS_CONFLICT_TOTAL: &str = "iceberg_cas_conflict_total";
 
+const ICEBERG_COMMIT_REQUIREMENT_FALLBACK_TOTAL: &str = "iceberg_commit_requirement_fallback_total";
+
 // ============================================================================
 // Reconciler Metrics
 // ============================================================================
@@ -97,6 +99,10 @@ pub fn register_metrics() {
         describe_counter!(
             ICEBERG_CAS_CONFLICT_TOTAL,
             "Total number of Iceberg CAS conflicts"
+        );
+        describe_counter!(
+            ICEBERG_COMMIT_REQUIREMENT_FALLBACK_TOTAL,
+            "Total number of table commit attempts using legacy Iceberg requirement evaluation"
         );
 
         // Reconciler metrics
@@ -237,6 +243,11 @@ pub fn record_cas_conflict(endpoint: &str, method: &str, operation: &str) {
         ("operation", operation.to_string()),
     ];
     counter!(ICEBERG_CAS_CONFLICT_TOTAL, &labels).increment(1);
+}
+
+pub(crate) fn record_commit_requirement_fallback(reason: &'static str) {
+    register_metrics();
+    counter!(ICEBERG_COMMIT_REQUIREMENT_FALLBACK_TOTAL, "reason" => reason).increment(1);
 }
 
 // ============================================================================

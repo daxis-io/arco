@@ -11,7 +11,7 @@ use crate::error::Result;
 use super::events::{
     CatalogObjectRecord, ExternalLocationRecord, GrantRecord, LifecycleState, ManagedRootRecord,
     MetastoreEvent, MetastoreEventScope, MetastoreMutation, PrincipalRecord,
-    StorageCredentialRecord, WorkspaceBindingRecord, deterministic_hash,
+    StorageCredentialRecord, TableSecurableRecord, WorkspaceBindingRecord, deterministic_hash,
 };
 
 /// In-memory replayed metastore state.
@@ -23,6 +23,9 @@ pub struct MetastoreState {
     pub catalog_objects: BTreeMap<String, CatalogObjectRecord>,
     /// Catalog authority object name index keyed by tenant, metastore, type, and name.
     pub catalog_object_names: BTreeMap<String, String>,
+    /// Catalog-derived TABLE securables, including tombstones, by stable table ID.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub table_securables: BTreeMap<String, TableSecurableRecord>,
     /// Principals keyed by stable principal ID.
     pub principals: BTreeMap<String, PrincipalRecord>,
     /// Post-marker bindings, keyed by workspace or tenant principal ID.
@@ -77,6 +80,16 @@ impl MetastoreState {
                 }
                 self.catalog_objects
                     .insert(record.object_id.clone(), record.clone());
+            }
+            MetastoreMutation::TableSecurableChanged(record) => {
+                let current = self
+                    .table_securables
+                    .entry(record.table_id.clone())
+                    .or_insert_with(|| record.clone());
+                // UUIDs are never reused. Delayed create delivery cannot undo a drop.
+                if record.retired && !current.retired {
+                    *current = record.clone();
+                }
             }
             MetastoreMutation::PrincipalUpserted(record) => {
                 self.principal_names

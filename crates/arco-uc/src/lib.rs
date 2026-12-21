@@ -16,6 +16,7 @@
 #![cfg_attr(test, allow(clippy::expect_used, clippy::unwrap_used))]
 
 pub mod audit;
+pub mod catalog_access;
 pub mod context;
 #[cfg(test)]
 mod contract;

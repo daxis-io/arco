@@ -73,6 +73,7 @@ async fn get(router: Router) -> Result<(StatusCode, Value)> {
 async fn interleave(drop_table: bool) -> Result<()> {
     let backend = Arc::new(MemoryBackend::new());
     let storage = ScopedStorage::new(backend.clone(), TENANT, WORKSPACE)?;
+    arco_test_utils::seed_metastore_admin(&storage, PILOT_ADMIN).await;
     let scope = StateScope::new(TENANT, WORKSPACE, "catalog");
     let store = ControlMvpStateStore::new(storage.clone(), scope.clone())?;
     let writer =

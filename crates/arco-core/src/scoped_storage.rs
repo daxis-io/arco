@@ -585,6 +585,35 @@ impl ScopedStorage {
             .await
     }
 
+    /// Reads a complete bounded object with its conditional range identity.
+    /// # Errors
+    /// Returns path-validation, not-found, size-bound, or storage errors.
+    pub async fn get_bounded_for_conditional_range(
+        &self,
+        path: &str,
+        max_bytes: usize,
+    ) -> Result<(Bytes, ObjectMeta)> {
+        Self::validate_path(path)?;
+        self.backend
+            .get_bounded_for_conditional_range(&self.scoped_path(path), max_bytes)
+            .await
+    }
+
+    /// Reads an exact range conditioned on metadata from a prior bounded read.
+    /// # Errors
+    /// Returns path-validation, object identity, range, or backend errors.
+    pub async fn get_range_if_match(
+        &self,
+        path: &str,
+        range: Range<u64>,
+        expected: &ObjectMeta,
+    ) -> Result<Bytes> {
+        Self::validate_path(path)?;
+        self.backend
+            .get_range_if_match(&self.scoped_path(path), range, expected)
+            .await
+    }
+
     /// Writes data at a scope-relative path.
     ///
     /// # Errors

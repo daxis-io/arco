@@ -159,7 +159,36 @@ fn create_table_permissions() -> CompiledPermissionSet {
             });
         }
     }
+    rows.push(metastore_admin_row("tenant1", "workspace1"));
     CompiledPermissionSet::new("event_test", "groups-test", true, rows)
+}
+
+/// The trusted principal administers the metastore of `tenant`/`workspace`, so
+/// table DDL and reads on the tables these tests create are authorized (ADR-045
+/// section 3.5). Table IDs are generated per test, so a static view cannot list
+/// them; metastore administration is the grant that covers them all.
+#[allow(
+    clippy::expect_used,
+    reason = "fixture scope for a fixed test tenant and workspace"
+)]
+fn metastore_admin_row(tenant: &str, workspace: &str) -> CompiledPermissionRow {
+    let object_id = ControlPlaneScope::workspace_alias(tenant, workspace)
+        .expect("scope")
+        .metastore_id()
+        .to_string();
+    CompiledPermissionRow {
+        principal_id: TEST_PRINCIPAL.to_string(),
+        object_id: object_id.clone(),
+        object_type: "METASTORE".to_string(),
+        privilege: Privilege::Manage,
+        source: "grant".to_string(),
+        source_grant_id: Some(format!("grant_admin_{tenant}_{workspace}")),
+        source_principal_id: TEST_PRINCIPAL.to_string(),
+        source_object_id: object_id.clone(),
+        inheritance_path: object_id,
+        grant_option: false,
+        group_snapshot_version: "groups-test".to_string(),
+    }
 }
 
 fn scoped(backend: &Arc<dyn StorageBackend>) -> ScopedStorage {

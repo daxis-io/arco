@@ -1256,6 +1256,9 @@ pub enum RetentionTarget {
     Export(String),
     /// An internal maintenance root; it grants GC protection, never retained-cut access.
     Maintenance(String),
+    /// Experimental indexed closure protection; never retained-cut access.
+    #[cfg(feature = "experimental-indexed-capture")]
+    ExperimentalIndexedCapture(String),
     /// Content-addressed bounded managed Delta descriptor, not a catalog-root pin.
     ManagedDeltaSnapshot {
         /// SHA-256 of the immutable descriptor.
@@ -1306,6 +1309,14 @@ impl RetentionTarget {
                 }
                 validate_id(plan_id, "", "Delta plan ID")
             }
+            #[cfg(feature = "experimental-indexed-capture")]
+            Self::ExperimentalIndexedCapture(id) => {
+                if arco_core::managed_delta_snapshot::is_snapshot_digest(id) {
+                    Ok(())
+                } else {
+                    Err(validation("invalid indexed protection descriptor digest"))
+                }
+            }
             Self::Maintenance(id) => {
                 let (domain, job) = id
                     .split_once('/')
@@ -1329,6 +1340,8 @@ impl RetentionTarget {
     pub fn id(&self) -> &str {
         match self {
             Self::Snapshot(id) | Self::Export(id) | Self::Maintenance(id) => id,
+            #[cfg(feature = "experimental-indexed-capture")]
+            Self::ExperimentalIndexedCapture(id) => id,
             Self::ManagedDeltaSnapshot {
                 descriptor_sha256, ..
             } => descriptor_sha256,
@@ -1934,4 +1947,15 @@ pub fn decode_retention_pin_latest(bytes: &[u8]) -> Result<RetentionPinLatest> {
     let selector: RetentionPinLatest = decode_record(value, "retention pin latest selector")?;
     selector.validate()?;
     Ok(selector)
+}
+
+#[cfg(all(test, not(feature = "experimental-indexed-capture")))]
+#[test]
+fn rejects_unrecognized_indexed_protection_target() {
+    assert!(
+        serde_json::from_value::<RetentionTarget>(serde_json::json!({
+            "kind": "experimental_indexed_capture", "id": "0".repeat(64)
+        }))
+        .is_err()
+    );
 }

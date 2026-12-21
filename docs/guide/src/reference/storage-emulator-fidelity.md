@@ -18,6 +18,45 @@ runs only the semantics its emulator implements faithfully. Everything else is
 excluded explicitly, with the reason recorded on this page and in the test
 that pins it.
 
+## Unity Catalog acceptance
+
+The separate, non-required `Unity Catalog acceptance (MinIO)` job exercises
+the production-mode Unity Catalog and Delta proofs in
+`unity_catalog_table_read_production`. It discovers ignored cases in the built
+binary and runs each eligible case once against a fresh loopback instance of
+the same digest-pinned MinIO build as the S3 adapter lane. The two packaged
+Logfood helpers exercise synthetic Activity and Usage seeding and scoped
+Parquet staging with readback. The full packaged Logfood process scenario
+uses the separately pinned `packaged_logfood_launcher.py` driver.
+`hosted_delta_reader_retention_minio.py` exercises the R2-profile router and
+retention path through a loopback TLS tunnel. The event-stream performance
+profile, legacy Logfood replay, and local governed preview cases are listed
+as `NOT RUN` with their fixture requirements.
+
+The job summary lists each result, any `NOT RUN` reason, and the available
+evidence. The `uc-minio-acceptance` artifact contains case logs and synthetic
+fixture outputs. For the native Delta decoder, both version observations are
+required for each proof that uses it. When adding a decoder proof, register its
+expected outputs in `REQUIRED_EVIDENCE` in
+`scripts/storage-emulators/minio_acceptance.py`; new ignored tests are selected
+automatically. This lane does not qualify any cloud provider.
+
+To reproduce from the repository root, use Docker Compose v2, Python 3.12.13,
+AWS CLI, and OpenSSL.
+
+```bash
+receipt=$(mktemp -d)
+python3.12 -m venv "$receipt/reader"
+"$receipt/reader/bin/python" -m pip install --only-binary=:all: --no-deps \
+  -r scripts/storage-emulators/delta-reader-requirements.txt
+"$receipt/reader/bin/python" -m pip check
+cargo test --locked -p arco-api --features aws,test-utils \
+  --test unity_catalog_table_read_production --no-run --message-format=json-render-diagnostics \
+  > "$receipt/build.jsonl"
+"$receipt/reader/bin/python" scripts/storage-emulators/minio_acceptance.py \
+  "$receipt/build.jsonl" "$receipt/cases"
+```
+
 ## Semantics Arco relies on
 
 Arco's state kernel publishes authority heads with conditional writes and

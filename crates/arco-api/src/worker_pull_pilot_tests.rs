@@ -1358,14 +1358,11 @@ async fn assert_frozen_partition_proof(
         fixture.backend.inner.get(plan_path).await.unwrap(),
         *plan_bytes
     );
-    let plan: arco_flow::orchestration::accepted_plan::AcceptedRunPlan =
-        serde_json::from_slice(plan_bytes).unwrap();
+    let plan: AcceptedRunPlan = serde_json::from_slice(plan_bytes).unwrap();
     let [_, planned] = plan.events.as_slice() else {
         panic!("two accepted events");
     };
-    let arco_flow::orchestration::events::OrchestrationEventData::PlanCreated { tasks, .. } =
-        &planned.data
-    else {
+    let OrchestrationEventData::PlanCreated { tasks, .. } = &planned.data else {
         panic!("plan created");
     };
     assert_eq!(tasks[0].partition_key.as_deref(), Some(partition_key));
@@ -1390,23 +1387,18 @@ async fn assert_recovered_plan_storage(
         reservation.accepted_plan_sha256.as_deref(),
         Some(sha.as_str())
     );
-    let plan: arco_flow::orchestration::accepted_plan::AcceptedRunPlan =
-        serde_json::from_slice(&plan).unwrap();
+    let plan: AcceptedRunPlan = serde_json::from_slice(&plan).unwrap();
     assert_eq!(plan.version, 2);
     let [run, planned] = plan.events.as_slice() else {
         panic!("two accepted events");
     };
     assert_eq!(run.event_id, reservation.event_id);
     assert_eq!(Some(&planned.event_id), reservation.plan_event_id.as_ref());
-    let arco_flow::orchestration::events::OrchestrationEventData::RunTriggered { labels, .. } =
-        &run.data
-    else {
+    let OrchestrationEventData::RunTriggered { labels, .. } = &run.data else {
         panic!("run trigger");
     };
     assert_eq!(labels["arco.retry_policy"], "rivers-d7cbc206-compat-v1");
-    let arco_flow::orchestration::events::OrchestrationEventData::PlanCreated { tasks, .. } =
-        &planned.data
-    else {
+    let OrchestrationEventData::PlanCreated { tasks, .. } = &planned.data else {
         panic!("plan created");
     };
     assert_eq!(

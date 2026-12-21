@@ -231,8 +231,8 @@ async fn create_sales(app: &Router, storage: &ScopedStorage, tenant: &str) -> (S
         seed_securable(storage, &id, "TABLE").await;
         ids.push(id);
     }
-    let [first, second]: [String; 2] = ids.try_into().expect("two tables seeded");
-    (first, second)
+    let pair: [String; 2] = ids.try_into().expect("two tables seeded");
+    pair.into()
 }
 
 async fn grant_usage(storage: &ScopedStorage, principal: &str) {

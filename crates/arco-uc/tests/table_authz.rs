@@ -213,8 +213,8 @@ async fn seed_scope(backend: &Arc<MemoryBackend>, tenant: &str) -> (String, Stri
     for id in &ids {
         seed_securable(&storage, id, "TABLE").await;
     }
-    let [first, second]: [String; 2] = ids.try_into().expect("two tables seeded");
-    (first, second)
+    let pair: [String; 2] = ids.try_into().expect("two tables seeded");
+    pair.into()
 }
 
 /// A router whose permissions come from the production source over the ledger.

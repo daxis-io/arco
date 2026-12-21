@@ -924,6 +924,7 @@ mod catalogs {
                 .await
                 .map_err(|err| anyhow::anyhow!("append governance event: {err}"))?;
         }
+        arco_test_utils::seed_metastore_admin(&storage, ADMIN_PRINCIPAL).await;
         publish_current_metastore_projection(&storage, &ProjectionRegistry::default())
             .await
             .map_err(|err| anyhow::anyhow!("publish governance projection: {err}"))?;
@@ -3484,6 +3485,8 @@ mod idempotency {
 
     fn router_with_shared_storage() -> (axum::Router, Arc<MemoryBackend>) {
         let backend = Arc::new(MemoryBackend::new());
+        let dyn_backend: Arc<dyn arco_core::storage::StorageBackend> = backend.clone();
+        futures::executor::block_on(seed_test_admin(&dyn_backend));
         let router = ServerBuilder::new()
             .debug(true)
             .storage_backend(backend.clone())

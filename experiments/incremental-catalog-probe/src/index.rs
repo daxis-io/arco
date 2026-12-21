@@ -9,7 +9,7 @@ use crate::{Error, Result, Work, encode, invalid};
 pub(crate) const WIDTH: usize = 16;
 pub(crate) const MAX_DEPTH: u8 = 8;
 pub(crate) const MAX_NODE_BYTES: usize = 64 * 1024;
-pub(crate) const MAX_KEY_BYTES: usize = 256;
+pub(crate) const MAX_KEY_BYTES: usize = 1024;
 pub(crate) const MAX_VALUE_BYTES: usize = 2048;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

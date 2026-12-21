@@ -54,6 +54,8 @@ mod governed_catalog_read;
 #[cfg(all(feature = "aws", unix))]
 #[path = "support/local_governed_delta_preview.rs"]
 mod local_governed_delta_preview;
+#[path = "support/table_securable_lifecycle.rs"]
+mod table_securable_lifecycle;
 #[path = "support/table_select_admin.rs"]
 mod table_select_admin;
 #[cfg(feature = "test-utils")]
@@ -2806,7 +2808,6 @@ async fn seed_table_read_authority(
 ) {
     let (tenant, workspace) = (storage.tenant_id(), storage.workspace_id());
     let scope = ControlPlaneScope::workspace_alias(tenant, workspace).expect("scope");
-    let location_id = "location_table_read";
     let mutations = [
         (
             "table_read_principal_001",
@@ -2847,6 +2848,38 @@ async fn seed_table_read_authority(
                 identity_cut: None,
             }),
         ),
+    ];
+    let ledger = MetastoreLedger::new(storage.clone()).expect("metastore ledger");
+    for (index, (name, mutation)) in mutations
+        .into_iter()
+        .chain(table_read_storage_mutations(
+            storage_root,
+            tenant,
+            workspace,
+        ))
+        .enumerate()
+    {
+        let sequence = u64::try_from(index + 1).unwrap();
+        let event = MetastoreEvent::new_scoped(&scope, name, sequence, mutation);
+        ledger
+            .append_event(&event)
+            .await
+            .expect("append metastore event");
+    }
+    if publish_projection {
+        publish_current_metastore_projection(storage, &ProjectionRegistry::default())
+            .await
+            .expect("publish storage-governance projection");
+    }
+}
+
+fn table_read_storage_mutations(
+    storage_root: &str,
+    tenant: &str,
+    workspace: &str,
+) -> [(&'static str, MetastoreMutation); 3] {
+    let location_id = "location_table_read";
+    [
         (
             "table_read_credential_004",
             MetastoreMutation::StorageCredentialUpserted(StorageCredentialRecord {
@@ -2887,21 +2920,7 @@ async fn seed_table_read_authority(
                 properties: BTreeMap::new(),
             }),
         ),
-    ];
-    let ledger = MetastoreLedger::new(storage.clone()).expect("metastore ledger");
-    for (index, (name, mutation)) in mutations.into_iter().enumerate() {
-        let sequence = u64::try_from(index + 1).unwrap();
-        let event = MetastoreEvent::new_scoped(&scope, name, sequence, mutation);
-        ledger
-            .append_event(&event)
-            .await
-            .expect("append metastore event");
-    }
-    if publish_projection {
-        publish_current_metastore_projection(storage, &ProjectionRegistry::default())
-            .await
-            .expect("publish storage-governance projection");
-    }
+    ]
 }
 
 async fn grant_fixture_fallback_select(fixture: &TableReadFixture) {

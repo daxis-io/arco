@@ -168,7 +168,7 @@ async fn namespace_http_trace_separates_enrollment_from_catalog_work() -> anyhow
         ] {
             data.take_calls();
             registry.take_calls();
-            let request = support::helpers::make_request(
+            let request = support::helpers::make_anonymous_request(
                 method,
                 "/api/v1/namespaces",
                 name.map(|name| serde_json::json!({"name": name})),

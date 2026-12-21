@@ -1,6 +1,7 @@
 """Exercise keyed terminal replay across packaged API restarts on loopback S3."""
 
 from contextlib import contextmanager
+from hashlib import sha256
 import json
 import os
 from pathlib import Path
@@ -42,8 +43,24 @@ def receipt(case, **details):
     print(json.dumps({"case": case, **details}, sort_keys=True), flush=True)
 
 
+def assert_base_rewrite(before_path, before, after_path, after):
+    before_id = before["base_snapshot"].get("snapshot_id")
+    after_id = after["base_snapshot"].get("snapshot_id")
+    assert after_path != before_path and after["previous_manifest_path"] == before_path
+    assert after["revision_ulid"] != before["revision_ulid"]
+    assert before["l0_count"] + 1 == before["l0_limits"]["max_count"]
+    assert after["l0_count"] == 0 and after["l0_deltas"] == []
+    assert after_id and after_id != before_id
+
+
 def keyed_terminal_replay_survives_packaged_api_restart(binary, digest, actor, root, prefix,
-                                                       rollback=None):
+                                                       rollback=None, direct_base=False):
+    expiry_producer = {"kind": "rust-test-executable", "test": ACTOR}
+    if direct_base:
+        expected_actor_digest = os.environ["FIXTURE_ACTOR_SHA256"]
+        actor_digest = pilot.sha256(actor)
+        assert actor_digest == expected_actor_digest, (actor, expected_actor_digest, actor_digest)
+        expiry_producer.update(sourceHead=os.environ["SOURCE_HEAD"], sha256=actor_digest)
     endpoint = os.environ["AWS_ENDPOINT"]
     assert endpoint == "http://127.0.0.1:9000"
     aws = shutil.which("aws")
@@ -65,7 +82,7 @@ def keyed_terminal_replay_survives_packaged_api_restart(binary, digest, actor, r
     workspace = f"{prefix}/tenant={pilot.TENANT}/workspace={pilot.WORKSPACE}/"
     pointer = workspace + "state/orchestration/manifest.pointer.json"
 
-    def read_selected(label, inventory):
+    def read_selected(label, inventory, **details):
         def fetch(kind, key):
             [(version, etag)] = [(version, etag) for entry, obj, version, latest, etag in inventory
                                  if obj == key and latest and entry == "Versions"]
@@ -81,7 +98,9 @@ def keyed_terminal_replay_survives_packaged_api_restart(binary, digest, actor, r
         assert manifest["manifest_id"] == selected_pointer["manifest_id"]
         receipt(label, pointer=pointer_id, manifest=manifest_id, manifestPath=path,
                 revision=manifest["revision_ulid"], schema=manifest["schema_version"],
-                foldCapabilities=manifest.get("fold_capabilities", []), l0Count=manifest["l0_count"])
+                foldCapabilities=manifest.get("fold_capabilities", []), l0Count=manifest["l0_count"],
+                l0Limit=manifest["l0_limits"]["max_count"],
+                baseSnapshotId=manifest["base_snapshot"].get("snapshot_id"), **details)
         return path, manifest
 
     def versions():
@@ -139,6 +158,17 @@ def keyed_terminal_replay_survives_packaged_api_restart(binary, digest, actor, r
     def keyed(body, expected, key=KEY):
         return pilot.request(origin, RUNS, user, body, expected, idempotency_key=key)[0]
 
+    def fill_before_base_rewrite(phase, selected):
+        count = selected["l0_count"]
+        limit = selected["l0_limits"]["max_count"]
+        assert 0 <= count < limit <= 10, (phase, count, limit)
+        publications = {}
+        for slot in range(count, limit - 1):
+            new = keyed({"selection": ["proof/beta"]}, 201, key=f"{phase}-fill-{slot}")
+            assert new["created"] is True and new["runId"] not in publications
+            publications[new["runId"]] = new["planId"]
+        return publications
+
     fixture()
     with api_process(root, binary, digest, origin, env, "initial") as initial_pid:
         pilot.request(origin, pilot.BASE + "/manifests", user, pilot.manifest(), 201)
@@ -166,7 +196,13 @@ def keyed_terminal_replay_survives_packaged_api_restart(binary, digest, actor, r
         assert keyed(intent, 200) == expected
 
         assert s3("head-object", "--key", lock_key)["VersionId"] not in ("", "null")
-        fixture(ARCO_TERMINAL_FIXTURE_RUN_ID=run_id)
+        expiry_env = {"ARCO_TERMINAL_FIXTURE_RUN_ID": run_id}
+        if direct_base:
+            _, settled = read_selected("current-settled-before-fill", versions())
+            current_fill = fill_before_base_rewrite("current", settled)
+            pre_expiry_path, pre_expiry = read_selected("current-before-expiry", versions())
+            expiry_env["ARCO_TERMINAL_FIXTURE_DIRECT_BASE"] = "1"
+        fixture(**expiry_env)
         pilot.request(origin, run_path, user, expected=404)
         durable = versions()
         head = s3("head-object", "--key", pointer)
@@ -177,14 +213,21 @@ def keyed_terminal_replay_survives_packaged_api_restart(binary, digest, actor, r
             assert versions() == durable, "current replay after expiry changed durable state"
 
     if rollback:
-        before_path, before = read_selected("current-expiry", durable)
+        before_path, before = read_selected("current-expiry", durable, producer=expiry_producer)
+        if direct_base:
+            assert_base_rewrite(pre_expiry_path, pre_expiry, before_path, before)
         authority = before["worker_pull"]
         identity = authority["accepted_runs"][run_id]
         assert (identity["plan_id"], identity["terminal"]) == (expected["planId"], 1)
+        if direct_base:
+            pre_identity = pre_expiry["worker_pull"]["accepted_runs"][run_id]
+            assert "terminal" not in pre_identity and identity == {**pre_identity, "terminal": 1}
         assert authority["permits"] == [None, None]
         receipt("current-settled", pid=initial_pid, accept=created, replay=expired_replay,
                 httpStatus=200, projectionStatus=404, selectedTerminal=identity["terminal"],
-                attemptId=envelope["attemptId"], store=f"{endpoint}/{BUCKET}/{prefix}")
+                attemptId=envelope["attemptId"], store=f"{endpoint}/{BUCKET}/{prefix}",
+                binarySha256=digest, apiRole="settlement-and-replay",
+                fillCount=len(current_fill) if direct_base else 0)
 
         old_binary, old_digest = rollback
         with api_process(root, old_binary, old_digest, origin, env, "rollback") as old_pid:
@@ -192,46 +235,68 @@ def keyed_terminal_replay_survives_packaged_api_restart(binary, digest, actor, r
             pilot.request(origin, run_path, user, expected=404)
             assert versions() == durable, "old startup changed the fixture"
             fallback = keyed(intent, 200)
-            receipt("old-exact-replay", pid=old_pid, httpStatus=200, projectionStatus=404,
-                    replay=fallback)
-            assert fallback == {**expected, "state": "PENDING", "stateUnavailable": True}
+            assert fallback == {**expected, "state": "PENDING", "stateUnavailable": True}, fallback
             assert versions() == durable, "old exact replay changed durable state"
+            receipt("old-exact-replay", pid=old_pid, binarySha256=old_digest, httpStatus=200,
+                    projectionStatus=404, replay=fallback)
             conflict = keyed({**intent, "labels": {"changed": "intent"}}, 409)
             assert conflict["details"]["conflictType"] == "RUN_KEY_FINGERPRINT_MISMATCH"
             assert conflict["details"]["existingRunId"] == run_id
             assert versions() == durable, "old conflicting replay changed durable state"
             receipt("old-changed-intent", httpStatus=409, details=conflict["details"])
 
+            parent_path, parent = before_path, before
+            old_fill = {}
+            if direct_base:
+                old_fill = fill_before_base_rewrite("old", before)
+                parent_path, parent = read_selected("old-before-rewrite", versions())
             fresh = keyed({"selection": ["proof/beta"]}, 201, key="rollback-independent-run")
             fresh_id = fresh["runId"]
-            receipt("old-independent-accept", httpStatus=201, accept=fresh)
-            assert fresh["created"] is True and fresh_id != run_id
+            assert fresh["created"] is True and fresh_id not in authority["accepted_runs"]
+            assert fresh_id not in old_fill
             assert fresh["planId"] != expected["planId"]
             visible, _ = pilot.request(origin, f"{RUNS}/{fresh_id}", user)
             assert (visible["runId"], visible["planId"]) == (fresh_id, fresh["planId"])
             pilot.request(origin, run_path, user, expected=404)
+            receipt("old-independent-accept", httpStatus=201, accept=fresh, readbackStatus=200,
+                    readbackRunId=visible["runId"], readbackPlanId=visible["planId"],
+                    originalProjectionStatus=404, fillCount=len(old_fill))
             advanced = versions()
             assert any(kind == "Versions" and key == pointer and latest and version != head["VersionId"]
                        for kind, key, version, latest, _ in advanced), "old API did not advance the pointer"
-            after_path, after = read_selected("old-publication", advanced)
-            assert after_path != before_path and after["previous_manifest_path"] == before_path
-            assert after["revision_ulid"] != before["revision_ulid"]
-            assert after["l0_count"] == before["l0_count"] + 1
-            assert after["base_snapshot"] == before["base_snapshot"]
+            after_path, after = read_selected("old-publication", advanced, producer={
+                "kind": "old-packaged-api", "pid": old_pid, "sha256": old_digest,
+            })
+            if direct_base:
+                assert_base_rewrite(parent_path, parent, after_path, after)
+                fixture(ARCO_TERMINAL_FIXTURE_RUN_ID=run_id,
+                        ARCO_TERMINAL_FIXTURE_CHECK_REVISION=after["revision_ulid"])
+                original_objects = {
+                    workspace + "run_keys/" + sha256(KEY.encode()).hexdigest()[:40] + ".json",
+                    workspace + f"accepted_plans/{expected['planId']}.json",
+                }
+                originals = [entry for entry in durable if entry[1] in original_objects]
+                assert {key for kind, key, _, latest, _ in originals
+                        if kind == "Versions" and latest} == original_objects
+                assert [entry for entry in advanced if entry[1] in original_objects] == originals
+            else:
+                assert after_path != before_path and after["previous_manifest_path"] == before_path
+                assert after["revision_ulid"] != before["revision_ulid"]
+                assert after["l0_count"] == before["l0_count"] + 1
+                assert after["base_snapshot"] == before["base_snapshot"]
             updated = after["worker_pull"]
             assert updated["config_id"] == authority["config_id"]
             assert updated["receipts"] == authority["receipts"]
             assert updated["permits"] == authority["permits"]
             assert updated["last_generation"] == authority["last_generation"]
-            assert set(updated["accepted_runs"]) == set(authority["accepted_runs"]) | {fresh_id}
-            assert updated["accepted_runs"][fresh_id]["plan_id"] == fresh["planId"]
+            admissions = {**old_fill, fresh_id: fresh["planId"]}
+            assert set(updated["accepted_runs"]) == set(authority["accepted_runs"]) | admissions.keys()
+            for new_id, plan_id in admissions.items():
+                assert updated["accepted_runs"][new_id]["plan_id"] == plan_id
             events = [(event["data"]["type"], event["data"]["run_id"])
                       for event in updated["events"]]
             assert events == [("run_triggered", fresh_id), ("plan_created", fresh_id)]
             preserved = updated["accepted_runs"].get(run_id)
-            receipt("old-authority", selectedTerminal=(preserved or {}).get("terminal"),
-                    originalIdentityPreserved=preserved == identity, originalClaimsUnchanged=True,
-                    selectedEvents=events)
 
         with api_process(root, binary, digest, origin, env, "restored") as restored_pid:
             assert restored_pid not in (initial_pid, old_pid)
@@ -239,12 +304,18 @@ def keyed_terminal_replay_survives_packaged_api_restart(binary, digest, actor, r
             assert versions() == advanced, "current restart changed old selected state"
             restored = keyed(intent, 200)
             assert versions() == advanced, "restored exact replay changed durable state"
-            receipt("current-restored", pid=restored_pid, httpStatus=200, replay=restored,
-                    projectionStatus=404, durableInventoryUnchanged=True)
             assert preserved == identity and restored == expected, (
                 f"old writer changed original terminal identity or replay: expected {expected}, "
-                f"got {restored}; terminal={(preserved or {}).get('terminal')}"
+                f"got {restored}; selected identity before={identity}, after={preserved}"
             )
+            base_checks = ({"originalDispatchAbsent": True, "originalAcceptanceVersionsUnchanged": True}
+                           if direct_base else {})
+            receipt("old-authority", selectedTerminal=preserved["terminal"],
+                    originalIdentityPreserved=True, originalClaimsUnchanged=True,
+                    selectedEvents=events, directBaseRewrite=direct_base, **base_checks)
+            receipt("current-restored", pid=restored_pid, binarySha256=digest,
+                    httpStatus=200, replay=restored, projectionStatus=404,
+                    durableInventoryUnchanged=True)
         return
 
     with api_process(root, binary, digest, origin, env, "replacement") as replacement_pid:
@@ -266,7 +337,12 @@ def keyed_terminal_replay_survives_packaged_api_restart(binary, digest, actor, r
 if __name__ == "__main__":
     assert not sys.flags.optimize
     binary_arg, digest, actor_arg, root_arg, prefix, *rollback_args = sys.argv[1:]
+    direct_base = rollback_args[-1:] == ["--direct-base"]
     scenario = "rollback" if rollback_args else "restart"
+    if direct_base:
+        rollback_args.pop()
+        assert len(rollback_args) == 2
+        scenario = "rollback-base"
     assert re.fullmatch(rf"conformance/s3/terminal-{scenario}-[0-9]+-[0-9]+", prefix)
     binary = Path(binary_arg).resolve(strict=True)
     assert pilot.sha256(binary) == digest
@@ -279,5 +355,5 @@ if __name__ == "__main__":
         rollback = old_binary, old_digest
     keyed_terminal_replay_survives_packaged_api_restart(
         binary, digest, Path(actor_arg).resolve(strict=True), Path(root_arg).resolve(strict=True), prefix,
-        rollback,
+        rollback, direct_base,
     )

@@ -23,11 +23,13 @@ use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
 use arco_catalog::CatalogAuthorityKind;
+use arco_uc::catalog_access::CatalogAccess;
 
 use crate::context::RequestContext;
 use crate::error::ApiError;
 use crate::error::ApiErrorBody;
 use crate::routes::catalog_authority;
+use crate::routes::catalog_authz;
 use crate::routes::pagination::{ListPageQuery, catalog_list_request, page_by_key};
 use crate::server::AppState;
 use arco_core::TableFormat;
@@ -171,6 +173,14 @@ pub(crate) async fn register_table(
         "Registering table"
     );
 
+    catalog_authz::require(
+        &state,
+        &ctx,
+        &CatalogAccess::create_table(catalog_authz::NATIVE_CATALOG, &namespace),
+        "create_table_denied",
+    )
+    .await?;
+
     let requested_format = normalize_requested_format(req.format.as_deref())?;
 
     let options = crate::context::catalog_write_options(&state, &ctx)
@@ -278,6 +288,7 @@ pub(crate) async fn list_tables(
         "Listing tables"
     );
 
+    let view = catalog_authz::TableReadView::resolve(&state, &ctx).await?;
     let reader = catalog_authority::resolve_read(&state, &ctx).await?;
 
     let (tables, next_cursor) = if reader.kind() == CatalogAuthorityKind::Legacy {
@@ -297,6 +308,17 @@ pub(crate) async fn list_tables(
         let next = page.next_page_token().map(str::to_string);
         (page.into_items(), next)
     };
+
+    if !view.may_list(catalog_authz::NATIVE_CATALOG, &namespace) {
+        return Err(catalog_authz::schema_not_found(
+            catalog_authz::NATIVE_CATALOG,
+            &namespace,
+        ));
+    }
+    let tables = tables
+        .into_iter()
+        .filter(|table| view.table_visible(catalog_authz::NATIVE_CATALOG, &namespace, &table.id))
+        .collect::<Vec<_>>();
 
     let mut responses = Vec::new();
     for table in tables {
@@ -367,6 +389,7 @@ pub(crate) async fn get_table(
         "Getting table"
     );
 
+    let view = catalog_authz::TableReadView::resolve(&state, &ctx).await?;
     let reader = catalog_authority::resolve_read(&state, &ctx).await?;
 
     let table = reader
@@ -374,6 +397,12 @@ pub(crate) async fn get_table(
         .await
         .map_err(ApiError::from)?
         .ok_or_else(|| ApiError::not_found(format!("Table not found: {namespace}.{name}")))?;
+    // A hidden table answers the same not-found as a missing one.
+    if !view.table_visible(catalog_authz::NATIVE_CATALOG, &namespace, &table.id) {
+        return Err(ApiError::not_found(format!(
+            "Table not found: {namespace}.{name}"
+        )));
+    }
 
     let cols = reader
         .get_columns(&table.id)
@@ -441,6 +470,15 @@ pub(crate) async fn update_table(
         table = %name,
         "Updating table"
     );
+
+    let access = catalog_authz::table_access(
+        &catalog_authority::resolve_read(&state, &ctx).await?,
+        catalog_authz::NATIVE_CATALOG,
+        &namespace,
+        &name,
+    )
+    .await?;
+    catalog_authz::require(&state, &ctx, &access, "update_table_denied").await?;
 
     let options = crate::context::catalog_write_options(&state, &ctx)
         .with_actor(format!("api:{}", ctx.tenant))
@@ -525,6 +563,15 @@ pub(crate) async fn drop_table(
         table = %name,
         "Dropping table"
     );
+
+    let access = catalog_authz::table_access(
+        &catalog_authority::resolve_read(&state, &ctx).await?,
+        catalog_authz::NATIVE_CATALOG,
+        &namespace,
+        &name,
+    )
+    .await?;
+    catalog_authz::require(&state, &ctx, &access, "drop_table_denied").await?;
 
     let options = crate::context::catalog_write_options(&state, &ctx)
         .with_actor(format!("api:{}", ctx.tenant))

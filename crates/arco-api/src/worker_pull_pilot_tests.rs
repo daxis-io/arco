@@ -1214,6 +1214,16 @@ async fn keyed_acceptance_without_selected_workspace_arm() {
     );
 }
 
+/// One selected-authority corruption: label, edit, expected status and message, and
+/// whether the reader must fail to decode it.
+type Corruption = (
+    &'static str,
+    fn(&mut Value, &str),
+    StatusCode,
+    &'static str,
+    bool,
+);
+
 /// Locates the selected manifest object so a test can corrupt it in place.
 async fn selected_manifest_key(fixture: &Fixture) -> String {
     let scope = format!("{PREFIX}/tenant={TENANT}/workspace={WORKSPACE}");
@@ -1438,7 +1448,7 @@ async fn durable_wake_draft_binds_one_keyed_acceptance_across_lost_reply_and_new
     let manifest_key = selected_manifest_key(&fixture).await;
     let original_manifest = fixture.backend.inner.get(&manifest_key).await.unwrap();
     // (label, corruption, expected status, expected message, undecodable at the reader)
-    let cases: [(&str, fn(&mut Value, &str), StatusCode, &str, bool); 5] = [
+    let cases: [Corruption; 5] = [
         (
             "both wake fields removed",
             |manifest: &mut Value, run: &str| {

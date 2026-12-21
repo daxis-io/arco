@@ -295,6 +295,7 @@ jobs:
           if-no-files-found: warn
           retention-days: 30
       - name: Keyed terminal replay across packaged API rollback and old writer update
+        id: terminal-rollback
         env:
           SOURCE_HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
           # Pre-#751 mainline source, above the #548 fold-capability floor.
@@ -335,6 +336,24 @@ jobs:
           python3 -B crates/arco-api/tests/worker_pull_terminal_restart_proof.py \
             "$root/arco-api-current" "$CURRENT_DIGEST" "$FIXTURE_ACTOR" "$root" \
             "conformance/s3/terminal-rollback-${{ github.run_id }}-${{ github.run_attempt }}" "$old_binary" "$old_digest"
+          printf 'current=%s\nold=%s\nold_digest=%s\n' "$root/arco-api-current" "$old_binary" "$old_digest" >> "$GITHUB_OUTPUT"
+      - name: Keyed terminal replay across packaged API rollback and direct base rewrites
+        env:
+          CURRENT_BINARY: ${{ steps.terminal-rollback.outputs.current }}
+          CURRENT_DIGEST: ${{ steps.terminal-restart.outputs.digest }}
+          FIXTURE_ACTOR: ${{ steps.terminal-restart.outputs.actor }}
+          OLD_BINARY: ${{ steps.terminal-rollback.outputs.old }}
+          OLD_DIGEST: ${{ steps.terminal-rollback.outputs.old_digest }}
+          AWS_ENDPOINT: http://127.0.0.1:9000
+          AWS_ACCESS_KEY_ID: arco-emulator
+          AWS_SECRET_ACCESS_KEY: arco-emulator-password
+        run: |
+          umask 077
+          root="$(mktemp -d "$RUNNER_TEMP/worker-pull-rollback-base.XXXXXX")"
+          timeout 180s python3 -B crates/arco-api/tests/worker_pull_terminal_restart_proof.py \
+            "$CURRENT_BINARY" "$CURRENT_DIGEST" "$FIXTURE_ACTOR" "$root" \
+            "conformance/s3/terminal-rollback-base-${{ github.run_id }}-${{ github.run_attempt }}" \
+            "$OLD_BINARY" "$OLD_DIGEST" --direct-base
 
   test:
     name: Test

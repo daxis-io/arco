@@ -3833,7 +3833,8 @@ impl CatalogAuthority {
     /// Reconciles a selected legacy table DDL event into the permission ledger.
     ///
     /// Intended for explicit delivery in a workspace with the owned ledger protocol
-    /// active. Successful delivery advances the permission ledger only.
+    /// and format marker active. All serving readers must understand the registration event.
+    /// Successful delivery advances the permission ledger only.
     ///
     /// # Errors
     ///

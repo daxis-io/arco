@@ -777,6 +777,16 @@ async fn table_registration_retries_after_the_slot_intent_lands() {
         .expect("table event")
         .parse()
         .expect("event ID");
+    assert!(matches!(
+        open().reconcile_table_securable(event_id).await,
+        Err(CatalogError::UnsupportedAuthorityFormat { .. })
+    ));
+    assert!(
+        read(&fixture.storage, &metastore_slot_intent_path(1))
+            .await
+            .is_none()
+    );
+    publish_marker(&fixture.storage).await;
     let mut paused = fixture.backend.pause_put(&reservation_key(1));
     let authority = open();
     let delivery = tokio::spawn(async move { authority.reconcile_table_securable(event_id).await });

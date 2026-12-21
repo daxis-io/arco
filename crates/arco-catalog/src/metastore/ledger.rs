@@ -204,6 +204,7 @@ impl MetastoreLedger {
         if matches!(
             event.mutation,
             super::events::MetastoreMutation::PrincipalIdentityBound { .. }
+                | super::events::MetastoreMutation::TableSecurableChanged(_)
         ) {
             return Err(protocol::ledger_protocol_not_active());
         }

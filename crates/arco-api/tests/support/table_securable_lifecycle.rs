@@ -1,6 +1,10 @@
 //! Explicit delivery through the selected legacy authority and production UC permission source.
 
 use super::*;
+use arco_catalog::authz::enforce::CatalogCaller;
+use arco_catalog::authz::formats::{
+    FORMAT_MARKER_PATH, FormatCapabilityMarkerV1, MarkerAttestation,
+};
 use arco_catalog::event_writer::EventWriter;
 use arco_catalog::metastore::ledger::protocol::{
     LEDGER_PROTOCOL_ACTIVATION_PATH, LedgerDrainAttestation, LedgerProtocolActivationV1,
@@ -24,8 +28,17 @@ async fn registered_table_can_receive_select_and_read_without_a_fixture_table_se
     let authority = open(&storage);
     provision_scope(&storage, &authority).await;
 
-    let opts = || WriteOptions::with_idempotency("01924a7c-8d9f-7000-8000-0000000000a1");
+    let opts = || {
+        WriteOptions::with_idempotency("01924a7c-8d9f-7000-8000-0000000000a1").with_caller(
+            CatalogCaller::new(
+                ADMIN,
+                ControlPlaneScope::workspace_alias(TENANT, WORKSPACE).unwrap(),
+                None,
+            ),
+        )
+    };
     let table = create(&authority, "orders", opts()).await;
+    assert_eq!(table.owner_principal_id.as_deref(), Some(ADMIN));
     let create_event = selected_event(&storage).await;
     let ledger = MetastoreLedger::new(storage.clone()).unwrap();
     assert!(ledger.replay().await.unwrap().table_securables.is_empty());
@@ -356,6 +369,23 @@ async fn activate_owned_ledger(storage: &ScopedStorage) {
         .put_raw(
             LEDGER_PROTOCOL_ACTIVATION_PATH,
             serde_json::to_vec_pretty(&record).unwrap().into(),
+            WritePrecondition::DoesNotExist,
+        )
+        .await
+        .unwrap();
+    let marker = FormatCapabilityMarkerV1::new(
+        storage.scope(),
+        MarkerAttestation {
+            attested_by: "operator".into(),
+            drain_attestation: "fresh isolated test scope".into(),
+            attested_at_ms: 1,
+        },
+    )
+    .unwrap();
+    storage
+        .put_raw(
+            FORMAT_MARKER_PATH,
+            serde_json::to_vec_pretty(&marker).unwrap().into(),
             WritePrecondition::DoesNotExist,
         )
         .await

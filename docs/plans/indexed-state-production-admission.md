@@ -188,3 +188,11 @@ Production StateToken issuance, authority-domain/layout selection, persisted
 reference dispatch, migration/restore fencing and the full CatalogAuthority
 writer are still required. The immutable pin cannot be relabeled as an existing
 control-manifest witness. Authorization remains a fresh catalog-owner decision.
+
+The opt-in allocator now bootstraps the framed indexed journal for fresh
+metastores. Its checked backend can be composed with `IndexedCaptureStore` to
+save and protect an exact earlier revision after packing or checkpointing.
+Historical capture uses the existing source window and explicitly registers
+the selected revision's dependencies. This advances slice B for saved sources.
+The production token issuer still needs a retention path with bounded foreground
+work. The full dependency inventory belongs to explicit protection.

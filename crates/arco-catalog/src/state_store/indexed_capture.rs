@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use arco_core::lock::DistributedLock;
 use arco_core::{RootStorage, ScopedAuthorityStore, ScopedStorage};
-use arco_indexed_state::{Authority, CapturedRevision};
+use arco_indexed_state::{Authority, CapturedRevision, Token};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
@@ -37,9 +37,17 @@ struct Record {
     deadline: DateTime<Utc>,
     epoch: u64,
     head_base64: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    selected: Option<Token>,
 }
 
-/// Deadline-checked, in-process preparation of a captured current-state closure.
+impl Record {
+    fn valid_revision_encoding(&self) -> bool {
+        matches!((self.version, &self.selected), (1, None) | (2, Some(_)))
+    }
+}
+
+/// Deadline-checked, in-process preparation of a captured revision's closure.
 /// This is not a registered root and must not authorize garbage collection.
 pub struct IndexedCaptureInventory {
     store: IndexedCaptureStore,
@@ -169,7 +177,7 @@ impl IndexedCaptureStore {
 
     fn decode_record(&self, id: &str, now: DateTime<Utc>, bytes: &[u8]) -> Result<Record> {
         let record: Record = serde_json::from_slice(bytes).map_err(|e| invalid(e.to_string()))?;
-        if record.version != 1
+        if !record.valid_revision_encoding()
             || record.epoch == 0
             || record.capture_id != id
             || record.scope != self.storage.scope().prefix()
@@ -190,7 +198,9 @@ impl IndexedCaptureStore {
         if STANDARD.encode(&bytes) != record.head_base64 {
             return Err(invalid("capture HEAD encoding"));
         }
-        self.authority.decode_capture(&bytes).map_err(engine_error)
+        self.authority
+            .decode_capture_at(&bytes, record.selected.as_ref())
+            .map_err(engine_error)
     }
 
     /// Resolves an unexpired capture without selecting live HEAD or renewing it.
@@ -199,14 +209,20 @@ impl IndexedCaptureStore {
     /// Rejects missing, malformed, expired, wrong-scope or incompatible records.
     pub async fn resolve(&self, id: &str) -> Result<CapturedRevision> {
         let record = self.read_record(id, Utc::now()).await?;
-        let selected = self.decode(&record)?;
+        let mut selected = self.decode(&record)?;
+        if record.selected.is_some() {
+            selected
+                .verify_selected_root()
+                .await
+                .map_err(engine_error)?;
+        }
         if record.deadline <= Utc::now() {
             return Err(invalid("capture expired during resolution"));
         }
         Ok(selected)
     }
 
-    /// Inventories the capture record and dependencies for its exact current revision.
+    /// Inventories the capture record and dependencies for its exact revision.
     ///
     /// Uses a cold engine traversal, returns sorted scope-relative object paths,
     /// and never publishes a root or authorizes deletion. The caller must hold
@@ -230,7 +246,7 @@ impl IndexedCaptureStore {
         Ok((paths, work))
     }
 
-    /// Starts bounded resumable preparation of the current captured revision.
+    /// Starts bounded resumable preparation of the exact captured revision.
     /// The cursor is process-local; process death requires restarting preparation.
     ///
     /// # Errors
@@ -254,6 +270,30 @@ impl IndexedCaptureStore {
     /// # Errors
     /// Rejects invalid deadlines/IDs, conflicts, unfinished epochs and storage errors.
     pub async fn capture(&self, id: &str, deadline: DateTime<Utc>) -> Result<CapturedRevision> {
+        self.capture_selection(id, deadline, None).await
+    }
+
+    /// Captures an exact committed indexed revision, using the same retention window
+    /// and coordinator as current capture. Packing and checkpointing preserve its identity.
+    /// Use `protect` to register dependencies before relying on the capture for GC protection.
+    ///
+    /// # Errors
+    /// Rejects missing or mismatched revisions, conflicting retries and invalid deadlines.
+    pub async fn capture_at(
+        &self,
+        id: &str,
+        token: &Token,
+        deadline: DateTime<Utc>,
+    ) -> Result<CapturedRevision> {
+        self.capture_selection(id, deadline, Some(token)).await
+    }
+
+    async fn capture_selection(
+        &self,
+        id: &str,
+        deadline: DateTime<Utc>,
+        token: Option<&Token>,
+    ) -> Result<CapturedRevision> {
         let object = path(id)?;
         let now = Utc::now();
         let maximum = now
@@ -295,23 +335,31 @@ impl IndexedCaptureStore {
         let result = async {
             if self.storage.head_raw(&object).await?.is_some() {
                 let record = self.read_record(id, Utc::now()).await?;
-                if record.deadline != deadline {
-                    return Err(invalid("capture retry deadline differs"));
+                if record.deadline != deadline || record.selected.as_ref() != token {
+                    return Err(invalid("capture retry revision or deadline differs"));
                 }
-                return self.decode(&record);
+                let mut selected = self.decode(&record)?;
+                if token.is_some() {
+                    selected
+                        .verify_selected_root()
+                        .await
+                        .map_err(engine_error)?;
+                }
+                return Ok(selected);
             }
-            let selected = self
-                .authority
-                .capture_current()
-                .await
-                .map_err(engine_error)?;
+            let selected = match token {
+                Some(token) => self.authority.capture_at(token).await,
+                None => self.authority.capture_current().await,
+            }
+            .map_err(engine_error)?;
             let record = Record {
-                version: 1,
+                version: if token.is_some() { 2 } else { 1 },
                 capture_id: id.into(),
                 scope: self.storage.scope().prefix(),
                 deadline,
                 epoch: epoch.epoch(),
                 head_base64: STANDARD.encode(selected.encoded()),
+                selected: token.cloned(),
             };
             let bytes = serde_json::to_vec(&record).map_err(|e| invalid(e.to_string()))?;
             if bytes.len() > RECORD_LIMIT {

@@ -1,4 +1,4 @@
-//! Experimental current-revision roots selected by the existing retention owner.
+//! Experimental indexed revision roots selected by the existing retention owner.
 use super::{
     Arc, CatalogError, DateTime, Deserialize, Digest, DistributedLock, Duration,
     IndexedCaptureStore, RECORD_LIMIT, RETENTION_GC_LOCK_MAX_RETRIES, RETENTION_GC_LOCK_PATH,
@@ -154,7 +154,7 @@ async fn load_root(
         || record.capture_id != descriptor.capture_id
         || record.scope != descriptor.scope
         || record.deadline != descriptor.deadline
-        || record.version != 1
+        || !record.valid_revision_encoding()
         || record.epoch == 0
     {
         return Err(invalid("indexed capture and protected source differ"));
@@ -202,7 +202,7 @@ pub async fn retention_root_bounded(
 }
 
 impl IndexedCaptureStore {
-    /// Reads 1..=128 keys from the current revision of a selected protection pin.
+    /// Reads 1..=128 keys from the exact revision of a selected protection pin.
     /// Checks only consulted dependencies, never live HEAD or the complete closure.
     /// Returns no data if the pin changes or expires during the read. This grants
     /// no authorization and issues no production `StateToken`.
@@ -700,15 +700,21 @@ mod tests {
     async fn indexed_pin_protects_complete_closure_and_expires_without_renewal() {
         for framed in [false, true] {
             let (_, storage, store) = fixture(framed).await;
-            store
+            let before = store
                 .authority
                 .create_schema("catalog", "before", "before")
                 .await
-                .unwrap();
+                .unwrap()
+                .token;
             store.authority.pack().await.unwrap();
             store.authority.checkpoint().await.unwrap();
             store
-                .capture("packed", Utc::now() + Duration::hours(1))
+                .authority
+                .create_schema("catalog", "after", "after")
+                .await
+                .unwrap();
+            store
+                .capture_at("packed", &before, Utc::now() + Duration::hours(1))
                 .await
                 .unwrap();
             store.protect("packed", PIN).await.unwrap();

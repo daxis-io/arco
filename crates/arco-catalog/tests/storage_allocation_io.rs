@@ -718,6 +718,7 @@ async fn metastore_pending_retry_and_workspace_record_compatibility() {
 #[cfg(feature = "experimental-indexed-capture")]
 mod indexed {
     use super::*;
+    use arco_catalog::state_store::indexed_capture::IndexedCaptureStore;
     use arco_catalog::storage_allocation::{ALLOCATION_RECORD, IDENTITY_CLAIM};
     use arco_core::{CatalogPaths, ControlPlaneScope, ScopedStorage};
     use arco_indexed_state::{Authority, HEAD};
@@ -758,6 +759,68 @@ mod indexed {
             };
             ScopedStorage::new_metastore_scoped(backend, &self.scope).unwrap()
         }
+    }
+
+    #[tokio::test]
+    async fn allocated_metastore_protects_an_archived_revision_across_reopen() {
+        let fixture = Fixture::new();
+        fixture.owner().provision().await.unwrap();
+        let storage = ScopedStorage::new_metastore_scoped(
+            fixture.owner().open().await.unwrap(),
+            &fixture.scope,
+        )
+        .unwrap();
+        let authority = Authority::new_framed(storage.clone());
+        let mut txn = authority.begin_points().await.unwrap();
+        txn.put("schema", b"before".to_vec()).await.unwrap();
+        let (before, _) = txn.publish().await.unwrap();
+        authority.pack().await.unwrap();
+        let mut txn = authority.begin_points().await.unwrap();
+        txn.put("schema", b"after".to_vec()).await.unwrap();
+        txn.put("new", b"later".to_vec()).await.unwrap();
+        let (after, _) = txn.publish().await.unwrap();
+        authority.checkpoint().await.unwrap();
+
+        let store = IndexedCaptureStore::new(storage, authority).unwrap();
+        let deadline = chrono::Utc::now() + chrono::Duration::hours(1);
+        let capture = store
+            .capture_at("earlier", &before, deadline)
+            .await
+            .unwrap();
+        assert_eq!(capture.token(), &before);
+        assert!(store.capture_at("earlier", &after, deadline).await.is_err());
+        assert!(store.capture("earlier", deadline).await.is_err());
+        let saved = store
+            .capture_at("earlier", &before, deadline)
+            .await
+            .unwrap();
+        assert_eq!(saved.encoded(), capture.encoded());
+        let pin = "pin_01ARZ3NDEKTSV4RRFFQ69G5FAV";
+        store.protect("earlier", pin).await.unwrap();
+        let (dependencies, _) = store.dependency_paths("earlier").await.unwrap();
+        let checkpoint = dependencies
+            .iter()
+            .find(|p| p.contains("/checkpoints/"))
+            .unwrap();
+        assert!(dependencies.iter().any(|p| p.contains("/packs/")));
+        drop(store);
+
+        let reopened = ScopedStorage::new_metastore_scoped(
+            fixture.owner().open().await.unwrap(),
+            &fixture.scope,
+        )
+        .unwrap();
+        let store =
+            IndexedCaptureStore::new(reopened.clone(), Authority::new_framed(reopened)).unwrap();
+        assert_eq!(
+            store
+                .get_many_protected(pin, &["schema", "new"])
+                .await
+                .unwrap(),
+            vec![Some(b"before".to_vec()), None]
+        );
+        fixture.storage(false).delete(checkpoint).await.unwrap();
+        assert!(store.get_many_protected(pin, &["schema"]).await.is_err());
     }
 
     #[tokio::test]

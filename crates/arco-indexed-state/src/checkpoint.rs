@@ -295,11 +295,8 @@ impl Authority {
             .await?
             .ok_or_else(|| invalid("checkpoint revision missing"))?;
         let token: Token = serde_json::from_slice(&bytes)?;
-        index::validate_ref(&token.state)?;
-        if token.scope != self.context.scope
-            || token.revision != revision
-            || !hex_hash(&token.logical_id)
-        {
+        token.validate(&self.context.scope)?;
+        if token.revision != revision {
             return Err(invalid("checkpoint token identity"));
         }
         Ok(Some(token))

@@ -930,6 +930,12 @@ impl MicroCompactor {
                 let mut visibility_status = CompactionVisibility::Visible;
                 let mut repair_pending = false;
                 if previous_pointer.is_none() {
+                    // The pending pointer has no selected snapshot yet, so the first one has
+                    // no immutable predecessor. A manifest read from the
+                    // retired legacy root would otherwise keep that mutable
+                    // object's link, which a build before v0.1.5 set to the
+                    // legacy root itself (#500).
+                    manifest.previous_manifest_path = None;
                     if from_genesis {
                         manifest.replay = Some(self.publication_replay(mode, true, false));
                         manifest.publication_witness =
@@ -1114,14 +1120,31 @@ impl MicroCompactor {
                 .last_committed_event_id
                 .as_deref()
                 .and_then(event_id_reference_time);
+            let mut terminal_authority = pull
+                .filter(|update| update.selected_terminal_replay)
+                .map(|update| Box::new(update.state.clone()));
             for (_, event) in &events {
-                if self.tombstone_mode.emits() {
-                    advance_retention_frontier(
+                if self.tombstone_mode.emits()
+                    && let Some(reference) = advance_retention_frontier(
                         &mut state,
                         &mut retention_frontier,
                         &event.event_id,
-                        &self.retention_limits,
-                    );
+                    )
+                {
+                    let expired = expired_terminal_runs(&state, reference, &self.retention_limits);
+                    if let (Some(before), Some(authority)) =
+                        (manifest.worker_pull.as_ref(), terminal_authority.as_mut())
+                        && !expired.is_empty()
+                    {
+                        Box::pin(authority.capture_expiring_terminal(
+                            &self.storage,
+                            before,
+                            &state,
+                            &expired,
+                        ))
+                        .await;
+                    }
+                    prune_terminal_runs(&mut state, &expired);
                 }
                 let rivers_retry = match (&event.data, pull) {
                     (
@@ -1140,6 +1163,17 @@ impl MicroCompactor {
                 }
             }
             state.partition_materialization_order = false;
+
+            #[cfg(test)]
+            if let (Some(update), Some(before)) = (pull, manifest.worker_pull.as_ref())
+                && !update
+                    .state
+                    .fixture_terminal_cut_matches(before, &base_state, &state)
+            {
+                return Err(Error::configuration(
+                    "fixture terminal cut differs from the retention fold",
+                ));
+            }
 
             // Compute delta state (rows changed by this batch) and the
             // tombstones for rows deleted by this batch.
@@ -1304,6 +1338,13 @@ impl MicroCompactor {
                 false
             };
 
+            if let (Some(before), Some(authority)) =
+                (manifest.worker_pull.as_ref(), terminal_authority.as_mut())
+            {
+                // The same deletion diff proves expiry in an L0 delta or a direct base rewrite.
+                authority.retain_expired_terminal(before, storage_changed.then_some(&deletions));
+            }
+
             // Declare the delete channel only once every artifact the marker
             // promises is actually present. A workspace flipped to emission
             // while it still holds understand-only deltas keeps declaring the
@@ -1335,7 +1376,8 @@ impl MicroCompactor {
                 || (event_paths.is_empty() && (fencing_token.is_some() || replay.is_some()));
             if let Some(update) = pull {
                 manifest.promote_base_schema(super::manifest::MANIFEST_SCHEMA_VERSION_WORKER_PULL);
-                let mut authority = update.state.clone();
+                let mut authority =
+                    terminal_authority.map_or_else(|| update.state.clone(), |authority| *authority);
                 // Only the pointer-selected manifest admits inline facts. Raw ledger listings
                 // cannot discover, replay, or grant authority from an abandoned proposal.
                 authority.events.clone_from(&update.events);
@@ -3101,18 +3143,15 @@ fn advance_retention_frontier(
     state: &mut FoldState,
     frontier: &mut Option<DateTime<Utc>>,
     event_id: &str,
-    limits: &RetentionLimits,
-) {
-    let Some(reference) = event_id_reference_time(event_id) else {
-        return;
-    };
+) -> Option<DateTime<Utc>> {
+    let reference = event_id_reference_time(event_id)?;
     if frontier.is_some_and(|current| reference <= current) {
-        return;
+        return None;
     }
     *frontier = Some(reference);
     prune_sensor_evals(state, reference);
     prune_idempotency_keys(state, reference);
-    prune_terminal_runs(state, reference, limits);
+    Some(reference)
 }
 
 /// Expires sensor evaluations older than the retention window.
@@ -3192,25 +3231,27 @@ fn terminal_run_age_reference(run: &super::fold::RunRow) -> DateTime<Utc> {
 /// equal to the retention window: without it a later `RunRequested` reusing
 /// the key would be idempotently swallowed into a run that no longer exists,
 /// handing the client a `run_id` that can never be found.
-fn prune_terminal_runs(
-    state: &mut FoldState,
+fn expired_terminal_runs(
+    state: &FoldState,
     retention_now: DateTime<Utc>,
     limits: &RetentionLimits,
-) {
+) -> BTreeSet<String> {
     if limits.terminal_run_days == 0 {
-        return;
+        return BTreeSet::new();
     }
     let window = chrono::Duration::days(i64::from(limits.terminal_run_days));
     let Some(cutoff) = retention_now.checked_sub_signed(window) else {
-        return;
+        return BTreeSet::new();
     };
-
-    let expired: BTreeSet<String> = state
+    state
         .runs
         .values()
         .filter(|run| run.state.is_terminal() && terminal_run_age_reference(run) < cutoff)
         .map(|run| run.run_id.clone())
-        .collect();
+        .collect()
+}
+
+fn prune_terminal_runs(state: &mut FoldState, expired: &BTreeSet<String>) {
     if expired.is_empty() {
         return;
     }
@@ -3389,7 +3430,8 @@ fn record_compaction_publish_retry(
 )]
 mod tests {
     mod selected_history;
-    use super::super::manifest::MANIFEST_SCHEMA_VERSION_LEGACY;
+    use super::super::manifest::{MANIFEST_SCHEMA_VERSION_LEGACY, parse_manifest_id};
+    use super::super::reconciler::OrchestrationReconciler;
     use super::*;
     use crate::orchestration::compactor::fold::{DispatchOutboxRow, TaskState, TimerRow};
     use crate::orchestration::events::{
@@ -5639,6 +5681,147 @@ mod tests {
         Ok(())
     }
 
+    /// Walks the chain from the pointer and returns its length, checking that
+    /// every predecessor link names the canonical snapshot of a strictly
+    /// smaller manifest id, so the chain cannot loop.
+    async fn assert_chain_strictly_descends(storage: &ScopedStorage) -> Result<usize> {
+        let mut manifest = load_current_manifest(storage).await?;
+        let mut length = 1;
+        while let Some(previous_path) = manifest.previous_manifest_path.clone() {
+            let previous: OrchestrationManifest =
+                serde_json::from_slice(&storage.get_raw(&previous_path).await?)
+                    .expect("parse predecessor manifest");
+            assert_eq!(
+                previous_path,
+                orchestration_manifest_snapshot_path(&previous.manifest_id),
+                "a predecessor link must name an immutable snapshot"
+            );
+            assert!(
+                parse_manifest_id(&previous.manifest_id).expect("predecessor id")
+                    < parse_manifest_id(&manifest.manifest_id).expect("manifest id"),
+                "{} links to {}",
+                manifest.manifest_id,
+                previous.manifest_id
+            );
+            manifest = previous;
+            length += 1;
+        }
+        Ok(length)
+    }
+
+    /// Issue #500: a legacy root copied from the first pointer-layout publish
+    /// of a build before v0.1.5 names itself as its predecessor. Neither
+    /// bootstrap may carry that link into an immutable snapshot.
+    #[tokio::test]
+    async fn bootstrap_from_the_legacy_root_never_links_a_snapshot_to_it() -> Result<()> {
+        for with_events in [false, true] {
+            let (compactor, storage) = create_test_compactor().await?;
+            let legacy_root = arco_core::FlowPaths::orchestration_manifest_path();
+            let mut legacy = OrchestrationManifest::new("01HQLEGACYREV00000000000001");
+            legacy.manifest_id = "00000000000000000001".to_string();
+            legacy.previous_manifest_path = Some(legacy_root.to_string());
+            storage
+                .put_raw(
+                    legacy_root,
+                    Bytes::from(serde_json::to_vec(&legacy).expect("serialize legacy manifest")),
+                    WritePrecondition::DoesNotExist,
+                )
+                .await?;
+
+            let paths = if with_events {
+                write_events(&storage, make_history_run_events(0)).await?
+            } else {
+                Vec::new()
+            };
+            compactor.compact_events(paths).await?;
+            let first = load_current_manifest(&storage).await?;
+            assert_eq!(
+                first.previous_manifest_path, None,
+                "with_events={with_events}: the first snapshot has no immutable predecessor"
+            );
+
+            for index in 1..3 {
+                let paths = write_events(&storage, make_history_run_events(index)).await?;
+                compactor.compact_events(paths).await?;
+            }
+            assert_eq!(assert_chain_strictly_descends(&storage).await?, 3);
+            OrchestrationReconciler::new(storage).check().await?;
+        }
+
+        Ok(())
+    }
+
+    /// Issue #500: the current writer extends a chain that a build before
+    /// v0.1.5 started, and the reconciler check keeps passing on it.
+    #[tokio::test]
+    async fn compaction_over_a_pre_v0_1_5_chain_keeps_reconciliation_passing() -> Result<()> {
+        let (compactor, storage) = create_test_compactor().await?;
+        let legacy_root = arco_core::FlowPaths::orchestration_manifest_path();
+
+        // What the first pointer-layout publish of such a build left behind:
+        // a snapshot that names the legacy root as its predecessor, a pointer
+        // that selects it, and a copy of it at the legacy root.
+        let mut first = OrchestrationManifest::new("01HQLEGACYREV00000000000001");
+        first.manifest_id = "00000000000000000001".to_string();
+        first.previous_manifest_path = Some(legacy_root.to_string());
+        let first_path = orchestration_manifest_snapshot_path(&first.manifest_id);
+        let first_json = Bytes::from(serde_json::to_vec(&first).expect("serialize manifest"));
+        storage
+            .put_raw(
+                &first_path,
+                first_json.clone(),
+                WritePrecondition::DoesNotExist,
+            )
+            .await?;
+        storage
+            .put_raw(legacy_root, first_json, WritePrecondition::DoesNotExist)
+            .await?;
+        let pointer = OrchestrationManifestPointer {
+            manifest_id: first.manifest_id.clone(),
+            manifest_path: first_path.clone(),
+            epoch: 0,
+            parent_pointer_hash: None,
+            updated_at: Utc::now(),
+        };
+        let pending = storage
+            .head_raw(orchestration_manifest_pointer_path())
+            .await?
+            .expect("provisioned pending pointer");
+        let result = storage
+            .put_raw(
+                orchestration_manifest_pointer_path(),
+                Bytes::from(serde_json::to_vec(&pointer).expect("serialize pointer")),
+                WritePrecondition::MatchesVersion(pending.version),
+            )
+            .await?;
+        assert!(matches!(result, WriteResult::Success { .. }));
+
+        for index in 0..2 {
+            let paths = write_events(&storage, make_history_run_events(index)).await?;
+            compactor.compact_events(paths).await?;
+        }
+        let head = load_current_manifest(&storage).await?;
+        let head_path = orchestration_manifest_snapshot_path("00000000000000000003");
+        let second_path = orchestration_manifest_snapshot_path("00000000000000000002");
+        assert_eq!(head.manifest_id, "00000000000000000003");
+        assert_eq!(head.previous_manifest_path, Some(second_path.clone()));
+        let second: OrchestrationManifest =
+            serde_json::from_slice(&storage.get_raw(&second_path).await?)
+                .expect("parse second manifest");
+        assert_eq!(second.previous_manifest_path, Some(first_path));
+
+        let report = OrchestrationReconciler::new(storage.clone())
+            .check()
+            .await
+            .unwrap_or_else(|error| panic!("check over a pre-v0.1.5 chain failed: {error}"));
+        assert_eq!(report.current_manifest_path, Some(head_path));
+        assert!(report.orphan_manifest_snapshots.is_empty(), "{report:?}");
+        assert!(report.orphan_base_dirs.is_empty(), "{report:?}");
+        assert!(report.orphan_l0_dirs.is_empty(), "{report:?}");
+
+        Ok(())
+    }
+
     #[tokio::test]
     async fn provision_refuses_pre_pointer_legacy_manifest() -> Result<()> {
         let storage = ScopedStorage::new(Arc::new(MemoryBackend::new()), "tenant", "workspace")?;
@@ -7353,7 +7536,8 @@ mod tests {
         let limits = RetentionLimits {
             terminal_run_days: 30,
         };
-        prune_terminal_runs(&mut state, now, &limits);
+        let expired = expired_terminal_runs(&state, now, &limits);
+        prune_terminal_runs(&mut state, &expired);
 
         assert!(!state.runs.contains_key("run_expired"));
         assert!(!state.runs.contains_key("run_no_completion"));
@@ -7404,13 +7588,14 @@ mod tests {
                 Some(now - chrono::Duration::days(400)),
             ),
         );
-        prune_terminal_runs(
-            &mut disabled_state,
+        let expired = expired_terminal_runs(
+            &disabled_state,
             now,
             &RetentionLimits {
                 terminal_run_days: 0,
             },
         );
+        prune_terminal_runs(&mut disabled_state, &expired);
         assert!(disabled_state.runs.contains_key("run_expired"));
     }
 

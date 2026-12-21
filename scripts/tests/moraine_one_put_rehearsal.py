@@ -3,7 +3,7 @@
 import json
 import threading
 import uuid
-from collections import Counter
+from collections import Counter, defaultdict
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from types import SimpleNamespace
@@ -13,7 +13,7 @@ from moraine_one_put_loopback import BUCKET, Fixture, error
 
 
 @contextmanager
-def rehearsal(evidence, *, gc_workspace=None):
+def rehearsal(evidence, *, gc_workspace=None, record_requests=False):
     if gc_workspace:
         from catalog_inline_retention import DiskFixture
 
@@ -22,6 +22,7 @@ def rehearsal(evidence, *, gc_workspace=None):
         fixture = Fixture()
     root = "local/moraine-one-put-" + uuid.uuid4().hex
     observed = Counter()
+    requests = defaultdict(list)
     failures = []
     retry_once = True
 
@@ -80,6 +81,21 @@ def rehearsal(evidence, *, gc_workspace=None):
                     status, headers, data = fixture.dispatch(actor, row, body)
                 with fixture.lock:
                     observed[self.command, status] += 1
+                    if record_requests:
+                        workspace, path = key.removeprefix(
+                            f"{root}/tenant=moraine/workspace="
+                        ).split("/", 1)
+                        requests[workspace].append(
+                            {
+                                "method": self.command,
+                                "object": path,
+                                "status": status,
+                                "applied": row["applied"],
+                                "if_match": row["if_match"] is not None,
+                                "if_none_match": row["if_none_match"],
+                                "range": row["range"],
+                            }
+                        )
                 self.send_response(status)
                 self.send_header("Content-Length", str(len(data)))
                 for key, value in headers.items():
@@ -102,6 +118,7 @@ def rehearsal(evidence, *, gc_workspace=None):
                 bucket=BUCKET,
                 prefix=root,
                 generation=0,
+                requests=requests,
                 renew=lambda: None,
                 admit=lambda: None,
                 env={

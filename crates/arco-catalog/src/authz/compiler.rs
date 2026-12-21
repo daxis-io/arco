@@ -244,7 +244,8 @@ pub(crate) fn compile_permissions_with_active(
 
     let mut rows = Vec::new();
     for object in input.securables {
-        if principal_is_active(&object.owner_principal_id) {
+        if !object.owner_principal_id.is_empty() && principal_is_active(&object.owner_principal_id)
+        {
             rows.push(owner_row(object, input.identity.snapshot_version()));
         }
     }

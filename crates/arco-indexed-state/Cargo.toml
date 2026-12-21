@@ -1,0 +1,30 @@
+[package]
+name = "arco-indexed-state"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+description = "Experimental indexed catalog protocol, without production retention admission"
+
+[dependencies]
+arco-core = { path = "../arco-core" }
+base64 = "0.22"
+bytes = { version = "1.12", features = ["serde"] }
+hex = "0.4"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["raw_value"] }
+sha2 = "0.10"
+
+[dev-dependencies]
+async-trait = "0.1"
+tokio = { version = "1.52", features = ["full"] }
+
+[lints.rust]
+unsafe_code = "forbid"
+missing_docs = "deny"
+
+[lints.clippy]
+all = { level = "deny", priority = -1 }
+unwrap_used = "deny"
+expect_used = "deny"

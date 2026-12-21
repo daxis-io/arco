@@ -819,6 +819,16 @@ async fn run_repair_automation_loop(state: AppState, shutdown: Shutdown) {
     }
 }
 
+fn start_repair_automation(state: &AppState, lifecycle: &Lifecycle) {
+    if state.repair_automation.should_spawn_loop() {
+        // Tracked by the lifecycle: the drain joins it after its current pass.
+        drop(lifecycle.spawn_background(run_repair_automation_loop(
+            state.clone(),
+            lifecycle.shutdown().clone(),
+        )));
+    }
+}
+
 fn required_env(key: &str) -> Result<String> {
     std::env::var(key).map_err(|_| Error::configuration(format!("missing {key}")))
 }
@@ -1047,23 +1057,16 @@ fn start(lifecycle: &Lifecycle) -> Result<FlowService> {
     let state = AppState {
         compactor,
         storage,
-        repair_automation: repair_automation.clone(),
+        repair_automation,
         repair_backlog: Arc::new(Mutex::new(RepairBacklogState::default())),
     };
 
-    let app = build_router(state.clone(), internal_auth);
-    if repair_automation.should_spawn_loop() {
-        // Tracked by the lifecycle: the drain joins it after its current pass.
-        drop(lifecycle.spawn_background(run_repair_automation_loop(
-            state,
-            lifecycle.shutdown().clone(),
-        )));
-    }
+    start_repair_automation(&state, lifecycle);
 
     Ok(FlowService {
         name: "arco-flow-compactor",
         port,
-        app,
+        app: build_router(state, internal_auth),
         metrics: Some(metrics_handle),
     })
 }
@@ -1080,6 +1083,7 @@ mod tests {
     use super::*;
     use arco_core::Error as CoreError;
     use arco_core::WritePrecondition;
+    use arco_core::lifecycle::LifecycleConfig;
     use arco_core::storage::MemoryBackend;
     use arco_flow::orchestration::compactor::manifest::{
         OrchestrationManifest, OrchestrationManifestPointer,
@@ -1157,11 +1161,7 @@ mod tests {
             BTreeSet::new(),
             true,
         );
-        let verifier = InternalOidcVerifier::new(config).expect("test verifier");
-        Arc::new(InternalAuthState {
-            verifier: Arc::new(verifier),
-            enforce: true,
-        })
+        build_internal_auth_from_config(Some(config)).expect("test verifier")
     }
 
     fn test_report_only_internal_auth_state() -> Arc<InternalAuthState> {
@@ -1461,21 +1461,90 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn reconcile_endpoint_returns_report_in_explicit_test_report_only_mode() {
-        let router = build_router(test_state(), test_report_only_internal_auth_state());
-        let response = router
-            .oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri("/internal/reconcile")
-                    .header("content-type", "application/json")
-                    .body(Body::from(r#"{"repair":false}"#.to_string()))
-                    .expect("request build failed"),
-            )
-            .await
-            .expect("request failed");
-        assert_eq!(response.status(), StatusCode::OK);
+    #[tokio::test(start_paused = true)]
+    async fn reconcile_endpoint_runs_on_authenticated_requests_with_default_config() {
+        let state = test_state();
+        let orphan = seed_orphaned_orchestration_manifest(&state).await;
+        let lifecycle = Lifecycle::new(LifecycleConfig::default());
+        start_repair_automation(&state, &lifecycle);
+        tokio::task::yield_now().await;
+        tokio::time::sleep(state.repair_automation.interval * 2).await;
+        assert_eq!(
+            *state.repair_backlog.lock().await,
+            RepairBacklogState::default()
+        );
+
+        let router = build_router(state.clone(), test_internal_auth_state());
+        for repair in [false, true] {
+            let response = router
+                .clone()
+                .oneshot(
+                    Request::post("/internal/reconcile")
+                        .header("authorization", test_internal_authorization())
+                        .header("content-type", "application/json")
+                        .body(Body::from(
+                            serde_json::json!({ "repair": repair }).to_string(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let body = to_bytes(response.into_body(), 8192).await.unwrap();
+            let payload: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(
+                payload["report"]["orphan_manifest_snapshots"],
+                serde_json::json!([&orphan])
+            );
+            if repair {
+                assert_eq!(payload["repair_result"]["deferred_paths"], 1);
+                assert_eq!(payload["repair_result"]["deleted_objects"], 0);
+            } else {
+                assert!(payload.get("repair_result").is_none());
+            }
+        }
+        assert!(state.storage.head_raw(&orphan).await.unwrap().is_some());
+        assert_eq!(
+            *state.repair_backlog.lock().await,
+            RepairBacklogState::default()
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn repair_automation_only_runs_periodically_when_opted_in() {
+        for mode in ["disabled", "dry_run", "enforce"] {
+            let mut state = test_state();
+            state.repair_automation = RepairAutomationConfig::from_env_reader(|key| match key {
+                ARCO_FLOW_COMPACTOR_REPAIR_AUTOMATION_MODE_ENV => Some(mode.to_string()),
+                ARCO_FLOW_COMPACTOR_REPAIR_AUTOMATION_INTERVAL_SECS_ENV => Some("1".to_string()),
+                _ => None,
+            })
+            .unwrap();
+            let orphan = seed_orphaned_orchestration_manifest(&state).await;
+            let lifecycle = Lifecycle::new(LifecycleConfig::default());
+            start_repair_automation(&state, &lifecycle);
+
+            tokio::task::yield_now().await;
+            assert_eq!(
+                *state.repair_backlog.lock().await,
+                RepairBacklogState::default()
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(1_500)).await;
+            let backlog = state.repair_backlog.lock().await.clone();
+            assert_eq!(
+                backlog.refresh(Utc::now()).map(|snapshot| snapshot.count),
+                (mode != "disabled").then_some(1),
+                "{mode}"
+            );
+            assert!(state.storage.head_raw(&orphan).await.unwrap().is_some());
+            state.storage.delete(&orphan).await.unwrap();
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            assert_eq!(
+                *state.repair_backlog.lock().await,
+                RepairBacklogState::default()
+            );
+            lifecycle.shutdown().trigger();
+        }
     }
 
     #[tokio::test]
@@ -1507,42 +1576,6 @@ mod tests {
                 "arco_flow_orch_compactor_request_contract_rejections_total{endpoint=\"compact\",reason=\"legacy_epoch_alias\"}"
             ),
             "expected emitted sample in metrics output, got {rendered}"
-        );
-    }
-
-    #[tokio::test]
-    async fn reconcile_endpoint_defaults_to_full_scope() {
-        let state = test_state();
-        let orphan_manifest_path = seed_orphaned_orchestration_manifest(&state).await;
-        let router = build_router(state.clone(), test_report_only_internal_auth_state());
-
-        let response = router
-            .oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri("/internal/reconcile")
-                    .header("content-type", "application/json")
-                    .body(Body::from(r#"{"repair":true}"#.to_string()))
-                    .expect("request build failed"),
-            )
-            .await
-            .expect("request failed");
-        assert_eq!(response.status(), StatusCode::OK);
-        let body = to_bytes(response.into_body(), usize::MAX)
-            .await
-            .expect("read reconcile body");
-        let payload: serde_json::Value =
-            serde_json::from_slice(&body).expect("deserialize reconcile body");
-        assert_eq!(payload["repair_result"]["deferred_paths"], 1);
-        assert_eq!(payload["repair_result"]["skipped_paths"], 0);
-        assert!(
-            state
-                .storage
-                .head_raw(&orphan_manifest_path)
-                .await
-                .expect("head orphan manifest")
-                .is_some(),
-            "default orchestration reconcile repair scope must include generic cleanup work and defer deletion until the quarantine expires"
         );
     }
 
@@ -1601,23 +1634,25 @@ mod tests {
         assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
     }
 
+    fn test_internal_authorization() -> String {
+        let token = jsonwebtoken::encode(
+            &jsonwebtoken::Header::new(jsonwebtoken::Algorithm::HS256),
+            &serde_json::json!({
+                "sub": "svc-flow-compactor",
+                "iss": "https://accounts.google.com",
+                "aud": "https://flow-compactor.internal",
+                "exp": (Utc::now() + Duration::minutes(5)).timestamp(),
+            }),
+            &jsonwebtoken::EncodingKey::from_secret(b"test-secret"),
+        )
+        .expect("sign internal token");
+        format!("Bearer {token}")
+    }
+
     fn refresh_request(authenticated: bool) -> Request<Body> {
-        let mut request = Request::builder()
-            .method("POST")
-            .uri("/internal/refresh-fold-capability");
+        let mut request = Request::post("/internal/refresh-fold-capability");
         if authenticated {
-            let token = jsonwebtoken::encode(
-                &jsonwebtoken::Header::new(jsonwebtoken::Algorithm::HS256),
-                &serde_json::json!({
-                    "sub": "svc-flow-compactor",
-                    "iss": "https://accounts.google.com",
-                    "aud": "https://flow-compactor.internal",
-                    "exp": (Utc::now() + Duration::minutes(5)).timestamp(),
-                }),
-                &jsonwebtoken::EncodingKey::from_secret(b"test-secret"),
-            )
-            .expect("sign internal token");
-            request = request.header("authorization", format!("Bearer {token}"));
+            request = request.header("authorization", test_internal_authorization());
         }
         request.body(Body::empty()).expect("refresh request")
     }
@@ -1840,7 +1875,7 @@ mod tests {
             .delete(arco_flow::orchestration_manifest_pointer_path())
             .await
             .unwrap();
-        let router = build_router(state, test_report_only_internal_auth_state());
+        let router = build_router(state, test_internal_auth_state());
         for (path, body, status) in [
             ("/export", "", StatusCode::CONFLICT),
             (
@@ -1854,6 +1889,7 @@ mod tests {
                 .clone()
                 .oneshot(
                     Request::post(path)
+                        .header("authorization", test_internal_authorization())
                         .header("content-type", "application/json")
                         .body(Body::from(body))
                         .unwrap(),

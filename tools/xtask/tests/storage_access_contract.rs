@@ -3371,6 +3371,11 @@ fn orchestration_families() -> Vec<Family> {
                     Item::Fn("check"),
                     "let manifest_paths = self.list_paths(ORCHESTRATION_MANIFEST_PREFIX).await?;",
                 ),
+                caller(
+                    FLOW_RECONCILER,
+                    Item::Fn("repair_with_scope"),
+                    "let manifest_paths = self.list_paths(ORCHESTRATION_MANIFEST_PREFIX).await?;",
+                ),
                 does(
                     Delete,
                     FLOW_RECONCILER,
@@ -4768,11 +4773,12 @@ struct GroupDoc {
 
 const SUMMARY_TEXT: &str = "Object-storage access each deployed Arco component needs, derived from the code. Keys are relative to the catalog bucket or container; map the operations to your provider's permissions yourself.";
 const READ_COVERAGE: &str = "non-normative: reads are recorded where a write protocol depends on them (lock fencing, compare-and-swap, create-conflict read-back) and on a few known read paths; other reads are not registered, so give each component read access to every root and prefix it uses";
-const LIMITS: [&str; 4] = [
+const LIMITS: [&str; 5] = [
     "The registry is maintained from the code by hand and checked against it; a call site that writes, deletes or lists an unregistered family is not detected until a call-site tripwire exists.",
     "Anchors prove that the named code exists; they do not prove which binary reaches it.",
     "Gated access applies only when the named configuration enables it.",
     "Conditional permission templates (key-prefix, path and list-prefix conditions) must be verified on the target provider before you rely on them.",
+    "Metastore-root library provisioning uses version-2 allocation records; deployed enrollment grants describe workspace CLI/server entry points only. Metastore-root serving and provisioning require an explicit deployment contract before activation.",
 ];
 
 fn ids<T>(items: impl IntoIterator<Item = T>, id: impl Fn(T) -> &'static str) -> Vec<String> {
@@ -6558,4 +6564,62 @@ fn kept_f() {
     assert!(!is_test_source(
         "crates/arco-catalog/src/state_store/control_mvp/maintenance.rs"
     ));
+}
+
+/// Crash points exist only for recovery qualification. No manifest may enable
+/// the `fault-injection` feature except the two feature definitions, and no
+/// image build file may name it, so no release build can select it.
+#[test]
+fn fault_injection_is_never_enabled_by_a_manifest_or_image_build() {
+    const FEATURE: &str = "fault-injection";
+    let mut problems = Vec::new();
+    for dir in ["crates", "tools"] {
+        for entry in fs::read_dir(repo_root().join(dir)).expect("read the crate directory") {
+            let manifest = entry.expect("entry").path().join("Cargo.toml");
+            let Ok(text) = fs::read_to_string(&manifest) else {
+                continue;
+            };
+            let name = manifest
+                .strip_prefix(repo_root())
+                .unwrap_or(&manifest)
+                .display()
+                .to_string();
+            let mut section = String::new();
+            for line in text.lines() {
+                let trimmed = line.trim();
+                if trimmed.starts_with('[') {
+                    section = trimmed.to_string();
+                }
+                if !trimmed.contains(FEATURE) || trimmed.starts_with('#') {
+                    continue;
+                }
+                let definition = section == "[features]"
+                    && trimmed.starts_with(&format!("{FEATURE} ="))
+                    && matches!(
+                        name.as_str(),
+                        "crates/arco-catalog/Cargo.toml" | "crates/arco-api/Cargo.toml"
+                    );
+                if !definition {
+                    problems.push(format!("{name} {section}: {trimmed}"));
+                }
+            }
+        }
+    }
+    for file in [
+        "Dockerfile",
+        "Dockerfile.local-uat",
+        "docker/Dockerfile",
+        "Dockerfile.release",
+    ] {
+        if let Ok(text) = fs::read_to_string(repo_root().join(file))
+            && text.contains(FEATURE)
+        {
+            problems.push(format!("{file} names {FEATURE}"));
+        }
+    }
+    assert!(
+        problems.is_empty(),
+        "{FEATURE} may only be defined, never enabled:\n{}",
+        problems.join("\n")
+    );
 }

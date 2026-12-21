@@ -1,0 +1,718 @@
+//! Table object authorization on the Unity Catalog facade (ADR-045 sections
+//! 3.6, 10 and 10.3).
+//!
+//! These tests drive the router with the production [`MetastorePermissionSource`]
+//! over the scope's real metastore ledger, so every grant, revoke and principal
+//! change is recompiled from committed state on the next request.
+
+// Test-target lint scope (#331): tests and their helpers signal failure by
+// panicking.
+#![allow(clippy::expect_used)]
+#![allow(clippy::too_many_lines)]
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use arco_catalog::authz::compiler::{CompiledPermissionRow, CompiledPermissionSet};
+use arco_catalog::authz::privileges::Privilege;
+use arco_catalog::metastore::events::{
+    CatalogObjectRecord, GrantRecord, LifecycleState, MetastoreEvent, MetastoreMutation,
+    PrincipalKind, PrincipalRecord,
+};
+use arco_catalog::metastore::ledger::MetastoreLedger;
+use arco_catalog::{
+    CatalogWriter, ColumnDefinition, RegisterTableInSchemaRequest, Tier1Compactor, WriteOptions,
+};
+use arco_core::storage::MemoryBackend;
+use arco_core::{ControlPlaneScope, ScopedStorage};
+use arco_uc::context::UnityCatalogRequestContext;
+use arco_uc::permissions::MetastorePermissionSource;
+use arco_uc::{UnityCatalogState, unity_catalog_router};
+use axum::Router;
+use axum::body::{Body, to_bytes};
+use axum::http::{Request, StatusCode};
+use serde_json::{Value, json};
+use tower::ServiceExt;
+
+const TENANT: &str = "tenant1";
+const WORKSPACE: &str = "workspace1";
+
+fn scoped(backend: &Arc<MemoryBackend>, tenant: &str) -> ScopedStorage {
+    ScopedStorage::new(backend.clone(), tenant, WORKSPACE).expect("scoped storage")
+}
+
+async fn append(storage: &ScopedStorage, event_id: &str, mutation: MetastoreMutation) {
+    let scope = ControlPlaneScope::workspace_alias(storage.tenant_id(), storage.workspace_id())
+        .expect("scope");
+    let ledger = MetastoreLedger::new(storage.clone()).expect("ledger");
+    let sequence = ledger
+        .latest_watermark()
+        .await
+        .expect("watermark")
+        .map_or(1, |watermark| watermark.sequence + 1);
+    let event = MetastoreEvent::new_scoped(&scope, event_id, sequence, mutation);
+    ledger.append_event(&event).await.expect("append event");
+}
+
+async fn seed_principal(storage: &ScopedStorage, principal: &str) {
+    append(
+        storage,
+        &format!("principal_{principal}"),
+        MetastoreMutation::PrincipalUpserted(PrincipalRecord {
+            principal_id: principal.to_string(),
+            name: principal.to_string(),
+            principal_kind: PrincipalKind::User,
+            owner: principal.to_string(),
+            lifecycle_state: LifecycleState::Active,
+            updated_at_ms: 1,
+            properties: BTreeMap::new(),
+        }),
+    )
+    .await;
+}
+
+async fn seed_securable(storage: &ScopedStorage, object_id: &str, object_type: &str) {
+    append(
+        storage,
+        &format!("securable_{object_type}_{object_id}"),
+        MetastoreMutation::CatalogObjectUpserted(CatalogObjectRecord {
+            object_id: object_id.to_string(),
+            object_type: object_type.to_string(),
+            qualified_name: object_id.to_string(),
+            owner: "root".to_string(),
+            lifecycle_state: LifecycleState::Active,
+            updated_at_ms: 1,
+            properties: BTreeMap::new(),
+        }),
+    )
+    .await;
+}
+
+fn grant_record(
+    object_id: &str,
+    object_type: &str,
+    principal: &str,
+    privilege: &str,
+    lifecycle_state: LifecycleState,
+) -> GrantRecord {
+    GrantRecord {
+        grant_id: format!("grant_{principal}_{object_type}_{object_id}_{privilege}"),
+        object_id: object_id.to_string(),
+        object_type: object_type.to_string(),
+        principal_id: principal.to_string(),
+        privilege: privilege.to_string(),
+        owner: "fixture".to_string(),
+        lifecycle_state,
+        updated_at_ms: 1,
+        properties: BTreeMap::new(),
+        identity_cut: None,
+    }
+}
+
+async fn grant(
+    storage: &ScopedStorage,
+    object_id: &str,
+    object_type: &str,
+    principal: &str,
+    privilege: &str,
+) {
+    append(
+        storage,
+        &format!("grant_{principal}_{object_type}_{object_id}_{privilege}"),
+        MetastoreMutation::GrantUpserted(grant_record(
+            object_id,
+            object_type,
+            principal,
+            privilege,
+            LifecycleState::Active,
+        )),
+    )
+    .await;
+}
+
+async fn revoke(
+    storage: &ScopedStorage,
+    object_id: &str,
+    object_type: &str,
+    principal: &str,
+    privilege: &str,
+) {
+    append(
+        storage,
+        &format!("revoke_{principal}_{object_type}_{object_id}_{privilege}"),
+        MetastoreMutation::GrantUpserted(grant_record(
+            object_id,
+            object_type,
+            principal,
+            privilege,
+            LifecycleState::Deleted,
+        )),
+    )
+    .await;
+}
+
+/// Creates `analytics.sales` with tables `orders` and `returns` in one scope,
+/// and registers the catalog, schema, and tables as securables. Returns the
+/// two table IDs, in that order.
+async fn seed_scope(backend: &Arc<MemoryBackend>, tenant: &str) -> (String, String) {
+    let storage = scoped(backend, tenant);
+    let compactor = Arc::new(Tier1Compactor::new(storage.clone()));
+    let writer = CatalogWriter::new(storage.clone())
+        .with_sync_compactor(compactor)
+        .with_lock_policy(std::time::Duration::from_secs(5), 3);
+    writer.initialize().await.expect("initialize");
+    writer
+        .create_catalog("analytics", Some("Analytics"), WriteOptions::default())
+        .await
+        .expect("create catalog");
+    writer
+        .create_schema("analytics", "sales", Some("Sales"), WriteOptions::default())
+        .await
+        .expect("create schema");
+    let mut ids = Vec::new();
+    for name in ["orders", "returns"] {
+        let table = writer
+            .register_table_in_schema(
+                "analytics",
+                "sales",
+                RegisterTableInSchemaRequest {
+                    name: name.to_string(),
+                    description: None,
+                    location: Some(format!("gs://arco-test/{tenant}/{WORKSPACE}/{name}")),
+                    format: Some("delta".to_string()),
+                    table_type: None,
+                    properties: None,
+                    columns: vec![ColumnDefinition {
+                        name: "id".to_string(),
+                        data_type: "LONG".to_string(),
+                        is_nullable: false,
+                        ordinal: 0,
+                        description: None,
+                    }],
+                },
+                WriteOptions::default(),
+            )
+            .await
+            .expect("register table");
+        ids.push(table.id);
+    }
+
+    seed_principal(&storage, "root").await;
+    seed_principal(&storage, "alice").await;
+    let scope = ControlPlaneScope::workspace_alias(tenant, WORKSPACE).expect("scope");
+    grant(
+        &storage,
+        scope.metastore_id(),
+        "METASTORE",
+        "root",
+        "MANAGE",
+    )
+    .await;
+    seed_securable(&storage, "analytics", "CATALOG").await;
+    seed_securable(&storage, "analytics.sales", "SCHEMA").await;
+    for id in &ids {
+        seed_securable(&storage, id, "TABLE").await;
+    }
+    let pair: [String; 2] = ids.try_into().expect("two tables seeded");
+    pair.into()
+}
+
+/// A router whose permissions come from the production source over the ledger.
+fn production_app(backend: &Arc<MemoryBackend>) -> Router {
+    let state = UnityCatalogState::new(backend.clone())
+        .with_permission_source(Arc::new(MetastorePermissionSource::new(backend.clone())));
+    unity_catalog_router(state)
+}
+
+async fn send(
+    app: &Router,
+    method: &str,
+    uri: &str,
+    tenant: &str,
+    user: Option<&str>,
+    body: Option<Value>,
+) -> (StatusCode, Value) {
+    let body = body.map_or_else(Body::empty, |value| Body::from(value.to_string()));
+    let mut request = Request::builder()
+        .method(method)
+        .uri(uri)
+        .header("content-type", "application/json")
+        .body(body)
+        .expect("request");
+    request.extensions_mut().insert(UnityCatalogRequestContext {
+        tenant: tenant.to_string(),
+        workspace: WORKSPACE.to_string(),
+        request_id: "req_table_authz".to_string(),
+        user_id: user.map(str::to_string),
+        idempotency_key: None,
+    });
+    let response = app.clone().oneshot(request).await.expect("response");
+    let status = response.status();
+    let bytes = to_bytes(response.into_body(), usize::MAX)
+        .await
+        .expect("body");
+    let value = if bytes.is_empty() {
+        Value::Null
+    } else {
+        serde_json::from_slice(&bytes).unwrap_or(Value::Null)
+    };
+    (status, value)
+}
+
+async fn grant_usage(storage: &ScopedStorage, principal: &str) {
+    grant(storage, "analytics", "CATALOG", principal, "USE_CATALOG").await;
+    grant(
+        storage,
+        "analytics.sales",
+        "SCHEMA",
+        principal,
+        "USE_SCHEMA",
+    )
+    .await;
+}
+
+fn table_path(name: &str) -> String {
+    format!("/tables/analytics.sales.{name}")
+}
+
+#[tokio::test]
+async fn get_table_needs_usage_and_a_table_grant() {
+    let backend = Arc::new(MemoryBackend::new());
+    let (orders, _returns) = seed_scope(&backend, TENANT).await;
+    let storage = scoped(&backend, TENANT);
+    let app = production_app(&backend);
+
+    // SELECT alone does not reveal a table: USE_CATALOG and USE_SCHEMA gate it.
+    grant(&storage, &orders, "TABLE", "alice", "SELECT").await;
+    let (status, _) = send(
+        &app,
+        "GET",
+        &table_path("orders"),
+        TENANT,
+        Some("alice"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    grant_usage(&storage, "alice").await;
+    let (status, body) = send(
+        &app,
+        "GET",
+        &table_path("orders"),
+        TENANT,
+        Some("alice"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["name"], "orders");
+}
+
+#[tokio::test]
+async fn hidden_and_missing_tables_answer_the_same_not_found() {
+    let backend = Arc::new(MemoryBackend::new());
+    let (_orders, _returns) = seed_scope(&backend, TENANT).await;
+    let app = production_app(&backend);
+
+    // alice holds nothing on `orders`, so it is hidden from her.
+    let (hidden_status, hidden) = send(
+        &app,
+        "GET",
+        &table_path("orders"),
+        TENANT,
+        Some("alice"),
+        None,
+    )
+    .await;
+    let (missing_status, missing) = send(
+        &app,
+        "GET",
+        &table_path("absent"),
+        TENANT,
+        Some("alice"),
+        None,
+    )
+    .await;
+
+    assert_eq!(hidden_status, StatusCode::NOT_FOUND);
+    assert_eq!(missing_status, StatusCode::NOT_FOUND);
+    // The message echoes the requested name, so compare the two bodies with
+    // only that name normalized: the shape, code and message must match.
+    assert_eq!(
+        hidden.to_string().replace("orders", "NAME"),
+        missing.to_string().replace("absent", "NAME"),
+        "a hidden table must be indistinguishable from a missing one"
+    );
+}
+
+#[tokio::test]
+async fn list_hides_an_unusable_schema_and_filters_each_table() {
+    let backend = Arc::new(MemoryBackend::new());
+    let (orders, _returns) = seed_scope(&backend, TENANT).await;
+    let storage = scoped(&backend, TENANT);
+    let app = production_app(&backend);
+    let list = "/tables?catalog_name=analytics&schema_name=sales";
+
+    // No usage: the schema is not listed, the same answer as an absent schema.
+    let (status, _) = send(&app, "GET", list, TENANT, Some("alice"), None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    grant_usage(&storage, "alice").await;
+    grant(&storage, &orders, "TABLE", "alice", "SELECT").await;
+    let (status, body) = send(&app, "GET", list, TENANT, Some("alice"), None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let names: Vec<&str> = body["tables"]
+        .as_array()
+        .expect("tables")
+        .iter()
+        .filter_map(|table| table["name"].as_str())
+        .collect();
+    assert_eq!(names, vec!["orders"], "only the granted table is listed");
+}
+
+#[tokio::test]
+async fn create_table_without_parent_usage_leaves_no_durable_effect() {
+    let backend = Arc::new(MemoryBackend::new());
+    let _ = seed_scope(&backend, TENANT).await;
+    let storage = scoped(&backend, TENANT);
+    let app = production_app(&backend);
+    let create = json!({
+        "name": "staged",
+        "catalog_name": "analytics",
+        "schema_name": "sales",
+        "table_type": "EXTERNAL",
+        "data_source_format": "DELTA",
+        "columns": [],
+        "storage_location": format!("gs://arco-test/{TENANT}/{WORKSPACE}/staged"),
+    });
+
+    // CREATE_TABLE on the schema without USE_CATALOG and USE_SCHEMA is denied.
+    grant(
+        &storage,
+        "analytics.sales",
+        "SCHEMA",
+        "alice",
+        "CREATE_TABLE",
+    )
+    .await;
+    let (status, body) = send(
+        &app,
+        "POST",
+        "/tables",
+        TENANT,
+        Some("alice"),
+        Some(create.clone()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+
+    // Nothing was created, which an authorized reader confirms.
+    grant_usage(&storage, "root").await;
+    let (status, _) = send(
+        &app,
+        "GET",
+        &table_path("staged"),
+        TENANT,
+        Some("root"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn create_table_with_usage_and_create_table_succeeds() {
+    let backend = Arc::new(MemoryBackend::new());
+    let _ = seed_scope(&backend, TENANT).await;
+    let storage = scoped(&backend, TENANT);
+    let app = production_app(&backend);
+
+    grant_usage(&storage, "alice").await;
+    grant(
+        &storage,
+        "analytics.sales",
+        "SCHEMA",
+        "alice",
+        "CREATE_TABLE",
+    )
+    .await;
+    let (status, body) = send(
+        &app,
+        "POST",
+        "/tables",
+        TENANT,
+        Some("alice"),
+        Some(json!({
+            "name": "staged",
+            "catalog_name": "analytics",
+            "schema_name": "sales",
+            "table_type": "EXTERNAL",
+            "data_source_format": "DELTA",
+            "columns": [],
+            "storage_location": format!("gs://arco-test/{TENANT}/{WORKSPACE}/staged"),
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+}
+
+#[tokio::test]
+async fn delete_needs_table_manage_and_a_denied_drop_keeps_the_table() {
+    let backend = Arc::new(MemoryBackend::new());
+    let (orders, _returns) = seed_scope(&backend, TENANT).await;
+    let storage = scoped(&backend, TENANT);
+    let app = production_app(&backend);
+
+    // SELECT and usage are not enough to drop.
+    grant_usage(&storage, "alice").await;
+    grant(&storage, &orders, "TABLE", "alice", "SELECT").await;
+    let (status, _) = send(
+        &app,
+        "DELETE",
+        &table_path("orders"),
+        TENANT,
+        Some("alice"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    grant_usage(&storage, "root").await;
+    let (status, _) = send(
+        &app,
+        "GET",
+        &table_path("orders"),
+        TENANT,
+        Some("root"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "a denied drop must leave the table");
+
+    // MANAGE on the table, with usage, drops it.
+    grant(&storage, &orders, "TABLE", "alice", "MANAGE").await;
+    let (status, body) = send(
+        &app,
+        "DELETE",
+        &table_path("orders"),
+        TENANT,
+        Some("alice"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+}
+
+#[tokio::test]
+async fn absent_table_delete_needs_schema_manage_not_a_not_found_oracle() {
+    let backend = Arc::new(MemoryBackend::new());
+    let _ = seed_scope(&backend, TENANT).await;
+    let storage = scoped(&backend, TENANT);
+    let app = production_app(&backend);
+
+    grant_usage(&storage, "alice").await;
+    let (status, _) = send(
+        &app,
+        "DELETE",
+        &table_path("absent"),
+        TENANT,
+        Some("alice"),
+        None,
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::FORBIDDEN,
+        "without schema MANAGE an absent table is a denial, not a not-found"
+    );
+
+    grant(&storage, "analytics.sales", "SCHEMA", "alice", "MANAGE").await;
+    let (status, _) = send(
+        &app,
+        "DELETE",
+        &table_path("absent"),
+        TENANT,
+        Some("alice"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn a_missing_or_stale_view_fails_closed_before_any_lookup() {
+    let backend = Arc::new(MemoryBackend::new());
+    let (orders, _returns) = seed_scope(&backend, TENANT).await;
+
+    // No permission source and no pinned view: unavailable.
+    let unpinned = unity_catalog_router(UnityCatalogState::new(backend.clone()));
+    let (status, _) = send(
+        &unpinned,
+        "GET",
+        &table_path("orders"),
+        TENANT,
+        Some("alice"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+
+    // A pinned view that is not fresh: unavailable, even though the grant exists.
+    let stale = CompiledPermissionSet::new(
+        "event_1",
+        "groups",
+        false,
+        vec![
+            row("alice", "analytics", "CATALOG", Privilege::UseCatalog),
+            row("alice", "analytics.sales", "SCHEMA", Privilege::UseSchema),
+            row("alice", &orders, "TABLE", Privilege::Select),
+        ],
+    );
+    let stale_app = unity_catalog_router(
+        UnityCatalogState::new(backend.clone()).with_compiled_permissions(stale),
+    );
+    let (status, _) = send(
+        &stale_app,
+        "GET",
+        &table_path("orders"),
+        TENANT,
+        Some("alice"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    let (status, _) = send(
+        &stale_app,
+        "GET",
+        "/tables?catalog_name=analytics&schema_name=sales",
+        TENANT,
+        Some("alice"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+}
+
+#[tokio::test]
+async fn a_missing_principal_is_denied_on_table_reads() {
+    let backend = Arc::new(MemoryBackend::new());
+    let _ = seed_scope(&backend, TENANT).await;
+    let app = production_app(&backend);
+
+    let (status, _) = send(&app, "GET", &table_path("orders"), TENANT, None, None).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn a_revoke_is_re_evaluated_on_the_next_lookup_and_listing() {
+    let backend = Arc::new(MemoryBackend::new());
+    let (orders, returns) = seed_scope(&backend, TENANT).await;
+    let storage = scoped(&backend, TENANT);
+    let app = production_app(&backend);
+    let list = "/tables?catalog_name=analytics&schema_name=sales";
+
+    grant_usage(&storage, "alice").await;
+    grant(&storage, &orders, "TABLE", "alice", "SELECT").await;
+    grant(&storage, &returns, "TABLE", "alice", "SELECT").await;
+    let (status, _) = send(
+        &app,
+        "GET",
+        &table_path("returns"),
+        TENANT,
+        Some("alice"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    revoke(&storage, &returns, "TABLE", "alice", "SELECT").await;
+
+    let (status, _) = send(
+        &app,
+        "GET",
+        &table_path("returns"),
+        TENANT,
+        Some("alice"),
+        None,
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::NOT_FOUND,
+        "the revoked lookup is hidden"
+    );
+    let (status, body) = send(&app, "GET", list, TENANT, Some("alice"), None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let names: Vec<&str> = body["tables"]
+        .as_array()
+        .expect("tables")
+        .iter()
+        .filter_map(|table| table["name"].as_str())
+        .collect();
+    assert_eq!(
+        names,
+        vec!["orders"],
+        "the revoked table leaves the listing"
+    );
+}
+
+#[tokio::test]
+async fn another_tenant_with_the_same_qualified_name_stays_isolated() {
+    let backend = Arc::new(MemoryBackend::new());
+    let (_tenant1_orders, _) = seed_scope(&backend, TENANT).await;
+    let (tenant2_orders, _) = seed_scope(&backend, "tenant2").await;
+    let tenant2 = scoped(&backend, "tenant2");
+    let app = production_app(&backend);
+
+    // alice is fully granted on the same qualified name in tenant2 only.
+    grant_usage(&tenant2, "alice").await;
+    grant(&tenant2, &tenant2_orders, "TABLE", "alice", "SELECT").await;
+
+    let (status, body) = send(
+        &app,
+        "GET",
+        &table_path("orders"),
+        "tenant2",
+        Some("alice"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let (status, _) = send(
+        &app,
+        "GET",
+        &table_path("orders"),
+        TENANT,
+        Some("alice"),
+        None,
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::NOT_FOUND,
+        "grants in another tenant must not reveal this tenant's table"
+    );
+}
+
+fn row(
+    principal: &str,
+    object_id: &str,
+    object_type: &str,
+    privilege: Privilege,
+) -> CompiledPermissionRow {
+    CompiledPermissionRow {
+        principal_id: principal.to_string(),
+        object_id: object_id.to_string(),
+        object_type: object_type.to_string(),
+        privilege,
+        source: "grant".to_string(),
+        source_grant_id: Some(format!("grant_{principal}_{object_id}_{privilege}")),
+        source_principal_id: principal.to_string(),
+        source_object_id: object_id.to_string(),
+        inheritance_path: object_id.to_string(),
+        grant_option: false,
+        group_snapshot_version: "groups".to_string(),
+    }
+}

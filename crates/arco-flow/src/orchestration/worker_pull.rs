@@ -536,6 +536,7 @@ impl<T> SelectedPull<T> {
 }
 
 /// Local Flow authority and host for one tenant/workspace.
+#[cfg_attr(test, allow(clippy::struct_excessive_bools))] // Independent production and fixture switches.
 #[derive(Clone)]
 pub struct WorkerPull {
     storage: ScopedStorage,

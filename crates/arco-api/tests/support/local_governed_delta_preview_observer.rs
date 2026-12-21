@@ -38,9 +38,8 @@ fn observer_authority(origin: &str, upstream: &str) -> Option<String> {
         .then(|| authority.to_string())
 }
 
-pub(super) fn activate(origin: &str, journal: &Path) -> bool {
-    let Some(authority) = observer_authority(origin, &std::env::var("AWS_ENDPOINT").unwrap())
-    else {
+pub(super) fn activate(origin: &str, upstream: &str, journal: &Path) -> bool {
+    let Some(authority) = observer_authority(origin, upstream) else {
         return false;
     };
     if CAPTURE.get().is_some() {

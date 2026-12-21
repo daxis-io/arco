@@ -92,9 +92,9 @@ async fn exercise(
 
     let (produced_at, original_grant) = observe_select(&permissions, &ledger, table).await;
     let original_grant = original_grant.expect("producing read has a direct TABLE SELECT grant");
-    let (status, bundle) = post_json(&router, &read_path, &reader, read.clone()).await;
-    assert_pinned_bundle(status, &bundle, identity, &produced_at);
-    assert_bundle_source(&bundle, &fixture.storage, paths.table_root()).await;
+    let (status, original_bundle) = post_json(&router, &read_path, &reader, read.clone()).await;
+    assert_pinned_bundle(status, &original_bundle, identity, &produced_at);
+    assert_bundle_source(&original_bundle, &fixture.storage, paths.table_root()).await;
     let prior_snapshot = match snapshot_source {
         Some(source) => Some(copy_fixture_objects(source).await),
         None => None,
@@ -116,23 +116,32 @@ async fn exercise(
 
     let (regranted_at, live_grant) = observe_select(&permissions, &ledger, table).await;
     assert!(regranted_at.sequence > revoked_at.sequence);
-    assert_ne!(live_grant.as_deref().unwrap(), original_grant);
+    assert_ne!(
+        live_grant.expect("owner PUT creates an active direct TABLE SELECT grant"),
+        original_grant
+    );
     let (status, bundle) = post_json(&router, &read_path, &reader, read.clone()).await;
     assert_pinned_bundle(status, &bundle, identity, &regranted_at);
 
     if let Some(prior_snapshot) = prior_snapshot {
-        // Reopen only the isolated copy, with permission views rebuilt from stored objects.
+        // The fresh server takes this copy as its backend, including for ordinary bundle reads.
         let restored_storage =
             ScopedStorage::new(prior_snapshot.clone(), TENANT, WORKSPACE).unwrap();
-        let restored_ledger = MetastoreLedger::new(restored_storage).unwrap();
+        let restored_ledger = MetastoreLedger::new(restored_storage.clone()).unwrap();
         let restored_permissions = MetastorePermissionSource::new(prior_snapshot.clone());
         let restored_router = production_rs256_router(prior_snapshot, bucket);
         let (restored_at, restored_grant) =
             observe_select(&restored_permissions, &restored_ledger, table).await;
         assert_eq!(restored_at, produced_at);
         assert_eq!(restored_grant.as_deref(), Some(original_grant.as_str()));
-        let (status, bundle) = post_json(&restored_router, &read_path, &reader, read).await;
-        assert_pinned_bundle(status, &bundle, identity, &produced_at);
+        let (status, restored_bundle) =
+            post_json(&restored_router, &read_path, &reader, read).await;
+        assert_eq!(status, StatusCode::OK, "{restored_bundle}");
+        assert_bundle_source(&restored_bundle, &restored_storage, paths.table_root()).await;
+        assert_eq!(
+            without_generated_audit_id(restored_bundle),
+            without_generated_audit_id(original_bundle)
+        );
     }
 
     let permissions = assert_reader_select_assignment(&router, &owner).await;
@@ -176,13 +185,25 @@ async fn observe_select(
         assert_eq!(row.privilege, Privilege::Select);
         assert_eq!(row.source_principal_id, READER);
         assert_eq!(row.source_object_id, table);
-        row.source_grant_id.clone().unwrap()
+        row.source_grant_id
+            .clone()
+            .expect("the compiler's direct TABLE SELECT grant row identifies its source grant")
     });
     assert!(
         rows.next().is_none(),
         "fixture has at most one effective SELECT row"
     );
     (cut, grant)
+}
+
+fn without_generated_audit_id(mut bundle: Value) -> Value {
+    // Each successful read generates its own audit event ID.
+    bundle
+        .get_mut("authorization")
+        .and_then(Value::as_object_mut)
+        .and_then(|authorization| authorization.remove("audit_event_id"))
+        .expect("successful bundle includes the read decision's audit event ID");
+    bundle
 }
 
 fn assert_pinned_bundle(
@@ -221,15 +242,30 @@ async fn assert_bundle_source(bundle: &Value, storage: &ScopedStorage, table_roo
 
 async fn copy_fixture_objects(source: &MemoryBackend) -> Arc<dyn StorageBackend> {
     let copy = Arc::new(MemoryBackend::new());
-    for object in source.list("").await.unwrap() {
+    let original_objects = source.list("").await.unwrap();
+    for object in &original_objects {
         let bytes = source.get(&object.path).await.unwrap();
         assert!(matches!(
-            copy.put(&object.path, bytes, WritePrecondition::DoesNotExist)
+            copy.put(&object.path, bytes.clone(), WritePrecondition::DoesNotExist)
                 .await
                 .unwrap(),
             WriteResult::Success { .. }
         ));
+        assert_eq!(
+            copy.get(&object.path).await.unwrap(),
+            bytes,
+            "{}",
+            object.path
+        );
     }
+    let copied_objects = copy.list("").await.unwrap();
+    assert!(
+        original_objects
+            .iter()
+            .map(|object| &object.path)
+            .eq(copied_objects.iter().map(|object| &object.path)),
+        "isolated copy must contain exactly the pre-DELETE fixture keys"
+    );
     copy
 }
 

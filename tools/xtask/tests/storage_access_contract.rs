@@ -4773,11 +4773,12 @@ struct GroupDoc {
 
 const SUMMARY_TEXT: &str = "Object-storage access each deployed Arco component needs, derived from the code. Keys are relative to the catalog bucket or container; map the operations to your provider's permissions yourself.";
 const READ_COVERAGE: &str = "non-normative: reads are recorded where a write protocol depends on them (lock fencing, compare-and-swap, create-conflict read-back) and on a few known read paths; other reads are not registered, so give each component read access to every root and prefix it uses";
-const LIMITS: [&str; 4] = [
+const LIMITS: [&str; 5] = [
     "The registry is maintained from the code by hand and checked against it; a call site that writes, deletes or lists an unregistered family is not detected until a call-site tripwire exists.",
     "Anchors prove that the named code exists; they do not prove which binary reaches it.",
     "Gated access applies only when the named configuration enables it.",
     "Conditional permission templates (key-prefix, path and list-prefix conditions) must be verified on the target provider before you rely on them.",
+    "Metastore-root library provisioning uses version-2 allocation records; deployed enrollment grants describe workspace CLI/server entry points only. Metastore-root serving and provisioning require an explicit deployment contract before activation.",
 ];
 
 fn ids<T>(items: impl IntoIterator<Item = T>, id: impl Fn(T) -> &'static str) -> Vec<String> {

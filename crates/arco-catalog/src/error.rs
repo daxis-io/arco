@@ -109,6 +109,19 @@ pub enum CatalogError {
         message: String,
     },
 
+    /// Concurrent writers kept winning the compare-and-set for the whole
+    /// conflict retry budget.
+    ///
+    /// Nothing was applied. A later retry of the same request can succeed, so
+    /// this is a retryable service condition and not a conflict the caller must
+    /// resolve. It has no replayable status, so an idempotency record never
+    /// caches it.
+    #[error("catalog conflict retry budget exhausted: {message}")]
+    ConflictBudgetExhausted {
+        /// Which loop gave up and, when known, the last conflict, for operator logs.
+        message: String,
+    },
+
     /// Restore recovery encountered authority from a retired/noncanonical
     /// durable layout that this kernel deliberately does not migrate.
     #[error("unsupported authority format: {message}")]
@@ -179,6 +192,7 @@ impl CatalogError {
             | Self::AmbiguousAuthorityOutcome { .. }
             | Self::MaintenanceBackpressure { .. }
             | Self::LockContended { .. }
+            | Self::ConflictBudgetExhausted { .. }
             | Self::UnsupportedAuthorityFormat { .. }
             | Self::FormatMarkerUnreadable { .. } => None,
         }
@@ -253,5 +267,20 @@ mod tests {
         });
         assert!(matches!(stale, CatalogError::PreconditionFailed { .. }));
         assert_eq!(stale.http_status_code(), Some(412));
+    }
+
+    #[test]
+    fn conflict_budget_exhaustion_is_not_a_cas_conflict_and_has_no_replayable_status() {
+        let busy = CatalogError::ConflictBudgetExhausted {
+            message: "control catalog conflict retry budget exhausted after 1.5 seconds"
+                .to_string(),
+        };
+        assert_eq!(busy.http_status_code(), None);
+        assert!(!matches!(busy, CatalogError::CasFailed { .. }));
+
+        let conflict = CatalogError::CasFailed {
+            message: "head moved".to_string(),
+        };
+        assert_eq!(conflict.http_status_code(), Some(409));
     }
 }

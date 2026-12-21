@@ -105,6 +105,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 The table-read, event-stream, Usage, activity-event and governed-read surfaces stay off until they are configured through `ARCO_UNITY_CATALOG_TABLE_READS_ENABLED`, `ARCO_EVENT_STREAM_BINDINGS` or `ARCO_ACTIVITY_TABLE_BINDINGS`, `ARCO_USAGE_TABLE_BINDINGS` or `ARCO_GOVERNED_CATALOG_READ`, and event streams and Usage also stay off in debug mode. The managed-delta allocation and storage-probe routes are mounted by default and return 503 without `ARCO_MANAGED_DELTA_ROOT` (the probe checks `CREATE_TABLE` before the root); managed-root approval (`PUT`) also needs that root, while revocation (`DELETE`) does not. These surfaces authorize from metastore principal, catalog-object and grant records. The owner API above writes direct table `SELECT` grants for a caller that already holds table `MANAGE`, but no production API writes principal or catalog-object records or `MODIFY`, `CREATE_TABLE` or `MANAGE` grants yet (UC `PATCH /permissions/{securable_type}/{full_name}` still returns 501), so every one of these checks, including that API's own `MANAGE` check, denies every caller until those records exist. `docs/guide/src/reference/table-read-extension.md` documents the read, event stream, Usage, managed-root and table `SELECT` contracts.
 
 ### Changed
+- **Table authorization on native and Unity Catalog routes (ADR-045):** table
+  reads, listings and table DDL are now enforced against the
+  scope's compiled grants on both surfaces through one shared rule
+  (`arco_uc::catalog_access`). A principal without the required grants gets
+  `403` for DDL and `404` for a hidden table, which is the same answer as a
+  missing one. Table DDL and reads now also require `USE_CATALOG` and
+  `USE_SCHEMA`. A missing or stale permission view fails closed with `503`.
+  Governed discovery (`/extensions/tables`) keeps its existing predicate in this
+  slice.
+  Clients that relied on authentication alone must receive grants, or metastore
+  `MANAGE`, before they can read or change tables. Catalog, schema, lineage and
+  browser routes are not changed by this entry.
 - **Breaking Rust API:** `BackfillController::reconcile` now takes
   `LedgerFreshness`, and `BackfillController::with_defaults` no longer accepts
   a compaction-lag argument. Update callers to supply the ledger-cut witness.

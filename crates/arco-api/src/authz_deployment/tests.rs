@@ -44,14 +44,14 @@ fn expected() -> Result<ExpectedGeneration> {
 
 struct Registry {
     fixture: Fixture,
-    generation: Option<&'static str>,
+    generation: Option<String>,
     duplicate_key_at: Option<&'static str>,
 }
 
 impl Registry {
     fn reply(&self, bucket: &str, key: &str) -> Response {
         let (value, generation) = match (bucket, key) {
-            (REGISTRY, CURRENT) => (&self.fixture.current, self.generation),
+            (REGISTRY, CURRENT) => (&self.fixture.current, self.generation.as_deref()),
             (REGISTRY, ALLOCATION) => (&self.fixture.allocation, Some("41")),
             (CATALOG, CLAIM) => (&self.fixture.claim, Some("40")),
             _ => return StatusCode::NOT_FOUND.into_response(),
@@ -81,48 +81,107 @@ impl Registry {
             .body(body.into())
             .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
     }
+
+    fn replace_current(&mut self, expected: Option<&str>, body: &[u8], lose_ack: bool) -> Response {
+        let Some(generation) = self
+            .generation
+            .as_deref()
+            .filter(|value| Some(*value) == expected)
+        else {
+            return StatusCode::PRECONDITION_FAILED.into_response();
+        };
+        let (Ok(generation), Ok(record)) =
+            (generation.parse::<u64>(), serde_json::from_slice(body))
+        else {
+            return StatusCode::BAD_REQUEST.into_response();
+        };
+        let generation = (generation + 1).to_string();
+        self.fixture.current = record;
+        self.generation = Some(generation.clone());
+        if lose_ack {
+            return StatusCode::GATEWAY_TIMEOUT.into_response();
+        }
+        (
+            [
+                ("etag", "\"constant\"".to_owned()),
+                ("x-goog-generation", generation),
+            ],
+            StatusCode::OK,
+        )
+            .into_response()
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct Request {
+    method: Method,
+    query: Option<String>,
+    range: bool,
+    bucket: String,
+    key: String,
+    generation_match: Option<String>,
 }
 
 // Trace every request including unexpected methods, buckets, or keys.
-async fn with_registry<T>(
+async fn trace_registry<T>(
     registry: Registry,
-    reads: usize,
+    lose_ack: bool,
     run: impl AsyncFnOnce(SocketAddr) -> Result<T>,
-) -> Result<Result<T>> {
-    let registry = Arc::new(registry);
-    let requests = Arc::new(Mutex::new(Vec::new()));
-    let trace = Arc::clone(&requests);
-    let app = Router::new().fallback(move |method: Method, uri: Uri, headers: HeaderMap| {
-        let registry = Arc::clone(&registry);
-        let trace = Arc::clone(&trace);
-        async move {
-            let decoded = object_store::path::Path::from_url_path(uri.path());
-            let (bucket, key) = decoded
-                .as_ref()
-                .ok()
-                .and_then(|path| path.as_ref().split_once('/'))
-                .unwrap_or_else(|| ("", uri.path()));
-            let Ok(mut trace) = trace.lock() else {
-                return StatusCode::INTERNAL_SERVER_ERROR.into_response();
-            };
-            trace.push((
-                method,
-                uri.query().map(str::to_owned),
-                headers.contains_key(header::RANGE),
-                bucket.to_owned(),
-                key.to_owned(),
-            ));
-            registry.reply(bucket, key)
-        }
-    });
+) -> Result<(Result<T>, Vec<Request>)> {
+    let state = Arc::new(Mutex::new((registry, Vec::new())));
+    let server_state = Arc::clone(&state);
+    let app = Router::new().fallback(
+        move |method: Method, uri: Uri, headers: HeaderMap, body: Bytes| {
+            let state = Arc::clone(&server_state);
+            async move {
+                let decoded = object_store::path::Path::from_url_path(uri.path());
+                let (bucket, key) = decoded
+                    .as_ref()
+                    .ok()
+                    .and_then(|path| path.as_ref().split_once('/'))
+                    .unwrap_or_else(|| ("", uri.path()));
+                let Ok(mut state) = state.lock() else {
+                    return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+                };
+                let (registry, trace) = &mut *state;
+                let generation_match = headers
+                    .get("x-goog-if-generation-match")
+                    .and_then(|v| v.to_str().ok());
+                trace.push(Request {
+                    method: method.clone(),
+                    query: uri.query().map(str::to_owned),
+                    range: headers.contains_key(header::RANGE),
+                    bucket: bucket.to_owned(),
+                    key: key.to_owned(),
+                    generation_match: generation_match.map(str::to_owned),
+                });
+                match method {
+                    Method::PUT if (bucket, key) == (REGISTRY, CURRENT) => {
+                        registry.replace_current(generation_match, &body, lose_ack)
+                    }
+                    Method::GET | Method::HEAD => registry.reply(bucket, key),
+                    _ => StatusCode::METHOD_NOT_ALLOWED.into_response(),
+                }
+            }
+        },
+    );
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let addr = listener.local_addr()?;
     let server = tokio::spawn(async move { axum::serve(listener, app).await });
     let result = tokio::time::timeout(std::time::Duration::from_secs(5), run(addr)).await;
     server.abort();
-    let trace = requests
+    let mut state = state
         .lock()
-        .map_err(|_| anyhow::anyhow!("request trace poisoned"))?;
+        .map_err(|_| anyhow::anyhow!("registry fixture poisoned"))?;
+    Ok((result?, std::mem::take(&mut state.1)))
+}
+
+async fn with_registry<T>(
+    registry: Registry,
+    reads: usize,
+    run: impl AsyncFnOnce(SocketAddr) -> Result<T>,
+) -> Result<Result<T>> {
+    let (result, trace) = trace_registry(registry, false, run).await?;
     let expected_requests: Vec<_> = [
         (REGISTRY, ALLOCATION),
         (CATALOG, CLAIM),
@@ -130,11 +189,17 @@ async fn with_registry<T>(
     ]
     .into_iter()
     .take(reads)
-    .map(|(bucket, key)| (Method::GET, None, false, bucket.to_owned(), key.to_owned()))
+    .map(|(bucket, key)| Request {
+        method: Method::GET,
+        query: None,
+        range: false,
+        bucket: bucket.to_owned(),
+        key: key.to_owned(),
+        generation_match: None,
+    })
     .collect();
-    assert_eq!(*trace, expected_requests);
-    drop(trace);
-    Ok(result?)
+    assert_eq!(trace, expected_requests);
+    Ok(result)
 }
 
 async fn verify(
@@ -209,6 +274,156 @@ async fn entrypoint_binds_real_gcs_token_to_exact_workspace() -> Result<()> {
     })
     .await??;
     Ok(())
+}
+
+#[tokio::test]
+async fn registry_cas_refuses_an_unbound_writer_without_io() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let approved = fixture.reviewed()?;
+    let scope = AuthorityScope::workspace("tenant-a", "alpha")?;
+    with_registry(registry(fixture), 3, async |addr| {
+        let registry = GcsStorageBackend::for_loopback_tests(REGISTRY, addr)?;
+        let catalog = GcsStorageBackend::for_loopback_tests(CATALOG, addr)?;
+        let verified = approved
+            .verify(&scope, expected()?, &registry, &catalog)
+            .await?;
+        let observed = verified.registry_version();
+        let error = observed
+            .compare_and_swap(&catalog, Bytes::from_static(b"{}"))
+            .await
+            .err()
+            .context("catalog writer was accepted for the registry object")?;
+        assert_eq!(
+            error.to_string(),
+            "registry writer differs from the observed deployment object"
+        );
+        for bytes in [Bytes::new(), Bytes::from(vec![b' '; MAX_RECORD_BYTES + 1])] {
+            assert!(observed.compare_and_swap(&registry, bytes).await.is_err());
+        }
+        Ok(())
+    })
+    .await??;
+    Ok(())
+}
+
+#[tokio::test]
+async fn registry_cas_refuses_a_replacement_even_if_the_bytes_match() -> Result<()> {
+    let scope = AuthorityScope::workspace("tenant-a", "alpha")?;
+    for operation in [None, Some("rollout"), Some("rollback")] {
+        let fixture = Fixture::new()?;
+        let approved = fixture.reviewed()?;
+        let original = Bytes::from(fixture.current.to_string());
+        let mut replacement = fixture.current.clone();
+        if let Some(operation) = operation {
+            replacement["state"] = json!("transitioning");
+            replacement["operation"] = json!(operation);
+        }
+        let replacement = Bytes::from(replacement.to_string());
+        let (result, trace) = trace_registry(registry(fixture), false, async |addr| {
+            let registry = GcsStorageBackend::for_loopback_tests(REGISTRY, addr)?;
+            let catalog = GcsStorageBackend::for_loopback_tests(CATALOG, addr)?;
+            let verified = approved.verify(&scope, expected()?, &registry, &catalog).await?;
+            // The producer uses the decimal generation in its JSON API CAS.
+            let producer = registry.put(CURRENT, replacement.clone(), WritePrecondition::MatchesVersion("42".into())).await?;
+            let WriteResult::Success { version } = producer else {
+                anyhow::bail!("competing write was refused: {producer:?}");
+            };
+            let stale = verified.registry_version().compare_and_swap(&registry, original).await?;
+            assert!(matches!(stale, WriteResult::PreconditionFailed { current_version } if current_version == version));
+            let (bytes, meta) = registry.get_bounded_with_generation(CURRENT, MAX_RECORD_BYTES).await?;
+            assert_eq!(bytes, replacement);
+            assert_eq!(meta.version, version);
+            Ok(())
+        }).await?;
+        result?;
+        assert_registry_puts(&trace, &["42", "42"]);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn registry_cas_keeps_the_fixture_fence_after_restart_or_unconfirmed_write() -> Result<()> {
+    let scope = AuthorityScope::workspace("tenant-a", "alpha")?;
+    for lose_ack in [false, true] {
+        let fixture = Fixture::new()?;
+        let approved = fixture.reviewed()?;
+        let mut held = fixture.current.clone();
+        // Match the producer's exclusion fixture. `activating` is outside its v3 grammar.
+        held["state"] = json!("activating");
+        held["attemptId"] = json!("44444444-4444-4444-8444-444444444444");
+        let held = Bytes::from(held.to_string());
+        let mut competing = fixture.current.clone();
+        competing["state"] = json!("transitioning");
+        let (result, trace) = trace_registry(registry(fixture), lose_ack, async |addr| {
+            {
+                let registry = GcsStorageBackend::for_loopback_tests(REGISTRY, addr)?;
+                let catalog = GcsStorageBackend::for_loopback_tests(CATALOG, addr)?;
+                let verified = approved
+                    .verify(&scope, expected()?, &registry, &catalog)
+                    .await?;
+                let outcome = verified
+                    .registry_version()
+                    .compare_and_swap(&registry, held.clone())
+                    .await;
+                if lose_ack {
+                    assert_eq!(
+                        outcome
+                            .err()
+                            .context("lost acknowledgement reported success")?
+                            .to_string(),
+                        "deployment registry CAS could not be confirmed"
+                    );
+                } else {
+                    assert!(matches!(outcome?, WriteResult::Success { .. }));
+                }
+            }
+            let registry = GcsStorageBackend::for_loopback_tests(REGISTRY, addr)?;
+            let catalog = GcsStorageBackend::for_loopback_tests(CATALOG, addr)?;
+            for operation in ["rollout", "rollback"] {
+                competing["operation"] = json!(operation);
+                let result = registry
+                    .put(
+                        CURRENT,
+                        Bytes::from(competing.to_string()),
+                        WritePrecondition::MatchesVersion("42".into()),
+                    )
+                    .await?;
+                assert!(matches!(result, WriteResult::PreconditionFailed { .. }));
+            }
+            let error = approved
+                .verify(&scope, expected()?, &registry, &catalog)
+                .await
+                .err()
+                .context("incompatible hold admitted as fresh deployment evidence")?;
+            assert_eq!(error.to_string(), "invalid deployment record");
+            let (bytes, meta) = registry
+                .get_bounded_with_generation(CURRENT, MAX_RECORD_BYTES)
+                .await?;
+            assert_eq!(bytes, held);
+            assert_eq!(meta.version, r#"{"e_tag":"\"constant\"","version":"43"}"#);
+            Ok(())
+        })
+        .await?;
+        result?;
+        assert_registry_puts(&trace, &["42", "42", "42"]);
+    }
+    Ok(())
+}
+
+fn assert_registry_puts(trace: &[Request], generations: &[&str]) {
+    let writes: Vec<_> = trace
+        .iter()
+        .filter(|request| !matches!(request.method, Method::GET | Method::HEAD))
+        .collect();
+    assert_eq!(writes.len(), generations.len(), "{trace:?}");
+    for (request, generation) in writes.into_iter().zip(generations) {
+        assert_eq!(request.method, Method::PUT);
+        assert_eq!(
+            (request.bucket.as_str(), request.key.as_str()),
+            (REGISTRY, CURRENT)
+        );
+        assert_eq!(request.generation_match.as_deref(), Some(*generation));
+    }
 }
 
 #[tokio::test]
@@ -320,7 +535,7 @@ async fn entrypoint_refuses_unbound_clients_before_io() -> Result<()> {
 fn registry(fixture: Fixture) -> Registry {
     Registry {
         fixture,
-        generation: Some("42"),
+        generation: Some("42".into()),
         duplicate_key_at: None,
     }
 }
@@ -397,7 +612,7 @@ async fn accepts_producer_vectors_with_the_exact_coherent_token() -> Result<()> 
         let approved = fixture.reviewed()?;
         for generation in ["42", "43"] {
             let mut registry = registry(fixture.clone());
-            registry.generation = Some(generation);
+            registry.generation = Some(generation.into());
             let token = verify(registry, &approved, &scope, expected()?, 3).await??;
             assert_eq!(
                 token,
@@ -551,7 +766,7 @@ async fn refuses_ambiguous_records_and_invalid_tokens_without_fallback() -> Resu
 
     for generation in [None, Some("0"), Some("-1"), Some("invalid")] {
         let mut registry = registry(Fixture::new()?);
-        registry.generation = generation;
+        registry.generation = generation.map(str::to_owned);
         let result = verify(registry, &approved, &scope, expected()?, 3).await?;
         let error = result.err().context("invalid token admitted")?;
         assert!(
@@ -580,6 +795,15 @@ async fn refuses_missing_conflicting_or_uncommissioned_allocations_without_write
         );
     }
     let scope = AuthorityScope::workspace("tenant-a", "alpha")?;
+    let crossed = ExpectedGeneration {
+        generation: Uuid::parse_str("22222222-2222-4222-8222-222222222222")?,
+        ..evidence
+    };
+    let error = verify(registry(Fixture::new()?), &approved, &scope, crossed, 3)
+        .await?
+        .err()
+        .context("another workspace's deployment generation was accepted")?;
+    assert_eq!(error.to_string(), "stale workspace deployment generation");
     for (side, pointer, value, reads, reason) in [
         (
             "registry",

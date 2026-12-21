@@ -1,4 +1,4 @@
-//! Read-only evidence for a future offline ADR-045 activation caller.
+//! Deployment evidence and its registry CAS for a future offline ADR-045 caller.
 //!
 //! The caller owns approval of the deployment identity projection and of the
 //! configured GCS clients. The internal entry point accepts them from the
@@ -13,6 +13,7 @@ use arco_catalog::storage_allocation::{
     verify_ready_claim,
 };
 use arco_core::canonical_json::to_canonical_bytes;
+use arco_core::storage::{StorageBackend, WritePrecondition, WriteResult};
 use arco_core::{AuthorityScope, BoundScope};
 use arco_storage_gcs::GcsStorageBackend;
 use bytes::Bytes;
@@ -174,6 +175,35 @@ impl ObservedRegistryVersion<'_> {
     /// The unchanged provider token. A future conditional claim needs separate write authority.
     pub fn as_str(&self) -> &str {
         &self.token
+    }
+
+    /// Attempts one replacement at the exact observed GCS generation. The
+    /// trusted caller supplies a separately approved writer and wire payload.
+    /// `PreconditionFailed` means this attempt did not apply. An error from
+    /// storage leaves the outcome unconfirmed. Neither the CAS nor its result
+    /// supplies activation or recovery authority.
+    pub(super) async fn compare_and_swap(
+        &self,
+        writer: &GcsStorageBackend,
+        replacement: Bytes,
+    ) -> Result<WriteResult> {
+        let (bucket, key) = self.object();
+        ensure!(
+            writer.bucket_name() == bucket,
+            "registry writer differs from the observed deployment object"
+        );
+        ensure!(
+            !replacement.is_empty() && replacement.len() <= MAX_RECORD_BYTES,
+            "invalid deployment registry replacement size"
+        );
+        writer
+            .put(
+                key,
+                replacement,
+                WritePrecondition::MatchesVersion(self.token.clone()),
+            )
+            .await
+            .context("deployment registry CAS could not be confirmed")
     }
 }
 

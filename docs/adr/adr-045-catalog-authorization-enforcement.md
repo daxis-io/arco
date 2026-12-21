@@ -522,6 +522,20 @@ record and the opaque token that versions that registry object. The broader
 evidence carries the reviewed identity, workspace allocation, deployment
 attempt, and workspace generation.
 
+The internal registry CAS uses that token to replace the same canonical object
+through a separately supplied writer for the reviewed bucket. GCS compares the
+generation even if a concurrent writer replaced the object with identical bytes.
+A lost acknowledgement leaves the result unconfirmed. The CAS carries no
+authority to proceed with activation or recovery.
+
+[The arco-ops v3 producer](https://github.com/daxis-io/arco-ops/blob/30b4a78f9a63ae89b60568319ae64878573b4cba/deployment/platform/authz-deployment.py#L313-L342)
+accepts `steady` and `transitioning`. Its test-only `activating` record exercises
+contention and has no shared wire contract. Activation requires a reviewed hold
+record on this same object that binds the operation to the deployment attempt,
+workspace generation, and allocation. Both repos need to agree on how to
+recognize an exact retry and on the durable evidence and authority required to
+release or recover the hold after an interrupted or unconfirmed write.
+
 Activation still needs a trusted way to load the reviewed projection, separate
 registry write authority, and an authorized drain attestation for the exact
 workspace allocation, deployment attempt, and generation. The future caller

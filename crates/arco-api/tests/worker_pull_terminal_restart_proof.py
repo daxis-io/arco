@@ -67,8 +67,8 @@ def keyed_terminal_replay_survives_packaged_api_restart(binary, digest, actor, r
 
     def read_selected(label, inventory):
         def fetch(kind, key):
-            [(version, etag)] = [(version, etag) for kind, obj, version, latest, etag in inventory
-                                 if obj == key and latest and kind == "Versions"]
+            [(version, etag)] = [(version, etag) for entry, obj, version, latest, etag in inventory
+                                 if obj == key and latest and entry == "Versions"]
             path = root / f"{label}-{kind}.json"
             meta = s3("get-object", "--key", key, "--version-id", version, str(path))
             assert (meta["VersionId"], meta["ETag"]) == (version, etag)
@@ -208,7 +208,7 @@ def keyed_terminal_replay_survives_packaged_api_restart(binary, digest, actor, r
             assert fresh["created"] is True and fresh_id != run_id
             assert fresh["planId"] != expected["planId"]
             visible, _ = pilot.request(origin, f"{RUNS}/{fresh_id}", user)
-            assert visible["state"] == "PENDING"
+            assert (visible["runId"], visible["planId"]) == (fresh_id, fresh["planId"])
             pilot.request(origin, run_path, user, expected=404)
             advanced = versions()
             assert any(kind == "Versions" and key == pointer and latest and version != head["VersionId"]

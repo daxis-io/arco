@@ -1,0 +1,629 @@
+//! Experimental current-revision roots selected by the existing retention owner.
+use super::{
+    Arc, CatalogError, DateTime, Deserialize, Digest, DistributedLock, Duration,
+    IndexedCaptureStore, RECORD_LIMIT, RETENTION_GC_LOCK_MAX_RETRIES, RETENTION_GC_LOCK_PATH,
+    RETENTION_GC_LOCK_TTL, Record, Result, RetentionMutationEpoch, RetentionMutationKind,
+    RootStorage, ScopedStorage, Serialize, Sha256, Utc, invalid, path,
+};
+use crate::gc::reachability::{
+    RetainedAuthorityRoot, RetainedRootKind, SelectedRetentionPin, load_selected_retention_pin,
+};
+use crate::workspace_io_budget::WorkspaceIoBudget;
+use crate::workspace_snapshot::decode_retention_pin_revision;
+use crate::workspace_snapshot::{
+    RetentionPinLatest, RetentionPinRevision, RetentionTarget, encode_retention_pin_latest,
+    encode_retention_pin_revision, retention_pin_latest_path, retention_pin_revision_path,
+};
+use std::collections::BTreeSet;
+
+const LIMIT: usize = 64 * 1024;
+const OBJECTS: usize = 256;
+const PREFIX: &str = "experiments/indexed-journal-v3/protected/";
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Object {
+    path: String,
+    version: String,
+    size: u64,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Descriptor {
+    version: u32,
+    scope: String,
+    capture_id: String,
+    capture_sha256: String,
+    created_at: DateTime<Utc>,
+    deadline: DateTime<Utc>,
+    objects: Vec<Object>,
+}
+
+fn digest(bytes: &[u8]) -> String {
+    hex::encode(Sha256::digest(bytes))
+}
+fn descriptor_path(id: &str) -> String {
+    format!("{PREFIX}{id}.json")
+}
+
+async fn read_root(
+    storage: &RootStorage,
+    selected: &SelectedRetentionPin,
+) -> Result<(Descriptor, BTreeSet<String>)> {
+    let (descriptor, paths, _) = load_root(
+        storage,
+        selected.initial_revision()?,
+        selected.latest_revision()?,
+        &mut WorkspaceIoBudget::new(),
+    )
+    .await?;
+    Ok((descriptor, paths))
+}
+
+type ObjectVersions = Vec<(String, String, u64)>;
+
+async fn load_root(
+    storage: &RootStorage,
+    initial: &RetentionPinRevision,
+    latest: &RetentionPinRevision,
+    budget: &mut WorkspaceIoBudget,
+) -> Result<(Descriptor, BTreeSet<String>, ObjectVersions)> {
+    let RetentionTarget::ExperimentalIndexedCapture(id) = latest.target() else {
+        return Err(invalid("indexed root target differs"));
+    };
+    if initial != latest || latest.revision() != 1 || latest.released_at().is_some() {
+        return Err(invalid("indexed protection pins are immutable"));
+    }
+    let descriptor_key = descriptor_path(id);
+    let (bytes, version) = budget
+        .read_exact_stable_record(storage, &descriptor_key, LIMIT)
+        .await?;
+    if digest(&bytes) != *id {
+        return Err(invalid("indexed descriptor byte/version binding"));
+    }
+    budget.reserve_bytes(descriptor_key.len() + version.len() + 128)?;
+    let mut versions = vec![(descriptor_key, version, bytes.len() as u64)];
+    let descriptor: Descriptor =
+        serde_json::from_slice(&bytes).map_err(|e| invalid(e.to_string()))?;
+    if descriptor.version != 1
+        || descriptor.scope != storage.scope().prefix()
+        || descriptor.created_at != initial.created_at()
+        || descriptor.deadline != initial.retained_until()
+        || descriptor.objects.is_empty()
+        || descriptor.objects.len() > OBJECTS
+    {
+        return Err(invalid(
+            "indexed descriptor scope, lifecycle or object bound",
+        ));
+    }
+    let capture_path = path(&descriptor.capture_id)?;
+    let mut paths = BTreeSet::new();
+    for object in &descriptor.objects {
+        ScopedStorage::validate_path(&object.path)?;
+        if !object.path.starts_with("experiments/indexed-journal-v3/")
+            || object.path.ends_with("/head.json")
+            || object.version.is_empty()
+            || !paths.insert(object.path.clone())
+        {
+            return Err(invalid("indexed descriptor object identity"));
+        }
+        let current = budget
+            .head(storage, &object.path)
+            .await?
+            .ok_or_else(|| invalid("indexed dependency missing"))?;
+        if current.version != object.version || current.size != object.size {
+            return Err(invalid("indexed dependency changed"));
+        }
+        budget.reserve_bytes(object.path.len() + current.version.len() + 128)?;
+        versions.push((object.path.clone(), current.version, current.size));
+    }
+    if !paths.contains(&capture_path) {
+        return Err(invalid("indexed closure omits its capture"));
+    }
+    let (bytes, capture_version) = budget
+        .read_exact_stable_record(storage, &capture_path, RECORD_LIMIT)
+        .await?;
+    let expected_capture = descriptor
+        .objects
+        .iter()
+        .find(|object| object.path == capture_path)
+        .ok_or_else(|| invalid("indexed closure omits its capture"))?;
+    if capture_version != expected_capture.version || bytes.len() as u64 != expected_capture.size {
+        return Err(invalid("indexed capture changed during root validation"));
+    }
+    let record: Record = serde_json::from_slice(&bytes).map_err(|e| invalid(e.to_string()))?;
+    if digest(&bytes) != descriptor.capture_sha256
+        || record.capture_id != descriptor.capture_id
+        || record.scope != descriptor.scope
+        || record.deadline != descriptor.deadline
+        || record.version != 1
+        || record.epoch == 0
+    {
+        return Err(invalid("indexed capture and protected source differ"));
+    }
+    paths.insert(descriptor_path(id));
+    paths.insert(retention_pin_latest_path(initial.pin_id())?);
+    paths.insert(retention_pin_revision_path(initial.pin_id(), 1)?);
+    Ok((descriptor, paths, versions))
+}
+
+/// Validates a selected indexed pin for background root enumeration.
+pub async fn retention_root(
+    storage: &RootStorage,
+    selected: &SelectedRetentionPin,
+) -> Result<RetainedAuthorityRoot> {
+    retention_root_bounded(
+        storage,
+        selected.initial_revision()?,
+        selected.latest_revision()?,
+        &mut WorkspaceIoBudget::new(),
+    )
+    .await
+    .map(|(root, _)| root)
+}
+
+/// Validates a selected indexed pin within the caller's GC budget.
+pub async fn retention_root_bounded(
+    storage: &RootStorage,
+    initial: &RetentionPinRevision,
+    latest: &RetentionPinRevision,
+    budget: &mut WorkspaceIoBudget,
+) -> Result<(RetainedAuthorityRoot, ObjectVersions)> {
+    let (descriptor, required_paths, versions) =
+        load_root(storage, initial, latest, budget).await?;
+    Ok((
+        RetainedAuthorityRoot {
+            kind: RetainedRootKind::ExperimentalIndexedCapture,
+            id: descriptor.capture_id,
+            authorities: Vec::new(),
+            required_paths,
+            protected_prefixes: Vec::new(),
+        },
+        versions,
+    ))
+}
+
+impl IndexedCaptureStore {
+    /// Publishes fixed-deadline experimental closure protection through the retention owner.
+    /// Reusing a pin ID returns the original source; reads never renew its deadline.
+    /// This issues no token and grants no permission to reclaim other indexed objects.
+    ///
+    /// # Errors
+    /// Rejects unfinished epochs, changed sources, expired captures, oversized closures and conflicting pins.
+    #[allow(
+        clippy::too_many_lines,
+        reason = "Publication and partial-retry settlement share one retention epoch"
+    )]
+    pub async fn protect(&self, id: &str, pin_id: &str) -> Result<()> {
+        // Validate the caller-owned operation identifier before acquiring coordination.
+        let now = Utc::now();
+        RetentionPinRevision::new(
+            pin_id,
+            1,
+            RetentionTarget::ExperimentalIndexedCapture("0".repeat(64)),
+            now,
+            now.checked_add_signed(Duration::seconds(1))
+                .ok_or_else(|| invalid("clock overflow"))?,
+            None,
+        )?;
+        let root: RootStorage = self.storage.clone().into();
+        let mut guard = DistributedLock::new(Arc::new(root.clone()), RETENTION_GC_LOCK_PATH)
+            .acquire_with_operation(
+                RETENTION_GC_LOCK_TTL,
+                RETENTION_GC_LOCK_MAX_RETRIES,
+                Some(pin_id.into()),
+            )
+            .await?;
+        let mut epoch = match RetentionMutationEpoch::claim(
+            root.clone(),
+            &mut guard,
+            RetentionMutationKind::CatalogCheckpointPublish,
+            pin_id,
+        )
+        .await
+        {
+            Ok(epoch) => epoch,
+            Err(error) => {
+                let _ = guard.release().await;
+                return Err(error);
+            }
+        };
+        let result = async {
+            let selector_path = retention_pin_latest_path(pin_id)?;
+            if root.head_raw(&selector_path).await?.is_some() {
+                let selected = load_selected_retention_pin(&root, pin_id).await?;
+                let (descriptor, _) = read_root(&root, &selected).await?;
+                if descriptor.capture_id != id || descriptor.deadline <= Utc::now() {
+                    return Err(invalid("indexed pin retry source or deadline differs"));
+                }
+                return Ok(descriptor.deadline);
+            }
+            let revision_path = retention_pin_revision_path(pin_id, 1)?;
+            if root.head_raw(&revision_path).await?.is_some() {
+                let bytes = root.get_raw(&revision_path).await?;
+                let pin = decode_retention_pin_revision(&bytes)?;
+                let selector = RetentionPinLatest::new(
+                    pin_id,
+                    1,
+                    &revision_path,
+                    format!("sha256:{}", digest(&bytes)),
+                )?;
+                let mut selected =
+                    SelectedRetentionPin::from_revision_bytes(selector.clone(), &[bytes.to_vec()])?;
+                selected.validate()?;
+                let (descriptor, _) = read_root(&root, &selected).await?;
+                if descriptor.capture_id != id
+                    || descriptor.deadline <= Utc::now()
+                    || pin.pin_id() != pin_id
+                {
+                    return Err(invalid("indexed partial pin source differs"));
+                }
+                guard.extend(RETENTION_GC_LOCK_TTL).await?;
+                epoch
+                    .put_immutable_reconciled(
+                        &selector_path,
+                        encode_retention_pin_latest(&selector)?.into(),
+                    )
+                    .await?;
+                return Ok(descriptor.deadline);
+            }
+            let (record, bytes, version) = self.read_record_bound(id, Utc::now()).await?;
+            let mut inventory = self.inventory(id).await?;
+            while inventory.paths().is_none() {
+                guard.extend(RETENTION_GC_LOCK_TTL).await?;
+                inventory.advance().await?;
+            }
+            let paths = inventory
+                .paths()
+                .ok_or_else(|| invalid("capture expired during protection"))?;
+            if paths.len() > OBJECTS {
+                return Err(invalid("indexed protection object bound"));
+            }
+            let mut objects = Vec::new();
+            for path in paths {
+                let meta = root
+                    .head_raw(&path)
+                    .await?
+                    .ok_or_else(|| invalid("indexed dependency missing"))?;
+                if meta.version.is_empty() {
+                    return Err(invalid("indexed dependency lacks version"));
+                }
+                objects.push(Object {
+                    path,
+                    version: meta.version,
+                    size: meta.size,
+                });
+            }
+            let (_, current, current_version) = self.read_record_bound(id, Utc::now()).await?;
+            if current != bytes || current_version != version {
+                return Err(invalid("indexed capture changed before protection"));
+            }
+            let descriptor = Descriptor {
+                version: 1,
+                scope: root.scope().prefix(),
+                capture_id: id.into(),
+                capture_sha256: digest(&bytes),
+                created_at: Utc::now(),
+                deadline: record.deadline,
+                objects,
+            };
+            let bytes = serde_json::to_vec(&descriptor).map_err(|e| invalid(e.to_string()))?;
+            if bytes.len() > LIMIT {
+                return Err(invalid("indexed protection descriptor bound"));
+            }
+            let key = digest(&bytes);
+            let pin = RetentionPinRevision::new(
+                pin_id,
+                1,
+                RetentionTarget::ExperimentalIndexedCapture(key.clone()),
+                descriptor.created_at,
+                descriptor.deadline,
+                None,
+            )?;
+            let bytes_pin = encode_retention_pin_revision(&pin)?;
+            let revision_path = retention_pin_revision_path(pin_id, 1)?;
+            let selector = RetentionPinLatest::new(
+                pin_id,
+                1,
+                &revision_path,
+                format!("sha256:{}", digest(&bytes_pin)),
+            )?;
+            guard.extend(RETENTION_GC_LOCK_TTL).await?;
+            epoch
+                .put_immutable_reconciled(&descriptor_path(&key), bytes.into())
+                .await?;
+            epoch
+                .put_immutable_reconciled(&revision_path, bytes_pin.into())
+                .await?;
+            if record.deadline <= Utc::now() {
+                return Err(invalid("capture expired before pin selection"));
+            }
+            epoch
+                .put_immutable_reconciled(
+                    &selector_path,
+                    encode_retention_pin_latest(&selector)?.into(),
+                )
+                .await?;
+            // Acknowledgment requires the selected immutable descriptor and complete source.
+            let selected = load_selected_retention_pin(&root, pin_id).await?;
+            read_root(&root, &selected).await?;
+            if record.deadline <= Utc::now() {
+                return Err(invalid("capture expired during protection publication"));
+            }
+            Ok(record.deadline)
+        }
+        .await;
+        let settlement = epoch.settle().await;
+        let release = guard.release().await.map_err(CatalogError::from);
+        match (result, settlement, release) {
+            (Ok(deadline), Ok(()), Ok(())) if deadline > Utc::now() => Ok(()),
+            (Ok(_), Ok(()), Ok(())) => Err(invalid("capture expired during protection settlement")),
+            (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => Err(e),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::gc::reachability::RetainedAuthorityRoots;
+    use crate::state_store::indexed_capture::test_support::Backend;
+    use arco_core::WritePrecondition;
+    use arco_indexed_state::Authority;
+
+    const PIN: &str = "pin_01ARZ3NDEKTSV4RRFFQ69G5FAV";
+    const OTHER_PIN: &str = "pin_01ARZ3NDEKTSV4RRFFQ69G5FAW";
+
+    async fn fixture(framed: bool) -> (Arc<Backend>, ScopedStorage, IndexedCaptureStore) {
+        let backend = Arc::new(Backend::default());
+        let storage = backend.storage("protected");
+        crate::CatalogWriter::new(storage.clone())
+            .initialize()
+            .await
+            .unwrap();
+        let authority = if framed {
+            Authority::new_framed_fixture(storage.clone())
+        } else {
+            Authority::new(storage.clone())
+        };
+        authority.initialize_fixture("catalog", 100).await.unwrap();
+        let store = IndexedCaptureStore::new(storage.clone(), authority).unwrap();
+        store
+            .capture("saved", Utc::now() + Duration::hours(1))
+            .await
+            .unwrap();
+        (backend, storage, store)
+    }
+
+    #[tokio::test]
+    async fn indexed_pin_protects_complete_closure_and_expires_without_renewal() {
+        for framed in [false, true] {
+            let (_, storage, store) = fixture(framed).await;
+            store
+                .authority
+                .create_schema("catalog", "before", "before")
+                .await
+                .unwrap();
+            store.authority.pack().await.unwrap();
+            store.authority.checkpoint().await.unwrap();
+            store
+                .capture("packed", Utc::now() + Duration::hours(1))
+                .await
+                .unwrap();
+            store.protect("packed", PIN).await.unwrap();
+            let root: RootStorage = storage.clone().into();
+            let selected = load_selected_retention_pin(&root, PIN).await.unwrap();
+            let (descriptor, paths) = read_root(&root, &selected).await.unwrap();
+            let protection = crate::gc::load_protection_set(&storage, Utc::now())
+                .await
+                .unwrap();
+            assert!(paths.iter().all(|path| protection.protects_object(path)));
+            let mut roots = RetainedAuthorityRoots::new(&root, Utc::now());
+            assert_eq!(roots.next().await.unwrap().unwrap().required_paths, paths);
+            assert!(roots.next().await.unwrap().is_none());
+            let mut bounded = RetainedAuthorityRoots::new(&root, Utc::now());
+            let mut budget = WorkspaceIoBudget::new();
+            let bounded_root = bounded.next_bounded(&mut budget).await.unwrap().unwrap();
+            assert_eq!(bounded_root.required_paths, paths);
+            let versions = bounded.take_record_versions();
+            assert!(descriptor.objects.iter().all(|object| versions.iter().any(
+                |(path, version, size)| path == &object.path
+                    && version == &object.version
+                    && size == &object.size
+            )));
+            let mut exhausted = WorkspaceIoBudget::new();
+            exhausted
+                .charge_operations(crate::workspace_io_budget::OPERATIONS)
+                .unwrap();
+            assert!(
+                retention_root_bounded(
+                    &root,
+                    selected.initial_revision().unwrap(),
+                    selected.latest_revision().unwrap(),
+                    &mut exhausted
+                )
+                .await
+                .is_err()
+            );
+            let selector_path = retention_pin_latest_path(PIN).unwrap();
+            let original = storage.get_raw(&selector_path).await.unwrap();
+            store
+                .authority
+                .create_schema("catalog", "later", "later")
+                .await
+                .unwrap();
+            store.protect("packed", PIN).await.unwrap();
+            assert_eq!(storage.get_raw(&selector_path).await.unwrap(), original);
+            assert!(store.protect("saved", PIN).await.is_err());
+            // Isolated memory reclamation: retain exactly the registered indexed closure.
+            for object in storage
+                .list("experiments/indexed-journal-v3/")
+                .await
+                .unwrap()
+            {
+                if !protection.protects_object(object.as_str()) {
+                    storage.delete(object.as_str()).await.unwrap();
+                }
+            }
+            let cold_authority = if framed {
+                Authority::new_framed_fixture(storage.clone())
+            } else {
+                Authority::new(storage.clone())
+            };
+            let cold = IndexedCaptureStore::new(storage.clone(), cold_authority).unwrap();
+            let mut saved = cold.resolve("packed").await.unwrap();
+            let rows = saved
+                .get_many(&["schema/name/catalog/before", "schema/name/catalog/later"])
+                .await
+                .unwrap();
+            assert!(rows[0].is_some() && rows[1].is_none());
+            let future = descriptor.deadline + Duration::seconds(1);
+            assert!(
+                RetainedAuthorityRoots::new(&root, future)
+                    .next()
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+            assert!(
+                !crate::gc::load_protection_set(&storage, future)
+                    .await
+                    .unwrap()
+                    .protects_object(&path("packed").unwrap())
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn missing_and_replaced_dependencies_block_root_resolution() {
+        let (_, storage, store) = fixture(false).await;
+        store.protect("saved", PIN).await.unwrap();
+        let root: RootStorage = storage.clone().into();
+        let selected = load_selected_retention_pin(&root, PIN).await.unwrap();
+        let (descriptor, _) = read_root(&root, &selected).await.unwrap();
+        let object = descriptor
+            .objects
+            .iter()
+            .find(|object| object.path != path("saved").unwrap())
+            .unwrap();
+        let bytes = storage.get_raw(&object.path).await.unwrap();
+        storage.delete(&object.path).await.unwrap();
+        assert!(
+            crate::gc::load_protection_set(&storage, Utc::now())
+                .await
+                .is_err()
+        );
+        storage
+            .put_raw(&object.path, bytes, WritePrecondition::DoesNotExist)
+            .await
+            .unwrap();
+        assert!(read_root(&root, &selected).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn lost_selector_response_reconciles_but_cancellation_keeps_epoch_in_flight() {
+        for lose in [false, true] {
+            let (backend, storage, store) = fixture(true).await;
+            let (reached, release) = backend.arm("/latest.json", lose);
+            let mut publication = Box::pin(store.protect("saved", PIN));
+            tokio::select! {
+                result = &mut publication => panic!("publication did not pause: {result:?}"),
+                _ = reached => {}
+            }
+            if lose {
+                release.send(()).unwrap();
+                publication.await.unwrap();
+                store.protect("saved", PIN).await.unwrap();
+            } else {
+                drop(publication);
+                drop(release);
+                let bytes = storage
+                    .get_raw(crate::retention_coordination::RETENTION_MUTATION_EPOCH_PATH)
+                    .await
+                    .unwrap();
+                let epoch: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                assert_eq!(epoch["state"], "IN_FLIGHT");
+                assert!(store.protect("saved", PIN).await.is_err());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn expiry_during_settlement_is_not_acknowledged_as_protection() {
+        let (backend, storage, store) = fixture(true).await;
+        store
+            .capture("short", Utc::now() + Duration::seconds(2))
+            .await
+            .unwrap();
+        let (selected, release_selector) = backend.arm("/latest.json", false);
+        let mut publication = Box::pin(store.protect("short", PIN));
+        tokio::select! {
+            result = &mut publication => panic!("selector did not pause: {result:?}"),
+            _ = selected => {}
+        }
+        let (settling, release_settlement) = backend.arm("mutation-epoch.json", false);
+        release_selector.send(()).unwrap();
+        tokio::select! {
+            result = &mut publication => panic!("settlement did not pause: {result:?}"),
+            _ = settling => {}
+        }
+        tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+        release_settlement.send(()).unwrap();
+        assert!(publication.await.is_err());
+        let root: RootStorage = storage.into();
+        assert!(
+            RetainedAuthorityRoots::new(&root, Utc::now())
+                .next()
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn partial_revision_reselects_original_descriptor_and_deadline() {
+        let (_, storage, store) = fixture(true).await;
+        store.protect("saved", PIN).await.unwrap();
+        let root: RootStorage = storage.clone().into();
+        let selected = load_selected_retention_pin(&root, PIN).await.unwrap();
+        let target = selected.latest_revision().unwrap().target().clone();
+        storage
+            .delete(&retention_pin_latest_path(PIN).unwrap())
+            .await
+            .unwrap();
+        store
+            .authority
+            .create_schema("catalog", "later", "later")
+            .await
+            .unwrap();
+        store.protect("saved", PIN).await.unwrap();
+        assert_eq!(
+            load_selected_retention_pin(&root, PIN)
+                .await
+                .unwrap()
+                .latest_revision()
+                .unwrap()
+                .target(),
+            &target
+        );
+        let drift = ScopedStorage::new(storage.backend().clone(), "tenant", "other").unwrap();
+        let RetentionTarget::ExperimentalIndexedCapture(id) = &target else {
+            unreachable!()
+        };
+        let descriptor_key = descriptor_path(id);
+        drift
+            .put_raw(
+                &descriptor_key,
+                storage.get_raw(&descriptor_key).await.unwrap(),
+                WritePrecondition::DoesNotExist,
+            )
+            .await
+            .unwrap();
+        let drift_root: RootStorage = drift.into();
+        assert!(read_root(&drift_root, &selected).await.is_err());
+        // Unsupported source and malformed operation IDs never select another root.
+        assert!(store.protect("missing", OTHER_PIN).await.is_err());
+        assert!(store.protect("saved", "invalid").await.is_err());
+    }
+}

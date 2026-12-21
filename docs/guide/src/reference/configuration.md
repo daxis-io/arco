@@ -355,3 +355,31 @@ progress. Reads never renew retention. Process death requires restarting this
 preparation. Neither operation registers protection; the existing GC owner still
 needs coordinated closure publication and revalidation before production
 admission. Do not use an inventory to authorize deletion.
+
+The same opt-in feature now supports `IndexedCaptureStore::protect(capture_id,
+pin_id)` for experimental current-revision closures. Supply a canonical `pin_`
+ULID as the retry identity. Preparation runs under the existing workspace
+retention lock and mutation epoch, then selects an immutable pin only after
+reading the complete captured closure. The descriptor records scope, capture
+bytes, object versions, creation time and the capture's existing deadline.
+Retries return the original source and deadline; a new capture cannot replace
+an existing pin. Incomplete immutable revisions are reconciled before selection.
+
+The existing generic GC and streamed retained-root inventory recognize these
+pins. Missing or replaced source objects fail root resolution; expiration uses
+the existing pin clock and does not renew the capture. This pilot admits at most
+256 dependency objects in a 64-KiB descriptor. The bounded control-GC planner uses its existing I/O budget and records exact
+object versions for revalidation, so indexed roots do not disable unrelated
+control reclamation. Binaries without the feature reject the unknown target rather
+than collecting through it. No production token, authority-layout selection,
+permission decision, indexed reclamation policy or restore cutover is enabled.
+
+Migration note for opt-in consumers: enabling this feature adds
+`RetentionTarget::ExperimentalIndexedCapture(String)` to the public exhaustive
+Rust enum and the `experimental_indexed_capture` JSON target kind. Existing
+exhaustive matches must handle the new variant explicitly, usually by rejecting
+it outside the experimental owner. Feature-disabled wire decoding continues to
+reject it. Keep capable GC/readers deployed while any experimental pin metadata
+exists, including expired selectors; disabling the feature is not a rollback or
+a metadata migration. Retire that metadata under retention coordination before
+removing the reader capability. Default feature consumers gain no new variant.

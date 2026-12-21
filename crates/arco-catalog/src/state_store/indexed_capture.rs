@@ -1,4 +1,6 @@
 //! Experimental coordinated captures, without production retained-root admission.
+pub(crate) mod protection;
+
 use std::sync::Arc;
 
 use arco_core::lock::DistributedLock;

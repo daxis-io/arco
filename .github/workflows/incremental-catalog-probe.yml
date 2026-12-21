@@ -3,7 +3,7 @@ name: Incremental Catalog Probe
 on:
   workflow_dispatch:
   pull_request:
-    branches: [main, experiment/incremental-catalog-state, experiment/indexed-production-schema, experiment/indexed-schema-commit-records, perf/indexed-marker-reuse-s3, experiment/put-path-isolation, experiment/compact-indexed-v3, experiment/bounded-pack-consolidation, experiment/consolidation-s3, experiment/indexed-history-checkpoint, perf/combined-maintenance-cache, perf/maintenance-successor, perf/payload-matched-put-controls, refactor/authority-token-evidence, experiment/framed-head-envelope, test/catalog-optimization-correctness, perf/framed-head-single-validation, perf/indexed-exact-batch-reads, refactor/indexed-state-library, experiment/indexed-coordinated-capture, perf/consume-validated-catalog-state]
+    branches: [main, experiment/incremental-catalog-state, experiment/indexed-production-schema, experiment/indexed-schema-commit-records, perf/indexed-marker-reuse-s3, experiment/put-path-isolation, experiment/compact-indexed-v3, experiment/bounded-pack-consolidation, experiment/consolidation-s3, experiment/indexed-history-checkpoint, perf/combined-maintenance-cache, perf/maintenance-successor, perf/payload-matched-put-controls, refactor/authority-token-evidence, experiment/framed-head-envelope, test/catalog-optimization-correctness, perf/framed-head-single-validation, perf/indexed-exact-batch-reads, refactor/indexed-state-library, experiment/indexed-coordinated-capture, experiment/indexed-capture-dependencies, experiment/indexed-resumable-inventory, perf/consume-validated-catalog-state]
     paths:
       - '.github/workflows/incremental-catalog-probe.yml'
       - 'experiments/incremental-catalog-probe/**'
@@ -67,6 +67,8 @@ jobs:
             2>&1 | tee receipts/catalog-unit.log
           cargo test --locked -p arco-catalog --features test-utils,experimental-parallel-publication \
             --lib parallel_publication -j 2 2>&1 | tee receipts/parallel-publication.log
+          cargo test --locked -p arco-catalog --features test-utils --lib \
+            rejects_unrecognized_indexed_protection_target -j 2
           cargo test --locked -p arco-core --lib root_storage::tests::same_root -j 2
           cargo test --locked -p arco-catalog --doc StateToken -j 2
           cargo test --locked -p arco-catalog --features test-utils \

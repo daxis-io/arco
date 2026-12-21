@@ -87,3 +87,26 @@ coordination when used for publication. Its accumulated observations are not
 simultaneous liveness evidence, a registered GC root, or permission to delete.
 A publisher still needs binding, protection and final revalidation before any
 production retained token can be issued.
+
+## Experimental protected closures
+
+`protect(capture_id, pin_id)` publishes an internal GC root through the existing
+retention lock, mutation epoch, immutable-write reconciliation and selected pin
+protocol. This adds an experimental target kind; it is not production slice B
+admission. The source capture deadline is preserved, without a new minimum or
+renewal. The publication path prepares the complete inventory while excluding
+cooperative reclamation and records exact object versions. It bounds a root to
+256 objects and a 64-KiB content-addressed descriptor. Large raw page closures
+fail before pin selection; packing can reduce object count. This work belongs
+to explicit source preparation, never a schema commit.
+
+Generic GC and unbounded streamed root enumeration validate the immutable pin,
+descriptor, source capture and dependency metadata, then retain their exact
+paths. Bounded control GC uses the existing workspace I/O budget and records
+object versions for final revalidation. Exhausted budgets fail closed. A lost selector ACK
+is reconciled through exact bytes. A completed immutable revision without a
+selector is retried against its original descriptor and deadline. Unresolved
+publication/cancellation leaves the existing epoch in flight and requires its
+existing recovery protocol. Unknown target kinds fail closed in feature-off
+binaries. This does not implement production retained reads, authority-domain
+layout admission, cross-layout restore, default indexed GC or token issuance.

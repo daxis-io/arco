@@ -269,12 +269,8 @@ impl CatalogStorageProvisioner {
                 return Err(refusal());
             }
             let authority = arco_indexed_state::Authority::new_framed(self.catalog.clone());
-            let mut selected = authority
-                .capture_current()
-                .await
-                .map_err(|e| Error::storage(e.to_string()))?;
-            selected
-                .get_many(&[""])
+            authority
+                .verify_current_root()
                 .await
                 .map_err(|e| Error::storage(e.to_string()))?;
             Ok(())

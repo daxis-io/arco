@@ -426,6 +426,15 @@ impl Authority {
         self.publish_genesis(root, inline).await
     }
 
+    /// Reads a fresh selection and authenticates its root page, including empty roots.
+    /// This checks the root's availability, not every descendant or retained revision.
+    pub async fn verify_current_root(&self) -> Result<Work> {
+        let mut session = self.pin().await?;
+        let root = session.head.current.state.clone();
+        self.node(&root, &mut session).await?;
+        Ok(session.work)
+    }
+
     fn with_head_codec(storage: ScopedStorage, framed: bool) -> Self {
         let scope = storage.scope().prefix();
         Self {
@@ -1609,6 +1618,7 @@ mod cache_tests {
             ));
             assert_eq!(storage.get_raw(HEAD).await?, before);
             let reopened = Authority::with_head_codec(storage, framed);
+            assert_eq!(reopened.verify_current_root().await?.nodes_authenticated, 1);
             let (value, work) = reopened.get_at(&token, "missing").await?;
             assert_eq!(value, None);
             assert_eq!(work.range_reads, 0, "empty root is inline");
@@ -1622,6 +1632,30 @@ mod cache_tests {
                 reopened.get_at(&next, "key").await?.0,
                 Some(b"value".to_vec())
             );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn root_verification_rejects_corrupt_empty_inline_page() -> Result<()> {
+        for framed in [false, true] {
+            let backend = Arc::new(cache_test_support::Backend::default());
+            let storage = backend.storage("corrupt-empty");
+            let authority = Authority::with_head_codec(storage.clone(), framed);
+            authority.initialize_empty().await?;
+            let mut head = authority.pin().await?.head;
+            head.inline.insert(
+                head.current.state.digest.clone(),
+                byte_string::encode(b"corrupt"),
+            );
+            storage
+                .put_raw(
+                    HEAD,
+                    authority.head_bytes(&head)?,
+                    arco_core::WritePrecondition::None,
+                )
+                .await?;
+            assert!(authority.verify_current_root().await.is_err());
         }
         Ok(())
     }

@@ -1702,36 +1702,72 @@ impl CatalogWriter {
                 });
             }
         };
+        self.deliver_witnessed_table_securable(
+            TableSecurableRecord {
+                table_id,
+                catalog_event_id: event_id,
+                catalog_snapshot_version: revision,
+                retired,
+            },
+            false,
+        )
+        .await
+        .map(|_| ())
+    }
+
+    /// Recovers a drop only for a previously enrolled UUID. The caller verifies
+    /// the selected drop witness before invoking this recovery.
+    pub(crate) async fn recover_witnessed_table_drop(
+        &self,
+        table_id: String,
+        event_id: EventId,
+        revision: u64,
+    ) -> Result<bool> {
+        self.deliver_witnessed_table_securable(
+            TableSecurableRecord {
+                table_id,
+                catalog_event_id: event_id,
+                catalog_snapshot_version: revision,
+                retired: true,
+            },
+            true,
+        )
+        .await
+    }
+
+    async fn deliver_witnessed_table_securable(
+        &self,
+        record: TableSecurableRecord,
+        recover_only: bool,
+    ) -> Result<bool> {
         let ledger = MetastoreLedger::new(self.storage.clone())?;
         let (state, sequence) = ledger.governance_mutation_view().await?;
+        let current = state.table_securables.get(&record.table_id);
+        if recover_only && current.is_none() {
+            return Ok(false);
+        }
         if state
             .catalog_objects
-            .get(&table_id)
+            .get(&record.table_id)
             .is_some_and(|object| object.object_type.eq_ignore_ascii_case("TABLE"))
         {
             return Err(CatalogError::PreconditionFailed {
                 message: "existing table securable requires migration".into(),
             });
         }
-        if let Some(current) = state.table_securables.get(&table_id)
-            && (current.retired || !retired)
-        {
-            return Ok(());
+        if current.is_some_and(|current| current.retired || !record.retired) {
+            return Ok(true);
         }
 
         ledger
             .append_owned(&MetastoreEvent::new_scoped(
                 &self.scope,
-                format!("catalog-table-{event_id}"),
+                format!("catalog-table-{}", record.catalog_event_id),
                 sequence,
-                MetastoreMutation::TableSecurableChanged(TableSecurableRecord {
-                    table_id,
-                    catalog_event_id: event_id,
-                    catalog_snapshot_version: revision,
-                    retired,
-                }),
+                MetastoreMutation::TableSecurableChanged(record),
             ))
-            .await
+            .await?;
+        Ok(true)
     }
 
     fn sync_compactor(&self) -> Result<&Arc<dyn SyncCompactor>> {

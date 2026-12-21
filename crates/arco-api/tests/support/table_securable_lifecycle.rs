@@ -12,6 +12,7 @@ use arco_catalog::metastore::ledger::protocol::{
 use arco_catalog::tier1_events::CatalogDdlEvent;
 use arco_catalog::{CatalogAuthority, Tier1Writer};
 use arco_core::{CatalogDomain, EventId};
+use arco_uc::{CompiledPermissionSource, MetastorePermissionSource};
 
 const ADMIN: &str = "explicit-admin";
 
@@ -185,6 +186,28 @@ async fn registered_table_can_receive_select_and_read_without_a_fixture_table_se
     let retired = ledger.replay().await.unwrap();
     assert!(retired.table_securables.get(&table.id).unwrap().retired);
     assert!(!retired.catalog_objects.contains_key(&table.id));
+
+    let permission_source = MetastorePermissionSource::new(storage.backend().clone());
+    assert!(retired.grants.values().any(|grant| {
+        grant.object_id == table.id
+            && grant.principal_id == READER
+            && grant.lifecycle_state == LifecycleState::Active
+    }));
+    let permissions = permission_source
+        .compiled_permissions(TENANT, WORKSPACE)
+        .await
+        .unwrap();
+    assert_eq!(
+        permissions
+            .rows_for_principal_object_privilege(
+                READER,
+                &table.id,
+                "TABLE",
+                arco_catalog::authz::privileges::Privilege::Select,
+            )
+            .count(),
+        0,
+    );
 
     let replacement = create(&restarted, "renamed", WriteOptions::default()).await;
     assert_ne!(replacement.id, table.id);

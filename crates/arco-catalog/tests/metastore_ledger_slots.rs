@@ -821,6 +821,111 @@ async fn table_registration_retries_after_the_slot_intent_lands() {
     assert_eq!(fixture.ledger.load_events().await.expect("events").len(), 1);
 }
 
+#[tokio::test]
+async fn selected_drop_recovers_publication_after_tombstone_commit() -> arco_catalog::Result<()> {
+    use arco_catalog::catalog_authority::CatalogAuthorityBindings;
+    use arco_catalog::metastore::projections::ProjectionRegistry;
+    use arco_catalog::metastore::publish::{
+        load_published_storage_governance, publish_current_metastore_projection,
+    };
+    use arco_catalog::tier1_writer::table_securable_delivery::deliver_selected_table_securables;
+    use arco_catalog::{
+        CatalogAuthority, CatalogWriter, RegisterTableRequest, Tier1Compactor, Tier1Writer,
+        WriteOptions,
+    };
+
+    let fixture = fixture();
+    let storage = &fixture.storage;
+    activate(storage).await;
+    publish_marker(storage).await;
+    fixture
+        .ledger
+        .append_owned(&principal("evt-1", 1, "alice"))
+        .await?;
+    publish_current_metastore_projection(storage, &ProjectionRegistry::default()).await?;
+
+    let writer = CatalogWriter::new(storage.clone())
+        .with_sync_compactor(Arc::new(Tier1Compactor::new(storage.clone())));
+    writer.initialize().await?;
+    writer
+        .create_namespace("sales", None, WriteOptions::default())
+        .await?;
+    let table = writer
+        .register_table(
+            RegisterTableRequest {
+                namespace: "sales".into(),
+                name: "orders".into(),
+                format: Some("parquet".into()),
+                description: None,
+                location: None,
+                columns: Vec::new(),
+            },
+            WriteOptions::default(),
+        )
+        .await?;
+    // Model an existing #780 enrollment, created from its actual selected DDL
+    // before the retirement maintenance path is invoked.
+    let manifest = Tier1Writer::new(storage.clone()).read_manifest().await?;
+    let event_id = manifest
+        .catalog
+        .watermark_event_id
+        .expect("registration witness")
+        .parse()?;
+    CatalogAuthority::legacy_existing(
+        storage.clone(),
+        Arc::new(Tier1Compactor::new(storage.clone())),
+    )
+    .reconcile_table_securable(event_id)
+    .await?;
+    publish_current_metastore_projection(storage, &ProjectionRegistry::default()).await?;
+    let bindings = CatalogAuthorityBindings::default();
+    let scanned = deliver_selected_table_securables(storage, &bindings, 32).await?;
+    assert_eq!(scanned.deferred_registrations, 1);
+    writer
+        .drop_table("sales", "orders", WriteOptions::default())
+        .await?;
+
+    fixture.backend.inject(
+        Fault::FailPut,
+        "manifests/metastore_projection.pointer.json",
+    );
+    assert!(
+        deliver_selected_table_securables(storage, &bindings, 32)
+            .await
+            .is_err()
+    );
+    assert!(fixture.backend.unconsumed_fault_suffixes().is_empty());
+    let watermark = fixture.ledger.latest_watermark().await?;
+    assert!(
+        fixture
+            .ledger
+            .replay()
+            .await?
+            .table_securables
+            .get(&table.id)
+            .is_some_and(|record| record.retired)
+    );
+    assert!(matches!(
+        load_published_storage_governance(storage).await,
+        Err(CatalogError::RequestFailed { http_status: 503, message })
+            if message == "storage_governance_projection_stale"
+    ));
+
+    let resumed = ScopedStorage::new(fixture.backend.clone(), TENANT, WORKSPACE)?;
+    let report = deliver_selected_table_securables(&resumed, &bindings, 32).await?;
+    assert_eq!(report.retired, 1);
+    assert_eq!(fixture.ledger.latest_watermark().await?, watermark);
+    assert_eq!(fixture.ledger.load_events().await?.len(), 3);
+    load_published_storage_governance(storage).await?;
+    assert_eq!(
+        deliver_selected_table_securables(storage, &bindings, 32)
+            .await?
+            .examined,
+        0
+    );
+    Ok(())
+}
+
 /// A writer that crashes at any step after its intent landed, including
 /// before the pending watermark, is recovered by the next governance write:
 /// its exact event publishes at its slot and the next writer plans above it.

@@ -470,6 +470,41 @@ governed table-location checks keep denying with
     projection before it validates the request, and an identical replay
     returns 200 without appending to the ledger.
 
+## Recovering witnessed legacy table drops
+
+Run this offline with the target deployment's authority-binding settings and
+operator storage credentials.
+
+```sh
+ARCO_STORAGE_BUCKET=<bucket> arco-api metastore-ledger-repair TENANT WORKSPACE OPERATOR --reconcile-table-securables 32
+```
+
+This mode requires the legacy workspace alias, an active owned-slot protocol,
+and the scope's format marker. It reads the catalog pointer, retained commit
+history, and exact witnessed events. It retires previously enrolled UUIDs through the existing metastore owner,
+then publishes the storage-governance projection. Drops of unenrolled UUIDs
+are counted in the report.
+The operator credential needs read access to the selected catalog manifests,
+snapshot history and event objects, existing owned-slot and projection access,
+and read, create and replace-by-version access to
+`admin/table-securable-retirement/v1/cursor.json` in this workspace.
+
+Rerun the same command while `more` is true. Each invocation examines at most 32
+source events and reads the selected commit history once. The existing
+projection owner replays the metastore ledger when the projection lags. After
+a ledger commit or publication error, retry the same command. An already
+retired UUID still goes through publication before the cursor advances.
+A missing event or incomplete witness history blocks recovery at that point.
+Restore the original authoritative history before retrying.
+
+The report counts deferred Parquet registrations, unsupported registrations, and
+updates grouped by whether they write Parquet or another format. Legacy updates can change format
+while preserving the UUID. Registration delivery requires a separate format
+transition contract that also covers concurrent writers and previously
+registered UUIDs. The retirement cursor carries no registration coverage.
+An existing generic TABLE record for the same UUID requires an explicit
+collision migration, including if that record is disabled or deleted.
+
 ## Blocked states that need escalation
 
 | Reason | Meaning | Action |

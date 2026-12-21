@@ -6,6 +6,8 @@ Activate once with control <socket> observe http://127.0.0.1:<port> and wait for
 before sending benchmark requests. Only reads of analytical storage use this endpoint.
 
 Match the owner response x-request-id to owner_response and provider_attempt JSONL rows.
+A single canonical, unused caller UUIDv4 is echoed unchanged. Missing, malformed and
+reused IDs are replaced. A caller supplying its own ID must verify the echo before joining.
 Require one owner_response, evidence_complete, its exact attempt_count, and a one-to-one
 join on provider_request_id with the recorder, including matching statuses. Reject
 missing or duplicate IDs and unmatched recorder traffic. Attempt intervals end at

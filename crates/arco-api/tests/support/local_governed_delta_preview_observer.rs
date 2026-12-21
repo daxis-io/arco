@@ -1,5 +1,6 @@
 //! Recorder handoff for the opt-in benchmark fixture.
 
+use std::collections::HashSet;
 use std::fs::{self, File, OpenOptions};
 use std::io::Write as _;
 use std::os::unix::fs::OpenOptionsExt as _;
@@ -8,15 +9,17 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use axum::extract::Request;
-use axum::http::{Method, header};
+use axum::http::{HeaderMap, Method, header};
 use axum::middleware::Next;
 use axum::response::Response;
 use object_store::QualificationHttpAttempt;
 use serde_json::{Value, json};
+use uuid::Uuid;
 
 struct Capture {
     authority: String,
     journal: Mutex<File>,
+    owner_ids: Mutex<HashSet<Uuid>>,
 }
 
 static CAPTURE: OnceLock<Capture> = OnceLock::new();
@@ -57,6 +60,7 @@ pub(super) fn activate(origin: &str, upstream: &str, journal: &Path) -> bool {
         .set(Capture {
             authority,
             journal: Mutex::new(file),
+            owner_ids: Mutex::new(HashSet::new()),
         })
         .is_ok()
 }
@@ -74,7 +78,7 @@ pub(super) fn campaign_identity(nonce: &str) -> Value {
                 .all(|byte| { byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte) })
     );
     let boot_id = fs::read_to_string("/proc/sys/kernel/random/boot_id").unwrap();
-    let boot_id = uuid::Uuid::parse_str(boot_id.trim()).unwrap();
+    let boot_id = Uuid::parse_str(boot_id.trim()).unwrap();
     let time_namespace = fs::read_link("/proc/self/ns/time").unwrap();
     json!({
         "nonce":nonce, "clock":"CLOCK_MONOTONIC", "unit":"ns",
@@ -113,20 +117,41 @@ fn record(event: &Value) {
         .write_all(&row)
         .is_err()
     {
-        std::process::abort();
+        std::process::exit(1);
+    }
+}
+
+fn owner_id(capture: &Capture, headers: &HeaderMap, name: &header::HeaderName) -> String {
+    let supplied = headers.get_all(name);
+    let mut supplied = supplied.iter();
+    let mut used = capture.owner_ids.lock().unwrap();
+    if let Some(raw) = supplied.next().and_then(|value| value.to_str().ok())
+        && supplied.next().is_none()
+        && let Ok(id) = Uuid::parse_str(raw)
+        && id.get_version_num() == 4
+        && (raw == id.simple().to_string() || raw == id.hyphenated().to_string())
+        && used.insert(id)
+    {
+        return raw.to_owned();
+    }
+    loop {
+        let id = Uuid::new_v4();
+        if used.insert(id) {
+            return id.simple().to_string();
+        }
     }
 }
 
 pub(super) async fn owner_request(mut request: Request, next: Next) -> Response {
-    if CAPTURE.get().is_none() {
+    let Some(capture) = CAPTURE.get() else {
         return next.run(request).await;
-    }
+    };
+    let name = header::HeaderName::from_static("x-request-id");
     let call = Arc::new(OwnerCall {
-        id: uuid::Uuid::new_v4().to_string(),
+        id: owner_id(capture, request.headers(), &name),
         attempts: AtomicUsize::new(0),
         incomplete: AtomicBool::new(false),
     });
-    let name = header::HeaderName::from_static("x-request-id");
     let value = header::HeaderValue::from_str(&call.id).unwrap();
     request.headers_mut().insert(name.clone(), value.clone());
     let start_ns = monotonic_ns();
@@ -190,7 +215,7 @@ pub(super) fn select_attempt(
     }
     let Ok(call) = OWNER_CALL.try_with(Arc::clone) else {
         // A read outside the owner call cannot be attributed to a measured arm.
-        std::process::abort();
+        std::process::exit(1);
     };
     call.attempts.fetch_add(1, Ordering::Relaxed);
     let mut attempt = Attempt {
@@ -362,7 +387,8 @@ async fn observed_owner_wire_correlation() {
             }),
         )
         .layer(axum::middleware::from_fn(owner_request));
-    let pre_admission = call_owner(&app, "/read").await;
+    let caller_id = "11111111111141118111111111111111";
+    let pre_admission = call_owner(&app, "/read", caller_id).await;
     assert_eq!(pre_admission.status(), 502);
     assert!(!pre_admission.headers().contains_key("x-request-id"));
     assert_eq!(calls.load(Ordering::Relaxed), 0);
@@ -373,9 +399,13 @@ async fn observed_owner_wire_correlation() {
     assert!(!journal.exists());
     assert!(activate(&observer_origin, &upstream, &journal));
     assert!(!activate(&observer_origin, &upstream, &journal));
-    let read = call_owner(&app, "/read").await;
-    let failed = call_owner(&app, "/read").await;
-    let denied = call_owner(&app, "/denied").await;
+    let denied_id = "22222222222242228222222222222222";
+    let read = call_owner(&app, "/read", caller_id).await;
+    let failed = call_owner(&app, "/read", caller_id).await;
+    let denied = call_owner(&app, "/denied", denied_id).await;
+    assert_eq!(read.headers()["x-request-id"], caller_id);
+    assert_ne!(failed.headers()["x-request-id"], caller_id);
+    assert_eq!(denied.headers()["x-request-id"], denied_id);
     assert_eq!(
         [read.status(), failed.status(), denied.status()],
         [200, 502, 403]
@@ -409,7 +439,6 @@ async fn observed_owner_wire_correlation() {
         (denied, denied_row, 0, true),
     ] {
         let id = reply.headers()["x-request-id"].to_str().unwrap();
-        assert_ne!(id, "caller-supplied");
         assert_eq!(row["event"], "owner_response");
         assert_eq!(row["owner_request_id"], id);
         assert_eq!(row["attempt_count"], attempts);
@@ -427,14 +456,14 @@ async fn observed_owner_wire_correlation() {
     observed.abort();
 }
 
-async fn call_owner(app: &axum::Router, path: &str) -> Response {
+async fn call_owner(app: &axum::Router, path: &str, id: &str) -> Response {
     use tower::ServiceExt as _;
 
     app.clone()
         .oneshot(
             Request::builder()
                 .uri(path)
-                .header("x-request-id", "caller-supplied")
+                .header("x-request-id", id)
                 .body(axum::body::Body::empty())
                 .unwrap(),
         )

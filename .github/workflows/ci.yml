@@ -217,6 +217,28 @@ jobs:
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
           clean: false
+      - name: Start the versioned loopback S3 fixture
+        run: |
+          docker compose up --detach --wait --wait-timeout 180 minio-init
+          docker compose exec -T minio-init mc version enable emulator/arco-conformance
+      - name: Keyed terminal replay across packaged API restart
+        env:
+          SOURCE_HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
+          AWS_ENDPOINT: http://127.0.0.1:9000
+          AWS_ACCESS_KEY_ID: arco-emulator
+          AWS_SECRET_ACCESS_KEY: arco-emulator-password
+        run: |
+          set -o pipefail
+          umask 077
+          test "$(git rev-parse HEAD)" = "$SOURCE_HEAD"
+          actor="$(cargo test --locked -p arco-api --all-features --lib --no-run --message-format=json |
+            jq -er 'select(.reason == "compiler-artifact" and .target.name == "arco_api" and .executable != null) | .executable')"
+          binary="$(cargo build --locked -p arco-api --features full --bin arco-api --message-format=json |
+            jq -er 'select(.reason == "compiler-artifact" and .target.name == "arco-api" and .executable != null) | .executable')"
+          digest="$(sha256sum "$binary" | cut -d ' ' -f 1)"
+          root="$(mktemp -d "$RUNNER_TEMP/worker-pull-terminal.XXXXXX")"
+          python3 -B crates/arco-api/tests/worker_pull_terminal_restart_proof.py \
+            "$binary" "$digest" "$actor" "$root" "conformance/s3/terminal-restart-${{ github.run_id }}-${{ github.run_attempt }}"
       - name: Rehearse catalog reconciliation against versioned loopback S3
         id: recovery-s3-proof
         env:
@@ -235,8 +257,6 @@ jobs:
           umask 077
           test "$(git rev-parse HEAD)" = "$SOURCE_HEAD"
           test -z "$(git status --porcelain --untracked-files=all)"
-          docker compose up --detach --wait --wait-timeout 180 minio-init
-          docker compose exec -T minio-init mc version enable emulator/arco-conformance
           EMULATOR_IMAGE="$(docker inspect "$(docker compose ps -q minio)" --format '{{.Config.Image}}')"
           export EMULATOR_IMAGE
           ARCO_RECOVERY_PROCESS_TRACE_DIR="$(mktemp -d "$RUNNER_TEMP/recovery-s3.XXXXXX")"

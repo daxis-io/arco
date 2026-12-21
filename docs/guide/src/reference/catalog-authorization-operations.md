@@ -179,13 +179,25 @@ pre-state, including any existing destination rows. The report is not an
 apply artifact for this binary. There is no apply, verify, receipt, binding,
 reparenting or cutover command in this feature.
 
+Regenerate a saved report when the selected cut changes, an input changes
+(for example approvals, identity binding, or the clock bound), or a planner
+upgrade changes the evidence or dispositions for that scope. In particular,
+rerun reports from before the direct-ID admission check if they contain
+direct grants, and reports that treated known unbound-principal losses as
+conditional. The v2 schema remains readable, but frozen preflight requires
+the entire report to match a fresh plan with the expected options. A
+different proof or impact classification changes the plan ID and needs a new
+review under ADR-045 §14.4.
+
 Set `--clock-skew-ms` only when you can bound cross-authority timestamp
 uncertainty for the source history, including timestamp precision, clock
 offset and the delay between a catalog revision's stamp and publication. The
-value in the example is illustrative, not a deployment default. Without an
-adequate bound, omit the option and supply exact approvals for name-keyed
-rows. The proof window includes both the effective grant event's timestamp
-and the storage-reported timestamp when its bytes landed. A copy often resets
+value in the example is illustrative. The option has no default, and
+historical catalog, schema and table proofs require a positive bound, including
+proofs for direct IDs. Without an adequate bound, omit the option. Supply
+exact approvals for eligible name-keyed rows and reconcile unproven direct
+addresses separately. The proof window includes both the effective grant
+event's timestamp and the storage-reported timestamp when its bytes landed. A copy often resets
 object Last-Modified times. Use historical inference only when the backend
 observations preserve the original timestamps, or you can substantiate a
 bound that covers their error. Otherwise omit `--clock-skew-ms` even if the
@@ -244,12 +256,39 @@ for the comparison or its base. A predecessor used only to authenticate a
 timestamp edge requires no snapshot rows. If the required rows are available
 and chronology cannot close the window, the row reports the chronology
 reason. Control/v1 timestamp regression takes precedence for every
-time-based mapping. An older gap can leave a recent mapping provable.
-Exact approvals and direct dispositions use their own pre-state.
-Missing or unverifiable metastore events suppress mapping proposals and the
-comparison.
-No schema or parent is invented. Opaque names indistinguishable from stable
-IDs are not inferred.
+time-based mapping. An older gap can leave a recent catalog address provable.
+
+A direct address must name a live ID and be unambiguous at effective
+admission. Catalogs, schemas and tables use the retained catalog window.
+External locations, managed roots and storage credentials use the settled
+metastore ledger immediately before the grant, independently of
+`--clock-skew-ms`. A competing historical name or an object created after
+admission leaves the address unresolved even if the ID is live today. Missing proof
+leaves the grant in `unresolved_grants`. Exact approvals retain their own
+pre-state rules. Missing or unverifiable metastore events suppress proposals
+and the comparison. No schema or parent is invented. Opaque names
+indistinguishable from stable IDs are not inferred.
+
+A grant targeting the synthetic `METASTORE` root reports
+`direct_id_kind_unsupported`. The workspace alias or native metastore ID
+selects the scope, and the ledger scope and principal identity pin authenticate
+event placement and grantee admission. The selected catalog history contains
+no historical root address record. The ledger reuses the same grant payload
+for legacy rows and native bootstrap grants, so a matching scope ID or a
+principal pin cannot identify a verified typed target at admission. Supporting
+these rows as direct grants would require an authenticated target witness and
+a contract for recognizing it in planning.
+
+Keep the scope at its current release while the grant is unresolved. Review
+the exact grant and its legacy effect with the authority owner. If the effect
+must survive, establish independently authorized replacement access through
+the grant service where it is available, and verify that a bound administrator
+can authenticate before retiring any old admin grant. Use the separate
+bootstrap recovery procedure if admin access has been lost. An authorized
+cleanup or adjudication under ADR-045 §12.3 must address the legacy row itself.
+A larger clock bound, an exact name-mapping approval, or a replacement grant
+alone cannot clear the finding. Rerun planning after the authorized
+disposition, and keep the scope out of release 2 if the row remains unresolved.
 
 Review the exact legacy row, its effective admission, and the destination
 before supplying an approval. Copy `legacy_row_sha256` and `admission_event_id`
@@ -307,9 +346,12 @@ authorization or policy changes.
 `incomplete` identifies the affected grant IDs, principals or objects where
 known. The ordinary `additions` and `removals` each reflect a modeled allow
 on one side and a modeled deny on the other for the affected principal and
-object. `conditional_additions`
-and `conditional_removals` compare known inputs where a gap makes the delta
-conditional. In these four lists, `legacy_matching_grant_ids` are known
+object. A known legacy allow for an unbound principal is a definitive
+`removals` entry at the selected cut. The new evaluator denies that principal
+before it evaluates grants, even if a separate target proof is unresolved
+and the overall comparison is incomplete. `conditional_additions` and
+`conditional_removals` compare known inputs where a gap could change the
+delta. In these four lists, `legacy_matching_grant_ids` are known
 baseline rows that match the capability, and `release2_chain_grant_ids` are
 typed inputs considered on the chain, including possible usage gates. Owner
 fields record ownership on each side. These lists show evidence, without
@@ -325,7 +367,10 @@ path is excluded from this list. `unquantifiable_legacy_rows` identifies rows
 that lack a credible object or a modeled legacy effect, with the reason.
 An unavailable current catalog or incomplete ledger can prevent all delta
 evaluation. An empty delta list in an incomplete report establishes no
-absence of impact.
+absence of impact. Review all three loss lists and the unresolved findings
+before accepting the impact report for the shadow-review attestation in
+ADR-045 §14.4. The CLI exit status reports plan completeness and blockers.
+Acceptance of modeled access losses is an operator decision.
 
 `duplicate_destination_evidence` lists sorted distinct source row IDs for
 each scoped target, principal and canonical privilege reached by multiple
@@ -344,8 +389,9 @@ unresolved blockers. Active schema/table `BROWSE` rows need a separate
 disposition. The planner does not convert them to catalog `BROWSE` because
 that would also expose siblings.
 
-For metastore grants, the admission pin must name the exact same-tenant
-manifest and sequence in authenticated retained ancestry, and the grantee
+For grants in a native metastore scope, the principal admission pin must
+name the exact same-tenant manifest and sequence in authenticated retained
+ancestry, and the grantee
 must have been eligible at that cut with the recorded membership revision.
 A later metadata-only update cannot substitute a pin. A legitimate older
 pin can prove admission without equaling the current head. Current

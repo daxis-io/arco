@@ -215,10 +215,13 @@ fn direct_select_change(
         if record.identity_cut.is_some() {
             return Err(conflict());
         }
-        if record.lifecycle_state != LifecycleState::Active {
+        if record.lifecycle_state == LifecycleState::Deleted {
             continue;
         }
-        if !record.object_type.eq_ignore_ascii_case("TABLE") || existing.is_some() {
+        if !record.object_type.eq_ignore_ascii_case("TABLE")
+            || existing.is_some()
+            || (granting && record.lifecycle_state == LifecycleState::Disabled)
+        {
             return Err(conflict());
         }
         existing = Some(record);
@@ -395,4 +398,173 @@ pub async fn update_permissions(
     original_uri: OriginalUri,
 ) -> UnityCatalogError {
     common::known_but_unsupported(&method, &uri, &original_uri)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use arco_catalog::metastore::events::{GrantIdentityCut, PrincipalRecord};
+
+    const TABLE: &str = "01936e4b-dece-79f9-bafe-973bcea9ef42";
+    const READER: &str = "reader";
+    const ACTOR: &str = "admin";
+
+    fn grant(grant_id: &str, lifecycle_state: LifecycleState) -> GrantRecord {
+        GrantRecord {
+            grant_id: grant_id.into(),
+            object_id: TABLE.into(),
+            object_type: "table".into(),
+            principal_id: READER.into(),
+            privilege: "select".into(),
+            owner: "original-admin".into(),
+            lifecycle_state,
+            updated_at_ms: 1,
+            properties: BTreeMap::from([("source".into(), "fixture".into())]),
+            identity_cut: None,
+        }
+    }
+
+    fn metastore(grants: impl IntoIterator<Item = GrantRecord>) -> MetastoreState {
+        MetastoreState {
+            grants: grants
+                .into_iter()
+                .map(|record| (record.grant_id.clone(), record))
+                .collect(),
+            ..MetastoreState::default()
+        }
+    }
+
+    fn change(state: &MetastoreState, granting: bool) -> UnityCatalogResult<Option<GrantRecord>> {
+        direct_select_change(state, TABLE.into(), READER.into(), ACTOR, granting)
+    }
+
+    fn identity_cut() -> GrantIdentityCut {
+        GrantIdentityCut {
+            tenant_id: "tenant".into(),
+            identity_manifest_id: "manifest".into(),
+            identity_sequence: 1,
+            membership_revision: 1,
+        }
+    }
+
+    #[test]
+    fn direct_select_revokes_disabled_grant_and_retry_is_noop() {
+        let disabled = grant("disabled", LifecycleState::Disabled);
+        let mut state = metastore([disabled.clone()]);
+        let tombstone = change(&state, false).unwrap().unwrap();
+        assert!(tombstone.updated_at_ms > disabled.updated_at_ms);
+        assert_eq!(
+            tombstone,
+            GrantRecord {
+                lifecycle_state: LifecycleState::Deleted,
+                owner: ACTOR.into(),
+                updated_at_ms: tombstone.updated_at_ms,
+                ..disabled
+            }
+        );
+        state.grants.insert(tombstone.grant_id.clone(), tombstone);
+        assert!(change(&state, false).unwrap().is_none());
+        assert!(change(&MetastoreState::default(), false).unwrap().is_none());
+    }
+
+    #[test]
+    fn direct_select_rejects_duplicate_live_grants() {
+        use LifecycleState::{Active, Disabled};
+
+        for (first, second) in [(Active, Active), (Active, Disabled), (Disabled, Disabled)] {
+            let state = metastore([grant("first", first), grant("second", second)]);
+            assert!(matches!(
+                change(&state, false),
+                Err(UnityCatalogError::Conflict { .. })
+            ));
+        }
+    }
+
+    #[test]
+    fn direct_select_add_requires_revoke_of_disabled_grant() {
+        let mut state = metastore([grant("disabled", LifecycleState::Disabled)]);
+        state.principals.insert(
+            READER.into(),
+            PrincipalRecord {
+                principal_id: READER.into(),
+                name: READER.into(),
+                principal_kind: PrincipalKind::User,
+                owner: ACTOR.into(),
+                lifecycle_state: LifecycleState::Active,
+                updated_at_ms: 1,
+                properties: BTreeMap::new(),
+            },
+        );
+        assert!(matches!(
+            change(&state, true),
+            Err(UnityCatalogError::Conflict { .. })
+        ));
+        state.grants.get_mut("disabled").unwrap().lifecycle_state = LifecycleState::Deleted;
+        let added = change(&state, true).unwrap().unwrap();
+        assert_ne!(added.grant_id, "disabled");
+        assert_eq!(added.lifecycle_state, LifecycleState::Active);
+        state.grants.insert(added.grant_id.clone(), added);
+        assert!(change(&state, true).unwrap().is_none());
+    }
+
+    #[test]
+    fn direct_select_revoke_ignores_unrelated_grants() {
+        let target = grant("target", LifecycleState::Active);
+        let state = metastore([
+            GrantRecord {
+                principal_id: "other-reader".into(),
+                identity_cut: Some(identity_cut()),
+                ..grant("other-principal", LifecycleState::Active)
+            },
+            GrantRecord {
+                object_id: "01936e4b-dece-79f9-bafe-973bcea9ef43".into(),
+                ..grant("other-table", LifecycleState::Disabled)
+            },
+            GrantRecord {
+                object_id: "catalog.schema.table".into(),
+                identity_cut: Some(identity_cut()),
+                ..grant("legacy-name", LifecycleState::Active)
+            },
+            GrantRecord {
+                object_id: "catalog.schema".into(),
+                object_type: "SCHEMA".into(),
+                ..grant("ancestor", LifecycleState::Active)
+            },
+            GrantRecord {
+                privilege: "MODIFY".into(),
+                ..grant("other-privilege", LifecycleState::Active)
+            },
+            grant("deleted", LifecycleState::Deleted),
+            target,
+        ]);
+        let tombstone = change(&state, false).unwrap().unwrap();
+        assert_eq!(tombstone.grant_id, "target");
+        assert_eq!(tombstone.lifecycle_state, LifecycleState::Deleted);
+    }
+
+    #[test]
+    fn direct_select_preserves_identity_cut_and_type_conflicts() {
+        use LifecycleState::{Active, Deleted, Disabled};
+
+        for lifecycle in [Active, Disabled, Deleted] {
+            let state = metastore([GrantRecord {
+                identity_cut: Some(identity_cut()),
+                ..grant("identity-bound", lifecycle)
+            }]);
+            assert!(matches!(
+                change(&state, false),
+                Err(UnityCatalogError::Conflict { .. })
+            ));
+        }
+        for lifecycle in [Active, Disabled] {
+            let state = metastore([GrantRecord {
+                object_type: "SCHEMA".into(),
+                ..grant("wrong-type", lifecycle)
+            }]);
+            assert!(matches!(
+                change(&state, false),
+                Err(UnityCatalogError::Conflict { .. })
+            ));
+        }
+    }
 }

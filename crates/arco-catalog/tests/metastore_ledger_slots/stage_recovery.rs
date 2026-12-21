@@ -15,12 +15,9 @@
 //!
 //! The typed evaluator inputs here (grant-service provenance, identity
 //! bindings, and the `USE_CATALOG`/`USE_SCHEMA` gate rows) are synthetic
-//! fixture data supplied through the compiler's reader hooks. No persisted
-//! provenance, checkpoint or lineage format exists, and none is claimed.
-//!
-//! What this module does not prove is listed in the PR description, not
-//! implied here: it does not run `migration::plan`, writes no lineage, and
-//! persists no migration checkpoint, because none exists.
+//! fixture data supplied through the compiler's reader hooks. This module
+//! exercises the stage payload and slot protocol directly; it does not run
+//! migration planning, lineage, or the internal checkpoint recovery path.
 
 use super::*;
 

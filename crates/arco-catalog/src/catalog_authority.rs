@@ -8424,7 +8424,9 @@ mod conflict_retry_observability_tests {
 
     #[test]
     fn exhaustion_records_attempts_elapsed_and_budget() {
-        let started = Instant::now() - Duration::from_millis(1_700);
+        let started = Instant::now()
+            .checked_sub(Duration::from_millis(1_700))
+            .unwrap();
         let rendered = captured(|| record_conflict_exhausted("control_v1", 3, started));
         assert!(rendered.contains("WARN"), "{rendered}");
         assert!(rendered.contains("attempts=3"), "{rendered}");

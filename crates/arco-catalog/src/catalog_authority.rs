@@ -9,7 +9,7 @@ use chrono::{DateTime, Days, NaiveDate, Utc};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::time::sleep;
-use tracing::warn;
+use tracing::{debug, warn};
 use ulid::Ulid;
 use uuid::Uuid;
 
@@ -94,6 +94,32 @@ fn conflict_backoff(attempt: u32) -> Duration {
     let base = (5_u64 << attempt.min(6)).min(200);
     let jitter = u64::try_from(Ulid::new().random() % u128::from(base)).unwrap_or(0);
     Duration::from_millis(base + jitter)
+}
+
+/// Records that a conflict retry loop gave up, with how many attempts fit in
+/// the budget. A caller sees only the refusal; this is how an operator tells a
+/// refusal after two attempts from one after twenty.
+fn record_conflict_exhausted(path: &'static str, attempts: u32, started: Instant) {
+    warn!(
+        path,
+        attempts,
+        elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+        budget_ms = u64::try_from(RETRY_BUDGET.as_millis()).unwrap_or(u64::MAX),
+        "catalog conflict retry budget exhausted"
+    );
+}
+
+/// Records a commit that needed more than one attempt. First-attempt successes
+/// are the common case and stay silent.
+fn record_conflict_recovered(path: &'static str, attempts: u32, started: Instant) {
+    if attempts > 1 {
+        debug!(
+            path,
+            attempts,
+            elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+            "catalog commit succeeded after conflict retries"
+        );
+    }
 }
 /// Durable outbox kind and single-consumer identity for the catalog Parquet
 /// projection worker.
@@ -6079,6 +6105,7 @@ impl ControlCatalogAuthority {
                     continue;
                 }
                 Err(CatalogError::CasFailed { message }) => {
+                    record_conflict_exhausted("control_v1", attempt, started);
                     return Err(CatalogError::CasFailed {
                         message: format!(
                             "control catalog conflict retry budget exhausted after 1.5 seconds: {message}"
@@ -6151,12 +6178,14 @@ impl ControlCatalogAuthority {
                         )
                         .await;
                     }
+                    record_conflict_recovered("control_v1", attempt, started);
                     return Ok(response);
                 }
                 Err(CatalogError::CasFailed { .. }) if started.elapsed() < RETRY_BUDGET => {
                     sleep(conflict_backoff(attempt)).await;
                 }
                 Err(CatalogError::CasFailed { .. }) => {
+                    record_conflict_exhausted("control_v1", attempt, started);
                     return Err(CatalogError::CasFailed {
                         message:
                             "control catalog conflict retry budget exhausted after 1.5 seconds"
@@ -6203,6 +6232,7 @@ impl ControlCatalogAuthority {
                     CatalogError::CasFailed { message }
                     | CatalogError::AmbiguousAuthorityOutcome { message },
                 ) => {
+                    record_conflict_exhausted("bounded_v2", attempt, started);
                     return Err(CatalogError::CasFailed {
                         message: format!(
                             "bounded catalog conflict retry budget exhausted after 1.5 seconds: {message}"
@@ -6259,12 +6289,14 @@ impl ControlCatalogAuthority {
                             );
                         }
                     }
+                    record_conflict_recovered("bounded_v2", attempt, started);
                     return Ok(response);
                 }
                 Err(CatalogError::CasFailed { .. }) if started.elapsed() < RETRY_BUDGET => {
                     sleep(conflict_backoff(attempt)).await;
                 }
                 Err(CatalogError::CasFailed { .. }) => {
+                    record_conflict_exhausted("bounded_v2", attempt, started);
                     return Err(CatalogError::CasFailed {
                         message:
                             "bounded catalog conflict retry budget exhausted after 1.5 seconds"
@@ -8339,5 +8371,85 @@ mod adr045_gate_tests {
         let mut bound = receipt;
         bound["binding"] = serde_json::json!({});
         assert!(decode_receipt_v2(bound.to_string().as_bytes()).is_err());
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod conflict_retry_observability_tests {
+    use std::io;
+    use std::sync::{Arc, Mutex};
+
+    use tracing_subscriber::fmt::MakeWriter;
+
+    use super::*;
+
+    #[derive(Clone)]
+    struct Capture(Arc<Mutex<Vec<u8>>>);
+
+    struct CaptureWriter(Arc<Mutex<Vec<u8>>>);
+
+    impl io::Write for CaptureWriter {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> MakeWriter<'a> for Capture {
+        type Writer = CaptureWriter;
+
+        fn make_writer(&'a self) -> Self::Writer {
+            CaptureWriter(Arc::clone(&self.0))
+        }
+    }
+
+    fn captured(run: impl FnOnce()) -> String {
+        let logs = Arc::new(Mutex::new(Vec::new()));
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .without_time()
+            .with_target(false)
+            .with_max_level(tracing::Level::DEBUG)
+            .with_writer(Capture(Arc::clone(&logs)))
+            .finish();
+        tracing::subscriber::with_default(subscriber, run);
+        let bytes = logs.lock().unwrap().clone();
+        String::from_utf8(bytes).unwrap()
+    }
+
+    #[test]
+    fn exhaustion_records_attempts_elapsed_and_budget() {
+        let started = Instant::now() - Duration::from_millis(1_700);
+        let rendered = captured(|| record_conflict_exhausted("control_v1", 3, started));
+        assert!(rendered.contains("WARN"), "{rendered}");
+        assert!(rendered.contains("attempts=3"), "{rendered}");
+        assert!(rendered.contains("budget_ms=1500"), "{rendered}");
+        assert!(rendered.contains("path=\"control_v1\""), "{rendered}");
+        let elapsed = rendered
+            .split("elapsed_ms=")
+            .nth(1)
+            .and_then(|rest| rest.split_whitespace().next())
+            .and_then(|value| value.parse::<u64>().ok())
+            .unwrap_or_else(|| panic!("no elapsed_ms in {rendered}"));
+        assert!((1_700..2_700).contains(&elapsed), "{rendered}");
+    }
+
+    #[test]
+    fn a_first_attempt_success_is_silent() {
+        let rendered = captured(|| record_conflict_recovered("control_v1", 1, Instant::now()));
+        assert!(rendered.is_empty(), "{rendered}");
+    }
+
+    #[test]
+    fn a_retried_success_records_how_many_attempts_it_took() {
+        let rendered = captured(|| record_conflict_recovered("bounded_v2", 2, Instant::now()));
+        assert!(rendered.contains("DEBUG"), "{rendered}");
+        assert!(rendered.contains("attempts=2"), "{rendered}");
+        assert!(rendered.contains("path=\"bounded_v2\""), "{rendered}");
     }
 }

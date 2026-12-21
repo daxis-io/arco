@@ -105,12 +105,9 @@ pub(super) async fn vend(
     .map_err(|_| provider_failed(state, ctx, table_id))?
     .map_err(|_| provider_failed(state, ctx, table_id))?;
     let returned_at = Utc::now();
-    if !complete_session(&session) {
-        return Err(provider_failed(state, ctx, table_id));
-    }
-    // This outcome describes STS minting, even if the session is later withheld.
+    // Issuer success proves minting even when the session is withheld.
     audit::record_s3_mint_outcome(state, &attempt, DecisionAuditOutcome::Committed).await;
-    if !window.accepts(returned_at, session.expires_at) {
+    if !complete_session(&session) || !window.accepts(returned_at, session.expires_at) {
         return Err(provider_failed(state, ctx, table_id));
     }
 

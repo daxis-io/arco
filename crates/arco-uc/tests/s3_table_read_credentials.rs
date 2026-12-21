@@ -2,7 +2,7 @@
 
 #![allow(clippy::unwrap_used)] // Fixture construction failures should stop the test.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -657,11 +657,13 @@ async fn legacy_responses_and_stale_or_shared_bindings_skip_aws() {
 #[tokio::test]
 async fn provider_failure_and_invalid_sessions_are_redacted_and_audited_as_denials() {
     let fixture = Fixture::new(DIRECTORY, "EXTERNAL", "s3", true, true).await;
+    let sink = DurableAuditSink::new(fixture.storage.backend().clone());
+    let mut seen_attempts = BTreeSet::new();
     for (reply, known_mints) in [
         (Reply::Failed, 0),
-        (Reply::Incomplete, 0),
-        (Reply::Expired, 1),
-        (Reply::Overlong, 2),
+        (Reply::Incomplete, 1),
+        (Reply::Expired, 2),
+        (Reply::Overlong, 3),
     ] {
         let issuer = Issuer::new(reply, false);
         let router = fixture.router(Some((fixture.binding.clone(), issuer.clone())));
@@ -676,6 +678,20 @@ async fn provider_failure_and_invalid_sessions_are_redacted_and_audited_as_denia
             .await
             .unwrap();
         assert_eq!(outcomes.len(), known_mints);
+        assert!(body.get("expiration_time").is_none());
+
+        let records = sink.read_records(fixture.storage.scope()).await.unwrap();
+        let attempt = records
+            .iter()
+            .find(|record| {
+                *record.kind() == DecisionAuditKind::Attempt && !seen_attempts.contains(record.id())
+            })
+            .unwrap();
+        seen_attempts.insert(attempt.id().to_owned());
+        assert_eq!(
+            sink.attempt_outcome(attempt).await.unwrap(),
+            (known_mints != 0).then_some(DecisionAuditOutcome::Committed)
+        );
 
         assert_eq!(issuer.calls.lock().unwrap().len(), 1);
         assert_eq!(

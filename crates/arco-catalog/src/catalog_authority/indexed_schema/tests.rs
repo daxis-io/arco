@@ -3,6 +3,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
+use arco_core::{CatalogPaths, WritePrecondition};
+
 use super::*;
 use crate::authz::compiler::{
     PermissionCompileInput, SecurableObject, TypedIndexInput, compile_permissions,
@@ -16,7 +18,7 @@ use crate::identity::memberships::IdentitySnapshot;
 use crate::metastore::events::{GrantRecord, LifecycleState, PrincipalKind, PrincipalRecord};
 use crate::metastore::replay::MetastoreState;
 use crate::state_store::indexed_capture::test_support::Backend;
-use crate::storage_allocation::CatalogStorageProvisioner;
+use crate::storage_allocation::{ALLOCATION_RECORD, CatalogStorageProvisioner, IDENTITY_CLAIM};
 
 fn scope() -> ControlPlaneScope {
     ControlPlaneScope::new("tenant", "request", "indexed-catalog").unwrap()
@@ -170,22 +172,45 @@ async fn activate_and_seed_parent(storage: &ScopedStorage) {
     txn.publish().await.unwrap();
 }
 
-#[tokio::test]
-async fn allocated_command_recovers_original_ack_and_reauthorizes_replay() {
+struct AllocatedCommand {
+    registry: Arc<Backend>,
+    catalog: Arc<Backend>,
+    storage: ScopedStorage,
+    writer: IndexedSchemaWriter,
+}
+
+async fn allocated_command() -> AllocatedCommand {
     let registry = Arc::new(Backend::default());
-    let backend = Arc::new(Backend::default());
+    let catalog = Arc::new(Backend::default());
     let owner = CatalogStorageProvisioner::new_indexed_metastore(
         registry.clone(),
-        backend.clone(),
+        catalog.clone(),
         &scope(),
         "s3://catalog",
         Uuid::new_v4(),
     )
     .unwrap();
     owner.provision().await.unwrap();
-    let storage = ScopedStorage::new_metastore_scoped(backend.clone(), &scope()).unwrap();
+    let storage = ScopedStorage::new_metastore_scoped(catalog.clone(), &scope()).unwrap();
     activate_and_seed_parent(&storage).await;
-    let writer = Arc::new(owner.open_indexed_schema_writer().await.unwrap());
+    let writer = owner.open_indexed_schema_writer().await.unwrap();
+    AllocatedCommand {
+        registry,
+        catalog,
+        storage,
+        writer,
+    }
+}
+
+#[tokio::test]
+async fn allocated_command_recovers_original_ack_and_reauthorizes_replay() {
+    let AllocatedCommand {
+        registry,
+        catalog: backend,
+        storage,
+        writer,
+    } = allocated_command().await;
+    let writer = Arc::new(writer);
     let task = Arc::clone(&writer);
     let (selected, release) = backend.arm("/head.json", true);
     backend.counts.reset();
@@ -320,8 +345,14 @@ async fn measure_checked_command(
     assert_eq!(result.work.put_attempts, 1);
     let registry_calls = registry.counts.snapshot();
     let catalog_calls = catalog.counts.snapshot();
-    assert_eq!(registry_calls[4], 0);
-    assert_eq!(catalog_calls[4], 1);
+    assert!(
+        matches!(registry_calls, [2, 0, 0, 0, 0, _, _]),
+        "{registry_calls:?}"
+    );
+    assert!(
+        matches!(catalog_calls, [3, 0, 0, 6, 1, _, _]),
+        "{catalog_calls:?}"
+    );
     save_report(
         "indexed-schema-checked-command.json",
         &serde_json::json!({
@@ -332,6 +363,98 @@ async fn measure_checked_command(
             "registry_backend_calls": backend_counts(registry_calls),
             "catalog_backend_calls": backend_counts(catalog_calls),
         }),
+    );
+}
+
+#[tokio::test]
+async fn inline_head_cas_rechecks_allocation_and_layout_before_publishing() {
+    let control_head =
+        crate::state_store::control_mvp::ControlMvpPaths::new("catalog").current_pointer();
+    for key in [
+        ALLOCATION_RECORD,
+        IDENTITY_CLAIM,
+        CatalogPaths::ROOT_MANIFEST,
+        CatalogPaths::BOOTSTRAP,
+        &control_head,
+    ] {
+        let fixture = allocated_command().await;
+        let tamper = if key == ALLOCATION_RECORD {
+            ScopedStorage::new_metastore_scoped(fixture.registry.clone(), &scope()).unwrap()
+        } else {
+            fixture.storage.clone()
+        };
+        fixture.registry.counts.reset();
+        fixture.catalog.counts.reset();
+        let result = fixture
+            .writer
+            .create_schema(
+                "parent",
+                "blocked",
+                None,
+                options("alice", "blocked"),
+                |_| {
+                    let tamper = tamper.clone();
+                    async move {
+                        tamper
+                            .put_raw(key, Bytes::from_static(b"changed"), WritePrecondition::None)
+                            .await?;
+                        Ok(authorizer(true))
+                    }
+                },
+            )
+            .await;
+        assert!(result.is_err(), "published after {key} changed");
+        assert_eq!(
+            fixture.registry.counts.snapshot()[4],
+            u64::from(key == ALLOCATION_RECORD)
+        );
+        assert_eq!(
+            fixture.catalog.counts.snapshot()[4],
+            u64::from(key != ALLOCATION_RECORD)
+        );
+    }
+}
+
+#[tokio::test]
+async fn packed_root_must_still_exist_before_publication() {
+    let fixture = allocated_command().await;
+    Authority::new_framed(fixture.storage.clone())
+        .pack()
+        .await
+        .unwrap();
+    let packs = fixture
+        .storage
+        .list("experiments/indexed-journal-v3/packs")
+        .await
+        .unwrap();
+    assert_eq!(packs.len(), 1);
+    let pack = packs.first().unwrap();
+    fixture.catalog.counts.reset();
+    let result = fixture
+        .writer
+        .create_schema(
+            "parent",
+            "blocked",
+            None,
+            options("alice", "blocked"),
+            |_| {
+                let storage = fixture.storage.clone();
+                async move {
+                    storage.delete(pack.as_str()).await?;
+                    Ok(authorizer(true))
+                }
+            },
+        )
+        .await;
+    assert!(result.is_err());
+    assert_eq!(fixture.catalog.counts.snapshot()[4], 0);
+    assert!(
+        fixture
+            .storage
+            .head_raw(pack.as_str())
+            .await
+            .unwrap()
+            .is_none()
     );
 }
 
@@ -354,7 +477,11 @@ async fn seeded_writer(count: usize) -> (Arc<Backend>, IndexedSchemaWriter) {
 
 #[tokio::test]
 async fn stale_candidate_reloads_permissions_before_retrying() {
-    let (backend, writer) = seeded_writer(0).await;
+    let AllocatedCommand {
+        catalog: backend,
+        writer,
+        ..
+    } = allocated_command().await;
     let writer = Arc::new(writer);
     let caller = writer.clone();
     let entered = Arc::new(tokio::sync::Semaphore::new(0));

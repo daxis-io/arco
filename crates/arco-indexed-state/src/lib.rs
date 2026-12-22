@@ -416,6 +416,16 @@ fn validate_pack_reference(pack: &PackRef) -> Result<()> {
     Ok(())
 }
 
+/// One bounded HEAD snapshot and the physical location of its selected root.
+pub struct VerifiedHeadSnapshot {
+    /// Original authenticated HEAD bytes.
+    pub bytes: Bytes,
+    /// Metadata bound to the same bytes by the storage backend.
+    pub meta: ObjectMeta,
+    /// Whether the root is embedded in these HEAD bytes.
+    pub root_inline: bool,
+}
+
 impl Authority {
     /// Binds one workspace/metastore root. No process-global backend or cache exists.
     pub fn new(storage: ScopedStorage) -> Self {
@@ -459,17 +469,35 @@ impl Authority {
     /// Returns the original bounded HEAD bytes and version after verifying their root.
     /// A later mutation must still compare against this exact version.
     pub async fn verified_head_snapshot(&self, max_bytes: usize) -> Result<(Bytes, ObjectMeta)> {
+        let head = self.verified_head_with_root_location(max_bytes).await?;
+        Ok((head.bytes, head.meta))
+    }
+
+    /// Verifies HEAD and reports whether its root was carried inside the snapshot.
+    /// Call on a fresh authority to verify without reusing cached immutable pages.
+    pub async fn verified_head_with_root_location(
+        &self,
+        max_bytes: usize,
+    ) -> Result<VerifiedHeadSnapshot> {
         self.verify_head_snapshot(max_bytes)
             .await
             .map(|(snapshot, _)| snapshot)
     }
 
-    async fn verify_head_snapshot(&self, max_bytes: usize) -> Result<((Bytes, ObjectMeta), Work)> {
+    async fn verify_head_snapshot(&self, max_bytes: usize) -> Result<(VerifiedHeadSnapshot, Work)> {
         let (bytes, meta) = self.read_head_snapshot(max_bytes).await?;
         let mut session = self.head_session(&bytes, meta.version.clone())?;
         let root = session.head.current.state.clone();
+        let root_inline = session.head.inline.contains_key(&root.digest);
         self.node(&root, &mut session).await?;
-        Ok(((bytes, meta), session.work))
+        Ok((
+            VerifiedHeadSnapshot {
+                bytes,
+                meta,
+                root_inline,
+            },
+            session.work,
+        ))
     }
 
     fn with_head_codec(storage: ScopedStorage, framed: bool) -> Self {

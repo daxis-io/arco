@@ -1711,6 +1711,26 @@ impl Server {
         self.create_router(state, None)
     }
 
+    /// Creates the mounted API test router with a fixture S3 table READ issuer.
+    #[doc(hidden)]
+    #[cfg(feature = "test-utils")]
+    #[allow(
+        clippy::expect_used,
+        reason = "invalid fixture configuration or state ownership is a test bug"
+    )]
+    pub fn test_router_with_s3_table_read(
+        &self,
+        vending: arco_uc::s3_table_read::S3TableReadVending,
+    ) -> Router {
+        let mut state = self
+            .create_state()
+            .expect("valid server fixture configuration");
+        Arc::get_mut(&mut state)
+            .expect("new fixture state is uniquely owned")
+            .s3_table_read = Some(vending);
+        self.create_router(state, None)
+    }
+
     #[allow(clippy::too_many_lines)]
     fn validate_config(&self) -> Result<()> {
         self.config.catalog_authority_bindings()?;

@@ -11,6 +11,7 @@
 - [ ] Tests added/updated
 - [ ] `cargo test --workspace` passes
 - [ ] `cargo clippy --workspace --all-targets --all-features -- -D warnings` passes
+- [ ] `cargo clippy --locked -p arco-api --features experimental-indexed-catalog --test indexed_catalog_http -- -D warnings` passes, if the change touches the indexed catalog
 
 ---
 

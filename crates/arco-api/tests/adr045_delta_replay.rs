@@ -35,7 +35,7 @@ use arco_catalog::metastore::events::{
 };
 use arco_catalog::metastore::ledger::MetastoreLedger;
 use arco_core::storage::{
-    MemoryBackend, ObjectMeta, StorageBackend, WritePrecondition, WriteResult,
+    ListPage, MemoryBackend, ObjectMeta, StorageBackend, WritePrecondition, WriteResult,
 };
 use arco_core::{AuthorityScope, ControlPlaneScope, ReplayBinding, ScopedStorage};
 use axum::Router;
@@ -163,6 +163,15 @@ impl StorageBackend for FaultBackend {
 
     async fn list(&self, prefix: &str) -> arco_core::Result<Vec<ObjectMeta>> {
         self.inner.list(prefix).await
+    }
+
+    async fn list_page(
+        &self,
+        prefix: &str,
+        start_after: Option<&str>,
+        limit: usize,
+    ) -> arco_core::Result<ListPage> {
+        self.inner.list_page(prefix, start_after, limit).await
     }
 
     async fn head(&self, path: &str) -> arco_core::Result<Option<ObjectMeta>> {
@@ -1203,4 +1212,341 @@ async fn assert_other_staged_version_is_refused(hide_initial_receipt: bool) {
         fixture.state(&key).await,
         Some(DeltaReplayEntryState::Pending)
     );
+}
+
+// Native coordinator ownership: stage and commit write a Delta log in Arco
+// storage, so they are only for tables whose log Arco owns.
+
+/// The bucket this deployment stores workspaces in.
+const ARCO_BUCKET: &str = "s3://arco-owned";
+const CUSTOMER_LOCATION: &str = "s3://customer-lake/sales/orders";
+const OWNERSHIP_REFUSAL: &str = "native Delta commits require a managed Delta table";
+const UNTYPED_REFUSAL: &str = "has no table type and its location is not in this workspace";
+
+/// A table at `location` that `alice` owns and `bob` may modify: registered
+/// through Unity Catalog with `table_type`, or through the native API, which
+/// records no type.
+async fn located_fixture(table_type: Option<&str>, location: &str, marker: bool) -> Fixture {
+    let inner = Arc::new(MemoryBackend::new());
+    let faults = Arc::new(Faults::default());
+    let backend: Arc<dyn StorageBackend> = Arc::new(FaultBackend {
+        inner: Arc::clone(&inner),
+        faults: Arc::clone(&faults),
+    });
+    let storage = ScopedStorage::new(Arc::clone(&backend), TENANT, WORKSPACE).expect("storage");
+    arco_test_utils::seed_metastore_admin(&storage, "alice").await;
+    let mut config = arco_api::config::Config {
+        debug: true,
+        ..Default::default()
+    };
+    config.storage.bucket = Some(ARCO_BUCKET.to_string());
+    config.unity_catalog.enabled = true;
+    let router = ServerBuilder::new()
+        .config(config)
+        .storage_backend(backend)
+        .build()
+        .test_router();
+    for (uri, name) in [
+        ("/api/v1/catalogs", "lake"),
+        ("/api/v1/catalogs/lake/schemas", "sales"),
+    ] {
+        let (status, body) = call(&router, uri, Some("alice"), None, json!({"name": name})).await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+    }
+    let (status, table) = if let Some(table_type) = table_type {
+        call(
+            &router,
+            "/api/2.1/unity-catalog/tables",
+            Some("alice"),
+            None,
+            json!({
+                "name": "orders", "catalog_name": "lake", "schema_name": "sales",
+                "table_type": table_type, "data_source_format": "DELTA",
+                "columns": [], "storage_location": location,
+            }),
+        )
+        .await
+    } else {
+        call(
+            &router,
+            "/api/v1/catalogs/lake/schemas/sales/tables",
+            Some("alice"),
+            None,
+            json!({"name": "orders", "format": "delta", "columns": [], "location": location}),
+        )
+        .await
+    };
+    assert!(status.is_success(), "{status}: {table}");
+    // The Unity Catalog response names no table ID.
+    let table_id = arco_catalog::CatalogReader::new(storage.clone())
+        .list_tables_in_schema("lake", "sales")
+        .await
+        .expect("tables")
+        .remove(0)
+        .id;
+    arco_test_utils::seed_table_owner(&storage, &table_id, "alice").await;
+    grant_modify(&storage, &table_id, "bob").await;
+    if marker {
+        publish_marker(&storage).await;
+    }
+    Fixture {
+        router,
+        storage,
+        commit_path: format!("/api/v1/delta/tables/{table_id}/commits"),
+        table_id,
+        commit_body: Value::Null,
+        faults,
+        inner,
+    }
+}
+
+impl Fixture {
+    /// The coordinator an earlier release bound for this table without
+    /// checking who owns its log.
+    fn earlier_release(&self, location: &str) -> arco_delta::DeltaCommitCoordinator {
+        let paths = arco_core::DeltaPaths::from_table_location(
+            self.table_id.parse().expect("table id"),
+            Some(location),
+            TENANT,
+            WORKSPACE,
+        )
+        .expect("paths");
+        arco_delta::DeltaCommitCoordinator::with_paths(self.storage.clone(), paths)
+    }
+
+    /// Leaves a payload staged by an earlier release as this commit body.
+    async fn staged_by_earlier_release(&mut self, location: &str) {
+        let staged = self
+            .earlier_release(location)
+            .stage_commit_payload(bytes::Bytes::from_static(b"{\"commitInfo\":{}}\n"))
+            .await
+            .expect("stage");
+        self.commit_body = json!({
+            "read_version": -1,
+            "staged_path": staged.staged_path,
+            "staged_version": staged.staged_version,
+        });
+    }
+
+    /// Commits the staged body as an earlier release did, and returns the
+    /// response that release sent.
+    async fn committed_by_earlier_release(&mut self, location: &str, key: &str) -> Value {
+        self.staged_by_earlier_release(location).await;
+        let committed = self
+            .earlier_release(location)
+            .commit(
+                arco_delta::CommitDeltaRequest {
+                    read_version: -1,
+                    staged_path: self.staged_path(),
+                    staged_version: self.commit_body["staged_version"]
+                        .as_str()
+                        .expect("staged version")
+                        .to_string(),
+                    idempotency_key: key.to_string(),
+                },
+                chrono::Utc::now(),
+            )
+            .await
+            .expect("commit");
+        json!({"version": committed.version, "delta_log_path": committed.delta_log_path})
+    }
+
+    /// Every Delta object: staging, coordinator, receipts, replay index, logs.
+    async fn delta_objects(&self) -> Vec<(String, String)> {
+        let mut objects: Vec<_> = self
+            .inner
+            .list("")
+            .await
+            .expect("list")
+            .into_iter()
+            .filter(|meta| meta.path.contains("/delta/") || meta.path.contains("_delta_log/"))
+            .map(|meta| (meta.path, meta.version))
+            .collect();
+        objects.sort();
+        objects
+    }
+
+    async fn assert_commit_refused(&self, principal: &str, key: &str, message: &str) {
+        let before = self.delta_objects().await;
+        let (status, body) = self.commit(Some(principal), key).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        let actual = body["message"].as_str().expect("message");
+        assert!(actual.contains(message), "{actual}");
+        assert_eq!(self.delta_objects().await, before, "nothing is written");
+    }
+
+    async fn assert_stage_refused(&self, message: &str) {
+        let before = self.delta_objects().await;
+        let (status, body) = call(
+            &self.router,
+            &format!("{}/stage", self.commit_path),
+            Some("alice"),
+            None,
+            json!({"payload": "{\"commitInfo\":{}}\n"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        let actual = body["message"].as_str().expect("message");
+        assert!(actual.contains(message), "{actual}");
+        assert_eq!(self.delta_objects().await, before, "nothing is written");
+    }
+}
+
+#[tokio::test]
+async fn an_external_table_is_refused_before_stage_or_commit_writes() {
+    for marker in [false, true] {
+        let mut fixture = located_fixture(Some("EXTERNAL"), CUSTOMER_LOCATION, marker).await;
+        fixture.assert_stage_refused(OWNERSHIP_REFUSAL).await;
+        assert!(fixture.delta_objects().await.is_empty());
+
+        fixture.staged_by_earlier_release(CUSTOMER_LOCATION).await;
+        let key = Uuid::now_v7().to_string();
+        fixture
+            .assert_commit_refused("alice", &key, OWNERSHIP_REFUSAL)
+            .await;
+        assert!(!fixture.committed_any_log().await);
+        // Authorization still answers first.
+        let (status, body) = fixture.commit(Some("mallory"), &key).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    }
+}
+
+#[tokio::test]
+async fn an_untyped_table_outside_the_workspace_is_refused() {
+    for location in [
+        CUSTOMER_LOCATION,
+        // Scoped like a workspace, in a bucket that is not Arco's.
+        "s3://customer-lake/tenant=acme/workspace=analytics/warehouse/orders",
+        // Arco's bucket, but not where the coordinator would write.
+        "s3://arco-owned/warehouse/orders",
+    ] {
+        let mut fixture = located_fixture(None, location, true).await;
+        fixture.assert_stage_refused(UNTYPED_REFUSAL).await;
+        fixture.staged_by_earlier_release(location).await;
+        fixture
+            .assert_commit_refused("alice", &Uuid::now_v7().to_string(), UNTYPED_REFUSAL)
+            .await;
+    }
+}
+
+#[tokio::test]
+async fn managed_and_workspace_untyped_tables_still_stage_and_commit() {
+    let scoped = "s3://arco-owned/tenant=acme/workspace=analytics/warehouse/orders";
+    for (table_type, location) in [
+        (Some("MANAGED"), scoped),
+        (None, scoped),
+        (None, "warehouse/orders"),
+    ] {
+        let mut fixture = located_fixture(table_type, location, true).await;
+        fixture.commit_body = fixture.stage(-1).await;
+        let key = Uuid::now_v7().to_string();
+        let (status, body) = fixture.commit(Some("alice"), &key).await;
+        assert_eq!(status, StatusCode::OK, "{table_type:?} {location}: {body}");
+        assert_eq!(
+            body,
+            json!({
+                "version": 0,
+                "delta_log_path": "warehouse/orders/_delta_log/00000000000000000000.json",
+            })
+        );
+    }
+}
+
+/// A commit an earlier release finalized for a table it did not own is
+/// answered to the identical retry as before, read-only. It admits nothing
+/// new.
+#[tokio::test]
+async fn a_finalized_receipt_replays_on_an_external_table_without_writes() {
+    for marker in [false, true] {
+        let mut fixture = located_fixture(Some("EXTERNAL"), CUSTOMER_LOCATION, marker).await;
+        let key = Uuid::now_v7().to_string();
+        let committed = fixture
+            .committed_by_earlier_release(CUSTOMER_LOCATION, &key)
+            .await;
+        if marker {
+            // The key is bound to alice, and its completion was lost.
+            fixture.leave_pending("alice", &key).await;
+        }
+        let before = fixture.delta_objects().await;
+        let (status, replayed) = fixture.commit(Some("alice"), &key).await;
+        assert_eq!(status, StatusCode::OK, "{replayed}");
+        assert_eq!(replayed, committed);
+        assert_eq!(fixture.delta_objects().await, before, "nothing is written");
+
+        let (status, body) = fixture.commit(Some("mallory"), &key).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+        if marker {
+            fixture
+                .assert_commit_refused("bob", &key, "Idempotency-Key already used")
+                .await;
+        }
+        fixture
+            .assert_commit_refused("alice", &Uuid::now_v7().to_string(), OWNERSHIP_REFUSAL)
+            .await;
+        fixture.commit_body["read_version"] = json!(0);
+        let message = if marker {
+            "Idempotency-Key already used"
+        } else {
+            OWNERSHIP_REFUSAL
+        };
+        fixture.assert_commit_refused("alice", &key, message).await;
+    }
+}
+
+#[tokio::test]
+async fn an_unfinalized_key_does_not_bypass_the_ownership_guard() {
+    for case in ["reservation", "completed index", "unfinalized receipt"] {
+        let mut fixture = located_fixture(Some("EXTERNAL"), CUSTOMER_LOCATION, true).await;
+        let key = Uuid::now_v7().to_string();
+        if case == "unfinalized receipt" {
+            fixture
+                .committed_by_earlier_release(CUSTOMER_LOCATION, &key)
+                .await;
+            let path = format!("delta/coordinator/{}.json", fixture.table_id);
+            let mut state: Value =
+                serde_json::from_slice(&fixture.storage.get_raw(&path).await.expect("state"))
+                    .expect("state json");
+            assert_eq!(state["latest_version"], 0, "{state}");
+            state["latest_version"] = json!(-1);
+            fixture
+                .storage
+                .put_raw(
+                    &path,
+                    serde_json::to_vec(&state).expect("encode").into(),
+                    WritePrecondition::None,
+                )
+                .await
+                .expect("rewrite state");
+        } else {
+            fixture.staged_by_earlier_release(CUSTOMER_LOCATION).await;
+        }
+        fixture.leave_pending("alice", &key).await;
+        if case == "completed index" {
+            // An index entry without the coordinator's receipt proves nothing.
+            let path = delta_replay_index_path(&fixture.table_id, &key);
+            let mut entry: Value =
+                serde_json::from_slice(&fixture.storage.get_raw(&path).await.expect("entry"))
+                    .expect("entry json");
+            entry["committedVersion"] = json!(0);
+            entry["committedAtMs"] = json!(2);
+            fixture
+                .storage
+                .put_raw(
+                    &path,
+                    serde_json::to_vec(&entry).expect("encode").into(),
+                    WritePrecondition::None,
+                )
+                .await
+                .expect("rewrite entry");
+            assert_eq!(
+                fixture.state(&key).await,
+                Some(DeltaReplayEntryState::Completed {
+                    committed_version: 0
+                })
+            );
+        }
+        fixture
+            .assert_commit_refused("alice", &key, OWNERSHIP_REFUSAL)
+            .await;
+    }
 }

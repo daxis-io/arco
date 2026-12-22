@@ -377,6 +377,15 @@ The table-read, event-stream, Usage, activity-event and governed-read surfaces s
 - **Breaking for custom log uploaders:** User-authenticated `POST /api/v1/workspaces/{workspace_id}/runs/{run_id}/logs` returns 410 for all attempts, including terminal attempts. Migrate to `POST /api/v1/tasks/{task_id}/logs` with the active attempt's task token and send logs before completing the task. Python callers of `ArcoFlowApiClient.upload_logs` now get a `DeprecationWarning` and should switch to `upload_task_logs`. The current SDK worker already uses that callback. Existing logs and the GET endpoint are unchanged.
 
 ### Fixed
+- Native Delta stage and commit return 409 before writing anything for a table
+  whose Delta log Arco does not own. They checked only the format, so an
+  `EXTERNAL` table accepted commits into a log in the workspace's own storage,
+  with versions unrelated to the table's real log. `MANAGED` tables are
+  unchanged. A table without a type is accepted when it has no location, a
+  workspace-relative location, or a URI under this workspace's prefix of the
+  configured Arco S3 or GCS bucket; any other URI is refused, including every
+  URI when no such bucket is configured. An identical retry of a commit that
+  was already finalized still returns its original response, without writes.
 - Native table update and drop and UC table delete commit only against the table
   ID they authorized. A table dropped and recreated under the same name during
   the request is refused (412 native, 409 UC) and keeps its catalog state and

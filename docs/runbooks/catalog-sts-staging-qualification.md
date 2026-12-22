@@ -55,9 +55,9 @@ cargo shared run --locked --offline -p arco-uc --example catalog_sts_preflight -
 
 On success the CLI writes one JSON preflight receipt with the exact input
 digests, admitted READ inputs, expected fixture result, and `not_run` for every live step. Failed
-checks exit nonzero with a fixed error code and produce no receipt. The API and
-Flow Tests CI job runs the fixture tests offline on the exact PR head before
-starting its loopback S3 fixture. Run them independently with
+checks exit nonzero with a fixed error code and produce no receipt. The
+DataFusion proof and API and Flow Tests CI jobs run the fixture tests offline
+on the exact PR head. Run them independently with
 `cargo shared test --locked --offline -p arco-uc --example catalog_sts_preflight`.
 
 ## Run the operator-selected direct S3 read

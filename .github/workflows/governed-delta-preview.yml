@@ -207,3 +207,7 @@ jobs:
         run: |
           cargo test --locked -p arco-api --test unity_catalog_table_read_production \
             datafusion_delta_read:: -- --include-ignored
+      - name: Verify offline UC STS admission
+        run: |
+          cargo test --locked -p arco-uc --example catalog_sts_preflight --no-run
+          cargo test --locked --offline -p arco-uc --example catalog_sts_preflight

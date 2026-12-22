@@ -131,8 +131,14 @@ no reader for earlier formats and no dual write.
 
 - A root is restored by publishing earlier catalog content as a new revision,
   with a higher revision number, through an exact HEAD conditional write.
-- HEAD carries a restore generation. An attempt that started under an earlier
-  generation is refused. It must not pin the new root and publish.
+- HEAD carries a restore generation. An admitted attempt keeps the generation
+  it started under. It cannot pin a later root and publish.
+- A client retry is authorized first. It then resolves any retained outcome or
+  durable attempt binding for its idempotency key. A binding from an earlier
+  generation can recover its outcome but cannot publish.
+- An idempotency key alone carries no generation. With neither a binding nor a
+  selected receipt, the request starts a fresh attempt under the current
+  generation and preconditions.
 - Affected table format writers and their recovery are fenced and settled
   before the restore is selected. The HEAD write alone cannot stop them.
 - A restore keeps current permissions, ownership protections, unexpired
@@ -153,14 +159,23 @@ no reader for earlier formats and no dual write.
   also writes the authorization marker.
 - Grants and decisions record the identity and metastore permission revisions
   they used.
-- HEAD carries the metastore's permission version. A grant or revoke is
-  written to the permission ledger, then recorded in HEAD, and only then
-  acknowledged. A writer pins HEAD before it loads permissions. A write
-  admitted before an acknowledged revoke therefore loses the conditional
-  write and is authorized again.
-- Disabling a tenant principal applies to every metastore and to retained
-  reads. It is complete for a metastore once that HEAD records it. Until all
-  have, the operation reports that it is still in progress.
+- HEAD selects a verified, settled prefix of the permission ledger. Requests
+  are admitted against exactly that prefix, also when permissions are cached.
+  If it cannot be loaded, the request is denied or retried. Ledger entries
+  after the prefix grant no access.
+- A writer pins HEAD before it loads permissions. A catalog write that is
+  still pending when the prefix advances must be authorized again before it
+  can publish.
+- Each permission change is bound to a durable caller and request identity.
+  An interrupted change is recovered by finding that same ledger entry and
+  advancing HEAD to a verified prefix that covers it. Concurrent publishers
+  read again on conflict and never move the prefix back.
+- A grant or revoke is acknowledged only after HEAD is verified to cover it.
+- Once the tenant identity authority selects a disable, every new admission
+  and final disclosure check uses it, including retained reads. Stale or
+  missing identity evidence is a denial. The disable is reported as in
+  progress until every affected publication authority has fenced earlier
+  attempts. A new root starts from the current tenant identity revision.
 - Current permission and visibility are checked before existence, a stored
   result or a receipt status is disclosed. A read makes its last check after
   resolving the data and directly before its response starts. A response that
@@ -185,6 +200,14 @@ make their file writes atomic.
 - Create, register, drop, relocation and restore are fenced against data
   publication and recovery. Checking metadata again does not grant the right
   to publish.
+- Before a revoke that removes data-write authority is acknowledged, admission
+  of affected commits is closed. Each affected format owner settles or durably
+  fences earlier publication attempts, including recovery. New commits need a
+  fresh allow decision.
+- After that acknowledgement, an old allow decision cannot select a new Delta
+  log version or Iceberg pointer through Arco. Recovery may still finish
+  bookkeeping for a version that was already selected. Direct storage
+  credentials issued earlier follow the provider's revocation and expiry.
 - A read that promises an exact catalog and data cut selects the exact format
   version in that cut and retains what it depends on.
 

@@ -1,5 +1,8 @@
 //! Flow-owned orchestration read models.
 
+#[cfg(feature = "test-utils")]
+pub mod test_support;
+
 use std::collections::{HashMap, HashSet};
 
 use arco_core::lock::{DEFAULT_LOCK_TTL, DistributedLock};
@@ -37,6 +40,20 @@ const LABEL_RERUN_KIND: &str = "arco.rerun.kind";
 /// Returns an error if the pointer is absent, unreadable, or claimed.
 pub async fn require_workspace_pointer(storage: &ScopedStorage) -> crate::error::Result<()> {
     pointer::read(storage, ReadPointer::LegacyEffects).await?;
+    Ok(())
+}
+
+/// Checks that the workspace has a pointer for a writer that takes the pointer claim itself.
+///
+/// Unlike [`require_workspace_pointer`], a claimed pointer passes: the caller's transaction
+/// acquires and verifies its own claim before it publishes.
+///
+/// # Errors
+/// Returns an error if the pointer is absent or unreadable.
+pub async fn require_claim_aware_workspace_pointer(
+    storage: &ScopedStorage,
+) -> crate::error::Result<()> {
+    pointer::read(storage, ReadPointer::Logical).await?;
     Ok(())
 }
 

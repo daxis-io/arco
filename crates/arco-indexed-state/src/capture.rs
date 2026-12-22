@@ -162,6 +162,7 @@ impl Authority {
             authority: self.clone(),
             session: Session {
                 read_paths: None,
+                immutable_reads: None,
                 head,
                 version: String::new(),
                 pending: BTreeMap::new(),

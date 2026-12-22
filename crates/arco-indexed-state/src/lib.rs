@@ -11,8 +11,10 @@ pub mod head_frame;
 mod index;
 pub mod journal_bytes;
 mod points;
+mod retention;
 pub use capture::{CapturedRevision, DependencyInventory, ObservedRead};
 pub use points::{PointTxn, Successor};
+pub use retention::{FoldIntent, Protection, Refusal, RetentionPlan};
 
 use std::collections::BTreeMap;
 use std::ops::Range;
@@ -340,6 +342,7 @@ pub struct Authority {
 
 struct Session {
     read_paths: Option<std::collections::BTreeSet<String>>,
+    immutable_reads: Option<ScopedAuthorityStore>,
     head: Head,
     version: String,
     pending: BTreeMap<String, Vec<u8>>,
@@ -414,6 +417,16 @@ fn validate_pack_reference(pack: &PackRef) -> Result<()> {
     Ok(())
 }
 
+/// One bounded HEAD snapshot and the physical location of its selected root.
+pub struct VerifiedHeadSnapshot {
+    /// Original authenticated HEAD bytes.
+    pub bytes: Bytes,
+    /// Metadata bound to the same bytes by the storage backend.
+    pub meta: ObjectMeta,
+    /// Whether the root is embedded in these HEAD bytes.
+    pub root_inline: bool,
+}
+
 impl Authority {
     /// Binds one workspace/metastore root. No process-global backend or cache exists.
     pub fn new(storage: ScopedStorage) -> Self {
@@ -457,17 +470,35 @@ impl Authority {
     /// Returns the original bounded HEAD bytes and version after verifying their root.
     /// A later mutation must still compare against this exact version.
     pub async fn verified_head_snapshot(&self, max_bytes: usize) -> Result<(Bytes, ObjectMeta)> {
+        let head = self.verified_head_with_root_location(max_bytes).await?;
+        Ok((head.bytes, head.meta))
+    }
+
+    /// Verifies HEAD and reports whether its root was carried inside the snapshot.
+    /// Call on a fresh authority to verify without reusing cached immutable pages.
+    pub async fn verified_head_with_root_location(
+        &self,
+        max_bytes: usize,
+    ) -> Result<VerifiedHeadSnapshot> {
         self.verify_head_snapshot(max_bytes)
             .await
             .map(|(snapshot, _)| snapshot)
     }
 
-    async fn verify_head_snapshot(&self, max_bytes: usize) -> Result<((Bytes, ObjectMeta), Work)> {
+    async fn verify_head_snapshot(&self, max_bytes: usize) -> Result<(VerifiedHeadSnapshot, Work)> {
         let (bytes, meta) = self.read_head_snapshot(max_bytes).await?;
         let mut session = self.head_session(&bytes, meta.version.clone())?;
         let root = session.head.current.state.clone();
+        let root_inline = session.head.inline.contains_key(&root.digest);
         self.node(&root, &mut session).await?;
-        Ok(((bytes, meta), session.work))
+        Ok((
+            VerifiedHeadSnapshot {
+                bytes,
+                meta,
+                root_inline,
+            },
+            session.work,
+        ))
     }
 
     fn with_head_codec(storage: ScopedStorage, framed: bool) -> Self {
@@ -732,6 +763,7 @@ impl Authority {
         self.validate_head(&head)?;
         Ok(Session {
             read_paths: None,
+            immutable_reads: None,
             head,
             version,
             pending: BTreeMap::new(),
@@ -756,7 +788,11 @@ impl Authority {
             return Err(Error::Backpressure("selected read budget"));
         }
         session.work.range_reads += 1;
-        let bytes = self.context.store.get_range(path, range).await?;
+        let store = session
+            .immutable_reads
+            .as_ref()
+            .unwrap_or(&self.context.store);
+        let bytes = store.get_range(path, range).await?;
         if let Some(paths) = &mut session.read_paths {
             paths.insert(path.to_owned());
         }
@@ -1564,6 +1600,15 @@ impl Authority {
     /// Reads at most two 4-MiB packs plus one byte each; writes one pack and one CAS.
     /// No deletion occurs. Eight-root packs and four selected packs remain hard bounds.
     pub async fn consolidate(&self) -> Result<Work> {
+        self.consolidate_observed(None).await
+    }
+
+    /// Same operation; `seen` records the pinned HEAD version and selected pair
+    /// before any read of an input or any PUT, for fixture-only attempt binding.
+    async fn consolidate_observed(
+        &self,
+        seen: Option<&Mutex<Option<retention::Base>>>,
+    ) -> Result<Work> {
         let mut session = self.pin().await?;
         let pair = session
             .head
@@ -1579,6 +1624,13 @@ impl Authority {
                 "no adjacent packs fit retained-root bound",
             ))?;
         let selected = session.head.packs[pair..pair + 2].to_vec();
+        if let Some(seen) = seen {
+            *seen.lock().map_err(|_| invalid("observer lock"))? = Some(retention::Base {
+                version: session.version.clone(),
+                inputs: selected.iter().map(|pack| pack.path.clone()).collect(),
+                output: None,
+            });
+        }
         let mut roots = Vec::new();
         let mut pages: BTreeMap<String, Vec<u8>> = BTreeMap::new();
         for reference in selected {
@@ -1612,6 +1664,11 @@ impl Authority {
             }
         }
         let (reference, bytes, index) = self.render_pack(roots, pages)?;
+        if let Some(seen) = seen
+            && let Some(base) = seen.lock().map_err(|_| invalid("observer lock"))?.as_mut()
+        {
+            base.output = Some(reference.path.clone());
+        }
         // Render and bound the selected layout before uploading any candidate.
         session
             .head

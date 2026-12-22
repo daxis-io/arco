@@ -435,7 +435,7 @@ impl IndexedCaptureStore {
 
 #[cfg(test)]
 #[path = "../../../arco-indexed-state/tests/support/mod.rs"]
-mod test_support;
+pub(crate) mod test_support;
 
 #[cfg(test)]
 mod tests {

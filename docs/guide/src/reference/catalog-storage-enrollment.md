@@ -246,6 +246,13 @@ bytes and version it used to authenticate the selected root. This removes the
 second HEAD body GET. The per-operation registry, claim and layout checks still
 run, and a later conditional write uses the exact version returned by the read.
 
+The opt-in indexed schema writer can reuse the verified HEAD version for the
+publication CAS when that HEAD carried the authenticated current root inline.
+It checks the registry, identity claim and conflicting layout markers again
+before writing. A changed HEAD loses the exact-version CAS. A root stored in a
+pack or checkpoint still receives fresh root verification before publication.
+The three independent layout probes run concurrently before the HEAD check.
+
 This is opt-in library bootstrap, not catalog serving admission. Existing CLI,
 API command dispatch, production tokens, authorization, retention and GC still
 need reviewed indexed composition. Existing metastores are not migrated, and no

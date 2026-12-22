@@ -4,7 +4,11 @@
 //! Runtime clients receive only the checked backend; provider credentials must
 //! independently deny them writes to the registry and local identity claim.
 
-use std::{ops::Range, sync::Arc, time::Duration};
+use std::{
+    ops::Range,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 
 use arco_core::storage::{ClassifiedBytes, ListPage, ObjectMeta, StorageBackend};
 use arco_core::{
@@ -288,43 +292,45 @@ impl CatalogStorageProvisioner {
         Ok(owner)
     }
 
-    #[cfg(feature = "experimental-indexed-capture")]
-    async fn verify_indexed_head(&self, max_bytes: usize) -> Result<(Bytes, ObjectMeta)> {
-        if self
-            .catalog
-            .head_raw(CatalogPaths::ROOT_MANIFEST)
-            .await?
-            .is_some()
-            || self
-                .catalog
-                .head_raw(CatalogPaths::BOOTSTRAP)
-                .await?
-                .is_some()
-            || self
-                .catalog
-                .head_raw(
-                    &crate::state_store::control_mvp::ControlMvpPaths::new("catalog")
-                        .current_pointer(),
-                )
-                .await?
-                .is_some()
-        {
+    async fn verify_indexed_layout(&self) -> Result<()> {
+        let control_head =
+            crate::state_store::control_mvp::ControlMvpPaths::new("catalog").current_pointer();
+        let (root, bootstrap, control) = tokio::join!(
+            self.catalog.head_raw(CatalogPaths::ROOT_MANIFEST),
+            self.catalog.head_raw(CatalogPaths::BOOTSTRAP),
+            self.catalog.head_raw(&control_head),
+        );
+        if root?.is_some() || bootstrap?.is_some() || control?.is_some() {
             return Err(refusal());
         }
+        Ok(())
+    }
+
+    async fn verify_indexed_head(&self, max_bytes: usize) -> Result<IndexedHeadSnapshot> {
+        self.verify_indexed_layout().await?;
+        self.read_verified_indexed_head(max_bytes).await
+    }
+
+    #[cfg(feature = "experimental-indexed-capture")]
+    async fn read_verified_indexed_head(&self, max_bytes: usize) -> Result<IndexedHeadSnapshot> {
+        // Verify against the physical object using a fresh authority with no cached pages.
         let authority = arco_indexed_state::Authority::new_framed(self.catalog.clone());
-        authority
-            .verified_head_snapshot(max_bytes)
+        let verified = authority
+            .verified_head_with_root_location(max_bytes)
             .await
-            .map_err(|e| Error::storage(e.to_string()))
+            .map_err(|e| Error::storage(e.to_string()))?;
+        Ok(IndexedHeadSnapshot {
+            snapshot: (verified.bytes, verified.meta),
+            inline_root: verified.root_inline,
+        })
     }
 
     #[cfg(not(feature = "experimental-indexed-capture"))]
-    // Preserve the shared method call while disabled builds always refuse.
     #[allow(clippy::unused_self)]
-    fn verify_indexed_head(
+    fn read_verified_indexed_head(
         &self,
         _max_bytes: usize,
-    ) -> std::future::Ready<Result<(Bytes, ObjectMeta)>> {
+    ) -> std::future::Ready<Result<IndexedHeadSnapshot>> {
         std::future::ready(Err(refusal()))
     }
 
@@ -553,25 +559,68 @@ impl CatalogStorageProvisioner {
     /// # Errors
     /// Refuses missing, pending, conflicting, or incomplete allocation state.
     pub async fn open(self) -> Result<Arc<dyn StorageBackend>> {
+        Ok(Arc::new(self.open_checked().await?))
+    }
+
+    async fn open_checked(self) -> Result<CheckedCatalogBackend> {
         let (record, _) = read(&self.registry, ALLOCATION_RECORD)
             .await
             .map_err(|error| failure("read_ready_allocation", error))?;
         self.validate_ready(&record).await?;
-        Ok(Arc::new(CheckedCatalogBackend {
+        Ok(CheckedCatalogBackend {
             owner: self,
             expected: record,
-        }))
+            verified_inline_head: None,
+        })
     }
+
+    /// Opens the experimental schema command on a ready indexed allocation.
+    ///
+    /// The embedder supplies trusted caller identity and a fresh metastore
+    /// authorizer for every attempt. This opens no HTTP routes.
+    ///
+    /// # Errors
+    /// Rejects legacy, pending, mixed or unavailable allocations.
+    #[cfg(feature = "experimental-indexed-capture")]
+    pub async fn open_indexed_schema_writer(
+        self,
+    ) -> crate::Result<crate::catalog_authority::IndexedSchemaWriter> {
+        let AllocationIdentity::Metastore {
+            tenant, metastore, ..
+        } = &self.allocation
+        else {
+            return Err(refusal().into());
+        };
+        if self.layout != Some(AllocationLayout::IndexedFramedV3) {
+            return Err(refusal().into());
+        }
+        let scope = ControlPlaneScope::new(tenant, self.catalog.workspace_id(), metastore)?;
+        let mut checked = self.open_checked().await?;
+        checked.verified_inline_head = Some(Mutex::default());
+        // Both handles use the provisioner's exact catalog root. Only the indexed
+        // page reader uses the inner handle after pinning through the checked one.
+        let reads = arco_core::ScopedAuthorityStore::new(checked.owner.catalog.clone().into());
+        let storage = ScopedStorage::new_metastore_scoped(Arc::new(checked), &scope)?;
+        crate::catalog_authority::IndexedSchemaWriter::new(storage, Some(reads))
+    }
+}
+
+struct IndexedHeadSnapshot {
+    snapshot: (Bytes, ObjectMeta),
+    inline_root: bool,
 }
 
 struct CheckedCatalogBackend {
     owner: CatalogStorageProvisioner,
     expected: Record,
+    // A bounded optimization for the schema writer. General checked clients
+    // retain full HEAD verification before every storage operation.
+    verified_inline_head: Option<Mutex<Option<String>>>,
 }
 
 impl CheckedCatalogBackend {
     async fn check(&self, path: &str, mutation: bool) -> Result<()> {
-        self.check_with_head_snapshot(path, mutation, None)
+        self.check_with_head_snapshot(path, mutation, None, None)
             .await
             .map(|_| ())
     }
@@ -581,6 +630,7 @@ impl CheckedCatalogBackend {
         path: &str,
         mutation: bool,
         max_bytes: Option<usize>,
+        precondition: Option<&WritePrecondition>,
     ) -> Result<Option<(Bytes, ObjectMeta)>> {
         let prefix = format!("{}/", self.owner.catalog.scope().prefix());
         let relative = path.strip_prefix(&prefix).ok_or_else(refusal)?;
@@ -608,9 +658,17 @@ impl CheckedCatalogBackend {
             } else {
                 None
             };
+            self.owner.verify_indexed_layout().await?;
+            let inline_head_cas =
+                relative == INDEXED_HEAD && self.matches_inline_head(precondition);
+            if inline_head_cas {
+                // The backend still applies the exact version precondition. A
+                // changed or missing HEAD therefore cannot select this candidate.
+                return Ok(None);
+            }
             let verified = self
                 .owner
-                .verify_indexed_head(requested_head.unwrap_or(usize::MAX))
+                .read_verified_indexed_head(requested_head.unwrap_or(usize::MAX))
                 .await?;
             if mutation
                 && !relative.starts_with("experiments/indexed-journal-v3/")
@@ -619,7 +677,17 @@ impl CheckedCatalogBackend {
             {
                 return Err(refusal());
             }
-            return Ok(requested_head.map(|_| verified));
+            if requested_head.is_none() {
+                return Ok(None);
+            }
+            if let Some(cache) = &self.verified_inline_head
+                && let Ok(mut latest) = cache.lock()
+            {
+                *latest = verified
+                    .inline_root
+                    .then(|| verified.snapshot.1.version.clone());
+            }
+            return Ok(Some(verified.snapshot));
         }
         // Keep registry validation first, then overlap independent local reads.
         // Joining (rather than spawning or short-circuiting) keeps cancellation
@@ -638,6 +706,16 @@ impl CheckedCatalogBackend {
         }
         Ok(None)
     }
+
+    fn matches_inline_head(&self, precondition: Option<&WritePrecondition>) -> bool {
+        let Some(WritePrecondition::MatchesVersion(version)) = precondition else {
+            return false;
+        };
+        self.verified_inline_head
+            .as_ref()
+            .and_then(|latest| latest.lock().ok())
+            .is_some_and(|latest| latest.as_deref() == Some(version.as_str()))
+    }
 }
 
 #[async_trait]
@@ -652,7 +730,7 @@ impl StorageBackend for CheckedCatalogBackend {
         max_bytes: usize,
     ) -> Result<(Bytes, ObjectMeta)> {
         if let Some(snapshot) = self
-            .check_with_head_snapshot(path, false, Some(max_bytes))
+            .check_with_head_snapshot(path, false, Some(max_bytes), None)
             .await?
         {
             return Ok(snapshot);
@@ -685,7 +763,8 @@ impl StorageBackend for CheckedCatalogBackend {
         data: Bytes,
         precondition: WritePrecondition,
     ) -> Result<WriteResult> {
-        self.check(path, true).await?;
+        self.check_with_head_snapshot(path, true, None, Some(&precondition))
+            .await?;
         self.owner
             .catalog
             .backend()

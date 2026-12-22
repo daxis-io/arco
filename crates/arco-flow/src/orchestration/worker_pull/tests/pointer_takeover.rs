@@ -593,3 +593,174 @@ async fn pointer_takeover_refuses_exhausted_lease_and_keeps_ambiguous_acquisitio
     );
     assert!(backend.pointer_writes.lock().unwrap().is_empty());
 }
+
+#[tokio::test]
+async fn pointer_takeover_stale_advance_loses_to_a_winning_claim_publication() {
+    let (backend, first, second) = fixture();
+    first.accept_plan(&plan("ready", 1)).await.unwrap();
+    let (before_state, _) = first.compactor.load_state().await.unwrap();
+    let before_watermarks = serde_json::to_value(&before_state.watermarks).unwrap();
+    let (before, before_version) = current(&first.storage).await;
+    backend.take_lock_acquisitions();
+
+    backend.arm(Fault::ArmPausePublication);
+    let (late, winner) = tokio::join!(first.advance(), async {
+        tokio::time::timeout(OPERATION_TIMEOUT, backend.arrived.notified())
+            .await
+            .unwrap();
+        // The stale advance's final selected-pointer PUT, with the candidate and CAS it chose.
+        let (path, candidate, condition) = backend.delayed_put.lock().unwrap().take().unwrap();
+        assert!(path.ends_with(orchestration_manifest_pointer_path()));
+        // The advance's own lock acquisition claims the pointer first, so its CAS is conditional
+        // on the version observed at the pause, not the pre-advance version.
+        let (_, paused_version) = current(&first.storage).await;
+        assert_ne!(paused_version, before_version);
+        assert!(
+            matches!(condition, WritePrecondition::MatchesVersion(version) if version == paused_version)
+        );
+        let proposed = crate::orchestration::compactor::pointer::decode(candidate).unwrap();
+        assert_ne!(proposed.logical_bytes, before.logical_bytes);
+
+        // The winner takes the fence over the paused writer, then commits a distinct revision
+        // with a claimed receipt and advanced watermarks.
+        lock(&second.storage).force_break().await.unwrap();
+        second.accept_plan(&plan("winner", 1)).await.unwrap();
+        // "winner" is only the request ID. The claim's recovery publication dispatches every
+        // admitted ready task, then grants the oldest eligible row, which may be the original
+        // "ready" dispatch. The receipt must bind to whichever row the grant names.
+        let granted = grant(second.claim("right", "winner").await.unwrap());
+        let (winning, winning_fold) = second.compactor.load_state().await.unwrap();
+        let (_, winning_pointer_version) = current(&second.storage).await;
+        assert_ne!(winning.revision_ulid, before_state.revision_ulid);
+        let winning_watermarks = serde_json::to_value(&winning.watermarks).unwrap();
+        assert_ne!(winning_watermarks, before_watermarks);
+        let winning_authority = winning.worker_pull.as_ref().unwrap();
+        assert!(winning_authority.accepted_runs.contains_key("winner"));
+        let winning_receipt = winning_authority.receipts.get("winner").unwrap();
+        assert_eq!(winning_receipt.dispatch.run_id, granted.envelope.run_id);
+        assert!(matches!(
+            granted.envelope.run_id.as_str(),
+            "ready" | "winner"
+        ));
+        // The newly admitted run's own dispatch is selected before the stale write resumes.
+        // A selected outbox that held only the original ready dispatch fails the exact-one check.
+        let admitted: Vec<_> = winning_fold
+            .dispatch_outbox
+            .values()
+            .filter(|row| row.run_id == "winner" && row.task_key == "task-000")
+            .collect();
+        assert_eq!(admitted.len(), 1);
+        let ready: Vec<_> = winning_fold
+            .dispatch_outbox
+            .values()
+            .filter(|row| row.run_id == "ready" && row.task_key == "task-000")
+            .collect();
+        assert_eq!(ready.len(), 1);
+        assert_ne!(admitted[0].dispatch_id, ready[0].dispatch_id);
+        // Full selected rows and receipts, keyed for deterministic ordering, not just counts.
+        let winning_outbox: BTreeMap<String, Value> = winning_fold
+            .dispatch_outbox
+            .iter()
+            .map(|(id, row)| (id.clone(), serde_json::to_value(row).unwrap()))
+            .collect();
+        let winning_receipts = serde_json::to_value(&winning_authority.receipts).unwrap();
+        let winning_revision = winning.revision_ulid.clone();
+        let granted_run = granted.envelope.run_id.clone();
+        // Discard the winner's lock traffic so the post-resume count isolates the stale writer.
+        backend.take_lock_acquisitions();
+
+        backend.resume.notify_one();
+        (
+            paused_version,
+            winning_revision,
+            winning_pointer_version,
+            winning_watermarks,
+            winning_receipts,
+            winning_outbox,
+            granted_run,
+        )
+    });
+    let (
+        paused_version,
+        winning_revision,
+        winning_pointer_version,
+        winning_watermarks,
+        winning_receipts,
+        winning_outbox,
+        granted_run,
+    ) = winner;
+
+    // The stale advance fails closed with PULL_RECHECK and does not re-decide or reacquire.
+    assert!(matches!(
+        late,
+        Err(PullError::Authority(Error::Core(arco_core::Error::PreconditionFailed { message })))
+            if message == PULL_RECHECK
+    ));
+    assert!(matches!(
+        backend.pointer_writes.lock().unwrap().last().unwrap(),
+        (WritePrecondition::MatchesVersion(expected), WriteResult::PreconditionFailed { current_version })
+            if expected == &paused_version && current_version == &winning_pointer_version
+    ));
+    assert_eq!(backend.take_lock_acquisitions(), 0);
+
+    // The winning pointer, revision, receipt map, watermarks, and full selected outbox survive
+    // the stale write unchanged.
+    let (visible, fold) = second.compactor.load_state().await.unwrap();
+    assert_eq!(current(&second.storage).await.1, winning_pointer_version);
+    assert_eq!(visible.revision_ulid, winning_revision);
+    assert_eq!(
+        serde_json::to_value(&visible.watermarks).unwrap(),
+        winning_watermarks
+    );
+    let authority = visible.worker_pull.as_ref().unwrap();
+    assert_eq!(
+        serde_json::to_value(&authority.receipts).unwrap(),
+        winning_receipts
+    );
+    assert_eq!(
+        authority.receipts.get("winner").unwrap().dispatch.run_id,
+        granted_run
+    );
+    let visible_outbox: BTreeMap<String, Value> = fold
+        .dispatch_outbox
+        .iter()
+        .map(|(id, row)| (id.clone(), serde_json::to_value(row).unwrap()))
+        .collect();
+    assert_eq!(visible_outbox, winning_outbox);
+    assert!(
+        visible_outbox
+            .values()
+            .any(|row| row["run_id"] == "winner" && row["task_key"] == "task-000")
+    );
+}
+
+#[tokio::test]
+async fn claimed_worker_pull_selection_refuses_push_before_claim() {
+    let (_, host, _) = fixture();
+    host.accept_plan(&plan("pull-only", 1)).await.unwrap();
+    let storage = &host.storage;
+    let compactor =
+        MicroCompactor::new(storage.clone()).with_delta_tombstones(DeltaTombstoneMode::Emit);
+    let path = orchestration_manifest_pointer_path();
+    let (before, meta) = storage
+        .get_bounded_with_meta(path, usize::MAX)
+        .await
+        .unwrap();
+    assert!(matches!(
+        compactor.acquire_push_compaction_lease().await,
+        Err(Error::Configuration { message }) if message == "worker pull owns compaction for this workspace"
+    ));
+
+    let guard = lock(storage).acquire(DEFAULT_LOCK_TTL, 1).await.unwrap();
+    assert!(matches!(
+        compactor.compact_events_claimed_requiring(Vec::new(), &BTreeSet::new(), &guard).await,
+        Err(Error::Configuration { message }) if message == "worker pull owns compaction for this workspace"
+    ));
+    let (after, after_meta) = storage
+        .get_bounded_with_meta(path, usize::MAX)
+        .await
+        .unwrap();
+    assert_eq!(after, before);
+    assert_eq!(after_meta.version, meta.version);
+    guard.release().await.unwrap();
+}

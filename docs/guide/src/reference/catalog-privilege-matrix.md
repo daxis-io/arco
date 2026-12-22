@@ -106,7 +106,7 @@ or renaming a key is a product-contract change.
 | `service.connection.manage` | External service connection | service credential use plus connection manage privilege, redacted endpoint/secret metadata, audit allow and deny |
 | `governance.attachment.list` | Governance attachment | object read/manage or governance visibility privilege, redacted policy payloads, no hidden-object leakage |
 | `governance.attachment.update` | Governance attachment | object manage or governance attach privilege, typed attachment validation, no implicit policy enforcement |
-| `credential.mint` | Table, Volume, External location, Managed root, Model version, governed path | Partial for UC table/path credential decisions over compiled authorization and published storage governance; provider token material, revocation metadata, volume/model vending, and full native product-contract parity remain planned |
+| `credential.mint` | Table, Volume, External location, Managed root, Model version, governed path | Partial for UC table/path decisions over compiled authorization and published storage governance. Opt-in AWS S3 sessions are available for an exactly bound external table with `SELECT`. General provider tokens, revocation metadata, and volume/model vending remain planned |
 | `admin.explain_access` | Any securable | safe deny reason, grant evidence visibility, no hidden policy payloads |
 | `sharing.manage` | Share, provider, recipient | stable sharing object ID, owner/admin privilege, redacted recipient/provider metadata, audit allow and deny |
 | `governance.domain.manage` | Data product, business domain, glossary/domain metadata | stable domain ID, owner/governance privilege, controlled vocabulary checks, no hidden policy payloads |

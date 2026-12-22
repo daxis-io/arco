@@ -75,6 +75,13 @@ jobs:
           sha256sum receipts/fold-cost.json receipts/fold-cost-fixture.patch > receipts/fold-cost.sha256
           sha256sum --check receipts/binary.sha256 receipts/fold-cost.sha256
           git diff --exit-code
+      - name: Verify the indexed schema command and measure storage work
+        run: |
+          set -euo pipefail
+          export CARGO_TARGET_DIR="$RUNNER_TEMP/indexed-catalog-target"
+          ARCO_INDEXED_SCHEMA_REPORT_DIR="$PWD/receipts" \
+            cargo test --locked -p arco-catalog --features test-utils,experimental-indexed-capture \
+              --lib -j 2 catalog_authority::indexed_schema::tests 2>&1 | tee receipts/indexed-schema-command.log
       - name: Check the experimental protocol
         run: |
           set -euo pipefail

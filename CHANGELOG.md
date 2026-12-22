@@ -16,6 +16,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   manifest receipts. Exact recovery excludes pre-format and salvaged ancestry.
   See the [disaster recovery runbook](docs/runbooks/disaster-recovery-coordinator-orchestration.md).
 
+- `arco-api managed-delta-retirement-evidence TENANT WORKSPACE DROP_EVENT_ID`
+  prints a read-only JSON report for one dropped managed Delta table under
+  Legacy catalog authority. A successful exit means the report was collected,
+  never that the table is eligible for retirement or deletion. See the
+  [runbook](docs/runbooks/managed-delta-retirement-evidence.md).
+
 - `POST /api/v1/workspaces/{workspace_id}/runs/preview-selection` reports the
   deployed manifest identity and the direct upstreams omitted by a fresh manual
   asset selection. Previewing a selection creates no run.

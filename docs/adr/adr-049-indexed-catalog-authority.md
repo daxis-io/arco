@@ -67,8 +67,19 @@ no reader for earlier formats and no dual write.
   change and does not fail the others.
 - After a definite conflict, every command is authorized and evaluated again
   on the new base.
+- Once published, a commit's logical ID and revision number never change.
+  Relocation, packing, checkpoints and mode changes preserve them. Readers
+  treat the ID as opaque and never derive it again from a HEAD version.
+  Revision numbers are never reused, also not after a restore.
 - After an unclear result, nothing runs again until each command has been
-  authorized and its original receipt has been looked up in selected history.
+  authorized and its original receipt has been looked up in all retained
+  committed history of the active publication mode. In version 1 that is the
+  history reached from HEAD.
+- An unclear attempt is never reported as failed until its outcome is proved
+  or it is fenced. In version 1 the HEAD conditional write is the fence. Two
+  attempts from the same HEAD version cannot both succeed, and an attempt from
+  an older version cannot succeed at all. After a conflict, receipts are looked
+  up again before anything else runs.
 - A group has one externally visible state. An API that promises the state
   directly after one command must publish a selected root for it.
 - The format tests must store two commands in one revision, replay each after
@@ -105,7 +116,7 @@ no reader for earlier formats and no dual write.
 - HEAD records the oldest readable revision. This boundary only moves forward.
 - Revisions stay readable for 30 days by default. The period is policy, not
   part of the format.
-- A token is issued only from selected evidence and carries an authenticated
+- A token is issued only for a committed root and carries an authenticated
   expiry. It fails cleanly after that time. Issuing a token for an old revision
   cannot extend the retention deadline without a durable pin. Validating or
   reading a token writes nothing.
@@ -137,7 +148,7 @@ no reader for earlier formats and no dual write.
   durable attempt binding for its idempotency key. A binding from an earlier
   generation can recover its outcome but cannot publish.
 - An idempotency key alone carries no generation. With neither a binding nor a
-  selected receipt, the request starts a fresh attempt under the current
+  committed receipt, the request starts a fresh attempt under the current
   generation and preconditions.
 - Affected table format writers and their recovery are fenced and settled
   before the restore is selected. The HEAD write alone cannot stop them.
@@ -217,16 +228,17 @@ The requests that look for old layouts are removed from the write path once no
 process can start an old-layout writer. Before a root is published as ready,
 its setup proves that the storage supports the conditional writes it needs.
 
-### 11. Room for a write-ahead log later
+### 11. Room for a write-ahead log
 
 Version 1 is a journal: each commit writes immutable objects and then selects
 them with one HEAD conditional write. It has no write-ahead log.
 
-A sealed write-ahead log is deferred. In that design one attached writer owns a
+A sealed write-ahead log is designed separately and is not part of version 1.
+In that design one attached writer owns a
 root for a time and commits by creating the next numbered log slot. HEAD changes
 only when ownership or a checkpoint changes. A new owner first seals the next
-slot, which stops the old one. It is deferred because it needs an owner,
-takeover, routing and log cleanup, and version 1 is correct without them.
+slot, which stops the old one. It needs an owner, takeover, routing and log
+cleanup. Version 1 is correct without them and does not wait for them.
 
 Version 1 keeps these openings, and builds nothing else for it:
 
@@ -236,11 +248,22 @@ Version 1 keeps these openings, and builds nothing else for it:
 - The logical identity of a commit is independent of where it is stored. It is
   assigned before its receipts are rendered, so a receipt never contains the
   digest of the state that contains it.
-- Tokens authenticate the selected root. Receipts resolve their logical commit
-  through selected history. Physical positions stay internal and are never
-  exposed by the API.
+- The published ID and revision number are preserved as section 2 requires. A
+  later mode continues revision numbers from the complete state it adopts.
+- An unexpired token identifies one exact committed root in its allocation and
+  incarnation. It is proved by evidence that the active publication mode
+  retains. In version 1 that evidence is reached from HEAD. A mode change does
+  not invalidate or extend a token. A token grants no access by itself.
+- After current authorization, a receipt is resolved against all retained
+  committed history of the active mode. In a log mode this includes commits
+  made after the HEAD checkpoint. The unclear-result rules in section 2 apply,
+  with a fence that the later decision must define.
+- Physical positions stay internal and are never exposed by the API.
 - Logical revision numbers do not count HEAD writes, and one revision can hold
   several commands (section 2).
+- The format tests must keep one token and one receipt whose reply was lost,
+  rewrite HEAD as a pretend later version that carries history forward, and
+  show that both still resolve to the same commit ID and revision.
 - The history boundary is a logical revision. Reclamation refuses to run when
   it meets an object class it does not know.
 

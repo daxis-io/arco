@@ -1055,11 +1055,9 @@ impl Config {
             }
         }
 
-        if let Some(binding) = env_string("ARCO_INDEXED_CATALOG") {
-            config.indexed_catalog = Some(serde_json::from_str(&binding).map_err(|error| {
-                Error::InvalidInput(format!("invalid ARCO_INDEXED_CATALOG: {error}"))
-            })?);
-        }
+        config.indexed_catalog = std::env::var_os("ARCO_INDEXED_CATALOG")
+            .map(|value| parse_indexed_catalog(&value))
+            .transpose()?;
 
         let control_tenant = env_string("ARCO_CATALOG_CONTROL_V1_TENANT_ID");
         let control_workspace = env_string("ARCO_CATALOG_CONTROL_V1_WORKSPACE_ID");
@@ -1309,6 +1307,16 @@ fn posture_from_values(environment: &str, api_public: bool) -> Result<Posture> {
     };
 
     Ok(posture)
+}
+
+/// Any value that is set must be a binding. An empty one is a mistake, not a
+/// request for the default catalog.
+fn parse_indexed_catalog(value: &std::ffi::OsStr) -> Result<IndexedCatalogConfig> {
+    let value = value.to_str().ok_or_else(|| {
+        Error::InvalidInput("ARCO_INDEXED_CATALOG must be valid UTF-8".to_string())
+    })?;
+    serde_json::from_str(value)
+        .map_err(|error| Error::InvalidInput(format!("invalid ARCO_INDEXED_CATALOG: {error}")))
 }
 
 fn env_string(name: &str) -> Option<String> {

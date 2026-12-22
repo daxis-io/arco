@@ -329,15 +329,16 @@ can serve catalog create and get from one indexed metastore. Set
 
 The metastore must already be provisioned with this operation ID in
 `ARCO_STORAGE_BUCKET`. The metastore ID must equal the workspace ID. The server
-also needs `ARCO_JWT_ISSUER` and `ARCO_JWT_AUDIENCE`. It does not start with a
-wrong binding, or together with another catalog, operator or worker surface.
+also needs `ARCO_JWT_ISSUER`, `ARCO_JWT_AUDIENCE` and one token verification
+key. It does not start in debug mode, with a wrong binding, or together with
+another catalog, operator or worker surface. A value that is set but empty or
+malformed also stops the server; it does not select the default catalog.
 
 This server mounts only `POST /api/v1/catalogs`, `GET /api/v1/catalogs/{name}`
 and the health checks. Every other path returns 501, and no gRPC listener
 starts. The create body accepts only `name`. A caller who may not create
 catalogs always gets the same 403, even when the metastore is not set up; the
-server log has the reason. Debug mode still needs a signed token. Do not run a
-server without this setting for the same workspace: it would serve the separate
+server log has the reason. Do not run a server without this setting for the same workspace: it would serve the separate
 legacy catalog.
 
 Create requires an `Idempotency-Key` header with a canonical lowercase UUIDv7.
@@ -351,6 +352,32 @@ No production packer runs yet. The engine keeps at most eight unpacked
 revisions, and each create adds one. After that, creates return a retryable
 503 with code `CATALOG_AUTHORITY_MAINTENANCE_BACKPRESSURE`. Reads and replays
 continue to work. Use this for evaluation only.
+
+The published OpenAPI document describes the default server, not this one. The
+two routes are:
+
+| Request | Success | Refusals |
+|---|---|---|
+| `POST /api/v1/catalogs`, body `{"name": "sales"}`, required `Idempotency-Key` | 201 | 400 or 422 invalid body, name or key; 401 no valid token; 403 not allowed; 409 name taken, or key outside its window; 412 key used by another caller or body; 503 retry with the same key |
+| `GET /api/v1/catalogs/{name}` | 200 | 401 no valid token; 404 absent or hidden; 503 retry |
+
+Both return `id`, `name`, `created_at` and `updated_at`. A 503 with code
+`CATALOG_AUTHORITY_UNKNOWN_OUTCOME` means that the create may have happened.
+
+Know these limits:
+
+- A revoke can miss a create that checked permissions before the revoke. The
+  next request is refused, and the audit record names the permissions used.
+- The allow record is stored in the same HEAD write as the catalog and its
+  receipt. Refusals are only logged.
+- A caller who may create catalogs learns that a name is taken, even if the
+  catalog is hidden from them, because names are unique.
+- A key is bound to its first caller. Another caller who may create catalogs
+  and sends the same key gets the 412, so they learn that it was used.
+- A running server does not notice that the format marker of the indexed root,
+  or a ledger event it already checked, was removed or replaced in storage.
+  Permissions it already proved do not widen. A new permission change makes it
+  check the whole ledger again, and a restart makes it check both.
 
 ## Experimental indexed capture (Rust library only)
 

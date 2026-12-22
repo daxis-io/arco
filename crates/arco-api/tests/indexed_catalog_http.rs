@@ -9,6 +9,8 @@
 use std::collections::BTreeMap;
 use std::hash::{Hash, Hasher};
 use std::ops::Range;
+use std::os::unix::ffi::OsStrExt;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
 
@@ -24,7 +26,9 @@ use arco_catalog::metastore::events::{
 use arco_catalog::metastore::ledger::MetastoreLedger;
 use arco_catalog::metastore::ledger::bootstrap::BootstrapSpec;
 use arco_catalog::metastore::ledger::protocol::{LedgerDrainAttestation, activate_ledger_protocol};
-use arco_catalog::storage_allocation::CatalogStorageProvisioner;
+use arco_catalog::storage_allocation::{
+    ALLOCATION_RECORD, CatalogStorageProvisioner, IDENTITY_CLAIM,
+};
 use arco_core::storage::{
     MemoryBackend, ObjectMeta, StorageBackend, WritePrecondition, WriteResult,
 };
@@ -89,11 +93,20 @@ struct Counts {
     list: u32,
 }
 
+/// Reads of the indexed root so far, and a pause after one of them.
+#[derive(Default)]
+struct RootReads {
+    seen: u32,
+    pause: Option<(u32, Pause)>,
+}
+
 #[derive(Default)]
 struct Backend {
     inner: MemoryBackend,
     counts: Mutex<Counts>,
     fault: Mutex<Option<Fault>>,
+    root_reads: Mutex<RootReads>,
+    fail_readiness: AtomicBool,
 }
 
 impl Backend {
@@ -119,6 +132,38 @@ impl Backend {
         (reached, resume)
     }
 
+    /// Counts reads of the indexed root from zero, and pauses after read `at`.
+    fn pause_after_root_read(&self, at: u32) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+        let (arrived, reached) = oneshot::channel();
+        let (resume, release) = oneshot::channel();
+        *self.root_reads.lock().unwrap() = RootReads {
+            seen: 0,
+            pause: Some((at, Pause { arrived, release })),
+        };
+        (reached, resume)
+    }
+
+    fn take_root_reads(&self) -> u32 {
+        std::mem::take(&mut *self.root_reads.lock().unwrap()).seen
+    }
+
+    fn root_read(&self) -> Option<Pause> {
+        let mut reads = self.root_reads.lock().unwrap();
+        reads.seen += 1;
+        let seen = reads.seen;
+        let pause = reads.pause.take_if(|(at, _)| *at == seen);
+        drop(reads);
+        pause.map(|(_, pause)| pause)
+    }
+
+    async fn after_read(&self, path: &str) {
+        if path.contains(&format!("/metastore={WORKSPACE}/"))
+            && let Some(pause) = self.root_read()
+        {
+            pause.wait().await;
+        }
+    }
+
     /// Every stored object and its version.
     async fn objects(&self, prefix: &str) -> BTreeMap<String, String> {
         self.inner
@@ -139,7 +184,9 @@ impl StorageBackend for Backend {
 
     async fn get(&self, path: &str) -> arco_core::Result<Bytes> {
         self.count(|counts| counts.get += 1);
-        self.inner.get(path).await
+        let result = self.inner.get(path).await;
+        self.after_read(path).await;
+        result
     }
 
     async fn get_bounded_with_meta(
@@ -148,12 +195,16 @@ impl StorageBackend for Backend {
         max_bytes: usize,
     ) -> arco_core::Result<(Bytes, ObjectMeta)> {
         self.count(|counts| counts.get_with_meta += 1);
-        self.inner.get_bounded_with_meta(path, max_bytes).await
+        let result = self.inner.get_bounded_with_meta(path, max_bytes).await;
+        self.after_read(path).await;
+        result
     }
 
     async fn get_range(&self, path: &str, range: Range<u64>) -> arco_core::Result<Bytes> {
         self.count(|counts| counts.get_range += 1);
-        self.inner.get_range(path, range).await
+        let result = self.inner.get_range(path, range).await;
+        self.after_read(path).await;
+        result
     }
 
     async fn put(
@@ -205,7 +256,12 @@ impl StorageBackend for Backend {
 
     async fn head(&self, path: &str) -> arco_core::Result<Option<ObjectMeta>> {
         self.count(|counts| counts.head += 1);
-        self.inner.head(path).await
+        if path.ends_with("ready-check") && self.fail_readiness.load(Ordering::Relaxed) {
+            return Err(arco_core::Error::storage("denied for s3://catalog"));
+        }
+        let result = self.inner.head(path).await;
+        self.after_read(path).await;
+        result
     }
 
     async fn signed_url(&self, path: &str, expiry: Duration) -> arco_core::Result<String> {
@@ -324,22 +380,26 @@ impl Metastore {
 
     /// Adds a bound principal that may create catalogs.
     async fn creator(&self, id: &str) {
-        self.append(MetastoreMutation::PrincipalUpserted(PrincipalRecord {
-            principal_id: id.into(),
-            name: id.into(),
-            principal_kind: PrincipalKind::User,
-            owner: ADMIN.into(),
-            lifecycle_state: LifecycleState::Active,
-            updated_at_ms: 1,
-            properties: BTreeMap::new(),
-        }))
-        .await;
+        self.principal(id, LifecycleState::Active).await;
         self.append(MetastoreMutation::PrincipalIdentityBound {
             principal_id: id.into(),
             binding: IdentityBinding::new(ISSUER, "sub"),
         })
         .await;
         self.create_catalog_grant(id, LifecycleState::Active).await;
+    }
+
+    async fn principal(&self, id: &str, lifecycle_state: LifecycleState) {
+        self.append(MetastoreMutation::PrincipalUpserted(PrincipalRecord {
+            principal_id: id.into(),
+            name: id.into(),
+            principal_kind: PrincipalKind::User,
+            owner: ADMIN.into(),
+            lifecycle_state,
+            updated_at_ms: 1,
+            properties: BTreeMap::new(),
+        }))
+        .await;
     }
 
     async fn create_catalog_grant(&self, id: &str, lifecycle_state: LifecycleState) {
@@ -608,8 +668,14 @@ async fn a_lost_answer_is_recovered_and_replays_on_a_new_server() {
 async fn an_unproved_write_is_reported_as_unknown_and_can_be_retried() {
     let metastore = Metastore::ready().await;
     let server = metastore.server().await;
+    metastore.data.take_counts();
     metastore.data.arm(Fault::NotLanded);
     let unknown = create(&server, ADMIN, "k1", "sales").await;
+    assert_eq!(
+        metastore.data.take_counts().put,
+        1,
+        "HEAD was written again"
+    );
     assert_eq!(unknown.status, StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(unknown.body["code"], "CATALOG_AUTHORITY_UNKNOWN_OUTCOME");
     assert!(unknown.retry_after);
@@ -673,6 +739,148 @@ async fn a_revoked_caller_learns_nothing_from_a_retry_a_replay_or_a_lost_answer(
     let replay = create(&server, "bob", "k1", "sales").await;
     assert_eq!(replay.status, StatusCode::CREATED);
     assert_eq!(metastore.selected().await.0.len(), 1);
+}
+
+/// The answer uses permissions that are checked after the last read of the
+/// indexed root, for a read and for a stored result.
+#[tokio::test]
+async fn a_revoke_after_the_last_indexed_read_hides_the_result() {
+    async fn request(server: Router, replay: bool) -> Answer {
+        if replay {
+            create(&server, "bob", "k1", "sales").await
+        } else {
+            get(&server, "bob", "sales").await
+        }
+    }
+    for (replay, allowed, refused) in [
+        (false, StatusCode::OK, StatusCode::NOT_FOUND),
+        (true, StatusCode::CREATED, StatusCode::FORBIDDEN),
+    ] {
+        let metastore = Metastore::ready().await;
+        metastore.creator("bob").await;
+        let created = create(&metastore.server().await, "bob", "k1", "sales").await;
+        assert_eq!(created.status, StatusCode::CREATED, "{}", created.body);
+        // A new server must read packed records from immutable objects.
+        Authority::new_framed(metastore.indexed.clone())
+            .pack()
+            .await
+            .unwrap();
+
+        let server = metastore.server().await;
+        metastore.data.take_counts();
+        metastore.data.take_root_reads();
+        let answer = request(server, replay).await;
+        assert_eq!((answer.status, &answer.body), (allowed, &created.body));
+        let reads = metastore.data.take_root_reads();
+        assert!(metastore.data.take_counts().get_range > 0);
+
+        let server = metastore.server().await;
+        let (reached, resume) = metastore.data.pause_after_root_read(reads);
+        let task = tokio::spawn(request(server, replay));
+        reached.await.unwrap();
+        metastore.principal("bob", LifecycleState::Disabled).await;
+        resume.send(()).unwrap();
+        let answer = task.await.unwrap();
+        assert_eq!(answer.status, refused, "{}", answer.body);
+        // Nothing of the indexed root was read after the permissions.
+        assert_eq!(metastore.data.take_root_reads(), reads);
+    }
+}
+
+#[tokio::test]
+async fn one_key_sent_to_two_servers_at_once_creates_one_catalog() {
+    let metastore = Metastore::ready().await;
+    let (first, second) = (metastore.server().await, metastore.server().await);
+    let (reached, resume) = metastore.data.arm_paused(Fault::Delay);
+    let task = tokio::spawn(async move { create(&first, ADMIN, "k1", "sales").await });
+    reached.await.unwrap();
+    let winner = create(&second, ADMIN, "k1", "sales").await;
+    assert_eq!(winner.status, StatusCode::CREATED);
+    resume.send(()).unwrap();
+    let other = task.await.unwrap();
+    assert_eq!(other.status, StatusCode::CREATED, "{}", other.body);
+    assert_eq!(other.body, winner.body);
+    let (intents, receipts) = metastore.selected().await;
+    assert_eq!((intents.len(), receipts), (1, 1));
+}
+
+/// A running server checks the allocation record and the bucket's own claim
+/// again for each request.
+#[tokio::test]
+async fn a_running_server_refuses_a_replaced_or_removed_claim() {
+    let metastore = Metastore::ready().await;
+    let other = Metastore::provisioned().await;
+    let server = metastore.server().await;
+    let created = create(&server, ADMIN, "k1", "sales").await;
+    assert_eq!(created.status, StatusCode::CREATED);
+    let head = metastore.head_version().await;
+    for (backend, foreign, name) in [
+        (&metastore.registry, &other.registry, ALLOCATION_RECORD),
+        (&metastore.data, &other.data, IDENTITY_CLAIM),
+    ] {
+        let path = backend
+            .objects("")
+            .await
+            .into_keys()
+            .find(|path| path.ends_with(name))
+            .unwrap();
+        let original = backend.inner.get(&path).await.unwrap();
+        let replacement = foreign.inner.get(&path).await.unwrap();
+        assert_ne!(original, replacement);
+        for stored in [None, Some(replacement)] {
+            backend.inner.delete(&path).await.unwrap();
+            let state = stored.is_some();
+            if let Some(bytes) = stored {
+                let put = backend.inner.put(&path, bytes, WritePrecondition::None);
+                put.await.unwrap();
+            }
+            for answer in [
+                get(&server, ADMIN, "sales").await,
+                create(&server, ADMIN, "k1", "sales").await,
+                create(&server, ADMIN, "k2", "new").await,
+            ] {
+                assert!(
+                    answer.status.is_server_error(),
+                    "{name}, replaced {state}: {} {}",
+                    answer.status,
+                    answer.body
+                );
+            }
+            assert_eq!(metastore.head_version().await, head);
+        }
+        let put = backend.inner.put(&path, original, WritePrecondition::None);
+        put.await.unwrap();
+        assert_eq!(get(&server, ADMIN, "sales").await.body, created.body);
+    }
+}
+
+#[tokio::test]
+async fn readiness_does_not_return_the_storage_error() {
+    let metastore = Metastore::ready().await;
+    let server = metastore.server().await;
+    let ready = send(&server, "GET", "/ready", ADMIN, "", Value::Null).await;
+    assert_eq!(ready.status, StatusCode::OK);
+    metastore.data.fail_readiness.store(true, Ordering::Relaxed);
+    let failed = send(&server, "GET", "/ready", ADMIN, "", Value::Null).await;
+    assert_eq!(failed.status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(failed.body["message"], "storage check failed");
+}
+
+/// A binding that is set but unusable must not start the default catalog.
+#[test]
+fn the_server_does_not_start_with_an_unusable_binding_value() {
+    for value in [&b""[..], b" \n", b"{}", b"\xff"] {
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_arco-api"))
+            .env("ARCO_INDEXED_CATALOG", std::ffi::OsStr::from_bytes(value))
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success(), "{value:?} started");
+        assert!(
+            stderr.contains("ARCO_INDEXED_CATALOG"),
+            "{value:?}: {stderr}"
+        );
+    }
 }
 
 #[tokio::test]
@@ -908,7 +1116,7 @@ type ConfigChange = fn(&mut Config);
 #[tokio::test]
 async fn an_unsafe_or_different_binding_does_not_start() {
     let metastore = Metastore::ready().await;
-    let changes: [(&str, ConfigChange); 8] = [
+    let changes: [(&str, ConfigChange); 12] = [
         ("another allocation", |c| {
             c.indexed_catalog.as_mut().unwrap().operation_id = Uuid::new_v4();
         }),
@@ -920,10 +1128,18 @@ async fn an_unsafe_or_different_binding_does_not_start() {
         }),
         ("no audience", |c| c.jwt.audience = None),
         ("no issuer", |c| c.jwt.issuer = None),
-        ("debug without an issuer", |c| {
+        ("debug mode", |c| {
             c.debug = true;
             c.posture = Posture::Dev;
-            c.jwt.issuer = None;
+        }),
+        ("no key", |c| c.jwt.hs256_secret = None),
+        ("an empty key", |c| c.jwt.hs256_secret = Some(" ".into())),
+        ("a malformed key", |c| {
+            c.jwt.hs256_secret = None;
+            c.jwt.rs256_public_key_pem = Some("not a key".into());
+        }),
+        ("two keys", |c| {
+            c.jwt.rs256_public_key_pem = Some("k".into())
         }),
         ("iceberg", |c| c.iceberg.enabled = true),
         ("unity catalog", |c| c.unity_catalog.enabled = true),
@@ -1123,6 +1339,16 @@ async fn requests_use_a_fixed_number_of_storage_calls() {
         assert_eq!(created.status, StatusCode::CREATED);
         assert_eq!(get(&for_get, ADMIN, case).await.status, StatusCode::OK);
         let get_calls = calls();
+        let for_replay = if case == "warm" {
+            warm.clone()
+        } else {
+            metastore.server().await
+        };
+        calls();
+        let replayed = create(&for_replay, ADMIN, case, case).await;
+        assert_eq!(replayed.body, created.body);
+        // A replay reads what a get reads.
+        assert_eq!(calls(), get_calls, "{case} replay");
         println!("{case} create (data, registry): {create_calls:?}");
         println!("{case} get (data, registry): {get_calls:?}");
         // (get, get_with_meta, head, put), then the registry's get_with_meta.

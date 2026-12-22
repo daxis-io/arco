@@ -1,21 +1,22 @@
 //! Catalog create and point read on one indexed metastore.
 //!
-//! Every attempt pins the current HEAD, loads a fresh enforcing decision, and
-//! only then looks at receipts or names. A caller who is not authorized gets
+//! Every attempt pins the current HEAD and reads what it needs from it. It then
+//! loads a fresh enforcing decision, and only after that uses or reports a
+//! receipt, a name or an error. A caller who is not authorized gets
 //! one fixed refusal, whatever state the metastore is in; the reason goes to
 //! the server log. A create publishes the catalog, its unique name, the
 //! caller-bound receipt and the allow intent in one HEAD write. Engine and
 //! record formats stay behind this module.
 //!
 //! [`IndexedCatalog::commit`] is the commit loop. Only its calls to
-//! `admit_create`, `replay` and `stage_create` know which command runs, so a
+//! `admit_create` and `stage_create` know which command runs, so a
 //! shared loop for all commands can take it over.
 use std::future::Future;
 use std::sync::OnceLock;
 
 use arco_core::audit::DecisionAuditRecord;
 use arco_core::{ControlPlaneScope, ScopedAuthorityStore};
-use arco_indexed_state::{Authority, Error, PointTxn, Work};
+use arco_indexed_state::{Authority, Error, PointTxn, Token, Work};
 
 use super::commit_records::CommitSource;
 use super::indexed_schema::{
@@ -30,9 +31,18 @@ use super::{
 };
 use crate::authz::access::CatalogOperation;
 use crate::authz::enforce::{AccessRequest, CatalogAuthorizer, CatalogCaller, DecisionMode};
-use crate::authz::formats::cached_write_format_gate;
+use crate::authz::formats::{PermittedBinding, cached_write_format_gate};
 use crate::authz::securable::{ChainElement, SecurableChain, SecurableRef, SecurableType};
 use crate::authz::visibility::ResolvedPath;
+
+/// One pinned attempt of a create.
+struct Attempt {
+    txn: PointTxn,
+    identity: WriteIdentity,
+    binding: PermittedBinding,
+    /// The result of an earlier run of the same request.
+    original: Option<(MutationResponseV1, Token)>,
+}
 
 /// Catalog commands bound to one explicitly allocated indexed metastore.
 pub struct IndexedCatalog {
@@ -64,9 +74,10 @@ impl IndexedCatalog {
     /// key whose receipt may be gone can never run a second time.
     ///
     /// `load` must return the latest enforcing authorizer for the caller's
-    /// scope. It runs once for each attempt, after the HEAD is pinned and
-    /// before any receipt or name is read. Only a [`CatalogError::Storage`]
-    /// from it is reported to the caller; other evidence errors refuse.
+    /// scope. It runs once for each attempt, after the last read of the
+    /// indexed root and before any result is reported. Only a
+    /// [`CatalogError::Storage`] from it is reported to the caller; other
+    /// evidence errors refuse.
     ///
     /// # Errors
     /// Refuses an invalid name or key, a denied or unverifiable caller, a taken
@@ -88,13 +99,8 @@ impl IndexedCatalog {
         let key = validate_uuidv7(idempotency_key).map_err(|error| CatalogError::Validation {
             message: error.to_string(),
         })?;
-        // Authorization comes first, so only an allowed caller can learn that
-        // the metastore is unusable.
-        let first = self.admit_create(&caller, &load).await?;
-        let identity = self.identity(&caller).await?;
         let frozen = freeze_catalog(name, caller.clone(), key)?;
-        self.commit(frozen, key, &caller, &identity, first, &load)
-            .await
+        self.commit(frozen, key, &caller, &load).await
     }
 
     /// Runs one frozen create until it is published, replayed or refused.
@@ -103,27 +109,24 @@ impl IndexedCatalog {
         mut frozen: FrozenMutation,
         key: Uuid,
         caller: &CatalogCaller,
-        identity: &WriteIdentity,
-        first: (PointTxn, DecisionAuditRecord),
         load: &Load,
     ) -> Result<Catalog>
     where
         Load: Fn(ControlPlaneScope) -> LoadFuture + Send + Sync,
         LoadFuture: Future<Output = Result<CatalogAuthorizer>> + Send,
     {
-        let mut admitted = Some(first);
-        let binding = identity
-            .record_binding(frozen.family, &frozen.digest)?
-            .ok_or_else(unsupported_marker)?;
         let started = Instant::now();
         let mut attempts = 0_u32;
         loop {
             attempts = attempts.saturating_add(1);
-            let (mut txn, audit) = match admitted.take() {
-                Some(first) => first,
-                None => self.admit_create(caller, load).await?,
-            };
-            if let Some((original, _)) = self.replay(&mut txn, &frozen, binding.binding()).await? {
+            let (attempt, audit) = self.admit_create(&frozen, caller, load).await?;
+            let Attempt {
+                mut txn,
+                identity,
+                binding,
+                original,
+            } = attempt;
+            if let Some((original, _)) = original {
                 return response_catalog(original);
             }
             if !key_starts_new_work(key, Utc::now().timestamp_millis()) {
@@ -139,7 +142,7 @@ impl IndexedCatalog {
                 sequence: txn.revision(),
                 manifest_id: txn.logical_id().to_string(),
             };
-            let response = stage_create(&mut txn, &frozen, identity).await?;
+            let response = stage_create(&mut txn, &frozen, &identity).await?;
             stage_records(&mut txn, &frozen, &response, &source, binding.binding()).await?;
             let (outcome, _) = txn.publish_tracked_at(Utc::now().timestamp_millis()).await;
             match outcome {
@@ -164,12 +167,9 @@ impl IndexedCatalog {
                 Err(Error::Ambiguous) => {
                     // Only this publication's own receipt proves success, and
                     // only a caller who is still allowed may learn of it.
-                    let recovery = async {
-                        let (mut txn, _) = self.admit_create(caller, load).await?;
-                        self.replay(&mut txn, &frozen, binding.binding()).await
-                    }
-                    .await;
-                    if let Ok(Some((original, token))) = recovery
+                    let recovered = self.admit_create(&frozen, caller, load).await;
+                    if let Ok((attempt, _)) = recovered
+                        && let Some((original, token)) = attempt.original
                         && matches_source(&token, &source)
                         && encode_json(&original, "indexed catalog replay")?
                             == encode_json(&response, "indexed catalog response")?
@@ -243,13 +243,6 @@ impl IndexedCatalog {
         );
         let allowed = authorizer.mode() == DecisionMode::Enforce
             && authorizer.authorize(caller, &request).is_allowed();
-        if txn.work().range_reads > 0 {
-            // A read has no publication fence after reading immutable objects.
-            self.authority
-                .verify_current_root()
-                .await
-                .map_err(engine_error)?;
-        }
         record
             .filter(|_| allowed)
             .map(Catalog::from)
@@ -270,24 +263,28 @@ impl IndexedCatalog {
         Ok(identity)
     }
 
+    /// Prepares one attempt, then checks current permissions. This check is
+    /// the last step before a stored result or a new write, so an attempt
+    /// never uses permissions that are older than what it read.
     async fn admit_create<Load, LoadFuture>(
         &self,
+        frozen: &FrozenMutation,
         caller: &CatalogCaller,
         load: &Load,
-    ) -> Result<(PointTxn, DecisionAuditRecord)>
+    ) -> Result<(Attempt, DecisionAuditRecord)>
     where
         Load: Fn(ControlPlaneScope) -> LoadFuture + Send + Sync,
         LoadFuture: Future<Output = Result<CatalogAuthorizer>> + Send,
     {
-        let pinned = begin_points(&self.authority, Some(&self.immutable_reads)).await;
-        let revision = pinned
+        let prepared = self.prepare(frozen, caller).await;
+        let revision = prepared
             .as_ref()
-            .map_or("unpinned", |txn| txn.base_token().logical_id());
+            .map_or("unpinned", |attempt| attempt.txn.base_token().logical_id());
         let audit = latest_permissions(load, caller)
             .await?
             .and_then(|authorizer| self.allows_create(&authorizer, caller, revision))
             .ok_or_else(catalog_create_forbidden)?;
-        Ok((pinned?, audit))
+        Ok((prepared?, audit))
     }
 
     /// The allow record of a metastore-level create decision, if allowed.
@@ -315,7 +312,8 @@ impl IndexedCatalog {
         )
     }
 
-    /// Pins the current revision and finds `name` in it.
+    /// Pins the current revision, finds `name` in it and finishes every read
+    /// of the indexed root, so that the caller can check permissions last.
     async fn pin_catalog(
         &self,
         name: &str,
@@ -328,25 +326,40 @@ impl IndexedCatalog {
             Err(CatalogError::NotFound { .. }) => None,
             Err(error) => return Err(error),
         };
+        if txn.work().range_reads > 0 {
+            // A read has no publication fence after reading immutable objects.
+            self.authority
+                .verify_current_root()
+                .await
+                .map_err(engine_error)?;
+        }
         Ok((txn, record))
     }
 
-    async fn replay(
-        &self,
-        txn: &mut PointTxn,
-        frozen: &FrozenMutation,
-        binding: &arco_core::ReplayBinding,
-    ) -> Result<Option<(MutationResponseV1, arco_indexed_state::Token)>> {
-        load_replay(
+    /// Pins the current revision and finds this request's receipt in it. The
+    /// result, also an error, is private until the caller is authorized.
+    async fn prepare(&self, frozen: &FrozenMutation, caller: &CatalogCaller) -> Result<Attempt> {
+        let identity = self.identity(caller).await?;
+        let binding = identity
+            .record_binding(frozen.family, &frozen.digest)?
+            .ok_or_else(unsupported_marker)?;
+        let mut txn = begin_points(&self.authority, Some(&self.immutable_reads)).await?;
+        let original = load_replay(
             &self.authority,
             true,
-            txn,
+            &mut txn,
             frozen,
-            binding,
+            binding.binding(),
             |response| response_catalog(response.clone()).map(|_| ()),
             &mut Work::default(),
         )
-        .await
+        .await?;
+        Ok(Attempt {
+            txn,
+            identity,
+            binding,
+            original,
+        })
     }
 }
 

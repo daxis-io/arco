@@ -361,8 +361,8 @@ pub(super) fn allow_record(
     ))
 }
 
-/// Finds this request's receipt in the pinned revision. The caller must have
-/// authorized the attempt first.
+/// Finds this request's receipt in the pinned revision. The caller must
+/// check permissions before it reports the result or an error.
 pub(super) async fn load_replay(
     authority: &Authority,
     immutable_reads: bool,

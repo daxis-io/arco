@@ -431,6 +431,19 @@ where
 /// Returns 200 OK if the service is ready to accept requests.
 /// Checks dependencies like storage connectivity.
 async fn ready(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    // A backend error can name buckets and paths, so these profiles hide it.
+    let describe = |check: &str, error: &arco_core::Error| {
+        if state.config.governed_catalog_read.is_some() || state.config.indexed_catalog.is_some() {
+            tracing::warn!(
+                internal_error = %crate::redaction::redact_diagnostic(&error.to_string()),
+                check,
+                "readiness check failed"
+            );
+            check.to_string()
+        } else {
+            format!("{check}: {error}")
+        }
+    };
     let backend = match state.storage_backend() {
         Ok(b) => b,
         Err(e) => {
@@ -438,7 +451,7 @@ async fn ready(State(state): State<Arc<AppState>>) -> impl IntoResponse {
                 StatusCode::SERVICE_UNAVAILABLE,
                 Json(ReadyResponse {
                     ready: false,
-                    message: Some(format!("storage backend unavailable: {e}")),
+                    message: Some(describe("storage backend unavailable", &e)),
                 }),
             );
         }
@@ -459,11 +472,7 @@ async fn ready(State(state): State<Arc<AppState>>) -> impl IntoResponse {
             StatusCode::SERVICE_UNAVAILABLE,
             Json(ReadyResponse {
                 ready: false,
-                message: Some(if state.config.governed_catalog_read.is_some() {
-                    "storage check failed".to_string()
-                } else {
-                    format!("storage check failed: {e}")
-                }),
+                message: Some(describe("storage check failed", &e)),
             }),
         ),
     }
@@ -980,6 +989,13 @@ impl Server {
         if !configured(config.jwt.issuer.as_deref()) || !configured(config.jwt.audience.as_deref())
         {
             return refuse("requires a JWT issuer and audience");
+        }
+        // Debug mode takes the caller from plain headers.
+        if config.debug {
+            return refuse("cannot be used in debug mode");
+        }
+        if !crate::context::has_usable_jwt_key(&config.jwt) {
+            return refuse("requires exactly one usable JWT verification key");
         }
         if config.governed_catalog_read.is_some()
             || config.catalog_control_v1_root.is_some()

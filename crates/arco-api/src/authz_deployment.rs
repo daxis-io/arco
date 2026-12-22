@@ -225,7 +225,7 @@ struct RegistrySnapshot {
 /// A hold observed for the expected deployment and workspace. The digest names
 /// the claimed drain evidence. Drain authenticity, current exclusion, and
 /// activation authority remain unverified.
-pub(super) struct HeldUnverified {
+pub struct HeldUnverified {
     pub activation_attempt_id: Uuid,
     pub deployment: ExpectedGeneration,
     pub base_registry_generation: String,

@@ -138,12 +138,13 @@ never been used. This handoff does not authorize a live run, certify a productio
 allocator, or migrate legacy scopes.
 
 The authorized qualification operator independently allocates and records a never-used physical scope in the approved fixture bucket, with tenant `proof` and workspace `wake`. Record the exact prefix without a trailing slash.
-Use a unique `RUN` for each invocation and never share one between the two drivers.
+Use a unique `RUN` for each invocation and never share one between drivers.
 Do not reuse an allocated prefix, its parent, or its children as another driver's scope.
 
 | Driver | Physical prefix to reserve |
 | --- | --- |
 | `worker_pull_native_delta_recovery_proof.py --hosted-run RUN` | `conformance/s3/flow-worker-pull-RUN`, where RUN has form `YYYYMMDDtHHMMSSz-1234abcd` |
+| `worker_pull_accepted_wake_s3_proof.py run --run RUN` | `conformance/s3/flow-worker-pull-RUN`, with the same RUN form |
 | `qualify_hosted_s3.py --run RUN --case CASE` | `conformance/s3/flow-worker-pull-RUN/CASE`, one live case per run. Offline `--validate-only` defaults to `race` and `reply-loss`. |
 
 The hosted S3 driver keeps its eight-request inventory cap. Each case uses a LIST
@@ -155,3 +156,59 @@ marker GETs. Its recovery and post-case checks are unchanged.
 With all other writers and restore jobs stopped, the operator runs the matching `arco_flow_compactor provision-workspace "$PREFIX"` once per recorded prefix. Use the approved fixture bucket as `ARCO_STORAGE_BUCKET`, set `ARCO_TENANT_ID=proof` and `ARCO_WORKSPACE_ID=wake`, and use the operator's authorized credentials. Hand off the exact run and case identifiers only after provisioning succeeds. If the outcome is uncertain, quarantine the scope and allocate a different never-used one. Do not retry provisioning or delete its reservation. See the [provisioning runbook](../runbooks/control-plane-repair-and-dark-launch.md#provisioning-a-flow-workspace).
 
 The hosted runner never provisions Flow or receives operator credentials. Before seeding each case or starting API writers, it checks that the exact prefix contains only the reservation and pending pointer under `tenant=proof/workspace=wake/state/orchestration/`, and checks both current bodies. The bodies carry no scope identity and a current-object listing cannot prove the prefix was never used. That evidence stays with the operator's allocation record. The native driver's `--native-provision` still controls Catalog managed-root and table creation with UC disabled. It does not authorize Flow provisioning.
+
+### Accepted wake restart on versioned S3
+
+`worker_pull_accepted_wake_s3_proof.py` runs the `--accepted-wake-delivery` case of `worker_pull_terminal_restart_proof.py` on the hosted fixture bucket. The scenario and its assertions are the same code as the loopback lane. The approval and allocation rules above apply. This section does not authorize a run.
+
+The driver accepts only executables built from `dc519e646c71fee527c509042c2ec35d120d6ecf`, the merge of #832. The proof script can come from a later commit. It needs Linux, Python 3.11 or later, and AWS CLI v2.
+
+**Get the executables.** The `Accepted Wake Hosted Rehearsal` workflow builds them with the release Dockerfile at that commit, runs this driver with them on MinIO, and keeps them for 90 days. Take the artifact and the `build.json` digest from the same successful run. The digest is in the run summary.
+
+```sh
+gh run download RUN_ID --repo daxis-io/arco --name accepted-wake-linux-amd64 --dir bundle
+echo "BUILD_SHA256  bundle/build.json" | sha256sum --check --strict
+chmod 500 bundle/arco-api bundle/arco_flow_compactor
+```
+
+If the artifact has expired, run the workflow again and use the new digest.
+
+**Operator, before the run.**
+
+1. Allocate a never-used `RUN` and record the evidence for it.
+2. Provision the prefix once with `bundle/arco_flow_compactor provision-workspace "$PREFIX"`, as described above.
+3. Print both session policies with `python3 -B crates/arco-api/tests/worker_pull_accepted_wake_s3_proof.py policies --run "$RUN"`. `runner` can read, list and write current objects under the prefix. `observer` can list and read versions there and read the bucket's versioning state. Neither can delete. If the bucket uses a customer-managed KMS key, the operator must add the matching key permissions.
+4. Issue one STS session per role with its policy and `--duration-seconds 900`. Use different sessions, and preferably different roles. Each needs 600 to 3600 seconds left when the driver starts.
+
+**Run.** Use a shell with no `AWS_*` variables. Pass both `assume-role` replies on stdin, so that no credential reaches a file or an argument list. `runner_session` and `observer_session` stand for the operator's own commands that print them.
+
+```sh
+{ runner_session; observer_session; } | jq -s '{runner: .[0], observer: .[1]}' |
+  timeout --kill-after=60s 600s python3 -B crates/arco-api/tests/worker_pull_accepted_wake_s3_proof.py run \
+    bundle /path/to/new/evidence --run "$RUN" --build-sha256 "$BUILD_SHA256"
+```
+
+Before it starts the API, the driver checks that:
+
+- the prefix holds only the two provisioning markers, with one version each and no delete markers;
+- the observer cannot write and the runner cannot list versions;
+- neither session can list the parent prefix;
+- the runner gets `404` for a missing object. S3 returns `403` instead when it does not apply the session's list permission to that request, and Flow cannot run that way.
+
+The write check targets the existing reservation with `If-None-Match: *`, so it cannot change the object even if the session is too broad. A refusal here has written nothing. Correct the session and use the same prefix.
+
+The API processes receive only the runner session. The wake driver receives only its loopback bearer. The driver reads both environments back from `/proc` to confirm this. The proof runs in its own process group with a 540-second deadline, and no process of that group survives the driver's exit.
+
+**Evidence.** Keep the output directory in the operator's private evidence store, not in the repository.
+
+| File | Content |
+| --- | --- |
+| `receipt.json` | Verdict, scope, build manifest, harness digests, session expirations, exit state |
+| `proof.log` | One JSON receipt per checkpoint, with pointer and manifest version IDs, ETags and digests |
+| `inventory-final.json` | Every object version under the prefix after both API processes exited |
+| `*-pointer.json`, `*-manifest.json`, `*-lock.json` | Exact object versions read at each checkpoint |
+| `api-*.log` | Redacted API logs |
+
+The run passed only if `receipt.json` has `"passed": true` and `"mode": "hosted"`. A rehearsal records `"mode": "rehearsal"`. The driver removes `pilot.json`, which holds the generated loopback bearers and claim key, and fails if a credential appears in any file other than a log. Attach the operator's allocation record, the provisioning output, both session policies and the workflow run ID to the evidence. After a failed or uncertain scenario, quarantine the prefix and allocate another one.
+
+The API, the relay and the wake driver talk over loopback HTTP. The run covers Flow's recovery on real versioned S3. It does not cover deployed ingress, TLS to the API, or managed scheduling.

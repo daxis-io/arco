@@ -56,8 +56,8 @@ no reader for earlier formats and no dual write.
 
 ### 2. Revisions and commands
 
-- A revision is one atomic published state. HEAD's conditional write is the
-  only publication point.
+- A revision is one atomic published state. In version 1, HEAD's
+  conditional write is the only publication point.
 - Version 1 writes one command per revision, but its records must be able to
   hold several commands in one revision.
 - Every command has its own caller-bound receipt, frozen result and audit
@@ -217,6 +217,42 @@ The requests that look for old layouts are removed from the write path once no
 process can start an old-layout writer. Before a root is published as ready,
 its setup proves that the storage supports the conditional writes it needs.
 
+### 11. Room for a write-ahead log later
+
+Version 1 is a journal: each commit writes immutable objects and then selects
+them with one HEAD conditional write. It has no write-ahead log.
+
+A sealed write-ahead log is deferred. In that design one attached writer owns a
+root for a time and commits by creating the next numbered log slot. HEAD changes
+only when ownership or a checkpoint changes. A new owner first seals the next
+slot, which stops the old one. It is deferred because it needs an owner,
+takeover, routing and log cleanup, and version 1 is correct without them.
+
+Version 1 keeps these openings, and builds nothing else for it:
+
+- HEAD has a required publication mode. The only value is direct HEAD commit.
+  An unknown mode is refused by readers, writers, restore and reclamation.
+- Tokens and receipts identify a commit by allocation, logical revision and
+  authenticated root. Its physical position is a separate, tagged field with
+  one kind in version 1. The API never exposes a HEAD object version as a
+  revision.
+- Logical revision numbers do not count HEAD writes, and one revision can hold
+  several commands (section 2).
+- Command, receipt and audit identities do not depend on HEAD's object version
+  or on physical object names.
+- The history boundary is a logical revision. Reclamation refuses to run when
+  it meets an object class it does not know.
+
+Adding the log needs a new publication mode, a new position kind and new log
+object formats. Every server must understand them before any root uses that
+mode, because an older server would miss commits in the log. Existing pages,
+packs, checkpoints, receipts and tokens stay valid and are not rewritten.
+
+Moving HEAD does not stop a writer from creating a log slot. In log mode, a
+revoke, tenant disable, restore, table fence or history trim must therefore
+first seal the log or be ordered in it. The HEAD rules in sections 5, 7, 8 and
+9 are not sufficient there. The decision that adds the log must define this.
+
 ## Consequences
 
 - Existing development and test roots cannot be opened. They are recreated.
@@ -240,5 +276,8 @@ its setup proves that the storage supports the conditional writes it needs.
   and protect no existing data.
 - **Split HEAD by schema or object type.** Rename, drop and permission changes
   would then need transactions across several heads.
+- **Build the sealed write-ahead log now.** Small experiments on S3 support
+  the protocol, but they used synthetic changes without catalog authorization
+  or public tokens. Section 11 keeps room for it.
 - **Require grouped commits now.** They improve throughput but are not needed
   for correct results.

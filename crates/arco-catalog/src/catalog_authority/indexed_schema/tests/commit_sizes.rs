@@ -741,14 +741,16 @@ async fn restart(
         reset(fixture);
         let mut txn = server.begin_points().await.unwrap();
         let at = first + number;
-        fixture
-            .stage(&mut txn, at..at + 1, names, false)
-            .await
-            .unwrap();
-        let (result, _) = txn.publish_tracked_at(NOW).await;
+        let staged = fixture.stage(&mut txn, at..at + 1, names, false).await;
+        let outcome = match staged {
+            Ok(()) => {
+                let (result, _) = txn.publish_tracked_at(NOW).await;
+                result.map_or_else(|error| error.to_string(), |_| "published".into())
+            }
+            Err(error) => format!("refused: {error}"),
+        };
         let mut requests = Requests::default();
         requests.add(&fixture.backend).await;
-        let outcome = result.map_or_else(|error| error.to_string(), |_| "published".into());
         output.push(format!(
             "restart {case} {label} {outcome} {}",
             requests.per_create(1)

@@ -20,11 +20,16 @@ permissions:
 
 jobs:
   preview:
+    name: ${{ matrix.arm == '' && 'preview' || format('preview ({0})', matrix.arm) }}
     if: >-
       github.base_ref != 'main' ||
       (github.event.pull_request.head.repo.full_name == github.repository &&
        (github.head_ref == 'polly/local-preview-benchmark-orders' ||
         github.head_ref == 'polly/preview-observed-owner-ranges'))
+    strategy:
+      fail-fast: false
+      matrix:
+        arm: ${{ fromJSON(github.head_ref == 'polly/arco-847-ab-actor-seals' && '["A","B"]' || '[""]') }}
     runs-on: ubuntu-24.04
     container:
       # Same AL2023 image as Turntable #101's paired Linux inputs.
@@ -45,7 +50,7 @@ jobs:
             github.head_ref == 'polly/preview-observed-owner-ranges' &&
             github.base_ref == 'main' &&
             '067e202efe1c35580cb171a5d8815280bb1fd5cd' || '' }}
-      # Only this reviewed source tree can use the #779 seal path.
+      # Keep the #779 pin separate from the phase qualification pin.
       PREVIEW_REVIEWED_TREE: >-
         ${{ github.repository == 'daxis-io/arco' &&
             github.event.pull_request.head.repo.full_name == github.repository &&
@@ -53,10 +58,46 @@ jobs:
             github.head_ref == 'polly/preview-observed-owner-ranges' &&
             github.base_ref == 'main' &&
             'c22d55d0ee879869da6dc7c4480cf73339f24c6a' || '' }}
+      PREVIEW_PHASE_SEAL: >-
+        ${{ github.repository == 'daxis-io/arco' &&
+            github.event.pull_request.head.repo.full_name == github.repository &&
+            github.event.pull_request.base.repo.full_name == github.repository &&
+            ((github.head_ref == 'polly/arco-839-hosted-actor-seal' &&
+              github.base_ref == 'polly/arco-range-phase-recorder' &&
+              github.event.pull_request.base.sha == 'd99bc39af7dd913b8e5102665ac54ceea91a9a2c') ||
+             (github.head_ref == 'polly/arco-847-ab-actor-seals' &&
+              github.base_ref == 'polly/arco-range-legacy-snapshot' &&
+              github.event.pull_request.base.sha == '2c6d5e46c6b3bfbb93d776185caab9b4e40b1350')) }}
+      PREVIEW_AB_ARM: ${{ matrix.arm }}
+      PREVIEW_ARCHIVE_NAME: ${{ matrix.arm != '' && format('arco-preview-actor-{0}-linux-x86_64.tar.gz', matrix.arm) || 'arco-preview-actor-linux-x86_64.tar.gz' }}
       PREVIEW_PR_HEAD: ${{ github.event.pull_request.head.sha }}
       CARGO_PROFILE_DEV_DEBUG: 0
       CARGO_PROFILE_TEST_DEBUG: 0
     steps:
+      - name: Pin the reviewed phase qualification source
+        if: github.head_ref == 'polly/arco-839-hosted-actor-seal'
+        run: |
+          test "$PREVIEW_PHASE_SEAL" = true
+          {
+            printf 'PREVIEW_ACTOR_HEAD=d99bc39af7dd913b8e5102665ac54ceea91a9a2c\n'
+            printf 'PREVIEW_REVIEWED_TREE=6c41cccc6c841b25d60db44dfc9baae127afc990\n'
+          } >> "$GITHUB_ENV"
+      - name: Pin the reviewed range optimization arm
+        if: matrix.arm != ''
+        run: |
+          test "$PREVIEW_PHASE_SEAL" = true
+          case "$PREVIEW_AB_ARM" in
+            A)
+              commit=84f216d65bcd2ff90f7643c7d2aff1dbe8ddc4d6
+              tree=39d2edf225508534f043f25e1834334a17eba63f
+              ;;
+            B)
+              commit=2c6d5e46c6b3bfbb93d776185caab9b4e40b1350
+              tree=3311b09050aa64f06ef327e5a0310e1f25c32621
+              ;;
+            *) exit 1 ;;
+          esac
+          printf 'PREVIEW_ACTOR_HEAD=%s\nPREVIEW_REVIEWED_TREE=%s\n' "$commit" "$tree" >> "$GITHUB_ENV"
       - name: Install AL2023 build dependencies
         run: |
           df -h "$RUNNER_TEMP"
@@ -91,11 +132,17 @@ jobs:
           toolchain: 1.95.0
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-      - run: python3 -B crates/arco-api/tests/local_governed_delta_preview_handoff_test.py
-      - run: cargo fmt --all --check
-      - run: cargo clippy --locked -p arco-uc --lib -- -D warnings
-      - run: cargo clippy --locked -p arco-api --features aws --test unity_catalog_table_read_production -- -D warnings
-      - name: Test the governed preview integration target
+        with:
+          save-if: ${{ matrix.arm == '' }}
+      - if: matrix.arm == ''
+        run: python3 -B crates/arco-api/tests/local_governed_delta_preview_handoff_test.py
+      - if: matrix.arm == ''
+        run: cargo fmt --all --check
+      - if: matrix.arm == ''
+        run: cargo clippy --locked -p arco-uc --lib -- -D warnings
+      - if: matrix.arm == ''
+        run: cargo clippy --locked -p arco-api --features aws --test unity_catalog_table_read_production -- -D warnings
+      - name: Build the governed preview actor and test outside the A/B seal
         run: |
           if [[ -n "$PREVIEW_ACTOR_HEAD" ]]; then
             test "$(git rev-parse HEAD)" = "$PREVIEW_ACTOR_HEAD"
@@ -103,14 +150,27 @@ jobs:
           fi
           command=(cargo test --locked -p arco-api --features aws
             --test unity_catalog_table_read_production --message-format=json-render-diagnostics)
+          if [[ -n "$PREVIEW_AB_ARM" ]]; then
+            rustc_path="$(rustup which rustc)"
+            printf '%s  %s\n' \
+              61afc3f786f9a510212f265bf7bf4fa509208425915df06e421cfa40f7e7e860 Cargo.lock \
+              bff349e72704ff70bc08a234a3847338e797065bbedde5e556808bc87b7bf7c6 "$rustc_path" |
+              sha256sum --strict --check -
+            command+=(--no-run)
+          fi
           jq -cn --args '$ARGS.positional' -- "${command[@]}" > "$RUNNER_TEMP/preview-build-argv.json"
           if [[ -n "$PREVIEW_REVIEWED_TREE" ]]; then
             target="$(cargo metadata --locked --no-deps --format-version 1 | jq -er .target_directory)"
             df -B1 --output=avail "$target" > "$RUNNER_TEMP/preview-free-before"
           fi
-          SECONDS=0
+          if [[ -z "$PREVIEW_AB_ARM" ]]; then
+            SECONDS=0
+          fi
           "${command[@]}" | tee "$RUNNER_TEMP/preview-cargo.log" | sed '/^{/d'
-          elapsed="$SECONDS"
+          elapsed=null
+          if [[ -z "$PREVIEW_AB_ARM" ]]; then
+            elapsed="$SECONDS"
+          fi
           if [[ -n "$PREVIEW_REVIEWED_TREE" ]]; then
             jq -n --arg target_directory "$target" \
               --argjson available_bytes_before_test "$(tail -1 "$RUNNER_TEMP/preview-free-before" | xargs)" \
@@ -118,17 +178,20 @@ jobs:
               --argjson target_allocated_bytes_after_test "$(du -s -B1 "$target" | cut -f1)" \
               --argjson cargo_test_elapsed_seconds "$elapsed" \
               '{$target_directory,$available_bytes_before_test,$available_bytes_after_test,
-                $target_allocated_bytes_after_test,$cargo_test_elapsed_seconds}' > "$RUNNER_TEMP/preview-resources.json"
+                $target_allocated_bytes_after_test,$cargo_test_elapsed_seconds}
+               | with_entries(select(.value != null))' > "$RUNNER_TEMP/preview-resources.json"
           fi
       - name: Exercise observed transport against synthetic loopback replies
+        if: matrix.arm == ''
         run: |
           wire_test=local_governed_delta_preview::observer::observed_owner_wire_correlation
           cargo test --locked -p arco-api --features aws --test unity_catalog_table_read_production -- \
             --ignored --exact "$wire_test" | tee "$RUNNER_TEMP/preview-wire-test.log"
           grep -Fx 'running 1 test' "$RUNNER_TEMP/preview-wire-test.log"
           grep -Fx "test $wire_test ... ok" "$RUNNER_TEMP/preview-wire-test.log"
-      - run: cargo test --locked -p arco-api --lib governed_catalog_config_requires_exact_admission_and_reader_jwt
-      - name: Seal tested benchmark actor
+      - if: matrix.arm == ''
+        run: cargo test --locked -p arco-api --lib governed_catalog_config_requires_exact_admission_and_reader_jwt
+      - name: Seal the benchmark actor
         if: env.PREVIEW_ACTOR_HEAD != ''
         run: |
           test "$(git rev-parse HEAD)" = "$PREVIEW_ACTOR_HEAD"
@@ -143,13 +206,14 @@ jobs:
                             and .target.name == "unity_catalog_table_read_production"
                             and .target.kind == ["test"] and .profile.test
                             and (.features | index("aws")) and .executable) | .executable]
-              | if length == 1 then .[0] else error("expected exactly one tested AWS actor") end')
+              | if length == 1 then .[0] else error("expected exactly one AWS test actor") end')
           [[ -f "$actor" && -x "$actor" ]]
           test_name=local_governed_delta_preview::local_governed_delta_preview_benchmark_orders_minio
           "$actor" --list --exact "$test_name" | grep -Fx "$test_name: test"
 
           payload="$RUNNER_TEMP/preview-actor"
           mkdir "$payload"
+          files=(arco-actor provenance.json)
           install -m 0755 "$actor" "$payload/arco-actor"
           cmp "$actor" "$payload/arco-actor"
           workflow_sha256="$(sha256sum .github/workflows/governed-delta-preview.yml | cut -d' ' -f1)"
@@ -185,11 +249,46 @@ jobs:
               "$payload/provenance.json" > "$RUNNER_TEMP/preview-provenance.json"
             mv "$RUNNER_TEMP/preview-provenance.json" "$payload/provenance.json"
           fi
+          if [[ "$PREVIEW_PHASE_SEAL" == true ]]; then
+            sed -n '/^{/p' "$RUNNER_TEMP/preview-cargo.log" > "$RUNNER_TEMP/preview-compiler.jsonl"
+            jq -es --arg executable "$actor" '
+              [.[] | select(.reason == "compiler-artifact" and .executable == $executable) | .profile]
+              | if length == 1 and .[0].test and .[0].opt_level == "0" then .[0]
+                else error("expected one unoptimized cargo-test actor") end' \
+              "$RUNNER_TEMP/preview-compiler.jsonl" > "$RUNNER_TEMP/preview-profile.json"
+            jq -ces --arg crates "$PWD/crates" '
+              [.[] | select(.reason == "compiler-artifact")] as $artifacts
+              | if all(["arco-core", "arco-storage-object-store", "arco-uc"][];
+                  . as $crate | any($artifacts[];
+                    .manifest_path == "\($crates)/\($crate)/Cargo.toml" and
+                    (.features | index("qualification-range-phases"))))
+                then [$artifacts[] | {package_id, features: (.features | sort)}] | unique
+                else error("missing qualification-range-phases in the compiler artifacts") end' \
+              "$RUNNER_TEMP/preview-compiler.jsonl" > "$payload/features.json"
+            if [[ -n "$PREVIEW_AB_ARM" ]]; then
+              printf '%s  %s\n' 93cae7ed09655fbc4bffa620e758a63c11b290925e865230d3205f286a0f9069 "$payload/features.json" |
+                sha256sum --strict --check -
+            fi
+            files+=(features.json)
+            target="$(jq -er .target_directory "$RUNNER_TEMP/preview-resources.json")"
+            filesystem="$(df --output=source,fstype,target "$target" | tail -1)"
+            rustc_path="$(rustup which rustc)"
+            rustc_sha256="$(sha256sum "$rustc_path" | cut -d' ' -f1)"
+            jq --arg filesystem "$filesystem" --arg rustc_path "$rustc_path" --arg arm "$PREVIEW_AB_ARM" \
+              --arg rustc_sha256 "$rustc_sha256" \
+              --arg features_sha256 "$(sha256sum "$payload/features.json" | cut -d' ' -f1)" \
+              --slurpfile profile "$RUNNER_TEMP/preview-profile.json" \
+              '.build += {$rustc_path, $rustc_sha256, $features_sha256, profile: $profile[0]} |
+               .build.resources.filesystem = $filesystem |
+               if $arm == "" then . else .build.arm = $arm end' \
+              "$payload/provenance.json" > "$RUNNER_TEMP/preview-provenance.json"
+            mv "$RUNNER_TEMP/preview-provenance.json" "$payload/provenance.json"
+          fi
           (
             cd "$payload"
-            sha256sum arco-actor provenance.json > SHA256SUMS
+            sha256sum "${files[@]}" > SHA256SUMS
             sha256sum --strict --check SHA256SUMS
-            tar -czf "$RUNNER_TEMP/arco-preview-actor-linux-x86_64.tar.gz" arco-actor provenance.json SHA256SUMS
+            tar -czf "$RUNNER_TEMP/$PREVIEW_ARCHIVE_NAME" "${files[@]}" SHA256SUMS
           )
 
       - name: Upload sealed benchmark actor
@@ -197,7 +296,7 @@ jobs:
         id: actor
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          path: ${{ runner.temp }}/arco-preview-actor-linux-x86_64.tar.gz
+          path: ${{ runner.temp }}/${{ env.PREVIEW_ARCHIVE_NAME }}
           archive: false
           retention-days: 14
           if-no-files-found: error
@@ -209,7 +308,7 @@ jobs:
           ARTIFACT_DIGEST: ${{ steps.actor.outputs.artifact-digest }}
         run: |
           [[ "$ARTIFACT_ID" =~ ^[0-9]+$ && "$ARTIFACT_DIGEST" =~ ^[a-f0-9]{64}$ ]]
-          printf '%s  %s\n' "$ARTIFACT_DIGEST" "$RUNNER_TEMP/arco-preview-actor-linux-x86_64.tar.gz" |
+          printf '%s  %s\n' "$ARTIFACT_DIGEST" "$RUNNER_TEMP/$PREVIEW_ARCHIVE_NAME" |
             sha256sum --strict --check -
           {
             printf '### Sealed governed preview actor\n\n'
@@ -218,8 +317,6 @@ jobs:
           Download by ID, verify the archive digest, then extract and run `sha256sum --strict -c SHA256SUMS`.
 
           Use on x86-64 Amazon Linux 2023 with the runtime libraries of the pinned build image. The binary is Linux ELF and requires a Linux guest or container on macOS. Use the Arco launcher from the exact source commit in the seal.
-
-          This run compiles and tests the actor. Run MinIO with the exact private Turntable packet in the paired fixture runner to obtain a live benchmark receipt.
 
           ```json
           NOTES

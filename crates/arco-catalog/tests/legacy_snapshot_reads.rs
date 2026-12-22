@@ -33,7 +33,7 @@ use tokio::time::{Instant, sleep, timeout};
 
 const LATENCY: Duration = Duration::from_millis(10);
 /// A response that does not arrive while the test cares about it.
-const STALLED: Duration = Duration::from_secs(24 * 60 * 60);
+const STALLED: Duration = Duration::from_hours(24);
 /// The catalog lock lease.
 const LOCK_LEASE: Duration = Duration::from_secs(30);
 

@@ -33,9 +33,11 @@ pub(crate) const MAX_CHECKPOINT: usize = 1_048_576;
 pub(crate) const MAX_CHECKPOINT_ENTRIES: usize = 128;
 pub(crate) const MAX_CHECKPOINT_LEVEL: u8 = 3;
 pub(crate) const MAX_CHECKPOINT_PACKS: u64 = 2_097_152;
-/// A pack up to this size is read whole. It is one longest index and one largest
-/// page, so this never reads more than the two requests that it replaces.
-pub(crate) const SMALL_PACK: u64 = (MAX_PACK_INDEX + MAX_PAGE) as u64;
+/// A pack up to this size is read whole if its index is not known. Packs of single
+/// creates measured at most 302,371 bytes.
+pub(crate) const SMALL_PACK: u64 = 327_680;
+/// The most packs that one operation reads whole, which keeps it in its budget.
+pub(crate) const MAX_WHOLE_PACKS: usize = 16;
 const MAX_SCOPE: usize = 256;
 const MODE: &str = "direct_head";
 

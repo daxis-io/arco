@@ -34,7 +34,8 @@ use serde::{Deserialize, Serialize};
 
 use cache::{Cache, Item};
 use format::{
-    CheckpointPage, Head, MAX_HEAD, Node, PackIndex, PackRef, Pages, Pointer, Ref, Root, SMALL_PACK,
+    CheckpointPage, Head, MAX_HEAD, MAX_WHOLE_PACKS, Node, PackIndex, PackRef, Pages, Pointer, Ref,
+    Root, SMALL_PACK,
 };
 
 /// Scope-relative path of the selection object.
@@ -246,7 +247,7 @@ const CHECKPOINT_BUDGET: Budget = Budget {
 /// Up to 16 packs to choose from, small ones whole, and then the chosen pair.
 const CONSOLIDATION_BUDGET: Budget = Budget {
     reads: 18,
-    bytes: 6_815_744,
+    bytes: 9_437_184,
 };
 const RANGE_BUDGET: Budget = Budget {
     reads: 256,
@@ -499,7 +500,7 @@ impl Authority {
                 return Err(invalid("pack index belongs to another pack"));
             }
             index
-        } else if pack.bytes <= SMALL_PACK {
+        } else if pack.bytes <= SMALL_PACK && session.packs.len() < MAX_WHOLE_PACKS {
             return self.whole_pack(pack, session).await;
         } else {
             let path = format::pack_path(&pack.object);
@@ -547,9 +548,6 @@ impl Authority {
         let range = index
             .range(pack, digest)
             .ok_or_else(|| invalid("page is missing from its pack"))?;
-        if pack.bytes <= SMALL_PACK && !session.packs.contains_key(&pack.index_digest) {
-            self.whole_pack(pack, session).await?;
-        }
         let held = session.packs.get(&pack.index_digest);
         match held.and_then(|pages| pages.get(digest)) {
             Some(bytes) => Ok(bytes.clone()),

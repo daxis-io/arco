@@ -543,6 +543,9 @@ async fn observed_owner_wire_correlation() {
                 let store = store.clone();
                 async move {
                     mark(Phase::RangeBegin);
+                    tokio::spawn(async { mark(Phase::FinalAuthorizationEnd) })
+                        .await
+                        .unwrap();
                     let result = CONDITIONAL_GET
                         .scope(
                             (),

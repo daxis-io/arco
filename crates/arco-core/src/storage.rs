@@ -28,6 +28,39 @@ use std::time::Duration;
 
 use crate::error::{Error, Result};
 
+/// Task-scoped phase marks for the governed range qualification actor.
+#[cfg(feature = "qualification-range-phases")]
+pub mod qualification_range {
+    /// A boundary in a governed, conditional range read.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum Phase {
+        /// Entry to the owner range operation.
+        RangeBegin,
+        /// The validated provider response is ready for bounded body collection.
+        BodyBegin,
+        /// The complete bounded body passed validation.
+        BodyEnd,
+        /// Base64 and JSON encoding is about to start.
+        EncodeBegin,
+        /// The encoded response is buffered.
+        EncodeEnd,
+        /// The final source and disclosure checks have completed.
+        FinalAuthorizationEnd,
+    }
+
+    tokio::task_local! {
+        /// Collector scoped to this owner call by the qualification fixture.
+        pub static RANGE_PHASE: fn(Phase);
+        /// Marks the exact storage future issuing the conditional provider GET.
+        pub static CONDITIONAL_GET: ();
+    }
+
+    /// Report a phase to the current owner call, if it is being recorded.
+    pub fn mark(phase: Phase) {
+        let _ = RANGE_PHASE.try_with(|record| record(phase));
+    }
+}
+
 /// Precondition for conditional writes (CAS operations).
 ///
 /// The version token is opaque - backends interpret it according to their semantics:
@@ -1079,37 +1112,5 @@ mod tests {
         run_precondition_conformance(&backend, "memory")
             .await
             .expect("memory backend must satisfy precondition conformance");
-    }
-}
-/// Task-scoped phase marks for the governed range qualification actor.
-#[cfg(feature = "qualification-range-phases")]
-pub mod qualification_range {
-    /// A boundary in a governed, conditional range read.
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub enum Phase {
-        /// Entry to the owner range operation.
-        RangeBegin,
-        /// The validated provider response is ready for bounded body collection.
-        BodyBegin,
-        /// The complete bounded body passed validation.
-        BodyEnd,
-        /// Base64 and JSON encoding is about to start.
-        EncodeBegin,
-        /// The encoded response is buffered.
-        EncodeEnd,
-        /// The final source and disclosure checks have completed.
-        FinalAuthorizationEnd,
-    }
-
-    tokio::task_local! {
-        /// Collector scoped to this owner call by the qualification fixture.
-        pub static RANGE_PHASE: fn(Phase);
-        /// Marks the exact storage future issuing the conditional provider GET.
-        pub static CONDITIONAL_GET: ();
-    }
-
-    /// Report a phase to the current owner call, if it is being recorded.
-    pub fn mark(phase: Phase) {
-        let _ = RANGE_PHASE.try_with(|record| record(phase));
     }
 }

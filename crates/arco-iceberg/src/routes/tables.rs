@@ -20,8 +20,9 @@ use axum::{Json, Router};
 use serde::Deserialize;
 use tracing::instrument;
 
-use arco_catalog::RegisterTableInSchemaRequest;
 use arco_catalog::write_options::WriteOptions;
+use arco_catalog::{RegisterTableInSchemaRequest, TableExpectation};
+use arco_core::TableFormat;
 
 use crate::audit::{
     REASON_COMMIT_CACHED_FAILURE, REASON_COMMIT_CAS_CONFLICT, REASON_COMMIT_IN_PROGRESS,
@@ -898,6 +899,7 @@ async fn commit_table(
         (status = 403, description = "Forbidden", body = crate::error::IcebergErrorResponse),
         (status = 404, description = "Table not found", body = crate::error::IcebergErrorResponse),
         (status = 406, description = "Unsupported operation", body = crate::error::IcebergErrorResponse),
+        (status = 409, description = "Concurrent table change", body = crate::error::IcebergErrorResponse),
         (status = 419, description = "Authentication timeout", body = crate::error::IcebergErrorResponse),
         (status = 503, description = "Service unavailable", body = crate::error::IcebergErrorResponse),
         (status = 500, description = "Internal error", body = crate::error::IcebergErrorResponse),
@@ -934,6 +936,9 @@ async fn drop_table(
         .filter(|table| is_iceberg_table(table.format.as_deref()))
         .ok_or_else(|| IcebergError::table_not_found(&namespace_name, &path.table))?;
 
+    #[cfg(test)]
+    tests::pause_after_drop_lookup().await;
+
     let catalog = authority::write(&state, &ctx).await?;
 
     let mut options = authority::write_options(&state, &ctx);
@@ -942,12 +947,16 @@ async fn drop_table(
         options = options.with_idempotency_key(key);
     }
 
+    let table_uuid = uuid::Uuid::parse_str(&table.id).ok();
+    let expect = TableExpectation::ExistingWithFormat {
+        id: table.id,
+        format: TableFormat::Iceberg,
+    };
     catalog
-        .drop_native_table(&namespace_name, &path.table, options)
+        .drop_native_table_expecting(&namespace_name, &path.table, expect, options)
         .await
         .map_err(IcebergError::from)?;
 
-    let table_uuid = uuid::Uuid::parse_str(&table.id).ok();
     if let Some(uuid) = table_uuid {
         let pointer_path = IcebergTablePointer::storage_path(&uuid);
         if let Err(e) = storage.delete(&pointer_path).await {
@@ -1427,7 +1436,8 @@ mod tests {
     use arco_catalog::Tier1Compactor;
     use arco_catalog::write_options::WriteOptions;
     use arco_catalog::{
-        CatalogAuthorityBinding, CatalogAuthorityBindings, CatalogReader, CatalogWriter,
+        CatalogAuthority, CatalogAuthorityBinding, CatalogAuthorityBindings, CatalogReader,
+        CatalogWriter, StateScope, TablePatch,
     };
     use arco_core::ScopedStorage;
     use arco_core::storage::{
@@ -3323,6 +3333,233 @@ mod tests {
             .expect("response");
 
         assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    }
+
+    tokio::task_local! {
+        static DROP_LOOKUP_PAUSE: std::cell::Cell<Option<(
+            tokio::sync::oneshot::Sender<()>,
+            tokio::sync::oneshot::Receiver<()>,
+        )>>;
+    }
+
+    pub(super) async fn pause_after_drop_lookup() {
+        if let Ok(Some((observed, resume))) = DROP_LOOKUP_PAUSE.try_with(std::cell::Cell::take) {
+            observed.send(()).expect("fixture waiting for lookup");
+            resume.await.expect("fixture finished mutation");
+        }
+    }
+
+    async fn drop_orders(router: Router) -> Response {
+        router
+            .oneshot(
+                Request::builder()
+                    .method("DELETE")
+                    .uri("/v1/arco/namespaces/sales/tables/orders")
+                    .header("X-Tenant-Id", "acme")
+                    .header("X-Workspace-Id", "analytics")
+                    .body(Body::empty())
+                    .expect("request"),
+            )
+            .await
+            .expect("response")
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum DropFixtureChange {
+        Unchanged,
+        Replace,
+        Remove,
+        ChangeFormat,
+    }
+
+    #[tokio::test]
+    async fn test_drop_table_checks_identity_and_format_at_commit() {
+        for control_v1 in [false, true] {
+            for change in [
+                DropFixtureChange::Unchanged,
+                DropFixtureChange::Replace,
+                DropFixtureChange::Remove,
+                DropFixtureChange::ChangeFormat,
+            ] {
+                assert_drop_after_fixture_change(control_v1, change).await;
+            }
+        }
+    }
+
+    async fn assert_drop_after_fixture_change(control_v1: bool, change: DropFixtureChange) {
+        let mut state = build_state_with_table_crud_enabled();
+        let storage =
+            ScopedStorage::new(Arc::clone(&state.storage), "acme", "analytics").expect("storage");
+        let opts = WriteOptions::default;
+        let catalog = if control_v1 {
+            let bindings = Arc::new(
+                CatalogAuthorityBindings::new([CatalogAuthorityBinding::control_v1(
+                    "acme",
+                    "analytics",
+                )])
+                .expect("bindings"),
+            );
+            let catalog = CatalogAuthority::control_v1_bound(
+                storage.clone(),
+                StateScope::new("acme", "analytics", "catalog"),
+                &bindings,
+            )
+            .expect("control authority");
+            state = state.with_catalog_authority_bindings(bindings);
+            catalog
+                .create_catalog_with_metadata("default", None, None, None, opts())
+                .await
+                .expect("create default catalog");
+            catalog
+        } else {
+            CatalogAuthority::legacy(
+                storage.clone(),
+                Arc::new(Tier1Compactor::new(storage.clone())),
+            )
+            .await
+            .expect("legacy authority")
+        };
+        catalog
+            .create_native_namespace("sales", None, opts())
+            .await
+            .expect("create namespace");
+        let request = || RegisterTableInSchemaRequest {
+            name: "orders".to_string(),
+            description: None,
+            location: None,
+            format: Some("iceberg".to_string()),
+            table_type: None,
+            properties: None,
+            columns: Vec::new(),
+        };
+        let original = catalog
+            .register_native_table("sales", request(), opts())
+            .await
+            .expect("register original");
+        let pointer_path = |id: &str| IcebergTablePointer::storage_path(&id.parse().expect("UUID"));
+        let metadata = "warehouse/orders/metadata/00000.metadata.json";
+        let data = "warehouse/orders/data/data.parquet";
+        let fixture_bytes = Bytes::from_static(b"fixture bytes");
+        for path in [pointer_path(&original.id).as_str(), metadata, data] {
+            storage
+                .put_raw(path, fixture_bytes.clone(), WritePrecondition::None)
+                .await
+                .expect("seed fixture object");
+        }
+
+        let (observed, lookup_done) = tokio::sync::oneshot::channel();
+        let (resume, paused) = tokio::sync::oneshot::channel();
+        let router = app(state);
+        let drop_request = DROP_LOOKUP_PAUSE.scope(
+            std::cell::Cell::new(Some((observed, paused))),
+            drop_orders(router.clone()),
+        );
+        let mutate = async {
+            lookup_done
+                .await
+                .expect("route observed the original table");
+            let expected = match change {
+                DropFixtureChange::Unchanged => None,
+                DropFixtureChange::ChangeFormat => {
+                    let table = catalog
+                        .update_native_table(
+                            "sales",
+                            "orders",
+                            TablePatch {
+                                format: Some(Some("parquet".to_string())),
+                                ..Default::default()
+                            },
+                            opts(),
+                        )
+                        .await
+                        .expect("change format in place");
+                    assert_eq!(table.id, original.id);
+                    Some(table)
+                }
+                DropFixtureChange::Replace | DropFixtureChange::Remove => {
+                    catalog
+                        .drop_native_table("sales", "orders", opts())
+                        .await
+                        .expect("fixture drops original");
+                    if matches!(change, DropFixtureChange::Replace) {
+                        let replacement = catalog
+                            .register_native_table("sales", request(), opts())
+                            .await
+                            .expect("fixture registers replacement");
+                        assert_ne!(replacement.id, original.id);
+                        storage
+                            .put_raw(
+                                &pointer_path(&replacement.id),
+                                fixture_bytes.clone(),
+                                WritePrecondition::None,
+                            )
+                            .await
+                            .expect("seed replacement pointer");
+                        Some(replacement)
+                    } else {
+                        None
+                    }
+                }
+            };
+            resume.send(()).expect("route waiting for fixture");
+            expected
+        };
+        let (response, expected) = tokio::join!(drop_request, mutate);
+        let success = matches!(change, DropFixtureChange::Unchanged);
+        if success {
+            assert_eq!(response.status(), StatusCode::NO_CONTENT);
+            assert!(
+                storage
+                    .head_raw(&pointer_path(&original.id))
+                    .await
+                    .expect("original pointer HEAD")
+                    .is_none()
+            );
+        } else {
+            assert_eq!(
+                response.status(),
+                StatusCode::CONFLICT,
+                "{control_v1} {change:?}"
+            );
+            let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .expect("error body");
+            let error: crate::error::IcebergErrorResponse =
+                serde_json::from_slice(&body).expect("Iceberg error");
+            assert_eq!(error.error.error_type, "CommitFailedException");
+            assert_eq!(
+                storage
+                    .get_raw(&pointer_path(&original.id))
+                    .await
+                    .expect("original pointer"),
+                fixture_bytes
+            );
+        }
+        let current = catalog
+            .get_native_table("sales", "orders")
+            .await
+            .expect("lookup")
+            .map(|table| (table.id, table.format));
+        assert_eq!(current, expected.map(|table| (table.id, table.format)));
+        for path in [metadata, data] {
+            assert_eq!(
+                storage.get_raw(path).await.expect("preserved object"),
+                fixture_bytes
+            );
+        }
+        if matches!(change, DropFixtureChange::Replace) {
+            let (replacement_id, _) = current.expect("replacement survives");
+            assert_eq!(
+                storage
+                    .get_raw(&pointer_path(&replacement_id))
+                    .await
+                    .expect("replacement pointer"),
+                fixture_bytes
+            );
+        }
+        if matches!(change, DropFixtureChange::ChangeFormat) {
+            assert_eq!(drop_orders(router).await.status(), StatusCode::NOT_FOUND);
+        }
     }
 
     #[tokio::test]

@@ -2541,18 +2541,41 @@ pub enum TableExpectation {
     /// Authorized on this stable table ID. The name must resolve to it, and
     /// only a receipt that records it replays.
     Existing(String),
+    /// The same stable table ID and format must still be present at commit.
+    /// Drop receipts record an ID only, so they cannot satisfy this expectation.
+    ExistingWithFormat {
+        /// The stable table ID observed before the mutation.
+        id: String,
+        /// The required table format.
+        format: TableFormat,
+    },
     /// Authorized on the schema. The name must not resolve to any table, and
     /// only a receipt that records no table replays.
     Absent,
 }
 
 impl TableExpectation {
-    /// Admits a live resolution: `observed` is the ID the name resolves to, or
-    /// `None` when it does not resolve.
-    pub(crate) fn admit(&self, observed: Option<&str>) -> Result<()> {
+    /// Admits the row that the name resolves to in the mutation's own state.
+    pub(crate) fn admit(&self, observed: Option<(&str, Option<&str>)>) -> Result<()> {
+        self.admit_id(observed.map(|(id, _)| id))?;
+        if let Self::ExistingWithFormat { format, .. } = self
+            && !observed
+                .and_then(|(_, stored)| stored)
+                .is_some_and(|stored| stored.eq_ignore_ascii_case(format.as_str()))
+        {
+            return Err(CatalogError::PreconditionFailed {
+                message: "table format changed before commit".to_string(),
+            });
+        }
+        Ok(())
+    }
+
+    fn admit_id(&self, observed: Option<&str>) -> Result<()> {
         let admitted = match self {
             Self::Unchecked => true,
-            Self::Existing(expected) => observed == Some(expected.as_str()),
+            Self::Existing(expected) | Self::ExistingWithFormat { id: expected, .. } => {
+                observed == Some(expected.as_str())
+            }
             Self::Absent => observed.is_none(),
         };
         if admitted {
@@ -2569,16 +2592,10 @@ impl TableExpectation {
     /// The refusal is the one a changed live identity gets, so it does not
     /// disclose that a receipt exists.
     pub(crate) fn admit_replay(&self, recorded: Option<&str>) -> Result<()> {
-        let admitted = match self {
-            Self::Unchecked => true,
-            Self::Existing(authorized) => recorded == Some(authorized.as_str()),
-            Self::Absent => recorded.is_none(),
-        };
-        if admitted {
-            Ok(())
-        } else {
-            Err(table_identity_changed())
+        if matches!(self, Self::ExistingWithFormat { .. }) {
+            return Err(table_identity_changed());
         }
+        self.admit_id(recorded)
     }
 }
 
@@ -5639,12 +5656,19 @@ async fn resolve_table_expecting(
         .await?
         .map(|value| decode_index_id(value.bytes()))
         .transpose()?;
-    expect.admit(observed.as_deref())?;
+    expect.admit_id(observed.as_deref())?;
     let id = observed.ok_or_else(|| CatalogError::NotFound {
         entity: "table".to_string(),
         name: name.to_string(),
     })?;
-    let record = require_record(txn, &object_key(TABLE_KIND, &id), "table", name).await?;
+    let record: TableRecordV1 =
+        require_record(txn, &object_key(TABLE_KIND, &id), "table", name).await?;
+    if record.id != id || record.schema_id != schema_id || record.name != name {
+        return Err(CatalogError::InvariantViolation {
+            message: format!("table name index does not match its object {id}"),
+        });
+    }
+    expect.admit(Some((&record.id, record.format.as_deref())))?;
     Ok((index_key, record))
 }
 
@@ -8684,7 +8708,12 @@ mod adr045_writer_tests {
                 authority.drop_table_expecting("sales", "emea", "orders", expect, opts)
             };
 
-            let original = TableExpectation::Existing(register().await.unwrap().id);
+            let original_id = register().await.unwrap().id;
+            let original = TableExpectation::Existing(original_id.clone());
+            let original_with_format = TableExpectation::ExistingWithFormat {
+                id: original_id,
+                format: TableFormat::Iceberg,
+            };
             update(original.clone(), as_("alice", KEY_A)).await.unwrap();
             drop(original.clone(), as_("alice", KEY_A)).await.unwrap();
             let replacement = TableExpectation::Existing(register().await.unwrap().id);
@@ -8695,6 +8724,7 @@ mod adr045_writer_tests {
             let before = authority.store.current_state_token().await.unwrap();
             for (expect, update_replays, drop_replays) in [
                 (original.clone(), true, bound),
+                (original_with_format, false, false),
                 (replacement, false, false),
                 (TableExpectation::Absent, false, !bound),
                 (TableExpectation::Unchecked, true, true),

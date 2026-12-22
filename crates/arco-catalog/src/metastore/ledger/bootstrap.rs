@@ -71,7 +71,7 @@ pub struct BootstrapSpec {
     pub starter_grants: Vec<StarterGrant>,
     /// Named tenant identity cut, required on metastore roots and forbidden in the pilot.
     pub identity_cut: Option<NamedIdentityCut>,
-    /// Current issuer and principal claim. Required for principal/orphan recovery.
+    /// Issuer and principal claim the administrators authenticate with. Required by every run.
     pub binding: Option<IdentityBinding>,
 }
 
@@ -328,9 +328,16 @@ fn eligible_kind(kind: PrincipalKind) -> bool {
 impl MetastoreLedger {
     /// Runs or resumes one audited offline bootstrap, or explicitly replaces an ineligible admin.
     ///
+    /// Every run names the identity configuration its administrators authenticate with. In a
+    /// scope that already has its format marker, the first bootstrap needs an empty ledger and
+    /// binds each administrator in the same batch as its grants. In a scope without a marker the
+    /// identity is recorded in the receipt only: the ADR-045 cutover binds it later, and until
+    /// then enforcing authorization refuses the administrator.
+    ///
     /// # Errors
-    /// Refuses inactive protocols, changed receipts, inactive principals, unauthorized recovery
-    /// of an eligible admin, unresolved slots, and unacknowledged audit or storage effects.
+    /// Refuses a missing identity configuration, inactive protocols, changed receipts, inactive
+    /// principals, unauthorized recovery of an eligible admin, a change to an existing identity
+    /// binding, unresolved slots, and unacknowledged audit or storage effects.
     pub async fn bootstrap_metastore(
         &self,
         spec: &BootstrapSpec,
@@ -346,9 +353,9 @@ impl MetastoreLedger {
             return Err(refusal("orphan_recovery_owns_scope"));
         }
         spec.validate()?;
-        if !valid_label(operator) || (recover && spec.binding.is_none()) {
+        if !valid_label(operator) || spec.binding.is_none() {
             return Err(refusal(
-                "bootstrap operator and recovery identity configuration required",
+                "bootstrap operator and identity configuration required",
             ));
         }
         let activation = require_ledger_protocol(&self.storage).await?;
@@ -357,9 +364,6 @@ impl MetastoreLedger {
         let mode = match stored.as_ref() {
             None if recover => {
                 return Err(refusal("bootstrap_recovery_requires_committed_receipt"));
-            }
-            None if gate.is_active() => {
-                return Err(refusal("ordinary_bootstrap_requires_pre_marker_scope"));
             }
             None => Mode::Initial,
             Some(existing)
@@ -411,7 +415,10 @@ impl MetastoreLedger {
                 _ => return Err(refusal("bootstrap_principal_mismatch")),
             },
         };
-        let bind = stored.as_ref().is_some_and(|stored| stored.record.bound);
+        // A receipt fixes whether its run binds; only a new run follows the marker.
+        let bind = stored
+            .as_ref()
+            .map_or_else(|| gate.is_active(), |stored| stored.record.bound);
         self.run_bootstrap(
             &path,
             stored,
@@ -560,7 +567,8 @@ impl MetastoreLedger {
             stored
         } else {
             let identity = self.bootstrap_identity(spec).await?;
-            let (before, _) = self.bootstrap_view(false).await?;
+            let (before, next) = self.bootstrap_view(false).await?;
+            require_fresh_ledger(&run, next)?;
             identity.admit(&before, spec)?;
             let id = match mode {
                 Mode::Orphan { recovery } => recovery.clone(),
@@ -576,6 +584,7 @@ impl MetastoreLedger {
                 )
                 .await?;
             let (state, next) = self.bootstrap_view(true).await?;
+            require_fresh_ledger(&run, next)?;
             identity.admit(&state, spec)?;
             let batch = self.plan_bootstrap(&state, next, &identity, &run)?;
             let receipt = Receipt {
@@ -796,6 +805,15 @@ impl MetastoreLedger {
                     .binding
                     .as_ref()
                     .ok_or_else(|| refusal("missing identity configuration"))?;
+                // A bound principal may be another person under a new issuer or
+                // claim, so no bootstrap or recovery moves an existing binding.
+                if state
+                    .principal_bindings
+                    .get(id)
+                    .is_some_and(|existing| existing != binding)
+                {
+                    return Err(refusal("bootstrap_principal_already_bound"));
+                }
                 mutations.push(MetastoreMutation::PrincipalIdentityBound {
                     principal_id: id.into(),
                     binding: binding.clone(),
@@ -1228,6 +1246,15 @@ struct BootstrapRun<'a> {
     operator: &'a str,
     mode: &'a Mode,
     bind: bool,
+}
+
+/// A first bootstrap that binds identities must start the ledger. Otherwise it
+/// could bind a principal that another writer created.
+fn require_fresh_ledger(run: &BootstrapRun<'_>, next_sequence: u64) -> Result<()> {
+    if run.bind && matches!(run.mode, Mode::Initial) && next_sequence != 1 {
+        return Err(refusal("bound_bootstrap_requires_empty_ledger"));
+    }
+    Ok(())
 }
 
 trait BatchReceipt {

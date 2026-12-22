@@ -11,8 +11,8 @@ use arco_core::{ControlPlaneScope, ScopedStorage};
 use serde::Deserialize;
 
 const USAGE: &str = "arco-api bootstrap-metastore TENANT WORKSPACE OPERATOR --principal ID
-  [--metastore ID --identity-manifest ID --identity-sequence N]
-  [--issuer ISSUER --principal-claim CLAIM] [--recover]
+  --issuer ISSUER --principal-claim CLAIM
+  [--metastore ID --identity-manifest ID --identity-sequence N] [--recover]
 arco-api bootstrap-metastore --config FILE [--recover]
 arco-api bootstrap-metastore --config FILE --recover-orphaned-slot --accept-forward-only";
 
@@ -138,6 +138,10 @@ impl Options {
         ensure!(
             self.orphan == self.accept_forward_only,
             "--recover-orphaned-slot requires --accept-forward-only"
+        );
+        ensure!(
+            config.bootstrap.binding.is_some(),
+            "--issuer and --principal-claim (or bootstrap.binding) are required"
         );
         ensure!(
             self.orphan == config.orphan_recovery.is_some(),

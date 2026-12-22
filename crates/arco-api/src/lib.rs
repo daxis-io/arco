@@ -71,6 +71,8 @@ pub mod server;
 mod worker_pull_pilot;
 
 #[cfg(test)]
+mod enforcing_authorization_tests;
+#[cfg(test)]
 mod worker_pull_pilot_tests;
 
 /// Prelude module for convenient imports.

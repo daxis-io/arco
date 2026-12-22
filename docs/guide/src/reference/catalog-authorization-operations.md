@@ -7,18 +7,30 @@ endpoint. Use the separate bootstrap storage role for the named root in the
 label, not an authentication credential.
 
 The ledger-slot protocol must already be active. Bootstrap does not activate
-or retire it. It uses the released event shape without an identity binding
-before the format marker. The workspace compatibility pilot can create
-principals. For a metastore root, name an existing active tenant principal and
+or retire it. Every run must name the identity configuration that the
+administrators sign in with: the token issuer and the claim that holds the
+principal ID.
+
+- **The scope has its format marker.** The first bootstrap requires an empty
+  ledger. It binds each administrator to that issuer and claim in the same
+  batch as its grants. This is the path for a new root.
+- **The scope has no format marker.** The identity is recorded in the receipt
+  only, and the administrator stays unbound until the ADR-045 cutover binds
+  it. Enforcing authorization refuses the whole scope until then. A receipt
+  started here cannot continue after the marker appears.
+
+The workspace compatibility pilot can create principals. For a metastore root, name an existing active tenant principal and
 an authenticated identity manifest and sequence from its current ancestry.
 The principal must be active both at the named cut and now. Bootstrap has no
 tenant identity write grant.
 
 ```sh
-arco-api bootstrap-metastore TENANT WORKSPACE OPERATOR --principal PRINCIPAL_ID
+arco-api bootstrap-metastore TENANT WORKSPACE OPERATOR --principal PRINCIPAL_ID \
+  --issuer ISSUER --principal-claim CLAIM
 
 arco-api bootstrap-metastore TENANT WORKSPACE OPERATOR \
   --metastore METASTORE_ID --principal PRINCIPAL_ID \
+  --issuer ISSUER --principal-claim CLAIM \
   --identity-manifest MANIFEST_ID --identity-sequence LOGICAL_SEQUENCE
 ```
 
@@ -38,7 +50,8 @@ catalog objects. Do not put credentials or tokens in the file.
   "bootstrap": {
     "principal": "fixture-admin",
     "break_glass": ["fixture-break-glass"],
-    "probe_principals": ["fixture-probe"]
+    "probe_principals": ["fixture-probe"],
+    "binding": {"issuer": "https://fixture.invalid", "principal_claim": "sub"}
   }
 }
 ```
@@ -59,6 +72,17 @@ the marker. After the marker, a binding mismatch requires a recorded
 binding and the independently owned current configuration. A missing binding
 alone does not prove loss, because the binding step may not have run.
 Recovery creates a successor receipt and does not re-enable the old principal.
+Neither bootstrap nor recovery changes an existing identity binding. After an
+issuer change, name a principal ID that has no binding yet.
+
+## Enforcing authorization
+
+The server can build an enforcing authorizer from this ledger. No route uses
+it yet, so bootstrap does not change what current routes allow. A route that
+uses it refuses the request unless the scope has its format marker, a
+committed ledger, and an active principal bound to the caller's verified
+issuer and claim. The server needs both `ARCO_JWT_ISSUER` and
+`ARCO_JWT_AUDIENCE`. The metastore ID must equal the workspace ID.
 
 ## Forward-only orphan exception
 

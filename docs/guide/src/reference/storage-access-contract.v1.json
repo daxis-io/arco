@@ -469,7 +469,7 @@
         },
         {
           "file": "crates/arco-uc/src/permissions.rs",
-          "item": "fn compiled_permissions",
+          "item": "fn current_view",
           "shows": [
             "caller"
           ]
@@ -600,7 +600,7 @@
         },
         {
           "file": "crates/arco-uc/src/permissions.rs",
-          "item": "fn compiled_permissions",
+          "item": "fn current_view",
           "shows": [
             "caller"
           ]
@@ -5414,7 +5414,7 @@
         },
         {
           "file": "crates/arco-uc/src/permissions.rs",
-          "item": "fn compiled_permissions",
+          "item": "fn current_view",
           "shows": [
             "caller"
           ]
@@ -5526,7 +5526,7 @@
         },
         {
           "file": "crates/arco-uc/src/permissions.rs",
-          "item": "fn compiled_permissions",
+          "item": "fn current_view",
           "shows": [
             "caller"
           ]

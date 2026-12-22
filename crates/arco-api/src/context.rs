@@ -158,6 +158,110 @@ impl FromRequestParts<Arc<AppState>> for RequestContext {
     }
 }
 
+/// Issuer recorded for a principal that debug mode took from a header.
+///
+/// A real administrator is bound to a token issuer, so a header never matches
+/// that binding, even on a server in debug mode.
+pub const DEBUG_IDENTITY_ISSUER: &str = "urn:arco:debug-headers";
+/// Principal claim recorded with [`DEBUG_IDENTITY_ISSUER`].
+pub const DEBUG_IDENTITY_CLAIM: &str = "X-User-Id";
+
+/// The caller of one request, with proof of who vouched for it.
+///
+/// Enforcing authorization needs the issuer and claim behind a principal, not
+/// only its ID. This extractor verifies the request's own credentials instead
+/// of trusting a [`RequestContext`] that other server code may have built. The
+/// fields are private and extraction is the only constructor.
+///
+/// Outside debug mode the identity is the verified token's issuer and the
+/// configured principal claim. The server must be configured with both an
+/// issuer and an audience, so a token minted for another service is refused.
+/// Identity headers are ignored.
+#[derive(Debug, Clone)]
+pub struct VerifiedCaller {
+    tenant: String,
+    workspace: String,
+    principal: String,
+    request_id: String,
+    identity: arco_catalog::authz::decision::IdentityBinding,
+}
+
+impl VerifiedCaller {
+    /// The catalog caller for `scope`, which the server's configuration chose.
+    ///
+    /// # Errors
+    ///
+    /// Refuses a scope of another tenant or workspace than the credentials.
+    pub fn for_scope(
+        &self,
+        scope: &arco_core::ControlPlaneScope,
+    ) -> Result<arco_catalog::authz::enforce::CatalogCaller, ApiError> {
+        if scope.tenant_id() != self.tenant || scope.workspace_id() != self.workspace {
+            return Err(ApiError::forbidden("caller_scope_mismatch")
+                .with_request_id(self.request_id.clone()));
+        }
+        Ok(arco_catalog::authz::enforce::CatalogCaller::new(
+            &self.principal,
+            scope.clone(),
+            Some(self.identity.clone()),
+        )
+        .with_client_request_id(&self.request_id))
+    }
+}
+
+#[async_trait]
+impl FromRequestParts<Arc<AppState>> for VerifiedCaller {
+    type Rejection = ApiError;
+
+    async fn from_request_parts(
+        parts: &mut Parts,
+        state: &Arc<AppState>,
+    ) -> Result<Self, Self::Rejection> {
+        let ctx = request_context_from_headers(&parts.headers, state)?;
+        // Keep the ID the middleware already issued, for correlation only.
+        let request_id = parts
+            .extensions
+            .get::<RequestContext>()
+            .map_or(ctx.request_id, |existing| existing.request_id.clone());
+        let refused =
+            |reason: &str| ApiError::forbidden(reason).with_request_id(request_id.clone());
+        let identity = identity_configuration(&state.config)
+            .ok_or_else(|| refused("identity_not_verifiable"))?;
+        let principal = ctx
+            .user_id
+            .filter(|id| !id.is_empty())
+            .ok_or_else(|| refused("unauthenticated_principal"))?;
+        Ok(Self {
+            tenant: ctx.tenant,
+            workspace: ctx.workspace,
+            principal,
+            identity,
+            request_id,
+        })
+    }
+}
+
+/// The identity configuration [`request_context_from_headers`] verifies
+/// callers with. Token extraction requires the token's issuer to equal the
+/// configured one, so the configured issuer is the verified issuer.
+fn identity_configuration(
+    config: &crate::config::Config,
+) -> Option<arco_catalog::authz::decision::IdentityBinding> {
+    use arco_catalog::authz::decision::IdentityBinding;
+
+    if config.debug && config.posture.is_dev() {
+        return Some(IdentityBinding::new(
+            DEBUG_IDENTITY_ISSUER,
+            DEBUG_IDENTITY_CLAIM,
+        ));
+    }
+    let configured =
+        |value: Option<&str>| value.filter(|value| !value.is_empty()).map(str::to_owned);
+    configured(config.jwt.audience.as_deref())?;
+    let issuer = configured(config.jwt.issuer.as_deref())?;
+    Some(IdentityBinding::new(issuer, &config.jwt.user_claim))
+}
+
 fn extract_from_jwt(
     headers: &HeaderMap,
     state: &AppState,

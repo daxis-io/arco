@@ -1711,3 +1711,190 @@ async fn orphan_receipt_resumes_with_the_exact_version_two_activation() {
         }
     }
 }
+
+/// A new root with its marker, before any ledger event.
+async fn marked() -> (Fixture, LedgerProtocolActivationV1) {
+    let f = fixture();
+    let activation = activate(&f.storage).await;
+    write_normal_marker(&f.storage, WritePrecondition::DoesNotExist).await;
+    (f, activation)
+}
+
+async fn assert_bootstrap_refused_without_events(
+    f: &Fixture,
+    spec: &BootstrapSpec,
+    operator: &str,
+    recover: bool,
+    reason: &str,
+) {
+    let before = f.ledger.load_events().await.expect("events before");
+    let error = f
+        .ledger
+        .bootstrap_metastore(spec, operator, recover)
+        .await
+        .expect_err(reason);
+    assert!(error.to_string().contains(reason), "{reason}: {error}");
+    assert_eq!(
+        f.ledger.load_events().await.expect("events after"),
+        before,
+        "{reason}"
+    );
+}
+
+#[tokio::test]
+async fn marked_root_bootstrap_binds_its_admin_and_resumes_at_each_boundary() {
+    for (path, contains, after) in [
+        (BOOTSTRAP_RECEIPT_PATH, r#""phase":"prepared""#, false),
+        (BOOTSTRAP_RECEIPT_PATH, r#""phase":"prepared""#, true),
+        (BOOTSTRAP_RECEIPT_PATH, r#""applied":2"#, true),
+        (BOOTSTRAP_RECEIPT_PATH, r#""phase":"committed""#, false),
+        (BOOTSTRAP_RECEIPT_PATH, r#""phase":"committed""#, true),
+    ] {
+        let (f, _) = marked().await;
+        ordinary_crash(&f, path, contains, after).await;
+        // The second pass replays a committed receipt.
+        for _ in 0..2 {
+            f.ledger
+                .bootstrap_metastore(&spec(), ACTOR, false)
+                .await
+                .expect("resume or replay");
+        }
+        let events = f.ledger.load_events().await.expect("events");
+        assert_eq!(events.len(), 4, "one principal, one binding, two grants");
+        let state = f.ledger.replay().await.expect("state");
+        assert_eq!(state.principal_bindings.get(ADMIN), spec().binding.as_ref());
+        assert_eq!(
+            json(&f.storage, BOOTSTRAP_RECEIPT_PATH).await["bound"],
+            true
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_second_bootstrap_cannot_change_a_bound_root() {
+    let (f, _) = marked().await;
+    f.ledger
+        .bootstrap_metastore(&spec(), ACTOR, false)
+        .await
+        .expect("bootstrap");
+
+    let mut other_principal = spec();
+    other_principal.principal = "intruder".into();
+    let mut other_issuer = spec();
+    other_issuer.binding = Some(IdentityBinding::new("https://intruder.invalid", "sub"));
+    assert_bootstrap_refused_without_events(
+        &f,
+        &other_principal,
+        ACTOR,
+        false,
+        "bootstrap_principal_mismatch",
+    )
+    .await;
+    assert_bootstrap_refused_without_events(
+        &f,
+        &other_issuer,
+        ACTOR,
+        false,
+        "bootstrap_receipt_mismatch",
+    )
+    .await;
+    assert_bootstrap_refused_without_events(
+        &f,
+        &spec(),
+        "intruder",
+        false,
+        "bootstrap_receipt_mismatch",
+    )
+    .await;
+    // Recovery needs the deployment authority's own evidence record.
+    assert_bootstrap_refused_without_events(
+        &f,
+        &other_principal,
+        ACTOR,
+        true,
+        "bootstrap_scope_evidence_required",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn bootstrap_requires_an_identity_and_a_marked_root_requires_an_empty_ledger() {
+    let mut unbound = spec();
+    unbound.binding = None;
+    let (f, _) = marked().await;
+    assert_bootstrap_refused_without_events(
+        &f,
+        &unbound,
+        ACTOR,
+        false,
+        "identity configuration required",
+    )
+    .await;
+
+    // A principal that another writer already created must not be adopted.
+    f.ledger
+        .append_owned(&principal("fixture-existing", 1, ADMIN))
+        .await
+        .expect("existing principal");
+    assert_bootstrap_refused_without_events(
+        &f,
+        &spec(),
+        ACTOR,
+        false,
+        "bound_bootstrap_requires_empty_ledger",
+    )
+    .await;
+    assert!(read(&f.storage, BOOTSTRAP_RECEIPT_PATH).await.is_none());
+
+    let f = fixture();
+    activate(&f.storage).await;
+    assert_bootstrap_refused_without_events(
+        &f,
+        &unbound,
+        ACTOR,
+        false,
+        "identity configuration required",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn recovery_never_moves_an_existing_identity_binding() {
+    let (f, activation) = marked().await;
+    let mut initial = spec();
+    initial.break_glass = vec!["backup".into()];
+    f.ledger
+        .bootstrap_metastore(&initial, ACTOR, false)
+        .await
+        .expect("bootstrap");
+
+    // The deployment moved to another issuer, so the incumbent is replaceable.
+    let current = IdentityBinding::new("https://current.fixture.invalid", "sub");
+    let mut controls = evidence(&f.storage, &activation, false);
+    controls.binding = current.clone();
+    set_evidence(&f.storage, &controls).await;
+
+    // The same ID under the new issuer may be another person.
+    let mut replacement = spec();
+    replacement.principal = "backup".into();
+    replacement.binding = Some(current.clone());
+    assert_bootstrap_refused_without_events(
+        &f,
+        &replacement,
+        ACTOR,
+        true,
+        "bootstrap_principal_already_bound",
+    )
+    .await;
+
+    replacement.principal = "successor".into();
+    f.ledger
+        .bootstrap_metastore(&replacement, ACTOR, true)
+        .await
+        .expect("a principal without a binding can take over");
+    let state = f.ledger.replay().await.expect("state");
+    assert_eq!(state.principal_bindings.get("successor"), Some(&current));
+    for id in [ADMIN, "backup"] {
+        assert_eq!(state.principal_bindings.get(id), spec().binding.as_ref());
+    }
+}

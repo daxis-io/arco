@@ -1335,7 +1335,7 @@ fn ledger_families() -> Vec<Family> {
                 ),
                 caller(
                     UC_PERMISSIONS,
-                    Item::Fn("compiled_permissions"),
+                    Item::Fn("current_view"),
                     "let state = ledger.replay().await?;",
                 ),
                 caller(
@@ -1417,7 +1417,7 @@ fn ledger_families() -> Vec<Family> {
                 ),
                 caller(
                     UC_PERMISSIONS,
-                    Item::Fn("compiled_permissions"),
+                    Item::Fn("current_view"),
                     "let latest = ledger.latest_watermark().await?;",
                 ),
             ],

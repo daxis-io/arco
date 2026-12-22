@@ -45,7 +45,7 @@ jobs:
             github.head_ref == 'polly/preview-observed-owner-ranges' &&
             github.base_ref == 'main' &&
             '067e202efe1c35580cb171a5d8815280bb1fd5cd' || '' }}
-      # Only this reviewed source tree can use the #779 seal path.
+      # Keep the #779 pin separate from the phase qualification pin.
       PREVIEW_REVIEWED_TREE: >-
         ${{ github.repository == 'daxis-io/arco' &&
             github.event.pull_request.head.repo.full_name == github.repository &&
@@ -53,10 +53,25 @@ jobs:
             github.head_ref == 'polly/preview-observed-owner-ranges' &&
             github.base_ref == 'main' &&
             'c22d55d0ee879869da6dc7c4480cf73339f24c6a' || '' }}
+      PREVIEW_PHASE_SEAL: >-
+        ${{ github.repository == 'daxis-io/arco' &&
+            github.event.pull_request.head.repo.full_name == github.repository &&
+            github.event.pull_request.base.repo.full_name == github.repository &&
+            github.head_ref == 'polly/arco-839-hosted-actor-seal' &&
+            github.base_ref == 'polly/arco-range-phase-recorder' &&
+            github.event.pull_request.base.sha == 'd99bc39af7dd913b8e5102665ac54ceea91a9a2c' }}
       PREVIEW_PR_HEAD: ${{ github.event.pull_request.head.sha }}
       CARGO_PROFILE_DEV_DEBUG: 0
       CARGO_PROFILE_TEST_DEBUG: 0
     steps:
+      - name: Pin the reviewed phase qualification source
+        if: github.head_ref == 'polly/arco-839-hosted-actor-seal'
+        run: |
+          test "$PREVIEW_PHASE_SEAL" = true
+          {
+            printf 'PREVIEW_ACTOR_HEAD=d99bc39af7dd913b8e5102665ac54ceea91a9a2c\n'
+            printf 'PREVIEW_REVIEWED_TREE=6c41cccc6c841b25d60db44dfc9baae127afc990\n'
+          } >> "$GITHUB_ENV"
       - name: Install AL2023 build dependencies
         run: |
           df -h "$RUNNER_TEMP"
@@ -150,6 +165,7 @@ jobs:
 
           payload="$RUNNER_TEMP/preview-actor"
           mkdir "$payload"
+          files=(arco-actor provenance.json)
           install -m 0755 "$actor" "$payload/arco-actor"
           cmp "$actor" "$payload/arco-actor"
           workflow_sha256="$(sha256sum .github/workflows/governed-delta-preview.yml | cut -d' ' -f1)"
@@ -185,11 +201,41 @@ jobs:
               "$payload/provenance.json" > "$RUNNER_TEMP/preview-provenance.json"
             mv "$RUNNER_TEMP/preview-provenance.json" "$payload/provenance.json"
           fi
+          if [[ "$PREVIEW_PHASE_SEAL" == true ]]; then
+            sed -n '/^{/p' "$RUNNER_TEMP/preview-cargo.log" > "$RUNNER_TEMP/preview-compiler.jsonl"
+            jq -es --arg executable "$actor" '
+              [.[] | select(.reason == "compiler-artifact" and .executable == $executable) | .profile]
+              | if length == 1 and .[0].test and .[0].opt_level == "0" then .[0]
+                else error("expected one unoptimized cargo-test actor") end' \
+              "$RUNNER_TEMP/preview-compiler.jsonl" > "$RUNNER_TEMP/preview-profile.json"
+            jq -ces --arg crates "$PWD/crates" '
+              [.[] | select(.reason == "compiler-artifact")] as $artifacts
+              | if all(["arco-core", "arco-storage-object-store", "arco-uc"][];
+                  . as $crate | any($artifacts[];
+                    .manifest_path == "\($crates)/\($crate)/Cargo.toml" and
+                    (.features | index("qualification-range-phases"))))
+                then [$artifacts[] | {package_id, features: (.features | sort)}] | unique
+                else error("missing qualification-range-phases in the compiler artifacts") end' \
+              "$RUNNER_TEMP/preview-compiler.jsonl" > "$payload/features.json"
+            files+=(features.json)
+            target="$(jq -er .target_directory "$RUNNER_TEMP/preview-resources.json")"
+            filesystem="$(df --output=source,fstype,target "$target" | tail -1)"
+            rustc_path="$(rustup which rustc)"
+            rustc_sha256="$(sha256sum "$rustc_path" | cut -d' ' -f1)"
+            jq --arg filesystem "$filesystem" --arg rustc_path "$rustc_path" \
+              --arg rustc_sha256 "$rustc_sha256" \
+              --arg features_sha256 "$(sha256sum "$payload/features.json" | cut -d' ' -f1)" \
+              --slurpfile profile "$RUNNER_TEMP/preview-profile.json" \
+              '.build += {$rustc_path, $rustc_sha256, $features_sha256, profile: $profile[0]} |
+               .build.resources.filesystem = $filesystem' \
+              "$payload/provenance.json" > "$RUNNER_TEMP/preview-provenance.json"
+            mv "$RUNNER_TEMP/preview-provenance.json" "$payload/provenance.json"
+          fi
           (
             cd "$payload"
-            sha256sum arco-actor provenance.json > SHA256SUMS
+            sha256sum "${files[@]}" > SHA256SUMS
             sha256sum --strict --check SHA256SUMS
-            tar -czf "$RUNNER_TEMP/arco-preview-actor-linux-x86_64.tar.gz" arco-actor provenance.json SHA256SUMS
+            tar -czf "$RUNNER_TEMP/arco-preview-actor-linux-x86_64.tar.gz" "${files[@]}" SHA256SUMS
           )
 
       - name: Upload sealed benchmark actor

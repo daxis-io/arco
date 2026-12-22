@@ -2,12 +2,13 @@ use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-use arco_core::storage::{WritePrecondition, WriteResult};
+use arco_core::storage::{StorageBackend, WritePrecondition, WriteResult};
 use arco_core::{DistributedLock, MemoryBackend, ScopedStorage};
 use bytes::Bytes;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use ulid::Ulid;
 
 use arco_flow::error::{Error, Result};
 use arco_flow::orchestration::LedgerWriter;
@@ -523,5 +524,54 @@ async fn oversized_legacy_json_preserves_extent_and_identity() -> Result<()> {
         selected.parent_pointer_hash,
         Some(format!("sha256:{:x}", Sha256::digest(&raw)))
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn durable_push_production_gate_requires_concrete_memory_backend() -> Result<()> {
+    // An integration test links the production library without its cfg(test) backend exception.
+    let wrapper = Arc::new(CountingBackend {
+        bound_reads: true,
+        ..CountingBackend::new()
+    });
+    assert!(wrapper.has_non_reusable_version_cas());
+    let wrapped = ScopedStorage::new(wrapper, "tenant", "workspace")?;
+    MicroCompactor::provision_workspace(&wrapped).await?;
+    let pointer = orchestration_manifest_pointer_path();
+    let before = wrapped.get_bounded_with_meta(pointer, 4096).await?;
+    let operation = Ulid::new();
+    let refused = MicroCompactor::new(wrapped.clone());
+    for result in [
+        refused
+            .start_durable_claimed_push(operation, vec![], &BTreeSet::new())
+            .await,
+        refused.recover_durable_claimed_push(operation).await,
+    ] {
+        assert!(
+            matches!(&result, Err(Error::Configuration { message })
+            if message.contains("workspace-scoped memory CAS")),
+            "{result:?}"
+        );
+    }
+    let after = wrapped.get_bounded_with_meta(pointer, 4096).await?;
+    assert_eq!(before.0, after.0);
+    assert_eq!(before.1.version, after.1.version);
+    assert!(
+        wrapped
+            .head_raw("state/orchestration/push-attempt.json")
+            .await?
+            .is_none()
+    );
+
+    let memory = ScopedStorage::new(Arc::new(MemoryBackend::new()), "tenant", "workspace")?;
+    MicroCompactor::provision_workspace(&memory).await?;
+    let started = MicroCompactor::new(memory.clone())
+        .start_durable_claimed_push(operation, vec![], &BTreeSet::new())
+        .await?;
+    let recovered = MicroCompactor::new(memory)
+        .recover_durable_claimed_push(operation)
+        .await?;
+    assert_eq!(started.manifest_revision, recovered.manifest_revision);
+    assert_eq!(started.pointer_version, recovered.pointer_version);
     Ok(())
 }

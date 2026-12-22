@@ -441,9 +441,7 @@ async fn competing_workers_recover_only_the_visible_winner_at_capacity() {
     assert_eq!(fold.dispatch_outbox.len(), 1);
 }
 
-#[allow(clippy::significant_drop_tightening)]
-#[path = "../../../examples/operator_owned_dispatcher/persistent_flow_backend.rs"]
-mod persistent_flow_backend;
+use crate::orchestration::persistent_flow_backend;
 
 use std::{
     ops::Range,

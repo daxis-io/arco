@@ -108,6 +108,14 @@ pub enum Error {
         source: Box<Self>,
     },
 
+    /// A durable push operation cannot prove its exact outcome.
+    #[error("durable push publication is indeterminate: {source}")]
+    DurablePushIndeterminate {
+        /// The missing proof or failed conditional transition.
+        #[source]
+        source: Box<Self>,
+    },
+
     /// A stale fencing token was provided for a lock-protected write.
     #[error("stale fencing token: expected {expected}, got {provided}")]
     StaleFencingToken {

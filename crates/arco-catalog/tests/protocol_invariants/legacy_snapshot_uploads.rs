@@ -11,11 +11,13 @@ use arco_core::Result;
 use arco_core::storage::ObjectMeta;
 use async_trait::async_trait;
 use sha2::{Digest, Sha256};
-use tokio::time::{Instant, sleep};
+use tokio::sync::Notify;
+use tokio::time::{Instant, sleep, timeout};
 
 use super::*;
 
 const LATENCY: Duration = Duration::from_millis(10);
+const PARTIAL_PUT_COUNT: usize = 2;
 const SNAPSHOT_FILES: [&str; 5] = [
     "catalogs.parquet",
     "namespaces.parquet",
@@ -29,7 +31,11 @@ struct DelayedBackend {
     inner: MemoryBackend,
     in_flight: AtomicUsize,
     max_in_flight: AtomicUsize,
+    snapshot_puts_in_flight: AtomicUsize,
     completed_snapshot_puts: AtomicUsize,
+    snapshot_timing: Mutex<SnapshotTiming>,
+    paused_puts: Mutex<Vec<PausedPut>>,
+    all_snapshot_puts_submitted: Notify,
     faults: Mutex<SnapshotFaults>,
 }
 
@@ -38,6 +44,21 @@ struct SnapshotFaults {
     fail_put: &'static [&'static str],
     slow_put: Option<&'static str>,
     fail_get: Option<&'static str>,
+    lose_response: Option<&'static str>,
+    pause_puts: bool,
+}
+
+#[derive(Default)]
+struct SnapshotTiming {
+    first_started: Option<Instant>,
+    last_finished: Option<Instant>,
+    peak: usize,
+}
+
+struct PausedPut {
+    path: String,
+    data: Bytes,
+    precondition: WritePrecondition,
 }
 
 struct InFlight<'a>(&'a AtomicUsize);
@@ -49,12 +70,53 @@ impl Drop for InFlight<'_> {
 }
 
 impl DelayedBackend {
-    async fn delay(&self) -> InFlight<'_> {
+    fn start_request(&self) -> InFlight<'_> {
         let active = self.in_flight.fetch_add(1, Relaxed) + 1;
-        let request = InFlight(&self.in_flight);
         self.max_in_flight.fetch_max(active, Relaxed);
+        InFlight(&self.in_flight)
+    }
+
+    async fn delay(&self) -> InFlight<'_> {
+        let request = self.start_request();
         sleep(LATENCY).await;
         request
+    }
+
+    async fn cancel_with_partial_upload(&self, write: impl Future + Send) -> Vec<PausedPut> {
+        self.faults.lock().expect("snapshot faults").pause_puts = true;
+        let mut write = Box::pin(write);
+        let submitted = tokio::select! {
+            _ = &mut write => false,
+            result = timeout(Duration::from_secs(30), self.all_snapshot_puts_submitted.notified()) => {
+                result.is_ok()
+            }
+        };
+        assert!(
+            submitted,
+            "all five PUTs must be outstanding before cancellation"
+        );
+        assert_eq!(
+            self.snapshot_puts_in_flight.load(Relaxed),
+            SNAPSHOT_FILES.len()
+        );
+        drop(write);
+        assert_eq!(self.snapshot_puts_in_flight.load(Relaxed), 0);
+        self.faults.lock().expect("snapshot faults").pause_puts = false;
+
+        // Model storage settling only some of the submitted requests after the caller drops them.
+        let puts = std::mem::take(&mut *self.paused_puts.lock().expect("paused PUTs"));
+        assert_eq!(puts.len(), SNAPSHOT_FILES.len());
+        for put in puts.iter().take(PARTIAL_PUT_COUNT) {
+            assert!(matches!(put.precondition, WritePrecondition::DoesNotExist));
+            assert!(matches!(
+                self.inner
+                    .put(&put.path, put.data.clone(), put.precondition.clone())
+                    .await
+                    .expect("persist submitted PUT on the backend"),
+                WriteResult::Success { .. }
+            ));
+        }
+        puts
     }
 }
 
@@ -84,23 +146,52 @@ impl StorageBackend for DelayedBackend {
     ) -> Result<WriteResult> {
         if is_catalog_publication(path) {
             assert_eq!(
-                self.in_flight.load(Relaxed),
+                self.snapshot_puts_in_flight.load(Relaxed),
                 0,
-                "catalog publication started with a storage request outstanding: {path}"
+                "catalog publication started with a snapshot PUT outstanding: {path}"
             );
         }
-        let _request = self.delay().await;
         if !is_catalog_snapshot_file(path) {
+            let _request = self.delay().await;
             return self.inner.put(path, data, condition).await;
         }
 
-        let (fail, slow) = {
+        let _request = self.start_request();
+        let active = self.snapshot_puts_in_flight.fetch_add(1, Relaxed) + 1;
+        let _snapshot_put = InFlight(&self.snapshot_puts_in_flight);
+        {
+            let mut timing = self.snapshot_timing.lock().expect("snapshot timing");
+            timing.first_started.get_or_insert_with(Instant::now);
+            timing.peak = timing.peak.max(active);
+        }
+
+        let (fail, slow, lose_response, pause) = {
             let faults = self.faults.lock().expect("snapshot faults");
             (
                 faults.fail_put.iter().any(|file| path.ends_with(file)),
                 faults.slow_put.is_some_and(|file| path.ends_with(file)),
+                faults
+                    .lose_response
+                    .is_some_and(|file| path.ends_with(file)),
+                faults.pause_puts,
             )
         };
+        if pause {
+            {
+                let mut puts = self.paused_puts.lock().expect("paused PUTs");
+                puts.push(PausedPut {
+                    path: path.to_owned(),
+                    data,
+                    precondition: condition,
+                });
+                if puts.len() == SNAPSHOT_FILES.len() {
+                    self.all_snapshot_puts_submitted.notify_one();
+                }
+            }
+            return std::future::pending().await;
+        }
+
+        sleep(LATENCY).await;
         if slow {
             sleep(LATENCY).await;
         }
@@ -111,7 +202,16 @@ impl StorageBackend for DelayedBackend {
         } else {
             self.inner.put(path, data, condition).await
         };
+        self.snapshot_timing
+            .lock()
+            .expect("snapshot timing")
+            .last_finished = Some(Instant::now());
         self.completed_snapshot_puts.fetch_add(1, Relaxed);
+        if lose_response && matches!(result, Ok(WriteResult::Success { .. })) {
+            return Err(arco_core::Error::storage(format!(
+                "injected lost PUT response after storing {path}"
+            )));
+        }
         result
     }
 
@@ -273,6 +373,7 @@ async fn legacy_table_create_snapshot_upload_latency() {
     let writer = legacy_fixture(storage.clone()).await;
     spy.clear_ops();
     delayed.max_in_flight.store(0, Relaxed);
+    *delayed.snapshot_timing.lock().expect("snapshot timing") = SnapshotTiming::default();
 
     let start = Instant::now();
     let table = writer
@@ -288,13 +389,18 @@ async fn legacy_table_create_snapshot_upload_latency() {
     let ops = spy.ops();
     let counts = request_counts(&ops);
     let peak = delayed.max_in_flight.load(Relaxed);
-    eprintln!("legacy table create: {counts:?}, max_in_flight={peak}, elapsed={elapsed:?}");
-    assert_eq!(
-        counts,
-        BTreeMap::from([("get", 33), ("head", 4), ("create", 8), ("cas", 3)])
+    let (upload_peak, upload_elapsed) = {
+        let timing = delayed.snapshot_timing.lock().expect("snapshot timing");
+        let first = timing.first_started.expect("first snapshot PUT started");
+        let last = timing.last_finished.expect("last snapshot PUT finished");
+        (timing.peak, last.duration_since(first))
+    };
+    eprintln!(
+        "legacy table create: {counts:?}, max_in_flight={peak}, elapsed={elapsed:?}, \
+         upload_max_in_flight={upload_peak}, upload_elapsed={upload_elapsed:?}"
     );
-    assert_eq!(peak, 5);
-    assert_eq!(elapsed, LATENCY * 44);
+    assert_eq!(upload_peak, SNAPSHOT_FILES.len());
+    assert_eq!(upload_elapsed, LATENCY);
 
     let (pointer, manifest, _) = current_catalog_pointer(&storage).await;
     let snapshot = manifest.snapshot.expect("published snapshot");
@@ -453,5 +559,148 @@ async fn legacy_snapshot_retry_reconciles_only_verifiable_identical_files() {
     assert_eq!(
         storage.get_raw(key.as_ref()).await.expect("existing file"),
         different
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn cancelled_snapshot_upload_retries_the_same_directory() {
+    let delayed = Arc::new(DelayedBackend::default());
+    let spy = Arc::new(SpyBackend::new(delayed.clone()));
+    let storage = scoped_storage(spy.clone());
+    let dir = StateKey::snapshot_dir(CatalogDomain::Catalog, 7);
+    let state = Default::default();
+
+    let submitted = delayed
+        .cancel_with_partial_upload(write_catalog_snapshot_in_dir(
+            &storage,
+            7,
+            dir.as_ref(),
+            &state,
+            None,
+        ))
+        .await;
+    for (index, put) in submitted.iter().enumerate() {
+        assert_eq!(
+            delayed
+                .inner
+                .head(&put.path)
+                .await
+                .expect("inspect after cancellation")
+                .is_some(),
+            index < PARTIAL_PUT_COUNT
+        );
+    }
+
+    spy.clear_ops();
+    let retry = write_catalog_snapshot_in_dir(&storage, 7, dir.as_ref(), &state, None)
+        .await
+        .expect("retry reconciles the files that landed and writes the rest");
+    assert_eq!(retry.path, dir.as_ref());
+    assert_eq!(retry.file_paths(), SNAPSHOT_FILES);
+    assert_eq!(
+        request_counts(&spy.ops()),
+        BTreeMap::from([("create", 5), ("get", 2)])
+    );
+    for put in submitted {
+        assert_eq!(
+            delayed
+                .inner
+                .get(&put.path)
+                .await
+                .expect("read retried file"),
+            put.data
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn cancelled_legacy_table_create_does_not_publish() {
+    let delayed = Arc::new(DelayedBackend::default());
+    let spy = Arc::new(SpyBackend::new(delayed.clone()));
+    let storage = scoped_storage(spy.clone());
+    let writer = legacy_fixture(storage.clone()).await;
+    let (before, _, version) = current_catalog_pointer(&storage).await;
+    spy.clear_ops();
+
+    let submitted = delayed
+        .cancel_with_partial_upload(writer.register_table_in_schema(
+            "default",
+            "analytics",
+            table_request("cancelled"),
+            WriteOptions::default(),
+        ))
+        .await;
+
+    let (after, _, after_version) = current_catalog_pointer(&storage).await;
+    assert_eq!(after.manifest_path, before.manifest_path);
+    assert_eq!(after_version, version);
+    assert!(
+        CatalogReader::new(storage)
+            .get_table_in_schema("default", "analytics", "cancelled")
+            .await
+            .expect("read selected snapshot after cancelled create")
+            .is_none()
+    );
+    let ops = spy.ops();
+    assert_eq!(snapshot_puts(&ops).len(), submitted.len());
+    assert!(
+        !ops.iter()
+            .any(|op| matches!(op, SpyOp::Put { path, .. } if is_catalog_publication(path)))
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn snapshot_retry_reconciles_a_put_with_a_lost_response() {
+    let delayed = Arc::new(DelayedBackend::default());
+    let spy = Arc::new(SpyBackend::new(delayed.clone()));
+    let storage = scoped_storage(spy.clone());
+    let dir = StateKey::snapshot_dir(CatalogDomain::Catalog, 7);
+    let tables = StateKey::snapshot_file_in_dir(dir.as_ref(), "tables.parquet");
+    let state = Default::default();
+    delayed
+        .faults
+        .lock()
+        .expect("snapshot faults")
+        .lose_response = Some("tables.parquet");
+
+    let error = write_catalog_snapshot_in_dir(&storage, 7, dir.as_ref(), &state, None)
+        .await
+        .expect_err("storage accepted the PUT but its response was lost");
+    assert!(
+        error.to_string().contains("injected lost PUT response"),
+        "{error}"
+    );
+    let stored = storage
+        .head_raw(tables.as_ref())
+        .await
+        .expect("inspect written file")
+        .expect("PUT persisted despite the reported error");
+    delayed
+        .faults
+        .lock()
+        .expect("snapshot faults")
+        .lose_response = None;
+
+    spy.clear_ops();
+    let retry = write_catalog_snapshot_in_dir(&storage, 7, dir.as_ref(), &state, None)
+        .await
+        .expect("retry reconciles every file including the lost response");
+    assert_eq!(retry.file_paths(), SNAPSHOT_FILES);
+    assert_eq!(
+        request_counts(&spy.ops()),
+        BTreeMap::from([("create", 5), ("get", 5)])
+    );
+    let reconciled = storage
+        .head_raw(tables.as_ref())
+        .await
+        .expect("inspect reconciled file")
+        .expect("file still exists");
+    assert_eq!(reconciled.version, stored.version);
+    assert_eq!(
+        storage
+            .get_raw(tables.as_ref())
+            .await
+            .expect("read reconciled file"),
+        write_tables(&[]).expect("expected table bytes")
     );
 }

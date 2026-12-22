@@ -102,6 +102,7 @@ impl MicroCompactor {
     /// for selected, eventful workspaces with body-bound, non-reusable version
     /// CAS. On ambiguity, this transfers the request to one fresh acquisition
     /// and resolves its original PUT before returning the lease and result.
+    /// On error, the call awaits release of any lease it still owns.
     ///
     /// # Errors
     ///
@@ -114,29 +115,35 @@ impl MicroCompactor {
         capabilities: &BTreeSet<String>,
         lease: LockGuard<dyn StorageBackend>,
     ) -> Result<ClaimedPushAcknowledgment> {
-        match self
+        let attempt = match self
             .compact_events_claimed_attempt_requiring(event_paths, capabilities, &lease)
-            .await?
+            .await
         {
+            Ok(attempt) => attempt,
+            Err(error) => return Err(release_failed_push(lease, error).await),
+        };
+        match attempt {
             ClaimedPushCompaction::Complete(compaction) => Ok(ClaimedPushAcknowledgment {
                 compaction,
                 recovered_publish_epoch: None,
                 lease,
             }),
             ClaimedPushCompaction::Unverified(attempt) => {
-                let lease = match async {
-                    lease.release().await?;
-                    self.acquire_push_compaction_lease().await
+                if let Err(cause) = lease.release().await {
+                    tracing::warn!(%cause, "could not release original claimed push lease");
+                    return Err(attempt.error);
                 }
-                .await
-                {
+                let lease = match self.acquire_push_compaction_lease().await {
                     Ok(lease) => lease,
                     Err(cause) => {
                         tracing::debug!(%cause, "claimed push recovery could not acquire a fresh lease");
                         return Err(attempt.error);
                     }
                 };
-                let resolved = self.resolve_claimed_push(attempt, &lease).await?;
+                let resolved = match self.resolve_claimed_push(attempt, &lease).await {
+                    Ok(resolved) => resolved,
+                    Err(error) => return Err(release_failed_push(lease, error).await),
+                };
                 Ok(ClaimedPushAcknowledgment {
                     compaction: resolved.compaction,
                     recovered_publish_epoch: Some(resolved.publish_epoch),
@@ -476,6 +483,13 @@ impl MicroCompactor {
             .ok_or_else(|| refused("replacement publication is unverified"))?;
         Ok((candidate, version.into()))
     }
+}
+
+async fn release_failed_push(lease: LockGuard<dyn StorageBackend>, error: Error) -> Error {
+    if let Err(cause) = lease.release().await {
+        tracing::warn!(%cause, "could not release claimed push lease after compaction error");
+    }
+    error
 }
 
 fn refused(message: &str) -> Error {

@@ -234,6 +234,8 @@ A caller that exclusively owns push effects for a workspace can use
 batch. Pass in the original push compaction lease. On ambiguity the call releases
 the original lease and resolves the captured PUT under a fresh acquisition. The
 caller receives and owns release of the lease that verified the acknowledgment.
+On error the wrapper awaits release of any lease it still owns and returns the
+compaction error. A release failure is logged.
 
 Recovery uses body-bound reads and atomic, non-reusable CAS versions. The in-memory
 backend supplies this contract. An exact selected proposal can be acknowledged under

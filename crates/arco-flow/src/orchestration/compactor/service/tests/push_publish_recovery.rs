@@ -20,7 +20,7 @@ impl PointerPut {
 #[derive(Debug, Clone, Copy)]
 enum Fault {
     LosePublication { apply: bool },
-    LoseThenDeliverAfterClaim,
+    LoseThen(AfterLoss),
     ConfirmAfterExpiry,
     RejectPublication,
     LoseClaim,
@@ -29,6 +29,19 @@ enum Fault {
     UnusableClaimToken,
     DeliverBeforeClaim,
     DeliverAfterClaim,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum AfterLoss {
+    DeliverAfterClaim,
+    LoseClaim,
+    LoseReplacement,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum LockFault {
+    RefuseAcquire,
+    PauseRelease(u64),
 }
 
 #[derive(Debug, Default)]
@@ -40,6 +53,9 @@ struct RecoveryBackend {
     publications: AtomicUsize,
     claims: AtomicUsize,
     unsupported: AtomicBool,
+    lock_fault: Mutex<Option<LockFault>>,
+    releasing: tokio::sync::Notify,
+    resume_release: tokio::sync::Notify,
 }
 
 impl RecoveryBackend {
@@ -55,24 +71,56 @@ impl RecoveryBackend {
             .expect("actual original pointer PUT")
     }
 
-    async fn expire(&self, pointer_key: &str) -> arco_core::Result<()> {
-        let root = pointer_key
-            .strip_suffix(orchestration_manifest_pointer_path())
-            .unwrap();
-        let path = format!("{root}{}", orchestration_compaction_lock_path());
-        let (bytes, meta) = self.inner.get_bounded_with_meta(&path, 4096).await?;
+    async fn expire(&self) -> arco_core::Result<()> {
+        let path = orchestration_compaction_lock_path();
+        let (bytes, meta) = self.inner.get_bounded_with_meta(path, 4096).await?;
         let mut lease: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
         lease["expiresAt"] = serde_json::json!(DateTime::<Utc>::UNIX_EPOCH);
         assert!(matches!(
             self.inner
                 .put(
-                    &path,
+                    path,
                     serde_json::to_vec(&lease).unwrap().into(),
                     WritePrecondition::MatchesVersion(meta.version)
                 )
                 .await?,
             WriteResult::Success { .. }
         ));
+        Ok(())
+    }
+
+    async fn inject_lock_fault(
+        &self,
+        bytes: &Bytes,
+        condition: &WritePrecondition,
+    ) -> arco_core::Result<()> {
+        let fault = {
+            let mut fault = self.lock_fault.lock().unwrap();
+            match (*fault, condition) {
+                (Some(LockFault::RefuseAcquire), WritePrecondition::DoesNotExist) => fault.take(),
+                (Some(LockFault::PauseRelease(sequence)), WritePrecondition::MatchesVersion(_)) => {
+                    let info: arco_core::LockInfo = serde_json::from_slice(bytes).unwrap();
+                    if info.sequence_number == sequence && info.is_expired() {
+                        fault.take()
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            }
+        };
+        match fault {
+            Some(LockFault::RefuseAcquire) => {
+                return Err(arco_core::Error::storage(
+                    "injected lease acquisition refusal",
+                ));
+            }
+            Some(LockFault::PauseRelease(_)) => {
+                self.releasing.notify_one();
+                self.resume_release.notified().await;
+            }
+            None => {}
+        }
         Ok(())
     }
 }
@@ -100,7 +148,7 @@ impl StorageBackend for RecoveryBackend {
                 }
             };
             if expire {
-                self.expire(&self.original().path).await?;
+                self.expire().await?;
             }
         }
         Ok(object)
@@ -120,6 +168,10 @@ impl StorageBackend for RecoveryBackend {
         bytes: Bytes,
         condition: WritePrecondition,
     ) -> arco_core::Result<WriteResult> {
+        if path == orchestration_compaction_lock_path() {
+            self.inject_lock_fault(&bytes, &condition).await?;
+            return self.inner.put(path, bytes, condition).await;
+        }
         if !path.ends_with(orchestration_manifest_pointer_path())
             || !matches!(condition, WritePrecondition::MatchesVersion(_))
         {
@@ -149,7 +201,7 @@ impl StorageBackend for RecoveryBackend {
             match *fault {
                 Some(
                     Fault::LosePublication { .. }
-                    | Fault::LoseThenDeliverAfterClaim
+                    | Fault::LoseThen(_)
                     | Fault::ConfirmAfterExpiry
                     | Fault::RejectPublication,
                 ) if publication => fault.take(),
@@ -166,8 +218,12 @@ impl StorageBackend for RecoveryBackend {
         let lost_reply = || arco_core::Error::storage("lost pointer PUT reply");
         match fault {
             Some(Fault::LosePublication { apply: false }) => return Err(lost_reply()),
-            Some(Fault::LoseThenDeliverAfterClaim) => {
-                self.arm(Fault::DeliverAfterClaim);
+            Some(Fault::LoseThen(after)) => {
+                self.arm(match after {
+                    AfterLoss::DeliverAfterClaim => Fault::DeliverAfterClaim,
+                    AfterLoss::LoseClaim => Fault::LoseClaim,
+                    AfterLoss::LoseReplacement => Fault::LosePublication { apply: true },
+                });
                 return Err(lost_reply());
             }
             Some(Fault::RejectPublication) => {
@@ -189,7 +245,7 @@ impl StorageBackend for RecoveryBackend {
                 Err(lost_reply())
             }
             Some(Fault::ExpireAfterClaim | Fault::ConfirmAfterExpiry) => {
-                self.expire(path).await?;
+                self.expire().await?;
                 Ok(result)
             }
             Some(Fault::UnusableClaimToken) => Ok(WriteResult::Success {
@@ -257,6 +313,53 @@ fn assert_unknown(error: &Error) {
     );
 }
 
+fn bucket_lock(storage: &ScopedStorage) -> DistributedLock<dyn StorageBackend> {
+    DistributedLock::new(
+        storage.backend().clone(),
+        orchestration_compaction_lock_path(),
+    )
+    .with_acquisition_identity()
+}
+
+async fn assert_bucket_released(storage: &ScopedStorage, sequence: u64) -> Result<()> {
+    // A single CAS attempt before the current-thread runtime can poll a spawned Drop task.
+    bucket_lock(storage)
+        .try_acquire_after(DEFAULT_LOCK_TTL, sequence)
+        .await?
+        .expect("the wrapper must release its lease before returning the error")
+        .release()
+        .await?;
+    Ok(())
+}
+
+async fn assert_original_outcome(
+    storage: &ScopedStorage,
+    backend: &RecoveryBackend,
+    error: &Error,
+    expected: ClaimedPushPublishStatus,
+) -> Result<()> {
+    let original = pointer::decode(backend.original().bytes)?;
+    let original = original.selected()?;
+    let snapshot: OrchestrationManifest =
+        serde_json::from_slice(&storage.get_raw(&original.manifest_path).await?).unwrap();
+    let Error::ClaimedPushPublish {
+        manifest_id,
+        manifest_revision,
+        status,
+        source,
+    } = error
+    else {
+        panic!("expected the original publication outcome, got {error:?}");
+    };
+    assert_eq!(manifest_id, &snapshot.manifest_id);
+    assert_eq!(manifest_revision, &snapshot.revision_ulid);
+    assert_eq!(status, &expected);
+    if expected == ClaimedPushPublishStatus::Unknown {
+        assert!(source.to_string().contains("lost pointer PUT reply"));
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn push_publish_recovery_acknowledges_applied_original_under_fresh_claim() -> Result<()> {
     for fault in [
@@ -270,6 +373,17 @@ async fn push_publish_recovery_acknowledges_applied_original_under_fresh_claim()
         let lease_a = compactor.acquire_push_compaction_lease().await?;
         backend.arm(fault);
         let attempt = capture(&compactor, paths, &lease_a).await?;
+        if matches!(fault, Fault::ConfirmAfterExpiry) {
+            assert!(matches!(
+                attempt.error(),
+                Error::ClaimedPushPublish {
+                    status: ClaimedPushPublishStatus::CommittedUnverified { .. },
+                    ..
+                }
+            ));
+        } else {
+            assert_unknown(attempt.error());
+        }
         let lease_epoch = lease_a.fencing_token().sequence();
         lease_a.release().await?;
 
@@ -385,31 +499,53 @@ async fn push_publish_recovery_seals_exact_precondition_before_replacement() -> 
 
 #[tokio::test]
 async fn push_publish_recovery_wrapper_acknowledges_with_the_resolving_lease() -> Result<()> {
-    for applied in [true, false] {
+    for applied in [None, Some(true), Some(false)] {
         let backend = Arc::new(RecoveryBackend::default());
         let (compactor, storage) = create_test_compactor_with_backend(backend.clone()).await?;
-        compactor.compact_events(vec![]).await?;
+        let mut predecessor = compactor.compact_events(vec![]).await?;
+        let sealed = applied == Some(false);
+        if sealed {
+            let paths = write_events(
+                &storage,
+                vec![make_fresh_run_triggered_event("retained", 1)],
+            )
+            .await?;
+            predecessor = compactor.compact_events(paths).await?;
+        }
         let paths = write_basic_compaction_events(&storage).await?;
         let initial = compactor.acquire_push_compaction_lease().await?;
         let original_epoch = initial.fencing_token().sequence();
         let original_id = initial.acquisition_id();
-        backend.arm(if applied {
-            Fault::LosePublication { apply: true }
-        } else {
-            Fault::LoseThenDeliverAfterClaim
-        });
+        if let Some(applied) = applied {
+            backend.arm(if applied {
+                Fault::LosePublication { apply: true }
+            } else {
+                Fault::LoseThen(AfterLoss::DeliverAfterClaim)
+            });
+        }
         let acknowledged = compactor
             .compact_events_claimed_recovering_requiring(paths, &BTreeSet::new(), initial)
             .await?;
-        let replacement_epoch = acknowledged.lease.fencing_token().sequence();
-        assert!(replacement_epoch > original_epoch);
-        assert_ne!(acknowledged.lease.acquisition_id(), original_id);
-        let epoch = if applied {
-            original_epoch
+        let acknowledged_sequence = acknowledged.lease.fencing_token().sequence();
+        let acknowledged_id = acknowledged.lease.acquisition_id();
+        if applied.is_some() {
+            assert!(acknowledged_sequence > original_epoch);
+            assert_ne!(acknowledged_id, original_id);
         } else {
-            replacement_epoch
+            assert_eq!(acknowledged_sequence, original_epoch);
+            assert_eq!(acknowledged_id, original_id);
+        }
+        assert!(
+            bucket_lock(&storage)
+                .is_current_acquisition(acknowledged_sequence, acknowledged_id.unwrap())
+                .await?
+        );
+        let epoch = if sealed {
+            acknowledged_sequence
+        } else {
+            original_epoch
         };
-        assert_eq!(acknowledged.recovered_publish_epoch, Some(epoch));
+        assert_eq!(acknowledged.recovered_publish_epoch, applied.map(|_| epoch));
         let head = pointer::read(&storage, ReadPointer::Claim).await?;
         assert_eq!(head.decoded.selected()?.epoch, epoch);
         assert_eq!(
@@ -418,13 +554,22 @@ async fn push_publish_recovery_wrapper_acknowledges_with_the_resolving_lease() -
         );
         assert_eq!(
             backend.publications.load(Ordering::SeqCst),
-            if applied { 1 } else { 2 }
+            if sealed { 2 } else { 1 }
         );
-        if !applied {
+        if sealed {
             assert!(matches!(
                 *backend.late_result.lock().unwrap(),
                 Some(WriteResult::PreconditionFailed { .. })
             ));
+            let (manifest, projection) = compactor.load_state().await?;
+            assert_eq!(
+                manifest.previous_manifest_path,
+                Some(orchestration_manifest_snapshot_path(
+                    &predecessor.manifest_id
+                ))
+            );
+            assert!(projection.runs.contains_key("retained"));
+            assert_eq!(projection.runs.len(), 2);
         }
         acknowledged.lease.release().await?;
     }
@@ -587,16 +732,14 @@ async fn push_publish_recovery_returns_second_ambiguity_without_another_replacem
     compactor.compact_events(vec![]).await?;
     let paths = write_basic_compaction_events(&storage).await?;
     let lease_a = compactor.acquire_push_compaction_lease().await?;
-    backend.arm(Fault::LosePublication { apply: false });
-    let attempt = capture(&compactor, paths, &lease_a).await?;
-    lease_a.release().await?;
-
-    let lease_b = compactor.acquire_push_compaction_lease().await?;
-    backend.arm(Fault::LosePublication { apply: true });
+    let sequence_a = lease_a.fencing_token().sequence();
+    backend.arm(Fault::LoseThen(AfterLoss::LoseReplacement));
     let error = compactor
-        .resolve_claimed_push(attempt, &lease_b)
+        .compact_events_claimed_recovering_requiring(paths, &BTreeSet::new(), lease_a)
         .await
-        .unwrap_err();
+        .err()
+        .expect("replacement PUT reply was lost");
+    assert_bucket_released(&storage, sequence_a + 1).await?;
     assert_unknown(&error);
     let selected = compactor.load_current_manifest_only().await?;
     assert!(
@@ -607,7 +750,6 @@ async fn push_publish_recovery_returns_second_ambiguity_without_another_replacem
         backend.original().deliver(&backend.inner).await?,
         WriteResult::PreconditionFailed { .. }
     ));
-    lease_b.release().await?;
     Ok(())
 }
 
@@ -620,28 +762,136 @@ async fn push_publish_recovery_preserves_rejection_and_unsupported_ambiguity() -
         compactor.compact_events(vec![]).await?;
         let paths = write_basic_compaction_events(&storage).await?;
         let lease = compactor.acquire_push_compaction_lease().await?;
+        let sequence = lease.fencing_token().sequence();
         backend.arm(if unsupported {
             Fault::LosePublication { apply: false }
         } else {
             Fault::RejectPublication
         });
         let error = compactor
-            .compact_events_claimed_attempt_requiring(paths, &BTreeSet::new(), &lease)
+            .compact_events_claimed_recovering_requiring(paths, &BTreeSet::new(), lease)
             .await
-            .unwrap_err();
-        if unsupported {
-            assert_unknown(&error);
+            .err()
+            .expect("the original PUT cannot be acknowledged");
+        assert_bucket_released(&storage, sequence).await?;
+        let expected = if unsupported {
+            ClaimedPushPublishStatus::Unknown
         } else {
-            assert!(matches!(
-                error,
-                Error::ClaimedPushPublish {
-                    status: ClaimedPushPublishStatus::Rejected,
-                    ..
-                }
-            ));
-        }
+            ClaimedPushPublishStatus::Rejected
+        };
+        assert_original_outcome(&storage, &backend, &error, expected).await?;
         assert_eq!(backend.publications.load(Ordering::SeqCst), 1);
-        lease.release().await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn push_publish_recovery_wrapper_releases_after_refused_recovery() -> Result<()> {
+    for (refuse_acquisition, repeat_event) in [(true, false), (false, true), (false, false)] {
+        let backend = Arc::new(RecoveryBackend::default());
+        let (compactor, storage) = create_test_compactor_with_backend(backend.clone()).await?;
+        let mut paths = write_basic_compaction_events(&storage).await?;
+        if repeat_event {
+            compactor.compact_events(paths.clone()).await?;
+            paths.extend(
+                write_events(&storage, vec![make_fresh_run_triggered_event("other", 1)]).await?,
+            );
+        } else {
+            compactor.compact_events(vec![]).await?;
+        }
+        let lease_a = compactor.acquire_push_compaction_lease().await?;
+        let sequence_a = lease_a.fencing_token().sequence();
+        if refuse_acquisition {
+            *backend.lock_fault.lock().unwrap() = Some(LockFault::RefuseAcquire);
+        }
+        backend.arm(if refuse_acquisition || repeat_event {
+            Fault::LosePublication { apply: false }
+        } else {
+            Fault::LoseThen(AfterLoss::LoseClaim)
+        });
+        let error = compactor
+            .compact_events_claimed_recovering_requiring(paths, &BTreeSet::new(), lease_a)
+            .await
+            .err()
+            .expect("recovery must refuse");
+        assert_bucket_released(&storage, sequence_a + u64::from(!refuse_acquisition)).await?;
+        assert_original_outcome(
+            &storage,
+            &backend,
+            &error,
+            ClaimedPushPublishStatus::Unknown,
+        )
+        .await?;
+        assert_eq!(backend.publications.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            backend.claims.load(Ordering::SeqCst),
+            if refuse_acquisition || repeat_event {
+                1
+            } else {
+                2
+            }
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn push_publish_recovery_wrapper_preserves_a_concurrent_lease_during_error_cleanup()
+-> Result<()> {
+    for recovering in [false, true] {
+        let backend = Arc::new(RecoveryBackend::default());
+        let (compactor, storage) = create_test_compactor_with_backend(backend.clone()).await?;
+        compactor.compact_events(vec![]).await?;
+        let paths = write_basic_compaction_events(&storage).await?;
+        let lease_a = compactor.acquire_push_compaction_lease().await?;
+        let releasing_sequence = lease_a.fencing_token().sequence() + u64::from(recovering);
+        *backend.lock_fault.lock().unwrap() = Some(LockFault::PauseRelease(releasing_sequence));
+        backend.arm(if recovering {
+            Fault::LoseThen(AfterLoss::LoseClaim)
+        } else {
+            Fault::RejectPublication
+        });
+
+        let capabilities = BTreeSet::new();
+        let request =
+            compactor.compact_events_claimed_recovering_requiring(paths, &capabilities, lease_a);
+        tokio::pin!(request);
+        tokio::select! {
+            biased;
+            _ = &mut request => panic!("the wrapper returned before attempting its release CAS"),
+            () = backend.releasing.notified() => {}
+        }
+
+        backend.expire().await?;
+        let lock = bucket_lock(&storage);
+        let successor = lock
+            .try_acquire_after(DEFAULT_LOCK_TTL, releasing_sequence)
+            .await?
+            .expect("the concurrent owner must acquire the expired lease");
+        backend.resume_release.notify_one();
+        let error = request
+            .await
+            .err()
+            .expect("the wrapper must preserve the original error");
+        let (_, meta) = storage
+            .backend()
+            .get_bounded_with_meta(orchestration_compaction_lock_path(), 4096)
+            .await?;
+        assert_eq!(meta.version, successor.version());
+        assert!(
+            lock.is_current_acquisition(
+                successor.fencing_token().sequence(),
+                successor.acquisition_id().unwrap()
+            )
+            .await?
+        );
+        let expected = if recovering {
+            ClaimedPushPublishStatus::Unknown
+        } else {
+            ClaimedPushPublishStatus::Rejected
+        };
+        assert_original_outcome(&storage, &backend, &error, expected).await?;
+        successor.release().await?;
     }
     Ok(())
 }

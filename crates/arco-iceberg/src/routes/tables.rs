@@ -3349,17 +3349,17 @@ mod tests {
         }
     }
 
-    async fn drop_orders(router: Router) -> Response {
+    async fn drop_orders(router: Router, ctx: Option<&IcebergRequestContext>) -> Response {
+        let mut request = Request::builder()
+            .method("DELETE")
+            .uri("/v1/arco/namespaces/sales/tables/orders")
+            .header("X-Tenant-Id", "acme")
+            .header("X-Workspace-Id", "analytics");
+        if let Some(ctx) = ctx {
+            request = request.extension(ctx.clone());
+        }
         router
-            .oneshot(
-                Request::builder()
-                    .method("DELETE")
-                    .uri("/v1/arco/namespaces/sales/tables/orders")
-                    .header("X-Tenant-Id", "acme")
-                    .header("X-Workspace-Id", "analytics")
-                    .body(Body::empty())
-                    .expect("request"),
-            )
+            .oneshot(request.body(Body::empty()).expect("request"))
             .await
             .expect("response")
     }
@@ -3370,6 +3370,9 @@ mod tests {
         Replace,
         Remove,
         ChangeFormat,
+        KeyedReplay,
+        IdLessReceipt,
+        OtherFormatReceipt,
     }
 
     #[tokio::test]
@@ -3383,6 +3386,17 @@ mod tests {
             ] {
                 assert_drop_after_fixture_change(control_v1, change).await;
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn test_keyed_drop_replays_only_for_observed_iceberg_uuid() {
+        for change in [
+            DropFixtureChange::KeyedReplay,
+            DropFixtureChange::IdLessReceipt,
+            DropFixtureChange::OtherFormatReceipt,
+        ] {
+            assert_drop_after_fixture_change(true, change).await;
         }
     }
 
@@ -3447,41 +3461,97 @@ mod tests {
                 .expect("seed fixture object");
         }
 
+        let keyed = matches!(
+            change,
+            DropFixtureChange::KeyedReplay
+                | DropFixtureChange::IdLessReceipt
+                | DropFixtureChange::OtherFormatReceipt
+        );
+        let ctx = keyed.then(|| IcebergRequestContext {
+            tenant: "acme".into(),
+            workspace: "analytics".into(),
+            request_id: "fixture-request".into(),
+            idempotency_key: Some("018f0000-0000-7000-8000-000000000001".into()),
+            user_id: Some("fixture-principal".into()),
+        });
+        if keyed && !matches!(change, DropFixtureChange::IdLessReceipt) {
+            use arco_catalog::authz::formats::{
+                FormatCapabilityMarkerV1, MarkerAttestation, publish_format_marker,
+            };
+            let marker = FormatCapabilityMarkerV1::new(
+                storage.scope(),
+                MarkerAttestation {
+                    attested_by: "operator".into(),
+                    drain_attestation: "drained".into(),
+                    attested_at_ms: 1,
+                },
+            )
+            .expect("marker");
+            publish_format_marker(&storage, &marker)
+                .await
+                .expect("publish marker");
+        }
+        let drop_options = ctx.as_ref().map_or_else(opts, |ctx| {
+            authority::write_options(&state, ctx)
+                .with_idempotency_key(ctx.idempotency_key.as_deref().expect("fixture key"))
+        });
         let (observed, lookup_done) = tokio::sync::oneshot::channel();
         let (resume, paused) = tokio::sync::oneshot::channel();
         let router = app(state);
         let drop_request = DROP_LOOKUP_PAUSE.scope(
             std::cell::Cell::new(Some((observed, paused))),
-            drop_orders(router.clone()),
+            drop_orders(router.clone(), ctx.as_ref()),
         );
         let mutate = async {
             lookup_done
                 .await
                 .expect("route observed the original table");
+            let reformatted = if matches!(
+                change,
+                DropFixtureChange::ChangeFormat | DropFixtureChange::OtherFormatReceipt
+            ) {
+                let table = catalog
+                    .update_native_table(
+                        "sales",
+                        "orders",
+                        TablePatch {
+                            format: Some(Some("parquet".to_string())),
+                            ..Default::default()
+                        },
+                        opts(),
+                    )
+                    .await
+                    .expect("change format in place");
+                assert_eq!(table.id, original.id);
+                Some(table)
+            } else {
+                None
+            };
             let expected = match change {
                 DropFixtureChange::Unchanged => None,
-                DropFixtureChange::ChangeFormat => {
-                    let table = catalog
-                        .update_native_table(
-                            "sales",
-                            "orders",
-                            TablePatch {
-                                format: Some(Some("parquet".to_string())),
-                                ..Default::default()
+                DropFixtureChange::ChangeFormat => reformatted,
+                _ => {
+                    let expect = if keyed {
+                        TableExpectation::ExistingWithFormat {
+                            id: original.id.clone(),
+                            format: if reformatted.is_some() {
+                                TableFormat::Parquet
+                            } else {
+                                TableFormat::Iceberg
                             },
-                            opts(),
-                        )
-                        .await
-                        .expect("change format in place");
-                    assert_eq!(table.id, original.id);
-                    Some(table)
-                }
-                DropFixtureChange::Replace | DropFixtureChange::Remove => {
+                        }
+                    } else {
+                        TableExpectation::Unchecked
+                    };
+                    // The fixture commits the winning drop and leaves pointer cleanup pending.
                     catalog
-                        .drop_native_table("sales", "orders", opts())
+                        .drop_native_table_expecting("sales", "orders", expect, drop_options)
                         .await
                         .expect("fixture drops original");
-                    if matches!(change, DropFixtureChange::Replace) {
+                    if matches!(
+                        change,
+                        DropFixtureChange::Replace | DropFixtureChange::KeyedReplay
+                    ) {
                         let replacement = catalog
                             .register_native_table("sales", request(), opts())
                             .await
@@ -3505,7 +3575,10 @@ mod tests {
             expected
         };
         let (response, expected) = tokio::join!(drop_request, mutate);
-        let success = matches!(change, DropFixtureChange::Unchanged);
+        let success = matches!(
+            change,
+            DropFixtureChange::Unchanged | DropFixtureChange::KeyedReplay
+        );
         if success {
             assert_eq!(response.status(), StatusCode::NO_CONTENT);
             assert!(
@@ -3535,6 +3608,12 @@ mod tests {
                 fixture_bytes
             );
         }
+        if matches!(change, DropFixtureChange::KeyedReplay) {
+            assert_eq!(
+                drop_orders(router.clone(), ctx.as_ref()).await.status(),
+                StatusCode::CONFLICT
+            );
+        }
         let current = catalog
             .get_native_table("sales", "orders")
             .await
@@ -3547,7 +3626,10 @@ mod tests {
                 fixture_bytes
             );
         }
-        if matches!(change, DropFixtureChange::Replace) {
+        if matches!(
+            change,
+            DropFixtureChange::Replace | DropFixtureChange::KeyedReplay
+        ) {
             let (replacement_id, _) = current.expect("replacement survives");
             assert_eq!(
                 storage
@@ -3558,7 +3640,10 @@ mod tests {
             );
         }
         if matches!(change, DropFixtureChange::ChangeFormat) {
-            assert_eq!(drop_orders(router).await.status(), StatusCode::NOT_FOUND);
+            assert_eq!(
+                drop_orders(router, None).await.status(),
+                StatusCode::NOT_FOUND
+            );
         }
     }
 

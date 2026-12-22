@@ -155,12 +155,13 @@ async fn durable_wake_draft_takes_pointer_claims_across_lock_record_loss() {
     assert!(second_id > first_id, "{second_id} must follow {first_id}");
 
     // Both acceptances carry their wake and a selection proof under the claimed fences.
+    // The pointer is claimed, so read the selected manifest through the claim-aware path.
     let selected = host
         .compactor
-        .selected_worker_pull_manifest()
+        .manifest_for_pointer(&second.logical)
         .await
-        .unwrap()
         .unwrap();
+    assert_eq!(selected.manifest_id, second_id);
     let authority = selected.worker_pull.unwrap();
     assert_eq!(authority.accepted_runs.len(), 2);
     assert!(

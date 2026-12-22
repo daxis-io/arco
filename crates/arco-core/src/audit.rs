@@ -2192,9 +2192,11 @@ mod tests {
             ("/01J0000000000000000000EYJ0?sig=fixture", "signature_param"),
             (
                 "https://storage.invalid/object?X-Goog-Signature=fixture",
-                "gcs_signature",
+                "signature_param",
             ),
-            ("X-Amz-Security-Token=fixture", "aws_session_token"),
+            ("X-Goog-Signature: fixture", "gcs_signature"),
+            ("X-Amz-Security-Token=fixture", "token_param"),
+            ("X-Amz-Security-Token: fixture", "aws_session_token"),
             ("password=fixture", "password_param"),
         ] {
             let mut event = AuditEvent::builder()

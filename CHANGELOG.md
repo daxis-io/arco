@@ -14,7 +14,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   outlast the 30-second lock TTL under one acquisition. It is an opt-in
   in-process API. No service calls it, and existing entry points keep their
   fixed lease. `LockGuard::renew_confirmed` resolves a lost renewal reply by
-  reading back the exact record. `LockGuard::extend` is unchanged.
+  reading back the exact record, and requires storage whose version tokens are
+  never reused. `LockGuard::extend` is unchanged.
 
 - ADR-045 P3a ships the slot-ownership ledger APIs and audited offline `arco-api metastore-ledger-repair` for an already active scope. New deployments stay on legacy settlement. P3d owns the offline cutover command for activation and pre-marker retirement. P3b owns bootstrap recovery for a pre-marker orphan. Neither administrative command ships in P3a. The API needs intent read access on every deployment and intent create access for governance writers. Runtime roles cannot write the activation record. See [metastore ledger head recovery](docs/runbooks/metastore-ledger-head.md).
 

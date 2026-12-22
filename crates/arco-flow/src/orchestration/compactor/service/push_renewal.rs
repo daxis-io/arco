@@ -20,9 +20,13 @@ impl MicroCompactor {
     /// [`Self::compact_events_claimed_requiring`] apply. The call renews once before any
     /// work, then every third of the default lock TTL, keeping the same sequence and
     /// acquisition ID. No pointer write starts after renewal is lost or after the last
-    /// confirmed period ends. The renewal loop stops and settles before the lease is
-    /// returned or released. It shares the request's task, so work that does not yield
-    /// for longer than the remaining period loses the lease.
+    /// confirmed period ends. The renewal loop shares the request's task, so work that
+    /// does not yield for longer than the remaining period loses the lease.
+    ///
+    /// Storage must have body-bound reads and version tokens it never reuses. Before
+    /// the lease is returned or released, a renewal with an unknown outcome is adopted or
+    /// made unable to land. Dropping the call does not retract requests already sent. It
+    /// starts the same cleanup in the background, and the lease expires if that fails.
     ///
     /// This entry point does not retry or replace an uncertain publication.
     /// On success the caller owns release of the returned lease. On error the call
@@ -31,8 +35,8 @@ impl MicroCompactor {
     /// # Errors
     ///
     /// Returns ordinary claimed compaction errors, or the lease error if the first
-    /// renewal fails. If compaction completed but the lease cannot be confirmed
-    /// afterwards, returns [`Error::ClaimedPushPublish`] with
+    /// renewal fails. If compaction completed but the lease and its renewals cannot be
+    /// settled afterwards, returns [`Error::ClaimedPushPublish`] with
     /// [`ClaimedPushPublishStatus::CommittedUnverified`]. For an empty request that
     /// only claimed the pointer, that error names the revision already selected.
     pub async fn compact_events_claimed_renewing_requiring(
@@ -50,14 +54,8 @@ impl MicroCompactor {
                 recovered_publish_epoch: None,
                 lease,
             }),
-            Err(error) => {
-                // Release is conditional on the guard's version, so first adopt any
-                // renewal of this acquisition that landed without a reply.
-                if let Err(cause) = lease.confirm().await {
-                    tracing::debug!(%cause, "claimed push lease was not live at release");
-                }
-                Err(release_failed_push(lease, error).await)
-            }
+            // Release also settles any renewal whose outcome is still unknown.
+            Err(error) => Err(release_failed_push(lease, error).await),
         }
     }
 
@@ -81,9 +79,10 @@ impl MicroCompactor {
         let (result, ()) = tokio::join!(work, renew_until_stopped(lease, &period, &stop));
         let compaction = result?;
 
-        // Settling the last renewal can outlast the lease that verified the publication.
+        // Joining the loop ends its request, not the PUT it sent. Leave none that could
+        // land after this returns. The lease can also have been lost in the meantime.
         let confirmed = lease
-            .confirm()
+            .settle_renewals(DEFAULT_LOCK_TTL)
             .await
             .map_err(Error::from)
             .and_then(|_| period.check());

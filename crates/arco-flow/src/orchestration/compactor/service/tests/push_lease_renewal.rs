@@ -1,7 +1,7 @@
 //! Lease renewal for ordinary claimed push compaction, on a virtual clock.
 //!
-//! Every test pins the lock's wall clock and pauses the runtime clock, then moves both
-//! together. Gates stop the call at one exact storage request, so no test waits on real
+//! Every test pins the lock's wall clock and pauses the runtime clock. They move together
+//! unless a test sets them apart. Gates stop the call at one exact storage request, so no test waits on real
 //! time and every conditional write is captured as it was sent.
 
 // `FixedInputs` pins the clock to this test's thread, so its futures are not `Send`.
@@ -31,10 +31,15 @@ impl Clock {
     }
 
     async fn advance(&mut self, by: Duration) {
+        self.advance_to(by, self.now + by).await;
+    }
+
+    /// Moves the monotonic clock forward while the wall clock jumps to `wall`.
+    async fn advance_to(&mut self, monotonic: Duration, wall: DateTime<Utc>) {
         drop(self.inputs.take());
-        self.now += by;
+        self.now = wall;
         self.inputs = Some(FixedInputs::at(self.now));
-        tokio::time::advance(by).await;
+        tokio::time::advance(monotonic).await;
         settle().await;
     }
 
@@ -66,6 +71,8 @@ enum Step {
     Publication,
     PublicationReply,
     Renewal,
+    /// Holds the reply of a lock read that storage already served.
+    LockReadReply,
 }
 
 #[derive(Debug, Default)]
@@ -78,6 +85,8 @@ struct Gate {
 enum RenewalFault {
     ReadFails,
     SendFails,
+    /// The reply is lost while the PUT stays deliverable.
+    Delayed,
     ReplyLost,
     ReplyAndReadbackLost,
 }
@@ -104,6 +113,9 @@ struct RenewalBackend {
     inner: MemoryBackend,
     gates: Mutex<HashMap<Step, Arc<Gate>>>,
     fault: Mutex<Option<RenewalFault>>,
+    /// The last renewal PUT that reached the wire, for delivery at a later moment.
+    in_flight: Mutex<Option<(Bytes, WritePrecondition)>>,
+    lose_publication_reply: AtomicBool,
     lock_unreadable: AtomicBool,
     lock_writes: Mutex<Vec<LockWrite>>,
     publications: Mutex<Vec<(WritePrecondition, WriteResult)>>,
@@ -130,6 +142,15 @@ impl RenewalBackend {
 
     fn set_lock_unreadable(&self, unreadable: bool) {
         self.lock_unreadable.store(unreadable, Ordering::SeqCst);
+    }
+
+    /// Lets storage process the captured renewal PUT now, exactly as it was sent.
+    async fn deliver_in_flight(&self) -> WriteResult {
+        let (body, condition) = self.in_flight.lock().unwrap().take().unwrap();
+        self.inner
+            .put(orchestration_compaction_lock_path(), body, condition)
+            .await
+            .unwrap()
     }
 
     fn lock_writes(&self) -> Vec<LockWrite> {
@@ -173,14 +194,15 @@ impl RenewalBackend {
             version: None,
         };
         let fault = if kind == LockWriteKind::Renew {
+            *self.in_flight.lock().unwrap() = Some((data.clone(), condition.clone()));
             self.pass(Step::Renewal).await;
             self.fault.lock().unwrap().take()
         } else {
             None
         };
-        if fault == Some(RenewalFault::SendFails) {
+        if matches!(fault, Some(RenewalFault::SendFails | RenewalFault::Delayed)) {
             self.lock_writes.lock().unwrap().push(write);
-            return Err(arco_core::Error::storage("renewal was not sent"));
+            return Err(arco_core::Error::storage("renewal timed out"));
         }
         let result = self.inner.put(path, data, condition).await?;
         if let WriteResult::Success { version } = &result {
@@ -204,6 +226,10 @@ fn acquisition_id(record: &[u8]) -> Option<String> {
 
 #[async_trait]
 impl StorageBackend for RenewalBackend {
+    fn has_non_reusable_version_cas(&self) -> bool {
+        true
+    }
+
     async fn get_bounded_with_meta(
         &self,
         path: &str,
@@ -226,7 +252,11 @@ impl StorageBackend for RenewalBackend {
     }
 
     async fn get(&self, path: &str) -> arco_core::Result<Bytes> {
-        self.inner.get(path).await
+        let bytes = self.inner.get(path).await?;
+        if path == orchestration_compaction_lock_path() {
+            self.pass(Step::LockReadReply).await;
+        }
+        Ok(bytes)
     }
 
     async fn get_range(&self, path: &str, range: Range<u64>) -> arco_core::Result<Bytes> {
@@ -260,6 +290,9 @@ impl StorageBackend for RenewalBackend {
                     .unwrap()
                     .push((precondition, result.clone()));
                 self.pass(Step::PublicationReply).await;
+                if self.lose_publication_reply.load(Ordering::SeqCst) {
+                    return Err(arco_core::Error::storage("publication reply was lost"));
+                }
                 return Ok(result);
             }
         }
@@ -567,14 +600,18 @@ async fn a_failed_first_renewal_starts_no_work_and_releases_the_lease() -> Resul
             ),
             "{fault:?}"
         );
-        f.backend.set_lock_unreadable(false);
-        let selected = pointer::read(&f.storage, ReadPointer::Claim).await?;
-        assert_eq!(selected.physical_version, Some(f.prior.pointer_version));
+        // While reads fail the call cannot prove a release. Dropping the lease then
+        // leaves one background cleanup, which runs once reads recover.
         let released = count(&f.backend.applied_lock_writes(), LockWriteKind::Release);
-        // With reads still failing, the landed renewal cannot be adopted. The release
-        // condition is then stale, and the lease is left to expire.
         let expected = usize::from(fault != RenewalFault::ReplyAndReadbackLost);
         assert_eq!(released, expected, "{fault:?}");
+        f.backend.set_lock_unreadable(false);
+        settle().await;
+        let writes = f.backend.applied_lock_writes();
+        assert_single_acquisition(&writes);
+        assert_eq!(count(&writes, LockWriteKind::Release), 1, "{fault:?}");
+        let selected = pointer::read(&f.storage, ReadPointer::Claim).await?;
+        assert_eq!(selected.physical_version, Some(f.prior.pointer_version));
     }
     Ok(())
 }
@@ -754,6 +791,298 @@ async fn an_in_flight_renewal_settles_before_acknowledgment_or_release() -> Resu
                 stored_lock(&f.storage).await?.1
             );
             acknowledged.lease.release().await?;
+            assert_single_acquisition(&f.backend.applied_lock_writes());
+        }
+    }
+    Ok(())
+}
+
+async fn stored_lease_is_live(storage: &ScopedStorage) -> Result<bool> {
+    let record: LockInfo = serde_json::from_slice(&stored_lock(storage).await?.0).unwrap();
+    Ok(!record.is_expired())
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_wall_clock_step_back_does_not_lengthen_a_renewed_period() -> Result<()> {
+    let mut f = fixture().await?;
+    let staged = f.backend.hold(Step::Snapshot);
+    let capabilities = BTreeSet::new();
+    let (result, ()) = bounded(async {
+        tokio::join!(
+            f.compactor
+                .compact_events_claimed_renewing_requiring(f.paths, &capabilities, f.lease),
+            async {
+                staged.arrived.notified().await;
+                let start = f.clock.now;
+                let renewal = f.backend.hold(Step::Renewal);
+                // Sent at 10 s on both clocks. The reply comes at 20 s, wall clock reset.
+                f.clock.steps(1).await;
+                renewal.arrived.notified().await;
+                f.clock.advance_to(Duration::from_secs(10), start).await;
+                renewal.resume.notify_one();
+                settle().await;
+
+                // At 41 s the renewal's own period is over, though the wall clock, and so
+                // the stored record, says that 19 s remain.
+                f.backend.set_lock_unreadable(true);
+                let wall = start + Duration::from_secs(21);
+                f.clock.advance_to(Duration::from_secs(21), wall).await;
+                f.backend.set_lock_unreadable(false);
+                assert!(stored_lease_is_live(&f.storage).await.unwrap());
+                staged.resume.notify_one();
+            }
+        )
+    })
+    .await;
+    assert_lease_refusal(&result.err().expect("the period is over"));
+    assert!(f.backend.publications().is_empty());
+    assert_single_acquisition(&f.backend.applied_lock_writes());
+    assert!(!stored_lease_is_live(&f.storage).await?);
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_first_renewal_confirmed_after_its_period_starts_no_work() -> Result<()> {
+    let mut f = fixture().await?;
+    let renewal = f.backend.hold(Step::Renewal);
+    let capabilities = BTreeSet::new();
+    let (result, ()) = bounded(async {
+        tokio::join!(
+            f.compactor
+                .compact_events_claimed_renewing_requiring(f.paths, &capabilities, f.lease),
+            async {
+                renewal.arrived.notified().await;
+                let start = f.clock.now;
+                f.clock.advance_to(Duration::from_secs(31), start).await;
+                renewal.resume.notify_one();
+            }
+        )
+    })
+    .await;
+    assert_lease_refusal(&result.err().expect("the period is over"));
+    assert!(f.backend.publications().is_empty());
+    let selected = pointer::read(&f.storage, ReadPointer::Claim).await?;
+    assert_eq!(selected.physical_version, Some(f.prior.pointer_version));
+    assert!(!stored_lease_is_live(&f.storage).await?);
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn acknowledgment_leaves_no_renewal_that_can_land_later() -> Result<()> {
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Delivery {
+        /// Between the last confirmation of the old record and the settling CAS.
+        BeforeSettlingCas,
+        AfterAcknowledgment,
+        /// Settlement cannot reach a conclusion, so there is no acknowledgment.
+        AfterIndeterminate,
+    }
+    for delivery in [
+        Delivery::BeforeSettlingCas,
+        Delivery::AfterAcknowledgment,
+        Delivery::AfterIndeterminate,
+    ] {
+        let mut f = fixture().await?;
+        let staged = f.backend.hold(Step::Snapshot);
+        let capabilities = BTreeSet::new();
+        let (result, delayed) = bounded(async {
+            tokio::join!(
+                f.compactor.compact_events_claimed_renewing_requiring(
+                    f.paths,
+                    &capabilities,
+                    f.lease
+                ),
+                async {
+                    staged.arrived.notified().await;
+                    f.backend.fail_next_renewal(RenewalFault::Delayed);
+                    f.clock.steps(1).await;
+                    let delayed = f.backend.in_flight.lock().unwrap().clone();
+                    let settling = f.backend.hold(Step::Renewal);
+                    f.backend
+                        .set_lock_unreadable(delivery == Delivery::AfterIndeterminate);
+                    staged.resume.notify_one();
+                    if delivery == Delivery::AfterIndeterminate {
+                        return delayed;
+                    }
+                    settling.arrived.notified().await;
+                    assert_eq!(f.backend.publications().len(), 1);
+                    if delivery == Delivery::BeforeSettlingCas {
+                        *f.backend.in_flight.lock().unwrap() = delayed.clone();
+                        assert!(matches!(
+                            f.backend.deliver_in_flight().await,
+                            WriteResult::Success { .. }
+                        ));
+                    }
+                    settling.resume.notify_one();
+                    delayed
+                }
+            )
+        })
+        .await;
+        assert_eq!(f.backend.publications().len(), 1, "{delivery:?}");
+        if delivery == Delivery::AfterIndeterminate {
+            assert!(matches!(
+                result.err(),
+                Some(Error::ClaimedPushPublish {
+                    status: ClaimedPushPublishStatus::CommittedUnverified { .. },
+                    ..
+                })
+            ));
+            f.backend.set_lock_unreadable(false);
+            settle().await;
+        } else {
+            let lease = result?.lease;
+            assert_eq!(lease.version(), stored_lock(&f.storage).await?.1);
+            if delivery == Delivery::AfterAcknowledgment {
+                *f.backend.in_flight.lock().unwrap() = delayed.clone();
+                assert!(matches!(
+                    f.backend.deliver_in_flight().await,
+                    WriteResult::PreconditionFailed { .. }
+                ));
+                assert_eq!(lease.version(), stored_lock(&f.storage).await?.1);
+            }
+            lease.release().await?;
+        }
+        assert!(!stored_lease_is_live(&f.storage).await?, "{delivery:?}");
+        *f.backend.in_flight.lock().unwrap() = delayed;
+        assert!(matches!(
+            f.backend.deliver_in_flight().await,
+            WriteResult::PreconditionFailed { .. }
+        ));
+        assert!(!stored_lease_is_live(&f.storage).await?, "{delivery:?}");
+        assert_eq!(
+            count(&f.backend.applied_lock_writes(), LockWriteKind::Acquire),
+            1
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn failed_or_cancelled_calls_release_past_a_pending_renewal() -> Result<()> {
+    for cancelled in [false, true] {
+        for lands_first in [false, true] {
+            let mut f = fixture().await?;
+            f.backend
+                .lose_publication_reply
+                .store(true, Ordering::SeqCst);
+            let reply = f.backend.hold(Step::PublicationReply);
+            let capabilities = BTreeSet::new();
+            let call = f.compactor.compact_events_claimed_renewing_requiring(
+                f.paths,
+                &capabilities,
+                f.lease,
+            );
+            let driver = async {
+                reply.arrived.notified().await;
+                if cancelled {
+                    // Stop inside the renewal request, after it was sent.
+                    let renewal = f.backend.hold(Step::Renewal);
+                    f.clock.steps(1).await;
+                    renewal.arrived.notified().await;
+                    return;
+                }
+                f.backend.fail_next_renewal(RenewalFault::Delayed);
+                f.clock.steps(1).await;
+                if lands_first {
+                    assert!(matches!(
+                        f.backend.deliver_in_flight().await,
+                        WriteResult::Success { .. }
+                    ));
+                }
+                reply.resume.notify_one();
+            };
+            if cancelled {
+                bounded(async {
+                    tokio::select! {
+                        biased;
+                        _ = call => panic!("the call must still be waiting"),
+                        () = driver => {}
+                    }
+                })
+                .await;
+                // Cancelling did not retract the request. Storage may still apply it.
+                if lands_first {
+                    assert!(matches!(
+                        f.backend.deliver_in_flight().await,
+                        WriteResult::Success { .. }
+                    ));
+                }
+                settle().await;
+            } else {
+                let (result, ()) = bounded(async { tokio::join!(call, driver) }).await;
+                assert!(
+                    matches!(
+                        result.err(),
+                        Some(Error::ClaimedPushPublish {
+                            status: ClaimedPushPublishStatus::Unknown,
+                            ..
+                        })
+                    ),
+                    "cleanup must keep the publication outcome"
+                );
+            }
+            assert!(!stored_lease_is_live(&f.storage).await?);
+            let (successor, _) = take_over(&f.compactor).await;
+            if !lands_first {
+                assert!(matches!(
+                    f.backend.deliver_in_flight().await,
+                    WriteResult::PreconditionFailed { .. }
+                ));
+            }
+            assert!(is_current(&f.storage, &successor).await?);
+            assert_eq!(f.backend.publications().len(), 1);
+            successor.release().await?;
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_lock_read_overtaken_by_renewal_is_repeated_but_never_hides_a_takeover() -> Result<()> {
+    for superseded in [false, true] {
+        let mut f = fixture().await?;
+        let staged = f.backend.hold(Step::Snapshot);
+        let capabilities = BTreeSet::new();
+        let (result, successor) = bounded(async {
+            tokio::join!(
+                f.compactor.compact_events_claimed_renewing_requiring(
+                    f.paths,
+                    &capabilities,
+                    f.lease
+                ),
+                async {
+                    staged.arrived.notified().await;
+                    let read = f.backend.hold(Step::LockReadReply);
+                    staged.resume.notify_one();
+                    read.arrived.notified().await;
+                    // The held reply carries the first record, which expires meanwhile.
+                    // At least one renewal is confirmed during the read in both cases.
+                    let successor = if superseded {
+                        f.clock.steps(1).await;
+                        f.backend.set_lock_unreadable(true);
+                        f.clock.steps(4).await;
+                        f.backend.set_lock_unreadable(false);
+                        Some(take_over(&f.compactor).await.0)
+                    } else {
+                        f.clock.steps(4).await;
+                        None
+                    };
+                    assert!(f.backend.publications().is_empty());
+                    read.resume.notify_one();
+                    successor
+                }
+            )
+        })
+        .await;
+        if let Some(successor) = successor {
+            assert_lease_refusal(&result.err().expect("the lease was lost"));
+            assert!(f.backend.publications().is_empty());
+            assert!(is_current(&f.storage, &successor).await?);
+            successor.release().await?;
+        } else {
+            result?.lease.release().await?;
+            assert_eq!(f.backend.publications().len(), 1);
             assert_single_acquisition(&f.backend.applied_lock_writes());
         }
     }

@@ -1,10 +1,10 @@
 //! Takeover of the physical workspace pointer while preserving its logical bytes.
 
 use std::num::NonZeroU64;
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-use arco_core::lock::LockGuard;
+use arco_core::lock::{ConfirmedRenewal, LockGuard};
 use arco_core::{
     DistributedLock, Error as CoreError, LockInfo, ScopedStorage, StorageBackend,
     WritePrecondition, WriteResult,
@@ -23,6 +23,8 @@ use crate::error::{Error, Result};
 use crate::paths::{orchestration_compaction_lock_path, orchestration_manifest_pointer_path};
 
 const LOCK_RECORD_LIMIT: usize = 64 * 1024;
+/// Lock reads allowed per check when renewals keep overtaking them.
+const LEASE_READS: usize = 3;
 
 pub(in crate::orchestration) async fn prepare_lock_floor(
     storage: &ScopedStorage,
@@ -105,27 +107,22 @@ fn lease_floor(pointer: &DecodedPointer) -> u64 {
 /// This is local evidence only. It is checked in addition to the stored lease record,
 /// and an ended period never revives, even if a late renewal reaches storage.
 #[derive(Debug)]
-pub(in crate::orchestration) struct ConfirmedPeriod(Mutex<Option<(Instant, LockInfo)>>);
+pub(in crate::orchestration) struct ConfirmedPeriod(Mutex<PeriodState>);
 
-impl ConfirmedPeriod {
-    pub(in crate::orchestration) fn new(confirmed: LockInfo) -> Self {
-        Self(Mutex::new(Some(Self::bound(confirmed))))
-    }
+#[derive(Debug)]
+struct PeriodState {
+    confirmed: Option<ConfirmedRenewal>,
+    /// Counts confirmed renewals, so a check can tell that one completed while it read.
+    renewals: u64,
+}
 
-    // The monotonic bound covers a wall clock that steps back. The recorded expiry
-    // covers a monotonic clock that stops while the host is suspended.
-    fn bound(confirmed: LockInfo) -> (Instant, LockInfo) {
-        (Instant::now() + confirmed.remaining_ttl(), confirmed)
-    }
-
-    pub(in crate::orchestration) fn check(&self) -> Result<()> {
-        let live = self
-            .0
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .as_ref()
-            .is_some_and(|(until, confirmed)| Instant::now() < *until && !confirmed.is_expired());
-        if live {
+impl PeriodState {
+    fn check(&self) -> Result<()> {
+        // The deadline holds if the wall clock steps back. The recorded expiry holds if
+        // the monotonic clock stops while the host is suspended.
+        if self.confirmed.as_ref().is_some_and(|confirmed| {
+            Instant::now() < confirmed.deadline && !confirmed.info.is_expired()
+        }) {
             Ok(())
         } else {
             Err(refused(
@@ -133,15 +130,38 @@ impl ConfirmedPeriod {
             ))
         }
     }
+}
 
-    pub(in crate::orchestration) fn renew(&self, confirmed: LockInfo) -> Result<()> {
+impl ConfirmedPeriod {
+    pub(in crate::orchestration) fn new(confirmed: ConfirmedRenewal) -> Self {
+        Self(Mutex::new(PeriodState {
+            confirmed: Some(confirmed),
+            renewals: 0,
+        }))
+    }
+
+    fn state(&self) -> MutexGuard<'_, PeriodState> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub(in crate::orchestration) fn check(&self) -> Result<()> {
+        self.state().check()
+    }
+
+    pub(in crate::orchestration) fn renew(&self, confirmed: ConfirmedRenewal) -> Result<()> {
         self.check()?;
-        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = Some(Self::bound(confirmed));
-        Ok(())
+        let mut state = self.state();
+        state.confirmed = Some(confirmed);
+        state.renewals += 1;
+        state.check()
     }
 
     pub(in crate::orchestration) fn end(&self) {
-        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = None;
+        self.state().confirmed = None;
+    }
+
+    fn renewals(&self) -> u64 {
+        self.state().renewals
     }
 }
 
@@ -372,14 +392,25 @@ pub(in crate::orchestration) async fn validate_lock(
     let acquisition_id = lease
         .acquisition_id
         .ok_or_else(|| refused("missing orchestration lease acquisition identity"))?;
-    if !lock
-        .is_current_acquisition(lease.sequence, acquisition_id)
-        .await?
-    {
-        return Err(refused("orchestration lease acquisition is no longer live"));
+    for _ in 0..LEASE_READS {
+        let renewals = lease.renewal.map(ConfirmedPeriod::renewals);
+        let Some(observed) = lock
+            .observe_acquisition(lease.sequence, acquisition_id)
+            .await?
+        else {
+            break;
+        };
+        if !observed.is_expired() {
+            // Check the local period last. Callers start a pointer PUT with no await in between.
+            return lease.renewal.map_or(Ok(()), ConfirmedPeriod::check);
+        }
+        // A slow read can return this acquisition's record from before a renewal that has
+        // since been confirmed. Read again only then. The stored record still decides.
+        if lease.renewal.map(ConfirmedPeriod::renewals) == renewals {
+            break;
+        }
     }
-    // Check the local period last. Callers start a pointer PUT with no await in between.
-    lease.renewal.map_or(Ok(()), ConfirmedPeriod::check)
+    Err(refused("orchestration lease acquisition is no longer live"))
 }
 
 fn refused(message: &str) -> Error {

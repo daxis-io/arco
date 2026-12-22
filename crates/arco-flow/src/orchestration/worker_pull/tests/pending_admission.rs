@@ -1,6 +1,6 @@
 use super::{Fault, FaultBackend, ManualClock, config, grant, plan};
 use crate::orchestration::{
-    accepted_plan::{AcceptedRunPlan, load_accepted_run_plan},
+    accepted_plan::{AcceptedRunPlan, load_accepted_run_plan, plan_path},
     compactor::pointer::{ReadPointer, read},
     run_key::{
         FingerprintPolicy, ReservationResult, RunKeyReservation, get_reservation, reservation_path,
@@ -265,17 +265,19 @@ enum Recovery {
 async fn reconcile(
     host: &WorkerPull,
     plan: &AcceptedRunPlan,
-    reservation: &RunKeyReservation,
+    reservation: Option<&RunKeyReservation>,
     revoked_fence: Option<u64>,
 ) -> PullResult<Recovery> {
     let candidate = validate_pull_plan(plan)?;
-    assert_eq!(candidate.run_id, reservation.run_id);
-    assert_eq!(candidate.plan_id, reservation.plan_id);
-    assert_eq!(plan.events[0].event_id, reservation.event_id);
-    assert_eq!(
-        Some(&plan.events[1].event_id),
-        reservation.plan_event_id.as_ref()
-    );
+    if let Some(reservation) = reservation {
+        assert_eq!(candidate.run_id, reservation.run_id);
+        assert_eq!(candidate.plan_id, reservation.plan_id);
+        assert_eq!(plan.events[0].event_id, reservation.event_id);
+        assert_eq!(
+            Some(&plan.events[1].event_id),
+            reservation.plan_event_id.as_ref()
+        );
+    }
     let frozen = frozen(plan)?;
     let selected = host
         .transact(
@@ -286,7 +288,8 @@ async fn reconcile(
                 if let Some(accepted) = state.accepted_runs.get(candidate.run_id)
                     && accepted.key == candidate.key
                     && accepted.plan_id == candidate.plan_id
-                    && Some(accepted.sha256.as_str()) == reservation.accepted_plan_sha256.as_deref()
+                    && Some(accepted.sha256.as_str())
+                        == reservation.and_then(|record| record.accepted_plan_sha256.as_deref())
                 {
                     return Ok(Decision::unchanged(Recovery::Accepted));
                 }
@@ -418,7 +421,7 @@ async fn pending_admission_last_slot_recovers_across_selection_faults() {
     );
     let selected_version = pointer_version(&host.storage).await;
     assert_eq!(
-        Box::pin(reconcile(&host, &winner, &original, None))
+        Box::pin(reconcile(&host, &winner, Some(&original), None))
             .await
             .unwrap(),
         Recovery::Accepted
@@ -639,7 +642,7 @@ async fn abandoned_admission_releases_one_slot_and_fences_the_late_promoter() {
     let reservation = stage(&host.storage, &pending).await;
     assert_inventory(&host.storage, &["legacy-seed", "abandoned"]).await;
     assert!(matches!(
-        reconcile(&host, &pending, &reservation, None).await,
+        reconcile(&host, &pending, Some(&reservation), None).await,
         Err(PullError::Retryable("fixture promoter has not been fenced"))
     ));
 
@@ -722,7 +725,7 @@ async fn recover_and_replace(
     .unwrap();
 
     backend.arm(Fault::Read);
-    assert_read_failed(reconcile(&host, pending, reservation, revoked_fence).await);
+    assert_read_failed(reconcile(&host, pending, Some(reservation), revoked_fence).await);
     assert_eq!(pointer_version(&host.storage).await, stale_version);
     assert_eq!(
         assert_accounting(&host, MAX_TASKS - 1, 1, 0).await,
@@ -735,13 +738,13 @@ async fn recover_and_replace(
     assert_inventory(&host.storage, &["legacy-seed", "abandoned"]).await;
 
     backend.arm(Fault::ArmPublicationReadBack);
-    assert_read_failed(reconcile(&host, pending, reservation, revoked_fence).await);
+    assert_read_failed(reconcile(&host, pending, Some(reservation), revoked_fence).await);
     drop(host);
     let host = claimed_host(backend, clock);
     let released_revision = assert_accounting(&host, MAX_TASKS - 1, 0, 1).await;
     assert_ne!(released_revision, charged_revision);
     assert_eq!(
-        reconcile(&host, pending, reservation, revoked_fence)
+        reconcile(&host, pending, Some(reservation), revoked_fence)
             .await
             .unwrap(),
         Recovery::Abandoned
@@ -752,10 +755,6 @@ async fn recover_and_replace(
     );
     assert!(matches!(
         charge(&host, pending).await,
-        Err(PullError::Conflict(ABANDONED))
-    ));
-    assert!(matches!(
-        promote(&host, "abandoned").await,
         Err(PullError::Conflict(ABANDONED))
     ));
     assert!(matches!(
@@ -777,6 +776,81 @@ async fn recover_and_replace(
     (stale_version, replacement_version, replacement_revision)
 }
 
+// Model a promoter that gives up its lease without publishing a proposal.
+async fn retired_promoter_fence(host: &WorkerPull) -> u64 {
+    host.transact(
+        WorkerPull::invocation_deadline(),
+        false,
+        None,
+        |_, _, _, fence| Ok(Decision::unchanged(fence)),
+    )
+    .await
+    .unwrap()
+    .value
+}
+
+async fn assert_unstaged(storage: &ScopedStorage, plan_id: &str, key: &str) {
+    for path in [plan_path(plan_id).unwrap(), reservation_path(key)] {
+        assert!(storage.head_raw(&path).await.unwrap().is_none(), "{path}");
+    }
+}
+
+#[tokio::test]
+async fn promoter_observing_abandonment_does_not_stage() {
+    let backend =
+        Arc::new(FaultBackend::new(Arc::new(MemoryBackend::new())).with_bound_pointer_reads());
+    let clock = ManualClock::new();
+    let host = claimed_host(&backend, &clock);
+    Box::pin(seed_to_last_slot(&host)).await;
+    let key = "unstaged";
+    let pending = keyed_plan(key, 1);
+    let plan_id = validate_pull_plan(&pending).unwrap().plan_id;
+    charge(&host, &pending).await.unwrap();
+    let charged_revision = assert_accounting(&host, MAX_TASKS - 1, 1, 0).await;
+    assert_unstaged(&host.storage, plan_id, key).await;
+    let retired_fence = retired_promoter_fence(&host).await;
+
+    let equal_fence = retired_fence + 1;
+    assert!(matches!(
+        reconcile(&host, &pending, None, Some(equal_fence)).await,
+        Err(PullError::Retryable("fixture promoter has not been fenced"))
+    ));
+    let observed = read(&host.storage, ReadPointer::Claim).await.unwrap();
+    assert_eq!(observed.decoded.claim().unwrap().0.get(), equal_fence);
+    assert_eq!(
+        assert_accounting(&host, MAX_TASKS - 1, 1, 0).await,
+        charged_revision
+    );
+    assert_eq!(
+        reconcile(&host, &pending, None, Some(retired_fence))
+            .await
+            .unwrap(),
+        Recovery::Abandoned
+    );
+    drop(host);
+
+    let host = claimed_host(&backend, &clock);
+    assert_accounting(&host, MAX_TASKS - 1, 0, 1).await;
+    submit(&host, "replacement").await.unwrap();
+    let dispatch = grant(host.claim("left", "replacement-claim").await.unwrap());
+    assert_eq!(dispatch.envelope.run_id, "replacement");
+    let before_revision = assert_accounting(&host, MAX_TASKS, 0, 1).await;
+    let before_version = pointer_version(&host.storage).await;
+    let (_, before_fold) = host.compactor.load_state().await.unwrap();
+    // The acceptance fence alone would still reject, after stage created both objects.
+    assert_unstaged(&host.storage, plan_id, key).await;
+
+    assert!(matches!(
+        promote(&host, key).await,
+        Err(PullError::Conflict(ABANDONED))
+    ));
+    assert_unstaged(&host.storage, plan_id, key).await;
+    assert_eq!(pointer_version(&host.storage).await, before_version);
+    let (after, fold) = host.compactor.load_state().await.unwrap();
+    assert_eq!(after.revision_ulid, before_revision);
+    assert_eq!(fold.dispatch_outbox, before_fold.dispatch_outbox);
+}
+
 #[tokio::test]
 async fn abandonment_allowance_exhaustion_keeps_fences_and_allows_settlement() {
     let backend =
@@ -789,23 +863,13 @@ async fn abandonment_allowance_exhaustion_keeps_fences_and_allows_settlement() {
         let plan = keyed_plan(key, 1);
         charge(&host, &plan).await.unwrap();
         let reservation = stage(&host.storage, &plan).await;
-        // Model a promoter that stops after staging and returns its lease without a CAS.
-        let promoter = host
-            .transact(
-                WorkerPull::invocation_deadline(),
-                false,
-                None,
-                |_, _, _, fence| Ok(Decision::unchanged(fence)),
-            )
-            .await
-            .unwrap();
-        promoters.push((plan, reservation, promoter.value));
+        promoters.push((plan, reservation, retired_promoter_fence(&host).await));
     }
     let (pending, reservation, fence) = promoters.pop().unwrap();
     assert_eq!(promoters.len(), MAX_ABANDONED);
     for (plan, reservation, fence) in &promoters {
         assert_eq!(
-            reconcile(&host, plan, reservation, Some(*fence))
+            reconcile(&host, plan, Some(reservation), Some(*fence))
                 .await
                 .unwrap(),
             Recovery::Abandoned
@@ -820,12 +884,12 @@ async fn abandonment_allowance_exhaustion_keeps_fences_and_allows_settlement() {
         Err(PullError::Conflict(RETAINED_FULL))
     ));
     assert!(matches!(
-        reconcile(&host, &pending, &reservation, Some(fence)).await,
+        reconcile(&host, &pending, Some(&reservation), Some(fence)).await,
         Err(PullError::Conflict(RETAINED_FULL))
     ));
     for (plan, reservation, fence) in &promoters {
         assert_eq!(
-            reconcile(&host, plan, reservation, Some(*fence))
+            reconcile(&host, plan, Some(reservation), Some(*fence))
                 .await
                 .unwrap(),
             Recovery::Abandoned

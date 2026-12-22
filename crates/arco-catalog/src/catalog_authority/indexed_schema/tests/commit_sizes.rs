@@ -736,7 +736,7 @@ async fn restart(
     output: &mut Vec<String>,
 ) {
     fixture.authority.pack_with_checkpoint().await.unwrap();
-    let server = Authority::new(fixture.storage.clone());
+    let server = Authority::new_framed(fixture.storage.clone());
     for (number, label) in [(0, "cold"), (1, "second"), (2, "third")] {
         reset(fixture);
         let mut txn = server.begin_points().await.unwrap();

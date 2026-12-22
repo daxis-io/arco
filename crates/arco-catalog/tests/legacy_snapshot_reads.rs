@@ -42,9 +42,9 @@ const SNAPSHOT_FILES: [&str; 5] = [
 ];
 
 /// Snapshot GETs that one load keeps in flight.
-const READS_IN_FLIGHT: usize = 1;
+const READS_IN_FLIGHT: usize = 5;
 /// Time one load waits for its five snapshot GETs.
-const READ_STAGE: Duration = Duration::from_millis(50);
+const READ_STAGE: Duration = LATENCY;
 
 #[derive(Debug, Clone, Copy)]
 enum Fault {
@@ -421,8 +421,8 @@ async fn one_load_reads_five_files() {
     assert_eq!(raw.live, 0, "the loader keeps no raw buffer");
     assert_eq!(
         raw.peak,
-        sizes.iter().copied().max().expect("sizes"),
-        "each raw buffer is dropped before the next read"
+        sizes.iter().sum::<usize>(),
+        "all five raw buffers are held once every read has settled"
     );
 
     assert_eq!(state.catalogs.len(), 1);
@@ -552,7 +552,7 @@ async fn mixed_failures_report_the_first_file_in_order() {
     }
 }
 
-/// A failed first file ends the load before any later file is requested.
+/// A failed first file is reported once every overlapping read has settled.
 #[tokio::test(start_paused = true)]
 async fn failed_load_leaves_no_request_outstanding() {
     let fixture = fixture().await;
@@ -566,7 +566,7 @@ async fn failed_load_leaves_no_request_outstanding() {
     let start = Instant::now();
     let error = fixture.load_error().await;
     assert!(error.contains("catalogs.parquet"), "{error}");
-    assert_eq!(start.elapsed(), LATENCY);
+    assert_eq!(start.elapsed(), LATENCY * 3, "the slowest read is drained");
 
     let calls = fixture.backend.calls();
     assert_eq!(calls.len(), READS_IN_FLIGHT);

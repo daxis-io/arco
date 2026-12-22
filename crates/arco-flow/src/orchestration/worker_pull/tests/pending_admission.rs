@@ -2,7 +2,8 @@ use super::{Fault, FaultBackend, ManualClock, config, grant, plan};
 use crate::orchestration::{
     accepted_plan::{AcceptedRunPlan, load_accepted_run_plan},
     run_key::{
-        FingerprintPolicy, ReservationResult, RunKeyReservation, get_reservation, reserve_run_key,
+        FingerprintPolicy, ReservationResult, RunKeyReservation, get_reservation, reservation_path,
+        reserve_run_key,
     },
     worker_pull::{
         CancelRunRequest, Decision, Error, MAX_TASKS, OrchestrationEventData, PullError,
@@ -189,11 +190,39 @@ async fn submit(host: &WorkerPull, key: &str) -> PullResult<String> {
     promote(host, key).await
 }
 
-async fn inventory(storage: &ScopedStorage) -> (usize, usize) {
-    (
-        storage.list_meta("accepted_plans/").await.unwrap().len(),
-        storage.list_meta("run_keys/").await.unwrap().len(),
-    )
+async fn assert_inventory(storage: &ScopedStorage, keys: &[&str]) {
+    let mut paths = Vec::new();
+    for prefix in ["accepted_plans/", "run_keys/"] {
+        paths.extend(
+            storage
+                .list_meta(prefix)
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|entry| entry.path.as_str().to_owned()),
+        );
+    }
+    paths.sort_unstable();
+    let mut expected: Vec<_> = keys
+        .iter()
+        .flat_map(|key| {
+            [
+                format!("accepted_plans/plan-{key}.json"),
+                reservation_path(key),
+            ]
+        })
+        .collect();
+    expected.sort_unstable();
+    assert_eq!(paths, expected);
+}
+
+async fn pointer_version(storage: &ScopedStorage) -> String {
+    storage
+        .head_raw(crate::paths::orchestration_manifest_pointer_path())
+        .await
+        .unwrap()
+        .unwrap()
+        .version
 }
 
 #[tokio::test]
@@ -202,7 +231,7 @@ async fn pending_admission_last_slot_recovers_across_selection_faults() {
     let backend = Arc::new(FaultBackend::new(Arc::new(MemoryBackend::new())));
     let clock = ManualClock::new();
     let reopen = || clock.attach(WorkerPull::new(backend.scope(), config()).unwrap());
-    // Seed an existing reservation before opening the coordinator.
+    // Seed the legacy layout with current writers before opening the coordinator.
     let seed = stage(&backend.scope(), &keyed_plan("legacy-seed", MAX_TASKS - 1)).await;
     let seed = get_reservation(&backend.scope(), &seed.run_key)
         .await
@@ -229,7 +258,7 @@ async fn pending_admission_last_slot_recovers_across_selection_faults() {
             .fixture_pending_admissions
             .is_empty()
     );
-    assert_eq!(inventory(&host.storage).await, (1, 1));
+    assert_inventory(&host.storage, &["legacy-seed"]).await;
 
     Box::pin(assert_last_slot_race(&backend, &host, &reopen(), &winner)).await;
 
@@ -239,18 +268,11 @@ async fn pending_admission_last_slot_recovers_across_selection_faults() {
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(inventory(&host.storage).await, (2, 2));
+    assert_inventory(&host.storage, &["legacy-seed", "winner"]).await;
     drop(host);
 
     let host = reopen();
-    let (charged, fold) = host.compactor.load_state().await.unwrap();
-    assert!(!fold.runs.contains_key("winner"));
-    let state = charged.worker_pull.unwrap();
-    assert_eq!(state.fixture_pending_admissions.len(), 1);
-    assert_eq!(
-        state.fixture_pending_admissions["run:winner"].plan,
-        frozen(&winner).unwrap()
-    );
+    let charged_revision = Box::pin(assert_legacy_reservation_refused(&host, &winner)).await;
     assert!(matches!(
         submit(&host, "loser").await,
         Err(PullError::Conflict(FULL))
@@ -269,7 +291,7 @@ async fn pending_admission_last_slot_recovers_across_selection_faults() {
     drop(host);
     let host = reopen();
     let (selected, _) = host.compactor.load_state().await.unwrap();
-    assert_ne!(selected.revision_ulid, charged.revision_ulid);
+    assert_ne!(selected.revision_ulid, charged_revision);
     assert_eq!(
         promote(&host, "winner").await.unwrap(),
         selected.revision_ulid
@@ -302,13 +324,109 @@ async fn pending_admission_last_slot_recovers_across_selection_faults() {
     let replay = grant(host.claim("left", "winner-claim").await.unwrap());
     assert_eq!(
         serde_json::to_value(replay).unwrap(),
-        serde_json::to_value(claimed).unwrap()
+        serde_json::to_value(&claimed).unwrap()
     );
     let (after, after_fold) = host.compactor.load_state().await.unwrap();
     assert_eq!(after.revision_ulid, before.revision_ulid);
     assert_eq!(after.worker_pull.unwrap().receipts, state.receipts);
     assert_eq!(after_fold.dispatch_outbox, fold.dispatch_outbox);
-    assert_eq!(inventory(&host.storage).await, (2, 2));
+    let winner_dispatches: Vec<_> = after_fold
+        .dispatch_outbox
+        .values()
+        .filter(|row| row.run_id == original.run_id)
+        .collect();
+    assert_eq!(winner_dispatches.len(), 1);
+    assert_eq!(
+        winner_dispatches[0].dispatch_id,
+        claimed.envelope.dispatch_id
+    );
+    assert_eq!(
+        serde_json::to_value(
+            get_reservation(&host.storage, "winner")
+                .await
+                .unwrap()
+                .unwrap()
+        )
+        .unwrap(),
+        serde_json::to_value(original).unwrap()
+    );
+    assert_inventory(&host.storage, &["legacy-seed", "legacy-refused", "winner"]).await;
+}
+
+async fn assert_legacy_reservation_refused(host: &WorkerPull, winner: &AcceptedRunPlan) -> String {
+    let pointer = pointer_version(&host.storage).await;
+    let (before, fold) = host.compactor.load_state().await.unwrap();
+    assert!(!fold.runs.contains_key("winner"));
+    let state = before.worker_pull.unwrap();
+    assert_eq!(state.fixture_pending_admissions.len(), 1);
+    assert_eq!(
+        state.fixture_pending_admissions["run:winner"].plan,
+        frozen(winner).unwrap()
+    );
+    assert_eq!(state.pending_tasks(), 1);
+
+    let uncharged = keyed_plan("legacy-refused", 1);
+    let accepted: usize = state.accepted_runs.values().map(|run| run.tasks).sum();
+    assert_eq!(
+        accepted + validate_pull_plan(&uncharged).unwrap().task_count,
+        MAX_TASKS
+    );
+    // The legacy route stages both objects before the real acceptance budget check.
+    let reservation = stage(&host.storage, &uncharged).await;
+    assert!(matches!(
+        replay_reservation(host, &reservation).await,
+        Err(PullError::Conflict(FULL))
+    ));
+    assert_eq!(pointer_version(&host.storage).await, pointer);
+    let (after, after_fold) = host.compactor.load_state().await.unwrap();
+    assert_eq!(after.revision_ulid, before.revision_ulid);
+    assert!(!after_fold.runs.contains_key("legacy-refused"));
+    assert_eq!(after_fold.dispatch_outbox, fold.dispatch_outbox);
+    let after = after.worker_pull.unwrap();
+    assert_eq!(after.fixture_pending_admissions.len(), 1);
+    assert_eq!(
+        after.fixture_pending_admissions["run:winner"].plan,
+        frozen(winner).unwrap()
+    );
+    assert_eq!(after.pending_tasks(), 1);
+    assert_eq!(after.permits, state.permits);
+    assert_eq!(after.receipts, state.receipts);
+    assert_inventory(&host.storage, &["legacy-seed", "legacy-refused", "winner"]).await;
+    before.revision_ulid
+}
+
+#[tokio::test]
+async fn pending_admission_replays_after_lost_charge_acknowledgement() {
+    let backend = Arc::new(FaultBackend::new(Arc::new(MemoryBackend::new())));
+    let clock = ManualClock::new();
+    let reopen = || clock.attach(WorkerPull::new(backend.scope(), config()).unwrap());
+    let host = reopen();
+    let winner = keyed_plan("winner", 1);
+    let before = pointer_version(&host.storage).await;
+    backend.arm(Fault::After);
+    assert!(charge(&host, &winner).await.is_err());
+    drop(host);
+
+    let host = reopen();
+    let selected = pointer_version(&host.storage).await;
+    assert_ne!(selected, before);
+    assert_inventory(&host.storage, &[]).await;
+    charge(&host, &winner).await.unwrap();
+    assert_eq!(pointer_version(&host.storage).await, selected);
+    let (manifest, fold) = host.compactor.load_state().await.unwrap();
+    let state = manifest.worker_pull.unwrap();
+    assert_eq!(state.fixture_pending_admissions.len(), 1);
+    assert_eq!(
+        state.fixture_pending_admissions["run:winner"].plan,
+        frozen(&winner).unwrap()
+    );
+    assert_eq!(state.pending_tasks(), 1);
+    assert!(state.accepted_runs.is_empty());
+    assert!(state.receipts.is_empty());
+    assert_eq!(state.permits, [None]);
+    assert!(fold.runs.is_empty());
+    assert!(fold.dispatch_outbox.is_empty());
+    assert_inventory(&host.storage, &[]).await;
 }
 
 async fn assert_last_slot_race(
@@ -317,6 +435,7 @@ async fn assert_last_slot_race(
     contender: &WorkerPull,
     winner: &AcceptedRunPlan,
 ) {
+    // Hold the Flow lock while the distinct contender starts acquiring it.
     backend.arm(Fault::Pause);
     let race = async {
         tokio::time::timeout(Duration::from_secs(5), backend.arrived.notified())
@@ -325,12 +444,12 @@ async fn assert_last_slot_race(
         let competing = submit(contender, "loser");
         tokio::pin!(competing);
         assert!(futures::poll!(competing.as_mut()).is_pending());
-        assert_eq!(inventory(&host.storage).await, (1, 1));
+        assert_inventory(&host.storage, &["legacy-seed"]).await;
         backend.resume.notify_one();
         competing.await
     };
     let (winner_result, loser_result) = tokio::join!(charge(host, winner), race);
     winner_result.unwrap();
     assert!(matches!(loser_result, Err(PullError::Conflict(FULL))));
-    assert_eq!(inventory(&host.storage).await, (1, 1));
+    assert_inventory(&host.storage, &["legacy-seed"]).await;
 }

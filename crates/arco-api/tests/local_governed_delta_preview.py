@@ -27,6 +27,14 @@ interval containment, counts, and complete body evidence. Preserve partial rows 
 reject the affected arm if any required evidence is absent or ambiguous. The count
 command remains the process-lifetime analytical-attempt total including setup.
 
+Phase-capable actors also emit a range_phases v1 row for a successful observed
+conditional range. Join it to the echoed owner ID and successful provider attempt
+using (owner_request_id, logical_request_id, retry_index). Require exactly one such
+row for each range being timed. The host-monotonic nanosecond fields cover range
+entry, bounded body begin/end, JSON/base64 encode begin/end and final authorization
+end. Encode end immediately precedes the final source/disclosure checks, including
+the allow audit. The phase row supplements the existing body and attempt evidence.
+
 Reader A can list on the same preparation before its expiry using the bound identity
 and exact snapshot. The service returns a TTL, so the handoff brackets expiry using the
 real prepare call. If the caller differs or time runs out, readiness preparations are

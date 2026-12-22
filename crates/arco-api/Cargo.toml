@@ -120,9 +120,10 @@ metrics-exporter-prometheus = { workspace = true }
 arco-catalog = { path = "../arco-catalog", default-features = false, features = ["format-marker-admin", "test-utils"] }
 arco-flow = { path = "../arco-flow", default-features = false, features = ["test-utils"] }
 arco-storage-gcs = { path = "../arco-storage-gcs", features = ["test-utils"] }
-arco-storage-object-store = { path = "../arco-storage-object-store" }
+arco-storage-object-store = { path = "../arco-storage-object-store", features = ["qualification-range-phases"] }
 arco-storage-s3 = { path = "../arco-storage-s3" }
 arco-test-utils = { path = "../arco-test-utils", default-features = false }
+arco-uc = { path = "../arco-uc", default-features = false, features = ["qualification-range-phases"] }
 object_store = { workspace = true, features = ["fs", "qualification-http-observer"] }
 tempfile = { workspace = true }
 tokio-test = { workspace = true }

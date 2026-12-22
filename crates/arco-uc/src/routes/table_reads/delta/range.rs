@@ -2,6 +2,8 @@
 
 use arco_core::managed_delta_snapshot::ManagedDeltaSnapshotObject;
 use arco_core::storage::ObjectMeta;
+#[cfg(feature = "qualification-range-phases")]
+use arco_core::storage::qualification_range::{Phase, mark};
 use axum::response::Response;
 use base64::Engine as _;
 use serde::Deserialize;
@@ -154,6 +156,8 @@ impl VerifiedDeltaRangeSnapshot {
         ctx: &UnityCatalogRequestContext,
         request: &DeltaObjectRangeRequest,
     ) -> UnityCatalogResult<Response> {
+        #[cfg(feature = "qualification-range-phases")]
+        mark(Phase::RangeBegin);
         require_enabled(state)?;
         self.require_match(
             ctx,
@@ -195,6 +199,8 @@ impl VerifiedDeltaRangeSnapshot {
                 return Err(changed_object());
             }
 
+            #[cfg(feature = "qualification-range-phases")]
+            mark(Phase::EncodeBegin);
             let response = json_response(&json!({
                 "input_identity": self.identity,
                 "object": object,
@@ -202,9 +208,13 @@ impl VerifiedDeltaRangeSnapshot {
                 "range": {"start": start, "end": end},
                 "data_base64": base64::engine::general_purpose::STANDARD.encode(&bytes),
             }))?;
+            #[cfg(feature = "qualification-range-phases")]
+            mark(Phase::EncodeEnd);
             let final_authority = self.authorize_source(state, ctx).await?;
             self.authorize_disclosure(state, ctx, final_authority, [&object.path])
                 .await?;
+            #[cfg(feature = "qualification-range-phases")]
+            mark(Phase::FinalAuthorizationEnd);
             Ok(response)
         })
         .await

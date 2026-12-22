@@ -7,6 +7,7 @@ use crate::catalog_authority::{
     create_schema as interpret_create, name_index_key, object_key,
 };
 use arco_core::ReplayBinding;
+use arco_core::storage::StorageBackend as _;
 use arco_indexed_state::HEAD;
 use serde::{Deserialize, de::IgnoredAny};
 
@@ -498,11 +499,35 @@ struct Requests {
     get: u64,
     written: u64,
     read: u64,
+    /// Object ranges by what they hold, and those read again in one operation.
+    ranges: BTreeMap<&'static str, u64>,
 }
 
 impl Requests {
-    fn add(&mut self, counts: [u64; 7]) {
-        let [bounded, range, get, head, put, read, written] = counts;
+    async fn add(&mut self, backend: &Backend) {
+        let mut seen = std::collections::BTreeSet::new();
+        let ranges = std::mem::take(&mut *backend.ranges.lock().unwrap());
+        for (path, range) in ranges {
+            let size = backend.inner.head(&path).await.unwrap().unwrap().size;
+            let kind = if path.contains("/packs/") {
+                match (range.start, range.end) {
+                    (0, end) if end == size => "whole",
+                    (0, _) => "index",
+                    _ => "page",
+                }
+            } else if path.contains("/pages/") {
+                "page"
+            } else if path.contains("checkpoint") || path.contains("archive") {
+                "checkpoint"
+            } else {
+                "other"
+            };
+            *self.ranges.entry(kind).or_default() += 1;
+            if !seen.insert((path, range.start)) {
+                *self.ranges.entry("repeated").or_default() += 1;
+            }
+        }
+        let [bounded, range, get, head, put, read, written] = backend.counts.snapshot();
         self.put += put;
         self.get += bounded + range + get + head;
         self.written += written;
@@ -513,11 +538,16 @@ impl Requests {
         let creates = f64::from(u32::try_from(creates).unwrap());
         let each = |total| f64::from(u32::try_from(total).unwrap()) / creates;
         format!(
-            "PUT={:.2} GET={:.2} written={:.0} read={:.0}",
+            "PUT={:.2} GET={:.2} written={:.0} read={:.0} ranges[{}]",
             each(self.put),
             each(self.get),
             each(self.written),
-            each(self.read)
+            each(self.read),
+            self.ranges
+                .iter()
+                .map(|(kind, count)| format!("{kind}={:.2}", each(*count)))
+                .collect::<Vec<_>>()
+                .join(" ")
         )
     }
 }
@@ -532,34 +562,39 @@ async fn sustain(
     group: usize,
     output: &mut Vec<String>,
 ) {
-    let old = fixture.storage.list("indexed/packs").await.unwrap().len();
+    let old = pack_sizes(fixture).await;
     let mut create = Requests::default();
     let mut maintenance = Requests::default();
     let mut runs = 0;
     let mut revisions = 0;
     let mut done = 0;
     while done < creates {
-        fixture.backend.counts.reset();
+        reset(fixture);
         let mut txn = fixture.authority.begin_points().await.unwrap();
         let staged = fixture.stage(&mut txn, done, group, names).await;
         let (result, _) = txn.publish_tracked_at(NOW).await;
-        create.add(fixture.backend.counts.snapshot());
+        create.add(&fixture.backend).await;
         match result {
             Ok(_) => {
                 revisions += 1;
                 done += staged;
             }
             Err(Error::Backpressure(_)) => {
-                fixture.backend.counts.reset();
+                reset(fixture);
                 fixture.authority.pack_with_checkpoint().await.unwrap();
-                maintenance.add(fixture.backend.counts.snapshot());
+                maintenance.add(&fixture.backend).await;
                 runs += 1;
             }
             Err(error) => panic!("unexpected publication failure: {error}"),
         }
     }
-    let packs = fixture.storage.list("indexed/packs").await.unwrap().len() - old;
+    let mut sizes = pack_sizes(fixture).await;
+    sizes.retain(|path, _| !old.contains_key(path));
+    let mut sizes: Vec<_> = sizes.into_values().collect();
+    sizes.sort_unstable();
+    let packs = sizes.len();
     assert!(packs > 16, "{case}: only {packs} packs");
+    assert!(!create.ranges.contains_key("repeated"), "{case}");
     let count = |value| f64::from(u32::try_from(value).unwrap());
     output.push(format!(
         "sustained {case} creates={done} revisions={revisions} packs={packs} maintenance={runs} creates/pack={:.2} | create {} | maintenance {}",
@@ -567,6 +602,52 @@ async fn sustain(
         create.per_create(done),
         maintenance.per_create(done),
     ));
+    output.push(format!(
+        "pack bytes {case} smallest={} median={} largest={}",
+        sizes[0],
+        sizes[packs / 2],
+        sizes[packs - 1]
+    ));
+}
+
+async fn pack_sizes(fixture: &Fixture) -> BTreeMap<String, u64> {
+    let objects = fixture.backend.inner.list("").await.unwrap();
+    objects
+        .into_iter()
+        .filter(|object| object.path.contains("/packs/"))
+        .map(|object| (object.path, object.size))
+        .collect()
+}
+
+fn reset(fixture: &Fixture) {
+    fixture.backend.counts.reset();
+    fixture.backend.ranges.lock().unwrap().clear();
+}
+
+/// The first create of a restarted server, and the next ones of the same server.
+/// HEAD holds no pages at the start, so that every old page is in an object.
+async fn restart(
+    fixture: &Fixture,
+    case: &str,
+    names: Names,
+    first: usize,
+    output: &mut Vec<String>,
+) {
+    fixture.authority.pack_with_checkpoint().await.unwrap();
+    let server = Authority::new(fixture.storage.clone());
+    for (number, label) in [(0, "cold"), (1, "second"), (2, "third")] {
+        reset(fixture);
+        let mut txn = server.begin_points().await.unwrap();
+        assert_eq!(fixture.stage(&mut txn, first + number, 1, names).await, 1);
+        let (result, _) = txn.publish_tracked_at(NOW).await;
+        let mut requests = Requests::default();
+        requests.add(&fixture.backend).await;
+        let outcome = result.map_or_else(|error| error.to_string(), |_| "published".into());
+        output.push(format!(
+            "restart {case} {label} {outcome} {}",
+            requests.per_create(1)
+        ));
+    }
 }
 
 #[tokio::test]
@@ -578,15 +659,12 @@ async fn sustained_creates_with_maintenance() {
         for group in [1, 8] {
             let fixture = Fixture::new().await;
             fixture.packed(fixture.rows(count, true), ORGANIC).await;
-            sustain(
-                &fixture,
-                &format!("{count}/history/organic/spread/group-{group}"),
-                Names::Spread(count),
-                96 * group,
-                group,
-                &mut output,
-            )
-            .await;
+            let case = format!("{count}/history/organic/spread/group-{group}");
+            let names = Names::Spread(count);
+            let loaded = format!("{case}/loaded");
+            restart(&fixture, &loaded, names, 900_000, &mut output).await;
+            sustain(&fixture, &case, names, 96 * group, group, &mut output).await;
+            restart(&fixture, &case, names, 910_000, &mut output).await;
         }
     }
     println!(

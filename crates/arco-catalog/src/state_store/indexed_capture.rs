@@ -452,7 +452,7 @@ mod tests {
             .publish_successor_at(time.timestamp_millis())
             .await
             .unwrap();
-        let mut next = authority.begin_successor(next).unwrap();
+        let mut next = authority.begin_successor(next.unwrap()).unwrap();
         next.put("key", b"after".to_vec()).await.unwrap();
         let (current, _, _) = next
             .publish_successor_at(time.timestamp_millis())

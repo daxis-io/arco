@@ -1236,7 +1236,7 @@ mod indexed {
             Err(arco_indexed_state::Error::Conflict)
         ));
 
-        let mut next = authority.begin_successor(successor).unwrap();
+        let mut next = authority.begin_successor(successor.unwrap()).unwrap();
         next.put("key", b"after".to_vec()).await.unwrap();
         next.publish_successor_at(time).await.unwrap();
         authority.pack().await.unwrap();

@@ -7,19 +7,23 @@ use std::ops::Range;
 use std::sync::Arc;
 use std::time::Duration;
 
-use arco_core::storage::{ListPage, ObjectMeta, StorageBackend, WritePrecondition, WriteResult};
+use arco_core::storage::{
+    AzureAuthority, ListPage, ObjectMeta, StorageBackend, WritePrecondition, WriteResult,
+};
 use arco_core::{Error, Result};
 use arco_storage_object_store::{ObjectStoreBackend, no_automatic_request_retries};
 use async_trait::async_trait;
 use bytes::Bytes;
 use object_store::DynObjectStore;
-use object_store::azure::{MicrosoftAzure, MicrosoftAzureBuilder};
+use object_store::azure::{AzureConfigKey, MicrosoftAzure, MicrosoftAzureBuilder};
 use object_store::signer::Signer as ObjectStoreSigner;
 
 /// Azure Blob Storage implementation of the Arco storage contract.
 #[derive(Debug, Clone)]
 pub struct AzureStorageBackend {
     inner: ObjectStoreBackend,
+    account: Option<String>,
+    container: String,
 }
 
 impl AzureStorageBackend {
@@ -34,12 +38,15 @@ impl AzureStorageBackend {
     /// Returns an error for an empty container or invalid Azure configuration.
     pub fn new(container: &str) -> Result<Self> {
         let container = normalize_container(container)?;
-        let (azure, conditional_azure) = build_azure_clients(
-            configured_azure_builder(&container),
-            configured_azure_builder(&container),
-            &container,
-        )?;
-        Ok(Self::from_clients(azure, conditional_azure))
+        let builder = configured_azure_builder(&container);
+        let account = public_cloud_account(&builder);
+        let (azure, conditional_azure) = build_azure_clients(builder.clone(), builder, &container)?;
+        Ok(Self::from_clients(
+            azure,
+            conditional_azure,
+            account,
+            container,
+        ))
     }
 
     /// Wires the adapter over a retrying client and a single-attempt
@@ -49,7 +56,12 @@ impl AzureStorageBackend {
     /// that the blob or container refuses writes, for example under a lease,
     /// an immutability policy or a pending copy, so the adapter keeps it a
     /// storage error with the provider's error code.
-    fn from_clients(azure: Arc<MicrosoftAzure>, conditional_azure: Arc<MicrosoftAzure>) -> Self {
+    fn from_clients(
+        azure: Arc<MicrosoftAzure>,
+        conditional_azure: Arc<MicrosoftAzure>,
+        account: Option<String>,
+        container: String,
+    ) -> Self {
         let store: Arc<DynObjectStore> = azure.clone();
         let conditional_write_store: Arc<DynObjectStore> = conditional_azure;
         let signer: Arc<dyn ObjectStoreSigner> = azure;
@@ -59,12 +71,32 @@ impl AzureStorageBackend {
                 conditional_write_store,
                 Some(signer),
             ),
+            account,
+            container,
         }
     }
 }
 
 fn configured_azure_builder(container: &str) -> MicrosoftAzureBuilder {
     MicrosoftAzureBuilder::from_env().with_container_name(container)
+}
+
+/// The account whose public-cloud endpoint the builder resolves to. An endpoint
+/// override can point the same account name at other storage, so it has none.
+fn public_cloud_account(builder: &MicrosoftAzureBuilder) -> Option<String> {
+    let overridden = builder
+        .get_config_value(&AzureConfigKey::Endpoint)
+        .is_some()
+        || [
+            AzureConfigKey::UseEmulator,
+            AzureConfigKey::UseFabricEndpoint,
+        ]
+        .iter()
+        .any(|key| builder.get_config_value(key).as_deref() != Some("false"));
+    if overridden {
+        return None;
+    }
+    builder.get_config_value(&AzureConfigKey::AccountName)
 }
 
 fn build_azure_clients(
@@ -112,6 +144,13 @@ fn normalize_container(raw: &str) -> Result<String> {
 
 #[async_trait]
 impl StorageBackend for AzureStorageBackend {
+    fn azure_authority(&self) -> Option<AzureAuthority<'_>> {
+        Some(AzureAuthority {
+            account: self.account.as_deref(),
+            container: &self.container,
+        })
+    }
+
     async fn get(&self, path: &str) -> Result<Bytes> {
         self.inner.get(path).await
     }
@@ -167,7 +206,9 @@ mod tests {
     use tokio::net::{TcpListener, TcpStream};
     use tokio::time::timeout;
 
-    use super::{AzureStorageBackend, build_azure_clients, normalize_container};
+    use super::{
+        AzureStorageBackend, build_azure_clients, normalize_container, public_cloud_account,
+    };
 
     /// The blob's `ETag`, unchanged by the refused write.
     const ETAG: &str = "\"0x8D000000000001\"";
@@ -262,7 +303,12 @@ mod tests {
             };
             let (azure, conditional_azure) =
                 build_azure_clients(builder(), builder(), "authority").unwrap();
-            let backend = AzureStorageBackend::from_clients(azure, conditional_azure);
+            let backend = AzureStorageBackend::from_clients(
+                azure,
+                conditional_azure,
+                None,
+                "authority".to_string(),
+            );
             let write = timeout(
                 Duration::from_secs(5),
                 backend.put(
@@ -299,6 +345,23 @@ mod tests {
     #[test]
     fn azure_backend_implements_storage_contract() {
         assert_storage_backend::<AzureStorageBackend>();
+    }
+
+    #[test]
+    fn an_account_is_reported_only_for_its_public_cloud_endpoint() {
+        let builder = || MicrosoftAzureBuilder::new().with_account("arcoacct");
+        assert_eq!(
+            public_cloud_account(&builder()).as_deref(),
+            Some("arcoacct")
+        );
+        assert_eq!(public_cloud_account(&MicrosoftAzureBuilder::new()), None);
+        for overridden in [
+            builder().with_endpoint("https://proxy.example".to_string()),
+            builder().with_use_emulator(true),
+            builder().with_use_fabric_endpoint(true),
+        ] {
+            assert_eq!(public_cloud_account(&overridden), None);
+        }
     }
 
     #[test]

@@ -29,7 +29,7 @@ use arco_catalog::delta_replay_index::{
 use arco_catalog::idempotency::canonical_request_hash;
 use arco_catalog::managed_delta::{self, ManagedDeltaAllocation};
 use arco_catalog::storage_governance::path_normalization::GovernedPath;
-use arco_core::storage::WritePrecondition;
+use arco_core::storage::{AzureAuthority, WritePrecondition};
 use arco_core::{DeltaPaths, Redacted, ScopedStorage, TableFormat};
 use arco_uc::is_event_stream_table;
 
@@ -653,18 +653,28 @@ impl DeltaReplayBinding {
     /// only a finalized receipt that matches this request answers, and nothing
     /// is recovered, completed or written. The answer is the Arco log version
     /// that commit produced; it says nothing about an external table's log.
-    /// A reservation, an index entry without its receipt, or a receipt that
-    /// cannot be verified is no answer.
+    /// A reservation, an index entry without its receipt or with another
+    /// version, or a receipt that cannot be verified is no answer.
+    ///
+    /// Callers are admitted as when the table is gone: an index entry answers
+    /// only its own binding, and a receipt without one, from before the
+    /// marker, answers any principal with `MODIFY`.
     async fn finalized_receipt(
         &self,
         coordinator: &arco_delta::DeltaCommitCoordinator,
         request: &arco_delta::CommitDeltaRequest,
     ) -> Result<Option<arco_delta::CommitDeltaResponse>, ApiError> {
-        self.lookup().await?;
-        match coordinator.replay_finalized_commit(request).await {
-            Err(error) if is_refusal(&error) => Ok(None),
-            replayed => replayed.map_err(ApiError::from),
-        }
+        let entry = self.lookup().await?;
+        let replayed = match coordinator.replay_finalized_commit(request).await {
+            Err(error) if is_refusal(&error) => None,
+            replayed => replayed?,
+        };
+        Ok(replayed.filter(|receipt| match entry {
+            Some(DeltaReplayEntryState::Completed { committed_version }) => {
+                committed_version == receipt.version
+            }
+            _ => true,
+        }))
     }
 
     /// Completes the reservation with the committed version. The commit is
@@ -895,10 +905,17 @@ async fn resolve_delta_table(
 ///
 /// As on the Unity Catalog commit route, `MANAGED` is owned and any other
 /// type is not. Native registration records no type but accepts any location,
-/// so an untyped table is owned only when it has no location, a
-/// workspace-relative one, or a URI inside this workspace's prefix of the
-/// configured Arco bucket: there the registered location and the
-/// coordinator's log are the same place.
+/// so an untyped table is owned only when the registered location and the
+/// coordinator's log are the same place ([`is_workspace_location`]).
+///
+/// This is an admission check, not a fence. The catalog publishes under its
+/// own lock and manifest, and the coordinator under its state object's
+/// version, and neither reads the other. A location patch or a drop that is
+/// published after this read does not stop the admitted request, which still
+/// writes only at the root it was admitted for: the coordinator's durable root
+/// binding refuses any other. No catalog operation changes a table's type, and
+/// a recreated table has a new ID, so a race never makes the coordinator write
+/// for a table registered as external.
 fn require_native_ownership(
     state: &AppState,
     ctx: &RequestContext,
@@ -914,21 +931,10 @@ fn require_native_ownership(
             )))
         };
     }
-    let Some(location) = table
-        .location
-        .as_deref()
-        .filter(|location| location.contains("://"))
-    else {
-        return Ok(());
+    let owned = match table.location.as_deref() {
+        Some(location) => is_workspace_location(state, ctx, location.trim())?,
+        None => true,
     };
-    let owned = table_read_storage_root(state.config.storage.bucket.as_deref())
-        .zip(GovernedPath::parse(location.trim()).ok())
-        .is_some_and(|(root, path)| {
-            path.canonical_uri().starts_with(&format!(
-                "{root}/tenant={}/workspace={}/",
-                ctx.tenant, ctx.workspace
-            ))
-        });
     if owned {
         Ok(())
     } else {
@@ -938,6 +944,65 @@ fn require_native_ownership(
             table.id
         )))
     }
+}
+
+/// Whether a registered location names a table root inside this workspace of
+/// the configured Arco storage: a workspace-relative path, a path scoped to
+/// this workspace, or a URI under this workspace's prefix of the Arco bucket
+/// or container.
+fn is_workspace_location(
+    state: &AppState,
+    ctx: &RequestContext,
+    location: &str,
+) -> Result<bool, ApiError> {
+    let scope = format!("tenant={}/workspace={}/", ctx.tenant, ctx.workspace);
+    let Some((scheme, rest)) = location.split_once("://") else {
+        // A scoped path that is not this workspace's would nest under it.
+        return Ok(!location.trim_start_matches('/').starts_with("tenant=")
+            || location
+                .strip_prefix(&scope)
+                .is_some_and(|table| !table.trim_matches('/').is_empty()));
+    };
+    let backend = state.storage_backend()?;
+    let (root, location) = if let Some(arco) = backend.azure_authority() {
+        let Some(authority) = verified_azure_authority(arco, scheme, rest) else {
+            return Ok(false);
+        };
+        // The governed form of every Azure scheme.
+        (format!("abfss://{authority}"), format!("abfss://{rest}"))
+    } else {
+        let Some(root) = table_read_storage_root(state.config.storage.bucket.as_deref()) else {
+            return Ok(false);
+        };
+        (root, location.to_string())
+    };
+    let workspace = GovernedPath::parse(&format!("{root}/{scope}"))?;
+    Ok(GovernedPath::parse(&location)
+        .is_ok_and(|table| workspace.contains(&table) && workspace != table))
+}
+
+/// The authority of an Azure location, when it names the adapter's own
+/// container: alone, which the adapter resolves in its configured account, or
+/// as `container@account.dfs.core.windows.net` with that exact account.
+fn verified_azure_authority<'a>(
+    arco: AzureAuthority<'_>,
+    scheme: &str,
+    rest: &'a str,
+) -> Option<&'a str> {
+    if !["az", "azure", "abfs", "abfss"]
+        .iter()
+        .any(|known| scheme.eq_ignore_ascii_case(known))
+    {
+        return None;
+    }
+    let authority = rest.split('/').next()?;
+    let Some((container, host)) = authority.split_once('@') else {
+        return (authority == arco.container).then_some(authority);
+    };
+    let account = host
+        .strip_suffix(".dfs.core.windows.net")
+        .or_else(|| host.strip_suffix(".blob.core.windows.net"))?;
+    (container == arco.container && Some(account) == arco.account).then_some(authority)
 }
 
 pub(crate) struct BoundDeltaTable {

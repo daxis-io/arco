@@ -143,6 +143,16 @@ pub struct ClassifiedBytes {
     pub ownership: BytesBackingOwnership,
 }
 
+/// The Azure account and container that an adapter writes to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AzureAuthority<'a> {
+    /// The public-cloud storage account, or `None` when the adapter uses a
+    /// custom, emulator or Fabric endpoint, or names no account.
+    pub account: Option<&'a str>,
+    /// The container.
+    pub container: &'a str,
+}
+
 /// Storage backend trait for object storage.
 ///
 /// All storage backends (GCS, S3, memory) implement this trait.
@@ -164,6 +174,12 @@ pub trait StorageBackend: Send + Sync + std::any::Any {
     /// This identifies adapter configuration only. It supplies no bucket policy evidence.
     fn matches_r2_authority(&self, _endpoint: &str, _bucket: &str) -> bool {
         false
+    }
+
+    /// The Azure account and container this adapter writes to; `None` for
+    /// every other provider. This identifies adapter configuration only.
+    fn azure_authority(&self) -> Option<AzureAuthority<'_>> {
+        None
     }
 
     /// Reads entire object.

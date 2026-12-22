@@ -382,10 +382,11 @@ The table-read, event-stream, Usage, activity-event and governed-read surfaces s
   `EXTERNAL` table accepted commits into a log in the workspace's own storage,
   with versions unrelated to the table's real log. `MANAGED` tables are
   unchanged. A table without a type is accepted when it has no location, a
-  workspace-relative location, or a URI under this workspace's prefix of the
-  configured Arco S3 or GCS bucket; any other URI is refused, including every
-  URI when no such bucket is configured. An identical retry of a commit that
-  was already finalized still returns its original response, without writes.
+  workspace-relative location, or a location under this workspace's prefix of
+  the configured Arco bucket or Azure container. An Azure URI that names an
+  account must name the configured one. Any other location is refused. An
+  identical retry of a commit that was already finalized still returns its
+  original response, without writes.
 - Native table update and drop and UC table delete commit only against the table
   ID they authorized. A table dropped and recreated under the same name during
   the request is refused (412 native, 409 UC) and keeps its catalog state and

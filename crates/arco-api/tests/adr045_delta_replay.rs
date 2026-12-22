@@ -35,7 +35,8 @@ use arco_catalog::metastore::events::{
 };
 use arco_catalog::metastore::ledger::MetastoreLedger;
 use arco_core::storage::{
-    ListPage, MemoryBackend, ObjectMeta, StorageBackend, WritePrecondition, WriteResult,
+    AzureAuthority, ListPage, MemoryBackend, ObjectMeta, StorageBackend, WritePrecondition,
+    WriteResult,
 };
 use arco_core::{AuthorityScope, ControlPlaneScope, ReplayBinding, ScopedStorage};
 use axum::Router;
@@ -81,6 +82,13 @@ struct Faults {
     log_held: AtomicBool,
     log_reached: tokio::sync::Notify,
     log_release: tokio::sync::Notify,
+    /// Hold the next write to a path containing this text, before it lands,
+    /// until [`Faults::write_release`].
+    hold_write: std::sync::Mutex<Option<&'static str>>,
+    write_reached: tokio::sync::Notify,
+    write_release: tokio::sync::Notify,
+    /// Report the storage as this Azure account and container.
+    azure: Option<(&'static str, &'static str)>,
 }
 
 /// An injected storage failure whose text carries a provider URL with
@@ -95,6 +103,14 @@ struct FaultBackend {
 
 #[async_trait::async_trait]
 impl StorageBackend for FaultBackend {
+    fn azure_authority(&self) -> Option<AzureAuthority<'_>> {
+        let (account, container) = self.faults.azure?;
+        Some(AzureAuthority {
+            account: Some(account),
+            container,
+        })
+    }
+
     async fn get(&self, path: &str) -> arco_core::Result<bytes::Bytes> {
         self.inner.get(path).await
     }
@@ -113,6 +129,14 @@ impl StorageBackend for FaultBackend {
         data: bytes::Bytes,
         precondition: WritePrecondition,
     ) -> arco_core::Result<WriteResult> {
+        let held = {
+            let mut hold = self.faults.hold_write.lock().expect("hold");
+            hold.take_if(|text| path.contains(*text)).is_some()
+        };
+        if held {
+            self.faults.write_reached.notify_one();
+            self.faults.write_release.notified().await;
+        }
         if path.contains("delta/idempotency/")
             && self.faults.fail_receipt_once.swap(false, Ordering::SeqCst)
         {
@@ -1227,8 +1251,18 @@ const UNTYPED_REFUSAL: &str = "has no table type and its location is not in this
 /// through Unity Catalog with `table_type`, or through the native API, which
 /// records no type.
 async fn located_fixture(table_type: Option<&str>, location: &str, marker: bool) -> Fixture {
+    located_fixture_in(ARCO_BUCKET, Faults::default(), table_type, location, marker).await
+}
+
+async fn located_fixture_in(
+    bucket: &str,
+    faults: Faults,
+    table_type: Option<&str>,
+    location: &str,
+    marker: bool,
+) -> Fixture {
     let inner = Arc::new(MemoryBackend::new());
-    let faults = Arc::new(Faults::default());
+    let faults = Arc::new(faults);
     let backend: Arc<dyn StorageBackend> = Arc::new(FaultBackend {
         inner: Arc::clone(&inner),
         faults: Arc::clone(&faults),
@@ -1239,7 +1273,7 @@ async fn located_fixture(table_type: Option<&str>, location: &str, marker: bool)
         debug: true,
         ..Default::default()
     };
-    config.storage.bucket = Some(ARCO_BUCKET.to_string());
+    config.storage.bucket = Some(bucket.to_string());
     config.unity_catalog.enabled = true;
     let router = ServerBuilder::new()
         .config(config)
@@ -1253,37 +1287,9 @@ async fn located_fixture(table_type: Option<&str>, location: &str, marker: bool)
         let (status, body) = call(&router, uri, Some("alice"), None, json!({"name": name})).await;
         assert_eq!(status, StatusCode::CREATED, "{body}");
     }
-    let (status, table) = if let Some(table_type) = table_type {
-        call(
-            &router,
-            "/api/2.1/unity-catalog/tables",
-            Some("alice"),
-            None,
-            json!({
-                "name": "orders", "catalog_name": "lake", "schema_name": "sales",
-                "table_type": table_type, "data_source_format": "DELTA",
-                "columns": [], "storage_location": location,
-            }),
-        )
-        .await
-    } else {
-        call(
-            &router,
-            "/api/v1/catalogs/lake/schemas/sales/tables",
-            Some("alice"),
-            None,
-            json!({"name": "orders", "format": "delta", "columns": [], "location": location}),
-        )
-        .await
-    };
-    assert!(status.is_success(), "{status}: {table}");
-    // The Unity Catalog response names no table ID.
-    let table_id = arco_catalog::CatalogReader::new(storage.clone())
-        .list_tables_in_schema("lake", "sales")
-        .await
-        .expect("tables")
-        .remove(0)
-        .id;
+    let (status, body) = register(&router, table_type, location).await;
+    assert!(status.is_success(), "{location}: {status}: {body}");
+    let table_id = current_table_id(&storage).await;
     arco_test_utils::seed_table_owner(&storage, &table_id, "alice").await;
     grant_modify(&storage, &table_id, "bob").await;
     if marker {
@@ -1300,7 +1306,102 @@ async fn located_fixture(table_type: Option<&str>, location: &str, marker: bool)
     }
 }
 
+/// Registers `lake.sales.orders`.
+async fn register(
+    router: &Router,
+    table_type: Option<&str>,
+    location: &str,
+) -> (StatusCode, Value) {
+    if let Some(table_type) = table_type {
+        call(
+            router,
+            "/api/2.1/unity-catalog/tables",
+            Some("alice"),
+            None,
+            json!({
+                "name": "orders", "catalog_name": "lake", "schema_name": "sales",
+                "table_type": table_type, "data_source_format": "DELTA",
+                "columns": [], "storage_location": location,
+            }),
+        )
+        .await
+    } else {
+        call(
+            router,
+            "/api/v1/catalogs/lake/schemas/sales/tables",
+            Some("alice"),
+            None,
+            json!({"name": "orders", "format": "delta", "columns": [], "location": location}),
+        )
+        .await
+    }
+}
+
+/// The ID behind `lake.sales.orders`; the Unity Catalog response names none.
+async fn current_table_id(storage: &ScopedStorage) -> String {
+    arco_catalog::CatalogReader::new(storage.clone())
+        .list_tables_in_schema("lake", "sales")
+        .await
+        .expect("tables")
+        .remove(0)
+        .id
+}
+
 impl Fixture {
+    fn catalog(&self) -> arco_catalog::CatalogAuthority {
+        arco_catalog::CatalogAuthority::legacy_existing(
+            self.storage.clone(),
+            Arc::new(arco_catalog::Tier1Compactor::new(self.storage.clone())),
+        )
+    }
+
+    /// Moves the table as the transaction API's location patch does.
+    async fn relocate(&self, location: &str) {
+        self.catalog()
+            .update_table(
+                "lake",
+                "sales",
+                "orders",
+                arco_catalog::TablePatch {
+                    location: Some(Some(location.to_string())),
+                    ..Default::default()
+                },
+                arco_catalog::WriteOptions::default(),
+            )
+            .await
+            .expect("relocate");
+    }
+
+    /// Runs `request` up to its first write to a path containing `text`, then
+    /// `change`, then the rest of `request`.
+    async fn interleave<T>(
+        &self,
+        text: &'static str,
+        request: impl Future<Output = T>,
+        change: impl Future<Output = ()>,
+    ) -> T {
+        *self.faults.hold_write.lock().expect("hold") = Some(text);
+        let changed = async {
+            self.faults.write_reached.notified().await;
+            change.await;
+            self.faults.write_release.notify_one();
+        };
+        let both = async { tokio::join!(request, changed) };
+        tokio::time::timeout(Duration::from_secs(30), both)
+            .await
+            .expect("the held write is reached")
+            .0
+    }
+
+    async fn delta_logs(&self) -> Vec<String> {
+        self.delta_objects()
+            .await
+            .into_iter()
+            .map(|(path, _)| path)
+            .filter(|path| path.contains("_delta_log/"))
+            .collect()
+    }
+
     /// The coordinator an earlier release bound for this table without
     /// checking who owns its log.
     fn earlier_release(&self, location: &str) -> arco_delta::DeltaCommitCoordinator {
@@ -1495,10 +1596,19 @@ async fn a_finalized_receipt_replays_on_an_external_table_without_writes() {
 
 #[tokio::test]
 async fn an_unfinalized_key_does_not_bypass_the_ownership_guard() {
-    for case in ["reservation", "completed index", "unfinalized receipt"] {
+    for case in [
+        "reservation",
+        "completed index",
+        "conflicting index",
+        "unfinalized receipt",
+    ] {
         let mut fixture = located_fixture(Some("EXTERNAL"), CUSTOMER_LOCATION, true).await;
         let key = Uuid::now_v7().to_string();
-        if case == "unfinalized receipt" {
+        if case == "conflicting index" {
+            fixture
+                .committed_by_earlier_release(CUSTOMER_LOCATION, &key)
+                .await;
+        } else if case == "unfinalized receipt" {
             fixture
                 .committed_by_earlier_release(CUSTOMER_LOCATION, &key)
                 .await;
@@ -1521,13 +1631,15 @@ async fn an_unfinalized_key_does_not_bypass_the_ownership_guard() {
             fixture.staged_by_earlier_release(CUSTOMER_LOCATION).await;
         }
         fixture.leave_pending("alice", &key).await;
-        if case == "completed index" {
-            // An index entry without the coordinator's receipt proves nothing.
+        if case.ends_with(" index") {
+            // An index entry without the coordinator's receipt, or with
+            // another version, proves nothing.
+            let version = if case == "completed index" { 0 } else { 7 };
             let path = delta_replay_index_path(&fixture.table_id, &key);
             let mut entry: Value =
                 serde_json::from_slice(&fixture.storage.get_raw(&path).await.expect("entry"))
                     .expect("entry json");
-            entry["committedVersion"] = json!(0);
+            entry["committedVersion"] = json!(version);
             entry["committedAtMs"] = json!(2);
             fixture
                 .storage
@@ -1541,12 +1653,279 @@ async fn an_unfinalized_key_does_not_bypass_the_ownership_guard() {
             assert_eq!(
                 fixture.state(&key).await,
                 Some(DeltaReplayEntryState::Completed {
-                    committed_version: 0
+                    committed_version: version
                 })
             );
         }
         fixture
             .assert_commit_refused("alice", &key, OWNERSHIP_REFUSAL)
             .await;
+    }
+}
+
+const SCOPED_LOCATION: &str = "s3://arco-owned/tenant=acme/workspace=analytics/warehouse/orders";
+const ORDERS_LOG: &str =
+    "tenant=acme/workspace=analytics/warehouse/orders/_delta_log/00000000000000000000.json";
+
+fn azure() -> Faults {
+    Faults {
+        azure: Some(("arcoacct", "arco")),
+        ..Faults::default()
+    }
+}
+
+#[tokio::test]
+async fn an_untyped_table_in_the_azure_workspace_still_stages_and_commits() {
+    for root in [
+        "az://arco",
+        "azure://arco",
+        "abfss://arco",
+        "abfss://arco@arcoacct.dfs.core.windows.net",
+        "abfss://arco@arcoacct.blob.core.windows.net",
+    ] {
+        let location = format!("{root}/tenant=acme/workspace=analytics/warehouse/orders");
+        let mut fixture = located_fixture_in("az://arco", azure(), None, &location, true).await;
+        fixture.commit_body = fixture.stage(-1).await;
+        let (status, body) = fixture
+            .commit(Some("alice"), &Uuid::now_v7().to_string())
+            .await;
+        assert_eq!(status, StatusCode::OK, "{location}: {body}");
+        assert_eq!(fixture.delta_logs().await, [ORDERS_LOG], "{location}");
+    }
+}
+
+#[tokio::test]
+async fn an_untyped_azure_table_outside_the_workspace_is_refused() {
+    for location in [
+        // Another container, account, host or provider.
+        "az://other/tenant=acme/workspace=analytics/warehouse/orders",
+        "abfss://other@arcoacct.dfs.core.windows.net/tenant=acme/workspace=analytics/orders",
+        "abfss://arco@other.dfs.core.windows.net/tenant=acme/workspace=analytics/orders",
+        "abfss://arco@arcoacct.dfs.core.windows.net.example/tenant=acme/workspace=analytics/o",
+        "abfss://arco@arcoacct/tenant=acme/workspace=analytics/orders",
+        "https://arcoacct.blob.core.windows.net/arco/tenant=acme/workspace=analytics/orders",
+        "s3://arco/tenant=acme/workspace=analytics/warehouse/orders",
+        // Another workspace, or no table under this one.
+        "az://arco/tenant=acme/workspace=other/warehouse/orders",
+        "az://arco/tenant=acme/workspace=analytics-2/warehouse/orders",
+        "az://arco/tenant=acme/workspace=analytics",
+        "az://arco/warehouse/orders",
+        // An extra separator names another key than the coordinator's.
+        "az://arco//tenant=acme/workspace=analytics/warehouse/orders",
+    ] {
+        let fixture = located_fixture_in("az://arco", azure(), None, location, false).await;
+        fixture.assert_stage_refused(UNTYPED_REFUSAL).await;
+    }
+}
+
+#[tokio::test]
+async fn an_untyped_path_is_owned_unless_it_names_another_scope() {
+    for location in [
+        "warehouse/orders",
+        "/warehouse/orders",
+        "tenant=acme/workspace=analytics/warehouse/orders",
+    ] {
+        let mut fixture = located_fixture(None, location, false).await;
+        fixture.commit_body = fixture.stage(-1).await;
+        let (status, body) = fixture
+            .commit(Some("alice"), &Uuid::now_v7().to_string())
+            .await;
+        assert_eq!(status, StatusCode::OK, "{location}: {body}");
+        assert_eq!(fixture.delta_logs().await, [ORDERS_LOG], "{location}");
+    }
+    for location in [
+        "tenant=acme/workspace=other/warehouse/orders",
+        "tenant=acme/workspace=analytics",
+        "/tenant=acme/workspace=analytics/warehouse/orders",
+    ] {
+        let fixture = located_fixture(None, location, false).await;
+        fixture.assert_stage_refused(UNTYPED_REFUSAL).await;
+    }
+    // Dot segments never reach the guard: registration refuses them.
+    let fixture = located_fixture(None, "warehouse/orders", false).await;
+    fixture
+        .catalog()
+        .drop_table(
+            "lake",
+            "sales",
+            "orders",
+            arco_catalog::WriteOptions::default(),
+        )
+        .await
+        .expect("drop");
+    for location in [
+        "./warehouse/orders",
+        "warehouse/../orders",
+        "az://arco/tenant=acme/workspace=analytics/../other/orders",
+    ] {
+        let (status, body) = register(&fixture.router, None, location).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{location}: {body}");
+    }
+}
+
+/// The catalog and the coordinator share no fence, so a stage admitted before
+/// a relocation still stages. Its payload cannot be published afterwards.
+#[tokio::test]
+async fn a_stage_that_races_a_relocation_cannot_be_committed() {
+    let mut fixture = located_fixture(None, SCOPED_LOCATION, true).await;
+    let staged = fixture
+        .interleave(
+            "delta/coordinator/",
+            fixture.stage(-1),
+            fixture.relocate(CUSTOMER_LOCATION),
+        )
+        .await;
+    fixture.commit_body = staged;
+    fixture
+        .assert_commit_refused("alice", &Uuid::now_v7().to_string(), UNTYPED_REFUSAL)
+        .await;
+    assert!(fixture.delta_logs().await.is_empty());
+}
+
+/// The accepted race: a commit admitted before a relocation finishes at the
+/// Arco root it was admitted for, whichever durable write the relocation
+/// precedes. Its lost response is replayed without writes, and nothing new is
+/// admitted.
+#[tokio::test]
+async fn a_commit_that_races_a_relocation_stays_at_its_admitted_root() {
+    for (marker, first_write) in [
+        (false, "delta/coordinator/"),
+        (true, "delta/replay-index/"),
+        (true, "_delta_log/"),
+    ] {
+        let mut fixture = located_fixture(None, SCOPED_LOCATION, marker).await;
+        fixture.commit_body = fixture.stage(-1).await;
+        let key = Uuid::now_v7().to_string();
+        let (status, committed) = fixture
+            .interleave(
+                first_write,
+                fixture.commit(Some("alice"), &key),
+                fixture.relocate(CUSTOMER_LOCATION),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{first_write}: {committed}");
+        assert_eq!(fixture.delta_logs().await, [ORDERS_LOG], "{first_write}");
+
+        let before = fixture.delta_objects().await;
+        let (status, replayed) = fixture.commit(Some("alice"), &key).await;
+        assert_eq!(status, StatusCode::OK, "{first_write}: {replayed}");
+        assert_eq!(replayed, committed);
+        assert_eq!(fixture.delta_objects().await, before);
+        fixture.assert_stage_refused(UNTYPED_REFUSAL).await;
+        fixture
+            .assert_commit_refused("alice", &Uuid::now_v7().to_string(), UNTYPED_REFUSAL)
+            .await;
+    }
+}
+
+/// A table replaced by an external one under the same name has another ID: a
+/// commit admitted for the old table never writes for the new one.
+#[tokio::test]
+async fn a_commit_that_races_a_replacement_never_writes_for_the_external_table() {
+    let mut fixture = located_fixture(None, SCOPED_LOCATION, true).await;
+    fixture.commit_body = fixture.stage(-1).await;
+    let key = Uuid::now_v7().to_string();
+    let replace = async {
+        fixture
+            .catalog()
+            .drop_table(
+                "lake",
+                "sales",
+                "orders",
+                arco_catalog::WriteOptions::default(),
+            )
+            .await
+            .expect("drop");
+        let (status, body) = register(&fixture.router, Some("EXTERNAL"), CUSTOMER_LOCATION).await;
+        assert!(status.is_success(), "{status}: {body}");
+    };
+    let (status, body) = fixture
+        .interleave(
+            "delta/replay-index/",
+            fixture.commit(Some("alice"), &key),
+            replace,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(fixture.delta_logs().await, [ORDERS_LOG]);
+
+    let replacement = current_table_id(&fixture.storage).await;
+    assert_ne!(replacement, fixture.table_id);
+    arco_test_utils::seed_table_owner(&fixture.storage, &replacement, "alice").await;
+    fixture.commit_path = format!("/api/v1/delta/tables/{replacement}/commits");
+    fixture.assert_stage_refused(OWNERSHIP_REFUSAL).await;
+    assert!(
+        fixture
+            .delta_objects()
+            .await
+            .iter()
+            .all(|(path, _)| !path.contains(&replacement))
+    );
+}
+
+/// A reservation left by an interrupted commit is not resumed while the table
+/// is not owned, and is resumed by the identical retry once it is.
+#[tokio::test]
+async fn a_reservation_resumes_only_while_the_table_is_owned() {
+    for marker in [false, true] {
+        let mut fixture = located_fixture(None, SCOPED_LOCATION, marker).await;
+        fixture.commit_body = fixture.stage(-1).await;
+        let key = Uuid::now_v7().to_string();
+        fixture.faults.fail_log_once.store(true, Ordering::SeqCst);
+        let (status, body) = fixture.commit(Some("alice"), &key).await;
+        assert!(status.is_server_error(), "{status}: {body}");
+        assert!(fixture.delta_logs().await.is_empty());
+
+        fixture.relocate(CUSTOMER_LOCATION).await;
+        fixture
+            .assert_commit_refused("alice", &key, UNTYPED_REFUSAL)
+            .await;
+
+        fixture.relocate(SCOPED_LOCATION).await;
+        let (status, body) = fixture.commit(Some("alice"), &key).await;
+        assert_eq!(status, StatusCode::OK, "marker={marker}: {body}");
+        assert_eq!(body["version"], 0);
+        assert_eq!(fixture.delta_logs().await, [ORDERS_LOG]);
+    }
+}
+
+/// Who a finalized receipt answers after the table moved out of Arco: always
+/// a principal with `MODIFY`, and only the bound one when the key was bound.
+/// A receipt from before the marker is unbound, as when the table is gone.
+#[tokio::test]
+async fn a_finalized_receipt_keeps_its_admission_after_a_relocation() {
+    for (at_commit, at_replay) in [(false, false), (false, true), (true, true)] {
+        let mut fixture = located_fixture(None, SCOPED_LOCATION, at_commit).await;
+        fixture.commit_body = fixture.stage(-1).await;
+        let key = Uuid::now_v7().to_string();
+        let (status, committed) = fixture.commit(Some("alice"), &key).await;
+        assert_eq!(status, StatusCode::OK, "{committed}");
+        if at_replay && !at_commit {
+            publish_marker(&fixture.storage).await;
+        }
+        fixture.relocate(CUSTOMER_LOCATION).await;
+
+        let before = fixture.delta_objects().await;
+        let (status, replayed) = fixture.commit(Some("alice"), &key).await;
+        assert_eq!(status, StatusCode::OK, "{replayed}");
+        assert_eq!(replayed, committed);
+        let (status, body) = fixture.commit(Some("bob"), &key).await;
+        if at_commit {
+            assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        } else {
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert_eq!(body, committed);
+        }
+        for principal in [Some("mallory"), None] {
+            let (status, body) = fixture.commit(principal, &key).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+        }
+        assert_eq!(fixture.delta_objects().await, before, "nothing is written");
+
+        // Between two owned roots, today's root binding still refuses.
+        fixture.relocate("warehouse/moved").await;
+        let (status, body) = fixture.commit(Some("alice"), &key).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert_eq!(fixture.delta_logs().await, [ORDERS_LOG]);
     }
 }

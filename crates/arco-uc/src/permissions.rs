@@ -41,12 +41,18 @@
 //! Bootstrap grants land one at a time. On a root with a format marker, the
 //! compiled view is refused while a bootstrap is unfinished, so its new
 //! administrator cannot act, or append events that would stop it. A root
-//! without a marker still serves the partial view, but never caches it: a
-//! cached one would outlive the marker being published.
+//! without a marker still serves the partial view, but only to the request that
+//! read the marker and the receipt itself. The view is neither cached nor given
+//! to requests waiting on the same refresh: the marker may have been published
+//! before they arrived.
 //!
-//! The receipt is read after the watermark. If there is none, the events up to
-//! that watermark are older than any bootstrap, so the view is safe to serve
-//! and to cache.
+//! A view is shared only when no later marker or receipt can make it unsafe.
+//! The receipt is read after the watermark, so there are two such cases:
+//!
+//! - There is no receipt. The events up to the watermark are then older than
+//!   any bootstrap, and the first event of a bootstrap changes the watermark.
+//! - The receipt is committed and no orphan recovery is pending. A commit is
+//!   final, and orphan recovery cannot start once this receipt exists.
 //!
 //! # Enforcing authorization
 //!
@@ -335,6 +341,7 @@ impl CompiledPermissionSource for MetastorePermissionSource {
                 None
             }
         };
+        let mut shareable = true;
         let compiled = if let Some(cached) = self.cached_at_watermark(&key, latest.as_ref()) {
             cached
         } else {
@@ -346,19 +353,27 @@ impl CompiledPermissionSource for MetastorePermissionSource {
                 });
             }
             let unfinished = ledger.bootstrap_unfinished().await;
-            let cacheable = matches!(unfinished, Ok(false));
-            if !cacheable && load_format_marker(&storage).await?.is_some() {
+            shareable = matches!(unfinished, Ok(false));
+            if !shareable && load_format_marker(&storage).await?.is_some() {
                 unfinished?;
                 return Err(CatalogError::PreconditionFailed {
                     message: "the permission ledger bootstrap has not finished".into(),
                 });
+            }
+            if let Err(error) = unfinished {
+                tracing::warn!(
+                    internal_error = %error,
+                    tenant,
+                    workspace,
+                    "bootstrap receipt unreadable; permissions are replayed for every request"
+                );
             }
             let compiled = Arc::new(compile_scope_permissions(
                 &scope,
                 &state,
                 watermark.unwrap_or_default(),
             )?);
-            if cacheable && let Ok(mut cached) = self.cached.write() {
+            if shareable && let Ok(mut cached) = self.cached.write() {
                 cached.insert(
                     key,
                     CachedPermissionView {
@@ -369,7 +384,8 @@ impl CompiledPermissionSource for MetastorePermissionSource {
             }
             compiled
         };
-        if let Some(leader) = leader {
+        // Otherwise the dropped channel makes each waiter load for itself.
+        if shareable && let Some(leader) = leader {
             leader.send_replace(Some(Arc::clone(&compiled)));
         }
         Ok(compiled)

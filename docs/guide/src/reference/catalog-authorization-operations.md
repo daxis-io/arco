@@ -56,6 +56,11 @@ catalog objects. Do not put credentials or tokens in the file.
 }
 ```
 
+Keep `metastore-ledger-repair` and every other offline writer stopped from the
+start of a bootstrap until its receipt is `committed`. An event they append can
+stop a binding run for good. If a run fails on an unresolved slot, stop the
+bootstrap before you repair, and do not run both at once.
+
 Keep the inputs fixed on retry. The scoped receipt advances from `prepared`
 through `events_committed` to `committed`. If publication fails after the
 event batch lands, rerun the same command to finish publishing the projection.
@@ -92,14 +97,17 @@ the whole scope. Only slots inside the legacy boundary of the protocol
 activation may lack an intent.
 
 Current routes change in one way. On a scope with its format marker, they
-refuse while a bootstrap or orphan recovery is unfinished. A scope without a
-marker keeps its behaviour, but does not cache permissions until the bootstrap
-is finished.
+refuse while a started bootstrap is unfinished, including the one inside orphan
+recovery. A scope without a marker keeps its behaviour, but does not cache or
+share permissions between requests until the bootstrap is finished.
 
 The API role needs read access to exactly two keys:
 `admin/metastore-bootstrap/initial.json` and
 `admin/metastore-bootstrap/orphan-recovery.json`. On a scope with a marker,
-current routes refuse when they cannot read them.
+current routes refuse when they cannot read them. On Amazon S3 the role also
+needs `s3:ListBucket` for these keys. Without it, S3 returns 403 instead of 404
+for a receipt that does not exist, and a healthy scope is refused. The server
+log then names the key and this permission.
 
 The caller's identity always comes from a signed token, in debug mode too.
 The server needs both `ARCO_JWT_ISSUER` and `ARCO_JWT_AUDIENCE`. For local use,

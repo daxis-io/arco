@@ -13,7 +13,7 @@ use arco_catalog::authz::access::CatalogOperation;
 use arco_catalog::authz::decision::IdentityBinding;
 use arco_catalog::authz::enforce::{AccessRequest, CatalogAuthorizer, CatalogCaller};
 use arco_catalog::authz::formats::{
-    FormatCapabilityMarkerV1, MarkerAttestation, publish_format_marker,
+    FORMAT_MARKER_PATH, FormatCapabilityMarkerV1, MarkerAttestation, publish_format_marker,
 };
 use arco_catalog::authz::securable::SecurableChain;
 use arco_catalog::authz::visibility::ResolvedPath;
@@ -29,7 +29,7 @@ use arco_core::storage::{
 };
 use arco_core::{ControlPlaneScope, ScopedStorage};
 use arco_uc::context::UnityCatalogRequestContext;
-use arco_uc::{UnityCatalogState, unity_catalog_router};
+use arco_uc::{CompiledPermissionSource, UnityCatalogState, unity_catalog_router};
 use async_trait::async_trait;
 use axum::Router;
 use axum::body::{Body, to_bytes};
@@ -658,15 +658,56 @@ async fn only_the_callers_own_workspace_metastore_is_served() {
     }
 }
 
-/// Holds the first PUT of one key until the test releases it.
-struct PausedPut {
+/// Reports that a storage call was reached, then waits for the test.
+struct Pause {
+    arrived: oneshot::Sender<()>,
+    release: oneshot::Receiver<()>,
+}
+
+impl Pause {
+    fn new() -> (Self, oneshot::Receiver<()>, oneshot::Sender<()>) {
+        let (arrived, reached) = oneshot::channel();
+        let (resume, release) = oneshot::channel();
+        (Self { arrived, release }, reached, resume)
+    }
+
+    async fn wait(self) {
+        self.arrived.send(()).unwrap();
+        self.release.await.unwrap();
+    }
+}
+
+/// Shared storage with one-shot pauses, each for the first call on one key.
+struct FaultyStorage {
     inner: Arc<MemoryBackend>,
-    suffix: String,
-    pause: Mutex<Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>>,
+    /// Pauses before the PUT.
+    put: Mutex<Option<(String, Pause)>>,
+    /// Pauses after the HEAD has its answer.
+    head: Mutex<Option<(String, Pause)>>,
+    /// Every HEAD of this key fails, as S3 does for a role that cannot list.
+    denied: Option<&'static str>,
+}
+
+impl FaultyStorage {
+    fn new(inner: &Arc<MemoryBackend>) -> Self {
+        Self {
+            inner: inner.clone(),
+            put: Mutex::new(None),
+            head: Mutex::new(None),
+            denied: None,
+        }
+    }
+}
+
+fn take_pause(slot: &Mutex<Option<(String, Pause)>>, path: &str) -> Option<Pause> {
+    slot.lock()
+        .unwrap()
+        .take_if(|(suffix, _)| path.ends_with(suffix.as_str()))
+        .map(|(_, pause)| pause)
 }
 
 #[async_trait]
-impl StorageBackend for PausedPut {
+impl StorageBackend for FaultyStorage {
     async fn get(&self, path: &str) -> arco_core::Result<Bytes> {
         self.inner.get(path).await
     }
@@ -681,14 +722,8 @@ impl StorageBackend for PausedPut {
         data: Bytes,
         precondition: WritePrecondition,
     ) -> arco_core::Result<WriteResult> {
-        let pause = if path.ends_with(&self.suffix) {
-            self.pause.lock().unwrap().take()
-        } else {
-            None
-        };
-        if let Some((arrived, release)) = pause {
-            arrived.send(()).unwrap();
-            release.await.unwrap();
+        if let Some(pause) = take_pause(&self.put, path) {
+            pause.wait().await;
         }
         self.inner.put(path, data, precondition).await
     }
@@ -702,7 +737,14 @@ impl StorageBackend for PausedPut {
     }
 
     async fn head(&self, path: &str) -> arco_core::Result<Option<ObjectMeta>> {
-        self.inner.head(path).await
+        if self.denied.is_some_and(|denied| path.ends_with(denied)) {
+            return Err(arco_core::Error::storage("403 Forbidden"));
+        }
+        let answer = self.inner.head(path).await;
+        if let Some(pause) = take_pause(&self.head, path) {
+            pause.wait().await;
+        }
+        answer
     }
 
     async fn signed_url(&self, path: &str, expiry: Duration) -> arco_core::Result<String> {
@@ -733,41 +775,55 @@ async fn create_storage_credential(server: &Router) -> StatusCode {
     server.clone().oneshot(request).await.unwrap().status()
 }
 
-#[tokio::test]
-async fn existing_routes_refuse_the_grants_of_a_paused_bootstrap() {
-    let root = Root::new(true).await;
-    // Events 1 to 3 are the principal, its binding and MANAGE.
-    let (arrived, reached) = oneshot::channel();
-    let (resume, release) = oneshot::channel();
-    let paused = Arc::new(PausedPut {
-        inner: root.backend.clone(),
-        suffix: metastore_slot_intent_path(4),
-        pause: Mutex::new(Some((arrived, release))),
-    });
+type Bootstrapping = tokio::task::JoinHandle<()>;
+
+/// Runs a bootstrap and holds it after MANAGE, before its last grant.
+async fn bootstrap_paused_after_manage(root: &Root) -> (Bootstrapping, oneshot::Sender<()>) {
+    let (pause, reached, resume) = Pause::new();
+    let storage = FaultyStorage::new(&root.backend);
+    // The principal, its binding on a marked root, MANAGE, then the last grant.
+    let marked = root
+        .storage
+        .head_raw(FORMAT_MARKER_PATH)
+        .await
+        .unwrap()
+        .is_some();
+    let slot = if marked { 4 } else { 3 };
+    *storage.put.lock().unwrap() = Some((metastore_slot_intent_path(slot), pause));
     let ledger =
-        MetastoreLedger::new(ScopedStorage::new(paused, TENANT, WORKSPACE).unwrap()).unwrap();
+        MetastoreLedger::new(ScopedStorage::new(Arc::new(storage), TENANT, WORKSPACE).unwrap())
+            .unwrap();
     let run = tokio::spawn(async move { bootstrap(&ledger).await });
     reached.await.unwrap();
     let state = root.ledger.replay().await.unwrap();
     let grants: Vec<_> = state
         .grants
         .values()
-        .map(|g| g.privilege.as_str())
+        .map(|grant| grant.privilege.as_str())
         .collect();
     assert_eq!(grants, ["MANAGE"]);
+    (run, resume)
+}
 
+fn credentials_server(root: &Root, source: Arc<dyn CompiledPermissionSource>) -> Router {
+    unity_catalog_router(
+        UnityCatalogState::new(root.backend.clone()).with_permission_source(source),
+    )
+}
+
+#[tokio::test]
+async fn existing_routes_refuse_the_grants_of_a_paused_bootstrap() {
+    let root = Root::new(true).await;
+    let (run, resume) = bootstrap_paused_after_manage(&root).await;
     // The same process serves the route before and after.
     let source = AppState::new(production(ISSUER), root.backend.clone()).catalog_permissions;
-    let server = unity_catalog_router(
-        UnityCatalogState::new(root.backend.clone()).with_permission_source(source),
-    );
-    let before = root.backend.list("").await.unwrap();
+    let server = credentials_server(&root, source);
+    let before = root.backend.list("").await.unwrap().len();
     assert_eq!(
         create_storage_credential(&server).await,
         StatusCode::FORBIDDEN
     );
-    assert_eq!(root.backend.list("").await.unwrap().len(), before.len());
-    assert_eq!(root.ledger.load_events().await.unwrap().len(), 3);
+    assert_eq!(root.backend.list("").await.unwrap().len(), before);
 
     resume.send(()).unwrap();
     run.await.unwrap();
@@ -776,6 +832,63 @@ async fn existing_routes_refuse_the_grants_of_a_paused_bootstrap() {
         create_storage_credential(&server).await,
         StatusCode::CREATED
     );
+}
+
+#[tokio::test]
+async fn a_request_joining_a_refresh_from_before_the_marker_is_refused() {
+    let root = Root::new(false).await;
+    let (run, resume) = bootstrap_paused_after_manage(&root).await;
+    let (pause, mut no_marker_read, release) = Pause::new();
+    let storage = FaultyStorage::new(&root.backend);
+    *storage.head.lock().unwrap() = Some((FORMAT_MARKER_PATH.into(), pause));
+    let source = AppState::new(production(ISSUER), Arc::new(storage)).catalog_permissions;
+    let server = credentials_server(&root, source.clone());
+
+    // The first refresh reads that there is no marker, and stops there.
+    let mut first = Box::pin(source.compiled_permissions(TENANT, WORKSPACE));
+    assert!(futures::poll!(&mut first).is_pending());
+    no_marker_read.try_recv().unwrap();
+    root.publish_marker().await;
+    // The second request arrives after the marker and joins that refresh.
+    let before = root.backend.list("").await.unwrap().len();
+    let mut second = Box::pin(create_storage_credential(&server));
+    assert!(futures::poll!(&mut second).is_pending());
+    release.send(()).unwrap();
+    let (first, second) = futures::join!(first, second);
+
+    // The first request arrived before the marker and keeps its own answer.
+    assert!(first.is_ok());
+    assert_eq!(second, StatusCode::FORBIDDEN);
+    assert_eq!(root.backend.list("").await.unwrap().len(), before);
+    resume.send(()).unwrap();
+    run.await.unwrap();
+    assert_eq!(root.ledger.load_events().await.unwrap().len(), 3);
+    assert_eq!(
+        create_storage_credential(&server).await,
+        StatusCode::CREATED
+    );
+}
+
+#[tokio::test]
+async fn an_unreadable_receipt_names_the_missing_permission() {
+    for with_marker in [true, false] {
+        let root = Root::new(with_marker).await;
+        root.principal(ADMIN, LifecycleState::Active).await;
+        let mut storage = FaultyStorage::new(&root.backend);
+        storage.denied = Some(BOOTSTRAP_RECEIPT_PATH);
+        let source = AppState::new(production(ISSUER), Arc::new(storage)).catalog_permissions;
+        let view = source.compiled_permissions(TENANT, WORKSPACE).await;
+        if with_marker {
+            let error = view
+                .expect_err("a marked root needs the receipt")
+                .to_string();
+            for part in [BOOTSTRAP_RECEIPT_PATH, "s3:ListBucket", "403 Forbidden"] {
+                assert!(error.contains(part), "{part}: {error}");
+            }
+        } else {
+            view.expect("an unmarked root keeps its behaviour");
+        }
+    }
 }
 
 #[tokio::test]

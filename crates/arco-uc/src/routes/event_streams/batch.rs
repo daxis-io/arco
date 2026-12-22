@@ -98,6 +98,13 @@ async fn flush_batches(
     mut receiver: mpsc::Receiver<QueuedAppend>,
 ) {
     while let Some(first) = receiver.recv().await {
+        // Appends queued by now arrived before the first permission read below.
+        let queued = {
+            let Ok(_queues) = state.event_stream_batcher.queues.lock() else {
+                break;
+            };
+            receiver.len()
+        };
         let mut admission = BatchAdmission::default();
         let mut authorized = Vec::with_capacity(MAX_OWNER_APPEND_EVENTS);
         authorized.extend(admission.admit(&state, &stream.binding, first).await);
@@ -111,7 +118,8 @@ async fn flush_batches(
                 .take(MAX_OWNER_APPEND_EVENTS - 1)
                 .collect()
         };
-        for append in arrivals {
+        for (index, append) in arrivals.into_iter().enumerate() {
+            admission.late = index >= queued;
             authorized.extend(admission.admit(&state, &stream.binding, append).await);
         }
         commit_batch(&state, &stream, admission, authorized).await;
@@ -127,9 +135,18 @@ async fn flush_batches(
     }
 }
 
+/// What one batch is admitted on.
+///
+/// A request is never decided on permissions read before it arrived. An
+/// unchanged ledger watermark is not enough: the format marker can appear
+/// without moving it, and a marked root hides an unfinished bootstrap.
 #[derive(Default)]
 struct BatchAdmission {
     snapshot: Option<TableAccessSnapshot>,
+    /// Read after the last append of the batch arrived, for those that came
+    /// after `snapshot` was started.
+    late_snapshot: Option<TableAccessSnapshot>,
+    late: bool,
     root: Option<DeltaRoot>,
 }
 
@@ -144,10 +161,15 @@ impl BatchAdmission {
             let ctx = &queued.ctx;
             reject_table_commit_for_control_v1(state, ctx)?;
             let table_id = binding.table_id.to_string();
-            if self.snapshot.is_none() {
-                self.snapshot = Some(TableAccessSnapshot::load(state, ctx, &table_id).await?);
+            let slot = if self.late {
+                &mut self.late_snapshot
+            } else {
+                &mut self.snapshot
+            };
+            if slot.is_none() {
+                *slot = Some(TableAccessSnapshot::load(state, ctx, &table_id).await?);
             }
-            let snapshot = self.snapshot.as_ref().ok_or_else(unavailable)?;
+            let snapshot = slot.as_ref().ok_or_else(unavailable)?;
             let target = snapshot.require_table_grant(state, ctx, &table_id, Privilege::Modify)?;
             if self.root.is_none() {
                 self.root = Some(load_stream_root(state, ctx, binding).await?);
@@ -176,8 +198,10 @@ async fn commit_batch(
     admission: BatchAdmission,
     authorized: Vec<QueuedAppend>,
 ) {
-    let (Some(root), Some(snapshot), Some(first)) =
-        (admission.root, admission.snapshot, authorized.first())
+    // Revalidating the older snapshot covers both: it fails if the ledger moved
+    // after either was read.
+    let snapshot = admission.snapshot.or(admission.late_snapshot);
+    let (Some(root), Some(snapshot), Some(first)) = (admission.root, snapshot, authorized.first())
     else {
         return;
     };

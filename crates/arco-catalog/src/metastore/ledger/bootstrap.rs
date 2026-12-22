@@ -1107,8 +1107,10 @@ impl MetastoreLedger {
     }
 
     async fn read_record<T: DeserializeOwned>(&self, path: &str) -> Result<Option<Stored<T>>> {
-        let Some(before) = self.storage.head_raw(path).await? else {
-            return Ok(None);
+        let before = match self.storage.head_raw(path).await {
+            Ok(Some(before)) => before,
+            Ok(None) => return Ok(None),
+            Err(error) => return Err(unreadable_record(path, error)),
         };
         let bytes = self.storage.get_raw(path).await?;
         if self
@@ -1212,6 +1214,21 @@ impl ExactPrefix<'_> {
             }
             Some(LedgerLegacyBoundary::Empty) | None => false,
         }
+    }
+}
+
+/// Names a cause that is easy to miss: on S3, a missing key looks like a denied
+/// one to a role that may not list it.
+fn unreadable_record(path: &str, error: Error) -> CatalogError {
+    match CatalogError::from(error) {
+        CatalogError::Storage { message } => CatalogError::Storage {
+            message: format!(
+                "cannot check {path}: {message}. If access was denied, this role needs read access \
+                 to this exact key. On S3 it also needs s3:ListBucket for the key: without it, a \
+                 missing key returns 403 instead of 404"
+            ),
+        },
+        error => error,
     }
 }
 

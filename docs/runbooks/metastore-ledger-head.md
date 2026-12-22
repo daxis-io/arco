@@ -34,6 +34,10 @@ activation record by hand.
 
 ## Offline repair in an already active scope
 
+Do not run this repair while `arco-api bootstrap-metastore` is running on the
+same scope. See
+[offline metastore bootstrap](../guide/src/reference/catalog-authorization-operations.md).
+
 An activated scope records exact event bytes under `ledger/metastore-intents/`
 before reserving a sequence. Each governance write inspects the next slot,
 even when no pending watermark exists. It adopts a valid intent immediately.

@@ -51,6 +51,86 @@ async fn production_event_stream_batch_minio() {
     exercise_producer_batch(arco_storage::from_bucket(&bucket).unwrap(), &bucket).await;
 }
 
+/// Holds the first permission read after it has its answer. Every later read
+/// fails, as it does once a marker hides an unfinished bootstrap.
+struct RefusingAfterFirst {
+    inner: arco_uc::MetastorePermissionSource,
+    first: std::sync::Mutex<
+        Option<(
+            tokio::sync::oneshot::Sender<()>,
+            tokio::sync::oneshot::Receiver<()>,
+        )>,
+    >,
+}
+
+#[async_trait::async_trait]
+impl arco_uc::CompiledPermissionSource for RefusingAfterFirst {
+    async fn compiled_permissions(
+        &self,
+        tenant: &str,
+        workspace: &str,
+    ) -> arco_catalog::Result<Arc<arco_catalog::authz::compiler::CompiledPermissionSet>> {
+        let first = self.first.lock().unwrap().take();
+        let Some((arrived, release)) = first else {
+            return Err(arco_catalog::CatalogError::PreconditionFailed {
+                message: "the permission ledger bootstrap has not finished".into(),
+            });
+        };
+        let view = self.inner.compiled_permissions(tenant, workspace).await;
+        arrived.send(()).unwrap();
+        release.await.unwrap();
+        view
+    }
+}
+
+#[tokio::test]
+async fn an_append_joining_a_batch_reads_permissions_again() {
+    const RECORDER: &str = "activity_recorder";
+    let backend: Arc<dyn StorageBackend> = Arc::new(MemoryBackend::new());
+    let fixture = seed_activity_table(Arc::clone(&backend), STORAGE_ROOT, "acme", RECORDER).await;
+    let mut config = production_rs256_config(STORAGE_ROOT);
+    config.unity_catalog.activity_tables =
+        serde_json::from_value(json!({(format!("{TENANT}/acme")): fixture.table_id})).unwrap();
+    let (arrived, reached) = tokio::sync::oneshot::channel();
+    let (resume, release) = tokio::sync::oneshot::channel();
+    let router = ServerBuilder::new()
+        .config(config)
+        .storage_backend(Arc::clone(&backend))
+        .build()
+        .test_router_with_catalog_permissions(Arc::new(RefusingAfterFirst {
+            inner: arco_uc::MetastorePermissionSource::new(backend),
+            first: std::sync::Mutex::new(Some((arrived, release))),
+        }));
+    let recorder = table_read_rs256_jwt(TENANT, "acme", RECORDER);
+    let event = || {
+        native_event(&json!({
+            "schema_version": 1, "source_event_id": Uuid::now_v7(),
+            "occurred_at_ms": 1_800_000_000_000_i64, "stage": "admission", "outcome": "admitted",
+            "surface_id": "revenue", "release_id": "rel_revenue", "operation_id": "append"
+        }))
+    };
+    let first = post_json(&router, QUERY_ACTIVITY_STREAM, &recorder, event());
+    let second = async {
+        reached.await.unwrap();
+        // Queue behind the held read, then let it finish.
+        let mut second = Box::pin(post_json(
+            &router,
+            QUERY_ACTIVITY_STREAM,
+            &recorder,
+            event(),
+        ));
+        for _ in 0..16 {
+            assert!(futures::poll!(&mut second).is_pending());
+            tokio::task::yield_now().await;
+        }
+        resume.send(()).unwrap();
+        second.await
+    };
+    let (first, second) = tokio::join!(first, second);
+    assert_eq!(first.0, StatusCode::OK, "{}", first.1);
+    assert_eq!(second.0, StatusCode::FORBIDDEN, "{}", second.1);
+}
+
 async fn exercise_producer_batch(backend: Arc<dyn StorageBackend>, storage_root: &str) {
     const RECORDER: &str = "activity_recorder";
     let fixture = seed_activity_table(Arc::clone(&backend), storage_root, "acme", RECORDER).await;

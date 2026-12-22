@@ -13,7 +13,9 @@ use base64::{Engine as _, engine::general_purpose::STANDARD};
 use bytes::Bytes;
 use chrono::DateTime;
 
-use super::{DecodedPointer, LogicalPointer, PointerClaim, PointerEnvelope, ReadPointer};
+use super::{
+    DecodedPointer, LogicalPointer, PointerClaim, PointerEnvelope, PointerObservation, ReadPointer,
+};
 use crate::error::{Error, Result};
 use crate::paths::{orchestration_compaction_lock_path, orchestration_manifest_pointer_path};
 
@@ -107,6 +109,38 @@ impl<'a> ClaimedPointer<'a> {
         guard: &'a LockGuard<dyn StorageBackend>,
         check: impl AsyncFnOnce(&LogicalPointer) -> Result<()>,
     ) -> Result<Self> {
+        validate_lock(storage, guard).await?;
+        let (decoded, version) = read(storage).await?;
+        Self::claim_observation(storage, guard, decoded, version, true, check).await
+    }
+
+    pub(in crate::orchestration) async fn acquire_for_recovery(
+        storage: &ScopedStorage,
+        guard: &'a LockGuard<dyn StorageBackend>,
+        observation: PointerObservation,
+    ) -> Result<Self> {
+        let version = observation
+            .physical_version
+            .ok_or_else(|| refused("orchestration pointer claim has no CAS token"))?;
+        Self::claim_observation(
+            storage,
+            guard,
+            observation.decoded,
+            version,
+            false,
+            async |_| Ok(()),
+        )
+        .await
+    }
+
+    async fn claim_observation(
+        storage: &ScopedStorage,
+        guard: &'a LockGuard<dyn StorageBackend>,
+        decoded: DecodedPointer,
+        version: String,
+        reconcile_lost_reply: bool,
+        check: impl AsyncFnOnce(&LogicalPointer) -> Result<()>,
+    ) -> Result<Self> {
         let lease_sequence = NonZeroU64::new(guard.fencing_token().sequence())
             .ok_or_else(|| refused("missing orchestration lease sequence"))?;
         let acquisition_id = guard
@@ -116,8 +150,6 @@ impl<'a> ClaimedPointer<'a> {
             lease_sequence,
             acquisition_id: acquisition_id.to_string(),
         };
-        validate_lock(storage, guard).await?;
-        let (decoded, version) = read(storage).await?;
         let expected = (lease_sequence, identity.acquisition_id.as_str());
         let resume = decoded.claim() == Some(expected);
         // The pointer can advance between repairing the lock floor and acquiring the lease.
@@ -145,19 +177,20 @@ impl<'a> ClaimedPointer<'a> {
                     WritePrecondition::MatchesVersion(claimed.version.clone()),
                 )
                 .await;
-            let returned_version = match &response {
-                Ok(WriteResult::Success { version }) => Some(version.as_str()),
+            let (returned_version, write_error) = match response {
+                Ok(WriteResult::Success { version }) => (Some(version), None),
                 Ok(WriteResult::PreconditionFailed { .. }) => {
                     return Err(refused("orchestration pointer changed before claim"));
                 }
-                Err(_) => None,
+                Err(error) if reconcile_lost_reply => (None, Some(error)),
+                Err(error) => return Err(error.into()),
             };
             let (observed, observed_version) = match read(storage).await {
                 Ok(observed) => observed,
-                Err(error) => return Err(response.err().map_or(error, Error::from)),
+                Err(error) => return Err(write_error.map_or(error, Error::from)),
             };
             if !claimed.owns(&observed) || observed.logical_bytes != claimed.decoded.logical_bytes {
-                return Err(response.err().map_or_else(
+                return Err(write_error.map_or_else(
                     || refused("orchestration pointer claim was not selected"),
                     Error::from,
                 ));
@@ -232,7 +265,7 @@ async fn read(storage: &ScopedStorage) -> Result<(DecodedPointer, String)> {
     Ok((observation.decoded, version))
 }
 
-async fn validate_lock(
+pub(in crate::orchestration) async fn validate_lock(
     storage: &ScopedStorage,
     guard: &LockGuard<dyn StorageBackend>,
 ) -> Result<()> {

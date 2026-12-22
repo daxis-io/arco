@@ -354,29 +354,6 @@ struct WakeAcknowledgement {
     acknowledged_at: DateTime<Utc>,
 }
 
-/// One pending immediate-wake obligation, as the selected revision records it.
-///
-/// This is a read-only derivation for the draft's process-restart proof. Nothing here
-/// arms, delivers or acknowledges a wake.
-#[cfg(feature = "test-utils")]
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct PendingImmediateWake {
-    /// Accepted run that owns the obligation.
-    pub run_id: String,
-    /// Accepted plan of that run.
-    pub plan_id: String,
-    /// Digest of the persisted accepted plan.
-    pub plan_sha256: String,
-    /// Generation of the obligation.
-    pub generation: u64,
-    /// Delivery identity, derived from the run and generation, that an arming retry reuses.
-    pub delivery_id: String,
-    /// Trigger event that accepted the run.
-    pub acceptance_event_id: String,
-    /// Revision that first selected the acceptance.
-    pub acceptance_revision: String,
-}
-
 /// The only wake generation a draft acceptance can carry.
 const DRAFT_WAKE_GENERATION: u64 = 1;
 
@@ -1641,47 +1618,6 @@ impl WorkerPull {
     #[must_use]
     pub fn pointer_claims_enabled(&self) -> bool {
         self.pointer_claim_enabled
-    }
-
-    /// Discovers the pending immediate-wake obligations in the selected revision.
-    ///
-    /// The selected manifest is read through the claim-aware reader, which checks it
-    /// against the pointer. It then passes the same authority and wake validation as a
-    /// transaction, so tampered or unproven evidence fails closed with the same conflict.
-    /// This takes no lock or pointer claim and writes nothing. It returns the selected
-    /// revision with its pending obligations.
-    ///
-    /// # Errors
-    ///
-    /// Returns the validation conflict, or an authority error when the selected state is
-    /// unreadable or holds no worker-pull authority.
-    #[cfg(feature = "test-utils")]
-    pub async fn pending_immediate_wakes(&self) -> PullResult<(String, Vec<PendingImmediateWake>)> {
-        let (manifest, fold) = self.compactor.load_state().await?;
-        let authority = manifest.worker_pull.as_ref().ok_or(PullError::Retryable(
-            "selected worker-pull authority is absent",
-        ))?;
-        self.validate_authority(&fold, authority)?;
-        authority
-            .validate_wakes(&self.storage, &manifest, self.config.claim_key.expose())
-            .await?;
-        let wakes = authority
-            .accepted_runs
-            .iter()
-            .filter_map(|(run_id, identity)| {
-                let wake = identity.wake.as_ref().filter(|wake| wake.pending)?;
-                Some(PendingImmediateWake {
-                    run_id: run_id.clone(),
-                    plan_id: identity.plan_id.clone(),
-                    plan_sha256: identity.sha256.clone(),
-                    generation: wake.generation,
-                    delivery_id: wake_delivery_id(run_id, wake.generation),
-                    acceptance_event_id: wake.acceptance_event_id.clone(),
-                    acceptance_revision: wake.acceptance_revision.clone().unwrap_or_default(),
-                })
-            })
-            .collect();
-        Ok((manifest.revision_ulid, wakes))
     }
 
     fn invocation_deadline() -> TokioInstant {

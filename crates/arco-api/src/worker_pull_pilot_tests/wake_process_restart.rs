@@ -203,12 +203,62 @@ async fn submit_keyed(router: &Router, user: &str) -> Value {
     json!({"status": status.as_u16(), "body": body})
 }
 
-async fn discover(host: &WorkerPull) -> Value {
-    match Box::pin(host.pending_immediate_wakes()).await {
-        Ok((revision, wakes)) => json!({"revision": revision, "wakes": wakes}),
-        Err(PullError::Conflict(message)) => json!({"conflict": message}),
+// The selected logical pointer and the manifest that it names, read straight from the store.
+async fn selected_manifest(store: &DiskStore) -> (Value, Value) {
+    let pointer = logical_pointer(&store.get(&DiskStore::pointer_key()).await.unwrap());
+    let key = format!("{}/{}", scope(), pointer["manifest_path"].as_str().unwrap());
+    let manifest: Value = serde_json::from_slice(&store.get(&key).await.unwrap()).unwrap();
+    assert_eq!(manifest["manifest_id"], pointer["manifest_id"]);
+    (pointer, manifest)
+}
+
+// Lists the pending wakes through the production discovery, `WorkerPull::pending_wakes`.
+// It validates the authority, the binding and the selection proof, and it takes no lock or
+// claim. Its result omits the selected revision, the plan digest and the acceptance event,
+// so they come from the selected manifest. The selection must not move across the call, so
+// those values belong to the revision that the discovery validated.
+async fn discover(host: &WorkerPull, store: &DiskStore) -> Value {
+    let (pointer, _) = selected_manifest(store).await;
+    let listed = Box::pin(host.pending_wakes()).await;
+    let (after, manifest) = selected_manifest(store).await;
+    assert_eq!(after, pointer, "the selection moved during discovery");
+    let wakes = match listed {
+        Ok(wakes) => wakes,
+        Err(PullError::Conflict(message)) => return json!({"conflict": message}),
         Err(error) => panic!("wake discovery failed: {error}"),
-    }
+    };
+    let accepted = &manifest["worker_pull"]["accepted_runs"];
+    let wakes: Vec<Value> = wakes
+        .into_iter()
+        .map(|wake| {
+            let identity = &accepted[wake.run_id.as_str()];
+            let stored = &identity["wake"];
+            assert_eq!(
+                (wake.tenant.as_str(), wake.workspace.as_str()),
+                (TENANT, WORKSPACE)
+            );
+            assert_eq!(identity["plan_id"], wake.plan_id);
+            assert_eq!(stored["generation"], wake.generation);
+            assert_eq!(stored["delivery_id"], wake.delivery_id);
+            assert_eq!(stored["acceptance_revision"], wake.acceptance_revision);
+            assert_eq!(stored["pending"], true);
+            json!({
+                "tenant": wake.tenant,
+                "workspace": wake.workspace,
+                "run_id": wake.run_id,
+                "plan_id": wake.plan_id,
+                "plan_sha256": identity["sha256"],
+                "generation": wake.generation,
+                "delivery_id": wake.delivery_id,
+                "acceptance_event_id": stored["acceptance_event_id"],
+                "acceptance_revision": wake.acceptance_revision,
+                "pending": stored["pending"],
+                // Absent until a delivery acknowledges the wake.
+                "acknowledgement": stored.get("acknowledgement"),
+            })
+        })
+        .collect();
+    json!({"revision": manifest["revision_ulid"], "wakes": wakes})
 }
 
 #[tokio::test]
@@ -236,10 +286,11 @@ async fn wake_restart_actor() {
         return;
     }
     let (_, pilot) =
-        crate::worker_pull_pilot::WorkerPullPilot::load(&config, store, server.config()).unwrap();
-    let before = discover(&pilot.host).await;
+        crate::worker_pull_pilot::WorkerPullPilot::load(&config, store.clone(), server.config())
+            .unwrap();
+    let before = discover(&pilot.host, &store).await;
     let reply = submit_keyed(&router, &user).await;
-    let after = discover(&pilot.host).await;
+    let after = discover(&pilot.host, &store).await;
     let receipt = json!({
         "pid": std::process::id(),
         "before": before,
@@ -400,7 +451,8 @@ async fn read_selected(dir: &Path, cut: &Value) -> (Captured, RunKeyReservation,
 }
 
 // Checks the selected wake against the reservation and the persisted plan, then validates it
-// with the same configuration through the read-only discovery, which takes no lock.
+// with the same configuration through the production read-only discovery, which takes no
+// lock or claim.
 async fn capture_selected(dir: &Path, cut: &Value) -> Captured {
     let (mut captured, reservation, manifest) = read_selected(dir, cut).await;
     let store = DiskStore::open(dir, None);
@@ -422,6 +474,7 @@ async fn capture_selected(dir: &Path, cut: &Value) -> Captured {
     assert_eq!(wake["delivery_id"], format!("wake:{run_id}:1"));
     assert_eq!(wake["acceptance_event_id"], reservation.event_id);
     assert_eq!(wake["pending"], true);
+    assert!(wake.get("acknowledgement").is_none(), "{wake}");
     // Process A stamped this revision itself, so its proof is still the candidate proof.
     assert_eq!(wake["acceptance_revision"], manifest["revision_ulid"]);
     assert!(wake["binding_mac"].is_string());
@@ -445,6 +498,8 @@ async fn capture_selected(dir: &Path, cut: &Value) -> Captured {
     captured.discovery = json!({
         "revision": manifest["revision_ulid"],
         "wakes": [{
+            "tenant": TENANT,
+            "workspace": WORKSPACE,
             "run_id": run_id,
             "plan_id": reservation.plan_id,
             "plan_sha256": digest,
@@ -452,9 +507,11 @@ async fn capture_selected(dir: &Path, cut: &Value) -> Captured {
             "delivery_id": wake["delivery_id"],
             "acceptance_event_id": reservation.event_id,
             "acceptance_revision": manifest["revision_ulid"],
+            "pending": true,
+            "acknowledgement": null,
         }],
     });
-    assert_eq!(discover(&pilot.host).await, captured.discovery);
+    assert_eq!(discover(&pilot.host, &store).await, captured.discovery);
     assert_eq!(
         inventory(&store).await,
         captured.inventory,
@@ -468,7 +525,7 @@ async fn capture_selected(dir: &Path, cut: &Value) -> Captured {
             "discovery": captured.discovery,
             "pointerClaimLeaseSequence": captured.lease_sequence,
             "lockLeaseLive": true,
-            "selectionProof": "candidate proof, verified by validate_wakes",
+            "selectionProof": "candidate proof, verified by validate_wakes in pending_wakes",
             "readyTasks": 1, "timers": 0, "dispatches": 0, "readerWrites": 0,
         }),
     );

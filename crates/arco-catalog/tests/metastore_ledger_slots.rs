@@ -1829,5 +1829,9 @@ async fn a_landed_event_with_different_bytes_cannot_settle_an_intent() {
 #[path = "metastore_ledger_slots/bootstrap.rs"]
 mod bootstrap;
 
+#[cfg(feature = "format-marker-admin")]
+#[path = "metastore_ledger_slots/activation_recovery.rs"]
+mod activation_recovery;
+
 #[path = "metastore_ledger_slots/stage_recovery.rs"]
 mod stage_recovery;

@@ -592,6 +592,7 @@ async fn sustain(
     sizes.retain(|path, _| !old.contains_key(path));
     let mut sizes: Vec<_> = sizes.into_values().collect();
     sizes.sort_unstable();
+    let size = |at: usize| sizes.get(at).copied().unwrap();
     let packs = sizes.len();
     assert!(packs > 16, "{case}: only {packs} packs");
     assert!(!create.ranges.contains_key("repeated"), "{case}");
@@ -604,9 +605,9 @@ async fn sustain(
     ));
     output.push(format!(
         "pack bytes {case} smallest={} median={} largest={}",
-        sizes[0],
-        sizes[packs / 2],
-        sizes[packs - 1]
+        size(0),
+        size(packs / 2),
+        size(packs - 1)
     ));
 }
 

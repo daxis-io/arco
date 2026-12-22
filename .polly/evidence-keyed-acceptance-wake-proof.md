@@ -45,7 +45,9 @@ Two hardening commits were needed. `bcd19af6` added the rows and the preconditio
 
 ### Round 7 (acceptance_revision blocker; recorded after merge)
 
-Round 6 is not recorded in this file. Round 7 found a blocker. `validate_wakes` checked only that `acceptance_revision` was non-empty, not that it was the revision that first selected the acceptance. After a successor was selected, a stamp replaced with the successor's own revision passed, and same-key replay returned `created:false` with a wrong binding.
+Round 6 (codex) APPROVED code `0ef4dea4` with evidence `a48688aa`. It found that the four new corruption rows reached their intended `validate_wakes` branches with exact messages, and that the bootstrap-pointer precondition made `assert_claim` non-vacuous. The round made no production change.
+
+Round 7 found a blocker. `validate_wakes` checked only that `acceptance_revision` was non-empty, not that it was the revision that first selected the acceptance. After a successor was selected, a stamp replaced with the successor's own revision passed, and same-key replay returned `created:false` with a wrong binding.
 
 - **Fix:** `9b923636` ("Bind the stamped acceptance revision to its entry with a MAC"). The publication that stamps an acceptance also writes `binding_mac`. This is an HMAC under the host claim key, with its own label, over the run, plan, plan digest, trigger event ID, delivery ID, generation and stamped revision. `validate_wakes` recomputes it after the plan check. Two corruption rows were added: the successor's own revision, and a well-formed ULID that never published. Each expects `selected worker-pull wake revision is not bound to its acceptance`, with the pointer unchanged.
 - **Gate:** run [50913252358](https://github.com/daxis-io/arco/actions/runs/50913252358) attempt 2, `pull_request` on `9b923636`, success. Every job succeeded except Release Tag Discipline, which was skipped. Its `cargo test -p arco-api --all-features --lib` step printed `test result: ok. 414 passed; 0 failed; 3 ignored; 0 measured; 0 filtered out` and showed both proof tests `... ok`.

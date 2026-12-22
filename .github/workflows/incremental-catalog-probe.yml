@@ -141,6 +141,7 @@ jobs:
           python3 -B experiments/incremental-catalog-probe/vectors/check_v3.py
           python3 -B experiments/incremental-catalog-probe/vectors/check_checkpoint.py
           python3 -B experiments/incremental-catalog-probe/vectors/check_head_frame.py
+          python3 -B experiments/incremental-catalog-probe/vectors/check_format_v1.py
           cargo fmt --manifest-path "$MANIFEST" -- --check
           cargo fmt --all -- --check
           cargo clippy --locked -p arco-indexed-state --all-targets -j 2 -- -D warnings

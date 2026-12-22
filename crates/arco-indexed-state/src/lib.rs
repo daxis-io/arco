@@ -7,6 +7,9 @@
 mod byte_string;
 mod capture;
 mod checkpoint;
+// The engine moves to this module in the next commits of this change.
+#[allow(dead_code)]
+mod format;
 pub mod head_frame;
 mod index;
 pub mod journal_bytes;
@@ -46,6 +49,8 @@ pub enum Error {
     Json(serde_json::Error),
     /// Malformed or unauthenticated input.
     Invalid(&'static str),
+    /// Correct bytes of a version, mode or type that this build does not know.
+    Unsupported(&'static str),
     /// HEAD changed while a mutation or relocation was prepared.
     Conflict,
     /// A failed publication could not be proven committed.
@@ -60,6 +65,7 @@ impl std::fmt::Display for Error {
             Self::Storage(e) => write!(f, "storage: {e}"),
             Self::Json(e) => write!(f, "encoding: {e}"),
             Self::Invalid(e) => write!(f, "invalid: {e}"),
+            Self::Unsupported(e) => write!(f, "unsupported: {e}"),
             Self::Conflict => f.write_str("HEAD conflict"),
             Self::Ambiguous => f.write_str("unresolved publication"),
             Self::Backpressure(e) => write!(f, "backpressure: {e}"),

@@ -33,7 +33,6 @@ use bytes::Bytes;
 use chrono::{DateTime, Utc};
 use futures::{TryStreamExt, stream::FuturesOrdered};
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 use ulid::Ulid;
 
@@ -86,10 +85,13 @@ use super::pointer::{
     self, DecodedPointer, LogicalPointer, ReadPointer,
     claim::{ClaimedPointer, prepare_lock_floor_checked},
 };
+mod durable_push;
 mod push_recovery;
 mod replay;
+use durable_push::DurableAdmission;
+pub(in crate::orchestration) use durable_push::refuse_durable_push_journal;
 pub use push_recovery::ClaimedPushAcknowledgment;
-use push_recovery::{OriginalPushPut, PushCapture};
+use push_recovery::{OriginalPushPut, PushCapture, PushCaptureTarget};
 
 #[derive(Clone, Copy)]
 enum PublicationMode<'a> {
@@ -98,7 +100,7 @@ enum PublicationMode<'a> {
         capabilities: &'a BTreeSet<String>,
         claim: &'a ClaimedPointer<'a>,
         events: &'a [(String, OrchestrationEvent)],
-        capture: Option<&'a OnceLock<OriginalPushPut>>,
+        capture: Option<PushCaptureTarget<'a>>,
     },
     Salvage,
     Replay(&'a OrchestrationManifest),
@@ -873,14 +875,29 @@ impl MicroCompactor {
         event_paths: Vec<String>,
         capabilities: &BTreeSet<String>,
         guard: &LockGuard<dyn StorageBackend>,
-        capture: Option<&OnceLock<OriginalPushPut>>,
+        capture: Option<PushCaptureTarget<'_>>,
     ) -> Result<CompactionResult> {
         self.validate_claimed_push_mode()?;
         validate_requested_compaction_capabilities(capabilities)?;
-        let events = self.load_compaction_events(&event_paths, None).await?;
+        let durable = matches!(capture, Some(PushCaptureTarget::Durable(_)));
+        if !durable {
+            refuse_durable_push_journal(&self.storage).await?;
+        }
+        let events = self
+            .load_compaction_events_with_limit(
+                &event_paths,
+                None,
+                durable.then_some(durable_push::MAX_EVENT_BYTES),
+            )
+            .await?;
         let claim = ClaimedPointer::acquire_checked(&self.storage, guard, async |logical| {
             let manifest = self.validate_push_predecessor(logical).await?;
             self.compaction_requirements(&manifest, &events, capabilities)?;
+            if durable {
+                self.check_durable_predecessor(logical, &events).await?;
+            } else {
+                refuse_durable_push_journal(&self.storage).await?;
+            }
             Ok(())
         })
         .await?;
@@ -1046,6 +1063,9 @@ impl MicroCompactor {
                 && requested_capabilities.is_subset(&manifest.fold_capabilities)
                 && (claim_only || legacy_empty)
             {
+                if matches!(capture, Some(PushCaptureTarget::Durable(_))) {
+                    return Err(Error::configuration("durable push produced no publication"));
+                }
                 let mut visibility_status = CompactionVisibility::Visible;
                 let mut repair_pending = false;
                 if previous_pointer.is_none() {
@@ -1457,6 +1477,9 @@ impl MicroCompactor {
                 manifest.enable_fold_capability(super::manifest::LEASE_EXPIRY_V1);
             }
 
+            if matches!(capture, Some(PushCaptureTarget::Durable(_))) && !manifest_changed {
+                return Err(Error::configuration("durable push produced no publication"));
+            }
             let mut visibility_status = CompactionVisibility::Visible;
             let mut repair_pending = false;
             let manifest_revision = if manifest_changed {
@@ -1515,13 +1538,11 @@ impl MicroCompactor {
                 let authority = push_claim
                     .map(|claim| PublicationAuthority::ClaimedPush {
                         claim,
-                        capture: capture.zip(predecessor_snapshot.as_ref()).map(
-                            |(output, predecessor_snapshot)| PushCapture {
-                                output,
-                                predecessor_snapshot,
-                                delta_id: delta_id.as_deref(),
-                            },
-                        ),
+                        capture: capture.map(|target| PushCapture {
+                            target,
+                            predecessor_snapshot: predecessor_snapshot.as_ref(),
+                            delta_id: delta_id.as_deref(),
+                        }),
                     })
                     .or_else(|| pull.map(PublicationAuthority::Pull));
                 let publish = self
@@ -1709,6 +1730,16 @@ impl MicroCompactor {
         event_paths: &[String],
         pull: Option<&PullUpdate<'_>>,
     ) -> Result<Vec<(String, OrchestrationEvent)>> {
+        self.load_compaction_events_with_limit(event_paths, pull, None)
+            .await
+    }
+
+    async fn load_compaction_events_with_limit(
+        &self,
+        event_paths: &[String],
+        pull: Option<&PullUpdate<'_>>,
+        max_event_bytes: Option<usize>,
+    ) -> Result<Vec<(String, OrchestrationEvent)>> {
         // Process events
         let mut events = Vec::new();
         if let Some(update) = pull {
@@ -1723,7 +1754,17 @@ impl MicroCompactor {
             if !seen_event_paths.insert(path) {
                 continue;
             }
-            let data = self.storage.get_raw(path).await?;
+            let data = if let Some(limit) = max_event_bytes {
+                let (bytes, meta) = self.storage.get_bounded_with_meta(path, limit).await?;
+                if meta.size != bytes.len() as u64 {
+                    return Err(Error::serialization(
+                        "inconsistent ledger evidence metadata",
+                    ));
+                }
+                bytes
+            } else {
+                self.storage.get_raw(path).await?
+            };
             let event: OrchestrationEvent =
                 serde_json::from_slice(&data).map_err(|e| Error::Serialization {
                     message: format!("failed to parse event at {path}: {e}"),
@@ -2859,28 +2900,45 @@ impl MicroCompactor {
         };
         let pointer_path = orchestration_manifest_pointer_path();
         let condition = WritePrecondition::MatchesVersion(claim.version.clone());
-        if let Some(capture) = capture
-            && matches!(claim.decoded.logical, LogicalPointer::Selected(_))
-            && manifest
-                .publication_witness
-                .as_ref()
-                .is_some_and(|witness| !witness.events.is_empty())
-        {
-            let (sequence, acquisition_id) = claim.decoded.claim().ok_or_else(|| {
-                Error::configuration("claimed push predecessor has no acquisition identity")
-            })?;
-            let _ = capture.output.set(OriginalPushPut {
-                storage: self.storage.clone(),
-                pointer_path,
-                condition: condition.clone(),
-                acquisition: (sequence, acquisition_id.into()),
-                predecessor_logical: claim.decoded.logical_bytes.clone(),
-                predecessor_snapshot: capture.predecessor_snapshot.clone(),
-                delta_id: capture.delta_id.map(str::to_string),
-                candidate_logical: logical_bytes.clone(),
-                snapshot_path: snapshot_path.into(),
-                snapshot_bytes,
-            });
+        if let Some(capture) = capture {
+            match capture.target {
+                PushCaptureTarget::Request(output) => {
+                    if let Some(predecessor_snapshot) = capture.predecessor_snapshot
+                        && manifest
+                            .publication_witness
+                            .as_ref()
+                            .is_some_and(|witness| !witness.events.is_empty())
+                    {
+                        let (sequence, acquisition_id) =
+                            claim.decoded.claim().ok_or_else(|| {
+                                Error::configuration("claimed push has no acquisition identity")
+                            })?;
+                        let _ = output.set(OriginalPushPut {
+                            storage: self.storage.clone(),
+                            pointer_path,
+                            condition: condition.clone(),
+                            acquisition: (sequence, acquisition_id.into()),
+                            predecessor_logical: claim.decoded.logical_bytes.clone(),
+                            predecessor_snapshot: predecessor_snapshot.clone(),
+                            delta_id: capture.delta_id.map(str::to_string),
+                            candidate_logical: logical_bytes.clone(),
+                            snapshot_path: snapshot_path.into(),
+                            snapshot_bytes,
+                        });
+                    }
+                }
+                PushCaptureTarget::Durable(admission) => {
+                    self.admit_durable_put(
+                        admission,
+                        claim,
+                        capture,
+                        &logical_bytes,
+                        &snapshot_bytes,
+                    )
+                    .await?;
+                    claim.verify(&self.storage, &claim.version).await?;
+                }
+            }
         }
         let pointer_version = match self
             .storage

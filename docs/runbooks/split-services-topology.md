@@ -248,6 +248,48 @@ operation record or reservation. Later work follows the normal pointer and lease
 protocol. This entry point is in-process only. Keep restore, legacy effects, and
 reclamation excluded throughout the request.
 
+### Durable claimed push recovery for test workspaces
+
+`MicroCompactor::start_durable_claimed_push` takes a caller-owned operation ULID
+and owns the workspace lease through the result. Keep the ULID before starting.
+After an interruption or indeterminate result, call
+`MicroCompactor::recover_durable_claimed_push` with that ULID and the same scoped
+storage. Recovery acquires a fresh lease. Start another operation only after
+receiving the current receipt. Both entry points require MemoryBackend outside
+unit tests. The subprocess test uses a single-owner disk backend to retain the
+same object bodies and versions across process exit.
+
+The journal lives at `state/orchestration/push-attempt.json` within the workspace.
+Its conditional transitions reserve an operation, admit the original exact PUT,
+record any recovery claim owner, admit at most one replacement, and store the
+verified receipt version. Keep the fixed key and its CAS version chain for the
+life of the scope. Each new operation replaces a terminal record by CAS. After
+that transition, recovery for the previous ULID is indeterminate. This path
+proves an exact currently selected candidate. It uses at most 64 retained
+predecessor snapshots and 4,096 witness entries to prove batch freshness, with
+a 256 KiB journal limit, 1 MiB snapshot limit, and 64 KiB ledger entry limit.
+Snapshot lengths and digests bind the staged candidate and its predecessor to
+the exact logical pointer bytes recorded before each publication CAS.
+
+A lost takeover reply is recoverable when the pointer has the recorded
+takeover acquisition and the exact unchanged predecessor. A restart that
+finds replacement admission spent either verifies the selected replacement or
+seals its recorded condition and returns an indeterminate outcome. A crash
+during reservation or staging can leave a record without original admission.
+A crash between staging the replacement's immutable snapshot and recording its
+admission can leave an occupied snapshot key. Recovery stops in both cases.
+Treat malformed or missing evidence and ambiguous journal confirmations as
+indeterminate.
+
+Dedicate the workspace to this API. Keep all selected ancestry, journal
+evidence, ledger inputs, and staged projection artifacts under immutable
+retention for this experiment. Exclude restore, manual key edits, and
+reclamation, including cleanup of abandoned snapshots and deltas. The journal
+does not authorize replay or turn an unselected snapshot into history. A
+selected manifest and its canonical predecessors remain the replay authority.
+Existing effect and write entry points refuse a durable workspace journal.
+No runtime wiring enables this path.
+
 ## Delta Tombstone Rollout (Two Phase)
 
 The orchestration fold removes rows (consumed dispatch outbox entries, expired

@@ -23,7 +23,7 @@ use crate::paths::{
 
 // shortcut: scan up to 64 snapshots and 4096 events, use an indexed freshness proof for longer histories.
 const MAX_PREDECESSOR_SNAPSHOTS: usize = 64;
-const MAX_PREDECESSOR_EVENTS: usize = 4096;
+pub(super) const MAX_PREDECESSOR_EVENTS: usize = 4096;
 
 /// A claimed push acknowledgment and the live lease the caller now owns.
 pub struct ClaimedPushAcknowledgment {
@@ -87,9 +87,15 @@ pub(super) struct OriginalPushPut {
 }
 
 #[derive(Clone, Copy)]
+pub(super) enum PushCaptureTarget<'a> {
+    Request(&'a OnceLock<OriginalPushPut>),
+    Durable(super::DurableAdmission<'a>),
+}
+
+#[derive(Clone, Copy)]
 pub(super) struct PushCapture<'a> {
-    pub(super) output: &'a OnceLock<OriginalPushPut>,
-    pub(super) predecessor_snapshot: &'a Bytes,
+    pub(super) target: PushCaptureTarget<'a>,
+    pub(super) predecessor_snapshot: Option<&'a Bytes>,
     pub(super) delta_id: Option<&'a str>,
 }
 
@@ -168,7 +174,7 @@ impl MicroCompactor {
                 event_paths,
                 capabilities,
                 guard,
-                eligible.then_some(&capture),
+                eligible.then_some(PushCaptureTarget::Request(&capture)),
             )
             .await
         {
@@ -221,7 +227,7 @@ impl MicroCompactor {
             u32::try_from(witness.events.len()).unwrap_or(u32::MAX)
         });
         let (manifest, pointer_version) = if let Some(predecessor) = predecessor {
-            self.replace_sealed_attempt(candidate, &predecessor, &claim)
+            self.replace_sealed_attempt(candidate, Some(&predecessor), &claim, None)
                 .await?
         } else {
             claim
@@ -255,6 +261,7 @@ impl MicroCompactor {
         Option<OrchestrationManifest>,
     )> {
         self.validate_claimed_push_mode()?;
+        super::refuse_durable_push_journal(&self.storage).await?;
         let WritePrecondition::MatchesVersion(original_version) = &put.condition else {
             return Err(refused("original PUT has no exact match predicate"));
         };
@@ -301,13 +308,14 @@ impl MicroCompactor {
             None
         } else {
             let event_ids = self
-                .verify_push_witness(&self.read_exact_candidate(put).await?)
+                .verify_push_witness(&self.read_exact_candidate(put).await?, None)
                 .await?;
             Some(
                 self.prove_batch_fresh(
                     observed.decoded.selected()?,
-                    &put.predecessor_snapshot,
+                    Some(&put.predecessor_snapshot),
                     &event_ids,
+                    false,
                 )
                 .await?,
             )
@@ -323,7 +331,7 @@ impl MicroCompactor {
         }
         let manifest = self.read_exact_candidate(put).await?;
         if applied {
-            self.verify_push_witness(&manifest).await?;
+            self.verify_push_witness(&manifest, None).await?;
         }
         Ok((claimed, manifest, predecessor))
     }
@@ -354,9 +362,10 @@ impl MicroCompactor {
         Ok(manifest)
     }
 
-    async fn verify_push_witness(
+    pub(super) async fn verify_push_witness(
         &self,
         manifest: &OrchestrationManifest,
+        max_event_bytes: Option<usize>,
     ) -> Result<BTreeSet<String>> {
         let witness = manifest
             .publication_witness
@@ -367,7 +376,9 @@ impl MicroCompactor {
             .iter()
             .map(|event| event.path.clone())
             .collect::<Vec<_>>();
-        let events = self.load_compaction_events(&paths, None).await?;
+        let events = self
+            .load_compaction_events_with_limit(&paths, None, max_event_bytes)
+            .await?;
         let events = events
             .into_iter()
             .map(|(_, event)| event)
@@ -382,21 +393,25 @@ impl MicroCompactor {
         Ok(events.into_iter().map(|event| event.event_id).collect())
     }
 
-    async fn prove_batch_fresh(
+    pub(super) async fn prove_batch_fresh(
         &self,
         pointer: &OrchestrationManifestPointer,
-        expected_head: &Bytes,
+        expected_head: Option<&Bytes>,
         batch_ids: &BTreeSet<String>,
+        bounded: bool,
     ) -> Result<OrchestrationManifest> {
         let mut ancestry = SelectedAncestry::new(&self.storage, pointer)?;
         let mut head = None;
         let mut remaining_events = MAX_PREDECESSOR_EVENTS;
         for _ in 0..MAX_PREDECESSOR_SNAPSHOTS {
-            let Some((_, bytes, manifest)) = ancestry.next().await? else {
+            let Some((_, bytes, manifest)) = ancestry
+                .next_with_limit(bounded.then_some(super::durable_push::MAX_SNAPSHOT_BYTES))
+                .await?
+            else {
                 break;
             };
             if head.is_none() {
-                if bytes != *expected_head {
+                if expected_head.is_some_and(|expected| bytes != *expected) {
                     return Err(refused(
                         "predecessor snapshot changed since the original PUT",
                     ));
@@ -430,7 +445,10 @@ impl MicroCompactor {
                 )
                 .ok_or_else(|| refused("predecessor witness budget exhausted"))?;
             if !self
-                .verify_push_witness(&manifest)
+                .verify_push_witness(
+                    &manifest,
+                    bounded.then_some(super::durable_push::MAX_EVENT_BYTES),
+                )
                 .await?
                 .is_disjoint(batch_ids)
             {
@@ -445,11 +463,12 @@ impl MicroCompactor {
         ))
     }
 
-    async fn replace_sealed_attempt(
+    pub(super) async fn replace_sealed_attempt(
         &self,
         mut candidate: OrchestrationManifest,
-        predecessor: &OrchestrationManifest,
+        predecessor: Option<&OrchestrationManifest>,
         claim: &claim::ClaimedPointer<'_>,
+        capture: Option<PushCapture<'_>>,
     ) -> Result<(OrchestrationManifest, String)> {
         claim.verify(&self.storage, &claim.version).await?;
         let (sequence, _) = claim
@@ -466,16 +485,13 @@ impl MicroCompactor {
         let result = self
             .publish_manifest(
                 &candidate,
-                Some(predecessor),
+                predecessor,
                 &claim.version,
-                Some(claim.decoded.selected()?),
+                predecessor.map(|_| claim.decoded.selected()).transpose()?,
                 Some(&claim.decoded.logical_bytes),
                 Some(sequence.get()),
                 Some(orchestration_compaction_lock_path()),
-                Some(PublicationAuthority::ClaimedPush {
-                    claim,
-                    capture: None,
-                }),
+                Some(PublicationAuthority::ClaimedPush { claim, capture }),
             )
             .await?;
         let version = result
@@ -485,7 +501,10 @@ impl MicroCompactor {
     }
 }
 
-async fn release_failed_push(lease: LockGuard<dyn StorageBackend>, error: Error) -> Error {
+pub(super) async fn release_failed_push(
+    lease: LockGuard<dyn StorageBackend>,
+    error: Error,
+) -> Error {
     if let Err(cause) = lease.release().await {
         tracing::warn!(%cause, "could not release claimed push lease after compaction error");
     }

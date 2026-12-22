@@ -83,6 +83,7 @@ pub(in crate::orchestration) enum ReadPointer {
     Manifest { legacy_effects: bool },
     Versioned,
     Claim,
+    DurableClaim,
     LegacyWrite,
     LegacyEffects,
 }
@@ -155,28 +156,38 @@ pub(super) async fn read_if_present(
     mode: ReadPointer,
 ) -> Result<Option<PointerObservation>> {
     let path = orchestration_manifest_pointer_path();
+    let legacy_effects = matches!(
+        mode,
+        ReadPointer::LegacyWrite
+            | ReadPointer::LegacyEffects
+            | ReadPointer::Manifest {
+                legacy_effects: true
+            }
+    );
+    if legacy_effects {
+        super::service::refuse_durable_push_journal(storage).await?;
+    }
+    let claims = matches!(mode, ReadPointer::Claim | ReadPointer::DurableClaim);
+    let byte_limit = if matches!(mode, ReadPointer::DurableClaim) {
+        64 * 1024
+    } else {
+        usize::MAX
+    };
     // Preserve the legacy byte budget, including noncanonical JSON. Before enabling
     // envelope writes, inventory retained pointer sizes and derive the transport cap
     // from the writer's maximum payload and claim sizes. A typed size refusal
     // must preserve a raw-only route for oversized historical pointers without
     // normalizing their bytes or downgrading claimed reads.
-    match storage.get_bounded_with_meta(path, usize::MAX).await {
+    match storage.get_bounded_with_meta(path, byte_limit).await {
         Ok((bytes, meta)) => {
             let body_size = bytes.len() as u64;
             let decoded = decode(bytes)?;
-            if matches!(
-                mode,
-                ReadPointer::LegacyWrite
-                    | ReadPointer::LegacyEffects
-                    | ReadPointer::Manifest {
-                        legacy_effects: true
-                    }
-            ) {
+            if legacy_effects {
                 decoded.require_unclaimed()?;
             }
             if meta.version.is_empty()
                 || meta.size != body_size
-                || (matches!(mode, ReadPointer::Claim) && matches!(meta.version.trim(), "" | "*"))
+                || (claims && matches!(meta.version.trim(), "" | "*"))
             {
                 return Err(invalid("inconsistent metadata for pointer body"));
             }
@@ -188,7 +199,7 @@ pub(super) async fn read_if_present(
         Err(CoreError::NotFound(_) | CoreError::ResourceNotFound { .. }) => return Ok(None),
         Err(CoreError::UnsupportedOperation {
             operation: "get_bounded_with_meta",
-        }) if !matches!(mode, ReadPointer::Claim) => {}
+        }) if !claims => {}
         Err(error) => return Err(error.into()),
     }
 

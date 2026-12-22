@@ -157,6 +157,13 @@ impl<'a> SelectedAncestry<'a> {
     pub(crate) async fn next(
         &mut self,
     ) -> crate::error::Result<Option<(String, bytes::Bytes, OrchestrationManifest)>> {
+        self.next_with_limit(None).await
+    }
+
+    pub(crate) async fn next_with_limit(
+        &mut self,
+        max_snapshot_bytes: Option<usize>,
+    ) -> crate::error::Result<Option<(String, bytes::Bytes, OrchestrationManifest)>> {
         use crate::error::Error;
         let Some(path) = self.path.take() else {
             return Ok(None);
@@ -172,7 +179,17 @@ impl<'a> SelectedAncestry<'a> {
                 "non-canonical manifest predecessor path",
             ));
         }
-        let bytes = self.storage.get_raw(&path).await?;
+        let bytes = if let Some(limit) = max_snapshot_bytes {
+            let (bytes, meta) = self.storage.get_bounded_with_meta(&path, limit).await?;
+            if meta.size != bytes.len() as u64 {
+                return Err(Error::serialization(
+                    "inconsistent manifest evidence metadata",
+                ));
+            }
+            bytes
+        } else {
+            self.storage.get_raw(&path).await?
+        };
         let manifest: OrchestrationManifest = serde_json::from_slice(&bytes).map_err(|e| {
             Error::serialization(format!("invalid selected manifest at {path}: {e}"))
         })?;

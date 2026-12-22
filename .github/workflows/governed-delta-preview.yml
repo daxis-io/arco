@@ -196,6 +196,4 @@ jobs:
           ARCO_DATAFUSION_PROOF_PROVIDER: ${{ runner.temp }}/governed-delta-datafusion-target/debug/governed-delta-datafusion
         run: |
           cargo test --locked -p arco-api --test unity_catalog_table_read_production \
-            datafusion_delta_read::external_datafusion_guard_and_revocation_flows_fail_closed_over_loopback_http -- --exact
-          cargo test --locked -p arco-api --test unity_catalog_table_read_production \
-            datafusion_delta_read::external_datafusion_reads_pinned_delta_and_resumes_over_loopback_http -- --ignored --exact
+            datafusion_delta_read:: -- --include-ignored

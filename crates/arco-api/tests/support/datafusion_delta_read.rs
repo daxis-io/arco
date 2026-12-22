@@ -195,14 +195,13 @@ async fn run_external_reader(
     for (key, value) in extra_env {
         cmd.env(key, value);
     }
+    cmd.arg("-B").arg(reader_script_path());
     if let Some(provider) = std::env::var_os("ARCO_DATAFUSION_PROOF_PROVIDER") {
         cmd.arg("--provider-bin").arg(provider);
     } else {
         cmd.arg("--transport-only");
     }
     let output = cmd
-        .arg("-B")
-        .arg(reader_script_path())
         .arg("--base-url")
         .arg(base_url)
         .arg("--table")

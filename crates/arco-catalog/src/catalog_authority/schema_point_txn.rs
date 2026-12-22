@@ -57,6 +57,6 @@ mod tests;
 mod fixture;
 #[cfg(feature = "test-utils")]
 pub use fixture::{
-    SchemaCreateFixture, interpret_schema_fixture, rename_fixture_name_key, rename_fixture_rows,
-    schema_fixture_rows,
+    SchemaCreateFixture, interpret_schema_fixture, rename_fixture_name_key, rename_fixture_row_key,
+    rename_fixture_rows, schema_fixture_rows,
 };

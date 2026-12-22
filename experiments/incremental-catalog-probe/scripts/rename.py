@@ -7,21 +7,31 @@ import hashlib
 import json
 from pathlib import Path
 import sys
+import tempfile
+
+sys.dont_write_bytecode = True
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "scripts/tests"))
 from moraine_one_put_loopback import Actor, Fixture  # noqa: E402
 
 
-def run(fixture, executable, workspace, command, args):
-    with Actor(fixture, executable, command, workspace, f"framed-{command}", args) as actor:
+class RenameFixture(Fixture):
+    def dispatch(self, actor, row, body):
+        if actor.label == "rename-verify" and row["method"] not in ("GET", "HEAD"):
+            return 405, {}, b""
+        return super().dispatch(actor, row, body)
+
+
+def run(fixture, executable, command, args):
+    with Actor(fixture, executable, command, "rename-fixture", f"framed-{command}", args) as actor:
         result, rows = actor.collect()
     assert result["status"] == "passed", result
     return result["value"], rows
 
 
-def arm(executable, workspace, count):
-    fixture = Fixture()
-    run_result, trace = run(fixture, executable, workspace, "rename-run", (str(count),))
+def arm(executable, mode, count):
+    fixture = RenameFixture()
+    run_result, trace = run(fixture, executable, "rename-run", (mode, str(count)))
     acks = run_result["acks"]
     samples = run_result["samples"]
     phases = {}
@@ -36,11 +46,15 @@ def arm(executable, workspace, count):
         sample["request_body_bytes"] = sum(row["bytes"] for row in rows)
         sample["response_body_bytes"] = sum(row["response_bytes"] for row in rows)
         phases.setdefault(phase, []).append(sample)
+        if phase in ("pack", "checkpoint"):
+            puts = [row for row in rows if row["method"] == "PUT"]
+            assert len(puts) == 2 and all(row["applied"] for row in puts), rows
+            assert puts[0]["if_none_match"] == "*" and puts[1]["if_match"], puts
         if phase == "foreground":
             puts = [row for row in rows if row["method"] == "PUT"]
-            assert len(puts) == (5 if workspace == "rename-stock" else 1), rows
+            assert len(puts) == (5 if mode == "stock" else 1), rows
             assert puts[-1]["if_match"] and puts[-1]["applied"], puts
-            if workspace != "rename-stock":
+            if mode != "stock":
                 work = sample["work"]["storage"]
                 assert work["put_attempts"] == 1, work
                 assert (
@@ -48,20 +62,22 @@ def arm(executable, workspace, count):
                     == work["head_reads"]
                 ), rows
     assert len(acks) == len(phases["foreground"]) == count
-    if workspace == "rename-repin":
+    if mode == "repin":
         assert all(s["work"]["storage"]["head_reads"] == 1 for s in phases["foreground"])
-    if workspace == "rename-continuation":
+    if mode == "continuation":
         assert phases["foreground"][0]["work"]["storage"]["head_reads"] == 1
         assert all(
             s["work"]["offered_successor"] and s["work"]["storage"]["head_reads"] == 0
             for s in phases["foreground"][1:]
         )
-    if workspace != "rename-stock":
+    if mode != "stock":
         assert len(phases["pack"]) == count // 3 and len(phases["checkpoint"]) == 1
-    verification, verify_trace = run(
-        fixture, executable, workspace, "rename-verify",
-        (str(count), json.dumps(acks, separators=(",", ":"))),
-    )
+    with tempfile.TemporaryDirectory(prefix="arco-rename-") as directory:
+        acknowledgments = Path(directory) / "acks.json"
+        acknowledgments.write_text(json.dumps(acks, separators=(",", ":")), encoding="utf-8")
+        verification, verify_trace = run(
+            fixture, executable, "rename-verify", (mode, str(count), str(acknowledgments)),
+        )
     assert verification["verified"] == count
     assert all(row["method"] in ("GET", "HEAD") for row in verify_trace), verify_trace
     return {
@@ -81,10 +97,9 @@ def main():
     workloads = {}
     for count in (6, 12):
         arms = {
-            workspace: arm(actor, workspace, count)
-            for workspace in ("rename-stock", "rename-repin", "rename-continuation")
+            mode: arm(actor, mode, count) for mode in ("stock", "repin", "continuation")
         }
-        reference = arms["rename-stock"]["responses"]
+        reference = arms["stock"]["responses"]
         assert all(result["responses"] == reference for result in arms.values())
         workloads[count] = arms
     with actor.open("rb") as stream:
@@ -92,7 +107,9 @@ def main():
     print(json.dumps({
         "actor_sha256": actor_sha,
         "workloads": workloads,
-        "scope": "loopback only, no Parquet or reclamation, scheduled packs between renames",
+        "scope": "single-writer loopback with scheduled packs between renames",
+        "maintenance": "four or fewer packs followed by an explicit checkpoint",
+        "unmeasured": ["post-combined-pack-checkpoint rename", "Parquet", "reclamation"],
     }, indent=2))
 
 

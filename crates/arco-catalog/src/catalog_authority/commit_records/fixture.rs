@@ -5,9 +5,9 @@ use crate::authz::ownership::WriteIdentity;
 use crate::catalog_authority::schema_point_txn::SchemaCreateFixture;
 use crate::catalog_authority::schema_point_txn::SchemaPointTxn;
 use crate::catalog_authority::{
-    CATALOG_PARQUET_PROJECTION_CONSUMER_ID, FrozenCommand, FrozenMutation, ReceiptLifetime,
-    StoredReceipt, commit_record_bytes, create_schema, encode_json, freeze_mutation, load_receipt,
-    rename_table,
+    CATALOG_PARQUET_PROJECTION_CONSUMER_ID, FrozenCommand, FrozenMutation, MutationResponseV1,
+    ReceiptLifetime, StoredReceipt, commit_record_bytes, create_schema, encode_json,
+    freeze_mutation, load_receipt, rename_table,
 };
 use crate::error::{CatalogError, Result};
 use crate::{ProjectionIntentV1, StateScope, WriteOptions};
@@ -196,57 +196,7 @@ async fn prepare_with_gate(
             intent: None,
         });
     }
-    let response = match &frozen.command {
-        FrozenCommand::CreateSchema {
-            id,
-            catalog,
-            name,
-            description,
-            properties,
-            storage_root,
-        } => {
-            let owner = identity.owner_for_create();
-            if owner.is_some() && !owners_allowed {
-                return Err(CatalogError::InvariantViolation {
-                    message: "owner without format permit".into(),
-                });
-            }
-            create_schema(
-                txn,
-                id,
-                catalog,
-                name,
-                description.clone(),
-                properties.clone(),
-                storage_root.clone(),
-                frozen.occurred_at_ms,
-                owner.as_deref(),
-            )
-            .await?
-        }
-        FrozenCommand::RenameTable {
-            catalog,
-            schema,
-            name,
-            new_name,
-        } => {
-            rename_table(
-                txn,
-                catalog,
-                schema,
-                name,
-                new_name,
-                frozen.occurred_at_ms,
-                owners_allowed,
-            )
-            .await?
-        }
-        _ => {
-            return Err(CatalogError::InvariantViolation {
-                message: "unsupported point commit fixture".into(),
-            });
-        }
-    };
+    let response = interpret_point_command(txn, frozen, &identity, owners_allowed).await?;
     let binding = identity.record_binding(frozen.family, &frozen.digest)?;
     let (receipt, expiry, audit) = commit_record_bytes(
         frozen,
@@ -274,7 +224,76 @@ async fn prepare_with_gate(
     })
 }
 
+async fn interpret_point_command(
+    txn: &mut impl SchemaPointTxn,
+    frozen: &FrozenMutation,
+    identity: &WriteIdentity,
+    owners_allowed: bool,
+) -> Result<MutationResponseV1> {
+    match &frozen.command {
+        FrozenCommand::CreateSchema {
+            id,
+            catalog,
+            name,
+            description,
+            properties,
+            storage_root,
+        } => {
+            let owner = identity.owner_for_create();
+            if owner.is_some() && !owners_allowed {
+                return Err(CatalogError::InvariantViolation {
+                    message: "owner without format permit".into(),
+                });
+            }
+            create_schema(
+                txn,
+                id,
+                catalog,
+                name,
+                description.clone(),
+                properties.clone(),
+                storage_root.clone(),
+                frozen.occurred_at_ms,
+                owner.as_deref(),
+            )
+            .await
+        }
+        FrozenCommand::RenameTable {
+            catalog,
+            schema,
+            name,
+            new_name,
+        } => {
+            rename_table(
+                txn,
+                catalog,
+                schema,
+                name,
+                new_name,
+                frozen.occurred_at_ms,
+                owners_allowed,
+            )
+            .await
+        }
+        _ => Err(CatalogError::InvariantViolation {
+            message: "unsupported point commit fixture".into(),
+        }),
+    }
+}
+
 impl FrozenPointCommit {
+    /// The production receipt key bound to the frozen request.
+    #[must_use]
+    pub fn receipt_key(&self) -> &[u8] {
+        &self.0.receipt_key
+    }
+
+    /// The projection intent identity bound to the frozen request.
+    #[must_use]
+    pub fn intent_id(&self) -> &str {
+        &self.0.operation_id
+    }
+
     /// Runs this fixture request through the stock format-9 writer and retry loop.
     ///
     /// # Errors

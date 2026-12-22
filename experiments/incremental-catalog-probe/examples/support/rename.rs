@@ -8,7 +8,7 @@ use arco_catalog::catalog_authority::commit_records::{
     FrozenPointCommit, PointCommitContext, freeze_rename_commit,
 };
 use arco_catalog::catalog_authority::schema_point_txn::{
-    rename_fixture_name_key, rename_fixture_rows,
+    rename_fixture_name_key, rename_fixture_row_key, rename_fixture_rows,
 };
 use arco_catalog::state_store::{ArcoStateTxn, ControlMvpStateStore, TxnOptions};
 use arco_catalog::{
@@ -70,14 +70,18 @@ pub(super) async fn run(
     authority: &Authority,
     workspace: &str,
     command: &str,
+    arm: &str,
     count: usize,
     plan: Option<String>,
 ) -> Result<Value> {
-    let (indexed, keep_successor) = match workspace {
-        "rename-stock" => (false, false),
-        "rename-repin" => (true, false),
-        "rename-continuation" => (true, true),
-        _ => return Err("dedicated rename fixture scope required".into()),
+    if workspace != "rename-fixture" {
+        return Err("dedicated rename fixture scope required".into());
+    }
+    let (indexed, keep_successor) = match arm {
+        "stock" => (false, false),
+        "repin" => (true, false),
+        "continuation" => (true, true),
+        _ => return Err("unsupported rename arm".into()),
     };
     if !matches!(count, 6 | 12) {
         return Err("rename work requires 6 or 12 tables".into());
@@ -100,31 +104,68 @@ pub(super) async fn run(
     let scope = StateScope::new("moraine", workspace, "catalog");
     let stock = ControlCatalogAuthority::new(storage.clone(), scope.clone())?
         .with_projection_notifier(Arc::new(NoDelivery));
-    let store = ControlMvpStateStore::new(storage.clone(), scope)?;
+    let store = ControlMvpStateStore::new(storage.clone(), scope.clone())?;
     let context = PointCommitContext::new(storage.clone());
 
     if command == "rename-verify" {
-        let acks: Vec<Ack> = serde_json::from_str(&plan.ok_or("missing acknowledgments")?)?;
+        let input = std::fs::File::open(plan.ok_or("missing acknowledgment file")?)?;
+        let acks: Vec<Ack> = serde_json::from_reader(std::io::BufReader::new(input))?;
         if acks.len() != count {
             return Err("unexpected acknowledgment count".into());
         }
+        let final_token = acks.last().and_then(|ack| ack.token.clone());
         for (index, ack) in acks.into_iter().enumerate() {
             let target = format!("tables-renamed-{index:04}");
             let request = rename(&caller, index, &target)?;
             let expected = serde_json::to_vec(&ack.response)?;
             if indexed {
                 let token = ack.token.ok_or("missing indexed token")?;
-                if ack.records.len() != 4 || token.revision() != index as u64 + 1 {
+                let table_id = format!("table-{index:04}");
+                let old = format!("tables-{index:04}");
+                let records = ack
+                    .records
+                    .into_iter()
+                    .map(|(key, bytes, _)| (key, bytes))
+                    .collect::<std::collections::BTreeMap<_, _>>();
+                let row_key = production::key(&rename_fixture_row_key(&table_id));
+                let new_key = production::key(&rename_fixture_name_key(&target));
+                let receipt_key = production::key(request.receipt_key());
+                let intent_key = format!("outbox/{}", request.intent_id());
+                if records.len() != 4 || token.revision() != index as u64 + 1 {
                     return Err("wrong selected revision or record count".into());
                 }
-                for (key, bytes, _) in ack.records {
-                    if authority.get_at(&token, &key).await?.0 != Some(bytes) {
+                for key in [&row_key, &new_key, &receipt_key, &intent_key] {
+                    let bytes = records
+                        .get(key)
+                        .ok_or("missing rename record at expected key")?;
+                    if authority.get_at(&token, key).await?.0.as_ref() != Some(bytes) {
                         return Err("exact indexed record differs from acknowledged record".into());
                     }
                 }
-                let old = production::key(&rename_fixture_name_key(&format!("tables-{index:04}")));
-                if authority.get_at(&token, &old).await?.0.is_some() {
-                    return Err("old table name survived in the exact renamed revision".into());
+                let row = records.get(&row_key).ok_or("missing table row")?;
+                let intent: ProjectionIntentV1 =
+                    serde_json::from_slice(records.get(&intent_key).ok_or("missing intent")?)?;
+                if serde_json::from_slice::<Value>(row)? != ack.response["value"]
+                    || intent.intent_id() != request.intent_id()
+                    || intent.source_logical_sequence() != token.revision()
+                    || intent.source_authority_manifest_id() != token.logical_id()
+                    || intent.source_scope() != &scope
+                {
+                    return Err(
+                        "indexed table row or projection intent differs from its source".into(),
+                    );
+                }
+                let old_key = production::key(&rename_fixture_name_key(&old));
+                let final_token = final_token.as_ref().ok_or("missing final indexed token")?;
+                for revision in [&token, final_token] {
+                    if authority.get_at(revision, &old_key).await?.0.is_some()
+                        || authority.get_at(revision, &new_key).await?.0.as_deref()
+                            != Some(table_id.as_bytes())
+                    {
+                        return Err(
+                            "indexed name mapping differs from the acknowledged rename".into()
+                        );
+                    }
                 }
                 let measured = commit::execute_cached(authority, &context, &request).await?;
                 if !measured.duplicate
@@ -141,6 +182,21 @@ pub(super) async fn run(
                     != ack.response
                 {
                     return Err("stock replay differs from acknowledgment".into());
+                }
+                let old = format!("tables-{index:04}");
+                let table_id = format!("table-{index:04}");
+                if stock
+                    .get_table("parent", "existing_000000", &old)
+                    .await?
+                    .is_some()
+                    || stock
+                        .get_table("parent", "existing_000000", &target)
+                        .await?
+                        .is_none_or(|table| table.id != table_id)
+                {
+                    return Err(
+                        "final stock name mapping differs from the acknowledged rename".into(),
+                    );
                 }
             }
         }

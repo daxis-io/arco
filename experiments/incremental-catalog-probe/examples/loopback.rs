@@ -76,12 +76,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     let value = match command {
         "rename-run" | "rename-verify" => {
+            let arm = args.next().ok_or("rename arm required")?;
             let count = args.next().ok_or("rename count required")?.parse()?;
             rename::run(
                 storage.clone(),
                 &authority,
                 &workspace,
                 command,
+                &arm,
                 count,
                 args.next(),
             )

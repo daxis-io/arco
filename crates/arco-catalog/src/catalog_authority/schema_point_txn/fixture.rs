@@ -117,6 +117,12 @@ pub fn rename_fixture_name_key(name: &str) -> Vec<u8> {
     name_index_key(TABLE_KIND, Some("seed_000000"), name)
 }
 
+/// The production table row key for a stable table ID.
+#[must_use]
+pub fn rename_fixture_row_key(id: &str) -> Vec<u8> {
+    object_key(TABLE_KIND, id)
+}
+
 /// Returns deterministic production rows for a bounded table-rename workload.
 ///
 /// # Errors

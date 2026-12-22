@@ -458,7 +458,7 @@ impl Fixture {
         serde_json::from_slice(&bytes.expect("manifest")).expect("manifest JSON")
     }
 
-    async fn put<T: serde::Serialize>(&self, path: &str, value: &T) {
+    async fn put<T: serde::Serialize + Sync>(&self, path: &str, value: &T) {
         let bytes = Bytes::from(serde_json::to_vec(value).expect("encode"));
         self.storage
             .put_raw(path, bytes, WritePrecondition::None)

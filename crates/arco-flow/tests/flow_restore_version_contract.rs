@@ -18,6 +18,15 @@
 //! - A fresh physical allocation has the same logical tenant/workspace key
 //!   layout but a distinct version namespace, so old allocation tokens do not
 //!   authorize writes or matches in the fresh allocation.
+//! - Each distinct allocation is modeled by a separate backend instance. A
+//!   `ScopedStorage` handle retains the backend instance it was created with,
+//!   so the retained old handle routes writes only to the old allocation. This
+//!   models handle/backend affinity but not a provider-side shared namespace or
+//!   object-store routing layer; production routing is outside this fixture.
+//! - The mutation log records every successful `put` (including a rewrite of
+//!   identical bytes, which leaves a content-derived version unchanged) and
+//!   every successful `delete`, so negative tests can distinguish a rejected
+//!   restore from an in-place rewrite that preserves bytes and version.
 //!
 //! Flow's public restore and provisioning entry points have no explicit
 //! physical-allocation parameter. `restore_selected_cut` only accepts a
@@ -65,6 +74,21 @@ struct RecordedWrite {
 }
 
 #[derive(Debug, Clone)]
+enum RecordedMutation {
+    Put(RecordedWrite),
+    Delete { path: String },
+}
+
+impl RecordedMutation {
+    fn path(&self) -> &str {
+        match self {
+            Self::Put(write) => &write.path,
+            Self::Delete { path } => path,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
 struct StoredObject {
     data: Bytes,
     version: String,
@@ -75,7 +99,7 @@ struct StoredObject {
 struct ContentVersionedBackend {
     allocation: String,
     objects: RwLock<BTreeMap<String, StoredObject>>,
-    writes: Mutex<Vec<RecordedWrite>>,
+    mutations: Mutex<Vec<RecordedMutation>>,
 }
 
 impl ContentVersionedBackend {
@@ -83,7 +107,7 @@ impl ContentVersionedBackend {
         Self {
             allocation: allocation.to_owned(),
             objects: RwLock::new(BTreeMap::new()),
-            writes: Mutex::new(Vec::new()),
+            mutations: Mutex::new(Vec::new()),
         }
     }
 
@@ -97,7 +121,54 @@ impl ContentVersionedBackend {
     }
 
     fn recorded_writes(&self) -> Vec<RecordedWrite> {
-        self.writes.lock().expect("write log").clone()
+        self.mutations
+            .lock()
+            .expect("mutation log")
+            .iter()
+            .filter_map(|mutation| match mutation {
+                RecordedMutation::Put(write) => Some(write.clone()),
+                RecordedMutation::Delete { .. } => None,
+            })
+            .collect()
+    }
+
+    fn mutation_count(&self) -> usize {
+        self.mutations.lock().expect("mutation log").len()
+    }
+
+    fn mutations_since(&self, start: usize) -> Vec<RecordedMutation> {
+        self.mutations
+            .lock()
+            .expect("mutation log")
+            .iter()
+            .skip(start)
+            .cloned()
+            .collect()
+    }
+
+    fn destination_scope_mutations_since(&self, start: usize) -> Vec<RecordedMutation> {
+        let scope_prefix = scope_prefix();
+        let mut destination = Vec::new();
+        for mutation in self.mutations_since(start) {
+            let path = mutation.path();
+            if path == orchestration_compaction_lock_path() {
+                continue;
+            }
+            assert!(
+                path.starts_with(&scope_prefix),
+                "unexpected mutation outside destination scope: {path}"
+            );
+            destination.push(mutation);
+        }
+        destination
+    }
+
+    fn assert_no_destination_mutations_since(&self, start: usize, context: &str) {
+        let mutations = self.destination_scope_mutations_since(start);
+        assert!(
+            mutations.is_empty(),
+            "{context}: unexpected successful destination-scope mutations: {mutations:?}"
+        );
     }
 }
 
@@ -176,14 +247,14 @@ impl StorageBackend for ContentVersionedBackend {
             },
         );
         drop(objects);
-        self.writes
+        self.mutations
             .lock()
             .map_err(|_| lock_poisoned())?
-            .push(RecordedWrite {
+            .push(RecordedMutation::Put(RecordedWrite {
                 path: path.to_owned(),
                 data,
                 precondition,
-            });
+            }));
         Ok(WriteResult::Success { version })
     }
 
@@ -192,6 +263,12 @@ impl StorageBackend for ContentVersionedBackend {
             .write()
             .map_err(|_| lock_poisoned())?
             .remove(path);
+        self.mutations
+            .lock()
+            .map_err(|_| lock_poisoned())?
+            .push(RecordedMutation::Delete {
+                path: path.to_owned(),
+            });
         Ok(())
     }
 
@@ -248,8 +325,12 @@ fn rejected_version(
     }
 }
 
+fn scope_prefix() -> String {
+    format!("tenant={TENANT}/workspace={WORKSPACE}/")
+}
+
 fn physical_key(path: &str) -> String {
-    format!("tenant={TENANT}/workspace={WORKSPACE}/{path}")
+    format!("{}{path}", scope_prefix())
 }
 
 fn run_event(run_id: &str) -> OrchestrationEvent {
@@ -274,9 +355,12 @@ fn run_event(run_id: &str) -> OrchestrationEvent {
 async fn append_event(storage: &ScopedStorage, event: &OrchestrationEvent) -> Result<String> {
     let path = LedgerWriter::event_path(event);
     let bytes = Bytes::from(serde_json::to_vec(event).expect("event serializes"));
-    storage
-        .put_raw(&path, bytes, WritePrecondition::DoesNotExist)
-        .await?;
+    success_version(
+        storage
+            .put_raw(&path, bytes, WritePrecondition::DoesNotExist)
+            .await?,
+        "event append with DoesNotExist",
+    )?;
     Ok(path)
 }
 
@@ -377,7 +461,29 @@ async fn provisioning_and_exact_restore_repeat_content_derived_version() -> Resu
     assert_eq!(reservation.0.as_ref(), b"v1");
     let pending_version = pending.1.version;
 
-    let event_path = append_event(&storage, &run_event("restore-contract-run")).await?;
+    let event = run_event("restore-contract-run");
+    let event_path = append_event(&storage, &event).await?;
+    let event_write = backend
+        .recorded_writes()
+        .into_iter()
+        .find(|write| write.path == physical_key(&event_path))
+        .expect("recorded event append");
+    assert!(matches!(
+        event_write.precondition,
+        WritePrecondition::DoesNotExist
+    ));
+    let before_duplicate_event = scoped_snapshot(&storage).await?;
+    let duplicate_append_start = backend.mutation_count();
+    assert!(
+        append_event(&storage, &event).await.is_err(),
+        "event append must require DoesNotExist"
+    );
+    assert_eq!(scoped_snapshot(&storage).await?, before_duplicate_event);
+    backend.assert_no_destination_mutations_since(
+        duplicate_append_start,
+        "duplicate event append rejection",
+    );
+
     compactor.compact_events(vec![event_path]).await?;
     let selected = storage
         .get_bounded_with_meta(POINTER_PATH, usize::MAX)
@@ -565,6 +671,7 @@ async fn stale_expected_version_rejects_before_recreating_pointer_bytes_or_versi
     let cut2_bytes = cut2_pointer.0;
 
     let before_stale = scoped_snapshot(&destination_storage).await?;
+    let stale_restore_start = destination_backend.mutation_count();
     let stale_error = restore_fenced(
         &destination,
         &destination_storage,
@@ -577,6 +684,8 @@ async fn stale_expected_version_rejects_before_recreating_pointer_bytes_or_versi
         stale_error.to_string().contains("destination head changed"),
         "{stale_error}"
     );
+    destination_backend
+        .assert_no_destination_mutations_since(stale_restore_start, "stale restore rejection");
     assert_eq!(scoped_snapshot(&destination_storage).await?, before_stale);
     assert_eq!(destination_storage.get_raw(POINTER_PATH).await?, cut2_bytes);
     assert_eq!(
@@ -589,6 +698,7 @@ async fn stale_expected_version_rejects_before_recreating_pointer_bytes_or_versi
     );
 
     let physical_pointer = physical_key(POINTER_PATH);
+    let stale_lower_start = destination_backend.mutation_count();
     let stale_lower = destination_backend
         .put(
             physical_pointer.as_str(),
@@ -599,6 +709,10 @@ async fn stale_expected_version_rejects_before_recreating_pointer_bytes_or_versi
     assert_eq!(
         precondition_version(stale_lower, "stale lower-layer pointer CAS")?,
         cut2_version
+    );
+    destination_backend.assert_no_destination_mutations_since(
+        stale_lower_start,
+        "stale lower-layer pointer CAS rejection",
     );
     let still_cut2 = destination_storage
         .get_bounded_with_meta(POINTER_PATH, usize::MAX)
@@ -673,10 +787,19 @@ async fn fresh_physical_allocation_cannot_be_addressed_by_old_scope_write() -> R
         })
         .expect("source recorded selected pointer CAS replacing pending");
 
+    // Model limit: allocations are distinct fixture backend instances. A
+    // retained ScopedStorage handle stays bound to its original backend, so
+    // the old-handle write below cannot reach the fresh backend by
+    // construction; this does not model a shared provider routing layer.
+    // Direct cross-allocation precondition probes below submit the old write
+    // explicitly to fresh_backend to show old-scope version tokens cannot
+    // authorize fresh allocation state; the retained old-handle write after
+    // fresh state is installed separately checks handle routing.
     let fresh_backend = Arc::new(ContentVersionedBackend::new("alloc-fresh"));
     let fresh_storage = ScopedStorage::new(fresh_backend.clone(), TENANT, WORKSPACE)?;
     let fresh_compactor = MicroCompactor::new(fresh_storage.clone());
 
+    let empty_replay_start = fresh_backend.mutation_count();
     let empty_replay = precondition_version(
         fresh_backend
             .put(
@@ -690,6 +813,10 @@ async fn fresh_physical_allocation_cannot_be_addressed_by_old_scope_write() -> R
     assert!(empty_replay.is_empty());
     assert!(fresh_storage.list_meta("").await?.is_empty());
     assert!(fresh_backend.recorded_writes().is_empty());
+    fresh_backend.assert_no_destination_mutations_since(
+        empty_replay_start,
+        "old pointer write against empty fresh allocation",
+    );
 
     MicroCompactor::provision_workspace(&fresh_storage).await?;
     let fresh_pending = fresh_storage
@@ -705,7 +832,7 @@ async fn fresh_physical_allocation_cannot_be_addressed_by_old_scope_write() -> R
     );
 
     let fresh_after_provision = scoped_snapshot(&fresh_storage).await?;
-    let fresh_writes_after_provision = fresh_backend.recorded_writes().len();
+    let fresh_mutations_after_provision = fresh_backend.mutation_count();
     let provisioned_replay = precondition_version(
         fresh_backend
             .put(
@@ -722,10 +849,15 @@ async fn fresh_physical_allocation_cannot_be_addressed_by_old_scope_write() -> R
         fresh_after_provision
     );
     assert_eq!(
-        fresh_backend.recorded_writes().len(),
-        fresh_writes_after_provision
+        fresh_backend.mutation_count(),
+        fresh_mutations_after_provision
+    );
+    fresh_backend.assert_no_destination_mutations_since(
+        fresh_mutations_after_provision,
+        "old pointer write against provisioned fresh allocation",
     );
 
+    let stale_pending_start = fresh_backend.mutation_count();
     let stale_pending_error = restore_fenced(
         &fresh_compactor,
         &fresh_storage,
@@ -739,6 +871,10 @@ async fn fresh_physical_allocation_cannot_be_addressed_by_old_scope_write() -> R
             .to_string()
             .contains("destination head changed"),
         "{stale_pending_error}"
+    );
+    fresh_backend.assert_no_destination_mutations_since(
+        stale_pending_start,
+        "stale pending-token restore rejection",
     );
     assert_eq!(
         scoped_snapshot(&fresh_storage).await?,
@@ -759,6 +895,7 @@ async fn fresh_physical_allocation_cannot_be_addressed_by_old_scope_write() -> R
     assert_eq!(restored1.pointer_version, fresh_selected1_version);
 
     let before_stale_cut2 = scoped_snapshot(&fresh_storage).await?;
+    let stale_cut2_start = fresh_backend.mutation_count();
     let stale_cut2_error = restore_fenced(
         &fresh_compactor,
         &fresh_storage,
@@ -772,6 +909,10 @@ async fn fresh_physical_allocation_cannot_be_addressed_by_old_scope_write() -> R
             .to_string()
             .contains("destination head changed"),
         "{stale_cut2_error}"
+    );
+    fresh_backend.assert_no_destination_mutations_since(
+        stale_cut2_start,
+        "stale selected-token restore rejection",
     );
     assert_eq!(scoped_snapshot(&fresh_storage).await?, before_stale_cut2);
 
@@ -793,6 +934,67 @@ async fn fresh_physical_allocation_cannot_be_addressed_by_old_scope_write() -> R
         fresh_backend.version_for(&physical_key(POINTER_PATH), &old_selected2_bytes)
     );
     assert_eq!(restored2.pointer_version, fresh_selected2_version);
+
+    // A write through the retained old ScopedStorage handle, using a valid
+    // precondition for the old allocation's current pointer, must succeed in
+    // the old scope and leave the fresh scope byte-for-byte and version-for-
+    // version unchanged without a successful fresh-scope mutation (including a
+    // same-byte rewrite that would preserve the content-derived version).
+    let fresh_selected_snapshot = scoped_snapshot(&fresh_storage).await?;
+    let fresh_mutation_start = fresh_backend.mutation_count();
+    let old_scope_bytes = Bytes::from_static(br#"{"old-scope":"post-fresh-write"}"#);
+    let old_scope_start = old_backend.mutation_count();
+    let old_scope_version = success_version(
+        old_storage
+            .put_raw(
+                POINTER_PATH,
+                old_scope_bytes.clone(),
+                WritePrecondition::MatchesVersion(old_selected2_version.clone()),
+            )
+            .await?,
+        "retained old-scope pointer write",
+    )?;
+    assert_ne!(old_scope_version, old_selected2_version);
+    assert_eq!(
+        old_scope_version,
+        old_backend.version_for(&physical_key(POINTER_PATH), &old_scope_bytes)
+    );
+    let old_after = old_storage
+        .get_bounded_with_meta(POINTER_PATH, usize::MAX)
+        .await?;
+    assert_eq!(old_after.0, old_scope_bytes);
+    assert_eq!(old_after.1.version, old_scope_version);
+    assert!(
+        old_backend
+            .destination_scope_mutations_since(old_scope_start)
+            .iter()
+            .any(|mutation| matches!(
+                mutation,
+                RecordedMutation::Put(write)
+                    if write.path == physical_pointer
+                        && write.data == old_scope_bytes
+                        && matches!(
+                            &write.precondition,
+                            WritePrecondition::MatchesVersion(version)
+                                if version == &old_selected2_version
+                        )
+            )),
+        "retained old handle write must be recorded in the old allocation"
+    );
+    assert_eq!(
+        fresh_backend.mutation_count(),
+        fresh_mutation_start,
+        "retained old handle must not mutate the fresh allocation"
+    );
+    fresh_backend.assert_no_destination_mutations_since(
+        fresh_mutation_start,
+        "retained old-scope handle write",
+    );
+    assert_eq!(
+        scoped_snapshot(&fresh_storage).await?,
+        fresh_selected_snapshot,
+        "fresh-scope snapshot must be unchanged by an old-scope write"
+    );
     Ok(())
 }
 
@@ -832,6 +1034,7 @@ async fn lower_layer_version_tokens_bind_physical_allocation_and_raw_bytes() -> 
     assert!(fresh_version.starts_with("cv1:alloc-b:"));
     assert_ne!(first_version, fresh_version);
 
+    let rejected_on_fresh_start = allocation_b.mutation_count();
     let rejected_on_fresh = precondition_version(
         allocation_b
             .put(
@@ -843,6 +1046,10 @@ async fn lower_layer_version_tokens_bind_physical_allocation_and_raw_bytes() -> 
         "old allocation token on fresh allocation",
     )?;
     assert_eq!(rejected_on_fresh, fresh_version);
+    allocation_b.assert_no_destination_mutations_since(
+        rejected_on_fresh_start,
+        "old allocation token on fresh allocation",
+    );
     assert_eq!(allocation_b.get(&key).await?, first_bytes);
     assert_eq!(
         allocation_b
@@ -865,6 +1072,7 @@ async fn lower_layer_version_tokens_bind_physical_allocation_and_raw_bytes() -> 
     )?;
     assert_ne!(second_version, first_version);
 
+    let stale_rejection_start = allocation_a.mutation_count();
     let stale_rejection = precondition_version(
         allocation_a
             .put(
@@ -876,6 +1084,8 @@ async fn lower_layer_version_tokens_bind_physical_allocation_and_raw_bytes() -> 
         "stale allocation A token",
     )?;
     assert_eq!(stale_rejection, second_version);
+    allocation_a
+        .assert_no_destination_mutations_since(stale_rejection_start, "stale allocation A token");
     assert_eq!(allocation_a.get(&key).await?, second_bytes);
     assert_eq!(
         allocation_a
@@ -911,6 +1121,7 @@ async fn lower_layer_version_tokens_bind_physical_allocation_and_raw_bytes() -> 
                 )
         })
         .expect("recorded original allocation A write");
+    let replayed_on_fresh_start = allocation_b.mutation_count();
     let replayed_on_fresh = precondition_version(
         allocation_b
             .put(
@@ -922,6 +1133,10 @@ async fn lower_layer_version_tokens_bind_physical_allocation_and_raw_bytes() -> 
         "replayed original allocation A write on allocation B",
     )?;
     assert_eq!(replayed_on_fresh, fresh_version);
+    allocation_b.assert_no_destination_mutations_since(
+        replayed_on_fresh_start,
+        "replayed original allocation A write on allocation B",
+    );
     assert_eq!(allocation_b.get(&key).await?, first_bytes);
     Ok(())
 }

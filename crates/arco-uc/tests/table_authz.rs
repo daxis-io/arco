@@ -10,6 +10,9 @@
 #![allow(clippy::expect_used)]
 #![allow(clippy::too_many_lines)]
 
+#[path = "../../arco-core/tests/support/spy_backend.rs"]
+mod spy_backend;
+
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -26,12 +29,14 @@ use arco_catalog::{
 use arco_core::storage::MemoryBackend;
 use arco_core::{ControlPlaneScope, ScopedStorage};
 use arco_uc::context::UnityCatalogRequestContext;
-use arco_uc::permissions::MetastorePermissionSource;
+use arco_uc::permissions::{CompiledPermissionSource, MetastorePermissionSource};
 use arco_uc::{UnityCatalogState, unity_catalog_router};
 use axum::Router;
 use axum::body::{Body, to_bytes};
 use axum::http::{Request, StatusCode};
+use futures::FutureExt as _;
 use serde_json::{Value, json};
+use spy_backend::{SpyBackend, SpyOp};
 use tower::ServiceExt;
 
 const TENANT: &str = "tenant1";
@@ -149,6 +154,134 @@ async fn revoke(
         )),
     )
     .await;
+}
+
+#[tokio::test]
+async fn permission_refresh_shares_replay_and_isolates_scopes() {
+    const OTHER_TENANT: &str = "tenant2";
+    let memory = Arc::new(MemoryBackend::new());
+    for tenant in [TENANT, OTHER_TENANT] {
+        seed_principal(&scoped(&memory, tenant), "alice").await;
+    }
+    let backend = Arc::new(SpyBackend::new(memory));
+    let source = MetastorePermissionSource::new(backend.clone());
+    let listed = backend.hold_next_list();
+    let mut leader = Box::pin(source.compiled_permissions(TENANT, WORKSPACE));
+    assert!(futures::poll!(&mut leader).is_pending());
+    let mut waiter = Box::pin(source.compiled_permissions(TENANT, WORKSPACE));
+    assert!(futures::poll!(&mut waiter).is_pending());
+
+    let other = source
+        .compiled_permissions(OTHER_TENANT, WORKSPACE)
+        .now_or_never()
+        .expect("other scope must progress while the leader is held")
+        .expect("other scope view");
+    listed.send(Ok(())).expect("release leader");
+    let first = leader
+        .now_or_never()
+        .expect("leader ready")
+        .expect("leader view");
+    let second = waiter
+        .now_or_never()
+        .expect("waiter ready")
+        .expect("waiter view");
+    assert!(Arc::ptr_eq(&first, &second));
+    assert_eq!(first.ledger_watermark, other.ledger_watermark);
+    assert!(!Arc::ptr_eq(&first, &other));
+    let ops = backend.ops();
+    assert_eq!(
+        ops.iter()
+            .filter(|op| matches!(op, SpyOp::List { .. }))
+            .count(),
+        2
+    );
+    assert_eq!(
+        ops.iter()
+            .filter(|op| matches!(op, SpyOp::Get { path, .. } if path.ends_with("/watermark.json")))
+            .count(),
+        3
+    );
+}
+
+#[tokio::test]
+async fn permission_refresh_waiter_observing_a_revoke_replays_again() {
+    let memory = Arc::new(MemoryBackend::new());
+    let storage = scoped(&memory, TENANT);
+    seed_principal(&storage, "alice").await;
+    seed_securable(&storage, "orders", "TABLE").await;
+    grant(&storage, "orders", "TABLE", "alice", "SELECT").await;
+    let backend = Arc::new(SpyBackend::new(memory));
+    let source = MetastorePermissionSource::new(backend.clone());
+    let listed = backend.hold_next_list();
+    let mut leader = Box::pin(source.compiled_permissions(TENANT, WORKSPACE));
+    assert!(futures::poll!(&mut leader).is_pending());
+
+    revoke(&storage, "orders", "TABLE", "alice", "SELECT").await;
+    let mut waiter = Box::pin(source.compiled_permissions(TENANT, WORKSPACE));
+    assert!(futures::poll!(&mut waiter).is_pending());
+    listed.send(Ok(())).expect("release old LIST snapshot");
+    let old = leader
+        .now_or_never()
+        .expect("leader ready")
+        .expect("old cut");
+    let current = waiter
+        .now_or_never()
+        .expect("waiter ready")
+        .expect("revoked cut");
+    assert_eq!(old.ledger_watermark, "grant_alice_TABLE_orders_SELECT");
+    assert_eq!(current.ledger_watermark, "revoke_alice_TABLE_orders_SELECT");
+    let has_select = |view: &CompiledPermissionSet| {
+        view.rows().iter().any(|row| {
+            row.principal_id == "alice"
+                && row.object_id == "orders"
+                && row.privilege == Privilege::Select
+        })
+    };
+    assert!(has_select(&old));
+    assert!(!has_select(&current));
+}
+
+#[tokio::test]
+async fn permission_refresh_waiter_retries_after_leader_failure_or_cancellation() {
+    for cancel in [false, true] {
+        let memory = Arc::new(MemoryBackend::new());
+        seed_principal(&scoped(&memory, TENANT), "alice").await;
+        let backend = Arc::new(SpyBackend::new(memory));
+        let source = MetastorePermissionSource::new(backend.clone());
+        let listed = backend.hold_next_list();
+        let mut leader = Box::pin(source.compiled_permissions(TENANT, WORKSPACE));
+        assert!(futures::poll!(&mut leader).is_pending());
+        let mut waiter = Box::pin(source.compiled_permissions(TENANT, WORKSPACE));
+        assert!(futures::poll!(&mut waiter).is_pending());
+
+        if cancel {
+            drop(leader);
+            assert!(listed.is_closed());
+        } else {
+            listed
+                .send(Err(arco_core::Error::storage(
+                    "injected ledger LIST failure",
+                )))
+                .expect("fail the leader's LIST");
+            assert!(matches!(
+                leader.now_or_never().expect("leader ready"),
+                Err(arco_catalog::CatalogError::Storage { .. })
+            ));
+        }
+        let recovered = waiter
+            .now_or_never()
+            .expect("waiter ready")
+            .expect("waiter replay");
+        assert_eq!(recovered.ledger_watermark, "principal_alice");
+        assert_eq!(
+            backend
+                .ops()
+                .iter()
+                .filter(|op| matches!(op, SpyOp::List { .. }))
+                .count(),
+            2
+        );
+    }
 }
 
 /// Creates `analytics.sales` with tables `orders` and `returns` in one scope,

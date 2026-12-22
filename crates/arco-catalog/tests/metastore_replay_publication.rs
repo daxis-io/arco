@@ -301,9 +301,78 @@ async fn metastore_ledger_replay_request_cost() -> Result<()> {
         assert_eq!(ops.len(), 1 + gets.len());
         assert_eq!(bytes, expected_bytes);
         assert_eq!(events, expected);
-        assert_eq!(peak, 1);
-        assert_eq!(elapsed, DELAY * (1 + count));
+        assert_eq!(peak, (count as usize).min(16));
+        assert_eq!(elapsed, DELAY * (1 + count.div_ceil(16)));
     }
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn metastore_ledger_load_reports_the_first_path_error() -> Result<()> {
+    const FIRST: &str = "ledger/metastore/event_001.json";
+    const LATER: &str = "ledger/metastore/event_002.json";
+    let backend = Arc::new(
+        SpyBackend::new(Arc::new(MemoryBackend::new()))
+            .with_read_latency(Duration::from_millis(22)),
+    );
+    let storage = ScopedStorage::new(backend.clone(), "tenant1", "workspace1")?;
+    for path in [LATER, FIRST] {
+        storage
+            .put_raw(
+                path,
+                Bytes::from_static(b"invalid JSON"),
+                WritePrecondition::None,
+            )
+            .await?;
+    }
+    let prefix = storage.scope().prefix();
+    backend.add_fail_get_prefix(format!("{prefix}/{LATER}"));
+    let ledger = MetastoreLedger::new(storage.clone())?;
+
+    // The later GET fails immediately while the earlier GET is still delayed.
+    let error = ledger
+        .load_events()
+        .await
+        .expect_err("malformed earlier event");
+    assert!(matches!(
+        error,
+        CatalogError::Serialization { message } if message.contains(FIRST)
+    ));
+    let gets: Vec<_> = backend
+        .ops()
+        .into_iter()
+        .filter_map(|op| match op {
+            SpyOp::Get { path, .. } => Some(path),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        gets,
+        [format!("{prefix}/{LATER}"), format!("{prefix}/{FIRST}")]
+    );
+
+    let listed = backend.hold_next_list();
+    let load = ledger.load_events();
+    let remove_listed_event = async {
+        tokio::time::sleep(Duration::from_millis(44)).await;
+        storage.delete(FIRST).await.expect("delete listed event");
+        listed.send(Ok(())).expect("unblock LIST");
+    };
+    let (result, ()) = tokio::join!(load, remove_listed_event);
+    assert!(matches!(result, Err(CatalogError::NotFound { name, .. }) if name.contains(FIRST)));
+
+    storage
+        .put_raw(
+            FIRST,
+            Bytes::from_static(b"invalid JSON"),
+            WritePrecondition::None,
+        )
+        .await?;
+    backend.add_fail_get_prefix(format!("{prefix}/{FIRST}"));
+    assert!(matches!(
+        ledger.load_events().await,
+        Err(CatalogError::Storage { message }) if message.contains(FIRST)
+    ));
     Ok(())
 }
 

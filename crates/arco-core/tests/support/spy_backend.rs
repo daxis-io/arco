@@ -12,6 +12,7 @@ use arco_core::error::{Error, Result};
 use arco_core::storage::{ObjectMeta, StorageBackend, WritePrecondition, WriteResult};
 use async_trait::async_trait;
 use bytes::Bytes;
+use tokio::sync::oneshot;
 
 #[derive(Debug, Clone)]
 pub enum SpyOp {
@@ -52,6 +53,7 @@ pub struct SpyBackend {
     read_latency: Duration,
     reads_in_flight: AtomicUsize,
     peak_reads_in_flight: AtomicUsize,
+    next_list: std::sync::Mutex<Option<oneshot::Receiver<Result<()>>>>,
 }
 
 struct PendingRead<'a>(&'a AtomicUsize);
@@ -81,6 +83,7 @@ impl SpyBackend {
             read_latency: Duration::ZERO,
             reads_in_flight: AtomicUsize::new(0),
             peak_reads_in_flight: AtomicUsize::new(0),
+            next_list: std::sync::Mutex::new(None),
         }
     }
 
@@ -91,6 +94,13 @@ impl SpyBackend {
 
     pub fn peak_reads_in_flight(&self) -> usize {
         self.peak_reads_in_flight.load(Ordering::Relaxed)
+    }
+
+    /// Holds the next successful LIST after it has captured its result.
+    pub fn hold_next_list(&self) -> oneshot::Sender<Result<()>> {
+        let (release, hold) = oneshot::channel();
+        *self.next_list.lock().expect("spy list lock") = Some(hold);
+        release
     }
 
     async fn delay_read(&self) -> Option<PendingRead<'_>> {
@@ -140,7 +150,6 @@ impl SpyBackend {
 #[async_trait]
 impl StorageBackend for SpyBackend {
     async fn get(&self, path: &str) -> Result<Bytes> {
-        let _pending = self.delay_read().await;
         if self.should_fail_get(path) {
             self.record(SpyOp::Get {
                 path: path.to_string(),
@@ -150,6 +159,7 @@ impl StorageBackend for SpyBackend {
                 "unexpected get() call for path '{path}'"
             )));
         }
+        let _pending = self.delay_read().await;
         match self.inner.get(path).await {
             Ok(bytes) => {
                 self.record(SpyOp::Get {
@@ -235,7 +245,13 @@ impl StorageBackend for SpyBackend {
                 "unexpected list() call for prefix '{prefix}'"
             )));
         }
-        self.inner.list(prefix).await
+        let entries = self.inner.list(prefix).await?;
+        let hold = self.next_list.lock().expect("spy list lock").take();
+        if let Some(hold) = hold {
+            hold.await
+                .map_err(|_| Error::storage("list gate dropped"))??;
+        }
+        Ok(entries)
     }
 
     async fn head(&self, path: &str) -> Result<Option<ObjectMeta>> {

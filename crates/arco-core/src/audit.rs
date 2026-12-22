@@ -1492,10 +1492,9 @@ fn detect_secret_pattern(value: &str) -> Option<&'static str> {
         };
         // A header line or quoted field can carry opaque credentials. Inline
         // prose needs an authentication scheme to distinguish it from a decision.
-        before
-            .rsplit('\n')
-            .next()
-            .is_some_and(|line| line.trim().is_empty())
+        let line_prefix = before.trim_end_matches(|c: char| c != '\n' && c.is_whitespace());
+        line_prefix.is_empty()
+            || line_prefix.ends_with('\n')
             || (before.ends_with(['"', '\'']) && unquoted.len() != after.len())
             || matches!(
                 credentials.split_ascii_whitespace().next(),

@@ -4,6 +4,7 @@
 //! allowed encoding and the structure, so callers never see a half-checked value.
 
 use std::collections::BTreeMap;
+use std::ops::Bound;
 
 use bytes::Bytes;
 use serde::de::DeserializeOwned;
@@ -726,7 +727,7 @@ impl PackIndex {
         let length = *self.pages.get(digest)?;
         let before: u64 = self
             .pages
-            .range::<str, _>(..digest)
+            .range::<str, _>((Bound::Unbounded, Bound::Excluded(digest)))
             .map(|(_, bytes)| bytes)
             .sum();
         let start = pack.index_bytes + before;

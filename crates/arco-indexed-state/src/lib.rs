@@ -15,6 +15,8 @@ mod index;
 pub mod journal_bytes;
 mod points;
 mod retention;
+#[allow(dead_code)]
+mod tree;
 pub use capture::{CapturedRevision, DependencyInventory, ObservedRead};
 pub use points::{PointTxn, Successor};
 pub use retention::{FoldIntent, Protection, Refusal, RetentionPlan};

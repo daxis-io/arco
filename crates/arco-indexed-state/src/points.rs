@@ -40,6 +40,25 @@ impl Authority {
         self.points_session(session)
     }
 
+    /// Pins through the authority backend and fetches authenticated immutable ranges
+    /// through a second handle to the same physical root. Publication uses the
+    /// authority backend and its exact pinned version.
+    ///
+    /// The caller owns the physical binding and must recheck its admission before
+    /// releasing any read-only result. Scope equality alone does not prove the
+    /// handles name the same physical store.
+    pub async fn begin_points_with_immutable_reads(
+        &self,
+        reads: ScopedAuthorityStore,
+    ) -> Result<PointTxn> {
+        if reads.scope() != self.context.storage.scope() {
+            return Err(invalid("immutable read scope"));
+        }
+        let mut session = self.pin().await?;
+        session.immutable_reads = Some(reads);
+        self.points_session(session)
+    }
+
     /// Prepares against the last successful publication without a new authority GET.
     /// Reads/errors are speculative until CAS; refresh before reporting validation or replay.
     pub fn begin_successor(&self, successor: Successor) -> Result<PointTxn> {
@@ -48,6 +67,7 @@ impl Authority {
         }
         self.points_session(Session {
             read_paths: None,
+            immutable_reads: None,
             head: successor.head,
             version: successor.version,
             pending: BTreeMap::new(),

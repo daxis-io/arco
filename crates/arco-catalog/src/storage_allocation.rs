@@ -597,8 +597,11 @@ impl CatalogStorageProvisioner {
         let scope = ControlPlaneScope::new(tenant, self.catalog.workspace_id(), metastore)?;
         let mut checked = self.open_checked().await?;
         checked.verified_inline_head = Some(Mutex::default());
+        // Both handles use the provisioner's exact catalog root. Only the indexed
+        // page reader uses the inner handle after pinning through the checked one.
+        let reads = arco_core::ScopedAuthorityStore::new(checked.owner.catalog.clone().into());
         let storage = ScopedStorage::new_metastore_scoped(Arc::new(checked), &scope)?;
-        crate::catalog_authority::IndexedSchemaWriter::new(storage)
+        crate::catalog_authority::IndexedSchemaWriter::new(storage, Some(reads))
     }
 }
 

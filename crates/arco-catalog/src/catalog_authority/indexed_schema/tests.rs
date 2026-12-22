@@ -180,6 +180,10 @@ struct AllocatedCommand {
 }
 
 async fn allocated_command() -> AllocatedCommand {
+    allocated_rows(None).await
+}
+
+async fn allocated_rows(pack_schemas: Option<usize>) -> AllocatedCommand {
     let registry = Arc::new(Backend::default());
     let catalog = Arc::new(Backend::default());
     let owner = CatalogStorageProvisioner::new_indexed_metastore(
@@ -192,7 +196,19 @@ async fn allocated_command() -> AllocatedCommand {
     .unwrap();
     owner.provision().await.unwrap();
     let storage = ScopedStorage::new_metastore_scoped(catalog.clone(), &scope()).unwrap();
-    activate_and_seed_parent(&storage).await;
+    if let Some(count) = pack_schemas {
+        // Replace only the empty bootstrap of this isolated fixture before opening it.
+        storage.delete(arco_indexed_state::HEAD).await.unwrap();
+        activate(&storage).await;
+        let authority = Authority::new_framed(storage.clone());
+        initialize_rows(&authority, count).await;
+        let mut txn = authority.begin_points().await.unwrap();
+        txn.put("fixture", b"packed".to_vec()).await.unwrap();
+        txn.publish().await.unwrap();
+        authority.pack().await.unwrap();
+    } else {
+        activate_and_seed_parent(&storage).await;
+    }
     let writer = owner.open_indexed_schema_writer().await.unwrap();
     AllocatedCommand {
         registry,
@@ -462,7 +478,12 @@ async fn seeded_writer(count: usize) -> (Arc<Backend>, IndexedSchemaWriter) {
     let backend = Arc::new(Backend::default());
     let storage = ScopedStorage::new_metastore_scoped(backend.clone(), &scope()).unwrap();
     activate(&storage).await;
-    Authority::new_framed(storage.clone())
+    initialize_rows(&Authority::new_framed(storage.clone()), count).await;
+    (backend, IndexedSchemaWriter::new(storage, None).unwrap())
+}
+
+async fn initialize_rows(authority: &Authority, count: usize) {
+    authority
         .initialize_rows_fixture(
             schema_fixture_rows(count)
                 .unwrap()
@@ -472,7 +493,105 @@ async fn seeded_writer(count: usize) -> (Arc<Backend>, IndexedSchemaWriter) {
         )
         .await
         .unwrap();
-    (backend, IndexedSchemaWriter::new(storage).unwrap())
+}
+
+#[tokio::test]
+async fn cold_packed_command_checks_allocation_at_pin_and_publication() {
+    let mut samples = Vec::new();
+    let mut pinned_guards = None;
+    for schemas in [100, 100_000] {
+        let mut guards = [0; 2];
+        for (index, use_pinned_ranges) in [false, true].into_iter().enumerate() {
+            let mut fixture = allocated_rows(Some(schemas)).await;
+            if !use_pinned_ranges {
+                fixture.writer.immutable_reads = None;
+            }
+            fixture.catalog.counts.reset();
+            fixture.registry.counts.reset();
+            let started = Instant::now();
+            let created = fixture
+                .writer
+                .create_schema("parent", "new", None, options("alice", "cold"), permitted())
+                .await
+                .unwrap();
+            let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
+            let registry = fixture.registry.counts.snapshot();
+            let data = fixture.catalog.counts.snapshot();
+            assert_eq!(created.work.head_reads, 1);
+            assert_eq!(created.work.put_attempts, 1);
+            assert_eq!(data[4], 1);
+            assert!(created.work.range_reads > 0);
+            assert!(created.work.range_reads <= 24);
+            assert!(created.work.rows_examined < 400);
+            assert_commit_records(fixture.storage, &created).await;
+            let retry = fixture
+                .writer
+                .create_schema("parent", "new", None, options("alice", "cold"), permitted())
+                .await
+                .unwrap();
+            assert_eq!(retry.revision, created.revision);
+            assert_eq!(retry.work.put_attempts, 0);
+            guards[index] = registry[0];
+            samples.push(serde_json::json!({
+                "unrelated_schemas": schemas,
+                "pinned_immutable_ranges": use_pinned_ranges,
+                "elapsed_ms": elapsed_ms,
+                "engine_work": created.work,
+                "registry_backend_calls": backend_counts(registry),
+                "catalog_backend_calls": backend_counts(data),
+            }));
+        }
+        assert!(guards[0] >= guards[1] + 2, "{guards:?}");
+        assert_eq!(*pinned_guards.get_or_insert(guards[1]), guards[1]);
+    }
+    save_report(
+        "indexed-schema-cold-packed.json",
+        &serde_json::json!({
+            "backend": "memory",
+            "workload": "first create after packing with a fresh checked writer and marker cache",
+            "samples": samples,
+        }),
+    );
+}
+
+#[tokio::test]
+async fn packed_receipt_replay_rechecks_the_registry_before_returning() {
+    let fixture = allocated_command().await;
+    fixture
+        .writer
+        .create_schema(
+            "parent",
+            "sales",
+            None,
+            options("alice", "sales"),
+            permitted(),
+        )
+        .await
+        .unwrap();
+    Authority::new_framed(fixture.storage.clone())
+        .pack()
+        .await
+        .unwrap();
+    let registry = ScopedStorage::new_metastore_scoped(fixture.registry, &scope()).unwrap();
+    fixture.catalog.counts.reset();
+    let result = fixture
+        .writer
+        .create_schema("parent", "sales", None, options("alice", "sales"), |_| {
+            let registry = registry.clone();
+            async move {
+                registry
+                    .put_raw(
+                        ALLOCATION_RECORD,
+                        Bytes::from_static(b"changed"),
+                        WritePrecondition::None,
+                    )
+                    .await?;
+                Ok(authorizer(true))
+            }
+        })
+        .await;
+    assert!(result.is_err());
+    assert_eq!(fixture.catalog.counts.snapshot()[4], 0);
 }
 
 #[tokio::test]

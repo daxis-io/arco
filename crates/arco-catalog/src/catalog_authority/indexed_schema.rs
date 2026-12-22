@@ -2,10 +2,10 @@
 use std::future::Future;
 use std::sync::OnceLock;
 
-use arco_core::ControlPlaneScope;
 use arco_core::audit::{
     DecisionAuditFields, DecisionAuditKind, DecisionAuditRecord, DecisionAuditScope,
 };
+use arco_core::{ControlPlaneScope, ScopedAuthorityStore};
 use arco_indexed_state::{Authority, Error, PointTxn, Token, Work};
 use serde::Serialize;
 use serde_json::value::RawValue;
@@ -32,6 +32,7 @@ use crate::state_store::VersionedValue;
 pub struct IndexedSchemaWriter {
     storage: ScopedStorage,
     authority: Authority,
+    immutable_reads: Option<ScopedAuthorityStore>,
     scope: StateScope,
     active_marker: OnceLock<Box<FormatCapabilityMarkerV1>>,
 }
@@ -96,10 +97,14 @@ struct Admitted {
 }
 
 impl IndexedSchemaWriter {
-    pub(crate) fn new(storage: ScopedStorage) -> Result<Self> {
+    pub(crate) fn new(
+        storage: ScopedStorage,
+        immutable_reads: Option<ScopedAuthorityStore>,
+    ) -> Result<Self> {
         let scope = StateScope::from_authority_scope(storage.scope(), "catalog")?;
         Ok(Self {
             authority: Authority::new_framed(storage.clone()),
+            immutable_reads,
             storage,
             scope,
             active_marker: OnceLock::new(),
@@ -155,6 +160,7 @@ impl IndexedSchemaWriter {
                 replay(&mut txn, &frozen, binding.binding(), &catalog_id).await?
             {
                 work.add(txn.work());
+                self.recheck_replay(&txn, &mut work).await?;
                 return result(response, token, work);
             }
             frozen.decision_audit = Some(Box::new(audit));
@@ -207,6 +213,9 @@ impl IndexedSchemaWriter {
                         )
                         .await?;
                         work.add(current.txn.work());
+                        if recovered.is_some() {
+                            self.recheck_replay(&current.txn, &mut work).await?;
+                        }
                         Ok::<_, CatalogError>(recovered)
                     }
                     .await;
@@ -237,7 +246,15 @@ impl IndexedSchemaWriter {
         Load: Fn(ControlPlaneScope) -> LoadFuture + Send + Sync,
         LoadFuture: Future<Output = Result<CatalogAuthorizer>> + Send,
     {
-        let mut txn = self.authority.begin_points().await.map_err(engine_error)?;
+        let mut txn = match &self.immutable_reads {
+            Some(reads) => {
+                self.authority
+                    .begin_points_with_immutable_reads(reads.clone())
+                    .await
+            }
+            None => self.authority.begin_points().await,
+        }
+        .map_err(engine_error)?;
         let (_, parent) =
             resolve_catalog(&mut txn, catalog)
                 .await
@@ -291,6 +308,20 @@ impl IndexedSchemaWriter {
             catalog_id: parent.id,
             audit,
         })
+    }
+
+    async fn recheck_replay(&self, txn: &PointTxn, work: &mut Work) -> Result<()> {
+        if self.immutable_reads.is_some() && txn.work().range_reads > 0 {
+            // Replay has no publication fence after reading immutable objects.
+            work.add(
+                &self
+                    .authority
+                    .verify_current_root()
+                    .await
+                    .map_err(engine_error)?,
+            );
+        }
+        Ok(())
     }
 }
 

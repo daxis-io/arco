@@ -36,7 +36,10 @@ impl Names {
             Self::Scattered(schemas) => {
                 // Rotate through nine evenly spaced gaps within the seeded names.
                 let slot = (2 * (5 * number % 9) + 1) * schemas / 18;
-                format!("existing_{slot:06}a")
+                match number / 9 {
+                    0 => format!("existing_{slot:06}a"),
+                    lap => format!("existing_{slot:06}a{lap}"),
+                }
             }
             Self::Spread(schemas) => {
                 format!("existing_{:06}b{number:04}", number * 7_919 % schemas)
@@ -455,28 +458,32 @@ async fn measure_groups(
     for commands in 1..=64 {
         fixture.restore(packed).await;
         let mut txn = fixture.authority.begin_points().await.unwrap();
-        let staged = fixture.stage(&mut txn, 0, commands, names).await;
-        if staged < commands {
-            output.push(format!("{case} group {commands} next-revision"));
-            return (one_put, staged);
-        }
+        assert_eq!(fixture.stage(&mut txn, 0, commands, names).await, commands);
         let work = publish(txn).await;
         let after = fixture.head().await;
-        if work.put_attempts == 1 {
-            one_put = commands;
-            let sent = usize::try_from(work.put_bytes).unwrap();
-            output.push(sample(
-                fixture, case, "group", commands, packed, &after, sent,
-            ));
-        } else {
+        if work.put_attempts == 2 {
             output.push(format!(
                 "{case} group {commands} packs uploaded={} HEAD={}",
                 work.put_bytes,
                 after.len()
             ));
+            break;
         }
+        one_put = commands;
+        let sent = usize::try_from(work.put_bytes).unwrap();
+        output.push(sample(
+            fixture, case, "group", commands, packed, &after, sent,
+        ));
     }
-    (one_put, 64)
+    fixture.restore(packed).await;
+    let mut txn = fixture.authority.begin_points().await.unwrap();
+    let staged = fixture.stage(&mut txn, 0, 64, names).await;
+    let work = publish(txn).await;
+    output.push(format!(
+        "{case} group {staged} is the most, uploaded={}",
+        work.put_bytes
+    ));
+    (one_put, staged)
 }
 
 async fn measure_case(

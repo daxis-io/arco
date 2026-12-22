@@ -378,6 +378,66 @@ async fn enrolled_catalog_accepts_an_older_cut_with_the_original_claim() -> anyh
     Ok(())
 }
 
+/// A decoded snapshot held in memory must not outlive the right to read it:
+/// every request re-checks the allocation before it can select a snapshot.
+#[tokio::test]
+async fn revoked_allocation_refuses_a_read_of_an_already_decoded_snapshot() -> anyhow::Result<()> {
+    let registry = Arc::new(ObservedBackend::default());
+    let data = Arc::new(ObservedBackend::default());
+    let owner = CatalogStorageProvisioner::new(
+        registry.clone(),
+        data.clone(),
+        CatalogAllocation {
+            tenant: "test-tenant".into(),
+            workspace: "test-workspace".into(),
+            storage_bucket: "s3://catalog".into(),
+            operation_id: uuid::Uuid::new_v4(),
+            adopt_existing: false,
+        },
+    )?;
+    owner.provision().await?;
+    let router = arco_api::server::ServerBuilder::new()
+        .debug(true)
+        .storage_backend(owner.open().await?)
+        .build()
+        .test_router();
+    namespace_request(&router, Some("held")).await?;
+
+    let snapshot_reads = || {
+        let calls = data.take_calls();
+        let key = ("get".to_string(), "snapshots".to_string());
+        calls.get(&key).copied().unwrap_or(0)
+    };
+    snapshot_reads();
+    let expected = namespace_request(&router, None).await?;
+    assert_eq!(snapshot_reads(), 4, "the first read decodes the snapshot");
+    assert_eq!(namespace_request(&router, None).await?, expected);
+    assert_eq!(snapshot_reads(), 0, "the second read reuses it");
+
+    let record = format!("tenant=test-tenant/workspace=test-workspace/{ALLOCATION_RECORD}");
+    let ready = registry.get(&record).await?;
+    registry.delete(&record).await?;
+    let request =
+        support::helpers::make_anonymous_request(Method::GET, "/api/v1/namespaces", None)?;
+    let refused = router.clone().oneshot(request).await?;
+    assert!(
+        refused.status().is_server_error(),
+        "revoked allocation: {}",
+        refused.status()
+    );
+    let body = axum::body::to_bytes(refused.into_body(), 65_536).await?;
+    assert!(!String::from_utf8_lossy(&body).contains("held"));
+
+    // The refusal came from the check, not from a lost snapshot.
+    registry
+        .put(&record, ready, WritePrecondition::DoesNotExist)
+        .await?;
+    snapshot_reads();
+    assert_eq!(namespace_request(&router, None).await?, expected);
+    assert_eq!(snapshot_reads(), 0);
+    Ok(())
+}
+
 async fn namespace_request(
     router: &axum::Router,
     name: Option<&str>,

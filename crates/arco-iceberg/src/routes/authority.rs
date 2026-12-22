@@ -3,7 +3,10 @@
 use std::sync::Arc;
 
 use arco_catalog::authz::formats::{FormatAccess, load_format_gate};
-use arco_catalog::{CatalogAuthority, CatalogAuthorityKind, StateScope, Tier1Compactor};
+use arco_catalog::{
+    CatalogAuthority, CatalogAuthorityKind, StateScope, SyncCompactor, Tier1Compactor,
+};
+use arco_core::ScopedStorage;
 
 use crate::context::IcebergRequestContext;
 use crate::error::{IcebergError, IcebergResult};
@@ -58,7 +61,7 @@ pub(super) async fn read(
     ctx: &IcebergRequestContext,
 ) -> IcebergResult<CatalogAuthority> {
     require_format_access(state, ctx, FormatAccess::Read).await?;
-    read_unchecked(state, ctx)
+    read_unchecked(state, ctx, CatalogAuthority::legacy_existing_shared)
 }
 
 /// Resolves the catalog authority of a handler that reads the catalog and
@@ -69,7 +72,7 @@ pub(super) async fn read_for_write(
     ctx: &IcebergRequestContext,
 ) -> IcebergResult<CatalogAuthority> {
     require_format_access(state, ctx, FormatAccess::Write).await?;
-    read_unchecked(state, ctx)
+    read_unchecked(state, ctx, CatalogAuthority::legacy_existing)
 }
 
 /// Refuses a request in a scope whose format-capability marker this binary
@@ -90,6 +93,7 @@ async fn require_format_access(
 fn read_unchecked(
     state: &IcebergState,
     ctx: &IcebergRequestContext,
+    legacy: fn(ScopedStorage, Arc<dyn SyncCompactor>) -> CatalogAuthority,
 ) -> IcebergResult<CatalogAuthority> {
     let storage = ctx.scoped_storage(Arc::clone(&state.storage))?;
     if is_control_v1(state, ctx) {
@@ -100,7 +104,7 @@ fn read_unchecked(
         )
         .map_err(IcebergError::from);
     }
-    Ok(CatalogAuthority::legacy_existing(
+    Ok(legacy(
         storage.clone(),
         Arc::new(Tier1Compactor::new(storage)),
     ))

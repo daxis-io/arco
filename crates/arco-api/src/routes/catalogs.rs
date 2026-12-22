@@ -558,7 +558,7 @@ pub(crate) async fn list_catalogs(
         "Listing catalogs"
     );
 
-    let reader = catalog_authority::resolve_read(&state, &ctx).await?;
+    let reader = catalog_authority::resolve_shared_read(&state, &ctx).await?;
 
     let (catalogs, next_cursor) = if reader.kind() == CatalogAuthorityKind::Legacy {
         page_by_key(
@@ -623,7 +623,7 @@ pub(crate) async fn get_catalog(
         "Getting catalog"
     );
 
-    let reader = catalog_authority::resolve_read(&state, &ctx).await?;
+    let reader = catalog_authority::resolve_shared_read(&state, &ctx).await?;
 
     let catalog = reader
         .get_catalog(&name)
@@ -885,7 +885,7 @@ pub(crate) async fn list_schemas(
         "Listing schemas"
     );
 
-    let reader = catalog_authority::resolve_read(&state, &ctx).await?;
+    let reader = catalog_authority::resolve_shared_read(&state, &ctx).await?;
 
     let (schemas, next_cursor) = if reader.kind() == CatalogAuthorityKind::Legacy {
         page_by_key(
@@ -1246,7 +1246,7 @@ pub(crate) async fn list_tables_in_schema(
     );
 
     let view = catalog_authz::TableReadView::resolve(&state, &ctx).await?;
-    let reader = catalog_authority::resolve_read(&state, &ctx).await?;
+    let reader = catalog_authority::resolve_shared_read(&state, &ctx).await?;
 
     let (page_tables, next_cursor) = if reader.kind() == CatalogAuthorityKind::Legacy {
         page_by_key(
@@ -1329,7 +1329,7 @@ pub(crate) async fn get_table_in_schema(
     );
 
     let view = catalog_authz::TableReadView::resolve(&state, &ctx).await?;
-    let reader = catalog_authority::resolve_read(&state, &ctx).await?;
+    let reader = catalog_authority::resolve_shared_read(&state, &ctx).await?;
 
     let table = reader
         .get_table(&catalog, &schema, &name)

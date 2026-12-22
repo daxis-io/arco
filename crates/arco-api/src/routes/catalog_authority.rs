@@ -3,7 +3,10 @@
 use std::sync::Arc;
 
 use arco_catalog::authz::formats::{FormatAccess, load_format_gate};
-use arco_catalog::{CatalogAuthority, CatalogAuthorityKind, StateScope, Tier1Compactor};
+use arco_catalog::{
+    CatalogAuthority, CatalogAuthorityKind, StateScope, SyncCompactor, Tier1Compactor,
+};
+use arco_core::ScopedStorage;
 
 use crate::context::RequestContext;
 use crate::error::ApiError;
@@ -56,7 +59,28 @@ pub(super) async fn resolve_read(
     state: &AppState,
     ctx: &RequestContext,
 ) -> Result<CatalogAuthority, ApiError> {
-    let authority = resolve_read_unchecked(state, ctx)?;
+    resolve_read_with(state, ctx, CatalogAuthority::legacy_existing).await
+}
+
+/// Resolves the catalog authority of a handler that only reads the catalog.
+///
+/// Runs the same activation check as [`resolve_read`]. A legacy authority may
+/// reuse a decoded snapshot that another request loaded, after reading the
+/// current pointer and manifest. Handlers that go on to write use
+/// [`resolve_read`].
+pub(super) async fn resolve_shared_read(
+    state: &AppState,
+    ctx: &RequestContext,
+) -> Result<CatalogAuthority, ApiError> {
+    resolve_read_with(state, ctx, CatalogAuthority::legacy_existing_shared).await
+}
+
+async fn resolve_read_with(
+    state: &AppState,
+    ctx: &RequestContext,
+    legacy: fn(ScopedStorage, Arc<dyn SyncCompactor>) -> CatalogAuthority,
+) -> Result<CatalogAuthority, ApiError> {
+    let authority = resolve_read_unchecked(state, ctx, legacy)?;
     authority
         .format_gate(FormatAccess::Read)
         .await
@@ -81,6 +105,7 @@ pub(super) async fn require_format_writes(
 fn resolve_read_unchecked(
     state: &AppState,
     ctx: &RequestContext,
+    legacy: fn(ScopedStorage, Arc<dyn SyncCompactor>) -> CatalogAuthority,
 ) -> Result<CatalogAuthority, ApiError> {
     let storage = ctx.scoped_storage(state.storage_backend()?)?;
     match state
@@ -91,7 +116,7 @@ fn resolve_read_unchecked(
             let compactor = state
                 .sync_compactor()
                 .unwrap_or_else(|| Arc::new(Tier1Compactor::new(storage.clone())));
-            Ok(CatalogAuthority::legacy_existing(storage, compactor))
+            Ok(legacy(storage, compactor))
         }
         CatalogAuthorityKind::ControlV1 => CatalogAuthority::control_v1_bound(
             storage,

@@ -288,7 +288,7 @@ pub(crate) async fn list_tables(
     );
 
     let view = catalog_authz::TableReadView::resolve(&state, &ctx).await?;
-    let reader = catalog_authority::resolve_read(&state, &ctx).await?;
+    let reader = catalog_authority::resolve_shared_read(&state, &ctx).await?;
 
     let snapshot = reader
         .legacy_table_snapshot()
@@ -394,7 +394,7 @@ pub(crate) async fn get_table(
     );
 
     let view = catalog_authz::TableReadView::resolve(&state, &ctx).await?;
-    let reader = catalog_authority::resolve_read(&state, &ctx).await?;
+    let reader = catalog_authority::resolve_shared_read(&state, &ctx).await?;
 
     let snapshot = reader
         .legacy_table_snapshot()

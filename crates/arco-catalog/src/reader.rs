@@ -46,6 +46,7 @@ use crate::manifest::{
 use crate::metrics;
 use crate::parquet_util;
 use crate::read_model::{CatalogReadModel, CatalogSnapshotIdentity};
+use crate::shared_snapshots::{SharedCatalogSnapshots, SnapshotKey};
 use crate::state_store::comparison_reads::{
     CatalogInventoryComparisonRead, read_catalog_inventory_with_shadow_comparison,
 };
@@ -154,6 +155,7 @@ pub struct CatalogReader {
     scope: ControlPlaneScope,
     read_model_cache: RwLock<Option<CatalogReadModelCache>>,
     read_model_refresh: tokio::sync::Mutex<()>,
+    shared_snapshots: Option<Arc<SharedCatalogSnapshots>>,
 }
 
 /// Explicit opt-in catalog read view pinned to one root transaction token.
@@ -254,7 +256,18 @@ impl CatalogReader {
             scope,
             read_model_cache: RwLock::new(None),
             read_model_refresh: tokio::sync::Mutex::new(()),
+            shared_snapshots: None,
         })
+    }
+
+    /// Lets this reader use decoded snapshots loaded by other readers.
+    ///
+    /// Every read still reads the pointer and the manifest from storage. Only
+    /// the snapshot files that manifest selects can come from `shared`.
+    /// Root-token reads never use it.
+    pub(crate) fn with_shared_snapshots(mut self, shared: Arc<SharedCatalogSnapshots>) -> Self {
+        self.shared_snapshots = Some(shared);
+        self
     }
 
     /// Returns the explicit control-plane scope for this reader.
@@ -372,10 +385,20 @@ impl CatalogReader {
             return Ok(read_model);
         }
 
-        metrics::inc_catalog_read_model_cache_miss();
-        let refresh_start = Instant::now();
-        let read_model = Arc::new(CatalogReadModel::load(&self.storage, manifest).await?);
-        metrics::record_catalog_read_model_refresh(refresh_start.elapsed().as_secs_f64());
+        let load = async {
+            metrics::inc_catalog_read_model_cache_miss();
+            let refresh_start = Instant::now();
+            let read_model = CatalogReadModel::load(&self.storage, manifest).await?;
+            metrics::record_catalog_read_model_refresh(refresh_start.elapsed().as_secs_f64());
+            Ok::<_, CatalogError>(read_model)
+        };
+        let shared = self.shared_snapshots.as_ref().and_then(|shared| {
+            SnapshotKey::new(&self.storage, &self.scope, manifest).map(|key| (shared, key))
+        });
+        let read_model = match shared {
+            Some((shared, key)) => shared.get_or_load(key, load).await?,
+            None => Arc::new(load.await?),
+        };
         {
             let mut cache =
                 self.read_model_cache

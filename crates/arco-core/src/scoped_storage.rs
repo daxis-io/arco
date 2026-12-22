@@ -27,7 +27,7 @@
 
 use bytes::Bytes;
 use std::ops::Range;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use crate::authority_root::AuthorityScope;
@@ -47,6 +47,38 @@ pub struct ScopedStorage {
     // Durable paths and event validation use `scope`, not this workspace context.
     workspace_context: String,
 }
+
+/// Opaque process-local identity of one backend instance and physical authority root.
+///
+/// Two identities are equal only when they name the same backend instance, typed
+/// authority scope and deployment key prefix, as [`ScopedStorage::same_root`]
+/// does. The backend is held weakly: an identity does not keep a backend alive,
+/// and while the identity exists the backend's address cannot be reused by
+/// another instance. It proves no authorization and is never persisted.
+#[derive(Clone)]
+pub struct ScopedRootIdentity {
+    backend: Weak<dyn StorageBackend>,
+    scope: AuthorityScope,
+    storage_prefix: Option<Arc<String>>,
+}
+
+impl ScopedRootIdentity {
+    /// Returns whether the backend instance still exists.
+    #[must_use]
+    pub fn is_live(&self) -> bool {
+        self.backend.strong_count() > 0
+    }
+}
+
+impl PartialEq for ScopedRootIdentity {
+    fn eq(&self, other: &Self) -> bool {
+        Weak::ptr_eq(&self.backend, &other.backend)
+            && self.scope == other.scope
+            && self.storage_prefix == other.storage_prefix
+    }
+}
+
+impl Eq for ScopedRootIdentity {}
 
 /// Metadata about an object relative to the scoped storage root.
 #[derive(Debug, Clone)]
@@ -257,6 +289,16 @@ impl ScopedStorage {
         Arc::ptr_eq(&self.backend, &other.backend)
             && self.scope == other.scope
             && self.storage_prefix == other.storage_prefix
+    }
+
+    /// Returns the process-local identity of this backend instance and authority root.
+    #[must_use]
+    pub fn root_identity(&self) -> ScopedRootIdentity {
+        ScopedRootIdentity {
+            backend: Arc::downgrade(&self.backend),
+            scope: self.scope.clone(),
+            storage_prefix: self.storage_prefix.clone(),
+        }
     }
 
     // === Path Construction ===

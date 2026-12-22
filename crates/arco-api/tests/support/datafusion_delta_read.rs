@@ -197,9 +197,12 @@ async fn run_external_reader(
     }
     cmd.arg("-B").arg(reader_script_path());
     if let Some(provider) = std::env::var_os("ARCO_DATAFUSION_PROOF_PROVIDER") {
-        cmd.arg("--provider-bin").arg(provider);
+        // Preserve engine-requested spans in these small fixtures under the tenant burst limit.
+        cmd.arg("--provider-bin")
+            .arg(provider)
+            .args(["--chunk-bytes", "4096"]);
     } else {
-        cmd.arg("--transport-only");
+        cmd.args(["--transport-only", "--chunk-bytes", "256"]);
     }
     let output = cmd
         .arg("--base-url")
@@ -212,8 +215,6 @@ async fn run_external_reader(
         .arg(token_file)
         .arg("--sql")
         .arg(ORDERS_SQL)
-        .arg("--chunk-bytes")
-        .arg("256")
         .arg("--expected-tenant")
         .arg(TENANT)
         .arg("--expected-workspace")

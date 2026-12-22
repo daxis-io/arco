@@ -218,7 +218,13 @@ const fn legacy_cost(tables: usize) -> Cost {
 async fn legacy_table_reads_storage_cost_by_rows() {
     let source = Arc::new(MemoryBackend::new());
     seed_scope(&source, TENANT).await;
-    let seed = router(&source);
+    // One hundred setup creates exceed the default per-tenant burst.
+    let mut config = Config {
+        debug: true,
+        ..Config::default()
+    };
+    config.rate_limit.enabled = false;
+    let seed = Server::with_storage_backend(config, source.clone()).test_router();
     create(&seed, "/api/v1/namespaces", json!({ "name": "sales" })).await;
     let created = create_tables(&seed, 100).await;
     let backend =

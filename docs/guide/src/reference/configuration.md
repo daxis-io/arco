@@ -311,6 +311,47 @@ Service mode and one-shot mode both support environment-based defaults for tenan
 
 - `tools/xtask/src/main.rs` contains repository checks, ADR/parity validation, and hygiene gates.
 
+## Experimental indexed catalog server
+
+A build with the default-off `arco-api/experimental-indexed-catalog` feature
+can serve catalog create and get from one indexed metastore. Set
+`ARCO_INDEXED_CATALOG` to a JSON object:
+
+```json
+{
+  "tenant_id": "acme",
+  "workspace_id": "analytics",
+  "metastore_id": "analytics",
+  "registry_bucket": "s3://allocation-registry",
+  "operation_id": "00000000-0000-4000-8000-000000000001"
+}
+```
+
+The metastore must already be provisioned with this operation ID in
+`ARCO_STORAGE_BUCKET`. The metastore ID must equal the workspace ID. The server
+also needs `ARCO_JWT_ISSUER` and `ARCO_JWT_AUDIENCE`. It does not start with a
+wrong binding, or together with another catalog, operator or worker surface.
+
+This server mounts only `POST /api/v1/catalogs`, `GET /api/v1/catalogs/{name}`
+and the health checks. Every other path returns 501, and no gRPC listener
+starts. The create body accepts only `name`. A caller who may not create
+catalogs always gets the same 403, even when the metastore is not set up; the
+server log has the reason. Debug mode still needs a signed token. Do not run a
+server without this setting for the same workspace: it would serve the separate
+legacy catalog.
+
+Create requires an `Idempotency-Key` header with a canonical lowercase UUIDv7.
+Send the same key and body again after a lost reply or a 503 to get the original
+result. A key without a stored result starts a new create only from 5 minutes
+before to 23 hours after the time in the key. Outside that window the answer is
+409 with code `CATALOG_AUTHORITY_OUTCOME_UNAVAILABLE`. Check whether the catalog
+exists, then send a new key.
+
+No production packer runs yet. The engine keeps at most eight unpacked
+revisions, and each create adds one. After that, creates return a retryable
+503 with code `CATALOG_AUTHORITY_MAINTENANCE_BACKPRESSURE`. Reads and replays
+continue to work. Use this for evaluation only.
+
 ## Experimental indexed capture (Rust library only)
 
 The default-off `arco-catalog/experimental-indexed-capture` Cargo feature exposes

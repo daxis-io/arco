@@ -156,6 +156,8 @@ pub struct AppState {
     #[cfg(feature = "test-utils")]
     pub(crate) inline_catalog_fixture:
         Option<Arc<dyn arco_catalog::catalog_authority::InlineCatalogFixture>>,
+    #[cfg(feature = "experimental-indexed-catalog")]
+    pub(crate) indexed_catalog: Option<Arc<crate::routes::indexed_catalog::IndexedCatalogBinding>>,
     worker_pull_pilot: Option<Arc<crate::worker_pull_pilot::WorkerPullPilot>>,
     s3_table_read: Option<arco_uc::s3_table_read::S3TableReadVending>,
     /// Permits for concurrent task output uploads and task input reads in
@@ -264,6 +266,8 @@ impl AppState {
             catalog_authority_bindings: Arc::new(CatalogAuthorityBindings::default()),
             #[cfg(feature = "test-utils")]
             inline_catalog_fixture: None,
+            #[cfg(feature = "experimental-indexed-catalog")]
+            indexed_catalog: None,
             worker_pull_pilot: None,
             s3_table_read: None,
             task_transfer_permits,
@@ -847,6 +851,8 @@ pub struct Server {
     sensor_evaluator: Arc<dyn SensorEvaluator>,
     audit_emitter: Option<Arc<AuditEmitter>>,
     managed_delta_storage: Option<arco_catalog::managed_delta::ManagedDeltaStorage>,
+    #[cfg(feature = "experimental-indexed-catalog")]
+    indexed_catalog: Option<Arc<crate::routes::indexed_catalog::IndexedCatalogBinding>>,
 }
 
 impl std::fmt::Debug for Server {
@@ -876,6 +882,8 @@ impl Server {
             sensor_evaluator: Arc::new(NoopSensorEvaluator),
             audit_emitter: None,
             managed_delta_storage: None,
+            #[cfg(feature = "experimental-indexed-catalog")]
+            indexed_catalog: None,
         }
     }
 
@@ -891,7 +899,95 @@ impl Server {
             sensor_evaluator: Arc::new(NoopSensorEvaluator),
             audit_emitter: None,
             managed_delta_storage: None,
+            #[cfg(feature = "experimental-indexed-catalog")]
+            indexed_catalog: None,
         }
+    }
+
+    /// Opens the indexed metastore that `ARCO_INDEXED_CATALOG` names.
+    ///
+    /// `registry` is the independent backend that holds the allocation record.
+    /// The server then mounts only the indexed catalog routes and health
+    /// checks, and starts no gRPC listener.
+    ///
+    /// # Errors
+    ///
+    /// Refuses an unsupported configuration, a build without the feature, and
+    /// an allocation that is missing, pending or different.
+    #[cfg_attr(
+        not(feature = "experimental-indexed-catalog"),
+        allow(clippy::unused_async, unused_mut, unused_variables)
+    )]
+    pub async fn open_indexed_catalog(
+        mut self,
+        registry: Arc<dyn arco_core::storage::StorageBackend>,
+    ) -> Result<Self> {
+        self.validate_indexed_catalog()?;
+        #[cfg(feature = "experimental-indexed-catalog")]
+        {
+            self.indexed_catalog = Some(Arc::new(
+                crate::routes::indexed_catalog::IndexedCatalogBinding::open(
+                    &self.config,
+                    registry,
+                    Arc::clone(&self.storage),
+                )
+                .await?,
+            ));
+        }
+        Ok(self)
+    }
+
+    /// Checks the indexed binding against the rest of the configuration. A
+    /// bound server must not carry a surface that reads or writes legacy state.
+    fn validate_indexed_catalog(&self) -> Result<()> {
+        let refuse = |message: &str| {
+            Err(arco_core::Error::InvalidInput(format!(
+                "ARCO_INDEXED_CATALOG {message}"
+            )))
+        };
+        let config = &self.config;
+        let Some(binding) = &config.indexed_catalog else {
+            return Ok(());
+        };
+        if !cfg!(feature = "experimental-indexed-catalog") {
+            return refuse("requires a build with the experimental-indexed-catalog feature");
+        }
+        if binding.metastore_id != binding.workspace_id {
+            return refuse("requires the metastore ID to equal the workspace ID");
+        }
+        let bucket = |value: &str| {
+            let value = value.trim();
+            value
+                .split_once("://")
+                .map_or(value, |(_, name)| name)
+                .trim_end_matches('/')
+                .to_string()
+        };
+        if config
+            .storage
+            .bucket
+            .as_deref()
+            .is_none_or(|data| bucket(data) == bucket(&binding.registry_bucket))
+        {
+            return refuse("requires a storage bucket and a separate registry bucket");
+        }
+        let configured = |value: Option<&str>| value.is_some_and(|value| !value.trim().is_empty());
+        if !configured(config.jwt.issuer.as_deref()) || !configured(config.jwt.audience.as_deref())
+        {
+            return refuse("requires a JWT issuer and audience");
+        }
+        if config.governed_catalog_read.is_some()
+            || config.catalog_control_v1_root.is_some()
+            || config.worker_pull_pilot_path.is_some()
+            || config.control_store_operator_endpoints
+            || config.iceberg.enabled
+            || config.unity_catalog.enabled
+            || !config.usage_bindings.is_empty()
+            || !config.event_stream_bindings()?.is_empty()
+        {
+            return refuse("cannot be combined with another catalog, operator or worker surface");
+        }
+        Ok(())
     }
 
     /// Creates a new `ServerBuilder`.
@@ -907,6 +1003,7 @@ impl Server {
     }
 
     fn create_state(&self) -> Result<Arc<AppState>> {
+        self.require_open_indexed_catalog()?;
         let bindings = self.config.catalog_authority_bindings()?;
         let (storage, worker_pull_pilot) = match self.config.worker_pull_pilot_path.as_deref() {
             Some(path) => {
@@ -948,6 +1045,10 @@ impl Server {
                 .transpose()?,
         };
         state.worker_pull_pilot = worker_pull_pilot;
+        #[cfg(feature = "experimental-indexed-catalog")]
+        {
+            state.indexed_catalog.clone_from(&self.indexed_catalog);
+        }
         #[cfg(feature = "aws")]
         if let Some(binding) = &self.config.unity_catalog.s3_table_read {
             use arco_uc::s3_table_read::{AwsStsTableReadIssuer, S3TableReadVending};
@@ -955,6 +1056,21 @@ impl Server {
             state.s3_table_read = Some(S3TableReadVending::new(binding.clone(), issuer)?);
         }
         Ok(Arc::new(state))
+    }
+
+    /// A configured binding must be open, so it can never fall back to the
+    /// legacy routes.
+    fn require_open_indexed_catalog(&self) -> Result<()> {
+        #[cfg(feature = "experimental-indexed-catalog")]
+        let open = self.indexed_catalog.is_some();
+        #[cfg(not(feature = "experimental-indexed-catalog"))]
+        let open = false;
+        if self.config.indexed_catalog.is_some() && !open {
+            return Err(arco_core::Error::InvalidInput(
+                "ARCO_INDEXED_CATALOG is set but its metastore is not open".into(),
+            ));
+        }
+        Ok(())
     }
 
     /// Creates the router with all routes and middleware.
@@ -967,7 +1083,9 @@ impl Server {
             .route("/health", get(health))
             .route("/version", get(version))
             .route("/ready", get(ready));
-        let router = if let Some(profile) = state.config.governed_catalog_read.as_ref() {
+        let router = if state.config.indexed_catalog.is_some() {
+            Self::mount_indexed_catalog(router, &state)
+        } else if let Some(profile) = state.config.governed_catalog_read.as_ref() {
             let uc_config = arco_uc::UnityCatalogConfig {
                 request_timeout: Some(Duration::from_secs(15)),
                 table_reads_enabled: state.config.unity_catalog.table_reads_enabled
@@ -1017,6 +1135,32 @@ impl Server {
         } else {
             uc
         }
+    }
+
+    /// Mounts the indexed catalog routes. Every other path is refused before
+    /// any storage access, because no other handler exists on this server.
+    fn mount_indexed_catalog(
+        router: Router<Arc<AppState>>,
+        state: &Arc<AppState>,
+    ) -> Router<Arc<AppState>> {
+        #[cfg(feature = "experimental-indexed-catalog")]
+        let router = router.nest(
+            "/api/v1",
+            crate::routes::indexed_catalog::routes()
+                .route_layer(middleware::from_fn_with_state(
+                    Arc::clone(&state.rate_limit),
+                    crate::rate_limit::rate_limit_middleware,
+                ))
+                .layer(middleware::from_fn_with_state(
+                    Arc::clone(state),
+                    crate::context::auth_middleware,
+                )),
+        );
+        #[cfg(not(feature = "experimental-indexed-catalog"))]
+        let _ = state;
+        router.fallback(|| async {
+            ApiError::not_implemented("this server serves only indexed catalog create and get")
+        })
     }
 
     fn mount_unity_catalog(
@@ -1380,7 +1524,9 @@ impl Server {
     #[allow(clippy::cognitive_complexity, clippy::too_many_lines)]
     pub async fn bind(&self, lifecycle: Lifecycle) -> Result<BoundServer> {
         self.validate_config()?;
-        let governed = self.config.governed_catalog_read.is_some();
+        // Neither restricted profile serves gRPC.
+        let governed =
+            self.config.governed_catalog_read.is_some() || self.config.indexed_catalog.is_some();
         let iceberg_credentials = !governed
             && self.config.iceberg.enabled
             && self.config.iceberg.enable_credential_vending;
@@ -1441,7 +1587,7 @@ impl Server {
         });
 
         if governed {
-            tracing::info!(http_addr = %http_addr, "Starting governed catalog read server");
+            tracing::info!(http_addr = %http_addr, "Starting restricted catalog server");
             return Ok(BoundServer {
                 lifecycle,
                 http_addr,
@@ -1713,6 +1859,7 @@ impl Server {
 
     #[allow(clippy::too_many_lines)]
     fn validate_config(&self) -> Result<()> {
+        self.validate_indexed_catalog()?;
         self.config.catalog_authority_bindings()?;
         self.config.event_stream_bindings()?;
         let governed = self.config.governed_catalog_read.as_ref();
@@ -2017,6 +2164,8 @@ impl ServerBuilder {
             sensor_evaluator: self.sensor_evaluator,
             audit_emitter: self.audit_emitter,
             managed_delta_storage: self.managed_delta_storage,
+            #[cfg(feature = "experimental-indexed-catalog")]
+            indexed_catalog: None,
         }
     }
 }

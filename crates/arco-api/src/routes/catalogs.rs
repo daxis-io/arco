@@ -1358,7 +1358,7 @@ pub(crate) async fn get_table_in_schema(
     }))
 }
 
-fn format_timestamp(millis: i64) -> String {
+pub(super) fn format_timestamp(millis: i64) -> String {
     chrono::DateTime::from_timestamp_millis(millis)
         .unwrap_or_else(chrono::Utc::now)
         .to_rfc3339()

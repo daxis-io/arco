@@ -504,6 +504,11 @@ impl From<CatalogError> for ApiError {
                 )
                 .with_retry_after(1)
             }
+            CatalogError::OutcomeUnavailable { message } => Self::new(
+                StatusCode::CONFLICT,
+                "CATALOG_AUTHORITY_OUTCOME_UNAVAILABLE",
+                message,
+            ),
             CatalogError::MaintenanceBackpressure { message } => {
                 tracing::warn!(internal_error = %redact_diagnostic(&message), "catalog authority maintenance backpressure");
                 Self::new(

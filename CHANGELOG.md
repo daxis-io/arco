@@ -9,8 +9,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- A build with the default-off `experimental-indexed-catalog` feature can serve
+  catalog create and get from one indexed metastore. See
+  [configuration](docs/guide/src/reference/configuration.md#experimental-indexed-catalog-server).
+
 - The server can build an enforcing catalog authorizer from the metastore
-  ledger. No route uses it yet, so current routes keep their decisions.
+  ledger. Only the experimental indexed catalog server uses it, so other
+  routes keep their decisions.
   `arco-api bootstrap-metastore` now requires `--issuer` and
   `--principal-claim` on every run. On a new root that already has its format
   marker it binds the administrator to that identity. **Breaking:** `--recover`

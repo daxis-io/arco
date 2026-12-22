@@ -254,6 +254,11 @@ pub struct Config {
     #[serde(default)]
     pub catalog_control_v1_root: Option<ControlV1CatalogRootConfig>,
 
+    /// Metastore whose catalog create and get this server reads and writes in
+    /// an indexed root. Such a server exposes no other data route.
+    #[serde(default)]
+    pub indexed_catalog: Option<IndexedCatalogConfig>,
+
     /// Base64-encoded 32-byte key that seals control catalog list cursors.
     ///
     /// Required whenever the pilot root is configured. Private deployment
@@ -537,6 +542,7 @@ impl Default for Config {
             usage_bindings: arco_uc::UsageBindings::default(),
             governed_catalog_read: None,
             catalog_control_v1_root: None,
+            indexed_catalog: None,
             catalog_control_v1_cursor_key: None,
             catalog_control_v1_conflict_budget_ms: None,
             audit: AuditConfig::default(),
@@ -556,6 +562,24 @@ impl Default for Config {
 
 const fn default_bind_ip() -> std::net::IpAddr {
     std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED)
+}
+
+/// The ready indexed allocation that `ARCO_INDEXED_CATALOG` binds.
+///
+/// The catalog bucket is the server's own storage bucket.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct IndexedCatalogConfig {
+    /// Tenant that owns the metastore.
+    pub tenant_id: String,
+    /// Workspace whose callers are served.
+    pub workspace_id: String,
+    /// Metastore to serve. It must equal the workspace ID for now.
+    pub metastore_id: String,
+    /// Independent bucket that holds the allocation record.
+    pub registry_bucket: String,
+    /// Operation ID the metastore was provisioned with.
+    pub operation_id: uuid::Uuid,
 }
 
 /// Exact synthetic tenant/workspace root selected for the `control/v1` pilot.
@@ -1029,6 +1053,12 @@ impl Config {
                     "ARCO_GOVERNED_CATALOG_READ must be valid UTF-8".to_string(),
                 ));
             }
+        }
+
+        if let Some(binding) = env_string("ARCO_INDEXED_CATALOG") {
+            config.indexed_catalog = Some(serde_json::from_str(&binding).map_err(|error| {
+                Error::InvalidInput(format!("invalid ARCO_INDEXED_CATALOG: {error}"))
+            })?);
         }
 
         let control_tenant = env_string("ARCO_CATALOG_CONTROL_V1_TENANT_ID");

@@ -7,6 +7,7 @@ use arco_catalog::metastore::ledger::bootstrap::{
     BOOTSTRAP_RECEIPT_PATH, BOOTSTRAP_SCOPE_EVIDENCE_PATH, BootstrapScopeEvidence, BootstrapSpec,
     ORPHAN_RECOVERY_RECEIPT_PATH, OrphanRecovery,
 };
+use arco_catalog::metastore::ledger::protocol::LedgerLegacyBoundary;
 use arco_catalog::metastore::publish::load_published_storage_governance;
 use arco_core::audit::{DecisionAuditOutcome, DecisionAuditScope, DurableAuditSink};
 use serde_json::Value;
@@ -377,334 +378,6 @@ async fn bootstrap_keeps_partial_prefix_and_replans_only_collided_suffix() {
         assert_eq!(new.sequence, i as u64 + 2);
     }
     f.backend.assert_no_reservation_deletes();
-}
-
-async fn assert_replacement_refused_without_writes(
-    f: &Fixture,
-    replacement: &BootstrapSpec,
-    reason: &str,
-) {
-    let put_count = f.backend.creates.lock().expect("puts").len();
-    let delete_count = f.backend.deletes.lock().expect("deletes").len();
-    let error = f
-        .ledger
-        .bootstrap_metastore(replacement, ACTOR, true)
-        .await
-        .expect_err("replacement must be refused");
-    assert!(error.to_string().contains(reason), "{error}");
-    assert_eq!(f.backend.creates.lock().expect("puts").len(), put_count);
-    assert_eq!(
-        f.backend.deletes.lock().expect("deletes").len(),
-        delete_count
-    );
-}
-
-#[tokio::test]
-async fn bootstrap_recovery_refuses_active_workspace_incumbent_with_manage_without_binding() {
-    let f = fixture();
-    let activation = activate(&f.storage).await;
-    set_evidence(&f.storage, &evidence(&f.storage, &activation, false)).await;
-    f.ledger
-        .bootstrap_metastore(&spec(), ACTOR, false)
-        .await
-        .expect("incumbent");
-    let mut replacement = spec();
-    replacement.principal = "fixture-replacement".into();
-    assert_replacement_refused_without_writes(&f, &replacement, "still_eligible").await;
-
-    write_normal_marker(&f.storage, WritePrecondition::DoesNotExist).await;
-    assert_replacement_refused_without_writes(&f, &replacement, "binding_unproven").await;
-}
-
-#[cfg(feature = "test-utils")]
-#[tokio::test]
-async fn bootstrap_recovery_refuses_active_tenant_incumbent_with_manage_without_binding() {
-    use arco_catalog::metastore::ledger::bootstrap::NamedIdentityCut;
-    use arco_catalog::state_store::identity_probe::{IdentityMutation, PrincipalIdentityStore};
-    use arco_core::IdentityStorage;
-
-    let backend = Arc::new(SlotBackend::default());
-    let scope = ControlPlaneScope::new(TENANT, WORKSPACE, "fixture-metastore").expect("scope");
-    let storage =
-        ScopedStorage::new_metastore_scoped(backend.clone(), &scope).expect("scoped storage");
-    let ledger = MetastoreLedger::new(storage.clone()).expect("ledger");
-    let authority = PrincipalIdentityStore::new(
-        IdentityStorage::new(backend.clone(), TENANT).expect("tenant identity"),
-    )
-    .expect("identity writer fixture");
-    let f = Fixture {
-        backend,
-        storage,
-        ledger,
-    };
-    let activation = activate(&f.storage).await;
-    set_evidence(&f.storage, &evidence(&f.storage, &activation, false)).await;
-    let (incumbent, _) = authority
-        .commit(
-            IdentityMutation::Create {
-                name: "synthetic incumbent".into(),
-                kind: PrincipalKind::User,
-            },
-            None,
-        )
-        .await
-        .expect("incumbent identity");
-    let (candidate, token) = authority
-        .commit(
-            IdentityMutation::Create {
-                name: "synthetic candidate".into(),
-                kind: PrincipalKind::User,
-            },
-            None,
-        )
-        .await
-        .expect("candidate identity");
-
-    let mut initial = spec();
-    initial.principal = incumbent.principal_id.clone();
-    initial.identity_cut = Some(NamedIdentityCut {
-        manifest_id: token.authority_manifest_id().into(),
-        sequence: token.logical_sequence(),
-    });
-    f.ledger
-        .bootstrap_metastore(&initial, ACTOR, false)
-        .await
-        .expect("bootstrap incumbent");
-    let mut replacement = initial;
-    replacement.principal = candidate.principal_id;
-    assert_replacement_refused_without_writes(&f, &replacement, "still_eligible").await;
-
-    authority
-        .commit(
-            IdentityMutation::Disable {
-                principal_id: incumbent.principal_id,
-            },
-            None,
-        )
-        .await
-        .expect("disable fixture incumbent in current identity");
-    f.ledger
-        .bootstrap_metastore(&replacement, ACTOR, true)
-        .await
-        .expect("proven tenant disable");
-}
-
-#[tokio::test]
-async fn bootstrap_recovery_allows_pre_marker_deleted_incumbent_or_loss_of_manage() {
-    for deleted in [true, false] {
-        let f = fixture();
-        let activation = activate(&f.storage).await;
-        set_evidence(&f.storage, &evidence(&f.storage, &activation, false)).await;
-        f.ledger
-            .bootstrap_metastore(&spec(), ACTOR, false)
-            .await
-            .expect("bootstrap incumbent");
-
-        let mut state = f.ledger.replay().await.expect("bootstrap grants");
-        let mut change = principal("fixture-ineligibility", 4, ADMIN);
-        if deleted {
-            let mut record = state.principals.remove(ADMIN).expect("incumbent");
-            record.lifecycle_state = LifecycleState::Deleted;
-            change.mutation = MetastoreMutation::PrincipalUpserted(record);
-        } else {
-            let mut grant = state
-                .grants
-                .into_values()
-                .find(|grant| grant.privilege == "MANAGE")
-                .expect("manage grant");
-            grant.lifecycle_state = LifecycleState::Deleted;
-            change.mutation = MetastoreMutation::GrantUpserted(grant);
-        }
-        f.ledger
-            .append_owned(&change)
-            .await
-            .expect("fixture ineligibility");
-
-        let mut replacement = spec();
-        replacement.principal = "fixture-replacement".into();
-        f.ledger
-            .bootstrap_metastore(&replacement, ACTOR, true)
-            .await
-            .expect("proven ineligibility");
-        let state = f.ledger.replay().await.expect("replacement");
-        assert!(state.principal_bindings.is_empty());
-        assert!(
-            state
-                .grants
-                .into_values()
-                .any(|grant| grant.principal_id == replacement.principal
-                    && grant.privilege == "MANAGE"
-                    && grant.lifecycle_state == LifecycleState::Active)
-        );
-    }
-}
-
-#[tokio::test]
-async fn bootstrap_recovery_requires_proven_binding_drift_and_counts_metastore_ownership() {
-    use arco_catalog::metastore::events::CatalogObjectRecord;
-
-    let f = fixture();
-    let activation = activate(&f.storage).await;
-    let mut controls = evidence(&f.storage, &activation, false);
-    set_evidence(&f.storage, &controls).await;
-    f.ledger
-        .bootstrap_metastore(&spec(), ACTOR, false)
-        .await
-        .expect("bootstrap incumbent");
-    let mut grant = f
-        .ledger
-        .replay()
-        .await
-        .expect("bootstrap grants")
-        .grants
-        .into_values()
-        .find(|grant| grant.privilege == "MANAGE")
-        .expect("incumbent grant");
-    grant.lifecycle_state = LifecycleState::Deleted;
-    let revoke = MetastoreEvent::new_scoped(
-        &scope(),
-        "fixture-revoke",
-        4,
-        MetastoreMutation::GrantUpserted(grant),
-    );
-    f.ledger
-        .append_owned(&revoke)
-        .await
-        .expect("remove direct grant");
-    let root = MetastoreEvent::new_scoped(
-        &scope(),
-        "fixture-owner",
-        5,
-        MetastoreMutation::CatalogObjectUpserted(CatalogObjectRecord {
-            object_id: WORKSPACE.into(),
-            object_type: "METASTORE".into(),
-            qualified_name: WORKSPACE.into(),
-            owner: ADMIN.into(),
-            lifecycle_state: LifecycleState::Active,
-            updated_at_ms: 5,
-            properties: BTreeMap::new(),
-        }),
-    );
-    f.ledger.append_owned(&root).await.expect("owner of record");
-    let mut replacement = spec();
-    replacement.principal = "fixture-replacement".into();
-    assert_replacement_refused_without_writes(&f, &replacement, "still_eligible").await;
-
-    write_normal_marker(&f.storage, WritePrecondition::DoesNotExist).await;
-    let binding = MetastoreEvent::new_scoped(
-        &scope(),
-        "fixture-binding",
-        6,
-        MetastoreMutation::PrincipalIdentityBound {
-            principal_id: ADMIN.into(),
-            binding: controls.binding.clone(),
-        },
-    );
-    f.ledger
-        .append_owned(&binding)
-        .await
-        .expect("durable incumbent binding");
-    assert_replacement_refused_without_writes(&f, &replacement, "still_eligible").await;
-    controls.binding = IdentityBinding::new("https://current.fixture.invalid", "principal");
-    controls.evidence_id = "fixture-current-evidence".into();
-    set_evidence(&f.storage, &controls).await;
-    replacement.binding = Some(controls.binding);
-    f.ledger
-        .bootstrap_metastore(&replacement, ACTOR, true)
-        .await
-        .expect("recorded binding differs from independently verified current configuration");
-}
-
-#[tokio::test]
-async fn bootstrap_explicit_recovery_requires_an_ineligible_recorded_principal() {
-    let f = fixture();
-    let activation = activate(&f.storage).await;
-    set_evidence(&f.storage, &evidence(&f.storage, &activation, false)).await;
-    let initial = f
-        .ledger
-        .bootstrap_metastore(&spec(), ACTOR, false)
-        .await
-        .expect("initial");
-    let mut replacement = spec();
-    replacement.principal = "fixture-replacement".into();
-    let mut bound = principal("fixture-binding", 4, ADMIN);
-    bound.mutation = MetastoreMutation::PrincipalIdentityBound {
-        principal_id: ADMIN.into(),
-        binding: spec().binding.expect("configuration"),
-    };
-    write_normal_marker(&f.storage, WritePrecondition::DoesNotExist).await;
-    f.ledger
-        .append_owned(&bound)
-        .await
-        .expect("fixture current binding");
-    let error = f
-        .ledger
-        .bootstrap_metastore(&replacement, ACTOR, true)
-        .await
-        .expect_err("existing eligible admin");
-    assert!(error.to_string().contains("still_eligible"), "{error}");
-    let mut false_current_binding = replacement.clone();
-    false_current_binding.binding = Some(IdentityBinding::new("https://different.invalid", "sub"));
-    let error = f
-        .ledger
-        .bootstrap_metastore(&false_current_binding, ACTOR, true)
-        .await
-        .expect_err("replacement cannot supply its own current configuration");
-    assert!(
-        error
-            .to_string()
-            .contains("bootstrap_scope_evidence_mismatch")
-    );
-    assert_eq!(
-        f.ledger
-            .load_events()
-            .await
-            .expect("no replacement effects")
-            .len(),
-        4
-    );
-    let mut disable = principal("fixture-disable", 5, ADMIN);
-    if let MetastoreMutation::PrincipalUpserted(record) = &mut disable.mutation {
-        record.lifecycle_state = LifecycleState::Disabled;
-    }
-    f.ledger
-        .append_owned(&disable)
-        .await
-        .expect("fixture disable");
-    assert!(
-        f.ledger
-            .bootstrap_metastore(&spec(), ACTOR, false)
-            .await
-            .expect_err("inactive repeat")
-            .to_string()
-            .contains("ineligible")
-    );
-    let report = f
-        .ledger
-        .bootstrap_metastore(&replacement, ACTOR, true)
-        .await
-        .expect("explicit recovery");
-    assert_ne!(report.receipt_id, initial.receipt_id);
-    assert_eq!(
-        report,
-        f.ledger
-            .bootstrap_metastore(&replacement, ACTOR, true)
-            .await
-            .expect("new receipt retry")
-    );
-    let state = f.ledger.replay().await.expect("state");
-    assert_eq!(
-        state.principal_bindings.get(&replacement.principal),
-        replacement.binding.as_ref()
-    );
-    assert_eq!(
-        state
-            .principals
-            .get(ADMIN)
-            .expect("prior principal")
-            .lifecycle_state,
-        LifecycleState::Disabled
-    );
 }
 
 async fn assert_committed_recovery_audit(f: &Fixture) {
@@ -1710,4 +1383,462 @@ async fn orphan_receipt_resumes_with_the_exact_version_two_activation() {
             assert!(read(&f.storage, FORMAT_MARKER_PATH).await.is_none());
         }
     }
+}
+
+/// A new root with its marker, before any ledger event.
+async fn marked() -> (Fixture, LedgerProtocolActivationV1) {
+    let f = fixture();
+    let activation = activate(&f.storage).await;
+    write_normal_marker(&f.storage, WritePrecondition::DoesNotExist).await;
+    (f, activation)
+}
+
+async fn assert_bootstrap_refused_without_events(
+    f: &Fixture,
+    spec: &BootstrapSpec,
+    operator: &str,
+    recover: bool,
+    reason: &str,
+) {
+    let before = f.ledger.load_events().await.expect("events before");
+    let error = f
+        .ledger
+        .bootstrap_metastore(spec, operator, recover)
+        .await
+        .expect_err(reason);
+    assert!(error.to_string().contains(reason), "{reason}: {error}");
+    assert_eq!(
+        f.ledger.load_events().await.expect("events after"),
+        before,
+        "{reason}"
+    );
+}
+
+#[tokio::test]
+async fn marked_root_bootstrap_binds_its_admin_and_resumes_at_each_boundary() {
+    for (path, contains, after) in [
+        (BOOTSTRAP_RECEIPT_PATH, r#""phase":"prepared""#, false),
+        (BOOTSTRAP_RECEIPT_PATH, r#""phase":"prepared""#, true),
+        (BOOTSTRAP_RECEIPT_PATH, r#""applied":2"#, true),
+        (BOOTSTRAP_RECEIPT_PATH, r#""phase":"committed""#, false),
+        (BOOTSTRAP_RECEIPT_PATH, r#""phase":"committed""#, true),
+    ] {
+        let (f, _) = marked().await;
+        ordinary_crash(&f, path, contains, after).await;
+        // The second pass replays a committed receipt.
+        for _ in 0..2 {
+            f.ledger
+                .bootstrap_metastore(&spec(), ACTOR, false)
+                .await
+                .expect("resume or replay");
+        }
+        let events = f.ledger.load_events().await.expect("events");
+        assert_eq!(events.len(), 4, "one principal, one binding, two grants");
+        let state = f.ledger.replay().await.expect("state");
+        assert_eq!(state.principal_bindings.get(ADMIN), spec().binding.as_ref());
+        assert_eq!(
+            json(&f.storage, BOOTSTRAP_RECEIPT_PATH).await["bound"],
+            true
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_second_bootstrap_cannot_change_a_bound_root() {
+    let (f, _) = marked().await;
+    f.ledger
+        .bootstrap_metastore(&spec(), ACTOR, false)
+        .await
+        .expect("bootstrap");
+
+    let mut other_principal = spec();
+    other_principal.principal = "intruder".into();
+    let mut other_issuer = spec();
+    other_issuer.binding = Some(IdentityBinding::new("https://intruder.invalid", "sub"));
+    assert_bootstrap_refused_without_events(
+        &f,
+        &other_principal,
+        ACTOR,
+        false,
+        "bootstrap_principal_mismatch",
+    )
+    .await;
+    assert_bootstrap_refused_without_events(
+        &f,
+        &other_issuer,
+        ACTOR,
+        false,
+        "bootstrap_receipt_mismatch",
+    )
+    .await;
+    assert_bootstrap_refused_without_events(
+        &f,
+        &spec(),
+        "intruder",
+        false,
+        "bootstrap_receipt_mismatch",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn bootstrap_requires_an_identity_and_a_marked_root_requires_an_empty_ledger() {
+    let mut unbound = spec();
+    unbound.binding = None;
+    let (f, _) = marked().await;
+    assert_bootstrap_refused_without_events(
+        &f,
+        &unbound,
+        ACTOR,
+        false,
+        "identity configuration required",
+    )
+    .await;
+
+    // A principal that another writer already created must not be adopted.
+    f.ledger
+        .append_owned(&principal("fixture-existing", 1, ADMIN))
+        .await
+        .expect("existing principal");
+    assert_bootstrap_refused_without_events(
+        &f,
+        &spec(),
+        ACTOR,
+        false,
+        "bound_bootstrap_requires_empty_ledger",
+    )
+    .await;
+    assert!(read(&f.storage, BOOTSTRAP_RECEIPT_PATH).await.is_none());
+
+    let f = fixture();
+    activate(&f.storage).await;
+    assert_bootstrap_refused_without_events(
+        &f,
+        &unbound,
+        ACTOR,
+        false,
+        "identity configuration required",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn recovery_only_resumes_the_same_receipt() {
+    let (f, activation) = marked().await;
+    assert_bootstrap_refused_without_events(
+        &f,
+        &spec(),
+        ACTOR,
+        true,
+        "bootstrap_recovery_requires_a_receipt",
+    )
+    .await;
+    ordinary_crash(&f, BOOTSTRAP_RECEIPT_PATH, r#""applied":2"#, true).await;
+    for _ in 0..2 {
+        f.ledger
+            .bootstrap_metastore(&spec(), ACTOR, true)
+            .await
+            .expect("resume, then replay");
+    }
+
+    // The deployment moved to another issuer. Neither that nor disabling the
+    // administrator lets recovery add one.
+    let current = IdentityBinding::new("https://current.fixture.invalid", "sub");
+    let mut controls = evidence(&f.storage, &activation, false);
+    controls.binding = current.clone();
+    set_evidence(&f.storage, &controls).await;
+    let mut same_principal = spec();
+    same_principal.binding = Some(current);
+    let mut successor = same_principal.clone();
+    successor.principal = "successor".into();
+    for disabled in [false, true] {
+        if disabled {
+            let mut disable = principal("fixture-disable", 5, ADMIN);
+            if let MetastoreMutation::PrincipalUpserted(record) = &mut disable.mutation {
+                record.lifecycle_state = LifecycleState::Disabled;
+            }
+            f.ledger.append_owned(&disable).await.expect("disable");
+        }
+        for (spec, reason) in [
+            (&successor, "bootstrap_principal_mismatch"),
+            (&same_principal, "bootstrap_receipt_mismatch"),
+        ] {
+            assert_bootstrap_refused_without_events(&f, spec, ACTOR, true, reason).await;
+        }
+    }
+}
+
+/// What the enforcing permission source reads.
+async fn enforcing_state(f: &Fixture) -> arco_catalog::Result<MetastoreState> {
+    let head = f.ledger.latest_watermark().await?.expect("a head");
+    f.ledger.enforcing_state(&head).await
+}
+
+async fn assert_no_enforcing_state(f: &Fixture, reason: &str) {
+    let error = enforcing_state(f).await.expect_err(reason);
+    assert!(error.to_string().contains(reason), "{reason}: {error}");
+}
+
+#[tokio::test]
+async fn another_writers_event_stops_a_paused_bootstrap() {
+    let (f, _) = marked().await;
+    let mut pause = f.backend.pause_put(&metastore_slot_intent_path(2));
+    let ledger = f.ledger.clone();
+    let bootstrap =
+        tokio::spawn(async move { ledger.bootstrap_metastore(&spec(), ACTOR, false).await });
+    tokio::time::timeout(Duration::from_secs(10), pause.arrived())
+        .await
+        .expect("bootstrap reaches its binding");
+    let intruder = IdentityBinding::new("https://intruder.invalid", "sub");
+    let event = MetastoreEvent::new_scoped(
+        &scope(),
+        "intruder-binding",
+        2,
+        MetastoreMutation::PrincipalIdentityBound {
+            principal_id: ADMIN.into(),
+            binding: intruder.clone(),
+        },
+    );
+    f.ledger.append_owned(&event).await.expect("slot 2 is free");
+    pause.release();
+
+    let reason = "bootstrap_interrupted_by_another_writer";
+    let error = bootstrap
+        .await
+        .expect("bootstrap task")
+        .expect_err("must stop");
+    assert!(error.to_string().contains(reason), "{error}");
+    // A retry stops too, and both say that only a new root helps.
+    let advice = "Running the command again cannot finish it. Stop that writer, \
+                  then create a new root and bootstrap it";
+    assert!(error.to_string().contains(advice), "{error}");
+    assert_bootstrap_refused_without_events(&f, &spec(), ACTOR, false, advice).await;
+    // The partial root never gives access.
+    assert_no_enforcing_state(&f, "bootstrap_not_committed").await;
+    let state = f.ledger.replay().await.expect("state");
+    assert_eq!(state.principal_bindings.get(ADMIN), Some(&intruder));
+    assert!(state.grants.is_empty());
+}
+
+#[tokio::test]
+async fn grants_give_no_access_until_the_receipt_is_committed() {
+    for contains in [
+        r#""applied":4"#,
+        r#""phase":"events_committed""#,
+        r#""phase":"committed""#,
+    ] {
+        let (f, _) = marked().await;
+        ordinary_crash(&f, BOOTSTRAP_RECEIPT_PATH, contains, false).await;
+        let state = f.ledger.replay().await.expect("state");
+        assert_eq!(state.grants.len(), 2, "both grants landed");
+        assert_no_enforcing_state(&f, "bootstrap_not_committed").await;
+        f.ledger
+            .bootstrap_metastore(&spec(), ACTOR, false)
+            .await
+            .expect("resume");
+        let state = enforcing_state(&f).await.expect("committed");
+        assert_eq!(state.grants.len(), 2);
+        assert_eq!(state.principal_bindings.get(ADMIN), spec().binding.as_ref());
+    }
+}
+
+#[tokio::test]
+async fn only_one_of_two_bootstraps_wins() {
+    let (f, _) = marked().await;
+    // The first run has planned its receipt but not created it.
+    let mut pause = f.backend.pause_put(BOOTSTRAP_RECEIPT_PATH);
+    let ledger = f.ledger.clone();
+    let first =
+        tokio::spawn(async move { ledger.bootstrap_metastore(&spec(), ACTOR, false).await });
+    tokio::time::timeout(Duration::from_secs(10), pause.arrived())
+        .await
+        .expect("first run reaches its receipt");
+    let mut winner = spec();
+    winner.principal = "winner".into();
+    f.ledger
+        .bootstrap_metastore(&winner, ACTOR, false)
+        .await
+        .expect("second run");
+    pause.release();
+    let error = first.await.expect("first task").expect_err("must lose");
+    assert!(
+        error.to_string().contains("bootstrap_receipt_exists"),
+        "{error}"
+    );
+    let state = enforcing_state(&f).await.expect("one committed bootstrap");
+    assert_eq!(state.principals.len(), 1);
+    assert_eq!(
+        state.principal_bindings.get("winner"),
+        winner.binding.as_ref()
+    );
+    assert!(
+        state
+            .grants
+            .values()
+            .all(|grant| grant.principal_id == "winner")
+    );
+}
+
+#[tokio::test]
+async fn a_receipt_without_an_identity_is_refused() {
+    let (f, _) = marked().await;
+    f.ledger
+        .bootstrap_metastore(&spec(), ACTOR, false)
+        .await
+        .expect("bootstrap");
+    let mut receipt = json(&f.storage, BOOTSTRAP_RECEIPT_PATH).await;
+    receipt["spec"]["binding"] = Value::Null;
+    receipt["bound"] = Value::Bool(false);
+    f.storage
+        .put_raw(
+            BOOTSTRAP_RECEIPT_PATH,
+            serde_json::to_vec(&receipt).expect("receipt").into(),
+            WritePrecondition::None,
+        )
+        .await
+        .expect("older receipt");
+    let reason = "bootstrap_receipt_without_identity";
+    assert_no_enforcing_state(&f, reason).await;
+    for recover in [false, true] {
+        assert_bootstrap_refused_without_events(&f, &spec(), ACTOR, recover, reason).await;
+    }
+}
+
+#[tokio::test]
+async fn a_damaged_ledger_prefix_is_refused() {
+    let (f, _) = marked().await;
+    f.ledger
+        .bootstrap_metastore(&spec(), ACTOR, false)
+        .await
+        .expect("bootstrap");
+    for sequence in 5..=6 {
+        let id = format!("fixture-{sequence}");
+        f.ledger
+            .append_owned(&principal(&id, sequence, &id))
+            .await
+            .expect("later event");
+    }
+    enforcing_state(&f).await.expect("intact");
+    let mut moved: Value = json(&f.storage, &event_key("fixture-5")).await;
+    moved["sequence"] = 4.into();
+    let moved = serde_json::to_vec(&moved).expect("event");
+    for (path, damage, reason) in [
+        (event_key("fixture-5"), None, "ledger_event_missing"),
+        (event_key("fixture-5"), Some(&b"{"[..]), "EOF"),
+        (
+            event_key("fixture-5"),
+            Some(&moved[..]),
+            "ledger_prefix_mismatch",
+        ),
+        (reservation_key(5), None, "ledger_reservation_missing"),
+        (
+            metastore_slot_intent_path(5),
+            None,
+            "ledger_prefix_mismatch",
+        ),
+    ] {
+        let original = f.storage.get_raw(&path).await.expect("original");
+        match damage {
+            Some(bytes) => {
+                f.storage
+                    .put_raw(
+                        &path,
+                        Bytes::copy_from_slice(bytes),
+                        WritePrecondition::None,
+                    )
+                    .await
+                    .expect("damage");
+            }
+            None => f.storage.delete(&path).await.expect("damage"),
+        }
+        assert_no_enforcing_state(&f, reason).await;
+        f.storage
+            .put_raw(&path, original, WritePrecondition::None)
+            .await
+            .expect("restore");
+    }
+    enforcing_state(&f).await.expect("restored");
+}
+
+#[tokio::test]
+async fn another_metastores_event_is_refused() {
+    let (f, _) = marked().await;
+    f.ledger
+        .bootstrap_metastore(&spec(), ACTOR, false)
+        .await
+        .expect("bootstrap");
+    let other = ControlPlaneScope::new(TENANT, WORKSPACE, "other").expect("scope");
+    let own = principal("fixture-5", 5, "fixture-5");
+    let foreign = MetastoreEvent::new_scoped(&other, "fixture-5", 5, own.mutation.clone());
+
+    // The ledger does not take the event.
+    for result in [
+        f.ledger.append_owned(&foreign).await,
+        f.ledger.append_event(&foreign).await,
+    ] {
+        assert!(matches!(result, Err(CatalogError::Validation { .. })));
+    }
+    assert_eq!(read(&f.storage, &metastore_slot_intent_path(5)).await, None);
+    assert_eq!(read(&f.storage, &reservation_key(5)).await, None);
+
+    // A ledger that already holds it is refused, even with matching evidence.
+    f.ledger.append_owned(&own).await.expect("own event");
+    enforcing_state(&f).await.expect("own event");
+    let bytes = serde_json::to_string_pretty(&foreign).expect("event");
+    let intent = MetastoreSlotIntentV1::new(f.storage.scope(), &foreign, bytes.clone())
+        .expect("valid intent");
+    for (path, bytes) in [
+        (event_key("fixture-5"), bytes),
+        (
+            metastore_slot_intent_path(5),
+            serde_json::to_string(&intent).expect("intent"),
+        ),
+    ] {
+        f.storage
+            .put_raw(&path, bytes.into(), WritePrecondition::None)
+            .await
+            .expect("forge");
+    }
+    assert_no_enforcing_state(&f, "ledger_event_scope_mismatch").await;
+}
+
+#[tokio::test]
+async fn only_slots_before_the_activation_may_lack_an_intent() {
+    let f = fixture();
+    f.ledger
+        .append_event(&principal("legacy", 1, "legacy"))
+        .await
+        .expect("legacy append");
+    assert_eq!(read(&f.storage, &metastore_slot_intent_path(1)).await, None);
+    let mut activation =
+        LedgerProtocolActivationV1::first(f.storage.scope(), drain("release-1/a")).expect("record");
+    activation.version = 2;
+    activation.legacy_boundary = Some(LedgerLegacyBoundary::Settled {
+        sequence: 1,
+        event_id: "legacy".into(),
+    });
+    f.storage
+        .put_raw(
+            LEDGER_PROTOCOL_ACTIVATION_PATH,
+            serde_json::to_vec(&activation).expect("encode").into(),
+            WritePrecondition::DoesNotExist,
+        )
+        .await
+        .expect("activate");
+    // This slot is after the activation and before the bootstrap.
+    f.ledger
+        .append_owned(&principal("owned", 2, "owned"))
+        .await
+        .expect("owned append");
+    f.ledger
+        .bootstrap_metastore(&spec(), ACTOR, false)
+        .await
+        .expect("bootstrap");
+    enforcing_state(&f).await.expect("slot 1 is exempt");
+
+    f.storage
+        .delete(&metastore_slot_intent_path(2))
+        .await
+        .expect("lose the intent");
+    assert_no_enforcing_state(&f, "ledger_prefix_mismatch").await;
 }

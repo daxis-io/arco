@@ -452,7 +452,8 @@ async fn permission_refresh_success_burst_across_watermarks() {
     .expect("write cost measurement");
     assert_eq!(lists, 2);
     assert_eq!(gets, 23);
-    assert_eq!(heads, 27);
+    // Each of the two compiled views also checks for a bootstrap receipt.
+    assert_eq!(heads, 29);
     assert_eq!(ops.len(), lists + gets + heads);
     assert_eq!(peak, REQUESTS);
     assert_eq!(elapsed, 9 * DELAY);

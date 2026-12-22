@@ -1041,6 +1041,7 @@ fn add_bootstrap_families(families: &mut Vec<Family>) {
                 "bootstrap-watermark",
                 "bootstrap-pending",
                 "bootstrap-receipts",
+                "bootstrap-orphan-receipts",
                 "bootstrap-audit-attempts",
                 "bootstrap-audit-outcomes",
                 "bootstrap-audit-probes",
@@ -1052,13 +1053,22 @@ fn add_bootstrap_families(families: &mut Vec<Family>) {
                 "metastore-bootstrap-watermark",
                 "metastore-bootstrap-pending",
                 "metastore-bootstrap-receipts",
+                "metastore-bootstrap-orphan-receipts",
                 "metastore-bootstrap-audit-attempts",
                 "metastore-bootstrap-audit-outcomes",
                 "metastore-bootstrap-audit-probes",
             ],
         ),
     ] {
-        let [latest, pending, receipts, attempts, outcomes, probes] = suffixes;
+        let [
+            latest,
+            pending,
+            receipts,
+            orphan,
+            attempts,
+            outcomes,
+            probes,
+        ] = suffixes;
         for (id, path) in [
             (latest, "ledger/metastore-latest/watermark.json"),
             (pending, "ledger/metastore-latest/pending.json"),
@@ -1071,23 +1081,75 @@ fn add_bootstrap_families(families: &mut Vec<Family>) {
                 note: "bootstrap advances only the monotonic pending and latest watermarks, never the protocol activation record",
             });
         }
-        families.push(Family {
-            id: receipts, root, prefix: "admin/metastore-bootstrap/".into(),
-            key_template: "admin/metastore-bootstrap/{initial.json|orphan-recovery.json|successors/{previous_id}.json}",
-            samples: strings([BOOTSTRAP_RECEIPT_PATH, ORPHAN_RECOVERY_RECEIPT_PATH, "admin/metastore-bootstrap/successors/01ARZ3NDEKTSV4RRFFQ69G5FAV.json"]),
-            access: vec![always(Bootstrap, &[Read, Create, Overwrite])],
-            create: CREATE_ONLY, overwrite: COMPARE_AND_SWAP, unreached: None,
-            shared_prefix_group: None,
-            anchors: vec![
-                key(BOOTSTRAP, Item::Const("BOOTSTRAP_RECEIPT_PATH"), BOOTSTRAP_RECEIPT_PATH),
-                key(ORPHAN, Item::Const("ORPHAN_RECOVERY_RECEIPT_PATH"), ORPHAN_RECOVERY_RECEIPT_PATH),
-                key(BOOTSTRAP, Item::Fn("successor_path"), r#"format!("{SUCCESSORS}{id}.json")"#),
-                does(Create, LEDGER_SLOTS, Item::Fn("put_exact"), "WritePrecondition::DoesNotExist"),
-                caller(BOOTSTRAP, Item::Fn("create_record"), "self.put_exact(path, &bytes)"),
-                does(Overwrite, BOOTSTRAP, Item::Fn("save_record"), "WritePrecondition::MatchesVersion(stored.version.clone())"),
-            ],
-            note: "offline operation receipts are created once and advance by version match",
-        });
+        for (id, path, mut anchors) in [
+            (
+                receipts,
+                BOOTSTRAP_RECEIPT_PATH,
+                vec![
+                    key(
+                        BOOTSTRAP,
+                        Item::Const("BOOTSTRAP_RECEIPT_PATH"),
+                        BOOTSTRAP_RECEIPT_PATH,
+                    ),
+                    caller(
+                        BOOTSTRAP,
+                        Item::Fn("enforcing_state"),
+                        ".read_record::<Receipt>(BOOTSTRAP_RECEIPT_PATH)",
+                    ),
+                    caller(
+                        BOOTSTRAP,
+                        Item::Fn("bootstrap_unfinished"),
+                        ".read_record::<BootstrapProgress>(BOOTSTRAP_RECEIPT_PATH)",
+                    ),
+                ],
+            ),
+            (
+                orphan,
+                ORPHAN_RECOVERY_RECEIPT_PATH,
+                vec![
+                    key(
+                        ORPHAN,
+                        Item::Const("ORPHAN_RECOVERY_RECEIPT_PATH"),
+                        ORPHAN_RECOVERY_RECEIPT_PATH,
+                    ),
+                    caller(
+                        ORPHAN,
+                        Item::Fn("orphan_recovery_pending"),
+                        ".read_record::<RecoveryReceipt>(ORPHAN_RECOVERY_RECEIPT_PATH)",
+                    ),
+                ],
+            ),
+        ] {
+            let mut access = vec![always(Bootstrap, &[Read, Create, Overwrite])];
+            if root == Root::Workspace {
+                access.push(always(Component::Api, &[Read]));
+            }
+            anchors.extend([
+                does(
+                    Create,
+                    LEDGER_SLOTS,
+                    Item::Fn("put_exact"),
+                    "WritePrecondition::DoesNotExist",
+                ),
+                caller(
+                    BOOTSTRAP,
+                    Item::Fn("create_record"),
+                    "self.put_exact(path, &bytes)",
+                ),
+                does(
+                    Overwrite,
+                    BOOTSTRAP,
+                    Item::Fn("save_record"),
+                    "WritePrecondition::MatchesVersion(stored.version.clone())",
+                ),
+            ]);
+            families.push(Family {
+                id, root, prefix: path.into(), key_template: path, samples: strings([path]), access,
+                create: CREATE_ONLY, overwrite: COMPARE_AND_SWAP, unreached: None,
+                shared_prefix_group: None, anchors,
+                note: "offline operation receipts are created once and advance by version match; the API reads them to refuse the grants of an unfinished bootstrap",
+            });
+        }
         for (id, prefix, path, ops, item, create_anchor) in [
             (
                 attempts,

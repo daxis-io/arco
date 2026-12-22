@@ -246,9 +246,11 @@ fn observe(mut state: MetastoreState, watermark: &str) -> Observed {
         ledger_watermark: watermark,
     })
     .expect("legacy compile");
-    let view = PermissionView::new(Arc::new(legacy), Arc::new(index)).expect("one cut");
+    let scope = ControlPlaneScope::new(TENANT, WORKSPACE, METASTORE_ID).expect("scope");
+    let view =
+        PermissionView::new(scope.clone(), Arc::new(legacy), Arc::new(index)).expect("one cut");
 
-    let caller = CatalogCaller::new(PRINCIPAL, scope(), Some(binding()));
+    let caller = CatalogCaller::new(PRINCIPAL, scope, Some(binding()));
     let chain = typed_chain();
     let with_today = AccessRequest::new(
         CatalogOperation::LoadTable,

@@ -11,8 +11,8 @@ use arco_core::{ControlPlaneScope, ScopedStorage};
 use serde::Deserialize;
 
 const USAGE: &str = "arco-api bootstrap-metastore TENANT WORKSPACE OPERATOR --principal ID
-  [--metastore ID --identity-manifest ID --identity-sequence N]
-  [--issuer ISSUER --principal-claim CLAIM] [--recover]
+  --issuer ISSUER --principal-claim CLAIM
+  [--metastore ID --identity-manifest ID --identity-sequence N] [--recover]
 arco-api bootstrap-metastore --config FILE [--recover]
 arco-api bootstrap-metastore --config FILE --recover-orphaned-slot --accept-forward-only";
 
@@ -140,6 +140,10 @@ impl Options {
             "--recover-orphaned-slot requires --accept-forward-only"
         );
         ensure!(
+            config.bootstrap.binding.is_some(),
+            "--issuer and --principal-claim (or bootstrap.binding) are required"
+        );
+        ensure!(
             self.orphan == config.orphan_recovery.is_some(),
             "orphan recovery requires --config with a dedicated recovery attestation"
         );
@@ -153,7 +157,7 @@ pub async fn run(args: impl Iterator<Item = String>) -> Result<ExitCode> {
     if args.as_slice() == ["--help"] {
         writeln!(
             io::stdout().lock(),
-            "{USAGE}\n\nRequires an active slot protocol and offline operator storage credentials. Recovery is forward-only below release 1 and does not open the scope."
+            "{USAGE}\n\nRequires an active slot protocol and offline operator storage credentials. --recover only resumes the existing receipt with the same principal and identity; it never replaces an administrator. Orphaned-slot recovery is forward-only below release 1 and does not open the scope."
         )?;
         return Ok(ExitCode::SUCCESS);
     }

@@ -156,11 +156,10 @@ impl IndexedSchemaWriter {
                 catalog_id,
                 audit,
             } = self.admit(catalog, &caller, &load).await?;
-            if let Some((response, token)) =
-                replay(&mut txn, &frozen, binding.binding(), &catalog_id).await?
+            if let Some((response, token)) = self
+                .replay(&mut txn, &frozen, binding.binding(), &catalog_id, &mut work)
+                .await?
             {
-                work.add(txn.work());
-                self.recheck_replay(&txn, &mut work).await?;
                 return result(response, token, work);
             }
             frozen.decision_audit = Some(Box::new(audit));
@@ -205,18 +204,14 @@ impl IndexedSchemaWriter {
                 Err(Error::Ambiguous) => {
                     let recovery = async {
                         let mut current = self.admit(catalog, &caller, &load).await?;
-                        let recovered = replay(
+                        self.replay(
                             &mut current.txn,
                             &frozen,
                             binding.binding(),
                             &current.catalog_id,
+                            &mut work,
                         )
-                        .await?;
-                        work.add(current.txn.work());
-                        if recovered.is_some() {
-                            self.recheck_replay(&current.txn, &mut work).await?;
-                        }
-                        Ok::<_, CatalogError>(recovered)
+                        .await
                     }
                     .await;
                     if let Ok(Some((original, token))) = recovery
@@ -310,7 +305,34 @@ impl IndexedSchemaWriter {
         })
     }
 
-    async fn recheck_replay(&self, txn: &PointTxn, work: &mut Work) -> Result<()> {
+    async fn replay(
+        &self,
+        txn: &mut PointTxn,
+        frozen: &FrozenMutation,
+        binding: &arco_core::ReplayBinding,
+        catalog_id: &str,
+        work: &mut Work,
+    ) -> Result<Option<(MutationResponseV1, Token)>> {
+        let Some(receipt) = load_receipt(txn, &frozen.receipt_key).await? else {
+            return Ok(None);
+        };
+        let StoredReceipt::Bound(bound) = &receipt else {
+            return Err(CatalogError::UnsupportedAuthorityFormat {
+                message: "indexed schema replay requires a caller-bound receipt".into(),
+            });
+        };
+        let source_id = bound.authority_manifest_id.clone();
+        let sequence = bound.logical_sequence;
+        let response = receipt.replay(frozen.family, &frozen.digest, Some(binding))?;
+        if !matches!(&response, MutationResponseV1::Schema(schema) if schema.catalog_id == catalog_id)
+        {
+            return Err(refused());
+        }
+        let token = txn
+            .source_token(&source_id, sequence)
+            .await
+            .map_err(engine_error)?;
+        work.add(txn.work());
         if self.immutable_reads.is_some() && txn.work().range_reads > 0 {
             // Replay has no publication fence after reading immutable objects.
             work.add(
@@ -321,7 +343,7 @@ impl IndexedSchemaWriter {
                     .map_err(engine_error)?,
             );
         }
-        Ok(())
+        Ok(Some((response, token)))
     }
 }
 
@@ -450,33 +472,6 @@ fn encode_indexed_audit_intent(intent: &ProjectionIntentV1) -> Result<Bytes> {
         },
         "indexed schema projection intent",
     )
-}
-
-async fn replay(
-    txn: &mut PointTxn,
-    frozen: &FrozenMutation,
-    binding: &arco_core::ReplayBinding,
-    catalog_id: &str,
-) -> Result<Option<(MutationResponseV1, Token)>> {
-    let Some(receipt) = load_receipt(txn, &frozen.receipt_key).await? else {
-        return Ok(None);
-    };
-    let StoredReceipt::Bound(bound) = &receipt else {
-        return Err(CatalogError::UnsupportedAuthorityFormat {
-            message: "indexed schema replay requires a caller-bound receipt".into(),
-        });
-    };
-    let source_id = bound.authority_manifest_id.clone();
-    let sequence = bound.logical_sequence;
-    let response = receipt.replay(frozen.family, &frozen.digest, Some(binding))?;
-    if !matches!(&response, MutationResponseV1::Schema(schema) if schema.catalog_id == catalog_id) {
-        return Err(refused());
-    }
-    let token = txn
-        .source_token(&source_id, sequence)
-        .await
-        .map_err(engine_error)?;
-    Ok(Some((response, token)))
 }
 
 fn matches_source(token: &Token, source: &CommitSource) -> bool {

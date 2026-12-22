@@ -557,7 +557,7 @@ async fn cold_packed_command_checks_allocation_at_pin_and_publication() {
 #[tokio::test]
 async fn packed_receipt_replay_rechecks_the_registry_before_returning() {
     let fixture = allocated_command().await;
-    fixture
+    let original = fixture
         .writer
         .create_schema(
             "parent",
@@ -572,6 +572,23 @@ async fn packed_receipt_replay_rechecks_the_registry_before_returning() {
         .pack()
         .await
         .unwrap();
+    let fresh = IndexedSchemaWriter::new(
+        fixture.writer.storage.clone(),
+        fixture.writer.immutable_reads.clone(),
+    )
+    .unwrap();
+    let replay = fresh
+        .create_schema(
+            "parent",
+            "sales",
+            None,
+            options("alice", "sales"),
+            permitted(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(replay.revision, original.revision);
+    assert_eq!(replay.work.put_attempts, 0);
     let registry = ScopedStorage::new_metastore_scoped(fixture.registry, &scope()).unwrap();
     fixture.catalog.counts.reset();
     let result = fixture

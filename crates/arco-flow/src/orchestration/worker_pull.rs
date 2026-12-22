@@ -328,6 +328,8 @@ struct ImmediateWake {
     // Hex HMAC over the entry and the stamped revision, keyed by the host's claim key.
     // Only the publication that mints the stamp can produce it, so a revision that is
     // not this acceptance's own fails verification in O(1), with no history walk.
+    // It is minted before the pointer CAS, so it does not prove that the revision was
+    // selected; `PullState::wake_selections` carries that proof.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     binding_mac: Option<String>,
     pending: bool,
@@ -339,6 +341,16 @@ const DRAFT_WAKE_GENERATION: u64 = 1;
 /// Domain separator for the acceptance-revision binding. It is distinct from the receipt
 /// and capability labels that share the claim key.
 const WAKE_BINDING_LABEL: &str = "arco/flow/worker-pull/immediate-wake-binding/v1";
+
+/// Domain separator for the proof a publication mints before its pointer CAS. It binds the
+/// stamped revision to the manifest ID of the candidate that stamped it, so it holds only
+/// while the pointer selects that exact candidate.
+const WAKE_CANDIDATE_LABEL: &str = "arco/flow/worker-pull/immediate-wake-candidate/v1";
+
+/// Domain separator for the proof a successor mints after it reads, through the pointer,
+/// the candidate that stamped the revision. A pointer read that names the candidate is the
+/// evidence that its revision crossed the CAS.
+const WAKE_SELECTED_LABEL: &str = "arco/flow/worker-pull/immediate-wake-selected/v1";
 
 fn wake_delivery_id(run_id: &str, generation: u64) -> String {
     format!("wake:{run_id}:{generation}")
@@ -353,8 +365,46 @@ fn wake_binding_mac(
     wake: &ImmediateWake,
     revision: &str,
 ) -> Hmac<Sha256> {
-    let fields = [
+    wake_mac(
+        key,
         WAKE_BINDING_LABEL,
+        run_id,
+        identity,
+        wake,
+        revision,
+        None,
+    )
+}
+
+/// Keys the proof that the stamped revision crossed the pointer CAS. A candidate proof names
+/// the manifest ID of the candidate that stamped the revision; a selected proof names none.
+fn wake_selection_mac(
+    key: &[u8; 32],
+    run_id: &str,
+    identity: &AcceptedIdentity,
+    wake: &ImmediateWake,
+    revision: &str,
+    candidate: Option<&str>,
+) -> Hmac<Sha256> {
+    let label = if candidate.is_some() {
+        WAKE_CANDIDATE_LABEL
+    } else {
+        WAKE_SELECTED_LABEL
+    };
+    wake_mac(key, label, run_id, identity, wake, revision, candidate)
+}
+
+fn wake_mac(
+    key: &[u8; 32],
+    label: &str,
+    run_id: &str,
+    identity: &AcceptedIdentity,
+    wake: &ImmediateWake,
+    revision: &str,
+    candidate: Option<&str>,
+) -> Hmac<Sha256> {
+    let fields = [
+        label,
         run_id,
         identity.plan_id.as_str(),
         identity.sha256.as_str(),
@@ -363,12 +413,16 @@ fn wake_binding_mac(
         revision,
     ];
     let mut mac = hmac(key);
-    for field in fields {
+    for field in fields.into_iter().chain(candidate) {
         mac.update(&u64::try_from(field.len()).unwrap_or(u64::MAX).to_be_bytes());
         mac.update(field.as_bytes());
     }
     mac.update(&wake.generation.to_be_bytes());
     mac
+}
+
+fn verifies(mac: Hmac<Sha256>, hex_mac: Option<&str>) -> bool {
+    hex::decode(hex_mac.unwrap_or_default()).is_ok_and(|bytes| mac.verify_slice(&bytes).is_ok())
 }
 
 /// Binds the draft wake capability to the run and plan events, as the
@@ -410,6 +464,11 @@ pub(crate) struct PullState {
     receipts: BTreeMap<String, Receipt>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     native_delta_admission_closed: bool,
+    // Per stamped wake acceptance, the hex proof that its acceptance revision crossed the
+    // pointer CAS. It lives outside the entry, so the entry stays byte-identical across
+    // successors while a successor upgrades a candidate proof to a selected proof.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    wake_selections: BTreeMap<String, String>,
     #[cfg(test)]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     fixture_terminal_wave: Option<terminal_replay::TerminalRef>,
@@ -445,20 +504,52 @@ impl PullState {
     /// Stamps every unstamped draft acceptance with the revision this publication
     /// assigns. Only the publication that first selects an acceptance calls this, so
     /// successor revisions keep the original stamp.
-    pub(crate) fn stamp_acceptance_revision(&mut self, revision: &str, key: &[u8; 32]) {
+    ///
+    /// `candidate` is the manifest ID this publication proposes, and `selected` is the
+    /// manifest ID the pointer selected as its base. A new stamp gets a candidate proof,
+    /// which holds only while the pointer selects this candidate. A carried stamp whose
+    /// candidate proof names `selected` is upgraded to a selected proof: the pointer read
+    /// that named its candidate shows that the revision crossed the CAS. Any other carried
+    /// proof is kept unchanged, so a stamp from an abandoned candidate never gains one.
+    pub(crate) fn stamp_acceptance_revision(
+        &mut self,
+        revision: &str,
+        candidate: &str,
+        selected: Option<&str>,
+        key: &[u8; 32],
+    ) {
+        let carried = std::mem::take(&mut self.wake_selections);
         for (run_id, identity) in &mut self.accepted_runs {
             let Some(wake) = identity.wake.as_ref() else {
                 continue;
             };
-            if wake.acceptance_revision.is_some() {
+            let Some(stamped) = wake.acceptance_revision.as_deref() else {
+                let mac = wake_binding_mac(key, run_id, identity, wake, revision);
+                let binding = hex::encode(mac.finalize().into_bytes());
+                let mac =
+                    wake_selection_mac(key, run_id, identity, wake, revision, Some(candidate));
+                let proof = hex::encode(mac.finalize().into_bytes());
+                if let Some(wake) = identity.wake.as_mut() {
+                    wake.acceptance_revision = Some(revision.to_owned());
+                    wake.binding_mac = Some(binding);
+                }
+                self.wake_selections.insert(run_id.clone(), proof);
                 continue;
-            }
-            let mac = wake_binding_mac(key, run_id, identity, wake, revision);
-            let binding = hex::encode(mac.finalize().into_bytes());
-            if let Some(wake) = identity.wake.as_mut() {
-                wake.acceptance_revision = Some(revision.to_owned());
-                wake.binding_mac = Some(binding);
-            }
+            };
+            let Some(proof) = carried.get(run_id) else {
+                continue;
+            };
+            let upgrade = selected.is_some_and(|selected| {
+                let mac = wake_selection_mac(key, run_id, identity, wake, stamped, Some(selected));
+                verifies(mac, Some(proof))
+            });
+            let proof = if upgrade {
+                let mac = wake_selection_mac(key, run_id, identity, wake, stamped, None);
+                hex::encode(mac.finalize().into_bytes())
+            } else {
+                proof.clone()
+            };
+            self.wake_selections.insert(run_id.clone(), proof);
         }
     }
 
@@ -468,6 +559,11 @@ impl PullState {
     /// capability, every accepted entry must be a marked wake acceptance with a
     /// complete binding. The trigger ID is checked against the persisted accepted
     /// plan. Any gap fails closed as a conflict; nothing here re-accepts a run.
+    ///
+    /// The stamped revision must also carry proof that it crossed the pointer CAS: a
+    /// candidate proof for the manifest ID the pointer selects now, or a selected proof a
+    /// successor minted after reading that candidate through the pointer. Both checks are
+    /// two HMACs per accepted run, with no storage read and no history walk.
     async fn validate_wakes(
         &self,
         storage: &ScopedStorage,
@@ -478,6 +574,11 @@ impl PullState {
             manifest,
             WORKER_PULL_IMMEDIATE_WAKE_V1,
         );
+        if !capable && !self.wake_selections.is_empty() {
+            return Err(PullError::Conflict(
+                "selected worker-pull wake capability is absent",
+            ));
+        }
         for (run_id, identity) in &self.accepted_runs {
             if !capable {
                 if identity.wake_marked || identity.wake.is_some() {
@@ -533,6 +634,25 @@ impl PullState {
             if !bound {
                 return Err(PullError::Conflict(
                     "selected worker-pull wake revision is not bound to its acceptance",
+                ));
+            }
+            // Checked after the binding, so a stamp the publication did not mint keeps its own
+            // message. The binding is minted before the pointer CAS, so an abandoned candidate
+            // carries a valid one; only this proof shows that the stamped revision was selected.
+            // The pointer read that loaded `manifest` checked its manifest ID.
+            let proof = self.wake_selections.get(run_id).map(String::as_str);
+            let candidate = wake_selection_mac(
+                key,
+                run_id,
+                identity,
+                wake,
+                revision,
+                Some(manifest.manifest_id.as_str()),
+            );
+            let selected = wake_selection_mac(key, run_id, identity, wake, revision, None);
+            if !verifies(candidate, proof) && !verifies(selected, proof) {
+                return Err(PullError::Conflict(
+                    "selected worker-pull wake revision was never selected",
                 ));
             }
         }
@@ -863,6 +983,7 @@ impl WorkerPull {
             accepted_runs: BTreeMap::new(),
             receipts: BTreeMap::new(),
             native_delta_admission_closed: false,
+            wake_selections: BTreeMap::new(),
             #[cfg(test)]
             fixture_terminal_wave: None,
             #[cfg(test)]

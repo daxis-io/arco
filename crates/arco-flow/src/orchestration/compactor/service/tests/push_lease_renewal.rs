@@ -1,20 +1,29 @@
 //! Lease renewal for ordinary claimed push compaction, on a virtual clock.
 //!
 //! Every test pins the lock's wall clock and pauses the runtime clock. They move together
-//! unless a test sets them apart. Gates stop the call at one exact storage request, so no test waits on real
-//! time and every conditional write is captured as it was sent.
+//! unless a test sets them apart. Gates stop the call at one exact storage request, so no
+//! test waits on real time and every conditional write is captured as it was sent.
 
 // `FixedInputs` pins the clock to this test's thread, so its futures are not `Send`.
 #![allow(clippy::future_not_send)]
 
 use super::*;
+use crate::orchestration::compactor::pointer::claim::{
+    ConfirmedPeriod, LeaseIdentity, validate_lock,
+};
 use arco_core::LockInfo;
 use arco_core::test_inputs::FixedInputs;
+use std::cell::RefCell;
 use std::sync::Mutex;
 use tokio::sync::Notify;
 
 /// Just over a third of the lock TTL, so each step fires exactly one renewal.
 const STEP: Duration = Duration::from_millis(10_001);
+
+thread_local! {
+    /// A wall clock jump made by the backend inside the call's own poll.
+    static WALL_JUMP: RefCell<Option<FixedInputs>> = const { RefCell::new(None) };
+}
 
 struct Clock {
     now: DateTime<Utc>,
@@ -117,6 +126,8 @@ struct RenewalBackend {
     /// The last renewal PUT that reached the wire, for delivery at a later moment.
     in_flight: Mutex<Option<(Bytes, WritePrecondition)>>,
     lose_publication_reply: AtomicBool,
+    /// Sets the wall clock when the next pointer read arrives, until `WALL_JUMP` is taken.
+    jump_at_pointer_read: Mutex<Option<DateTime<Utc>>>,
     lock_unreadable: AtomicBool,
     lock_writes: Mutex<Vec<LockWrite>>,
     publications: Mutex<Vec<(WritePrecondition, WriteResult)>>,
@@ -250,6 +261,10 @@ impl StorageBackend for RenewalBackend {
                 return Err(arco_core::Error::storage("lock read failed"));
             }
         } else if path.ends_with(orchestration_manifest_pointer_path()) {
+            let jump = self.jump_at_pointer_read.lock().unwrap().take();
+            if let Some(wall) = jump {
+                WALL_JUMP.set(Some(FixedInputs::at(wall)));
+            }
             self.pass(Step::PointerRead).await;
         }
         self.inner.get_bounded_with_meta(path, max_bytes).await
@@ -1317,5 +1332,147 @@ async fn settlement_sends_no_renewal_after_the_period_ends() -> Result<()> {
         WriteResult::PreconditionFailed { .. }
     ));
     assert!(!stored_lease_is_live(&f.storage).await?);
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_period_the_scheduler_saw_end_starts_no_work_after_a_clock_rollback() -> Result<()> {
+    let mut f = fixture().await?;
+    // The first poll of the work moves the wall clock past the confirmed expiry. The
+    // scheduler runs next in that same poll, before anything can restore the clock.
+    let late = f.clock.now + Duration::from_secs(31);
+    *f.backend.jump_at_pointer_read.lock().unwrap() = Some(late);
+    let preflight = f.backend.hold(Step::PointerRead);
+    let capabilities = BTreeSet::new();
+    let (result, ()) = bounded(async {
+        tokio::join!(
+            f.compactor
+                .compact_events_claimed_renewing_requiring(f.paths, &capabilities, f.lease),
+            async {
+                preflight.arrived.notified().await;
+                drop(WALL_JUMP.take().expect("the wall clock jumped"));
+                // Both clocks are inside the period again when the scheduler wakes.
+                f.clock.advance(Duration::from_secs(2)).await;
+                assert!(stored_lease_is_live(&f.storage).await.unwrap());
+                preflight.resume.notify_one();
+            }
+        )
+    })
+    .await;
+    assert_lease_refusal(&result.err().expect("the scheduler saw the period end"));
+    assert!(f.backend.publications().is_empty());
+    let selected = pointer::read(&f.storage, ReadPointer::Claim).await?;
+    assert_eq!(selected.physical_version, Some(f.prior.pointer_version));
+
+    // No renewal follows the one that started the call, and the lease is released.
+    let writes = f.backend.lock_writes();
+    assert_single_acquisition(&writes);
+    assert_eq!(count(&writes, LockWriteKind::Renew), 1);
+    assert_eq!(count(&writes, LockWriteKind::Release), 1);
+    assert!(!stored_lease_is_live(&f.storage).await?);
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_period_seen_to_end_authorizes_no_publication_or_acknowledgment() -> Result<()> {
+    for step in [Step::Snapshot, Step::PublicationReply] {
+        let mut f = fixture().await?;
+        let period = ConfirmedPeriod::new(f.lease.renew_confirmed(DEFAULT_LOCK_TTL).await?);
+        let identity = LeaseIdentity::renewing(&f.lease, &period);
+        let gate = f.backend.hold(step);
+        let capabilities = BTreeSet::new();
+        let (result, ()) = bounded(async {
+            tokio::join!(
+                f.compactor
+                    .compact_claimed(f.paths, &capabilities, identity, None),
+                async {
+                    gate.arrived.notified().await;
+                    let start = f.clock.now;
+                    let late = start + Duration::from_secs(31);
+                    f.clock.advance_to(Duration::from_secs(1), late).await;
+                    assert_eq!(period.remaining(), Duration::ZERO);
+                    let back = start + Duration::from_secs(2);
+                    f.clock.advance_to(Duration::from_secs(1), back).await;
+                    gate.resume.notify_one();
+                }
+            )
+        })
+        .await;
+        let error = result.err().expect("the period was seen to end");
+        if step == Step::Snapshot {
+            assert_lease_refusal(&error);
+            assert!(f.backend.publications().is_empty());
+        } else {
+            assert_committed_unverified(&error);
+            assert_eq!(f.backend.publications().len(), 1);
+        }
+        // Only the local period refused. The stored record alone still looks live.
+        assert!(is_current(&f.storage, &f.lease).await?);
+        f.lease.release().await?;
+        assert!(!stored_lease_is_live(&f.storage).await?);
+    }
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn observing_a_period_ends_only_the_period_that_is_over() -> Result<()> {
+    let mut f = fixture().await?;
+    let start = f.clock.now;
+    let period = ConfirmedPeriod::new(f.lease.renew_confirmed(DEFAULT_LOCK_TTL).await?);
+    f.clock.advance(Duration::from_secs(10)).await;
+    let newer = f.lease.renew_confirmed(DEFAULT_LOCK_TTL).await?;
+    period.renew(newer.clone())?;
+
+    // The first period is over at 31 s. Observing that leaves the newer one intact.
+    f.clock.advance(Duration::from_secs(21)).await;
+    assert_eq!(period.remaining(), Duration::from_secs(9));
+    period.check()?;
+
+    // At 41 s on the wall clock the newer one is over too, for every later reader.
+    let late = start + Duration::from_secs(41);
+    f.clock.advance_to(Duration::from_secs(1), late).await;
+    assert_eq!(period.remaining(), Duration::ZERO);
+    let back = start + Duration::from_secs(32);
+    f.clock.advance_to(Duration::from_secs(1), back).await;
+    assert!(!newer.info.is_expired());
+    assert_eq!(period.remaining(), Duration::ZERO);
+    assert_lease_refusal(&period.check().expect_err("retired"));
+    assert_lease_refusal(&period.renew(newer).expect_err("retired"));
+    let identity = LeaseIdentity::renewing(&f.lease, &period);
+    let refused = validate_lock(&f.storage, identity).await;
+    assert_lease_refusal(&refused.expect_err("retired"));
+    f.lease.release().await?;
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_expired_lock_read_ends_a_period_that_is_also_over() -> Result<()> {
+    let mut f = fixture().await?;
+    let start = f.clock.now;
+    let period = ConfirmedPeriod::new(f.lease.renew_confirmed(DEFAULT_LOCK_TTL).await?);
+    let identity = LeaseIdentity::renewing(&f.lease, &period);
+    let read = f.backend.hold(Step::LockReadReply);
+    let (result, ()) = bounded(async {
+        tokio::join!(validate_lock(&f.storage, identity), async {
+            read.arrived.notified().await;
+            // A renewal overtakes the read, so its expired reply would allow another read.
+            f.clock.advance(Duration::from_secs(10)).await;
+            let newer = f.lease.renew_confirmed(DEFAULT_LOCK_TTL).await.unwrap();
+            period.renew(newer).unwrap();
+            let late = start + Duration::from_secs(41);
+            f.clock.advance_to(Duration::from_secs(1), late).await;
+            let reread = f.backend.hold(Step::LockReadReply);
+            read.resume.notify_one();
+            settle().await;
+            let back = start + Duration::from_secs(12);
+            f.clock.advance_to(Duration::from_secs(1), back).await;
+            reread.resume.notify_one();
+        })
+    })
+    .await;
+    assert_lease_refusal(&result.expect_err("the read saw both periods end"));
+    f.backend.gates.lock().unwrap().clear();
+    assert!(is_current(&f.storage, &f.lease).await?);
+    f.lease.release().await?;
     Ok(())
 }

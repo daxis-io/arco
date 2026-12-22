@@ -105,7 +105,9 @@ fn lease_floor(pointer: &DecodedPointer) -> u64 {
 /// The lease period confirmed by the request's own renewals.
 ///
 /// This is local evidence only. It is checked in addition to the stored lease record,
-/// and an ended period never revives, even if a late renewal reaches storage.
+/// and an ended period never revives, even if a late renewal reaches storage. Every
+/// reader that finds the period over ends it before releasing the mutex, so a clock that
+/// steps back cannot undo what was observed, and a newer period is never ended by mistake.
 #[derive(Debug)]
 pub(in crate::orchestration) struct ConfirmedPeriod(Mutex<PeriodState>);
 
@@ -119,19 +121,21 @@ struct PeriodState {
 impl PeriodState {
     // The deadline holds if the wall clock steps back. The recorded expiry holds if the
     // monotonic clock stops while the host is suspended.
-    fn remaining(&self) -> Duration {
-        self.confirmed.as_ref().map_or(Duration::ZERO, |confirmed| {
+    fn remaining(&mut self) -> Duration {
+        let remaining = self.confirmed.as_ref().map_or(Duration::ZERO, |confirmed| {
             confirmed
                 .deadline
                 .saturating_duration_since(Instant::now())
                 .min(confirmed.info.remaining_ttl())
-        })
+        });
+        if remaining.is_zero() {
+            self.confirmed = None;
+        }
+        remaining
     }
 
     fn check(&mut self) -> Result<()> {
         if self.remaining().is_zero() {
-            // Stay ended, even if the wall clock later steps back.
-            self.confirmed = None;
             return Err(refused(
                 "orchestration lease has no live confirmed renewal period",
             ));
@@ -416,6 +420,8 @@ pub(in crate::orchestration) async fn validate_lock(
             // Check the local period last. Callers start a pointer PUT with no await in between.
             return lease.renewal.map_or(Ok(()), ConfirmedPeriod::check);
         }
+        // The clock that expired this record can also have ended the current period.
+        lease.renewal.map_or(Ok(()), ConfirmedPeriod::check)?;
         // A slow read can return this acquisition's record from before a renewal that has
         // since been confirmed. Read again only then. The stored record still decides.
         if lease.renewal.map(ConfirmedPeriod::renewals) == renewals {

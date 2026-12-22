@@ -538,16 +538,40 @@ the same object. It matches the complete target binding and expected deployment
 generation against the canonical embedded steady record and the current ready
 allocation and local claim. The result is `HeldUnverified`. The base generation
 and the generation returned by the bounded GCS GET are distinct opaque decimal
-strings. The digest identifies the claimed drain evidence. Retry recognition,
-drain authentication, release, and recovery authority remain open. The v3 reader
-and CAS still require steady v3.
+strings. The digest identifies the claimed drain evidence. The v3 reader and
+same-record CAS still require steady v3.
 
-Activation still needs a trusted way to load the reviewed projection, separate
-registry write authority, and an authorized drain attestation for the exact
-workspace allocation, deployment attempt, and generation. Before touching the
-ledger, a future activation caller must establish exclusion from competing
-rollout and rollback and fail closed if the registry evidence changes or the
-drain ceases to hold.
+The unwired lifecycle takes independently verified drain evidence for one exact
+deployment, workspace allocation and immutable attempt. Acquisition wraps the
+unmodified canonical steady bytes and CASes their generation. The future caller
+must retain the authorized request, original evidence and expected hold bytes
+before dispatch. On restart it reads the exact hold and checks any previously
+confirmed held generation before ledger work. A read of the prior state after a
+lost acknowledgement leaves the result unknown.
+
+A held activation writes ledger record version 3 with the activation attempt,
+canonical hold digest and held registry generation in the activation object
+itself. The ledger deployment ID remains stable across hold attempts for the
+same commissioned workspace deployment. Version 1 and 2 retain their existing
+wire formats, and every activation-aware reader must support version 3 before
+this path can be enabled.
+
+The ledger write pins its create or replace precondition before the fresh hold
+check. Once the exact active record is durable, that precondition is consumed
+for every earlier eligible write. The activation key must never be deleted or
+rewound while such a write can still arrive. Release verifies the exact current
+hold and matching active ledger record, then CASes only that hold generation to
+the embedded steady bytes. A coherent read at the acknowledged release
+generation is required to certify restoration. The caller can retain the
+internal receipt for that check across restart. No elapsed time, prior ledger
+state or appearance of the original steady bytes settles an unknown outcome.
+The legacy retirement writer refuses held activations because it has no
+registry fence. Retiring a version 3 activation requires its own coordinated
+lifecycle.
+
+The caller contract for trusted projection loading, registry write authority,
+drain authentication and lifetime, durable dispatch history, executor handoff
+and recovery authority still needs cross-repo agreement before operator wiring.
 
 Exact settlement of an already-claimed owned event can use a legacy prefix with
 an explicit version 2 first activation. While the scope is drained, this

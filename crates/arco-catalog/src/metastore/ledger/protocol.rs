@@ -32,9 +32,9 @@
 //! The record lives at [`LEDGER_PROTOCOL_ACTIVATION_PATH`], next to the
 //! watermark markers that every reader of the ledger head already reads, so
 //! activating the protocol needs no new read permission. Only the offline
-//! cutover tooling writes it: the writers are compiled only with the
-//! `format-marker-admin` feature (or in this crate's tests), as the format
-//! marker's writer is.
+//! cutover tooling writes it. The legacy admin writers require
+//! `format-marker-admin` (or this crate's test configuration). The internal
+//! registry lifecycle in `arco-api` owns version 3 publication.
 
 use serde::{Deserialize, Serialize};
 
@@ -60,6 +60,7 @@ pub const LEDGER_PROTOCOL_ACTIVATION_PATH: &str =
 pub const LEDGER_PROTOCOL_ACTIVATION_VERSION: u32 = 1;
 
 const LEDGER_PROTOCOL_LEGACY_BOUNDARY_VERSION: u32 = 2;
+const LEDGER_PROTOCOL_HELD_ACTIVATION_VERSION: u32 = 3;
 
 /// Refusal of a new-protocol reservation or adoption in a scope without an
 /// active protocol-activation record (the mixed-writer rejection).
@@ -67,7 +68,7 @@ pub const LEDGER_PROTOCOL_NOT_ACTIVE: &str = "ledger_protocol_not_active";
 
 /// Upper bound on an activation record, so a corrupt object is never read
 /// unbounded.
-const MAX_ACTIVATION_BYTES: u64 = 16 * 1024;
+pub const MAX_ACTIVATION_BYTES: usize = 16 * 1024;
 
 /// The operator's attestation that every governance writer predating the
 /// slot-ownership protocol has drained from the scope.
@@ -154,12 +155,35 @@ impl LedgerLegacyBoundary {
     }
 }
 
-/// The persisted protocol-activation record. Also reads the opt-in version 2
-/// with a legacy boundary.
+/// Provenance of a registry-held activation, persisted with the activation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct LedgerActivationHold {
+    /// Immutable offline request UUID.
+    pub activation_attempt_id: uuid::Uuid,
+    /// SHA-256 of the complete canonical v4 registry hold.
+    pub hold_sha256: String,
+    /// Exact GCS generation at which that hold was observed.
+    pub held_registry_generation: String,
+}
+
+impl LedgerActivationHold {
+    fn is_valid(&self) -> bool {
+        !self.activation_attempt_id.is_nil()
+            && self.hold_sha256.len() == 64
+            && self
+                .hold_sha256
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+            && matches!(self.held_registry_generation.as_bytes(), [b'1'..=b'9', rest @ ..] if rest.iter().all(u8::is_ascii_digit))
+    }
+}
+
+/// The persisted protocol-activation record.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct LedgerProtocolActivationV1 {
-    /// The wire version, 1 by default or 2 with a legacy boundary.
+    /// The wire version, 1 by default, 2 with a legacy boundary, or 3 with a hold.
     pub version: u32,
     /// Server-issued activation ID.
     pub activation_id: String,
@@ -181,6 +205,9 @@ pub struct LedgerProtocolActivationV1 {
     /// Present only on a version 2 first activation, including after retirement.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub legacy_boundary: Option<LedgerLegacyBoundary>,
+    /// Present only on version 3, including after retirement.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub activation_hold: Option<LedgerActivationHold>,
 }
 
 impl LedgerProtocolActivationV1 {
@@ -203,6 +230,7 @@ impl LedgerProtocolActivationV1 {
             activated_at_ms: chrono::Utc::now().timestamp_millis(),
             state: LedgerProtocolState::Active,
             legacy_boundary: None,
+            activation_hold: None,
         })
     }
 
@@ -249,6 +277,7 @@ impl LedgerProtocolActivationV1 {
             activated_at_ms: chrono::Utc::now().timestamp_millis(),
             state: LedgerProtocolState::Active,
             legacy_boundary: None,
+            activation_hold: None,
         })
     }
 
@@ -269,15 +298,30 @@ impl LedgerProtocolActivationV1 {
             message: format!("ledger_protocol_activation_invalid: {message}"),
         };
         let record: Self = serde_json::from_slice(bytes).map_err(|err| invalid(err.to_string()))?;
-        match (record.version, &record.legacy_boundary) {
-            (LEDGER_PROTOCOL_ACTIVATION_VERSION, None) => {}
-            (LEDGER_PROTOCOL_LEGACY_BOUNDARY_VERSION, Some(boundary)) if record.generation == 1 => {
+        match (
+            record.version,
+            &record.legacy_boundary,
+            &record.activation_hold,
+        ) {
+            (LEDGER_PROTOCOL_ACTIVATION_VERSION, None, None) => {}
+            (LEDGER_PROTOCOL_LEGACY_BOUNDARY_VERSION, Some(boundary), None)
+                if record.generation == 1 =>
+            {
                 boundary.validate()?;
             }
-            (LEDGER_PROTOCOL_ACTIVATION_VERSION | LEDGER_PROTOCOL_LEGACY_BOUNDARY_VERSION, _) => {
-                return Err(invalid("inconsistent version or legacy boundary".into()));
+            (LEDGER_PROTOCOL_HELD_ACTIVATION_VERSION, None, Some(hold)) if hold.is_valid() => {}
+            (
+                LEDGER_PROTOCOL_ACTIVATION_VERSION
+                | LEDGER_PROTOCOL_LEGACY_BOUNDARY_VERSION
+                | LEDGER_PROTOCOL_HELD_ACTIVATION_VERSION,
+                _,
+                _,
+            ) => {
+                return Err(invalid(
+                    "inconsistent version, legacy boundary or hold".into(),
+                ));
             }
-            (version, _) => return Err(invalid(format!("unsupported version {version}"))),
+            (version, _, _) => return Err(invalid(format!("unsupported version {version}"))),
         }
         if record.activation_id.parse::<ulid::Ulid>().is_err()
             || record.generation == 0
@@ -293,8 +337,37 @@ impl LedgerProtocolActivationV1 {
         Ok(record)
     }
 
-    #[cfg(any(test, feature = "format-marker-admin"))]
-    fn encode(&self) -> Result<bytes::Bytes> {
+    /// Builds a fresh, explicitly versioned activation for a verified registry hold.
+    /// The caller must condition publication on the exact predecessor and separately
+    /// verify that the hold and drain are current.
+    ///
+    /// # Errors
+    /// Returns an error for invalid provenance, scope or drain, or an ineligible predecessor.
+    pub fn for_hold(
+        scope: &AuthorityScope,
+        retired: Option<&Self>,
+        drain: LedgerDrainAttestation,
+        hold: LedgerActivationHold,
+    ) -> Result<Self> {
+        if !hold.is_valid() || retired.is_some_and(|record| !record.scope.is(scope)) {
+            return Err(CatalogError::Validation {
+                message: "invalid ledger activation hold provenance or predecessor scope".into(),
+            });
+        }
+        let mut record = match retired {
+            Some(retired) => Self::after(retired, drain)?,
+            None => Self::first(scope, drain)?,
+        };
+        record.version = LEDGER_PROTOCOL_HELD_ACTIVATION_VERSION;
+        record.activation_hold = Some(hold);
+        Ok(record)
+    }
+
+    /// Encodes the persisted activation record.
+    ///
+    /// # Errors
+    /// Returns an error if serialization fails.
+    pub fn encode(&self) -> Result<bytes::Bytes> {
         serde_json::to_vec_pretty(self)
             .map(bytes::Bytes::from)
             .map_err(|err| CatalogError::Serialization {
@@ -319,7 +392,7 @@ async fn read_activation(storage: &ScopedStorage) -> Result<Option<StoredActivat
     else {
         return Ok(None);
     };
-    if meta.size == 0 || meta.size > MAX_ACTIVATION_BYTES {
+    if meta.size == 0 || meta.size > MAX_ACTIVATION_BYTES as u64 {
         return Err(CatalogError::InvariantViolation {
             message: format!(
                 "ledger_protocol_activation_invalid: size {} is outside 1..={MAX_ACTIVATION_BYTES}",
@@ -462,7 +535,7 @@ async fn activate_ledger_protocol_inner(
             (record, WritePrecondition::DoesNotExist)
         }
         Some(stored) if stored.record.is_active() => {
-            return if stored.record.drain == drain {
+            return if stored.record.activation_hold.is_none() && stored.record.drain == drain {
                 Ok(stored.record)
             } else {
                 Err(CatalogError::PreconditionFailed {
@@ -485,7 +558,11 @@ async fn activate_ledger_protocol_inner(
     {
         WriteResult::Success { .. } => Ok(record),
         WriteResult::PreconditionFailed { .. } => match read_activation(storage).await? {
-            Some(stored) if stored.record.is_active() && stored.record.drain == drain => {
+            Some(stored)
+                if stored.record.is_active()
+                    && stored.record.activation_hold.is_none()
+                    && stored.record.drain == drain =>
+            {
                 Ok(stored.record)
             }
             _ => Err(CatalogError::PreconditionFailed {
@@ -508,7 +585,7 @@ async fn activate_ledger_protocol_inner(
 ///
 /// # Errors
 ///
-/// Returns an error when the activation is absent or changed, the next
+/// Returns an error when the activation is absent, changed or registry-held, the next
 /// slot is not free, the watermarks do not establish a settled head, or a
 /// storage operation fails.
 #[cfg(any(test, feature = "format-marker-admin"))]
@@ -528,6 +605,12 @@ pub async fn retire_ledger_protocol(
             message: LEDGER_PROTOCOL_NOT_ACTIVE.into(),
         });
     };
+    // The legacy writer has no registry fence and could otherwise race release.
+    if stored.record.activation_hold.is_some() {
+        return Err(CatalogError::PreconditionFailed {
+            message: "ledger_protocol_held_activation_requires_coordinated_retirement".into(),
+        });
+    }
     if stored.record.activation_id != expected_activation_id {
         return Err(CatalogError::PreconditionFailed {
             message: "ledger protocol activation changed before retirement".into(),

@@ -98,9 +98,9 @@ credentials authorize only the existing attempt's lifecycle callbacks.
   revisions for the opaque reader hold, bound to the descriptor and Flow plan. A release selects one terminal successor and
   never changes the snapshot ID or reuses the hold for another snapshot. The
   Arco owner can release a hold internally. Otherwise it expires.
-- Both catalog protection readers see the descriptor and exact object paths
-  through the selected pin. Catalog GC and repair coordinate through the same
-  workspace retention epoch. This hold is not a historical catalog-root pin
+- Catalog repair and control-store maintenance see the descriptor and exact
+  object paths through the selected pin. Catalog repair and reader-hold
+  publication coordinate through the workspace retention epoch. This hold is not a historical catalog-root pin
   and does not fence normal Delta appends or Flow publication. The durable
   maintenance reclaimer can collect its own job pins. It does not reclaim
   these reader records or shared descriptors.

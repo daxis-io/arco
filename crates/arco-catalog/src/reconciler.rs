@@ -242,7 +242,7 @@ impl Reconciler {
     /// Uses the supplied retention policy for Full repair cleanup.
     ///
     /// Repair keeps the newest `keep_snapshots` numeric versions and applies
-    /// the same minimum-age window as the garbage collector.
+    /// `delay_hours` as the minimum age before deletion.
     #[must_use]
     pub fn with_retention_policy(mut self, retention_policy: &gc::RetentionPolicy) -> Self {
         self.retained_snapshot_versions = retention_policy.keep_snapshots as usize;
@@ -511,9 +511,8 @@ impl Reconciler {
             return Ok(result);
         }
 
-        // Coordinated deletion: the same distributed lock and durable mutation
-        // epoch that `GarbageCollector::collect` takes, so repair can never
-        // race a retained-root publication or a concurrent GC pass.
+        // Hold the distributed lock and durable mutation epoch during repair
+        // to exclude other operations that use retention coordination.
         let retention = RootStorage::from(self.storage.clone());
         let mut guard = DistributedLock::new(Arc::new(retention.clone()), RETENTION_GC_LOCK_PATH)
             .acquire_with_operation(
@@ -1037,8 +1036,6 @@ mod tests {
         Reconciler::new(storage).with_retention_policy(&gc::RetentionPolicy {
             keep_snapshots: 0,
             delay_hours: 0,
-            ledger_retention_hours: 48,
-            max_age_days: 90,
         })
     }
 
@@ -1093,8 +1090,6 @@ mod tests {
             .with_retention_policy(&gc::RetentionPolicy {
                 keep_snapshots: 10,
                 delay_hours: 0,
-                ledger_retention_hours: 48,
-                max_age_days: 90,
             })
             .retained_versions("snapshots/catalog/", 300)
             .await
@@ -2086,19 +2081,6 @@ mod tests {
             "an unresolved legacy DELETE must retain workspace exclusion"
         );
 
-        // Both entry points remain excluded until every remote mutation is resolved.
-        gc::GarbageCollector::new(
-            storage.clone(),
-            gc::RetentionPolicy {
-                keep_snapshots: 10,
-                delay_hours: 24,
-                ledger_retention_hours: 24,
-                max_age_days: 1,
-            },
-        )
-        .collect()
-        .await
-        .expect_err("GC must not bypass an unresolved legacy DELETE");
         let retry_report = reconciler
             .check(CatalogDomain::Catalog)
             .await
@@ -2111,10 +2093,10 @@ mod tests {
 
     /// A holder that dies between claiming the durable epoch and settling it
     /// blocks every coordinated operation. The operator recovery path settles
-    /// the stale record after the lease proves the holder is gone, and GC and
-    /// repair work again.
+    /// the stale record after the lease proves the holder is gone so
+    /// repair can proceed.
     #[tokio::test]
-    async fn operator_recovery_unblocks_repair_and_gc_after_a_dead_holder() {
+    async fn operator_recovery_unblocks_repair_after_a_dead_holder() {
         let backend = Arc::new(MemoryBackend::new());
         let storage = ScopedStorage::new(backend, "acme", "prod").expect("storage");
         let stale_path = seed_current_v2_head_with_old_v1_files(&storage, &["stale.parquet"])
@@ -2169,18 +2151,6 @@ mod tests {
         );
         assert!(recovered.operator_override);
 
-        gc::GarbageCollector::new(
-            storage.clone(),
-            gc::RetentionPolicy {
-                keep_snapshots: 10,
-                delay_hours: 24,
-                ledger_retention_hours: 24,
-                max_age_days: 1,
-            },
-        )
-        .collect()
-        .await
-        .expect("GC must succeed after recovery");
         let result = reconciler
             .repair_with_scope(&report, RepairScope::Full)
             .await

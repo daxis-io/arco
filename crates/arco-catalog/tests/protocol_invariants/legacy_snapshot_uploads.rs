@@ -1,7 +1,10 @@
+// The public snapshot helper accepts a catalog state whose module is private.
+#![allow(clippy::default_trait_access)]
+
 use std::ops::Range;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
-use arco_catalog::parquet_util;
+use arco_catalog::parquet_util::write_commits;
 use arco_catalog::tier1_snapshot::write_catalog_snapshot_in_dir;
 use arco_core::Result;
 use arco_core::storage::ObjectMeta;
@@ -177,17 +180,17 @@ async fn legacy_snapshot_upload_latency() {
     assert_eq!(snapshot.total_rows, 0);
     assert!(snapshot.tail.is_none());
     let expected_payloads = [
-        parquet_util::write_catalogs(&[]),
-        parquet_util::write_namespaces(&[]),
-        parquet_util::write_tables(&[]),
-        parquet_util::write_columns(&[]),
-        parquet_util::write_commits(&[]),
+        write_catalogs(&[]),
+        write_namespaces(&[]),
+        write_tables(&[]),
+        write_columns(&[]),
+        write_commits(&[]),
     ];
     let mut expected_paths = Vec::new();
     let mut total_bytes = 0;
     for (file, expected) in snapshot.files.iter().zip(expected_payloads) {
         let key = StateKey::snapshot_file_in_dir(dir.as_ref(), &file.path);
-        expected_paths.push(format!("tenant={TENANT}/workspace={WORKSPACE}/{}", key.as_ref()));
+        expected_paths.push(storage.snapshot_file(CatalogDomain::Catalog, 7, &file.path));
         let expected = expected.expect("render expected Parquet");
         assert_eq!(
             storage.get_raw(key.as_ref()).await.expect("read file"),

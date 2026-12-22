@@ -36,6 +36,18 @@
 //! in flight. Cache hits require exact watermark equality, including after
 //! a ledger restore to a lower sequence.
 //!
+//! # Unfinished bootstrap
+//!
+//! Bootstrap grants land one at a time. On a root with a format marker, the
+//! compiled view is refused while a bootstrap is unfinished, so its new
+//! administrator cannot act, or append events that would stop it. A root
+//! without a marker still serves the partial view, but never caches it: a
+//! cached one would outlive the marker being published.
+//!
+//! The receipt is read after the watermark. If there is none, the events up to
+//! that watermark are older than any bootstrap, so the view is safe to serve
+//! and to cache.
+//!
 //! # Enforcing authorization
 //!
 //! [`CompiledPermissionSource::enforcing_authorizer`] never uses the replay or
@@ -56,7 +68,7 @@ use arco_catalog::authz::compiler::{
     compile_permissions, compile_typed_index,
 };
 use arco_catalog::authz::enforce::{CatalogAuthorizer, DecisionMode, PermissionView};
-use arco_catalog::authz::formats::{FormatAccess, load_format_gate};
+use arco_catalog::authz::formats::{FormatAccess, load_format_gate, load_format_marker};
 use arco_catalog::error::{CatalogError, Result};
 use arco_catalog::identity::memberships::IdentitySnapshot;
 use arco_catalog::metastore::events::{LifecycleState, PrincipalRecord};
@@ -294,7 +306,7 @@ impl CompiledPermissionSource for MetastorePermissionSource {
                     message: err.to_string(),
                 }
             })?;
-        let ledger = MetastoreLedger::new(storage)?;
+        let ledger = MetastoreLedger::new(storage.clone())?;
         let latest = ledger.latest_watermark().await?;
 
         let key = (tenant.to_string(), workspace.to_string());
@@ -333,12 +345,20 @@ impl CompiledPermissionSource for MetastorePermissionSource {
                     message: "permission ledger changed during replay".into(),
                 });
             }
+            let unfinished = ledger.bootstrap_unfinished().await;
+            let cacheable = matches!(unfinished, Ok(false));
+            if !cacheable && load_format_marker(&storage).await?.is_some() {
+                unfinished?;
+                return Err(CatalogError::PreconditionFailed {
+                    message: "the permission ledger bootstrap has not finished".into(),
+                });
+            }
             let compiled = Arc::new(compile_scope_permissions(
                 &scope,
                 &state,
                 watermark.unwrap_or_default(),
             )?);
-            if let Ok(mut cached) = self.cached.write() {
+            if cacheable && let Ok(mut cached) = self.cached.write() {
                 cached.insert(
                     key,
                     CachedPermissionView {

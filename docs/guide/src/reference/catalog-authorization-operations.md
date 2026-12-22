@@ -70,8 +70,10 @@ issuer. No command replaces an administrator yet.
 On a scope with its format marker, each bootstrap event must directly follow
 the previous one. If another writer appends an event during the run, the run
 stops with `bootstrap_interrupted_by_another_writer`, and every retry stops
-too. The root stays unusable for enforcing authorization. Find that writer,
-then bootstrap a new root.
+too. Running the command again cannot finish it. Stop that writer, then create
+and bootstrap a new root. A new binding run is safe on a serving scope: while
+it is unfinished, no route accepts permissions from that ledger, so its new
+administrator cannot append events.
 
 A receipt from an older command can lack an identity configuration. It is
 refused with `bootstrap_receipt_without_identity` and gives no access. Create
@@ -80,13 +82,24 @@ a new root.
 ## Enforcing authorization
 
 The server can build an enforcing authorizer from this ledger. No route uses
-it yet, so bootstrap does not change what current routes allow. A route that
+it yet. A route that
 uses it refuses the request unless the scope has its format marker, a
 committed bootstrap receipt, and an active principal bound to the caller's
 verified issuer and claim. It also proves every ledger slot up to the
-watermark against its reservation and intent. A missing, malformed or changed
-event refuses the whole scope. The API role needs read access to
-`admin/metastore-bootstrap/`.
+watermark against its reservation and intent, and that each event is for this
+tenant, workspace and metastore. A missing, malformed or changed event refuses
+the whole scope. Only slots inside the legacy boundary of the protocol
+activation may lack an intent.
+
+Current routes change in one way. On a scope with its format marker, they
+refuse while a bootstrap or orphan recovery is unfinished. A scope without a
+marker keeps its behaviour, but does not cache permissions until the bootstrap
+is finished.
+
+The API role needs read access to exactly two keys:
+`admin/metastore-bootstrap/initial.json` and
+`admin/metastore-bootstrap/orphan-recovery.json`. On a scope with a marker,
+current routes refuse when they cannot read them.
 
 The caller's identity always comes from a signed token, in debug mode too.
 The server needs both `ARCO_JWT_ISSUER` and `ARCO_JWT_AUDIENCE`. For local use,

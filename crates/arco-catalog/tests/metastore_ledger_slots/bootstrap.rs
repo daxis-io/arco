@@ -7,6 +7,7 @@ use arco_catalog::metastore::ledger::bootstrap::{
     BOOTSTRAP_RECEIPT_PATH, BOOTSTRAP_SCOPE_EVIDENCE_PATH, BootstrapScopeEvidence, BootstrapSpec,
     ORPHAN_RECOVERY_RECEIPT_PATH, OrphanRecovery,
 };
+use arco_catalog::metastore::ledger::protocol::LedgerLegacyBoundary;
 use arco_catalog::metastore::publish::load_published_storage_governance;
 use arco_core::audit::{DecisionAuditOutcome, DecisionAuditScope, DurableAuditSink};
 use serde_json::Value;
@@ -1607,8 +1608,12 @@ async fn another_writers_event_stops_a_paused_bootstrap() {
         .expect("bootstrap task")
         .expect_err("must stop");
     assert!(error.to_string().contains(reason), "{error}");
-    // A retry stops too, and the partial root never gives access.
-    assert_bootstrap_refused_without_events(&f, &spec(), ACTOR, false, reason).await;
+    // A retry stops too, and both say that only a new root helps.
+    let advice = "Running the command again cannot finish it. Stop that writer, \
+                  then create a new root and bootstrap it";
+    assert!(error.to_string().contains(advice), "{error}");
+    assert_bootstrap_refused_without_events(&f, &spec(), ACTOR, false, advice).await;
+    // The partial root never gives access.
     assert_no_enforcing_state(&f, "bootstrap_not_committed").await;
     let state = f.ledger.replay().await.expect("state");
     assert_eq!(state.principal_bindings.get(ADMIN), Some(&intruder));
@@ -1753,4 +1758,87 @@ async fn a_damaged_ledger_prefix_is_refused() {
             .expect("restore");
     }
     enforcing_state(&f).await.expect("restored");
+}
+
+#[tokio::test]
+async fn another_metastores_event_is_refused() {
+    let (f, _) = marked().await;
+    f.ledger
+        .bootstrap_metastore(&spec(), ACTOR, false)
+        .await
+        .expect("bootstrap");
+    let other = ControlPlaneScope::new(TENANT, WORKSPACE, "other").expect("scope");
+    let own = principal("fixture-5", 5, "fixture-5");
+    let foreign = MetastoreEvent::new_scoped(&other, "fixture-5", 5, own.mutation.clone());
+
+    // The ledger does not take the event.
+    for result in [
+        f.ledger.append_owned(&foreign).await,
+        f.ledger.append_event(&foreign).await,
+    ] {
+        assert!(matches!(result, Err(CatalogError::Validation { .. })));
+    }
+    assert_eq!(read(&f.storage, &metastore_slot_intent_path(5)).await, None);
+    assert_eq!(read(&f.storage, &reservation_key(5)).await, None);
+
+    // A ledger that already holds it is refused, even with matching evidence.
+    f.ledger.append_owned(&own).await.expect("own event");
+    enforcing_state(&f).await.expect("own event");
+    let bytes = serde_json::to_string_pretty(&foreign).expect("event");
+    let intent = MetastoreSlotIntentV1::new(f.storage.scope(), &foreign, bytes.clone())
+        .expect("valid intent");
+    for (path, bytes) in [
+        (event_key("fixture-5"), bytes),
+        (
+            metastore_slot_intent_path(5),
+            serde_json::to_string(&intent).expect("intent"),
+        ),
+    ] {
+        f.storage
+            .put_raw(&path, bytes.into(), WritePrecondition::None)
+            .await
+            .expect("forge");
+    }
+    assert_no_enforcing_state(&f, "ledger_event_scope_mismatch").await;
+}
+
+#[tokio::test]
+async fn only_slots_before_the_activation_may_lack_an_intent() {
+    let f = fixture();
+    f.ledger
+        .append_event(&principal("legacy", 1, "legacy"))
+        .await
+        .expect("legacy append");
+    assert_eq!(read(&f.storage, &metastore_slot_intent_path(1)).await, None);
+    let mut activation =
+        LedgerProtocolActivationV1::first(f.storage.scope(), drain("release-1/a")).expect("record");
+    activation.version = 2;
+    activation.legacy_boundary = Some(LedgerLegacyBoundary::Settled {
+        sequence: 1,
+        event_id: "legacy".into(),
+    });
+    f.storage
+        .put_raw(
+            LEDGER_PROTOCOL_ACTIVATION_PATH,
+            serde_json::to_vec(&activation).expect("encode").into(),
+            WritePrecondition::DoesNotExist,
+        )
+        .await
+        .expect("activate");
+    // This slot is after the activation and before the bootstrap.
+    f.ledger
+        .append_owned(&principal("owned", 2, "owned"))
+        .await
+        .expect("owned append");
+    f.ledger
+        .bootstrap_metastore(&spec(), ACTOR, false)
+        .await
+        .expect("bootstrap");
+    enforcing_state(&f).await.expect("slot 1 is exempt");
+
+    f.storage
+        .delete(&metastore_slot_intent_path(2))
+        .await
+        .expect("lose the intent");
+    assert_no_enforcing_state(&f, "ledger_prefix_mismatch").await;
 }

@@ -5,7 +5,9 @@
 //! enforces yet, so a probe handler stands in for one.
 
 use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::ops::Range;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use arco_catalog::authz::access::CatalogOperation;
 use arco_catalog::authz::decision::IdentityBinding;
@@ -21,16 +23,24 @@ use arco_catalog::metastore::events::{
 use arco_catalog::metastore::ledger::MetastoreLedger;
 use arco_catalog::metastore::ledger::bootstrap::{BOOTSTRAP_RECEIPT_PATH, BootstrapSpec};
 use arco_catalog::metastore::ledger::protocol::{LedgerDrainAttestation, activate_ledger_protocol};
-use arco_core::storage::{MemoryBackend, WritePrecondition};
+use arco_catalog::metastore::slot_intent::metastore_slot_intent_path;
+use arco_core::storage::{
+    MemoryBackend, ObjectMeta, StorageBackend, WritePrecondition, WriteResult,
+};
 use arco_core::{ControlPlaneScope, ScopedStorage};
+use arco_uc::context::UnityCatalogRequestContext;
+use arco_uc::{UnityCatalogState, unity_catalog_router};
+use async_trait::async_trait;
 use axum::Router;
 use axum::body::{Body, to_bytes};
 use axum::extract::State;
 use axum::http::{Request, StatusCode};
 use axum::routing::post;
+use bytes::Bytes;
 use chrono::Utc;
 use jsonwebtoken::{EncodingKey, Header, encode};
 use serde_json::{Value, json};
+use tokio::sync::oneshot;
 use tower::ServiceExt;
 
 use crate::config::{Config, Posture};
@@ -66,6 +76,21 @@ struct Root {
     ledger: MetastoreLedger,
 }
 
+async fn bootstrap(ledger: &MetastoreLedger) {
+    let spec = BootstrapSpec {
+        principal: ADMIN.into(),
+        break_glass: Vec::new(),
+        probe_principals: Vec::new(),
+        starter_grants: Vec::new(),
+        identity_cut: None,
+        binding: Some(token_binding()),
+    };
+    ledger
+        .bootstrap_metastore(&spec, "operator", false)
+        .await
+        .unwrap();
+}
+
 impl Root {
     /// A root with an active ledger protocol, and a marker when `with_marker`.
     async fn new(with_marker: bool) -> Self {
@@ -85,40 +110,45 @@ impl Root {
         )
         .await
         .unwrap();
-        if with_marker {
-            let marker = FormatCapabilityMarkerV1::new(
-                storage.scope(),
-                MarkerAttestation {
-                    attested_by: "operator".into(),
-                    drain_attestation: "new root without writers".into(),
-                    attested_at_ms: 1,
-                },
-            )
-            .unwrap();
-            publish_format_marker(&storage, &marker).await.unwrap();
-        }
         let ledger = MetastoreLedger::new(storage.clone()).unwrap();
-        Self {
+        let root = Self {
             tenant,
             backend,
             storage,
             ledger,
+        };
+        if with_marker {
+            root.publish_marker().await;
         }
+        root
     }
 
     async fn bootstrap(&self) {
-        let spec = BootstrapSpec {
-            principal: ADMIN.into(),
-            break_glass: Vec::new(),
-            probe_principals: Vec::new(),
-            starter_grants: Vec::new(),
-            identity_cut: None,
-            binding: Some(token_binding()),
-        };
-        self.ledger
-            .bootstrap_metastore(&spec, "operator", false)
-            .await
-            .unwrap();
+        bootstrap(&self.ledger).await;
+    }
+
+    async fn publish_marker(&self) {
+        let marker = FormatCapabilityMarkerV1::new(
+            self.storage.scope(),
+            MarkerAttestation {
+                attested_by: "operator".into(),
+                drain_attestation: "new root without writers".into(),
+                attested_at_ms: 1,
+            },
+        )
+        .unwrap();
+        publish_format_marker(&self.storage, &marker).await.unwrap();
+    }
+
+    /// Puts the receipt back to the state a crash leaves before its commit.
+    async fn uncommit_receipt(&self) {
+        let receipt = self.storage.get_raw(BOOTSTRAP_RECEIPT_PATH).await.unwrap();
+        let mut receipt: Value = serde_json::from_slice(&receipt).unwrap();
+        let phase = receipt.get_mut("phase").unwrap();
+        assert_eq!(*phase, "committed");
+        *phase = json!("events_committed");
+        self.overwrite(BOOTSTRAP_RECEIPT_PATH, receipt.to_string().into_bytes())
+            .await;
     }
 
     async fn bootstrapped() -> Self {
@@ -528,14 +558,7 @@ async fn a_missing_or_malformed_interior_revoke_refuses() {
 #[tokio::test]
 async fn an_unfinished_bootstrap_gives_no_access_until_it_resumes() {
     let root = Root::bootstrapped().await;
-    // The state a crash leaves just before the receipt commits.
-    let receipt = root.storage.get_raw(BOOTSTRAP_RECEIPT_PATH).await.unwrap();
-    let mut receipt: Value = serde_json::from_slice(&receipt).unwrap();
-    let phase = receipt.get_mut("phase").unwrap();
-    assert_eq!(*phase, "committed");
-    *phase = json!("events_committed");
-    root.overwrite(BOOTSTRAP_RECEIPT_PATH, receipt.to_string().into_bytes())
-        .await;
+    root.uncommit_receipt().await;
     let server = root.server(production(ISSUER));
     let admin = || vec![token(ISSUER, ADMIN)];
     root.assert_cold_load_refused("bootstrap_not_committed")
@@ -633,4 +656,143 @@ async fn only_the_callers_own_workspace_metastore_is_served() {
         let foreign = ControlPlaneScope::workspace_alias(tenant, workspace).unwrap();
         assert!(caller.for_scope(&foreign).is_err());
     }
+}
+
+/// Holds the first PUT of one key until the test releases it.
+struct PausedPut {
+    inner: Arc<MemoryBackend>,
+    suffix: String,
+    pause: Mutex<Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>>,
+}
+
+#[async_trait]
+impl StorageBackend for PausedPut {
+    async fn get(&self, path: &str) -> arco_core::Result<Bytes> {
+        self.inner.get(path).await
+    }
+
+    async fn get_range(&self, path: &str, range: Range<u64>) -> arco_core::Result<Bytes> {
+        self.inner.get_range(path, range).await
+    }
+
+    async fn put(
+        &self,
+        path: &str,
+        data: Bytes,
+        precondition: WritePrecondition,
+    ) -> arco_core::Result<WriteResult> {
+        let pause = if path.ends_with(&self.suffix) {
+            self.pause.lock().unwrap().take()
+        } else {
+            None
+        };
+        if let Some((arrived, release)) = pause {
+            arrived.send(()).unwrap();
+            release.await.unwrap();
+        }
+        self.inner.put(path, data, precondition).await
+    }
+
+    async fn delete(&self, path: &str) -> arco_core::Result<()> {
+        self.inner.delete(path).await
+    }
+
+    async fn list(&self, prefix: &str) -> arco_core::Result<Vec<ObjectMeta>> {
+        self.inner.list(prefix).await
+    }
+
+    async fn head(&self, path: &str) -> arco_core::Result<Option<ObjectMeta>> {
+        self.inner.head(path).await
+    }
+
+    async fn signed_url(&self, path: &str, expiry: Duration) -> arco_core::Result<String> {
+        self.inner.signed_url(path, expiry).await
+    }
+}
+
+async fn create_storage_credential(server: &Router) -> StatusCode {
+    let mut request = Request::builder()
+        .method("POST")
+        .uri("/storage-credentials")
+        .header("content-type", "application/json")
+        .body(Body::from(
+            json!({
+                "credential_id": "cred_01", "name": "lakehouse", "cloud": "gcs",
+                "owner": "owner", "secret_material_ref": "secret://cred/01",
+            })
+            .to_string(),
+        ))
+        .unwrap();
+    request.extensions_mut().insert(UnityCatalogRequestContext {
+        tenant: TENANT.into(),
+        workspace: WORKSPACE.into(),
+        request_id: "test-request".into(),
+        user_id: Some(ADMIN.into()),
+        idempotency_key: None,
+    });
+    server.clone().oneshot(request).await.unwrap().status()
+}
+
+#[tokio::test]
+async fn existing_routes_refuse_the_grants_of_a_paused_bootstrap() {
+    let root = Root::new(true).await;
+    // Events 1 to 3 are the principal, its binding and MANAGE.
+    let (arrived, reached) = oneshot::channel();
+    let (resume, release) = oneshot::channel();
+    let paused = Arc::new(PausedPut {
+        inner: root.backend.clone(),
+        suffix: metastore_slot_intent_path(4),
+        pause: Mutex::new(Some((arrived, release))),
+    });
+    let ledger =
+        MetastoreLedger::new(ScopedStorage::new(paused, TENANT, WORKSPACE).unwrap()).unwrap();
+    let run = tokio::spawn(async move { bootstrap(&ledger).await });
+    reached.await.unwrap();
+    let state = root.ledger.replay().await.unwrap();
+    let grants: Vec<_> = state
+        .grants
+        .values()
+        .map(|g| g.privilege.as_str())
+        .collect();
+    assert_eq!(grants, ["MANAGE"]);
+
+    // The same process serves the route before and after.
+    let source = AppState::new(production(ISSUER), root.backend.clone()).catalog_permissions;
+    let server = unity_catalog_router(
+        UnityCatalogState::new(root.backend.clone()).with_permission_source(source),
+    );
+    let before = root.backend.list("").await.unwrap();
+    assert_eq!(
+        create_storage_credential(&server).await,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(root.backend.list("").await.unwrap().len(), before.len());
+    assert_eq!(root.ledger.load_events().await.unwrap().len(), 3);
+
+    resume.send(()).unwrap();
+    run.await.unwrap();
+    assert_eq!(root.ledger.load_events().await.unwrap().len(), 4);
+    assert_eq!(
+        create_storage_credential(&server).await,
+        StatusCode::CREATED
+    );
+}
+
+#[tokio::test]
+async fn a_view_from_before_the_marker_does_not_outlive_it() {
+    let root = Root::new(false).await;
+    root.bootstrap().await;
+    root.uncommit_receipt().await;
+    let source = AppState::new(production(ISSUER), root.backend.clone()).catalog_permissions;
+    // Without a marker, existing routes keep their behaviour.
+    source
+        .compiled_permissions(TENANT, WORKSPACE)
+        .await
+        .unwrap();
+    root.publish_marker().await;
+    let error = source
+        .compiled_permissions(TENANT, WORKSPACE)
+        .await
+        .expect_err("unfinished on a marked root");
+    assert!(error.to_string().contains("has not finished"), "{error}");
 }

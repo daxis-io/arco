@@ -21,8 +21,8 @@ use crate::authz::formats::{FormatAccess, load_format_gate};
 use crate::authz::privileges::Privilege;
 use crate::error::{CatalogError, Result};
 use crate::metastore::events::{
-    GrantIdentityCut, GrantRecord, LifecycleState, MetastoreEvent, MetastoreMutation,
-    PrincipalKind, PrincipalRecord, deterministic_hash,
+    GrantIdentityCut, GrantRecord, LifecycleState, MetastoreEvent, MetastoreEventScope,
+    MetastoreMutation, PrincipalKind, PrincipalRecord, deterministic_hash,
 };
 use crate::metastore::publish::{
     load_published_storage_governance, publish_storage_governance_projection,
@@ -30,7 +30,7 @@ use crate::metastore::publish::{
 use crate::metastore::replay::MetastoreState;
 use crate::state_store::principal_authority::{IdentityState, PrincipalIdentityStore};
 
-use super::protocol::{LedgerProtocolActivationV1, require_ledger_protocol};
+use super::protocol::{LedgerLegacyBoundary, LedgerProtocolActivationV1, require_ledger_protocol};
 use super::slots::{ExactPut, OwnedFailure};
 use super::{EVENT_READ_CONCURRENCY, MetastoreLedger, MetastoreLedgerWatermark, event_path};
 
@@ -211,6 +211,12 @@ impl Receipt {
     }
 }
 
+/// The one receipt field that says whether a bootstrap has finished.
+#[derive(Deserialize)]
+struct BootstrapProgress {
+    phase: Phase,
+}
+
 // Exact bytes are persisted before the corresponding slot intent can exist.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -376,15 +382,17 @@ impl MetastoreLedger {
     ///
     /// Grants of an unfinished bootstrap must give no access, so this first
     /// needs the committed receipt. It then proves the whole prefix: each slot
-    /// must hold the exact event its reservation and intent name. A missing or
-    /// changed event, such as a revoke, refuses instead of being skipped.
+    /// must hold the exact event its reservation and intent name, for exactly
+    /// this tenant, workspace and metastore. A missing or changed event, such
+    /// as a revoke, refuses instead of being skipped. Only slots inside the
+    /// legacy boundary that the protocol activation recorded may lack an intent.
     ///
     /// # Errors
     /// Refuses an inactive ledger protocol, a missing, unfinished or
     /// identity-free bootstrap receipt, and a prefix that cannot be proven.
     /// Only a failed storage request returns [`CatalogError::Storage`].
     pub async fn enforcing_state(&self, head: &MetastoreLedgerWatermark) -> Result<MetastoreState> {
-        require_ledger_protocol(&self.storage).await?;
+        let activation = require_ledger_protocol(&self.storage).await?;
         let receipt = self
             .read_record::<Receipt>(BOOTSTRAP_RECEIPT_PATH)
             .await?
@@ -398,14 +406,37 @@ impl MetastoreLedger {
             return Err(refusal("bootstrap_not_committed"));
         }
         self.verify_batch(&receipt.batch, true).await?;
-        let first = receipt
-            .batch
-            .events
-            .first()
-            .ok_or_else(|| refusal("bootstrap_receipt_mismatch"))?;
-        // Every slot from the bootstrap on was written with an intent.
-        let first = decode::<MetastoreEvent>(first.as_bytes())?.sequence;
-        self.verified_prefix(Some(head), first).await
+        if activation
+            .legacy_boundary
+            .as_ref()
+            .is_some_and(|boundary| boundary.sequence() > head.sequence)
+        {
+            return Err(refusal("ledger_watermark_mismatch"));
+        }
+        let scope = MetastoreEventScope::from_control_plane_scope(&self.exact_scope()?);
+        let exact = ExactPrefix {
+            scope: &scope,
+            boundary: activation.legacy_boundary.as_ref(),
+        };
+        self.verified_prefix(Some(head), Some(exact)).await
+    }
+
+    /// Whether a bootstrap or orphan recovery has started and not finished.
+    ///
+    /// Its grants land one event at a time, so until then the ledger holds only
+    /// part of what the operator approved. The receipt is created before the
+    /// first event: without one, no event read earlier came from a bootstrap.
+    ///
+    /// # Errors
+    /// Returns an error when a receipt cannot be read.
+    pub async fn bootstrap_unfinished(&self) -> Result<bool> {
+        let Some(receipt) = self
+            .read_record::<BootstrapProgress>(BOOTSTRAP_RECEIPT_PATH)
+            .await?
+        else {
+            return Ok(false);
+        };
+        Ok(receipt.record.phase != Phase::Committed || self.orphan_recovery_pending().await?)
     }
 
     async fn run_bootstrap(
@@ -601,7 +632,7 @@ impl MetastoreLedger {
                 .map(|marker| marker.watermark)
         };
         // Slots from before the protocol was activated have no intent.
-        let state = self.verified_prefix(head.as_ref(), u64::MAX).await?;
+        let state = self.verified_prefix(head.as_ref(), None).await?;
         let next = head
             .map_or(0, |head| head.sequence)
             .checked_add(1)
@@ -609,16 +640,16 @@ impl MetastoreLedger {
         Ok((state, next))
     }
 
-    /// Replays slots `1..=head` by exact key. Slots from `intents_from` on
-    /// must also have an intent with the event's exact bytes.
+    /// Replays slots `1..=head` by exact key. An intent, where there is one,
+    /// must have the event's exact bytes. `exact` adds the enforcing checks.
     async fn verified_prefix(
         &self,
         head: Option<&MetastoreLedgerWatermark>,
-        intents_from: u64,
+        exact: Option<ExactPrefix<'_>>,
     ) -> Result<MetastoreState> {
         let mut state = MetastoreState::empty();
         let mut events = stream::iter(1..=head.map_or(0, |head| head.sequence))
-            .map(|slot| self.verified_slot(slot, intents_from))
+            .map(|slot| self.verified_slot(slot, exact))
             .buffered(EVENT_READ_CONCURRENCY);
         while let Some(event) = events.try_next().await? {
             state.apply_event(&event);
@@ -629,7 +660,11 @@ impl MetastoreLedger {
         Ok(state)
     }
 
-    async fn verified_slot(&self, slot: u64, intents_from: u64) -> Result<MetastoreEvent> {
+    async fn verified_slot(
+        &self,
+        slot: u64,
+        exact: Option<ExactPrefix<'_>>,
+    ) -> Result<MetastoreEvent> {
         let id = self
             .read_reservation(slot)
             .await?
@@ -641,9 +676,12 @@ impl MetastoreLedger {
         };
         let event: MetastoreEvent = decode(&bytes)?;
         self.validate_event_scope(&event)?;
+        if exact.is_some_and(|exact| event.scope.as_ref() != Some(exact.scope)) {
+            return Err(refusal("ledger_event_scope_mismatch"));
+        }
         let intent_matches = match self.read_intent(slot).await? {
             Ok(Some(intent)) => intent.event_json.as_bytes() == bytes.as_ref(),
-            Ok(None) => slot < intents_from,
+            Ok(None) => exact.is_none_or(|exact| exact.is_legacy(slot, &id)),
             Err(_) => false,
         };
         if event.sequence != slot || event.event_id != id || !intent_matches {
@@ -652,7 +690,16 @@ impl MetastoreLedger {
         Ok(event)
     }
 
-    fn metastore_id(&self) -> &str {
+    /// The one scope this ledger's own events carry.
+    fn exact_scope(&self) -> Result<ControlPlaneScope> {
+        Ok(ControlPlaneScope::new(
+            self.storage.tenant_id(),
+            self.storage.workspace_id(),
+            self.metastore_id(),
+        )?)
+    }
+
+    pub(super) fn metastore_id(&self) -> &str {
         self.storage
             .scope()
             .metastore_id()
@@ -762,11 +809,7 @@ impl MetastoreLedger {
     }
 
     fn plan_batch(&self, mut next: u64, mutations: Vec<MetastoreMutation>) -> Result<Batch> {
-        let scope = ControlPlaneScope::new(
-            self.storage.tenant_id(),
-            self.storage.workspace_id(),
-            self.metastore_id(),
-        )?;
+        let scope = self.exact_scope()?;
         let mut events = Vec::with_capacity(mutations.len());
         for mutation in mutations {
             events.push(event_json(&MetastoreEvent::new_scoped(
@@ -801,6 +844,16 @@ impl MetastoreLedger {
             if event_json(&event)? != *json {
                 return Err(refusal("bootstrap_event_bytes_mismatch"));
             }
+            // On a retry this comes before the checks on ledger state, which
+            // the other writer may have changed.
+            if run.bind
+                && self
+                    .read_reservation(event.sequence)
+                    .await?
+                    .is_some_and(|owner| owner != event.event_id)
+            {
+                return Err(interrupted());
+            }
             let identity = self.bootstrap_identity(run.spec).await?;
             self.require_same_activation(run.activation).await?;
             self.require_bootstrap_format(run).await?;
@@ -833,7 +886,7 @@ impl MetastoreLedger {
                 // follow the previous one. Another writer's event may have
                 // changed who the administrator is: stop, never step over it.
                 Err(OwnedFailure::Collision { .. }) if run.bind => {
-                    return Err(refusal("bootstrap_interrupted_by_another_writer"));
+                    return Err(interrupted());
                 }
                 Err(OwnedFailure::Collision { .. })
                     if replans < 8 && !matches!(run.mode, Mode::Orphan { .. }) =>
@@ -1140,6 +1193,34 @@ fn valid_label(label: &str) -> bool {
         && label.len() <= 256
         && label == label.trim()
         && !label.chars().any(char::is_control)
+}
+
+/// The enforcing checks on a ledger prefix.
+#[derive(Clone, Copy)]
+struct ExactPrefix<'a> {
+    scope: &'a MetastoreEventScope,
+    boundary: Option<&'a LedgerLegacyBoundary>,
+}
+
+impl ExactPrefix<'_> {
+    /// Whether the slot was settled before the protocol was activated, and so
+    /// may lack an intent. The boundary slot must still hold the recorded event.
+    fn is_legacy(&self, slot: u64, owner: &str) -> bool {
+        match self.boundary {
+            Some(LedgerLegacyBoundary::Settled { sequence, event_id }) => {
+                slot < *sequence || (slot == *sequence && owner == event_id)
+            }
+            Some(LedgerLegacyBoundary::Empty) | None => false,
+        }
+    }
+}
+
+fn interrupted() -> CatalogError {
+    refusal(
+        "bootstrap_interrupted_by_another_writer: another writer added an event to this ledger \
+         during the bootstrap. Running the command again cannot finish it. Stop that writer, \
+         then create a new root and bootstrap it",
+    )
 }
 
 fn refusal(message: &str) -> CatalogError {

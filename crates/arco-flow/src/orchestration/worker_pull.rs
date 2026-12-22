@@ -460,6 +460,9 @@ pub(crate) struct PullState {
     config_id: String,
     permits: Vec<Option<u64>>,
     last_generation: u64,
+    #[cfg(test)]
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    fixture_pending_admissions: BTreeMap<String, tests::pending_admission::PendingAdmission>,
     accepted_runs: BTreeMap<String, AcceptedIdentity>,
     receipts: BTreeMap<String, Receipt>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -986,6 +989,8 @@ impl WorkerPull {
             config_id: self.config_id.clone(),
             permits: vec![None; self.config.permits],
             last_generation: 0,
+            #[cfg(test)]
+            fixture_pending_admissions: BTreeMap::new(),
             accepted_runs: BTreeMap::new(),
             receipts: BTreeMap::new(),
             native_delta_admission_closed: false,
@@ -1096,6 +1101,8 @@ impl WorkerPull {
                     return Err(PullError::Conflict("run key has a different accepted plan"));
                 }
                 let admitted: usize = state.accepted_runs.values().map(|run| run.tasks).sum();
+                #[cfg(test)]
+                let admitted = admitted + state.promote_pending_admission(key, plan)?;
                 #[cfg(test)]
                 let enforce_existing_budget = !self.fixture_split_history;
                 #[cfg(not(test))]

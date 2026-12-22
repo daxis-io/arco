@@ -22,6 +22,9 @@ use tokio::sync::oneshot;
 use super::*;
 use crate::error::CatalogError;
 use crate::manifest::DomainManifestPointer;
+use crate::parquet_util::{ColumnRecord, TableRecord};
+use crate::state::CatalogState;
+use crate::tier1_snapshot::write_catalog_snapshot;
 use crate::write_options::WriteOptions;
 use crate::writer::{Column, Table};
 use crate::{CatalogReader, CatalogWriter, Tier1Compactor};
@@ -632,4 +635,78 @@ async fn root_token_reads_neither_use_nor_fill_the_shared_snapshots() {
     assert!(snapshots.directory().retained.is_empty(), "does not fill");
     assert_eq!(fixture.list(&snapshots).await.1, 4);
     assert_eq!(pinned().await, 4, "does not use the same retained snapshot");
+}
+
+/// A catalog as the production snapshot writer receives it: tables of ten
+/// columns, with time-ordered IDs and types that repeat.
+fn catalog_state(tables: usize) -> CatalogState {
+    let id = || uuid::Uuid::now_v7().to_string();
+    let namespace_id = id();
+    let mut state = CatalogState::default();
+    for index in 0..tables {
+        let table_id = id();
+        for (ordinal, data_type) in (0..10).zip(["LONG", "STRING", "DOUBLE"].iter().cycle()) {
+            state.columns.push(ColumnRecord {
+                id: id(),
+                table_id: table_id.clone(),
+                name: format!("column_{ordinal}"),
+                data_type: (*data_type).to_string(),
+                is_nullable: true,
+                ordinal,
+                description: None,
+            });
+        }
+        state.tables.push(TableRecord {
+            id: table_id,
+            namespace_id: namespace_id.clone(),
+            name: format!("table_{index:05}"),
+            description: Some(format!("Table {index}")),
+            location: Some(format!("s3://bucket/warehouse/table_{index:05}")),
+            format: Some("delta".to_string()),
+            created_at: 1,
+            updated_at: 1,
+            table_type: Some("EXTERNAL".to_string()),
+            properties_json: Some(r#"{"team":"data"}"#.to_string()),
+            owner_principal_id: None,
+        });
+    }
+    state
+}
+
+/// Records what a repeated read avoids. The bytes are exact. The times are for
+/// information only: one machine, unoptimized test build, files in memory.
+#[allow(clippy::explicit_write)] // The test harness hides `println!` output of a passing test.
+#[tokio::test]
+async fn work_that_a_repeated_read_avoids() {
+    for tables in [100, 1_000] {
+        let storage = storage(&memory(), "tenant");
+        let state = catalog_state(tables);
+        let snapshot = write_catalog_snapshot(&storage, 1, &state, None)
+            .await
+            .expect("snapshot");
+        let read = |file: &&crate::manifest::SnapshotFile| file.path != "commits.parquet";
+        let bytes: u64 = snapshot
+            .files
+            .iter()
+            .filter(read)
+            .map(|f| f.byte_size)
+            .sum();
+        let mut manifest = manifest(1);
+        manifest.snapshot_path.clone_from(&snapshot.path);
+
+        let mut times = Vec::new();
+        for _ in 0..5 {
+            let started = std::time::Instant::now();
+            let model = CatalogReadModel::load(&storage, &manifest).await;
+            times.push(started.elapsed());
+            assert_eq!(model.expect("model").tables().count(), tables);
+        }
+        times.sort();
+        writeln!(
+            std::io::stdout(),
+            "avoided_by_repeated_read {tables} tables x 10 columns: snapshot_bytes={bytes} \
+             decode_times={times:?}"
+        )
+        .expect("record the avoided work");
+    }
 }

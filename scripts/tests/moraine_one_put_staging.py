@@ -269,8 +269,8 @@ class Staging:
         save(evidence / "target.json", target)
         save(evidence / "session-policy.json", self.policy)
 
-    def renew(self):
-        if self.expires - datetime.now(UTC).timestamp() > 240:
+    def renew(self, *, force=False):
+        if not force and self.expires - datetime.now(UTC).timestamp() > 240:
             return
         t = self.target
         region = t["region"]

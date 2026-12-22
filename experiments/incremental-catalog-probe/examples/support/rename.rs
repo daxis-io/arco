@@ -22,15 +22,20 @@ use arco_core::{
 use arco_incremental_catalog_probe::{Authority, Token};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::sync::{
-    Arc,
-    atomic::{AtomicUsize, Ordering},
-};
+use std::sync::Arc;
 use std::time::Instant;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 const PACK_INTERVAL: usize = 3;
-static REQUESTS: AtomicUsize = AtomicUsize::new(0);
+
+#[derive(Default, Serialize)]
+pub(super) struct Measurement {
+    pub(super) attempt_end: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) object_bytes_submitted: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) object_bytes_read: Option<usize>,
+}
 
 struct NoDelivery;
 
@@ -60,20 +65,36 @@ fn rename(caller: &ControlPlaneScope, index: usize, target: &str) -> Result<Froz
     )?)
 }
 
-fn sample(phase: &str, started: Instant, work: Value) -> Value {
-    json!({"phase": phase, "elapsed_ns": started.elapsed().as_nanos(),
-           "attempt_end": REQUESTS.load(Ordering::Relaxed), "work": work})
+pub(super) struct Instrumentation {
+    pub(super) measure: fn() -> Measurement,
+    pub(super) warm_read: bool,
+}
+
+fn sample(phase: &str, started: Instant, work: Value, measure: fn() -> Measurement) -> Value {
+    let elapsed_ns = started.elapsed().as_nanos();
+    let measurement = measure();
+    let mut result = json!({"phase": phase, "elapsed_ns": elapsed_ns,
+                            "attempt_end": measurement.attempt_end, "work": work});
+    if let Some(bytes) = measurement.object_bytes_submitted {
+        result["object_bytes_submitted"] = json!(bytes);
+    }
+    if let Some(bytes) = measurement.object_bytes_read {
+        result["object_bytes_read"] = json!(bytes);
+    }
+    result
 }
 
 pub(super) async fn run(
     storage: ScopedStorage,
     authority: &Authority,
-    workspace: &str,
     command: &str,
     arm: &str,
     count: usize,
-    plan: Option<String>,
+    plan: Option<&str>,
+    instrumentation: Instrumentation,
 ) -> Result<Value> {
+    let measure = instrumentation.measure;
+    let workspace = storage.workspace_id();
     if workspace != "rename-fixture" {
         return Err("dedicated rename fixture scope required".into());
     }
@@ -87,21 +108,8 @@ pub(super) async fn run(
         return Err("rename work requires 6 or 12 tables".into());
     }
 
-    object_store::QUALIFICATION_HTTP_OBSERVER
-        .set(object_store::QualificationHttpObserver {
-            before: |method, host, _, listing, _, _| {
-                assert!(
-                    host == "127.0.0.1"
-                        && listing.is_none()
-                        && matches!(method, "GET" | "HEAD" | "PUT")
-                );
-                REQUESTS.fetch_add(1, Ordering::Relaxed);
-            },
-            after: |_, _, _, _| {},
-        })
-        .map_err(|_| "observer already set")?;
-    let caller = ControlPlaneScope::workspace_alias("moraine", workspace)?;
-    let scope = StateScope::new("moraine", workspace, "catalog");
+    let caller = ControlPlaneScope::workspace_alias(storage.tenant_id(), workspace)?;
+    let scope = StateScope::from_authority_scope(storage.scope(), "catalog")?;
     let stock = ControlCatalogAuthority::new(storage.clone(), scope.clone())?
         .with_projection_notifier(Arc::new(NoDelivery));
     let store = ControlMvpStateStore::new(storage.clone(), scope.clone())?;
@@ -241,7 +249,12 @@ pub(super) async fn run(
         txn.commit().await?;
         None
     };
-    samples.push(sample("setup", start, Value::Null));
+    samples.push(sample("setup", start, Value::Null, measure));
+    if instrumentation.warm_read {
+        let start = Instant::now();
+        storage.get_raw(FORMAT_MARKER_PATH).await?;
+        samples.push(sample("warm-up", start, Value::Null, measure));
+    }
 
     let mut acks = Vec::new();
     let mut next = None;
@@ -283,7 +296,7 @@ pub(super) async fn run(
                 Value::Null,
             )
         };
-        let mut receipt = sample("foreground", start, work);
+        let mut receipt = sample("foreground", start, work, measure);
         receipt["ack_from_burst_ns"] = json!(burst_started.elapsed().as_nanos());
         samples.push(receipt);
         if ack.response["value"]["name"] != target
@@ -297,13 +310,13 @@ pub(super) async fn run(
             let start = Instant::now();
             let (work, successor) = authority.pack_with_checkpoint_successor().await?;
             next = successor.filter(|_| keep_successor);
-            samples.push(sample("pack", start, json!(work)));
+            samples.push(sample("pack", start, json!(work), measure));
         }
     }
     if indexed {
         let start = Instant::now();
         let work = authority.checkpoint().await?;
-        samples.push(sample("checkpoint", start, json!(work)));
+        samples.push(sample("checkpoint", start, json!(work), measure));
         // Retained absence must distinguish the rename from both previous and later revisions.
         let initial_token = initial_token.ok_or("missing indexed seed token")?;
         for index in [0, count - 1] {

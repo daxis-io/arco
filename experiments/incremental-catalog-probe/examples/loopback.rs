@@ -1,6 +1,9 @@
 //! Real S3-adapter actor restricted to the repository's localhost fixture.
 
-use std::sync::Arc;
+use std::sync::{
+    Arc,
+    atomic::{AtomicUsize, Ordering},
+};
 #[path = "support/commit.rs"]
 mod commit;
 #[path = "support/fold_cost.rs"]
@@ -24,6 +27,15 @@ use arco_core::ScopedStorage;
 use arco_incremental_catalog_probe::{Authority, Outcome, Token};
 use arco_storage_s3::S3StorageBackend;
 use serde_json::{Value, json};
+
+static RENAME_REQUESTS: AtomicUsize = AtomicUsize::new(0);
+
+fn rename_measurement() -> rename::Measurement {
+    rename::Measurement {
+        attempt_end: RENAME_REQUESTS.load(Ordering::Relaxed),
+        ..Default::default()
+    }
+}
 
 fn outcome(value: Outcome) -> Value {
     json!({"token": value.token, "schema": value.schema, "duplicate": value.duplicate, "work": value.work})
@@ -78,14 +90,31 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         "rename-run" | "rename-verify" => {
             let arm = args.next().ok_or("rename arm required")?;
             let count = args.next().ok_or("rename count required")?.parse()?;
+            let plan = args.next();
+            object_store::QUALIFICATION_HTTP_OBSERVER
+                .set(object_store::QualificationHttpObserver {
+                    before: |method, host, _, listing, _, _| {
+                        assert!(
+                            host == "127.0.0.1"
+                                && listing.is_none()
+                                && matches!(method, "GET" | "HEAD" | "PUT")
+                        );
+                        RENAME_REQUESTS.fetch_add(1, Ordering::Relaxed);
+                    },
+                    after: |_, _, _, _| {},
+                })
+                .map_err(|_| "observer already set")?;
             rename::run(
                 storage.clone(),
                 &authority,
-                &workspace,
                 command,
                 &arm,
                 count,
-                args.next(),
+                plan.as_deref(),
+                rename::Instrumentation {
+                    measure: rename_measurement,
+                    warm_read: false,
+                },
             )
             .await?
         }

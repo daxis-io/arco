@@ -889,3 +889,22 @@ The stock arm runs foreground commits without scheduled maintenance. Compare
 foreground work across arms and report indexed packing and checkpointing
 separately. The fixture does not cover a rename after a combined pack and
 checkpoint, Parquet delivery, or reclamation.
+
+
+### S3 rename qualification
+
+The private staging driver is `scripts/rename_s3.py`. Use an
+`s3_diagnostic` actor built with Cargo `--release`,
+`ARCO_INDEXED_BUILD_SHA` set to the clean checkout's full commit SHA, and
+`ARCO_INDEXED_BUILD_PROFILE=release`. Pass the binary checksum, an approved
+scoped target, a fresh run prefix, and a private evidence directory. The driver
+runs the largest stock verification first and rotates the three Arco arms
+within each workload size.
+
+Provide per-process and campaign caps for attempts and submitted object bytes.
+The hosted loopback traces give minimum caps of 5,562 attempts and 1,107,754
+bytes per process and 26,793 attempts and 9,600,456 bytes per campaign. The
+campaign attempt floor includes the 18 staging-only warm-up GETs. Allow
+headroom for verification retries and provider differences.
+The attempt cap covers data-path HTTP requests and the byte cap covers
+adapter-submitted object payloads. STS and empty-prefix preflight are separate.

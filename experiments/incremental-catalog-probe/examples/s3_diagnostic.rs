@@ -18,6 +18,10 @@ mod commit;
 mod production;
 #[path = "support/put_paths.rs"]
 mod put_paths;
+#[path = "support/rename.rs"]
+mod rename;
+#[path = "support/rename_s3.rs"]
+mod rename_s3;
 
 type RevisionRecords = Vec<(String, Vec<u8>, Option<i64>)>;
 
@@ -26,12 +30,24 @@ static PHASE: Mutex<String> = Mutex::new(String::new());
 static ACTIVE: Mutex<Option<(String, String, String, Instant)>> = Mutex::new(None);
 static TRACE: Mutex<Vec<Value>> = Mutex::new(Vec::new());
 fn admitted(method: &str, host: &str, path: &str, listing: Option<&str>) -> bool {
+    TARGET.get().is_some_and(|(expected, root)| {
+        admitted_target(expected, root, method, host, path, listing)
+    })
+}
+
+fn admitted_target(
+    expected: &str,
+    root: &str,
+    method: &str,
+    host: &str,
+    path: &str,
+    listing: Option<&str>,
+) -> bool {
     // S3 percent-encodes the equals signs in ScopedStorage authority prefixes.
     // Decode only that spelling; all other escapes remain rejected below.
     let path = path.replace("%3D", "=").replace("%3d", "=");
-    TARGET
-        .get()
-        .is_some_and(|(expected, root)| host == expected && path.starts_with(root))
+    host == expected
+        && path.starts_with(root)
         && path.split('/').all(|segment| {
             segment != "."
                 && segment != ".."
@@ -120,7 +136,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let built = option_env!("ARCO_INDEXED_BUILD_SHA").ok_or("source build identity required")?;
     let args: Vec<_> = std::env::args().skip(1).collect();
     if args == ["--build-id"] {
-        emit(json!({"source_sha":built}));
+        emit(json!({"source_sha": built}));
+        return Ok(());
+    }
+    if args == ["--rename-build-id"] {
+        emit(
+            json!({"source_sha":built,"rename_build_profile":option_env!("ARCO_INDEXED_BUILD_PROFILE"),"debug_assertions":cfg!(debug_assertions)}),
+        );
         return Ok(());
     }
     let mode = args.first().ok_or("run/floor/verify required")?;
@@ -152,12 +174,35 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             return Err("temporary credentials required".into());
         }
     }
+    let rename_mode = matches!(mode.as_str(), "rename-run" | "rename-verify");
+    let request_root = if rename_mode {
+        format!("/{bucket}/{prefix}/tenant=moraine/workspace=rename-fixture/")
+    } else {
+        format!("/{bucket}/{prefix}/")
+    };
     TARGET
-        .set((
-            format!("s3.{region}.amazonaws.com"),
-            format!("/{bucket}/{prefix}/"),
-        ))
+        .set((format!("s3.{region}.amazonaws.com"), request_root))
         .map_err(|_| "duplicate target")?;
+    if rename_mode {
+        let read_only = mode == "rename-verify";
+        let wire = if cfg!(debug_assertions)
+            || option_env!("ARCO_INDEXED_BUILD_PROFILE") != Some("release")
+        {
+            rename_s3::trace(None, Some("release_actor_required"), read_only)
+        } else {
+            match rename_s3::run(&bucket, &prefix, mode, &args[1..]).await {
+                Ok(wire) => wire,
+                Err(_) => rename_s3::trace(None, Some("rename_setup_failed"), read_only),
+            }
+        };
+        let complete = wire["complete"] == true;
+        emit(json!({"source_sha": built, "mode": mode, "wire": wire}));
+        return if complete {
+            Ok(())
+        } else {
+            Err("rename HTTP trace has retries, errors, or missing responses".into())
+        };
+    }
     object_store::QUALIFICATION_HTTP_OBSERVER
         .set(object_store::QualificationHttpObserver { before, after })
         .map_err(|_| "duplicate observer")?;

@@ -5,6 +5,8 @@ use arco_catalog::metastore::ledger::protocol::{
 use super::*;
 use crate::authz_deployment::lifecycle::{ActivationLifecycle, ReleaseReceipt, VerifiedDrain};
 
+mod preflight;
+
 const ARTIFACT: &[u8] = b"Unsigned synthetic drain fixture.\n";
 
 struct RequestFixture {
@@ -403,11 +405,11 @@ async fn unrelated_activation_missing_drain_and_replacement_hold_refuse_mutation
     let fixture = Fixture::new()?;
     let request = RequestFixture::new(&fixture)?;
     let drain = request.drain()?;
-    let mut storage = registry(fixture);
     let legacy = LedgerProtocolActivationV1::first(&request.scope, request.ledger_drain.clone())?;
-    storage.ledger = Some((legacy.encode()?, "9".into()));
-    let (result, trace) =
-        trace_registry_controlled(storage, PutReply::Acknowledge, async |addr, state| {
+    let (result, trace) = trace_registry_controlled(
+        registry(fixture),
+        PutReply::Acknowledge,
+        async |addr, state| {
             let actor = request.actor(addr)?;
             assert!(
                 actor
@@ -421,6 +423,11 @@ async fn unrelated_activation_missing_drain_and_replacement_hold_refuse_mutation
             let acquire = actor.prepare_acquisition(&drain).await?;
             let original = acquire.wire.clone();
             acquire.dispatch().await?;
+            // The ledger changed after the acquisition preflight.
+            snapshot(&state, |storage| {
+                storage.ledger = Some((legacy.encode()?, "9".into()));
+                Ok(())
+            })?;
             assert!(actor.activate(&drain, &original, "43").await.is_err());
             assert!(actor.release(&drain, &original, "43").await.is_err());
             snapshot(&state, |storage| {
@@ -439,8 +446,9 @@ async fn unrelated_activation_missing_drain_and_replacement_hold_refuse_mutation
             assert!(actor.observe_hold(&drain, &original, None).await.is_err());
             assert!(actor.release(&drain, &original, "44").await.is_err());
             Ok(())
-        })
-        .await?;
+        },
+    )
+    .await?;
     result?;
     assert_eq!(puts(&trace), [(CURRENT, Some("42"))]);
     Ok(())
@@ -677,7 +685,7 @@ async fn restart_certifies_release_only_with_exact_durable_receipt() -> Result<(
     let (result, trace) = trace_registry_controlled(
         registry(fixture.clone()),
         PutReply::Acknowledge,
-        async |addr, _| {
+        async |addr, state| {
             let (original, receipt_bytes) = {
                 let request = RequestFixture::new(&fixture)?;
                 let drain = request.drain()?;
@@ -712,7 +720,143 @@ async fn restart_certifies_release_only_with_exact_durable_receipt() -> Result<(
                         .is_err()
                 );
             }
+            let rewrite = prepare_loopback_cas(
+                &restored.reviewed,
+                &restored.scope,
+                restored.deployment,
+                addr,
+            )
+            .await?;
+            assert!(matches!(
+                rewrite.compare_and_swap().await?,
+                WriteResult::Success { .. }
+            ));
+            let error = actor
+                .confirm_release(&drain, &original, "43", &receipt)
+                .await
+                .err()
+                .context("later generation certified release")?;
+            assert_eq!(
+                error.to_string(),
+                "exact release generation and steady bytes are unconfirmed"
+            );
+            snapshot(&state, |storage| {
+                assert_eq!(storage.fixture.current, fixture.current);
+                assert_eq!(storage.generation.as_deref(), Some("45"));
+                Ok(())
+            })
+        },
+    )
+    .await?;
+    result?;
+    assert_eq!(
+        puts(&trace),
+        [
+            (CURRENT, Some("42")),
+            (ACTIVATION, Some("0")),
+            (CURRENT, Some("43")),
+            (CURRENT, Some("44"))
+        ]
+    );
+    let registry_writes: Vec<_> = trace
+        .iter()
+        .filter(|call| call.method == Method::PUT && call.key == CURRENT)
+        .collect();
+    let [_, release, rewrite] = registry_writes.as_slice() else {
+        anyhow::bail!("expected hold, release and rewrite");
+    };
+    assert_eq!(release.body, rewrite.body);
+    Ok(())
+}
+
+#[tokio::test]
+async fn release_refuses_different_attempt_hold_digest_or_attestation() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let request = RequestFixture::new(&fixture)?;
+    let drain = request.drain()?;
+    let (result, trace) = trace_registry_controlled(
+        registry(fixture),
+        PutReply::Acknowledge,
+        async |addr, state| {
+            let actor = request.actor(addr)?;
+            let acquire = actor.prepare_acquisition(&drain).await?;
+            let wire = acquire.wire.clone();
+            acquire.dispatch().await?;
+            actor.activate(&drain, &wire, "43").await?;
+            let active = actor.observe_activation(&drain, &wire, "43").await?;
+            for (field, wrong) in [
+                ("/activationHold/activationAttemptId", json!(Uuid::new_v4())),
+                ("/activationHold/holdSha256", json!("a".repeat(64))),
+                ("/drain/statement", json!("different verified drain statement")),
+                ("/state", json!({
+                    "kind": "retired", "retiredBy": "synthetic", "reason": "rollback", "retiredAtMs": 101,
+                })),
+            ] {
+                let mut crossed = serde_json::to_value(&active)?;
+                *crossed.pointer_mut(field).context("activation fixture field")? = wrong;
+                let bytes = Bytes::from(to_canonical_bytes(&crossed)?);
+                // Each crossed record remains a valid v3 record for this exact scope.
+                LedgerProtocolActivationV1::decode(&bytes, &request.scope)?;
+                snapshot(&state, |storage| {
+                    storage.ledger = Some((bytes.clone(), "9".into()));
+                    Ok(())
+                })?;
+                let error = actor.release(&drain, &wire, "43").await.err().context("release accepted crossed activation")?;
+                assert_eq!(error.to_string(), "ledger activation does not prove this exact hold", "{field}");
+                snapshot(&state, |storage| {
+                    assert_eq!(storage.generation.as_deref(), Some("43"));
+                    assert_eq!(to_canonical_bytes(&storage.fixture.current)?, wire);
+                    let (stored, version) = storage.ledger.as_ref().context("stored crossed activation")?;
+                    assert_eq!(stored, &bytes);
+                    assert_eq!(version, "9");
+                    Ok(())
+                })?;
+            }
             Ok(())
+        },
+    )
+    .await?;
+    result?;
+    assert_eq!(
+        puts(&trace),
+        [(CURRENT, Some("42")), (ACTIVATION, Some("0"))]
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn delayed_release_cas_cannot_overwrite_replacement_hold() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let request = RequestFixture::new(&fixture)?;
+    let drain = request.drain()?;
+    let replacement_attempt = Uuid::new_v4();
+    let (result, trace) = trace_registry_controlled(
+        registry(fixture),
+        PutReply::Acknowledge,
+        async |addr, state| {
+            let actor = request.actor(addr)?;
+            let acquire = actor.prepare_acquisition(&drain).await?;
+            let wire = acquire.wire.clone();
+            acquire.dispatch().await?;
+            actor.activate(&drain, &wire, "43").await?;
+            reply_next(&state, PutReply::LoseAndDefer)?;
+            assert!(actor.release(&drain, &wire, "43").await.is_err());
+
+            let mut replacement: Value = serde_json::from_slice(&wire)?;
+            replacement["hold"]["activationAttemptId"] = json!(replacement_attempt);
+            snapshot(&state, |storage| {
+                storage.generation = Some("44".into());
+                storage.fixture.current = replacement.clone();
+                Ok(())
+            })?;
+            apply_delayed(&state, StatusCode::PRECONDITION_FAILED)?;
+            assert!(actor.release(&drain, &wire, "43").await.is_err());
+            snapshot(&state, |storage| {
+                assert_eq!(storage.generation.as_deref(), Some("44"));
+                assert_eq!(storage.fixture.current, replacement);
+                assert_eq!(storage.ledger.as_ref().context("activation")?.1, "1");
+                Ok(())
+            })
         },
     )
     .await?;

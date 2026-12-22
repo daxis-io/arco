@@ -794,6 +794,13 @@ mod tests {
         );
         assert_eq!(v1.legacy_boundary, None);
         assert_eq!(v2.legacy_boundary, Some(LedgerLegacyBoundary::Empty));
+        for (record, bytes) in [(&v1, &v1_bytes), (&v2, &v2_bytes)] {
+            let wire: serde_json::Value = serde_json::from_slice(bytes).unwrap();
+            assert!(wire.get("activationHold").is_none());
+            let decoded = LedgerProtocolActivationV1::decode(bytes, storage_v1.scope()).unwrap();
+            assert_eq!(&decoded, record);
+            assert_eq!(&decoded.encode().unwrap(), bytes);
+        }
 
         let raw: serde_json::Value = serde_json::from_slice(&v2_bytes).unwrap();
         for bad in [
@@ -813,6 +820,75 @@ mod tests {
                     storage_v2.scope()
                 )
                 .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn held_activation_wire_requires_exact_version_three_provenance() {
+        use serde_json::{Value, json};
+
+        let storage = storage();
+        let provenance = LedgerActivationHold {
+            activation_attempt_id: uuid::Uuid::new_v4(),
+            hold_sha256: "a".repeat(64),
+            held_registry_generation: "9223372036854775807".into(),
+        };
+        let record = LedgerProtocolActivationV1::for_hold(
+            storage.scope(),
+            None,
+            drain("release-1/a", 10),
+            provenance.clone(),
+        )
+        .unwrap();
+        let bytes = record.encode().unwrap();
+        let wire: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(wire["version"], json!(3));
+        assert_eq!(
+            wire["activationHold"],
+            json!({
+                "activationAttemptId": provenance.activation_attempt_id,
+                "holdSha256": provenance.hold_sha256,
+                "heldRegistryGeneration": provenance.held_registry_generation,
+            })
+        );
+        assert!(wire.get("legacyBoundary").is_none());
+        assert_eq!(
+            LedgerProtocolActivationV1::decode(&bytes, storage.scope()).unwrap(),
+            record
+        );
+        let older = serde_json::from_slice::<PinnedActivationReader>(&bytes).unwrap_err();
+        assert!(older.to_string().contains("unknown field `activationHold`"));
+
+        for invalid in [
+            json!({"version": 1}),
+            json!({"version": 2, "legacyBoundary": {"kind": "empty"}}),
+            json!({"legacyBoundary": {"kind": "empty"}}),
+            json!({"activationHold": null}),
+            json!({"activationHold": []}),
+        ] {
+            let mut crossed = wire.clone();
+            crossed
+                .as_object_mut()
+                .unwrap()
+                .extend(invalid.as_object().unwrap().clone());
+            let bytes = serde_json::to_vec(&crossed).unwrap();
+            assert!(LedgerProtocolActivationV1::decode(&bytes, storage.scope()).is_err());
+        }
+        for (field, invalid) in [
+            ("activationAttemptId", json!(uuid::Uuid::nil())),
+            ("holdSha256", json!("A".repeat(64))),
+            ("holdSha256", json!("a".repeat(63))),
+            ("heldRegistryGeneration", json!("01")),
+            ("heldRegistryGeneration", json!(42)),
+            ("unknown", json!(true)),
+        ] {
+            let mut malformed = wire.clone();
+            malformed["activationHold"][field] = invalid;
+            let bytes = serde_json::to_vec(&malformed).unwrap();
+            assert!(
+                LedgerProtocolActivationV1::decode(&bytes, storage.scope()).is_err(),
+                "{field}"
             );
         }
     }

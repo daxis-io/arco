@@ -92,6 +92,23 @@ struct ExactHold {
     steady: Bytes,
 }
 
+fn hold_provenance(attempt: Uuid, wire: &[u8], generation: String) -> LedgerActivationHold {
+    LedgerActivationHold {
+        activation_attempt_id: attempt,
+        hold_sha256: hex::encode(Sha256::digest(wire)),
+        held_registry_generation: generation,
+    }
+}
+
+fn encode_activation(record: &LedgerProtocolActivationV1) -> Result<Bytes> {
+    let bytes = record.encode()?;
+    ensure!(
+        bytes.len() <= MAX_ACTIVATION_BYTES,
+        "ledger activation is oversized"
+    );
+    Ok(bytes)
+}
+
 impl<'a> ActivationLifecycle<'a> {
     pub(super) fn new(
         reviewed: &'a ReviewedDeployment,
@@ -169,6 +186,17 @@ impl<'a> ActivationLifecycle<'a> {
             wire.len() <= MAX_RECORD_BYTES,
             "activation hold is oversized"
         );
+        let previous = self.read_ledger().await?;
+        // Reserve the full positive GCS int64 generation width before GCS assigns it.
+        let mut candidate = LedgerProtocolActivationV1::for_hold(
+            self.scope,
+            previous.as_ref().map(|(record, _)| record),
+            drain.attestation.clone(),
+            hold_provenance(drain.attempt, &wire, i64::MAX.to_string()),
+        )?;
+        // The sign and full width bound any timestamp at actual activation.
+        candidate.activated_at_ms = i64::MIN;
+        encode_activation(&candidate)?;
         Ok(PreparedAcquisition {
             wire,
             cas: RegistryCas {
@@ -220,11 +248,7 @@ impl<'a> ActivationLifecycle<'a> {
         );
         let record: ActivationHoldRecord = decode_wire(&bytes)?;
         Ok(ExactHold {
-            provenance: LedgerActivationHold {
-                activation_attempt_id: drain.attempt,
-                hold_sha256: hex::encode(Sha256::digest(bytes)),
-                held_registry_generation: held.held_registry_generation,
-            },
+            provenance: hold_provenance(drain.attempt, &bytes, held.held_registry_generation),
             token,
             steady: Bytes::from(to_canonical_bytes(&record.steady)?),
         })
@@ -297,11 +321,7 @@ impl<'a> ActivationLifecycle<'a> {
             drain.attestation.clone(),
             hold.provenance,
         )?;
-        let bytes = record.encode()?;
-        ensure!(
-            bytes.len() <= MAX_ACTIVATION_BYTES,
-            "ledger activation is oversized"
-        );
+        let bytes = encode_activation(&record)?;
         let precondition = previous.map_or(WritePrecondition::DoesNotExist, |(_, token)| {
             WritePrecondition::MatchesVersion(token)
         });

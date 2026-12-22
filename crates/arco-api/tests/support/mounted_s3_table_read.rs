@@ -40,24 +40,7 @@ async fn mounted_s3_table_read_credentials_follow_the_bearer_scope() {
     let backend = Arc::new(MemoryBackend::new());
     let storage = ScopedStorage::new(backend.clone(), TENANT, WORKSPACE).unwrap();
     let url = format!("{STORAGE_ROOT}/tenant={TENANT}/workspace={WORKSPACE}/orders/");
-    let table = table_read_catalog(&storage)
-        .await
-        .register_table_in_schema(
-            "default",
-            "analytics",
-            RegisterTableInSchemaRequest {
-                name: "orders".into(),
-                description: None,
-                location: Some(url.clone()),
-                format: Some("delta".into()),
-                table_type: Some("EXTERNAL".into()),
-                properties: None,
-                columns: vec![],
-            },
-            WriteOptions::default(),
-        )
-        .await
-        .unwrap();
+    let table = register_external_delta_table(&storage, &url).await;
     seed_table_read_authority(&storage, STORAGE_ROOT, &table.id, &table.name, READER, true).await;
 
     let other = TableReadFixture {
@@ -149,6 +132,27 @@ async fn mounted_s3_table_read_credentials_follow_the_bearer_scope() {
         issuer.calls.lock().unwrap().as_slice(),
         [(ROLE.to_owned(), 900), (ROLE.to_owned(), 900)]
     );
+}
+
+async fn register_external_delta_table(storage: &ScopedStorage, url: &str) -> arco_catalog::Table {
+    table_read_catalog(storage)
+        .await
+        .register_table_in_schema(
+            "default",
+            "analytics",
+            RegisterTableInSchemaRequest {
+                name: "orders".into(),
+                description: None,
+                location: Some(url.into()),
+                format: Some("delta".into()),
+                table_type: Some("EXTERNAL".into()),
+                properties: None,
+                columns: vec![],
+            },
+            WriteOptions::default(),
+        )
+        .await
+        .unwrap()
 }
 
 async fn assert_fixture_session(response: Response, url: &str, expires_at: DateTime<Utc>) {

@@ -14,6 +14,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::io::Write as _;
 use std::ops::Range;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -31,6 +32,10 @@ use bytes::Bytes;
 use tokio::time::{Instant, sleep, timeout};
 
 const LATENCY: Duration = Duration::from_millis(10);
+/// A response that does not arrive while the test cares about it.
+const STALLED: Duration = Duration::from_secs(24 * 60 * 60);
+/// The catalog lock lease.
+const LOCK_LEASE: Duration = Duration::from_secs(30);
 
 /// The order in which one load reports failures.
 const SNAPSHOT_FILES: [&str; 5] = [
@@ -102,12 +107,22 @@ impl Drop for RawBuffer {
     }
 }
 
+/// Counts a request until it finishes or its future is dropped.
+struct InFlight<'a>(&'a AtomicUsize);
+
+impl Drop for InFlight<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 /// Memory storage that delays and times every request, and can fail the GETs of
 /// individual snapshot files.
 #[derive(Default)]
 struct TimedBackend {
     inner: MemoryBackend,
     calls: Mutex<Vec<Call>>,
+    in_flight: AtomicUsize,
     raw: Arc<Mutex<RawBytes>>,
     faults: Mutex<BTreeMap<&'static str, Fault>>,
     delays: Mutex<BTreeMap<&'static str, Duration>>,
@@ -122,6 +137,8 @@ impl TimedBackend {
         request: impl Future<Output = Result<T>> + Send,
     ) -> Result<T> {
         let index = self.begin(kind, path);
+        self.in_flight.fetch_add(1, Ordering::Relaxed);
+        let _request = InFlight(&self.in_flight);
         sleep(delay).await;
         let result = request.await;
         self.calls.lock().expect("calls")[index].end = Some(Instant::now());
@@ -146,6 +163,10 @@ impl TimedBackend {
 
     fn calls(&self) -> Vec<Call> {
         self.calls.lock().expect("calls").clone()
+    }
+
+    fn in_flight(&self) -> usize {
+        self.in_flight.load(Ordering::Relaxed)
     }
 
     fn set_faults(&self, faults: impl IntoIterator<Item = (&'static str, Fault)>) {
@@ -289,6 +310,10 @@ async fn fixture() -> Fixture {
 }
 
 async fn create_table(writer: &CatalogWriter, name: &str) {
+    try_create_table(writer, name).await.expect("create table");
+}
+
+async fn try_create_table(writer: &CatalogWriter, name: &str) -> arco_catalog::Result<()> {
     writer
         .register_table_in_schema(
             "default",
@@ -311,7 +336,7 @@ async fn create_table(writer: &CatalogWriter, name: &str) {
             WriteOptions::default(),
         )
         .await
-        .expect("create table");
+        .map(|_| ())
 }
 
 impl Fixture {
@@ -419,11 +444,6 @@ async fn one_load_reads_five_files() {
 
     assert_eq!(raw.total, sizes.iter().sum::<usize>());
     assert_eq!(raw.live, 0, "the loader keeps no raw buffer");
-    assert_eq!(
-        raw.peak,
-        sizes.iter().sum::<usize>(),
-        "all five raw buffers are held once every read has settled"
-    );
 
     assert_eq!(state.catalogs.len(), 1);
     assert_eq!(state.namespaces.len(), 1);
@@ -552,26 +572,100 @@ async fn mixed_failures_report_the_first_file_in_order() {
     }
 }
 
-/// A failed first file is reported once every overlapping read has settled.
+/// A failed first file is reported without waiting for the other reads.
 #[tokio::test(start_paused = true)]
-async fn failed_load_leaves_no_request_outstanding() {
+async fn first_failure_drops_a_stalled_read() {
+    let fixture = fixture().await;
+    fixture.backend.set_delays([("commits.parquet", STALLED)]);
+    for fault in [Fault::Get, Fault::Corrupt] {
+        fixture.backend.reset();
+        fixture.backend.set_faults([("catalogs.parquet", fault)]);
+
+        let start = Instant::now();
+        fixture.load_error().await;
+        assert_eq!(start.elapsed(), LATENCY);
+
+        assert_eq!(fixture.backend.calls().len(), READS_IN_FLIGHT);
+        assert_eq!(fixture.backend.in_flight(), 0);
+        assert_eq!(fixture.backend.raw.lock().expect("raw bytes").live, 0);
+    }
+}
+
+/// The failed load ends the write that holds the catalog lock, so the next
+/// writer gets the lock while the lease would still have been live.
+#[tokio::test(start_paused = true)]
+async fn failed_table_create_releases_the_lock_despite_a_stalled_read() {
     let fixture = fixture().await;
     fixture
         .backend
         .set_faults([("catalogs.parquet", Fault::Get)]);
-    fixture
-        .backend
-        .set_delays([("commits.parquet", LATENCY * 3)]);
+    fixture.backend.set_delays([("commits.parquet", STALLED)]);
 
     let start = Instant::now();
-    let error = fixture.load_error().await;
-    assert!(error.contains("catalogs.parquet"), "{error}");
-    assert_eq!(start.elapsed(), LATENCY * 3, "the slowest read is drained");
+    let error = try_create_table(&fixture.writer, "refused")
+        .await
+        .expect_err("the snapshot load fails");
+    assert!(error.to_string().contains("catalogs.parquet"), "{error}");
+    let gets = snapshot_gets(&fixture.backend.calls());
+    assert_eq!(gets.len(), 5, "the write stops at its first load");
 
-    let calls = fixture.backend.calls();
-    assert_eq!(calls.len(), READS_IN_FLIGHT);
-    assert!(calls.iter().all(|call| call.end.is_some()));
-    assert_eq!(fixture.backend.raw.lock().expect("raw bytes").live, 0);
+    fixture.backend.set_faults([]);
+    fixture.backend.set_delays([]);
+    let next = CatalogWriter::new(fixture.storage.clone())
+        .with_sync_compactor(Arc::new(Tier1Compactor::new(fixture.storage.clone())));
+    create_table(&next, "accepted").await;
+    assert!(start.elapsed() < LOCK_LEASE, "{:?}", start.elapsed());
+}
+
+/// A later file's failure is not reported until every earlier file has been
+/// read and decoded.
+#[tokio::test(start_paused = true)]
+async fn a_slow_earlier_file_still_decides() {
+    let fixture = fixture().await;
+    let slow = LATENCY * 3;
+    fixture.backend.set_delays([("catalogs.parquet", slow)]);
+
+    for (faults, expected) in [
+        (vec![("commits.parquet", Fault::Get)], "commits.parquet"),
+        (
+            vec![
+                ("catalogs.parquet", Fault::Get),
+                ("commits.parquet", Fault::Get),
+            ],
+            "catalogs.parquet",
+        ),
+    ] {
+        fixture.backend.set_faults(faults);
+        let start = Instant::now();
+        let error = fixture.load_error().await;
+        assert!(error.contains(expected), "{error}");
+        assert_eq!(start.elapsed(), slow);
+    }
+}
+
+/// Raw buffers accumulate only behind an earlier file that has not arrived.
+#[tokio::test(start_paused = true)]
+async fn raw_buffers_overlap_only_behind_an_outstanding_file() {
+    let fixture = fixture().await;
+    let sizes = fixture.file_sizes().await;
+    let largest = sizes.iter().copied().max().expect("sizes");
+    for (arrival, steps, expected) in [
+        ("file order", [1_u32, 2, 3, 4, 5], largest),
+        ("reverse order", [5, 4, 3, 2, 1], sizes.iter().sum()),
+    ] {
+        fixture.backend.reset();
+        fixture.backend.set_delays(
+            SNAPSHOT_FILES
+                .into_iter()
+                .zip(steps.map(|step| LATENCY * step)),
+        );
+        load_catalog_state(&fixture.storage, &fixture.snapshot_path)
+            .await
+            .expect("load");
+        let peak = fixture.backend.raw.lock().expect("raw bytes").peak;
+        report(&format!("raw buffers, {arrival}: peak={peak}"));
+        assert_eq!(peak, expected, "{arrival}");
+    }
 }
 
 #[tokio::test(start_paused = true)]
@@ -583,6 +677,7 @@ async fn dropping_a_load_stops_its_requests() {
     )
     .await
     .expect_err("the load is dropped before any response");
+    assert_eq!(fixture.backend.in_flight(), 0);
     sleep(LATENCY * 10).await;
 
     let calls = fixture.backend.calls();

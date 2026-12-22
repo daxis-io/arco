@@ -257,6 +257,38 @@ async fn distinct_operations_race_and_superseded_retry_cannot_advance() {
 }
 
 #[tokio::test]
+async fn replay_rechecks_authority_after_catalog_validation() {
+    let fixture = Fixture::provisioned().await;
+    let operation = Uuid::from_u128(2);
+    let owner = fixture.owner();
+    assert_eq!(owner.advance_authorization(operation, 0).await.unwrap(), 1);
+
+    let gate = fixture.data.hold(CLAIM);
+    let mut replay = Box::pin(owner.advance_authorization(operation, 0));
+    assert!(
+        replay
+            .as_mut()
+            .poll(&mut Context::from_waker(Waker::noop()))
+            .is_pending()
+    );
+    assert_eq!(gate.started.load(Ordering::SeqCst), 1);
+    fixture.data.gates.lock().unwrap().remove(CLAIM);
+    assert_eq!(
+        fixture
+            .owner()
+            .advance_authorization(Uuid::from_u128(3), 1)
+            .await
+            .unwrap(),
+        2
+    );
+    let latest = fixture.registry_version().await;
+
+    gate.release.add_permits(1);
+    assert!(replay.await.is_err());
+    assert_eq!(fixture.registry_version().await, latest);
+}
+
+#[tokio::test]
 async fn invalid_restore_authority_never_writes() {
     let fixture = Fixture::provisioned().await;
     let legacy = fixture.registry.get(REGISTRY).await.unwrap();
@@ -319,6 +351,8 @@ async fn invalid_restore_authority_never_writes() {
     let unstamped = serde_json::to_vec(&record).unwrap();
     record["authorization"] = json!({"generation": 0, "restore_operation_id": operation});
     let zero = serde_json::to_vec(&record).unwrap();
+    record["authorization"] = json!([1, operation]);
+    let positional_stamp = serde_json::to_vec(&record).unwrap();
     record["authorization"] = json!({"generation": u64::MAX, "restore_operation_id": operation});
     let max = serde_json::to_vec(&record).unwrap();
     record["version"] = json!(99);
@@ -327,6 +361,7 @@ async fn invalid_restore_authority_never_writes() {
         (claim, 0),
         (unstamped.into(), 0),
         (zero.into(), 0),
+        (positional_stamp.into(), 0),
         (max.into(), u64::MAX),
         (serde_json::to_vec(&record).unwrap().into(), u64::MAX - 1),
     ] {

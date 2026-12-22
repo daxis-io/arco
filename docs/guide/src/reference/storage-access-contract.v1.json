@@ -101,8 +101,8 @@
     },
     {
       "id": "catalog-provisioner",
-      "binary": "arco-api provision-catalog",
-      "role": "offline allocation and enrollment in an independently retained registry; runtime receives read-only registry credentials"
+      "binary": "arco-api provision-catalog / advance-catalog-authorization",
+      "role": "offline allocation, enrollment and restore authorization advance in an independently retained registry; runtime receives read-only registry credentials"
     },
     {
       "id": "control-store-worker",
@@ -1850,7 +1850,7 @@
       "root": "allocation-registry",
       "prefix": "admin/catalog-storage-allocation.json",
       "key_template": "admin/catalog-storage-allocation.json",
-      "description": "the offline provisioner reserves one operation create-only and marks it ready by version match; enrolled runtime only reads the independent record",
+      "description": "the offline provisioner reserves an allocation create-only and uses version match to mark it ready or advance its authorization generation after a restore; enrolled runtime only reads the independent record",
       "conditions": {
         "create": [
           "if-absent"
@@ -1887,6 +1887,13 @@
           "item": "const ALLOCATION_RECORD",
           "shows": [
             "key"
+          ]
+        },
+        {
+          "file": "crates/arco-catalog/src/storage_allocation.rs",
+          "item": "fn advance_authorization",
+          "shows": [
+            "overwrite"
           ]
         },
         {

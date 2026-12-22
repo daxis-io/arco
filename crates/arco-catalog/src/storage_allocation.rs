@@ -4,7 +4,8 @@
 //! Runtime clients receive only the checked backend; provider credentials must
 //! independently deny them writes to the registry and local identity claim.
 
-use std::{num::NonZeroU64, ops::Range, sync::Arc, time::Duration};
+use std::num::NonZeroU64;
+use std::{ops::Range, sync::Arc, time::Duration};
 
 use arco_core::storage::{ClassifiedBytes, ListPage, ObjectMeta, StorageBackend};
 use arco_core::{
@@ -150,7 +151,10 @@ fn decode(bytes: &[u8]) -> Result<Record> {
                 && record.ready
                 && record.layout.is_none()
                 && matches!(record.allocation, AllocationIdentity::Workspace(_))
-                && !stamp.restore_operation_id.is_nil() => {}
+                && !stamp.restore_operation_id.is_nil() =>
+        {
+            verify_wire(bytes, &record)?;
+        }
         None if record.version == record.claim_version()
             && (record.layout.is_none()
                 || (cfg!(feature = "experimental-indexed-capture")
@@ -160,7 +164,16 @@ fn decode(bytes: &[u8]) -> Result<Record> {
     Ok(record)
 }
 
+fn verify_wire(bytes: &[u8], record: &Record) -> Result<()> {
+    let wire: serde_json::Value = serde_json::from_slice(bytes).map_err(|_| refusal())?;
+    if wire != serde_json::to_value(record).map_err(|_| refusal())? {
+        return Err(refusal());
+    }
+    Ok(())
+}
+
 /// Verifies a ready workspace allocation and its matching local identity claim.
+///
 /// Metastore library records are not deployment evidence for this workspace verifier.
 /// The returned value identifies the allocation only and cannot authorize saved answers.
 ///
@@ -181,12 +194,8 @@ pub fn verify_ready_claim(allocation: &[u8], claim: &[u8]) -> Result<CatalogAllo
     }
 
     // The producer binds the exact operation ID spelling, as well as the bucket reference.
-    for (bytes, record) in [(allocation, &ready), (claim, &claimed)] {
-        let wire: serde_json::Value = serde_json::from_slice(bytes).map_err(|_| refusal())?;
-        if wire != serde_json::to_value(record).map_err(|_| refusal())? {
-            return Err(refusal());
-        }
-    }
+    verify_wire(allocation, &ready)?;
+    verify_wire(claim, &claimed)?;
     Ok(workspace.clone())
 }
 
@@ -566,10 +575,10 @@ impl CatalogStorageProvisioner {
                     && matches!(self.allocation, AllocationIdentity::Workspace(_))
             })
             .ok_or_else(refusal)?;
-        let (mut current, mut version) = read(&self.registry, ALLOCATION_RECORD)
+        let predecessor = read(&self.registry, ALLOCATION_RECORD)
             .await
             .map_err(|error| failure("read_restore_allocation", error))?;
-        self.validate_ready(&current).await?;
+        self.validate_ready(&predecessor.0).await?;
 
         let successor = Record {
             version: RESTORED_WORKSPACE_VERSION,
@@ -577,12 +586,14 @@ impl CatalogStorageProvisioner {
                 generation,
                 restore_operation_id,
             }),
-            ..current.clone()
+            ..predecessor.0.clone()
         };
-        let predecessor = (current.clone(), version.clone());
         let bytes = encode(&successor)?;
         let mut write_error = None;
         for attempt in 0..=ADVANCE_CAS_ATTEMPTS {
+            let (current, version) = read(&self.registry, ALLOCATION_RECORD)
+                .await
+                .map_err(|error| failure("reconcile_restore_advance", error))?;
             if version.is_empty() {
                 return Err(refusal());
             }
@@ -618,9 +629,6 @@ impl CatalogStorageProvisioner {
                 )
                 .await
                 .err();
-            (current, version) = read(&self.registry, ALLOCATION_RECORD)
-                .await
-                .map_err(|error| failure("reconcile_restore_advance", error))?;
         }
         Err(failure(
             "reconcile_restore_advance",

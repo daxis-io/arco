@@ -247,7 +247,7 @@ pub enum RetainedRootKind {
     Maintenance,
     /// A managed Delta descriptor and its exact table objects.
     ManagedDeltaSnapshot,
-    /// Experimental indexed current-revision closure, without token admission.
+    /// Experimental indexed revision closure, without token admission.
     #[cfg(feature = "experimental-indexed-capture")]
     ExperimentalIndexedCapture,
 }

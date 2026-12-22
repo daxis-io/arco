@@ -20,6 +20,8 @@ use crate::metastore::replay::MetastoreState;
 use crate::state_store::indexed_capture::test_support::Backend;
 use crate::storage_allocation::{ALLOCATION_RECORD, CatalogStorageProvisioner, IDENTITY_CLAIM};
 
+mod s3;
+
 fn scope() -> ControlPlaneScope {
     ControlPlaneScope::new("tenant", "request", "indexed-catalog").unwrap()
 }

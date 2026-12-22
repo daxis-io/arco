@@ -530,6 +530,45 @@ mod tests {
         );
     }
 
+    #[test]
+    fn retired_table_overlap_with_any_generic_table_fails_closed() {
+        use arco_catalog::metastore::events::TableSecurableRecord;
+
+        let mut state = MetastoreState::empty();
+        let id = "table-id".to_string();
+        state.table_securables.insert(
+            id.clone(),
+            TableSecurableRecord {
+                table_id: id.clone(),
+                catalog_event_id: arco_core::EventId::generate(),
+                catalog_snapshot_version: 1,
+                retired: true,
+            },
+        );
+        for lifecycle_state in [
+            LifecycleState::Active,
+            LifecycleState::Disabled,
+            LifecycleState::Deleted,
+        ] {
+            state.catalog_objects.insert(
+                id.clone(),
+                CatalogObjectRecord {
+                    object_id: id.clone(),
+                    object_type: "table".into(),
+                    qualified_name: "catalog.schema.table".into(),
+                    owner: "owner".into(),
+                    lifecycle_state,
+                    updated_at_ms: 0,
+                    properties: BTreeMap::new(),
+                },
+            );
+            assert!(matches!(
+                compile_scope_permissions(&scope(), &state, "event_010"),
+                Err(CatalogError::Validation { message }) if message.contains("overlapping table securable")
+            ));
+        }
+    }
+
     fn metastore_grant(scope: &ControlPlaneScope) -> GrantRecord {
         GrantRecord {
             grant_id: "grant_admin".to_string(),

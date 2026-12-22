@@ -217,6 +217,13 @@ jobs:
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
           clean: false
+      - name: Validate the offline UC STS staging preflight
+        env:
+          SOURCE_HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          test "$(git rev-parse HEAD)" = "$SOURCE_HEAD"
+          cargo test --locked --all-features -p arco-uc --example catalog_sts_preflight --no-run
+          cargo test --locked --offline --all-features -p arco-uc --example catalog_sts_preflight
       - name: Start the versioned loopback S3 fixture
         run: |
           docker compose up --detach --wait --wait-timeout 180 minio-init

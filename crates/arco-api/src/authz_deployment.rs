@@ -4,7 +4,8 @@
 //! identity projection and GCS configuration, and verify GCS client and credential
 //! provenance. Both checks must be independent of incoming requests, migration
 //! plans, and registry evidence. Read-only verification accepts caller-configured
-//! clients. Preparing a CAS constructs its own clients from explicit production keys.
+//! clients. CAS preparation and hold observation construct bucket-bound clients
+//! from explicit production keys.
 
 use std::collections::HashSet;
 
@@ -90,6 +91,44 @@ struct ScopeGeneration {
     generation: Uuid,
 }
 
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct ActivationHoldRecord {
+    version: u32,
+    state: ActivationHoldState,
+    steady: DeploymentRecord,
+    hold: ActivationHold,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum ActivationHoldState {
+    ActivationHold,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ActivationHold {
+    #[serde(deserialize_with = "canonical_uuid")]
+    activation_attempt_id: Uuid,
+    #[serde(deserialize_with = "canonical_uuid")]
+    deployment_attempt_id: Uuid,
+    target: ScopeGeneration,
+    base_registry_generation: String,
+    drain_evidence_sha256: String,
+}
+
+fn positive_decimal(value: &str) -> bool {
+    matches!(value.as_bytes(), [b'1'..=b'9', rest @ ..] if rest.iter().all(u8::is_ascii_digit))
+}
+
+fn lower_hex_digest(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
 fn decode_wire<T: de::DeserializeOwned + Serialize>(bytes: &[u8]) -> Result<T> {
     let decoded: T = serde_json::from_slice(bytes)?;
     // Struct deserialization also accepts positional arrays. The producer's
@@ -141,10 +180,7 @@ fn valid_image(image: &str) -> bool {
             && name
                 .bytes()
                 .all(|b| lower_alphanumeric(b) || b"./_-".contains(&b))
-            && digest.len() == 64
-            && digest
-                .bytes()
-                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            && lower_hex_digest(digest)
     })
 }
 
@@ -186,6 +222,17 @@ struct RegistrySnapshot {
     record: DeploymentRecord,
 }
 
+/// A hold observed for the expected deployment and workspace. The digest names
+/// the claimed drain evidence. Drain authenticity, current exclusion, and
+/// activation authority remain unverified.
+pub struct HeldUnverified {
+    pub activation_attempt_id: Uuid,
+    pub deployment: ExpectedGeneration,
+    pub base_registry_generation: String,
+    pub held_registry_generation: String,
+    pub drain_evidence_sha256: String,
+}
+
 /// A single conditional rewrite of a verified, canonical steady v3 record.
 pub struct RegistryCas {
     writer: GcsStorageBackend,
@@ -203,17 +250,7 @@ impl RegistryCas {
         registry_key: &str,
         catalog_key: &str,
     ) -> Result<Self> {
-        let binding = reviewed.binding_for(scope)?;
-        let writer = GcsStorageBackend::with_service_account_key(
-            &reviewed.identity.registry_bucket,
-            registry_key,
-        )
-        .context("construct reviewed registry writer")?;
-        let catalog = GcsStorageBackend::with_service_account_key(
-            bucket_name(&binding.storage_bucket),
-            catalog_key,
-        )
-        .context("construct reviewed workspace reader")?;
+        let (writer, catalog) = reviewed.explicit_clients(scope, registry_key, catalog_key)?;
         Self::observe(reviewed, scope, expected, writer, &catalog).await
     }
 
@@ -414,6 +451,117 @@ impl ReviewedDeployment {
         catalog: &GcsStorageBackend,
     ) -> Result<RegistrySnapshot> {
         let binding = self.binding_for(scope)?;
+        let (allocation, wire, token) = self
+            .read_evidence(scope, binding, registry, catalog)
+            .await?;
+        let record = self.verify_record(&wire, binding, expected)?;
+        Ok(RegistrySnapshot {
+            allocation,
+            token,
+            wire,
+            record,
+        })
+    }
+
+    /// Observe one hold for the expected workspace and deployment using the
+    /// caller's approved credential provenance and reviewed deployment identity.
+    pub(super) async fn read_activation_hold(
+        &self,
+        scope: &AuthorityScope,
+        expected: ExpectedGeneration,
+        registry_key: &str,
+        catalog_key: &str,
+    ) -> Result<HeldUnverified> {
+        let (registry, catalog) = self.explicit_clients(scope, registry_key, catalog_key)?;
+        self.observe_activation_hold(scope, expected, &registry, &catalog)
+            .await
+    }
+
+    async fn observe_activation_hold(
+        &self,
+        scope: &AuthorityScope,
+        expected: ExpectedGeneration,
+        registry: &GcsStorageBackend,
+        catalog: &GcsStorageBackend,
+    ) -> Result<HeldUnverified> {
+        let binding = self.binding_for(scope)?;
+        let (_, bytes, token) = self
+            .read_evidence(scope, binding, registry, catalog)
+            .await?;
+        ensure!(
+            bytes.len() <= MAX_RECORD_BYTES,
+            "activation hold is oversized"
+        );
+        let record: ActivationHoldRecord =
+            decode_wire(&bytes).context("invalid activation hold record")?;
+        ensure!(record.version == 4, "unsupported activation hold version");
+        // This comparison also covers the exact nested v3 bytes and array order.
+        ensure!(
+            to_canonical_bytes(&record)?.as_slice() == bytes.as_ref(),
+            "activation hold is not canonical JSON"
+        );
+        self.verify_steady(&record.steady, binding, expected)?;
+
+        let hold = record.hold;
+        ensure!(
+            hold.deployment_attempt_id == record.steady.attempt_id,
+            "activation hold references a different deployment attempt"
+        );
+        // The steady verifier already proved this exact binding and generation
+        // occur once, among the complete set of enrolled scopes.
+        ensure!(
+            &hold.target.binding == binding && hold.target.generation == expected.generation,
+            "activation hold targets a different workspace binding or generation"
+        );
+        let held_registry_generation = GcsStorageBackend::observed_generation(&token)
+            .context("missing observed hold generation")?;
+        ensure!(
+            positive_decimal(&hold.base_registry_generation)
+                && positive_decimal(&held_registry_generation)
+                && hold.base_registry_generation != held_registry_generation,
+            "invalid activation hold registry generations"
+        );
+        ensure!(
+            lower_hex_digest(&hold.drain_evidence_sha256),
+            "invalid activation hold evidence digest"
+        );
+
+        Ok(HeldUnverified {
+            activation_attempt_id: hold.activation_attempt_id,
+            deployment: expected,
+            base_registry_generation: hold.base_registry_generation,
+            held_registry_generation,
+            drain_evidence_sha256: hold.drain_evidence_sha256,
+        })
+    }
+
+    fn explicit_clients(
+        &self,
+        scope: &AuthorityScope,
+        registry_key: &str,
+        catalog_key: &str,
+    ) -> Result<(GcsStorageBackend, GcsStorageBackend)> {
+        let binding = self.binding_for(scope)?;
+        let registry = GcsStorageBackend::with_service_account_key(
+            &self.identity.registry_bucket,
+            registry_key,
+        )
+        .context("construct reviewed registry client")?;
+        let catalog = GcsStorageBackend::with_service_account_key(
+            bucket_name(&binding.storage_bucket),
+            catalog_key,
+        )
+        .context("construct reviewed workspace reader")?;
+        Ok((registry, catalog))
+    }
+
+    async fn read_evidence(
+        &self,
+        scope: &AuthorityScope,
+        binding: &ScopeBinding,
+        registry: &GcsStorageBackend,
+        catalog: &GcsStorageBackend,
+    ) -> Result<(CatalogAllocation, Bytes, String)> {
         ensure!(
             registry.bucket_name() == self.identity.registry_bucket,
             "registry client differs from the reviewed deployment binding"
@@ -422,16 +570,38 @@ impl ReviewedDeployment {
             catalog.bucket_name() == bucket_name(&binding.storage_bucket),
             "catalog client differs from the reviewed workspace binding"
         );
-        self.verify_with(scope, binding, expected, async |bucket, key, limit| {
-            let client = if bucket == registry.bucket_name() {
-                registry
-            } else {
-                catalog
-            };
-            let (bytes, meta) = client.get_bounded_with_generation(key, limit).await?;
-            Ok((bytes, meta.version))
-        })
-        .await
+        let workspace = scope
+            .workspace_id()
+            .context("expected a workspace authority scope")?;
+        let prefix = scope.prefix();
+        let (allocation, _) = registry
+            .get_bounded_with_generation(
+                &format!("{prefix}/{ALLOCATION_RECORD}"),
+                MAX_ALLOCATION_BYTES,
+            )
+            .await
+            .context("read independent workspace allocation")?;
+        let (claim, _) = catalog
+            .get_bounded_with_generation(
+                &format!("{prefix}/{IDENTITY_CLAIM}"),
+                MAX_ALLOCATION_BYTES,
+            )
+            .await
+            .context("read workspace identity claim")?;
+        let allocation = verify_ready_claim(&allocation, &claim)?;
+        ensure!(
+            allocation.tenant == scope.tenant_id()
+                && allocation.workspace == workspace
+                && allocation.storage_bucket == binding.storage_bucket
+                && allocation.operation_id == binding.allocation_id,
+            "workspace allocation differs from the reviewed deployment binding"
+        );
+
+        let (bytes, meta) = registry
+            .get_bounded_with_generation(CURRENT, MAX_RECORD_BYTES)
+            .await
+            .context("read current deployment with its GCS generation")?;
+        Ok((allocation, bytes, meta.version))
     }
 
     fn binding_for(&self, scope: &AuthorityScope) -> Result<&ScopeBinding> {
@@ -446,53 +616,6 @@ impl ReviewedDeployment {
             .context("workspace is absent from the reviewed deployment identity")
     }
 
-    async fn verify_with(
-        &self,
-        scope: &AuthorityScope,
-        binding: &ScopeBinding,
-        expected: ExpectedGeneration,
-        read: impl AsyncFn(&str, &str, usize) -> Result<(Bytes, String)>,
-    ) -> Result<RegistrySnapshot> {
-        let workspace = scope
-            .workspace_id()
-            .context("expected a workspace authority scope")?;
-        let registry = &self.identity.registry_bucket;
-        let prefix = scope.prefix();
-        let (allocation, _) = read(
-            registry,
-            &format!("{prefix}/{ALLOCATION_RECORD}"),
-            MAX_ALLOCATION_BYTES,
-        )
-        .await
-        .context("read independent workspace allocation")?;
-        let (claim, _) = read(
-            bucket_name(&binding.storage_bucket),
-            &format!("{prefix}/{IDENTITY_CLAIM}"),
-            MAX_ALLOCATION_BYTES,
-        )
-        .await
-        .context("read workspace identity claim")?;
-        let allocation = verify_ready_claim(&allocation, &claim)?;
-        ensure!(
-            allocation.tenant == scope.tenant_id()
-                && allocation.workspace == workspace
-                && allocation.storage_bucket == binding.storage_bucket
-                && allocation.operation_id == binding.allocation_id,
-            "workspace allocation differs from the reviewed deployment binding"
-        );
-
-        let (bytes, token) = read(registry, CURRENT, MAX_RECORD_BYTES)
-            .await
-            .context("read current deployment with its GCS generation")?;
-        let record = self.verify_record(&bytes, binding, expected)?;
-        Ok(RegistrySnapshot {
-            allocation,
-            token,
-            wire: bytes,
-            record,
-        })
-    }
-
     fn verify_record(
         &self,
         bytes: &[u8],
@@ -504,6 +627,16 @@ impl ReviewedDeployment {
             "deployment record is oversized"
         );
         let record: DeploymentRecord = decode_wire(bytes).context("invalid deployment record")?;
+        self.verify_steady(&record, binding, expected)?;
+        Ok(record)
+    }
+
+    fn verify_steady(
+        &self,
+        record: &DeploymentRecord,
+        binding: &ScopeBinding,
+        expected: ExpectedGeneration,
+    ) -> Result<()> {
         ensure!(record.version == 3, "unsupported deployment record version");
         ensure!(
             record.identity_sha256 == self.digest,
@@ -565,7 +698,7 @@ impl ReviewedDeployment {
                 .any(|entry| &entry.binding == binding && entry.generation == expected.generation),
             "stale workspace deployment generation"
         );
-        Ok(record)
+        Ok(())
     }
 }
 

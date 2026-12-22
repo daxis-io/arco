@@ -22,7 +22,6 @@ use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
-use arco_catalog::CatalogAuthorityKind;
 use arco_uc::catalog_access::CatalogAccess;
 
 use crate::context::RequestContext;
@@ -291,12 +290,14 @@ pub(crate) async fn list_tables(
     let view = catalog_authz::TableReadView::resolve(&state, &ctx).await?;
     let reader = catalog_authority::resolve_read(&state, &ctx).await?;
 
-    let (tables, next_cursor) = if reader.kind() == CatalogAuthorityKind::Legacy {
+    let snapshot = reader
+        .legacy_table_snapshot()
+        .await
+        .map_err(ApiError::from)?;
+
+    let (tables, next_cursor) = if let Some(snapshot) = &snapshot {
         page_by_key(
-            reader
-                .list_native_tables(&namespace)
-                .await
-                .map_err(ApiError::from)?,
+            snapshot.list_tables(&namespace).map_err(ApiError::from)?,
             &query,
             |table| &table.name,
         )?
@@ -322,10 +323,13 @@ pub(crate) async fn list_tables(
 
     let mut responses = Vec::new();
     for table in tables {
-        let cols = reader
-            .get_columns(&table.id)
-            .await
-            .map_err(ApiError::from)?;
+        let cols = match &snapshot {
+            Some(snapshot) => snapshot.get_columns(&table.id),
+            None => reader
+                .get_columns(&table.id)
+                .await
+                .map_err(ApiError::from)?,
+        };
 
         responses.push(TableResponse {
             id: table.id,
@@ -392,11 +396,17 @@ pub(crate) async fn get_table(
     let view = catalog_authz::TableReadView::resolve(&state, &ctx).await?;
     let reader = catalog_authority::resolve_read(&state, &ctx).await?;
 
-    let table = reader
-        .get_native_table(&namespace, &name)
+    let snapshot = reader
+        .legacy_table_snapshot()
         .await
-        .map_err(ApiError::from)?
-        .ok_or_else(|| ApiError::not_found(format!("Table not found: {namespace}.{name}")))?;
+        .map_err(ApiError::from)?;
+
+    let table = match &snapshot {
+        Some(snapshot) => snapshot.get_table(&namespace, &name),
+        None => reader.get_native_table(&namespace, &name).await,
+    }
+    .map_err(ApiError::from)?
+    .ok_or_else(|| ApiError::not_found(format!("Table not found: {namespace}.{name}")))?;
     // A hidden table answers the same not-found as a missing one.
     if !view.table_visible(catalog_authz::NATIVE_CATALOG, &namespace, &table.id) {
         return Err(ApiError::not_found(format!(
@@ -404,10 +414,13 @@ pub(crate) async fn get_table(
         )));
     }
 
-    let cols = reader
-        .get_columns(&table.id)
-        .await
-        .map_err(ApiError::from)?;
+    let cols = match &snapshot {
+        Some(snapshot) => snapshot.get_columns(&table.id),
+        None => reader
+            .get_columns(&table.id)
+            .await
+            .map_err(ApiError::from)?,
+    };
 
     let response = TableResponse {
         id: table.id,

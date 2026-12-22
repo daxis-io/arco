@@ -22,7 +22,15 @@ const LOCK_RECORD_LIMIT: usize = 64 * 1024;
 pub(in crate::orchestration) async fn prepare_lock_floor(
     storage: &ScopedStorage,
 ) -> Result<Option<u64>> {
+    prepare_lock_floor_checked(storage, async |_| Ok(())).await
+}
+
+pub(in crate::orchestration) async fn prepare_lock_floor_checked(
+    storage: &ScopedStorage,
+    check: impl AsyncFnOnce(&LogicalPointer) -> Result<()>,
+) -> Result<Option<u64>> {
     let (pointer, _) = read(storage).await?;
+    check(&pointer.logical).await?;
     let floor = lease_floor(&pointer);
     if floor == 0 {
         return Ok(None);
@@ -91,6 +99,14 @@ impl<'a> ClaimedPointer<'a> {
         storage: &ScopedStorage,
         guard: &'a LockGuard<dyn StorageBackend>,
     ) -> Result<Self> {
+        Self::acquire_checked(storage, guard, async |_| Ok(())).await
+    }
+
+    pub(in crate::orchestration) async fn acquire_checked(
+        storage: &ScopedStorage,
+        guard: &'a LockGuard<dyn StorageBackend>,
+        check: impl AsyncFnOnce(&LogicalPointer) -> Result<()>,
+    ) -> Result<Self> {
         let lease_sequence = NonZeroU64::new(guard.fencing_token().sequence())
             .ok_or_else(|| refused("missing orchestration lease sequence"))?;
         let acquisition_id = guard
@@ -112,6 +128,7 @@ impl<'a> ClaimedPointer<'a> {
             ));
         }
 
+        check(&decoded.logical).await?;
         let mut claimed = Self {
             decoded,
             version,

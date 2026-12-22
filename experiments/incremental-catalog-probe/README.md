@@ -945,9 +945,12 @@ The regional plan extends #800's matched workload to a versioned AWS
 general-purpose bucket. #680's retired regional diagnostic measured a different
 workload and provides historical context only. The existing versioned Compose
 MinIO gate still qualifies loopback behavior. A synthetic receipt tests the
-offline verifier's acceptance and refusal paths. A retained MinIO receipt can
-exercise the shared matching and version reconciliation checks. Regional
-evidence requires a capture from the approved regional run.
+offline verifier's acceptance and refusal paths. A retained #800 MinIO receipt
+can exercise the matching, HEAD-chain, fault-boundary, and version
+reconciliation helpers with its recorded wire rows. It carries one pair and
+lacks the regional plan, invocation-tagged rows, and independent inventory
+before replay. Regional evidence requires a capture from the approved
+regional run and the full verifier.
 
 Run the offline verifier with Python 3.11 or newer and assertions enabled.
 Both inputs are local JSON files. Start with an independently recorded plan,
@@ -981,9 +984,24 @@ python3 -B "$scripts/fold_cost_regional.py" --plan approved-plan.json regional-r
   admission checks. Preserve the seed input hash, each complete create
   response, elapsed time, and all attempted requests, including failures and
   retries. `attempt_end` is cumulative per invocation. Trace rows use
-  physical object keys, and their `phase` identifies the originating actor
-  role. The receipt covers the matched workload and schema-create recovery.
-  The MinIO advisory retention checks have their own scope.
+  physical object keys, and their `phase` and `invocation` must match the
+  originating actor role and its recorded process invocation. Keep attempts
+  with no storage response in order with a null `storage_status` and null
+  `response`. A null status or a missing response to the actor disqualifies
+  the receipt, except for the deliberate `"dropped"` delivery after the
+  fault's observed storage HTTP 200.
+- The verifier requires the #800 seed, foreground, and maintenance phase
+  order. Each arm creates its exact authority HEAD during activation with
+  `If-None-Match: *`. Each later phase has one HEAD PUT attempt and uses the
+  preceding successful HEAD PUT's returned ETag as its `If-Match`. This
+  covers the stock authority's format-9 pointer and terminal consolidation
+  and the inline authority's indexed HEAD, packs, folds, and checkpoints.
+  The ETag chain comes from observed storage acknowledgements. Inline
+  successors can use the previous acknowledgement without a new HEAD GET.
+  The verifier checks actor-reported historical readback and refusal outcomes
+  and matches the foreground responses. Inspection of object layouts, the
+  placement of marker admissions, and timing analysis remain separate
+  evidence checks. The MinIO advisory retention gate has its own scope.
 - `actors` maps `stock-fold-run`, `stock-fold-verify`, `inline-fold-run`,
   `inline-fold-verify`, `inline-fold-lose` and `inline-fold-reopen` to the
   observed source SHA and tree, executable SHA-256 and writer principal using
@@ -1005,9 +1023,13 @@ python3 -B "$scripts/fold_cost_regional.py" --plan approved-plan.json regional-r
   marker fails v1. Each arm begins empty. Every following inventory must
   reconcile every applied write and latest version by key.
 - `lost_cas` is a `lost-cas` phase sample with exactly one PUT attempt, the
-  inline schema-create HEAD CAS at the terminal selection. Record the
-  previous ETag precondition, the provider's HTTP 200, returned ETag and
-  version ID, and the dropped response. Record the application outcome
+  inline schema-create HEAD CAS at the terminal selection. Count failed PUT
+  attempts too. The CAS must be the last request from the fault actor and
+  must target the terminal inline HEAD key with `If-Match` set to the ETag
+  returned by the terminal checkpoint. A retry, post-drop reread, or any
+  other request after the drop fails this boundary. Record the provider's
+  HTTP 200, returned ETag and version ID, and the dropped response.
+  Record the application outcome
   `Ambiguous`, the full applied HEAD as `head_body_base64`, SHA-256 in the
   wire row, and the prepared `response` and `records` from #800. Add
   `result.request` with `operation` (`create_schema`), `principal` (`alice`),
@@ -1016,8 +1038,10 @@ python3 -B "$scripts/fold_cost_regional.py" --plan approved-plan.json regional-r
   `request`, `response`, duplicate flag `duplicate`, current revision 17
   `token`, `adapter_version` and four `records` as key and byte-vector pairs.
   The verifier checks the original receipt binding, matches its response
-  and four stored values, and reconciles zero mutation attempts and
-  identical version inventories across replay. Coverage of record bytes
+  and four stored values, and requires zero mutation attempts. It reconciles
+  each inventory with the wire trace and directly compares all retained
+  version entries before and after replay, independent of listing order.
+  Coverage of record bytes
   follows #800's value comparison and excludes expiry metadata.
 - For every current full HEAD GET during replay, include the raw response
   byte count and SHA-256 as `response_bytes` and `body_sha256`, the returned
@@ -1027,11 +1051,16 @@ python3 -B "$scripts/fold_cost_regional.py" --plan approved-plan.json regional-r
   request the exact applied version between the fault and replay. Both
   reads match the applied HEAD by bytes, ETag and version ID.
 
-The verifier checks consistency against the supplied plan. It cannot establish
-who produced the files, prove completeness of a dishonest recorder, or attest
-that a JSON identity came from AWS. Preserve raw owner responses, wire logs
-without secrets, build provenance and file checksums for independent review.
-Qualifying a run requires that review alongside the offline result.
+The verifier compares the declared region, bucket owner, allocation and
+session identities with the supplied plan. The bucket name and prefixes also
+match the owner listing, and the declared inventory principal and bucket
+match the version-specific GET. The source commit, tree and executable hash
+match across the plan and attributed actor records. These checks bind fields
+within the files. The allocation record and raw collector evidence must
+independently establish AWS account, region, bucket ownership, role
+separation, source and executable provenance, and capture completeness.
+Preserve raw owner responses, wire logs without secrets, build provenance and
+file checksums for that review.
 
 #### Provider work still gated
 

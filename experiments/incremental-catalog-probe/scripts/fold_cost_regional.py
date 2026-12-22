@@ -4,7 +4,6 @@ import argparse
 import base64
 import json
 import re
-from collections import Counter
 from hashlib import sha256
 from pathlib import Path
 
@@ -12,7 +11,6 @@ from fold_cost import (
     INDEXED_HEAD,
     STOCK_HEAD,
     WORKSPACE_ALIASES,
-    applied_cas,
     check_matched_responses,
 )
 from fold_cost_versioned import check_reopened_head, check_versions
@@ -27,16 +25,13 @@ READBACK = [
     "changed-digest",
     "changed-caller",
 ]
+# Phase order follows examples/support/fold_cost.rs::run.
 WORKLOAD = {
-    "stock": {"activation": 1, "foreground": 16, "stock-consolidation": 1},
-    "inline": {
-        "activation": 1,
-        "foreground": 16,
-        "pack": 8,
-        "consolidation": 3,
-        "checkpoint": 1,
-        "terminal-checkpoint": 1,
-    },
+    "stock": ["activation"] + ["foreground"] * 16 + ["stock-consolidation"],
+    "inline": ["activation"]
+    + ["foreground", "foreground", "pack"] * 4
+    + ["foreground", "foreground", "consolidation", "pack"] * 3
+    + ["foreground", "foreground", "checkpoint", "pack", "terminal-checkpoint"],
 }
 
 
@@ -75,16 +70,20 @@ def inventory(snapshot, identity, prefix, after, before):
     return versions
 
 
-def requests(samples, prefix, role, *, read_only=False, lost=False):
+def requests(samples, prefix, role, actor, *, read_only=False, lost=False):
     trace = []
     for sample in samples:
         assert sample["requests"], "missing request evidence"
         for row in sample["requests"]:
             method, key = row["method"], row["path"]
             assert row["phase"] == role and row["listing"] is False, "unexpected request origin"
+            assert row["invocation"] == actor["invocation"], "request invocation mismatch"
             assert key.startswith(prefix) and all(p not in {"", ".", ".."} for p in key.split("/"))
             assert method in ({"GET", "HEAD"} if read_only else {"GET", "HEAD", "PUT"}), "mutation attempt"
-            assert type(row["storage_status"]) is int and type(row["applied"]) is bool
+            assert type(row["storage_status"]) is int and 100 <= row["storage_status"] <= 599, (
+                "missing or invalid storage response"
+            )
+            assert type(row["applied"]) is bool
             if 200 <= row["storage_status"] < 300:
                 assert row["storage_status"] in ({200} if method == "PUT" else {200, 206})
             assert row["applied"] == (method == "PUT" and row["storage_status"] == 200)
@@ -94,18 +93,42 @@ def requests(samples, prefix, role, *, read_only=False, lost=False):
                     row["if_match"] is None and row["if_none_match"] == "*"
                 ), "missing or mixed write preconditions"
             assert row["response"] == row["storage_status"] or (
-                lost and method == "PUT" and row["response"] == "dropped"
+                lost and method == "PUT" and row["storage_status"] == 200 and row["response"] == "dropped"
             ), "unexpected response disposition"
             trace.append(row)
-        assert sample["attempt_end"] == len(trace), "partial request trace"
+        assert type(sample["attempt_end"]) is int and sample["attempt_end"] == len(trace), (
+            "partial request trace"
+        )
     return trace
 
 
-def check_arm(samples, arm, prefix):
+def check_head_workload(run, arm, head):
+    assert [sample["phase"] for sample in run] == WORKLOAD[arm], "workload phase order"
+    previous = None
+    for sample in run:
+        writes = [row for row in sample["requests"] if row["method"] == "PUT"]
+        head_writes = [row for row in writes if row["path"] == head]
+        assert len(head_writes) == 1, "expected one HEAD PUT attempt per workload phase"
+        cas = head_writes[0]
+        assert cas["applied"] is True and cas["storage_status"] == cas["response"] == 200, (
+            "HEAD write must be acknowledged"
+        )
+        if previous is None:
+            assert cas["if_match"] is None and cas["if_none_match"] == "*", "seed HEAD must be create-only"
+        else:
+            assert cas["if_match"] == previous["etag"] and cas["if_none_match"] is None, (
+                "HEAD If-Match must use the preceding acknowledgement"
+            )
+            if arm == "inline":
+                assert len(writes) == (1 if sample["phase"] == "foreground" else 2)
+        assert isinstance(cas["etag"], str) and cas["etag"], "missing acknowledged HEAD ETag"
+        previous = cas
+    assert previous is not None
+    return previous
+
+
+def check_arm(samples, arm, prefix, actors):
     run, readback = samples[: -len(READBACK)], samples[-len(READBACK) :]
-    assert Counter(sample["phase"] for sample in run) == WORKLOAD[arm], "workload shape"
-    assert run[0]["phase"] == "activation"
-    assert run[-1]["phase"] == ("stock-consolidation" if arm == "stock" else "terminal-checkpoint")
     assert [sample["phase"] for sample in readback] == READBACK
     assert [json.dumps(sample["result"]) for sample in readback] == [
         "0",
@@ -116,14 +139,12 @@ def check_arm(samples, arm, prefix):
         "true",
     ]
     head = prefix.rstrip("/") + (STOCK_HEAD if arm == "stock" else INDEXED_HEAD)
-    for sample in run[1:]:
-        writes, cas = applied_cas(sample["requests"], head)
-        assert cas["path"] == head
-        if arm == "inline":
-            assert len(writes) == (1 if sample["phase"] == "foreground" else 2)
-    return requests(run, prefix, f"{arm}-fold-run") + requests(
-        readback, prefix, f"{arm}-fold-verify", read_only=True
+    terminal = check_head_workload(run, arm, head)
+    run_role, verify_role = f"{arm}-fold-run", f"{arm}-fold-verify"
+    trace = requests(run, prefix, run_role, actors[run_role]) + requests(
+        readback, prefix, verify_role, actors[verify_role], read_only=True
     )
+    return trace, terminal
 
 
 def record_values(rows):
@@ -138,14 +159,30 @@ def record_values(rows):
     return values
 
 
-def check_recovery(pair, identity, prefix, trace, before_fault):
+def check_fault_boundary(rows, terminal):
+    writes = [row for row in rows if row["method"] == "PUT"]
+    assert len(writes) == 1, "expected exactly one fault PUT attempt"
+    cas = writes[0]
+    assert cas is rows[-1], "dropped CAS must end the fault actor trace"
+    assert cas["path"] == terminal["path"], "fault CAS must target the terminal HEAD key"
+    assert cas["if_match"] == terminal["etag"] and cas["if_none_match"] is None, (
+        "fault If-Match must use the terminal HEAD acknowledgement"
+    )
+    assert cas["response"] == "dropped" and cas["storage_status"] == 200 and cas["applied"] is True, (
+        "fault CAS must be storage-acknowledged with delivery dropped"
+    )
+    return cas
+
+
+def check_recovery(pair, identity, prefix, trace, terminal, before_fault):
     lost, reopen = pair["lost_cas"], pair["reopen"]
     assert lost["phase"] == "lost-cas" and reopen["phase"] == "reopened-receipt"
-    lost_rows = requests([lost], prefix, "inline-fold-lose", lost=True)
-    reopen_rows = requests([reopen], prefix, "inline-fold-reopen", read_only=True)
-    head_path = prefix.rstrip("/") + INDEXED_HEAD
-    writes, cas = applied_cas(lost_rows, head_path)
-    assert writes == [cas] and cas["path"] == head_path and cas["response"] == "dropped"
+    lose_role, replay_role = "inline-fold-lose", "inline-fold-reopen"
+    lose, replay = (pair["actors"][role] for role in (lose_role, replay_role))
+    lost_rows = requests([lost], prefix, lose_role, lose, lost=True)
+    reopen_rows = requests([reopen], prefix, replay_role, replay, read_only=True)
+    cas = check_fault_boundary(lost_rows, terminal)
+    head_path = terminal["path"]
     assert lost["result"]["outcome"] == "Ambiguous", "actor did not observe response loss"
 
     head = base64.b64decode(lost["head_body_base64"], validate=True)
@@ -161,13 +198,13 @@ def check_recovery(pair, identity, prefix, trace, before_fault):
     current = [row for row in reopen_rows if row["method"] == "GET" and row["path"] == head_path]
     assert all(row["requested_version_id"] is None and row["response_bytes"] == len(head) for row in current)
     exact = pair["explicit_version_get"]
-    lose, replay = (pair["actors"][f"inline-fold-{role}"] for role in ("lose", "reopen"))
-    assert lose["finished_ns"] <= exact["captured_ns"] <= replay["started_ns"]
+    captured = exact["captured_ns"]
+    assert type(captured) is int and lose["finished_ns"] <= captured <= replay["started_ns"]
     assert exact["principal"] == identity["inventory_principal"]
     assert exact["bucket"] == identity["bucket"]
     assert exact["requested_version_id"] == cas["version_id"] and exact["response_bytes"] == len(head)
     check_reopened_head([exact], cas)
-    assert exact["method"] == "GET" and exact["path"] == head_path and exact["storage_status"] == 200
+    assert exact["listing"] is False and exact["storage_status"] == 200, "independent GET response"
 
     original = lost["result"]
     response = original["response"]
@@ -202,6 +239,10 @@ def check_recovery(pair, identity, prefix, trace, before_fault):
         binding["requestDigest"],
     ) == (request["principal"], request["operation"], request["digest"])
     assert token["scope"] == "tenant=moraine/workspace=fold-index"
+    assert binding["scope"] == {
+        "tenantId": "moraine",
+        "root": {"kind": "workspace", "workspaceId": WORKSPACE_ALIASES["inline"]},
+    }, "stored receipt scope differs from the inline actor scope"
     assert receipt["logicalSequence"] == token["revision"]
     assert receipt["authorityManifestId"] == token["logical_id"]
 
@@ -216,7 +257,14 @@ def check_recovery(pair, identity, prefix, trace, before_fault):
     after_replay = inventory(snapshots["after_replay"], identity, prefix, replay["finished_ns"], float("inf"))
     check_versions(trace + lost_rows, after_fault)
     assert len(after_fault) == len(before_fault) + 1, "fault must add exactly one version"
+    assert sorted(after_fault, key=version_key) == sorted(after_replay, key=version_key), (
+        "owner version inventory changed across replay"
+    )
     check_versions(trace + lost_rows + reopen_rows, after_replay)
+
+
+def version_key(entry):
+    return entry["Key"], entry["VersionId"]
 
 
 def verify(receipt, plan):
@@ -291,7 +339,7 @@ def verify(receipt, plan):
             assert not inventory(snapshots["before"], identity, prefix, 0, run["started_ns"]), (
                 "prefix was not empty"
             )
-            trace = check_arm(pair["arms"][arm], arm, prefix)
+            trace, terminal = check_arm(pair["arms"][arm], arm, prefix, pair["actors"])
             after_workload = inventory(
                 snapshots["after_workload"],
                 identity,
@@ -301,7 +349,7 @@ def verify(receipt, plan):
             )
             check_versions(trace, after_workload)
             if arm == "inline":
-                check_recovery(pair, identity, prefix, trace, after_workload)
+                check_recovery(pair, identity, prefix, trace, terminal, after_workload)
         finished = pair["inventory"]["inline"]["after_replay"]["captured_ns"]
     return identity["evidence_kind"]
 

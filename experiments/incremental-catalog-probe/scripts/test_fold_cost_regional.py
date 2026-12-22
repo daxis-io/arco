@@ -135,12 +135,18 @@ def synthetic_receipt():
                     ),
                 )
             ]
-            phases = ["foreground"] * 16
-            if arm == "stock":
-                phases += ["stock-consolidation"]
-            else:
-                phases += ["pack"] * 8 + ["consolidation"] * 3 + ["checkpoint", "terminal-checkpoint"]
+            phases = []
+            for index in range(16):
+                phases.append("foreground")
+                if arm == "inline" and index % 2:
+                    if index in (9, 11, 13):
+                        phases.append("consolidation")
+                    if index == 15:
+                        phases.append("checkpoint")
+                    phases.append("pack")
+            phases.append("stock-consolidation" if arm == "stock" else "terminal-checkpoint")
             previous = initial
+            schema_index = 0
             for number, phase in enumerate(phases, 1):
                 cas = put(head, run_role, number, previous["etag"])
                 rows = [cas]
@@ -152,11 +158,12 @@ def synthetic_receipt():
                     response=dict(
                         kind="schema",
                         value=dict(
-                            name=f"n{number - 1:02}",
+                            name=f"n{schema_index:02}",
                             ownerPrincipalId="alice",
                         ),
                     )
                 )
+                schema_index += phase == "foreground"
                 samples.append(
                     dict(
                         phase=phase,
@@ -217,6 +224,7 @@ def synthetic_receipt():
             logicalSequence=17,
             authorityManifestId=token["logical_id"],
             binding=dict(
+                scope=dict(tenantId="moraine", root=dict(kind="workspace", workspaceId="fold-index")),
                 principalId="alice",
                 operationFamily=request["operation"],
                 requestDigest=request["digest"],
@@ -259,6 +267,9 @@ def synthetic_receipt():
             ),
         )
         pair["inventory"]["inline"]["after_replay"] = snapshot(prefix, versions)
+        for sample in pair["arms"]["stock"] + pair["arms"]["inline"] + [pair["lost_cas"], pair["reopen"]]:
+            for row in sample["requests"]:
+                row["invocation"] = pair["actors"][row["phase"]]["invocation"]
 
     plan = dict(
         identity=deepcopy(identity),
@@ -279,6 +290,8 @@ class RegionalReceiptTests(TestCase):
         self.receipt, self.plan = synthetic_receipt()
 
     def test_paired_synthetic_receipt_passes_offline(self):
+        for pair in self.receipt["pairs"]:
+            pair["inventory"]["inline"]["after_replay"]["page"]["Versions"].reverse()
         payloads = [json.dumps(value).encode() for value in (self.receipt, self.plan)]
         with (
             patch("sys.argv", ["fold_cost_regional.py", "--plan", "plan.json", "receipt.json"]),
@@ -355,6 +368,41 @@ class RegionalReceiptTests(TestCase):
                     row[field] = value
                     verify(receipt, self.plan)
 
+    def test_independent_get_and_inventory_are_bound_to_the_plan(self):
+        for field, value in (
+            ("principal", "writer-session"),
+            ("bucket", "other-bucket"),
+            ("captured_ns", 0),
+            ("storage_status", 403),
+            ("listing", True),
+            ("method", "HEAD"),
+        ):
+            with self.subTest(field=field), self.assertRaises(AssertionError):
+                receipt = deepcopy(self.receipt)
+                receipt["pairs"][0]["explicit_version_get"][field] = value
+                verify(receipt, self.plan)
+        receipt = deepcopy(self.receipt)
+        receipt["pairs"][0]["explicit_version_get"]["path"] = receipt["pairs"][0]["prefixes"]["inline"] + "x"
+        with self.assertRaises(AssertionError):
+            verify(receipt, self.plan)
+        receipt = deepcopy(self.receipt)
+        receipt["pairs"][0]["inventory"]["inline"]["after_fault"]["page"]["Name"] = "other-bucket"
+        with self.assertRaisesRegex(AssertionError, "inventory scope"):
+            verify(receipt, self.plan)
+        receipt = deepcopy(self.receipt)
+        receipt["pairs"][0]["inventory"]["inline"]["after_fault"]["captured_ns"] = 0
+        with self.assertRaisesRegex(AssertionError, "inventory capture order"):
+            verify(receipt, self.plan)
+
+    def test_compares_owner_inventory_across_replay(self):
+        pair = self.receipt["pairs"][0]
+        before = pair["inventory"]["inline"]["after_fault"]["page"]["Versions"]
+        after = pair["inventory"]["inline"]["after_replay"]["page"]["Versions"]
+        before[0]["LastModified"] = "2026-12-22T00:00:00Z"
+        after[0]["LastModified"] = "2026-12-22T00:00:01Z"
+        with self.assertRaisesRegex(AssertionError, "inventory changed across replay"):
+            verify(self.receipt, self.plan)
+
     def test_requires_original_replay_and_zero_mutation(self):
         for field, value in dict(duplicate=False, records=[], response={}, request={}).items():
             with self.subTest(field=field), self.assertRaises(AssertionError):
@@ -377,6 +425,14 @@ class RegionalReceiptTests(TestCase):
                 reopen["requests"].append(dict(reopen["requests"][0], method=method, storage_status=status))
                 reopen["attempt_end"] += 1
                 verify(receipt, self.plan)
+        pair = self.receipt["pairs"][0]
+        original = pair["lost_cas"]["result"]["records"][2]
+        replay = pair["reopen"]["result"]["records"][2]
+        stored = json.loads(bytes(original[1]))
+        stored["binding"]["scope"]["root"]["workspaceId"] = "fold-stock"
+        original[1] = replay[1] = list(json.dumps(stored).encode())
+        with self.assertRaisesRegex(AssertionError, "stored receipt scope"):
+            verify(self.receipt, self.plan)
 
     def test_requires_storage_ack_and_lost_delivery(self):
         for field, replacement in (
@@ -392,6 +448,56 @@ class RegionalReceiptTests(TestCase):
         self.receipt["pairs"][0]["lost_cas"]["head_body_base64"] = base64.b64encode(b"other").decode()
         with self.assertRaises(AssertionError):
             verify(self.receipt, self.plan)
+
+    def test_chain_binds_seed_foreground_and_maintenance_in_both_arms(self):
+        for arm in ("stock", "inline"):
+            for index, precondition, reason in (
+                (0, {"if_match": '"other"', "if_none_match": None}, "seed HEAD must be create-only"),
+                (1, {"if_match": '"stale"'}, "HEAD If-Match"),
+                (-7, {"if_match": None, "if_none_match": "*"}, "HEAD If-Match"),
+            ):
+                with self.subTest(arm=arm, index=index), self.assertRaisesRegex(AssertionError, reason):
+                    receipt = deepcopy(self.receipt)
+                    sample = receipt["pairs"][0]["arms"][arm][index]
+                    sample["requests"][-1].update(precondition)
+                    verify(receipt, self.plan)
+        run = self.receipt["pairs"][0]["arms"]["inline"]
+        pack = next(sample for sample in run if sample["phase"] == "pack")
+        consolidation = next(sample for sample in run if sample["phase"] == "consolidation")
+        pack["phase"], consolidation["phase"] = consolidation["phase"], pack["phase"]
+        with self.assertRaisesRegex(AssertionError, "workload phase order"):
+            verify(self.receipt, self.plan)
+
+    def test_fault_binds_terminal_head_and_ends_the_actor_trace(self):
+        for changes, reason in (
+            ({"if_match": '"28"'}, "fault If-Match"),
+            ({"if_match": None, "if_none_match": "*"}, "fault If-Match"),
+            ({"path": self.receipt["pairs"][0]["prefixes"]["inline"] + "other-head"}, "terminal HEAD key"),
+            (
+                {"storage_status": None, "response": None, "applied": False},
+                "missing or invalid storage response",
+            ),
+            ({"response": None}, "unexpected response disposition"),
+        ):
+            with self.subTest(changes=changes), self.assertRaisesRegex(AssertionError, reason):
+                receipt = deepcopy(self.receipt)
+                receipt["pairs"][0]["lost_cas"]["requests"][-1].update(changes)
+                verify(receipt, self.plan)
+        for prepend, method, reason in (
+            (False, "PUT", "exactly one fault PUT attempt"),
+            (True, "PUT", "exactly one fault PUT attempt"),
+            (False, "GET", "must end the fault actor trace"),
+        ):
+            with self.subTest(prepend=prepend, method=method), self.assertRaisesRegex(AssertionError, reason):
+                receipt = deepcopy(self.receipt)
+                lost = receipt["pairs"][0]["lost_cas"]
+                status = 412 if method == "PUT" else 200
+                row = dict(
+                    lost["requests"][-1], method=method, storage_status=status, response=status, applied=False
+                )
+                lost["requests"].insert(0 if prepend else len(lost["requests"]), row)
+                lost["attempt_end"] += 1
+                verify(receipt, self.plan)
 
     def test_binds_order_source_and_fresh_scopes(self):
         receipt, plan = self.receipt, self.plan
@@ -418,3 +524,15 @@ class RegionalReceiptTests(TestCase):
             verify(wrong, plan)
         with self.assertRaisesRegex(AssertionError, "unsupported receipt protocol"):
             verify({"protocol": "fold-cost-versioned-v2"}, plan)
+        with self.assertRaisesRegex(AssertionError, "request invocation mismatch"):
+            wrong = deepcopy(receipt)
+            pair = wrong["pairs"][0]
+            pair["lost_cas"]["requests"][-1]["invocation"] = pair["actors"]["inline-fold-run"]["invocation"]
+            verify(wrong, plan)
+        with self.assertRaisesRegex(AssertionError, "run identity differs from plan"):
+            wrong = deepcopy(receipt)
+            wrong["identity"]["source_sha"] = "f" * 40
+            for pair in wrong["pairs"]:
+                for actor in pair["actors"].values():
+                    actor["source_sha"] = "f" * 40
+            verify(wrong, plan)

@@ -412,8 +412,8 @@ mod tests {
         use crate::{
             ControlMvpStateStore, DurableAuthorityBinding, DurableMaintenanceWorker, TxnOptions,
         };
-        let backend = Arc::new(RecordingBackend::new(false));
-        let storage = ScopedStorage::new(backend.clone(), "acme", "many-jobs").unwrap();
+        let backend = Arc::new(MemoryBackend::new());
+        let storage = ScopedStorage::new(backend, "acme", "many-jobs").unwrap();
         crate::Tier1Writer::new(storage.clone())
             .initialize()
             .await

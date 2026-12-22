@@ -83,10 +83,7 @@ impl PullState {
             let Some(next) = self.accepted_runs.get(run_id) else {
                 continue;
             };
-            // This publication may also acknowledge the run's wake, which settles nothing else.
-            let mut prior = identity.clone();
-            prior.wake.clone_from(&next.wake);
-            if prior != *next
+            if identity != next
                 || next.terminal.is_some()
                 || has_pending_work(fold, self, run_id)
                 || settled_compute_trigger_millis(storage, fold, before, run_id, identity).await

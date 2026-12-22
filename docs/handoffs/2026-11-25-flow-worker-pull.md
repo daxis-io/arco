@@ -35,7 +35,7 @@ Flow checks the tenant, workspace, run, plan, delivery ID, generation and accept
 
 Run `deliver_accepted_wakes.py` from the example directory on the operator's own schedule, with the control credential in `ARCO_PULL_BEARER`. It discovers pending wakes, delivers each one and repeats the same delivery after a `503` or a lost reply. It keeps no state, so start it again after a crash. A wake covers first attempts only. Retry deadlines and lease expiry still need the recurring `POST /run`.
 
-A build without this support cannot read a workspace that holds an acknowledged wake, and fails closed. Do not roll such a workspace back to an older build.
+The first acknowledgement is a one-way step for the whole workspace. An earlier build with the wake draft reads pending wakes, but it cannot decode a manifest that holds an acknowledged one. Every operation there that loads Flow state then fails, for all runs. The pull routes return `503` with `worker-pull authority needs retry`, and retrying does not help. The earlier build changes no selected state, and a build with this support reads the workspace again. Upgrade every process that reads or writes the workspace before the first delivery. Until then, use `POST /run`, which leaves wakes pending. Builds from before the wake draft already refuse to publish to a workspace after its first draft acceptance. Turning `durableWakeDraft` off is not a rollback, because the workspace refuses a changed configuration.
 
 ### Packaged worker
 

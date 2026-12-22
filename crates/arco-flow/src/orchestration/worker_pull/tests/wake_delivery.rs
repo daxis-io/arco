@@ -281,3 +281,44 @@ async fn wake_routes_need_the_draft_and_the_control_credential() {
     let (status, replay) = post(&host.execution_router(), route, &control, &wake).await;
     assert_eq!((status, replay), (StatusCode::OK, first));
 }
+
+/// The wake entry as builds from #762 through `66836074` declare it. Do not update this copy.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+#[allow(dead_code)] // Only the decoding result matters.
+struct WakeBeforeDelivery {
+    generation: u64,
+    delivery_id: String,
+    acceptance_event_id: String,
+    #[serde(default)]
+    acceptance_revision: Option<String>,
+    #[serde(default)]
+    binding_mac: Option<String>,
+    pending: bool,
+}
+
+#[tokio::test]
+async fn earlier_draft_builds_read_a_pending_wake_and_refuse_an_acknowledged_one() {
+    let host = open(&backend());
+    host.accept_plan(&plan("run", 1)).await.unwrap();
+    let stored = |state: &PullState| {
+        serde_json::to_value(state.accepted_runs["run"].wake.as_ref().unwrap()).unwrap()
+    };
+    let pending = stored(&selected(&host).await.0);
+    assert!(
+        serde_json::from_value::<WakeBeforeDelivery>(pending)
+            .unwrap()
+            .pending
+    );
+
+    let [wake] = <[_; 1]>::try_from(host.pending_wakes().await.unwrap()).unwrap();
+    host.deliver_wake(&wake).await.unwrap();
+    let acknowledged = stored(&selected(&host).await.0);
+    let error = serde_json::from_value::<WakeBeforeDelivery>(acknowledged).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("unknown field `acknowledgement`"),
+        "{error}"
+    );
+}

@@ -929,15 +929,16 @@ impl MicroCompactor {
             ));
         }
         let mut projection = None;
-        let result = Box::pin(self.compact_events_internal(
-            Vec::new(),
-            Some(fence),
-            Some(orchestration_compaction_lock_path()),
-            Some(update),
-            capture_projection.then_some(&mut projection),
-            PublicationMode::Live(&BTreeSet::new()),
-        ))
-        .await?;
+        let result = self
+            .compact_events_internal(
+                Vec::new(),
+                Some(fence),
+                Some(orchestration_compaction_lock_path()),
+                Some(update),
+                capture_projection.then_some(&mut projection),
+                PublicationMode::Live(&BTreeSet::new()),
+            )
+            .await?;
         Ok((result, projection))
     }
 
@@ -1082,18 +1083,17 @@ impl MicroCompactor {
                         // A mutable legacy manifest has no independent genesis proof.
                         manifest.replay = None;
                     }
-                    match self
-                        .publish_manifest(
-                            &manifest,
-                            Some(&previous_manifest),
-                            &pointer_version,
-                            previous_pointer.as_ref(),
-                            previous_pointer_bytes.as_ref(),
-                            fencing_token,
-                            lock_path,
-                            None,
-                        )
-                        .await
+                    match Box::pin(self.publish_manifest(
+                        &manifest,
+                        Some(&previous_manifest),
+                        &pointer_version,
+                        previous_pointer.as_ref(),
+                        previous_pointer_bytes.as_ref(),
+                        fencing_token,
+                        lock_path,
+                        None,
+                    ))
+                    .await
                     {
                         Ok(outcome) => {
                             visibility_status = outcome.visibility_status();
@@ -1544,18 +1544,17 @@ impl MicroCompactor {
                         }),
                     })
                     .or_else(|| pull.map(PublicationAuthority::Pull));
-                let publish = self
-                    .publish_manifest(
-                        &manifest,
-                        Some(&previous_manifest),
-                        &pointer_version,
-                        previous_pointer.as_ref(),
-                        previous_pointer_bytes.as_ref(),
-                        fencing_token,
-                        lock_path,
-                        authority,
-                    )
-                    .await;
+                let publish = Box::pin(self.publish_manifest(
+                    &manifest,
+                    Some(&previous_manifest),
+                    &pointer_version,
+                    previous_pointer.as_ref(),
+                    previous_pointer_bytes.as_ref(),
+                    fencing_token,
+                    lock_path,
+                    authority,
+                ))
+                .await;
                 if skipped_snapshot
                     && push_claim.is_none()
                     && matches!(

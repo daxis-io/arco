@@ -19,6 +19,7 @@ const JOIN_PAGES: usize = 670;
 pub struct PointTxn {
     pub(super) authority: Authority,
     pub(super) session: Session,
+    base: Token,
     pub(super) trees: [Ref; 2],
     /// Trees before the open command.
     start: [Ref; 2],
@@ -27,12 +28,17 @@ pub struct PointTxn {
     pub(super) logical_id: String,
     pub(super) now_ms: i64,
     pub(super) restored: bool,
+    restore_generation: u64,
     /// Commands before the open one.
     commands: u8,
     /// Cells that those commands wrote.
     written: BTreeSet<String>,
-    /// Keys the open command used, and the units it spends on each.
+    /// Keys the open command used, and the most units of one change to each.
     keys: BTreeMap<String, u32>,
+    /// Units of all changes of the open command, also repeated ones to one key.
+    units: u32,
+    /// Pages that the closed commands staged and still need.
+    pub(super) accepted: Pages,
     failed: bool,
 }
 
@@ -96,6 +102,10 @@ impl Authority {
         txn.trees[CATALOG] = source.root.catalog.clone();
         txn.start = txn.trees.clone();
         txn.restored = true;
+        txn.restore_generation = txn
+            .restore_generation
+            .checked_add(1)
+            .ok_or_else(|| invalid("restore generation overflow"))?;
         Ok(txn)
     }
 
@@ -111,8 +121,11 @@ impl Authority {
         let logical_id = format::commit_id(self.scope(), &head.allocation, revision, &attempt)?;
         let trees = [head.current.catalog.clone(), head.current.records.clone()];
         session.staging = Some(revision);
+        session.keep_pages();
         Ok(PointTxn {
             authority: self.clone(),
+            base: self.token(session.head.metadata.current.clone()),
+            restore_generation: session.head.metadata.restore_generation,
             session,
             start: trees.clone(),
             trees,
@@ -124,6 +137,8 @@ impl Authority {
             commands: 0,
             written: BTreeSet::new(),
             keys: BTreeMap::new(),
+            units: 0,
+            accepted: Pages::new(),
             failed: false,
         })
     }
@@ -254,9 +269,8 @@ impl Authority {
 
 impl PointTxn {
     /// The exact revision pinned for reads and validation before publication.
-    pub fn base_token(&self) -> Token {
-        self.authority
-            .token(self.session.head.metadata.current.clone())
+    pub fn base_token(&self) -> &Token {
+        &self.base
     }
 
     /// Stable identity that receipts and audit rows store before the state is hashed.
@@ -271,7 +285,7 @@ impl PointTxn {
 
     /// Restore generation of the candidate revision.
     pub fn restore_generation(&self) -> u64 {
-        self.session.head.metadata.restore_generation + u64::from(self.restored)
+        self.restore_generation
     }
 
     /// Number of the open command inside its revision.
@@ -315,7 +329,8 @@ impl PointTxn {
         }
         let before = self.keys.get(key).copied();
         let after = before.unwrap_or(0).max(units);
-        let units = self.keys.values().sum::<u32>() + after - before.unwrap_or(0);
+        // Each change rewrites a path, so a second one to the same key costs again.
+        let units = self.units + units;
         // A removal may also read a sibling on every level, so it counts twice.
         let count = |units: u32| units.max(1);
         let keys = self.keys.values().map(|units| count(*units)).sum::<u32>() + count(after)
@@ -324,6 +339,7 @@ impl PointTxn {
             return Err(Error::Limit("keys of one command"));
         }
         self.keys.insert(key.to_owned(), after);
+        self.units = units;
         Ok(())
     }
 
@@ -450,6 +466,11 @@ impl PointTxn {
         }
         self.commands += 1;
         self.start = self.trees.clone();
+        // Pages that a later page of the same command replaced are dropped here.
+        self.session.pending = staged.clone();
+        self.accepted = staged;
+        self.units = 0;
+        self.session.next_command();
         let keys = std::mem::take(&mut self.keys);
         self.written.extend(
             keys.into_iter()
@@ -463,6 +484,9 @@ impl PointTxn {
     pub fn exclude_command(&mut self) {
         self.trees = self.start.clone();
         self.keys.clear();
+        self.units = 0;
+        self.session.pending = self.accepted.clone();
+        self.session.next_command();
         self.failed = false;
     }
 

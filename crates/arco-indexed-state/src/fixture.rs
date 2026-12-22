@@ -90,7 +90,17 @@ impl Authority {
         for part in [catalog, name, request] {
             component(part)?;
         }
-        let mut txn = self.begin_points().await?;
+        let txn = self.begin_points().await?;
+        self.prepare_on(txn, catalog, name, request).await
+    }
+
+    async fn prepare_on(
+        &self,
+        mut txn: PointTxn,
+        catalog: &str,
+        name: &str,
+        request: &str,
+    ) -> Result<Prepared> {
         if let Some((bytes, _)) = txn.get(&receipt_key(request)).await? {
             let receipt: Receipt = serde_json::from_slice(&bytes)?;
             if receipt.catalog != catalog || receipt.name != name {
@@ -164,16 +174,19 @@ impl Authority {
             return Err(invalid("prepared command belongs to another authority"));
         }
         let attempt = txn.attempt();
-        let (result, mut work) = txn.publish_tracked().await;
+        let (result, work) = txn.publish_tracked().await;
         let schema = prepared.schema;
         let token = match result {
             Err(Error::Ambiguous) => {
-                let Ok((Resolution::Published(token), reads)) = self.resolve(&attempt).await else {
+                // One new HEAD read serves the proof and the receipt.
+                let Ok(mut current) = self.begin_points().await else {
                     return Err(Error::Ambiguous);
                 };
-                work.add(&reads);
+                let Ok(Resolution::Published(token)) = current.resolve(&attempt).await else {
+                    return Err(Error::Ambiguous);
+                };
                 let replay = self
-                    .prepare_create(&schema.catalog_id, &schema.name, &prepared.request)
+                    .prepare_on(current, &schema.catalog_id, &schema.name, &prepared.request)
                     .await;
                 let Ok(Prepared {
                     state: State::Replayed(mut outcome),

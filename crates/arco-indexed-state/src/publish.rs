@@ -35,8 +35,9 @@ impl Authority {
     /// Publishes the first HEAD of an allocation, with two empty trees.
     ///
     /// `allocation` is the lowercase UUID that the allocation record gives this
-    /// root. Existing state is never adopted or overwritten; the owner of the
-    /// allocation resolves an unknown outcome under its own fence.
+    /// root. Existing state is never adopted or overwritten. After a lost reply the
+    /// result is `Ambiguous`, and the owner of the allocation resolves it under its
+    /// own fence.
     pub async fn initialize_empty(&self, allocation: &str) -> Result<Token> {
         let head = Head::genesis(
             self.scope(),
@@ -61,10 +62,11 @@ impl Authority {
                 head.encode()?,
                 AuthorityWritePrecondition::DoesNotExist,
             )
-            .await?;
+            .await;
         match written {
-            WriteResult::Success { .. } => Ok(()),
-            WriteResult::PreconditionFailed { .. } => Err(Error::Conflict),
+            Ok(WriteResult::Success { .. }) => Ok(()),
+            Ok(WriteResult::PreconditionFailed { .. }) => Err(Error::Conflict),
+            Err(_) => Err(Error::Ambiguous),
         }
     }
 
@@ -133,7 +135,7 @@ impl Authority {
         let packs = session.head.metadata.packs.len() as u64;
         if let Some(checkpoint) = session.head.metadata.checkpoint.clone() {
             self.checkpoint_page(&checkpoint, session).await?;
-            if checkpoint.count + packs >= MAX_CHECKPOINT_PACKS {
+            if checkpoint.count.saturating_add(packs) >= MAX_CHECKPOINT_PACKS {
                 return Err(Error::Backpressure("the checkpoint is full"));
             }
         }
@@ -163,12 +165,12 @@ impl Authority {
         Ok((pack, Arc::new(index), bytes))
     }
 
-    pub(super) fn remember_pack(&self, pack: &PackRef, index: Arc<PackIndex>) -> Result<()> {
+    pub(super) fn remember_pack(&self, pack: &PackRef, index: Arc<PackIndex>) {
         self.remember(
             &pack.index_digest,
             pack.index_bytes,
             Item::Index(pack.clone(), index),
-        )
+        );
     }
 
     /// Answers from current history whether an attempt was published.
@@ -177,26 +179,35 @@ impl Authority {
     /// authorization and a receipt lookup.
     pub async fn resolve(&self, attempt: &Attempt) -> Result<(Resolution, Work)> {
         let mut session = self.pin().await?;
-        let head = &session.head.metadata;
-        let resolution =
-            if session.version == attempt.base || attempt.revision < head.history.oldest {
-                Resolution::Unclear
-            } else if attempt.revision > head.current.revision {
-                // Another write consumed the only condition this attempt could match.
-                Resolution::NotPublished
-            } else {
-                let root = self.root_at(attempt.revision, &mut session).await?;
-                if root.commit_id == attempt.commit_id {
-                    Resolution::Published(Box::new(self.token(root)))
-                } else {
-                    Resolution::NotPublished
-                }
-            };
+        let resolution = self.resolve_in(attempt, &mut session).await?;
         Ok((resolution, session.work))
+    }
+
+    async fn resolve_in(&self, attempt: &Attempt, session: &mut Session) -> Result<Resolution> {
+        let head = &session.head.metadata;
+        if session.version == attempt.base || attempt.revision < head.history.oldest {
+            return Ok(Resolution::Unclear);
+        }
+        if attempt.revision > head.current.revision {
+            // Another write consumed the only condition this attempt could match.
+            return Ok(Resolution::NotPublished);
+        }
+        let root = self.root_at(attempt.revision, session).await?;
+        Ok(if root.commit_id == attempt.commit_id {
+            Resolution::Published(Box::new(self.token(root)))
+        } else {
+            Resolution::NotPublished
+        })
     }
 }
 
 impl PointTxn {
+    /// [`Authority::resolve`] on the HEAD that this transaction pinned, so that the
+    /// receipt lookup after a lost reply needs no other HEAD read.
+    pub async fn resolve(&mut self, attempt: &Attempt) -> Result<Resolution> {
+        self.authority.resolve_in(attempt, &mut self.session).await
+    }
+
     /// Publishes with one conditional HEAD write, after one pack upload if needed.
     /// After `Ambiguous`, use [`Authority::resolve`] with [`PointTxn::attempt`].
     pub async fn publish(self) -> Result<(Token, Work)> {
@@ -217,26 +228,25 @@ impl PointTxn {
         self.publish_tracked().await
     }
 
-    /// Publishes and returns a continuation, only after a successful versioned write.
-    /// A conflict or an unclear result returns none; recover through a fresh pin.
-    pub async fn publish_successor(mut self) -> Result<(Token, Work, Successor)> {
+    /// Publishes and returns a continuation for the next command.
+    ///
+    /// There is none if the success reply had no version. The commit is published
+    /// all the same, and the next command pins HEAD again.
+    pub async fn publish_successor(mut self) -> Result<(Token, Work, Option<Successor>)> {
         let (token, head, version) = self.publish_inner().await?;
-        if version.is_empty() {
-            return Err(Error::Ambiguous);
-        }
-        Ok((
-            token,
-            self.session.work,
-            Successor {
-                owner: self.authority.context,
-                head,
-                version,
-            },
-        ))
+        let successor = (!version.is_empty()).then_some(Successor {
+            owner: self.authority.context,
+            head,
+            version,
+        });
+        Ok((token, self.session.work, successor))
     }
 
     /// [`PointTxn::publish_successor`] with the time of [`PointTxn::publish_tracked_at`].
-    pub async fn publish_successor_at(mut self, now_ms: i64) -> Result<(Token, Work, Successor)> {
+    pub async fn publish_successor_at(
+        mut self,
+        now_ms: i64,
+    ) -> Result<(Token, Work, Option<Successor>)> {
         self.now_ms = now_ms;
         self.publish_successor().await
     }
@@ -273,6 +283,7 @@ impl PointTxn {
             Err(Error::Backpressure(_)) => {
                 let base = self.session.head.metadata.write.sequence;
                 let (pack, index, object) = authority.stage_pack(&mut head, &pages, base)?;
+                self.session.work.count_hashed(&pages);
                 authority.reserve_pack(&mut self.session).await?;
                 // Every output is complete and checked before the first upload.
                 let bytes = head.encode()?;
@@ -280,7 +291,7 @@ impl PointTxn {
                 let uploaded = authority.upload(&path, &object, work).await;
                 self.session.work.add(work);
                 uploaded?;
-                authority.remember_pack(&pack, index)?;
+                authority.remember_pack(&pack, index);
                 bytes
             }
             Err(error) => return Err(error),
@@ -293,14 +304,14 @@ impl PointTxn {
             HeadWrite::Refused => return Err(Error::Conflict),
             HeadWrite::Unknown => return Err(Error::Ambiguous),
         };
-        authority.remember_pages(&root, &staged)?;
+        authority.remember_pages(&root, &staged);
         Ok((authority.token(root), head, version))
     }
 }
 
 impl Authority {
     /// Keeps the pages of a published revision, which the next command reads.
-    fn remember_pages(&self, root: &Root, staged: &Pages) -> Result<()> {
+    fn remember_pages(&self, root: &Root, staged: &Pages) {
         let mut open: Vec<Ref> = root.trees().into_iter().cloned().collect();
         while let Some(page) = open.pop() {
             let Some(bytes) = staged.get(&page.digest) else {
@@ -309,7 +320,9 @@ impl Authority {
             if page.revision != root.revision {
                 continue;
             }
-            let node = format::decode_page(self.scope(), &page, bytes)?;
+            let Ok(node) = format::decode_page(self.scope(), &page, bytes) else {
+                continue;
+            };
             if let Node::Branch(children) = &node {
                 open.extend(children.iter().cloned());
             }
@@ -317,8 +330,7 @@ impl Authority {
                 &page.digest.clone(),
                 page.bytes,
                 Item::Page(page, Arc::new(node)),
-            )?;
+            );
         }
-        Ok(())
     }
 }

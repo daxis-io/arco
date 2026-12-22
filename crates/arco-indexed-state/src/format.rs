@@ -33,6 +33,9 @@ pub(crate) const MAX_CHECKPOINT: usize = 1_048_576;
 pub(crate) const MAX_CHECKPOINT_ENTRIES: usize = 128;
 pub(crate) const MAX_CHECKPOINT_LEVEL: u8 = 3;
 pub(crate) const MAX_CHECKPOINT_PACKS: u64 = 2_097_152;
+/// A pack up to this size is read whole. It is one longest index and one largest
+/// page, so this never reads more than the two requests that it replaces.
+pub(crate) const SMALL_PACK: u64 = (MAX_PACK_INDEX + MAX_PAGE) as u64;
 const MAX_SCOPE: usize = 256;
 const MODE: &str = "direct_head";
 
@@ -248,6 +251,11 @@ pub(crate) enum Node {
     Branch(Vec<Ref>),
 }
 
+/// The most entries below a page of `level` with `width` entries in each page.
+fn most_below(width: usize, level: u8) -> u64 {
+    (width as u64).saturating_pow(u32::from(level) + 1)
+}
+
 pub(crate) fn validate_ref(page: &Ref) -> Result<()> {
     let keys = if page.count == 0 {
         page.level == 0 && page.first.is_empty() && page.last.is_empty()
@@ -258,6 +266,7 @@ pub(crate) fn validate_ref(page: &Ref) -> Result<()> {
         || !is_digest(&page.digest)
         || !(1..=MAX_PAGE as u64).contains(&page.bytes)
         || page.level > MAX_LEVEL
+        || page.count > most_below(WIDTH, page.level)
     {
         return Err(invalid("page reference"));
     }
@@ -529,6 +538,7 @@ impl Pointer {
                 .is_none_or(|end| end > MAX_CHECKPOINT as u64)
             || self.level > MAX_CHECKPOINT_LEVEL
             || self.count == 0
+            || self.count > most_below(MAX_CHECKPOINT_ENTRIES, self.level).min(MAX_CHECKPOINT_PACKS)
             || self.first > self.last
         {
             return Err(invalid("checkpoint pointer"));
@@ -768,9 +778,29 @@ impl PackIndex {
     pub(crate) fn root(&self, revision: u64) -> Option<&Root> {
         self.roots.iter().find(|root| root.revision == revision)
     }
+
+    /// Whether one pack can hold this pack and the `next` one.
+    pub(crate) fn joins(&self, next: &Self, base: u64) -> Result<bool> {
+        let mut union = self.clone();
+        union.base = base;
+        union.last = next.last;
+        union.roots.extend(next.roots.iter().cloned());
+        union.pages.extend(next.pages.clone());
+        let start = HEADER + encode(&union)?.len();
+        Ok(union.fits(start))
+    }
+
+    /// Checks every limit of a pack whose pages begin at `start`.
+    fn fits(&self, start: usize) -> bool {
+        start as u64 + self.pages.values().sum::<u64>() <= MAX_PACK as u64
+            && start <= MAX_PACK_INDEX
+            && self.pages.len() <= MAX_PACK_PAGES
+            && self.roots.len() <= MAX_PACK_ROOTS
+    }
 }
 
 /// Renders a pack for revisions `first..=last`. `roots` may leave out trimmed ones.
+/// Every page is hashed here, so that a damaged one never gets into a new pack.
 pub(crate) fn encode_pack(
     scope: &str,
     object: &str,
@@ -779,6 +809,12 @@ pub(crate) fn encode_pack(
     roots: Vec<Root>,
     pages: &Pages,
 ) -> Result<(PackRef, PackIndex, Bytes)> {
+    if pages
+        .iter()
+        .any(|(expected, bytes)| digest(scope, "page", bytes) != *expected)
+    {
+        return Err(invalid("page digest"));
+    }
     let index = PackIndex {
         scope: scope.into(),
         base,
@@ -788,11 +824,7 @@ pub(crate) fn encode_pack(
         pages: lengths(pages),
     };
     let (bytes, start) = frame(PACK_MAGIC, &index, pages.values())?;
-    if bytes.len() > MAX_PACK
-        || start > MAX_PACK_INDEX
-        || pages.len() > MAX_PACK_PAGES
-        || index.roots.len() > MAX_PACK_ROOTS
-    {
+    if !index.fits(start) {
         return Err(Error::Backpressure("pack is full"));
     }
     let pack = PackRef {
@@ -839,7 +871,8 @@ pub(crate) fn decode_pack_index(scope: &str, pack: &PackRef, bytes: &[u8]) -> Re
     Ok(index)
 }
 
-/// Opens a whole pack, which maintenance reads before it copies pages.
+/// Opens a whole pack. Its digest covers all bytes; each page is still checked
+/// against its reference or by [`encode_pack`] before it is used.
 pub(crate) fn decode_pack(
     scope: &str,
     pack: &PackRef,
@@ -852,12 +885,6 @@ pub(crate) fn decode_pack(
     let start = pack.index_bytes as usize;
     let index = decode_pack_index(scope, pack, &bytes[..start])?;
     let pages = slice_pages(bytes, start, &index.pages)?;
-    if pages
-        .iter()
-        .any(|(expected, bytes)| digest(scope, "page", bytes) != *expected)
-    {
-        return Err(invalid("packed page digest"));
-    }
     Ok((index, pages))
 }
 

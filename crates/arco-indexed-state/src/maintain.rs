@@ -3,9 +3,7 @@
 //! None of them changes a page, reference, commit ID, revision or token.
 
 use super::*;
-use crate::format::{
-    CheckpointWriter, MAX_CHECKPOINT_ENTRIES, MAX_PACK, MAX_PACK_ROOTS, MAX_PACKS,
-};
+use crate::format::{CheckpointWriter, MAX_CHECKPOINT_ENTRIES, MAX_PACK, MAX_PACKS};
 use crate::publish::HeadWrite;
 
 /// What proves that a maintenance write took effect.
@@ -49,6 +47,8 @@ impl Authority {
 
     async fn maintain(&self, pack: bool, checkpoint: bool) -> Result<(Work, Option<Successor>)> {
         let mut session = self.pin().await?;
+        session.budget = CHECKPOINT_BUDGET;
+        session.keep_pages();
         let mut head = session.head.clone();
         let full = head.metadata.packs.len() >= MAX_PACKS - 1;
         // Together with a pack, a checkpoint runs only when HEAD has no place left.
@@ -78,6 +78,7 @@ impl Authority {
         if pack {
             let pages = head.pages().clone();
             let (pack, index, object) = self.stage_pack(&mut head, &pages, base)?;
+            session.work.count_hashed(&pages);
             uploads.push((format::pack_path(&pack.object), object));
             packed = Some((pack.clone(), index));
             proof = Some(Proof::Pack(pack));
@@ -86,10 +87,10 @@ impl Authority {
         let done = self.select(session, head, uploads, proof).await?;
         for (pointer, page) in written {
             let digest = pointer.digest.clone();
-            self.remember(&digest, pointer.bytes, Item::Checkpoint(pointer, page))?;
+            self.remember(&digest, pointer.bytes, Item::Checkpoint(pointer, page));
         }
         if let Some((pack, index)) = packed {
-            self.remember_pack(&pack, index)?;
+            self.remember_pack(&pack, index);
         }
         Ok(done)
     }
@@ -162,44 +163,56 @@ impl Authority {
     /// The union keeps every root and page. Both old packs stay in storage.
     pub async fn consolidate(&self) -> Result<Work> {
         let mut session = self.pin().await?;
+        session.budget = CONSOLIDATION_BUDGET;
         let mut head = session.head.clone();
-        let fits = |pair: &[PackRef]| {
-            let [left, right] = pair else { return false };
-            right.last - left.first < MAX_PACK_ROOTS as u64
-                && left.bytes + right.bytes <= MAX_PACK as u64
-        };
-        let at = head
-            .metadata
-            .packs
-            .windows(2)
-            .position(fits)
+        let base = head.metadata.write.sequence;
+        let at = self
+            .neighbours(&head.metadata.packs, base, &mut session)
+            .await?
             .ok_or(Error::Backpressure("no neighbouring packs fit together"))?;
         let mut roots = Vec::new();
         let mut pages = Pages::new();
         let pair = head.metadata.packs[at..at + 2].to_vec();
         for pack in &pair {
-            session.work.range_reads += 1;
-            let bytes = self
-                .context
-                .store
-                .get_range(&format::pack_path(&pack.object), 0..pack.bytes + 1)
-                .await?;
-            session.work.bytes_read += bytes.len() as u64;
-            let (index, held) = format::decode_pack(self.scope(), pack, &bytes)?;
-            roots.extend(index.roots);
-            pages.extend(held);
+            if !session.packs.contains_key(&pack.index_digest) {
+                self.whole_pack(pack, &mut session).await?;
+            }
+            let index = self.pack_index(pack, &mut session).await?;
+            roots.extend(index.roots.iter().cloned());
+            pages.extend(session.packs.remove(&pack.index_digest).unwrap_or_default());
         }
         let covered = (pair[0].first, pair[1].last);
-        let base = session.head.metadata.write.sequence;
         let (pack, index, object) =
             format::encode_pack(self.scope(), &new_id(), base, covered, roots, &pages)?;
+        session.work.count_hashed(&pages);
         head.metadata.packs.splice(at..at + 2, [pack.clone()]);
         let uploads = vec![(format::pack_path(&pack.object), object)];
         let (work, _) = self
             .select(session, head, uploads, Proof::Pack(pack.clone()))
             .await?;
-        self.remember_pack(&pack, Arc::new(index))?;
+        self.remember_pack(&pack, Arc::new(index));
         Ok(work)
+    }
+
+    /// Place of the first pair whose union meets every limit of a pack. Only the
+    /// indexes tell how many pages and roots there are, so at most 16 are read.
+    async fn neighbours(
+        &self,
+        packs: &[PackRef],
+        base: u64,
+        session: &mut Session,
+    ) -> Result<Option<usize>> {
+        for (at, pair) in packs.windows(2).enumerate() {
+            if pair.iter().map(|pack| pack.bytes).sum::<u64>() > MAX_PACK as u64 {
+                continue;
+            }
+            let left = self.pack_index(&pair[0], session).await?;
+            let right = self.pack_index(&pair[1], session).await?;
+            if left.joins(&right, base)? {
+                return Ok(Some(at));
+            }
+        }
+        Ok(None)
     }
 
     /// Uploads the new objects, writes HEAD once and settles the outcome.
@@ -231,16 +244,23 @@ impl Authority {
             HeadWrite::Refused => return Err(Error::Conflict),
             HeadWrite::Unknown => {}
         }
+        // From here on only a proof gives another answer than `Ambiguous`.
         let mut now = self.pin().await.map_err(|_| Error::Ambiguous)?;
         let write = now.head.metadata.write.clone();
-        let selected = write.attempt == attempt || self.selects(&proof, &mut now).await?;
+        let own = head.metadata.write.sequence;
+        let selected = if write.attempt == attempt {
+            true
+        } else if write.sequence == own {
+            return Err(Error::Conflict);
+        } else {
+            // A later HEAD may still select the new object. If it does not, or if
+            // this cannot be read, plan again: catalog state is unchanged.
+            write.sequence > own && self.selects(&proof, &mut now).await.unwrap_or(false)
+        };
         session.work.add(&now.work);
         if selected {
             Ok((session.work, None))
-        } else if write.sequence == head.metadata.write.sequence {
-            Err(Error::Conflict)
         } else {
-            // Harmless: catalog state is unchanged. Plan again from a fresh HEAD.
             Err(Error::Ambiguous)
         }
     }
@@ -255,8 +275,26 @@ impl Authority {
                 }
                 Ok(self.pack_for(pack.last, session).await? == *pack)
             }
-            Proof::Checkpoint(pointer) => {
-                Ok(session.head.metadata.checkpoint.as_ref() == Some(pointer))
+            // A full page stays where it is when a new root is put above it.
+            Proof::Checkpoint(wanted) => {
+                let mut next = session.head.metadata.checkpoint.clone();
+                while let Some(pointer) = next.take() {
+                    if pointer == *wanted {
+                        return Ok(true);
+                    }
+                    if pointer.level <= wanted.level {
+                        break;
+                    }
+                    if let CheckpointPage::Branch(children) =
+                        self.checkpoint_page(&pointer, session).await?.as_ref()
+                    {
+                        next = children
+                            .iter()
+                            .find(|child| child.first <= wanted.first && wanted.last <= child.last)
+                            .cloned();
+                    }
+                }
+                Ok(false)
             }
         }
     }

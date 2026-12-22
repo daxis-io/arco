@@ -167,7 +167,7 @@ async fn run(warm: bool) -> serde_json::Value {
         }
         let (token, work) = if warm {
             let (token, work, next) = txn.publish_successor().await.unwrap();
-            successor = Some(next);
+            successor = next;
             (token, work)
         } else {
             txn.publish().await.unwrap()

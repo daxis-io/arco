@@ -20,7 +20,7 @@ pub use capture::{CapturedRevision, DependencyInventory, ObservedRead};
 pub use fixture::{Outcome, Prepared, Schema};
 pub use points::{PointTxn, Successor};
 pub use publish::{Attempt, Resolution};
-pub use read_token::{ReadClaims, TokenKeys};
+pub use read_token::{ClockEvidence, ReadClaims, TokenKeys};
 pub use retention::{Refusal, RetentionPlan};
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -33,7 +33,9 @@ use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 
 use cache::{Cache, Item};
-use format::{CheckpointPage, Head, MAX_HEAD, Node, PackIndex, PackRef, Pages, Pointer, Ref, Root};
+use format::{
+    CheckpointPage, Head, MAX_HEAD, Node, PackIndex, PackRef, Pages, Pointer, Ref, Root, SMALL_PACK,
+};
 
 /// Scope-relative path of the selection object.
 pub const HEAD: &str = format::HEAD_PATH;
@@ -61,7 +63,7 @@ pub enum Error {
     Expired,
     /// HEAD changed while a write was prepared, so the write did not happen.
     Conflict,
-    /// The outcome of a HEAD write is not known.
+    /// The outcome of a HEAD write is not known, or could not be proved.
     Ambiguous,
     /// A bounded resource needs maintenance before a retry.
     Backpressure(&'static str),
@@ -139,7 +141,8 @@ pub struct Work {
     pub put_bytes: u64,
     /// Pages decoded and authenticated after a cache miss.
     pub nodes_authenticated: u64,
-    /// Candidate pages hashed; includes superseded intermediate paths.
+    /// Pages hashed for a write: staged ones, also superseded ones, and all pages
+    /// copied into a pack.
     pub nodes_hashed: u64,
     /// Encoded candidate page bytes hashed.
     pub bytes_hashed: u64,
@@ -150,6 +153,12 @@ pub struct Work {
 }
 
 impl Work {
+    /// Counts pages that were hashed again before they went into a new pack.
+    fn count_hashed(&mut self, pages: &Pages) {
+        self.nodes_hashed += pages.len() as u64;
+        self.bytes_hashed += pages.values().map(|page| page.len() as u64).sum::<u64>();
+    }
+
     /// Accumulates attempted index work across recovery phases.
     pub fn add(&mut self, other: &Self) {
         self.head_reads += other.head_reads;
@@ -229,6 +238,16 @@ const POINT_BUDGET: Budget = Budget {
     reads: 1_024,
     bytes: 58_720_256,
 };
+/// The right edge of the checkpoint: a leaf and three branches.
+const CHECKPOINT_BUDGET: Budget = Budget {
+    reads: 4,
+    bytes: 128_742,
+};
+/// Up to 16 packs to choose from, small ones whole, and then the chosen pair.
+const CONSOLIDATION_BUDGET: Budget = Budget {
+    reads: 18,
+    bytes: 6_815_744,
+};
 const RANGE_BUDGET: Budget = Budget {
     reads: 256,
     bytes: 16_777_216,
@@ -244,6 +263,10 @@ struct Session {
     staging: Option<u64>,
     pending: Pages,
     indexes: BTreeMap<String, Arc<PackIndex>>,
+    /// Pages of the packs that this operation read whole, by index digest.
+    packs: BTreeMap<String, Pages>,
+    /// Pages this operation used. The shared cache may drop them before it ends.
+    kept: Option<BTreeMap<String, Item>>,
     budget: Budget,
     work: Work,
 }
@@ -258,8 +281,32 @@ impl Session {
             staging: None,
             pending: Pages::new(),
             indexes: BTreeMap::new(),
+            packs: BTreeMap::new(),
+            kept: None,
             budget: POINT_BUDGET,
             work,
+        }
+    }
+
+    /// Makes this operation read each page at most once. Only for operations with a
+    /// bounded number of keys.
+    fn keep_pages(&mut self) {
+        self.kept.get_or_insert_default();
+    }
+
+    /// Gives the next command its own budget and forgets what the last one read.
+    fn next_command(&mut self) {
+        self.budget = POINT_BUDGET;
+        self.indexes.clear();
+        self.packs.clear();
+        if let Some(kept) = &mut self.kept {
+            kept.clear();
+        }
+    }
+
+    fn keep(&mut self, digest: &str, item: &Item) {
+        if let Some(kept) = &mut self.kept {
+            kept.insert(digest.to_owned(), item.clone());
         }
     }
 }
@@ -428,13 +475,19 @@ impl Authority {
         Ok(cache.get(digest))
     }
 
-    fn remember(&self, digest: &str, bytes: u64, item: Item) -> Result<()> {
-        self.context
-            .cache
-            .lock()
-            .map_err(|_| invalid("cache lock"))?
-            .insert(digest, bytes as usize, item);
-        Ok(())
+    /// Looks in this operation first and in the shared cache second.
+    fn known(&self, digest: &str, session: &Session) -> Result<Option<Item>> {
+        match session.kept.as_ref().and_then(|kept| kept.get(digest)) {
+            Some(item) => Ok(Some(item.clone())),
+            None => self.cached(digest),
+        }
+    }
+
+    /// Never fails: it also runs after a write whose success must be reported.
+    fn remember(&self, digest: &str, bytes: u64, item: Item) {
+        if let Ok(mut cache) = self.context.cache.lock() {
+            cache.insert(digest, bytes as usize, item);
+        }
     }
 
     async fn pack_index(&self, pack: &PackRef, session: &mut Session) -> Result<Arc<PackIndex>> {
@@ -446,6 +499,8 @@ impl Authority {
                 return Err(invalid("pack index belongs to another pack"));
             }
             index
+        } else if pack.bytes <= SMALL_PACK {
+            return self.whole_pack(pack, session).await;
         } else {
             let path = format::pack_path(&pack.object);
             let bytes = self.range(&path, 0..pack.index_bytes, session).await?;
@@ -454,7 +509,7 @@ impl Authority {
                 &pack.index_digest,
                 pack.index_bytes,
                 Item::Index(pack.clone(), index.clone()),
-            )?;
+            );
             index
         };
         session
@@ -463,17 +518,62 @@ impl Authority {
         Ok(index)
     }
 
+    /// Reads a pack in one request. This operation then has all of its pages.
+    async fn whole_pack(&self, pack: &PackRef, session: &mut Session) -> Result<Arc<PackIndex>> {
+        let path = format::pack_path(&pack.object);
+        let bytes = self.range(&path, 0..pack.bytes, session).await?;
+        let (index, pages) = format::decode_pack(self.scope(), pack, &bytes)?;
+        let index = Arc::new(index);
+        self.remember(
+            &pack.index_digest,
+            pack.index_bytes,
+            Item::Index(pack.clone(), index.clone()),
+        );
+        session.packs.insert(pack.index_digest.clone(), pages);
+        session
+            .indexes
+            .insert(pack.index_digest.clone(), index.clone());
+        Ok(index)
+    }
+
+    /// Bytes of one page, still to be checked against its reference.
+    async fn packed_page(
+        &self,
+        pack: &PackRef,
+        digest: &str,
+        session: &mut Session,
+    ) -> Result<Bytes> {
+        let index = self.pack_index(pack, session).await?;
+        let range = index
+            .range(pack, digest)
+            .ok_or_else(|| invalid("page is missing from its pack"))?;
+        if pack.bytes <= SMALL_PACK && !session.packs.contains_key(&pack.index_digest) {
+            self.whole_pack(pack, session).await?;
+        }
+        let held = session.packs.get(&pack.index_digest);
+        match held.and_then(|pages| pages.get(digest)) {
+            Some(bytes) => Ok(bytes.clone()),
+            None => {
+                let path = format::pack_path(&pack.object);
+                self.range(&path, range, session).await
+            }
+        }
+    }
+
     async fn checkpoint_page(
         &self,
         pointer: &Pointer,
         session: &mut Session,
     ) -> Result<Arc<CheckpointPage>> {
-        if let Some(Item::Checkpoint(owner, page)) = self.cached(&pointer.digest)? {
+        if let Some(item) = self.known(&pointer.digest, session)?
+            && let Item::Checkpoint(owner, page) = &item
+        {
             if !owner.same_page(pointer) {
                 return Err(invalid("checkpoint page differs from its pointer"));
             }
             session.work.cache_hits += 1;
-            return Ok(page);
+            session.keep(&pointer.digest, &item);
+            return Ok(page.clone());
         }
         let bytes = self
             .range(
@@ -488,11 +588,9 @@ impl Authority {
             &bytes,
         )?);
         session.work.nodes_authenticated += 1;
-        self.remember(
-            &pointer.digest,
-            pointer.bytes,
-            Item::Checkpoint(pointer.clone(), page.clone()),
-        )?;
+        let item = Item::Checkpoint(pointer.clone(), page.clone());
+        session.keep(&pointer.digest, &item);
+        self.remember(&pointer.digest, pointer.bytes, item);
         Ok(page)
     }
 
@@ -538,14 +636,17 @@ impl Authority {
                 .ok_or_else(|| invalid("staged page is missing"))?;
             return Ok(Arc::new(format::decode_page(self.scope(), page, bytes)?));
         }
-        if let Some(Item::Page(owner, node)) = self.cached(&page.digest)? {
-            if !format::same_page(&owner, &node, page) {
+        if let Some(item) = self.known(&page.digest, session)?
+            && let Item::Page(owner, node) = &item
+        {
+            if !format::same_page(owner, node, page) {
                 return Err(invalid("page differs from its reference"));
             }
             // An inventory needs the place of this page, not of an equal older one.
             if session.read_paths.is_none() || owner.revision == page.revision {
                 session.work.cache_hits += 1;
-                return Ok(node);
+                session.keep(&page.digest, &item);
+                return Ok(node.clone());
             }
         }
         let recent = session.head.metadata.recent.first();
@@ -558,23 +659,18 @@ impl Authority {
                 .ok_or_else(|| invalid("page is missing from HEAD"))?
         } else {
             let pack = self.pack_for(page.revision, session).await?;
-            let index = self.pack_index(&pack, session).await?;
-            let range = index
-                .range(&pack, &page.digest)
-                .ok_or_else(|| invalid("page is missing from its pack"))?;
-            self.range(&format::pack_path(&pack.object), range, session)
-                .await?
+            self.packed_page(&pack, &page.digest, session).await?
         };
         let node = Arc::new(format::decode_page(self.scope(), page, &bytes)?);
         session.work.nodes_authenticated += 1;
-        self.remember(
-            &page.digest,
-            page.bytes,
-            Item::Page(page.clone(), node.clone()),
-        )?;
+        let item = Item::Page(page.clone(), node.clone());
+        session.keep(&page.digest, &item);
+        self.remember(&page.digest, page.bytes, item);
         Ok(node)
     }
 
+    /// Absence is concluded only from checked pages: the root is always read, and
+    /// the bounds of any other page come from its checked parent.
     async fn cell(
         &self,
         tree: &Ref,
@@ -583,9 +679,6 @@ impl Authority {
     ) -> Result<Option<format::Cell>> {
         let mut page = tree.clone();
         loop {
-            if page.count == 0 || key < page.first.as_str() || key > page.last.as_str() {
-                return Ok(None);
-            }
             let node = self.page(&page, session).await?;
             match node.as_ref() {
                 Node::Leaf(cells) => {
@@ -595,7 +688,12 @@ impl Authority {
                         .ok()
                         .map(|at| cells[at].1.clone()));
                 }
-                Node::Branch(children) => page = children[tree::child_for(children, key)].clone(),
+                Node::Branch(children) => {
+                    page = children[tree::child_for(children, key)].clone();
+                    if key < page.first.as_str() || key > page.last.as_str() {
+                        return Ok(None);
+                    }
+                }
             }
         }
     }
@@ -673,6 +771,7 @@ impl Authority {
             return Err(invalid("token scope"));
         }
         let mut session = self.pin().await?;
+        session.keep_pages();
         self.check_token(token, &mut session).await?;
         let is_current = session.head.metadata.current == token.root;
         check(is_current)?;
@@ -684,6 +783,7 @@ impl Authority {
         Ok((values, session.work))
     }
 
+    /// Reads `page` first. Only the bounds inside a checked page can skip a child.
     async fn scan_page(
         &self,
         page: &Ref,
@@ -692,12 +792,6 @@ impl Authority {
         out: &mut Vec<(String, Vec<u8>)>,
         session: &mut Session,
     ) -> Result<bool> {
-        if page.count == 0 || page.last.as_str() < start || page.first.as_str() >= end {
-            return Ok(true);
-        }
-        if out.len() == limit {
-            return Ok(false);
-        }
         let node = match self.page(page, session).await {
             Err(Error::Backpressure(READ_BUDGET)) if !out.is_empty() => return Ok(false),
             node => node?,
@@ -716,6 +810,12 @@ impl Authority {
             }
             Node::Branch(children) => {
                 for child in children {
+                    if child.last.as_str() < start || child.first.as_str() >= end {
+                        continue;
+                    }
+                    if out.len() == limit {
+                        return Ok(false);
+                    }
                     if !Box::pin(self.scan_page(child, (start, end), limit, out, session)).await? {
                         return Ok(false);
                     }

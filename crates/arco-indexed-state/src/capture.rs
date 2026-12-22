@@ -226,6 +226,7 @@ impl CapturedRevision {
         let cold = self.authority.cold();
         let mut captured = cold.decode_capture_at(&self.encoded, Some(&self.selected))?;
         captured.session.read_paths = Some(Default::default());
+        captured.session.keep_pages();
         let values = captured.get_many(keys).await?;
         Ok(ObservedRead {
             values,
@@ -270,6 +271,8 @@ impl CapturedRevision {
     /// It never consults live HEAD or creates retention protection.
     pub async fn get_many(&mut self, keys: &[&str]) -> Result<Vec<Option<Vec<u8>>>> {
         check_keys(keys)?;
+        // Whole packs serve one call. A long-lived capture must not hold them.
+        self.session.packs.clear();
         let token = self.token().clone();
         self.authority
             .check_token(&token, &mut self.session)

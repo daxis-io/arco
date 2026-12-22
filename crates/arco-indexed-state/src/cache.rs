@@ -38,8 +38,6 @@ pub struct CacheStats {
     pub eviction_events: u64,
     /// Entries removed during capacity reclamation.
     pub evicted_entries: u64,
-    /// Whole-cache resets performed by the eviction policy.
-    pub clear_all_events: u64,
 }
 
 #[derive(Default)]

@@ -598,7 +598,7 @@ pub(in crate::orchestration) async fn refuse_durable_push_journal(
     storage: &ScopedStorage,
 ) -> Result<()> {
     if durable_backend(storage)
-        && Box::pin(read_journal(storage))
+        && read_journal(storage)
             .await
             .map_err(indeterminate)?
             .is_some()

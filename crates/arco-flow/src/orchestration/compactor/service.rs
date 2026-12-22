@@ -929,16 +929,15 @@ impl MicroCompactor {
             ));
         }
         let mut projection = None;
-        let result = self
-            .compact_events_internal(
-                Vec::new(),
-                Some(fence),
-                Some(orchestration_compaction_lock_path()),
-                Some(update),
-                capture_projection.then_some(&mut projection),
-                PublicationMode::Live(&BTreeSet::new()),
-            )
-            .await?;
+        let result = Box::pin(self.compact_events_internal(
+            Vec::new(),
+            Some(fence),
+            Some(orchestration_compaction_lock_path()),
+            Some(update),
+            capture_projection.then_some(&mut projection),
+            PublicationMode::Live(&BTreeSet::new()),
+        ))
+        .await?;
         Ok((result, projection))
     }
 

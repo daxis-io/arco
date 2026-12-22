@@ -14,9 +14,9 @@ const HEAD_NEEDLE: &str = "/indexed/head";
 const PACK_NEEDLE: &str = "/indexed/packs/";
 const CHECKPOINT_NEEDLE: &str = "/indexed/checkpoints/";
 /// Measured by `create_work_is_bounded_by_catalog_size_and_after_a_restart`.
-const COLD_CREATE_READS: u64 = 32;
-const COLD_CREATE_BYTES: u64 = 2_000_000;
-const CREATE_BYTES_HASHED: u64 = 400_000;
+const COLD_CREATE_READS: u64 = 10;
+const COLD_CREATE_BYTES: u64 = 325_000;
+const CREATE_BYTES_HASHED: u64 = 20_000;
 
 async fn open() -> (Arc<Backend>, ScopedStorage, Authority) {
     let backend = Arc::new(Backend::default());

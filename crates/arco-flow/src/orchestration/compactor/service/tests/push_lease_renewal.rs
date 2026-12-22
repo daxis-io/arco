@@ -1398,7 +1398,7 @@ async fn a_period_seen_to_end_authorizes_no_publication_or_acknowledgment() -> R
             )
         })
         .await;
-        let error = result.err().expect("the period was seen to end");
+        let error = result.expect_err("the period was seen to end");
         if step == Step::Snapshot {
             assert_lease_refusal(&error);
             assert!(f.backend.publications().is_empty());

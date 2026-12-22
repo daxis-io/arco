@@ -1,5 +1,7 @@
 //! Read-only inspection of the selected fold for cross-crate tests.
 
+use std::collections::BTreeSet;
+
 use arco_core::ScopedStorage;
 
 use crate::error::Result;
@@ -14,6 +16,8 @@ pub struct SelectedFold {
     pub revision_ulid: String,
     /// Whether the selected manifest uses worker pull.
     pub uses_worker_pull: bool,
+    /// Fold capabilities recorded on the selected manifest.
+    pub fold_capabilities: BTreeSet<String>,
     fold: FoldState,
 }
 
@@ -73,6 +77,7 @@ pub async fn load_selected_fold(storage: ScopedStorage) -> Result<SelectedFold> 
         uses_worker_pull: manifest.uses_worker_pull(),
         manifest_id: manifest.manifest_id,
         revision_ulid: manifest.revision_ulid,
+        fold_capabilities: manifest.fold_capabilities,
         fold,
     })
 }

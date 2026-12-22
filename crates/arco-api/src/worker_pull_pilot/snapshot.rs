@@ -168,7 +168,7 @@ pub async fn bind(
                 "managed_delta_snapshot_workspace_mapping_unavailable",
             )
         })?;
-    super::require_submission_pointer(storage).await?;
+    super::require_submission_pointer(storage, pilot.host.pointer_claims_enabled()).await?;
     let uc = table_read_state(state);
     let (snapshot, reader_lease_ref) = arco_uc::routes::table_reads::retain_managed_delta_input(
         &uc,

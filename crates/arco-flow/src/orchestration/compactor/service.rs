@@ -485,7 +485,11 @@ impl MicroCompactor {
     fn fold_capability_ready(&self, capability: &str) -> bool {
         match capability {
             fold_capabilities::LEASE_EXPIRY_V1 => self.lease_expiry_fold_supported,
-            fold_capabilities::DEPENDENCY_RELEASE_VERIFIED_OUTPUT_V1 => true,
+            // The wake capability is a marker only: its fold is unchanged, so every
+            // build that implements the registry entry may enable it. Its barrier
+            // still needs owner review.
+            fold_capabilities::DEPENDENCY_RELEASE_VERIFIED_OUTPUT_V1
+            | fold_capabilities::WORKER_PULL_IMMEDIATE_WAKE_V1 => true,
             fold_capabilities::PARTITION_MATERIALIZATION_ORDER_V1 => {
                 self.partition_materialization_order_ready
             }
@@ -1439,6 +1443,13 @@ impl MicroCompactor {
 
                 let new_revision = Ulid::new().to_string();
                 manifest.revision_ulid.clone_from(&new_revision);
+                // A worker-pull publication stamps the acceptances it first selects with
+                // the revision it assigns, in this same candidate.
+                if let Some(update) = pull
+                    && let Some(authority) = manifest.worker_pull.as_mut()
+                {
+                    authority.stamp_acceptance_revision(&new_revision, update.binding_key.expose());
+                }
                 manifest.published_at = Utc::now();
                 let publish = self
                     .publish_manifest(

@@ -1,11 +1,41 @@
 //! Offline allocation and explicit enrolled serving for one legacy catalog root.
 
-use std::{path::Path, sync::Arc};
+use std::{io::Write as _, path::Path, process::ExitCode, sync::Arc};
 
 use anyhow::{Context, Result, ensure};
 use arco_catalog::storage_allocation::{CatalogAllocation, CatalogStorageProvisioner};
 use arco_core::storage::StorageBackend;
 use serde::Deserialize;
+use uuid::Uuid;
+
+pub async fn advance_authorization(args: impl Iterator<Item = String>) -> Result<ExitCode> {
+    let args: Vec<_> = args.collect();
+    let [path, operation_flag, operation, generation_flag, generation] = args.as_slice() else {
+        anyhow::bail!(
+            "usage: arco-api advance-catalog-authorization CONFIG --operation-id UUID --from-generation N"
+        );
+    };
+    ensure!(
+        operation_flag == "--operation-id" && generation_flag == "--from-generation",
+        "expected --operation-id UUID --from-generation N"
+    );
+    let operation: Uuid = operation
+        .parse()
+        .context("invalid restore operation UUID")?;
+    let generation: u64 = generation
+        .parse()
+        .context("invalid predecessor generation")?;
+    let enrollment = Enrollment::load(Path::new(path))?;
+    let owner = enrollment.owner(arco_storage::from_bucket(
+        &enrollment.allocation.storage_bucket,
+    )?)?;
+    let confirmed = owner.advance_authorization(operation, generation).await?;
+    writeln!(
+        std::io::stdout().lock(),
+        "Confirmed catalog authorization generation {confirmed} for restore operation {operation}"
+    )?;
+    Ok(ExitCode::SUCCESS)
+}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -77,7 +107,6 @@ impl Enrollment {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::Write as _;
 
     #[test]
     fn enrollment_configuration_requires_a_file_and_independent_bucket() -> Result<()> {
@@ -93,7 +122,7 @@ mod tests {
                     "operation_id": uuid::Uuid::new_v4(), "adopt_existing": false
                 }
             });
-            file.write_all(&serde_json::to_vec(&value)?)?;
+            std::io::Write::write_all(&mut file, &serde_json::to_vec(&value)?)?;
             assert!(Enrollment::load(file.path()).is_err());
         }
         Ok(())

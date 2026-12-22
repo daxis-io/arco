@@ -77,6 +77,9 @@ async fn main() -> Result<ExitCode> {
             "authz-cutover is unavailable in P3a; activation and retirement belong to P3d cutover"
         ),
         Some("bootstrap-metastore") => return bootstrap::run(args).await,
+        Some("advance-catalog-authorization") => {
+            return catalog_storage::advance_authorization(args).await;
+        }
         Some(command @ ("provision-catalog" | "serve-enrolled")) => {
             let path = args
                 .next()

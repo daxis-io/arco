@@ -102,20 +102,45 @@ committed. A failure at `reserve_allocation`, `write_identity_claim`, or
 the underlying problem, retain the exclusive writer fence, and retry the same
 configuration. Do not generate a new operation ID or edit allocation evidence.
 
-## Recovery limits
+## Same-allocation restore
 
-The external registry transitions only from pending to ready by conditional write.
-The local claim is create-only and retained permanently. Do not delete either
-record, edit the ready bit, or copy a claim onto an empty catalog to bypass refusal.
-Provisioning retries can reconcile lost responses, but concurrent destructive
-administration must remain fenced. Once ready, loss is a recovery event.
+Before advancing, upgrade all readers of the registry to versions that understand
+record version 4. Older readers refuse that version. Keep the independent
+allocation registry outside the catalog backup and restore set.
 
-This implementation deliberately provides no replacement, retirement, generation
-change, or recovery-point selection command. Those operations require the drain
-and restore-authority contract in [ADR-048](../../../adr/adr-048-independent-catalog-storage-identity.md).
-Identity comparison cannot prove that a cloned store or older backup with the same
-identity contains the latest acknowledged history. Already-issued signed URLs retain
-their normal expiration.
+1. **Drain.** Close serving, compaction and maintenance, and fence other writers
+   and restore operators. Retain the fence until the approved restore is confirmed.
+2. **Restore.** Restore the selected cut into the same allocation, including its
+   original permanent identity claim. The restore owner selects and verifies the
+   recovery point and its contents.
+3. **Confirm the advance.** Use the offline provisioner role and original allocation
+   configuration. Record one fresh restore UUID and the expected predecessor before
+   the first attempt. Use predecessor `0` for an unstamped version-1 record and the
+   last confirmed generation for later restores.
+
+   ```sh
+   arco-api advance-catalog-authorization allocation.json \
+     --operation-id 2669f299-7182-44c5-a94d-52540aaa1c9f --from-generation 0
+   ```
+
+   The command validates the ready allocation, permanent claim, bootstrap and
+   required manifests and confirms the new generation from the registry. On
+   timeout, conflict or uncertain authority, keep the scope closed. Retry with
+   the same UUID and predecessor. A superseded retry fails. Never guess a
+   predecessor, change the UUID to resolve an error, or edit registry evidence.
+4. **Reopen.** Start fresh `serve-enrolled` replicas only after the advance is
+   confirmed. Each fresh backend pins the new record. Backends opened before the
+   advance refuse storage operations at their next registry check.
+
+The workspace registry record advances by version match using the existing
+provisioner grant. The local version-1 claim stays create-only and is retained
+permanently. Version-1 allocations remain usable for enrolled serving and have no
+retained-answer authority. Saved-row disclosure remains closed after an advance.
+An external or manual restore that skips the advance can retain the same claim
+and registry identity and goes undetected. The command cannot establish the drain,
+prove history freshness or select a recovery point. Already-issued signed URLs
+retain their normal expiration. Replacement and retirement remain outside this
+workflow. [ADR-048](../../../adr/adr-048-independent-catalog-storage-identity.md)
 
 Allocation checks add metadata reads to each storage operation and require the
 registry to be available. Snapshot-capable adapters, including S3, read each

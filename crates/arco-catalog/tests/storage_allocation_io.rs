@@ -1,7 +1,7 @@
 //! Enrollment request budget and fail-closed checks against a snapshot-capable backend.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::future::Future;
 use std::ops::Range;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -16,7 +16,10 @@ use arco_core::storage::{
 use arco_core::{Error, Result};
 use async_trait::async_trait;
 use bytes::Bytes;
-use tokio::sync::{Mutex, Semaphore};
+use tokio::sync::{Barrier, Mutex, Semaphore};
+
+#[path = "support/restore_advance.rs"]
+mod restore_advance;
 
 const ROOT: &str = "tenant=acme/workspace=production/manifests/root.manifest.json";
 const OUTPUT: &str = "tenant=acme/workspace=production/ledger/catalog/probe.json";
@@ -59,6 +62,9 @@ struct ObservedBackend {
     unsupported: AtomicBool,
     calls: StdMutex<BTreeMap<(String, String), usize>>,
     lost_response_path: StdMutex<Option<String>>,
+    restore_writes: StdMutex<VecDeque<restore_advance::WriteFault>>,
+    restore_gate: StdMutex<Option<Arc<Barrier>>>,
+    delayed_restore: StdMutex<Option<(Bytes, WritePrecondition)>>,
 }
 
 impl ObservedBackend {
@@ -156,6 +162,30 @@ impl StorageBackend for ObservedBackend {
     ) -> Result<WriteResult> {
         self.record("put", path);
         self.writes.fetch_add(1, Ordering::SeqCst);
+        if path == REGISTRY
+            && let WritePrecondition::MatchesVersion(version) = &condition
+        {
+            let gate = self.restore_gate.lock().unwrap().clone();
+            if let Some(gate) = gate {
+                gate.wait().await;
+            }
+            let fault = self.restore_writes.lock().unwrap().pop_front();
+            match fault {
+                Some(restore_advance::WriteFault::Drop) => {
+                    return Err(Error::storage("timed out before apply"));
+                }
+                Some(restore_advance::WriteFault::Conflict) => {
+                    return Ok(WriteResult::PreconditionFailed {
+                        current_version: version.clone(),
+                    });
+                }
+                Some(restore_advance::WriteFault::Delay) => {
+                    *self.delayed_restore.lock().unwrap() = Some((bytes, condition));
+                    return Err(Error::storage("timed out with write still in flight"));
+                }
+                None => {}
+            }
+        }
         let result = self.inner.lock().await.put(path, bytes, condition).await?;
         let lose = {
             let mut selected = self.lost_response_path.lock().unwrap();

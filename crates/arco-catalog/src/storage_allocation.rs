@@ -4,7 +4,7 @@
 //! Runtime clients receive only the checked backend; provider credentials must
 //! independently deny them writes to the registry and local identity claim.
 
-use std::{ops::Range, sync::Arc, time::Duration};
+use std::{num::NonZeroU64, ops::Range, sync::Arc, time::Duration};
 
 use arco_core::storage::{ClassifiedBytes, ListPage, ObjectMeta, StorageBackend};
 use arco_core::{
@@ -25,6 +25,8 @@ pub const IDENTITY_CLAIM: &str = "manifests/storage-identity.json";
 pub const MAX_RECORD_BYTES: usize = 4096;
 // Inspect this authority even when the optional indexed reader is disabled.
 const INDEXED_HEAD: &str = "experiments/indexed-journal-v3/head.json";
+const RESTORED_WORKSPACE_VERSION: u32 = 4;
+const ADVANCE_CAS_ATTEMPTS: usize = 3;
 
 /// One explicit operation, retained unchanged across retries.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -75,6 +77,21 @@ enum AllocationLayout {
     IndexedFramedV3,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AuthorizationStamp {
+    generation: NonZeroU64,
+    restore_operation_id: Uuid,
+}
+
+impl AuthorizationStamp {
+    fn deserialize_present<'de, D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Option<Self>, D::Error> {
+        Self::deserialize(deserializer).map(Some)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Record {
@@ -83,6 +100,22 @@ struct Record {
     ready: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     layout: Option<AllocationLayout>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "AuthorizationStamp::deserialize_present"
+    )]
+    authorization: Option<AuthorizationStamp>,
+}
+
+impl Record {
+    fn claim_version(&self) -> u32 {
+        if self.layout.is_some() {
+            3
+        } else {
+            self.allocation.version()
+        }
+    }
 }
 
 fn refusal() -> Error {
@@ -111,23 +144,25 @@ fn decode(bytes: &[u8]) -> Result<Record> {
         return Err(refusal());
     }
     let record: Record = serde_json::from_slice(bytes).map_err(|_| refusal())?;
-    let expected = if record.layout.is_some() {
-        3
-    } else {
-        record.allocation.version()
-    };
-    if record.version != expected
-        || (record.layout.is_some()
-            && (!cfg!(feature = "experimental-indexed-capture")
-                || matches!(record.allocation, AllocationIdentity::Workspace(_))))
-    {
-        return Err(refusal());
+    match record.authorization {
+        Some(stamp)
+            if record.version == RESTORED_WORKSPACE_VERSION
+                && record.ready
+                && record.layout.is_none()
+                && matches!(record.allocation, AllocationIdentity::Workspace(_))
+                && !stamp.restore_operation_id.is_nil() => {}
+        None if record.version == record.claim_version()
+            && (record.layout.is_none()
+                || (cfg!(feature = "experimental-indexed-capture")
+                    && matches!(record.allocation, AllocationIdentity::Metastore { .. }))) => {}
+        _ => return Err(refusal()),
     }
     Ok(record)
 }
 
 /// Verifies a ready workspace allocation and its matching local identity claim.
 /// Metastore library records are not deployment evidence for this workspace verifier.
+/// The returned value identifies the allocation only and cannot authorize saved answers.
 ///
 /// The caller must obtain both bodies from the configured authority buckets
 /// and verify that the returned allocation matches its expected scope and operation.
@@ -157,9 +192,10 @@ pub fn verify_ready_claim(allocation: &[u8], claim: &[u8]) -> Result<CatalogAllo
 
 fn matches_claim(ready: &Record, claim: &Record) -> bool {
     !claim.ready
-        && claim.version == ready.version
+        && claim.version == ready.claim_version()
         && claim.allocation == ready.allocation
         && claim.layout == ready.layout
+        && claim.authorization.is_none()
 }
 
 async fn read(storage: &ScopedStorage, path: &str) -> Result<(Record, String)> {
@@ -349,6 +385,7 @@ impl CatalogStorageProvisioner {
             allocation: self.allocation.clone(),
             ready: false,
             layout: self.layout,
+            authorization: None,
         };
         if self
             .registry
@@ -503,6 +540,93 @@ impl CatalogStorageProvisioner {
                 self.validate_ready(&current).await
             }
         }
+    }
+
+    /// Confirms an authorization generation advance for a restored workspace allocation.
+    ///
+    /// Drain serving and writers and restore the catalog before calling. Keep the
+    /// independent registry outside the restore. The caller selects and validates
+    /// the recovery point; this checks the original claim, bootstrap and manifests.
+    /// An unstamped workspace record uses predecessor zero for its first advance
+    /// and provides no retained-answer authority. Retry with the same UUID and
+    /// predecessor while fenced, and reopen only after confirmation.
+    ///
+    /// # Errors
+    /// Refuses invalid, unsupported, stale, superseded or unconfirmed advances.
+    pub async fn advance_authorization(
+        &self,
+        restore_operation_id: Uuid,
+        from_generation: u64,
+    ) -> Result<u64> {
+        let generation = from_generation
+            .checked_add(1)
+            .and_then(NonZeroU64::new)
+            .filter(|_| {
+                !restore_operation_id.is_nil()
+                    && matches!(self.allocation, AllocationIdentity::Workspace(_))
+            })
+            .ok_or_else(refusal)?;
+        let (mut current, mut version) = read(&self.registry, ALLOCATION_RECORD)
+            .await
+            .map_err(|error| failure("read_restore_allocation", error))?;
+        self.validate_ready(&current).await?;
+
+        let successor = Record {
+            version: RESTORED_WORKSPACE_VERSION,
+            authorization: Some(AuthorizationStamp {
+                generation,
+                restore_operation_id,
+            }),
+            ..current.clone()
+        };
+        let predecessor = (current.clone(), version.clone());
+        let bytes = encode(&successor)?;
+        let mut write_error = None;
+        for attempt in 0..=ADVANCE_CAS_ATTEMPTS {
+            if version.is_empty() {
+                return Err(refusal());
+            }
+            if current == successor {
+                return Ok(generation.get());
+            }
+            if current != predecessor.0
+                || version != predecessor.1
+                || current
+                    .authorization
+                    .map_or(0, |stamp| stamp.generation.get())
+                    != from_generation
+                || current
+                    .authorization
+                    .is_some_and(|stamp| stamp.restore_operation_id == restore_operation_id)
+            {
+                return Err(failure(
+                    "reconcile_restore_advance",
+                    Error::storage("authorization predecessor or restore operation differs"),
+                ));
+            }
+            if attempt == ADVANCE_CAS_ATTEMPTS {
+                break;
+            }
+
+            // Even a conflict with an unchanged version may have a write in flight.
+            write_error = self
+                .registry
+                .put_raw(
+                    ALLOCATION_RECORD,
+                    bytes.clone(),
+                    WritePrecondition::MatchesVersion(version),
+                )
+                .await
+                .err();
+            (current, version) = read(&self.registry, ALLOCATION_RECORD)
+                .await
+                .map_err(|error| failure("reconcile_restore_advance", error))?;
+        }
+        Err(failure(
+            "reconcile_restore_advance",
+            write_error
+                .unwrap_or_else(|| Error::storage("authorization advance remains unconfirmed")),
+        ))
     }
 
     async fn validate_ready(&self, record: &Record) -> Result<()> {

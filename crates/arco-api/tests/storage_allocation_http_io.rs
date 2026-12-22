@@ -265,9 +265,34 @@ async fn namespace_http_trace_separates_enrollment_from_catalog_work() -> anyhow
     Ok(())
 }
 
+#[test]
+fn restore_advance_cli_requires_configuration_and_explicit_predecessor() -> anyhow::Result<()> {
+    let directory = tempfile::tempdir()?;
+    let config = directory.path().join("missing.json");
+    let operation = uuid::Uuid::new_v4().to_string();
+    for (args, error) in [
+        (vec!["--operation-id", &operation], "usage:"),
+        (
+            vec!["--operation-id", &operation, "--from-generation", "0"],
+            "open catalog allocation configuration",
+        ),
+    ] {
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_arco-api"))
+            .arg("advance-catalog-authorization")
+            .arg(&config)
+            .args(args)
+            .output()?;
+        assert!(!output.status.success());
+        assert!(output.stdout.is_empty());
+        assert!(String::from_utf8(output.stderr)?.contains(error));
+    }
+    Ok(())
+}
+
 #[tokio::test]
 #[allow(clippy::too_many_lines)]
-async fn enrolled_catalog_accepts_an_older_cut_with_the_original_claim() -> anyhow::Result<()> {
+async fn enrolled_restore_advance_fences_open_backends_and_reopens_the_older_cut()
+-> anyhow::Result<()> {
     let registry = Arc::new(MemoryBackend::new());
     let live = Arc::new(MemoryBackend::new());
     let restored = Arc::new(MemoryBackend::new());
@@ -332,12 +357,63 @@ async fn enrolled_catalog_accepts_an_older_cut_with_the_original_claim() -> anyh
         || CatalogStorageProvisioner::new(registry.clone(), restored.clone(), allocation.clone());
     let checked_restore = restore_owner()?.open().await?;
     let restored_reader = CatalogReader::new(scope(checked_restore.clone())?);
-    let restored_router = Server::with_storage_backend(config, checked_restore).test_router();
+    let restored_router =
+        Server::with_storage_backend(config.clone(), checked_restore.clone()).test_router();
     assert_eq!(namespace_request(&restored_router, None).await?, before);
     let restored_cut = restored_reader.get_catalog_snapshot_descriptor().await?;
     assert_eq!(restored_cut.manifest_id, old_cut.manifest_id);
     assert_eq!(restored_cut.snapshot_version, old_cut.snapshot_version);
     assert_ne!(restored_cut.manifest_id, live_cut.manifest_id);
+
+    // Opening a manual rollback with the original claim still works before the
+    // offline advance. After it, neither pre-advance backend can access storage.
+    let restore_operation = uuid::Uuid::new_v4();
+    assert_eq!(
+        restore_owner()?
+            .advance_authorization(restore_operation, 0)
+            .await?,
+        1
+    );
+    assert!(live_reader.get_catalog_snapshot_descriptor().await.is_err());
+    assert!(
+        restored_reader
+            .get_catalog_snapshot_descriptor()
+            .await
+            .is_err()
+    );
+    let denied = restored_router
+        .oneshot(support::helpers::make_anonymous_request(
+            Method::GET,
+            "/api/v1/namespaces",
+            None,
+        )?)
+        .await?;
+    assert!(denied.status().is_server_error());
+    let checked_reopen = restore_owner()?.open().await?;
+    let reopened_reader = CatalogReader::new(scope(checked_reopen.clone())?);
+    let reopened_router = Server::with_storage_backend(config, checked_reopen).test_router();
+    assert_eq!(namespace_request(&reopened_router, None).await?, before);
+    assert_eq!(
+        reopened_reader
+            .get_catalog_snapshot_descriptor()
+            .await?
+            .manifest_id,
+        old_cut.manifest_id
+    );
+    assert_eq!(restored.get(&claim_key).await?, claim);
+    let (stamped, stamped_meta) = registry
+        .get_bounded_with_meta(&registry_key, MAX_RECORD_BYTES)
+        .await?;
+    assert_ne!(stamped, ready);
+    assert_ne!(stamped_meta.version, ready_meta.version);
+    let record: serde_json::Value = serde_json::from_slice(&stamped)?;
+    assert_eq!(
+        record.get("authorization"),
+        Some(&serde_json::json!({
+            "generation": 1,
+            "restore_operation_id": restore_operation
+        }))
+    );
 
     let wrong_registry = Arc::new(MemoryBackend::new());
     let wrong_data = Arc::new(MemoryBackend::new());
@@ -373,8 +449,8 @@ async fn enrolled_catalog_accepts_an_older_cut_with_the_original_claim() -> anyh
     let (registry_after, meta_after) = registry
         .get_bounded_with_meta(&registry_key, MAX_RECORD_BYTES)
         .await?;
-    assert_eq!(registry_after, ready);
-    assert_eq!(meta_after.version, ready_meta.version);
+    assert_eq!(registry_after, stamped);
+    assert_eq!(meta_after.version, stamped_meta.version);
     Ok(())
 }
 

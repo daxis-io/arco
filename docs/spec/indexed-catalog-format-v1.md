@@ -53,8 +53,8 @@ inside receipts and audit rows can contain any text. There the only escapes are
 `checkpoint-page`, `value`, `commit`, `read-token` and `principal`. A digest
 therefore proves scope and type as well as content.
 
-**Object ID and attempt ID.** 128 random bits as 32 lowercase hexadecimal
-characters. An ID is drawn for each attempt and never used twice. A second try of
+**Object ID and attempt ID.** A random UUID (version 4, 122 random bits) as 32 lowercase
+hexadecimal characters without hyphens. An ID is drawn for each attempt and never used twice. A second try of
 the same command is a new attempt, also when it uses the same HEAD version.
 
 **Frame.** Every stored object except a capture record starts with:
@@ -540,9 +540,10 @@ So `history.oldest` may become n only when this holds for n-1, **and** nothing s
 needs a revision below n: no durable pin, capture, receipt, undelivered audit row or
 unresolved outcome. Without proof for one of them, `oldest` does not move.
 
-- *Audit rows and receipts.* A receipt is never removed before its audit row
-  (section 11), and audit rows are ordered by revision. So the first audit row gives
-  the lowest revision that either of them needs.
+- *Audit rows and receipts.* An audit row stays as long as its receipt exists, also
+  after delivery (section 11), and audit rows are ordered by revision. So the first
+  audit row gives the lowest revision that either of them was written in. If a row
+  depends on an even earlier revision, that one is protected separately, by a pin.
 - *Pins and captures.* A pin or capture is registered in the root before the
   protection of its source ends. A token alone protects only until it expires.
 - *Unresolved outcomes.* Item 3.6 builds trimming and must bring this proof.
@@ -580,11 +581,14 @@ separate commit in the table format.
 |---|---|
 | 1. Freeze | A commit writes the restore intent. It names the source revision, and new changes are refused from here on |
 | 2. Settle | The format owner of every affected table is fenced and its open commit settled, in bounded steps. Ordinary commits record the settled cuts and columns, the closed state and the progress |
-| 3. Select | One commit takes the **catalog** Ref from the source root and keeps the **records** Ref, plus its own changes: the intent, a receipt and an audit row. It gets a new, higher revision and commit ID, and raises `restore_generation` |
-| 4. Reopen | Tables that the restored catalog contains, and whose guard and data are still valid, are reopened in bounded steps. Others stay closed |
+| 3. Verify | Every table in the source revision is checked: its guard, the current approval of its placement, and the data it needs. If one check fails, the restore is **rejected** and nothing is selected. The fenced owners are reopened under the current root |
+| 4. Select | One commit takes the **catalog** Ref from the source root and keeps the **records** Ref, plus its own changes: the intent, a receipt and an audit row. It gets a new, higher revision and commit ID, and raises `restore_generation` |
+| 5. Reopen | Every table that the restored catalog contains is reopened in bounded steps. Tables that it does not contain stay closed |
 
-Only step 3 has a fixed size. Steps 2 and 4 take work for every affected table. The
-restore is acknowledged after step 4. A crash resumes from the intent. The source
+Only step 4 has a fixed size. The others take work for every affected table. For
+example, the source revision can name a table whose data has been released since. Such
+a restore is rejected in step 3. Success is reported or replayed only after step 5 is
+done for every required owner. A crash resumes from the intent. The source
 root must still be readable, and the intent protects it like a pin. The reused pages
 keep their Refs, and coverage from revision 0 keeps them findable.
 
@@ -597,7 +601,7 @@ keep their Refs, and coverage from revision 0 keeps them findable.
   is not released. Otherwise access is refused.
 - A table that the restore removes loses its name and stays closed. It keeps its
   guard, format state, path and data. Only a later command can release them.
-- The engine provides step 3. Items 3.0 and 3.7 build the others.
+- The engine provides step 4. Items 3.0 and 3.7 build the others.
 
 ## 11. Receipts and audit rows
 
@@ -609,7 +613,7 @@ PR B writes these. The encodings are fixed here.
 {"version":1,"key":uuid,"principal":string,"family":string,
  "request_digest":digest,"commit_id":digest,"revision":u64,"command":u8,
  "restore_generation":u64,"target":string,"replayable_until_ms":i64,
- "result":{"type":string,"object":string|null,"digest":digest}}
+ "result":{"type":string,"body":JSON object|null}}
 ```
 
 - `key` is the caller's canonical UUIDv7. It comes first in the row key, so new
@@ -622,11 +626,18 @@ PR B writes these. The encodings are fixed here.
 - `target` is the immutable object on which the original request was authorized, as
   type and ID. A replay is authorized on that object, even if its name now belongs to
   another one.
-- `result` does not contain the response. It names the object and has the digest of
-  the exact response bytes. A replay builds the response again from the receipt and
-  the object's rows at `revision`, and compares the digest. `type` names the versioned
-  rule for this. `object` is `null` if the receipt is enough, for example after a drop.
-  Trimming keeps the revision as long as the receipt exists.
+- `result` is the complete response, frozen when the command ran. A replay returns it
+  and never builds it again. `type` includes the version of its encoding. There are
+  three forms:
+
+  | Form | `body` | Cell `object` |
+  |---|---|---|
+  | The row fits in 2,048 bytes | The response | None |
+  | It fits without the table columns, and those are a large value | The response without its columns | The same `table-columns.v1` value that the table's format state uses. Nothing is copied |
+  | Otherwise | `null` | One large value of type `receipt-result.v1` with the complete response |
+
+- A replay is authorized first. Then the receipt and any durable binding of an earlier
+  attempt are looked up. Only if there is neither can the request be admitted as new.
 - A key without a receipt is admitted only while its own time is inside the admission
   window of ADR-049 section 7. A receipt is kept until no server can still admit its
   key and every attempt for it has settled.
@@ -653,21 +664,22 @@ Decision = {"id":string,"at_ms":i64,"securable":string,"privilege":string,
 - The exact identity for delivery and removal is the commit ID and the command
   number. Delivery reads rows in key order, which is commit order.
 
-A cleaning step goes through audit rows in order. It removes a row when its delivery
-is confirmed, and with it the receipt named in `receipt` when that has expired and no
-attempt for it is unresolved. An audit row whose receipt cannot go yet also waits, so
-no second search is needed. Cleaning is an ordinary commit in the records tree only.
+A cleaning step goes through audit rows in order. An audit row and the receipt that it
+names are removed in **one commit**, when the delivery is confirmed **and** the receipt
+may expire: its time has passed and no attempt for it is unresolved. Until then both
+stay, also when the audit row is already delivered. Without a receipt, the delivery is
+enough. Cleaning is an ordinary commit in the records tree only.
 
-**Neither row ever uses a large value.** Both must fit in 2,048 bytes. These limits
-apply to the length after JSON encoding: `principal` 256; `target` and `securable` 138;
-`event_id` and an object ID 128; `family`, `request_id`, `identity`, `reason` and a
-result `type` 64; `privilege` and `allow_via` 32; a decision `id` 26.
+**Sizes.** These limits apply to the length after JSON encoding: `principal` 256;
+`target` and `securable` 138; `event_id` 128; `family`, `request_id`, `identity`,
+`reason` and a result `type` 64; `privilege` and `allow_via` 32; a decision `id` 26.
 
-- A receipt then has at most 1,148 bytes.
-- An audit row has at most 1,113 bytes without decisions and 387 for each one. Two
-  always fit. With IDs and names as they are today, one decision takes about 200
-  bytes, so four fit. Present commands make one. A command whose row would be larger
-  is refused before any write, as permanent.
+- A receipt has at most 940 bytes without its `body`, so a response of up to 1,108 bytes
+  is always inline. With names as they are today, about 1,600 bytes fit.
+- An audit row never uses a large value. It has at most 1,113 bytes without decisions
+  and 387 for each one. Two always fit. With IDs and names as they are today, one
+  decision takes about 200 bytes, so four fit. Present commands make one. A command
+  whose audit row would be larger is refused before any write, as permanent.
 
 ## 12. Limits
 
@@ -678,7 +690,8 @@ result `type` 64; `privilege` and `allow_via` 32; a decision `id` 26.
 | Inline value | 2,048 bytes before base64 |
 | Object names in the catalog | 255 bytes |
 | Large value object | 4,194,304 bytes with its frame |
-| Large values written per command | 1 |
+| Table columns | 4,177,920 bytes, which leaves 16,384 for the rest of a response that contains them |
+| Large values written per command | 2: columns and response |
 | Units per command, both trees together | 16. An insert or update is 1 unit, a removal is 2 |
 | Different keys read or written per command | 32. A removed key counts twice |
 | Commands per revision | 64, and the joining rule below |
@@ -699,14 +712,14 @@ full HEAD, tree or checkpoint is refused as temporary. The two are different err
 **Columns.** All columns of a table are one value in its format state row. It is inline
 while the row fits in 2,048 bytes, otherwise one large value of type
 `table-columns.v1`. There is no cell for each column, so a table with 1,000 columns
-is still one unit. A table whose columns pass 4 MiB is refused as permanent.
+is still one unit. A table whose columns pass 4,177,920 bytes is refused as permanent.
 
-**Uploads per commit.** Columns are the only part that can spill. Any other row above
-2,048 bytes, for example one with very long properties, is refused before any write, as
-permanent. So a commit uploads at most one columns object for each of its commands,
-one pack, and HEAD. The columns and the pack do not depend on each other and are sent
-at the same time. There are never more than two steps in sequence: the immutable
-objects, then HEAD.
+**Uploads per commit.** Only the columns and a response can become large values. Any
+other row above 2,048 bytes, for example one with very long properties, is refused
+before any write, as permanent. A commit uploads up to two large values for each of its
+commands, at most one pack, and HEAD. Large values and the pack do not depend on each
+other and are sent at the same time. There are never more than two steps in sequence:
+the immutable objects, then HEAD.
 
 **Units in practice.** Create schema: object, name, guard, receipt, audit = 5.
 Create table: also format state and path = 7. Rename: object, remove name, new name,
@@ -721,7 +734,7 @@ Each kind of read has its own budget. HEAD reads are not included.
 |---|---|---|
 | Point: one command, or one lookup of up to 32 keys | 1,024 reads, 58,720,256 bytes | Cannot be reached by valid trees, see below |
 | Range: one page of a list | 256 reads, 16,777,216 bytes | Returns the rows so far and a cursor. One key costs less than the budget, so each page makes progress |
-| Large values: one command or request | 4 objects, 16,777,216 bytes | Refused before the first read, because the sizes are in the references. A list does not read them |
+| Large values: one command or request | 4 objects, 16,777,216 bytes. A replay needs at most one | Refused before the first read, because the sizes are in the references. A list does not read them |
 | Recovery: one unclear commit | 2 HEAD reads and one read-back for each uploaded object, then a new point budget for each command | Outcome stays unclear |
 | Maintenance: one checkpoint | 4 reads, 128,742 bytes. Writes at most 8 pages, 257,484 bytes | - |
 | Maintenance: one consolidation of packs in HEAD | 2 packs, 8,388,608 bytes. Writes one pack | - |
@@ -825,7 +838,7 @@ not encodings.
 | `history.oldest` | Writes 0, refuses reads of older revisions, carries any value | 1.1b raises it |
 | `history.retention_ms` | Writes the default | 1.1b |
 | Packs without old roots | Reads them | 1.1b and 1.1c write them |
-| Packed commits, splitting by bytes, two commands per revision | Final | 1.1c measures them and adds packing by bytes and cleaning |
+| Packed commits, splitting by bytes, two commands per revision | Final | 1.1c measures them and adds packing by bytes, consolidation inside the checkpoint, and cleaning |
 | Removing a key | Final, with joining and sharing of siblings | 1.2 uses it in commands |
 | Large values | Checks the reference. Refuses to return such a row, as unsupported | 1.2 |
 | Tokens | Encoding, checks and expiry rule | PR B supplies keys; 3.6 adds the API |
@@ -893,13 +906,13 @@ Scope `tenant=acme/metastore=main`, allocation
     ADR asks that a restore keeps current permissions. An owner has access, so an owner
     in the catalog tree would return with the old content. Old columns would not match
     the table's settled data.
-11. Receipts and audit rows have a fixed largest size and are never stored outside the
-    tree. A receipt has the digest of the response and not the response.
+11. Audit rows have a fixed largest size and are never stored outside the tree. They
+    stay as long as their receipt, also after delivery.
 
 **Costs to know**
 
 12. A packed commit uploads up to 256 KiB of recent pages again.
 13. A read of a page in a cold pack also reads that pack's index, up to 96 KiB.
 14. The guard adds one cell to each create, and a table also has a format state row.
-15. A replay reads the object's rows at the original revision, not only the receipt.
+15. A response that is stored whole can repeat columns that the table also has.
 16. The last superseded revision of an idle root stays readable longer than promised.

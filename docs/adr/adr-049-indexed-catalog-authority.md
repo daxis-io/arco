@@ -75,18 +75,25 @@ no reader for earlier formats and no dual write.
   authorized and its original receipt has been looked up in all retained
   committed history of the active publication mode. In version 1 that is the
   history reached from HEAD.
-- An unclear attempt is never reported as failed until its outcome is proved
-  or it is fenced. In version 1 the HEAD conditional write is the fence. Two
-  attempts from the same HEAD version cannot both succeed, and an attempt from
-  an older version cannot succeed at all. After a conflict, receipts are looked
-  up again before anything else runs.
+- A missing receipt leaves the outcome unclear while the attempt's original
+  HEAD predicate still matches, because a delayed write can still land. The
+  same command may be attempted again from that same HEAD version, since at
+  most one of the two can succeed. After a conflict, receipts are looked up
+  again before anything else runs.
+- A later HEAD fences a delayed write only because its predicate can never
+  match again. Every HEAD therefore has different bytes from every earlier
+  one, also after a restore. A write that would not change HEAD is not sent.
+- Automatic retries of conditional writes inside the storage client are
+  disabled, because a retry's conflict could hide an earlier success.
+- Failure is reported only when the attempt is proved unpublished. Otherwise
+  the caller is told that the outcome is unknown and can retry with its key.
 - A group has one externally visible state. An API that promises the state
   directly after one command must publish a selected root for it.
 - The format tests must store two commands in one revision, replay each after
   a lost reply and after a checkpoint, and show that an excluded command
   leaves no staged change.
 
-### 3. Values
+### 3. Values and commit size
 
 - Small values are stored inline. Larger metadata and results are stored in an
   immutable object with an authenticated reference in the row.
@@ -99,14 +106,36 @@ no reader for earlier formats and no dual write.
 - A deleted key is stored as a cell without a value. Emptiness checks before a
   drop must cover the whole child range, including deleted cells.
 
+- Every command within the declared limits can be published, whatever the
+  catalog size or the amount of retained history. Changed pages are stored in
+  HEAD while they fit. When the encoded commit would pass a byte threshold,
+  its changed pages go to one immutable object that HEAD references. This costs
+  one more upload on those commits only.
+- That object follows the rules for large values: a name unique to the attempt,
+  create-only upload, and a check of scope, type, length and digest before the
+  HEAD conditional write, also when the upload's reply was lost. It is
+  protected from reclamation while its attempt is unresolved.
+- To make the guarantee provable, the format declares limits for key size, cell
+  size, changes per command, tree depth, HEAD metadata, the size of that object
+  and the reads one command may need. Limits apply to encoded bytes. A page
+  that would pass its byte limit is split by bytes, not only by entry count.
+- A request outside the limits is refused before anything is written, with an
+  error that says so. It is not reported as temporary. Pressure from unpacked
+  history is temporary and is retryable after maintenance.
+- The threshold, the split rule and the packing schedule are implementation
+  choices. The reference, its placement and its publication rules are format.
+
 ### 4. Names, versions and encodings
 
 - Every stored object, page, pack, checkpoint, receipt, token and cursor has a
   final name and an explicit version. Names containing `experiments` or
   `probe` are removed.
 - An unknown version is refused. It is never guessed or ignored.
-- HEAD has one encoding, the framed form, with a 256 KiB limit. The JSON form
-  is removed. The present limits on frame metadata and decoded pages stay.
+- HEAD has one encoding, the framed form. Its 256 KiB limit applies to the
+  stored bytes. The JSON form is removed, and so is the check of its size.
+- Audit payloads are stored as structured data, never as lists of byte numbers.
+  Keeping the key form means shorter branch keys can be added in version 1 only
+  if routing and absence checks are proved with them. The present limits on frame metadata and decoded pages stay.
 - Keys keep the present order-preserving hexadecimal form. Object names in the
   catalog are limited to 255 bytes.
 - Objects are not compressed in version 1.
@@ -123,6 +152,12 @@ no reader for earlier formats and no dual write.
 - History is kept longer while a live token, receipt, undelivered audit record
   or durable pin still needs it. Validation of retained history starts at the
   boundary, not at the first revision.
+- Expired receipts, delivered audit records and deleted cells leave the current
+  tree by an ordinary commit, so that they do not add to every later one. A
+  receipt leaves only after its retry obligation has ended and no attempt for it
+  is unresolved. An audit record leaves only after delivery of its exact
+  identity is confirmed. Retained roots keep what they need.
+- Packing starts on bytes as well as on the number of roots and packs.
 - Packing and checkpointing are both required, because HEAD has a fixed number
   of recent roots and packs. They run before a limit is reached and resume
   after a restart.
@@ -149,7 +184,12 @@ no reader for earlier formats and no dual write.
   generation can recover its outcome but cannot publish.
 - An idempotency key alone carries no generation. With neither a binding nor a
   committed receipt, the request starts a fresh attempt under the current
-  generation and preconditions.
+  generation and preconditions, but only within the idempotency window.
+- Keys are UUIDv7 and so carry their creation time. Receipts are kept for at
+  least the window plus an allowance for clock differences. A key older than
+  the window that has no receipt is refused with an outcome-unavailable error,
+  and so is a key dated too far in the future. A caller that wants a new change
+  sends a new key.
 - Affected table format writers and their recovery are fenced and settled
   before the restore is selected. The HEAD write alone cannot stop them.
 - A restore keeps current permissions, ownership protections, unexpired
@@ -297,7 +337,17 @@ and outcomes are protected. The decision that adds the log must define this.
 - S3 is the first qualification target. Each provider needs its own evidence
   for conditional writes and bounded reads.
 
+- The format tests cover commits stored in HEAD and in a separate object, the
+  largest allowed command on an empty tail, a lost reply at the upload and at
+  the HEAD write, and bounded cold reads. Create and rename must also pass at
+  100,000 objects with accumulated history and values at their limits.
+
 ## Alternatives considered
+
+- **Always store changed pages outside HEAD.** It is simpler, but adds an upload
+  to every commit.
+- **Rely on packing or page splitting alone.** Packing cannot shrink a single
+  commit, and smaller pages can still add up to a commit that is too large.
 
 - **Finish `control/v1` first.** The indexed state needs only its command,
   receipt and audit code, which can be moved.

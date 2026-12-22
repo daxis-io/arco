@@ -119,7 +119,7 @@ mod tests {
                 "allocation": {
                     "tenant": "acme", "workspace": "production",
                     "storage_bucket": "gs://catalog",
-                    "operation_id": uuid::Uuid::new_v4(), "adopt_existing": false
+                    "operation_id": Uuid::new_v4(), "adopt_existing": false
                 }
             });
             std::io::Write::write_all(&mut file, &serde_json::to_vec(&value)?)?;
@@ -136,7 +136,7 @@ mod tests {
                 tenant: "acme".into(),
                 workspace: "production".into(),
                 storage_bucket: "s3://catalog".into(),
-                operation_id: uuid::Uuid::new_v4(),
+                operation_id: Uuid::new_v4(),
                 adopt_existing: false,
             },
         };

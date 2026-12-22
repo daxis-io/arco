@@ -1891,16 +1891,16 @@
         },
         {
           "file": "crates/arco-catalog/src/storage_allocation.rs",
-          "item": "fn advance_authorization",
+          "item": "fn provision",
           "shows": [
+            "create",
             "overwrite"
           ]
         },
         {
           "file": "crates/arco-catalog/src/storage_allocation.rs",
-          "item": "fn provision",
+          "item": "fn advance_authorization",
           "shows": [
-            "create",
             "overwrite"
           ]
         }

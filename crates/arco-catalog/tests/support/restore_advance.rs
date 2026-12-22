@@ -3,12 +3,6 @@ use arco_catalog::storage_allocation::verify_ready_claim;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-pub(super) enum WriteFault {
-    Drop,
-    Conflict,
-    Delay,
-}
-
 struct Fixture {
     registry: Arc<ObservedBackend>,
     data: Arc<ObservedBackend>,
@@ -291,8 +285,6 @@ async fn replay_rechecks_authority_after_catalog_validation() {
 #[tokio::test]
 async fn invalid_restore_authority_never_writes() {
     let fixture = Fixture::provisioned().await;
-    let legacy = fixture.registry.get(REGISTRY).await.unwrap();
-    let claim = fixture.data.get(CLAIM).await.unwrap();
     let operation = Uuid::from_u128(2);
     let writes = fixture.registry.writes.load(Ordering::SeqCst);
     // Unstamped legacy authority has no positive generation to advance from.
@@ -342,11 +334,15 @@ async fn invalid_restore_authority_never_writes() {
             .is_err()
     );
     assert_eq!(fixture.registry.writes.load(Ordering::SeqCst), writes);
+}
 
-    // Use complete catalog state for the isolated registry failures below.
+#[tokio::test]
+async fn corrupt_pending_missing_unsupported_and_overflow_authority_stay_closed() {
     let fixture = Fixture::provisioned().await;
-    let mut record: Value =
-        serde_json::from_slice(&fixture.registry.get(REGISTRY).await.unwrap()).unwrap();
+    let legacy = fixture.registry.get(REGISTRY).await.unwrap();
+    let claim = fixture.data.get(CLAIM).await.unwrap();
+    let operation = Uuid::from_u128(2);
+    let mut record: Value = serde_json::from_slice(&legacy).unwrap();
     record["version"] = json!(4);
     let unstamped = serde_json::to_vec(&record).unwrap();
     record["authorization"] = json!({"generation": 0, "restore_operation_id": operation});

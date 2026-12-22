@@ -34,6 +34,12 @@ struct ReadGate {
     waiting: AtomicUsize,
 }
 
+enum WriteFault {
+    Drop,
+    Conflict,
+    Delay,
+}
+
 struct WaitingRead<'a>(&'a AtomicUsize);
 
 impl Drop for WaitingRead<'_> {
@@ -62,7 +68,7 @@ struct ObservedBackend {
     unsupported: AtomicBool,
     calls: StdMutex<BTreeMap<(String, String), usize>>,
     lost_response_path: StdMutex<Option<String>>,
-    restore_writes: StdMutex<VecDeque<restore_advance::WriteFault>>,
+    restore_writes: StdMutex<VecDeque<WriteFault>>,
     restore_gate: StdMutex<Option<Arc<Barrier>>>,
     delayed_restore: StdMutex<Option<(Bytes, WritePrecondition)>>,
 }
@@ -171,15 +177,15 @@ impl StorageBackend for ObservedBackend {
             }
             let fault = self.restore_writes.lock().unwrap().pop_front();
             match fault {
-                Some(restore_advance::WriteFault::Drop) => {
+                Some(WriteFault::Drop) => {
                     return Err(Error::storage("timed out before apply"));
                 }
-                Some(restore_advance::WriteFault::Conflict) => {
+                Some(WriteFault::Conflict) => {
                     return Ok(WriteResult::PreconditionFailed {
                         current_version: version.clone(),
                     });
                 }
-                Some(restore_advance::WriteFault::Delay) => {
+                Some(WriteFault::Delay) => {
                     *self.delayed_restore.lock().unwrap() = Some((bytes, condition));
                     return Err(Error::storage("timed out with write still in flight"));
                 }

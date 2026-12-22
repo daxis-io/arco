@@ -1,11 +1,9 @@
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 
-use arco_storage_object_store::ObjectStoreBackend;
 use axum::Router;
 use axum::http::{HeaderMap, Method, StatusCode, Uri, header};
 use axum::response::{IntoResponse, Response};
-use object_store::{ClientOptions, gcp::GoogleCloudStorageBuilder};
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
 
@@ -47,6 +45,7 @@ struct Registry {
     generation: Option<String>,
     duplicate_key_at: Option<&'static str>,
     pretty_current: bool,
+    raw_current: Option<String>,
 }
 
 #[derive(Clone, Copy)]
@@ -82,6 +81,11 @@ impl Registry {
                     1,
                 );
             }
+        }
+        if key == CURRENT
+            && let Some(raw) = &self.raw_current
+        {
+            body.clone_from(raw);
         }
         let mut response = Response::builder()
             .header("etag", "\"constant\"")
@@ -233,30 +237,12 @@ async fn verify(
     reads: usize,
 ) -> Result<Result<String>> {
     with_registry(registry, reads, async |addr| {
-        let binding = approved.binding_for(scope)?;
-        let key = json!({
-            "gcs_base_url": format!("http://{addr}"),
-            "disable_oauth": true, "client_email": "", "private_key": "", "private_key_id": ""
-        })
-        .to_string();
+        let registry = GcsStorageBackend::for_loopback_tests(REGISTRY, addr)?;
+        let catalog = GcsStorageBackend::for_loopback_tests(CATALOG, addr)?;
         approved
-            .verify_with(scope, binding, expected, async |bucket, path, limit| {
-                let gcs = Arc::new(
-                    GoogleCloudStorageBuilder::new()
-                        .with_bucket_name(bucket)
-                        .with_service_account_key(&key)
-                        .with_client_options(ClientOptions::new().with_allow_http(true))
-                        .build()?,
-                );
-                let (bytes, meta) =
-                    ObjectStoreBackend::new_with_conditional_write_store(gcs.clone(), gcs, None)
-                        .with_generation_preconditions()
-                        .get_bounded_with_generation(path, limit)
-                        .await?;
-                Ok((bytes, meta.version))
-            })
+            .verify(scope, expected, &registry, &catalog)
             .await
-            .map(|snapshot| snapshot.token)
+            .map(|snapshot| snapshot.registry_version.token)
     })
     .await
 }
@@ -333,7 +319,7 @@ async fn registry_cas_refuses_untrusted_writer_config_and_wrong_bucket_before_io
             .await
             .err()
             .context("CAS accepted an untrusted registry writer configuration")?;
-        assert_eq!(error.to_string(), "construct reviewed registry writer");
+        assert_eq!(error.to_string(), "construct reviewed registry client");
         let cause = error.source().context("missing GCS constructor error")?;
         assert!(
             cause
@@ -687,6 +673,7 @@ fn registry(fixture: Fixture) -> Registry {
         generation: Some("42".into()),
         duplicate_key_at: None,
         pretty_current: false,
+        raw_current: None,
     }
 }
 
@@ -1109,3 +1096,5 @@ async fn refuses_positional_structs_and_unknown_nested_fields() -> Result<()> {
     }
     Ok(())
 }
+
+mod activation_hold;

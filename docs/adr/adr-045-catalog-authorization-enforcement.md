@@ -533,9 +533,14 @@ Live GCS CAS behavior remains unqualified here.
 
 [The arco-ops v3 producer](https://github.com/daxis-io/arco-ops/blob/30b4a78f9a63ae89b60568319ae64878573b4cba/deployment/platform/authz-deployment.py#L313-L342)
 accepts `steady` and `transitioning`. Its test-only `activating` record exercises
-contention. The location and wire representation of a shared hold, exact retry
-recognition, and the evidence and authority for release or recovery remain open
-cross-repo decisions.
+contention. The internal hold reader consumes the v4 `activation_hold` record from
+the same object. It matches the complete target binding and expected deployment
+generation against the canonical embedded steady record and the current ready
+allocation and local claim. The result is `HeldUnverified`. The base generation
+and the generation returned by the bounded GCS GET are distinct opaque decimal
+strings. The digest identifies the claimed drain evidence. Retry recognition,
+drain authentication, release, and recovery authority remain open. The v3 reader
+and CAS still require steady v3.
 
 Activation still needs a trusted way to load the reviewed projection, separate
 registry write authority, and an authorized drain attestation for the exact

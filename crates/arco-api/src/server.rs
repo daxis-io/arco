@@ -174,6 +174,8 @@ impl std::fmt::Debug for AppState {
             "inline_catalog_fixture",
             &self.inline_catalog_fixture.is_some(),
         );
+        #[cfg(feature = "experimental-indexed-catalog")]
+        state.field("indexed_catalog", &self.indexed_catalog.is_some());
         state
             .field("config", &self.config)
             .field("storage", &"<StorageBackend>")
@@ -857,7 +859,10 @@ pub struct Server {
 
 impl std::fmt::Debug for Server {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Server")
+        let mut server = f.debug_struct("Server");
+        #[cfg(feature = "experimental-indexed-catalog")]
+        server.field("indexed_catalog", &self.indexed_catalog.is_some());
+        server
             .field("config", &self.config)
             .field("storage", &"<StorageBackend>")
             .field("sensor_evaluator", &"<SensorEvaluator>")

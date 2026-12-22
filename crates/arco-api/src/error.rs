@@ -291,6 +291,15 @@ impl ApiError {
         .with_retry_after(1)
     }
 
+    /// The request did not run, and whether it ran before is no longer known.
+    fn outcome_unavailable(message: String) -> Self {
+        Self::new(
+            StatusCode::CONFLICT,
+            "CATALOG_AUTHORITY_OUTCOME_UNAVAILABLE",
+            message,
+        )
+    }
+
     /// Logs the internal detail of an exhausted conflict retry budget and returns
     /// the redacted retryable refusal.
     fn contended(internal_message: &str) -> Self {
@@ -504,11 +513,7 @@ impl From<CatalogError> for ApiError {
                 )
                 .with_retry_after(1)
             }
-            CatalogError::OutcomeUnavailable { message } => Self::new(
-                StatusCode::CONFLICT,
-                "CATALOG_AUTHORITY_OUTCOME_UNAVAILABLE",
-                message,
-            ),
+            CatalogError::OutcomeUnavailable { message } => Self::outcome_unavailable(message),
             CatalogError::MaintenanceBackpressure { message } => {
                 tracing::warn!(internal_error = %redact_diagnostic(&message), "catalog authority maintenance backpressure");
                 Self::new(

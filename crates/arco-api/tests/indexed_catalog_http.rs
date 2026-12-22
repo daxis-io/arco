@@ -684,7 +684,7 @@ async fn a_key_belongs_to_one_caller_and_one_body() {
     let head = metastore.head_version().await;
     for (who, name) in [(ADMIN, "other"), ("bob", "sales"), ("bob", "other")] {
         let conflict = create(&server, who, "k1", name).await;
-        assert_eq!(conflict.status, StatusCode::CONFLICT);
+        assert_eq!(conflict.status, StatusCode::PRECONDITION_FAILED);
         assert!(
             !conflict
                 .body
@@ -1045,21 +1045,23 @@ async fn missing_or_broken_permission_evidence_refuses_everyone() {
     let head = metastore.head_version().await;
     let ledger = format!("tenant={TENANT}/workspace={WORKSPACE}/ledger/");
 
-    // The watermark is missing.
-    let watermark = format!("{ledger}metastore-latest/watermark.json");
-    let bytes = metastore.data.inner.get(&watermark).await.unwrap();
-    metastore.data.inner.delete(&watermark).await.unwrap();
+    let events = format!("{ledger}metastore/");
+
+    // The watermark names a missing event.
+    let watermark = metastore.ledger.latest_watermark().await.unwrap().unwrap();
+    let latest = format!("{events}{}.json", watermark.event_id);
+    let bytes = metastore.data.inner.get(&latest).await.unwrap();
+    metastore.data.inner.delete(&latest).await.unwrap();
     assert_refused(&metastore, &warm).await;
     metastore
         .data
         .inner
-        .put(&watermark, bytes, WritePrecondition::DoesNotExist)
+        .put(&latest, bytes, WritePrecondition::DoesNotExist)
         .await
         .unwrap();
     assert_eq!(get(&warm, ADMIN, "sales").await.status, StatusCode::OK);
 
     // An event before the watermark is missing.
-    let events = format!("{ledger}metastore/");
     let before = metastore.data.objects(&events).await;
     metastore.creator("bob").await;
     let (added, _) = metastore
@@ -1121,8 +1123,28 @@ async fn requests_use_a_fixed_number_of_storage_calls() {
         let get_calls = calls();
         println!("{case} create (data, registry): {create_calls:?}");
         println!("{case} get (data, registry): {get_calls:?}");
-        assert_eq!(create_calls.0.put, 1);
-        assert_eq!(get_calls.0.put, 0);
-        assert_eq!((create_calls.1.put, get_calls.1.put), (0, 0));
+        // (get, get_with_meta, head, put), then the registry's get_with_meta.
+        let expected = if case == "warm" {
+            [((3, 3, 10, 1), 2), ((3, 2, 7, 0), 1)]
+        } else {
+            [((32, 7, 27, 1), 4), ((32, 6, 24, 0), 3)]
+        };
+        for ((data, registry), ((get, get_with_meta, head, put), registry_reads)) in
+            [create_calls, get_calls].into_iter().zip(expected)
+        {
+            let data_calls = Counts {
+                get,
+                get_with_meta,
+                head,
+                put,
+                ..Counts::default()
+            };
+            assert_eq!(data, data_calls, "{case}");
+            let registry_calls = Counts {
+                get_with_meta: registry_reads,
+                ..Counts::default()
+            };
+            assert_eq!(registry, registry_calls, "{case}");
+        }
     }
 }

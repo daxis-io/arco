@@ -20,7 +20,7 @@ fn fixture() -> (Arc<FaultBackend>, WorkerPull, WorkerPull) {
     (backend, first, second)
 }
 
-fn lock(storage: &ScopedStorage) -> DistributedLock<dyn StorageBackend> {
+pub(super) fn lock(storage: &ScopedStorage) -> DistributedLock<dyn StorageBackend> {
     DistributedLock::new(
         storage.backend().clone(),
         orchestration_compaction_lock_path(),
@@ -28,7 +28,7 @@ fn lock(storage: &ScopedStorage) -> DistributedLock<dyn StorageBackend> {
     .with_acquisition_identity()
 }
 
-async fn current(storage: &ScopedStorage) -> (DecodedPointer, String) {
+pub(super) async fn current(storage: &ScopedStorage) -> (DecodedPointer, String) {
     let observed = read(storage, ReadPointer::Claim).await.unwrap();
     (observed.decoded, observed.physical_version.unwrap())
 }

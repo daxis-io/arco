@@ -1,8 +1,10 @@
 //! Helpers for loading Tier-1 snapshot state.
 
 use arco_core::ScopedStorage;
+use bytes::Bytes;
+use futures::stream::{FuturesOrdered, StreamExt};
 
-use crate::error::Result;
+use crate::error::{CatalogError, Result};
 use crate::parquet_util;
 use crate::state::{CatalogState, LineageState};
 
@@ -13,7 +15,7 @@ pub type MetastoreState = crate::metastore::replay::MetastoreState;
 ///
 /// # Errors
 ///
-/// Returns an error if Parquet decoding fails.
+/// Returns an error if a read or Parquet decoding fails.
 pub async fn load_catalog_state(
     storage: &ScopedStorage,
     snapshot_path: &str,
@@ -22,59 +24,44 @@ pub async fn load_catalog_state(
         return Ok(CatalogState::empty());
     }
 
-    let ns_path = snapshot_file_path(snapshot_path, "namespaces.parquet");
-    let tables_path = snapshot_file_path(snapshot_path, "tables.parquet");
-    let columns_path = snapshot_file_path(snapshot_path, "columns.parquet");
-    let catalogs_path = snapshot_file_path(snapshot_path, "catalogs.parquet");
-    let commits_path = snapshot_file_path(snapshot_path, "commits.parquet");
+    let paths = [
+        "catalogs.parquet",
+        "namespaces.parquet",
+        "tables.parquet",
+        "columns.parquet",
+        "commits.parquet",
+    ]
+    .map(|file| snapshot_file_path(snapshot_path, file));
 
-    let catalogs = match storage.get_raw(&catalogs_path).await {
-        Ok(bytes) => parquet_util::read_catalogs(&bytes)?,
-        Err(arco_core::Error::NotFound(_) | arco_core::Error::ResourceNotFound { .. }) => {
-            Vec::new()
-        }
-        Err(e) => return Err(e.into()),
-    };
-
-    let namespaces = match storage.get_raw(&ns_path).await {
-        Ok(bytes) => parquet_util::read_namespaces(&bytes)?,
-        Err(arco_core::Error::NotFound(_) | arco_core::Error::ResourceNotFound { .. }) => {
-            Vec::new()
-        }
-        Err(e) => return Err(e.into()),
-    };
-
-    let tables = match storage.get_raw(&tables_path).await {
-        Ok(bytes) => parquet_util::read_tables(&bytes)?,
-        Err(arco_core::Error::NotFound(_) | arco_core::Error::ResourceNotFound { .. }) => {
-            Vec::new()
-        }
-        Err(e) => return Err(e.into()),
-    };
-
-    let columns = match storage.get_raw(&columns_path).await {
-        Ok(bytes) => parquet_util::read_columns(&bytes)?,
-        Err(arco_core::Error::NotFound(_) | arco_core::Error::ResourceNotFound { .. }) => {
-            Vec::new()
-        }
-        Err(e) => return Err(e.into()),
-    };
-
-    let commits = match storage.get_raw(&commits_path).await {
-        Ok(bytes) => parquet_util::read_commits(&bytes)?,
-        Err(arco_core::Error::NotFound(_) | arco_core::Error::ResourceNotFound { .. }) => {
-            Vec::new()
-        }
-        Err(e) => return Err(e.into()),
-    };
-
+    // Overlap the reads, but take and decode them in the order above. The first
+    // failure in that order returns at once and drops the reads still in flight,
+    // so a stalled later file cannot hold the caller's catalog lock.
+    let mut reads: FuturesOrdered<_> = paths.iter().map(|path| storage.get_raw(path)).collect();
     Ok(CatalogState {
-        catalogs,
-        namespaces,
-        tables,
-        columns,
-        commits,
+        catalogs: decode_snapshot_file(reads.next().await, parquet_util::read_catalogs)?,
+        namespaces: decode_snapshot_file(reads.next().await, parquet_util::read_namespaces)?,
+        tables: decode_snapshot_file(reads.next().await, parquet_util::read_tables)?,
+        columns: decode_snapshot_file(reads.next().await, parquet_util::read_columns)?,
+        commits: decode_snapshot_file(reads.next().await, parquet_util::read_commits)?,
     })
+}
+
+/// Decodes one snapshot file, dropping its raw bytes on return. A missing file is
+/// an empty table.
+fn decode_snapshot_file<T>(
+    read: Option<arco_core::Result<Bytes>>,
+    decode: impl FnOnce(&Bytes) -> Result<Vec<T>>,
+) -> Result<Vec<T>> {
+    match read {
+        Some(Ok(bytes)) => decode(&bytes),
+        Some(Err(arco_core::Error::NotFound(_) | arco_core::Error::ResourceNotFound { .. })) => {
+            Ok(Vec::new())
+        }
+        Some(Err(e)) => Err(e.into()),
+        None => Err(CatalogError::InvariantViolation {
+            message: "a catalog snapshot file was not requested".to_string(),
+        }),
+    }
 }
 
 /// Loads lineage state from the current snapshot path.

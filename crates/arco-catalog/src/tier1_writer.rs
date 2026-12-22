@@ -462,23 +462,20 @@ impl Tier1Writer {
         let mut root: RootManifest = self.read_json(CatalogPaths::ROOT_MANIFEST).await?;
         root.normalize_paths();
 
-        let catalog: CatalogDomainManifest = self
-            .read_current_domain_manifest(CatalogDomain::Catalog)
-            .await?;
-        let lineage: LineageManifest = self
-            .read_current_domain_manifest(CatalogDomain::Lineage)
-            .await?;
-        let executions: ExecutionsManifest = self.read_json(&root.executions_manifest_path).await?;
-        let search: SearchManifest = self
-            .read_current_domain_manifest(CatalogDomain::Search)
-            .await?;
+        let (catalog, lineage, executions, search) = tokio::join!(
+            self.read_current_domain_manifest(CatalogDomain::Catalog),
+            self.read_current_domain_manifest(CatalogDomain::Lineage),
+            self.read_json(&root.executions_manifest_path),
+            self.read_current_domain_manifest(CatalogDomain::Search),
+        );
 
+        // Resolve failures in the original domain order.
         Ok(CatalogManifest {
             version: root.version,
-            catalog,
-            lineage,
-            executions,
-            search,
+            catalog: catalog?,
+            lineage: lineage?,
+            executions: executions?,
+            search: search?,
             created_at: root.updated_at,
             updated_at: Utc::now(),
         })

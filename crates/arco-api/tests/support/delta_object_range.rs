@@ -60,17 +60,19 @@ impl StorageBackend for RangeProbe {
         self.count_read(path);
         let _ = RANGE_GETS.try_with(|gets| {
             let mut gets = gets.borrow_mut();
-            let index = if path == gets.pointer {
-                0
-            } else if path == gets.manifest {
-                1
-            } else {
+            let is_pointer = path == gets.pointer;
+            if !is_pointer && path != gets.manifest {
                 return;
-            };
-            if gets.conditional.is_empty() {
-                gets.before_bytes[index] += 1;
+            }
+            let [pointer, manifest] = if gets.conditional.is_empty() {
+                &mut gets.before_bytes
             } else {
-                gets.after_bytes[index] += 1;
+                &mut gets.after_bytes
+            };
+            if is_pointer {
+                *pointer += 1;
+            } else {
+                *manifest += 1;
             }
         });
         self.inner.get(path).await
@@ -231,12 +233,12 @@ async fn pinned_delta_object_range_preserves_owner_authority_and_exact_bytes() {
         .await;
     assert_eq!(
         gets.before_bytes,
-        [1, 1],
+        [2, 2],
         "pre-read catalog pointer and manifest"
     );
     assert_eq!(
         gets.after_bytes,
-        [1, 1],
+        [2, 2],
         "post-read catalog pointer and manifest"
     );
     assert_eq!(

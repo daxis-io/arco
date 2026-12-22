@@ -28,9 +28,8 @@ use uuid::Uuid;
 
 use super::{
     MAX_TABLE_READ_BYTES, UnityCatalogError, UnityCatalogResult, dataset_descriptor_response,
-    is_lowercase_sha256, json_response, load_table, load_table_from_catalog,
-    preflight_parquet_footer, sha256_hex, table_fingerprint, table_read_conflict,
-    table_read_storage_error,
+    is_lowercase_sha256, json_response, load_table, preflight_parquet_footer, sha256_hex,
+    table_fingerprint, table_read_conflict, table_read_storage_error,
 };
 use crate::audit;
 use crate::context::UnityCatalogRequestContext;
@@ -404,13 +403,7 @@ async fn authorize_snapshot(
     read: SnapshotRead,
 ) -> UnityCatalogResult<SnapshotAuthority> {
     let table_auth = authorize_table_access(state, ctx, table_id, Privilege::Select).await?;
-    let (table, columns) = load_table_from_catalog(
-        state,
-        ctx,
-        table_id,
-        matches!(read, SnapshotRead::RangeBinding),
-    )
-    .await?;
+    let (table, columns) = load_table(state, ctx, table_id).await?;
     let catalog = scoped_storage(state, ctx)?;
     let analytical =
         resolve_analytical_storage(state.managed_delta_storage.as_ref(), &catalog, &table)

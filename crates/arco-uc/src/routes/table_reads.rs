@@ -17,7 +17,7 @@ use std::sync::Arc;
 use arco_catalog::authz::privileges::Privilege;
 use arco_catalog::credential_vending::{CredentialOperation, DEFAULT_CREDENTIAL_TTL};
 use arco_catalog::storage_governance::path_normalization::GovernedPath;
-use arco_catalog::{CatalogAuthority, Column, Table};
+use arco_catalog::{Column, Table};
 use arco_core::storage::ObjectMeta;
 use arco_core::{ScopedStorage, TableFormat};
 use axum::Router;
@@ -324,28 +324,12 @@ pub(super) async fn load_table(
     ctx: &UnityCatalogRequestContext,
     table_id: &str,
 ) -> UnityCatalogResult<(Table, Vec<Column>)> {
-    load_table_from_catalog(state, ctx, table_id, false).await
-}
-
-async fn load_table_from_catalog(
-    state: &UnityCatalogState,
-    ctx: &UnityCatalogRequestContext,
-    table_id: &str,
-    single_legacy_snapshot: bool,
-) -> UnityCatalogResult<(Table, Vec<Column>)> {
     let not_found = || UnityCatalogError::NotFound {
         message: format!("table not found: {table_id}"),
     };
     let authority = authoritative_catalog_reader(state, ctx)
         .await?
         .ok_or_else(not_found)?;
-    if single_legacy_snapshot && let CatalogAuthority::Legacy { reader, .. } = &authority {
-        return reader
-            .get_table_with_columns_by_id(table_id)
-            .await
-            .map_err(map_catalog_error)?
-            .ok_or_else(not_found);
-    }
     let table = authority
         .get_table_by_id(table_id)
         .await

@@ -197,7 +197,7 @@ async fn run_external_reader(
     }
     cmd.arg("-B").arg(reader_script_path());
     if let Some(provider) = std::env::var_os("ARCO_DATAFUSION_PROOF_PROVIDER") {
-        // Preserve engine-requested spans in these small fixtures under the tenant burst limit.
+        // Avoid splitting the engine's small fixture reads into extra HTTP requests.
         cmd.arg("--provider-bin")
             .arg(provider)
             .args(["--chunk-bytes", "4096"]);
@@ -566,7 +566,9 @@ async fn external_datafusion_reads_pinned_delta_and_resumes_over_loopback_http()
     .await;
     commit_delta(&owner, &decoy.id, &reader_jwt, 0, &log).await;
     let ids = [fixture.table_id.as_str(), decoy.id.as_str()];
-    let config = preview_config(&ids, &ids);
+    let mut config = preview_config(&ids, &ids);
+    // The fixture runs several provider scans back to back against one tenant.
+    config.rate_limit.burst_size = 256;
 
     let temp = tempfile::tempdir().unwrap();
     let reader_token = temp.path().join("reader.jwt");

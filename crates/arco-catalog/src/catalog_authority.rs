@@ -24,6 +24,7 @@ use crate::idempotency::validate_uuidv7;
 use crate::parquet_util::{
     CatalogAuditRow, CatalogRecord, ColumnRecord, NamespaceRecord, TableRecord, write_audit_records,
 };
+use crate::read_model::CatalogSnapshotIdentity;
 use crate::state::CatalogState;
 use crate::state_store::projection_outbox_acks::{
     PROJECTION_OUTBOX_ACK_DOMAIN, ProjectionMaterializationStatus, ProjectionOutboxAckWriter,
@@ -31,7 +32,7 @@ use crate::state_store::projection_outbox_acks::{
     ProjectionOutboxTrimReport, ProjectionOutboxWorker,
 };
 use crate::state_store::{
-    ArcoStateReader, ArcoStateTxn, ControlMvpProjectionOutboxRecord,
+    ArcoStateAdmin, ArcoStateReader, ArcoStateTxn, ControlMvpProjectionOutboxRecord,
     ControlMvpResolvedRestoreNotice, ControlMvpRestoreParticipant, ControlMvpStateStore,
     ControlMvpTxn, ProjectionIntentV1, ProjectionIntentV2, RestoreKeyPolicy, ScanContinuation,
     ScanContinuationKey, ScanRequest, StateRestoreParticipant, StateScope, StateToken, TxnOptions,
@@ -72,6 +73,11 @@ mod commit_records;
 #[doc(hidden)]
 pub mod commit_records;
 
+#[cfg(feature = "experimental-indexed-capture")]
+mod indexed_schema;
+#[cfg(feature = "experimental-indexed-capture")]
+pub use indexed_schema::{IndexedSchemaCommit, IndexedSchemaWriter};
+
 const OBJECT_KEY_TAG: u8 = 1;
 const NAME_INDEX_KEY_TAG: u8 = 2;
 const IDEMPOTENCY_KEY_TAG: u8 = 3;
@@ -99,7 +105,11 @@ const BOUND_RECEIPT_VERSION: u32 = 3;
 const RESTORE_AUDIT_OPERATION_FAMILY: &str = "restore_domain";
 /// `actor` of the `system.catalog.audit` row of a catalog restore.
 const RESTORE_AUDIT_ACTOR: &str = "restore";
+/// Default wall-clock budget of a conflict retry loop.
 const RETRY_BUDGET: Duration = Duration::from_millis(1_500);
+/// Longest budget a deployment may configure. Requests hold a connection for up
+/// to this long plus one backoff when the catalog is contended.
+pub const MAX_CONFLICT_BUDGET: Duration = Duration::from_secs(30);
 
 /// Exponential conflict backoff with ULID-derived jitter, capped at 200-400 ms.
 fn conflict_backoff(attempt: u32) -> Duration {
@@ -111,12 +121,17 @@ fn conflict_backoff(attempt: u32) -> Duration {
 /// Records that a conflict retry loop gave up, with how many attempts fit in
 /// the budget. A caller sees only the refusal; this is how an operator tells a
 /// refusal after two attempts from one after twenty.
-fn record_conflict_exhausted(path: &'static str, attempts: u32, started: Instant) {
+fn record_conflict_exhausted(
+    path: &'static str,
+    attempts: u32,
+    started: Instant,
+    budget: Duration,
+) {
     warn!(
         path,
         attempts,
         elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
-        budget_ms = u64::try_from(RETRY_BUDGET.as_millis()).unwrap_or(u64::MAX),
+        budget_ms = u64::try_from(budget.as_millis()).unwrap_or(u64::MAX),
         "catalog conflict retry budget exhausted"
     );
 }
@@ -130,17 +145,18 @@ fn conflict_budget_exhausted(
     path: &'static str,
     attempts: u32,
     started: Instant,
+    budget: Duration,
     detail: Option<&str>,
 ) -> CatalogError {
-    record_conflict_exhausted(path, attempts, started);
-    let label = if path == "bounded_v2" {
-        "bounded"
-    } else {
-        "control"
+    record_conflict_exhausted(path, attempts, started, budget);
+    let label = match path {
+        "bounded_v2" => "bounded",
+        "indexed_schema" => "indexed",
+        _ => "control",
     };
     let mut message = format!(
         "{label} catalog conflict retry budget exhausted after {:.1} seconds",
-        RETRY_BUDGET.as_secs_f64()
+        budget.as_secs_f64()
     );
     if let Some(detail) = detail {
         message.push_str(": ");
@@ -488,6 +504,8 @@ pub struct CatalogAuthorityBindings {
     exact: Arc<BTreeMap<(String, AuthorityRoot), CatalogAuthorityEntry>>,
     read_cache_config: crate::ControlMvpReadCacheConfig,
     continuation_key: Option<ScanContinuationKey>,
+    /// `None` is the default budget.
+    conflict_budget: Option<Duration>,
 }
 
 #[derive(Debug)]
@@ -643,7 +661,35 @@ impl CatalogAuthorityBindings {
                 decoded_bytes: capacity.decoded_bytes.checked_div(roots).unwrap_or(0),
             },
             continuation_key,
+            conflict_budget: None,
         })
+    }
+
+    /// Sets the wall-clock budget of the `control/v1` conflict retry loops of
+    /// authorities built from these bindings. The default is 1.5 seconds.
+    ///
+    /// # Errors
+    ///
+    /// Returns a validation error for a zero budget or one above
+    /// [`MAX_CONFLICT_BUDGET`].
+    pub fn with_conflict_budget(mut self, budget: Duration) -> Result<Self> {
+        if budget.is_zero() || budget > MAX_CONFLICT_BUDGET {
+            return Err(CatalogError::Validation {
+                message: format!(
+                    "conflict retry budget must be above zero and at most {} ms, got {} ms",
+                    MAX_CONFLICT_BUDGET.as_millis(),
+                    budget.as_millis()
+                ),
+            });
+        }
+        self.conflict_budget = Some(budget);
+        Ok(self)
+    }
+
+    /// The wall-clock budget of the conflict retry loops.
+    #[must_use]
+    pub fn conflict_budget(&self) -> Duration {
+        self.conflict_budget.unwrap_or(RETRY_BUDGET)
     }
 
     /// Resolves one exact root family, defaulting every unlisted root to legacy.
@@ -1198,6 +1244,21 @@ impl BoundedCatalogTestCommand {
 
 #[cfg(any(test, feature = "test-utils"))]
 impl ControlCatalogAuthority {
+    /// Authenticates complete replay on the bound store to prime its read cache.
+    #[cfg(feature = "test-utils")]
+    #[doc(hidden)]
+    pub async fn test_prime_format9_replay(&self) -> Result<usize> {
+        Ok(self.store.current_projection_outbox().await?.len())
+    }
+
+    /// Returns directory, certificate and block residency in the bound cache.
+    #[cfg(feature = "test-utils")]
+    #[doc(hidden)]
+    #[must_use]
+    pub fn test_format9_replay_residency(&self) -> Option<[usize; 3]> {
+        self.store.read_cache().map(|cache| cache.test_residency())
+    }
+
     /// Prepares an exact synthetic authority-8 command before cost measurement.
     ///
     /// # Errors
@@ -1376,6 +1437,8 @@ pub struct ControlCatalogAuthority {
     projection_notifier: Arc<dyn CatalogProjectionNotifier>,
     projection_notifier_v2: Option<Arc<dyn CatalogProjectionNotifierV2>>,
     class_b_enabled: bool,
+    /// Wall-clock budget of this authority's conflict retry loops.
+    conflict_budget: Duration,
 }
 
 /// Object prefix of the `system.catalog.audit` projection, relative to an
@@ -2498,6 +2561,7 @@ impl ControlCatalogAuthority {
             #[cfg(feature = "test-utils")]
             inline_fixture: None,
             class_b_enabled: false,
+            conflict_budget: RETRY_BUDGET,
         })
     }
 
@@ -2534,7 +2598,20 @@ impl ControlCatalogAuthority {
             #[cfg(feature = "test-utils")]
             inline_fixture: None,
             class_b_enabled: false,
+            conflict_budget: RETRY_BUDGET,
         })
+    }
+
+    /// The refusal for a conflict retry loop that ran out of this authority's
+    /// budget.
+    fn budget_exhausted(
+        &self,
+        path: &'static str,
+        attempts: u32,
+        started: Instant,
+        detail: Option<&str>,
+    ) -> CatalogError {
+        conflict_budget_exhausted(path, attempts, started, self.conflict_budget, detail)
     }
 
     /// Selects the local rolling-upgrade fixture for keyed creates and point reads.
@@ -3162,6 +3239,16 @@ impl ControlCatalogAuthority {
     }
 }
 
+/// Selected registration revision used to fence a table inventory read.
+#[doc(hidden)]
+#[derive(Debug, PartialEq, Eq)]
+pub enum CatalogTableReadCut {
+    /// Published legacy catalog snapshot.
+    Legacy(CatalogSnapshotIdentity),
+    /// Selected control authority state.
+    ControlV1(StateToken),
+}
+
 impl CatalogAuthority {
     /// Constructs a legacy authority after the caller has proven it is initialized.
     ///
@@ -3223,6 +3310,7 @@ impl CatalogAuthority {
         let mut authority =
             ControlCatalogAuthority::new_with_continuation_key(storage, scope, key)?;
         authority.store = bindings.reuse_read_cache(&root, authority.store);
+        authority.conflict_budget = bindings.conflict_budget();
         Ok(Self::ControlV1(Box::new(authority)))
     }
 
@@ -3429,6 +3517,44 @@ impl CatalogAuthority {
             }
         };
         Ok(Some(result))
+    }
+
+    /// Reads all registered tables at one workspace catalog cut for storage
+    /// overlap checks. This internal inventory reads the full table catalog.
+    #[doc(hidden)]
+    pub async fn tables_at_current_cut(&self) -> Result<(CatalogTableReadCut, Vec<Table>)> {
+        match self {
+            Self::Legacy { reader, .. } => {
+                let (cut, tables) = reader.tables_at_current_cut().await?;
+                Ok((CatalogTableReadCut::Legacy(cut), tables))
+            }
+            Self::ControlV1(authority) => {
+                let token = authority.store.current_state_token().await?;
+                let reader = authority.store.read_at(token.clone()).await?;
+                let tables = scan_reader_values(reader.as_ref(), &object_prefix(TABLE_KIND))
+                    .await?
+                    .into_iter()
+                    .map(|bytes| decode_table(&bytes).map(Table::from))
+                    .collect::<Result<_>>()?;
+                Ok((CatalogTableReadCut::ControlV1(token), tables))
+            }
+        }
+    }
+
+    /// Reads the current cutoff for a previously checked registration inventory.
+    #[doc(hidden)]
+    pub async fn table_read_cut(&self) -> Result<CatalogTableReadCut> {
+        match self {
+            Self::Legacy { reader, .. } => reader
+                .current_catalog_snapshot_identity()
+                .await
+                .map(CatalogTableReadCut::Legacy),
+            Self::ControlV1(authority) => authority
+                .store
+                .current_state_token()
+                .await
+                .map(CatalogTableReadCut::ControlV1),
+        }
     }
 
     /// Gets one table by stable ID.
@@ -4851,12 +4977,38 @@ async fn create_schema(
 ) -> Result<MutationResponseV1> {
     validate_name(name, "schema")?;
     let (_, catalog_record) = resolve_catalog(txn, catalog).await?;
-    let index_key = name_index_key(SCHEMA_KIND, Some(&catalog_record.id), name);
+    stage_schema(
+        txn,
+        id,
+        catalog_record.id,
+        name,
+        description,
+        properties,
+        storage_root,
+        occurred_at_ms,
+        owner,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn stage_schema(
+    txn: &mut (impl SchemaPointTxn + ?Sized),
+    id: &str,
+    catalog_id: String,
+    name: &str,
+    description: Option<String>,
+    properties: Option<BTreeMap<String, String>>,
+    storage_root: Option<String>,
+    occurred_at_ms: i64,
+    owner: Option<&str>,
+) -> Result<MutationResponseV1> {
+    let index_key = name_index_key(SCHEMA_KIND, Some(&catalog_id), name);
     assert_name_available(txn, &index_key, "schema", name).await?;
     let record = SchemaRecordV1 {
         version: owned_record_version(owner),
         id: id.to_string(),
-        catalog_id: catalog_record.id,
+        catalog_id,
         name: name.to_string(),
         description,
         properties,
@@ -6071,7 +6223,10 @@ impl ControlCatalogAuthority {
     }
 
     fn execute(&self, frozen: FrozenMutation) -> impl Future<Output = Result<MutationResponseV1>> {
+        #[cfg(not(feature = "test-utils"))]
         let execution = self.execute_mutation(frozen);
+        #[cfg(feature = "test-utils")]
+        let execution = self.execute_mutation(frozen, None);
         // Keep qualification state out of every caller's async stack frame.
         #[cfg(feature = "test-utils")]
         let execution = Box::pin(execution);
@@ -6079,7 +6234,11 @@ impl ControlCatalogAuthority {
     }
 
     #[allow(clippy::too_many_lines)]
-    async fn execute_mutation(&self, frozen: FrozenMutation) -> Result<MutationResponseV1> {
+    async fn execute_mutation(
+        &self,
+        frozen: FrozenMutation,
+        #[cfg(feature = "test-utils")] fixture_schema_time: Option<i64>,
+    ) -> Result<MutationResponseV1> {
         match (self.class_b_enabled, frozen.decision_audit.as_ref()) {
             (true, Some(record))
                 if record.kind() == &arco_core::audit::DecisionAuditKind::Allow
@@ -6174,12 +6333,12 @@ impl ControlCatalogAuthority {
             // commit CAS; it shares the same wall-clock budget and backoff.
             let mut txn = match store.begin_control_txn(options).await {
                 Ok(txn) => txn,
-                Err(CatalogError::CasFailed { .. }) if started.elapsed() < RETRY_BUDGET => {
+                Err(CatalogError::CasFailed { .. }) if started.elapsed() < self.conflict_budget => {
                     sleep(conflict_backoff(attempt)).await;
                     continue;
                 }
                 Err(CatalogError::CasFailed { message }) => {
-                    return Err(conflict_budget_exhausted(
+                    return Err(self.budget_exhausted(
                         "control_v1",
                         attempt,
                         started,
@@ -6198,10 +6357,13 @@ impl ControlCatalogAuthority {
                     message: "no selected receipt; the activation winner may still publish".into(),
                 });
             }
+            let occurred_at_ms = Utc::now().timestamp_millis();
+            #[cfg(feature = "test-utils")]
+            let occurred_at_ms = fixture_schema_time.unwrap_or(occurred_at_ms);
             let response = apply_command(
                 &mut txn,
                 &frozen.command,
-                Utc::now().timestamp_millis(),
+                occurred_at_ms,
                 owner.as_deref(),
                 owners_allowed,
             )
@@ -6255,16 +6417,11 @@ impl ControlCatalogAuthority {
                     record_conflict_recovered("control_v1", attempt, started);
                     return Ok(response);
                 }
-                Err(CatalogError::CasFailed { .. }) if started.elapsed() < RETRY_BUDGET => {
+                Err(CatalogError::CasFailed { .. }) if started.elapsed() < self.conflict_budget => {
                     sleep(conflict_backoff(attempt)).await;
                 }
                 Err(CatalogError::CasFailed { .. }) => {
-                    return Err(conflict_budget_exhausted(
-                        "control_v1",
-                        attempt,
-                        started,
-                        None,
-                    ));
+                    return Err(self.budget_exhausted("control_v1", attempt, started, None));
                 }
                 Err(error) => return Err(error),
             }
@@ -6298,7 +6455,7 @@ impl ControlCatalogAuthority {
                 Ok(txn) => txn,
                 Err(
                     CatalogError::CasFailed { .. } | CatalogError::AmbiguousAuthorityOutcome { .. },
-                ) if started.elapsed() < RETRY_BUDGET => {
+                ) if started.elapsed() < self.conflict_budget => {
                     sleep(conflict_backoff(attempt)).await;
                     continue;
                 }
@@ -6306,7 +6463,7 @@ impl ControlCatalogAuthority {
                     CatalogError::CasFailed { message }
                     | CatalogError::AmbiguousAuthorityOutcome { message },
                 ) => {
-                    return Err(conflict_budget_exhausted(
+                    return Err(self.budget_exhausted(
                         "bounded_v2",
                         attempt,
                         started,
@@ -6366,16 +6523,11 @@ impl ControlCatalogAuthority {
                     record_conflict_recovered("bounded_v2", attempt, started);
                     return Ok(response);
                 }
-                Err(CatalogError::CasFailed { .. }) if started.elapsed() < RETRY_BUDGET => {
+                Err(CatalogError::CasFailed { .. }) if started.elapsed() < self.conflict_budget => {
                     sleep(conflict_backoff(attempt)).await;
                 }
                 Err(CatalogError::CasFailed { .. }) => {
-                    return Err(conflict_budget_exhausted(
-                        "bounded_v2",
-                        attempt,
-                        started,
-                        None,
-                    ));
+                    return Err(self.budget_exhausted("bounded_v2", attempt, started, None));
                 }
                 Err(error) => return Err(error),
             }
@@ -8501,7 +8653,8 @@ mod conflict_retry_observability_tests {
         let started = Instant::now()
             .checked_sub(Duration::from_millis(1_700))
             .unwrap();
-        let rendered = captured(|| record_conflict_exhausted("control_v1", 3, started));
+        let rendered =
+            captured(|| record_conflict_exhausted("control_v1", 3, started, RETRY_BUDGET));
         assert!(rendered.contains("WARN"), "{rendered}");
         assert!(rendered.contains("attempts=3"), "{rendered}");
         assert!(rendered.contains("budget_ms=1500"), "{rendered}");
@@ -8518,13 +8671,14 @@ mod conflict_retry_observability_tests {
     #[test]
     fn exhaustion_is_a_distinct_error_that_keeps_the_established_message() {
         let started = Instant::now();
-        let control = conflict_budget_exhausted("control_v1", 2, started, None);
+        let control = conflict_budget_exhausted("control_v1", 2, started, RETRY_BUDGET, None);
         assert!(
             matches!(&control, CatalogError::ConflictBudgetExhausted { message }
                 if message == "control catalog conflict retry budget exhausted after 1.5 seconds"),
             "{control:?}"
         );
-        let bounded = conflict_budget_exhausted("bounded_v2", 2, started, Some("head moved"));
+        let bounded =
+            conflict_budget_exhausted("bounded_v2", 2, started, RETRY_BUDGET, Some("head moved"));
         assert!(
             matches!(&bounded, CatalogError::ConflictBudgetExhausted { message }
                 if message == "bounded catalog conflict retry budget exhausted after 1.5 seconds: head moved"),
@@ -8535,10 +8689,58 @@ mod conflict_retry_observability_tests {
     #[test]
     fn building_the_exhaustion_error_also_records_the_attempts() {
         let rendered = captured(|| {
-            let _ = conflict_budget_exhausted("control_v1", 2, Instant::now(), None);
+            let _ = conflict_budget_exhausted("control_v1", 2, Instant::now(), RETRY_BUDGET, None);
         });
         assert!(rendered.contains("attempts=2"), "{rendered}");
         assert!(rendered.contains("path=\"control_v1\""), "{rendered}");
+    }
+
+    #[test]
+    fn the_configured_budget_is_what_the_log_and_the_message_report() {
+        let three = Duration::from_secs(3);
+        let rendered = captured(|| {
+            let _ = conflict_budget_exhausted("control_v1", 4, Instant::now(), three, None);
+        });
+        assert!(rendered.contains("budget_ms=3000"), "{rendered}");
+        let error = conflict_budget_exhausted("control_v1", 4, Instant::now(), three, None);
+        assert!(
+            matches!(&error, CatalogError::ConflictBudgetExhausted { message }
+                if message == "control catalog conflict retry budget exhausted after 3.0 seconds"),
+            "{error:?}"
+        );
+    }
+
+    #[test]
+    fn bindings_keep_the_established_budget_unless_one_is_set() {
+        assert_eq!(
+            CatalogAuthorityBindings::default().conflict_budget(),
+            Duration::from_millis(1_500)
+        );
+        let bindings = CatalogAuthorityBindings::default()
+            .with_conflict_budget(Duration::from_secs(3))
+            .unwrap();
+        assert_eq!(bindings.conflict_budget(), Duration::from_secs(3));
+    }
+
+    #[test]
+    fn a_budget_of_zero_or_beyond_the_cap_is_refused() {
+        for budget in [
+            Duration::ZERO,
+            MAX_CONFLICT_BUDGET + Duration::from_millis(1),
+        ] {
+            let error = CatalogAuthorityBindings::default()
+                .with_conflict_budget(budget)
+                .unwrap_err();
+            assert!(
+                matches!(error, CatalogError::Validation { .. }),
+                "{error:?}"
+            );
+        }
+        assert!(
+            CatalogAuthorityBindings::default()
+                .with_conflict_budget(MAX_CONFLICT_BUDGET)
+                .is_ok()
+        );
     }
 
     #[test]

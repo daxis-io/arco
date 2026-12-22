@@ -241,6 +241,11 @@ the journal, retention and lock namespaces. These fresh validation reads remain
 part of request cost. One engine publication PUT does not imply one total storage
 request or a qualified latency improvement through this wrapper.
 
+For a bounded read of the indexed HEAD itself, the wrapper returns the original
+bytes and version it used to authenticate the selected root. This removes the
+second HEAD body GET. The per-operation registry, claim and layout checks still
+run, and a later conditional write uses the exact version returned by the read.
+
 This is opt-in library bootstrap, not catalog serving admission. Existing CLI,
 API command dispatch, production tokens, authorization, retention and GC still
 need reviewed indexed composition. Existing metastores are not migrated, and no

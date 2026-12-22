@@ -1,9 +1,14 @@
 //! Audit helpers for UC facade authz and credential decisions.
 
 use crate::context::UnityCatalogRequestContext;
+use crate::error::{UnityCatalogError, UnityCatalogResult};
 use crate::state::UnityCatalogState;
+use arco_catalog::StateToken;
 use arco_catalog::credential_vending::{CredentialDecision, CredentialVendingDecision};
-use arco_core::audit::{AuditAction, AuditEvent};
+use arco_core::audit::{
+    AuditAction, AuditEvent, DecisionAuditClass, DecisionAuditFields, DecisionAuditKind,
+    DecisionAuditOutcome, DecisionAuditRecord, DecisionAuditScope, DecisionAuditSubmission,
+};
 use sha2::{Digest, Sha256};
 
 /// Authz allow reason.
@@ -118,6 +123,66 @@ pub(crate) fn emit_credentials_decision(
         &decision.reason_code,
         Some(decision.audit_event_id.as_str()),
     );
+}
+
+/// Acknowledges a privileged mint attempt before the provider can issue a session.
+pub(crate) async fn admit_s3_table_read(
+    state: &UnityCatalogState,
+    ctx: &UnityCatalogRequestContext,
+    table_id: &str,
+    watermark: &str,
+    identity_cut: Option<&StateToken>,
+) -> UnityCatalogResult<DecisionAuditRecord> {
+    let storage = ctx.scoped_storage(state.storage.clone())?;
+    let attempt = DecisionAuditRecord::new(
+        DecisionAuditKind::Attempt,
+        DecisionAuditFields {
+            scope: DecisionAuditScope::new(storage.scope()),
+            request_id: ctx.request_id.clone(),
+            principal: actor_from_ctx(ctx),
+            securable: format!("TABLE:{table_id}"),
+            privilege: "SELECT".into(),
+            reason: "s3_table_read_admitted".into(),
+            allow_via: None,
+            watermark: watermark.into(),
+            identity_cut: identity_cut.map(|cut| cut.authority_manifest_id().to_owned()),
+            operation: "uc_s3_table_read_mint".into(),
+        },
+    );
+    if matches!(
+        state
+            .durable_audit
+            .submit(DecisionAuditClass::A, &attempt)
+            .await,
+        Ok(DecisionAuditSubmission::Accepted)
+    ) {
+        return Ok(attempt);
+    }
+    emit_credentials_deny(state, ctx, table_id, "audit_unavailable");
+    Err(UnityCatalogError::ServiceUnavailable {
+        message: "audit_unavailable".into(),
+    })
+}
+
+/// Records a known mint outcome when the sink is available.
+pub(crate) async fn record_s3_mint_outcome(
+    state: &UnityCatalogState,
+    attempt: &DecisionAuditRecord,
+    outcome: DecisionAuditOutcome,
+) {
+    if !matches!(
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            state.durable_audit.record_outcome(attempt, outcome),
+        )
+        .await,
+        Ok(Ok(_))
+    ) {
+        tracing::warn!(
+            attempt_id = attempt.id(),
+            "S3 mint audit outcome was not acknowledged"
+        );
+    }
 }
 
 /// Emits a credential vending deny event for a denial made before the

@@ -39,6 +39,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          fetch-depth: 0
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@4be9e76fd7c4901c61fb841f559994984270fce7 # stable
         with:
@@ -49,12 +50,42 @@ jobs:
           python-version: '3.11'
       - name: Install protobuf compiler
         run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
-      - name: Check the experimental protocol and actual HTTP shape
+      - name: Measure matched Catalog fold cost and verify HTTP shape
+        env:
+          EXPECTED_HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
         run: |
           set -euo pipefail
           export CARGO_TARGET_DIR="$RUNNER_TEMP/indexed-catalog-target"
           mkdir -p receipts
+          test "$(git rev-parse HEAD)" = "$EXPECTED_HEAD"
           git rev-parse HEAD | tee receipts/source-sha.txt
+          rustc -vV > receipts/fold-cost-rustc.txt
+          ARCO_FOLD_BUILD_SHA="$(cat receipts/source-sha.txt)" \
+            cargo build --locked --manifest-path "$MANIFEST" -j 2 --example loopback
+          target="$(cargo metadata --locked --manifest-path "$MANIFEST" --no-deps --format-version 1 |
+            python3 -c 'import json, sys; print(json.load(sys.stdin)["target_directory"])')"
+          sha256sum "$target/debug/examples/loopback" | tee receipts/binary.sha256
+          python3 -B experiments/incremental-catalog-probe/scripts/loopback.py \
+            --executable "$target/debug/examples/loopback" > receipts/loopback.json
+          python3 -B experiments/incremental-catalog-probe/scripts/loopback.py --framed \
+            --executable "$target/debug/examples/loopback" > receipts/loopback-framed.json
+          python3 -B experiments/incremental-catalog-probe/scripts/fold_cost.py \
+            --executable "$target/debug/examples/loopback" \
+            --fixture-diff receipts/fold-cost-fixture.patch > receipts/fold-cost.json
+          sha256sum receipts/fold-cost.json receipts/fold-cost-fixture.patch > receipts/fold-cost.sha256
+          sha256sum --check receipts/binary.sha256 receipts/fold-cost.sha256
+          git diff --exit-code
+      - name: Verify the indexed schema command and measure storage work
+        run: |
+          set -euo pipefail
+          export CARGO_TARGET_DIR="$RUNNER_TEMP/indexed-catalog-target"
+          ARCO_INDEXED_SCHEMA_REPORT_DIR="$PWD/receipts" \
+            cargo test --locked -p arco-catalog --features test-utils,experimental-indexed-capture \
+              --lib -j 2 catalog_authority::indexed_schema::tests 2>&1 | tee receipts/indexed-schema-command.log
+      - name: Check the experimental protocol
+        run: |
+          set -euo pipefail
+          export CARGO_TARGET_DIR="$RUNNER_TEMP/indexed-catalog-target"
           python3 -B experiments/incremental-catalog-probe/vectors/check_v3.py
           python3 -B experiments/incremental-catalog-probe/vectors/check_checkpoint.py
           python3 -B experiments/incremental-catalog-probe/vectors/check_head_frame.py
@@ -90,15 +121,6 @@ jobs:
           ARCO_COMMIT_RECORD_REPORT="$PWD/receipts/commit-record-scaling.json" \
           ARCO_CODEC_CAPACITY_REPORT="$PWD/receipts/codec-capacity.json" \
             cargo test --locked --manifest-path "$MANIFEST" -j 2
-          cargo build --locked --manifest-path "$MANIFEST" -j 2 --example loopback
-          target="$(cargo metadata --locked --manifest-path "$MANIFEST" --no-deps --format-version 1 |
-            python3 -c 'import json, sys; print(json.load(sys.stdin)["target_directory"])')"
-          sha256sum "$target/debug/examples/loopback" | tee receipts/binary.sha256
-          python3 -B experiments/incremental-catalog-probe/scripts/loopback.py \
-            --executable "$target/debug/examples/loopback" > receipts/loopback.json
-          python3 -B experiments/incremental-catalog-probe/scripts/loopback.py --framed \
-            --executable "$target/debug/examples/loopback" > receipts/loopback-framed.json
-          sha256sum --check receipts/binary.sha256
           git diff --exit-code
       - name: Retain synthetic protocol receipts
         if: always()

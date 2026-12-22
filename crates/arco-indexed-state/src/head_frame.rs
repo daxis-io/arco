@@ -216,6 +216,7 @@ mod tests {
             revision: 0,
             logical_id: "a".repeat(64),
             state,
+            committed_at_ms: None,
         };
         let head = Head {
             format: crate::FORMAT.into(),

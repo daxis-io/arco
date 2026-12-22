@@ -259,6 +259,54 @@ async fn legacy_table_reads_storage_cost_by_rows() {
     assert_eq!(cost, legacy_cost(), "point read");
 }
 
+/// Republishes the current catalog manifest with a new timestamp, so the next
+/// read selects a snapshot identity that no earlier request has seen. The
+/// permission ledger does not change, so only the catalog read is cold.
+async fn republish_catalog_manifest(backend: &ObservedReads) {
+    let pointer_path = format!("tenant={TENANT}/workspace={WORKSPACE}{CATALOG_POINTER}");
+    let bytes = backend.inner.get(&pointer_path).await.expect("pointer");
+    let mut pointer: Value = serde_json::from_slice(&bytes).expect("pointer JSON");
+    let current = pointer["manifestPath"].as_str().expect("manifest path");
+    let scoped = |path: &str| format!("tenant={TENANT}/workspace={WORKSPACE}/{path}");
+    let bytes = backend.inner.get(&scoped(current)).await.expect("manifest");
+    let mut manifest: Value = serde_json::from_slice(&bytes).expect("manifest JSON");
+    manifest["updatedAt"] = json!("2030-01-01T00:00:00Z");
+    let republished = current.replace(".json", "-republished.json");
+    pointer["manifestPath"] = json!(republished);
+    for (path, value) in [(scoped(&republished), manifest), (pointer_path, pointer)] {
+        let bytes = Bytes::from(serde_json::to_vec(&value).expect("encode"));
+        backend
+            .inner
+            .put(&path, bytes, WritePrecondition::None)
+            .await
+            .expect("republish");
+    }
+}
+
+/// Each HTTP request builds its own authority and reader. The permission view
+/// is compiled beforehand, so `cold` and `warm` differ only in whether an
+/// earlier request has already read this catalog snapshot.
+#[tokio::test(start_paused = true)]
+async fn legacy_table_reads_storage_cost_cold_and_warm() {
+    let source = Arc::new(MemoryBackend::new());
+    let storage = seed_scope(&source, TENANT).await;
+    create_sales(&router(&source), &storage, TENANT).await;
+
+    for uri in [TABLES.to_string(), format!("{TABLES}/orders")] {
+        let backend =
+            ObservedReads::copy_of(&source, TracingMemoryBackend::with_latency(LATENCY)).await;
+        let app = backend.router();
+        let (expected, _) = measure(&app, &backend, &uri).await;
+        republish_catalog_manifest(&backend).await;
+        for (round, expected_cost) in [("cold", legacy_cost()), ("warm", legacy_cost())] {
+            let (body, cost) = measure(&app, &backend, &uri).await;
+            println!("legacy_table_read_cost {round} {uri}: {cost:?}");
+            assert_eq!(body, expected, "{round} {uri}");
+            assert_eq!(cost, expected_cost, "{round} {uri}");
+        }
+    }
+}
+
 /// Drops `orders` after a request has captured the catalog pointer. The
 /// response still describes `orders`, so its columns must be the ones from
 /// that same snapshot.

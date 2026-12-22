@@ -31,6 +31,8 @@ enum Fault {
     UnusableClaimToken,
     DeliverBeforeClaim,
     DeliverAfterClaim,
+    DelaySeal,
+    DeliverDelayedSeal,
     #[cfg(feature = "test-utils")]
     ExitAfterPublication,
 }
@@ -54,6 +56,7 @@ struct RecoveryBackend<B = MemoryBackend> {
     fault: Mutex<Option<Fault>>,
     original: Mutex<Option<PointerPut>>,
     late_result: Mutex<Option<WriteResult>>,
+    delayed_seal: Mutex<Option<PointerPut>>,
     publications: AtomicUsize,
     claims: AtomicUsize,
     unsupported: AtomicBool,
@@ -86,6 +89,7 @@ impl<B: StorageBackend> RecoveryBackend<B> {
             fault: Mutex::default(),
             original: Mutex::default(),
             late_result: Mutex::default(),
+            delayed_seal: Mutex::default(),
             publications: AtomicUsize::default(),
             claims: AtomicUsize::default(),
             unsupported: AtomicBool::default(),
@@ -303,7 +307,9 @@ impl<B: StorageBackend> StorageBackend for RecoveryBackend<B> {
                     | Fault::ExpireAfterClaim
                     | Fault::UnusableClaimToken
                     | Fault::DeliverBeforeClaim
-                    | Fault::DeliverAfterClaim,
+                    | Fault::DeliverAfterClaim
+                    | Fault::DelaySeal
+                    | Fault::DeliverDelayedSeal,
                 ) if !publication => fault.take(),
                 _ => None,
             }
@@ -318,6 +324,21 @@ impl<B: StorageBackend> StorageBackend for RecoveryBackend<B> {
                     AfterLoss::LoseReplacement => Fault::LosePublication { apply: true },
                 });
                 return Err(lost_reply());
+            }
+            Some(Fault::DelaySeal) => {
+                *self.delayed_seal.lock().unwrap() = Some(PointerPut {
+                    path: path.into(),
+                    bytes,
+                    condition,
+                });
+                return Err(lost_reply());
+            }
+            Some(Fault::DeliverDelayedSeal) => {
+                let delayed = self.delayed_seal.lock().unwrap().take().unwrap();
+                assert!(matches!(
+                    delayed.deliver(&self.inner).await?,
+                    WriteResult::Success { .. }
+                ));
             }
             Some(Fault::RejectPublication) => {
                 let before = self.inner.get(path).await?;
@@ -1522,5 +1543,44 @@ async fn durable_push_blocks_legacy_bootstrap_after_reservation_reply_loss() -> 
     let selected = pointer::read(&storage, ReadPointer::Claim).await?;
     assert!(matches!(selected.decoded.logical, LogicalPointer::Pending));
     assert!(selected.decoded.claim().is_none());
+    Ok(())
+}
+
+#[tokio::test]
+async fn durable_push_recognizes_an_older_seal_that_wins_during_another_takeover() -> Result<()> {
+    let (compactor, storage, backend, paths) = durable_fixture().await?;
+    let operation = Ulid::new();
+    backend.arm(Fault::LosePublication { apply: false });
+    assert_indeterminate(
+        compactor
+            .start_durable_claimed_push(operation, paths, &BTreeSet::new())
+            .await,
+    );
+    backend.arm(Fault::DelaySeal);
+    assert_indeterminate(
+        MicroCompactor::new(storage.clone())
+            .recover_durable_claimed_push(operation)
+            .await,
+    );
+    backend.arm(Fault::DeliverDelayedSeal);
+    assert_indeterminate(
+        MicroCompactor::new(storage.clone())
+            .recover_durable_claimed_push(operation)
+            .await,
+    );
+    let receipt = MicroCompactor::new(storage.clone())
+        .recover_durable_claimed_push(operation)
+        .await?;
+    assert!(matches!(
+        backend.original().deliver(&backend.inner).await?,
+        WriteResult::PreconditionFailed { .. }
+    ));
+    assert_eq!(
+        pointer::read(&storage, ReadPointer::Claim)
+            .await?
+            .physical_version,
+        Some(receipt.pointer_version)
+    );
+    assert_eq!(backend.publications.load(Ordering::SeqCst), 2);
     Ok(())
 }

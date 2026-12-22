@@ -271,8 +271,10 @@ a 256 KiB journal limit, 1 MiB snapshot limit, and 64 KiB ledger entry limit.
 Snapshot lengths and digests bind the staged candidate and its predecessor to
 the exact logical pointer bytes recorded before each publication CAS.
 
-A lost takeover reply is recoverable when the pointer has the recorded
-takeover acquisition and the exact unchanged predecessor. A restart that
+A lost takeover reply is recoverable when the pointer has a recorded
+takeover acquisition and the exact unchanged predecessor. The journal retains
+up to 64 takeover identities so delayed claims can still be attributed after
+a newer recovery races them. A restart that
 finds replacement admission spent either verifies the selected replacement or
 seals its recorded condition and returns an indeterminate outcome. A crash
 during reservation or staging can leave a record without original admission.

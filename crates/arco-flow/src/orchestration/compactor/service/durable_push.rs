@@ -23,6 +23,7 @@ use std::collections::BTreeSet;
 
 const JOURNAL_PATH: &str = "state/orchestration/push-attempt.json";
 const JOURNAL_LIMIT: usize = 256 * 1024;
+const MAX_SEAL_CLAIMS: usize = 64;
 pub(super) const MAX_SNAPSHOT_BYTES: usize = 1024 * 1024;
 pub(super) const MAX_EVENT_BYTES: usize = 64 * 1024;
 
@@ -34,7 +35,7 @@ struct Journal {
     workspace: String,
     operation: String,
     owner: (u64, String),
-    prior_seal: Option<(u64, String)>,
+    seal_claims: Vec<(u64, String)>,
     original: Option<PreparedPut>,
     replacement: Option<PreparedPut>,
     receipt_version: Option<String>,
@@ -226,7 +227,7 @@ impl MicroCompactor {
             workspace: self.storage.workspace_id().into(),
             operation,
             owner: identity,
-            prior_seal: None,
+            seal_claims: Vec::new(),
             original: None,
             replacement: None,
             receipt_version: None,
@@ -392,12 +393,11 @@ impl MicroCompactor {
         // A lost seal reply is recoverable only from an exact claim recorded
         // before the seal and the unchanged, independently verified predecessor.
         let sealed = sequence.get() > put_owner.0
-            && (observed_owner == acquisition_ref(&journal.record.owner)
-                || journal
-                    .record
-                    .prior_seal
-                    .as_ref()
-                    .is_some_and(|seal| observed_owner == acquisition_ref(seal)))
+            && journal
+                .record
+                .seal_claims
+                .iter()
+                .any(|seal| observed_owner == acquisition_ref(seal))
             && version != active.matches_version;
         if !(sealed || observed_owner == put_owner && version == active.matches_version) {
             return Err(refused(
@@ -410,7 +410,12 @@ impl MicroCompactor {
         let attempted_version = active.matches_version.clone();
         let delta_id = active.delta_id.clone();
         let mut record = journal.record;
-        record.prior_seal = sealed.then(|| (sequence.get(), acquisition.to_owned()));
+        if record.seal_claims.len() == MAX_SEAL_CLAIMS {
+            return Err(refused("durable push seal-claim history exhausted"));
+        }
+        // An older seal can still be in flight when a newer owner plans its
+        // own CAS. Keep both identities until selection proves which one won.
+        record.seal_claims.push(identity.clone());
         record.owner = identity;
         claim::validate_lock(&self.storage, lease).await?;
         let fenced = write_journal(
@@ -638,6 +643,15 @@ async fn read_journal(storage: &ScopedStorage) -> Result<Option<StoredJournal>> 
         || record.owner.0 == 0
         || record.owner.1.is_empty()
         || record.operation.parse::<Ulid>().is_err()
+        || record.seal_claims.len() > MAX_SEAL_CLAIMS
+        || record
+            .seal_claims
+            .iter()
+            .any(|(sequence, id)| *sequence == 0 || *sequence > record.owner.0 || id.is_empty())
+        || record
+            .seal_claims
+            .windows(2)
+            .any(|pair| matches!(pair, [a, b] if a.0 >= b.0))
         || record.original.is_none()
             && (record.replacement.is_some() || record.receipt_version.is_some())
     {

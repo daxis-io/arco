@@ -4687,7 +4687,15 @@ fn freeze_mutation(
     let mut request = command_value(command);
     if let Some(TableExpectation::ExistingWithFormat { format, .. }) = table_expectation(command) {
         // A receipt may answer a format-bound request only if the committed write had that guard.
-        request["expected_format"] = serde_json::Value::String(format.as_str().to_string());
+        let fields = request
+            .as_object_mut()
+            .ok_or_else(|| CatalogError::InvariantViolation {
+                message: "table mutation request is not a JSON object".to_string(),
+            })?;
+        fields.insert(
+            "expected_format".to_string(),
+            serde_json::Value::String(format.as_str().to_string()),
+        );
     }
     let canonical = serde_json::to_vec(&request).map_err(|error| serialization_error(&error))?;
     let digest = sha256_hex(&canonical);

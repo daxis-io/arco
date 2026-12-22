@@ -1211,7 +1211,7 @@ async fn an_unsafe_or_different_binding_does_not_start() {
             c.jwt.rs256_public_key_pem = Some("not a key".into());
         }),
         ("two keys", |c| {
-            c.jwt.rs256_public_key_pem = Some("k".into())
+            c.jwt.rs256_public_key_pem = Some("k".into());
         }),
         ("iceberg", |c| c.iceberg.enabled = true),
         ("unity catalog", |c| c.unity_catalog.enabled = true),

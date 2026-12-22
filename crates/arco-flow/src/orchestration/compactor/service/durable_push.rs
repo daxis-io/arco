@@ -1,7 +1,7 @@
 //! One CAS-protected journal per dedicated push workspace. See the public
 //! entry points for the retention and recovery contract.
 
-use std::any::TypeId;
+use std::{any::TypeId, collections::BTreeSet};
 
 use arco_core::{
     DistributedLock, MemoryBackend, ScopedStorage, StorageBackend, WritePrecondition, WriteResult,
@@ -19,7 +19,6 @@ use super::{
 };
 use crate::orchestration::compactor::pointer::{DecodedPointer, claim};
 use crate::paths::{orchestration_compaction_lock_path, orchestration_manifest_snapshot_path};
-use std::collections::BTreeSet;
 
 const JOURNAL_PATH: &str = "state/orchestration/push-attempt.json";
 const JOURNAL_LIMIT: usize = 256 * 1024;
@@ -99,7 +98,8 @@ impl MicroCompactor {
     ///
     /// Keep the operation ID outside the compactor and call
     /// [`Self::recover_durable_claimed_push`] with it after interruption or an uncertain reply.
-    /// Only start new work after the prior operation has returned its receipt. The caller must
+    /// Start new work with an increasing ULID after the prior operation has returned its receipt.
+    /// The caller must
     /// exclude legacy writers, restore, and reclamation of the journal, ledger, staged snapshots
     /// and projection artifacts. Replay follows selected ancestry and never uses the journal to
     /// select a proposal. The fixed journal retains the latest operation through acknowledgment.
@@ -195,13 +195,13 @@ impl MicroCompactor {
         let identity = lease_identity(lease)?;
         let observed = pointer::read(&self.storage, ReadPointer::DurableClaim).await?;
         if let Some(prior) = &prior {
-            if prior.record.receipt_version.is_none()
-                || prior.record.operation == operation
-                || identity.0 <= prior.record.owner.0
-            {
+            if prior.record.receipt_version.is_none() || identity.0 <= prior.record.owner.0 {
                 return Err(refused(
                     "workspace journal requires recovery of its current operation",
                 ));
+            }
+            if operation <= prior.record.operation {
+                return Err(refused("new operation must advance the durable push ULID"));
             }
         } else if observed.decoded.claim().is_some() {
             return Err(refused("claimed workspace has no durable push journal"));
@@ -642,7 +642,10 @@ async fn read_journal(storage: &ScopedStorage) -> Result<Option<StoredJournal>> 
         || record.workspace != storage.workspace_id()
         || record.owner.0 == 0
         || record.owner.1.is_empty()
-        || record.operation.parse::<Ulid>().is_err()
+        || !record
+            .operation
+            .parse::<Ulid>()
+            .is_ok_and(|id| id.to_string() == record.operation)
         || record.seal_claims.len() > MAX_SEAL_CLAIMS
         || record
             .seal_claims

@@ -2864,6 +2864,7 @@ impl MicroCompactor {
         }
     }
 
+    #[allow(clippy::too_many_lines)] // Keep attempt admission with the final pointer CAS.
     async fn publish_claimed_push(
         &self,
         manifest: &OrchestrationManifest,

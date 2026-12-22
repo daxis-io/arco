@@ -210,6 +210,7 @@ impl<B: StorageBackend> StorageBackend for RecoveryBackend<B> {
         self.inner.get_range(path, range).await
     }
 
+    #[allow(clippy::too_many_lines)] // Fault order follows the intercepted backing-store PUT.
     async fn put(
         &self,
         path: &str,
@@ -1017,6 +1018,10 @@ async fn push_publish_recovery_wrapper_preserves_a_concurrent_lease_during_error
 
 const DURABLE_JOURNAL: &str = "state/orchestration/push-attempt.json";
 
+fn next_operation(prior: Ulid) -> Ulid {
+    Ulid::from(u128::from(prior) + 1)
+}
+
 fn assert_indeterminate(result: Result<CompactionResult>) -> Error {
     let error = result.expect_err("durable acknowledgement must fail closed");
     assert!(
@@ -1035,7 +1040,7 @@ async fn durable_fixture() -> Result<(
     let backend = Arc::new(RecoveryBackend::default());
     let (compactor, storage) = create_test_compactor_with_backend(backend.clone()).await?;
     compactor
-        .start_durable_claimed_push(Ulid::new(), vec![], &BTreeSet::new())
+        .start_durable_claimed_push(Ulid::from(1_u128), vec![], &BTreeSet::new())
         .await?;
     backend.publications.store(0, Ordering::SeqCst);
     backend.original.lock().unwrap().take();
@@ -1083,7 +1088,7 @@ async fn durable_push_recovers_exact_original_receipt_and_rejects_replay() -> Re
     assert_eq!(result.delta_id, retry.delta_id);
     assert_indeterminate(
         rebuilt
-            .start_durable_claimed_push(Ulid::new(), paths, &BTreeSet::new())
+            .start_durable_claimed_push(next_operation(operation), paths, &BTreeSet::new())
             .await,
     );
     assert_eq!(backend.publications.load(Ordering::SeqCst), 1);
@@ -1393,7 +1398,7 @@ async fn durable_push_terminal_cas_preserves_concurrent_successor_and_releases_l
     let read = MicroCompactor::new(storage.clone());
     let receipt = read.recover_durable_claimed_push(operation).await?;
     let paths = write_events(&storage, make_history_run_events(8)).await?;
-    let successor = Ulid::new();
+    let successor = next_operation(operation);
     let result = read
         .start_durable_claimed_push(successor, paths, &BTreeSet::new())
         .await?;
@@ -1402,6 +1407,16 @@ async fn durable_push_terminal_cas_preserves_concurrent_successor_and_releases_l
         stale_terminal.deliver(&backend.inner).await?,
         WriteResult::PreconditionFailed { .. }
     ));
+    let later_paths = write_events(&storage, make_history_run_events(9)).await?;
+    let stale_start = assert_indeterminate(
+        read.start_durable_claimed_push(operation, later_paths, &BTreeSet::new())
+            .await,
+    );
+    assert!(
+        stale_start
+            .to_string()
+            .contains("must advance the durable push ULID")
+    );
     assert_indeterminate(read.recover_durable_claimed_push(operation).await);
     assert_eq!(
         read.recover_durable_claimed_push(successor)

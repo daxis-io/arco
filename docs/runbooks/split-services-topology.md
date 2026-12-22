@@ -254,8 +254,8 @@ reclamation excluded throughout the request.
 and owns the workspace lease through the result. Keep the ULID before starting.
 After an interruption or indeterminate result, call
 `MicroCompactor::recover_durable_claimed_push` with that ULID and the same scoped
-storage. Recovery acquires a fresh lease. Start another operation only after
-receiving the current receipt. Both entry points require MemoryBackend outside
+storage. Recovery acquires a fresh lease. Start another operation with a strictly
+increasing ULID only after receiving the current receipt. Both entry points require MemoryBackend outside
 unit tests. The subprocess test uses a single-owner disk backend to retain the
 same object bodies and versions across process exit.
 

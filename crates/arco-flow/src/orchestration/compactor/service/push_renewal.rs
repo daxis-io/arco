@@ -102,10 +102,8 @@ impl MicroCompactor {
 }
 
 async fn settle(lease: &mut LockGuard<dyn StorageBackend>, period: &ConfirmedPeriod) -> Result<()> {
-    match lease.settle_renewals(DEFAULT_LOCK_TTL).await? {
-        Some(confirmed) => period.renew(confirmed),
-        None => period.check(),
-    }
+    let settled = lease.settle_renewals(DEFAULT_LOCK_TTL).await?;
+    settled.map_or_else(|| period.check(), |confirmed| period.renew(confirmed))
 }
 
 /// Waits a third of a full period, or less when a failure or a late confirmation has

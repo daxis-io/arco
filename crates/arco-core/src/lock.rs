@@ -1041,7 +1041,7 @@ impl<S: StorageBackend + ?Sized> LockGuard<S> {
     /// Every unconfirmed renewal is conditional on `self.version`. Seeing any other
     /// version, or replacing that one, proves they cannot land anymore. An expired
     /// record at that version still has to be replaced. Other acquisitions are only read.
-    async fn release_unsettled(&mut self) -> Result<()> {
+    async fn release_unsettled(&self) -> Result<()> {
         let mut failure = Error::storage("lock release is unresolved");
         for _ in 0..SETTLE_ATTEMPTS {
             let (bytes, version, mut record) = match self.read_versioned().await {
@@ -1132,7 +1132,7 @@ impl<S: StorageBackend + ?Sized> Drop for LockGuard<S> {
 
             if !self.unconfirmed_renewals.is_empty() {
                 // The dropped renewal may already be on its way to storage.
-                let mut unsettled = Self {
+                let unsettled = Self {
                     storage: self.storage.clone(),
                     lock_path: self.lock_path.clone(),
                     holder_id: self.holder_id.clone(),

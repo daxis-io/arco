@@ -680,7 +680,7 @@ async fn fresh_physical_allocation_cannot_be_addressed_by_old_scope_write() -> R
     let empty_replay = precondition_version(
         fresh_backend
             .put(
-                old_pointer_write.path.clone(),
+                &old_pointer_write.path,
                 old_pointer_write.data.clone(),
                 old_pointer_write.precondition.clone(),
             )
@@ -709,7 +709,7 @@ async fn fresh_physical_allocation_cannot_be_addressed_by_old_scope_write() -> R
     let provisioned_replay = precondition_version(
         fresh_backend
             .put(
-                old_pointer_write.path.clone(),
+                &old_pointer_write.path,
                 old_pointer_write.data.clone(),
                 old_pointer_write.precondition.clone(),
             )
@@ -913,7 +913,7 @@ async fn lower_layer_version_tokens_bind_physical_allocation_and_raw_bytes() -> 
     let replayed_on_fresh = precondition_version(
         allocation_b
             .put(
-                recorded_original.path,
+                &recorded_original.path,
                 recorded_original.data,
                 recorded_original.precondition,
             )

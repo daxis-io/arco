@@ -172,11 +172,12 @@ impl RenewalBackend {
             condition: condition.clone(),
             version: None,
         };
-        let mut fault = None;
-        if kind == LockWriteKind::Renew {
+        let fault = if kind == LockWriteKind::Renew {
             self.pass(Step::Renewal).await;
-            fault = self.fault.lock().unwrap().take();
-        }
+            self.fault.lock().unwrap().take()
+        } else {
+            None
+        };
         if fault == Some(RenewalFault::SendFails) {
             self.lock_writes.lock().unwrap().push(write);
             return Err(arco_core::Error::storage("renewal was not sent"));
@@ -717,11 +718,12 @@ async fn an_in_flight_renewal_settles_before_acknowledgment_or_release() -> Resu
                         0,
                         "release must wait for the renewal"
                     );
-                    let mut successor = None;
-                    if superseded {
+                    let successor = if superseded {
                         f.clock.advance(DEFAULT_LOCK_TTL).await;
-                        successor = Some(take_over(&f.compactor).await.0);
-                    }
+                        Some(take_over(&f.compactor).await.0)
+                    } else {
+                        None
+                    };
                     renewal.resume.notify_one();
                     successor
                 }

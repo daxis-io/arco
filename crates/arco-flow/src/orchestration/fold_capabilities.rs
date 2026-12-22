@@ -77,12 +77,21 @@ pub const PARTITION_MATERIALIZATION_ORDER_V1: &str = "partition_status.materiali
 /// pending immediate wake obligation in the selected revision. Opt-in and draft.
 pub const WORKER_PULL_IMMEDIATE_WAKE_V1: &str = "worker_pull.immediate_wake.v1";
 
+/// Durable acknowledgement of an immediate wake on its accepted-run entry.
+///
+/// A build with only [`WORKER_PULL_IMMEDIATE_WAKE_V1`] cannot decode an acknowledged entry.
+/// This marker makes such a build refuse the manifest before the first acknowledgement
+/// exists. A worker-pull host publishes it alone, when an operator activates delivery on a
+/// host configured as ready, and no host acknowledges a wake without it.
+pub const WORKER_PULL_WAKE_ACKNOWLEDGEMENT_V1: &str = "worker_pull.wake_acknowledgement.v1";
+
 /// Every fold capability this build implements, sorted.
 pub const SUPPORTED_FOLD_CAPABILITIES: &[&str] = &[
     DEPENDENCY_RELEASE_VERIFIED_OUTPUT_V1,
     LEASE_EXPIRY_V1,
     PARTITION_MATERIALIZATION_ORDER_V1,
     WORKER_PULL_IMMEDIATE_WAKE_V1,
+    WORKER_PULL_WAKE_ACKNOWLEDGEMENT_V1,
 ];
 
 /// Returns whether this build implements `capability`.

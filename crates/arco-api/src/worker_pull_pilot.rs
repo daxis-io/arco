@@ -39,6 +39,9 @@ struct PilotFile {
     // Opt-in draft: keyed acceptances bind a pending immediate wake. Off by default.
     #[serde(default)]
     durable_wake_draft: bool,
+    // Set only after every reader and writer supports wake acknowledgements. Off by default.
+    #[serde(default)]
+    durable_wake_delivery_ready: bool,
 }
 
 #[derive(Deserialize)]
@@ -86,6 +89,7 @@ impl WorkerPullPilot {
             snapshot_workspace,
             snapshot_retention_r2,
             durable_wake_draft,
+            durable_wake_delivery_ready,
         } = serde_json::from_slice(&bytes).map_err(|_| invalid())?;
         let callback: axum::http::Uri = host
             .callback_base_url
@@ -98,6 +102,7 @@ impl WorkerPullPilot {
                 .as_ref()
                 .is_some_and(|scope| !scope.is_valid())
             || callback.path() != MOUNT
+            || (durable_wake_delivery_ready && !durable_wake_draft)
             || callback
                 .authority()
                 .is_none_or(|authority| authority.as_str().contains('@'))
@@ -122,6 +127,9 @@ impl WorkerPullPilot {
         if durable_wake_draft {
             // The draft's acceptances take the pointer claim like every other pilot transaction.
             host = host.with_durable_wake_draft().with_pointer_takeover_fence();
+        }
+        if durable_wake_delivery_ready {
+            host = host.with_wake_delivery_ready();
         }
         if let Some(scope) = &snapshot_workspace {
             let profile = snapshot_retention_r2.clone();
@@ -519,6 +527,37 @@ mod tests {
             !error.contains(sentinel),
             "pilot parse error leaked claim_key"
         );
+    }
+
+    #[test]
+    fn pilot_wake_delivery_readiness_requires_the_wake_draft() {
+        for (draft, valid) in [(false, false), (true, true)] {
+            let config = tempfile::NamedTempFile::new().unwrap();
+            std::fs::write(
+                config.path(),
+                serde_json::to_vec(&serde_json::json!({
+                    "tenant": "tenant",
+                    "workspace": "workspace",
+                    "durableWakeDraft": draft,
+                    "durableWakeDeliveryReady": true,
+                    "host": {
+                        "permits": 1,
+                        "callbackBaseUrl": "https://worker.example/worker-pull",
+                        "claimKey": ([7_u8; 32]),
+                        "controlToken": "operator-control-token-sentinel-0000",
+                        "sessions": {"left": "worker-session-token-sentinel-0000"}
+                    }
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+            let loaded = WorkerPullPilot::load(
+                config.path(),
+                Arc::new(MemoryBackend::new()),
+                &Config::default(),
+            );
+            assert_eq!(loaded.is_ok(), valid);
+        }
     }
 
     #[test]

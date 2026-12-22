@@ -18,6 +18,7 @@ pub(super) mod pending_admission;
 mod retry_recovery;
 mod selected_terminal;
 mod settled_history;
+mod wake_delivery;
 
 #[test]
 fn worker_pull_credentials_are_redacted_in_diagnostics() {

@@ -1,5 +1,6 @@
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
+use arco_core::storage::qualification_range::{Phase, RANGE_PHASE};
 use arco_core::storage::{ListPage, ObjectMeta};
 use arco_storage_object_store::ObjectStoreBackend;
 use arco_uc::context::UnityCatalogRequestContext;
@@ -11,6 +12,14 @@ use object_store::memory::InMemory;
 use tokio::sync::Notify;
 
 use super::*;
+
+tokio::task_local! {
+    static MARKS: std::cell::RefCell<Vec<Phase>>;
+}
+
+fn collect_mark(phase: Phase) {
+    MARKS.with(|marks| marks.borrow_mut().push(phase));
+}
 
 // A real adapter over an in-memory object store, with analytical I/O counting
 // and hooks on either side of the adapter's conditional GET.
@@ -175,7 +184,26 @@ async fn pinned_delta_object_range_preserves_owner_authority_and_exact_bytes() {
     });
     let request: DeltaObjectRangeRequest = serde_json::from_value(payload.clone()).unwrap();
     probe.reads.store(0, Ordering::Relaxed);
-    let response = binding.read_range(&state, &ctx, &request).await.unwrap();
+    let (response, marks) = MARKS
+        .scope(std::cell::RefCell::default(), async {
+            let response = RANGE_PHASE
+                .scope(collect_mark, binding.read_range(&state, &ctx, &request))
+                .await
+                .unwrap();
+            (response, MARKS.with(|marks| marks.take()))
+        })
+        .await;
+    assert_eq!(
+        marks,
+        [
+            Phase::RangeBegin,
+            Phase::BodyBegin,
+            Phase::BodyEnd,
+            Phase::EncodeBegin,
+            Phase::EncodeEnd,
+            Phase::FinalAuthorizationEnd,
+        ]
+    );
     assert_eq!(response.status(), StatusCode::OK);
     assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
     assert_eq!(probe.reads.load(Ordering::Relaxed), 1);
@@ -275,16 +303,34 @@ async fn pinned_delta_object_range_preserves_owner_authority_and_exact_bytes() {
         .unwrap();
 
     probe.pause_after_get.store(true, Ordering::Relaxed);
-    let (read, ()) = tokio::join!(binding.read_range(&state, &ctx, &request), async {
-        tokio::time::timeout(Duration::from_secs(5), probe.bytes_read.notified())
-            .await
-            .unwrap();
-        revoke_fixture_select(&fixture, READER).await;
-        probe.release.notify_one();
-    });
+    let (read, marks) = MARKS
+        .scope(std::cell::RefCell::default(), async {
+            let (read, ()) = tokio::join!(
+                RANGE_PHASE.scope(collect_mark, binding.read_range(&state, &ctx, &request)),
+                async {
+                    tokio::time::timeout(Duration::from_secs(5), probe.bytes_read.notified())
+                        .await
+                        .unwrap();
+                    revoke_fixture_select(&fixture, READER).await;
+                    probe.release.notify_one();
+                }
+            );
+            (read, MARKS.with(|marks| marks.take()))
+        })
+        .await;
     assert_eq!(
         read.unwrap_err().into_response().status(),
         StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        marks,
+        [
+            Phase::RangeBegin,
+            Phase::BodyBegin,
+            Phase::BodyEnd,
+            Phase::EncodeBegin,
+            Phase::EncodeEnd,
+        ]
     );
     probe.reads.store(0, Ordering::Relaxed);
     let revoked = binding

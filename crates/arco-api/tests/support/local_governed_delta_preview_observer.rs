@@ -8,6 +8,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
+use arco_core::storage::qualification_range::{CONDITIONAL_GET, Phase, RANGE_PHASE};
 use axum::extract::Request;
 use axum::http::{HeaderMap, Method, header, uri::Authority};
 use axum::middleware::Next;
@@ -15,6 +16,10 @@ use axum::response::Response;
 use object_store::QualificationHttpAttempt;
 use serde_json::{Value, json};
 use uuid::Uuid;
+
+#[path = "local_governed_delta_preview_phases.rs"]
+mod phases;
+use phases::{ProviderSpan, RangePhases};
 
 struct Capture {
     authority: Authority,
@@ -28,10 +33,15 @@ struct OwnerCall {
     id: String,
     attempts: AtomicUsize,
     incomplete: AtomicBool,
+    phases: Mutex<RangePhases>,
 }
 
 tokio::task_local! {
     static OWNER_CALL: Arc<OwnerCall>;
+}
+
+fn mark_phase(phase: Phase) {
+    let _ = OWNER_CALL.try_with(|call| call.phases.lock().unwrap().mark(phase, monotonic_ns()));
 }
 
 fn observer_authority(origin: &str, upstream: &str) -> Option<Authority> {
@@ -229,18 +239,36 @@ pub(super) async fn owner_request(mut request: Request, next: Next) -> Response 
         id: owner_id(capture, request.headers(), &name),
         attempts: AtomicUsize::new(0),
         incomplete: AtomicBool::new(false),
+        phases: Mutex::default(),
     });
     let value = header::HeaderValue::from_str(&call.id).unwrap();
     request.headers_mut().insert(name.clone(), value.clone());
     let start_ns = monotonic_ns();
-    let mut response = OWNER_CALL.scope(call.clone(), next.run(request)).await;
+    let mut response = OWNER_CALL
+        .scope(
+            call.clone(),
+            RANGE_PHASE.scope(mark_phase, next.run(request)),
+        )
+        .await;
+    let end_ns = monotonic_ns();
+    let attempts = call.attempts.load(Ordering::Relaxed);
+    let complete = !call.incomplete.load(Ordering::Relaxed);
     record(&json!({
         "schema_version":1,"event":"owner_response","clock":"host-monotonic",
         "owner_request_id":call.id, "status":response.status().as_u16(),
-        "attempt_count":call.attempts.load(Ordering::Relaxed),
-        "evidence_complete":!call.incomplete.load(Ordering::Relaxed),
-        "start_ns":start_ns, "end_ns":monotonic_ns()
+        "attempt_count":attempts, "evidence_complete":complete,
+        "start_ns":start_ns, "end_ns":end_ns
     }));
+    if response.status().is_success()
+        && complete
+        && let Some(row) = call
+            .phases
+            .lock()
+            .unwrap()
+            .row(&call.id, attempts, start_ns..end_ns)
+    {
+        record(&row);
+    }
     response.headers_mut().insert(name, value);
     response
 }
@@ -251,6 +279,7 @@ struct Attempt {
     retry_index: usize,
     method: Method,
     start_ns: u64,
+    conditional_get: bool,
     finished: bool,
 }
 
@@ -260,6 +289,17 @@ impl Attempt {
         self.finished = true;
         if provider_request_id.is_none() {
             self.call.incomplete.store(true, Ordering::Relaxed);
+        }
+        if self.conditional_get
+            && let Some(status) = status
+        {
+            self.call.phases.lock().unwrap().provider(ProviderSpan {
+                logical_request_id: self.logical_request_id,
+                retry_index: self.retry_index,
+                status,
+                start_ns: self.start_ns,
+                headers_ns: end_ns,
+            });
         }
         record(&json!({
             "schema_version":1,"event":"provider_attempt","clock":"host-monotonic",
@@ -302,6 +342,7 @@ pub(super) fn select_attempt(
         retry_index,
         method: method.clone(),
         start_ns: monotonic_ns(),
+        conditional_get: *method == Method::GET && CONDITIONAL_GET.try_with(|()| ()).is_ok(),
         finished: false,
     };
     Some(QualificationHttpAttempt {
@@ -400,6 +441,7 @@ fn observer_is_inactive_by_default() {
 #[ignore = "starts loopback mocks and installs process-wide hooks; run alone"]
 #[allow(clippy::indexing_slicing, clippy::too_many_lines)]
 async fn observed_owner_wire_correlation() {
+    use arco_core::storage::qualification_range::mark;
     use axum::{Router, response::IntoResponse as _, routing::get};
     use object_store::aws::AmazonS3Builder;
     use object_store::{ClientOptions, GetOptions, ObjectStore, RetryConfig};
@@ -500,20 +542,29 @@ async fn observed_owner_wire_correlation() {
             get(move || {
                 let store = store.clone();
                 async move {
-                    let result = store
-                        .get_opts(
-                            &object_store::path::Path::from("tables/probe"),
-                            GetOptions {
-                                if_match: Some("\"probe\"".into()),
-                                range: Some((0..1).into()),
-                                version: Some("probe-v1".into()),
-                                ..Default::default()
-                            },
+                    mark(Phase::RangeBegin);
+                    let result = CONDITIONAL_GET
+                        .scope(
+                            (),
+                            store.get_opts(
+                                &object_store::path::Path::from("tables/probe"),
+                                GetOptions {
+                                    if_match: Some("\"probe\"".into()),
+                                    range: Some((0..1).into()),
+                                    version: Some("probe-v1".into()),
+                                    ..Default::default()
+                                },
+                            ),
                         )
                         .await;
                     match result {
                         Ok(result) => {
+                            mark(Phase::BodyBegin);
                             assert_eq!(result.bytes().await.unwrap().as_ref(), b"x");
+                            mark(Phase::BodyEnd);
+                            mark(Phase::EncodeBegin);
+                            mark(Phase::EncodeEnd);
+                            mark(Phase::FinalAuthorizationEnd);
                             axum::http::StatusCode::OK
                         }
                         Err(_) => axum::http::StatusCode::BAD_GATEWAY,
@@ -571,7 +622,16 @@ async fn observed_owner_wire_correlation() {
         .lines()
         .map(|line| serde_json::from_str::<Value>(line).unwrap())
         .collect::<Vec<_>>();
-    let [retry, success, read_row, failure, failed_row, denied_row] = rows.as_slice() else {
+    let [
+        retry,
+        success,
+        read_row,
+        phase_row,
+        failure,
+        failed_row,
+        denied_row,
+    ] = rows.as_slice()
+    else {
         unreachable!("unexpected observation count");
     };
     assert_eq!(retry["logical_request_id"], success["logical_request_id"]);
@@ -600,6 +660,15 @@ async fn observed_owner_wire_correlation() {
     }
     assert_eq!(retry["owner_request_id"], read_row["owner_request_id"]);
     assert_eq!(success["owner_request_id"], read_row["owner_request_id"]);
+    assert_eq!(phase_row["event"], "range_phases");
+    for key in ["owner_request_id", "logical_request_id", "retry_index"] {
+        assert_eq!(phase_row[key], success[key]);
+    }
+    assert!(success["end_ns"].as_u64().unwrap() <= phase_row["body_begin_ns"].as_u64().unwrap());
+    assert!(
+        phase_row["final_authorization_end_ns"].as_u64().unwrap()
+            <= read_row["end_ns"].as_u64().unwrap()
+    );
     assert_eq!(failure["owner_request_id"], failed_row["owner_request_id"]);
     assert_ne!(read_row["owner_request_id"], failed_row["owner_request_id"]);
     assert_ne!(
@@ -610,6 +679,7 @@ async fn observed_owner_wire_correlation() {
         id: "cancelled-head".into(),
         attempts: AtomicUsize::new(0),
         incomplete: AtomicBool::new(false),
+        phases: Mutex::default(),
     });
     OWNER_CALL
         .scope(cancelled.clone(), async {

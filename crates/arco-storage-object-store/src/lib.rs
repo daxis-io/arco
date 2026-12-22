@@ -7,6 +7,8 @@ use std::ops::Range;
 use std::sync::Arc;
 use std::time::Duration;
 
+#[cfg(feature = "qualification-range-phases")]
+use arco_core::storage::qualification_range::{CONDITIONAL_GET, Phase, mark};
 use arco_core::storage::{ListPage, ObjectMeta, StorageBackend, WritePrecondition, WriteResult};
 use arco_core::{Error, Result};
 use async_trait::async_trait;
@@ -561,22 +563,23 @@ impl StorageBackend for ObjectStoreBackend {
             return Err(Error::InvalidInput("invalid conditional range".into()));
         }
         // Read the current object so a newer version does not silently select old bytes.
-        let result =
-            self.store
-                .get_opts(
-                    &ObjectStorePath::from(path),
-                    GetOptions {
-                        if_match: Some(etag.into()),
-                        range: Some(GetRange::Bounded(range.clone())),
-                        ..Default::default()
-                    },
-                )
-                .await
-                .map_err(|error| match error {
-                    object_store::Error::Precondition { .. }
-                    | object_store::Error::NotFound { .. } => mismatch(),
-                    error => map_object_store_error(error),
-                })?;
+        let location = ObjectStorePath::from(path);
+        let read = self.store.get_opts(
+            &location,
+            GetOptions {
+                if_match: Some(etag.into()),
+                range: Some(GetRange::Bounded(range.clone())),
+                ..Default::default()
+            },
+        );
+        #[cfg(feature = "qualification-range-phases")]
+        let read = CONDITIONAL_GET.scope((), read);
+        let result = read.await.map_err(|error| match error {
+            object_store::Error::Precondition { .. } | object_store::Error::NotFound { .. } => {
+                mismatch()
+            }
+            error => map_object_store_error(error),
+        })?;
         let actual = object_store_meta_to_meta(result.meta.clone(), false);
         if actual.path != path
             || actual.size != expected.size
@@ -586,7 +589,15 @@ impl StorageBackend for ObjectStoreBackend {
         {
             return Err(mismatch());
         }
-        collect_range(result, range).await
+        let body = collect_range(result, range);
+        #[cfg(feature = "qualification-range-phases")]
+        let body = async {
+            mark(Phase::BodyBegin);
+            let bytes = body.await?;
+            mark(Phase::BodyEnd);
+            Ok(bytes)
+        };
+        body.await
     }
 
     async fn put(

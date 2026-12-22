@@ -72,6 +72,22 @@ def added_versions(before, after):
     return added
 
 
+def assert_frozen_acceptance(frozen, selected, event_ids, run_id, plan_id, digest):
+    """Bind the archived events to the expected run and to their selected publication."""
+    assert len(frozen) == len(selected) == 2
+    for events in (frozen, selected):
+        assert [event["event_id"] for event in events] == event_ids
+        assert [event["data"]["type"] for event in events] == ["run_triggered", "plan_created"]
+        for event in events:
+            assert (event["data"]["run_id"], event["data"]["plan_id"]) == (run_id, plan_id), event["data"]
+    # Publication adds only the digest label and the wake capability to the frozen events.
+    published = json.loads(json.dumps(frozen))
+    published[0]["data"].setdefault("labels", {})["arco.accepted_plan_sha256"] = digest
+    for event in published:
+        event["fold_capabilities"] = sorted({*event.get("fold_capabilities", []), WAKE_CAPABILITY})
+    assert published == selected, "selected events differ from the frozen acceptance"
+
+
 def assert_base_rewrite(before_path, before, after_path, after):
     before_id = before["base_snapshot"].get("snapshot_id")
     after_id = after["base_snapshot"].get("snapshot_id")
@@ -86,7 +102,7 @@ def keyed_terminal_replay_survives_packaged_api_restart(binary, digest, actor, r
                                                        rollback=None, direct_base=False,
                                                        accepted_wake=False):
     expiry_producer = {"kind": "rust-test-executable", "test": ACTOR}
-    if direct_base:
+    if direct_base or accepted_wake:
         expected_actor_digest = os.environ["FIXTURE_ACTOR_SHA256"]
         actor_digest = pilot.sha256(actor)
         assert actor_digest == expected_actor_digest, (actor, expected_actor_digest, actor_digest)
@@ -287,7 +303,7 @@ def keyed_terminal_replay_survives_packaged_api_restart(binary, digest, actor, r
             plan_digest = frozen["sha256"]
             assert reservation["acceptedPlanSha256"] == plan_digest
             event_ids = [reservation["eventId"], reservation["planEventId"]]
-            assert [event["event_id"] for event in pilot.read(path)["events"]] == event_ids
+            frozen_events = pilot.read(path)["events"]
 
             authority = accepted["worker_pull"]
             assert set(authority["accepted_runs"]) == {run_id}
@@ -304,17 +320,14 @@ def keyed_terminal_replay_survives_packaged_api_restart(binary, digest, actor, r
             }
             assert WAKE_CAPABILITY in accepted["fold_capabilities"]
             events = authority["events"]
-            assert [(event["event_id"], event["data"]["type"]) for event in events] == list(
-                zip(event_ids, ("run_triggered", "plan_created"), strict=True))
-            for event in events:
-                assert (event["data"]["run_id"], event["data"]["plan_id"]) == (run_id, plan_id)
-                assert WAKE_CAPABILITY in event["fold_capabilities"]
+            assert_frozen_acceptance(frozen_events, events, event_ids, run_id, plan_id, plan_digest)
             assert events[0]["data"]["run_key"] == WAKE_KEY
-            assert events[0]["data"]["labels"]["arco.accepted_plan_sha256"] == plan_digest
             assert authority["permits"] == [None, None] and authority["receipts"] == {}
             assert authority["last_generation"] == 0
             receipt("accepted-wake-barrier", pid=initial_pid, binarySha256=digest, httpStatus=201,
                     accept=created, planSha256=plan_digest, eventIds=event_ids, wake=wake,
+                    frozenEvents=[{key: event["data"][key] for key in ("type", "run_id", "plan_id")}
+                                  for event in frozen_events], provisioner=expiry_producer,
                     stagedKeys=staged, inventoryEntries=len(barrier), store=store, **details)
 
         assert not Path(f"/proc/{initial_pid}").exists(), "accepted API was not reaped"

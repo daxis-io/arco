@@ -248,6 +248,7 @@ jobs:
           CURRENT_BINARY: ${{ steps.terminal-restart.outputs.binary }}
           CURRENT_DIGEST: ${{ steps.terminal-restart.outputs.digest }}
           FIXTURE_ACTOR: ${{ steps.terminal-restart.outputs.actor }}
+          FIXTURE_ACTOR_SHA256: ${{ steps.terminal-restart.outputs.actor_digest }}
           AWS_ENDPOINT: http://127.0.0.1:9000
           AWS_ACCESS_KEY_ID: arco-emulator
           AWS_SECRET_ACCESS_KEY: arco-emulator-password

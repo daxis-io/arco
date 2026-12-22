@@ -190,7 +190,7 @@ async fn pinned_delta_object_range_preserves_owner_authority_and_exact_bytes() {
                 .scope(collect_mark, binding.read_range(&state, &ctx, &request))
                 .await
                 .unwrap();
-            (response, MARKS.with(|marks| marks.take()))
+            (response, MARKS.with(std::cell::RefCell::take))
         })
         .await;
     assert_eq!(
@@ -315,7 +315,7 @@ async fn pinned_delta_object_range_preserves_owner_authority_and_exact_bytes() {
                     probe.release.notify_one();
                 }
             );
-            (read, MARKS.with(|marks| marks.take()))
+            (read, MARKS.with(std::cell::RefCell::take))
         })
         .await;
     assert_eq!(

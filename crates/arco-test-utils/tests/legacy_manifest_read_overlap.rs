@@ -74,6 +74,10 @@ impl StorageBackend for ObservedBackend {
     async fn list(&self, prefix: &str) -> Result<Vec<ObjectMeta>> {
         self.inner.list(prefix).await
     }
+
+    async fn signed_url(&self, path: &str, expiry: Duration) -> Result<String> {
+        self.inner.signed_url(path, expiry).await
+    }
 }
 
 struct Fixture {

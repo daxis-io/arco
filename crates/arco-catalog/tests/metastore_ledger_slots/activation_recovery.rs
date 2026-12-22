@@ -1,4 +1,4 @@
-//! Synthetic observations of the real ADR-045 activation API in SlotBackend.
+//! Synthetic observations of the real ADR-045 activation API in `SlotBackend`.
 //! The hold key and attempt labels exist only in this fixture. The coordinator
 //! reports evidence and has no release path. The separate stale-release test
 //! exercises only an in-memory compare-and-swap on the mock registry key.
@@ -143,14 +143,17 @@ async fn delayed_activation(f: &Fixture, retired: Option<&LedgerProtocolActivati
     );
     assert_eq!(f.backend.creates_of(ACTIVATION), writes_before + 1);
 
-    let writes = f.backend.creates.lock().expect("write log").len();
+    let mutations_before_retry = f.backend.creates.lock().expect("write log").len();
     let retry = activate_ledger_protocol(&reader, drain)
         .await
         .expect("same proposed tuple");
     assert_eq!(retry, settled);
     assert_eq!(snapshot(&reader, ACTIVATION).await, Some(persisted));
     assert_eq!(snapshot(&reader, HOLD).await.as_ref(), Some(&hold));
-    assert_eq!(f.backend.creates.lock().expect("write log").len(), writes);
+    assert_eq!(
+        f.backend.creates.lock().expect("write log").len(),
+        mutations_before_retry
+    );
     assert!(f.backend.deletes.lock().expect("delete log").is_empty());
 }
 

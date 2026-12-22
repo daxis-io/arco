@@ -13,6 +13,8 @@ When accepted, it supersedes these parts of earlier decisions:
 - [ADR-043](adr-043-s3-state-token-authority.md): `control/v1` as the catalog
   authority, its hard-cut procedure and its catalog object format. The
   principle of immutable objects selected by one conditional head update stays.
+  Its stop condition of 25 changes per second does not apply to the new
+  default. Production performance claims need their own evidence.
 - [ADR-018](adr-018-tier1-write-path.md): the ledger, compactor and Parquet
   snapshot path for catalog metadata.
 
@@ -61,13 +63,17 @@ no reader for earlier formats and no dual write.
 - Every command has its own caller-bound receipt, frozen result and audit
   identity, also when it shares a revision.
 - In a group, preconditions are checked in order against the staged state, not
-  only against the base revision. A command that fails is left out and does
-  not fail the others.
-- After a lost conditional write, every command is authorized and checked
-  again on the new base.
-- Commands in a group may share the final revision's token only if the API
-  promises nothing more than the group's final state. An API that promises the
-  state directly after one command must publish a selected root for it.
+  only against the base revision. A command that fails contributes no staged
+  change and does not fail the others.
+- After a definite conflict, every command is authorized and evaluated again
+  on the new base.
+- After an unclear result, nothing runs again until each command has been
+  authorized and its original receipt has been looked up in selected history.
+- A group has one externally visible state. An API that promises the state
+  directly after one command must publish a selected root for it.
+- The format tests must store two commands in one revision, replay each after
+  a lost reply and after a checkpoint, and show that an excluded command
+  leaves no staged change.
 
 ### 3. Values
 
@@ -89,7 +95,7 @@ no reader for earlier formats and no dual write.
   `probe` are removed.
 - An unknown version is refused. It is never guessed or ignored.
 - HEAD has one encoding, the framed form, with a 256 KiB limit. The JSON form
-  is removed.
+  is removed. The present limits on frame metadata and decoded pages stay.
 - Keys keep the present order-preserving hexadecimal form. Object names in the
   catalog are limited to 255 bytes.
 - Objects are not compressed in version 1.
@@ -97,41 +103,70 @@ no reader for earlier formats and no dual write.
 ### 5. History and expiry
 
 - HEAD records the oldest readable revision. This boundary only moves forward.
-- Revisions stay readable for 30 days by default. A token carries a defined
-  expiry and fails cleanly after it.
-- History is kept longer while a live receipt, an undelivered audit record or
-  a durable pin still needs it.
+- Revisions stay readable for 30 days by default. The period is policy, not
+  part of the format.
+- A token is issued only from selected evidence and carries an authenticated
+  expiry. It fails cleanly after that time. Issuing a token for an old revision
+  cannot extend the retention deadline without a durable pin. Validating or
+  reading a token writes nothing.
+- History is kept longer while a live token, receipt, undelivered audit record
+  or durable pin still needs it. Validation of retained history starts at the
+  boundary, not at the first revision.
 - Packing and checkpointing are both required, because HEAD has a fixed number
   of recent roots and packs. They run before a limit is reached and resume
   after a restart.
 - Trimming is a HEAD conditional write. Objects can be reclaimed only
-  afterwards.
+  after admitted reads and publishable attempts are protected or fenced.
 
 ### 6. Physical names and reclamation
 
 - Every object that can ever be reclaimed has a name unique to its attempt.
 - An object is never reclaimed while a retained root, receipt, capture or
-  still-publishable attempt can reach it.
+  still-publishable attempt can reach it. An unresolved attempt stays
+  protected even when a later attempt selects identical content.
 - Reclamation stays disabled until attempts have either a durable reservation
   or an equivalent fence.
 
 ### 7. Restore
 
-- A root is restored by publishing earlier content as a new revision through
-  the normal HEAD conditional write. Writers holding the old HEAD then fail.
-- A restore keeps current permissions. It also keeps the receipts and audit
-  evidence of commands that were already acknowledged.
+- A root is restored by publishing earlier catalog content as a new revision,
+  with a higher revision number, through an exact HEAD conditional write.
+- HEAD carries a restore generation. An attempt that started under an earlier
+  generation is refused. It must not pin the new root and publish.
+- Affected table format writers and their recovery are fenced and settled
+  before the restore is selected. The HEAD write alone cannot stop them.
+- A restore keeps current permissions, ownership protections, unexpired
+  receipts and undelivered audit records, with the source revisions they need.
+  This includes commits whose reply was lost.
+- The result of a command that a restore undid is returned only to an
+  authorized caller, as evidence of the original outcome. It is not run again.
 - Replacing the backing storage needs more: close admission, settle or fence
   calls in progress, validate the successor, then reopen. It is not supported
   in version 1.
 
 ### 8. Authorization and audit
 
-- A new root starts with an enforced permission ledger and a named first
-  administrator. Setup writes the authorization marker.
+- Principals come from the tenant identity authority in ADR-044. A workspace
+  binding records where a request came from. It does not define principals.
+- Root setup binds an existing, active tenant principal as first
+  administrator at a named identity revision, with an idempotent receipt. It
+  also writes the authorization marker.
+- Grants and decisions record the identity and metastore permission revisions
+  they used.
+- HEAD carries the metastore's permission version. A grant or revoke is
+  written to the permission ledger, then recorded in HEAD, and only then
+  acknowledged. A writer pins HEAD before it loads permissions. A write
+  admitted before an acknowledged revoke therefore loses the conditional
+  write and is authorized again.
+- Disabling a tenant principal applies to every metastore and to retained
+  reads. It is complete for a metastore once that HEAD records it. Until all
+  have, the operation reports that it is still in progress.
 - Current permission and visibility are checked before existence, a stored
-  result or a receipt status is disclosed. A retry is admitted again before it
-  is replayed.
+  result or a receipt status is disclosed. A read makes its last check after
+  resolving the data and directly before its response starts. A response that
+  has already started may finish.
+- A retry is authorized again before it is replayed. An old decision never
+  authorizes a retry, a later disclosure or a newly selected change.
 - The allow decision is stored with the change it allowed. Privileged
   operations need an acknowledged audit record before they take effect.
 - Audit records have one encoding. Delivery and trimming use the exact
@@ -145,7 +180,8 @@ make their file writes atomic.
 - Each table has one publication authority. That format's own conditional
   commit decides when data becomes visible.
 - Each data commit is bound to the immutable table ID, placement, lifecycle
-  epoch, expected format version and caller.
+  epoch, expected format version and caller. Its replay uses the idempotency
+  key and request fingerprint, so a later move of the table does not break it.
 - Create, register, drop, relocation and restore are fenced against data
   publication and recovery. Checking metadata again does not grant the right
   to publish.
@@ -169,7 +205,8 @@ its setup proves that the storage supports the conditional writes it needs.
   revision, throughput is limited by the time of one conditional write.
   Grouping can be added later without a format change.
 - Until reclamation is enabled, storage only grows.
-- Amazon S3 is the first qualified provider. Others need their own evidence
+- Permission changes compete for HEAD with catalog changes.
+- S3 is the first qualification target. Each provider needs its own evidence
   for conditional writes and bounded reads.
 
 ## Alternatives considered

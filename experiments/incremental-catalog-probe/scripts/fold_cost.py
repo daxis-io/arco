@@ -116,13 +116,11 @@ def applied_cas(rows, suffix):
 def exercise(executable, source, order, fixture=None):
     if fixture is None:
         fixture = FoldFixture()
-    arms, terminal_layout, seeds = {}, {}, {}
+    arms, terminal_layout = {}, {}
     for arm in order:
         run = phases(fixture, executable, source, arm, "fold-run")
         commits = [sample for sample in run if sample["phase"] == "foreground"]
         assert len(commits) == 16
-        assert run[0]["result"]["seed_schemas"] == 100
-        seeds[arm] = run[0]["result"]["seed_generator_input_sha256"]
         for index, sample in enumerate(commits):
             writes, head = applied_cas(sample["requests"], STOCK_HEAD if arm == "stock" else INDEXED_HEAD)
             sample["selected_layout_at_ack"] = head["selected"]
@@ -194,18 +192,29 @@ def exercise(executable, source, order, fixture=None):
         assert all(row["method"] in {"GET", "HEAD"} and not row["applied"]
                    for sample in verify for row in sample["requests"])
         arms[arm] = run + verify
+    return {"order": order, "arms": arms, "actors": fixture.actors,
+            "seed_generator_input_sha256": check_matched_responses(arms),
+            "terminal_layout": terminal_layout}
+
+
+def check_matched_responses(arms):
+    seeds = {}
+    for arm in ("stock", "inline"):
+        seed = arms[arm][0]["result"]
+        assert seed["seed_schemas"] == 100
+        seeds[arm] = seed["seed_generator_input_sha256"]
     assert seeds["stock"] == seeds["inline"], seeds
     stock, inline = [
         [sample["result"]["response"] for sample in arms[arm] if sample["phase"] == "foreground"]
         for arm in ("stock", "inline")
     ]
-    for index, (a, b) in enumerate(zip(stock, inline)):
+    assert len(stock) == len(inline) == 16
+    for index, (a, b) in enumerate(zip(stock, inline, strict=True)):
         for response in (a, b):
             assert response["kind"] == "schema" and response["value"]["name"] == f"n{index:02}"
             assert response["value"]["ownerPrincipalId"] == "alice"
         assert a == b, (a, b)
-    return {"order": order, "arms": arms, "actors": fixture.actors,
-            "seed_generator_input_sha256": seeds["stock"], "terminal_layout": terminal_layout}
+    return seeds["stock"]
 
 
 def tally(samples):

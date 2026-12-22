@@ -938,3 +938,123 @@ The CI artifact includes the clean source commit and tree, lockfile and
 toolchain hashes, compiler identity, executable digest, emulator image
 identity, and per-file receipt checksums. Actions publishes a separate
 SHA-256 for the downloadable ZIP.
+
+### Regional AWS receipt contract and offline gate
+
+The regional plan extends #800's matched workload to a versioned AWS
+general-purpose bucket. #680's retired regional diagnostic measured a different
+workload and provides historical context only. The existing versioned Compose
+MinIO gate still qualifies loopback behavior. A synthetic receipt tests the
+offline verifier's acceptance and refusal paths. A retained MinIO receipt can
+exercise the shared matching and version reconciliation checks. Regional
+evidence requires a capture from the approved regional run.
+
+Run the offline verifier with Python 3.11 or newer and assertions enabled.
+Both inputs are local JSON files. Start with an independently recorded plan,
+then compare it with the captured receipt.
+
+```sh
+scripts=experiments/incremental-catalog-probe/scripts
+python3 -B -m unittest discover -s "$scripts" -p test_fold_cost_regional.py
+python3 -B "$scripts/fold_cost_regional.py" --plan approved-plan.json regional-receipt.json
+```
+
+#### Plan and receipt
+
+- Both files carry an `identity` object. It pins `evidence_kind` (`regional-aws`
+  for a provider capture or `synthetic` for tests), `source_sha`, `source_tree`,
+  `binary_sha256`, `region`, `bucket`, `bucket_owner`, `allocation`,
+  `allocation_prefix`, `writer_principal` and `inventory_principal`. Record the
+  effective writer and independent inventory session identities and the
+  allocation approval reference. The receipt uses protocol
+  `fold-cost-regional-v1`.
+- Each plan `pairs` entry supplies `order` and `prefixes` keyed by arm. Use an
+  even number of pairs, starting stock/inline and alternating. Each object
+  prefix has the form
+  `<allocation_prefix><trial>/tenant=moraine/workspace=<fold-stock|fold-index>/`.
+  Each arm prefix must be unique across the receipt. The regional adapter
+  maps the physical trial prefix while preserving the logical tenant and
+  workspace passed to Catalog.
+- Each receipt pair repeats the plan fields and carries `arms`, `actors`,
+  `inventory`, `lost_cas`, `reopen` and `explicit_version_get`. Use #800 phase
+  samples and wire rows in `arms`, including all six historical readback and
+  admission checks. Preserve the seed input hash, each complete create
+  response, elapsed time, and all attempted requests, including failures and
+  retries. `attempt_end` is cumulative per invocation. Trace rows use
+  physical object keys, and their `phase` identifies the originating actor
+  role. The receipt covers the matched workload and schema-create recovery.
+  The MinIO advisory retention checks have their own scope.
+- `actors` maps `stock-fold-run`, `stock-fold-verify`, `inline-fold-run`,
+  `inline-fold-verify`, `inline-fold-lose` and `inline-fold-reopen` to the
+  observed source SHA and tree, executable SHA-256 and writer principal using
+  the identity field names. Each actor records a unique process `invocation`
+  plus `started_ns` and `finished_ns` on a common recorder monotonic clock.
+  Run and verify each arm in the planned order. After both arms, run the
+  fault and start a fresh process for replay.
+- `inventory[arm]` contains `before` and `after_workload` observations. The
+  inline arm also has `after_fault` and `after_replay`, bracketing the fresh
+  replay. Each observation carries `principal`, `captured_ns`, `versioning`
+  and `page`. Use a single complete owner ListObjectVersions response for the
+  exact arm prefix with `MaxKeys` 1000. Preserve the response `Name`, `Prefix`,
+  `MaxKeys`, `IsTruncated`, `KeyMarker`, `VersionIdMarker`, `NextKeyMarker`,
+  `NextVersionIdMarker`, `Delimiter`, `CommonPrefixes`, `DeleteMarkers` and
+  `Versions`. Normalize absent cursors and delimiter to empty strings, and
+  absent collections to empty lists only after parsing the complete response.
+  Retain each version's `Key`, `ETag`, `VersionId`, `Size` and `IsLatest`.
+  A partial response, a truncated page, a cursor, delimiter, or any delete
+  marker fails v1. Each arm begins empty. Every following inventory must
+  reconcile every applied write and latest version by key.
+- `lost_cas` is a `lost-cas` phase sample with exactly one PUT attempt, the
+  inline schema-create HEAD CAS at the terminal selection. Record the
+  previous ETag precondition, the provider's HTTP 200, returned ETag and
+  version ID, and the dropped response. Record the application outcome
+  `Ambiguous`, the full applied HEAD as `head_body_base64`, SHA-256 in the
+  wire row, and the prepared `response` and `records` from #800. Add
+  `result.request` with `operation` (`create_schema`), `principal` (`alice`),
+  `idempotency_key` (`n16`) and the frozen request `digest`.
+- `reopen` is a `reopened-receipt` sample. Capture the actual repeated
+  `request`, `response`, duplicate flag `duplicate`, current revision 17
+  `token`, `adapter_version` and four `records` as key and byte-vector pairs.
+  The verifier checks the original receipt binding, matches its response
+  and four stored values, and reconciles zero mutation attempts and
+  identical version inventories across replay. Coverage of record bytes
+  follows #800's value comparison and excludes expiry metadata.
+- For every current full HEAD GET during replay, include the raw response
+  byte count and SHA-256 as `response_bytes` and `body_sha256`, the returned
+  ETag and version ID, and a null `requested_version_id`. The independent
+  `explicit_version_get` uses the same full GET fields plus `principal`,
+  `bucket`, `captured_ns` and the actual `requested_version_id`. It must
+  request the exact applied version between the fault and replay. Both
+  reads match the applied HEAD by bytes, ETag and version ID.
+
+The verifier checks consistency against the supplied plan. It cannot establish
+who produced the files, prove completeness of a dishonest recorder, or attest
+that a JSON identity came from AWS. Preserve raw owner responses, wire logs
+without secrets, build provenance and file checksums for independent review.
+Qualifying a run requires that review alongside the offline result.
+
+#### Provider work still gated
+
+The allocation owner must approve the exact account, region, versioned
+general-purpose bucket, fresh reserved scope, writer and independent inventory
+roles, run window and expected write envelope. A named operator must accept
+the run and abort criteria. Record who owns the allocation and who can later
+authorize cleanup. Scope the temporary writer to the trial prefixes and
+required read/conditional write operations, use an independent read-only
+owner session for versioning, ListObjectVersions and explicit-version GET,
+and isolate the prefixes from other writers, lifecycle rules and cleanup
+during capture. Preserve failed attempts and every version until reviewed.
+
+A separate provider adapter must build and verify the clean source-pinned
+actor, bind the approved regional endpoint and expected bucket owner, enforce
+the physical prefix and role boundaries, and capture all wire attempts before
+normalization. Use the real scoped S3 storage path for the matched phases.
+For fault injection, observe and retain the real successful conditional PUT
+response before dropping delivery to the actor. Capture the actor's ambiguous
+outcome and prevent a transport retry from replacing the one-attempt fault
+with a second write. Capture complete owner inventories at the specified
+boundaries and a full version-qualified GET, then have the fresh actor replay
+the same frozen request and emit its actual results. Retain the paired raw
+evidence and the identity and checksum manifest. Provider qualification
+remains blocked on that adapter, allocation-owner approval and a named
+operator.

@@ -543,7 +543,7 @@ mod tests {
                     "host": {
                         "permits": 1,
                         "callbackBaseUrl": "https://worker.example/worker-pull",
-                        "claimKey": [7; 32],
+                        "claimKey": ([7_u8; 32]),
                         "controlToken": "operator-control-token-sentinel-0000",
                         "sessions": {"left": "worker-session-token-sentinel-0000"}
                     }

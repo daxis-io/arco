@@ -161,6 +161,7 @@ jobs:
           jq -cn --args '$ARGS.positional' -- "${command[@]}" > "$RUNNER_TEMP/preview-build-argv.json"
           if [[ -n "$PREVIEW_REVIEWED_TREE" ]]; then
             target="$(cargo metadata --locked --no-deps --format-version 1 | jq -er .target_directory)"
+            mkdir -p "$target"
             df -B1 --output=avail "$target" > "$RUNNER_TEMP/preview-free-before"
           fi
           if [[ -z "$PREVIEW_AB_ARM" ]]; then

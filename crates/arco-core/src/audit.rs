@@ -247,6 +247,24 @@ fn decode_audit_record(bytes: &[u8]) -> Result<DecisionAuditRecord, serde_json::
 }
 
 impl DecisionAuditRecord {
+    /// Creates deterministic audit data for qualification fixtures.
+    #[cfg(feature = "test-utils")]
+    #[must_use]
+    pub fn new_fixture(
+        id: &str,
+        timestamp: DateTime<Utc>,
+        kind: DecisionAuditKind,
+        fields: DecisionAuditFields,
+    ) -> Self {
+        Self {
+            id: id.into(),
+            timestamp,
+            kind,
+            fields,
+        }
+        .sanitized()
+    }
+
     /// Creates a record with a fresh server-generated identifier.
     #[must_use]
     pub fn new(kind: DecisionAuditKind, fields: DecisionAuditFields) -> Self {

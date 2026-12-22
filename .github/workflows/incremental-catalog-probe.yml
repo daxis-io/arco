@@ -88,6 +88,13 @@ jobs:
           ARCO_INDEXED_SCHEMA_REPORT_DIR="$PWD/receipts" \
             cargo test --locked -p arco-catalog --features test-utils,experimental-indexed-capture \
               --lib -j 2 catalog_authority::indexed_schema::tests 2>&1 | tee receipts/indexed-schema-command.log
+      - name: Measure indexed commit sizes in memory
+        run: |
+          set -euo pipefail
+          export CARGO_TARGET_DIR="$RUNNER_TEMP/indexed-catalog-target"
+          cargo test --locked -p arco-catalog --features test-utils,experimental-indexed-capture \
+            --lib -j 2 catalog_authority::indexed_schema::tests::commit_sizes \
+            -- --ignored --nocapture --test-threads=1 2>&1 | tee receipts/indexed-commit-sizes.log
       - name: Measure the checked schema command on versioned loopback S3
         env:
           EXPECTED_HEAD: ${{ github.event.pull_request.head.sha || github.sha }}

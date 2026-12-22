@@ -156,6 +156,19 @@ pub fn inspect(authority: &Authority, bytes: &[u8]) -> Result<Comparison> {
     })
 }
 
+/// Returns the canonical JSON size and raw inline pages of a captured framed HEAD.
+#[cfg(feature = "test-utils")]
+pub fn inline_pages_fixture(bytes: &[u8]) -> Result<(usize, BTreeMap<String, Vec<u8>>)> {
+    let head = decode_head(bytes)?;
+    let size = encode(&head)?.len();
+    let pages = head
+        .inline
+        .into_iter()
+        .map(|(digest, value)| Ok((digest, byte_string::decode(&value, MAX_NODE_BYTES)?)))
+        .collect::<Result<_>>()?;
+    Ok((size, pages))
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used)]

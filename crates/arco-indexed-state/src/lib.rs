@@ -592,14 +592,34 @@ impl Authority {
         if rows.len() > 200_002 {
             return Err(Error::Backpressure("fixture row bound"));
         }
+        self.initialize_fixture_cells(rows.into_iter().map(|(key, value)| (key, (value, None))))
+            .await
+    }
+
+    /// Bulk-loads catalog qualification rows and their receipt expiry hints.
+    #[cfg(feature = "test-utils")]
+    pub async fn initialize_history_fixture(
+        &self,
+        rows: BTreeMap<String, (Vec<u8>, Option<i64>)>,
+    ) -> Result<Token> {
+        if rows.len() > 400_002 {
+            return Err(Error::Backpressure("fixture history row bound"));
+        }
+        self.initialize_fixture_cells(rows).await
+    }
+
+    async fn initialize_fixture_cells(
+        &self,
+        rows: impl IntoIterator<Item = (String, (Vec<u8>, Option<i64>))>,
+    ) -> Result<Token> {
         let rows = rows
             .into_iter()
-            .map(|(key, value)| {
+            .map(|(key, (value, expires_at_ms))| {
                 (
                     key,
                     Cell {
                         generation: 0,
-                        expires_at_ms: None,
+                        expires_at_ms,
                         value: Some(value),
                     },
                 )

@@ -91,7 +91,7 @@ fn authorizer(allowed: bool) -> CatalogAuthorizer {
         TypedIndexInput::new(&metastore, watermark).with_identity_binding(&|_| Some(binding())),
     );
     CatalogAuthorizer::new(
-        PermissionView::new(Arc::new(legacy), Arc::new(typed)).unwrap(),
+        PermissionView::new(scope(), Arc::new(legacy), Arc::new(typed)).unwrap(),
         DecisionMode::Enforce,
         false,
     )

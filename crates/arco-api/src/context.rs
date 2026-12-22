@@ -100,10 +100,17 @@ pub(crate) fn request_context_from_headers(
     headers: &HeaderMap,
     state: &AppState,
 ) -> Result<RequestContext, ApiError> {
+    let debug_allowed = state.config.debug && state.config.posture.is_dev();
+    request_context(headers, state, debug_allowed)
+}
+
+fn request_context(
+    headers: &HeaderMap,
+    state: &AppState,
+    debug_allowed: bool,
+) -> Result<RequestContext, ApiError> {
     let request_id = request_id_from_headers(headers).unwrap_or_else(|| Ulid::new().to_string());
     let idempotency_key = header_string(headers, "Idempotency-Key");
-
-    let debug_allowed = state.config.debug && state.config.posture.is_dev();
 
     let (tenant, workspace, user_id, groups) = if debug_allowed {
         let tenant = header_string(headers, "X-Tenant-Id").ok_or_else(|| {
@@ -158,14 +165,6 @@ impl FromRequestParts<Arc<AppState>> for RequestContext {
     }
 }
 
-/// Issuer recorded for a principal that debug mode took from a header.
-///
-/// A real administrator is bound to a token issuer, so a header never matches
-/// that binding, even on a server in debug mode.
-pub const DEBUG_IDENTITY_ISSUER: &str = "urn:arco:debug-headers";
-/// Principal claim recorded with [`DEBUG_IDENTITY_ISSUER`].
-pub const DEBUG_IDENTITY_CLAIM: &str = "X-User-Id";
-
 /// The caller of one request, with proof of who vouched for it.
 ///
 /// Enforcing authorization needs the issuer and claim behind a principal, not
@@ -173,10 +172,11 @@ pub const DEBUG_IDENTITY_CLAIM: &str = "X-User-Id";
 /// of trusting a [`RequestContext`] that other server code may have built. The
 /// fields are private and extraction is the only constructor.
 ///
-/// Outside debug mode the identity is the verified token's issuer and the
-/// configured principal claim. The server must be configured with both an
-/// issuer and an audience, so a token minted for another service is refused.
-/// Identity headers are ignored.
+/// The identity always comes from a verified token: its issuer and the
+/// configured principal claim. Identity headers are ignored, in debug mode
+/// too, so local use of an enforcing route needs a signed token. The server
+/// must be configured with both an issuer and an audience, so a token minted
+/// for another service is refused.
 #[derive(Debug, Clone)]
 pub struct VerifiedCaller {
     tenant: String,
@@ -217,7 +217,7 @@ impl FromRequestParts<Arc<AppState>> for VerifiedCaller {
         parts: &mut Parts,
         state: &Arc<AppState>,
     ) -> Result<Self, Self::Rejection> {
-        let ctx = request_context_from_headers(&parts.headers, state)?;
+        let ctx = request_context(&parts.headers, state, false)?;
         // Keep the ID the middleware already issued, for correlation only.
         let request_id = parts
             .extensions
@@ -241,20 +241,14 @@ impl FromRequestParts<Arc<AppState>> for VerifiedCaller {
     }
 }
 
-/// The identity configuration [`request_context_from_headers`] verifies
-/// callers with. Token extraction requires the token's issuer to equal the
-/// configured one, so the configured issuer is the verified issuer.
+/// The identity configuration tokens are verified with. Token extraction
+/// requires the token's issuer to equal the configured one, so the configured
+/// issuer is the verified issuer.
 fn identity_configuration(
     config: &crate::config::Config,
 ) -> Option<arco_catalog::authz::decision::IdentityBinding> {
     use arco_catalog::authz::decision::IdentityBinding;
 
-    if config.debug && config.posture.is_dev() {
-        return Some(IdentityBinding::new(
-            DEBUG_IDENTITY_ISSUER,
-            DEBUG_IDENTITY_CLAIM,
-        ));
-    }
     let configured =
         |value: Option<&str>| value.filter(|value| !value.is_empty()).map(str::to_owned);
     configured(config.jwt.audience.as_deref())?;

@@ -1071,22 +1071,26 @@ fn add_bootstrap_families(families: &mut Vec<Family>) {
                 note: "bootstrap advances only the monotonic pending and latest watermarks, never the protocol activation record",
             });
         }
+        let mut receipt_access = vec![always(Bootstrap, &[Read, Create, Overwrite])];
+        if root == Root::Workspace {
+            receipt_access.push(always(Api, &[Read]));
+        }
         families.push(Family {
             id: receipts, root, prefix: "admin/metastore-bootstrap/".into(),
-            key_template: "admin/metastore-bootstrap/{initial.json|orphan-recovery.json|successors/{previous_id}.json}",
-            samples: strings([BOOTSTRAP_RECEIPT_PATH, ORPHAN_RECOVERY_RECEIPT_PATH, "admin/metastore-bootstrap/successors/01ARZ3NDEKTSV4RRFFQ69G5FAV.json"]),
-            access: vec![always(Bootstrap, &[Read, Create, Overwrite])],
+            key_template: "admin/metastore-bootstrap/{initial.json|orphan-recovery.json}",
+            samples: strings([BOOTSTRAP_RECEIPT_PATH, ORPHAN_RECOVERY_RECEIPT_PATH]),
+            access: receipt_access,
             create: CREATE_ONLY, overwrite: COMPARE_AND_SWAP, unreached: None,
             shared_prefix_group: None,
             anchors: vec![
                 key(BOOTSTRAP, Item::Const("BOOTSTRAP_RECEIPT_PATH"), BOOTSTRAP_RECEIPT_PATH),
                 key(ORPHAN, Item::Const("ORPHAN_RECOVERY_RECEIPT_PATH"), ORPHAN_RECOVERY_RECEIPT_PATH),
-                key(BOOTSTRAP, Item::Fn("successor_path"), r#"format!("{SUCCESSORS}{id}.json")"#),
+                caller(BOOTSTRAP, Item::Fn("enforcing_state"), ".read_record::<Receipt>(BOOTSTRAP_RECEIPT_PATH)"),
                 does(Create, LEDGER_SLOTS, Item::Fn("put_exact"), "WritePrecondition::DoesNotExist"),
                 caller(BOOTSTRAP, Item::Fn("create_record"), "self.put_exact(path, &bytes)"),
                 does(Overwrite, BOOTSTRAP, Item::Fn("save_record"), "WritePrecondition::MatchesVersion(stored.version.clone())"),
             ],
-            note: "offline operation receipts are created once and advance by version match",
+            note: "offline operation receipts are created once and advance by version match; enforcing authorization needs a committed one",
         });
         for (id, prefix, path, ops, item, create_anchor) in [
             (
@@ -1335,7 +1339,7 @@ fn ledger_families() -> Vec<Family> {
                 ),
                 caller(
                     UC_PERMISSIONS,
-                    Item::Fn("current_view"),
+                    Item::Fn("compiled_permissions"),
                     "let state = ledger.replay().await?;",
                 ),
                 caller(
@@ -1417,7 +1421,7 @@ fn ledger_families() -> Vec<Family> {
                 ),
                 caller(
                     UC_PERMISSIONS,
-                    Item::Fn("current_view"),
+                    Item::Fn("compiled_permissions"),
                     "let latest = ledger.latest_watermark().await?;",
                 ),
             ],

@@ -60,29 +60,37 @@ Keep the inputs fixed on retry. The scoped receipt advances from `prepared`
 through `events_committed` to `committed`. If publication fails after the
 event batch lands, rerun the same command to finish publishing the projection.
 An inactive principal, a different input, or an unresolved ledger slot stops
-the run. `--recover --principal P2` is explicit replacement of a recorded
-principal that is disabled, deleted, no longer bound to the current identity
-configuration, or no longer has effective metastore `MANAGE`. Supply the
-current `--issuer` and `--principal-claim` or the file's `bootstrap.binding`.
-The command compares those values with the current deployment evidence below.
-It does not accept a different replacement issuer or claim as proof that the
-existing admin is ineligible. A pre-marker incumbent is unbound by design.
-An active incumbent with effective metastore `MANAGE` is eligible before
-the marker. After the marker, a binding mismatch requires a recorded
-binding and the independently owned current configuration. A missing binding
-alone does not prove loss, because the binding step may not have run.
-Recovery creates a successor receipt and does not re-enable the old principal.
-Neither bootstrap nor recovery changes an existing identity binding. After an
-issuer change, name a principal ID that has no binding yet.
+the run.
+
+`--recover` resumes the existing receipt with exactly the same inputs. It
+never starts a run. A different principal, issuer or claim is refused, even
+after the administrator is disabled or the deployment moves to another
+issuer. No command replaces an administrator yet.
+
+On a scope with its format marker, each bootstrap event must directly follow
+the previous one. If another writer appends an event during the run, the run
+stops with `bootstrap_interrupted_by_another_writer`, and every retry stops
+too. The root stays unusable for enforcing authorization. Find that writer,
+then bootstrap a new root.
+
+A receipt from an older command can lack an identity configuration. It is
+refused with `bootstrap_receipt_without_identity` and gives no access. Create
+a new root.
 
 ## Enforcing authorization
 
 The server can build an enforcing authorizer from this ledger. No route uses
 it yet, so bootstrap does not change what current routes allow. A route that
 uses it refuses the request unless the scope has its format marker, a
-committed ledger, and an active principal bound to the caller's verified
-issuer and claim. The server needs both `ARCO_JWT_ISSUER` and
-`ARCO_JWT_AUDIENCE`. The metastore ID must equal the workspace ID.
+committed bootstrap receipt, and an active principal bound to the caller's
+verified issuer and claim. It also proves every ledger slot up to the
+watermark against its reservation and intent. A missing, malformed or changed
+event refuses the whole scope. The API role needs read access to
+`admin/metastore-bootstrap/`.
+
+The caller's identity always comes from a signed token, in debug mode too.
+The server needs both `ARCO_JWT_ISSUER` and `ARCO_JWT_AUDIENCE`. For local use,
+sign a test token. The metastore ID must equal the workspace ID.
 
 ## Forward-only orphan exception
 

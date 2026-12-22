@@ -38,18 +38,22 @@
 //!
 //! # Enforcing authorization
 //!
-//! [`CompiledPermissionSource::enforcing_authorizer`] serves the V2 evaluator
-//! from the same replay and cache. It reads the ledger watermark and the
-//! scope's format marker again on every call, so a committed revocation
-//! applies to the next decision. It never falls back to the compiled set's
-//! own decision, which ignores `CREATE_CATALOG` and `CREATE_SCHEMA` grants.
+//! [`CompiledPermissionSource::enforcing_authorizer`] never uses the replay or
+//! cache above. It decides only on state that [`MetastoreLedger::enforcing_state`]
+//! proved, and it reads the ledger watermark and the format marker again on
+//! every call, so a committed revocation applies to the next decision.
+//!
+//! A proven view is reused while the watermark (sequence and event ID) is
+//! unchanged. That is sound because ledger events are immutable: the same
+//! watermark names the same prefix. A hit therefore does not read the event
+//! bytes again. A failed proof is never cached.
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, RwLock, Weak};
 
 use arco_catalog::authz::compiler::{
     CompiledPermissionSet, PermissionCompileInput, SecurableObject, TypedIndexInput,
-    TypedPermissionIndex, compile_permissions, compile_typed_index,
+    compile_permissions, compile_typed_index,
 };
 use arco_catalog::authz::enforce::{CatalogAuthorizer, DecisionMode, PermissionView};
 use arco_catalog::authz::formats::{FormatAccess, load_format_gate};
@@ -96,17 +100,18 @@ pub trait CompiledPermissionSource: Send + Sync + 'static {
     /// Loads an enforcing authorizer for one metastore scope.
     ///
     /// Call it again for every decision, including retries and replays: the
-    /// result is one permission cut and is never refreshed. The scope is
-    /// passed whole so a source can serve metastores that several workspaces
-    /// share without a change to its callers.
+    /// result is one permission cut and is never refreshed. It decides only
+    /// for callers and objects of `scope`.
     ///
-    /// The default refuses, so a source that cannot supply typed evidence
+    /// The default refuses, so a source that cannot supply proven evidence
     /// never enforces on weaker evidence.
     ///
     /// # Errors
     ///
     /// Returns an error when the evidence is missing, stale, unreadable or
-    /// unsupported for the scope. Callers must refuse the request.
+    /// unsupported for the scope. Callers must refuse the request. The error
+    /// is for the operator: it can say whether the root exists, so it must not
+    /// reach a caller who is not authorized.
     async fn enforcing_authorizer(&self, _scope: &ControlPlaneScope) -> Result<CatalogAuthorizer> {
         Err(enforcement_unavailable(
             "this permission source has no enforcing view",
@@ -187,18 +192,16 @@ pub struct MetastorePermissionSource {
     storage: Arc<dyn StorageBackend>,
     cached: RwLock<BTreeMap<ScopeKey, CachedPermissionView>>,
     refreshing: Mutex<BTreeMap<RefreshKey, Weak<watch::Sender<RefreshView>>>>,
+    enforcing: Mutex<BTreeMap<ScopeKey, EnforcingSlot>>,
 }
+
+/// The last proven view of one scope. The lock is held while a new view is
+/// proven, so concurrent requests share one replay.
+type EnforcingSlot = Arc<tokio::sync::Mutex<Option<(MetastoreLedgerWatermark, PermissionView)>>>;
 
 type ScopeKey = (String, String);
 type RefreshKey = (ScopeKey, Option<(u64, String)>);
-type RefreshView = Option<ScopeView>;
-
-/// Both compiled forms of one ledger cut.
-#[derive(Clone)]
-struct ScopeView {
-    compiled: Arc<CompiledPermissionSet>,
-    typed: Arc<TypedPermissionIndex>,
-}
+type RefreshView = Option<Arc<CompiledPermissionSet>>;
 
 enum PermissionRefresh {
     Leader(Arc<watch::Sender<RefreshView>>),
@@ -207,7 +210,7 @@ enum PermissionRefresh {
 
 struct CachedPermissionView {
     ledger_watermark: Option<MetastoreLedgerWatermark>,
-    view: ScopeView,
+    permissions: Arc<CompiledPermissionSet>,
 }
 
 impl std::fmt::Debug for MetastorePermissionSource {
@@ -224,6 +227,7 @@ impl MetastorePermissionSource {
             storage,
             cached: RwLock::new(BTreeMap::new()),
             refreshing: Mutex::new(BTreeMap::new()),
+            enforcing: Mutex::new(BTreeMap::new()),
         }
     }
 
@@ -231,14 +235,25 @@ impl MetastorePermissionSource {
         &self,
         key: &ScopeKey,
         watermark: Option<&MetastoreLedgerWatermark>,
-    ) -> Option<ScopeView> {
+    ) -> Option<Arc<CompiledPermissionSet>> {
         let cached = self.cached.read().ok()?;
         let hit = cached
             .get(key)
             .filter(|entry| entry.ledger_watermark.as_ref() == watermark)
-            .map(|entry| entry.view.clone());
+            .map(|entry| Arc::clone(&entry.permissions));
         drop(cached);
         hit
+    }
+
+    fn enforcing_slot(&self, scope: &ControlPlaneScope) -> Result<EnforcingSlot> {
+        let key = (scope.tenant_id().into(), scope.workspace_id().into());
+        let mut slots = self
+            .enforcing
+            .lock()
+            .map_err(|_| enforcement_unavailable("the view cache is poisoned"))?;
+        let slot = Arc::clone(slots.entry(key).or_default());
+        drop(slots);
+        Ok(slot)
     }
 
     fn join_refresh(&self, key: RefreshKey) -> Result<PermissionRefresh> {
@@ -259,9 +274,15 @@ impl MetastorePermissionSource {
         drop(refreshing);
         Ok(PermissionRefresh::Leader(leader))
     }
+}
 
-    /// The view at the scope's latest committed watermark, read on every call.
-    async fn current_view(&self, tenant: &str, workspace: &str) -> Result<ScopeView> {
+#[async_trait::async_trait]
+impl CompiledPermissionSource for MetastorePermissionSource {
+    async fn compiled_permissions(
+        &self,
+        tenant: &str,
+        workspace: &str,
+    ) -> Result<Arc<CompiledPermissionSet>> {
         let scope = ControlPlaneScope::workspace_alias(tenant, workspace).map_err(|err| {
             CatalogError::Validation {
                 message: err.to_string(),
@@ -312,39 +333,26 @@ impl MetastorePermissionSource {
                     message: "permission ledger changed during replay".into(),
                 });
             }
-            let watermark = watermark.unwrap_or_default();
-            let compiled = ScopeView {
-                compiled: Arc::new(compile_scope_permissions(&scope, &state, watermark)?),
-                typed: Arc::new(compile_scope_index(&state, watermark)),
-            };
+            let compiled = Arc::new(compile_scope_permissions(
+                &scope,
+                &state,
+                watermark.unwrap_or_default(),
+            )?);
             if let Ok(mut cached) = self.cached.write() {
                 cached.insert(
                     key,
                     CachedPermissionView {
                         ledger_watermark: latest,
-                        view: compiled.clone(),
+                        permissions: Arc::clone(&compiled),
                     },
                 );
             }
             compiled
         };
         if let Some(leader) = leader {
-            leader.send_replace(Some(compiled.clone()));
+            leader.send_replace(Some(Arc::clone(&compiled)));
         }
         Ok(compiled)
-    }
-}
-
-#[async_trait::async_trait]
-impl CompiledPermissionSource for MetastorePermissionSource {
-    async fn compiled_permissions(
-        &self,
-        tenant: &str,
-        workspace: &str,
-    ) -> Result<Arc<CompiledPermissionSet>> {
-        Ok(Box::pin(self.current_view(tenant, workspace))
-            .await?
-            .compiled)
     }
 
     async fn enforcing_authorizer(&self, scope: &ControlPlaneScope) -> Result<CatalogAuthorizer> {
@@ -361,33 +369,54 @@ impl CompiledPermissionSource for MetastorePermissionSource {
             scope.tenant_id(),
             scope.workspace_id(),
         )?;
-        let (gate, view) = futures::try_join!(
+        let ledger = MetastoreLedger::new(storage.clone())?;
+        let (gate, head) = futures::try_join!(
             load_format_gate(&storage, FormatAccess::Read),
-            Box::pin(self.current_view(scope.tenant_id(), scope.workspace_id())),
+            ledger.latest_watermark(),
         )?;
         // Identity bindings are only written behind the marker, so evidence
         // from a scope without one cannot be verified.
         if !gate.is_active() {
             return Err(enforcement_unavailable("the scope has no format marker"));
         }
-        if view.typed.ledger_watermark().is_empty() {
-            return Err(enforcement_unavailable("the scope has no committed ledger"));
-        }
-        let view = PermissionView::new(view.compiled, view.typed)
-            .map_err(|error| enforcement_unavailable(&error.to_string()))?;
+        let head =
+            head.ok_or_else(|| enforcement_unavailable("the scope has no committed ledger"))?;
+
+        let slot = self.enforcing_slot(scope)?;
+        let mut proven = slot.lock().await;
+        let view = if let Some((watermark, view)) = proven.as_ref()
+            && *watermark == head
+        {
+            view.clone()
+        } else {
+            let state = Box::pin(ledger.enforcing_state(&head)).await?;
+            let view = compile_enforcing_view(scope, &state, &head.event_id)?;
+            *proven = Some((head, view.clone()));
+            view
+        };
+        drop(proven);
         Ok(CatalogAuthorizer::new(view, DecisionMode::Enforce, false))
     }
 }
 
-/// Compiles the typed index the enforcing evaluator reads, with the identity
+/// Compiles a proven state for the enforcing evaluator, with the identity
 /// bindings the ledger records. A principal without one stays unbound, which
 /// the evaluator refuses.
-fn compile_scope_index(state: &MetastoreState, ledger_watermark: &str) -> TypedPermissionIndex {
+fn compile_enforcing_view(
+    scope: &ControlPlaneScope,
+    state: &MetastoreState,
+    ledger_watermark: &str,
+) -> Result<PermissionView> {
     let binding =
         |record: &PrincipalRecord| state.principal_bindings.get(&record.principal_id).cloned();
-    compile_typed_index(
-        TypedIndexInput::new(state, ledger_watermark).with_identity_binding(&binding),
+    PermissionView::new(
+        scope.clone(),
+        Arc::new(compile_scope_permissions(scope, state, ledger_watermark)?),
+        Arc::new(compile_typed_index(
+            TypedIndexInput::new(state, ledger_watermark).with_identity_binding(&binding),
+        )),
     )
+    .map_err(|error| enforcement_unavailable(&error.to_string()))
 }
 
 /// Compiles the permission view for one metastore scope.

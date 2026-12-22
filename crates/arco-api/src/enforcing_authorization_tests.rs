@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use arco_catalog::authz::access::CatalogOperation;
 use arco_catalog::authz::decision::IdentityBinding;
-use arco_catalog::authz::enforce::AccessRequest;
+use arco_catalog::authz::enforce::{AccessRequest, CatalogAuthorizer, CatalogCaller};
 use arco_catalog::authz::formats::{
     FormatCapabilityMarkerV1, MarkerAttestation, publish_format_marker,
 };
@@ -19,12 +19,12 @@ use arco_catalog::metastore::events::{
     GrantRecord, LifecycleState, MetastoreEvent, MetastoreMutation, PrincipalKind, PrincipalRecord,
 };
 use arco_catalog::metastore::ledger::MetastoreLedger;
-use arco_catalog::metastore::ledger::bootstrap::BootstrapSpec;
+use arco_catalog::metastore::ledger::bootstrap::{BOOTSTRAP_RECEIPT_PATH, BootstrapSpec};
 use arco_catalog::metastore::ledger::protocol::{LedgerDrainAttestation, activate_ledger_protocol};
-use arco_core::storage::MemoryBackend;
+use arco_core::storage::{MemoryBackend, WritePrecondition};
 use arco_core::{ControlPlaneScope, ScopedStorage};
 use axum::Router;
-use axum::body::Body;
+use axum::body::{Body, to_bytes};
 use axum::extract::State;
 use axum::http::{Request, StatusCode};
 use axum::routing::post;
@@ -34,9 +34,8 @@ use serde_json::{Value, json};
 use tower::ServiceExt;
 
 use crate::config::{Config, Posture};
-use crate::context::{
-    DEBUG_IDENTITY_CLAIM, DEBUG_IDENTITY_ISSUER, VerifiedCaller, auth_middleware,
-};
+use crate::context::{VerifiedCaller, auth_middleware};
+use crate::error::ApiError;
 use crate::server::AppState;
 
 const TENANT: &str = "acme";
@@ -48,7 +47,12 @@ const KEY: &str = "enforcing-authorization-test-signing-key";
 const ADMIN: &str = "admin";
 
 fn scope() -> ControlPlaneScope {
-    ControlPlaneScope::workspace_alias(TENANT, WORKSPACE).unwrap()
+    scope_of(TENANT)
+}
+
+/// Every tenant here uses the same workspace name.
+fn scope_of(tenant: &str) -> ControlPlaneScope {
+    ControlPlaneScope::workspace_alias(tenant, WORKSPACE).unwrap()
 }
 
 fn token_binding() -> IdentityBinding {
@@ -56,6 +60,7 @@ fn token_binding() -> IdentityBinding {
 }
 
 struct Root {
+    tenant: &'static str,
     backend: Arc<MemoryBackend>,
     storage: ScopedStorage,
     ledger: MetastoreLedger,
@@ -64,8 +69,11 @@ struct Root {
 impl Root {
     /// A root with an active ledger protocol, and a marker when `with_marker`.
     async fn new(with_marker: bool) -> Self {
-        let backend = Arc::new(MemoryBackend::new());
-        let storage = ScopedStorage::new(backend.clone(), TENANT, WORKSPACE).unwrap();
+        Self::on(Arc::new(MemoryBackend::new()), TENANT, with_marker).await
+    }
+
+    async fn on(backend: Arc<MemoryBackend>, tenant: &'static str, with_marker: bool) -> Self {
+        let storage = ScopedStorage::new(backend.clone(), tenant, WORKSPACE).unwrap();
         activate_ledger_protocol(
             &storage,
             LedgerDrainAttestation {
@@ -91,20 +99,21 @@ impl Root {
         }
         let ledger = MetastoreLedger::new(storage.clone()).unwrap();
         Self {
+            tenant,
             backend,
             storage,
             ledger,
         }
     }
 
-    async fn bootstrap(&self, binding: IdentityBinding) {
+    async fn bootstrap(&self) {
         let spec = BootstrapSpec {
             principal: ADMIN.into(),
             break_glass: Vec::new(),
             probe_principals: Vec::new(),
             starter_grants: Vec::new(),
             identity_cut: None,
-            binding: Some(binding),
+            binding: Some(token_binding()),
         };
         self.ledger
             .bootstrap_metastore(&spec, "operator", false)
@@ -114,20 +123,22 @@ impl Root {
 
     async fn bootstrapped() -> Self {
         let root = Self::new(true).await;
-        root.bootstrap(token_binding()).await;
+        root.bootstrap().await;
         root
     }
 
-    async fn append(&self, mutation: MetastoreMutation) {
+    /// Appends one event and returns its ID.
+    async fn append(&self, mutation: MetastoreMutation) -> String {
         let sequence = self
             .ledger
             .latest_watermark()
             .await
             .unwrap()
             .map_or(1, |head| head.sequence + 1);
-        let event =
-            MetastoreEvent::new_scoped(&scope(), ulid::Ulid::new().to_string(), sequence, mutation);
+        let id = ulid::Ulid::new().to_string();
+        let event = MetastoreEvent::new_scoped(&scope_of(self.tenant), &id, sequence, mutation);
         self.ledger.append_owned(&event).await.unwrap();
+        id
     }
 
     async fn principal(&self, id: &str, lifecycle_state: LifecycleState) {
@@ -151,7 +162,7 @@ impl Root {
         .await;
     }
 
-    async fn grant_create_catalog(&self, id: &str, lifecycle_state: LifecycleState) {
+    async fn grant_create_catalog(&self, id: &str, lifecycle_state: LifecycleState) -> String {
         self.append(MetastoreMutation::GrantUpserted(GrantRecord {
             grant_id: format!("create-catalog-{id}"),
             object_id: WORKSPACE.into(),
@@ -164,7 +175,27 @@ impl Root {
             properties: BTreeMap::new(),
             identity_cut: None,
         }))
-        .await;
+        .await
+    }
+
+    /// Loads the evidence in a new server process, whose cache is empty.
+    async fn cold_load(&self) -> arco_catalog::Result<CatalogAuthorizer> {
+        AppState::new(production(ISSUER), self.backend.clone())
+            .catalog_permissions
+            .enforcing_authorizer(&scope_of(self.tenant))
+            .await
+    }
+
+    async fn assert_cold_load_refused(&self, reason: &str) {
+        let error = self.cold_load().await.expect_err(reason).to_string();
+        assert!(error.contains(reason), "{reason}: {error}");
+    }
+
+    async fn overwrite(&self, path: &str, bytes: Vec<u8>) {
+        self.storage
+            .put_raw(path, bytes.into(), WritePrecondition::None)
+            .await
+            .unwrap();
     }
 
     fn server(&self, config: Config) -> Router {
@@ -179,31 +210,40 @@ impl Root {
     }
 }
 
-/// What an enforcing create route does before it touches catalog state.
+/// What an enforcing create route does before it touches catalog state. Every
+/// refusal has one answer, so it does not tell an unusable root from a usable
+/// one. The operator gets the reason from the log.
 async fn create_catalog_probe(
     State(state): State<Arc<AppState>>,
     caller: VerifiedCaller,
-) -> StatusCode {
+) -> Result<StatusCode, ApiError> {
+    let refused = || ApiError::forbidden("catalog creation is forbidden");
     let scope = scope();
-    let caller = match caller.for_scope(&scope) {
-        Ok(caller) => caller,
-        Err(error) => return error.status(),
-    };
-    let Ok(authorizer) = state.catalog_permissions.enforcing_authorizer(&scope).await else {
-        return StatusCode::SERVICE_UNAVAILABLE;
-    };
+    let caller = caller.for_scope(&scope).map_err(|_| refused())?;
+    let authorizer = state
+        .catalog_permissions
+        .enforcing_authorizer(&scope)
+        .await
+        .map_err(|error| {
+            tracing::warn!(%error, "enforcing authorization is unavailable");
+            refused()
+        })?;
+    if allows_create(&authorizer, &caller, scope.metastore_id()) {
+        Ok(StatusCode::OK)
+    } else {
+        Err(refused())
+    }
+}
+
+fn allows_create(authorizer: &CatalogAuthorizer, caller: &CatalogCaller, metastore: &str) -> bool {
     let request = AccessRequest::new(
         CatalogOperation::CreateCatalog {
             custom_storage_root: false,
         },
-        ResolvedPath::found(SecurableChain::metastore(scope.metastore_id(), None)),
+        ResolvedPath::found(SecurableChain::metastore(metastore, None)),
         "probe",
     );
-    if authorizer.authorize(&caller, &request).is_allowed() {
-        StatusCode::OK
-    } else {
-        StatusCode::FORBIDDEN
-    }
+    authorizer.authorize(caller, &request).is_allowed()
 }
 
 fn production(issuer: &str) -> Config {
@@ -218,11 +258,12 @@ fn production(issuer: &str) -> Config {
     config
 }
 
+/// Debug mode with the same token settings as production.
 fn debug_server() -> Config {
     Config {
         debug: true,
         posture: Posture::Dev,
-        ..Config::default()
+        ..production(ISSUER)
     }
 }
 
@@ -257,16 +298,30 @@ fn identity_headers(subject: &str) -> Vec<(&'static str, String)> {
 }
 
 async fn call(server: &Router, headers: Vec<(&'static str, String)>) -> StatusCode {
-    let mut request = Request::builder().method("POST").uri("/probe");
+    send(server, headers, &Value::Null).await.0
+}
+
+async fn send(
+    server: &Router,
+    headers: Vec<(&'static str, String)>,
+    body: &Value,
+) -> (StatusCode, Value) {
+    let mut request = Request::builder()
+        .method("POST")
+        .uri("/probe")
+        .header("content-type", "application/json")
+        .header("x-request-id", "test-request");
     for (name, value) in headers {
         request = request.header(name, value);
     }
-    server
+    let response = server
         .clone()
-        .oneshot(request.body(Body::empty()).unwrap())
+        .oneshot(request.body(Body::from(body.to_string())).unwrap())
         .await
-        .unwrap()
-        .status()
+        .unwrap();
+    let status = response.status();
+    let bytes = to_bytes(response.into_body(), 1 << 16).await.unwrap();
+    (status, serde_json::from_slice(&bytes).unwrap_or_default())
 }
 
 #[tokio::test]
@@ -378,59 +433,174 @@ async fn identity_headers_never_replace_a_verified_token() {
 }
 
 #[tokio::test]
-async fn debug_identity_is_separate_from_every_token_identity() {
-    // A debug server cannot act as an admin bound to a token issuer.
+async fn debug_mode_still_needs_a_verified_token() {
     let root = Root::bootstrapped().await;
+    let server = root.server(debug_server());
+    let headers = identity_headers(ADMIN);
     assert_eq!(
-        call(&root.server(debug_server()), identity_headers(ADMIN)).await,
-        StatusCode::FORBIDDEN
+        call(&server, headers.clone()).await,
+        StatusCode::UNAUTHORIZED
     );
-    // A debug root works in debug mode only.
-    let root = Root::new(true).await;
-    root.bootstrap(IdentityBinding::new(
-        DEBUG_IDENTITY_ISSUER,
-        DEBUG_IDENTITY_CLAIM,
-    ))
-    .await;
+    // The token decides who the caller is, whatever the headers say.
+    let with_token = |header, subject| {
+        let mut headers = identity_headers(header);
+        headers.push(token(ISSUER, subject));
+        headers
+    };
     assert_eq!(
-        call(&root.server(debug_server()), identity_headers(ADMIN)).await,
+        call(&server, with_token("stranger", ADMIN)).await,
         StatusCode::OK
     );
     assert_eq!(
-        call(&root.server(production(ISSUER)), vec![token(ISSUER, ADMIN)]).await,
+        call(&server, with_token(ADMIN, "stranger")).await,
         StatusCode::FORBIDDEN
     );
+    // Debug mode without token settings cannot verify anyone.
+    let mut no_token = debug_server();
+    no_token.jwt = Config::default().jwt;
+    assert!(!call(&root.server(no_token), headers).await.is_success());
 }
 
 #[tokio::test]
 async fn missing_stale_or_unmarked_evidence_refuses() {
-    let admin = || vec![token(ISSUER, ADMIN)];
     // Never bootstrapped.
     let root = Root::new(true).await;
-    assert_eq!(
-        call(&root.server(production(ISSUER)), admin()).await,
-        StatusCode::SERVICE_UNAVAILABLE
-    );
+    root.assert_cold_load_refused("no committed ledger").await;
+    // Another writer started the ledger, but nobody bootstrapped it.
+    root.principal(ADMIN, LifecycleState::Active).await;
+    root.assert_cold_load_refused("bootstrap_required").await;
     // Bootstrapped before the marker, so nothing binds the admin.
     let root = Root::new(false).await;
-    root.bootstrap(token_binding()).await;
-    assert_eq!(
-        call(&root.server(production(ISSUER)), admin()).await,
-        StatusCode::SERVICE_UNAVAILABLE
-    );
+    root.bootstrap().await;
+    root.assert_cold_load_refused("no format marker").await;
     // A warm cache does not outlive the evidence it came from.
     let root = Root::bootstrapped().await;
     let server = root.server(production(ISSUER));
+    let admin = || vec![token(ISSUER, ADMIN)];
     assert_eq!(call(&server, admin()).await, StatusCode::OK);
     let head = root.ledger.latest_watermark().await.unwrap().unwrap();
     root.storage
-        .delete(&format!("ledger/metastore/{}.json", head.event_id))
+        .delete(&event_path(&head.event_id))
         .await
         .unwrap();
-    assert_eq!(
-        call(&server, admin()).await,
-        StatusCode::SERVICE_UNAVAILABLE
+    assert_eq!(call(&server, admin()).await, StatusCode::FORBIDDEN);
+}
+
+fn event_path(id: &str) -> String {
+    format!("ledger/metastore/{id}.json")
+}
+
+#[tokio::test]
+async fn a_missing_or_malformed_interior_revoke_refuses() {
+    let root = Root::bootstrapped().await;
+    root.principal("bob", LifecycleState::Active).await;
+    root.bind("bob").await;
+    root.grant_create_catalog("bob", LifecycleState::Active)
+        .await;
+    let revoke = event_path(
+        &root
+            .grant_create_catalog("bob", LifecycleState::Deleted)
+            .await,
     );
+    // The revoke is no longer the tip, so the watermark still matches.
+    root.principal("carol", LifecycleState::Active).await;
+    let bob = CatalogCaller::new("bob", scope(), Some(token_binding()));
+    let intact = root.cold_load().await.unwrap();
+    assert!(!allows_create(&intact, &bob, WORKSPACE));
+
+    let original = root.storage.get_raw(&revoke).await.unwrap();
+    root.storage.delete(&revoke).await.unwrap();
+    root.assert_cold_load_refused("ledger_event_missing").await;
+    root.overwrite(&revoke, b"{".to_vec()).await;
+    assert!(root.cold_load().await.is_err());
+    // Valid JSON that turns the revoke back into a grant.
+    let edited = String::from_utf8(original.to_vec())
+        .unwrap()
+        .replace("deleted", "active");
+    assert_ne!(edited.as_bytes(), original.as_ref());
+    root.overwrite(&revoke, edited.into_bytes()).await;
+    root.assert_cold_load_refused("ledger_prefix_mismatch")
+        .await;
+    root.overwrite(&revoke, original.to_vec()).await;
+    assert!(root.cold_load().await.is_ok());
+}
+
+#[tokio::test]
+async fn an_unfinished_bootstrap_gives_no_access_until_it_resumes() {
+    let root = Root::bootstrapped().await;
+    // The state a crash leaves just before the receipt commits.
+    let receipt = root.storage.get_raw(BOOTSTRAP_RECEIPT_PATH).await.unwrap();
+    let mut receipt: Value = serde_json::from_slice(&receipt).unwrap();
+    let phase = receipt.get_mut("phase").unwrap();
+    assert_eq!(*phase, "committed");
+    *phase = json!("events_committed");
+    root.overwrite(BOOTSTRAP_RECEIPT_PATH, receipt.to_string().into_bytes())
+        .await;
+    let server = root.server(production(ISSUER));
+    let admin = || vec![token(ISSUER, ADMIN)];
+    root.assert_cold_load_refused("bootstrap_not_committed")
+        .await;
+    assert_eq!(call(&server, admin()).await, StatusCode::FORBIDDEN);
+    root.bootstrap().await;
+    assert_eq!(call(&server, admin()).await, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn one_tenants_view_never_decides_for_another() {
+    // Two roots with the same workspace name, principal and identity.
+    let backend = Arc::new(MemoryBackend::new());
+    let mut views = Vec::new();
+    for tenant in [TENANT, "globex"] {
+        let root = Root::on(backend.clone(), tenant, true).await;
+        root.bootstrap().await;
+        views.push((tenant, root.cold_load().await.unwrap()));
+    }
+    for (tenant, authorizer) in &views {
+        for caller_tenant in [TENANT, "globex"] {
+            let caller = CatalogCaller::new(ADMIN, scope_of(caller_tenant), Some(token_binding()));
+            assert_eq!(
+                allows_create(authorizer, &caller, WORKSPACE),
+                *tenant == caller_tenant,
+                "{caller_tenant} caller on the {tenant} view"
+            );
+            assert!(!allows_create(authorizer, &caller, "other-metastore"));
+        }
+    }
+}
+
+#[tokio::test]
+async fn refusals_do_not_reveal_the_root_and_ignore_identity_in_the_body() {
+    let stranger = || vec![token(ISSUER, "stranger")];
+    let usable = Root::bootstrapped().await.server(production(ISSUER));
+    let refused = send(&usable, stranger(), &Value::Null).await;
+    assert_eq!(refused.0, StatusCode::FORBIDDEN);
+
+    // An empty bucket, an unmarked root, and a root nobody bootstrapped.
+    let empty = Router::new()
+        .route("/probe", post(create_catalog_probe))
+        .with_state(Arc::new(AppState::new(
+            production(ISSUER),
+            Arc::new(MemoryBackend::new()),
+        )));
+    let unmarked = Root::new(false).await.server(production(ISSUER));
+    let unused = Root::new(true).await.server(production(ISSUER));
+    for server in [&empty, &unmarked, &unused] {
+        assert_eq!(send(server, stranger(), &Value::Null).await, refused);
+    }
+    // Another tenant's caller on the usable root.
+    let mut foreign = claims(ISSUER, ADMIN);
+    foreign
+        .as_object_mut()
+        .unwrap()
+        .insert("tenant".into(), json!("globex"));
+    let foreign = send(&usable, vec![sign(&foreign, KEY)], &Value::Null).await;
+    assert_eq!(foreign, refused);
+
+    let body = json!({
+        "principal": ADMIN, "user_id": ADMIN, "sub": ADMIN, "iss": ISSUER,
+        "tenant": TENANT, "workspace": WORKSPACE,
+    });
+    assert_eq!(send(&usable, stranger(), &body).await, refused);
 }
 
 #[tokio::test]

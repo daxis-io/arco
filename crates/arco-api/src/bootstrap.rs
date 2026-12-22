@@ -157,7 +157,7 @@ pub async fn run(args: impl Iterator<Item = String>) -> Result<ExitCode> {
     if args.as_slice() == ["--help"] {
         writeln!(
             io::stdout().lock(),
-            "{USAGE}\n\nRequires an active slot protocol and offline operator storage credentials. Recovery is forward-only below release 1 and does not open the scope."
+            "{USAGE}\n\nRequires an active slot protocol and offline operator storage credentials. --recover only resumes the existing receipt with the same principal and identity; it never replaces an administrator. Orphaned-slot recovery is forward-only below release 1 and does not open the scope."
         )?;
         return Ok(ExitCode::SUCCESS);
     }

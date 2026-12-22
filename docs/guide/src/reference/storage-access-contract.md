@@ -276,13 +276,13 @@ when the API sets `ARCO_ORCH_COMPACTOR_URL` and every flow controller sets
 | `governance-projection-pointer-offline-metastore` | `metastore` | `manifests/metastore_projection.pointer.json` | if-absent | if-match | the storage-governance publisher, which the Unity Catalog governance routes and the native managed-root routes run, advances its pointer by version match; managed Delta reads it to resolve governed roots |
 | `bootstrap-watermark` | `workspace` | `ledger/metastore-latest/watermark.json` | if-absent | if-match | bootstrap advances only the monotonic pending and latest watermarks, never the protocol activation record |
 | `bootstrap-pending` | `workspace` | `ledger/metastore-latest/pending.json` | if-absent | if-match | bootstrap advances only the monotonic pending and latest watermarks, never the protocol activation record |
-| `bootstrap-receipts` | `workspace` | `admin/metastore-bootstrap/{initial.json\|orphan-recovery.json\|successors/{previous_id}.json}` | if-absent | if-match | offline operation receipts are created once and advance by version match |
+| `bootstrap-receipts` | `workspace` | `admin/metastore-bootstrap/{initial.json\|orphan-recovery.json}` | if-absent | if-match | offline operation receipts are created once and advance by version match; enforcing authorization needs a committed one |
 | `bootstrap-audit-attempts` | `workspace` | `decision-audit/v1/attempts/{id}.json` | if-absent | - | offline class A write-ahead and outcomes are create-only; only the temporary read-back probe is deleted |
 | `bootstrap-audit-outcomes` | `workspace` | `decision-audit/v1/outcomes/{id}.json` | if-absent | - | offline class A write-ahead and outcomes are create-only; only the temporary read-back probe is deleted |
 | `bootstrap-audit-probes` | `workspace` | `decision-audit/v1/probes/{id}.json` | if-absent | - | offline class A write-ahead and outcomes are create-only; only the temporary read-back probe is deleted |
 | `metastore-bootstrap-watermark` | `metastore` | `ledger/metastore-latest/watermark.json` | if-absent | if-match | bootstrap advances only the monotonic pending and latest watermarks, never the protocol activation record |
 | `metastore-bootstrap-pending` | `metastore` | `ledger/metastore-latest/pending.json` | if-absent | if-match | bootstrap advances only the monotonic pending and latest watermarks, never the protocol activation record |
-| `metastore-bootstrap-receipts` | `metastore` | `admin/metastore-bootstrap/{initial.json\|orphan-recovery.json\|successors/{previous_id}.json}` | if-absent | if-match | offline operation receipts are created once and advance by version match |
+| `metastore-bootstrap-receipts` | `metastore` | `admin/metastore-bootstrap/{initial.json\|orphan-recovery.json}` | if-absent | if-match | offline operation receipts are created once and advance by version match; enforcing authorization needs a committed one |
 | `metastore-bootstrap-audit-attempts` | `metastore` | `decision-audit/v1/attempts/{id}.json` | if-absent | - | offline class A write-ahead and outcomes are create-only; only the temporary read-back probe is deleted |
 | `metastore-bootstrap-audit-outcomes` | `metastore` | `decision-audit/v1/outcomes/{id}.json` | if-absent | - | offline class A write-ahead and outcomes are create-only; only the temporary read-back probe is deleted |
 | `metastore-bootstrap-audit-probes` | `metastore` | `decision-audit/v1/probes/{id}.json` | if-absent | - | offline class A write-ahead and outcomes are create-only; only the temporary read-back probe is deleted |
@@ -372,6 +372,7 @@ empty prefix covers the whole root.
 | `managed-delta-placements` | `workspace` | `delta/placements/` | create | `managed-delta` |
 | `managed-delta-probes` | `managed-delta` | `managed-delta/probes/` | read, create, delete | `managed-delta` |
 | `managed-delta-table-logs` | `managed-delta` | `tables/` | read, create, list | `managed-delta` |
+| `bootstrap-receipts` | `workspace` | `admin/metastore-bootstrap/` | read | always |
 
 ### `metastore-bootstrap` (`arco-api bootstrap-metastore`)
 

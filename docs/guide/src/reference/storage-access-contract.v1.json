@@ -469,7 +469,7 @@
         },
         {
           "file": "crates/arco-uc/src/permissions.rs",
-          "item": "fn current_view",
+          "item": "fn compiled_permissions",
           "shows": [
             "caller"
           ]
@@ -600,7 +600,7 @@
         },
         {
           "file": "crates/arco-uc/src/permissions.rs",
-          "item": "fn current_view",
+          "item": "fn compiled_permissions",
           "shows": [
             "caller"
           ]
@@ -5414,7 +5414,7 @@
         },
         {
           "file": "crates/arco-uc/src/permissions.rs",
-          "item": "fn current_view",
+          "item": "fn compiled_permissions",
           "shows": [
             "caller"
           ]
@@ -5526,7 +5526,7 @@
         },
         {
           "file": "crates/arco-uc/src/permissions.rs",
-          "item": "fn current_view",
+          "item": "fn compiled_permissions",
           "shows": [
             "caller"
           ]
@@ -5994,8 +5994,8 @@
       "id": "bootstrap-receipts",
       "root": "workspace",
       "prefix": "admin/metastore-bootstrap/",
-      "key_template": "admin/metastore-bootstrap/{initial.json|orphan-recovery.json|successors/{previous_id}.json}",
-      "description": "offline operation receipts are created once and advance by version match",
+      "key_template": "admin/metastore-bootstrap/{initial.json|orphan-recovery.json}",
+      "description": "offline operation receipts are created once and advance by version match; enforcing authorization needs a committed one",
       "conditions": {
         "create": [
           "if-absent"
@@ -6011,6 +6011,13 @@
             "read",
             "create",
             "overwrite"
+          ],
+          "when": []
+        },
+        {
+          "component": "api",
+          "operations": [
+            "read"
           ],
           "when": []
         }
@@ -6034,9 +6041,9 @@
         },
         {
           "file": "crates/arco-catalog/src/metastore/ledger/bootstrap.rs",
-          "item": "fn successor_path",
+          "item": "fn enforcing_state",
           "shows": [
-            "key"
+            "caller"
           ]
         },
         {
@@ -6325,8 +6332,8 @@
       "id": "metastore-bootstrap-receipts",
       "root": "metastore",
       "prefix": "admin/metastore-bootstrap/",
-      "key_template": "admin/metastore-bootstrap/{initial.json|orphan-recovery.json|successors/{previous_id}.json}",
-      "description": "offline operation receipts are created once and advance by version match",
+      "key_template": "admin/metastore-bootstrap/{initial.json|orphan-recovery.json}",
+      "description": "offline operation receipts are created once and advance by version match; enforcing authorization needs a committed one",
       "conditions": {
         "create": [
           "if-absent"
@@ -6365,9 +6372,9 @@
         },
         {
           "file": "crates/arco-catalog/src/metastore/ledger/bootstrap.rs",
-          "item": "fn successor_path",
+          "item": "fn enforcing_state",
           "shows": [
-            "key"
+            "caller"
           ]
         },
         {

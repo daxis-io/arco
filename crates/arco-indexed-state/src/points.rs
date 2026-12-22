@@ -77,6 +77,11 @@ impl Authority {
 }
 
 impl PointTxn {
+    /// The exact revision pinned for reads and validation before publication.
+    pub fn base_token(&self) -> &Token {
+        &self.session.head.current
+    }
+
     /// Stable identity that receipts and projection intents bind before state hashing.
     pub fn logical_id(&self) -> &str {
         &self.logical_id
@@ -241,6 +246,15 @@ impl PointTxn {
     /// Returns all attempted index work even if publication fails.
     pub async fn publish_tracked(mut self) -> (Result<Token>, Work) {
         let result = self.publish_inner(None).await.map(|(token, _)| token);
+        (result, self.session.work)
+    }
+
+    /// Publishes with a trusted writer clock sample and reports work even on failure.
+    pub async fn publish_tracked_at(mut self, committed_at_ms: i64) -> (Result<Token>, Work) {
+        let result = self
+            .publish_inner(Some(committed_at_ms))
+            .await
+            .map(|(token, _)| token);
         (result, self.session.work)
     }
 

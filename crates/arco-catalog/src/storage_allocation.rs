@@ -562,6 +562,31 @@ impl CatalogStorageProvisioner {
             expected: record,
         }))
     }
+
+    /// Opens the experimental schema command on a ready indexed allocation.
+    ///
+    /// The embedder supplies trusted caller identity and a fresh metastore
+    /// authorizer for every attempt. This opens no HTTP routes.
+    ///
+    /// # Errors
+    /// Rejects legacy, pending, mixed or unavailable allocations.
+    #[cfg(feature = "experimental-indexed-capture")]
+    pub async fn open_indexed_schema_writer(
+        self,
+    ) -> crate::Result<crate::catalog_authority::IndexedSchemaWriter> {
+        let AllocationIdentity::Metastore {
+            tenant, metastore, ..
+        } = &self.allocation
+        else {
+            return Err(refusal().into());
+        };
+        if self.layout != Some(AllocationLayout::IndexedFramedV3) {
+            return Err(refusal().into());
+        }
+        let scope = ControlPlaneScope::new(tenant, self.catalog.workspace_id(), metastore)?;
+        let storage = ScopedStorage::new_metastore_scoped(self.open().await?, &scope)?;
+        crate::catalog_authority::IndexedSchemaWriter::new(storage)
+    }
 }
 
 struct CheckedCatalogBackend {

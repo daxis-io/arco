@@ -73,6 +73,11 @@ mod commit_records;
 #[doc(hidden)]
 pub mod commit_records;
 
+#[cfg(feature = "experimental-indexed-capture")]
+mod indexed_schema;
+#[cfg(feature = "experimental-indexed-capture")]
+pub use indexed_schema::{IndexedSchemaCommit, IndexedSchemaWriter};
+
 const OBJECT_KEY_TAG: u8 = 1;
 const NAME_INDEX_KEY_TAG: u8 = 2;
 const IDEMPOTENCY_KEY_TAG: u8 = 3;
@@ -144,10 +149,10 @@ fn conflict_budget_exhausted(
     detail: Option<&str>,
 ) -> CatalogError {
     record_conflict_exhausted(path, attempts, started, budget);
-    let label = if path == "bounded_v2" {
-        "bounded"
-    } else {
-        "control"
+    let label = match path {
+        "bounded_v2" => "bounded",
+        "indexed_schema" => "indexed",
+        _ => "control",
     };
     let mut message = format!(
         "{label} catalog conflict retry budget exhausted after {:.1} seconds",
@@ -4972,12 +4977,38 @@ async fn create_schema(
 ) -> Result<MutationResponseV1> {
     validate_name(name, "schema")?;
     let (_, catalog_record) = resolve_catalog(txn, catalog).await?;
-    let index_key = name_index_key(SCHEMA_KIND, Some(&catalog_record.id), name);
+    stage_schema(
+        txn,
+        id,
+        catalog_record.id,
+        name,
+        description,
+        properties,
+        storage_root,
+        occurred_at_ms,
+        owner,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn stage_schema(
+    txn: &mut (impl SchemaPointTxn + ?Sized),
+    id: &str,
+    catalog_id: String,
+    name: &str,
+    description: Option<String>,
+    properties: Option<BTreeMap<String, String>>,
+    storage_root: Option<String>,
+    occurred_at_ms: i64,
+    owner: Option<&str>,
+) -> Result<MutationResponseV1> {
+    let index_key = name_index_key(SCHEMA_KIND, Some(&catalog_id), name);
     assert_name_available(txn, &index_key, "schema", name).await?;
     let record = SchemaRecordV1 {
         version: owned_record_version(owner),
         id: id.to_string(),
-        catalog_id: catalog_record.id,
+        catalog_id,
         name: name.to_string(),
         description,
         properties,

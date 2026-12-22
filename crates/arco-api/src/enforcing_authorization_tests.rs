@@ -21,7 +21,7 @@ use arco_catalog::metastore::events::{
 use arco_catalog::metastore::ledger::MetastoreLedger;
 use arco_catalog::metastore::ledger::bootstrap::BootstrapSpec;
 use arco_catalog::metastore::ledger::protocol::{LedgerDrainAttestation, activate_ledger_protocol};
-use arco_core::storage::{MemoryBackend, StorageBackend};
+use arco_core::storage::MemoryBackend;
 use arco_core::{ControlPlaneScope, ScopedStorage};
 use axum::Router;
 use axum::body::Body;
@@ -436,10 +436,7 @@ async fn missing_stale_or_unmarked_evidence_refuses() {
 #[tokio::test]
 async fn only_the_callers_own_workspace_metastore_is_served() {
     let root = Root::bootstrapped().await;
-    let state = Arc::new(AppState::new(
-        production(ISSUER),
-        root.backend.clone() as Arc<dyn StorageBackend>,
-    ));
+    let state = Arc::new(AppState::new(production(ISSUER), root.backend.clone()));
     let shared = ControlPlaneScope::new(TENANT, WORKSPACE, "shared").unwrap();
     assert!(
         state

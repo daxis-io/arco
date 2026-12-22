@@ -1,0 +1,892 @@
+//! Commit-time table identity binding for native table update and drop and UC
+//! table delete, and keyed replay authorized on the original table (ADR-045
+//! sections 7.1 and 7.3).
+//!
+//! Every refusal is checked against the whole store, on both catalog
+//! authorities. Replay receipts for these operations exist only on the
+//! `control/v1` authority.
+
+// Test-target lint scope (#331): tests and their helpers signal failure by
+// panicking.
+#![allow(clippy::expect_used)]
+#![allow(clippy::too_many_lines)]
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::time::Duration;
+
+use arco_api::config::{Config, ControlV1CatalogRootConfig, ControlV1CursorKeyConfig};
+use arco_api::server::{Server, ServerBuilder};
+use arco_catalog::authz::formats::{
+    FormatCapabilityMarkerV1, MarkerAttestation, publish_format_marker,
+};
+use arco_catalog::metastore::events::{
+    CatalogObjectRecord, GrantRecord, LifecycleState, MetastoreEvent, MetastoreMutation,
+    PrincipalKind, PrincipalRecord,
+};
+use arco_catalog::metastore::ledger::MetastoreLedger;
+use arco_catalog::{
+    CatalogAuthority, CatalogAuthorityBinding, CatalogAuthorityBindings, CatalogError,
+    RegisterTableInSchemaRequest, StateScope, TableExpectation, TablePatch, Tier1Compactor,
+    WriteOptions,
+};
+use arco_core::storage::{MemoryBackend, StorageBackend, WritePrecondition};
+use arco_core::{AuthorityScope, ControlPlaneScope, IcebergPaths, ScopedStorage};
+use axum::Router;
+use axum::body::{Body, to_bytes};
+use axum::http::{Request, StatusCode};
+use bytes::Bytes;
+use serde_json::{Value, json};
+use tower::ServiceExt;
+use uuid::Uuid;
+
+const TENANT: &str = "tenant1";
+const WORKSPACE: &str = "workspace1";
+const ADMIN: &str = "user_admin";
+const READER: &str = "user_reader";
+const OTHER: &str = "user_other";
+/// A canonical UUIDv7, the only key shape the keyed mutations accept.
+const KEY: &str = "018f2a6e-0000-7000-8000-000000000001";
+const OTHER_KEY: &str = "018f2a6e-0000-7000-8000-000000000002";
+const ORDERS: &str = "/api/v1/namespaces/sales/tables/orders";
+const UC_ORDERS: &str = "/api/2.1/unity-catalog/tables/default.sales.orders";
+
+/// Which durable catalog authority the deployed router and the direct
+/// authority calls resolve to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Backend {
+    Legacy,
+    ControlV1,
+}
+
+const BACKENDS: [Backend; 2] = [Backend::Legacy, Backend::ControlV1];
+
+async fn append(storage: &ScopedStorage, event_id: &str, mutation: MetastoreMutation) {
+    let scope = ControlPlaneScope::workspace_alias(storage.tenant_id(), storage.workspace_id())
+        .expect("scope");
+    let ledger = MetastoreLedger::new(storage.clone()).expect("ledger");
+    let sequence = ledger
+        .latest_watermark()
+        .await
+        .expect("watermark")
+        .map_or(1, |watermark| watermark.sequence + 1);
+    let event = MetastoreEvent::new_scoped(&scope, event_id, sequence, mutation);
+    ledger.append_event(&event).await.expect("append event");
+}
+
+async fn seed_principal(storage: &ScopedStorage, principal: &str) {
+    append(
+        storage,
+        &format!("principal_{principal}"),
+        MetastoreMutation::PrincipalUpserted(PrincipalRecord {
+            principal_id: principal.to_string(),
+            name: principal.to_string(),
+            principal_kind: PrincipalKind::User,
+            owner: principal.to_string(),
+            lifecycle_state: LifecycleState::Active,
+            updated_at_ms: 1,
+            properties: BTreeMap::new(),
+        }),
+    )
+    .await;
+}
+
+async fn seed_securable(storage: &ScopedStorage, object_id: &str, object_type: &str) {
+    append(
+        storage,
+        &format!("securable_{object_type}_{object_id}"),
+        MetastoreMutation::CatalogObjectUpserted(CatalogObjectRecord {
+            object_id: object_id.to_string(),
+            object_type: object_type.to_string(),
+            qualified_name: object_id.to_string(),
+            owner: ADMIN.to_string(),
+            lifecycle_state: LifecycleState::Active,
+            updated_at_ms: 1,
+            properties: BTreeMap::new(),
+        }),
+    )
+    .await;
+}
+
+fn grant_record(
+    object_id: &str,
+    object_type: &str,
+    principal: &str,
+    privilege: &str,
+    lifecycle_state: LifecycleState,
+) -> GrantRecord {
+    GrantRecord {
+        grant_id: format!("grant_{principal}_{object_type}_{object_id}_{privilege}"),
+        object_id: object_id.to_string(),
+        object_type: object_type.to_string(),
+        principal_id: principal.to_string(),
+        privilege: privilege.to_string(),
+        owner: "fixture".to_string(),
+        lifecycle_state,
+        updated_at_ms: 1,
+        properties: BTreeMap::new(),
+        identity_cut: None,
+    }
+}
+
+async fn grant(
+    storage: &ScopedStorage,
+    object_id: &str,
+    object_type: &str,
+    principal: &str,
+    privilege: &str,
+) {
+    append(
+        storage,
+        &format!("grant_{principal}_{object_type}_{object_id}_{privilege}"),
+        MetastoreMutation::GrantUpserted(grant_record(
+            object_id,
+            object_type,
+            principal,
+            privilege,
+            LifecycleState::Active,
+        )),
+    )
+    .await;
+}
+
+async fn revoke(
+    storage: &ScopedStorage,
+    object_id: &str,
+    object_type: &str,
+    principal: &str,
+    privilege: &str,
+) {
+    append(
+        storage,
+        &format!("revoke_{principal}_{object_type}_{object_id}_{privilege}"),
+        MetastoreMutation::GrantUpserted(grant_record(
+            object_id,
+            object_type,
+            principal,
+            privilege,
+            LifecycleState::Deleted,
+        )),
+    )
+    .await;
+}
+
+/// Registers the scope's principals and its catalog and schema securables.
+async fn seed_scope(backend: &Arc<MemoryBackend>) -> ScopedStorage {
+    let storage = ScopedStorage::new(backend.clone(), TENANT, WORKSPACE).expect("storage");
+    seed_principal(&storage, ADMIN).await;
+    seed_principal(&storage, READER).await;
+    seed_principal(&storage, OTHER).await;
+    let scope = ControlPlaneScope::workspace_alias(TENANT, WORKSPACE).expect("scope");
+    grant(&storage, scope.metastore_id(), "METASTORE", ADMIN, "MANAGE").await;
+    seed_securable(&storage, "default", "CATALOG").await;
+    seed_securable(&storage, "default.sales", "SCHEMA").await;
+    storage
+}
+
+fn router(backend: &Arc<MemoryBackend>, kind: Backend) -> Router {
+    server(backend, kind).test_router()
+}
+
+/// The deployed server over `backend`, bound to `kind`.
+fn server(backend: &Arc<MemoryBackend>, kind: Backend) -> Server {
+    let mut config = Config {
+        debug: true,
+        ..Config::default()
+    };
+    config.unity_catalog.enabled = true;
+    if kind == Backend::ControlV1 {
+        config.catalog_control_v1_root = Some(ControlV1CatalogRootConfig {
+            tenant_id: TENANT.to_string(),
+            workspace_id: WORKSPACE.to_string(),
+        });
+        config.catalog_control_v1_cursor_key = Some(ControlV1CursorKeyConfig::new(
+            "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+        ));
+    }
+    ServerBuilder::new()
+        .config(config)
+        .storage_backend(backend.clone())
+        .build()
+}
+
+async fn send(
+    app: &Router,
+    method: &str,
+    uri: &str,
+    user: Option<&str>,
+    body: Option<Value>,
+    idempotency_key: Option<&str>,
+) -> (StatusCode, Value) {
+    let body = body.map_or_else(Body::empty, |value| Body::from(value.to_string()));
+    let mut builder = Request::builder()
+        .method(method)
+        .uri(uri)
+        .header("content-type", "application/json")
+        .header("X-Tenant-Id", TENANT)
+        .header("X-Workspace-Id", WORKSPACE);
+    if let Some(user) = user {
+        builder = builder.header("X-User-Id", user);
+    }
+    if let Some(key) = idempotency_key {
+        builder = builder.header("Idempotency-Key", key);
+    }
+    let request = builder.body(body).expect("request");
+    let response = app.clone().oneshot(request).await.expect("response");
+    let status = response.status();
+    let bytes = to_bytes(response.into_body(), usize::MAX)
+        .await
+        .expect("body");
+    let value = if bytes.is_empty() {
+        Value::Null
+    } else {
+        serde_json::from_slice(&bytes).unwrap_or(Value::Null)
+    };
+    (status, value)
+}
+
+/// Creates namespace `sales` with tables `orders` and `returns` as the admin,
+/// registers each table as a securable, and returns `(orders, returns)` IDs.
+async fn create_sales(app: &Router, storage: &ScopedStorage) -> (String, String) {
+    // The control/v1 authority does not create the implicit default catalog
+    // on first use; the legacy authority does. An existing catalog is fine.
+    let (status, body) = send(
+        app,
+        "POST",
+        "/api/v1/catalogs",
+        Some(ADMIN),
+        Some(json!({ "name": "default" })),
+        None,
+    )
+    .await;
+    assert!(
+        status.is_success() || status == StatusCode::CONFLICT,
+        "default catalog create: {status} {body}"
+    );
+    let (status, body) = send(
+        app,
+        "POST",
+        "/api/v1/namespaces",
+        Some(ADMIN),
+        Some(json!({ "name": "sales" })),
+        None,
+    )
+    .await;
+    assert!(status.is_success(), "namespace create: {status} {body}");
+    let orders = create_table(app, storage, "orders").await;
+    let returns = create_table(app, storage, "returns").await;
+    (orders, returns)
+}
+
+/// Registers `name` in `sales` as the admin and seeds its securable.
+async fn create_table(app: &Router, storage: &ScopedStorage, name: &str) -> String {
+    let (status, body) = send(
+        app,
+        "POST",
+        "/api/v1/namespaces/sales/tables",
+        Some(ADMIN),
+        Some(json!({
+            "name": name,
+            "format": "delta",
+            "columns": [{ "name": "id", "data_type": "LONG", "nullable": false }],
+        })),
+        None,
+    )
+    .await;
+    assert!(status.is_success(), "table create {name}: {status} {body}");
+    let id = body
+        .get("id")
+        .and_then(Value::as_str)
+        .expect("table id")
+        .to_string();
+    seed_securable(storage, &id, "TABLE").await;
+    id
+}
+
+async fn grant_usage(storage: &ScopedStorage, principal: &str) {
+    grant(storage, "default", "CATALOG", principal, "USE_CATALOG").await;
+    grant(storage, "default.sales", "SCHEMA", principal, "USE_SCHEMA").await;
+}
+
+/// A direct handle on the authority `kind` resolves to for this scope, built
+/// the way the routes build it.
+async fn authority(backend: &Arc<MemoryBackend>, kind: Backend) -> CatalogAuthority {
+    let storage = ScopedStorage::new(backend.clone(), TENANT, WORKSPACE).expect("storage");
+    match kind {
+        Backend::Legacy => {
+            let compactor = Arc::new(Tier1Compactor::new(storage.clone()));
+            CatalogAuthority::legacy(storage, compactor)
+                .await
+                .expect("legacy authority")
+        }
+        Backend::ControlV1 => {
+            let bindings = CatalogAuthorityBindings::new([CatalogAuthorityBinding::control_v1(
+                TENANT, WORKSPACE,
+            )])
+            .expect("bindings");
+            CatalogAuthority::control_v1_bound(
+                storage,
+                StateScope::new(TENANT, WORKSPACE, "catalog"),
+                &bindings,
+            )
+            .expect("control/v1 authority")
+        }
+    }
+}
+
+fn described(description: &str) -> TablePatch {
+    TablePatch {
+        description: Some(Some(description.to_string())),
+        ..Default::default()
+    }
+}
+
+fn request(name: &str, format: &str) -> RegisterTableInSchemaRequest {
+    RegisterTableInSchemaRequest {
+        name: name.to_string(),
+        description: None,
+        location: None,
+        format: Some(format.to_string()),
+        table_type: None,
+        properties: None,
+        columns: Vec::new(),
+    }
+}
+
+/// Publishes the scope's format-capability marker, after which receipts are
+/// bound to their caller and a drop receipt records the table it dropped.
+async fn publish_marker(storage: &ScopedStorage) {
+    let marker = FormatCapabilityMarkerV1::new(
+        &AuthorityScope::workspace(TENANT, WORKSPACE).expect("scope"),
+        MarkerAttestation {
+            attested_by: "operator".into(),
+            drain_attestation: "drained".into(),
+            attested_at_ms: 1,
+        },
+    )
+    .expect("marker");
+    publish_format_marker(storage, &marker)
+        .await
+        .expect("publish marker");
+}
+
+type StoreCut = BTreeMap<String, Bytes>;
+
+/// Every durable object except lock leases and access audit records: catalog
+/// state, ledger events, receipts, projections and Iceberg pointers.
+async fn store_cut(backend: &Arc<MemoryBackend>) -> StoreCut {
+    let mut cut = StoreCut::new();
+    for object in backend.list("").await.expect("list") {
+        if object.path.contains("/locks/") || object.path.contains("/audit/") {
+            continue;
+        }
+        let bytes = backend.get(&object.path).await.expect("object");
+        cut.insert(object.path, bytes);
+    }
+    cut
+}
+
+/// The store once background projections of earlier commits have drained.
+async fn settled(backend: &Arc<MemoryBackend>) -> StoreCut {
+    let mut last = store_cut(backend).await;
+    for _ in 0..100 {
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        let next = store_cut(backend).await;
+        if next == last {
+            return next;
+        }
+        last = next;
+    }
+    last
+}
+
+async fn assert_unchanged(backend: &Arc<MemoryBackend>, before: &StoreCut, what: &str) {
+    let after = settled(backend).await;
+    let changed = after
+        .iter()
+        .filter(|(path, bytes)| before.get(*path) != Some(*bytes))
+        .map(|(path, _)| path)
+        .chain(before.keys().filter(|path| !after.contains_key(*path)))
+        .collect::<Vec<_>>();
+    assert!(changed.is_empty(), "{what}: changed objects {changed:?}");
+}
+
+async fn id_of(authority: &CatalogAuthority, name: &str) -> Option<String> {
+    authority
+        .get_native_table("sales", name)
+        .await
+        .expect("lookup")
+        .map(|table| table.id)
+}
+
+/// Drops `sales.orders` and registers a new table under the same name.
+async fn replace_orders(authority: &CatalogAuthority, format: &str) -> String {
+    authority
+        .drop_native_table("sales", "orders", WriteOptions::default())
+        .await
+        .expect("drop orders");
+    authority
+        .register_native_table("sales", request("orders", format), WriteOptions::default())
+        .await
+        .expect("register the replacement")
+        .id
+}
+
+// ---------------------------------------------------------------------------
+// Commit-time identity binding, on both authorities.
+// ---------------------------------------------------------------------------
+
+/// Runs an update and a drop of `sales.orders` that expect `expect`, and
+/// requires both to be refused before any durable effect.
+async fn assert_both_refused(
+    backend: &Arc<MemoryBackend>,
+    authority: &CatalogAuthority,
+    expect: &TableExpectation,
+    what: &str,
+) {
+    let before = settled(backend).await;
+    let update = authority
+        .update_native_table_expecting(
+            "sales",
+            "orders",
+            described("changed"),
+            expect.clone(),
+            WriteOptions::default(),
+        )
+        .await
+        .map(|_| ());
+    let drop = authority
+        .drop_native_table_expecting("sales", "orders", expect.clone(), WriteOptions::default())
+        .await;
+    for (operation, result) in [("update", update), ("drop", drop)] {
+        assert!(
+            matches!(&result, Err(CatalogError::PreconditionFailed { message })
+                if message.contains("table identity changed")),
+            "{what} {operation}: {result:?}"
+        );
+    }
+    if let TableExpectation::Existing(id) = expect {
+        let result = authority
+            .drop_table_by_id("default", "sales", "orders", id, WriteOptions::default())
+            .await;
+        assert!(
+            matches!(&result, Err(CatalogError::PreconditionFailed { .. })),
+            "{what} drop by ID: {result:?}"
+        );
+    }
+    assert_unchanged(backend, &before, what).await;
+}
+
+#[tokio::test]
+async fn a_changed_identity_is_refused_at_commit_without_effect() {
+    for kind in BACKENDS {
+        let backend = Arc::new(MemoryBackend::new());
+        let storage = seed_scope(&backend).await;
+        let app = router(&backend, kind);
+        let (orders, returns) = create_sales(&app, &storage).await;
+        let authority = authority(&backend, kind).await;
+
+        for (expect, what) in [
+            (TableExpectation::Existing(returns), "another table's ID"),
+            (TableExpectation::Absent, "absence of a present table"),
+        ] {
+            assert_both_refused(&backend, &authority, &expect, &format!("{kind:?} {what}")).await;
+        }
+
+        let authorized = TableExpectation::Existing(orders.clone());
+        let replacement = replace_orders(&authority, "delta").await;
+        assert_ne!(replacement, orders, "IDs are never recycled");
+        assert_both_refused(
+            &backend,
+            &authority,
+            &authorized,
+            &format!("{kind:?} replaced table"),
+        )
+        .await;
+        assert_eq!(id_of(&authority, "orders").await, Some(replacement));
+
+        authority
+            .drop_native_table("sales", "orders", WriteOptions::default())
+            .await
+            .expect("drop the replacement");
+        assert_both_refused(
+            &backend,
+            &authority,
+            &authorized,
+            &format!("{kind:?} dropped table"),
+        )
+        .await;
+    }
+}
+
+#[tokio::test]
+async fn a_matching_identity_commits_and_a_matching_absence_is_not_found() {
+    for kind in BACKENDS {
+        let backend = Arc::new(MemoryBackend::new());
+        let storage = seed_scope(&backend).await;
+        let app = router(&backend, kind);
+        let (orders, returns) = create_sales(&app, &storage).await;
+        let authority = authority(&backend, kind).await;
+
+        let updated = authority
+            .update_native_table_expecting(
+                "sales",
+                "orders",
+                described("changed"),
+                TableExpectation::Existing(orders.clone()),
+                WriteOptions::default(),
+            )
+            .await
+            .expect("matching update");
+        assert_eq!(updated.id, orders);
+        authority
+            .drop_native_table_expecting(
+                "sales",
+                "orders",
+                TableExpectation::Existing(orders),
+                WriteOptions::default(),
+            )
+            .await
+            .expect("matching drop");
+        authority
+            .drop_table_by_id(
+                "default",
+                "sales",
+                "returns",
+                &returns,
+                WriteOptions::default(),
+            )
+            .await
+            .expect("matching drop by ID");
+
+        let before = settled(&backend).await;
+        let result = authority
+            .drop_native_table_expecting(
+                "sales",
+                "orders",
+                TableExpectation::Absent,
+                WriteOptions::default(),
+            )
+            .await;
+        assert!(
+            matches!(result, Err(CatalogError::NotFound { .. })),
+            "{kind:?}: {result:?}"
+        );
+        assert_unchanged(&backend, &before, "an absent drop").await;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Keyed native replay on the deployed router (control/v1 receipts).
+// ---------------------------------------------------------------------------
+
+/// A `control/v1` scope whose reader has dropped `sales.orders` under `KEY`
+/// with `MANAGE` on that table alone.
+async fn dropped_orders(marker: bool) -> (Arc<MemoryBackend>, ScopedStorage, Router, String) {
+    let backend = Arc::new(MemoryBackend::new());
+    let storage = seed_scope(&backend).await;
+    if marker {
+        publish_marker(&storage).await;
+    }
+    let app = router(&backend, Backend::ControlV1);
+    let (orders, _returns) = create_sales(&app, &storage).await;
+    grant_usage(&storage, READER).await;
+    grant(&storage, &orders, "TABLE", READER, "MANAGE").await;
+    let (status, body) = drop_orders(&app, READER, KEY).await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "first drop: {body}");
+    (backend, storage, app, orders)
+}
+
+async fn drop_orders(app: &Router, user: &str, key: &str) -> (StatusCode, Value) {
+    send(app, "DELETE", ORDERS, Some(user), None, Some(key)).await
+}
+
+#[tokio::test]
+async fn keyed_drop_replays_for_its_table_scoped_caller_and_spares_a_replacement() {
+    let (backend, _storage, app, _orders) = dropped_orders(true).await;
+
+    let before = settled(&backend).await;
+    let (status, body) = drop_orders(&app, READER, KEY).await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "replay: {body}");
+    assert_unchanged(&backend, &before, "a replay").await;
+
+    // The caller holds nothing on the replacement, and the replay needs
+    // nothing on it.
+    let authority = authority(&backend, Backend::ControlV1).await;
+    let replacement = authority
+        .register_native_table("sales", request("orders", "delta"), WriteOptions::default())
+        .await
+        .expect("replacement")
+        .id;
+    let before = settled(&backend).await;
+    let (status, body) = drop_orders(&app, READER, KEY).await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "replay: {body}");
+    assert_unchanged(&backend, &before, "a replay over a replacement").await;
+    assert_eq!(id_of(&authority, "orders").await, Some(replacement));
+}
+
+#[tokio::test]
+async fn keyed_drop_replay_is_refused_after_the_original_authority_is_revoked() {
+    let (backend, storage, app, orders) = dropped_orders(true).await;
+    let authority = authority(&backend, Backend::ControlV1).await;
+    let replacement = authority
+        .register_native_table("sales", request("orders", "delta"), WriteOptions::default())
+        .await
+        .expect("replacement")
+        .id;
+    // MANAGE on the replacement is not authority over the original target.
+    seed_securable(&storage, &replacement, "TABLE").await;
+    grant(&storage, &replacement, "TABLE", READER, "MANAGE").await;
+    revoke(&storage, &orders, "TABLE", READER, "MANAGE").await;
+
+    let before = settled(&backend).await;
+    let (status, body) = drop_orders(&app, READER, KEY).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "revoked replay: {body}");
+    assert_unchanged(&backend, &before, "a revoked replay").await;
+}
+
+#[tokio::test]
+async fn keyed_drop_replay_is_bound_to_its_caller_and_key() {
+    let (backend, storage, app, orders) = dropped_orders(true).await;
+    grant_usage(&storage, OTHER).await;
+    grant(&storage, &orders, "TABLE", OTHER, "MANAGE").await;
+
+    let before = settled(&backend).await;
+    // Another principal with the same table grant learns nothing, and a fresh
+    // key has no receipt. Both get the absent-table answer.
+    for (user, key) in [(OTHER, KEY), (READER, OTHER_KEY)] {
+        let (status, body) = drop_orders(&app, user, key).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{user} {key}: {body}");
+    }
+    // A schema administrator is authorized, and then meets the conflict.
+    let (status, body) = drop_orders(&app, ADMIN, KEY).await;
+    assert_eq!(status, StatusCode::PRECONDITION_FAILED, "{body}");
+    assert_unchanged(&backend, &before, "refused replays").await;
+}
+
+/// Documented limit: a receipt written before the scope's marker names no
+/// table, so its replay needs `MANAGE` on the schema.
+#[tokio::test]
+async fn unbound_drop_receipt_replays_only_with_schema_manage() {
+    let (backend, storage, app, _orders) = dropped_orders(false).await;
+    let authority = authority(&backend, Backend::ControlV1).await;
+    let replacement = authority
+        .register_native_table("sales", request("orders", "delta"), WriteOptions::default())
+        .await
+        .expect("replacement")
+        .id;
+    seed_securable(&storage, &replacement, "TABLE").await;
+    grant(&storage, &replacement, "TABLE", READER, "MANAGE").await;
+
+    let before = settled(&backend).await;
+    let (status, body) = drop_orders(&app, READER, KEY).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "table-scoped: {body}");
+    let (status, body) = drop_orders(&app, ADMIN, KEY).await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "schema manager: {body}");
+    assert_unchanged(&backend, &before, "an unbound replay").await;
+}
+
+/// Documented limit: the legacy authority keeps no receipt for a drop, so a
+/// retry gets the ordinary absent-table answers.
+#[tokio::test]
+async fn legacy_keyed_drop_has_no_receipt_to_replay() {
+    let backend = Arc::new(MemoryBackend::new());
+    let storage = seed_scope(&backend).await;
+    let app = router(&backend, Backend::Legacy);
+    let (orders, _returns) = create_sales(&app, &storage).await;
+    grant_usage(&storage, READER).await;
+    grant(&storage, &orders, "TABLE", READER, "MANAGE").await;
+    let (status, body) = drop_orders(&app, READER, KEY).await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "first drop: {body}");
+
+    let (status, body) = drop_orders(&app, READER, KEY).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    let (status, body) = drop_orders(&app, ADMIN, KEY).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+}
+
+#[tokio::test]
+async fn keyed_update_replay_is_authorized_on_the_table_it_updated() {
+    let backend = Arc::new(MemoryBackend::new());
+    let storage = seed_scope(&backend).await;
+    let app = router(&backend, Backend::ControlV1);
+    let (orders, _returns) = create_sales(&app, &storage).await;
+    grant_usage(&storage, READER).await;
+    grant(&storage, &orders, "TABLE", READER, "MANAGE").await;
+    let patch = json!({ "description": "owned by reader" });
+    let update = || {
+        send(
+            &app,
+            "PUT",
+            ORDERS,
+            Some(READER),
+            Some(patch.clone()),
+            Some(KEY),
+        )
+    };
+
+    let (status, body) = update().await;
+    assert_eq!(status, StatusCode::OK, "first update: {body}");
+    let authority = authority(&backend, Backend::ControlV1).await;
+    replace_orders(&authority, "delta").await;
+
+    let before = settled(&backend).await;
+    let (status, body) = update().await;
+    assert_eq!(status, StatusCode::OK, "replayed update: {body}");
+    assert_eq!(body["id"], json!(orders));
+    revoke(&storage, &orders, "TABLE", READER, "MANAGE").await;
+    let (status, body) = update().await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "revoked update: {body}");
+    let after = settled(&backend).await;
+    for (path, bytes) in before
+        .iter()
+        .filter(|(path, _)| path.contains("/control/v1/"))
+    {
+        assert_eq!(after.get(path), Some(bytes), "{path} changed");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// UC delete: the pointer cleanup follows the table the commit dropped.
+// ---------------------------------------------------------------------------
+
+async fn put_pointer(storage: &ScopedStorage, table_id: &str) -> String {
+    let path = IcebergPaths::pointer_path(&Uuid::parse_str(table_id).expect("table UUID"));
+    storage
+        .put_raw(&path, Bytes::from_static(b"{}"), WritePrecondition::None)
+        .await
+        .expect("put pointer");
+    path
+}
+
+async fn exists(storage: &ScopedStorage, path: &str) -> bool {
+    storage.head_raw(path).await.expect("head").is_some()
+}
+
+#[tokio::test]
+async fn uc_delete_with_a_used_key_keeps_the_replacement_and_its_pointer() {
+    for marker in [false, true] {
+        let backend = Arc::new(MemoryBackend::new());
+        let storage = seed_scope(&backend).await;
+        grant_usage(&storage, ADMIN).await;
+        if marker {
+            publish_marker(&storage).await;
+        }
+        let app = router(&backend, Backend::ControlV1);
+        create_sales(&app, &storage).await;
+        let authority = authority(&backend, Backend::ControlV1).await;
+        let original = replace_orders(&authority, "iceberg").await;
+        let original_pointer = put_pointer(&storage, &original).await;
+
+        let delete = || send(&app, "DELETE", UC_ORDERS, Some(ADMIN), None, Some(KEY));
+        let (status, body) = delete().await;
+        assert_eq!(status, StatusCode::OK, "marker={marker}: {body}");
+        assert!(!exists(&storage, &original_pointer).await);
+
+        let replacement = authority
+            .register_native_table(
+                "sales",
+                request("orders", "iceberg"),
+                WriteOptions::default(),
+            )
+            .await
+            .expect("replacement")
+            .id;
+        let pointer = put_pointer(&storage, &replacement).await;
+        let before = settled(&backend).await;
+        let (status, body) = delete().await;
+        assert_eq!(status, StatusCode::CONFLICT, "marker={marker}: {body}");
+        assert_unchanged(&backend, &before, "a refused UC delete").await;
+        assert!(exists(&storage, &pointer).await);
+        assert_eq!(id_of(&authority, "orders").await, Some(replacement));
+    }
+}
+
+/// Replaces the table between a route's authorization read and its commit.
+#[cfg(feature = "test-utils")]
+mod replaced_during_the_request {
+    use std::sync::Mutex;
+
+    use arco_catalog::authz::compiler::CompiledPermissionSet;
+    use arco_uc::permissions::{CompiledPermissionSource, MetastorePermissionSource};
+
+    use super::*;
+
+    /// Resolves permissions like production, and replaces `sales.orders` on
+    /// the first armed resolution. A route resolves permissions after it reads
+    /// the table to authorize, so the replacement lands inside that window.
+    struct ReplacingPermissions {
+        inner: MetastorePermissionSource,
+        backend: Arc<MemoryBackend>,
+        kind: Backend,
+        armed: Mutex<bool>,
+        cut: Mutex<Option<(String, StoreCut)>>,
+    }
+
+    #[async_trait::async_trait]
+    impl CompiledPermissionSource for ReplacingPermissions {
+        async fn compiled_permissions(
+            &self,
+            tenant: &str,
+            workspace: &str,
+        ) -> arco_catalog::Result<Arc<CompiledPermissionSet>> {
+            let armed = std::mem::take(&mut *self.armed.lock().expect("armed"));
+            if armed {
+                let authority = authority(&self.backend, self.kind).await;
+                let replacement = replace_orders(&authority, "iceberg").await;
+                let storage = ScopedStorage::new(self.backend.clone(), TENANT, WORKSPACE)?;
+                put_pointer(&storage, &replacement).await;
+                let cut = settled(&self.backend).await;
+                *self.cut.lock().expect("cut") = Some((replacement, cut));
+            }
+            self.inner.compiled_permissions(tenant, workspace).await
+        }
+    }
+
+    #[tokio::test]
+    async fn no_route_applies_the_authorization_to_the_replacement() {
+        for kind in BACKENDS {
+            for (method, uri, refused) in [
+                ("PUT", ORDERS, StatusCode::PRECONDITION_FAILED),
+                ("DELETE", ORDERS, StatusCode::PRECONDITION_FAILED),
+                ("DELETE", UC_ORDERS, StatusCode::CONFLICT),
+            ] {
+                let what = format!("{kind:?} {method} {uri}");
+                let backend = Arc::new(MemoryBackend::new());
+                let storage = seed_scope(&backend).await;
+                grant_usage(&storage, ADMIN).await;
+                create_sales(&router(&backend, kind), &storage).await;
+                let authority = authority(&backend, kind).await;
+                let original = replace_orders(&authority, "iceberg").await;
+                let pointer = put_pointer(&storage, &original).await;
+
+                let source = Arc::new(ReplacingPermissions {
+                    inner: MetastorePermissionSource::new(backend.clone()),
+                    backend: backend.clone(),
+                    kind,
+                    armed: Mutex::new(true),
+                    cut: Mutex::new(None),
+                });
+                let app =
+                    server(&backend, kind).test_router_with_catalog_permissions(source.clone());
+                let body = (method == "PUT").then(|| json!({ "description": "changed" }));
+                let (status, body) = send(&app, method, uri, Some(ADMIN), body, None).await;
+                assert_eq!(status, refused, "{what}: {body}");
+
+                let (replacement, cut) = source
+                    .cut
+                    .lock()
+                    .expect("cut")
+                    .take()
+                    .expect("the table was replaced during the request");
+                assert_unchanged(&backend, &cut, &what).await;
+                assert_eq!(
+                    id_of(&authority, "orders").await,
+                    Some(replacement),
+                    "{what}"
+                );
+                assert!(exists(&storage, &pointer).await, "{what}: original pointer");
+            }
+        }
+    }
+}

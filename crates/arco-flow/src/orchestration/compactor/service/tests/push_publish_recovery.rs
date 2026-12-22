@@ -66,6 +66,7 @@ struct RecoveryBackend<B = MemoryBackend> {
     resume_release: tokio::sync::Notify,
     journal_fault: Mutex<Option<JournalFault>>,
     delayed_journal: Mutex<Option<PointerPut>>,
+    deliver_admission_before_abandon: AtomicBool,
     journal_unreadable: AtomicBool,
     last_publication: Mutex<Option<PointerPut>>,
     fail_snapshot_reply: AtomicBool,
@@ -99,6 +100,7 @@ impl<B: StorageBackend> RecoveryBackend<B> {
             resume_release: tokio::sync::Notify::new(),
             journal_fault: Mutex::default(),
             delayed_journal: Mutex::default(),
+            deliver_admission_before_abandon: AtomicBool::default(),
             journal_unreadable: AtomicBool::default(),
             last_publication: Mutex::default(),
             fail_snapshot_reply: AtomicBool::default(),
@@ -219,6 +221,24 @@ impl<B: StorageBackend> StorageBackend for RecoveryBackend<B> {
         condition: WritePrecondition,
     ) -> arco_core::Result<WriteResult> {
         if path.ends_with(JOURNAL_PATH) {
+            if self
+                .deliver_admission_before_abandon
+                .swap(false, Ordering::SeqCst)
+            {
+                let (_, body): (String, String) = serde_json::from_slice(&bytes).unwrap();
+                let record: serde_json::Value = serde_json::from_str(&body).unwrap();
+                assert_eq!(record["abandoned"], true);
+                let delayed = self.delayed_journal.lock().unwrap().take().unwrap();
+                assert!(matches!(
+                    (&condition, &delayed.condition),
+                    (WritePrecondition::MatchesVersion(a), WritePrecondition::MatchesVersion(b))
+                        if a == b
+                ));
+                assert!(matches!(
+                    delayed.deliver(&self.inner).await?,
+                    WriteResult::Success { .. }
+                ));
+            }
             let fault = {
                 let mut fault = self.journal_fault.lock().unwrap();
                 let matches_phase = fault.as_ref().is_some_and(|armed| {
@@ -1266,6 +1286,243 @@ async fn durable_push_partial_journal_transitions_never_submit_unconfirmed_puts(
 }
 
 #[tokio::test]
+async fn durable_push_abandonment_wins_against_the_exact_original_admission() -> Result<()> {
+    for pending in [false, true] {
+        let (compactor, storage, backend, paths) = if pending {
+            let backend = Arc::new(RecoveryBackend::default());
+            let (compactor, storage) = create_test_compactor_with_backend(backend.clone()).await?;
+            let paths = write_basic_compaction_events(&storage).await?;
+            (compactor, storage, backend, paths)
+        } else {
+            durable_fixture().await?
+        };
+        let operation = Ulid::new();
+        *backend.journal_fault.lock().unwrap() = Some(JournalFault {
+            field: "original",
+            apply: false,
+        });
+        assert_indeterminate(
+            compactor
+                .start_durable_claimed_push(operation, paths, &BTreeSet::new())
+                .await,
+        );
+        let admission = backend.delayed_journal.lock().unwrap().take().unwrap();
+        let (_, body): (String, String) = serde_json::from_slice(&admission.bytes).unwrap();
+        let evidence: serde_json::Value = serde_json::from_str(&body).unwrap();
+        let staged = pointer::decode(Bytes::copy_from_slice(
+            evidence["original"]["candidate"]
+                .as_str()
+                .unwrap()
+                .as_bytes(),
+        ))?;
+        let staged_path = &staged.selected()?.manifest_path;
+        let staged_bytes = storage.get_raw(staged_path).await?;
+        let before = storage
+            .get_bounded_with_meta(orchestration_manifest_pointer_path(), 4096)
+            .await?;
+
+        let foreign = ScopedStorage::new(backend.clone(), "foreign", "workspace")?;
+        MicroCompactor::provision_workspace(&foreign).await?;
+        foreign
+            .put_raw(
+                JOURNAL_PATH,
+                storage.get_raw(JOURNAL_PATH).await?,
+                WritePrecondition::DoesNotExist,
+            )
+            .await?;
+        assert_indeterminate(
+            MicroCompactor::new(foreign)
+                .abandon_durable_claimed_push(operation)
+                .await,
+        );
+        assert_indeterminate(
+            compactor
+                .abandon_durable_claimed_push(next_operation(operation))
+                .await,
+        );
+
+        compactor.abandon_durable_claimed_push(operation).await?;
+        assert!(matches!(
+            admission.deliver(&backend.inner).await?,
+            WriteResult::PreconditionFailed { .. }
+        ));
+        let terminal = storage
+            .get_bounded_with_meta(JOURNAL_PATH, 256 * 1024)
+            .await?;
+        compactor.abandon_durable_claimed_push(operation).await?;
+        assert_eq!(
+            terminal.1.version,
+            storage
+                .get_bounded_with_meta(JOURNAL_PATH, 256 * 1024)
+                .await?
+                .1
+                .version
+        );
+        let after = storage
+            .get_bounded_with_meta(orchestration_manifest_pointer_path(), 4096)
+            .await?;
+        assert_eq!(before.0, after.0);
+        assert_eq!(before.1.version, after.1.version);
+        assert_eq!(backend.publications.load(Ordering::SeqCst), 0);
+        assert_indeterminate(compactor.recover_durable_claimed_push(operation).await);
+
+        let paths = write_events(&storage, make_history_run_events(8)).await?;
+        assert_indeterminate(
+            compactor
+                .start_durable_claimed_push(operation, paths.clone(), &BTreeSet::new())
+                .await,
+        );
+        let successor = compactor
+            .start_durable_claimed_push(next_operation(operation), paths, &BTreeSet::new())
+            .await?;
+        let (selected, fold) = compactor.load_state().await?;
+        assert_eq!(selected.manifest_id, successor.manifest_id);
+        assert_ne!(staged.selected()?.manifest_id, selected.manifest_id);
+        assert_ne!(selected.previous_manifest_path.as_ref(), Some(staged_path));
+        assert_eq!(fold.runs.len(), 1);
+        assert!(fold.runs.contains_key("run_008"));
+        assert_eq!(storage.get_raw(staged_path).await?, staged_bytes);
+        assert_eq!(backend.publications.load(Ordering::SeqCst), 1);
+        assert_indeterminate(compactor.abandon_durable_claimed_push(operation).await);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn durable_push_original_admission_wins_against_abandonment() -> Result<()> {
+    let (compactor, storage, backend, paths) = durable_fixture().await?;
+    let operation = Ulid::new();
+    *backend.journal_fault.lock().unwrap() = Some(JournalFault {
+        field: "original",
+        apply: false,
+    });
+    assert_indeterminate(
+        compactor
+            .start_durable_claimed_push(operation, paths, &BTreeSet::new())
+            .await,
+    );
+    let original = backend.delayed_journal.lock().unwrap().clone().unwrap();
+    let before = pointer::read(&storage, ReadPointer::Claim).await?;
+    backend
+        .deliver_admission_before_abandon
+        .store(true, Ordering::SeqCst);
+    assert_indeterminate(compactor.abandon_durable_claimed_push(operation).await);
+    assert_indeterminate(compactor.abandon_durable_claimed_push(operation).await);
+    assert_eq!(storage.get_raw(JOURNAL_PATH).await?, original.bytes);
+    let after = pointer::read(&storage, ReadPointer::Claim).await?;
+    assert_eq!(before.physical_version, after.physical_version);
+    assert_eq!(backend.publications.load(Ordering::SeqCst), 0);
+
+    backend.arm(Fault::LosePublication { apply: false });
+    assert_indeterminate(compactor.recover_durable_claimed_push(operation).await);
+    assert_indeterminate(compactor.abandon_durable_claimed_push(operation).await);
+    assert_indeterminate(compactor.recover_durable_claimed_push(operation).await);
+    assert_indeterminate(compactor.recover_durable_claimed_push(operation).await);
+    assert_eq!(backend.publications.load(Ordering::SeqCst), 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn durable_push_abandonment_reconciles_only_an_exact_terminal_reply() -> Result<()> {
+    for apply in [false, true] {
+        let (compactor, storage, backend, paths) = durable_fixture().await?;
+        let operation = Ulid::new();
+        *backend.journal_fault.lock().unwrap() = Some(JournalFault {
+            field: "operation",
+            apply: true,
+        });
+        assert_indeterminate(
+            compactor
+                .start_durable_claimed_push(operation, paths.clone(), &BTreeSet::new())
+                .await,
+        );
+        let reservation = backend.delayed_journal.lock().unwrap().take().unwrap();
+        *backend.journal_fault.lock().unwrap() = Some(JournalFault {
+            field: "abandoned",
+            apply,
+        });
+        let result = compactor.abandon_durable_claimed_push(operation).await;
+        let stale_terminal = backend.delayed_journal.lock().unwrap().take().unwrap();
+        if apply {
+            result?;
+        } else {
+            assert_indeterminate(result);
+            assert_indeterminate(
+                compactor
+                    .start_durable_claimed_push(
+                        next_operation(operation),
+                        paths.clone(),
+                        &BTreeSet::new(),
+                    )
+                    .await,
+            );
+            compactor.abandon_durable_claimed_push(operation).await?;
+        }
+        let successor = next_operation(operation);
+        let receipt = compactor
+            .start_durable_claimed_push(successor, paths, &BTreeSet::new())
+            .await?;
+        for old in [reservation, stale_terminal] {
+            assert!(matches!(
+                old.deliver(&backend.inner).await?,
+                WriteResult::PreconditionFailed { .. }
+            ));
+        }
+        assert_indeterminate(compactor.abandon_durable_claimed_push(operation).await);
+        assert_eq!(
+            MicroCompactor::new(storage)
+                .recover_durable_claimed_push(successor)
+                .await?
+                .pointer_version,
+            receipt.pointer_version
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn durable_push_separates_preflight_refusal_from_reservation_reply_loss() -> Result<()> {
+    let backend = Arc::new(RecoveryBackend::default());
+    let (compactor, storage) = create_test_compactor_with_backend(backend.clone()).await?;
+    let operation = Ulid::new();
+    let missing = compactor
+        .start_durable_claimed_push(operation, vec!["missing".into()], &BTreeSet::new())
+        .await;
+    assert!(
+        matches!(missing, Err(Error::DurablePushNotStarted { .. })),
+        "{missing:?}"
+    );
+    assert!(storage.head_raw(JOURNAL_PATH).await?.is_none());
+
+    *backend.journal_fault.lock().unwrap() = Some(JournalFault {
+        field: "operation",
+        apply: false,
+    });
+    assert_indeterminate(
+        compactor
+            .start_durable_claimed_push(operation, vec![], &BTreeSet::new())
+            .await,
+    );
+    let late_reservation = backend.delayed_journal.lock().unwrap().take().unwrap();
+    assert_indeterminate(compactor.abandon_durable_claimed_push(operation).await);
+    let next = next_operation(operation);
+    compactor
+        .start_durable_claimed_push(next, vec![], &BTreeSet::new())
+        .await?;
+    assert!(matches!(
+        late_reservation.deliver(&backend.inner).await?,
+        WriteResult::PreconditionFailed { .. }
+    ));
+    assert_indeterminate(compactor.abandon_durable_claimed_push(operation).await);
+    assert_indeterminate(
+        compactor
+            .start_durable_claimed_push(operation, vec![], &BTreeSet::new())
+            .await,
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn durable_push_fails_closed_on_staged_replacement_without_admission() -> Result<()> {
     let (compactor, storage, backend, paths) = durable_fixture().await?;
     let operation = Ulid::new();
@@ -1358,6 +1615,7 @@ async fn durable_push_refuses_missing_corrupt_unreadable_and_overbound_evidence(
         }
         let rebuilt = MicroCompactor::new(storage.clone());
         assert_indeterminate(rebuilt.recover_durable_claimed_push(operation).await);
+        assert_indeterminate(rebuilt.abandon_durable_claimed_push(operation).await);
         assert_indeterminate(
             rebuilt
                 .start_durable_claimed_push(operation, paths, &BTreeSet::new())

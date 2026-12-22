@@ -544,8 +544,13 @@ async fn durable_push_production_gate_requires_concrete_memory_backend() -> Resu
     for result in [
         refused
             .start_durable_claimed_push(operation, vec![], &BTreeSet::new())
-            .await,
-        refused.recover_durable_claimed_push(operation).await,
+            .await
+            .map(|_| ()),
+        refused
+            .recover_durable_claimed_push(operation)
+            .await
+            .map(|_| ()),
+        refused.abandon_durable_claimed_push(operation).await,
     ] {
         assert!(
             matches!(&result, Err(Error::Configuration { message })

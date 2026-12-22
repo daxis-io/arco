@@ -166,6 +166,9 @@ class Rules(NamedTuple):
     confirm: str = "any-refusal"  # or "all-refused", or "none"
     make_room: bool = True
     compact_packs: bool = True
+    folder_makes_room: bool = True
+    takeover_makes_room: bool = True
+    merge_keeps: tuple = ("root", "digest", "perm")
     drop_empty: bool = True
     arrival_order: bool = True
     clean_refusal: bool = True
@@ -187,7 +190,7 @@ class Scenario(NamedTuple):
     errors: bool = False
     attempts: int = 1  # ownership attempts allowed to each process
     closed_limit: int = 4
-    pack_limit: int = 0  # 0: not counted
+    pack_limit: int = 2
     confirmed: int = 0
     parallel: int = 0
     goal: bool = False  # confirming the revoke must stay reachable
@@ -346,9 +349,18 @@ def audit(s):
     if len(keys) != len(set(keys)):
         return fail(s, "P1 one command took effect twice")
     if s.head.hist and (s.head.digest, s.head.root) != s.head.hist[-1][2:0:-1]:
-        return fail(s, "P9 HEAD lost the digest of the folded log")
-    if position(s.head, selected) < max([c.perm for c in s.truth], default=0):
+        return fail(s, "P9 HEAD lost the digest or root of the folded log")
+    if position(s.head, selected) < max([s.confirmed] + [c.perm for c in s.truth]):
         return fail(s, "P9 HEAD lost the permission position of the folded log")
+    return s
+
+
+def within_limits(s, cfg):
+    """Every list in HEAD that the design limits."""
+    if len(s.head.packs) > cfg.pack_limit:
+        s = fail(s, "P9 the pack list in HEAD is longer than its limit")
+    if len(s.head.closed) > cfg.closed_limit:
+        s = fail(s, "P9 the closed list in HEAD is longer than its limit")
     return s
 
 
@@ -481,6 +493,21 @@ def folded(head, hist, rules):
         digest=kept[-1].digest if rules.fold_keeps_digest else None,
         packs=head.packs + ((len(head.hist), len(hist), kept[-1].root),),
         perm=position(head, hist) if rules.fold_keeps_perm else head.perm)
+
+
+def next_fold(head, hist, rules, cfg):
+    """The one capacity rule for every fold: merge first if the pack list is full.
+
+    Returns (kind, new HEAD), or None if the design cannot make room.
+    """
+    if len(head.packs) < cfg.pack_limit:
+        return "fold", folded(head, hist, rules)
+    if not rules.compact_packs:
+        return None
+    lost = {"root": None, "digest": None, "perm": 0}
+    return "merge", successor_head(
+        head, rules, packs=((0, len(head.hist), head.root),),
+        **{field: lost[field] for field in lost if field not in rules.merge_keeps})
 
 
 def new_epoch(i, a, h, rules, **changes):
@@ -632,14 +659,12 @@ def after_seal(s, i, a, cfg, rules, kind):
     unfolded = len(a.hist) > len(h.hist)
 
     def fold(why):
-        new = folded(h, a.hist, rules)
-        kind = "room"
-        if cfg.pack_limit and len(h.packs) >= cfg.pack_limit:
-            if not rules.compact_packs:
-                return
-            kind, why = "compact", "merge the full pack list"
-            new = successor_head(h, rules, packs=((0, len(h.hist), h.root),))
-        request = request_head(a, i, new, kind)
+        step = next_fold(h, a.hist, rules, cfg)
+        if step is None:
+            return
+        kind, new = step
+        why = why if kind == "fold" else "merge the full pack list"
+        request = request_head(a, i, new, "room" if kind == "fold" else kind)
         if a.pack == new.packs[-1] or rules.pack_first == "never":
             yield send(s, i, a, request, why)
         elif rules.pack_first == "assumed":
@@ -663,7 +688,7 @@ def after_seal(s, i, a, cfg, rules, kind):
     closed = h.closed
     if end > max(h.base, len(h.hist)) or seal.last < 0 and not rules.drop_empty:
         closed += ((h.epoch, h.claim, h.base, end),)
-    if len(closed) > cfg.closed_limit:
+    if len(closed) > cfg.closed_limit and rules.takeover_makes_room:
         if rules.make_room and unfolded:
             yield from fold("fold to make room")
         return
@@ -684,8 +709,7 @@ def why_blocked(s, cfg):
         if a.phase == "sealed" and a.todo[0][0] == "revoke":
             h = a.head
             text = (f"takeover blocked: closed list holds {len(h.closed)} of"
-                    f" {cfg.closed_limit}, pack list {len(h.packs)}")
-            text += f" of {cfg.pack_limit}" if cfg.pack_limit else ""
+                    f" {cfg.closed_limit}, pack list {len(h.packs)} of {cfg.pack_limit}")
             return text + f", {len(a.hist) - len(h.hist)} slots left to fold"
     return ""
 
@@ -806,7 +830,7 @@ def waiting(s, i, a, cfg, rules, kind):
     elif req.kind == "direct":
         yield "direct commit saved, reply arrives", swap(landed, i, a._replace(
             phase="saved", head=req.new, version=landed.version, hist=req.new.hist))
-    elif req.kind in ("room", "compact"):
+    elif req.kind in ("room", "merge"):
         yield f"{req.kind} saved, reply arrives", swap(landed, i, a._replace(
             phase="sealed", head=req.new, version=landed.version, pack=None))
     else:
@@ -959,13 +983,19 @@ def folder(s, i, a, cfg, rules):
                 phase="idle", head=None, version=0))
             return
         for size in range(len(a.head.hist) + 1, len(hist) + 1):
-            new = folded(a.head, hist[:size], rules)
+            step = next_fold(a.head, hist[:size], rules, cfg)
+            if not rules.folder_makes_room:
+                step = "fold", folded(a.head, hist[:size], rules)
+            if step is None:
+                return
+            kind, new = step
             wanted = {Pack(new.packs[-1], (i, 0))} if rules.pack_first != "never" else set()
             yield "send a pack", swap(s, i, a._replace(
-                phase="pack-check", req=request_head(a, i, new, "fold")), net=s.net | wanted)
+                phase="pack-check", req=request_head(a, i, new, kind)), net=s.net | wanted)
     elif a.phase == "pack-check":
         if a.req.new.packs[-1] in s.packs or rules.pack_first != "checked":
-            yield "send fold", swap(s, i, Actor(a.role, runs=a.runs - 1, limit=a.limit),
+            label = "send fold" if a.req.kind == "fold" else "merge the full pack list"
+            yield label, swap(s, i, Actor(a.role, runs=a.runs - 1, limit=a.limit),
                                     net=s.net | {a.req})
 
 
@@ -1019,6 +1049,8 @@ def explore(cfg, rules=Rules(), only=None, head_writes=None):
                     acks=tuple((c[:2], t.rev, t.root) for t in cfg.truth for c in t.cmds
                                if cfg.acked), packs=cfg.packs,
                     version=cfg.head.n, confirmed=cfg.confirmed)
+    start = within_limits(audit(initial), cfg).bad
+    assert not start, f"{cfg.name} starts broken: {start}"
     paths, queue = {initial: None}, deque([initial])
     order, edges, labels = [], 0, set()
     backward = {}
@@ -1038,9 +1070,7 @@ def explore(cfg, rules=Rules(), only=None, head_writes=None):
         for label, nxt in successors(state, cfg, rules):
             edges += 1
             labels.add(label.split(": ", 1)[-1])
-            head = nxt.head
-            if len(head.closed) > cfg.closed_limit or len(head.packs) > cfg.pack_limit > 0:
-                nxt = fail(nxt, "P9 a list in HEAD is longer than its limit")
+            nxt = within_limits(nxt, cfg)
             if nxt.bad:
                 nxt = nxt._replace(bad=tuple(m for m in nxt.bad if (
                     m.startswith(only) if only else not m.startswith("LIMIT"))))
@@ -1109,8 +1139,12 @@ ATTACH, DETACH, RESTORE, REVOKE = (("attach", ()), ("detach", ()), ("restore", (
 X, Y, Z = write("x"), write("y"), write("z")
 
 
-def full_head(perm=0):
-    """Two packs, two closed epochs and an active epoch with one slot each."""
+def full_head(perm=0, revoked_by_takeover=False):
+    """Two packs, two closed epochs and an active epoch with one slot each.
+
+    After a revoke by takeover only HEAD holds the new position, so the active
+    epoch has no slot yet.
+    """
     first = saved(1)
     second = saved(2, first)
     third = saved(3, second)
@@ -1119,9 +1153,12 @@ def full_head(perm=0):
     packs = ((0, 1, first.root), (1, 2, second.root))
     head = log_head(n=9, epoch=9, base=4, hist=(first, second), root=second.root,
                     digest=second.digest, tip=(fourth.digest, fourth.root), packs=packs,
-                    closed=((7, "a", 2, 3), (8, "b", 3, 4)))
+                    perm=int(revoked_by_takeover), closed=((7, "a", 2, 3), (8, "b", 3, 4)))
     slots = (((0, 7, "a", 0), third), ((0, 8, "b", 0), fourth), ((0, 9, "old", 0), fifth))
-    return {"head": head, "slots": slots, "truth": (first, second, third, fourth, fifth),
+    truth = (first, second, third, fourth, fifth)
+    if revoked_by_takeover:
+        slots, truth = slots[:-1], truth[:-1]
+    return {"head": head, "slots": slots, "truth": truth,
             "packs": packs, "closed_limit": 2, "pack_limit": 2}
 
 
@@ -1205,6 +1242,17 @@ SCENARIOS = {cfg.name: cfg for cfg in (
                             process(REVOKE)._replace(limit=3)),
              goal=True, must_see=("merge the full pack list", "fold to make room"), **full_head()),
     Scenario("full-lists-revoked", (process(Y),), perms=True, confirmed=1, **full_head(1)),
+    # The background folder alone on the same full lists, with a crash allowed.
+    Scenario("folder-full", (FOLDER._replace(runs=2, limit=1), TOKEN), clean=True,
+             must_see=("merge the full pack list", "send fold", "crash and return",
+                       "token: marker, restart"), **full_head()),
+    Scenario("folder-full-revoked", (FOLDER._replace(runs=2), process(Y)), perms=True,
+             confirmed=1, must_see=("merge the full pack list", "send fold"),
+             **full_head(revoked_by_takeover=True)),
+    # Folder and takeover race for the same full lists.
+    Scenario("folder-takeover", (FOLDER._replace(runs=2), process(REVOKE)._replace(limit=4)),
+             goal=True, must_see=("merge the full pack list", "send fold", "send takeover",
+                                  "fold to make room", "revoke confirmed"), **full_head()),
     Scenario("empty-epochs", (process(Y), process(REVOKE)._replace(limit=3)), log_head(),
              closed_limit=1, goal=True),
     # The revoker's HEAD is old and the slot it needs is already a marker.
@@ -1316,7 +1364,13 @@ BROKEN = (
     ("log-groups", {"staged_receipts": False}, "P1 one command took effect twice"),
     ("full-lists", {"make_room": False}, "P9 the revoke can no longer"),
     ("full-lists", {"compact_packs": False}, "P9 the revoke can no longer"),
-    ("full-lists", {"fold_keeps_digest": False}, "P9 HEAD lost the digest"),
+    ("full-lists", {"fold_keeps_digest": False}, "P9 HEAD lost the digest or root"),
+    ("full-lists", {"takeover_makes_room": False}, "P9 the closed list in HEAD is longer"),
+    ("folder-full", {"folder_makes_room": False}, "P9 the pack list in HEAD is longer"),
+    ("folder-takeover", {"folder_makes_room": False}, "P9 the pack list in HEAD is longer"),
+    ("folder-full", {"merge_keeps": ("digest", "perm")}, "P9 HEAD lost the digest or root"),
+    ("folder-full", {"merge_keeps": ("root", "perm")}, "P9 HEAD lost the digest or root"),
+    ("folder-full-revoked", {"merge_keeps": ("root", "digest")}, "P9 HEAD lost the permission"),
     ("full-lists-revoked", {"fold_keeps_perm": False}, "P9 HEAD lost the permission"),
     ("empty-epochs", {"drop_empty": False}, "P9 the revoke can no longer"),
     ("fold-crash", {"pack_first": "never"}, "P1 HEAD selects a pack"),
@@ -1422,7 +1476,7 @@ if __name__ == "__main__":
     for trace in Contract.limits:
         print("KNOWN LIMIT,", trace, file=sys.stderr)
     print(json.dumps({
-        "model": "attached-log-bounded-v3",
+        "model": "attached-log-bounded-v4",
         "scope": "abstract atomic store; no liveness, clocks, real storage or digests",
         "exploration": Contract.reports, "broken_variants_caught": Contract.caught,
         "known_limits": [trace.splitlines()[0] for trace in Contract.limits],

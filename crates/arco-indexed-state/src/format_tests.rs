@@ -349,6 +349,36 @@ fn declared_sizes_at_the_longest_key_are_exact() {
     );
 }
 
+#[test]
+fn counts_are_bounded_by_level() {
+    let pointer = |level: u8, count: u64, first: u64| Pointer {
+        object: "f".repeat(32),
+        offset: 1,
+        bytes: 1,
+        digest: "f".repeat(64),
+        level,
+        count,
+        first,
+        last: first,
+    };
+    let page = |children| CheckpointWriter::new("scope", &"f".repeat(32), 1).push(&children);
+    for (level, most) in [(0, 128), (1, 16_384), (2, MAX_CHECKPOINT_PACKS)] {
+        let branch = |count| page(CheckpointPage::Branch(vec![pointer(level, count, 0)]));
+        assert!(branch(most).is_ok(), "{level}");
+        assert!(branch(most + 1).is_err(), "{level}");
+    }
+    // Two counts whose sum is the largest integer.
+    let halves = vec![pointer(2, u64::MAX / 2, 0), pointer(2, u64::MAX / 2 + 1, 1)];
+    assert!(page(CheckpointPage::Branch(halves)).is_err());
+
+    let leaf = Node::Leaf(vec![("a".into(), cell(3, 1))]);
+    let mut child = encode_page("scope", &leaf, 3).unwrap().0;
+    child.count = 16;
+    assert!(encode_page("scope", &Node::Branch(vec![child.clone()]), 3).is_ok());
+    child.count = 17;
+    assert!(encode_page("scope", &Node::Branch(vec![child]), 3).is_err());
+}
+
 mod erased {
     /// Encoded length of any stored part.
     pub(super) trait Encode {

@@ -32,6 +32,21 @@ impl ReadClaims {
     }
 }
 
+/// Evidence that the clock of this server is within the declared bound.
+///
+/// Section 9 of the format requires it before a token is issued or history is
+/// trimmed. Nothing outside the tests of this crate can make one yet, so neither
+/// can happen before the check exists.
+#[derive(Clone, Copy, Debug)]
+pub struct ClockEvidence(());
+
+impl ClockEvidence {
+    #[cfg(test)]
+    pub(crate) fn assumed() -> Self {
+        Self(())
+    }
+}
+
 /// Server keys for read tokens. They are configuration and are never stored.
 #[derive(Clone)]
 pub struct TokenKeys {
@@ -112,10 +127,19 @@ impl Authority {
     /// token for the current revision is older than the revision after it.
     pub async fn issue_read_token(
         &self,
+        _clock: &ClockEvidence,
         keys: &TokenKeys,
         revision: Option<u64>,
     ) -> Result<(String, Work)> {
-        let now = now_ms()?;
+        self.issue_at(now_ms()?, keys, revision).await
+    }
+
+    pub(super) async fn issue_at(
+        &self,
+        now: i64,
+        keys: &TokenKeys,
+        revision: Option<u64>,
+    ) -> Result<(String, Work)> {
         let mut session = self.pin().await?;
         let head = &session.head.metadata;
         let retention = i64::try_from(head.history.retention_ms).unwrap_or(i64::MAX);
@@ -149,13 +173,23 @@ impl Authority {
         keys: &TokenKeys,
         token: &str,
     ) -> Result<(Token, ReadClaims, Work)> {
+        self.open_with(keys, token, now_ms).await
+    }
+
+    /// The clock is sampled after HEAD is pinned.
+    pub(super) async fn open_with(
+        &self,
+        keys: &TokenKeys,
+        token: &str,
+        clock: impl FnOnce() -> Result<i64> + Send,
+    ) -> Result<(Token, ReadClaims, Work)> {
         let claims = keys.open(self.scope(), token)?;
         let mut session = self.pin().await?;
         let allocation = &session.head.metadata.allocation;
         if (&allocation.id, allocation.incarnation) != (&claims.allocation, claims.incarnation) {
             return Err(invalid("read token belongs to another allocation"));
         }
-        if claims.expires_at_ms <= now_ms()? {
+        if claims.expires_at_ms <= clock()? {
             return Err(Error::Expired);
         }
         let root = self.root_at(claims.revision, &mut session).await?;

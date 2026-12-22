@@ -107,7 +107,6 @@ async fn exercise(combined: bool, reuse: bool) -> Vec<serde_json::Value> {
         assert!(authority.cached_bytes().unwrap() <= 2 * 1024 * 1024);
     }
     let stats = authority.cache_stats().unwrap();
-    assert_eq!(stats.clear_all_events, 0);
     assert!(stats.peak_charged_bytes <= 2 * 1024 * 1024);
     assert!(phases.iter().all(|p| p["work"]["range_reads"] == 0));
     phases

@@ -69,6 +69,9 @@ pub struct Backend {
     /// Success replies then prove nothing about the stored bytes.
     pub unverified: AtomicBool,
     lost: Mutex<Vec<(&'static str, bool)>>,
+    /// Listings fail, or never get past their first page.
+    pub fail_list: AtomicBool,
+    pub stuck_list: AtomicBool,
     pub paths: Mutex<Vec<String>>,
     pub ranges: Mutex<Vec<(String, Range<u64>)>>,
 }
@@ -245,6 +248,15 @@ impl StorageBackend for Backend {
         limit: usize,
     ) -> arco_core::Result<ListPage> {
         let _gate = self.gate.lock().await;
+        if self.fail_list.load(Ordering::SeqCst) {
+            return Err(arco_core::Error::storage("listing failed"));
+        }
+        if self.stuck_list.load(Ordering::SeqCst) {
+            let mut page = self.inner.list_page(prefix, None, limit).await?;
+            let last = page.objects.last().unwrap();
+            page.next_start_after = Some(last.path.as_str().to_owned());
+            return Ok(page);
+        }
         self.inner.list_page(prefix, after, limit).await
     }
     async fn signed_url(&self, path: &str, expiry: Duration) -> arco_core::Result<String> {

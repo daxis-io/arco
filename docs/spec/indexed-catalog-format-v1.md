@@ -184,7 +184,7 @@ A writer must refuse a HEAD whose fields it cannot carry forward.
 
 **Ref:** `{"digest":digest,"bytes":u64,"level":u8,"count":u64,"revision":u64,
 "first":key,"last":key}`. `digest` uses the domain `page`. `count` is the number
-of cells below. `revision` is the revision that created the page. Leaves have
+of cells below, at most 16^(L+1) for level L. `revision` is the revision that created the page. Leaves have
 level 0. An empty tree is one empty leaf with count 0 and empty keys.
 
 **Cell:** `{"generation":u64,"expires_at_ms":i64|null,"value":base64}`, followed by
@@ -337,7 +337,8 @@ for a readable revision is corruption.
 **Pointer:** `{"object":id,"offset":u64,"bytes":u64,"digest":digest,"level":u8,
 "count":u64,"first":u64,"last":u64}`. `count` is the number of packs below. `offset` counts from the start of the checkpoint object.
 `digest` uses the domain `checkpoint-page`. Entries must cover the pointer's range
-without gaps, and their counts must add up to `count`. A page has at most 65,536 bytes and level at most 3. A checkpoint
+without gaps, and their counts must add up to `count`. A page of level L has at most
+128^(L+1) packs below it, and never more than 2,097,152. A page has at most 65,536 bytes and level at most 3. A checkpoint
 object has the metadata `{"scope":string,"base":u64}` and at most 1,048,576 bytes. Its
 payload is the new checkpoint pages, children first. Unchanged pages stay in
 older objects.
@@ -371,13 +372,25 @@ Given a Ref with revision `r` and digest `d`:
 1. If `r` is in the range of `recent`, the page is in HEAD under `d`.
 2. Otherwise choose the one PackRef that covers `r`: from `packs` in HEAD, or by
    one descent through the checkpoint.
-3. Read the pack index with one range read of `index_bytes`, and check it.
-4. Read the page with one range read, and check it against the Ref.
+3. If the pack has at most 163,840 bytes, read the whole object with one request and
+   check `digest`. The operation then has the index and all pages of this pack.
+4. Otherwise read the pack index with one range read of `index_bytes`, and check it.
+   Then read the page with one range read.
+5. Check the page against the Ref.
 
 A page missing from the chosen place is corruption. There is no fallback. A cold
-page costs at most 4 checkpoint reads, 1 index read and 1 page read. An old root
+page costs at most 4 checkpoint reads, 1 index read and 1 page read. The limit in step 3
+is one longest index and one largest page, so it never reads more bytes than the two
+requests that it replaces. An old root
 is found in the same way: its revision chooses the pack, and the pack index
 contains the root.
+
+**Absence.** A key is absent only if a checked page says so. The root page is read and
+checked before its Ref is used, because nothing else covers the bounds in a root's
+Ref. The bounds of a child come from its checked parent.
+
+**Copying.** Every page is hashed again before it goes into a new pack, also a page that
+the commit did not change. So damage in HEAD stops the write before any upload.
 
 The same page bytes can be created again by a later revision. Both places then
 hold them, and each Ref finds its own copy. Caches must key pages by digest and
@@ -446,7 +459,7 @@ The writer keeps the exact bytes and creates the object only if it does not exis
 The storage backend has one property, "a successful write proves the exact body",
 which is false by default. The S3 backend states it only when its client signs the
 payload, because S3 then compares the body with the signed hash. With unsigned
-payloads configured, or behind a wrapper that does not pass the property on, the
+payloads or another endpoint configured, in either endpoint setting, or behind a wrapper that does not pass the property on, the
 writer reads back. Nothing has to be refused at startup, and a missing statement is
 always safe.
 
@@ -460,7 +473,7 @@ Each conditional HEAD write is sent once. The client does not repeat it by itsel
 
 | Reply | Outcome |
 |---|---|
-| Success | Published |
+| Success | Published. If the reply has no version, the next command must pin HEAD again |
 | The provider refused the condition | Not published by this attempt |
 | Anything else | Unclear. Read HEAD again |
 
@@ -475,12 +488,16 @@ Each conditional HEAD write is sent once. The client does not repeat it by itsel
 This does not replace ADR-049 section 2. Each command is authorized again and its
 receipt is looked up before anything runs again.
 
+**First HEAD, unclear.** It is reported as unclear, never as a storage error. The owner of
+the allocation settles it under its own fence.
+
 **Maintenance, unclear.** Packing, checkpoints and consolidation have no commit ID.
 The write is proved done if HEAD's `write.attempt` is this attempt, or if the object
 it created is selected for its range, in HEAD or in the checkpoint. It is proved not
 done if HEAD has sequence `base + 1` from another attempt. Later maintenance can
 replace the result before anyone looks, so neither may be provable. The outcome
-then stays unknown. That is harmless, because maintenance changes no catalog state:
+then stays unknown, also when a read for this proof fails. A checkpoint page can lie
+below a new root by then, so the search follows its range down to the exact pointer. That is harmless, because maintenance changes no catalog state:
 the server plans again from a fresh HEAD with new object names and leaves the old
 objects alone.
 
@@ -571,6 +588,9 @@ retention_ms`, and times never go down, so the same rule covers it.
 | No revision k+2 is ever written | k is kept. One extra old revision stays readable |
 
 `retention_ms` can be raised but not lowered, because issued tokens rely on it.
+
+PR A has no check of a server clock. Its function to issue a token needs a value that
+only such a check may create, and it has no function to trim.
 
 ## 10. Restore
 
@@ -703,7 +723,7 @@ enough. Cleaning is an ordinary commit in the records tree only.
 | Large value object | 4,194,304 bytes with its frame |
 | Table columns | 4,177,920 bytes, which leaves 16,384 for the rest of a response that contains them |
 | Large values written per command | 2: columns and response |
-| Units per command, both trees together | 16. An insert or update is 1 unit, a removal is 2 |
+| Units per command, both trees together | 16. An insert or update is 1 unit, a removal is 2. A second change to one key counts again |
 | Different keys read or written per command | 32. A removed key counts twice |
 | Commands per revision | 64, and the joining rule below |
 | Cells in each tree | 16,000,000 |
@@ -743,12 +763,12 @@ Each kind of read has its own budget. HEAD reads are not included.
 
 | Kind | Budget | At the limit |
 |---|---|---|
-| Point: one command, or one lookup of up to 32 keys | 1,024 reads, 58,720,256 bytes | Cannot be reached by valid trees, see below |
+| Point: each command of a revision, or one lookup of up to 32 keys | 1,024 reads, 58,720,256 bytes | Cannot be reached by valid trees, see below |
 | Range: one page of a list | 256 reads, 16,777,216 bytes | Returns the rows so far and a cursor. One key costs less than the budget, so each page makes progress |
 | Large values: one command or request | 4 objects, 16,777,216 bytes. A replay needs at most one | Refused before the first read, because the sizes are in the references. A list does not read them |
-| Recovery: one unclear commit | 2 HEAD reads and one read-back for each uploaded object, then a new point budget for each command | Outcome stays unclear |
+| Recovery: one unclear commit | 1 HEAD read, which also serves the receipt, and one read-back for each uploaded object, then a new point budget for each command | Outcome stays unclear |
 | Maintenance: one checkpoint | 4 reads, 128,742 bytes. Writes at most 8 pages, 257,484 bytes | - |
-| Maintenance: one consolidation of packs in HEAD | 2 packs, 8,388,608 bytes. Writes one pack | - |
+| Maintenance: one consolidation of packs in HEAD | 18 reads, 6,815,744 bytes: up to 16 indexes, or whole small packs, to find the first pair that meets every pack limit, and 2 packs with together at most 4,194,304 bytes. Writes one pack | Refused as temporary if no pair fits |
 | Maintenance: one consolidation in the checkpoint | 12 reads, 8,714,366 bytes: 2 packs and 10 checkpoint pages. Writes one pack and at most 10 pages, 325,758 bytes, in one checkpoint object | Pairs whose union passes a pack limit are left alone |
 
 The 10 checkpoint pages are the root and 3 on each of the 3 levels below it. The same
@@ -816,7 +836,8 @@ that does not fit has sent nothing.
 
 **Point reads.** 32 keys in two trees of 8 levels need at most 2 + 32 x 7 = 226
 pages. A removal needs a sibling on each level and counts as two keys. Each page may
-be in a different pack: 226 index reads. In the checkpoint, level 2 has at most 9
+be in a different pack: 226 index reads. A small pack takes one read of at most the bytes
+that the table charges for its index and page. In the checkpoint, level 2 has at most 9
 pages, because each holds at least 64^3 packs. So the paths have at most
 1 + 9 + 226 = 236 branches and 226 leaves.
 
@@ -852,7 +873,7 @@ not encodings.
 | Packed commits, splitting by bytes, two commands per revision | Final | 1.1c measures them and adds packing by bytes, consolidation inside the checkpoint, and cleaning |
 | Removing a key | Final, with joining and sharing of siblings | 1.2 uses it in commands |
 | Large values | Checks the reference. Refuses to return such a row, as unsupported | 1.2 |
-| Tokens | Encoding, checks and expiry rule | PR B supplies keys; 3.6 adds the API |
+| Tokens | Encoding, checks and expiry rule. Issuing needs clock evidence that nothing can create yet | PR B supplies keys; 1.1b adds the clock check; 3.6 adds the API |
 | Receipts, audit rows and other row values | Opaque bytes to the engine | PR B, as in section 11. Every row value starts with a version |
 | Capture records | Moves the path | PR B |
 
@@ -923,7 +944,8 @@ Scope `tenant=acme/metastore=main`, allocation
 **Costs to know**
 
 12. A packed commit uploads up to 256 KiB of recent pages again.
-13. A read of a page in a cold pack also reads that pack's index, up to 96 KiB.
+13. A read of a page in a cold pack also reads that pack's index, up to 96 KiB, or the
+    whole pack, up to 160 KiB.
 14. The guard adds one cell to each create, and a table also has a format state row.
 15. A response that is stored whole can repeat columns that the table also has.
 16. The last superseded revision of an idle root stays readable longer than promised.

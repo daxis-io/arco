@@ -1,10 +1,11 @@
 # GC Failure
 
-The legacy catalog collector and its manual dry run have been removed. The
-catalog reconciler still loads current manifest heads and retention pins before
-repair. See [Control-plane repair](control-plane-repair-and-dark-launch.md) for
-reconciliation and [Control-store worker](control-store-worker.md) for
-control-store GC.
+The legacy catalog collector and its manual dry run have been removed. Old
+execution ledger events and snapshots above the visible head have no collector
+and accumulate in storage. The catalog reconciler still loads current manifest
+heads and retention pins before repair. See
+[Control-plane repair](control-plane-repair-and-dark-launch.md) for reconciliation
+and [Control-store worker](control-store-worker.md) for control-store GC.
 
 ## Iceberg idempotency marker collector
 

@@ -391,9 +391,10 @@ rerun the dry-run reconcile command above and confirm the check passes.
 
 ## Retention Mutation Epoch Recovery
 
-Reconciler repair, workspace snapshot and export publication, and workspace
-restore take the workspace retention lock and claim a durable exclusion record
-at this key in the catalog bucket:
+Reconciler repair, control-store GC, catalog checkpoint publication, maintenance
+root publication, workspace snapshot and export publication, workspace restore,
+and managed Delta reader hold selection and release take the workspace retention
+lock and claim a durable exclusion record at this key in the catalog bucket:
 
 ```
 tenant=$TENANT/workspace=$WORKSPACE/retention/coordination/mutation-epoch.json
@@ -412,9 +413,11 @@ mutation outcome stays uncertain — the record stays `IN_FLIGHT` forever. These
 a retention mutation epoch is already in flight
 ```
 
-This is workspace-wide and does not self-heal on its own for the publication kinds: repair
-automation retries every `*_REPAIR_AUTOMATION_INTERVAL_SECS` (default 300) and re-fails on each
-pass while snapshot, export, and restore publication remain blocked.
+The impact is workspace-wide. Until the epoch is recovered, repair automation
+retries every `*_REPAIR_AUTOMATION_INTERVAL_SECS` (default 300) and fails on each
+pass. Control-store GC, checkpoint and maintenance root publication, snapshot
+and export publication, restore, and reader hold selection and release are also
+blocked. Only eligible `control_gc` epochs can be adopted automatically.
 
 ### Diagnosis
 

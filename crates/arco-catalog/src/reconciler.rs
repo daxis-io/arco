@@ -1028,6 +1028,7 @@ mod tests {
     };
     use bytes::Bytes;
     use chrono::Utc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     const TEST_SNAPSHOT_ID: &str = "snap_01ARZ3NDEKTSV4RRFFQ69G5FAV";
     const TEST_PIN_ID: &str = "pin_01ARZ3NDEKTSV4RRFFQ69G5FAY";
@@ -1957,24 +1958,38 @@ mod tests {
         }
     }
 
-    /// A backend that fails `delete` for one exact path and otherwise defers.
+    /// Records delete attempts and can fail them for one path suffix.
     #[derive(Debug)]
-    struct FailingDeleteBackend {
+    struct RecordingDeleteBackend {
         inner: MemoryBackend,
-        failing_path: String,
+        failing_path: Option<&'static str>,
+        delete_calls: AtomicUsize,
     }
 
-    impl FailingDeleteBackend {
-        fn new(failing_path: impl Into<String>) -> Self {
+    impl RecordingDeleteBackend {
+        fn new(failing_path: Option<&'static str>) -> Self {
             Self {
                 inner: MemoryBackend::new(),
-                failing_path: failing_path.into(),
+                failing_path,
+                delete_calls: AtomicUsize::new(0),
             }
         }
     }
 
     #[async_trait::async_trait]
-    impl StorageBackend for FailingDeleteBackend {
+    impl StorageBackend for RecordingDeleteBackend {
+        fn has_non_reusable_version_cas(&self) -> bool {
+            self.inner.has_non_reusable_version_cas()
+        }
+
+        async fn get_bounded_with_meta(
+            &self,
+            path: &str,
+            max_bytes: usize,
+        ) -> arco_core::Result<(Bytes, ObjectMeta)> {
+            self.inner.get_bounded_with_meta(path, max_bytes).await
+        }
+
         async fn get(&self, path: &str) -> arco_core::Result<Bytes> {
             self.inner.get(path).await
         }
@@ -1997,7 +2012,11 @@ mod tests {
         }
 
         async fn delete(&self, path: &str) -> arco_core::Result<()> {
-            if path.ends_with(&self.failing_path) {
+            self.delete_calls.fetch_add(1, Ordering::Relaxed);
+            if self
+                .failing_path
+                .is_some_and(|suffix| path.ends_with(suffix))
+            {
                 return Err(arco_core::Error::Storage {
                     message: format!("injected delete failure for {path}"),
                     source: None,
@@ -2032,10 +2051,144 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "test-utils")]
+    async fn seed_maintenance_descriptor(storage: &ScopedStorage) -> String {
+        use crate::{
+            ControlMvpStateStore, DurableAuthorityBinding, DurableMaintenanceWorker, TxnOptions,
+        };
+
+        let scope = StateScope::new(storage.tenant_id(), storage.workspace_id(), "catalog");
+        ControlMvpStateStore::new(storage.clone(), scope.clone())
+            .expect("control store")
+            .begin_control_txn(TxnOptions::default())
+            .await
+            .expect("begin control transaction")
+            .commit()
+            .await
+            .expect("publish control head");
+        let worker = DurableMaintenanceWorker::new(
+            storage.clone(),
+            scope,
+            DurableAuthorityBinding::new([9; 32]),
+        )
+        .expect("maintenance worker");
+        let now = Utc::now();
+        let plan = worker
+            .test_prepare_forced_at(now)
+            .await
+            .expect("prepare maintenance")
+            .expect("maintenance plan");
+        worker
+            .start_at(&plan, now)
+            .await
+            .expect("publish maintenance pin");
+
+        format!(
+            "control/v1/domains/catalog/maintenance/{}/descriptor.json",
+            plan.job_id().as_str()
+        )
+    }
+
+    #[cfg(feature = "test-utils")]
+    #[tokio::test]
+    async fn repair_full_scope_rejects_corrupt_protection_before_any_delete() {
+        let backend = Arc::new(RecordingDeleteBackend::new(None));
+        let storage = ScopedStorage::new(backend.clone(), "acme", "prod").expect("storage");
+        seed_current_v2_head_with_old_v1_files(&storage, &[]).await;
+        let orphan = "snapshots/catalog/orphan.parquet";
+        storage
+            .put_raw(
+                orphan,
+                Bytes::from_static(b"orphan"),
+                WritePrecondition::None,
+            )
+            .await
+            .expect("write orphan");
+        seed_active_pin_over(&storage, &[]).await;
+
+        let descriptor = seed_maintenance_descriptor(&storage).await;
+        let revision_path = retention_pin_revision_path(TEST_PIN_ID, 1).expect("revision path");
+        let selector_path = retention_pin_latest_path(TEST_PIN_ID).expect("selector path");
+        let bad_selector = RetentionPinLatest::new(
+            TEST_PIN_ID,
+            1,
+            revision_path.clone(),
+            format!("sha256:{}", "f".repeat(64)),
+        )
+        .expect("selector shape");
+        let reconciler = reconciler_without_retention_window(storage.clone());
+        let report = reconciler
+            .check(CatalogDomain::Catalog)
+            .await
+            .expect("check");
+        let orphans = report.issues_of_type(IssueType::OrphanedSnapshot);
+        assert_eq!(orphans.len(), 1);
+        assert_eq!(orphans[0].path, orphan);
+        backend.delete_calls.store(0, Ordering::Relaxed);
+
+        for (path, corruption, expected_error) in [
+            (
+                revision_path,
+                Bytes::from_static(b"{"),
+                "failed to deserialize retention pin revision",
+            ),
+            (
+                selector_path,
+                Bytes::from(encode_retention_pin_latest(&bad_selector).expect("selector bytes")),
+                "latest pin selector revision checksum is corrupt",
+            ),
+            (
+                descriptor,
+                Bytes::from_static(b"corrupt"),
+                "maintenance GC descriptor mismatch",
+            ),
+        ] {
+            let valid = storage.get_raw(&path).await.expect("valid evidence");
+            storage
+                .put_raw(&path, corruption, WritePrecondition::None)
+                .await
+                .expect("corrupt evidence");
+            let error = reconciler
+                .repair_with_scope(&report, RepairScope::Full)
+                .await
+                .expect_err("repair must reject corrupt protection evidence");
+            assert!(
+                error.to_string().contains(expected_error),
+                "{path}: {error}"
+            );
+            assert_eq!(backend.delete_calls.load(Ordering::Relaxed), 0, "{path}");
+            assert!(
+                storage
+                    .head_raw(orphan)
+                    .await
+                    .expect("head orphan")
+                    .is_some()
+            );
+            storage
+                .put_raw(&path, valid, WritePrecondition::None)
+                .await
+                .expect("restore valid evidence");
+        }
+
+        let result = reconciler
+            .repair_with_scope(&report, RepairScope::Full)
+            .await
+            .expect("valid evidence permits repair");
+        assert_eq!(result.repaired_count, 1);
+        assert_eq!(backend.delete_calls.load(Ordering::Relaxed), 1);
+        assert!(
+            storage
+                .head_raw(orphan)
+                .await
+                .expect("head orphan")
+                .is_none()
+        );
+    }
+
     /// Continue the pass, but preserve exclusion after an ambiguous legacy DELETE.
     #[tokio::test]
     async fn repair_continues_after_failed_delete_but_retains_uncertain_epoch() {
-        let backend = Arc::new(FailingDeleteBackend::new("undeletable.parquet"));
+        let backend = Arc::new(RecordingDeleteBackend::new(Some("undeletable.parquet")));
         let storage = ScopedStorage::new(backend, "acme", "prod").expect("storage");
         let old_paths = seed_current_v2_head_with_old_v1_files(
             &storage,

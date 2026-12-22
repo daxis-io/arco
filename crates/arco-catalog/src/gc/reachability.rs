@@ -639,7 +639,7 @@ pub(super) fn build_protection_set(
             #[cfg(feature = "experimental-indexed-capture")]
             RetentionTarget::ExperimentalIndexedCapture(_) => {}
             // The inventory loader has authenticated and discarded the closure.
-            // These objects are outside generic GC and Full repair namespaces.
+            // These objects are outside the Full repair namespaces.
             RetentionTarget::Maintenance(_) | RetentionTarget::ManagedDeltaSnapshot { .. } => {}
         }
     }

@@ -425,6 +425,9 @@ The table-read, event-stream, Usage, activity-event and governed-read surfaces s
 
 ### Breaking (Rust API)
 
+- Removed the public legacy catalog collector API (`arco_catalog::gc::GarbageCollector`,
+  `GcReport`, and `GcResult`), including collection and dry-run methods and
+  collector-only retention settings.
 - `OrchestrationManifest` adds `fold_capabilities` and
   `fold_capability_base_schema_version`; `OrchestrationEvent` adds
   `server_heartbeat_version`; `MANIFEST_SCHEMA_VERSION_MAX` increases from 3 to 4;

@@ -14,6 +14,8 @@ enum Proof {
     Checkpoint(Pointer),
 }
 
+/// Checkpoint pages with their place.
+type CheckpointPages = Vec<(Pointer, Arc<CheckpointPage>)>;
 /// Immutable objects of one maintenance write, uploaded before HEAD.
 type Uploads = Vec<(String, Bytes)>;
 
@@ -61,11 +63,14 @@ impl Authority {
         let base = session.head.metadata.write.sequence;
         let mut uploads = Uploads::new();
         let mut proof = None;
+        let mut written = CheckpointPages::new();
         if pack {
             self.reserve_pack(&mut session).await?;
         }
         if checkpoint {
-            let (pointer, object) = self.stage_checkpoint(&mut head, &mut session).await?;
+            let (pointer, object) = self
+                .stage_checkpoint(&mut head, &mut session, &mut written)
+                .await?;
             uploads.push((format::checkpoint_path(&pointer.object), object));
             proof = Some(Proof::Checkpoint(pointer));
         }
@@ -79,6 +84,10 @@ impl Authority {
         }
         let proof = proof.ok_or_else(|| invalid("maintenance without work"))?;
         let done = self.select(session, head, uploads, proof).await?;
+        for (pointer, page) in written {
+            let digest = pointer.digest.clone();
+            self.remember(&digest, pointer.bytes, Item::Checkpoint(pointer, page))?;
+        }
         if let Some((pack, index)) = packed {
             self.remember_pack(&pack, index)?;
         }
@@ -90,6 +99,7 @@ impl Authority {
         &self,
         head: &mut Head,
         session: &mut Session,
+        written: &mut CheckpointPages,
     ) -> Result<(Pointer, Bytes)> {
         let mut edge = Vec::new();
         let mut next = head.metadata.checkpoint.clone();
@@ -114,6 +124,7 @@ impl Authority {
         entries.extend(packs);
         let mut level = write_level(
             &mut writer,
+            written,
             old.as_ref(),
             entries
                 .chunks(MAX_CHECKPOINT_ENTRIES)
@@ -128,6 +139,7 @@ impl Authority {
             entries.extend(level);
             level = write_level(
                 &mut writer,
+                written,
                 Some(&old),
                 entries
                     .chunks(MAX_CHECKPOINT_ENTRIES)
@@ -135,7 +147,8 @@ impl Authority {
             )?;
         }
         if level.len() > 1 {
-            level = vec![writer.push(&CheckpointPage::Branch(level))?];
+            let top = [CheckpointPage::Branch(level)].into_iter();
+            level = write_level(&mut writer, written, None, top)?;
         }
         let pointer = level
             .pop()
@@ -252,13 +265,18 @@ impl Authority {
 /// Writes the pages of one level. A full page that did not change keeps its place.
 fn write_level(
     writer: &mut CheckpointWriter,
+    written: &mut CheckpointPages,
     old: Option<&(Pointer, Arc<CheckpointPage>)>,
     pages: impl Iterator<Item = CheckpointPage>,
 ) -> Result<Vec<Pointer>> {
     pages
         .map(|page| match old {
             Some((pointer, old)) if **old == page => Ok(pointer.clone()),
-            _ => writer.push(&page),
+            _ => {
+                let pointer = writer.push(&page)?;
+                written.push((pointer.clone(), Arc::new(page)));
+                Ok(pointer)
+            }
         })
         .collect()
 }

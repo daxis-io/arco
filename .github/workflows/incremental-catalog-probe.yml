@@ -84,8 +84,6 @@ jobs:
           sha256sum "$target/debug/examples/loopback" | tee receipts/binary.sha256
           python3 -B experiments/incremental-catalog-probe/scripts/loopback.py \
             --executable "$target/debug/examples/loopback" > receipts/loopback.json
-          python3 -B experiments/incremental-catalog-probe/scripts/loopback.py --framed \
-            --executable "$target/debug/examples/loopback" > receipts/loopback-framed.json
           python3 -B experiments/incremental-catalog-probe/scripts/fold_cost.py \
             --executable "$target/debug/examples/loopback" \
             --fixture-diff receipts/fold-cost-fixture.patch > receipts/fold-cost.json
@@ -168,14 +166,10 @@ jobs:
           ARCO_CACHE_PRESSURE_REPORT="$PWD/receipts/cache-pressure.json" \
           ARCO_COMBINED_CACHE_PRESSURE_REPORT="$PWD/receipts/combined-cache-pressure.json" \
           ARCO_MAINTENANCE_SUCCESSOR_REPORT="$PWD/receipts/maintenance-successor.json" \
-          ARCO_JOURNAL_BYTES_REPORT="$PWD/receipts/journal-bytes.json" \
-          ARCO_HEAD_FRAME_REPORT="$PWD/receipts/head-frame.json" \
           ARCO_SEMANTIC_PARITY_REPORT="$PWD/receipts/semantic-parity.json" \
-          ARCO_CHECKPOINT_REPORT="$PWD/receipts/checkpoint.json" \
-          ARCO_INCREMENTAL_REPORT="$PWD/receipts/scaling.json" \
           ARCO_PRODUCTION_SCHEMA_REPORT="$PWD/receipts/production-scaling.json" \
           ARCO_COMMIT_RECORD_REPORT="$PWD/receipts/commit-record-scaling.json" \
-          ARCO_CODEC_CAPACITY_REPORT="$PWD/receipts/codec-capacity.json" \
+          ARCO_COMMIT_CAPACITY_REPORT="$PWD/receipts/commit-capacity.json" \
             cargo test --locked --manifest-path "$MANIFEST" -j 2
           git diff --exit-code
       - name: Retain synthetic protocol receipts

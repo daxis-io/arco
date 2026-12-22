@@ -993,3 +993,36 @@ async fn an_unknown_allocation_or_scope_is_refused_before_any_write() {
     assert!(authority.pin().await.is_err());
     assert!(backend.inner.list("").await.unwrap().len() == 1);
 }
+
+#[tokio::test]
+async fn a_batch_keeps_order_and_duplicates_and_checks_keys_before_reading() {
+    let (backend, _, authority) = open().await;
+    let token = put(&authority, "kv/a", "1").await;
+    backend.counts.reset();
+    let keys = ["kv/a", "absent", "kv/a"];
+    let (values, work) = authority.get_many_at(&token, &keys).await.unwrap();
+    assert_eq!(values, [Some(b"1".to_vec()), None, Some(b"1".to_vec())]);
+    assert_eq!((work.head_reads, work.put_attempts), (1, 0));
+    backend.counts.reset();
+    let long = "k".repeat(641);
+    for keys in [vec![], vec!["key"; 33], vec!["key", &long], vec!["sp ace"]] {
+        assert!(authority.get_many_at(&token, &keys).await.is_err());
+    }
+    assert_eq!(backend.counts.snapshot(), [0; 7]);
+}
+
+#[tokio::test]
+async fn a_backend_without_bound_versions_cannot_publish() {
+    let (backend, _, authority) = open().await;
+    let mut txn = authority.begin_points().await.unwrap();
+    txn.put("kv/a", vec![1]).await.unwrap();
+    backend.omit_head_version.store(true, Ordering::SeqCst);
+    // The write may have landed, but nothing can be built on it.
+    assert!(matches!(
+        txn.publish_successor().await,
+        Err(Error::Ambiguous)
+    ));
+    backend.unsupported_native.store(true, Ordering::SeqCst);
+    assert!(authority.begin_points().await.is_err());
+    assert_eq!(backend.counts.snapshot()[2..4], [0, 0], "no fallback read");
+}

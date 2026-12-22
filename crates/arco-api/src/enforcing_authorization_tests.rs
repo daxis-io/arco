@@ -62,8 +62,8 @@ struct Root {
 }
 
 impl Root {
-    /// A root with an active ledger protocol, and a marker when `marked`.
-    async fn new(marked: bool) -> Self {
+    /// A root with an active ledger protocol, and a marker when `with_marker`.
+    async fn new(with_marker: bool) -> Self {
         let backend = Arc::new(MemoryBackend::new());
         let storage = ScopedStorage::new(backend.clone(), TENANT, WORKSPACE).unwrap();
         activate_ledger_protocol(
@@ -77,7 +77,7 @@ impl Root {
         )
         .await
         .unwrap();
-        if marked {
+        if with_marker {
             let marker = FormatCapabilityMarkerV1::new(
                 storage.scope(),
                 MarkerAttestation {

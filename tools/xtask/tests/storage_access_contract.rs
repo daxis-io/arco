@@ -1073,7 +1073,7 @@ fn add_bootstrap_families(families: &mut Vec<Family>) {
         }
         let mut receipt_access = vec![always(Bootstrap, &[Read, Create, Overwrite])];
         if root == Root::Workspace {
-            receipt_access.push(always(Api, &[Read]));
+            receipt_access.push(always(Component::Api, &[Read]));
         }
         families.push(Family {
             id: receipts, root, prefix: "admin/metastore-bootstrap/".into(),

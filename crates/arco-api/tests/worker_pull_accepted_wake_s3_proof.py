@@ -157,8 +157,12 @@ def preflight(aws, runner, observer, prefix, root, rehearsal):
     # The reservation exists, so If-None-Match keeps this harmless even for a writable session.
     reservation = f"{prefix}/tenant=proof/workspace=wake/state/orchestration/bootstrap-reservation.v1"
     assert_refused(aws, observer, "AccessDenied", "put-object", "--key", reservation, "--if-none-match", "*")
-    assert_refused(aws, runner, "AccessDenied", "list-object-versions", "--no-paginate",
-                   "--prefix", prefix + "/", "--max-keys", "1")
+    # Only the observer policy grants this read, so it also catches an observer used as runner.
+    assert_refused(aws, runner, "AccessDenied", "get-bucket-versioning")
+    if not rehearsal:
+        # MinIO lets s3:ListBucket list versions too. S3 needs s3:ListBucketVersions for that.
+        assert_refused(aws, runner, "AccessDenied", "list-object-versions", "--no-paginate",
+                       "--prefix", prefix + "/", "--max-keys", "1")
     for env in (runner, observer):
         assert_refused(aws, env, "AccessDenied", "list-objects-v2", "--no-paginate",
                        "--prefix", str(Path(prefix).parent) + "/", "--max-keys", "1")
@@ -167,7 +171,8 @@ def preflight(aws, runner, observer, prefix, root, rehearsal):
     if rehearsal:
         assert_refused(aws, runner, "AccessDenied", "put-object", "--key", prefix + "-sibling/object")
     terminal.receipt("hosted-preflight", scope=prefix + "/", observerWriteDenied=True,
-                     runnerVersionListingDenied=True, parentListingDenied=True,
+                     runnerVersioningReadDenied=True, parentListingDenied=True,
+                     runnerVersionListing="not checked on MinIO" if rehearsal else "denied",
                      runnerMissingObjectStatus=404)
 
 

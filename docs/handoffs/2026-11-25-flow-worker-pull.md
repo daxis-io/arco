@@ -191,7 +191,7 @@ If the artifact has expired, run the workflow again and use the new digest.
 Before it starts the API, the driver checks that:
 
 - the prefix holds only the two provisioning markers, with one version each and no delete markers;
-- the observer cannot write and the runner cannot list versions;
+- the observer cannot write, and the runner can neither read the versioning state nor list versions;
 - neither session can list the parent prefix;
 - the runner gets `404` for a missing object. S3 returns `403` instead when it does not apply the session's list permission to that request, and Flow cannot run that way.
 
@@ -209,6 +209,6 @@ The API processes receive only the runner session. The wake driver receives only
 | `*-pointer.json`, `*-manifest.json`, `*-lock.json` | Exact object versions read at each checkpoint |
 | `api-*.log` | Redacted API logs |
 
-The run passed only if `receipt.json` has `"passed": true` and `"mode": "hosted"`. A rehearsal records `"mode": "rehearsal"`. The driver removes `pilot.json`, which holds the generated loopback bearers and claim key, and fails if a credential appears in any file other than a log. Attach the operator's allocation record, the provisioning output, both session policies and the workflow run ID to the evidence. After a failed or uncertain scenario, quarantine the prefix and allocate another one.
+The run passed only if `receipt.json` has `"passed": true` and `"mode": "hosted"`. A rehearsal records `"mode": "rehearsal"`, and it skips the runner's version listing check because MinIO grants that with `s3:ListBucket`. The driver removes `pilot.json`, which holds the generated loopback bearers and claim key, and fails if a credential appears in any file other than a log. Attach the operator's allocation record, the provisioning output, both session policies and the workflow run ID to the evidence. After a failed or uncertain scenario, quarantine the prefix and allocate another one.
 
 The API, the relay and the wake driver talk over loopback HTTP. The run covers Flow's recovery on real versioned S3. It does not cover deployed ingress, TLS to the API, or managed scheduling.

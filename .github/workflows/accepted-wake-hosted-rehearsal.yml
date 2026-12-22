@@ -48,9 +48,19 @@ jobs:
         run: |
           test "$(git rev-parse HEAD)" = "$SOURCE_REVISION"
           test -z "$(git status --porcelain --untracked-files=all)"
+      # Only the sealed bundle is cached. The image layers are several gigabytes
+      # and would evict other workflows' caches. Change the key to force a build.
+      - name: Reuse the sealed bundle
+        id: sealed
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/bundle
+          key: accepted-wake-sealed-v1-linux-amd64-${{ env.SOURCE_REVISION }}
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+        if: steps.sealed.outputs.cache-hit != 'true'
       # The release Dockerfile at the pinned commit, with its default binary set.
       - name: Build the pinned image (no push)
+        if: steps.sealed.outputs.cache-hit != 'true'
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
@@ -63,12 +73,8 @@ jobs:
           build-args: |
             ARCO_VERSION=accepted-wake-proof
             ARCO_REVISION=${{ env.SOURCE_REVISION }}
-          cache-from: |
-            type=gha,scope=accepted-wake-bundle
-            type=gha,scope=arco-image-amd64
-          cache-to: type=gha,scope=accepted-wake-bundle,mode=max
       - name: Seal the bundle
-        id: seal
+        if: steps.sealed.outputs.cache-hit != 'true'
         run: |
           set -euo pipefail
           bundle="$RUNNER_TEMP/bundle"
@@ -88,6 +94,15 @@ jobs:
             '{sourceRevision: $revision, sourceTree: $tree, cargoLockSha256: $lock,
               platform: "linux/amd64", imageId: $image, workflowRun: $run,
               binaries: {"arco-api": $api, "arco_flow_compactor": $compactor}}' > "$bundle/build.json"
+      - name: Verify and report the bundle
+        id: seal
+        run: |
+          set -euo pipefail
+          bundle="$RUNNER_TEMP/bundle"
+          jq -e --arg revision "$SOURCE_REVISION" --arg tree "$(git rev-parse 'HEAD^{tree}')" \
+            '.sourceRevision == $revision and .sourceTree == $tree' "$bundle/build.json" > /dev/null
+          jq -r '.binaries | to_entries[] | "\(.value)  \(.key)"' "$bundle/build.json" |
+            (cd "$bundle" && sha256sum --check --strict)
           digest="$(sha256sum "$bundle/build.json" | cut -d ' ' -f 1)"
           echo "build-sha256=$digest" >> "$GITHUB_OUTPUT"
           { echo "### Pinned bundle"; echo; echo "\`build.json\` SHA-256: \`$digest\`"; echo

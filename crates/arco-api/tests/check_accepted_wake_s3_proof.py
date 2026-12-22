@@ -85,20 +85,32 @@ class SessionTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             proof.sessions({**document, "runner": sts("runner", 60, "R" * 20)}, NOW, REHEARSAL)
 
-    def test_every_rehearsal_cli_call_uses_the_loopback_endpoint(self):
-        document = pair(runner=sts("runner", key="R" * 20), observer=sts("observer", key="B" * 20))
-        runner, observer = proof.sessions(document, NOW, REHEARSAL)
+    def test_preflight_probes_each_role_and_a_rehearsal_stays_on_loopback(self):
+        rehearsed = pair(runner=sts("runner", key="R" * 20), observer=sts("observer", key="B" * 20))
+        shared = [("observer", "put-object"), ("runner", "get-bucket-versioning")]
+        scoped = [("runner", "list-objects-v2"), ("observer", "list-objects-v2"), ("runner", "head-object")]
+        for document, endpoint, expected in (
+            (rehearsed, REHEARSAL, [*shared, *scoped, ("runner", "put-object")]),
+            (pair(), None, [*shared, ("runner", "list-object-versions"), *scoped]),
+        ):
+            with self.subTest(endpoint=endpoint):
+                self.assertEqual(self.probes(document, endpoint), expected)
+
+    def probes(self, document, endpoint):
+        runner, observer = proof.sessions(document, NOW, endpoint)
         calls = []
 
         def refuse(command, **options):
-            calls.append(options["env"].get("AWS_ENDPOINT_URL"))
+            self.assertEqual(options["env"].get("AWS_ENDPOINT_URL"), endpoint)
+            role = "runner" if options["env"] is runner else "observer"
+            calls.append((role, command[command.index("s3api") + 1]))
             code = "404" if "head-object" in command else "AccessDenied"
             return subprocess.CompletedProcess(command, 254, "", f"An error occurred ({code})")
 
         with (patch.object(proof.Inventory, "verify_provisioned"), patch("builtins.print"),
               patch.object(proof.subprocess, "run", side_effect=refuse)):
-            proof.preflight("aws", runner, observer, PREFIX, Path("."), REHEARSAL)
-        self.assertEqual(calls, [REHEARSAL] * 6)
+            proof.preflight("aws", runner, observer, PREFIX, Path("."), endpoint)
+        return calls
 
     def test_policies_stay_under_the_prefix_and_the_observer_cannot_write(self):
         policies = proof.session_policies(PREFIX)

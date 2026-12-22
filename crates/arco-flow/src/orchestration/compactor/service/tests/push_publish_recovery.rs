@@ -1,3 +1,4 @@
+use super::super::durable_push::JOURNAL_PATH;
 use super::super::push_recovery::{ClaimedPushAttempt, ClaimedPushCompaction};
 use super::*;
 use std::sync::Mutex;
@@ -76,9 +77,9 @@ struct JournalFault {
     apply: bool,
 }
 
-impl<B: StorageBackend + Default> Default for RecoveryBackend<B> {
+impl Default for RecoveryBackend {
     fn default() -> Self {
-        Self::with_inner(B::default())
+        Self::with_inner(MemoryBackend::default())
     }
 }
 
@@ -181,7 +182,7 @@ impl<B: StorageBackend> StorageBackend for RecoveryBackend<B> {
         path: &str,
         max: usize,
     ) -> arco_core::Result<(Bytes, ObjectMeta)> {
-        if path.ends_with("/push-attempt.json") && self.journal_unreadable.load(Ordering::SeqCst) {
+        if path.ends_with(JOURNAL_PATH) && self.journal_unreadable.load(Ordering::SeqCst) {
             return Err(arco_core::Error::storage("injected unreadable journal"));
         }
         let object = self.inner.get_bounded_with_meta(path, max).await?;
@@ -217,20 +218,15 @@ impl<B: StorageBackend> StorageBackend for RecoveryBackend<B> {
         bytes: Bytes,
         condition: WritePrecondition,
     ) -> arco_core::Result<WriteResult> {
-        if path.ends_with("/push-attempt.json") {
+        if path.ends_with(JOURNAL_PATH) {
             let fault = {
                 let mut fault = self.journal_fault.lock().unwrap();
-                if let Some(armed) = fault.as_ref() {
+                let matches_phase = fault.as_ref().is_some_and(|armed| {
                     let (_, body): (String, String) = serde_json::from_slice(&bytes).unwrap();
                     let body: serde_json::Value = serde_json::from_str(&body).unwrap();
-                    if !body[armed.field].is_null() {
-                        fault.take()
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                }
+                    !body[armed.field].is_null()
+                });
+                if matches_phase { fault.take() } else { None }
             };
             if let Some(fault) = fault {
                 let put = PointerPut {
@@ -486,7 +482,7 @@ async fn push_publish_recovery_acknowledges_applied_original_under_fresh_claim()
         Fault::LosePublication { apply: true },
         Fault::ConfirmAfterExpiry,
     ] {
-        let backend = Arc::new(RecoveryBackend::<MemoryBackend>::default());
+        let backend = Arc::new(RecoveryBackend::default());
         let (compactor, storage) = create_test_compactor_with_backend(backend.clone()).await?;
         let prior = compactor.compact_events(vec![]).await?;
         let paths = write_basic_compaction_events(&storage).await?;
@@ -555,7 +551,7 @@ async fn push_publish_recovery_acknowledges_applied_original_under_fresh_claim()
 
 #[tokio::test]
 async fn push_publish_recovery_seals_exact_precondition_before_replacement() -> Result<()> {
-    let backend = Arc::new(RecoveryBackend::<MemoryBackend>::default());
+    let backend = Arc::new(RecoveryBackend::default());
     let (compactor, storage) = create_test_compactor_with_backend(backend.clone()).await?;
     let prior = compactor.compact_events(vec![]).await?;
     let paths = write_basic_compaction_events(&storage).await?;
@@ -620,7 +616,7 @@ async fn push_publish_recovery_seals_exact_precondition_before_replacement() -> 
 #[tokio::test]
 async fn push_publish_recovery_wrapper_acknowledges_with_the_resolving_lease() -> Result<()> {
     for applied in [None, Some(true), Some(false)] {
-        let backend = Arc::new(RecoveryBackend::<MemoryBackend>::default());
+        let backend = Arc::new(RecoveryBackend::default());
         let (compactor, storage) = create_test_compactor_with_backend(backend.clone()).await?;
         let mut predecessor = compactor.compact_events(vec![]).await?;
         let sealed = applied == Some(false);
@@ -704,7 +700,7 @@ async fn push_publish_recovery_refuses_unverified_takeover() -> Result<()> {
         Fault::UnusableClaimToken,
         Fault::DeliverBeforeClaim,
     ] {
-        let backend = Arc::new(RecoveryBackend::<MemoryBackend>::default());
+        let backend = Arc::new(RecoveryBackend::default());
         let (compactor, storage) = create_test_compactor_with_backend(backend.clone()).await?;
         let prior = compactor.compact_events(vec![]).await?;
         let paths = write_basic_compaction_events(&storage).await?;
@@ -739,7 +735,7 @@ async fn push_publish_recovery_refuses_unverified_takeover() -> Result<()> {
 #[tokio::test]
 async fn push_publish_recovery_refuses_aba_or_superseding_head() -> Result<()> {
     for restore in [true, false] {
-        let backend = Arc::new(RecoveryBackend::<MemoryBackend>::default());
+        let backend = Arc::new(RecoveryBackend::default());
         let (compactor, storage) = create_test_compactor_with_backend(backend.clone()).await?;
         compactor.compact_events(vec![]).await?;
         let paths = write_basic_compaction_events(&storage).await?;
@@ -783,7 +779,7 @@ async fn push_publish_recovery_refuses_aba_or_superseding_head() -> Result<()> {
 
 #[tokio::test]
 async fn push_publish_recovery_checks_live_lease_after_reading_positive_evidence() -> Result<()> {
-    let backend = Arc::new(RecoveryBackend::<MemoryBackend>::default());
+    let backend = Arc::new(RecoveryBackend::default());
     let (compactor, storage) = create_test_compactor_with_backend(backend.clone()).await?;
     compactor.compact_events(vec![]).await?;
     let paths = write_basic_compaction_events(&storage).await?;
@@ -811,7 +807,7 @@ async fn push_publish_recovery_checks_live_lease_after_reading_positive_evidence
 async fn push_publish_recovery_refuses_missing_snapshot_or_batch_already_in_predecessor()
 -> Result<()> {
     for missing_snapshot in [true, false] {
-        let backend = Arc::new(RecoveryBackend::<MemoryBackend>::default());
+        let backend = Arc::new(RecoveryBackend::default());
         let (compactor, storage) = create_test_compactor_with_backend(backend.clone()).await?;
         let mut paths = write_basic_compaction_events(&storage).await?;
         if missing_snapshot {
@@ -847,7 +843,7 @@ async fn push_publish_recovery_refuses_missing_snapshot_or_batch_already_in_pred
 #[tokio::test]
 async fn push_publish_recovery_returns_second_ambiguity_without_another_replacement() -> Result<()>
 {
-    let backend = Arc::new(RecoveryBackend::<MemoryBackend>::default());
+    let backend = Arc::new(RecoveryBackend::default());
     let (compactor, storage) = create_test_compactor_with_backend(backend.clone()).await?;
     compactor.compact_events(vec![]).await?;
     let paths = write_basic_compaction_events(&storage).await?;
@@ -876,7 +872,7 @@ async fn push_publish_recovery_returns_second_ambiguity_without_another_replacem
 #[tokio::test]
 async fn push_publish_recovery_preserves_rejection_and_unsupported_ambiguity() -> Result<()> {
     for unsupported in [false, true] {
-        let backend = Arc::new(RecoveryBackend::<MemoryBackend>::default());
+        let backend = Arc::new(RecoveryBackend::default());
         backend.unsupported.store(unsupported, Ordering::SeqCst);
         let (compactor, storage) = create_test_compactor_with_backend(backend.clone()).await?;
         compactor.compact_events(vec![]).await?;
@@ -908,7 +904,7 @@ async fn push_publish_recovery_preserves_rejection_and_unsupported_ambiguity() -
 #[tokio::test]
 async fn push_publish_recovery_wrapper_releases_after_refused_recovery() -> Result<()> {
     for (refuse_acquisition, repeat_event) in [(true, false), (false, true), (false, false)] {
-        let backend = Arc::new(RecoveryBackend::<MemoryBackend>::default());
+        let backend = Arc::new(RecoveryBackend::default());
         let (compactor, storage) = create_test_compactor_with_backend(backend.clone()).await?;
         let mut paths = write_basic_compaction_events(&storage).await?;
         if repeat_event {
@@ -959,7 +955,7 @@ async fn push_publish_recovery_wrapper_releases_after_refused_recovery() -> Resu
 async fn push_publish_recovery_wrapper_preserves_a_concurrent_lease_during_error_cleanup()
 -> Result<()> {
     for recovering in [false, true] {
-        let backend = Arc::new(RecoveryBackend::<MemoryBackend>::default());
+        let backend = Arc::new(RecoveryBackend::default());
         let (compactor, storage) = create_test_compactor_with_backend(backend.clone()).await?;
         compactor.compact_events(vec![]).await?;
         let paths = write_basic_compaction_events(&storage).await?;
@@ -1015,8 +1011,6 @@ async fn push_publish_recovery_wrapper_preserves_a_concurrent_lease_during_error
     }
     Ok(())
 }
-
-const DURABLE_JOURNAL: &str = "state/orchestration/push-attempt.json";
 
 fn next_operation(prior: Ulid) -> Ulid {
     Ulid::from(u128::from(prior) + 1)
@@ -1330,7 +1324,7 @@ async fn durable_push_refuses_missing_corrupt_unreadable_and_overbound_evidence(
         );
         let selected = pointer::read(&storage, ReadPointer::Claim).await?;
         match fault {
-            "missing" => storage.delete(DURABLE_JOURNAL).await?,
+            "missing" => storage.delete(JOURNAL_PATH).await?,
             "unreadable" => backend.journal_unreadable.store(true, Ordering::SeqCst),
             "candidate" => {
                 let proposal = pointer::decode(backend.original().bytes)?;
@@ -1341,7 +1335,7 @@ async fn durable_push_refuses_missing_corrupt_unreadable_and_overbound_evidence(
                     "malformed" => Bytes::from_static(b"{"),
                     "size" => Bytes::from(vec![b'x'; 256 * 1024 + 1]),
                     _ => {
-                        let raw = storage.get_raw(DURABLE_JOURNAL).await?;
+                        let raw = storage.get_raw(JOURNAL_PATH).await?;
                         let (mut checksum, body): (String, String) =
                             serde_json::from_slice(&raw).unwrap();
                         let mut value: serde_json::Value = serde_json::from_str(&body).unwrap();
@@ -1358,7 +1352,7 @@ async fn durable_push_refuses_missing_corrupt_unreadable_and_overbound_evidence(
                     }
                 };
                 storage
-                    .put_raw(DURABLE_JOURNAL, bytes, WritePrecondition::None)
+                    .put_raw(JOURNAL_PATH, bytes, WritePrecondition::None)
                     .await?;
             }
         }
@@ -1517,7 +1511,7 @@ async fn durable_push_reconstructs_a_missing_lease_above_the_journal_floor() -> 
             .await,
     );
     let (_, journal): (String, String) =
-        serde_json::from_slice(&storage.get_raw(DURABLE_JOURNAL).await?).unwrap();
+        serde_json::from_slice(&storage.get_raw(JOURNAL_PATH).await?).unwrap();
     let journal: serde_json::Value = serde_json::from_str(&journal).unwrap();
     let journal_floor = journal["owner"][0].as_u64().unwrap();
     let before = pointer::read(&storage, ReadPointer::Claim).await?;

@@ -20,7 +20,7 @@ use super::{
 use crate::orchestration::compactor::pointer::{DecodedPointer, claim};
 use crate::paths::{orchestration_compaction_lock_path, orchestration_manifest_snapshot_path};
 
-const JOURNAL_PATH: &str = "state/orchestration/push-attempt.json";
+pub(super) const JOURNAL_PATH: &str = "state/orchestration/push-attempt.json";
 const JOURNAL_LIMIT: usize = 256 * 1024;
 const MAX_SEAL_CLAIMS: usize = 64;
 pub(super) const MAX_SNAPSHOT_BYTES: usize = 1024 * 1024;
@@ -476,8 +476,8 @@ impl MicroCompactor {
             ));
         }
         let bytes = put.candidate_snapshot.read(&self.storage, &path).await?;
-        let manifest: OrchestrationManifest =
-            serde_json::from_slice(&bytes).map_err(serialization)?;
+        let manifest: OrchestrationManifest = serde_json::from_slice(&bytes)
+            .map_err(|error| Error::serialization(error.to_string()))?;
         if manifest.manifest_id != selected.manifest_id
             || manifest.epoch != selected.epoch
             || manifest.previous_manifest_path.as_deref() != parent_path
@@ -627,7 +627,7 @@ async fn read_journal(storage: &ScopedStorage) -> Result<Option<StoredJournal>> 
         Err(error) => return Err(error.into()),
     };
     let (checksum, body): (String, String) =
-        serde_json::from_slice(&bytes).map_err(serialization)?;
+        serde_json::from_slice(&bytes).map_err(|error| Error::serialization(error.to_string()))?;
     if meta.size != bytes.len() as u64
         || matches!(meta.version.trim(), "" | "*")
         || checksum != sha256_prefixed(body.as_bytes())
@@ -636,7 +636,8 @@ async fn read_journal(storage: &ScopedStorage) -> Result<Option<StoredJournal>> 
             "durable push journal failed body or version verification",
         ));
     }
-    let record: Journal = serde_json::from_str(&body).map_err(serialization)?;
+    let record: Journal =
+        serde_json::from_str(&body).map_err(|error| Error::serialization(error.to_string()))?;
     if record.format != 1
         || record.tenant != storage.tenant_id()
         || record.workspace != storage.workspace_id()
@@ -673,9 +674,11 @@ async fn write_journal(
     record: Journal,
     condition: WritePrecondition,
 ) -> Result<StoredJournal> {
-    let body = serde_json::to_string(&record).map_err(serialization)?;
+    let body =
+        serde_json::to_string(&record).map_err(|error| Error::serialization(error.to_string()))?;
     let body = Bytes::from(
-        serde_json::to_vec(&(sha256_prefixed(body.as_bytes()), body)).map_err(serialization)?,
+        serde_json::to_vec(&(sha256_prefixed(body.as_bytes()), body))
+            .map_err(|error| Error::serialization(error.to_string()))?,
     );
     if body.len() > JOURNAL_LIMIT {
         return Err(refused("durable push journal exceeds its evidence limit"));
@@ -764,10 +767,6 @@ fn as_json(bytes: &Bytes) -> Result<String> {
     std::str::from_utf8(bytes)
         .map(str::to_owned)
         .map_err(|error| Error::serialization(error.to_string()))
-}
-
-fn serialization(error: serde_json::Error) -> Error {
-    Error::serialization(error.to_string())
 }
 
 fn refused(message: &str) -> Error {

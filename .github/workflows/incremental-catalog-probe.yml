@@ -66,6 +66,7 @@ jobs:
           cargo fmt --all -- --check
           cargo clippy --locked -p arco-indexed-state --all-targets -j 2 -- -D warnings
           ARCO_WARM_CREATE_REPORT="$PWD/receipts/warm-create.json" \
+            ARCO_CREATE_WORK_REPORT="$PWD/receipts/create-work.json" \
             cargo test --locked -p arco-indexed-state --lib -j 2 2>&1 | tee receipts/indexed-unit.log
       - name: Measure matched Catalog fold cost and verify HTTP shape
         env:

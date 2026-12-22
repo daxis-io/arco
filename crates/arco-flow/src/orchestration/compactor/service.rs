@@ -1470,11 +1470,20 @@ impl MicroCompactor {
                 let new_revision = Ulid::new().to_string();
                 manifest.revision_ulid.clone_from(&new_revision);
                 // A worker-pull publication stamps the acceptances it first selects with
-                // the revision it assigns, in this same candidate.
+                // the revision it assigns, in this same candidate. The base manifest ID comes
+                // from the pointer this publication read, which shows that its candidate
+                // crossed the CAS, so carried stamps from that candidate gain a selected proof.
                 if let Some(update) = pull
                     && let Some(authority) = manifest.worker_pull.as_mut()
                 {
-                    authority.stamp_acceptance_revision(&new_revision, update.binding_key.expose());
+                    authority.stamp_acceptance_revision(
+                        &new_revision,
+                        &manifest.manifest_id,
+                        previous_pointer
+                            .as_ref()
+                            .map(|pointer| pointer.manifest_id.as_str()),
+                        update.binding_key.expose(),
+                    );
                 }
                 manifest.published_at = Utc::now();
                 let publish = self

@@ -290,7 +290,10 @@ pub(crate) async fn list_tables(
     let view = catalog_authz::TableReadView::resolve(&state, &ctx).await?;
     let reader = catalog_authority::resolve_read(&state, &ctx).await?;
 
-    let snapshot = reader.legacy_snapshot().await.map_err(ApiError::from)?;
+    let snapshot = reader
+        .legacy_table_snapshot()
+        .await
+        .map_err(ApiError::from)?;
 
     let (tables, next_cursor) = if let Some(snapshot) = &snapshot {
         page_by_key(
@@ -393,7 +396,10 @@ pub(crate) async fn get_table(
     let view = catalog_authz::TableReadView::resolve(&state, &ctx).await?;
     let reader = catalog_authority::resolve_read(&state, &ctx).await?;
 
-    let snapshot = reader.legacy_snapshot().await.map_err(ApiError::from)?;
+    let snapshot = reader
+        .legacy_table_snapshot()
+        .await
+        .map_err(ApiError::from)?;
 
     let table = match &snapshot {
         Some(snapshot) => snapshot.get_table(&namespace, &name),

@@ -275,14 +275,24 @@ async fn legacy_table_reads_during_a_concurrent_drop() {
 
         let (captured, resume) = backend.pause_next_catalog_pointer_read();
         let read = get(&app, &uri, Some(ADMIN));
-        let write = async {
-            captured.await.expect("request reads the catalog pointer");
-            let orders = format!("{TABLES}/orders");
-            let (status, body) = send(&app, "DELETE", &orders, TENANT, Some(ADMIN), None).await;
-            assert!(status.is_success(), "drop: {status} {body}");
-            resume.send(()).expect("request is paused");
+        tokio::pin!(read);
+        // A request that never reaches the hook must fail here, not hang.
+        let early = tokio::select! {
+            response = &mut read => Some(response),
+            signal = captured => {
+                signal.expect("pointer hook");
+                None
+            }
         };
-        let ((status, during), ()) = tokio::join!(read, write);
+        assert!(
+            early.is_none(),
+            "finished before the pointer hook: {early:?}"
+        );
+        let orders = format!("{TABLES}/orders");
+        let (status, body) = send(&app, "DELETE", &orders, TENANT, Some(ADMIN), None).await;
+        assert!(status.is_success(), "drop: {status} {body}");
+        resume.send(()).expect("request is paused");
+        let (status, during) = read.await;
         assert_eq!(status, StatusCode::OK, "{during}");
 
         assert_eq!(during, expected, "{uri}");
@@ -344,10 +354,10 @@ async fn legacy_table_reads_keep_authorization_and_error_precedence() {
     }
 }
 
-/// The `control/v1` list still costs one authority page plus one column scan
-/// per row, on top of the same permission and format checks.
+/// `control/v1` still costs one authority page or point read plus one column
+/// scan per table, on top of the same permission and format checks.
 #[tokio::test]
-async fn control_v1_table_list_storage_cost_is_unchanged() {
+async fn control_v1_table_reads_storage_cost_is_unchanged() {
     let config = Config {
         debug: true,
         catalog_control_v1_root: Some(ControlV1CatalogRootConfig {
@@ -373,32 +383,42 @@ async fn control_v1_table_list_storage_cost_is_unchanged() {
     let storage = ScopedStorage::new(backend.clone(), TENANT, WORKSPACE).expect("storage");
     let scope = StateScope::new(TENANT, WORKSPACE, "catalog");
 
-    for rows in [1, 3] {
-        let uri = format!("{TABLES}?limit={rows}");
+    // `None` is the point read.
+    for limit in [Some(1), Some(3), None] {
+        let uri = limit.map_or_else(
+            || format!("{TABLES}/table_001"),
+            |rows| format!("{TABLES}?limit={rows}"),
+        );
         // The first round fills each side's read cache.
         for warm in [false, true] {
             let (body, http) = measure(&app, &backend, &uri).await;
-            assert_eq!(names(&body).len(), rows);
+            match limit {
+                Some(rows) => assert_eq!(names(&body).len(), rows),
+                None => assert_eq!(body["name"], "table_001"),
+            }
 
             backend.reset();
             let started = Instant::now();
             let authority =
                 CatalogAuthority::control_v1_bound(storage.clone(), scope.clone(), &bindings)
                     .expect("authority");
-            let request = CatalogListRequest::new(rows).expect("page request");
-            let page = authority
-                .list_native_tables_page("sales", request)
-                .await
-                .expect("authority page");
-            for table in page.into_items() {
+            let tables = if let Some(rows) = limit {
+                let request = CatalogListRequest::new(rows).expect("page request");
+                let page = authority.list_native_tables_page("sales", request).await;
+                page.expect("authority page").into_items()
+            } else {
+                let table = authority.get_native_table("sales", "table_001").await;
+                vec![table.expect("authority read").expect("table")]
+            };
+            for table in tables {
                 let columns = authority.get_columns(&table.id).await.expect("columns");
                 assert_eq!(columns.len(), 2);
             }
             let direct = backend.cost_since(started);
             if warm {
-                assert_eq!(http.head, direct.head + 4, "{rows} rows");
-                assert_eq!(http.get, direct.get + 2, "{rows} rows");
-                assert_eq!(http.other, direct.other, "{rows} rows");
+                assert_eq!(http.head, direct.head + 4, "{uri}");
+                assert_eq!(http.get, direct.get + 2, "{uri}");
+                assert_eq!(http.other, direct.other, "{uri}");
             }
         }
     }

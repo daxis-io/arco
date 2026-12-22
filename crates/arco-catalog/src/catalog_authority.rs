@@ -3249,6 +3249,41 @@ pub enum CatalogTableReadCut {
     ControlV1(StateToken),
 }
 
+/// One selected legacy catalog snapshot for native table reads.
+///
+/// Every lookup answers from the same catalog version and issues no storage
+/// request.
+#[derive(Debug)]
+pub struct LegacyTableSnapshot {
+    model: Arc<CatalogReadModel>,
+}
+
+impl LegacyTableSnapshot {
+    /// Lists the tables in a native namespace.
+    ///
+    /// # Errors
+    ///
+    /// Returns a not-found error when the namespace is absent.
+    pub fn list_tables(&self, namespace: &str) -> Result<Vec<Table>> {
+        self.model.list_tables(namespace)
+    }
+
+    /// Gets a table by native namespace and name.
+    ///
+    /// # Errors
+    ///
+    /// Returns a not-found error when the namespace is absent.
+    pub fn get_table(&self, namespace: &str, name: &str) -> Result<Option<Table>> {
+        self.model.get_table(namespace, name)
+    }
+
+    /// Lists the columns of a table by stable table ID, in ordinal order.
+    #[must_use]
+    pub fn get_columns(&self, table_id: &str) -> Vec<Column> {
+        self.model.get_columns(table_id)
+    }
+}
+
 impl CatalogAuthority {
     /// Constructs a legacy authority after the caller has proven it is initialized.
     ///
@@ -3685,9 +3720,12 @@ impl CatalogAuthority {
     /// # Errors
     ///
     /// Returns an error if the legacy snapshot cannot be read.
-    pub async fn legacy_snapshot(&self) -> Result<Option<Arc<CatalogReadModel>>> {
+    pub async fn legacy_table_snapshot(&self) -> Result<Option<LegacyTableSnapshot>> {
         match self {
-            Self::Legacy { reader, .. } => reader.current_catalog_snapshot().await.map(Some),
+            Self::Legacy { reader, .. } => {
+                let model = reader.current_catalog_snapshot().await?;
+                Ok(Some(LegacyTableSnapshot { model }))
+            }
             Self::ControlV1(_) => Ok(None),
         }
     }

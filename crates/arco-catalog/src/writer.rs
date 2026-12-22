@@ -1703,19 +1703,48 @@ impl CatalogWriter {
                 });
             }
         };
+        self.deliver_witnessed_table_securable(TableSecurableRecord {
+            table_id,
+            catalog_event_id: event_id,
+            catalog_snapshot_version: revision,
+            retired,
+        })
+        .await
+    }
+
+    /// Delivers a sticky tombstone for a selected drop even when registration
+    /// has not been delivered. The caller verifies the selected drop witness.
+    pub(crate) async fn recover_witnessed_table_drop(
+        &self,
+        table_id: String,
+        event_id: EventId,
+        revision: u64,
+    ) -> Result<()> {
+        self.deliver_witnessed_table_securable(TableSecurableRecord {
+            table_id,
+            catalog_event_id: event_id,
+            catalog_snapshot_version: revision,
+            retired: true,
+        })
+        .await
+    }
+
+    async fn deliver_witnessed_table_securable(&self, record: TableSecurableRecord) -> Result<()> {
         let ledger = MetastoreLedger::new(self.storage.clone())?;
         let (state, sequence) = ledger.governance_mutation_view().await?;
         if state
             .catalog_objects
-            .get(&table_id)
+            .get(&record.table_id)
             .is_some_and(|object| object.object_type.eq_ignore_ascii_case("TABLE"))
         {
             return Err(CatalogError::PreconditionFailed {
                 message: "existing table securable requires migration".into(),
             });
         }
-        if let Some(current) = state.table_securables.get(&table_id)
-            && (current.retired || !retired)
+        if state
+            .table_securables
+            .get(&record.table_id)
+            .is_some_and(|current| current.retired || !record.retired)
         {
             return Ok(());
         }
@@ -1723,14 +1752,9 @@ impl CatalogWriter {
         ledger
             .append_owned(&MetastoreEvent::new_scoped(
                 &self.scope,
-                format!("catalog-table-{event_id}"),
+                format!("catalog-table-{}", record.catalog_event_id),
                 sequence,
-                MetastoreMutation::TableSecurableChanged(TableSecurableRecord {
-                    table_id,
-                    catalog_event_id: event_id,
-                    catalog_snapshot_version: revision,
-                    retired,
-                }),
+                MetastoreMutation::TableSecurableChanged(record),
             ))
             .await
     }

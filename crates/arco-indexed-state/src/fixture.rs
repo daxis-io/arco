@@ -204,6 +204,11 @@ impl Authority {
             .await
     }
 
+    /// Returns the pages that a stored HEAD holds itself, to measure their sizes.
+    pub fn inline_pages_fixture(&self, head: &Bytes) -> Result<BTreeMap<String, Bytes>> {
+        Ok(Head::decode(self.scope(), head)?.pages().clone())
+    }
+
     /// Loads one catalog with up to 100,000 schemas into packs before a measurement.
     pub async fn initialize_fixture(&self, catalog: &str, schemas: usize) -> Result<Token> {
         component(catalog)?;

@@ -227,6 +227,25 @@ Worker dispatch path:
 3. API validates task token against dedicated `task_token` config, not user JWT config.
 4. API resolves opaque `taskId` back to `(run_id, task_key)` for orchestration state updates.
 
+### In-process claimed push recovery
+
+A caller that exclusively owns push effects for a workspace can use
+`MicroCompactor::compact_events_claimed_recovering_requiring` for a selected, eventful
+batch. Pass in the original push compaction lease. On ambiguity the call releases
+the original lease and resolves the captured PUT under a fresh acquisition. The
+caller receives and owns release of the lease that verified the acknowledgment.
+
+Recovery uses body-bound reads and atomic, non-reusable CAS versions. The in-memory
+backend supplies this contract. An exact selected proposal can be acknowledged under
+the fresh claim. A single replacement requires a confirmed claim CAS on the original
+predecessor version and proof that the batch is absent from the witnessed history.
+The history check reads at most 64 snapshots and 4,096 witness entries.
+
+The attempt lives in the request. A dropped request or lost process leaves no
+operation record or reservation. Later work follows the normal pointer and lease
+protocol. This entry point is in-process only. Keep restore, legacy effects, and
+reclamation excluded throughout the request.
+
 ## Delta Tombstone Rollout (Two Phase)
 
 The orchestration fold removes rows (consumed dispatch outbox entries, expired

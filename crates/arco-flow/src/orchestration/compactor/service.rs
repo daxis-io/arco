@@ -33,6 +33,7 @@ use bytes::Bytes;
 use chrono::{DateTime, Utc};
 use futures::{TryStreamExt, stream::FuturesOrdered};
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 use ulid::Ulid;
 
@@ -85,7 +86,10 @@ use super::pointer::{
     self, DecodedPointer, LogicalPointer, ReadPointer,
     claim::{ClaimedPointer, prepare_lock_floor_checked},
 };
+mod push_recovery;
 mod replay;
+pub use push_recovery::ClaimedPushAcknowledgment;
+use push_recovery::{OriginalPushPut, PushCapture};
 
 #[derive(Clone, Copy)]
 enum PublicationMode<'a> {
@@ -94,6 +98,7 @@ enum PublicationMode<'a> {
         capabilities: &'a BTreeSet<String>,
         claim: &'a ClaimedPointer<'a>,
         events: &'a [(String, OrchestrationEvent)],
+        capture: Option<&'a OnceLock<OriginalPushPut>>,
     },
     Salvage,
     Replay(&'a OrchestrationManifest),
@@ -102,7 +107,10 @@ enum PublicationMode<'a> {
 #[derive(Clone, Copy)]
 enum PublicationAuthority<'a> {
     Pull(&'a PullUpdate<'a>),
-    ClaimedPush(&'a ClaimedPointer<'a>),
+    ClaimedPush {
+        claim: &'a ClaimedPointer<'a>,
+        capture: Option<PushCapture<'a>>,
+    },
 }
 
 const SENSOR_EVAL_RETENTION_DAYS: i64 = 30;
@@ -848,13 +856,24 @@ impl MicroCompactor {
     /// Refuses unsupported work before claiming. If the final pointer PUT does not
     /// yield a verified acknowledgment, [`Error::ClaimedPushPublish`] identifies the
     /// attempted revision and reports whether storage rejected or confirmed the PUT,
-    /// or its outcome is unknown. Resolve uncertainty from selected history before
-    /// retrying the batch.
+    /// or its outcome is unknown. Use [`Self::compact_events_claimed_recovering_requiring`]
+    /// to opt into one request-local resolution.
     pub async fn compact_events_claimed_requiring(
         &self,
         event_paths: Vec<String>,
         capabilities: &BTreeSet<String>,
         guard: &LockGuard<dyn StorageBackend>,
+    ) -> Result<CompactionResult> {
+        self.compact_claimed(event_paths, capabilities, guard, None)
+            .await
+    }
+
+    async fn compact_claimed(
+        &self,
+        event_paths: Vec<String>,
+        capabilities: &BTreeSet<String>,
+        guard: &LockGuard<dyn StorageBackend>,
+        capture: Option<&OnceLock<OriginalPushPut>>,
     ) -> Result<CompactionResult> {
         self.validate_claimed_push_mode()?;
         validate_requested_compaction_capabilities(capabilities)?;
@@ -875,6 +894,7 @@ impl MicroCompactor {
                 capabilities,
                 claim: &claim,
                 events: &events,
+                capture,
             },
         ))
         .await
@@ -917,25 +937,23 @@ impl MicroCompactor {
         mode: PublicationMode<'_>,
     ) -> Result<CompactionResult> {
         let empty = BTreeSet::new();
-        let (replay, requested_capabilities, push) = match mode {
-            PublicationMode::Live(capabilities) => (None, capabilities, None),
+        let (replay, requested_capabilities, push, capture) = match mode {
+            PublicationMode::Live(capabilities) => (None, capabilities, None, None),
             PublicationMode::ClaimedPush {
                 capabilities,
                 claim,
                 events,
-            } => (None, capabilities, Some((claim, events))),
-            PublicationMode::Salvage => (None, &empty, None),
+                capture,
+            } => (None, capabilities, Some((claim, events)), capture),
+            PublicationMode::Salvage => (None, &empty, None, None),
             PublicationMode::Replay(selected) => {
-                (Some(selected), &selected.fold_capabilities, None)
+                (Some(selected), &selected.fold_capabilities, None, None)
             }
         };
         validate_requested_compaction_capabilities(requested_capabilities)?;
         let push_claim = push.map(|(claim, _)| claim);
         let ack_started = Instant::now();
         let claim = push_claim.or_else(|| pull.and_then(|update| update.pointer_claim));
-        let authority = push_claim
-            .map(PublicationAuthority::ClaimedPush)
-            .or_else(|| pull.map(PublicationAuthority::Pull));
         'retry: for retry_attempt in 0..=COMPACTION_PUBLISH_RETRY_DELAYS_MS.len() {
             if let Some(claim) = push_claim {
                 claim.verify(&self.storage, &claim.version).await?;
@@ -945,14 +963,22 @@ impl MicroCompactor {
             }
 
             // A claimed publisher keeps the token and predecessor captured before its decision.
-            let (mut manifest, pointer_version, previous_pointer, previous_pointer_bytes) =
-                if let Some(claim) = claim {
-                    self.manifest_with_pointer_version(&claim.decoded, claim.version.clone())
-                        .await?
-                } else {
-                    self.read_manifest_with_version(ReadPointer::LegacyWrite)
-                        .await?
-                };
+            let (
+                mut manifest,
+                pointer_version,
+                previous_pointer,
+                previous_pointer_bytes,
+                predecessor_snapshot,
+            ) = if let Some(claim) = claim {
+                self.manifest_with_pointer_version(&claim.decoded, claim.version.clone())
+                    .await?
+            } else {
+                let (manifest, version, pointer, logical_bytes) = self
+                    .read_manifest_with_version(ReadPointer::LegacyWrite)
+                    .await?;
+                (manifest, version, pointer, logical_bytes, None)
+            };
+            let predecessor_snapshot = predecessor_snapshot.filter(|_| capture.is_some());
             self.validate_compaction_manifest(&manifest)?;
             if let Some(update) = pull {
                 let observed = previous_pointer
@@ -1477,6 +1503,18 @@ impl MicroCompactor {
                     authority.stamp_acceptance_revision(&new_revision, update.binding_key.expose());
                 }
                 manifest.published_at = Utc::now();
+                let authority = push_claim
+                    .map(|claim| PublicationAuthority::ClaimedPush {
+                        claim,
+                        capture: capture.zip(predecessor_snapshot.as_ref()).map(
+                            |(output, predecessor_snapshot)| PushCapture {
+                                output,
+                                predecessor_snapshot,
+                                delta_id: delta_id.as_deref(),
+                            },
+                        ),
+                    })
+                    .or_else(|| pull.map(PublicationAuthority::Pull));
                 let publish = self
                     .publish_manifest(
                         &manifest,
@@ -1862,8 +1900,10 @@ impl MicroCompactor {
         let version = observation
             .physical_version
             .ok_or_else(|| Error::storage("orchestration pointer read has no physical version"))?;
-        self.manifest_with_pointer_version(&observation.decoded, version)
-            .await
+        let (manifest, version, pointer, logical_bytes, _) = self
+            .manifest_with_pointer_version(&observation.decoded, version)
+            .await?;
+        Ok((manifest, version, pointer, logical_bytes))
     }
 
     async fn manifest_with_pointer_version(
@@ -1875,16 +1915,18 @@ impl MicroCompactor {
         String,
         Option<OrchestrationManifestPointer>,
         Option<Bytes>,
+        Option<Bytes>,
     )> {
-        let manifest = self.manifest_for_pointer(&decoded.logical).await?;
+        let (manifest, snapshot) = self.manifest_and_snapshot(&decoded.logical).await?;
         let LogicalPointer::Selected(pointer) = &decoded.logical else {
-            return Ok((manifest, version, None, None));
+            return Ok((manifest, version, None, None, None));
         };
         Ok((
             manifest,
             version,
             Some(pointer.clone()),
             Some(decoded.logical_bytes.clone()),
+            snapshot,
         ))
     }
 
@@ -1907,6 +1949,15 @@ impl MicroCompactor {
         &self,
         logical: &LogicalPointer,
     ) -> Result<OrchestrationManifest> {
+        self.manifest_and_snapshot(logical)
+            .await
+            .map(|(manifest, _)| manifest)
+    }
+
+    async fn manifest_and_snapshot(
+        &self,
+        logical: &LogicalPointer,
+    ) -> Result<(OrchestrationManifest, Option<Bytes>)> {
         let LogicalPointer::Selected(pointer) = logical else {
             let legacy_path = arco_core::FlowPaths::orchestration_manifest_path();
             let manifest = if self.storage.head_raw(legacy_path).await?.is_some() {
@@ -1925,7 +1976,7 @@ impl MicroCompactor {
             } else {
                 OrchestrationManifest::new(Ulid::new().to_string())
             };
-            return Ok(manifest);
+            return Ok((manifest, None));
         };
 
         let manifest_data = self.storage.get_raw(&pointer.manifest_path).await?;
@@ -1947,7 +1998,7 @@ impl MicroCompactor {
         manifest.manifest_id.clone_from(&pointer.manifest_id);
         manifest.epoch = manifest.epoch.max(pointer.epoch);
 
-        Ok(manifest)
+        Ok((manifest, Some(manifest_data)))
     }
 
     async fn read_manifest_for_root_token(
@@ -2661,14 +2712,9 @@ impl MicroCompactor {
             );
         let claim = match authority {
             Some(PublicationAuthority::Pull(update)) => update.pointer_claim,
-            Some(PublicationAuthority::ClaimedPush(claim)) => Some(claim),
+            Some(PublicationAuthority::ClaimedPush { claim, .. }) => Some(claim),
             None => None,
         };
-        let pointer_bytes = match claim {
-            Some(claim) => claim.wrap(&pointer_json)?,
-            None => pointer_json.clone(),
-        };
-
         self.validate_publication_lock(fencing_token, lock_path, claim)
             .await?;
 
@@ -2685,19 +2731,23 @@ impl MicroCompactor {
                 .map_err(|message| Error::Core(arco_core::Error::Validation { message }))?;
         }
 
-        if let Some(PublicationAuthority::ClaimedPush(claim)) = authority {
+        if let Some(PublicationAuthority::ClaimedPush { claim, capture }) = authority {
             return self
                 .publish_claimed_push(
                     manifest,
                     &snapshot_path,
                     manifest_json.into(),
-                    pointer_bytes,
-                    &pointer_json,
+                    pointer_json,
                     claim,
+                    capture,
                 )
                 .await;
         }
 
+        let pointer_bytes = match claim {
+            Some(claim) => claim.wrap(&pointer_json)?,
+            None => pointer_json,
+        };
         let durability = match self.durability_mode {
             DurabilityMode::Visible => SnapshotPointerDurability::Visible,
             DurabilityMode::Persisted => SnapshotPointerDurability::Persisted,
@@ -2769,16 +2819,17 @@ impl MicroCompactor {
         manifest: &OrchestrationManifest,
         snapshot_path: &str,
         snapshot_bytes: Bytes,
-        pointer_bytes: Bytes,
-        logical_bytes: &Bytes,
+        logical_bytes: Bytes,
         claim: &ClaimedPointer<'_>,
+        capture: Option<PushCapture<'_>>,
     ) -> std::result::Result<PublishOutcome, PublishManifestError> {
+        let pointer_bytes = claim.wrap(&logical_bytes)?;
         // Track the final PUT separately from staging and pre-CAS verification.
         if let WriteResult::PreconditionFailed { .. } = self
             .storage
             .put_raw(
                 snapshot_path,
-                snapshot_bytes,
+                snapshot_bytes.clone(),
                 WritePrecondition::DoesNotExist,
             )
             .await?
@@ -2797,13 +2848,34 @@ impl MicroCompactor {
                 source: Box::new(source),
             })
         };
+        let pointer_path = orchestration_manifest_pointer_path();
+        let condition = WritePrecondition::MatchesVersion(claim.version.clone());
+        if let Some(capture) = capture
+            && matches!(claim.decoded.logical, LogicalPointer::Selected(_))
+            && manifest
+                .publication_witness
+                .as_ref()
+                .is_some_and(|witness| !witness.events.is_empty())
+        {
+            let (sequence, acquisition_id) = claim.decoded.claim().ok_or_else(|| {
+                Error::configuration("claimed push predecessor has no acquisition identity")
+            })?;
+            let _ = capture.output.set(OriginalPushPut {
+                storage: self.storage.clone(),
+                pointer_path,
+                condition: condition.clone(),
+                acquisition: (sequence, acquisition_id.into()),
+                predecessor_logical: claim.decoded.logical_bytes.clone(),
+                predecessor_snapshot: capture.predecessor_snapshot.clone(),
+                delta_id: capture.delta_id.map(str::to_string),
+                candidate_logical: logical_bytes.clone(),
+                snapshot_path: snapshot_path.into(),
+                snapshot_bytes,
+            });
+        }
         let pointer_version = match self
             .storage
-            .put_raw(
-                orchestration_manifest_pointer_path(),
-                pointer_bytes,
-                WritePrecondition::MatchesVersion(claim.version.clone()),
-            )
+            .put_raw(pointer_path, pointer_bytes, condition)
             .await
         {
             Ok(WriteResult::Success { version }) => version,
@@ -2836,7 +2908,7 @@ impl MicroCompactor {
             .verify(&self.storage, &pointer_version)
             .await
             .map_err(&unverified)?;
-        if pointer_version == claim.version || selected.logical_bytes != *logical_bytes {
+        if pointer_version == claim.version || selected.logical_bytes != logical_bytes {
             return Err(unverified(
                 arco_core::Error::PreconditionFailed {
                     message: "claimed push publication did not select the proposed pointer".into(),
@@ -3735,6 +3807,7 @@ fn record_compaction_publish_retry(
 )]
 mod tests {
     mod push_pointer_takeover;
+    mod push_publish_recovery;
     mod selected_history;
     use super::super::manifest::{MANIFEST_SCHEMA_VERSION_LEGACY, parse_manifest_id};
     use super::super::reconciler::OrchestrationReconciler;

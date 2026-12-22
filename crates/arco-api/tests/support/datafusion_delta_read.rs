@@ -195,6 +195,11 @@ async fn run_external_reader(
     for (key, value) in extra_env {
         cmd.env(key, value);
     }
+    if let Some(provider) = std::env::var_os("ARCO_DATAFUSION_PROOF_PROVIDER") {
+        cmd.arg("--provider-bin").arg(provider);
+    } else {
+        cmd.arg("--transport-only");
+    }
     let output = cmd
         .arg("-B")
         .arg(reader_script_path())
@@ -492,11 +497,14 @@ async fn external_datafusion_guard_and_revocation_flows_fail_closed_over_loopbac
 }
 
 #[tokio::test]
-#[ignore = "requires ARCO_DATAFUSION_PROOF_PYTHON with pinned deltalake and datafusion"]
+#[ignore = "requires ARCO_DATAFUSION_PROOF_PROVIDER built from the standalone proof crate"]
 async fn external_datafusion_reads_pinned_delta_and_resumes_over_loopback_http() {
-    let python = std::env::var_os("ARCO_DATAFUSION_PROOF_PYTHON").expect(
-        "ARCO_DATAFUSION_PROOF_PYTHON must point to the pinned delta-rs + DataFusion Python",
+    assert!(
+        std::env::var_os("ARCO_DATAFUSION_PROOF_PROVIDER").is_some(),
+        "ARCO_DATAFUSION_PROOF_PROVIDER must point at the Rust provider reader"
     );
+    let python = std::env::var_os("ARCO_DATAFUSION_PROOF_PYTHON")
+        .unwrap_or_else(|| OsString::from("python3"));
     let probe = range_probe();
     let (fixture, owner, paths, _, reader_jwt) = seed_orders_v0(&probe).await;
     let storage = &fixture.storage;
@@ -599,7 +607,17 @@ async fn external_datafusion_reads_pinned_delta_and_resumes_over_loopback_http()
     assert_eq!(v0["table_id"], fixture.table_id);
     assert_eq!(v0["delta_version"], 0);
     assert_eq!(v0["renewal_count"], 0);
-    assert_eq!(v0["active_files"], json!(["orders-0.parquet"]));
+    assert!(
+        v0["physical_plan"]
+            .as_str()
+            .unwrap()
+            .contains("DeltaScanExec")
+    );
+    assert_eq!(
+        v0["log_files_read"],
+        json!(["_delta_log/00000000000000000000.json"])
+    );
+    assert_eq!(v0["scan_files_read"], json!(["orders-0.parquet"]));
     assert_eq!(
         v0["rows"],
         json!([{"status": "paid", "day": "2026-01-01", "order_count": 2, "total_cents": 800}])
@@ -618,7 +636,14 @@ async fn external_datafusion_reads_pinned_delta_and_resumes_over_loopback_http()
     assert_eq!(v1["delta_version"], 1);
     assert_eq!(v1["renewal_count"], 0);
     assert_eq!(
-        v1["active_files"],
+        v1["log_files_read"],
+        json!([
+            "_delta_log/00000000000000000000.json",
+            "_delta_log/00000000000000000001.json"
+        ])
+    );
+    assert_eq!(
+        v1["scan_files_read"],
         json!(["orders-0.parquet", "orders-1.parquet"])
     );
     assert_eq!(
@@ -680,6 +705,7 @@ async fn external_datafusion_reads_pinned_delta_and_resumes_over_loopback_http()
     assert_eq!(resumed["preparation_ids"].as_array().unwrap().len(), 2);
     assert_ne!(resumed["preparation_ids"][0], resumed["preparation_ids"][1]);
     assert_eq!(resumed["rows"], v0["rows"]);
+    assert_eq!(resumed["scan_files_read"], v0["scan_files_read"]);
     assert_eq!(resumed["row_digest_sha256"], v0["row_digest_sha256"]);
     assert_eq!(host.prepare_ok_count(), 2);
 }

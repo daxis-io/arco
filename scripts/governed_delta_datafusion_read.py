@@ -6,19 +6,14 @@ This script runs outside Arco and rejects ambient storage credential environment
    admitted discovery (`GET .../extensions/tables`).
 2. Prepares an explicit finalized Delta version via
    `POST .../extensions/delta-preview/{table_id}/prepare` and verifies `input_identity`.
-3. Lists the verified manifest and fetches every manifest member using bounded,
-   authenticated half-open range requests (`POST .../extensions/delta-preview/{table_id}/objects`).
+3. Serves the delta-rs ObjectStore's list, head and range requests through the
+   verified manifest and bounded Arco `/objects` calls.
 4. Handles preparation expiration (`409 delta_preview_preparation_missing_or_expired`)
    by renewing at most once for the same pin and rejecting any `input_identity` change.
-5. Fails closed on authorization denials (`401`/`403`) or pin/object conflicts without
-   materializing or executing any query.
-6. Verifies every byte against `manifest_sha256` and per-object SHA-256, materializes
-   only the verified snapshot in a private `0700` query-local temporary directory,
-   loads the exact version via `deltalake.DeltaTable`, and executes a deterministic
-   read-only SQL query in `datafusion.SessionContext`.
+5. Runs SQL with the delta-rs TableProvider and releases query results only after
+   execution succeeds. The Rust reader receives only the ObjectStore replies it requests.
 
-Local loopback runs prove the external engine contract against an Arco fixture and do
-not constitute hosted or cloud-provider qualification.
+The loopback proof uses synthetic storage and a bounded Delta preview pin.
 """
 
 from __future__ import annotations
@@ -26,14 +21,13 @@ from __future__ import annotations
 import argparse
 import base64
 from dataclasses import dataclass
-from datetime import date, datetime
 import hashlib
 import json
 import os
 from pathlib import Path
 import re
+import subprocess
 import sys
-import tempfile
 from typing import Any, Callable, Mapping
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode, urlparse
@@ -554,6 +548,44 @@ class PinnedPreviewSession:
                 continue
             _raise_for_error_status(status, body, operation)
 
+    def read_range(
+        self, member: dict[str, Any], start: int, end: int
+    ) -> tuple[bytes, str]:
+        path = member["path"]
+        reply = self.post_objects(
+            {"action": "range", "path": path, "start": start, "end": end}
+        )
+        self.range_request_count += 1
+        if reply.get("object") != member:
+            raise IntegrityVerificationError(
+                f"range response object metadata mismatched manifest for {path!r}"
+            )
+        if reply.get("range") != {"start": start, "end": end}:
+            raise IntegrityVerificationError(
+                f"range response offsets mismatched request for {path!r}"
+            )
+        version_sha = reply.get("object_version_sha256")
+        if not is_sha256_hex(version_sha):
+            raise IntegrityVerificationError(
+                f"range response missing valid object_version_sha256 for {path!r}"
+            )
+        data_b64 = reply.get("data_base64")
+        if not isinstance(data_b64, str):
+            raise IntegrityVerificationError(
+                f"range response missing data_base64 for {path!r}"
+            )
+        try:
+            chunk = base64.b64decode(data_b64, validate=True)
+        except ValueError:
+            raise IntegrityVerificationError(
+                f"range response contained invalid base64 for {path!r}"
+            ) from None
+        if len(chunk) != end - start:
+            raise IntegrityVerificationError(
+                f"range byte length mismatch for {path!r}: expected {end - start}, got {len(chunk)}"
+            )
+        return chunk, version_sha
+
     def fetch_verified_snapshot(
         self,
         *,
@@ -581,43 +613,12 @@ class PinnedPreviewSession:
 
             while start < expected_size:
                 end = min(start + chunk_bytes, expected_size)
-                reply = self.post_objects(
-                    {"action": "range", "path": path, "start": start, "end": end}
-                )
-                self.range_request_count += 1
-                if reply.get("object") != member:
-                    raise IntegrityVerificationError(
-                        f"range response object metadata mismatched manifest for {path!r}"
-                    )
-                if reply.get("range") != {"start": start, "end": end}:
-                    raise IntegrityVerificationError(
-                        f"range response offsets mismatched request for {path!r}"
-                    )
-                version_sha = reply.get("object_version_sha256")
-                if not is_sha256_hex(version_sha):
-                    raise IntegrityVerificationError(
-                        f"range response missing valid object_version_sha256 for {path!r}"
-                    )
+                chunk, version_sha = self.read_range(member, start, end)
                 if observed_version is None:
                     observed_version = version_sha
                 elif observed_version != version_sha:
                     raise IntegrityVerificationError(
                         f"object_version_sha256 changed across ranges for {path!r}"
-                    )
-                data_b64 = reply.get("data_base64")
-                if not isinstance(data_b64, str):
-                    raise IntegrityVerificationError(
-                        f"range response missing data_base64 for {path!r}"
-                    )
-                try:
-                    chunk = base64.b64decode(data_b64, validate=True)
-                except ValueError:
-                    raise IntegrityVerificationError(
-                        f"range response contained invalid base64 for {path!r}"
-                    ) from None
-                if len(chunk) != end - start:
-                    raise IntegrityVerificationError(
-                        f"range byte length mismatch for {path!r}: expected {end - start}, got {len(chunk)}"
                     )
                 assembled.extend(chunk)
                 start = end
@@ -639,106 +640,93 @@ class PinnedPreviewSession:
         return manifest, logs, files, object_versions
 
 
-def _normalize_json_value(value: Any) -> Any:
-    if isinstance(value, (date, datetime)):
-        return value.isoformat()
-    if isinstance(value, list):
-        return [_normalize_json_value(item) for item in value]
-    if isinstance(value, dict):
-        return {str(k): _normalize_json_value(v) for k, v in value.items()}
-    return value
-
-
-def materialize_verified_delta_dir(
-    root: Path,
-    files: Mapping[str, bytes],
-) -> None:
-    """Write verified manifest members into a fresh private directory safely."""
-    resolved_root = root.resolve(strict=True)
-    log_dir = resolved_root / "_delta_log"
-    log_dir.mkdir(mode=0o700)
-    for rel_path, contents in files.items():
-        target = (resolved_root / rel_path).resolve(strict=False)
-        try:
-            target.relative_to(resolved_root)
-        except ValueError:
-            raise IntegrityVerificationError(
-                f"materialized path escapes query-local root: {rel_path!r}"
-            ) from None
-        with target.open("xb") as stream:
-            stream.write(contents)
-
-
-def execute_local_datafusion_query(
-    files: Mapping[str, bytes],
-    logs: set[str],
-    pinned_identity: Mapping[str, Any],
-    delta_version: int,
-    table_alias: str,
+def execute_provider_query(
+    provider_bin: Path,
+    session: PinnedPreviewSession,
+    manifest: list[dict[str, Any]],
+    alias: str,
     sql: str,
-) -> dict[str, Any]:
-    """Materialize verified files privately, open via delta-rs, and query via DataFusion."""
-    try:
-        import datafusion
-        from datafusion import SessionContext
-        import deltalake
-        from deltalake import DeltaTable
-        import pyarrow
-    except ImportError as err:
-        raise ProofError(
-            f"external delta-rs/DataFusion dependencies unavailable: {err}"
-        ) from None
+    chunk_bytes: int,
+) -> tuple[dict[str, Any], dict[str, str]]:
+    """Serve the Rust provider's read-only ObjectStore over private child pipes."""
+    members = {entry["path"]: entry for entry in manifest}
+    object_versions: dict[str, str] = {}
+    log_files: set[str] = set()
+    scan_files: set[str] = set()
+    executing = False
+    result: dict[str, Any] | None = None
+    with subprocess.Popen(
+        [str(provider_bin.resolve()), str(session.delta_version), alias, sql],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, encoding="utf-8",
+    ) as child:
+        try:
+            assert child.stdin is not None and child.stdout is not None
+            for line in child.stdout:
+                request = json.loads(line)
+                op = request["op"]
+                path = request.get("path")
+                member = members.get(path)
+                if op == "list":
+                    reply = session.post_objects({"action": "list"})["objects"]
+                    if reply != manifest:
+                        raise IntegrityVerificationError("object list changed after prepare")
+                elif op == "head":
+                    try:
+                        reply = session.post_objects({"action": "head", "path": path})["objects"]
+                    except TransportError as err:
+                        if (member is not None or err.http_status != 404
+                                or err.owner_message != "delta_read_object_not_in_snapshot"):
+                            raise
+                        reply = []
+                    if reply != ([] if member is None else [member]):
+                        raise IntegrityVerificationError("object head differs from pinned manifest")
+                    reply = member
+                elif op == "range":
+                    start, end = request["start"], request["end"]
+                    if member is None or not 0 <= start < end <= member["byte_size"]:
+                        raise IntegrityVerificationError("provider range is outside the pinned object")
+                    data = bytearray()
+                    for offset in range(start, end, chunk_bytes):
+                        chunk, validator = session.read_range(
+                            member, offset, min(offset + chunk_bytes, end)
+                        )
+                        if object_versions.setdefault(path, validator) != validator:
+                            raise IntegrityVerificationError("object validator changed across ranges")
+                        data.extend(chunk)
+                    if start == 0 and end == member["byte_size"]:
+                        if hashlib.sha256(data).hexdigest() != member["sha256"]:
+                            raise IntegrityVerificationError("full object digest mismatch")
+                    if path.startswith("_delta_log/"):
+                        log_files.add(path)
+                    elif executing:
+                        scan_files.add(path)
+                    reply = base64.b64encode(data).decode("ascii")
+                elif op == "execute":
+                    executing = True
+                    reply = None
+                elif op == "result":
+                    result = request["result"]
+                    reply = None
+                else:
+                    raise ProofError(f"unsupported ObjectStore request: {op}")
+                child.stdin.write(json.dumps(reply) + "\n")
+                child.stdin.flush()
+            if child.wait() != 0 or result is None:
+                raise ProofError("delta-rs DataFusion provider process failed")
+        finally:
+            if child.poll() is None:
+                child.kill()
 
-    with tempfile.TemporaryDirectory(prefix="arco-datafusion-delta-") as temp_dir:
-        root = Path(temp_dir)
-        os.chmod(root, 0o700)
-        materialize_verified_delta_dir(root, files)
-        resolved_root = root.resolve(strict=True)
-
-        # Open strictly from the query-local verified directory; no S3/cloud options.
-        table = DeltaTable(str(resolved_root), version=delta_version)
-        if table.version() != delta_version:
-            raise IntegrityVerificationError(
-                f"delta-rs opened version {table.version()}, expected {delta_version}"
-            )
-        delta_table_id = table.metadata().id
-        if delta_table_id != pinned_identity["delta_table_id"]:
-            raise IntegrityVerificationError(
-                "delta-rs metadata table id does not match pinned input_identity.delta_table_id"
-            )
-        active_files = sorted(
-            str(
-                Path(urlparse(uri).path if uri.startswith("file://") else uri)
-                .resolve()
-                .relative_to(resolved_root)
-            )
-            for uri in table.file_uris()
-        )
-        expected_data_files = set(files.keys()) - logs
-        if set(active_files) != expected_data_files:
-            raise IntegrityVerificationError(
-                "delta-rs active files do not match verified manifest data files"
-            )
-
-        arrow_table = table.to_pyarrow_table()
-        ctx = SessionContext()
-        ctx.from_arrow(arrow_table, table_alias)
-        raw_rows = ctx.sql(sql).to_arrow_table().to_pylist()
-        rows = [_normalize_json_value(row) for row in raw_rows]
-
+    if (result["delta_version"] != session.delta_version
+            or result["delta_table_id"] != session.input_identity["delta_table_id"]):
+        raise IntegrityVerificationError("provider opened a different Delta identity")
     return {
-        "delta_table_id": delta_table_id,
-        "delta_version": delta_version,
-        "active_files": active_files,
-        "rows": rows,
-        "row_count": len(rows),
-        "row_digest_sha256": canonical_digest(rows),
-        "dependencies": {
-            "deltalake": getattr(deltalake, "__version__", "unknown"),
-            "datafusion": getattr(datafusion, "__version__", "unknown"),
-            "pyarrow": getattr(pyarrow, "__version__", "unknown"),
-        },
-    }
+        **result,
+        "row_count": len(result["rows"]),
+        "row_digest_sha256": canonical_digest(result["rows"]),
+        "log_files_read": sorted(log_files),
+        "scan_files_read": sorted(scan_files),
+    }, object_versions
 
 
 def run_governed_delta_datafusion_read(
@@ -756,10 +744,11 @@ def run_governed_delta_datafusion_read(
     expected_workspace: str | None = None,
     expected_table_id: str | None = None,
     env: Mapping[str, str] | None = None,
+    provider_bin: Path | None = None,
     query_executor: Callable[
         [Mapping[str, bytes], set[str], Mapping[str, Any], int, str, str],
         dict[str, Any],
-    ] = execute_local_datafusion_query,
+    ] | None = None,
 ) -> dict[str, Any]:
     """End-to-end external DataFusion read against Arco's governed Delta preview API."""
     ensure_no_ambient_storage_credentials(env)
@@ -780,19 +769,24 @@ def run_governed_delta_datafusion_read(
         expected_tenant=expected_tenant,
         expected_workspace=expected_workspace,
     )
-    manifest, logs, files, object_versions = session.fetch_verified_snapshot(
-        chunk_bytes=chunk_bytes
-    )
-    query_result = query_executor(
-        files,
-        logs,
-        session.input_identity,
-        delta_version,
-        alias,
-        validated_sql,
-    )
+    if provider_bin is not None:
+        if not is_exact_int(chunk_bytes) or not 1 <= chunk_bytes <= MAX_RANGE_BYTES:
+            raise ProofError(f"chunk_bytes must be an integer in 1..={MAX_RANGE_BYTES}")
+        listed = session.post_objects({"action": "list"})
+        manifest, _ = verify_manifest(listed.get("objects"), session.input_identity, delta_version)
+        query_result, object_versions = execute_provider_query(
+            provider_bin, session, manifest, alias, validated_sql, chunk_bytes
+        )
+    else:
+        # Transport controls exercise the same pin and renewal contract without an engine.
+        manifest, logs, files, object_versions = session.fetch_verified_snapshot(
+            chunk_bytes=chunk_bytes
+        )
+        query_result = {} if query_executor is None else query_executor(
+            files, logs, session.input_identity, delta_version, alias, validated_sql
+        )
     return {
-        "proof_mode": "external_datafusion_delta_read",
+        "proof_mode": "external_datafusion_delta_read" if provider_bin else "transport_control",
         "full_name": full_name,
         "table_id": table_id,
         "table_alias": alias,
@@ -843,6 +837,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--expected-tenant", default=None)
     parser.add_argument("--expected-workspace", default=None)
     parser.add_argument("--expected-table-id", default=None)
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--provider-bin", type=Path, help="Path to the Rust delta-rs provider reader")
+    mode.add_argument("--transport-only", action="store_true", help="Exercise HTTP transport without executing SQL")
     parser.add_argument("--evidence-out", type=Path, default=None)
     return parser
 
@@ -866,6 +863,7 @@ def main(argv: list[str] | None = None) -> int:
             expected_tenant=args.expected_tenant,
             expected_workspace=args.expected_workspace,
             expected_table_id=args.expected_table_id,
+            provider_bin=args.provider_bin,
         )
     except ProofError as err:
         sys.stderr.write(json.dumps(err.to_dict(), sort_keys=True) + "\n")

@@ -18,7 +18,6 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 from pathlib import Path
 import sys
-import tempfile
 import threading
 import unittest
 from urllib.parse import parse_qs, urlparse
@@ -510,26 +509,6 @@ class GovernedDeltaDataFusionReaderTests(unittest.TestCase):
                     chunk_bytes=200,
                     env={"PATH": "/usr/bin"},
                 )
-
-    def test_materialize_verified_delta_dir_blocks_escape(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            reader.materialize_verified_delta_dir(
-                root,
-                {
-                    "_delta_log/00000000000000000000.json": b"{}\n",
-                    "orders-0.parquet": b"PAR1",
-                },
-            )
-            self.assertEqual((root / "orders-0.parquet").read_bytes(), b"PAR1")
-
-        with tempfile.TemporaryDirectory() as tmp:
-            with self.assertRaises(reader.IntegrityVerificationError):
-                reader.materialize_verified_delta_dir(
-                    Path(tmp),
-                    {"../outside.parquet": b"PAR1"},
-                )
-
 
 if __name__ == "__main__":
     unittest.main()

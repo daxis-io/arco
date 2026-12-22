@@ -22,6 +22,8 @@ const ORGANIC: usize = 12;
 enum Names {
     Adjacent,
     Scattered(usize),
+    /// Distinct names spread over all seeded names, for long runs.
+    Spread(usize),
     Limits,
 }
 
@@ -34,6 +36,9 @@ impl Names {
                 let slot = (2 * (5 * number % 9) + 1) * schemas / 18;
                 format!("existing_{slot:06}a")
             }
+            Self::Spread(schemas) => {
+                format!("existing_{:06}b{number:04}", number * 7_919 % schemas)
+            }
             Self::Limits => format!("{}{number:06}", "x".repeat(249)),
         }
     }
@@ -42,6 +47,7 @@ impl Names {
 type FixtureRows = BTreeMap<String, (Vec<u8>, Option<i64>)>;
 
 struct Fixture {
+    backend: Arc<Backend>,
     storage: ScopedStorage,
     authority: Authority,
     identity: WriteIdentity,
@@ -50,8 +56,8 @@ struct Fixture {
 
 impl Fixture {
     async fn new() -> Self {
-        let storage =
-            ScopedStorage::new_metastore_scoped(Arc::new(Backend::default()), &scope()).unwrap();
+        let backend = Arc::new(Backend::default());
+        let storage = ScopedStorage::new_metastore_scoped(backend.clone(), &scope()).unwrap();
         let marker = FormatCapabilityMarkerV1::new(
             storage.scope(),
             MarkerAttestation {
@@ -74,6 +80,7 @@ impl Fixture {
         let authority = Authority::new_framed(storage.clone());
         let scope = StateScope::from_authority_scope(storage.scope(), "catalog").unwrap();
         Self {
+            backend,
             storage,
             authority,
             identity,
@@ -580,6 +587,127 @@ async fn measure_case(
     output.push(format!(
         "capacity {case} {window} {stored_window} {group} {stored_group}"
     ));
+}
+
+/// Requests and bytes of creates or maintenance, as the backend saw them.
+#[derive(Default)]
+struct Requests {
+    put: u64,
+    get: u64,
+    written: u64,
+    read: u64,
+}
+
+impl Requests {
+    fn add(&mut self, counts: [u64; 7]) {
+        let [bounded, range, get, head, put, read, written] = counts;
+        self.put += put;
+        self.get += bounded + range + get + head;
+        self.written += written;
+        self.read += read;
+    }
+
+    fn per_create(&self, creates: usize) -> String {
+        let creates = f64::from(u32::try_from(creates).unwrap());
+        let each = |total| f64::from(u32::try_from(total).unwrap()) / creates;
+        format!(
+            "PUT={:.2} GET={:.2} written={:.0} read={:.0}",
+            each(self.put),
+            each(self.get),
+            each(self.written),
+            each(self.read)
+        )
+    }
+}
+
+/// Creates schemas past the 16 packs that HEAD can list. Maintenance runs only when
+/// a create is refused for space, and the refused attempt counts as create work.
+async fn sustain(
+    fixture: &Fixture,
+    case: &str,
+    names: Names,
+    creates: usize,
+    group: usize,
+    output: &mut Vec<String>,
+) {
+    let old = fixture
+        .storage
+        .list("experiments/indexed-journal-v3/packs")
+        .await
+        .unwrap()
+        .len();
+    let mut create = Requests::default();
+    let mut maintenance = Requests::default();
+    let mut runs = 0;
+    let mut revisions = 0;
+    let mut done = 0;
+    while done < creates {
+        fixture.backend.counts.reset();
+        let mut txn = fixture.authority.begin_points().await.unwrap();
+        assert_eq!(group, 1);
+        fixture
+            .stage(&mut txn, done..done + 1, names, false)
+            .await
+            .unwrap();
+        let staged = 1;
+        let (result, _) = txn.publish_tracked_at(NOW).await;
+        create.add(fixture.backend.counts.snapshot());
+        match result {
+            Ok(_) => {
+                revisions += 1;
+                done += staged;
+            }
+            Err(Error::Backpressure(_)) => {
+                fixture.backend.counts.reset();
+                fixture.authority.pack_with_checkpoint().await.unwrap();
+                maintenance.add(fixture.backend.counts.snapshot());
+                runs += 1;
+            }
+            Err(error) => panic!("unexpected publication failure: {error}"),
+        }
+    }
+    let packs = fixture
+        .storage
+        .list("experiments/indexed-journal-v3/packs")
+        .await
+        .unwrap()
+        .len()
+        - old;
+    assert!(packs > 16, "{case}: only {packs} packs");
+    let count = |value| f64::from(u32::try_from(value).unwrap());
+    output.push(format!(
+        "sustained {case} creates={done} revisions={revisions} packs={packs} maintenance={runs} creates/pack={:.2} | create {} | maintenance {}",
+        count(done) / count(packs),
+        create.per_create(done),
+        maintenance.per_create(done),
+    ));
+}
+
+#[tokio::test]
+#[ignore = "run in the indexed commit size job"]
+async fn sustained_creates_with_maintenance() {
+    let started = Instant::now();
+    let mut output = Vec::new();
+    for count in [1_000, 100_000] {
+        for group in [1] {
+            let fixture = Fixture::new().await;
+            fixture.packed(fixture.rows(count, true), ORGANIC).await;
+            sustain(
+                &fixture,
+                &format!("{count}/history/organic/spread/group-{group}"),
+                Names::Spread(count),
+                96,
+                group,
+                &mut output,
+            )
+            .await;
+        }
+    }
+    println!(
+        "\nper create, as the backend saw it (refusals included)\n{}\nmeasured in {:.2}s",
+        output.join("\n"),
+        started.elapsed().as_secs_f64(),
+    );
 }
 
 #[tokio::test]

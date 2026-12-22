@@ -231,7 +231,7 @@ async fn pending_admission_last_slot_recovers_across_selection_faults() {
     );
     assert_eq!(inventory(&host.storage).await, (1, 1));
 
-    assert_last_slot_race(&backend, &host, &reopen(), &winner).await;
+    Box::pin(assert_last_slot_race(&backend, &host, &reopen(), &winner)).await;
 
     backend.arm(Fault::Before);
     assert!(promote(&host, "winner").await.is_err());

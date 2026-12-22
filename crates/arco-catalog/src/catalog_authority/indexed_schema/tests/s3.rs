@@ -231,17 +231,17 @@ impl Arm {
         };
         arm.owner().provision().await.unwrap();
         activate(&arm.raw).await;
-        let authority = Authority::new_framed(arm.raw.clone());
+        let authority = Authority::new(arm.raw.clone());
         let rows: Vec<_> = schema_fixture_rows(schemas).unwrap().into_iter().collect();
         for batch in rows.chunks(112) {
-            for chunk in batch.chunks(28) {
+            for chunk in batch.chunks(16) {
                 let mut txn = authority.begin_points().await.unwrap();
                 for (raw, bytes) in chunk {
                     txn.put(&key(raw), bytes.to_vec()).await.unwrap();
                 }
                 txn.publish().await.unwrap();
             }
-            authority.pack().await.unwrap();
+            authority.pack_with_checkpoint().await.unwrap();
         }
         arm
     }
@@ -279,7 +279,7 @@ async fn write(writer: &IndexedSchemaWriter, name: &str) -> (IndexedSchemaCommit
 async fn readback(arm: &Arm, created: &IndexedSchemaCommit) -> (u128, Wire) {
     let target = TARGET.get().unwrap();
     target.take_wire();
-    let fresh = Authority::new_framed(arm.raw.clone());
+    let fresh = Authority::new(arm.raw.clone());
     let schema_key = key(&super::super::super::object_key(
         super::super::super::SCHEMA_KIND,
         &created.schema.id,
@@ -323,7 +323,7 @@ async fn pack(arm: &Arm) -> serde_json::Value {
     let target = TARGET.get().unwrap();
     target.take_wire();
     let started = Instant::now();
-    let work = Authority::new_framed(arm.raw.clone())
+    let work = Authority::new(arm.raw.clone())
         .pack_with_checkpoint()
         .await
         .unwrap();

@@ -814,7 +814,7 @@ mod indexed {
             &fixture.scope,
         )
         .unwrap();
-        let authority = Authority::new_framed(storage.clone());
+        let authority = Authority::new(storage.clone());
         let mut txn = authority.begin_points().await.unwrap();
         txn.put("schema", b"before".to_vec()).await.unwrap();
         let (before, _) = txn.publish().await.unwrap();
@@ -854,8 +854,7 @@ mod indexed {
             &fixture.scope,
         )
         .unwrap();
-        let store =
-            IndexedCaptureStore::new(reopened.clone(), Authority::new_framed(reopened)).unwrap();
+        let store = IndexedCaptureStore::new(reopened.clone(), Authority::new(reopened)).unwrap();
         assert_eq!(
             store
                 .get_many_protected(pin, &["schema", "new"])
@@ -941,10 +940,7 @@ mod indexed {
         assert_eq!(selected, original);
         assert_eq!(meta.version, original_meta.version);
         let calls = fixture.data.take_calls();
-        assert_eq!(
-            calls.get(&("snapshot".into(), "experiments".into())),
-            Some(&1)
-        );
+        assert_eq!(calls.get(&("snapshot".into(), "indexed".into())), Some(&1));
         assert_eq!(
             calls.values().sum::<usize>() + fixture.registry.take_calls().values().sum::<usize>(),
             6
@@ -956,7 +952,7 @@ mod indexed {
                 .is_err()
         );
 
-        let authority = Authority::new_framed(raw.clone());
+        let authority = Authority::new(raw.clone());
         let mut writer = authority.begin_points().await.unwrap();
         writer.put("key", b"new head".to_vec()).await.unwrap();
         writer.publish().await.unwrap();
@@ -987,10 +983,7 @@ mod indexed {
         fixture.registry.unavailable.store(false, Ordering::SeqCst);
 
         authority.pack().await.unwrap();
-        let packs = raw
-            .list("experiments/indexed-journal-v3/packs/")
-            .await
-            .unwrap();
+        let packs = raw.list("indexed/packs/").await.unwrap();
         assert_eq!(packs.len(), 1);
         for pack in packs {
             raw.delete(pack.as_str()).await.unwrap();
@@ -1032,7 +1025,7 @@ mod indexed {
         assert_eq!(record["version"], 3);
         assert_eq!(record["layout"], "indexed_framed_v3");
         let checked = fixture.owner().open().await.unwrap();
-        let authority = Authority::new_framed(
+        let authority = Authority::new(
             ScopedStorage::new_metastore_scoped(checked.clone(), &fixture.scope).unwrap(),
         );
         let mut txn = authority.begin_points().await.unwrap();
@@ -1044,11 +1037,11 @@ mod indexed {
             fixture
                 .data
                 .take_calls()
-                .get(&("put".into(), "experiments".into())),
+                .get(&("put".into(), "indexed".into())),
             Some(&1)
         );
         fixture.owner().provision().await.unwrap();
-        let cold = Authority::new_framed(fixture.storage(false));
+        let cold = Authority::new(fixture.storage(false));
         assert_eq!(
             cold.get_at(&token, "key").await.unwrap().0,
             Some(b"value".to_vec())
@@ -1220,7 +1213,7 @@ mod indexed {
             )
             .unwrap()
         };
-        let authority = Authority::new_framed(checked_storage().await);
+        let authority = Authority::new(checked_storage().await);
         let genesis = authority.capture_current().await.unwrap().token().clone();
         let mut first = authority.begin_points().await.unwrap();
         first.put("key", b"before".to_vec()).await.unwrap();
@@ -1229,7 +1222,7 @@ mod indexed {
         let time = chrono::Utc::now().timestamp_millis();
         fixture.data.take_calls();
         let (before, work, successor) = first.publish_successor_at(time).await.unwrap();
-        assert_eq!(before.committed_at_ms(), Some(time));
+        assert_eq!(before.committed_at_ms(), time);
         assert_eq!(work.put_attempts, 1);
         let writes: Vec<_> = fixture
             .data
@@ -1237,7 +1230,7 @@ mod indexed {
             .into_iter()
             .filter(|((verb, _), _)| verb == "put")
             .collect();
-        assert_eq!(writes, vec![(("put".into(), "experiments".into()), 1)]);
+        assert_eq!(writes, vec![(("put".into(), "indexed".into()), 1)]);
         assert!(matches!(
             stale.publish_successor_at(time).await,
             Err(arco_indexed_state::Error::Conflict)
@@ -1251,8 +1244,7 @@ mod indexed {
         drop(authority);
 
         let reopened = checked_storage().await;
-        let reader =
-            IndexedCaptureStore::new(reopened.clone(), Authority::new_framed(reopened)).unwrap();
+        let reader = IndexedCaptureStore::new(reopened.clone(), Authority::new(reopened)).unwrap();
         fixture.data.take_calls();
         let (values, work) = reader
             .get_many_in_token_window(&before, &["key"])
@@ -1262,10 +1254,7 @@ mod indexed {
         assert_eq!(work.head_reads, 1);
         assert_eq!(work.put_attempts, 0);
         let mut altered = serde_json::to_value(&before).unwrap();
-        altered
-            .as_object_mut()
-            .unwrap()
-            .insert("committed_at_ms".into(), (time - 1).into());
+        *altered.pointer_mut("/root/committed_at_ms").unwrap() = (time - 1).into();
         let altered = serde_json::from_value(altered).unwrap();
         assert!(
             reader
@@ -1273,12 +1262,12 @@ mod indexed {
                 .await
                 .is_err()
         );
-        assert!(
-            reader
-                .get_many_in_token_window(&genesis, &["key"])
-                .await
-                .is_err()
-        );
+        // Every revision has a time now, also the first one.
+        let (values, _) = reader
+            .get_many_in_token_window(&genesis, &["key"])
+            .await
+            .unwrap();
+        assert_eq!(values, vec![None]);
         assert!(
             fixture
                 .data
@@ -1312,7 +1301,7 @@ async fn indexed_allocation_requires_feature_and_existing_head_is_never_adopted(
     let data_scope = ScopedStorage::new_metastore_scoped(data.clone(), &scope).unwrap();
     data_scope
         .put_raw(
-            "experiments/indexed-journal-v3/head.json",
+            "indexed/head",
             Bytes::from_static(b"existing"),
             WritePrecondition::None,
         )

@@ -52,7 +52,7 @@ const ISSUER: &str = "https://issuer.example";
 const AUDIENCE: &str = "arco";
 const KEY: &str = "indexed-catalog-http-test-signing-key";
 const ADMIN: &str = "admin";
-const HEAD: &str = "/head.json";
+const HEAD: &str = "/indexed/head";
 
 // ============================================================================
 // Storage with counted requests and faults at the HEAD write
@@ -461,7 +461,7 @@ impl Metastore {
 
     /// Selected audit intents, and the number of selected receipts.
     async fn selected(&self) -> (Vec<Value>, usize) {
-        let authority = Authority::new_framed(self.indexed.clone());
+        let authority = Authority::new(self.indexed.clone());
         let current = authority.capture_current().await.unwrap();
         let intents = authority
             .scan_at(current.token(), "outbox/", "outbox0", 32)
@@ -761,7 +761,7 @@ async fn a_revoke_after_the_last_indexed_read_hides_the_result() {
         let created = create(&metastore.server().await, "bob", "k1", "sales").await;
         assert_eq!(created.status, StatusCode::CREATED, "{}", created.body);
         // A new server must read packed records from immutable objects.
-        Authority::new_framed(metastore.indexed.clone())
+        Authority::new(metastore.indexed.clone())
             .pack()
             .await
             .unwrap();
@@ -835,7 +835,7 @@ async fn a_refused_create_does_the_same_work_whatever_is_stored() {
     let mut seen = Vec::new();
     for packed in [false, true] {
         if packed {
-            Authority::new_framed(metastore.indexed.clone())
+            Authority::new(metastore.indexed.clone())
                 .pack()
                 .await
                 .unwrap();
@@ -1065,7 +1065,7 @@ async fn full_history_refuses_new_creates_and_still_serves_existing_ones() {
     );
 
     // Packing makes room again. The refused request then succeeds unchanged.
-    Authority::new_framed(metastore.indexed.clone())
+    Authority::new(metastore.indexed.clone())
         .pack()
         .await
         .unwrap();

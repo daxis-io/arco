@@ -28,7 +28,7 @@ pub const IDENTITY_CLAIM: &str = "manifests/storage-identity.json";
 /// Maximum size of an allocation record or identity claim.
 pub const MAX_RECORD_BYTES: usize = 4096;
 // Inspect this authority even when the optional indexed reader is disabled.
-const INDEXED_HEAD: &str = "experiments/indexed-journal-v3/head.json";
+const INDEXED_HEAD: &str = "indexed/head";
 const RESTORED_WORKSPACE_VERSION: u32 = 4;
 const ADVANCE_CAS_ATTEMPTS: usize = 3;
 
@@ -67,6 +67,14 @@ impl AllocationIdentity {
         match self {
             Self::Workspace(_) => 1,
             Self::Metastore { .. } => 2,
+        }
+    }
+
+    #[cfg(feature = "experimental-indexed-capture")]
+    const fn operation_id(&self) -> Uuid {
+        match self {
+            Self::Workspace(allocation) => allocation.operation_id,
+            Self::Metastore { operation_id, .. } => *operation_id,
         }
     }
 
@@ -358,7 +366,7 @@ impl CatalogStorageProvisioner {
     #[cfg(feature = "experimental-indexed-capture")]
     async fn read_verified_indexed_head(&self, max_bytes: usize) -> Result<IndexedHeadSnapshot> {
         // Verify against the physical object using a fresh authority with no cached pages.
-        let authority = arco_indexed_state::Authority::new_framed(self.catalog.clone());
+        let authority = arco_indexed_state::Authority::new(self.catalog.clone());
         let verified = authority
             .verified_head_with_root_location(max_bytes)
             .await
@@ -512,8 +520,8 @@ impl CatalogStorageProvisioner {
                 .await?
                 .is_none()
             {
-                arco_indexed_state::Authority::new_framed(self.catalog.clone())
-                    .initialize_empty()
+                arco_indexed_state::Authority::new(self.catalog.clone())
+                    .initialize_empty(&self.allocation.operation_id().to_string())
                     .await
                     .map_err(|e| {
                         failure("initialize_indexed_catalog", Error::storage(e.to_string()))
@@ -833,7 +841,7 @@ impl CheckedCatalogBackend {
                 .read_verified_indexed_head(requested_head.unwrap_or(usize::MAX))
                 .await?;
             if mutation
-                && !relative.starts_with("experiments/indexed-journal-v3/")
+                && !relative.starts_with("indexed/")
                 && !relative.starts_with("retention/")
                 && !relative.starts_with("locks/")
             {
@@ -882,6 +890,9 @@ impl CheckedCatalogBackend {
 
 #[async_trait]
 impl StorageBackend for CheckedCatalogBackend {
+    fn verifies_put_body(&self) -> bool {
+        self.owner.catalog.backend().verifies_put_body()
+    }
     async fn get(&self, path: &str) -> Result<Bytes> {
         self.check(path, false).await?;
         self.owner.catalog.backend().get(path).await

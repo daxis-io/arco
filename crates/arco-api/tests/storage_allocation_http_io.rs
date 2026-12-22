@@ -366,7 +366,7 @@ async fn enrolled_restore_advance_fences_open_backends_and_reopens_the_older_cut
     assert_ne!(restored_cut.manifest_id, live_cut.manifest_id);
 
     // Opening a manual rollback with the original claim still works before the
-    // offline advance. After it, neither pre-advance backend can access storage.
+    // offline advance. After it, both pre-advance backends refuse new checked operations.
     let restore_operation = uuid::Uuid::new_v4();
     assert_eq!(
         restore_owner()?

@@ -105,18 +105,23 @@ configuration. Do not generate a new operation ID or edit allocation evidence.
 ## Same-allocation restore
 
 Before advancing, upgrade all readers of the registry to versions that understand
-record version 4. Older readers refuse that version. Keep the independent
-allocation registry outside the catalog backup and restore set.
+record version 4. Older binaries cannot serve a stamped allocation. Keep the
+independent allocation registry outside the catalog backup and restore set.
 
 1. **Drain.** Close serving, compaction and maintenance, and fence other writers
-   and restore operators. Retain the fence until the approved restore is confirmed.
+   and restore operators. Before restoring, wait for already-authorized and
+   in-flight storage calls to settle or ensure they can no longer complete.
+   The registry advance cannot cancel those calls. Retain the fence until the
+   approved restore is confirmed.
 2. **Restore.** Restore the selected cut into the same allocation, including its
    original permanent identity claim. The restore owner selects and verifies the
    recovery point and its contents.
 3. **Confirm the advance.** Use the offline provisioner role and original allocation
    configuration. Record one fresh restore UUID and the expected predecessor before
-   the first attempt. Use predecessor `0` for an unstamped version-1 record and the
-   last confirmed generation for later restores.
+   the first attempt. Use predecessor `0` for an unstamped version-1 record.
+   Every subsequent physical restore requires a fresh UUID and an explicit
+   predecessor equal to the current confirmed generation. Reusing the previous
+   UUID and predecessor is a retry and produces no new invalidation.
 
    ```sh
    arco-api advance-catalog-authorization allocation.json \
@@ -130,7 +135,7 @@ allocation registry outside the catalog backup and restore set.
    predecessor, change the UUID to resolve an error, or edit registry evidence.
 4. **Reopen.** Start fresh `serve-enrolled` replicas only after the advance is
    confirmed. Each fresh backend pins the new record. Backends opened before the
-   advance refuse storage operations at their next registry check.
+   advance refuse new checked storage operations at their next registry check.
 
 The workspace registry record advances by version match using the existing
 provisioner grant. The local version-1 claim stays create-only and is retained

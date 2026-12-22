@@ -1,5 +1,5 @@
 use super::*;
-use arco_catalog::storage_allocation::verify_ready_claim;
+use arco_catalog::storage_allocation::{MAX_RECORD_BYTES, verify_ready_claim};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
@@ -11,13 +11,17 @@ struct Fixture {
 
 impl Fixture {
     async fn provisioned() -> Self {
+        Self::provisioned_with_bucket("s3://catalog".into()).await
+    }
+
+    async fn provisioned_with_bucket(storage_bucket: String) -> Self {
         let fixture = Self {
             registry: Arc::new(ObservedBackend::default()),
             data: Arc::new(ObservedBackend::default()),
             allocation: CatalogAllocation {
                 tenant: "acme".into(),
                 workspace: "production".into(),
-                storage_bucket: "s3://catalog".into(),
+                storage_bucket,
                 operation_id: Uuid::from_u128(1),
                 adopt_existing: false,
             },
@@ -106,6 +110,71 @@ async fn applied_lost_ack_and_same_operation_restart_keep_one_advance() {
         record["authorization"],
         json!({"generation": 1, "restore_operation_id": operation})
     );
+}
+
+#[tokio::test]
+async fn applied_cas_with_failed_confirmation_read_reconciles_after_restart() {
+    let fixture = Fixture::provisioned().await;
+    let operation = Uuid::from_u128(2);
+    let predecessor = fixture.registry_version().await;
+    let writes = fixture.registry.writes.load(Ordering::SeqCst);
+    fixture
+        .registry
+        .restore_writes
+        .lock()
+        .unwrap()
+        .push_back(WriteFault::ApplyThenReadUnavailable);
+
+    let result = fixture.owner().advance_authorization(operation, 0).await;
+    assert!(matches!(
+        result,
+        Err(Error::Storage { message, .. }) if message.contains("reconcile_restore_advance")
+    ));
+    assert!(fixture.registry.unavailable.swap(false, Ordering::SeqCst));
+    let committed = fixture.registry_version().await;
+    assert_ne!(committed, predecessor);
+    assert_eq!(fixture.registry.writes.load(Ordering::SeqCst) - writes, 1);
+
+    assert_eq!(
+        fixture
+            .owner()
+            .advance_authorization(operation, 0)
+            .await
+            .unwrap(),
+        1
+    );
+    assert_eq!(fixture.registry_version().await, committed);
+    assert_eq!(fixture.registry.writes.load(Ordering::SeqCst) - writes, 1);
+}
+
+#[tokio::test]
+async fn under_limit_legacy_allocation_refuses_an_oversized_successor() {
+    // The library accepts an opaque bucket reference with a synthetic backend.
+    let small = Fixture::provisioned().await;
+    let legacy_size = small.registry.get(REGISTRY).await.unwrap().len();
+    let padding = "a".repeat(MAX_RECORD_BYTES - legacy_size - 1);
+    let fixture =
+        Fixture::provisioned_with_bucket(format!("{}{padding}", small.allocation.storage_bucket))
+            .await;
+    fixture.owner().open().await.unwrap();
+    let legacy = fixture.registry.get(REGISTRY).await.unwrap();
+    let claim = fixture.data.get(CLAIM).await.unwrap();
+    assert_eq!(legacy.len(), MAX_RECORD_BYTES - 1);
+    assert_eq!(claim.len(), MAX_RECORD_BYTES);
+    let version = fixture.registry_version().await;
+    let writes = fixture.registry.writes.load(Ordering::SeqCst);
+
+    assert!(
+        fixture
+            .owner()
+            .advance_authorization(Uuid::from_u128(2), 0)
+            .await
+            .is_err()
+    );
+    assert_eq!(fixture.registry_version().await, version);
+    assert_eq!(fixture.registry.writes.load(Ordering::SeqCst), writes);
+    assert_eq!(fixture.registry.get(REGISTRY).await.unwrap(), legacy);
+    assert_eq!(fixture.data.get(CLAIM).await.unwrap(), claim);
 }
 
 #[tokio::test]

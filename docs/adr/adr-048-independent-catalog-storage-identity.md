@@ -113,16 +113,21 @@ fenced recovery protocol. Restoring a claim alone never marks missing data as
 recovered; required heads and the selected restore contents must validate.
 
 For a same-allocation workspace restore, drain, restore, confirm the offline
-advance, then reopen. Exclude the registry from the restore set and upgrade all
-registry readers before advancing. The provisioner compares the exact ready
-allocation and original claim, then conditionally writes a version-4 ready record
-with generation and restore UUID. The version-1 claim remains permanent. The
-command confirms the current successor before returning success. On uncertain
-authority, keep the fence held and reconcile with the same predecessor and UUID.
-Only the current restore operation is retained in the record. The command checks
-the existing enrollment preconditions. The operator still owns the drain and
-recovery-point validation. A manual restore that skips the advance is undetected,
-and saved-row disclosure remains closed.
+advance, then reopen. Finish the drain before restoring. Already-authorized
+storage calls must settle or become impossible to complete because the registry
+advance cannot cancel them. Exclude the registry from the restore set and upgrade
+all registry readers before advancing. Older binaries cannot serve a stamped
+allocation. The provisioner compares the exact ready allocation and original
+claim, then conditionally writes a version-4 ready record with generation and
+restore UUID. The version-1 claim remains permanent. The command confirms the
+current successor before returning success. On uncertain authority, keep the
+fence held and reconcile with the same predecessor and UUID.
+Each new physical restore requires a fresh UUID and the explicit current
+predecessor. The previous pair only replays the prior operation and does not
+invalidate again. Only the current restore operation is retained in the record.
+The command checks the existing enrollment preconditions. The operator still
+owns the drain and recovery-point validation. A manual restore that skips the
+advance is undetected, and saved-row disclosure remains closed.
 
 Deliberate replacement reserves a successor allocation generation while the old
 scope is closed. The operation binds the old allocation, exact destination, and

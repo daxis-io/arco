@@ -552,12 +552,14 @@ impl CatalogStorageProvisioner {
 
     /// Confirms an authorization generation advance for a restored workspace allocation.
     ///
-    /// Drain serving and writers and restore the catalog before calling. Keep the
-    /// independent registry outside the restore. The caller selects and validates
-    /// the recovery point; this checks the original claim, bootstrap and manifests.
+    /// Drain serving and writers before restoring. Already-authorized storage calls
+    /// must settle or become impossible to complete. Keep the independent registry
+    /// outside the restore. The caller selects and validates the recovery point.
+    /// This checks the original claim, bootstrap and manifests.
     /// An unstamped workspace record uses predecessor zero for its first advance
     /// and provides no retained-answer authority. Retry with the same UUID and
-    /// predecessor while fenced, and reopen only after confirmation.
+    /// predecessor while fenced, and reopen only after confirmation. Use a fresh
+    /// UUID and the explicit current predecessor for each new physical restore.
     ///
     /// # Errors
     /// Refuses invalid, unsupported, stale, superseded or unconfirmed advances.

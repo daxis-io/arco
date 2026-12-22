@@ -38,6 +38,7 @@ enum WriteFault {
     Drop,
     Conflict,
     Delay,
+    ApplyThenReadUnavailable,
 }
 
 struct WaitingRead<'a>(&'a AtomicUsize);
@@ -188,6 +189,13 @@ impl StorageBackend for ObservedBackend {
                 Some(WriteFault::Delay) => {
                     *self.delayed_restore.lock().unwrap() = Some((bytes, condition));
                     return Err(Error::storage("timed out with write still in flight"));
+                }
+                Some(WriteFault::ApplyThenReadUnavailable) => {
+                    let result = self.inner.lock().await.put(path, bytes, condition).await?;
+                    if matches!(result, WriteResult::Success { .. }) {
+                        self.unavailable.store(true, Ordering::SeqCst);
+                    }
+                    return Ok(result);
                 }
                 None => {}
             }

@@ -103,7 +103,7 @@ impl Fixture {
                     let command = self.freeze(
                         "create_catalog",
                         &catalog.id,
-                        FrozenCommand::CreateCatalog {
+                        &FrozenCommand::CreateCatalog {
                             id: catalog.id.clone(),
                             name: catalog.name.clone(),
                             description: None,
@@ -145,12 +145,12 @@ impl Fixture {
             properties: None,
             storage_root: None,
         };
-        self.freeze("create_schema", id, command)
+        self.freeze("create_schema", id, &command)
     }
 
-    fn freeze(&self, family: &'static str, id: &str, command: FrozenCommand) -> FrozenMutation {
+    fn freeze(&self, family: &'static str, id: &str, command: &FrozenCommand) -> FrozenMutation {
         let mut frozen =
-            freeze_mutation(family, &command, WriteOptions::with_idempotency(id)).unwrap();
+            freeze_mutation(family, command, WriteOptions::with_idempotency(id)).unwrap();
         frozen.occurred_at_ms = NOW;
         frozen.actor = "alice".into();
         let (securable, privilege) = if family == "create_schema" {
@@ -451,7 +451,7 @@ async fn measure_case(count: usize, history: bool, output: &mut Vec<String>) {
     ));
 
     let mut best = None;
-    for commands in 2..=9 {
+    for commands in 1..=9 {
         fixture.restore(&packed).await;
         match fixture.publish(0, commands, true, false).await {
             Ok(sent) => {

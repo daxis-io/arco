@@ -9,6 +9,8 @@ fn run(args: &[&str]) -> std::io::Result<Output> {
         .arg("managed-delta-retirement-evidence")
         .args(args)
         .env_clear()
+        .env("ARCO_ENVIRONMENT", "dev")
+        .env("ARCO_API_PUBLIC", "false")
         .output()
 }
 

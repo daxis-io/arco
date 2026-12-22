@@ -9,8 +9,8 @@ eligible for retirement or that its files can be deleted.
 
 ## Run it
 
-Run it offline with the target deployment's API environment, including its
-authority-binding settings, `ARCO_FLOW_WORKER_PULL_PILOT_PATH` when the
+Run it offline with the target deployment's API environment, including
+`ARCO_ENVIRONMENT`, `ARCO_API_PUBLIC`, its authority-binding settings, `ARCO_FLOW_WORKER_PULL_PILOT_PATH` when the
 deployment sets it, and operator credentials that can read catalog metadata.
 
 ```sh

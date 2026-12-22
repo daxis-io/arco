@@ -32,7 +32,7 @@ struct Inputs {
 }
 
 #[derive(Serialize)]
-struct Report<'a> {
+struct EvidenceDocument<'a> {
     report: &'static str,
     report_version: u32,
     retirement_eligibility: &'static str,
@@ -168,7 +168,7 @@ async fn report(inputs: &Inputs, event: EventId, at: DateTime<Utc>) -> Result<Ve
     Ok(bytes)
 }
 
-fn render(evidence: &RetirementEvidence) -> Result<Report<'_>> {
+fn render(evidence: &RetirementEvidence) -> Result<EvidenceDocument<'_>> {
     let holds = match &evidence.holds {
         HoldObservations::SeparateStorage => Holds::SeparateStorage,
         HoldObservations::Incomplete => Holds::Incomplete,
@@ -205,7 +205,7 @@ fn render(evidence: &RetirementEvidence) -> Result<Report<'_>> {
             })
         })
         .collect::<Result<_>>()?;
-    Ok(Report {
+    Ok(EvidenceDocument {
         report: "managed_delta_retirement_evidence",
         report_version: 1,
         retirement_eligibility: "not_assessed",

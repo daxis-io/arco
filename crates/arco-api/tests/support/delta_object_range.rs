@@ -231,12 +231,12 @@ async fn pinned_delta_object_range_preserves_owner_authority_and_exact_bytes() {
         .await;
     assert_eq!(
         gets.before_bytes,
-        [2, 2],
+        [1, 1],
         "pre-read catalog pointer and manifest"
     );
     assert_eq!(
         gets.after_bytes,
-        [2, 2],
+        [1, 1],
         "post-read catalog pointer and manifest"
     );
     assert_eq!(

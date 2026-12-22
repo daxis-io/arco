@@ -54,6 +54,7 @@ async fn advance_once(host: &WorkerPull) -> PullResult<()> {
         true,
         guard.fencing_token().sequence(),
         None,
+        None,
         &mut |fold, state, now, _| host.prepare_advance(fold, state, now),
     ))
     .await;

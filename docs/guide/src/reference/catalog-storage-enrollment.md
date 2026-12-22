@@ -102,20 +102,50 @@ committed. A failure at `reserve_allocation`, `write_identity_claim`, or
 the underlying problem, retain the exclusive writer fence, and retry the same
 configuration. Do not generate a new operation ID or edit allocation evidence.
 
-## Recovery limits
+## Same-allocation restore
 
-The external registry transitions only from pending to ready by conditional write.
-The local claim is create-only and retained permanently. Do not delete either
-record, edit the ready bit, or copy a claim onto an empty catalog to bypass refusal.
-Provisioning retries can reconcile lost responses, but concurrent destructive
-administration must remain fenced. Once ready, loss is a recovery event.
+Before advancing, upgrade all readers of the registry to versions that understand
+record version 4. Older binaries cannot serve a stamped allocation. Keep the
+independent allocation registry outside the catalog backup and restore set.
 
-This implementation deliberately provides no replacement, retirement, generation
-change, or recovery-point selection command. Those operations require the drain
-and restore-authority contract in [ADR-048](../../../adr/adr-048-independent-catalog-storage-identity.md).
-Identity comparison cannot prove that a cloned store or older backup with the same
-identity contains the latest acknowledged history. Already-issued signed URLs retain
-their normal expiration.
+1. **Drain.** Close serving, compaction and maintenance, and fence other writers
+   and restore operators. Before restoring, wait for already-authorized and
+   in-flight storage calls to settle or ensure they can no longer complete.
+   The registry advance cannot cancel those calls. Retain the fence until the
+   approved restore is confirmed.
+2. **Restore.** Restore the selected cut into the same allocation, including its
+   original permanent identity claim. The restore owner selects and verifies the
+   recovery point and its contents.
+3. **Confirm the advance.** Use the offline provisioner role and original allocation
+   configuration. Record one fresh restore UUID and the expected predecessor before
+   the first attempt. Use predecessor `0` for an unstamped version-1 record.
+   Every subsequent physical restore requires a fresh UUID and an explicit
+   predecessor equal to the current confirmed generation. Reusing the previous
+   UUID and predecessor is a retry and produces no new invalidation.
+
+   ```sh
+   arco-api advance-catalog-authorization allocation.json \
+     --operation-id 2669f299-7182-44c5-a94d-52540aaa1c9f --from-generation 0
+   ```
+
+   The command validates the ready allocation, permanent claim, bootstrap and
+   required manifests and confirms the new generation from the registry. On
+   timeout, conflict or uncertain authority, keep the scope closed. Retry with
+   the same UUID and predecessor. A superseded retry fails. Never guess a
+   predecessor, change the UUID to resolve an error, or edit registry evidence.
+4. **Reopen.** Start fresh `serve-enrolled` replicas only after the advance is
+   confirmed. Each fresh backend pins the new record. Backends opened before the
+   advance refuse new checked storage operations at their next registry check.
+
+The workspace registry record advances by version match using the existing
+provisioner grant. The local version-1 claim stays create-only and is retained
+permanently. Version-1 allocations remain usable for enrolled serving and have no
+retained-answer authority. Saved-row disclosure remains closed after an advance.
+An external or manual restore that skips the advance can retain the same claim
+and registry identity and goes undetected. The command cannot establish the drain,
+prove history freshness or select a recovery point. Already-issued signed URLs
+retain their normal expiration. Replacement and retirement remain outside this
+workflow. [ADR-048](../../../adr/adr-048-independent-catalog-storage-identity.md)
 
 Allocation checks add metadata reads to each storage operation and require the
 registry to be available. Snapshot-capable adapters, including S3, read each
@@ -193,3 +223,67 @@ billing. Differences from the direct-library trace include API authority and
 format checks and the seeded workspace; compare like-for-like phases before
 attributing an increase to one layer. Neither trace permits caching enrollment
 evidence or omitting freshness checks.
+
+## Metastore-root library provisioning
+
+`CatalogStorageProvisioner::new_metastore` binds the existing provisioning owner
+and checked backend to the exact tenant/metastore root in a `ControlPlaneScope`.
+Supply independent registry and data clients, the scope, the configured bucket
+reference and a non-recycled UUID. A different workspace context for the same
+tenant/metastore may retry that operation without changing allocation identity.
+Serving, maintenance and restore writers must be fenced during provisioning.
+Runtime credentials must independently deny registry and identity-claim mutation.
+Separate handles do not prove independent physical storage.
+
+The entry point provisions fresh roots only. It rejects initialized state rather
+than adopting it. Ready allocations are validated, never recreated. Pending
+retries retain their original claim and operation. Checked backends reject keys
+belonging to another tenant, metastore or workspace root.
+
+Metastore records use version 2 with an allocation `metastore` field instead of
+`workspace`. Version-1 workspace encoding is preserved. Workspace-only binaries
+reject the new records; retain capable readers while those allocations exist.
+Changing a record version or copying it between root families is not migration.
+
+This is a library entry point; existing CLI configuration remains workspace-only.
+Bootstrap still uses the existing Tier-1 writer. This does not activate an indexed
+layout or issue indexed tokens. It supplies the allocation boundary for the
+subsequent new-metastore indexed admission work.
+
+## Opt-in indexed metastore bootstrap
+
+With `experimental-indexed-capture`, library embedders may explicitly select
+`CatalogStorageProvisioner::new_indexed_metastore`. It uses the same fenced
+provisioning operation, independent registry and immutable identity claim. The
+version-3 allocation binds `layout: "indexed_framed_v3"`; workspace and Tier-1
+metastore constructors cannot open it. Binaries without the feature refuse it.
+Version-1 and version-2 records retain their encoding.
+
+Only unused roots qualify. Existing Tier-1 bootstrap/root state, the catalog
+control-v1 HEAD, or an indexed HEAD prevent reservation. Under the provisioning
+fence, an empty authenticated root is published inline in one create-only framed
+journal HEAD write. Retries keep that original HEAD. A ready allocation with a
+missing or invalid HEAD requires recovery; it cannot recreate empty state.
+
+The checked backend verifies allocation, claim and selected indexed state before
+each operation. It refuses legacy mutations and accepts indexed writes only in
+the journal, retention and lock namespaces. These fresh validation reads remain
+part of request cost. One engine publication PUT does not imply one total storage
+request or a qualified latency improvement through this wrapper.
+
+For a bounded read of the indexed HEAD itself, the wrapper returns the original
+bytes and version it used to authenticate the selected root. This removes the
+second HEAD body GET. The per-operation registry, claim and layout checks still
+run, and a later conditional write uses the exact version returned by the read.
+
+The opt-in indexed schema writer can reuse the verified HEAD version for the
+publication CAS when that HEAD carried the authenticated current root inline.
+It checks the registry, identity claim and conflicting layout markers again
+before writing. A changed HEAD loses the exact-version CAS. A root stored in a
+pack or checkpoint still receives fresh root verification before publication.
+The three independent layout probes run concurrently before the HEAD check.
+
+This is opt-in library bootstrap, not catalog serving admission. Existing CLI,
+API command dispatch, production tokens, authorization, retention and GC still
+need reviewed indexed composition. Existing metastores are not migrated, and no
+deployed metastore permission grant is introduced.

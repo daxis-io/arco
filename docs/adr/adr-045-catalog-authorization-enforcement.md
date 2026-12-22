@@ -522,12 +522,32 @@ record and the opaque token that versions that registry object. The broader
 evidence carries the reviewed identity, workspace allocation, deployment
 attempt, and workspace generation.
 
+The internal CAS prepares its registry and workspace clients from explicit
+production GCS keys and reads the evidence through those clients. It can rewrite
+only the same verified, canonical steady v3 bytes on
+`admin/authz-deployment/current.json`, with a precondition on the observed GCS
+generation. A generation mismatch refuses the write even if the object bytes
+match. A lost acknowledgement leaves the outcome unconfirmed. Loopback fixtures
+exercise both outcomes of a lost acknowledgement and the generation precondition.
+Live GCS CAS behavior remains unqualified here.
+
+[The arco-ops v3 producer](https://github.com/daxis-io/arco-ops/blob/30b4a78f9a63ae89b60568319ae64878573b4cba/deployment/platform/authz-deployment.py#L313-L342)
+accepts `steady` and `transitioning`. Its test-only `activating` record exercises
+contention. The internal hold reader consumes the v4 `activation_hold` record from
+the same object. It matches the complete target binding and expected deployment
+generation against the canonical embedded steady record and the current ready
+allocation and local claim. The result is `HeldUnverified`. The base generation
+and the generation returned by the bounded GCS GET are distinct opaque decimal
+strings. The digest identifies the claimed drain evidence. Retry recognition,
+drain authentication, release, and recovery authority remain open. The v3 reader
+and CAS still require steady v3.
+
 Activation still needs a trusted way to load the reviewed projection, separate
 registry write authority, and an authorized drain attestation for the exact
-workspace allocation, deployment attempt, and generation. The future caller
-must conditionally claim the registry object with the observed version before
-touching the ledger and fail closed if the record changes or the drain ceases
-to hold.
+workspace allocation, deployment attempt, and generation. Before touching the
+ledger, a future activation caller must establish exclusion from competing
+rollout and rollback and fail closed if the registry evidence changes or the
+drain ceases to hold.
 
 Exact settlement of an already-claimed owned event can use a legacy prefix with
 an explicit version 2 first activation. While the scope is drained, this

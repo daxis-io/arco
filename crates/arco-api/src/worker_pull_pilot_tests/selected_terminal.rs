@@ -421,6 +421,68 @@ async fn opted_in_keyed_post_preserves_direct_base_missing_summary_fallback() {
     Box::pin(assert_keyed_terminal_expiry(false, true)).await;
 }
 
+#[tokio::test]
+async fn durable_wake_keyed_terminal_replay_survives_projection_expiry() {
+    let fixture = Fixture::new();
+    fixture.enable_durable_wake_draft();
+    fixture
+        .backend
+        .bind_pointer_reads
+        .store(true, Ordering::SeqCst);
+    let user = jwt(WORKSPACE);
+    let server = fixture.server(true);
+    let router = server.test_router();
+    let intent = json!({"selection": [INTENT]});
+    let (expected, _, _) = complete_keyed_run(&router, &user).await;
+    let id = expected["runId"].as_str().unwrap();
+    let plan_id = expected["planId"].as_str().unwrap();
+
+    let storage = fixture.storage();
+    let reservation = get_reservation(&storage, KEY).await.unwrap().unwrap();
+    let digest = reservation.accepted_plan_sha256.as_deref().unwrap();
+    let plan = load_accepted_run_plan(&storage, id, plan_id, digest)
+        .await
+        .unwrap();
+    let compactor = MicroCompactor::new(storage.clone());
+    let (_, projection) = compactor.load_state().await.unwrap();
+    // The publication carries the wake, and the frozen plan does not.
+    let run_capabilities = &projection.runs[id].fold_capabilities;
+    assert!(run_capabilities.contains(WORKER_PULL_IMMEDIATE_WAKE_V1));
+    let frozen_capabilities = &plan.events[0].fold_capabilities;
+    assert!(!frozen_capabilities.contains(WORKER_PULL_IMMEDIATE_WAKE_V1));
+    let manifest = selected_manifest(&fixture).await;
+    assert_eq!(
+        manifest["worker_pull"]["accepted_runs"][id]["wake_marked"],
+        true
+    );
+
+    let later = frontier_plan(plan, &projection.runs[id].row_version);
+    let (_, pilot) = crate::worker_pull_pilot::WorkerPullPilot::load(
+        fixture.file.path(),
+        fixture.backend.clone(),
+        server.config(),
+    )
+    .unwrap();
+    let cut = pilot.host.accept_plan(&later).await.unwrap();
+    drop(router);
+
+    let (selected, projection) = compactor.load_state().await.unwrap();
+    assert_eq!(selected.revision_ulid, cut);
+    assert!(!projection.runs.contains_key(id));
+    // Capture keeps the settled outcome on the selected authority after the projection expires.
+    let manifest = selected_manifest(&fixture).await;
+    assert_eq!(
+        manifest["worker_pull"]["accepted_runs"][id]["terminal"],
+        json!(1)
+    );
+
+    let reopened = fixture.router(true);
+    assert_eq!(
+        keyed_post(&reopened, &user, intent).await,
+        (StatusCode::OK, expected)
+    );
+}
+
 const ACTOR_DIR: &str = "ARCO_TERMINAL_REPLAY_ACTOR_DIR";
 const ACTOR_PHASE: &str = "ARCO_TERMINAL_REPLAY_ACTOR_PHASE";
 const ACTOR_DIRECT_BASE: &str = "ARCO_TERMINAL_REPLAY_ACTOR_DIRECT_BASE";
@@ -571,6 +633,18 @@ async fn packaged_terminal_fixture_actor() {
 
     let compactor = MicroCompactor::new(storage.clone());
     let (before, projection) = compactor.load_state().await.unwrap();
+    if let Ok(revision) = std::env::var("ARCO_TERMINAL_FIXTURE_CHECK_REVISION") {
+        assert_eq!(before.revision_ulid, revision);
+        assert!(!projection.runs.contains_key(&id));
+        assert!(projection.tasks.keys().all(|(run_id, _)| run_id != &id));
+        assert!(
+            projection
+                .dispatch_outbox
+                .values()
+                .all(|row| row.run_id != id)
+        );
+        return;
+    }
     assert_eq!(projection.runs[&id].state, RunState::Succeeded);
     let reservation = get_reservation(&storage, KEY).await.unwrap().unwrap();
     assert_eq!(reservation.run_id, id);
@@ -588,23 +662,34 @@ async fn packaged_terminal_fixture_actor() {
     let (selected, projection) = compactor.load_state().await.unwrap();
     assert_ne!(before.revision_ulid, revision);
     assert_eq!(selected.revision_ulid, revision);
-    assert_eq!(selected.l0_count, before.l0_count + 1);
-    assert_eq!(
-        selected.base_snapshot.snapshot_id,
-        before.base_snapshot.snapshot_id
-    );
-    let deletions = selected
-        .l0_deltas
-        .last()
-        .unwrap()
-        .deletions
-        .as_ref()
-        .unwrap();
-    let deletions: DeltaDeletions =
-        serde_json::from_slice(&storage.get_raw(deletions.path()).await.unwrap()).unwrap();
-    assert_eq!(deletions.runs, [id.as_str()]);
-    assert_eq!(deletions.tasks.len(), 1);
-    assert_eq!(deletions.tasks[0].0, id);
+    if std::env::var("ARCO_TERMINAL_FIXTURE_DIRECT_BASE").as_deref() == Ok("1") {
+        assert_eq!(before.l0_count + 1, before.l0_limits.max_count);
+        assert_eq!(selected.l0_count, 0);
+        assert!(selected.l0_deltas.is_empty());
+        assert!(selected.base_snapshot.snapshot_id.is_some());
+        assert_ne!(
+            selected.base_snapshot.snapshot_id,
+            before.base_snapshot.snapshot_id
+        );
+    } else {
+        assert_eq!(selected.l0_count, before.l0_count + 1);
+        assert_eq!(
+            selected.base_snapshot.snapshot_id,
+            before.base_snapshot.snapshot_id
+        );
+        let deletions = selected
+            .l0_deltas
+            .last()
+            .unwrap()
+            .deletions
+            .as_ref()
+            .unwrap();
+        let deletions: DeltaDeletions =
+            serde_json::from_slice(&storage.get_raw(deletions.path()).await.unwrap()).unwrap();
+        assert_eq!(deletions.runs, [id.as_str()]);
+        assert_eq!(deletions.tasks.len(), 1);
+        assert_eq!(deletions.tasks[0].0, id);
+    }
     assert!(!projection.runs.contains_key(&id));
     assert!(projection.tasks.keys().all(|(run_id, _)| run_id != &id));
     assert!(projection.dispatch_outbox.is_empty());

@@ -14,7 +14,6 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use arco_catalog::CatalogError;
 use arco_catalog::authz::formats::{
     FORMAT_MARKER_PATH, FormatCapabilityMarkerV1, MarkerAttestation,
 };
@@ -32,10 +31,14 @@ use arco_catalog::metastore::ledger::{
 };
 use arco_catalog::metastore::replay::MetastoreState;
 use arco_catalog::metastore::slot_intent::{MetastoreSlotIntentV1, metastore_slot_intent_path};
+use arco_catalog::{
+    CatalogAuthority, CatalogError, CatalogWriter, RegisterTableRequest, Table, Tier1Compactor,
+    Tier1Writer, WriteOptions,
+};
 use arco_core::storage::{
     MemoryBackend, ObjectMeta, StorageBackend, WritePrecondition, WriteResult,
 };
-use arco_core::{ControlPlaneScope, ScopedStorage};
+use arco_core::{ControlPlaneScope, EventId, ScopedStorage};
 use async_trait::async_trait;
 use bytes::Bytes;
 use tokio::sync::oneshot;
@@ -731,6 +734,334 @@ async fn adopting_an_in_flight_intent_produces_identical_bytes() {
         );
         assert_one_event_per_slot(&fixture).await;
     }
+}
+
+#[tokio::test]
+async fn table_registration_retries_after_the_slot_intent_lands() {
+    let fixture = fixture();
+    activate(&fixture.storage).await;
+    let open = || {
+        CatalogAuthority::legacy_existing(
+            fixture.storage.clone(),
+            Arc::new(Tier1Compactor::new(fixture.storage.clone())),
+        )
+    };
+    let writer = CatalogWriter::new(fixture.storage.clone())
+        .with_sync_compactor(Arc::new(Tier1Compactor::new(fixture.storage.clone())));
+    writer.initialize().await.expect("catalog bootstrap");
+    writer
+        .create_namespace("sales", None, WriteOptions::default())
+        .await
+        .expect("namespace");
+    let table = writer
+        .register_table(
+            RegisterTableRequest {
+                namespace: "sales".into(),
+                name: "orders".into(),
+                format: Some("parquet".into()),
+                description: None,
+                location: None,
+                columns: Vec::new(),
+            },
+            WriteOptions::default(),
+        )
+        .await
+        .expect("table");
+    let event_id = Tier1Writer::new(fixture.storage.clone())
+        .read_manifest()
+        .await
+        .expect("selected manifest")
+        .catalog
+        .watermark_event_id
+        .expect("table event")
+        .parse()
+        .expect("event ID");
+    assert!(matches!(
+        open().reconcile_table_securable(event_id).await,
+        Err(CatalogError::UnsupportedAuthorityFormat { .. })
+    ));
+    assert!(
+        read(&fixture.storage, &metastore_slot_intent_path(1))
+            .await
+            .is_none()
+    );
+    publish_marker(&fixture.storage).await;
+    let mut paused = fixture.backend.pause_put(&reservation_key(1));
+    let authority = open();
+    let delivery = tokio::spawn(async move { authority.reconcile_table_securable(event_id).await });
+    tokio::time::timeout(Duration::from_secs(10), paused.arrived())
+        .await
+        .expect("delivery reached reservation after committing its slot intent");
+    delivery.abort();
+    assert!(
+        delivery
+            .await
+            .expect_err("interrupted writer")
+            .is_cancelled()
+    );
+    assert!(
+        fixture
+            .ledger
+            .replay()
+            .await
+            .expect("ledger")
+            .table_securables
+            .is_empty()
+    );
+
+    open()
+        .reconcile_table_securable(event_id)
+        .await
+        .expect("retry");
+    let state = assert_one_event_per_slot(&fixture).await;
+    let registered = state.table_securables.get(&table.id).expect("registration");
+    assert_eq!(registered.catalog_event_id, event_id);
+    assert!(!registered.retired);
+    assert_eq!(fixture.ledger.load_events().await.expect("events").len(), 1);
+}
+
+async fn catalog_registration_fixture(
+    storage: &ScopedStorage,
+) -> arco_catalog::Result<(CatalogWriter, CatalogAuthority, Table, EventId)> {
+    let compactor = Arc::new(Tier1Compactor::new(storage.clone()));
+    let writer = CatalogWriter::new(storage.clone()).with_sync_compactor(compactor.clone());
+    writer.initialize().await?;
+    writer
+        .create_namespace("sales", None, WriteOptions::default())
+        .await?;
+    let table = writer
+        .register_table(
+            RegisterTableRequest {
+                namespace: "sales".into(),
+                name: "orders".into(),
+                format: Some("parquet".into()),
+                description: None,
+                location: None,
+                columns: Vec::new(),
+            },
+            WriteOptions::default(),
+        )
+        .await?;
+    let registration = Tier1Writer::new(storage.clone())
+        .read_manifest()
+        .await?
+        .catalog
+        .watermark_event_id
+        .expect("registration witness")
+        .parse()?;
+    let catalog = CatalogAuthority::legacy_existing(storage.clone(), compactor);
+    Ok((writer, catalog, table, registration))
+}
+
+#[tokio::test]
+async fn selected_drop_recovers_publication_after_tombstone_commit() -> arco_catalog::Result<()> {
+    use arco_catalog::catalog_authority::CatalogAuthorityBindings;
+    use arco_catalog::metastore::projections::ProjectionRegistry;
+    use arco_catalog::metastore::publish::{
+        load_published_storage_governance, publish_current_metastore_projection,
+    };
+    use arco_catalog::tier1_writer::table_securable_delivery::deliver_selected_table_securables;
+    let fixture = fixture();
+    let storage = &fixture.storage;
+    activate(storage).await;
+    publish_marker(storage).await;
+    fixture
+        .ledger
+        .append_owned(&principal("evt-1", 1, "alice"))
+        .await?;
+    publish_current_metastore_projection(storage, &ProjectionRegistry::default()).await?;
+
+    let (writer, catalog, table, registration) = catalog_registration_fixture(storage).await?;
+    catalog.reconcile_table_securable(registration).await?;
+    publish_current_metastore_projection(storage, &ProjectionRegistry::default()).await?;
+    let bindings = CatalogAuthorityBindings::default();
+    let scanned = deliver_selected_table_securables(storage, &bindings, 32).await?;
+    assert_eq!(scanned.deferred_registrations, 1);
+    writer
+        .drop_table("sales", "orders", WriteOptions::default())
+        .await?;
+
+    fixture.backend.inject(
+        Fault::FailPut,
+        "manifests/metastore_projection.pointer.json",
+    );
+    assert!(
+        deliver_selected_table_securables(storage, &bindings, 32)
+            .await
+            .is_err()
+    );
+    assert!(fixture.backend.unconsumed_fault_suffixes().is_empty());
+    let watermark = fixture.ledger.latest_watermark().await?;
+    assert!(
+        fixture
+            .ledger
+            .replay()
+            .await?
+            .table_securables
+            .get(&table.id)
+            .is_some_and(|record| record.retired)
+    );
+    assert!(matches!(
+        load_published_storage_governance(storage).await,
+        Err(CatalogError::RequestFailed { http_status: 503, message })
+            if message == "storage_governance_projection_stale"
+    ));
+
+    let resumed = ScopedStorage::new(fixture.backend.clone(), TENANT, WORKSPACE)?;
+    fixture.backend.inject(
+        Fault::FailPut,
+        "admin/table-securable-retirement/v3/cursor.json",
+    );
+    assert!(
+        deliver_selected_table_securables(&resumed, &bindings, 32)
+            .await
+            .is_err()
+    );
+    assert!(fixture.backend.unconsumed_fault_suffixes().is_empty());
+    assert_eq!(fixture.ledger.latest_watermark().await?, watermark);
+    load_published_storage_governance(storage).await?;
+    retry_drop_while_catalog_pointer_refreshes(&fixture, resumed).await?;
+    assert_eq!(fixture.ledger.latest_watermark().await?, watermark);
+    assert_eq!(fixture.ledger.load_events().await?.len(), 3);
+    load_published_storage_governance(storage).await?;
+    assert_eq!(
+        deliver_selected_table_securables(storage, &bindings, 32)
+            .await?
+            .examined,
+        0
+    );
+    Ok(())
+}
+
+async fn retry_drop_while_catalog_pointer_refreshes(
+    fixture: &Fixture,
+    resumed: ScopedStorage,
+) -> arco_catalog::Result<()> {
+    use arco_catalog::catalog_authority::CatalogAuthorityBindings;
+    use arco_catalog::tier1_writer::table_securable_delivery::deliver_selected_table_securables;
+    let bindings = CatalogAuthorityBindings::default();
+    let mut paused = fixture
+        .backend
+        .pause_put("admin/table-securable-retirement/v3/cursor.json");
+    let delivery =
+        tokio::spawn(
+            async move { deliver_selected_table_securables(&resumed, &bindings, 32).await },
+        );
+    tokio::time::timeout(Duration::from_secs(10), paused.arrived())
+        .await
+        .expect("publication completed before checkpoint");
+    let tier1 = Tier1Writer::new(fixture.storage.clone());
+    let guard = tier1.acquire_lock(Duration::from_secs(30), 1).await?;
+    tier1.update_locked(&guard, |_| Ok(())).await?;
+    guard.release().await?;
+    paused.release();
+    let report = delivery.await.expect("maintenance joins")?;
+    assert!(
+        !report.more,
+        "pointer-only publication leaves the selected snapshot unchanged"
+    );
+    assert_eq!(report.retired, 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn create_and_retirement_recover_in_either_owned_slot_order() -> arco_catalog::Result<()> {
+    use arco_catalog::catalog_authority::CatalogAuthorityBindings;
+    use arco_catalog::metastore::publish::load_published_storage_governance;
+    use arco_catalog::tier1_writer::table_securable_delivery::deliver_selected_table_securables;
+    for drop_first in [false, true] {
+        let fixture = fixture();
+        let storage = &fixture.storage;
+        activate(storage).await;
+        publish_marker(storage).await;
+        let (writer, catalog, table, create) = catalog_registration_fixture(storage).await?;
+        let bindings = CatalogAuthorityBindings::default();
+        deliver_selected_table_securables(storage, &bindings, 32).await?;
+        assert!(fixture.ledger.load_events().await?.is_empty());
+        writer
+            .drop_table("sales", "orders", WriteOptions::default())
+            .await?;
+        let cursor = "admin/table-securable-retirement/v3/cursor.json";
+        let before_drop = storage.get_raw(cursor).await?;
+        let mut paused = fixture.backend.pause_put(&reservation_key(1));
+        let first = {
+            let storage = storage.clone();
+            let bindings = bindings.clone();
+            let catalog = catalog.clone();
+            tokio::spawn(async move {
+                if drop_first {
+                    deliver_selected_table_securables(&storage, &bindings, 32)
+                        .await
+                        .map(|_| ())
+                } else {
+                    catalog.reconcile_table_securable(create).await
+                }
+            })
+        };
+        tokio::time::timeout(Duration::from_secs(10), paused.arrived())
+            .await
+            .expect("first writer's slot intent landed");
+        assert!(
+            storage
+                .head_raw(&metastore_slot_intent_path(1))
+                .await?
+                .is_some()
+        );
+
+        if drop_first {
+            // The create arrives while the drop writer is paused. Recovery
+            // adopts the drop intent before checking the UUID's state.
+            catalog.reconcile_table_securable(create).await?;
+            assert_eq!(storage.get_raw(cursor).await?, before_drop);
+        } else {
+            // The retirement arrives while the create writer is paused and
+            // adopts its intent before committing the next slot.
+            assert_eq!(
+                deliver_selected_table_securables(storage, &bindings, 32)
+                    .await?
+                    .retired,
+                1
+            );
+        }
+        first.abort();
+        assert!(
+            first
+                .await
+                .expect_err("first caller missed the response")
+                .is_cancelled()
+        );
+        drop(paused);
+
+        let resumed = ScopedStorage::new(fixture.backend.clone(), TENANT, WORKSPACE)?;
+        assert_eq!(
+            deliver_selected_table_securables(&resumed, &bindings, 32)
+                .await?
+                .retired,
+            usize::from(drop_first),
+        );
+        load_published_storage_governance(storage).await?;
+        let settled = fixture.ledger.latest_watermark().await?;
+        catalog.reconcile_table_securable(create).await?;
+        assert_eq!(fixture.ledger.latest_watermark().await?, settled);
+        let state = assert_one_event_per_slot(&fixture).await;
+        assert!(
+            state
+                .table_securables
+                .get(&table.id)
+                .is_some_and(|record| record.retired)
+        );
+        assert_eq!(
+            fixture.ledger.load_events().await?.len(),
+            if drop_first { 1 } else { 2 }
+        );
+        assert_eq!(
+            deliver_selected_table_securables(&resumed, &bindings, 32)
+                .await?
+                .examined,
+            0
+        );
+    }
+    Ok(())
 }
 
 /// A writer that crashes at any step after its intent landed, including
@@ -1740,6 +2071,10 @@ async fn a_landed_event_with_different_bytes_cannot_settle_an_intent() {
 
 #[path = "metastore_ledger_slots/bootstrap.rs"]
 mod bootstrap;
+
+#[cfg(feature = "format-marker-admin")]
+#[path = "metastore_ledger_slots/activation_recovery.rs"]
+mod activation_recovery;
 
 #[path = "metastore_ledger_slots/stage_recovery.rs"]
 mod stage_recovery;

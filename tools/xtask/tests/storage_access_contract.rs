@@ -233,7 +233,9 @@ impl Component {
         match self {
             Self::Api => "arco-api",
             Self::Bootstrap => "arco-api bootstrap-metastore",
-            Self::CatalogProvisioner => "arco-api provision-catalog",
+            Self::CatalogProvisioner => {
+                "arco-api provision-catalog / advance-catalog-authorization"
+            }
             Self::ControlStoreWorker => "arco_control_store_worker",
             Self::Compactor => "arco-compactor serve",
             Self::AntiEntropy => "arco-compactor anti-entropy",
@@ -255,7 +257,7 @@ impl Component {
                 "offline operator only: bootstrap and forward-only orphan recovery; never grant these permissions to the serving API"
             }
             Self::CatalogProvisioner => {
-                "offline allocation and enrollment in an independently retained registry; runtime receives read-only registry credentials"
+                "offline allocation, enrollment and restore authorization advance in an independently retained registry; runtime receives read-only registry credentials"
             }
             Self::ControlStoreWorker => {
                 "scheduled maintenance job for the bound control/v1 root: projection drain and trim, durable maintenance, retention, garbage collection and catalog audit expiry"
@@ -2272,8 +2274,14 @@ fn manifest_families() -> Vec<Family> {
                     Item::Fn("provision"),
                     "WritePrecondition::MatchesVersion(version)",
                 ),
+                does(
+                    Overwrite,
+                    "crates/arco-catalog/src/storage_allocation.rs",
+                    Item::Fn("advance_authorization"),
+                    "WritePrecondition::MatchesVersion(version)",
+                ),
             ],
-            note: "the offline provisioner reserves one operation create-only and marks it ready by version match; enrolled runtime only reads the independent record",
+            note: "the offline provisioner reserves an allocation create-only and uses version match to mark it ready or advance its authorization generation after a restore; enrolled runtime only reads the independent record",
         },
         Family {
             id: "catalog-storage-identity",
@@ -4773,11 +4781,12 @@ struct GroupDoc {
 
 const SUMMARY_TEXT: &str = "Object-storage access each deployed Arco component needs, derived from the code. Keys are relative to the catalog bucket or container; map the operations to your provider's permissions yourself.";
 const READ_COVERAGE: &str = "non-normative: reads are recorded where a write protocol depends on them (lock fencing, compare-and-swap, create-conflict read-back) and on a few known read paths; other reads are not registered, so give each component read access to every root and prefix it uses";
-const LIMITS: [&str; 4] = [
+const LIMITS: [&str; 5] = [
     "The registry is maintained from the code by hand and checked against it; a call site that writes, deletes or lists an unregistered family is not detected until a call-site tripwire exists.",
     "Anchors prove that the named code exists; they do not prove which binary reaches it.",
     "Gated access applies only when the named configuration enables it.",
     "Conditional permission templates (key-prefix, path and list-prefix conditions) must be verified on the target provider before you rely on them.",
+    "Metastore-root library provisioning uses version-2 allocation records; deployed enrollment grants describe workspace CLI/server entry points only. Metastore-root serving and provisioning require an explicit deployment contract before activation.",
 ];
 
 fn ids<T>(items: impl IntoIterator<Item = T>, id: impl Fn(T) -> &'static str) -> Vec<String> {

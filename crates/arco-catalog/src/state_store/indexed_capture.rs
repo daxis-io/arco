@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use arco_core::lock::DistributedLock;
 use arco_core::{RootStorage, ScopedAuthorityStore, ScopedStorage};
-use arco_indexed_state::{Authority, CapturedRevision};
+use arco_indexed_state::{Authority, CapturedRevision, Token};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
@@ -37,9 +37,17 @@ struct Record {
     deadline: DateTime<Utc>,
     epoch: u64,
     head_base64: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    selected: Option<Token>,
 }
 
-/// Deadline-checked, in-process preparation of a captured current-state closure.
+impl Record {
+    fn valid_revision_encoding(&self) -> bool {
+        matches!((self.version, &self.selected), (1, None) | (2, Some(_)))
+    }
+}
+
+/// Deadline-checked, in-process preparation of a captured revision's closure.
 /// This is not a registered root and must not authorize garbage collection.
 pub struct IndexedCaptureInventory {
     store: IndexedCaptureStore,
@@ -145,6 +153,52 @@ impl IndexedCaptureStore {
         Ok(Self { storage, authority })
     }
 
+    /// Reads the selected revision or a historical revision within the existing
+    /// control token window. Historical revisions require a trusted publication time.
+    ///
+    /// The indexed journal currently retains its history during packing and
+    /// checkpointing. This check creates no pin and grants no reclamation authority.
+    ///
+    /// # Errors
+    /// Rejects unselected, expired and untimed historical revisions and missing data.
+    pub async fn get_many_in_token_window(
+        &self,
+        token: &Token,
+        keys: &[&str],
+    ) -> Result<(Vec<Option<Vec<u8>>>, arco_indexed_state::Work)> {
+        self.get_many_in_token_window_with_clock(token, keys, Utc::now)
+            .await
+    }
+
+    async fn get_many_in_token_window_with_clock(
+        &self,
+        token: &Token,
+        keys: &[&str],
+        mut now: impl FnMut() -> DateTime<Utc> + Send,
+    ) -> Result<(Vec<Option<Vec<u8>>>, arco_indexed_state::Work)> {
+        self.authority
+            .get_many_at_with(token, keys, move |is_current| {
+                if is_current {
+                    return Ok(());
+                }
+                let now = now().timestamp_millis();
+                let window = Duration::days(super::control_mvp::CONTROL_MVP_TOKEN_RETENTION_DAYS);
+                let cutoff = now.saturating_sub(window.num_milliseconds());
+                if token
+                    .committed_at_ms()
+                    .is_some_and(|time| time > cutoff && time <= now)
+                {
+                    Ok(())
+                } else {
+                    Err(arco_indexed_state::Error::Invalid(
+                        "indexed revision has no live token-window evidence",
+                    ))
+                }
+            })
+            .await
+            .map_err(engine_error)
+    }
+
     async fn read_record(&self, id: &str, now: DateTime<Utc>) -> Result<Record> {
         self.read_record_bound(id, now)
             .await
@@ -169,7 +223,7 @@ impl IndexedCaptureStore {
 
     fn decode_record(&self, id: &str, now: DateTime<Utc>, bytes: &[u8]) -> Result<Record> {
         let record: Record = serde_json::from_slice(bytes).map_err(|e| invalid(e.to_string()))?;
-        if record.version != 1
+        if !record.valid_revision_encoding()
             || record.epoch == 0
             || record.capture_id != id
             || record.scope != self.storage.scope().prefix()
@@ -190,7 +244,9 @@ impl IndexedCaptureStore {
         if STANDARD.encode(&bytes) != record.head_base64 {
             return Err(invalid("capture HEAD encoding"));
         }
-        self.authority.decode_capture(&bytes).map_err(engine_error)
+        self.authority
+            .decode_capture_at(&bytes, record.selected.as_ref())
+            .map_err(engine_error)
     }
 
     /// Resolves an unexpired capture without selecting live HEAD or renewing it.
@@ -199,14 +255,20 @@ impl IndexedCaptureStore {
     /// Rejects missing, malformed, expired, wrong-scope or incompatible records.
     pub async fn resolve(&self, id: &str) -> Result<CapturedRevision> {
         let record = self.read_record(id, Utc::now()).await?;
-        let selected = self.decode(&record)?;
+        let mut selected = self.decode(&record)?;
+        if record.selected.is_some() {
+            selected
+                .verify_selected_root()
+                .await
+                .map_err(engine_error)?;
+        }
         if record.deadline <= Utc::now() {
             return Err(invalid("capture expired during resolution"));
         }
         Ok(selected)
     }
 
-    /// Inventories the capture record and dependencies for its exact current revision.
+    /// Inventories the capture record and dependencies for its exact revision.
     ///
     /// Uses a cold engine traversal, returns sorted scope-relative object paths,
     /// and never publishes a root or authorizes deletion. The caller must hold
@@ -230,7 +292,7 @@ impl IndexedCaptureStore {
         Ok((paths, work))
     }
 
-    /// Starts bounded resumable preparation of the current captured revision.
+    /// Starts bounded resumable preparation of the exact captured revision.
     /// The cursor is process-local; process death requires restarting preparation.
     ///
     /// # Errors
@@ -254,6 +316,30 @@ impl IndexedCaptureStore {
     /// # Errors
     /// Rejects invalid deadlines/IDs, conflicts, unfinished epochs and storage errors.
     pub async fn capture(&self, id: &str, deadline: DateTime<Utc>) -> Result<CapturedRevision> {
+        self.capture_selection(id, deadline, None).await
+    }
+
+    /// Captures an exact committed indexed revision, using the same retention window
+    /// and coordinator as current capture. Packing and checkpointing preserve its identity.
+    /// Use `protect` to register dependencies before relying on the capture for GC protection.
+    ///
+    /// # Errors
+    /// Rejects missing or mismatched revisions, conflicting retries and invalid deadlines.
+    pub async fn capture_at(
+        &self,
+        id: &str,
+        token: &Token,
+        deadline: DateTime<Utc>,
+    ) -> Result<CapturedRevision> {
+        self.capture_selection(id, deadline, Some(token)).await
+    }
+
+    async fn capture_selection(
+        &self,
+        id: &str,
+        deadline: DateTime<Utc>,
+        token: Option<&Token>,
+    ) -> Result<CapturedRevision> {
         let object = path(id)?;
         let now = Utc::now();
         let maximum = now
@@ -295,23 +381,31 @@ impl IndexedCaptureStore {
         let result = async {
             if self.storage.head_raw(&object).await?.is_some() {
                 let record = self.read_record(id, Utc::now()).await?;
-                if record.deadline != deadline {
-                    return Err(invalid("capture retry deadline differs"));
+                if record.deadline != deadline || record.selected.as_ref() != token {
+                    return Err(invalid("capture retry revision or deadline differs"));
                 }
-                return self.decode(&record);
+                let mut selected = self.decode(&record)?;
+                if token.is_some() {
+                    selected
+                        .verify_selected_root()
+                        .await
+                        .map_err(engine_error)?;
+                }
+                return Ok(selected);
             }
-            let selected = self
-                .authority
-                .capture_current()
-                .await
-                .map_err(engine_error)?;
+            let selected = match token {
+                Some(token) => self.authority.capture_at(token).await,
+                None => self.authority.capture_current().await,
+            }
+            .map_err(engine_error)?;
             let record = Record {
-                version: 1,
+                version: if token.is_some() { 2 } else { 1 },
                 capture_id: id.into(),
                 scope: self.storage.scope().prefix(),
                 deadline,
                 epoch: epoch.epoch(),
                 head_base64: STANDARD.encode(selected.encoded()),
+                selected: token.cloned(),
             };
             let bytes = serde_json::to_vec(&record).map_err(|e| invalid(e.to_string()))?;
             if bytes.len() > RECORD_LIMIT {
@@ -341,7 +435,7 @@ impl IndexedCaptureStore {
 
 #[cfg(test)]
 #[path = "../../../arco-indexed-state/tests/support/mod.rs"]
-mod test_support;
+pub(crate) mod test_support;
 
 #[cfg(test)]
 mod tests {
@@ -349,6 +443,53 @@ mod tests {
     use crate::retention_coordination::RETENTION_MUTATION_EPOCH_PATH;
     use arco_core::storage::WritePrecondition;
     use test_support::Backend;
+
+    #[tokio::test]
+    async fn historical_window_rechecks_expiry_before_releasing_values() {
+        let (backend, _, authority, store) = fixture(true).await;
+        let time = Utc::now();
+        let mut first = authority.begin_points().await.unwrap();
+        first.put("key", b"before".to_vec()).await.unwrap();
+        let (before, _, next) = first
+            .publish_successor_at(time.timestamp_millis())
+            .await
+            .unwrap();
+        let mut next = authority.begin_successor(next).unwrap();
+        next.put("key", b"after".to_vec()).await.unwrap();
+        let (current, _, _) = next
+            .publish_successor_at(time.timestamp_millis())
+            .await
+            .unwrap();
+        let expiry =
+            time + Duration::days(super::super::control_mvp::CONTROL_MVP_TOKEN_RETENTION_DAYS);
+        let just_before = expiry - Duration::milliseconds(1);
+        let mut samples = [just_before, expiry].into_iter();
+        backend.counts.reset();
+        assert!(
+            store
+                .get_many_in_token_window_with_clock(&before, &["key"], || samples.next().unwrap())
+                .await
+                .is_err()
+        );
+        assert!(samples.next().is_none());
+        let (values, _) = store
+            .get_many_in_token_window_with_clock(&before, &["key"], || just_before)
+            .await
+            .unwrap();
+        assert_eq!(values, vec![Some(b"before".to_vec())]);
+        assert!(
+            store
+                .get_many_in_token_window_with_clock(&before, &["key"], || expiry)
+                .await
+                .is_err()
+        );
+        let (values, _) = store
+            .get_many_in_token_window_with_clock(&current, &["key"], || expiry)
+            .await
+            .unwrap();
+        assert_eq!(values, vec![Some(b"after".to_vec())]);
+        assert_eq!(backend.counts.snapshot()[4], 0);
+    }
 
     #[tokio::test]
     async fn inventory_keeps_cold_exact_reads_after_unlisted_objects_are_removed() {

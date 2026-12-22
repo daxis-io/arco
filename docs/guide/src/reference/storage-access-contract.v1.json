@@ -12,7 +12,8 @@
     "The registry is maintained from the code by hand and checked against it; a call site that writes, deletes or lists an unregistered family is not detected until a call-site tripwire exists.",
     "Anchors prove that the named code exists; they do not prove which binary reaches it.",
     "Gated access applies only when the named configuration enables it.",
-    "Conditional permission templates (key-prefix, path and list-prefix conditions) must be verified on the target provider before you rely on them."
+    "Conditional permission templates (key-prefix, path and list-prefix conditions) must be verified on the target provider before you rely on them.",
+    "Metastore-root library provisioning uses version-2 allocation records; deployed enrollment grants describe workspace CLI/server entry points only. Metastore-root serving and provisioning require an explicit deployment contract before activation."
   ],
   "operations": [
     {
@@ -100,8 +101,8 @@
     },
     {
       "id": "catalog-provisioner",
-      "binary": "arco-api provision-catalog",
-      "role": "offline allocation and enrollment in an independently retained registry; runtime receives read-only registry credentials"
+      "binary": "arco-api provision-catalog / advance-catalog-authorization",
+      "role": "offline allocation, enrollment and restore authorization advance in an independently retained registry; runtime receives read-only registry credentials"
     },
     {
       "id": "control-store-worker",
@@ -1849,7 +1850,7 @@
       "root": "allocation-registry",
       "prefix": "admin/catalog-storage-allocation.json",
       "key_template": "admin/catalog-storage-allocation.json",
-      "description": "the offline provisioner reserves one operation create-only and marks it ready by version match; enrolled runtime only reads the independent record",
+      "description": "the offline provisioner reserves an allocation create-only and uses version match to mark it ready or advance its authorization generation after a restore; enrolled runtime only reads the independent record",
       "conditions": {
         "create": [
           "if-absent"
@@ -1893,6 +1894,13 @@
           "item": "fn provision",
           "shows": [
             "create",
+            "overwrite"
+          ]
+        },
+        {
+          "file": "crates/arco-catalog/src/storage_allocation.rs",
+          "item": "fn advance_authorization",
+          "shows": [
             "overwrite"
           ]
         }

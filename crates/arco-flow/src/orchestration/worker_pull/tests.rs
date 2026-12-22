@@ -14,6 +14,7 @@ use crate::orchestration::events::{
 use arco_core::storage::MemoryBackend;
 use std::sync::Arc;
 
+pub(super) mod pending_admission;
 mod retry_recovery;
 mod selected_terminal;
 mod settled_history;
@@ -506,12 +507,23 @@ enum Fault {
     OmitSnapshots,
     PauseSnapshotHold,
     PausePreparedSnapshot,
+    ArmPausePublication,
+    PausePublication,
+    ArmPausePublicationAck,
+    PausePublicationAck,
+    PauseLostClaimReply,
+    UnchangedClaimToken,
+    LoseLockAcquisitionReply,
+    PauseLockFloor,
     BumpPointerBeforeCas,
 }
 
 struct FaultBackend {
     inner: Arc<dyn StorageBackend>,
     armed: AtomicU8,
+    bind_pointer_reads: bool,
+    blank_pointer_token: bool,
+    delayed_put: std::sync::Mutex<Option<(String, Bytes, WritePrecondition)>>,
     pointer_writes: std::sync::Mutex<Vec<(WritePrecondition, WriteResult)>>,
     projection_reads: AtomicUsize,
     lock_acquisitions: AtomicUsize,
@@ -532,6 +544,9 @@ impl FaultBackend {
         Self {
             inner,
             armed: AtomicU8::new(0),
+            bind_pointer_reads: false,
+            blank_pointer_token: false,
+            delayed_put: std::sync::Mutex::default(),
             pointer_writes: std::sync::Mutex::default(),
             projection_reads: AtomicUsize::new(0),
             lock_acquisitions: AtomicUsize::new(0),
@@ -540,6 +555,11 @@ impl FaultBackend {
             resume: Notify::new(),
             later_l0_read: Notify::new(),
         }
+    }
+
+    fn with_bound_pointer_reads(mut self) -> Self {
+        self.bind_pointer_reads = true;
+        self
     }
 
     fn arm(&self, fault: Fault) {
@@ -576,6 +596,25 @@ impl FaultBackend {
 
 #[async_trait::async_trait]
 impl StorageBackend for FaultBackend {
+    async fn get_bounded_with_meta(
+        &self,
+        path: &str,
+        max_bytes: usize,
+    ) -> arco_core::Result<(Bytes, ObjectMeta)> {
+        if !self.bind_pointer_reads
+            || (!Self::pointer(path) && path != orchestration_compaction_lock_path())
+        {
+            return Err(arco_core::Error::UnsupportedOperation {
+                operation: "get_bounded_with_meta",
+            });
+        }
+        let (body, mut meta) = self.inner.get_bounded_with_meta(path, max_bytes).await?;
+        if self.blank_pointer_token {
+            meta.version.clear();
+        }
+        Ok((body, meta))
+    }
+
     async fn get(&self, path: &str) -> arco_core::Result<Bytes> {
         let l0 = path.contains("/state/orchestration/l0/");
         if l0 || path.contains("/state/orchestration/base/") {
@@ -639,14 +678,24 @@ impl StorageBackend for FaultBackend {
         data: Bytes,
         precondition: WritePrecondition,
     ) -> arco_core::Result<WriteResult> {
-        if path.contains("/state/orchestration/manifests/")
-            && self.move_fault(Fault::PausePreparedSnapshot, Fault::None)
+        if path.contains("/state/orchestration/manifests/") {
+            self.move_fault(Fault::ArmPausePublication, Fault::PausePublication);
+            self.move_fault(Fault::ArmPausePublicationAck, Fault::PausePublicationAck);
+            if self.move_fault(Fault::PausePreparedSnapshot, Fault::None) {
+                self.arrived.notify_one();
+                self.resume.notified().await;
+            }
+        }
+        let lock = (path == orchestration_compaction_lock_path())
+            .then(|| serde_json::from_slice::<LockInfo>(&data).unwrap());
+        if lock
+            .as_ref()
+            .is_some_and(|info| info.expires_at == DateTime::<Utc>::UNIX_EPOCH)
+            && self.move_fault(Fault::PauseLockFloor, Fault::None)
         {
             self.arrived.notify_one();
             self.resume.notified().await;
         }
-        let lock = (path == orchestration_compaction_lock_path())
-            .then(|| serde_json::from_slice::<LockInfo>(&data).unwrap());
         if lock.as_ref().is_some_and(LockInfo::is_expired)
             && self.hold_release.swap(false, Ordering::SeqCst)
         {
@@ -657,7 +706,12 @@ impl StorageBackend for FaultBackend {
             self.arrived.notify_one();
             self.resume.notified().await;
         }
-        let fault = if Self::pointer(path) {
+        let armed = self.armed.load(Ordering::SeqCst);
+        let fault = if Self::pointer(path)
+            && armed != Fault::ArmPausePublication as u8
+            && armed != Fault::ArmPausePublicationAck as u8
+            && armed != Fault::PausePreparedSnapshot as u8
+        {
             self.armed.swap(Fault::None as u8, Ordering::SeqCst)
         } else {
             Fault::None as u8
@@ -671,11 +725,25 @@ impl StorageBackend for FaultBackend {
             self.arrived.notify_one();
             self.resume.notified().await;
         }
+        if fault == Fault::PausePublication as u8 {
+            *self.delayed_put.lock().unwrap() =
+                Some((path.to_owned(), data.clone(), precondition.clone()));
+            self.arrived.notify_one();
+            self.resume.notified().await;
+        }
         if fault == Fault::Recheck as u8 {
             return Ok(WriteResult::PreconditionFailed {
                 current_version: "fixture-conflict".into(),
             });
         }
+        let unchanged_token = if fault == Fault::UnchangedClaimToken as u8 {
+            let WritePrecondition::MatchesVersion(version) = &precondition else {
+                panic!("claim did not use pointer CAS");
+            };
+            Some(version.clone())
+        } else {
+            None
+        };
         if fault == Fault::BumpPointerBeforeCas as u8 {
             assert!(matches!(
                 &precondition,
@@ -701,6 +769,23 @@ impl StorageBackend for FaultBackend {
             && lock.is_some_and(|info| !info.is_expired())
         {
             self.lock_acquisitions.fetch_add(1, Ordering::SeqCst);
+            if self.move_fault(Fault::LoseLockAcquisitionReply, Fault::None) {
+                return Err(arco_core::Error::storage(
+                    "fixture: lost lock acquisition reply",
+                ));
+            }
+        }
+        if fault == Fault::PausePublicationAck as u8 || fault == Fault::PauseLostClaimReply as u8 {
+            assert!(matches!(result, WriteResult::Success { .. }));
+            self.arrived.notify_one();
+            self.resume.notified().await;
+            if fault == Fault::PauseLostClaimReply as u8 {
+                return Err(arco_core::Error::storage("fixture: lost claim reply"));
+            }
+        }
+        if let Some(version) = unchanged_token {
+            assert!(matches!(result, WriteResult::Success { .. }));
+            return Ok(WriteResult::Success { version });
         }
         if fault == Fault::ReadBack as u8 {
             assert!(matches!(result, WriteResult::Success { .. }));
@@ -3012,7 +3097,7 @@ async fn snapshot_initial_pickup_after_reader_ttl_cancels_and_releases() {
         host.claim("left", "initial").await.unwrap(),
         ClaimReply::Expired
     ));
-    assert_snapshot_cancelled(&host, "initial", 1).await;
+    Box::pin(assert_snapshot_cancelled(&host, "initial", 1)).await;
 }
 
 #[tokio::test]
@@ -3050,7 +3135,7 @@ async fn snapshot_retry_after_reader_ttl_cancels_the_replacement_attempt() {
         host.claim("left", "retry-attempt").await.unwrap(),
         ClaimReply::Expired
     ));
-    assert_snapshot_cancelled(&host, "retry-attempt", 2).await;
+    Box::pin(assert_snapshot_cancelled(&host, "retry-attempt", 2)).await;
 }
 
 #[tokio::test]
@@ -3078,7 +3163,7 @@ async fn snapshot_lost_claim_reply_after_reader_ttl_is_durably_expired() {
         reopened.claim("left", "lost").await.unwrap(),
         ClaimReply::Expired
     ));
-    assert_snapshot_cancelled(&reopened, "lost", 1).await;
+    Box::pin(assert_snapshot_cancelled(&reopened, "lost", 1)).await;
     let callback = TaskStartedRequest {
         attempt: receipt.dispatch.attempt,
         attempt_id: receipt.dispatch.attempt_id,
@@ -3136,7 +3221,7 @@ async fn snapshot_running_claim_replay_after_reader_ttl_fences_callbacks() {
         host.claim("left", "running").await.unwrap(),
         ClaimReply::Expired
     ));
-    assert_snapshot_cancelled(&host, "running", 1).await;
+    Box::pin(assert_snapshot_cancelled(&host, "running", 1)).await;
     assert!(matches!(
         host.heartbeat(
             &first.envelope.task_id,
@@ -3632,3 +3717,6 @@ async fn snapshot_cancel_requested_after_hold_ended_only_allows_cancellation() {
         selected.revision_ulid
     );
 }
+
+#[path = "tests/pointer_takeover.rs"]
+mod pointer_takeover;

@@ -22,12 +22,13 @@ use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
-use arco_catalog::CatalogAuthorityKind;
+use arco_uc::catalog_access::CatalogAccess;
 
 use crate::context::RequestContext;
 use crate::error::ApiError;
 use crate::error::ApiErrorBody;
 use crate::routes::catalog_authority;
+use crate::routes::catalog_authz;
 use crate::routes::pagination::{ListPageQuery, catalog_list_request, page_by_key};
 use crate::server::AppState;
 use arco_core::TableFormat;
@@ -171,6 +172,14 @@ pub(crate) async fn register_table(
         "Registering table"
     );
 
+    catalog_authz::require(
+        &state,
+        &ctx,
+        &CatalogAccess::create_table(catalog_authz::NATIVE_CATALOG, &namespace),
+        "create_table_denied",
+    )
+    .await?;
+
     let requested_format = normalize_requested_format(req.format.as_deref())?;
 
     let options = crate::context::catalog_write_options(&state, &ctx)
@@ -278,14 +287,17 @@ pub(crate) async fn list_tables(
         "Listing tables"
     );
 
+    let view = catalog_authz::TableReadView::resolve(&state, &ctx).await?;
     let reader = catalog_authority::resolve_read(&state, &ctx).await?;
 
-    let (tables, next_cursor) = if reader.kind() == CatalogAuthorityKind::Legacy {
+    let snapshot = reader
+        .legacy_table_snapshot()
+        .await
+        .map_err(ApiError::from)?;
+
+    let (tables, next_cursor) = if let Some(snapshot) = &snapshot {
         page_by_key(
-            reader
-                .list_native_tables(&namespace)
-                .await
-                .map_err(ApiError::from)?,
+            snapshot.list_tables(&namespace).map_err(ApiError::from)?,
             &query,
             |table| &table.name,
         )?
@@ -298,12 +310,26 @@ pub(crate) async fn list_tables(
         (page.into_items(), next)
     };
 
+    if !view.may_list(catalog_authz::NATIVE_CATALOG, &namespace) {
+        return Err(catalog_authz::schema_not_found(
+            catalog_authz::NATIVE_CATALOG,
+            &namespace,
+        ));
+    }
+    let tables = tables
+        .into_iter()
+        .filter(|table| view.table_visible(catalog_authz::NATIVE_CATALOG, &namespace, &table.id))
+        .collect::<Vec<_>>();
+
     let mut responses = Vec::new();
     for table in tables {
-        let cols = reader
-            .get_columns(&table.id)
-            .await
-            .map_err(ApiError::from)?;
+        let cols = match &snapshot {
+            Some(snapshot) => snapshot.get_columns(&table.id),
+            None => reader
+                .get_columns(&table.id)
+                .await
+                .map_err(ApiError::from)?,
+        };
 
         responses.push(TableResponse {
             id: table.id,
@@ -367,18 +393,34 @@ pub(crate) async fn get_table(
         "Getting table"
     );
 
+    let view = catalog_authz::TableReadView::resolve(&state, &ctx).await?;
     let reader = catalog_authority::resolve_read(&state, &ctx).await?;
 
-    let table = reader
-        .get_native_table(&namespace, &name)
-        .await
-        .map_err(ApiError::from)?
-        .ok_or_else(|| ApiError::not_found(format!("Table not found: {namespace}.{name}")))?;
-
-    let cols = reader
-        .get_columns(&table.id)
+    let snapshot = reader
+        .legacy_table_snapshot()
         .await
         .map_err(ApiError::from)?;
+
+    let table = match &snapshot {
+        Some(snapshot) => snapshot.get_table(&namespace, &name),
+        None => reader.get_native_table(&namespace, &name).await,
+    }
+    .map_err(ApiError::from)?
+    .ok_or_else(|| ApiError::not_found(format!("Table not found: {namespace}.{name}")))?;
+    // A hidden table answers the same not-found as a missing one.
+    if !view.table_visible(catalog_authz::NATIVE_CATALOG, &namespace, &table.id) {
+        return Err(ApiError::not_found(format!(
+            "Table not found: {namespace}.{name}"
+        )));
+    }
+
+    let cols = match &snapshot {
+        Some(snapshot) => snapshot.get_columns(&table.id),
+        None => reader
+            .get_columns(&table.id)
+            .await
+            .map_err(ApiError::from)?,
+    };
 
     let response = TableResponse {
         id: table.id,
@@ -442,6 +484,8 @@ pub(crate) async fn update_table(
         "Updating table"
     );
 
+    let reader = catalog_authority::resolve_read(&state, &ctx).await?;
+
     let options = crate::context::catalog_write_options(&state, &ctx)
         .with_actor(format!("api:{}", ctx.tenant))
         .with_request_id(&ctx.request_id);
@@ -457,9 +501,20 @@ pub(crate) async fn update_table(
         ..Default::default()
     };
 
+    let expect = catalog_authz::authorize_table_mutation(
+        &state,
+        &ctx,
+        &reader,
+        reader.keyed_native_update_replay(&namespace, &name, patch.clone(), options.clone()),
+        &namespace,
+        &name,
+        "update_table_denied",
+    )
+    .await?;
+
     let authority = catalog_authority::resolve(&state, &ctx).await?;
     let table = authority
-        .update_native_table(&namespace, &name, patch, options)
+        .update_native_table_expecting(&namespace, &name, patch, expect, options)
         .await
         .map_err(ApiError::from)?;
 
@@ -526,6 +581,8 @@ pub(crate) async fn drop_table(
         "Dropping table"
     );
 
+    let reader = catalog_authority::resolve_read(&state, &ctx).await?;
+
     let options = crate::context::catalog_write_options(&state, &ctx)
         .with_actor(format!("api:{}", ctx.tenant))
         .with_request_id(&ctx.request_id);
@@ -536,9 +593,20 @@ pub(crate) async fn drop_table(
         options
     };
 
+    let expect = catalog_authz::authorize_table_mutation(
+        &state,
+        &ctx,
+        &reader,
+        reader.keyed_native_drop_replay(&namespace, &name, options.clone()),
+        &namespace,
+        &name,
+        "drop_table_denied",
+    )
+    .await?;
+
     catalog_authority::resolve(&state, &ctx)
         .await?
-        .drop_native_table(&namespace, &name, options)
+        .drop_native_table_expecting(&namespace, &name, expect, options)
         .await
         .map_err(ApiError::from)?;
 

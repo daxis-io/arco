@@ -6,14 +6,19 @@ on:
       - '.github/workflows/governed-delta-preview.yml'
       - 'crates/arco-api/src/server.rs'
       - 'crates/arco-api/tests/unity_catalog_table_read_production.rs'
+      - 'crates/arco-api/tests/support/datafusion_delta_read.rs'
       - 'crates/arco-api/tests/support/delta_object_range.rs'
-      - 'crates/arco-api/tests/support/local_governed_delta_preview*.rs'
+      - 'crates/arco-api/tests/support/local_governed_delta_preview.rs'
+      - 'crates/arco-api/tests/support/local_governed_delta_preview_observer.rs'
       - 'vendor/object_store-0.14.3/src/client/retry.rs'
       - 'vendor/object_store-0.14.3/src/lib.rs'
       - 'crates/arco-api/tests/local_governed_delta_preview*.py'
       - 'crates/arco-uc/src/router.rs'
       - 'crates/arco-uc/src/state.rs'
       - 'crates/arco-uc/src/routes/table_reads/**'
+      - 'scripts/governed_delta_datafusion_read.py'
+      - 'scripts/tests/test_governed_delta_datafusion_read.py'
+      - 'experiments/governed-delta-datafusion/**'
 
 permissions:
   contents: read
@@ -24,7 +29,11 @@ jobs:
       github.base_ref != 'main' ||
       (github.event.pull_request.head.repo.full_name == github.repository &&
        (github.head_ref == 'polly/local-preview-benchmark-orders' ||
-        github.head_ref == 'polly/preview-observed-owner-ranges'))
+        (github.repository == 'daxis-io/arco' &&
+         (github.head_ref == 'polly/pr-779-preview-fixture-repair' ||
+          (github.event.pull_request.number == 779 &&
+           github.head_ref == 'polly/preview-observed-owner-ranges' &&
+           github.event.pull_request.head.sha == '27561f7a82c354af4a6e2078cd1fa66630496535')))))
     runs-on: ubuntu-24.04
     container:
       # Same AL2023 image as Turntable #101's paired Linux inputs.
@@ -44,14 +53,16 @@ jobs:
             github.event.pull_request.number == 779 &&
             github.head_ref == 'polly/preview-observed-owner-ranges' &&
             github.base_ref == 'main' &&
+            github.event.pull_request.head.sha == '27561f7a82c354af4a6e2078cd1fa66630496535' &&
             '067e202efe1c35580cb171a5d8815280bb1fd5cd' || '' }}
-      # Only this reviewed source tree can use the #779 seal path.
+      # Only the original reviewed #779 PR head can select the sealed source tree.
       PREVIEW_REVIEWED_TREE: >-
         ${{ github.repository == 'daxis-io/arco' &&
             github.event.pull_request.head.repo.full_name == github.repository &&
             github.event.pull_request.number == 779 &&
             github.head_ref == 'polly/preview-observed-owner-ranges' &&
             github.base_ref == 'main' &&
+            github.event.pull_request.head.sha == '27561f7a82c354af4a6e2078cd1fa66630496535' &&
             'c22d55d0ee879869da6dc7c4480cf73339f24c6a' || '' }}
       PREVIEW_PR_HEAD: ${{ github.event.pull_request.head.sha }}
       CARGO_PROFILE_DEV_DEBUG: 0
@@ -79,10 +90,12 @@ jobs:
           ref: ${{ env.PREVIEW_ACTOR_HEAD || github.sha }}
           persist-credentials: false
       - name: Trust the runner checkout inside the build container
+        env:
+          PREVIEW_CHECKOUT_SHA: ${{ env.PREVIEW_ACTOR_HEAD || github.sha }}
         run: |
           git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          test "$(git rev-parse HEAD)" = "$PREVIEW_CHECKOUT_SHA"
           if [[ -n "$PREVIEW_REVIEWED_TREE" ]]; then
-            test "$(git rev-parse HEAD)" = "$PREVIEW_ACTOR_HEAD"
             test "$(git rev-parse 'HEAD^{tree}')" = "$PREVIEW_REVIEWED_TREE"
             test -z "$(git status --porcelain)"
           fi
@@ -235,3 +248,40 @@ jobs:
           jq -c --arg artifact_id "$ARTIFACT_ID" --arg archive_sha256 "$ARTIFACT_DIGEST" \
             '{provenance:.,$artifact_id,$archive_sha256}' "$RUNNER_TEMP/preview-actor/provenance.json"
           cat "$RUNNER_TEMP/preview-actor/SHA256SUMS"
+
+  datafusion-read:
+    name: External DataFusion governed Delta read
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    env:
+      CARGO_PROFILE_DEV_DEBUG: 0
+      CARGO_PROFILE_TEST_DEBUG: 0
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@4be9e76fd7c4901c61fb841f559994984270fce7 # stable
+        with:
+          toolchain: 1.95.0
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12.13'
+      - name: Build and lint the pinned Rust provider reader
+        env:
+          CARGO_TARGET_DIR: ${{ runner.temp }}/governed-delta-datafusion-target
+        run: |
+          manifest=experiments/governed-delta-datafusion/Cargo.toml
+          cargo fmt --manifest-path "$manifest" --check
+          cargo clippy --locked --manifest-path "$manifest" -- -D warnings
+          cargo build --locked --manifest-path "$manifest"
+      - name: Run external DataFusion reader unit tests
+        run: python -m unittest discover -s scripts/tests -p 'test_governed_delta_datafusion_read.py' -v
+      - name: Run external DataFusion loopback proof against real Arco router
+        env:
+          ARCO_DATAFUSION_PROOF_PROVIDER: ${{ runner.temp }}/governed-delta-datafusion-target/debug/governed-delta-datafusion
+        run: |
+          cargo test --locked -p arco-api --test unity_catalog_table_read_production \
+            datafusion_delta_read:: -- --include-ignored

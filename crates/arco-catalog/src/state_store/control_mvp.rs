@@ -1333,6 +1333,14 @@ impl ControlMvpStateStore {
                     operation: "get_bounded_with_meta",
                 }) => {}
                 Err(arco_core::Error::NotFound(_)) => return Ok(None),
+                Err(arco_core::Error::Storage {
+                    message,
+                    source: None,
+                }) if message == "object exceeds bounded read limit" => {
+                    return Err(invariant_violation(format!(
+                        "control MVP mutable head exceeds {MAX_HEAD_JSON_BYTES} bytes"
+                    )));
+                }
                 Err(error) => return Err(error.into()),
             }
         }
@@ -16006,13 +16014,24 @@ mod tests {
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-utils"))]
 mod fixture_driver {
     use crate as arco_catalog;
     include!(concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/benches/support/durable_maintenance.rs"
     ));
+}
+
+#[cfg(feature = "test-utils")]
+impl DurableMaintenanceWorker {
+    /// Drives an ordinary admitted consolidation in a bounded serial fixture.
+    ///
+    /// # Errors
+    /// Returns the worker's admission and publication errors or retry exhaustion.
+    pub async fn consolidate_fixture(&self) -> Result<Option<ControlMvpMaintenanceOutcome>> {
+        Box::pin(fixture_driver::consolidate_pending(self)).await
+    }
 }
 
 #[cfg(test)]

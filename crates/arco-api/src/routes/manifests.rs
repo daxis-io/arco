@@ -630,7 +630,7 @@ pub(crate) async fn deploy_manifest(
     } else {
         crate::worker_pull_pilot::require_legacy_flow_writes(&state.config)?;
         let (_, fold) = MicroCompactor::new(storage.clone())
-            .load_state()
+            .load_state_for_legacy_effects()
             .await
             .map_err(|error| {
                 crate::orchestration_compaction::map_flow_state_load_error(error, |error| {

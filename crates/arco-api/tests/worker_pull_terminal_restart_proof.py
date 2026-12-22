@@ -1,6 +1,9 @@
-"""Exercise keyed terminal replay across packaged API restarts on loopback S3."""
+"""Exercise keyed replay and accepted wakes across packaged API restarts on loopback S3."""
 
+import base64
 from contextlib import contextmanager
+from datetime import datetime, timezone
+from hashlib import sha256
 import json
 import os
 from pathlib import Path
@@ -20,6 +23,8 @@ KEY = "keyed-terminal-replay"
 RUNS = pilot.BASE + "/runs"
 ACTOR = "worker_pull_pilot_tests::selected_terminal::packaged_terminal_fixture_actor"
 BUCKET = "arco-conformance"
+WAKE_KEY = "keyed-accepted-wake"
+WAKE_CAPABILITY = "worker_pull.immediate_wake.v1"
 
 
 @contextmanager
@@ -42,8 +47,66 @@ def receipt(case, **details):
     print(json.dumps({"case": case, **details}, sort_keys=True), flush=True)
 
 
+def decode_pointer(raw):
+    """Return the exact logical pointer bytes and the claim that wraps them, if any."""
+    value = json.loads(raw)
+    if "claim" not in value:
+        return raw, None
+    assert set(value) == {"envelope_version", "logical_pointer_base64", "claim"}
+    assert value["envelope_version"] == 1
+    assert set(value["claim"]) == {"lease_sequence", "acquisition_id"}
+    return base64.b64decode(value["logical_pointer_base64"], validate=True), value["claim"]
+
+
+def added_versions(before, after):
+    """Return new version IDs by key, after proving that no earlier version was removed."""
+    def identities(inventory):
+        return {(kind, key, version, etag) for kind, key, version, _, etag in inventory}
+
+    old, new = identities(before), identities(after)
+    assert old <= new, f"object versions disappeared: {sorted(old - new)}"
+    added = {}
+    for kind, key, version, _ in new - old:
+        assert kind == "Versions", f"unexpected delete marker on {key}"
+        added.setdefault(key, set()).add(version)
+    return added
+
+
+def assert_frozen_acceptance(frozen, selected, event_ids, run_id, plan_id, digest):
+    """Bind the archived events to the expected run and to their selected publication."""
+    assert len(frozen) == len(selected) == 2
+    for events in (frozen, selected):
+        assert [event["event_id"] for event in events] == event_ids
+        assert [event["data"]["type"] for event in events] == ["run_triggered", "plan_created"]
+        for event in events:
+            assert (event["data"]["run_id"], event["data"]["plan_id"]) == (run_id, plan_id), event["data"]
+    # Publication adds only the digest label and the wake capability to the frozen events.
+    published = json.loads(json.dumps(frozen))
+    published[0]["data"].setdefault("labels", {})["arco.accepted_plan_sha256"] = digest
+    for event in published:
+        event["fold_capabilities"] = sorted({*event.get("fold_capabilities", []), WAKE_CAPABILITY})
+    assert published == selected, "selected events differ from the frozen acceptance"
+
+
+def assert_base_rewrite(before_path, before, after_path, after):
+    before_id = before["base_snapshot"].get("snapshot_id")
+    after_id = after["base_snapshot"].get("snapshot_id")
+    assert after_path != before_path and after["previous_manifest_path"] == before_path
+    assert after["revision_ulid"] != before["revision_ulid"]
+    assert before["l0_count"] + 1 == before["l0_limits"]["max_count"]
+    assert after["l0_count"] == 0 and after["l0_deltas"] == []
+    assert after_id and after_id != before_id
+
+
 def keyed_terminal_replay_survives_packaged_api_restart(binary, digest, actor, root, prefix,
-                                                       rollback=None):
+                                                       rollback=None, direct_base=False,
+                                                       accepted_wake=False):
+    expiry_producer = {"kind": "rust-test-executable", "test": ACTOR}
+    if direct_base or accepted_wake:
+        expected_actor_digest = os.environ["FIXTURE_ACTOR_SHA256"]
+        actor_digest = pilot.sha256(actor)
+        assert actor_digest == expected_actor_digest, (actor, expected_actor_digest, actor_digest)
+        expiry_producer.update(sourceHead=os.environ["SOURCE_HEAD"], sha256=actor_digest)
     endpoint = os.environ["AWS_ENDPOINT"]
     assert endpoint == "http://127.0.0.1:9000"
     aws = shutil.which("aws")
@@ -65,14 +128,19 @@ def keyed_terminal_replay_survives_packaged_api_restart(binary, digest, actor, r
     workspace = f"{prefix}/tenant={pilot.TENANT}/workspace={pilot.WORKSPACE}/"
     pointer = workspace + "state/orchestration/manifest.pointer.json"
 
-    def read_selected(label, inventory):
+    def fetch_version(label, inventory, kind, key, wanted=None):
+        [(version, etag)] = [(version, etag) for entry, obj, version, latest, etag in inventory
+                             if obj == key and entry == "Versions"
+                             and (latest if wanted is None else version == wanted)]
+        path = root / f"{label}-{kind}.json"
+        meta = s3("get-object", "--key", key, "--version-id", version, str(path))
+        assert (meta["VersionId"], meta["ETag"]) == (version, etag)
+        return path, {"version": version, "etag": etag, "sha256": pilot.sha256(path)}
+
+    def read_selected(label, inventory, **details):
         def fetch(kind, key):
-            [(version, etag)] = [(version, etag) for entry, obj, version, latest, etag in inventory
-                                 if obj == key and latest and entry == "Versions"]
-            path = root / f"{label}-{kind}.json"
-            meta = s3("get-object", "--key", key, "--version-id", version, str(path))
-            assert (meta["VersionId"], meta["ETag"]) == (version, etag)
-            return pilot.read(path), {"version": version, "etag": etag, "sha256": pilot.sha256(path)}
+            path, identity = fetch_version(label, inventory, kind, key)
+            return pilot.read(path), identity
 
         selected_pointer, pointer_id = fetch("pointer", pointer)
         path = selected_pointer["manifest_path"]
@@ -81,10 +149,12 @@ def keyed_terminal_replay_survives_packaged_api_restart(binary, digest, actor, r
         assert manifest["manifest_id"] == selected_pointer["manifest_id"]
         receipt(label, pointer=pointer_id, manifest=manifest_id, manifestPath=path,
                 revision=manifest["revision_ulid"], schema=manifest["schema_version"],
-                foldCapabilities=manifest.get("fold_capabilities", []), l0Count=manifest["l0_count"])
+                foldCapabilities=manifest.get("fold_capabilities", []), l0Count=manifest["l0_count"],
+                l0Limit=manifest["l0_limits"]["max_count"],
+                baseSnapshotId=manifest["base_snapshot"].get("snapshot_id"), **details)
         return path, manifest
 
-    def versions():
+    def versions(include_lock=False):
         data = s3("list-object-versions", "--no-paginate", "--prefix", prefix + "/")
         assert not data.get("IsTruncated")
         entries = []
@@ -92,7 +162,7 @@ def keyed_terminal_replay_survives_packaged_api_restart(binary, digest, actor, r
             for entry in data.get(kind, []):
                 assert entry["Key"].startswith(prefix + "/")
                 assert entry["VersionId"] not in ("", "null")
-                if entry["Key"] != lock_key:
+                if include_lock or entry["Key"] != lock_key:
                     entries.append((kind, entry["Key"], entry["VersionId"],
                                     entry["IsLatest"], entry.get("ETag")))
         return sorted(entries)
@@ -114,6 +184,7 @@ def keyed_terminal_replay_survives_packaged_api_restart(binary, digest, actor, r
     pilot.save(config, {
         "tenant": pilot.TENANT, "workspace": pilot.WORKSPACE,
         "storagePrefix": prefix, "host": host,
+        **({"durableWakeDraft": True} if accepted_wake else {}),
     })
     config.chmod(0o600)
     env = {
@@ -139,7 +210,200 @@ def keyed_terminal_replay_survives_packaged_api_restart(binary, digest, actor, r
     def keyed(body, expected, key=KEY):
         return pilot.request(origin, RUNS, user, body, expected, idempotency_key=key)[0]
 
+    def fill_before_base_rewrite(phase, selected):
+        count = selected["l0_count"]
+        limit = selected["l0_limits"]["max_count"]
+        assert 0 <= count < limit <= 10, (phase, count, limit)
+        publications = {}
+        for slot in range(count, limit - 1):
+            new = keyed({"selection": ["proof/beta"]}, 201, key=f"{phase}-fill-{slot}")
+            assert new["created"] is True and new["runId"] not in publications
+            publications[new["runId"]] = new["planId"]
+        return publications
+
+    def accepted_wake_restart():
+        store = f"{endpoint}/{BUCKET}/{prefix}"
+        trace = []
+
+        def call(pid, path, token, body=None, expected=200, **options):
+            result, entry = pilot.request(origin, path, token, body, expected, **options)
+            trace.append({"pid": pid, "method": "GET" if body is None else "POST", **entry})
+            return result
+
+        def selected(label, inventory):
+            path, pointer_id = fetch_version(label, inventory, "pointer", pointer)
+            logical, claim = decode_pointer(path.read_bytes())
+            chosen = json.loads(logical)
+            assert re.fullmatch(r"state/orchestration/manifests/[0-9]{20}\.json", chosen["manifest_path"])
+            path, manifest_id = fetch_version(label, inventory, "manifest",
+                                              workspace + chosen["manifest_path"])
+            manifest = pilot.read(path)
+            assert manifest["manifest_id"] == chosen["manifest_id"]
+            assert manifest["epoch"] == chosen["epoch"]
+            details = {
+                "pointer": pointer_id, "manifest": manifest_id, "manifestPath": chosen["manifest_path"],
+                "logicalPointerSha256": sha256(logical).hexdigest(), "claim": claim,
+                "revision": manifest["revision_ulid"], "epoch": manifest["epoch"],
+            }
+            return logical, claim, chosen, manifest, details
+
+        def assert_transaction(label, before, after, prior_logical, claim, publishes):
+            """Account for each version one claimed transaction adds; return other new keys."""
+            added = added_versions(before, after)
+            # Acquisition and release each write one lock record under the pointer's claim.
+            locks = [pilot.read(fetch_version(f"{label}-{index}", after, "lock", lock_key, version)[0])
+                     for index, version in enumerate(sorted(added.pop(lock_key)))]
+            assert len(locks) == 2, locks
+            for lock in locks:
+                assert lock["sequenceNumber"] == claim["lease_sequence"]
+                assert lock["acquisitionId"] == claim["acquisition_id"]
+            released = pilot.read(fetch_version(f"{label}-released", after, "lock", lock_key)[0])
+            assert released in locks
+            assert datetime.fromisoformat(released["expiresAt"]) < datetime.now(timezone.utc)
+            [current] = [version for kind, key, version, latest, _ in after
+                         if key == pointer and latest and kind == "Versions"]
+            envelopes = added.pop(pointer)
+            assert current in envelopes and len(envelopes) == (2 if publishes else 1), envelopes
+            # A claim wraps the prior logical bytes. A publication then replaces that envelope.
+            [claimed] = envelopes - {current} if publishes else envelopes
+            path, _ = fetch_version(f"{label}-claimed", after, "pointer", pointer, claimed)
+            assert decode_pointer(path.read_bytes()) == (prior_logical, claim)
+            earlier = {key for _, key, *_ in before}
+            assert not earlier & added.keys(), f"{label} rewrote {earlier & added.keys()}"
+            assert all(len(ids) == 1 for ids in added.values()), added
+            unchanged = {pointer, lock_key} | added.keys()
+            assert ([entry for entry in after if entry[1] not in unchanged]
+                    == [entry for entry in before if entry[1] not in unchanged])
+            return sorted(added)
+
+        with api_process(root, binary, digest, origin, env, "accepted") as initial_pid:
+            call(initial_pid, pilot.BASE + "/manifests", user, pilot.manifest(), 201)
+            deployed = versions(include_lock=True)
+            path, _ = fetch_version("deployed", deployed, "pointer", pointer)
+            bootstrap, unclaimed = decode_pointer(path.read_bytes())
+            assert json.loads(bootstrap) == {"bootstrap": "pending-v1"} and unclaimed is None
+            created = call(initial_pid, RUNS, user, intent, 201, idempotency_key=WAKE_KEY)
+            assert set(created) == {"runId", "planId", "state", "created", "createdAt"}
+            assert created["created"] is True and created["state"] == "PENDING"
+            run_id, plan_id = created["runId"], created["planId"]
+
+            barrier = versions(include_lock=True)
+            logical, claim, chosen, accepted, details = selected("accepted", barrier)
+            assert claim["lease_sequence"] == chosen["epoch"]
+            staged = assert_transaction("acceptance", deployed, barrier, bootstrap, claim, True)
+            reservation_key = workspace + "run_keys/" + sha256(WAKE_KEY.encode()).hexdigest()[:40] + ".json"
+            plan_key = workspace + f"accepted_plans/{plan_id}.json"
+            assert {reservation_key, plan_key, workspace + chosen["manifest_path"]} <= set(staged)
+            path, _ = fetch_version("accepted", barrier, "reservation", reservation_key)
+            reservation = pilot.read(path)
+            assert reservation["runKey"] == WAKE_KEY
+            assert (reservation["runId"], reservation["planId"]) == (run_id, plan_id)
+            assert reservation["createdAt"] == created["createdAt"]
+            path, frozen = fetch_version("accepted", barrier, "plan", plan_key)
+            plan_digest = frozen["sha256"]
+            assert reservation["acceptedPlanSha256"] == plan_digest
+            event_ids = [reservation["eventId"], reservation["planEventId"]]
+            frozen_events = pilot.read(path)["events"]
+
+            authority = accepted["worker_pull"]
+            assert set(authority["accepted_runs"]) == {run_id}
+            identity = authority["accepted_runs"][run_id]
+            assert (identity["plan_id"], identity["sha256"]) == (plan_id, plan_digest)
+            assert identity["key"] == f"run:{WAKE_KEY}" and "terminal" not in identity
+            assert identity["wake_marked"] is True
+            wake = identity["wake"]
+            assert re.fullmatch(r"[0-9a-f]{64}", wake["binding_mac"])
+            assert wake == {
+                "generation": 1, "delivery_id": f"wake:{run_id}:1", "pending": True,
+                "acceptance_event_id": event_ids[0], "acceptance_revision": accepted["revision_ulid"],
+                "binding_mac": wake["binding_mac"],
+            }
+            assert WAKE_CAPABILITY in accepted["fold_capabilities"]
+            events = authority["events"]
+            assert_frozen_acceptance(frozen_events, events, event_ids, run_id, plan_id, plan_digest)
+            assert events[0]["data"]["run_key"] == WAKE_KEY
+            assert authority["permits"] == [None, None] and authority["receipts"] == {}
+            assert authority["last_generation"] == 0
+            receipt("accepted-wake-barrier", pid=initial_pid, binarySha256=digest, httpStatus=201,
+                    accept=created, planSha256=plan_digest, eventIds=event_ids, wake=wake,
+                    frozenEvents=[{key: event["data"][key] for key in ("type", "run_id", "plan_id")}
+                                  for event in frozen_events], provisioner=expiry_producer,
+                    stagedKeys=staged, inventoryEntries=len(barrier), store=store, **details)
+
+        assert not Path(f"/proc/{initial_pid}").exists(), "accepted API was not reaped"
+        assert versions(include_lock=True) == barrier, "shutdown changed the accepted authority"
+        receipt("accepted-api-reaped", pid=initial_pid, at=pilot.utc(), requests=len(trace))
+
+        with api_process(root, binary, digest, origin, env, "accepted-replacement") as replacement_pid:
+            assert replacement_pid != initial_pid
+            assert versions(include_lock=True) == barrier, "replacement startup changed the fixture"
+            receipt("replacement-started", pid=replacement_pid, binarySha256=digest,
+                    at=pilot.utc(), inventoryUnchanged=True)
+
+            run_path = f"{RUNS}/{run_id}"
+            run = call(replacement_pid, run_path, user)
+            assert (run["runId"], run["planId"], run["state"]) == (run_id, plan_id, "RUNNING")
+            # The projection stores the acceptance time in milliseconds.
+            accepted_at = datetime.fromisoformat(created["createdAt"])
+            assert datetime.fromisoformat(run["createdAt"]) == accepted_at.replace(
+                microsecond=accepted_at.microsecond // 1000 * 1000)
+            assert run["labels"]["arco.accepted_plan_sha256"] == plan_digest
+            [task] = run["tasks"]
+            assert (task["state"], task["attempt"]) == ("QUEUED", 0) and "startedAt" not in task
+            assert versions(include_lock=True) == barrier, "run read changed durable state"
+            receipt("replacement-read", pid=replacement_pid, httpStatus=200, run=run,
+                    inventoryUnchanged=True)
+
+            reply = call(replacement_pid, pilot.WAKE, host["controlToken"], {})
+            assert (reply["advanced"], reply["immediateWork"], reply["nextDeadline"]) == (1, False, None)
+            advanced = versions(include_lock=True)
+            next_logical, next_claim, next_chosen, successor, details = selected("advanced", advanced)
+            assert next_claim["lease_sequence"] == next_chosen["epoch"] == claim["lease_sequence"] + 1
+            published = assert_transaction("advance", barrier, advanced, logical, next_claim, True)
+            assert workspace + next_chosen["manifest_path"] in published
+            assert reply["observedRevision"] == successor["revision_ulid"] != accepted["revision_ulid"]
+            assert successor["previous_manifest_path"] == chosen["manifest_path"]
+            assert next_chosen["parent_pointer_hash"] == "sha256:" + sha256(logical).hexdigest()
+            updated = successor["worker_pull"]
+            assert updated["config_id"] == authority["config_id"]
+            assert updated["accepted_runs"] == {run_id: identity}
+            assert updated["permits"] == [None, None] and updated["receipts"] == {}
+            assert updated["last_generation"] == 0
+            [event] = updated["events"]
+            dispatch = event["data"]
+            assert (dispatch["type"], dispatch["run_id"], dispatch["task_key"], dispatch["attempt"]) == (
+                "dispatch_requested", run_id, task["taskKey"], 1)
+            assert dispatch["attempt_id"] and dispatch["dispatch_id"]
+            receipt("replacement-advance", pid=replacement_pid, httpStatus=200, reply=reply,
+                    dispatch=dispatch, wake=updated["accepted_runs"][run_id]["wake"],
+                    acceptedIdentityUnchanged=True, publishedKeys=published, **details)
+
+            replay = call(replacement_pid, RUNS, user, intent, idempotency_key=WAKE_KEY)
+            assert replay == {**created, "created": False, "state": "RUNNING"}, replay
+            replayed = versions(include_lock=True)
+            final_logical, final_claim, _, final, details = selected("replayed", replayed)
+            assert final_logical == next_logical and final == successor
+            assert final_claim["lease_sequence"] == next_claim["lease_sequence"] + 1
+            assert assert_transaction("replay", advanced, replayed, next_logical, final_claim, False) == []
+            receipt("replacement-replay", pid=replacement_pid, httpStatus=200, replay=replay,
+                    logicalPointerUnchanged=True, manifestUnchanged=True,
+                    otherVersionsUnchanged=True, **details)
+
+        assert [(entry["pid"], entry["method"], entry["path"], entry["httpStatus"]) for entry in trace] == [
+            (initial_pid, "POST", pilot.BASE + "/manifests", 201), (initial_pid, "POST", RUNS, 201),
+            (replacement_pid, "GET", run_path, 200), (replacement_pid, "POST", pilot.WAKE, 200),
+            (replacement_pid, "POST", RUNS, 200),
+        ]
+        receipt("accepted-wake-http-order", requests=trace)
+        print(f"keyed_accepted_wake_survives_packaged_api_restart passed "
+              f"(pids={initial_pid},{replacement_pid}, binary_sha256={digest}, store={store}, "
+              f"claims={claim['lease_sequence']},{next_claim['lease_sequence']},"
+              f"{final_claim['lease_sequence']})", flush=True)
+
     fixture()
+    if accepted_wake:
+        accepted_wake_restart()
+        return
     with api_process(root, binary, digest, origin, env, "initial") as initial_pid:
         pilot.request(origin, pilot.BASE + "/manifests", user, pilot.manifest(), 201)
         created = keyed(intent, 201)
@@ -166,7 +430,13 @@ def keyed_terminal_replay_survives_packaged_api_restart(binary, digest, actor, r
         assert keyed(intent, 200) == expected
 
         assert s3("head-object", "--key", lock_key)["VersionId"] not in ("", "null")
-        fixture(ARCO_TERMINAL_FIXTURE_RUN_ID=run_id)
+        expiry_env = {"ARCO_TERMINAL_FIXTURE_RUN_ID": run_id}
+        if direct_base:
+            _, settled = read_selected("current-settled-before-fill", versions())
+            current_fill = fill_before_base_rewrite("current", settled)
+            pre_expiry_path, pre_expiry = read_selected("current-before-expiry", versions())
+            expiry_env["ARCO_TERMINAL_FIXTURE_DIRECT_BASE"] = "1"
+        fixture(**expiry_env)
         pilot.request(origin, run_path, user, expected=404)
         durable = versions()
         head = s3("head-object", "--key", pointer)
@@ -177,14 +447,21 @@ def keyed_terminal_replay_survives_packaged_api_restart(binary, digest, actor, r
             assert versions() == durable, "current replay after expiry changed durable state"
 
     if rollback:
-        before_path, before = read_selected("current-expiry", durable)
+        before_path, before = read_selected("current-expiry", durable, producer=expiry_producer)
+        if direct_base:
+            assert_base_rewrite(pre_expiry_path, pre_expiry, before_path, before)
         authority = before["worker_pull"]
         identity = authority["accepted_runs"][run_id]
         assert (identity["plan_id"], identity["terminal"]) == (expected["planId"], 1)
+        if direct_base:
+            pre_identity = pre_expiry["worker_pull"]["accepted_runs"][run_id]
+            assert "terminal" not in pre_identity and identity == {**pre_identity, "terminal": 1}
         assert authority["permits"] == [None, None]
         receipt("current-settled", pid=initial_pid, accept=created, replay=expired_replay,
                 httpStatus=200, projectionStatus=404, selectedTerminal=identity["terminal"],
-                attemptId=envelope["attemptId"], store=f"{endpoint}/{BUCKET}/{prefix}")
+                attemptId=envelope["attemptId"], store=f"{endpoint}/{BUCKET}/{prefix}",
+                binarySha256=digest, apiRole="settlement-and-replay",
+                fillCount=len(current_fill) if direct_base else 0)
 
         old_binary, old_digest = rollback
         with api_process(root, old_binary, old_digest, origin, env, "rollback") as old_pid:
@@ -192,46 +469,68 @@ def keyed_terminal_replay_survives_packaged_api_restart(binary, digest, actor, r
             pilot.request(origin, run_path, user, expected=404)
             assert versions() == durable, "old startup changed the fixture"
             fallback = keyed(intent, 200)
-            receipt("old-exact-replay", pid=old_pid, httpStatus=200, projectionStatus=404,
-                    replay=fallback)
-            assert fallback == {**expected, "state": "PENDING", "stateUnavailable": True}
+            assert fallback == {**expected, "state": "PENDING", "stateUnavailable": True}, fallback
             assert versions() == durable, "old exact replay changed durable state"
+            receipt("old-exact-replay", pid=old_pid, binarySha256=old_digest, httpStatus=200,
+                    projectionStatus=404, replay=fallback)
             conflict = keyed({**intent, "labels": {"changed": "intent"}}, 409)
             assert conflict["details"]["conflictType"] == "RUN_KEY_FINGERPRINT_MISMATCH"
             assert conflict["details"]["existingRunId"] == run_id
             assert versions() == durable, "old conflicting replay changed durable state"
             receipt("old-changed-intent", httpStatus=409, details=conflict["details"])
 
+            parent_path, parent = before_path, before
+            old_fill = {}
+            if direct_base:
+                old_fill = fill_before_base_rewrite("old", before)
+                parent_path, parent = read_selected("old-before-rewrite", versions())
             fresh = keyed({"selection": ["proof/beta"]}, 201, key="rollback-independent-run")
             fresh_id = fresh["runId"]
-            receipt("old-independent-accept", httpStatus=201, accept=fresh)
-            assert fresh["created"] is True and fresh_id != run_id
+            assert fresh["created"] is True and fresh_id not in authority["accepted_runs"]
+            assert fresh_id not in old_fill
             assert fresh["planId"] != expected["planId"]
             visible, _ = pilot.request(origin, f"{RUNS}/{fresh_id}", user)
             assert (visible["runId"], visible["planId"]) == (fresh_id, fresh["planId"])
             pilot.request(origin, run_path, user, expected=404)
+            receipt("old-independent-accept", httpStatus=201, accept=fresh, readbackStatus=200,
+                    readbackRunId=visible["runId"], readbackPlanId=visible["planId"],
+                    originalProjectionStatus=404, fillCount=len(old_fill))
             advanced = versions()
             assert any(kind == "Versions" and key == pointer and latest and version != head["VersionId"]
                        for kind, key, version, latest, _ in advanced), "old API did not advance the pointer"
-            after_path, after = read_selected("old-publication", advanced)
-            assert after_path != before_path and after["previous_manifest_path"] == before_path
-            assert after["revision_ulid"] != before["revision_ulid"]
-            assert after["l0_count"] == before["l0_count"] + 1
-            assert after["base_snapshot"] == before["base_snapshot"]
+            after_path, after = read_selected("old-publication", advanced, producer={
+                "kind": "old-packaged-api", "pid": old_pid, "sha256": old_digest,
+            })
+            if direct_base:
+                assert_base_rewrite(parent_path, parent, after_path, after)
+                fixture(ARCO_TERMINAL_FIXTURE_RUN_ID=run_id,
+                        ARCO_TERMINAL_FIXTURE_CHECK_REVISION=after["revision_ulid"])
+                original_objects = {
+                    workspace + "run_keys/" + sha256(KEY.encode()).hexdigest()[:40] + ".json",
+                    workspace + f"accepted_plans/{expected['planId']}.json",
+                }
+                originals = [entry for entry in durable if entry[1] in original_objects]
+                assert {key for kind, key, _, latest, _ in originals
+                        if kind == "Versions" and latest} == original_objects
+                assert [entry for entry in advanced if entry[1] in original_objects] == originals
+            else:
+                assert after_path != before_path and after["previous_manifest_path"] == before_path
+                assert after["revision_ulid"] != before["revision_ulid"]
+                assert after["l0_count"] == before["l0_count"] + 1
+                assert after["base_snapshot"] == before["base_snapshot"]
             updated = after["worker_pull"]
             assert updated["config_id"] == authority["config_id"]
             assert updated["receipts"] == authority["receipts"]
             assert updated["permits"] == authority["permits"]
             assert updated["last_generation"] == authority["last_generation"]
-            assert set(updated["accepted_runs"]) == set(authority["accepted_runs"]) | {fresh_id}
-            assert updated["accepted_runs"][fresh_id]["plan_id"] == fresh["planId"]
+            admissions = {**old_fill, fresh_id: fresh["planId"]}
+            assert set(updated["accepted_runs"]) == set(authority["accepted_runs"]) | admissions.keys()
+            for new_id, plan_id in admissions.items():
+                assert updated["accepted_runs"][new_id]["plan_id"] == plan_id
             events = [(event["data"]["type"], event["data"]["run_id"])
                       for event in updated["events"]]
             assert events == [("run_triggered", fresh_id), ("plan_created", fresh_id)]
             preserved = updated["accepted_runs"].get(run_id)
-            receipt("old-authority", selectedTerminal=(preserved or {}).get("terminal"),
-                    originalIdentityPreserved=preserved == identity, originalClaimsUnchanged=True,
-                    selectedEvents=events)
 
         with api_process(root, binary, digest, origin, env, "restored") as restored_pid:
             assert restored_pid not in (initial_pid, old_pid)
@@ -239,12 +538,18 @@ def keyed_terminal_replay_survives_packaged_api_restart(binary, digest, actor, r
             assert versions() == advanced, "current restart changed old selected state"
             restored = keyed(intent, 200)
             assert versions() == advanced, "restored exact replay changed durable state"
-            receipt("current-restored", pid=restored_pid, httpStatus=200, replay=restored,
-                    projectionStatus=404, durableInventoryUnchanged=True)
             assert preserved == identity and restored == expected, (
                 f"old writer changed original terminal identity or replay: expected {expected}, "
-                f"got {restored}; terminal={(preserved or {}).get('terminal')}"
+                f"got {restored}; selected identity before={identity}, after={preserved}"
             )
+            base_checks = ({"originalDispatchAbsent": True, "originalAcceptanceVersionsUnchanged": True}
+                           if direct_base else {})
+            receipt("old-authority", selectedTerminal=preserved["terminal"],
+                    originalIdentityPreserved=True, originalClaimsUnchanged=True,
+                    selectedEvents=events, directBaseRewrite=direct_base, **base_checks)
+            receipt("current-restored", pid=restored_pid, binarySha256=digest,
+                    httpStatus=200, replay=restored, projectionStatus=404,
+                    durableInventoryUnchanged=True)
         return
 
     with api_process(root, binary, digest, origin, env, "replacement") as replacement_pid:
@@ -266,7 +571,17 @@ def keyed_terminal_replay_survives_packaged_api_restart(binary, digest, actor, r
 if __name__ == "__main__":
     assert not sys.flags.optimize
     binary_arg, digest, actor_arg, root_arg, prefix, *rollback_args = sys.argv[1:]
+    accepted_wake = rollback_args == ["--accepted-wake"]
+    if accepted_wake:
+        rollback_args.pop()
+    direct_base = rollback_args[-1:] == ["--direct-base"]
     scenario = "rollback" if rollback_args else "restart"
+    if direct_base:
+        rollback_args.pop()
+        assert len(rollback_args) == 2
+        scenario = "rollback-base"
+    elif accepted_wake:
+        scenario = "accepted-wake"
     assert re.fullmatch(rf"conformance/s3/terminal-{scenario}-[0-9]+-[0-9]+", prefix)
     binary = Path(binary_arg).resolve(strict=True)
     assert pilot.sha256(binary) == digest
@@ -279,5 +594,5 @@ if __name__ == "__main__":
         rollback = old_binary, old_digest
     keyed_terminal_replay_survives_packaged_api_restart(
         binary, digest, Path(actor_arg).resolve(strict=True), Path(root_arg).resolve(strict=True), prefix,
-        rollback,
+        rollback, direct_base, accepted_wake,
     )

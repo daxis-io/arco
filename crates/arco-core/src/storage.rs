@@ -149,6 +149,17 @@ pub struct ClassifiedBytes {
 /// The contract is designed for cloud object storage semantics.
 #[async_trait]
 pub trait StorageBackend: Send + Sync + std::any::Any {
+    /// Whether versions from body-bound reads identify the exact atomic
+    /// `MatchesVersion` predicate and can never match again after replacement,
+    /// deletion, or restoration of the same bytes at the same key.
+    ///
+    /// Distinct returned versions must mean distinct effective CAS predicates.
+    /// In particular, a version identifier accompanying a reusable `If-Match`
+    /// `ETag` does not qualify. Wrappers must preserve the guarantee end to end.
+    fn has_non_reusable_version_cas(&self) -> bool {
+        false
+    }
+
     /// Matches an effective signed, path-style R2 endpoint and bucket with bounded listing.
     /// This identifies adapter configuration only. It supplies no bucket policy evidence.
     fn matches_r2_authority(&self, _endpoint: &str, _bucket: &str) -> bool {
@@ -372,6 +383,18 @@ struct StoredObject {
     last_modified: DateTime<Utc>,
 }
 
+impl StoredObject {
+    fn metadata(&self, path: &str) -> ObjectMeta {
+        ObjectMeta {
+            path: path.to_string(),
+            size: self.data.len() as u64,
+            version: self.version.to_string(),
+            last_modified: Some(self.last_modified),
+            etag: Some(format!("\"{}\"", self.version)),
+        }
+    }
+}
+
 impl MemoryBackend {
     /// Creates a new empty memory backend.
     #[must_use]
@@ -417,6 +440,31 @@ impl MemoryBackend {
 
 #[async_trait]
 impl StorageBackend for MemoryBackend {
+    fn has_non_reusable_version_cas(&self) -> bool {
+        true
+    }
+
+    async fn get_bounded_with_meta(
+        &self,
+        path: &str,
+        max_bytes: usize,
+    ) -> Result<(Bytes, ObjectMeta)> {
+        let object = self
+            .objects
+            .read()
+            .map_err(|_| Error::Internal {
+                message: "lock poisoned".into(),
+            })?
+            .get(path)
+            .cloned();
+        let object = object.ok_or_else(|| Error::NotFound(format!("object not found: {path}")))?;
+        if object.data.len() > max_bytes {
+            return Err(Error::storage("object exceeds bounded read limit"));
+        }
+        let metadata = object.metadata(path);
+        Ok((object.data, metadata))
+    }
+
     async fn get_range_with_ownership(
         &self,
         path: &str,
@@ -502,7 +550,13 @@ impl StorageBackend for MemoryBackend {
             WritePrecondition::None => {}
         }
 
-        let new_version = self.next_version.fetch_add(1, Ordering::SeqCst) + 1;
+        let new_version = self
+            .next_version
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |version| {
+                version.checked_add(1)
+            })
+            .map_err(|_| Error::storage("memory object version exhausted"))?
+            + 1;
         objects.insert(
             path.to_string(),
             StoredObject {
@@ -588,13 +642,7 @@ impl StorageBackend for MemoryBackend {
             message: "lock poisoned".into(),
         })?;
 
-        Ok(objects.get(path).map(|obj| ObjectMeta {
-            path: path.to_string(),
-            size: obj.data.len() as u64,
-            version: obj.version.to_string(),
-            last_modified: Some(obj.last_modified),
-            etag: Some(format!("\"{}\"", obj.version)),
-        }))
+        Ok(objects.get(path).map(|object| object.metadata(path)))
     }
 
     async fn signed_url(&self, path: &str, expiry: Duration) -> Result<String> {
@@ -653,6 +701,31 @@ mod tests {
         async fn signed_url(&self, path: &str, expiry: Duration) -> Result<String> {
             self.inner.signed_url(path, expiry).await
         }
+    }
+
+    #[tokio::test]
+    async fn memory_bounded_read_returns_the_observed_version() -> Result<()> {
+        let backend = MemoryBackend::new();
+        assert!(matches!(
+            backend.get_bounded_with_meta("head", 3).await,
+            Err(Error::NotFound(_))
+        ));
+        let data = Bytes::from_static(b"new");
+        let WriteResult::Success { version } = backend
+            .put("head", data.clone(), WritePrecondition::DoesNotExist)
+            .await?
+        else {
+            panic!("could not seed an empty store");
+        };
+        assert!(matches!(
+            backend.get_bounded_with_meta("head", 2).await,
+            Err(Error::Storage { .. })
+        ));
+        let (bytes, meta) = backend.get_bounded_with_meta("head", 3).await?;
+        assert_eq!(bytes, data);
+        assert_eq!(meta.size, 3);
+        assert_eq!(meta.version, version);
+        Ok(())
     }
 
     #[tokio::test]

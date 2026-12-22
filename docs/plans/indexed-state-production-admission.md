@@ -108,6 +108,22 @@ sources, writer/root generations and the selected lineage throughout.
 | D: delivery and lifecycle | Existing worker/ACK/trim integration, protected-root GC and restore/migration fences | Crash redrain, ACK-before-trim ordering, retained token/receipt safety during reclamation, process death and competing writers through restore/cutover |
 | E: maintained qualification | Matched serial, sustained concurrent, cold/multi-scope and cardinality workloads | All attempted foreground work and drained maintenance charged; exact fresh reads and retries; p50/p95/p99, backlog and request/byte ledgers; no qualification from a warm scratch test alone |
 
+The experimental allocation owner can open a catalog-owned schema writer on a
+ready indexed metastore. The writer uses the existing schema interpreter and
+receipt and projection codecs. A trusted embedder must supply the latest
+enforcing authorizer for the exact caller metastore on every attempt. The
+schema, name index, bound receipt, and audit projection intent publish through
+one conditional HEAD PUT. A lost response requires a fresh allow and the exact
+original receipt and selected revision before it can return success. The indexed
+intent stores the audit payload as inline JSON within the point-value bound.
+It retains the source identity and existing logical projection contract.
+
+This library command requires an existing parent catalog and active format
+marker. Tests arrange those through fixture setup. HTTP routing, a production
+exact-metastore permission source, denied-decision delivery, retained
+StateToken issuance, and indexed projection drain and reclamation remain
+separate from the library command.
+
 Slice A uses private optional `ControlManifest` evidence, preserving model tokens
 without a witness and identity-only token equality. A borrowed reader input
 binds the exact backend, physical root, scope and configured format. Manifest
@@ -131,6 +147,24 @@ that the underlying objects remain present. Coordinated root protection and
 production reclamation integration remain necessary before production issuance.
 
 ## Performance interpretation
+
+### Publication time for ordinary token reads
+
+The opt-in indexed point writer can record its clock sample in the selected
+revision token in the same conditional HEAD PUT. The sample comes from the
+trusted writer immediately before publication. Full token membership binds the
+time to that revision. Packing and checkpointing carry the original token
+forward unchanged. Untimed records keep their wire encoding and cannot supply
+historical time evidence. Older readers reject the new field when they encounter
+a timed token.
+
+The indexed point reader can apply the existing control source window to a
+historical token using one coherent journal selection and bounded point reads.
+It checks the window before reading values and rechecks it before returning
+them. A token that was current in the selected HEAD remains readable under the
+current-state rule. The read creates no pin and does no dependency inventory.
+Maintenance still retains all indexed history. Production issuance needs
+reclamation to honor the same window, including clock skew and explicit pins.
 
 The experimental write and maintenance changes have bounded provider evidence,
 but have not replaced the production format-9 materialization/clone/checksum
@@ -188,3 +222,11 @@ Production StateToken issuance, authority-domain/layout selection, persisted
 reference dispatch, migration/restore fencing and the full CatalogAuthority
 writer are still required. The immutable pin cannot be relabeled as an existing
 control-manifest witness. Authorization remains a fresh catalog-owner decision.
+
+The opt-in allocator now bootstraps the framed indexed journal for fresh
+metastores. Its checked backend can be composed with `IndexedCaptureStore` to
+save and protect an exact earlier revision after packing or checkpointing.
+Historical capture uses the existing source window and explicitly registers
+the selected revision's dependencies. This advances slice B for saved sources.
+The production token issuer still needs a retention path with bounded foreground
+work. The full dependency inventory belongs to explicit protection.

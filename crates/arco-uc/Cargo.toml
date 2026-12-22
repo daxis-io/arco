@@ -19,7 +19,7 @@ workspace = true
 default = ["jwt-aws-lc"]
 full = ["gcp", "aws", "azure"]
 gcp = ["arco-core/gcp", "arco-catalog/gcp", "dep:gcp_auth"]
-aws = ["arco-core/aws", "arco-catalog/aws"]
+aws = ["arco-core/aws", "arco-catalog/aws", "dep:aws-config", "dep:aws-sdk-sts"]
 azure = ["arco-core/azure", "arco-catalog/azure"]
 jwt-aws-lc = ["arco-core/jwt-aws-lc", "arco-catalog/jwt-aws-lc", "arco-delta/jwt-aws-lc"]
 jwt-rust-crypto = ["jwt-aws-lc"]
@@ -67,6 +67,10 @@ tracing = { workspace = true }
 
 # Credential vending (GCS OAuth2) - optional, enabled by `gcp` feature
 gcp_auth = { workspace = true, optional = true }
+
+# AWS STS table read sessions
+aws-config = { version = "1.15.0", default-features = false, features = ["default-https-client", "rt-tokio"], optional = true }
+aws-sdk-sts = { version = "1.134.0", default-features = false, features = ["default-https-client", "rt-tokio"], optional = true }
 
 [dev-dependencies]
 tokio-test = { workspace = true }

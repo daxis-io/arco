@@ -6,6 +6,7 @@ on:
     paths:
       - '.github/workflows/catalog-shared-selector-s3.yml'
       - '.github/scripts/catalog_shared_selector_*.py'
+      - '.github/scripts/catalog_shared_selector_aws.md'
       - 'scripts/tests/test_catalog_shared_selector_*.py'
       - 'crates/arco-catalog/**'
       - 'crates/arco-storage-*/**'
@@ -50,6 +51,11 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.event.pull_request.head.sha }}
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.11'
+      - name: Exercise the offline Linux launcher and receipt verifier
+        run: python3 -m unittest discover -s scripts/tests -p 'test_catalog_shared_selector_*.py'
       - uses: dtolnay/rust-toolchain@4be9e76fd7c4901c61fb841f559994984270fce7 # stable
         with:
           toolchain: 1.95.0
@@ -58,7 +64,6 @@ jobs:
         with:
           cache-targets: 'false'
       - run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
-      - run: python3 -m unittest discover -s scripts/tests -p 'test_catalog_shared_selector_*.py'
       - name: Qualify stock and fixture selector writes
         env:
           AWS_ENDPOINT: http://127.0.0.1:9000

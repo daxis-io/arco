@@ -1,5 +1,7 @@
 //! Allocation and physical placement of Arco-owned managed Delta tables.
 
+pub mod retirement;
+
 use std::sync::Arc;
 
 use arco_core::storage::{StorageBackend, WritePrecondition, WriteResult};
@@ -139,6 +141,12 @@ impl ManagedDeltaStorage {
             prefix: prefix.to_string(),
             backend: open_bucket(&format!("s3://{bucket}"))?,
         })
+    }
+
+    /// Checks whether a candidate path overlaps the configured analytical root.
+    #[must_use]
+    pub fn overlaps_path(&self, path: &GovernedPath) -> bool {
+        self.root.overlaps(path)
     }
 
     pub(crate) fn root_uri(&self) -> String {

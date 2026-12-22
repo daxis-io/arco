@@ -602,7 +602,7 @@ impl Authority {
         &self,
         rows: BTreeMap<String, (Vec<u8>, Option<i64>)>,
     ) -> Result<Token> {
-        if rows.len() > 400_002 {
+        if rows.len() > 400_004 {
             return Err(Error::Backpressure("fixture history row bound"));
         }
         self.initialize_fixture_cells(rows).await

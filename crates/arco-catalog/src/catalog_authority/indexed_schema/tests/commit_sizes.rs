@@ -3,10 +3,12 @@
 use super::*;
 use crate::authz::formats::{FormatAccess, load_format_gate};
 use crate::catalog_authority::{
-    SCHEMA_KIND, SchemaRecordV1, create_schema as interpret_create, name_index_key, object_key,
+    CATALOG_KIND, CatalogRecordV1, OBJECT_KEY_TAG, SCHEMA_KIND, SchemaRecordV1,
+    create_schema as interpret_create, name_index_key, object_key,
 };
 use arco_core::ReplayBinding;
 use arco_indexed_state::{HEAD, head_frame};
+use serde::{Deserialize, de::IgnoredAny};
 
 const NOW: i64 = 1_700_000_000_000;
 const HEAD_LIMIT: usize = 256 * 1024;
@@ -92,24 +94,34 @@ impl Fixture {
 
     async fn seed(&self, count: usize, history: bool) -> Bytes {
         let mut rows = FixtureRows::new();
+        let mut sequence = 0;
         for (raw, bytes) in schema_fixture_rows(count).unwrap() {
-            if history && raw.starts_with(&[crate::catalog_authority::OBJECT_KEY_TAG, SCHEMA_KIND])
-            {
-                let schema: SchemaRecordV1 = serde_json::from_slice(&bytes).unwrap();
-                let sequence = schema
-                    .id
-                    .strip_prefix("seed_")
-                    .unwrap()
-                    .parse::<u64>()
-                    .unwrap()
-                    + 1;
-                let command = self.frozen(&schema.id, &schema.name, None);
+            if history && raw.starts_with(&[OBJECT_KEY_TAG]) {
+                sequence += 1;
+                let (command, response) = if raw.starts_with(&[OBJECT_KEY_TAG, CATALOG_KIND]) {
+                    let catalog: CatalogRecordV1 = serde_json::from_slice(&bytes).unwrap();
+                    let command = self.freeze(
+                        "create_catalog",
+                        &catalog.id,
+                        FrozenCommand::CreateCatalog {
+                            id: catalog.id.clone(),
+                            name: catalog.name.clone(),
+                            description: None,
+                            properties: None,
+                            storage_root: None,
+                        },
+                    );
+                    (command, MutationResponseV1::Catalog(catalog))
+                } else {
+                    let schema: SchemaRecordV1 = serde_json::from_slice(&bytes).unwrap();
+                    let command = self.frozen(&schema.id, &schema.name, None);
+                    (command, MutationResponseV1::Schema(schema))
+                };
                 let source = CommitSource {
                     scope: self.scope.clone(),
                     sequence,
                     manifest_id: format!("{sequence:064x}"),
                 };
-                let response = MutationResponseV1::Schema(schema);
                 let records =
                     records(&command, &response, &source, &self.binding(&command)).unwrap();
                 rows.insert(
@@ -120,7 +132,7 @@ impl Fixture {
             }
             rows.insert(key(&raw), (bytes.to_vec(), None));
         }
-        assert_eq!(rows.len(), 2 + count * if history { 4 } else { 2 });
+        assert_eq!(rows.len(), (count + 1) * if history { 4 } else { 2 });
         self.packed(rows).await
     }
 
@@ -133,14 +145,19 @@ impl Fixture {
             properties: None,
             storage_root: None,
         };
-        let mut frozen = freeze_mutation(
-            "create_schema",
-            &command,
-            WriteOptions::with_idempotency(id),
-        )
-        .unwrap();
+        self.freeze("create_schema", id, command)
+    }
+
+    fn freeze(&self, family: &'static str, id: &str, command: FrozenCommand) -> FrozenMutation {
+        let mut frozen =
+            freeze_mutation(family, &command, WriteOptions::with_idempotency(id)).unwrap();
         frozen.occurred_at_ms = NOW;
         frozen.actor = "alice".into();
+        let (securable, privilege) = if family == "create_schema" {
+            ("CATALOG:parent-id", "CREATE_SCHEMA")
+        } else {
+            ("METASTORE:indexed-catalog", "CREATE_CATALOG")
+        };
         frozen.decision_audit = Some(Box::new(DecisionAuditRecord::new_fixture(
             "01HF7YAT000000000000000000",
             chrono::DateTime::from_timestamp_millis(NOW).unwrap(),
@@ -149,13 +166,13 @@ impl Fixture {
                 scope: DecisionAuditScope::new(self.storage.scope()),
                 request_id: "00000000-0000-7000-8000-000000000000".into(),
                 principal: "alice".into(),
-                securable: "CATALOG:parent-id".into(),
-                privilege: "CREATE_SCHEMA".into(),
+                securable: securable.into(),
+                privilege: privilege.into(),
                 reason: "requirements_satisfied".into(),
                 allow_via: Some("v2".into()),
                 watermark: "granted".into(),
                 identity_cut: None,
-                operation: "create_schema".into(),
+                operation: family.into(),
             },
         )));
         frozen
@@ -334,6 +351,12 @@ fn records(
     })
 }
 
+#[derive(Deserialize)]
+enum MeasuredPage {
+    Leaf(Vec<(String, IgnoredAny)>),
+    Branch(Vec<IgnoredAny>),
+}
+
 fn sample(
     case: &str,
     action: &str,
@@ -355,29 +378,29 @@ fn sample(
         if old.contains_key(digest) {
             continue;
         }
-        let page: serde_json::Value = serde_json::from_slice(bytes).unwrap();
-        let kind = if let Some(rows) = page["Leaf"].as_array() {
-            let mut families = rows.iter().map(|row| {
-                let name = row[0].as_str().unwrap();
-                if name.starts_with("outbox/") {
-                    2
-                } else if name.starts_with(&receipt_prefix) {
-                    1
-                } else {
-                    0
-                }
-            });
-            let first = families.next().unwrap();
-            if families.all(|kind| kind == first) {
-                first
-            } else {
-                4
+        let kind = match serde_json::from_slice(bytes).unwrap() {
+            MeasuredPage::Branch(children) => {
+                assert!(!children.is_empty());
+                3
             }
-        } else {
-            assert!(page["Branch"].is_array());
-            3
+            MeasuredPage::Leaf(rows) => {
+                let mut families = rows.iter().map(|name_and_cell| {
+                    let name = &name_and_cell.0;
+                    if name.starts_with("outbox/") {
+                        2
+                    } else {
+                        usize::from(name.starts_with(&receipt_prefix))
+                    }
+                });
+                let first = families.next().unwrap();
+                if families.all(|kind| kind == first) {
+                    first
+                } else {
+                    4
+                }
+            }
         };
-        split[kind] += bytes.len();
+        *split.get_mut(kind).unwrap() += bytes.len();
     }
     let new: usize = split.iter().sum();
     assert!(new > 0);

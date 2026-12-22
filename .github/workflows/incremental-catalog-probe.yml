@@ -2,6 +2,11 @@ name: Incremental Catalog Probe
 
 on:
   workflow_dispatch:
+    inputs:
+      checked-schema-release:
+        description: Build and rehearse the checked schema Linux actor in release mode
+        type: boolean
+        default: false
   pull_request:
     branches: [main, experiment/incremental-catalog-state, experiment/indexed-production-schema, experiment/indexed-schema-commit-records, perf/indexed-marker-reuse-s3, experiment/put-path-isolation, experiment/compact-indexed-v3, experiment/bounded-pack-consolidation, experiment/consolidation-s3, experiment/indexed-history-checkpoint, perf/combined-maintenance-cache, perf/maintenance-successor, perf/payload-matched-put-controls, refactor/authority-token-evidence, experiment/framed-head-envelope, test/catalog-optimization-correctness, perf/framed-head-single-validation, perf/indexed-exact-batch-reads, refactor/indexed-state-library, experiment/indexed-coordinated-capture, experiment/indexed-capture-dependencies, experiment/indexed-resumable-inventory, perf/consume-validated-catalog-state, feat/metastore-catalog-allocation]
     paths:
@@ -29,7 +34,7 @@ concurrency:
 jobs:
   indexed-protocol:
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: ${{ inputs.checked-schema-release && 60 || 30 }}
     env:
       CARGO_PROFILE_DEV_DEBUG: 0
       CARGO_INCREMENTAL: 0
@@ -51,6 +56,7 @@ jobs:
       - name: Install protobuf compiler
         run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
       - name: Measure matched Catalog fold cost and verify HTTP shape
+        if: "!inputs.checked-schema-release"
         env:
           EXPECTED_HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
         run: |
@@ -76,6 +82,7 @@ jobs:
           sha256sum --check receipts/binary.sha256 receipts/fold-cost.sha256
           git diff --exit-code
       - name: Verify the indexed schema command and measure storage work
+        if: "!inputs.checked-schema-release"
         run: |
           set -euo pipefail
           export CARGO_TARGET_DIR="$RUNNER_TEMP/indexed-catalog-target"
@@ -83,12 +90,21 @@ jobs:
             cargo test --locked -p arco-catalog --features test-utils,experimental-indexed-capture \
               --lib -j 2 catalog_authority::indexed_schema::tests 2>&1 | tee receipts/indexed-schema-command.log
       - name: Measure the checked schema command on versioned loopback S3
+        env:
+          EXPECTED_HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
+          CHECKED_SCHEMA_RELEASE: ${{ inputs.checked-schema-release }}
         run: |
           set -euo pipefail
           export CARGO_TARGET_DIR="$RUNNER_TEMP/indexed-catalog-target"
-          mkdir -p "$RUNNER_TEMP/checked-schema-actor"
-          cargo test --locked -p arco-catalog --features test-utils,experimental-indexed-capture \
-            --lib --no-run --message-format json -j 2 > "$RUNNER_TEMP/checked-schema-build.jsonl"
+          mkdir -p receipts "$RUNNER_TEMP/checked-schema-actor"
+          test "$(git rev-parse HEAD)" = "$EXPECTED_HEAD"
+          git rev-parse HEAD > receipts/source-sha.txt
+          build=(cargo test --locked -p arco-catalog --features 'test-utils,experimental-indexed-capture'
+            --lib --no-run --message-format json -j 2)
+          if [[ "$CHECKED_SCHEMA_RELEASE" == true ]]; then
+            build+=(--release)
+          fi
+          "${build[@]}" > "$RUNNER_TEMP/checked-schema-build.jsonl"
           actor="$(jq -er 'select(.reason == "compiler-artifact" and .target.name == "arco_catalog" and .profile.test and .executable != null) | .executable' "$RUNNER_TEMP/checked-schema-build.jsonl")"
           bundle="$RUNNER_TEMP/checked-schema-actor"
           install -m 755 "$actor" "$bundle/checked-schema-s3"
@@ -97,7 +113,8 @@ jobs:
             git rev-parse 'HEAD^{tree}'
             rustc -vV
             sha256sum Cargo.lock rust-toolchain.toml
-            printf '%s\n' 'cargo test --locked -p arco-catalog --features test-utils,experimental-indexed-capture --lib --no-run'
+            printf '%q ' "${build[@]}"
+            printf '\n'
           } > "$bundle/build.txt"
           (cd "$bundle" && sha256sum checked-schema-s3 > binary.sha256 && sha256sum --check binary.sha256)
           cp "$bundle/binary.sha256" receipts/checked-schema-s3-binary.sha256
@@ -119,10 +136,11 @@ jobs:
       - name: Retain the checked schema Linux actor
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: checked-schema-s3-linux-${{ github.run_id }}-${{ github.run_attempt }}
+          name: checked-schema-s3-linux-${{ inputs.checked-schema-release && 'release' || 'dev' }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/checked-schema-actor/
           retention-days: 7
       - name: Check the experimental protocol
+        if: "!inputs.checked-schema-release"
         run: |
           set -euo pipefail
           export CARGO_TARGET_DIR="$RUNNER_TEMP/indexed-catalog-target"
@@ -171,6 +189,7 @@ jobs:
           retention-days: 30
 
   framed-encode-cpu:
+    if: "!inputs.checked-schema-release"
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     env:
@@ -209,6 +228,7 @@ jobs:
           retention-days: 30
 
   production-schema-profile:
+    if: "!inputs.checked-schema-release"
     runs-on: ubuntu-24.04
     timeout-minutes: 35
     env:

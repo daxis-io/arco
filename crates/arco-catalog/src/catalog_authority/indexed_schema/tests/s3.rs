@@ -218,7 +218,7 @@ impl Arm {
         .unwrap()
     }
 
-    async fn seed(target: &Target, name: &str, pinned: bool) -> Self {
+    async fn seed(target: &Target, name: &str, pinned: bool, schemas: usize) -> Self {
         let registry = target.backend(name, "registry");
         let catalog = target.backend(name, "catalog");
         let raw = ScopedStorage::new_metastore_scoped(catalog.clone(), &scope()).unwrap();
@@ -232,7 +232,7 @@ impl Arm {
         arm.owner().provision().await.unwrap();
         activate(&arm.raw).await;
         let authority = Authority::new_framed(arm.raw.clone());
-        let rows: Vec<_> = schema_fixture_rows(100).unwrap().into_iter().collect();
+        let rows: Vec<_> = schema_fixture_rows(schemas).unwrap().into_iter().collect();
         for batch in rows.chunks(112) {
             for chunk in batch.chunks(28) {
                 let mut txn = authority.begin_points().await.unwrap();
@@ -255,12 +255,7 @@ impl Arm {
     }
 }
 
-async fn sample(
-    arm: &Arm,
-    writer: &IndexedSchemaWriter,
-    name: &str,
-    state: &str,
-) -> serde_json::Value {
+async fn write(writer: &IndexedSchemaWriter, name: &str) -> (IndexedSchemaCommit, u128, Wire) {
     let target = TARGET.get().unwrap();
     target.take_wire();
     let started = Instant::now();
@@ -278,6 +273,12 @@ async fn sample(
         u64::try_from(write.body_bytes_submitted).unwrap(),
         created.work.put_bytes
     );
+    (created, ack_ns, write)
+}
+
+async fn readback(arm: &Arm, created: &IndexedSchemaCommit) -> (u128, Wire) {
+    let target = TARGET.get().unwrap();
+    target.take_wire();
     let fresh = Authority::new_framed(arm.raw.clone());
     let schema_key = key(&super::super::super::object_key(
         super::super::super::SCHEMA_KIND,
@@ -293,6 +294,18 @@ async fn sample(
     );
     let read = target.take_wire();
     assert_eq!(read.methods.get("PUT"), None);
+    (fresh_read_ns, read)
+}
+
+async fn sample(
+    arm: &Arm,
+    writer: &IndexedSchemaWriter,
+    name: &str,
+    state: &str,
+) -> serde_json::Value {
+    let target = TARGET.get().unwrap();
+    let (created, ack_ns, write) = write(writer, name).await;
+    let (fresh_read_ns, read) = readback(arm, &created).await;
     let retry = writer
         .create_schema("parent", name, None, options("alice", name), permitted())
         .await
@@ -357,8 +370,8 @@ async fn put_floor(arm: &Arm, bytes: usize) -> serde_json::Value {
 async fn checked_schema_s3() {
     let target = Target::admit();
     let arms = [
-        Arm::seed(target, "checked", false).await,
-        Arm::seed(target, "pinned", true).await,
+        Arm::seed(target, "checked", false, 100).await,
+        Arm::seed(target, "pinned", true, 100).await,
     ];
     let mut samples = Vec::new();
     let mut packing = Vec::new();
@@ -419,5 +432,37 @@ async fn checked_schema_s3() {
         "body_accounting":"adapter-returned and logically submitted object payload bytes",
         "attempt_accounting":"HTTP attempts and retries"});
     save_report("checked-indexed-schema-s3.json", &report);
+    println!("{report}");
+}
+
+#[tokio::test]
+#[ignore = "requires an isolated S3 qualification prefix and fixture authorizations"]
+async fn checked_schema_s3_serial() {
+    // Match the seed and request names of the retained Moraine serial schema actor.
+    let target = Target::admit();
+    let arm = Arm::seed(target, "serial", true, 0).await;
+    let writer = arm.open().await;
+    write(&writer, "seed").await;
+    let mut committed = Vec::new();
+    let mut packing = Vec::new();
+    for index in 0..20 {
+        let name = format!("n{index:02}");
+        committed.push(write(&writer, &name).await);
+        if (index + 1) % 4 == 0 {
+            packing.push(pack(&arm).await);
+        }
+    }
+    let mut samples = Vec::new();
+    for (created, ack_ns, write) in committed {
+        let (fresh_read_ns, read) = readback(&arm, &created).await;
+        samples.push(
+            json!({"name":created.schema.name,"revision":created.revision.revision(),
+            "ack_ns":ack_ns,"fresh_read_ns":fresh_read_ns,"write_wire":write,
+            "read_wire":read,"engine":created.work}),
+        );
+    }
+    let report = json!({"timed_operation":"create_schema","seed":["seed"],
+        "samples":samples,"packing":packing});
+    save_report("checked-indexed-schema-s3-serial.json", &report);
     println!("{report}");
 }

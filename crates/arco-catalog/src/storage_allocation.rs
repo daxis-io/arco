@@ -4,7 +4,6 @@
 //! Runtime clients receive only the checked backend; provider credentials must
 //! independently deny them writes to the registry and local identity claim.
 
-use std::num::NonZeroU64;
 use std::{ops::Range, sync::Arc, time::Duration};
 
 use arco_core::storage::{ClassifiedBytes, ListPage, ObjectMeta, StorageBackend};
@@ -81,7 +80,7 @@ enum AllocationLayout {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct AuthorizationStamp {
-    generation: NonZeroU64,
+    generation: std::num::NonZeroU64,
     restore_operation_id: Uuid,
 }
 
@@ -569,7 +568,7 @@ impl CatalogStorageProvisioner {
     ) -> Result<u64> {
         let generation = from_generation
             .checked_add(1)
-            .and_then(NonZeroU64::new)
+            .and_then(std::num::NonZeroU64::new)
             .filter(|_| {
                 !restore_operation_id.is_nil()
                     && matches!(self.allocation, AllocationIdentity::Workspace(_))

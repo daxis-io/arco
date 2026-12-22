@@ -202,15 +202,15 @@ async fn measure(app: &Router, backend: &ObservedReads, uri: &str) -> (Value, Co
 }
 
 /// Permission watermark (3 HEAD, 2 GET), format gate (1 HEAD), catalog pointer
-/// and manifest (2 GET), then four concurrent snapshot files. Columns add a
-/// pointer and a manifest GET per table.
-const fn legacy_cost(tables: usize) -> Cost {
+/// and manifest (2 GET), then four concurrent snapshot files. Tables and columns
+/// share that snapshot, so the cost does not depend on the rows returned.
+const fn legacy_cost() -> Cost {
     Cost {
         head: 4,
-        get: 8 + 2 * tables,
+        get: 8,
         other: 0,
         peak: 4,
-        round_trips: 9 + 2 * tables as u128,
+        round_trips: 9,
     }
 }
 
@@ -238,7 +238,7 @@ async fn legacy_table_reads_storage_cost_by_rows() {
         let expected = created.iter().take(rows).cloned().collect::<Vec<_>>();
         assert_eq!(body["tables"], Value::from(expected), "{rows} rows");
         assert_eq!(body["next_cursor"].is_string(), rows < 100, "{rows} rows");
-        assert_eq!(cost, legacy_cost(rows), "{rows} rows");
+        assert_eq!(cost, legacy_cost(), "{rows} rows");
     }
 
     let (first, _) = measure(&app, &backend, &format!("{TABLES}?limit=10")).await;
@@ -252,11 +252,11 @@ async fn legacy_table_reads_storage_cost_by_rows() {
         .cloned()
         .collect::<Vec<_>>();
     assert_eq!(second["tables"], Value::from(expected));
-    assert_eq!(cost, legacy_cost(10), "continuation page");
+    assert_eq!(cost, legacy_cost(), "continuation page");
 
     let (table, cost) = measure(&app, &backend, &format!("{TABLES}/table_042")).await;
     assert_eq!(Some(&table), created.get(42));
-    assert_eq!(cost, legacy_cost(1), "point read");
+    assert_eq!(cost, legacy_cost(), "point read");
 }
 
 /// Drops `orders` after a request has captured the catalog pointer. The
@@ -270,7 +270,7 @@ async fn legacy_table_reads_during_a_concurrent_drop() {
         create_sales(&router(&source), &storage, TENANT).await;
         let backend = ObservedReads::copy_of(&source, TracingMemoryBackend::new()).await;
         let app = backend.router();
-        let (status, mut expected) = get(&app, &uri, Some(ADMIN)).await;
+        let (status, expected) = get(&app, &uri, Some(ADMIN)).await;
         assert_eq!(status, StatusCode::OK, "{expected}");
 
         let (captured, resume) = backend.pause_next_catalog_pointer_read();
@@ -285,15 +285,6 @@ async fn legacy_table_reads_during_a_concurrent_drop() {
         let ((status, during), ()) = tokio::join!(read, write);
         assert_eq!(status, StatusCode::OK, "{during}");
 
-        // Current behaviour: the table is from the old snapshot, its columns
-        // from the new one.
-        let orders = if uri == TABLES {
-            &mut expected["tables"][0]
-        } else {
-            &mut expected
-        };
-        assert_eq!(orders["name"], "orders");
-        orders["columns"] = json!([]);
         assert_eq!(during, expected, "{uri}");
 
         let (status, after) = get(&app, &uri, Some(ADMIN)).await;

@@ -24,7 +24,7 @@ use crate::idempotency::validate_uuidv7;
 use crate::parquet_util::{
     CatalogAuditRow, CatalogRecord, ColumnRecord, NamespaceRecord, TableRecord, write_audit_records,
 };
-use crate::read_model::CatalogSnapshotIdentity;
+use crate::read_model::{CatalogReadModel, CatalogSnapshotIdentity};
 use crate::state::CatalogState;
 use crate::state_store::projection_outbox_acks::{
     PROJECTION_OUTBOX_ACK_DOMAIN, ProjectionMaterializationStatus, ProjectionOutboxAckWriter,
@@ -3674,6 +3674,21 @@ impl CatalogAuthority {
         match self {
             Self::Legacy { reader, .. } => reader.get_namespace(name).await,
             Self::ControlV1(authority) => authority.get_schema("default", name).await,
+        }
+    }
+
+    /// Selects one legacy catalog snapshot, so a caller can read tables and
+    /// then their columns from the same version without more storage requests.
+    ///
+    /// Returns `None` for `control/v1`, which has no legacy snapshot.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the legacy snapshot cannot be read.
+    pub async fn legacy_snapshot(&self) -> Result<Option<Arc<CatalogReadModel>>> {
+        match self {
+            Self::Legacy { reader, .. } => reader.current_catalog_snapshot().await.map(Some),
+            Self::ControlV1(_) => Ok(None),
         }
     }
 

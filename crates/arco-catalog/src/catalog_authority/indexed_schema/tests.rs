@@ -520,6 +520,7 @@ async fn cold_packed_command_checks_allocation_at_pin_and_publication() {
             assert_eq!(created.work.put_attempts, 1);
             assert_eq!(data[4], 1);
             assert!(created.work.range_reads > 0);
+            eprintln!("LIMIT schema-a {:?}", created.work);
             assert!(created.work.range_reads <= 48);
             assert!(created.work.rows_examined < 400);
             assert_commit_records(fixture.storage, &created).await;
@@ -701,6 +702,7 @@ async fn schema_command_reads_and_publishes_bounded_work_across_cardinalities() 
         assert_eq!(outcome.work.put_attempts, 1);
         assert_eq!(outcome.work.head_reads, 1);
         assert_eq!(calls[4], 1);
+        eprintln!("LIMIT schema-b {:?}", outcome.work);
         assert!(
             outcome.work.range_reads <= 48,
             "depth grew beyond budget at {count}: {:?}",

@@ -520,6 +520,7 @@ mod tests {
         assert!(paths.contains(&path("closure").unwrap()));
         assert!(paths.iter().any(|p| p.contains("/checkpoints/")));
         assert!(paths.iter().any(|p| p.contains("/packs/")));
+        eprintln!("LIMIT capture-a {work:?}");
         assert!(work.range_reads > 0 && work.range_reads <= 48);
         assert_eq!(work.head_reads, 0);
         assert_eq!(backend.counts.snapshot()[0], 1);
@@ -585,6 +586,7 @@ mod tests {
             .unwrap();
         backend.counts.reset();
         assert!(store.dependency_paths("large").await.is_err());
+        eprintln!("LIMIT capture-b {:?}", backend.counts.snapshot());
         assert!(backend.counts.snapshot()[1] <= 300);
         assert_eq!(backend.counts.snapshot()[4], 0);
     }
@@ -614,6 +616,7 @@ mod tests {
         assert!(inventory.paths().is_none());
         while inventory.paths().is_none() {
             let work = inventory.advance().await.unwrap();
+            eprintln!("LIMIT capture-c {work:?}");
             assert!(work.range_reads <= 64 && work.bytes_read <= 2_621_440);
         }
         assert!(inventory.paths().unwrap().contains(&path("steps").unwrap()));

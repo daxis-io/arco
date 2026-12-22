@@ -365,12 +365,13 @@ bytes, object versions, creation time and the capture's existing deadline.
 Retries return the original source and deadline; a new capture cannot replace
 an existing pin. Incomplete immutable revisions are reconciled before selection.
 
-The existing generic GC and streamed retained-root inventory recognize these
-pins. Missing or replaced source objects fail root resolution; expiration uses
-the existing pin clock and does not renew the capture. This pilot admits at most
-256 dependency objects in a 64-KiB descriptor. The bounded control-GC planner uses its existing I/O budget and records exact
-object versions for revalidation, so indexed roots do not disable unrelated
-control reclamation. Binaries without the feature reject the unknown target rather
+The catalog reconciler's protection loader and the streamed retained-root
+inventory recognize these pins. Missing or replaced source objects fail root
+resolution. Expiration uses the existing pin clock and does not renew the capture.
+This pilot admits at most 256 dependency objects in a 64-KiB descriptor. The
+bounded control-GC planner uses its existing I/O budget and records exact object
+versions for revalidation, so indexed roots do not disable unrelated control
+reclamation. Binaries without the feature reject the unknown target rather
 than collecting through it. No production token, authority-layout selection,
 permission decision, indexed reclamation policy or restore cutover is enabled.
 

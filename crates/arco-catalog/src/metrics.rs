@@ -1,28 +1,12 @@
 //! Catalog metrics.
 //!
-//! Provides metrics for catalog operations including GC, compaction, and CAS retries.
+//! Provides metrics for catalog operations including compaction and CAS retries.
 //! These metrics complement the structured logging approach already in place.
 
 use arco_core::CatalogDomain;
 use metrics::{counter, describe_counter, describe_gauge, describe_histogram, gauge, histogram};
 
 use crate::state_store::{MaintenanceKind, PurgedCounts};
-
-// ============================================================================
-// GC Metrics
-// ============================================================================
-
-/// GC objects deleted counter.
-pub const GC_OBJECTS_DELETED: &str = "arco_gc_objects_deleted_total";
-
-/// GC bytes reclaimed counter.
-pub const GC_BYTES_RECLAIMED: &str = "arco_gc_bytes_reclaimed_total";
-
-/// GC run duration histogram.
-pub const GC_RUN_DURATION: &str = "arco_gc_run_duration_seconds";
-
-/// GC errors counter.
-pub const GC_ERRORS: &str = "arco_gc_errors_total";
 
 // ============================================================================
 // CAS Metrics
@@ -253,10 +237,6 @@ pub const AUTHZ_PERMISSION_VIEW_UNAVAILABLE: &str = "arco_authz_permission_view_
     reason = "keeping registration in one function makes the complete metric inventory auditable"
 )]
 pub fn register_metrics() {
-    describe_counter!(GC_OBJECTS_DELETED, "Total objects deleted by GC");
-    describe_counter!(GC_BYTES_RECLAIMED, "Total bytes reclaimed by GC");
-    describe_histogram!(GC_RUN_DURATION, "Duration of GC runs in seconds");
-    describe_counter!(GC_ERRORS, "Total GC errors encountered");
     describe_counter!(CAS_RETRY, "Total CAS retry attempts");
     describe_counter!(EVENT_WRITER_WRITTEN, "Total events written by EventWriter");
     describe_counter!(EVENT_WRITER_BYTES, "Total bytes written by EventWriter");
@@ -402,29 +382,6 @@ pub fn register_metrics() {
     for reason in METASTORE_LEDGER_READ_REJECTION_REASONS {
         metastore_ledger_rejections("latest_watermark", reason).increment(0);
     }
-}
-
-// ============================================================================
-// GC Metric Recording
-// ============================================================================
-
-/// Records GC completion metrics.
-pub fn record_gc_completion(
-    phase: &str,
-    objects_deleted: u64,
-    bytes_reclaimed: u64,
-    duration_secs: f64,
-) {
-    let labels = [("phase", phase.to_string())];
-
-    counter!(GC_OBJECTS_DELETED, &labels).increment(objects_deleted);
-    counter!(GC_BYTES_RECLAIMED, &labels).increment(bytes_reclaimed);
-    histogram!(GC_RUN_DURATION, &labels).record(duration_secs);
-}
-
-/// Records a GC error.
-pub fn record_gc_error(phase: &str) {
-    counter!(GC_ERRORS, "phase" => phase.to_string()).increment(1);
 }
 
 // ============================================================================

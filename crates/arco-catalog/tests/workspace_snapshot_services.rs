@@ -61,8 +61,6 @@ use arco_core::{
     WriteResult,
 };
 
-use arco_catalog::gc::{GarbageCollector, RetentionPolicy};
-
 const SNAPSHOT_ID: &str = "snap_01ARZ3NDEKTSV4RRFFQ69G5FAV";
 const EXPORT_ID: &str = "exp_01ARZ3NDEKTSV4RRFFQ69G5FAW";
 const PIN_ID: &str = "pin_01ARZ3NDEKTSV4RRFFQ69G5FAX";
@@ -106,11 +104,6 @@ struct RecordingBackend {
     put_pause_suffix: Mutex<Option<String>>,
     put_reached: Notify,
     resume_put: Notify,
-    delete_failure_suffix: Mutex<Option<String>>,
-    delete_pause: Mutex<Option<DeletePausePlan>>,
-    delete_reached: Notify,
-    resume_delete: Notify,
-    stale_protected_deletes: AtomicUsize,
     take_over_lease_before_renewal: AtomicBool,
 }
 
@@ -134,12 +127,6 @@ struct BoundedPutFault {
 struct CollisionPlan {
     path_suffix: String,
     identical: bool,
-}
-
-#[derive(Debug)]
-struct DeletePausePlan {
-    path_suffix: String,
-    protected_selector_path: String,
 }
 
 impl RecordingBackend {
@@ -192,10 +179,6 @@ impl RecordingBackend {
         self.resume_put.notify_one();
     }
 
-    fn fail_delete(&self, path_suffix: impl Into<String>) {
-        *self.delete_failure_suffix.lock().expect("delete failure") = Some(path_suffix.into());
-    }
-
     async fn expire_lock(&self, scoped_path: &str) {
         let current = self.inner.get(scoped_path).await.expect("current lock");
         let mut current: LockInfo = serde_json::from_slice(&current).expect("lock JSON");
@@ -208,29 +191,6 @@ impl RecordingBackend {
             )
             .await
             .expect("expire lock");
-    }
-
-    fn pause_delete(
-        &self,
-        path_suffix: impl Into<String>,
-        protected_selector_path: impl Into<String>,
-    ) {
-        *self.delete_pause.lock().expect("delete pause") = Some(DeletePausePlan {
-            path_suffix: path_suffix.into(),
-            protected_selector_path: protected_selector_path.into(),
-        });
-    }
-
-    async fn wait_for_paused_delete(&self) {
-        self.delete_reached.notified().await;
-    }
-
-    fn resume_paused_delete(&self) {
-        self.resume_delete.notify_one();
-    }
-
-    fn stale_protected_deletes(&self) -> usize {
-        self.stale_protected_deletes.load(Ordering::SeqCst)
     }
 
     fn take_over_lease_before_renewal(&self) {
@@ -401,40 +361,6 @@ impl StorageBackend for RecordingBackend {
 
     async fn delete(&self, path: &str) -> StorageResult<()> {
         self.record(BackendOperation::Delete(path.to_string()));
-        let pause = {
-            let mut pause = self.delete_pause.lock().expect("delete pause");
-            if pause
-                .as_ref()
-                .is_some_and(|plan| path.ends_with(&plan.path_suffix))
-            {
-                pause.take()
-            } else {
-                None
-            }
-        };
-        if let Some(pause) = pause {
-            self.delete_reached.notify_one();
-            self.resume_delete.notified().await;
-            if self
-                .inner
-                .head(&pause.protected_selector_path)
-                .await?
-                .is_some()
-            {
-                self.stale_protected_deletes.fetch_add(1, Ordering::SeqCst);
-            }
-        }
-        if self
-            .delete_failure_suffix
-            .lock()
-            .expect("delete failure")
-            .as_ref()
-            .is_some_and(|suffix| path.ends_with(suffix))
-        {
-            return Err(arco_core::Error::InvalidInput(
-                "injected uncertain delete failure".to_string(),
-            ));
-        }
         self.inner.delete(path).await
     }
 
@@ -3824,10 +3750,8 @@ async fn retention_coordination_fixture() -> (
         .await
         .expect("initialize Tier 1");
 
-    let version_dir = "snapshots/catalog/v777/";
-    let protected_path = format!("{version_dir}protected.bin");
+    let protected_path = "snapshots/catalog/v777/protected.bin".to_string();
     let protected_bytes = b"must remain in the retained closure";
-    put_object(&storage, version_dir, b"directory marker").await;
     put_object(&storage, &protected_path, protected_bytes).await;
 
     let store = Arc::new(initialized_control_store(&storage, "catalog").await);
@@ -3868,55 +3792,7 @@ async fn retention_coordination_fixture() -> (
 }
 
 #[tokio::test]
-async fn retention_coordination_prevents_gc_from_deleting_a_newly_retained_object() {
-    let (backend, storage, service, protected_path) = retention_coordination_fixture().await;
-    let selector_path = format!(
-        "tenant=tenant/workspace=workspace/{}",
-        retention_pin_latest_path(PIN_ID).expect("selector path")
-    );
-    backend.pause_delete(&protected_path, selector_path);
-
-    let collector = GarbageCollector::new(storage.clone(), RetentionPolicy::new(0, 0, 0, 0));
-    let gc_task = tokio::spawn(async move { collector.collect().await });
-    tokio::time::timeout(Duration::from_secs(2), backend.wait_for_paused_delete())
-        .await
-        .expect("GC reaches deterministic delete barrier");
-
-    let request = snapshot_request();
-    let mut create_task = tokio::spawn(async move { service.create_snapshot(&request).await });
-    let early = tokio::time::timeout(Duration::from_millis(50), &mut create_task).await;
-    let completed_before_gc_released = early.is_ok();
-
-    backend.resume_paused_delete();
-    gc_task
-        .await
-        .expect("GC task")
-        .expect("coordinated GC completes");
-    let create_result = match early {
-        Ok(result) => result.expect("snapshot task"),
-        Err(_) => create_task.await.expect("snapshot task"),
-    };
-
-    assert!(
-        !completed_before_gc_released,
-        "snapshot publication must wait while mutating GC owns coordination"
-    );
-    assert!(
-        create_result.is_err(),
-        "final closure validation must reject the object GC deleted first"
-    );
-    assert_eq!(backend.stale_protected_deletes(), 0);
-    assert!(
-        storage
-            .get_raw(&retention_pin_latest_path(PIN_ID).expect("selector path"))
-            .await
-            .is_err(),
-        "a failed final closure must not publish an active pin"
-    );
-}
-
-#[tokio::test]
-async fn durable_epoch_blocks_gc_while_selector_put_is_stalled_after_lease_proof() {
+async fn snapshot_pin_becomes_visible_when_the_stalled_selector_put_finishes() {
     let (backend, storage, service, protected_path) = retention_coordination_fixture().await;
     let selector_path = retention_pin_latest_path(PIN_ID).expect("selector path");
     backend.pause_put(&selector_path);
@@ -3938,21 +3814,27 @@ async fn durable_epoch_blocks_gc_while_selector_put_is_stalled_after_lease_proof
     backend
         .expire_lock("tenant=tenant/workspace=workspace/locks/workspace-retention-gc.lock.json")
         .await;
-    let collector = GarbageCollector::new(storage.clone(), RetentionPolicy::new(0, 0, 0, 0));
-    let gc_result = collector.collect().await;
-    let delete_attempted = backend.operations().iter().any(
-        |operation| matches!(operation, BackendOperation::Delete(path) if path.ends_with(&protected_path)),
+    assert!(storage.head_raw(&selector_path).await.unwrap().is_none());
+    #[cfg(feature = "test-utils")]
+    assert!(
+        !arco_catalog::gc::load_protection_set(&storage, Utc::now())
+            .await
+            .unwrap()
+            .protects_object(&protected_path)
     );
 
     backend.resume_paused_put();
-    let create_result = create_task.await.expect("snapshot task");
-
+    create_task
+        .await
+        .expect("snapshot task")
+        .expect("stale publication may finish inside its durable epoch");
+    #[cfg(feature = "test-utils")]
     assert!(
-        gc_result.is_err(),
-        "a newer GC holder must abort on the durable in-flight publication epoch"
+        arco_catalog::gc::load_protection_set(&storage, Utc::now())
+            .await
+            .unwrap()
+            .protects_object(&protected_path)
     );
-    assert!(!delete_attempted, "GC must perform no protected delete");
-    create_result.expect("stale publication may finish inside its durable epoch");
     assert_eq!(
         storage
             .get_raw(&protected_path)
@@ -3972,112 +3854,6 @@ async fn durable_epoch_blocks_gc_while_selector_put_is_stalled_after_lease_proof
     )
     .expect("epoch JSON");
     assert_eq!(settled["state"], Value::from("IDLE"));
-}
-
-#[tokio::test]
-async fn durable_epoch_blocks_publication_while_gc_delete_is_stalled_after_lease_proof() {
-    let (backend, storage, service, protected_path) = retention_coordination_fixture().await;
-    let selector_path = retention_pin_latest_path(PIN_ID).expect("selector path");
-    backend.pause_delete(
-        &protected_path,
-        format!("tenant=tenant/workspace=workspace/{selector_path}"),
-    );
-
-    let collector = GarbageCollector::new(storage.clone(), RetentionPolicy::new(0, 0, 0, 0));
-    let gc_task = tokio::spawn(async move { collector.collect().await });
-    tokio::time::timeout(Duration::from_secs(2), backend.wait_for_paused_delete())
-        .await
-        .expect("GC reaches stalled delete");
-    let in_flight: Value = serde_json::from_slice(
-        &storage
-            .get_raw("retention/coordination/mutation-epoch.json")
-            .await
-            .expect("in-flight epoch"),
-    )
-    .expect("epoch JSON");
-    assert_eq!(in_flight["state"], Value::from("IN_FLIGHT"));
-
-    backend
-        .expire_lock("tenant=tenant/workspace=workspace/locks/workspace-retention-gc.lock.json")
-        .await;
-    backend.clear();
-    let request = snapshot_request();
-    let publication_result = service.create_snapshot(&request).await;
-    let selector_visible_before_resume = storage.get_raw(&selector_path).await.is_ok();
-    let blocked_publication_operations = backend.operations();
-
-    backend.resume_paused_delete();
-    let gc_result = gc_task.await.expect("GC task");
-    let retry_result = service.create_snapshot(&request).await;
-
-    assert!(
-        publication_result.is_err(),
-        "a newer publication holder must abort on the durable in-flight GC epoch"
-    );
-    assert!(
-        !selector_visible_before_resume,
-        "publication must not expose a selector while GC is in flight"
-    );
-    assert!(blocked_publication_operations.iter().all(|operation| {
-        !matches!(operation, BackendOperation::Put(path)
-            if path.contains("/checkpoints/")
-                || path.contains("/retention/snapshots/")
-                || path.contains("/retention/exports/")
-                || path.contains("/retention/pins/"))
-    }));
-    gc_result.expect("stale GC may finish inside its durable epoch");
-    assert!(
-        storage.get_raw(&protected_path).await.is_err(),
-        "stalled delete completes after publication is excluded"
-    );
-    assert!(
-        retry_result.is_err(),
-        "later retry must revalidate and reject the now-missing closure"
-    );
-    assert!(storage.get_raw(&selector_path).await.is_err());
-    assert_eq!(backend.stale_protected_deletes(), 0);
-    let settled: Value = serde_json::from_slice(
-        &storage
-            .get_raw("retention/coordination/mutation-epoch.json")
-            .await
-            .expect("settled epoch"),
-    )
-    .expect("epoch JSON");
-    assert_eq!(settled["state"], Value::from("IDLE"));
-}
-
-#[tokio::test]
-async fn uncertain_gc_delete_leaves_epoch_in_flight_and_blocks_publication() {
-    let (backend, storage, service, protected_path) = retention_coordination_fixture().await;
-    backend.pause_delete(&protected_path, "selector-that-must-not-exist");
-    backend.fail_delete(&protected_path);
-
-    let collector = GarbageCollector::new(storage.clone(), RetentionPolicy::new(0, 0, 0, 0));
-    let gc_task = tokio::spawn(async move { collector.collect().await });
-    tokio::time::timeout(Duration::from_secs(2), backend.wait_for_paused_delete())
-        .await
-        .expect("GC reaches stalled delete");
-    backend.resume_paused_delete();
-    assert!(gc_task.await.expect("GC task").is_err());
-
-    let in_flight: Value = serde_json::from_slice(
-        &storage
-            .get_raw("retention/coordination/mutation-epoch.json")
-            .await
-            .expect("uncertain epoch remains"),
-    )
-    .expect("epoch JSON");
-    assert_eq!(in_flight["state"], Value::from("IN_FLIGHT"));
-    backend.clear();
-
-    assert!(service.create_snapshot(&snapshot_request()).await.is_err());
-    assert!(backend.operations().iter().all(|operation| {
-        !matches!(operation, BackendOperation::Put(path)
-            if path.contains("/checkpoints/")
-                || path.contains("/retention/snapshots/")
-                || path.contains("/retention/exports/")
-                || path.contains("/retention/pins/"))
-    }));
 }
 
 #[tokio::test]
@@ -4121,7 +3897,7 @@ async fn malformed_durable_epoch_aborts_retry_before_any_retention_publication()
 }
 
 #[tokio::test]
-async fn retention_coordination_lock_failures_abort_service_and_gc_without_mutation() {
+async fn retention_coordination_lock_failures_abort_snapshot_publication() {
     let (backend, storage, registry) = service_fixture(&["catalog"]).await;
     backend.fail_put("locks/workspace-retention-gc.lock.json");
     let service = WorkspaceSnapshotService::new(storage, registry).expect("service");
@@ -4129,22 +3905,10 @@ async fn retention_coordination_lock_failures_abort_service_and_gc_without_mutat
     assert!(backend.operations().iter().all(|operation| {
         !matches!(operation, BackendOperation::Put(path) if path.contains("/retention/snapshots/") || path.contains("/retention/pins/"))
     }));
-
-    let (backend, storage, _service, protected_path) = retention_coordination_fixture().await;
-    backend.fail_put("locks/workspace-retention-gc.lock.json");
-    let collector = GarbageCollector::new(storage.clone(), RetentionPolicy::new(0, 0, 0, 0));
-    assert!(collector.collect().await.is_err());
-    assert_eq!(
-        storage
-            .get_raw(&protected_path)
-            .await
-            .expect("object retained"),
-        Bytes::from_static(b"must remain in the retained closure")
-    );
 }
 
 #[tokio::test]
-async fn retention_coordination_lease_loss_blocks_publication_and_gc_deletion() {
+async fn retention_coordination_lease_loss_blocks_snapshot_publication() {
     let (backend, storage, registry) = service_fixture(&["catalog"]).await;
     backend.take_over_lease_before_renewal();
     let service = WorkspaceSnapshotService::new(storage.clone(), registry).expect("service");
@@ -4154,18 +3918,6 @@ async fn retention_coordination_lease_loss_blocks_publication_and_gc_deletion() 
             .get_raw(&retention_pin_latest_path(PIN_ID).expect("selector path"))
             .await
             .is_err()
-    );
-
-    let (backend, storage, _service, protected_path) = retention_coordination_fixture().await;
-    backend.take_over_lease_before_renewal();
-    let collector = GarbageCollector::new(storage.clone(), RetentionPolicy::new(0, 0, 0, 0));
-    assert!(collector.collect().await.is_err());
-    assert_eq!(
-        storage
-            .get_raw(&protected_path)
-            .await
-            .expect("object retained"),
-        Bytes::from_static(b"must remain in the retained closure")
     );
 }
 

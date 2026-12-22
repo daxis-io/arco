@@ -767,7 +767,7 @@ async fn exercise_worker_snapshot_retention(
     r2_account: Option<&str>,
 ) {
     use arco_api::context::RequestContext;
-    use arco_catalog::gc::{GarbageCollector, RetentionPolicy};
+    use arco_catalog::gc::load_protection_set;
     use arco_catalog::managed_delta_snapshot::{
         R2DeletionBoundaryAttestation, R2ReaderHoldProfile, release_reader_hold,
     };
@@ -776,6 +776,7 @@ async fn exercise_worker_snapshot_retention(
     use arco_flow::orchestration::compactor::MicroCompactor;
     use arco_flow::orchestration::events::MANUAL_TRIGGER_FALLBACK_USER_ID;
     use arco_flow::orchestration::run_key::get_reservation;
+    use chrono::Utc;
 
     const SESSION: &str = "synthetic-snapshot-worker-session-32";
     const OTHER_SESSION: &str = "synthetic-snapshot-other-session-32";
@@ -1159,8 +1160,13 @@ async fn exercise_worker_snapshot_retention(
 
     let descriptor = format!("retention/managed-delta/{}.json", binding.descriptor_sha256);
     let original = fixture.storage.get_raw(&descriptor).await.unwrap();
-    let gc = GarbageCollector::new(fixture.storage.clone(), RetentionPolicy::default());
-    gc.collect_dry_run().await.unwrap();
+    assert!(
+        load_protection_set(&fixture.storage, Utc::now())
+            .await
+            .unwrap()
+            .protects_object(&descriptor),
+        "the live pin protects its snapshot descriptor"
+    );
     fixture
         .storage
         .put_raw(
@@ -1171,8 +1177,10 @@ async fn exercise_worker_snapshot_retention(
         .await
         .unwrap();
     assert!(
-        gc.collect_dry_run().await.is_err(),
-        "GC must follow the live pin"
+        load_protection_set(&fixture.storage, Utc::now())
+            .await
+            .is_err(),
+        "protection loading must follow the live pin"
     );
     let (status, claim_denied) = post_json(&flow, CLAIM, SESSION, claim.clone()).await;
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
@@ -1280,7 +1288,13 @@ async fn exercise_worker_snapshot_retention(
         )
         .await
         .unwrap();
-    gc.collect_dry_run().await.unwrap();
+    assert!(
+        !load_protection_set(&fixture.storage, Utc::now())
+            .await
+            .unwrap()
+            .protects_object(&descriptor),
+        "a released pin no longer protects or reads its descriptor"
+    );
     fixture
         .storage
         .put_raw(&descriptor, original, WritePrecondition::None)

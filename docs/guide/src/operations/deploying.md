@@ -103,8 +103,7 @@ Arco keeps its authority state in object storage, so the store must provide:
 - read-after-write consistency: a GET or HEAD after a successful write
   observes that write;
 - bounded listing in lexicographic key order from an exclusive start key, for
-  the components that page through keys (catalog GC and reconciliation, and
-  the control store's maintenance and GC).
+  catalog reconciliation and the control store's maintenance and GC.
 
 The S3, GCS and Azure adapters map conditional writes to their providers'
 native conditional requests. The GCS adapter and the S3 adapter provide ordered

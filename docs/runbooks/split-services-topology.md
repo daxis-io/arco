@@ -255,42 +255,48 @@ and owns the workspace lease through the result. Keep the ULID before starting.
 After an interruption or indeterminate result, call
 `MicroCompactor::recover_durable_claimed_push` with that ULID and the same scoped
 storage. Recovery acquires a fresh lease. Start another operation with a strictly
-increasing ULID only after receiving the current receipt. Both entry points require MemoryBackend outside
-unit tests. The subprocess test uses a single-owner disk backend to retain the
-same object bodies and versions across process exit.
+increasing ULID only after receiving the current receipt. The entry points and
+the journal refusal checks use the concrete `MemoryBackend` dynamic type in
+production builds. A backend wrapper that forwards exact CAS still falls
+outside that check. Unit tests admit exact-CAS fault wrappers, including the
+single-owner disk backend used for the subprocess proof.
 
 The journal lives at `state/orchestration/push-attempt.json` within the workspace.
 Its conditional transitions reserve an operation, admit the original exact PUT,
-record any recovery claim owner, admit at most one replacement, and store the
+record recovery claim owners, admit at most one replacement, and store the
 verified receipt version. Keep the fixed key and its CAS version chain for the
-life of the scope. Each new operation replaces a terminal record by CAS. After
-that transition, recovery for the previous ULID is indeterminate. This path
-proves an exact currently selected candidate. It uses at most 64 retained
-predecessor snapshots and 4,096 witness entries to prove batch freshness, with
-a 256 KiB journal limit, 1 MiB snapshot limit, and 64 KiB ledger entry limit.
-Snapshot lengths and digests bind the staged candidate and its predecessor to
-the exact logical pointer bytes recorded before each publication CAS.
+life of the scope. A new operation replaces the terminal record by CAS and ends
+retention of the previous receipt. Receipt recovery proves the candidate is
+currently selected. Replacement admission and each new submission require a
+freshness proof back to witnessed genesis, bounded to 64 predecessor snapshots
+and 4,096 predecessor witness entries. Once a retained predecessor exceeds either
+budget, new submissions stop even when all history is intact. The latest selected
+receipt can still be recovered using its candidate witness. A journal is limited
+to 256 KiB, each snapshot to 1 MiB, and each ledger entry to 64 KiB.
 
-A lost takeover reply is recoverable when the pointer has a recorded
-takeover acquisition and the exact unchanged predecessor. The journal retains
-up to 64 takeover identities so delayed claims can still be attributed after
-a newer recovery races them. A restart that
-finds replacement admission spent either verifies the selected replacement or
-seals its recorded condition and returns an indeterminate outcome. A crash
-during reservation or staging can leave a record without original admission.
-A crash between staging the replacement's immutable snapshot and recording its
-admission can leave an occupied snapshot key. Recovery stops in both cases.
-Treat malformed or missing evidence and ambiguous journal confirmations as
-indeterminate.
+A lost takeover reply is recoverable when the pointer has a recorded takeover
+acquisition and the exact unchanged predecessor. The journal retains up to 64
+takeover identities so delayed claims remain attributable when a newer recovery
+races them. After replacement admission, recovery either verifies the selected
+replacement or seals its recorded condition and returns an indeterminate
+outcome. Routine failures after reservation can strand the workspace before
+original admission. Examples include a lost lease, inaccessible projection
+artifacts, a failed staging write, and a proposal that produces no logical
+publication. An interrupted reservation has the same limitation. If replacement
+staging succeeded before admission, an occupied immutable snapshot key can stop
+recovery. The protocol preserves the selected pointer in these cases.
 
-Dedicate the workspace to this API. Keep all selected ancestry, journal
-evidence, ledger inputs, and staged projection artifacts under immutable
-retention for this experiment. Exclude restore, manual key edits, and
-reclamation, including cleanup of abandoned snapshots and deltas. The journal
-does not authorize replay or turn an unselected snapshot into history. A
-selected manifest and its canonical predecessors remain the replay authority.
-Existing effect and write entry points refuse a durable workspace journal.
-No runtime wiring enables this path.
+Dedicate the workspace to this API. Keep all selected ancestry, journal evidence,
+ledger inputs, and staged artifacts for the life of the experiment. Exclude
+worker-pull and legacy effects already in flight when beginning durable push.
+Also exclude restore, destructive reconciliation and storage-level reclamation,
+direct object mutations, older binaries, and any handle that reaches the same
+objects through a different backend wrapper. The journal checks on the concrete
+memory backend refuse fresh worker-pull submission and publication, legacy
+effects, restore, and reconciliation repair. They are separate from pointer
+CAS and cannot revoke work that passed an earlier check. Read-only manifest and
+reconciliation inspection may continue. Replay follows the selected manifest
+and its canonical predecessors. This API is available by direct opt-in.
 
 ## Delta Tombstone Rollout (Two Phase)
 

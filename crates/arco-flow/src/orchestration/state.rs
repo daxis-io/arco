@@ -49,10 +49,11 @@ pub async fn require_workspace_pointer(storage: &ScopedStorage) -> crate::error:
 /// acquires and verifies its own claim before it publishes.
 ///
 /// # Errors
-/// Returns an error if the pointer is absent or unreadable.
+/// Returns an error if the pointer is absent or unreadable, or durable push owns the workspace.
 pub async fn require_claim_aware_workspace_pointer(
     storage: &ScopedStorage,
 ) -> crate::error::Result<()> {
+    crate::orchestration::compactor::service::refuse_durable_push_journal(storage).await?;
     pointer::read(storage, ReadPointer::Logical).await?;
     Ok(())
 }

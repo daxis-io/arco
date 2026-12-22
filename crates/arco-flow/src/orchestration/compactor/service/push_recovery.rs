@@ -488,7 +488,7 @@ impl MicroCompactor {
                 predecessor,
                 &claim.version,
                 predecessor.map(|_| claim.decoded.selected()).transpose()?,
-                Some(&claim.decoded.logical_bytes),
+                predecessor.map(|_| &claim.decoded.logical_bytes),
                 Some(sequence.get()),
                 Some(orchestration_compaction_lock_path()),
                 Some(PublicationAuthority::ClaimedPush { claim, capture }),

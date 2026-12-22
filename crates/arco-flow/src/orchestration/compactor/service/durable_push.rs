@@ -99,10 +99,10 @@ impl MicroCompactor {
     /// Keep the operation ID outside the compactor and call
     /// [`Self::recover_durable_claimed_push`] with it after interruption or an uncertain reply.
     /// Start new work with an increasing ULID after the prior operation has returned its receipt.
-    /// The caller must
-    /// exclude legacy writers, restore, and reclamation of the journal, ledger, staged snapshots
-    /// and projection artifacts. Replay follows selected ancestry and never uses the journal to
-    /// select a proposal. The fixed journal retains the latest operation through acknowledgment.
+    /// Keep the workspace exclusive to this API, including in-flight effects and handles
+    /// that wrap the same backend. Retain the journal, ledger, snapshots and projection
+    /// artifacts for the life of the workspace. Replay follows selected ancestry. The fixed
+    /// journal retains the latest operation through acknowledgment.
     ///
     /// # Errors
     ///

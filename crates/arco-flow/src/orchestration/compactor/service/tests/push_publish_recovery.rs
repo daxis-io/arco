@@ -1016,7 +1016,7 @@ fn next_operation(prior: Ulid) -> Ulid {
     Ulid::from(u128::from(prior) + 1)
 }
 
-fn assert_indeterminate(result: Result<CompactionResult>) -> Error {
+fn assert_indeterminate<T: std::fmt::Debug>(result: Result<T>) -> Error {
     let error = result.expect_err("durable acknowledgement must fail closed");
     assert!(
         matches!(error, Error::DurablePushIndeterminate { .. }),
@@ -1423,6 +1423,118 @@ async fn durable_push_terminal_cas_preserves_concurrent_successor_and_releases_l
     Ok(())
 }
 
+async fn assert_exact_genesis_receipt(
+    storage: &ScopedStorage,
+    before: &pointer::PointerObservation,
+    result: &CompactionResult,
+) -> Result<()> {
+    let selected = before.decoded.selected()?;
+    let expected: OrchestrationManifest =
+        serde_json::from_slice(&storage.get_raw(&selected.manifest_path).await?).unwrap();
+    assert!(selected.parent_pointer_hash.is_none());
+    assert!(expected.previous_manifest_path.is_none());
+    assert!(expected.replay.as_ref().unwrap().from_genesis);
+    assert_eq!(result.manifest_id, selected.manifest_id);
+    assert_eq!(result.manifest_revision, expected.revision_ulid);
+    assert_eq!(
+        Some(result.pointer_version.as_str()),
+        before.physical_version.as_deref()
+    );
+    assert_eq!(expected.l0_deltas.len(), 1);
+    assert_eq!(
+        result.delta_id.as_deref(),
+        Some(expected.l0_deltas[0].delta_id.as_str())
+    );
+    assert_eq!(expected.publication_witness.unwrap().events.len(), 2);
+    assert_eq!(result.events_processed, 2);
+    assert_eq!(result.visibility_status, CompactionVisibility::Visible);
+    assert!(!result.repair_pending);
+
+    let after = pointer::read(storage, ReadPointer::Claim).await?;
+    assert_eq!(after.physical_version, before.physical_version);
+    assert_eq!(after.decoded.logical_bytes, before.decoded.logical_bytes);
+    Ok(())
+}
+
+#[tokio::test]
+async fn durable_push_recovers_first_replacement_after_applied_reply_loss() -> Result<()> {
+    let backend = Arc::new(RecoveryBackend::default());
+    let (compactor, storage) = create_test_compactor_with_backend(backend.clone()).await?;
+    let operation = Ulid::new();
+    let paths = write_basic_compaction_events(&storage).await?;
+    backend.arm(Fault::LosePublication { apply: false });
+    assert_indeterminate(
+        compactor
+            .start_durable_claimed_push(operation, paths, &BTreeSet::new())
+            .await,
+    );
+    let pending = pointer::read(&storage, ReadPointer::Claim).await?;
+    assert!(matches!(pending.decoded.logical, LogicalPointer::Pending));
+    let original = backend.original();
+
+    backend.arm(Fault::LosePublication { apply: true });
+    assert_indeterminate(
+        MicroCompactor::new(storage.clone())
+            .recover_durable_claimed_push(operation)
+            .await,
+    );
+    let before = pointer::read(&storage, ReadPointer::Claim).await?;
+    let abandoned = pointer::decode(original.bytes.clone())?;
+    let abandoned = abandoned.selected()?;
+    assert_ne!(
+        before.decoded.selected()?.manifest_id,
+        abandoned.manifest_id
+    );
+    let original_manifest: OrchestrationManifest =
+        serde_json::from_slice(&storage.get_raw(&abandoned.manifest_path).await?).unwrap();
+    assert_eq!(original_manifest.l0_deltas.len(), 1);
+
+    let rebuilt = MicroCompactor::new(storage.clone());
+    let recovered = rebuilt.recover_durable_claimed_push(operation).await?;
+    assert_exact_genesis_receipt(&storage, &before, &recovered).await?;
+    assert_eq!(
+        recovered.delta_id.as_deref(),
+        Some(original_manifest.l0_deltas[0].delta_id.as_str())
+    );
+    assert_eq!(rebuilt.load_state().await?.1.runs.len(), 1);
+    assert!(matches!(
+        original.deliver(&backend.inner).await?,
+        WriteResult::PreconditionFailed { .. }
+    ));
+
+    let repeated = MicroCompactor::new(storage.clone())
+        .recover_durable_claimed_push(operation)
+        .await?;
+    assert_exact_genesis_receipt(&storage, &before, &repeated).await?;
+    assert_eq!(backend.publications.load(Ordering::SeqCst), 2);
+    Ok(())
+}
+
+#[tokio::test]
+async fn push_publish_recovery_request_capture_still_excludes_pending() -> Result<()> {
+    let backend = Arc::new(RecoveryBackend::default());
+    let (compactor, storage) = create_test_compactor_with_backend(backend.clone()).await?;
+    let paths = write_basic_compaction_events(&storage).await?;
+    let lease = compactor.acquire_push_compaction_lease().await?;
+    backend.arm(Fault::LosePublication { apply: false });
+    let error = compactor
+        .compact_events_claimed_recovering_requiring(paths, &BTreeSet::new(), lease)
+        .await
+        .err()
+        .expect("request-local recovery requires a selected predecessor");
+    assert_unknown(&error);
+    assert_eq!(backend.publications.load(Ordering::SeqCst), 1);
+    assert!(matches!(
+        pointer::read(&storage, ReadPointer::Claim)
+            .await?
+            .decoded
+            .logical,
+        LogicalPointer::Pending
+    ));
+    assert!(storage.head_raw(JOURNAL_PATH).await?.is_none());
+    Ok(())
+}
+
 #[cfg(feature = "test-utils")]
 #[tokio::test]
 async fn durable_push_recovers_after_subprocess_exits_inside_original_put() -> Result<()> {
@@ -1448,12 +1560,9 @@ async fn durable_push_recovers_after_subprocess_exits_inside_original_put() -> R
         }
         let storage = ScopedStorage::new(backend.clone(), "tenant", "workspace")?;
         let before = pointer::read(&storage, ReadPointer::Claim).await?;
-        let selected = before.decoded.selected()?;
         let compactor = MicroCompactor::new(storage.clone());
         let result = compactor.recover_durable_claimed_push(operation).await?;
-        assert_eq!(result.manifest_id, selected.manifest_id);
-        assert_eq!(result.pointer_version, before.physical_version.unwrap());
-        assert_eq!(result.events_processed, 2);
+        assert_exact_genesis_receipt(&storage, &before, &result).await?;
         assert_eq!(compactor.load_state().await?.1.runs.len(), 1);
         assert_eq!(backend.publications.load(Ordering::SeqCst), 0);
         return Ok(());
@@ -1538,15 +1647,121 @@ async fn durable_push_blocks_legacy_bootstrap_after_reservation_reply_loss() -> 
             .start_durable_claimed_push(operation, vec![], &BTreeSet::new())
             .await,
     );
+    let before = pointer::read(&storage, ReadPointer::Claim).await?;
+    assert!(matches!(before.decoded.logical, LogicalPointer::Pending));
+    assert!(before.decoded.claim().is_none());
     assert_indeterminate(compactor.compact_events(vec![]).await);
+    assert_indeterminate(
+        crate::orchestration::state::require_claim_aware_workspace_pointer(&storage).await,
+    );
     assert_indeterminate(
         MicroCompactor::new(storage.clone())
             .recover_durable_claimed_push(operation)
             .await,
     );
+    assert!(matches!(
+        MicroCompactor::provision_workspace(&storage).await,
+        Err(Error::Configuration { .. })
+    ));
+
+    assert_worker_pull_reservation_refusal(&storage).await?;
+    let reconciler = OrchestrationReconciler::new(storage.clone());
+    let report = reconciler.check().await?;
+    assert_indeterminate(reconciler.repair(&report).await);
+
+    let (source, source_storage) = create_test_compactor().await?;
+    source
+        .compact_events(write_basic_compaction_events(&source_storage).await?)
+        .await?;
+    let cut = source.export_selected_cut().await?;
+    let keys = storage.list("state/orchestration/").await?;
+    let lease = compactor.acquire_push_compaction_lease().await?;
+    assert_indeterminate(
+        compactor
+            .compact_events_claimed_requiring(vec![], &BTreeSet::new(), &lease)
+            .await,
+    );
+    assert_indeterminate(
+        compactor
+            .restore_selected_cut(
+                &cut,
+                before.physical_version.as_deref(),
+                lease.fencing_token().sequence(),
+                orchestration_compaction_lock_path(),
+            )
+            .await,
+    );
+    lease.release().await?;
+    assert_eq!(storage.list("state/orchestration/").await?, keys);
     let selected = pointer::read(&storage, ReadPointer::Claim).await?;
-    assert!(matches!(selected.decoded.logical, LogicalPointer::Pending));
-    assert!(selected.decoded.claim().is_none());
+    assert_eq!(selected.physical_version, before.physical_version);
+    assert_eq!(selected.decoded.logical_bytes, before.decoded.logical_bytes);
+    assert_eq!(backend.publications.load(Ordering::SeqCst), 0);
+    Ok(())
+}
+
+async fn assert_worker_pull_reservation_refusal(storage: &ScopedStorage) -> Result<()> {
+    use crate::orchestration::accepted_plan::AcceptedRunPlan;
+    use crate::orchestration::worker_pull::{PullError, WorkerPull, WorkerPullConfig};
+
+    let mut run = make_run_triggered_event();
+    run.event_id = Ulid::from(1_u128).to_string();
+    let mut tasks = make_plan_created_event();
+    tasks.event_id = Ulid::from(2_u128).to_string();
+    let plan = AcceptedRunPlan {
+        version: 1,
+        manifest: None,
+        native_delta: None,
+        task_payloads: BTreeMap::from([
+            ("extract".into(), serde_json::json!({})),
+            ("transform".into(), serde_json::json!({})),
+        ]),
+        events: vec![run, tasks],
+    };
+    WorkerPull::validate_plan(&plan).unwrap();
+    for claims in [false, true] {
+        let host = WorkerPull::new(
+            storage.clone(),
+            WorkerPullConfig {
+                permits: 1,
+                callback_base_url: "http://127.0.0.1:8090".into(),
+                claim_key: [42; 32].into(),
+                control_token: "test-control-credential-123456789".into(),
+                sessions: BTreeMap::from([(
+                    "left".into(),
+                    "test-session-credential-123456789".into(),
+                )]),
+            },
+        )
+        .unwrap();
+        let host = if claims {
+            host.with_pointer_takeover_fence()
+        } else {
+            host
+        };
+        let result = host.accept_plan(&plan).await;
+        assert!(
+            matches!(
+                result,
+                Err(PullError::Authority(Error::DurablePushIndeterminate { .. }))
+            ),
+            "{result:?}"
+        );
+        let result = host.claim("left", "request").await;
+        assert!(
+            matches!(
+                result,
+                Err(PullError::Authority(Error::DurablePushIndeterminate { .. }))
+            ),
+            "{result:?}"
+        );
+    }
+    assert!(
+        storage
+            .head_raw("accepted_plans/plan_01.json")
+            .await?
+            .is_none()
+    );
     Ok(())
 }
 

@@ -574,6 +574,10 @@ impl CountingBackend {
 
 #[async_trait]
 impl StorageBackend for CountingBackend {
+    fn has_non_reusable_version_cas(&self) -> bool {
+        self.bound_reads && self.inner.has_non_reusable_version_cas()
+    }
+
     async fn get_bounded_with_meta(
         &self,
         path: &str,

@@ -93,6 +93,12 @@ jobs:
           bundle="$RUNNER_TEMP/checked-schema-actor"
           install -m 755 "$actor" "$bundle/checked-schema-s3"
           cp receipts/source-sha.txt "$bundle/"
+          {
+            git rev-parse 'HEAD^{tree}'
+            rustc -vV
+            sha256sum Cargo.lock rust-toolchain.toml
+            printf '%s\n' 'cargo test --locked -p arco-catalog --features test-utils,experimental-indexed-capture --lib --no-run'
+          } > "$bundle/build.txt"
           (cd "$bundle" && sha256sum checked-schema-s3 > binary.sha256 && sha256sum --check binary.sha256)
           cp "$bundle/binary.sha256" receipts/checked-schema-s3-binary.sha256
           docker compose up --detach --wait --wait-timeout 180 minio-init
@@ -102,7 +108,7 @@ jobs:
             AWS_ACCESS_KEY_ID=arco-emulator AWS_SECRET_ACCESS_KEY=arco-emulator-password \
             AWS_EC2_METADATA_DISABLED=true AWS_SHARED_CREDENTIALS_FILE=/dev/null \
             AWS_CONFIG_FILE=/dev/null ARCO_INDEXED_SCHEMA_S3_BUCKET=arco-conformance \
-            ARCO_INDEXED_SCHEMA_S3_PREFIX="conformance/s3/checked-indexed-schema-${{ github.run_id }}-${{ github.run_attempt }}" \
+            ARCO_INDEXED_SCHEMA_S3_PREFIX="conformance/s3/moraine-one-put-arco-indexed-checked-schema-${{ github.run_id }}-${{ github.run_attempt }}" \
             ARCO_INDEXED_SCHEMA_REPORT_DIR="$PWD/receipts" "$bundle/checked-schema-s3" \
             --ignored --exact catalog_authority::indexed_schema::tests::s3::checked_schema_s3 --nocapture \
             2>&1 | tee receipts/checked-schema-s3.log

@@ -1,7 +1,9 @@
 //! Paired checked-catalog schema commits through the S3 adapter.
 
+use std::ops::Range;
 use std::sync::{Mutex, OnceLock};
 
+use arco_core::storage::ObjectMeta;
 use arco_core::{StorageBackend, WriteResult};
 use arco_storage_s3::S3StorageBackend;
 use object_store::{QUALIFICATION_HTTP_OBSERVER, QualificationHttpObserver};
@@ -17,6 +19,8 @@ struct Wire {
     conditional_puts: usize,
     registry_reads: usize,
     retries: usize,
+    body_bytes_read: usize,
+    body_bytes_submitted: usize,
 }
 
 struct Target {
@@ -32,7 +36,7 @@ impl Target {
     fn admit() -> &'static Self {
         let prefix = std::env::var("ARCO_INDEXED_SCHEMA_S3_PREFIX").unwrap();
         let run = prefix
-            .strip_prefix("conformance/s3/checked-indexed-schema-")
+            .strip_prefix("conformance/s3/moraine-one-put-arco-indexed-checked-schema-")
             .unwrap();
         assert!(!run.is_empty());
         assert!(run.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'));
@@ -90,13 +94,80 @@ impl Target {
     }
 
     fn backend(&self, arm: &str, lane: &str) -> Arc<dyn StorageBackend> {
-        let s3 = Arc::new(S3StorageBackend::new(&self.bucket).unwrap());
+        let s3 = Arc::new(MeteredS3(S3StorageBackend::new(&self.bucket).unwrap()));
         Arc::new(
             ScopedStorage::new(s3, arm, lane)
                 .unwrap()
                 .with_storage_prefix(&self.prefix)
                 .unwrap(),
         )
+    }
+}
+
+struct MeteredS3(S3StorageBackend);
+
+fn count_body(bytes: &Bytes) {
+    TARGET.get().unwrap().wire.lock().unwrap().body_bytes_read += bytes.len();
+}
+
+#[async_trait::async_trait]
+impl StorageBackend for MeteredS3 {
+    async fn get(&self, path: &str) -> arco_core::Result<Bytes> {
+        let bytes = self.0.get(path).await?;
+        count_body(&bytes);
+        Ok(bytes)
+    }
+
+    async fn get_bounded_with_meta(
+        &self,
+        path: &str,
+        limit: usize,
+    ) -> arco_core::Result<(Bytes, ObjectMeta)> {
+        let (bytes, meta) = self.0.get_bounded_with_meta(path, limit).await?;
+        count_body(&bytes);
+        Ok((bytes, meta))
+    }
+
+    async fn get_range(&self, path: &str, range: Range<u64>) -> arco_core::Result<Bytes> {
+        let bytes = self.0.get_range(path, range).await?;
+        count_body(&bytes);
+        Ok(bytes)
+    }
+
+    async fn put(
+        &self,
+        path: &str,
+        bytes: Bytes,
+        condition: WritePrecondition,
+    ) -> arco_core::Result<WriteResult> {
+        TARGET
+            .get()
+            .unwrap()
+            .wire
+            .lock()
+            .unwrap()
+            .body_bytes_submitted += bytes.len();
+        self.0.put(path, bytes, condition).await
+    }
+
+    async fn head(&self, path: &str) -> arco_core::Result<Option<ObjectMeta>> {
+        self.0.head(path).await
+    }
+
+    async fn delete(&self, _: &str) -> arco_core::Result<()> {
+        Err(arco_core::Error::UnsupportedOperation {
+            operation: "delete",
+        })
+    }
+
+    async fn list(&self, _: &str) -> arco_core::Result<Vec<ObjectMeta>> {
+        Err(arco_core::Error::UnsupportedOperation { operation: "list" })
+    }
+
+    async fn signed_url(&self, _: &str, _: Duration) -> arco_core::Result<String> {
+        Err(arco_core::Error::UnsupportedOperation {
+            operation: "signed_url",
+        })
     }
 }
 
@@ -202,7 +273,11 @@ async fn sample(
     assert_eq!(created.work.put_attempts, 1);
     assert_eq!(write.methods.get("PUT"), Some(&1));
     assert_eq!(write.conditional_puts, 1);
-    assert_eq!(write.statuses.get(&200).map(|n| *n > 0), Some(true));
+    assert!(write.statuses.contains_key(&200));
+    assert_eq!(
+        u64::try_from(write.body_bytes_submitted).unwrap(),
+        created.work.put_bytes
+    );
     let fresh = Authority::new_framed(arm.raw.clone());
     let schema_key = key(&super::super::super::object_key(
         super::super::super::SCHEMA_KIND,
@@ -224,8 +299,11 @@ async fn sample(
         .unwrap();
     assert_eq!(retry.revision, created.revision);
     assert_eq!(retry.work.put_attempts, 0);
+    let replay_wire = target.take_wire();
+    assert_eq!(replay_wire.methods.get("PUT"), None);
     json!({"state":state,"pinned_ranges":arm.pinned,"ack_ns":ack_ns,
-        "fresh_read_ns":fresh_read_ns,"engine":created.work,"write_wire":write,"read_wire":read})
+        "fresh_read_ns":fresh_read_ns,"engine":created.work,"write_wire":write,
+        "read_wire":read,"replay_wire":replay_wire})
 }
 
 async fn pack(arm: &Arm) -> serde_json::Value {
@@ -312,6 +390,23 @@ async fn checked_schema_s3() {
         samples.push(cold);
         packing.push(pack(arm).await);
     }
+    let mut cold_registry_reads = samples
+        .iter()
+        .filter(|sample| {
+            sample.get("state").and_then(serde_json::Value::as_str) == Some("first_after_pack")
+        })
+        .map(|sample| {
+            sample
+                .pointer("/write_wire/registry_reads")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap()
+        });
+    let pinned = cold_registry_reads.next().unwrap();
+    let checked = cold_registry_reads.next().unwrap();
+    assert!(
+        pinned < checked,
+        "pinned reads issued {pinned} registry GETs, checked reads issued {checked}"
+    );
     let bytes = samples
         .last()
         .unwrap()
@@ -320,7 +415,9 @@ async fn checked_schema_s3() {
         .unwrap();
     let floor = put_floor(arms.first().unwrap(), usize::try_from(bytes).unwrap()).await;
     let report = json!({"transport":if target.host == "127.0.0.1" {"minio"} else {"regional_s3"},
-        "unrelated_schemas":100, "samples":samples,"packing":packing,"conditional_put_floor":floor});
+        "unrelated_schemas":100, "samples":samples,"packing":packing,"conditional_put_floor":floor,
+        "body_accounting":"adapter-returned and logically submitted object payload bytes",
+        "attempt_accounting":"HTTP attempts and retries"});
     save_report("checked-indexed-schema-s3.json", &report);
     println!("{report}");
 }

@@ -89,6 +89,26 @@ jobs:
         with:
           toolchain: 1.95.0
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - name: Check observer feature isolation for the Linux amd64 release image
+        run: |
+          # release-sbom.yml builds the root Dockerfile for linux/amd64 without
+          # overriding ARCO_BINARIES. Resolve its default release package set
+          # and features together, as the image does, without compiling.
+          feature='object_store feature "qualification-http-observer"'
+          production="$(cargo tree --locked --target x86_64-unknown-linux-gnu \
+            -p arco-api -p arco-compactor -p arco-flow \
+            --features arco-api/full,arco-compactor/aws,arco-compactor/gcp,arco-compactor/azure,arco-flow/full \
+            -e normal,build,features -i object_store --prefix none)"
+          grep -m 1 '^object_store v' <<< "$production"
+          if grep -F "$feature" <<< "$production"; then
+            echo "qualification HTTP observer reached the release image graph" >&2
+            exit 1
+          fi
+
+          # Positive control uses the AWS preview integration test's dev graph.
+          qualification="$(cargo tree --locked --target x86_64-unknown-linux-gnu \
+            -p arco-api --features aws -e normal,build,dev,features -i object_store --prefix none)"
+          grep -m 1 -F "$feature" <<< "$qualification"
       - name: Install protoc
         run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
       - run: cargo check --workspace --all-features

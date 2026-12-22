@@ -127,6 +127,9 @@ object_store = { workspace = true, features = ["fs", "qualification-http-observe
 tempfile = { workspace = true }
 tokio-test = { workspace = true }
 
+[target.'cfg(unix)'.dev-dependencies]
+rustix = { version = "1", features = ["time"] }
+
 [[example]]
 name = "native_inline_catalog_retry"
 required-features = ["test-utils", "jwt-aws-lc"]

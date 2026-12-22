@@ -1,7 +1,9 @@
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
+use arco_catalog::{DomainManifestPointer, TablePatch};
 use arco_core::storage::qualification_range::{Phase, RANGE_PHASE};
 use arco_core::storage::{ListPage, ObjectMeta};
+use arco_core::{CatalogDomain, CatalogPaths};
 use arco_storage_object_store::ObjectStoreBackend;
 use arco_uc::context::UnityCatalogRequestContext;
 use arco_uc::routes::table_reads::{DeltaObjectRangeRequest, prepare_delta_range_snapshot};
@@ -15,6 +17,16 @@ use super::*;
 
 tokio::task_local! {
     static MARKS: std::cell::RefCell<Vec<Phase>>;
+    static RANGE_GETS: std::cell::RefCell<RangeGets>;
+}
+
+#[derive(Default)]
+struct RangeGets {
+    pointer: String,
+    manifest: String,
+    before_bytes: [usize; 2],
+    after_bytes: [usize; 2],
+    conditional: Vec<(String, std::ops::Range<u64>)>,
 }
 
 fn collect_mark(phase: Phase) {
@@ -46,6 +58,21 @@ impl RangeProbe {
 impl StorageBackend for RangeProbe {
     async fn get(&self, path: &str) -> arco_core::Result<Bytes> {
         self.count_read(path);
+        let _ = RANGE_GETS.try_with(|gets| {
+            let mut gets = gets.borrow_mut();
+            let index = if path == gets.pointer {
+                0
+            } else if path == gets.manifest {
+                1
+            } else {
+                return;
+            };
+            if gets.conditional.is_empty() {
+                gets.before_bytes[index] += 1;
+            } else {
+                gets.after_bytes[index] += 1;
+            }
+        });
         self.inner.get(path).await
     }
 
@@ -79,7 +106,12 @@ impl StorageBackend for RangeProbe {
                 .put(path, replacement.into(), WritePrecondition::None)
                 .await?;
         }
-        let bytes = self.inner.get_range_if_match(path, range, expected).await?;
+        let bytes = self
+            .inner
+            .get_range_if_match(path, range.clone(), expected)
+            .await?;
+        let _ =
+            RANGE_GETS.try_with(|gets| gets.borrow_mut().conditional.push((path.into(), range)));
         if self.pause_after_get.swap(false, Ordering::Relaxed) {
             self.bytes_read.notify_one();
             self.release.notified().await;
@@ -137,22 +169,8 @@ async fn pinned_delta_object_range_preserves_owner_authority_and_exact_bytes() {
         let log = delta_orders_commit(&fixture, &paths, version, &[100], None).await;
         commit_delta(&router, &fixture.table_id, &token, version, &log).await;
     }
-    let state = UnityCatalogState::with_config(
-        backend.clone(),
-        UnityCatalogConfig {
-            table_reads_enabled: true,
-            table_read_storage_root: Some(STORAGE_ROOT.into()),
-            ..UnityCatalogConfig::default()
-        },
-    )
-    .with_permission_source(Arc::new(MetastorePermissionSource::new(backend)));
-    let mut ctx = UnityCatalogRequestContext {
-        tenant: TENANT.into(),
-        workspace: WORKSPACE.into(),
-        request_id: "delta-object-range".into(),
-        user_id: Some(INTRUDER.into()),
-        idempotency_key: None,
-    };
+    let (state, mut ctx) = range_state(backend);
+    ctx.user_id = Some(INTRUDER.into());
     let table_id = paths.table_id();
     probe.reads.store(0, Ordering::Relaxed);
     let denied = prepare_delta_range_snapshot(&state, &ctx, table_id, 0)
@@ -183,16 +201,48 @@ async fn pinned_delta_object_range_preserves_owner_authority_and_exact_bytes() {
         "path": "orders-0.parquet", "start": 1, "end": 4,
     });
     let request: DeltaObjectRangeRequest = serde_json::from_value(payload.clone()).unwrap();
+    let pointer_path = CatalogPaths::domain_manifest_pointer(CatalogDomain::Catalog);
+    let pointer: DomainManifestPointer =
+        serde_json::from_slice(&fixture.storage.get_raw(&pointer_path).await.unwrap()).unwrap();
+    let prefix = fixture.storage.scope().prefix();
+    let object_path = format!("{}/orders-0.parquet", paths.table_root());
+    let gets = RangeGets {
+        pointer: format!("{prefix}/{pointer_path}"),
+        manifest: format!("{prefix}/{}", pointer.manifest_path),
+        ..RangeGets::default()
+    };
     probe.reads.store(0, Ordering::Relaxed);
-    let (response, marks) = MARKS
-        .scope(std::cell::RefCell::default(), async {
-            let response = RANGE_PHASE
-                .scope(collect_mark, binding.read_range(&state, &ctx, &request))
+    let (response, marks, gets) = RANGE_GETS
+        .scope(std::cell::RefCell::new(gets), async {
+            MARKS
+                .scope(std::cell::RefCell::default(), async {
+                    let response = RANGE_PHASE
+                        .scope(collect_mark, binding.read_range(&state, &ctx, &request))
+                        .await
+                        .unwrap();
+                    (
+                        response,
+                        MARKS.with(std::cell::RefCell::take),
+                        RANGE_GETS.with(std::cell::RefCell::take),
+                    )
+                })
                 .await
-                .unwrap();
-            (response, MARKS.with(std::cell::RefCell::take))
         })
         .await;
+    assert_eq!(
+        gets.before_bytes,
+        [2, 2],
+        "pre-read catalog pointer and manifest"
+    );
+    assert_eq!(
+        gets.after_bytes,
+        [2, 2],
+        "post-read catalog pointer and manifest"
+    );
+    assert_eq!(
+        gets.conditional,
+        [(format!("{prefix}/{object_path}"), 1..4)]
+    );
     assert_eq!(
         marks,
         [
@@ -212,7 +262,6 @@ async fn pinned_delta_object_range_preserves_owner_authority_and_exact_bytes() {
     assert_eq!(reply["input_identity"], *binding.input_identity());
     assert_eq!(reply["object"]["path"], payload["path"]);
     assert_eq!(reply["range"], json!({"start": 1, "end": 4}));
-    let object_path = format!("{}/orders-0.parquet", paths.table_root());
     let original = fixture.storage.get_raw(&object_path).await.unwrap();
     let meta = fixture
         .storage
@@ -339,6 +388,82 @@ async fn pinned_delta_object_range_preserves_owner_authority_and_exact_bytes() {
         .unwrap_err();
     assert_eq!(revoked.into_response().status(), StatusCode::FORBIDDEN);
     assert_eq!(probe.reads.load(Ordering::Relaxed), 0);
+}
+
+#[tokio::test]
+async fn pinned_delta_object_range_denies_catalog_change_after_bytes() {
+    let probe = range_probe();
+    let backend: Arc<dyn StorageBackend> = probe.clone();
+    let (fixture, router, paths) =
+        managed_delta_fixture(backend.clone(), STORAGE_ROOT, WORKSPACE).await;
+    let token = table_read_rs256_jwt(TENANT, WORKSPACE, READER);
+    let log = delta_orders_commit(&fixture, &paths, 0, &[100], None).await;
+    commit_delta(&router, &fixture.table_id, &token, 0, &log).await;
+    let (state, ctx) = range_state(backend);
+    let table_id = paths.table_id();
+    let binding = prepare_delta_range_snapshot(&state, &ctx, table_id, 0)
+        .await
+        .unwrap();
+    let request = serde_json::from_value(json!({
+        "table_id": table_id, "delta_version": 0,
+        "expected_snapshot_id": binding.input_identity()["snapshot_id"],
+        "path": "orders-0.parquet", "start": 1, "end": 4,
+    }))
+    .unwrap();
+
+    probe.reads.store(0, Ordering::Relaxed);
+    probe.pause_after_get.store(true, Ordering::Relaxed);
+    let (read, ()) = tokio::join!(binding.read_range(&state, &ctx, &request), async {
+        tokio::time::timeout(Duration::from_secs(5), probe.bytes_read.notified())
+            .await
+            .unwrap();
+        let writer = CatalogWriter::new(fixture.storage.clone())
+            .with_sync_compactor(Arc::new(Tier1Compactor::new(fixture.storage.clone())));
+        let table = writer
+            .update_table(
+                "analytics",
+                "orders",
+                TablePatch {
+                    description: Some(Some("Published during the range read".into())),
+                    ..TablePatch::default()
+                },
+                WriteOptions::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(table.id, fixture.table_id);
+        probe.release.notify_one();
+    });
+    assert_uc_error(
+        read.unwrap_err().into_response(),
+        StatusCode::CONFLICT,
+        "CONFLICT",
+        Some("table_read_object_or_catalog_changed"),
+    )
+    .await;
+    assert_eq!(probe.reads.load(Ordering::Relaxed), 1);
+}
+
+fn range_state(
+    backend: Arc<dyn StorageBackend>,
+) -> (UnityCatalogState, UnityCatalogRequestContext) {
+    let state = UnityCatalogState::with_config(
+        backend.clone(),
+        UnityCatalogConfig {
+            table_reads_enabled: true,
+            table_read_storage_root: Some(STORAGE_ROOT.into()),
+            ..UnityCatalogConfig::default()
+        },
+    )
+    .with_permission_source(Arc::new(MetastorePermissionSource::new(backend)));
+    let ctx = UnityCatalogRequestContext {
+        tenant: TENANT.into(),
+        workspace: WORKSPACE.into(),
+        request_id: "delta-object-range".into(),
+        user_id: Some(READER.into()),
+        idempotency_key: None,
+    };
+    (state, ctx)
 }
 
 fn range_probe() -> Arc<RangeProbe> {

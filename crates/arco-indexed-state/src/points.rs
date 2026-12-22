@@ -240,14 +240,31 @@ impl PointTxn {
 
     /// Returns all attempted index work even if publication fails.
     pub async fn publish_tracked(mut self) -> (Result<Token>, Work) {
-        let result = self.publish_inner().await.map(|(token, _)| token);
+        let result = self.publish_inner(None).await.map(|(token, _)| token);
         (result, self.session.work)
     }
 
     /// Publishes and returns a consumed continuation only after a successful versioned CAS.
     /// Conflict or ambiguity drops the continuation; recover through a fresh authority read.
-    pub async fn publish_successor(mut self) -> Result<(Token, Work, Successor)> {
-        let (token, version) = self.publish_inner().await?;
+    pub async fn publish_successor(self) -> Result<(Token, Work, Successor)> {
+        self.publish_successor_inner(None).await
+    }
+
+    /// Publishes time evidence in the same conditional HEAD write as the mutation.
+    /// Only a trusted writer may supply its clock sample, in Unix milliseconds.
+    /// A conflict or ambiguous result never returns time evidence or a continuation.
+    pub async fn publish_successor_at(
+        self,
+        committed_at_ms: i64,
+    ) -> Result<(Token, Work, Successor)> {
+        self.publish_successor_inner(Some(committed_at_ms)).await
+    }
+
+    async fn publish_successor_inner(
+        mut self,
+        committed_at_ms: Option<i64>,
+    ) -> Result<(Token, Work, Successor)> {
+        let (token, version) = self.publish_inner(committed_at_ms).await?;
         if version.is_empty() {
             return Err(Error::Ambiguous);
         }
@@ -262,7 +279,7 @@ impl PointTxn {
         ))
     }
 
-    async fn publish_inner(&mut self) -> Result<(Token, String)> {
+    async fn publish_inner(&mut self, committed_at_ms: Option<i64>) -> Result<(Token, String)> {
         if self.poisoned {
             return Err(invalid("poisoned transaction"));
         }
@@ -277,6 +294,7 @@ impl PointTxn {
             revision: self.revision,
             logical_id: self.logical_id.clone(),
             state: self.root.clone(),
+            committed_at_ms,
         };
         let mut reachable = BTreeMap::new();
         self.authority

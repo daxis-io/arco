@@ -16,6 +16,8 @@ mod inline;
 #[path = "moraine/keyed.rs"]
 mod keyed;
 mod moraine;
+#[path = "moraine/paired.rs"]
+mod paired;
 #[path = "moraine/warm.rs"]
 mod warm;
 use keyed::keyed_create;
@@ -208,6 +210,16 @@ async fn run() -> Result<()> {
     let storage = ScopedStorage::new(Arc::new(S3StorageBackend::new(&bucket)?), TENANT, workspace)?
         .with_storage_prefix(&prefix)?;
     let start = Instant::now();
+    if command.starts_with("paired-") {
+        if mode != "rehearsal" || workspace != "catalog-paired-http" {
+            return Err("paired measurement requires its dedicated loopback scope".into());
+        }
+        WARM_VERIFY
+            .set(command == "paired-verify")
+            .map_err(|_| "duplicate HTTP observer mode")?;
+        let outcome = Box::pin(paired::run(storage, workspace, command, rest)).await?;
+        return Ok(emit(&json!({"outcome":outcome}))?);
+    }
     if command.starts_with("combined-") {
         let result = Box::pin(combined::run(storage, workspace, command, rest)).await?;
         return Ok(emit(&json!({"outcome":result}))?);
@@ -261,18 +273,29 @@ async fn main() -> std::process::ExitCode {
     let _clock = env::args()
         .nth(3)
         .is_some_and(|command| {
-            command.starts_with("combined-")
+            command.starts_with("paired-")
+                || command.starts_with("combined-")
                 || matches!(
                     command.as_str(),
                     "warm-pair" | "warm-verify" | "warm-replay"
                 )
         })
         .then(arco_core::test_inputs::FixedInputs::scoped);
-    if Box::pin(run()).await.is_ok() {
-        std::process::ExitCode::SUCCESS
-    } else {
-        // Provider errors can contain URLs, headers or response bodies.
-        let _ = emit(&json!({"error":"actor operation or configuration failed"}));
-        std::process::ExitCode::FAILURE
+    match Box::pin(run()).await {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        Err(error) => {
+            if env::args().nth(1).as_deref() == Some("rehearsal")
+                && env::args()
+                    .nth(3)
+                    .is_some_and(|cmd| cmd.starts_with("paired-"))
+                && target("rehearsal").is_ok()
+            {
+                let _ = emit(&json!({"error":error.to_string()}));
+            } else {
+                // Provider errors can contain URLs, headers or response bodies.
+                let _ = emit(&json!({"error":"actor operation or configuration failed"}));
+            }
+            std::process::ExitCode::FAILURE
+        }
     }
 }

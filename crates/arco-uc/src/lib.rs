@@ -16,6 +16,7 @@
 #![cfg_attr(test, allow(clippy::expect_used, clippy::unwrap_used))]
 
 pub mod audit;
+pub mod catalog_access;
 pub mod context;
 #[cfg(test)]
 mod contract;
@@ -25,6 +26,7 @@ pub mod openapi;
 pub mod permissions;
 pub mod router;
 pub mod routes;
+pub mod s3_table_read;
 pub mod state;
 pub mod support;
 

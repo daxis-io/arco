@@ -571,6 +571,18 @@ async fn packaged_terminal_fixture_actor() {
 
     let compactor = MicroCompactor::new(storage.clone());
     let (before, projection) = compactor.load_state().await.unwrap();
+    if let Ok(revision) = std::env::var("ARCO_TERMINAL_FIXTURE_CHECK_REVISION") {
+        assert_eq!(before.revision_ulid, revision);
+        assert!(!projection.runs.contains_key(&id));
+        assert!(projection.tasks.keys().all(|(run_id, _)| run_id != &id));
+        assert!(
+            projection
+                .dispatch_outbox
+                .values()
+                .all(|row| row.run_id != id)
+        );
+        return;
+    }
     assert_eq!(projection.runs[&id].state, RunState::Succeeded);
     let reservation = get_reservation(&storage, KEY).await.unwrap().unwrap();
     assert_eq!(reservation.run_id, id);
@@ -588,23 +600,34 @@ async fn packaged_terminal_fixture_actor() {
     let (selected, projection) = compactor.load_state().await.unwrap();
     assert_ne!(before.revision_ulid, revision);
     assert_eq!(selected.revision_ulid, revision);
-    assert_eq!(selected.l0_count, before.l0_count + 1);
-    assert_eq!(
-        selected.base_snapshot.snapshot_id,
-        before.base_snapshot.snapshot_id
-    );
-    let deletions = selected
-        .l0_deltas
-        .last()
-        .unwrap()
-        .deletions
-        .as_ref()
-        .unwrap();
-    let deletions: DeltaDeletions =
-        serde_json::from_slice(&storage.get_raw(deletions.path()).await.unwrap()).unwrap();
-    assert_eq!(deletions.runs, [id.as_str()]);
-    assert_eq!(deletions.tasks.len(), 1);
-    assert_eq!(deletions.tasks[0].0, id);
+    if std::env::var("ARCO_TERMINAL_FIXTURE_DIRECT_BASE").as_deref() == Ok("1") {
+        assert_eq!(before.l0_count + 1, before.l0_limits.max_count);
+        assert_eq!(selected.l0_count, 0);
+        assert!(selected.l0_deltas.is_empty());
+        assert!(selected.base_snapshot.snapshot_id.is_some());
+        assert_ne!(
+            selected.base_snapshot.snapshot_id,
+            before.base_snapshot.snapshot_id
+        );
+    } else {
+        assert_eq!(selected.l0_count, before.l0_count + 1);
+        assert_eq!(
+            selected.base_snapshot.snapshot_id,
+            before.base_snapshot.snapshot_id
+        );
+        let deletions = selected
+            .l0_deltas
+            .last()
+            .unwrap()
+            .deletions
+            .as_ref()
+            .unwrap();
+        let deletions: DeltaDeletions =
+            serde_json::from_slice(&storage.get_raw(deletions.path()).await.unwrap()).unwrap();
+        assert_eq!(deletions.runs, [id.as_str()]);
+        assert_eq!(deletions.tasks.len(), 1);
+        assert_eq!(deletions.tasks[0].0, id);
+    }
     assert!(!projection.runs.contains_key(&id));
     assert!(projection.tasks.keys().all(|(run_id, _)| run_id != &id));
     assert!(projection.dispatch_outbox.is_empty());

@@ -166,6 +166,10 @@ async fn register_table_in_schema_is_idempotent_with_idempotency_key() {
 
     let tenant = "acme";
     let workspace = "analytics";
+    let storage =
+        arco_core::ScopedStorage::new(state.storage_backend().expect("backend"), tenant, workspace)
+            .expect("scoped storage");
+    arco_test_utils::seed_table_creator(&storage, "analytics", "sales", "user_writer").await;
 
     let create_catalog = Request::builder()
         .method("POST")
@@ -207,6 +211,7 @@ async fn register_table_in_schema_is_idempotent_with_idempotency_key() {
         .method("POST")
         .uri("/catalogs/analytics/schemas/sales/tables")
         .header(header::CONTENT_TYPE, "application/json")
+        .header("X-User-Id", "user_writer")
         .header("X-Tenant-Id", tenant)
         .header("X-Workspace-Id", workspace)
         .header("Idempotency-Key", idempotency_key.clone())
@@ -226,6 +231,7 @@ async fn register_table_in_schema_is_idempotent_with_idempotency_key() {
         .method("POST")
         .uri("/catalogs/analytics/schemas/sales/tables")
         .header(header::CONTENT_TYPE, "application/json")
+        .header("X-User-Id", "user_writer")
         .header("X-Tenant-Id", tenant)
         .header("X-Workspace-Id", workspace)
         .header("Idempotency-Key", idempotency_key)

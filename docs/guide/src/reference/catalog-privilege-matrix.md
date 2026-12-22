@@ -53,10 +53,11 @@ access.
 | Catalog | create catalog | metastore admin or catalog create | Implemented for catalog DDL path; grant enforcement planned |
 | Catalog | read/list | browse or ownership/inherited read | Partial: generic compiled grants support inheritance; route enforcement planned |
 | Catalog | update/delete | owner or manage | Partial: owner/manage compiler semantics exist; route enforcement planned |
+| Table | update/drop | `USE_CATALOG`, `USE_SCHEMA`, and `MANAGE` on the table; an absent table needs `MANAGE` on its schema | Enforced on native update/drop and UC delete, before any durable effect |
 | Schema | create schema | catalog owner or schema create on parent catalog | Implemented for DDL path; grant enforcement planned |
 | Schema | read/list/update/delete | owner or inherited manage/read | Partial: generic compiled grants support inheritance; route enforcement planned |
-| Table | create table | schema owner or table create on parent schema | Implemented for DDL path; grant enforcement planned |
-| Table | read metadata | select, browse, owner, or inherited read | Partial: generic compiled grants and UC permission adapter visibility exist |
+| Table | create table | `USE_CATALOG` and `USE_SCHEMA` on the parent, plus `CREATE_TABLE` on the schema (metastore admin satisfies) | Enforced on native `/namespaces/{ns}/tables`, native `/catalogs/{c}/schemas/{s}/tables` and UC `POST /tables`, before any durable effect |
+| Table | read metadata, point read and listing | Visible when `BROWSE` on the metastore or catalog, or `USE_CATALOG` and `USE_SCHEMA` plus `SELECT`, `MODIFY` or `MANAGE` on the table (ADR-045 section 10.1). A hidden table answers the same `404` as a missing one. | Enforced on native and UC table point reads and listings. Governed discovery keeps its existing `BROWSE` or `SELECT` predicate in this slice. |
 | Table | write data/commit | modify or owner plus storage authorization | Planned |
 | View | create/read/update/delete | table-like privileges on parent schema and referenced objects | Planned |
 | Volume | create/read/write/delete | volume create/read/write/manage plus storage authorization | Planned |
@@ -105,7 +106,7 @@ or renaming a key is a product-contract change.
 | `service.connection.manage` | External service connection | service credential use plus connection manage privilege, redacted endpoint/secret metadata, audit allow and deny |
 | `governance.attachment.list` | Governance attachment | object read/manage or governance visibility privilege, redacted policy payloads, no hidden-object leakage |
 | `governance.attachment.update` | Governance attachment | object manage or governance attach privilege, typed attachment validation, no implicit policy enforcement |
-| `credential.mint` | Table, Volume, External location, Managed root, Model version, governed path | Partial for UC table/path credential decisions over compiled authorization and published storage governance; provider token material, revocation metadata, volume/model vending, and full native product-contract parity remain planned |
+| `credential.mint` | Table, Volume, External location, Managed root, Model version, governed path | Partial for UC table/path decisions over compiled authorization and published storage governance. Opt-in AWS S3 sessions are available for an exactly bound external table with `SELECT`. General provider tokens, revocation metadata, and volume/model vending remain planned |
 | `admin.explain_access` | Any securable | safe deny reason, grant evidence visibility, no hidden policy payloads |
 | `sharing.manage` | Share, provider, recipient | stable sharing object ID, owner/admin privilege, redacted recipient/provider metadata, audit allow and deny |
 | `governance.domain.manage` | Data product, business domain, glossary/domain metadata | stable domain ID, owner/governance privilege, controlled vocabulary checks, no hidden policy payloads |

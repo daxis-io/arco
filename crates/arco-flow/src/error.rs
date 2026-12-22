@@ -5,6 +5,10 @@ use arco_core::{RunId, TaskId};
 /// The result type used throughout arco-flow.
 pub type Result<T> = std::result::Result<T, Error>;
 
+pub(crate) const CLAIMED_MANIFEST_POINTER: &str =
+    "legacy Flow operation cannot use a claimed orchestration pointer";
+pub(crate) const INVALID_POINTER_ENVELOPE_PREFIX: &str = "invalid orchestration pointer envelope: ";
+
 /// Evidence available when a missing Flow pointer prevents bootstrap.
 #[derive(Debug, thiserror::Error)]
 pub enum MissingPointerReason {
@@ -200,6 +204,21 @@ impl Error {
                 Some(message.clone())
             }
             _ => None,
+        }
+    }
+
+    /// Reports a pointer envelope that cannot authorize legacy effects.
+    #[must_use]
+    pub fn refuses_legacy_pointer_effects(&self) -> bool {
+        match self {
+            Self::Core(arco_core::Error::PreconditionFailed { message }) => {
+                message == CLAIMED_MANIFEST_POINTER
+            }
+            Self::Core(arco_core::Error::UnsupportedOperation {
+                operation: "get_bounded_with_meta",
+            }) => true,
+            Self::Serialization { message } => message.starts_with(INVALID_POINTER_ENVELOPE_PREFIX),
+            _ => false,
         }
     }
 

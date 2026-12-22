@@ -275,6 +275,32 @@ impl ApiError {
         .with_retry_after(5)
     }
 
+    /// Reports that concurrent writers kept the request from committing for the
+    /// whole conflict retry budget.
+    ///
+    /// Nothing was applied and repeating the same request can succeed. It shares
+    /// the stable busy code with lock contention so clients handle one signal,
+    /// and is distinct from a `409` conflict the caller must resolve.
+    #[must_use]
+    pub fn catalog_write_contended() -> Self {
+        Self::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "CATALOG_WRITE_BUSY",
+            "Concurrent catalog writes kept this request from committing; retry shortly",
+        )
+        .with_retry_after(1)
+    }
+
+    /// Logs the internal detail of an exhausted conflict retry budget and returns
+    /// the redacted retryable refusal.
+    fn contended(internal_message: &str) -> Self {
+        tracing::warn!(
+            internal_error = %redact_diagnostic(internal_message),
+            "catalog conflict retry budget exhausted"
+        );
+        Self::catalog_write_contended()
+    }
+
     /// Rejects table-format commit coordination for the `control/v1` pilot.
     #[must_use]
     pub fn catalog_table_commit_disabled() -> Self {
@@ -306,6 +332,19 @@ impl ApiError {
             StatusCode::SERVICE_UNAVAILABLE,
             "CATALOG_AUTHORITY_PROJECTION_UNAVAILABLE",
             "The asynchronous catalog projection is not available for this control/v1 root",
+        )
+        .with_retry_after(5)
+    }
+
+    /// Table authorization could not be evaluated for this scope: the permission
+    /// view is unavailable, stale, or not admitted. Fail-closed, and independent
+    /// of whether any table exists.
+    #[must_use]
+    pub fn table_authorization_unavailable() -> Self {
+        Self::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "TABLE_AUTHORIZATION_UNAVAILABLE",
+            "Table authorization is not available for this scope",
         )
         .with_retry_after(5)
     }
@@ -478,6 +517,7 @@ impl From<CatalogError> for ApiError {
                 tracing::warn!(internal_error = %redact_diagnostic(&message), "catalog write lock busy");
                 Self::catalog_write_busy()
             }
+            CatalogError::ConflictBudgetExhausted { message } => Self::contended(&message),
             CatalogError::UnsupportedAuthorityFormat { message } => {
                 tracing::warn!(internal_error = %redact_diagnostic(&message), "unsupported catalog authority format");
                 Self::new(
@@ -715,5 +755,34 @@ mod tests {
             .get("retry-after")
             .expect("Retry-After header should be present on retry budget exhaustion");
         assert_eq!(retry_after.to_str().unwrap(), "1");
+    }
+
+    #[test]
+    fn conflict_budget_exhaustion_is_a_retryable_503_distinct_from_a_conflict() {
+        let busy = ApiError::from(CatalogError::ConflictBudgetExhausted {
+            message:
+                "control catalog conflict retry budget exhausted after 1.5 seconds: head moved"
+                    .to_string(),
+        });
+        assert_eq!(busy.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(busy.code(), "CATALOG_WRITE_BUSY");
+        assert!(!busy.message().contains("head moved"));
+        let response = busy.into_response();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            response
+                .headers()
+                .get("retry-after")
+                .expect("Retry-After header should be present")
+                .to_str()
+                .unwrap(),
+            "1"
+        );
+
+        let conflict = ApiError::from(CatalogError::CasFailed {
+            message: "head moved".to_string(),
+        });
+        assert_eq!(conflict.status(), StatusCode::CONFLICT);
+        assert_ne!(conflict.code(), "CATALOG_WRITE_BUSY");
     }
 }

@@ -59,6 +59,8 @@ use crate::managed_delta::{
     self, ManagedDeltaAllocation, ManagedDeltaPlacement, ManagedDeltaStorage, ManagedDeltaTarget,
 };
 use crate::manifest::SnapshotInfo;
+use crate::metastore::events::{MetastoreEvent, MetastoreMutation, TableSecurableRecord};
+use crate::metastore::ledger::MetastoreLedger;
 use crate::parquet_util::{
     CatalogRecord, ColumnRecord, LineageEdgeRecord, NamespaceRecord, TableRecord,
 };
@@ -75,7 +77,7 @@ use crate::tier1_writer::{
 use crate::write_options::{CatalogTransactionIdentity, IdempotencyKey, WriteOptions};
 
 /// Native metastore event accepted by future catalog product writer paths.
-pub type MetastoreWriteEvent = crate::metastore::events::MetastoreEvent;
+pub type MetastoreWriteEvent = MetastoreEvent;
 
 /// Default lock TTL for write operations.
 const DEFAULT_LOCK_TTL: Duration = Duration::from_secs(30);
@@ -1660,6 +1662,76 @@ impl CatalogWriter {
     #[must_use]
     pub fn scope(&self) -> &ControlPlaneScope {
         &self.scope
+    }
+
+    /// Delivers a witnessed legacy table DDL event to the workspace permission ledger.
+    ///
+    /// This is a reconciliation primitive. The caller must retain the selected event
+    /// ID for retries and arrange publication of the storage-governance projection
+    /// before serving requests that require it. Runtime DDL acknowledgement and scope
+    /// enrollment are separate contracts.
+    ///
+    /// # Errors
+    ///
+    /// Rejects non-workspace scopes, unwitnessed events, unsupported DDL, overlap
+    /// with a separately provisioned TABLE, and unsettled or conflicting appends.
+    pub(crate) async fn reconcile_table_securable(&self, event_id: EventId) -> Result<()> {
+        if !matches!(
+            self.storage.scope().root(),
+            arco_core::AuthorityRoot::Workspace { .. }
+        ) || self.scope.workspace_id() != self.scope.metastore_id()
+        {
+            return Err(CatalogError::UnsupportedOperation {
+                message: "table securable reconciliation requires workspace catalog authority"
+                    .into(),
+            });
+        }
+        let (ddl, revision) = self.tier1.selected_table_ddl(event_id).await?;
+        let (table_id, retired) = match ddl {
+            CatalogDdlEvent::TableRegistered { table, .. }
+                if table.format.as_deref() == Some("parquet") =>
+            {
+                (table.id, false)
+            }
+            CatalogDdlEvent::TableDropped { table_id, .. } => (table_id, true),
+            // A rename changes the description in the catalog and preserves the ID.
+            CatalogDdlEvent::TableRenamed { .. } => return Ok(()),
+            _ => {
+                return Err(CatalogError::UnsupportedOperation {
+                    message: "unsupported table DDL for securable reconciliation".into(),
+                });
+            }
+        };
+        let ledger = MetastoreLedger::new(self.storage.clone())?;
+        let (state, sequence) = ledger.governance_mutation_view().await?;
+        if state
+            .catalog_objects
+            .get(&table_id)
+            .is_some_and(|object| object.object_type.eq_ignore_ascii_case("TABLE"))
+        {
+            return Err(CatalogError::PreconditionFailed {
+                message: "existing table securable requires migration".into(),
+            });
+        }
+        if let Some(current) = state.table_securables.get(&table_id)
+            && (current.retired || !retired)
+        {
+            return Ok(());
+        }
+
+        ledger
+            .append_owned(&MetastoreEvent::new_scoped(
+                &self.scope,
+                format!("catalog-table-{event_id}"),
+                sequence,
+                MetastoreMutation::TableSecurableChanged(TableSecurableRecord {
+                    table_id,
+                    catalog_event_id: event_id,
+                    catalog_snapshot_version: revision,
+                    retired,
+                }),
+            ))
+            .await
     }
 
     fn sync_compactor(&self) -> Result<&Arc<dyn SyncCompactor>> {

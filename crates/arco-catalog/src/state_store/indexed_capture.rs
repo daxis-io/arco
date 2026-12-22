@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use arco_core::lock::DistributedLock;
 use arco_core::{RootStorage, ScopedAuthorityStore, ScopedStorage};
-use arco_indexed_state::{Authority, CapturedRevision};
+use arco_indexed_state::{Authority, CapturedRevision, Token};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
@@ -143,6 +143,52 @@ impl IndexedCaptureStore {
             return Err(invalid("indexed capture authority root differs"));
         }
         Ok(Self { storage, authority })
+    }
+
+    /// Reads the selected revision or a historical revision within the existing
+    /// control token window. Historical revisions require a trusted publication time.
+    ///
+    /// The indexed journal currently retains its history during packing and
+    /// checkpointing. This check creates no pin and grants no reclamation authority.
+    ///
+    /// # Errors
+    /// Rejects unselected, expired and untimed historical revisions and missing data.
+    pub async fn get_many_in_token_window(
+        &self,
+        token: &Token,
+        keys: &[&str],
+    ) -> Result<(Vec<Option<Vec<u8>>>, arco_indexed_state::Work)> {
+        self.get_many_in_token_window_with_clock(token, keys, Utc::now)
+            .await
+    }
+
+    async fn get_many_in_token_window_with_clock(
+        &self,
+        token: &Token,
+        keys: &[&str],
+        mut now: impl FnMut() -> DateTime<Utc> + Send,
+    ) -> Result<(Vec<Option<Vec<u8>>>, arco_indexed_state::Work)> {
+        self.authority
+            .get_many_at_with(token, keys, move |is_current| {
+                if is_current {
+                    return Ok(());
+                }
+                let now = now().timestamp_millis();
+                let window = Duration::days(super::control_mvp::CONTROL_MVP_TOKEN_RETENTION_DAYS);
+                let cutoff = now.saturating_sub(window.num_milliseconds());
+                if token
+                    .committed_at_ms()
+                    .is_some_and(|time| time > cutoff && time <= now)
+                {
+                    Ok(())
+                } else {
+                    Err(arco_indexed_state::Error::Invalid(
+                        "indexed revision has no live token-window evidence",
+                    ))
+                }
+            })
+            .await
+            .map_err(engine_error)
     }
 
     async fn read_record(&self, id: &str, now: DateTime<Utc>) -> Result<Record> {
@@ -349,6 +395,53 @@ mod tests {
     use crate::retention_coordination::RETENTION_MUTATION_EPOCH_PATH;
     use arco_core::storage::WritePrecondition;
     use test_support::Backend;
+
+    #[tokio::test]
+    async fn historical_window_rechecks_expiry_before_releasing_values() {
+        let (backend, _, authority, store) = fixture(true).await;
+        let time = Utc::now();
+        let mut first = authority.begin_points().await.unwrap();
+        first.put("key", b"before".to_vec()).await.unwrap();
+        let (before, _, next) = first
+            .publish_successor_at(time.timestamp_millis())
+            .await
+            .unwrap();
+        let mut next = authority.begin_successor(next).unwrap();
+        next.put("key", b"after".to_vec()).await.unwrap();
+        let (current, _, _) = next
+            .publish_successor_at(time.timestamp_millis())
+            .await
+            .unwrap();
+        let expiry =
+            time + Duration::days(super::super::control_mvp::CONTROL_MVP_TOKEN_RETENTION_DAYS);
+        let just_before = expiry - Duration::milliseconds(1);
+        let mut samples = [just_before, expiry].into_iter();
+        backend.counts.reset();
+        assert!(
+            store
+                .get_many_in_token_window_with_clock(&before, &["key"], || samples.next().unwrap())
+                .await
+                .is_err()
+        );
+        assert!(samples.next().is_none());
+        let (values, _) = store
+            .get_many_in_token_window_with_clock(&before, &["key"], || just_before)
+            .await
+            .unwrap();
+        assert_eq!(values, vec![Some(b"before".to_vec())]);
+        assert!(
+            store
+                .get_many_in_token_window_with_clock(&before, &["key"], || expiry)
+                .await
+                .is_err()
+        );
+        let (values, _) = store
+            .get_many_in_token_window_with_clock(&current, &["key"], || expiry)
+            .await
+            .unwrap();
+        assert_eq!(values, vec![Some(b"after".to_vec())]);
+        assert_eq!(backend.counts.snapshot()[4], 0);
+    }
 
     #[tokio::test]
     async fn inventory_keeps_cold_exact_reads_after_unlisted_objects_are_removed() {

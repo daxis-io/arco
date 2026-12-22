@@ -155,6 +155,12 @@ async fn test_router_with_fallback_storage() -> Result<(axum::Router, Arc<Memory
 
 async fn test_router_with_storage() -> Result<Option<(axum::Router, Arc<MemoryBackend>)>> {
     let inner = Arc::new(MemoryBackend::new());
+    // The lifecycle test registers a table as this administrator (ADR-045 3.6).
+    arco_test_utils::seed_metastore_admin(
+        &arco_core::ScopedStorage::new(inner.clone(), "test-tenant", "test-workspace")?,
+        BROWSER_ADMIN,
+    )
+    .await;
     let backend = match HttpSignedUrlBackend::new(inner.clone()).await {
         Ok(backend) => Arc::new(backend),
         Err(err) if is_local_bind_not_permitted(&err) => {
@@ -248,6 +254,9 @@ struct ApiErrorResponse {
 // Helper Functions
 // ============================================================================
 
+/// Administers the test scope, so the lifecycle test may register its table.
+const BROWSER_ADMIN: &str = "user_browser_admin";
+
 async fn post_json(
     router: &axum::Router,
     uri: &str,
@@ -260,6 +269,7 @@ async fn post_json(
         .uri(uri)
         .header("X-Tenant-Id", "test-tenant")
         .header("X-Workspace-Id", "test-workspace")
+        .header("X-User-Id", BROWSER_ADMIN)
         .header(header::CONTENT_TYPE, "application/json")
         .body(Body::from(body_bytes))
         .context("build request")?;

@@ -6,8 +6,8 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use arco_catalog::metastore::events::{
-    CatalogObjectRecord, LifecycleState, MetastoreEvent, MetastoreMutation, PrincipalKind,
-    PrincipalRecord,
+    CatalogObjectRecord, GrantRecord, LifecycleState, MetastoreEvent, MetastoreMutation,
+    PrincipalKind, PrincipalRecord,
 };
 use arco_catalog::metastore::ledger::MetastoreLedger;
 use arco_core::{AssetId, ControlPlaneScope, ScopedStorage, TaskId};
@@ -61,6 +61,138 @@ impl Default for TestContext {
     fn default() -> Self {
         Self::new()
     }
+}
+
+async fn append_permission_fixture(storage: &ScopedStorage, mutation: MetastoreMutation) {
+    let scope = ControlPlaneScope::workspace_alias(storage.tenant_id(), storage.workspace_id())
+        .expect("fixture scope");
+    let ledger = MetastoreLedger::new(storage.clone()).expect("fixture permission ledger");
+    let sequence = ledger
+        .latest_watermark()
+        .await
+        .expect("fixture ledger watermark")
+        .map_or(1, |watermark| watermark.sequence + 1);
+    let event = MetastoreEvent::new_scoped(
+        &scope,
+        format!("test_permission_fixture_{sequence}"),
+        sequence,
+        mutation,
+    );
+    ledger
+        .append_event(&event)
+        .await
+        .expect("append permission fixture");
+}
+
+/// Registers an active user principal in a fixture's authoritative permission ledger.
+///
+/// The permission compiler only emits rows for active principals, so every
+/// fixture principal that should receive grants or ownership must exist.
+pub async fn seed_principal(storage: &ScopedStorage, principal: &str) {
+    append_permission_fixture(
+        storage,
+        MetastoreMutation::PrincipalUpserted(PrincipalRecord {
+            principal_id: principal.to_string(),
+            name: principal.to_string(),
+            principal_kind: PrincipalKind::User,
+            owner: principal.to_string(),
+            lifecycle_state: LifecycleState::Active,
+            updated_at_ms: 1,
+            properties: BTreeMap::new(),
+        }),
+    )
+    .await;
+}
+
+/// Registers an active securable with an owner in a fixture's permission ledger.
+///
+/// `object_id` uses the securable keys of `arco_uc::catalog_access`: the
+/// metastore ID, a catalog name, `catalog.schema`, or a table UUID.
+pub async fn seed_securable_owner(
+    storage: &ScopedStorage,
+    object_id: &str,
+    object_type: &str,
+    owner: &str,
+) {
+    append_permission_fixture(
+        storage,
+        MetastoreMutation::CatalogObjectUpserted(CatalogObjectRecord {
+            object_id: object_id.to_string(),
+            object_type: object_type.to_string(),
+            qualified_name: object_id.to_string(),
+            owner: owner.to_string(),
+            lifecycle_state: LifecycleState::Active,
+            updated_at_ms: 1,
+            properties: BTreeMap::new(),
+        }),
+    )
+    .await;
+}
+
+/// Registers an active grant in a fixture's authoritative permission ledger.
+///
+/// A grant only compiles onto a registered securable, so register the object
+/// with [`seed_securable_owner`] first unless it is the metastore root, which
+/// is always a securable.
+pub async fn seed_grant(
+    storage: &ScopedStorage,
+    object_id: &str,
+    object_type: &str,
+    principal: &str,
+    privilege: &str,
+) {
+    append_permission_fixture(
+        storage,
+        MetastoreMutation::GrantUpserted(GrantRecord {
+            grant_id: format!("grant_{principal}_{object_type}_{object_id}_{privilege}"),
+            object_id: object_id.to_string(),
+            object_type: object_type.to_string(),
+            principal_id: principal.to_string(),
+            privilege: privilege.to_string(),
+            owner: "fixture".to_string(),
+            lifecycle_state: LifecycleState::Active,
+            updated_at_ms: 1,
+            properties: BTreeMap::new(),
+            identity_cut: None,
+        }),
+    )
+    .await;
+}
+
+/// Registers `principal` as a metastore administrator (`MANAGE` on the
+/// scope's `METASTORE` securable) in a fixture's permission ledger.
+pub async fn seed_metastore_admin(storage: &ScopedStorage, principal: &str) {
+    let scope = ControlPlaneScope::workspace_alias(storage.tenant_id(), storage.workspace_id())
+        .expect("fixture scope");
+    seed_principal(storage, principal).await;
+    seed_grant(
+        storage,
+        scope.metastore_id(),
+        "METASTORE",
+        principal,
+        "MANAGE",
+    )
+    .await;
+}
+
+/// Registers `principal` as a table creator in `catalog.schema`: active, with
+/// `USE_CATALOG` on the catalog and `USE_SCHEMA` and `CREATE_TABLE` on the
+/// schema (ADR-045 section 3.6). The catalog and schema are registered as
+/// securables with a non-principal owner, so the grants compile without
+/// granting ownership.
+pub async fn seed_table_creator(
+    storage: &ScopedStorage,
+    catalog: &str,
+    schema: &str,
+    principal: &str,
+) {
+    let schema_id = format!("{catalog}.{schema}");
+    seed_principal(storage, principal).await;
+    seed_securable_owner(storage, catalog, "CATALOG", "fixture_owner").await;
+    seed_securable_owner(storage, &schema_id, "SCHEMA", "fixture_owner").await;
+    seed_grant(storage, catalog, "CATALOG", principal, "USE_CATALOG").await;
+    seed_grant(storage, &schema_id, "SCHEMA", principal, "USE_SCHEMA").await;
+    seed_grant(storage, &schema_id, "SCHEMA", principal, "CREATE_TABLE").await;
 }
 
 /// Registers an active table owner in a fixture's authoritative permission ledger.

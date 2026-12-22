@@ -261,6 +261,14 @@ pub struct Config {
     #[serde(default, skip_serializing)]
     pub catalog_control_v1_cursor_key: Option<ControlV1CursorKeyConfig>,
 
+    /// Wall-clock budget, in milliseconds, of the `control/v1` conflict retry
+    /// loops, after which a contended write is refused with a retryable 503.
+    ///
+    /// Unset keeps the default of 1500. Must be above zero and at most 30000,
+    /// and is refused without a configured pilot root.
+    #[serde(default)]
+    pub catalog_control_v1_conflict_budget_ms: Option<u64>,
+
     /// Audit configuration for security event logging.
     #[serde(default)]
     pub audit: AuditConfig,
@@ -530,6 +538,7 @@ impl Default for Config {
             governed_catalog_read: None,
             catalog_control_v1_root: None,
             catalog_control_v1_cursor_key: None,
+            catalog_control_v1_conflict_budget_ms: None,
             audit: AuditConfig::default(),
             idempotency_stale_timeout_secs: default_idempotency_stale_timeout_secs(),
             orchestration_event_id_max_skew_secs: default_orchestration_event_id_max_skew_secs(),
@@ -672,6 +681,10 @@ pub struct UnityCatalogApiConfig {
     #[serde(default)]
     pub activity_tables: arco_uc::state::ActivityTableBindings,
 
+    /// Optional, exclusive AWS S3 table READ session binding.
+    #[serde(default)]
+    pub s3_table_read: Option<arco_uc::s3_table_read::S3TableReadBinding>,
+
     /// Mount prefix for UC endpoints (must start with `/`).
     #[serde(default = "default_unity_catalog_mount_prefix")]
     pub mount_prefix: String,
@@ -688,6 +701,7 @@ impl Default for UnityCatalogApiConfig {
             enabled: false,
             table_reads_enabled: false,
             activity_tables: arco_uc::state::ActivityTableBindings::default(),
+            s3_table_read: None,
             mount_prefix: default_unity_catalog_mount_prefix(),
         }
     }
@@ -766,6 +780,7 @@ impl Config {
     /// - `ARCO_CATALOG_CONTROL_V1_TENANT_ID`
     /// - `ARCO_CATALOG_CONTROL_V1_WORKSPACE_ID`
     /// - `ARCO_CATALOG_CONTROL_V1_CURSOR_KEY`
+    /// - `ARCO_CATALOG_CONTROL_V1_CONFLICT_BUDGET_MS` (optional)
     /// - `ARCO_AUDIT_ACTOR_HMAC_KEY`
     /// - `ARCO_IDEMPOTENCY_STALE_TIMEOUT_SECS` (10-3600, default: 300)
     /// - `ARCO_ORCHESTRATION_EVENT_ID_MAX_SKEW_SECS` (past, 1–300, default: 300)
@@ -990,6 +1005,12 @@ impl Config {
                 Error::InvalidInput(format!("invalid ARCO_USAGE_TABLE_BINDINGS: {error}"))
             })?;
         }
+        if let Some(binding) = env_string("ARCO_UC_S3_TABLE_READ_BINDING") {
+            config.unity_catalog.s3_table_read =
+                Some(serde_json::from_str(&binding).map_err(|_| {
+                    Error::InvalidInput("invalid ARCO_UC_S3_TABLE_READ_BINDING".to_string())
+                })?);
+        }
         if let Some(prefix) = env_string("ARCO_UNITY_CATALOG_MOUNT_PREFIX") {
             config.unity_catalog.mount_prefix = prefix;
         }
@@ -1027,6 +1048,8 @@ impl Config {
         };
         config.catalog_control_v1_cursor_key =
             env_string("ARCO_CATALOG_CONTROL_V1_CURSOR_KEY").map(ControlV1CursorKeyConfig::new);
+        config.catalog_control_v1_conflict_budget_ms =
+            env_u64("ARCO_CATALOG_CONTROL_V1_CONFLICT_BUDGET_MS")?;
 
         if let Some(key) = env_string("ARCO_AUDIT_ACTOR_HMAC_KEY") {
             config.audit.actor_hmac_key = Some(key.into());
@@ -1172,6 +1195,23 @@ impl Config {
     /// Returns an error for an invalid tenant/workspace scope. No wildcard or
     /// prefix binding form exists.
     pub fn catalog_authority_bindings(&self) -> Result<CatalogAuthorityBindings> {
+        let bindings = self.catalog_authority_bindings_unbudgeted()?;
+        match (
+            self.catalog_control_v1_conflict_budget_ms,
+            self.catalog_control_v1_root.as_ref(),
+        ) {
+            (None, _) => Ok(bindings),
+            (Some(_), None) => Err(Error::InvalidInput(
+                "ARCO_CATALOG_CONTROL_V1_CONFLICT_BUDGET_MS requires a control/v1 catalog root"
+                    .to_string(),
+            )),
+            (Some(ms), Some(_)) => bindings
+                .with_conflict_budget(std::time::Duration::from_millis(ms))
+                .map_err(|error| Error::InvalidInput(error.to_string())),
+        }
+    }
+
+    fn catalog_authority_bindings_unbudgeted(&self) -> Result<CatalogAuthorityBindings> {
         match (
             self.catalog_control_v1_root.as_ref(),
             self.catalog_control_v1_cursor_key.as_ref(),
@@ -1915,6 +1955,59 @@ mod tests {
             config.catalog_authority_bindings(),
             Err(Error::InvalidInput(_))
         ));
+    }
+
+    fn control_config_with_budget(budget_ms: Option<u64>, with_root: bool) -> Config {
+        Config {
+            catalog_control_v1_root: with_root.then(|| ControlV1CatalogRootConfig {
+                tenant_id: "pilot-tenant".to_string(),
+                workspace_id: "pilot-workspace".to_string(),
+            }),
+            catalog_control_v1_cursor_key: with_root.then(|| {
+                ControlV1CursorKeyConfig::new("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=")
+            }),
+            catalog_control_v1_conflict_budget_ms: budget_ms,
+            ..Config::default()
+        }
+    }
+
+    #[test]
+    fn the_control_conflict_budget_defaults_to_one_and_a_half_seconds() -> Result<()> {
+        let bindings = control_config_with_budget(None, true).catalog_authority_bindings()?;
+        assert_eq!(
+            bindings.conflict_budget(),
+            std::time::Duration::from_millis(1_500)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn the_control_conflict_budget_is_configurable_in_milliseconds() -> Result<()> {
+        let bindings =
+            control_config_with_budget(Some(3_000), true).catalog_authority_bindings()?;
+        assert_eq!(
+            bindings.conflict_budget(),
+            std::time::Duration::from_secs(3)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn an_invalid_or_unused_control_conflict_budget_is_refused_not_ignored() {
+        for config in [
+            control_config_with_budget(Some(0), true),
+            control_config_with_budget(Some(30_001), true),
+            control_config_with_budget(Some(3_000), false),
+        ] {
+            assert!(
+                matches!(
+                    config.catalog_authority_bindings(),
+                    Err(Error::InvalidInput(_))
+                ),
+                "{:?}",
+                config.catalog_control_v1_conflict_budget_ms
+            );
+        }
     }
 
     #[test]

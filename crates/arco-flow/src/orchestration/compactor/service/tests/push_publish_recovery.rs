@@ -1390,35 +1390,50 @@ async fn durable_push_abandonment_wins_against_the_exact_original_admission() ->
 
 #[tokio::test]
 async fn durable_push_original_admission_wins_against_abandonment() -> Result<()> {
-    let (compactor, storage, backend, paths) = durable_fixture().await?;
-    let operation = Ulid::new();
-    *backend.journal_fault.lock().unwrap() = Some(JournalFault {
-        field: "original",
-        apply: false,
-    });
-    assert_indeterminate(
-        compactor
-            .start_durable_claimed_push(operation, paths, &BTreeSet::new())
-            .await,
-    );
-    let original = backend.delayed_journal.lock().unwrap().clone().unwrap();
-    let before = pointer::read(&storage, ReadPointer::Claim).await?;
-    backend
-        .deliver_admission_before_abandon
-        .store(true, Ordering::SeqCst);
-    assert_indeterminate(compactor.abandon_durable_claimed_push(operation).await);
-    assert_indeterminate(compactor.abandon_durable_claimed_push(operation).await);
-    assert_eq!(storage.get_raw(JOURNAL_PATH).await?, original.bytes);
-    let after = pointer::read(&storage, ReadPointer::Claim).await?;
-    assert_eq!(before.physical_version, after.physical_version);
-    assert_eq!(backend.publications.load(Ordering::SeqCst), 0);
+    for lose_replacement in [false, true] {
+        let (compactor, storage, backend, paths) = durable_fixture().await?;
+        let operation = Ulid::new();
+        *backend.journal_fault.lock().unwrap() = Some(JournalFault {
+            field: "original",
+            apply: false,
+        });
+        assert_indeterminate(
+            compactor
+                .start_durable_claimed_push(operation, paths, &BTreeSet::new())
+                .await,
+        );
+        let original = backend.delayed_journal.lock().unwrap().clone().unwrap();
+        let before = pointer::read(&storage, ReadPointer::Claim).await?;
+        backend
+            .deliver_admission_before_abandon
+            .store(true, Ordering::SeqCst);
+        assert_indeterminate(compactor.abandon_durable_claimed_push(operation).await);
+        assert_indeterminate(compactor.abandon_durable_claimed_push(operation).await);
+        assert_eq!(storage.get_raw(JOURNAL_PATH).await?, original.bytes);
+        let after = pointer::read(&storage, ReadPointer::Claim).await?;
+        assert_eq!(before.physical_version, after.physical_version);
+        assert_eq!(backend.publications.load(Ordering::SeqCst), 0);
 
-    backend.arm(Fault::LosePublication { apply: false });
-    assert_indeterminate(compactor.recover_durable_claimed_push(operation).await);
-    assert_indeterminate(compactor.abandon_durable_claimed_push(operation).await);
-    assert_indeterminate(compactor.recover_durable_claimed_push(operation).await);
-    assert_indeterminate(compactor.recover_durable_claimed_push(operation).await);
-    assert_eq!(backend.publications.load(Ordering::SeqCst), 1);
+        if lose_replacement {
+            backend.arm(Fault::LosePublication { apply: false });
+            assert_indeterminate(compactor.recover_durable_claimed_push(operation).await);
+            assert_indeterminate(compactor.abandon_durable_claimed_push(operation).await);
+            assert_indeterminate(compactor.recover_durable_claimed_push(operation).await);
+            assert_indeterminate(compactor.recover_durable_claimed_push(operation).await);
+        } else {
+            let receipt = compactor.recover_durable_claimed_push(operation).await?;
+            assert_eq!(receipt.events_processed, 2);
+            assert_eq!(compactor.load_state().await?.1.runs.len(), 1);
+            assert_eq!(
+                compactor
+                    .recover_durable_claimed_push(operation)
+                    .await?
+                    .pointer_version,
+                receipt.pointer_version
+            );
+        }
+        assert_eq!(backend.publications.load(Ordering::SeqCst), 1);
+    }
     Ok(())
 }
 
@@ -1477,6 +1492,58 @@ async fn durable_push_abandonment_reconciles_only_an_exact_terminal_reply() -> R
             receipt.pointer_version
         );
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn durable_push_abandonment_preserves_the_successor_lease_during_delayed_release()
+-> Result<()> {
+    let backend = Arc::new(RecoveryBackend::default());
+    let (compactor, storage) = create_test_compactor_with_backend(backend.clone()).await?;
+    let operation = Ulid::new();
+    *backend.journal_fault.lock().unwrap() = Some(JournalFault {
+        field: "operation",
+        apply: true,
+    });
+    assert_indeterminate(
+        compactor
+            .start_durable_claimed_push(operation, vec![], &BTreeSet::new())
+            .await,
+    );
+    let lock = bucket_lock(&storage);
+    let releasing_sequence = lock
+        .read_lock_info()
+        .await?
+        .expect("reservation lease floor")
+        .sequence_number
+        + 1;
+    *backend.lock_fault.lock().unwrap() = Some(LockFault::PauseRelease(releasing_sequence));
+    let abandonment = compactor.abandon_durable_claimed_push(operation);
+    tokio::pin!(abandonment);
+    tokio::select! {
+        biased;
+        result = &mut abandonment => panic!("abandonment returned before releasing: {result:?}"),
+        () = backend.releasing.notified() => {}
+    }
+
+    backend.expire().await?;
+    let successor = lock
+        .try_acquire_after(DEFAULT_LOCK_TTL, releasing_sequence)
+        .await?
+        .expect("successor must acquire the expired abandonment lease");
+    backend.resume_release.notify_one();
+    abandonment.await?;
+    assert!(
+        lock.is_current_acquisition(
+            successor.fencing_token().sequence(),
+            successor.acquisition_id().unwrap()
+        )
+        .await?
+    );
+    successor.release().await?;
+    compactor
+        .start_durable_claimed_push(next_operation(operation), vec![], &BTreeSet::new())
+        .await?;
     Ok(())
 }
 

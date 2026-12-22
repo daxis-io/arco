@@ -45,7 +45,7 @@ Two hardening commits were needed. `bcd19af6` added the rows and the preconditio
 
 ### Round 7 (acceptance_revision blocker; recorded after merge)
 
-Round 6 (codex) APPROVED code `0ef4dea4` with evidence `a48688aa`. It found that the four new corruption rows reached their intended `validate_wakes` branches with exact messages, and that the bootstrap-pointer precondition made `assert_claim` non-vacuous. The round made no production change.
+Round 6, run by a different vendor, APPROVED code `0ef4dea4` with evidence `a48688aa`. It found that the four new corruption rows reached their intended `validate_wakes` branches with exact messages, and that the bootstrap-pointer precondition made `assert_claim` non-vacuous. The round made no production change.
 
 Round 7 found a blocker. `validate_wakes` checked only that `acceptance_revision` was non-empty, not that it was the revision that first selected the acceptance. After a successor was selected, a stamp replaced with the successor's own revision passed, and same-key replay returned `created:false` with a wrong binding.
 

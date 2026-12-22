@@ -1,6 +1,6 @@
 # Evidence: selection proof for stamped durable-wake revisions
 
-Status: **verified by hosted CI (`pull_request` event) on code head `3d99b507`, after the round-2 review (codex) blocker on the fence.** This is draft PR [#814](https://github.com/daxis-io/arco/pull/814), against `main`, and a follow-up to #762 (squash `42aeb319`). No cargo, rustc, clippy, xtask or test command ran locally. Standalone `rustfmt --edition 2024` was used for formatting only and is not a gate. All identifiers are synthetic. No keys, MAC values, tokens, account IDs or bucket names appear here.
+Status: **verified by hosted CI (`pull_request` event) on code head `3d99b507`, after the round-2 review blocker on the fence.** This is draft PR [#814](https://github.com/daxis-io/arco/pull/814), against `main`, and a follow-up to #762 (squash `42aeb319`). No cargo, rustc, clippy, xtask or test command ran locally. Standalone `rustfmt --edition 2024` was used for formatting only and is not a gate. All identifiers are synthetic. No keys, MAC values, tokens, account IDs or bucket names appear here.
 
 ## Pinned revisions
 
@@ -50,9 +50,9 @@ The pointer is the only authority on selection, and it names a `manifest_id`. `m
 
 **Default off (`durableWakeDraft=false`).** With no wakes, the map is empty and is not serialized. Default-off manifests are therefore unchanged. `check_selected_acceptance_schema` still pins the exact `worker_pull` field set, and its test passed.
 
-## Round 2 (codex review): durable wakes require the pointer takeover fence
+## Round 2 (review by a different vendor): durable wakes require the pointer takeover fence
 
-Codex returned REQUEST CHANGES with one blocking finding, which I verified against the code (confirmed).
+The round-2 review, run by a different vendor, returned REQUEST CHANGES with one blocking finding, which I verified against the code (confirmed).
 
 **The finding.** The candidate proof assumes that each manifest ID names exactly one proposal.
 - A worker-pull manifest ID comes only from the lock fence: `manifest_id = format_manifest_id(fencing_token)` in `compactor/service.rs` (about L1412-1418).

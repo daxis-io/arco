@@ -1782,6 +1782,7 @@ async fn the_bytes_of_head_add_up_without_storage_or_cache_work() {
 /// a new server, and on a new server after the recent revisions were packed.
 #[tokio::test]
 async fn create_work_is_bounded_by_catalog_size_and_after_a_restart() {
+    let mut report = Vec::new();
     for schemas in [100, 1_000, 10_000] {
         let backend = Arc::new(Backend::default());
         let authority = Authority::new(backend.storage("workspace"));
@@ -1813,10 +1814,7 @@ async fn create_work_is_bounded_by_catalog_size_and_after_a_restart() {
                 .work,
         ));
         for (name, work) in &rows {
-            println!(
-                "create {schemas} {name} {}",
-                serde_json::to_string(work).unwrap()
-            );
+            report.push(serde_json::json!({"schemas": schemas, "create": name, "work": work}));
             assert_eq!((work.head_reads, work.put_attempts), (1, 1), "{name}");
             let cold = matches!(*name, "first" | "restarted");
             let reads = if cold { COLD_CREATE_READS } else { 0 };
@@ -1830,5 +1828,8 @@ async fn create_work_is_bounded_by_catalog_size_and_after_a_restart() {
                 "{schemas} {name}: {work:?}"
             );
         }
+    }
+    if let Ok(path) = std::env::var("ARCO_CREATE_WORK_REPORT") {
+        std::fs::write(path, serde_json::to_string(&report).unwrap()).unwrap();
     }
 }

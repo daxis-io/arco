@@ -5,7 +5,7 @@
 
 use std::ops::Range;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use arco_core::error::{Error, Result};
@@ -49,6 +49,17 @@ pub struct SpyBackend {
     ops: std::sync::Mutex<Vec<SpyOp>>,
     fail_get_prefixes: std::sync::Mutex<Vec<String>>,
     fail_on_list: AtomicBool,
+    read_latency: Duration,
+    reads_in_flight: AtomicUsize,
+    peak_reads_in_flight: AtomicUsize,
+}
+
+struct PendingRead<'a>(&'a AtomicUsize);
+
+impl Drop for PendingRead<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
 }
 
 impl std::fmt::Debug for SpyBackend {
@@ -67,7 +78,31 @@ impl SpyBackend {
             ops: std::sync::Mutex::new(Vec::new()),
             fail_get_prefixes: std::sync::Mutex::new(Vec::new()),
             fail_on_list: AtomicBool::new(false),
+            read_latency: Duration::ZERO,
+            reads_in_flight: AtomicUsize::new(0),
+            peak_reads_in_flight: AtomicUsize::new(0),
         }
+    }
+
+    pub fn with_read_latency(mut self, latency: Duration) -> Self {
+        self.read_latency = latency;
+        self
+    }
+
+    pub fn peak_reads_in_flight(&self) -> usize {
+        self.peak_reads_in_flight.load(Ordering::Relaxed)
+    }
+
+    async fn delay_read(&self) -> Option<PendingRead<'_>> {
+        if self.read_latency.is_zero() {
+            return None;
+        }
+        let count = self.reads_in_flight.fetch_add(1, Ordering::Relaxed) + 1;
+        let pending = PendingRead(&self.reads_in_flight);
+        self.peak_reads_in_flight
+            .fetch_max(count, Ordering::Relaxed);
+        tokio::time::sleep(self.read_latency).await;
+        Some(pending)
     }
 
     pub fn set_fail_on_list(&self, fail_on_list: bool) {
@@ -105,6 +140,7 @@ impl SpyBackend {
 #[async_trait]
 impl StorageBackend for SpyBackend {
     async fn get(&self, path: &str) -> Result<Bytes> {
+        let _pending = self.delay_read().await;
         if self.should_fail_get(path) {
             self.record(SpyOp::Get {
                 path: path.to_string(),
@@ -190,6 +226,7 @@ impl StorageBackend for SpyBackend {
     }
 
     async fn list(&self, prefix: &str) -> Result<Vec<ObjectMeta>> {
+        let _pending = self.delay_read().await;
         self.record(SpyOp::List {
             prefix: prefix.to_string(),
         });

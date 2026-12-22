@@ -237,6 +237,76 @@ async fn metastore_ledger_persists_storage_governance_events_and_replays_state()
     Ok(())
 }
 
+#[tokio::test(start_paused = true)]
+async fn metastore_ledger_replay_request_cost() -> Result<()> {
+    use std::io::Write as _;
+    use tokio::time::Instant;
+
+    const DELAY: Duration = Duration::from_millis(22);
+    for count in [10_u32, 100, 1000] {
+        let backend =
+            Arc::new(SpyBackend::new(Arc::new(MemoryBackend::new())).with_read_latency(DELAY));
+        let storage = ScopedStorage::new(backend.clone(), "tenant1", "workspace1")?;
+        let scope = test_scope();
+        let expected: Vec<_> = (1..=count)
+            .map(|index| {
+                let id = format!("event_{index:04}");
+                scoped_storage_credential_event(&scope, &id, u64::from(index), &id)
+            })
+            .collect();
+        let mut expected_bytes = 0;
+        for event in expected.iter().rev() {
+            let bytes = serde_json::to_vec_pretty(event).expect("serialize event");
+            expected_bytes += bytes.len();
+            storage
+                .put_raw(
+                    &format!("ledger/metastore/{}.json", event.event_id),
+                    Bytes::from(bytes),
+                    WritePrecondition::DoesNotExist,
+                )
+                .await?;
+        }
+        backend.clear_ops();
+
+        let ledger = MetastoreLedger::new(storage)?;
+        // Align the paused clock with a timer tick before timing the replay.
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        let started = Instant::now();
+        let events = ledger.load_events().await?;
+        let elapsed = started.elapsed();
+        let ops = backend.ops();
+        let lists = ops
+            .iter()
+            .filter(|op| matches!(op, SpyOp::List { .. }))
+            .count();
+        let gets: BTreeMap<_, _> = ops
+            .iter()
+            .filter_map(|op| match op {
+                SpyOp::Get { path, byte_len } => Some((path, byte_len)),
+                _ => None,
+            })
+            .collect();
+        let bytes: usize = gets.values().copied().sum();
+        let peak = backend.peak_reads_in_flight();
+
+        // Write directly to stdout so the regular CI test step retains the measurement.
+        writeln!(
+            std::io::stdout().lock(),
+            "ledger replay E={count}: LIST={lists}, GET={}, GET bytes={bytes}, peak={peak}, elapsed={elapsed:?} (paused)",
+            gets.len()
+        )
+        .expect("write cost measurement");
+        assert_eq!(lists, 1);
+        assert_eq!(gets.len(), count as usize);
+        assert_eq!(ops.len(), 1 + gets.len());
+        assert_eq!(bytes, expected_bytes);
+        assert_eq!(events, expected);
+        assert_eq!(peak, 1);
+        assert_eq!(elapsed, DELAY * (1 + count));
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn metastore_ledger_shares_authority_across_workspace_contexts() -> Result<()> {
     let backend = Arc::new(MemoryBackend::new());

@@ -25,7 +25,7 @@ response bodies, and the full server configuration.
 | --- | --- |
 | Approval | `schema_version: 1`, `authorized_action: "catalog_sts_staging_qualification"`, `authorization_id` (non-nil UUID referencing the existing approval), `expires_at` (UTC timestamp), `target` (shape below), `approved_reader_role_arn` (exact existing IAM role), and `fixture` (shape below) |
 | Approval `fixture` | `table_id` (reserved external table UUID), `bucket`, `sibling_url`, `expected_delta_version` (non-negative integer), `expected_row_count` (positive integer), and `expected_total_amount` (signed integer) |
-| Approval `target` and separate observed target | `environment: "staging"`, `origin` (bare HTTPS origin), `deployment_id` (exact deployment or coherent replica set identity), `source_commit` (40 lowercase hex characters), `artifact_sha256`, `effective_config_sha256`, and `binding_sha256` (64 lowercase hex characters each) |
+| Approval `target` and separate observed target | `environment: "staging"`, `origin` (canonical HTTPS origin with an optional root slash, matching exactly across both inputs), `deployment_id` (exact deployment or coherent replica set identity), `source_commit` (40 lowercase hex characters), `artifact_sha256`, `effective_config_sha256`, and `binding_sha256` (64 lowercase hex characters each) |
 | Binding | Exact bytes of the effective `unity_catalog.s3_table_read` JSON reviewed by the operator, including tenant, workspace, table UUID, URL, governance IDs, approved reader role, region and TTL. For env-based configuration use the exact `ARCO_UC_S3_TABLE_READ_BINDING` bytes. For other configuration sources agree on one exact JSON export of the effective binding. |
 
 Record the observed target independently from the approval using existing
@@ -84,10 +84,12 @@ and stderr. Supply only the following non-secret arguments.
 Use the independently received `APPROVED_SHA256`. The reader invokes that
 checkout's trusted preflight executable before reading stdin. It takes the UC
 origin, scope, table ID, canonical S3 URL, region and fixture expectation from
-the resulting admission. Keep both executables and the admission inputs in
-the operator's trusted environment.
+the resulting admission. It checks the canonical origin before reading the
+bearer token. Keep both executables and the admission inputs in the operator's
+trusted environment.
 
-The reader sends one authenticated UC READ, requires the echoed request ID,
+The reader sends one authenticated UC READ within the remaining approval
+window, including response body collection. It requires the echoed request ID,
 `Cache-Control: no-store`, the exact admitted URL, and a complete, unexpired
 900-second-or-shorter STS session. It uses that static session through an
 explicit regional AWS S3 client with proxy, redirect, endpoint overrides,
@@ -109,8 +111,11 @@ Arco's current managed preview and configured-workspace coordinator provide
 no authoritative committed version for this external S3 URL. Failures return
 a nonzero exit and a fixed reason on stderr.
 
-The hosted proof job compiles the opt-in reader and runs synthetic fixtures
-with an in-process S3 HTTP service. It uses no staging or AWS credentials.
+The pull-request proof job uses repository read permission. It checks the
+actual preflight subprocess handoff, the serialized Arco READ contract over
+loopback TLS, and the pinned SQL path with an in-process S3 HTTP service.
+The tests use synthetic credentials and the TLS fixture resolves its hostname
+only to loopback.
 
 ## Live evidence required for a subsequent authorized run
 

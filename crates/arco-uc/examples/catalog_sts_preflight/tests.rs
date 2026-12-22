@@ -174,6 +174,45 @@ fn rejects_wrong_environment_and_target_or_config_drift() {
 }
 
 #[test]
+fn requires_a_canonical_https_origin_and_exact_observed_match() {
+    let (mut approval, mut observed, binding) = fixture();
+    for origin in [
+        "http://staging.example.invalid",
+        "https://user@staging.example.invalid",
+        "https://staging.example.invalid/api",
+        "https://staging.example.invalid/?target=other",
+        "https://staging.example.invalid/#fragment",
+        "https://staging.example.invalid/./",
+        "https://STAGING.example.invalid",
+        "https://staging.example.invalid:443",
+        "https://staging.example.invalid\\",
+    ] {
+        observed["origin"] = json!(origin);
+        approval["target"] = observed.clone();
+        assert_eq!(
+            check(&approval, &observed, &binding),
+            Err("invalid_target_origin"),
+            "{origin}"
+        );
+    }
+    for origin in [
+        "https://staging.example.invalid",
+        "https://staging.example.invalid/",
+        "https://staging.example.invalid:8443",
+    ] {
+        observed["origin"] = json!(origin);
+        approval["target"] = observed.clone();
+        let receipt = check(&approval, &observed, &binding).unwrap();
+        assert_eq!(receipt["admitted_read"]["origin"], origin);
+        observed["origin"] = json!("https://other.example.invalid");
+        assert_eq!(
+            check(&approval, &observed, &binding),
+            Err("target_provenance_mismatch")
+        );
+    }
+}
+
+#[test]
 fn rejects_different_role_table_and_overlapping_or_unreserved_prefixes() {
     let (mut approval, mut observed, mut binding) = fixture();
     approval["approved_reader_role_arn"] = json!("arn:aws:iam::111122223333:role/other-reader");

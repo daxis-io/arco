@@ -671,6 +671,7 @@ dependencies = [
  "tower-http",
  "tracing",
  "ulid",
+ "url",
  "utoipa",
  "uuid",
 ]

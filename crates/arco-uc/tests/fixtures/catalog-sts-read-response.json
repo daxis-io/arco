@@ -1,0 +1,9 @@
+{
+  "aws_temp_credentials": {
+    "access_key_id": "test-key-1",
+    "secret_access_key": "test-secret",
+    "session_token": "test-token"
+  },
+  "expiration_time": 0,
+  "url": "s3://example-bucket/warehouse/orders/"
+}

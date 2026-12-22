@@ -1,6 +1,6 @@
 //! Opt-in UC READ session proof for the exact fixture admitted by catalog_sts_preflight.
 
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::io::{self, IsTerminal, Read, Write};
 use std::process::{Command, ExitCode, Stdio};
 use std::sync::Arc;
@@ -19,13 +19,14 @@ use object_store::client::{
 use object_store::path::Path;
 use object_store::prefix::PrefixStore;
 use object_store::{ClientOptions, ObjectStore, RetryConfig};
-use reqwest::header::CACHE_CONTROL;
+use reqwest::header::{CACHE_CONTROL, HeaderMap, HeaderName};
 use reqwest::{Client, Method, StatusCode, Url};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
 const SQL: &str = "SELECT COUNT(*) AS row_count, SUM(amount) AS total_amount FROM fixture";
+const READ_PATH: &str = "/api/2.1/unity-catalog/temporary-table-credentials";
 const TTL_SECONDS: i64 = 900;
 const INPUT_LIMIT: usize = 16 * 1024;
 const USAGE: &str =
@@ -44,6 +45,7 @@ struct Preflight {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Binding {
     origin: String,
     authorization_expires_at: DateTime<Utc>,
@@ -55,6 +57,7 @@ struct Binding {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Expected {
     delta_version: u64,
     row_count: u64,
@@ -80,14 +83,31 @@ fn admit(args: &[OsString]) -> ProofResult<Preflight> {
     if !output.status.success() {
         return Err("preflight_rejected");
     }
+    parse_admission(&output.stdout, digest)
+}
+
+fn read_endpoint(origin: &str) -> ProofResult<Url> {
+    let mut url = Url::parse(origin).map_err(|_| "invalid_admitted_origin")?;
+    if url.scheme() != "https"
+        || origin.strip_suffix('/').unwrap_or(origin) != url.origin().ascii_serialization()
+    {
+        return Err("invalid_admitted_origin");
+    }
+    url.set_path(READ_PATH);
+    Ok(url)
+}
+
+fn parse_admission(bytes: &[u8], digest: &OsStr) -> ProofResult<Preflight> {
     let admission: Preflight =
-        serde_json::from_slice(&output.stdout).map_err(|_| "invalid_preflight_receipt")?;
+        serde_json::from_slice(bytes).map_err(|_| "invalid_preflight_receipt")?;
     if admission.schema_version != 1
         || admission.preflight != "passed"
         || digest != admission.approval_sha256.as_str()
+        || admission.expected_read.row_count == 0
     {
         return Err("invalid_preflight_receipt");
     }
+    read_endpoint(&admission.admitted_read.origin)?;
     Ok(admission)
 }
 
@@ -129,7 +149,7 @@ fn parse_session(body: &[u8], url: &str, now: i64) -> ProofResult<Session> {
     Ok(session)
 }
 
-fn client() -> ProofResult<Client> {
+fn client_builder() -> reqwest::ClientBuilder {
     Client::builder()
         .https_only(true)
         .no_proxy()
@@ -137,49 +157,75 @@ fn client() -> ProofResult<Client> {
         .retry(reqwest::retry::never())
         .tls_built_in_native_certs(false)
         .timeout(Duration::from_secs(30))
-        .build()
-        .map_err(|_| "http_client_failed")
 }
 
-async fn vend(binding: &Binding, token: &str, request_id: &str) -> ProofResult<Session> {
-    if binding.authorization_expires_at <= Utc::now() {
-        return Err("operator_authorization_expired");
-    }
-    let endpoint = format!(
-        "{}/api/2.1/unity-catalog/temporary-table-credentials",
-        binding.origin.trim_end_matches('/')
-    );
-    let mut response = client()?
-        .post(endpoint)
-        .bearer_auth(token)
-        .header("x-request-id", request_id)
-        .header("x-tenant-id", &binding.tenant)
-        .header("x-workspace-id", &binding.workspace)
-        .json(&json!({
-            "table_id": binding.table_id,
-            "operation": "READ",
-            "requested_ttl_seconds": TTL_SECONDS,
-        }))
-        .send()
-        .await
-        .map_err(|_| "read_request_failed")?;
-    if response.status() != StatusCode::OK {
-        return Err("read_request_rejected");
-    }
-    let headers = response.headers();
-    if headers.get("x-request-id").and_then(|v| v.to_str().ok()) != Some(request_id)
-        || headers.get(CACHE_CONTROL).and_then(|v| v.to_str().ok()) != Some("no-store")
-    {
-        return Err("read_response_headers_invalid");
-    }
-    let mut body = Vec::new();
-    while let Some(chunk) = response.chunk().await.map_err(|_| "read_response_failed")? {
-        if body.len() + chunk.len() > INPUT_LIMIT {
+fn client() -> ProofResult<Client> {
+    client_builder().build().map_err(|_| "http_client_failed")
+}
+
+fn single_header(headers: &HeaderMap, name: HeaderName, expected: &str) -> bool {
+    let all = headers.get_all(name);
+    let mut values = all.iter();
+    values.next().is_some_and(|value| value == expected) && values.next().is_none()
+}
+
+async fn vend(
+    client: &Client,
+    binding: &Binding,
+    token: &str,
+    request_id: &str,
+) -> ProofResult<Session> {
+    let endpoint = read_endpoint(&binding.origin)?;
+    let remaining = (binding.authorization_expires_at - Utc::now())
+        .to_std()
+        .ok()
+        .filter(|remaining| !remaining.is_zero())
+        .ok_or("operator_authorization_expired")?;
+    let result = tokio::time::timeout(remaining, async {
+        let mut response = client
+            .post(endpoint)
+            .bearer_auth(token)
+            .header("x-request-id", request_id)
+            .header("x-tenant-id", &binding.tenant)
+            .header("x-workspace-id", &binding.workspace)
+            .json(&json!({
+                "table_id": binding.table_id,
+                "operation": "READ",
+                "requested_ttl_seconds": TTL_SECONDS,
+            }))
+            .send()
+            .await
+            .map_err(|_| "read_request_failed")?;
+        if response.status() != StatusCode::OK {
+            return Err("read_request_rejected");
+        }
+        let headers = response.headers();
+        if !single_header(headers, HeaderName::from_static("x-request-id"), request_id)
+            || !single_header(headers, CACHE_CONTROL, "no-store")
+        {
+            return Err("read_response_headers_invalid");
+        }
+        if response
+            .content_length()
+            .is_some_and(|length| length > INPUT_LIMIT as u64)
+        {
             return Err("read_response_too_large");
         }
-        body.extend_from_slice(&chunk);
+        let mut body = Vec::new();
+        while let Some(chunk) = response.chunk().await.map_err(|_| "read_response_failed")? {
+            if chunk.len() > INPUT_LIMIT - body.len() {
+                return Err("read_response_too_large");
+            }
+            body.extend_from_slice(&chunk);
+        }
+        parse_session(&body, &binding.url, Utc::now().timestamp_millis())
+    })
+    .await
+    .map_err(|_| "operator_authorization_expired")?;
+    if Utc::now() >= binding.authorization_expires_at {
+        return Err("operator_authorization_expired");
     }
-    parse_session(&body, &binding.url, Utc::now().timestamp_millis())
+    result
 }
 
 #[derive(Debug, Default)]
@@ -394,7 +440,7 @@ async fn run(admission: Preflight) -> ProofResult<Value> {
         return Err("invalid_read_token");
     }
     let request_id = Uuid::new_v4().to_string();
-    let session = vend(binding, trimmed, &request_id).await?;
+    let session = vend(&client()?, binding, trimmed, &request_id).await?;
     drop(token);
     let expires_at =
         DateTime::from_timestamp_millis(session.expiration_time).ok_or("session_expiry_invalid")?;
@@ -476,3 +522,7 @@ fn main() -> ExitCode {
 #[cfg(test)]
 #[path = "direct_s3_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "direct_s3_boundary_tests.rs"]
+mod boundary_tests;

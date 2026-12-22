@@ -12,7 +12,7 @@ const LATER_LOG: &str = "_delta_log/00000000000000000001.json";
 const REMOVE: &[u8] =
     br#"{"remove":{"path":"part.parquet","deletionTimestamp":0,"dataChange":true}}"#;
 
-fn binding() -> Binding {
+pub(super) fn binding() -> Binding {
     Binding {
         origin: "https://staging.example.invalid".into(),
         authorization_expires_at: Utc::now() + Duration::from_secs(60),

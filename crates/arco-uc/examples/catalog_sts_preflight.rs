@@ -7,10 +7,10 @@ use std::process::ExitCode;
 
 use arco_uc::s3_table_read::S3TableReadBinding;
 use chrono::{DateTime, Utc};
-use http::Uri;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+use url::Url;
 use uuid::Uuid;
 
 const USAGE: &str =
@@ -68,11 +68,10 @@ impl Target {
         if self.environment != "staging" {
             return Err("staging_scope_required");
         }
-        let origin: Uri = self.origin.parse().map_err(|_| "invalid_target_origin")?;
-        if origin.scheme_str() != Some("https")
-            || origin.authority().is_none_or(|a| a.as_str().contains('@'))
-            || origin.query().is_some()
-            || !matches!(origin.path(), "" | "/")
+        let origin = Url::parse(&self.origin).map_err(|_| "invalid_target_origin")?;
+        if origin.scheme() != "https"
+            || self.origin.strip_suffix('/').unwrap_or(&self.origin)
+                != origin.origin().ascii_serialization()
         {
             return Err("invalid_target_origin");
         }

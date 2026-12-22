@@ -385,6 +385,7 @@ pub struct MicroCompactor {
     tombstone_mode: DeltaTombstoneMode,
     lease_expiry_fold_supported: bool,
     partition_materialization_order_ready: bool,
+    wake_acknowledgement_ready: bool,
 }
 
 /// Result of a micro-compaction run.
@@ -423,6 +424,7 @@ impl MicroCompactor {
             durability_mode: DurabilityMode::Visible,
             retention_limits: RetentionLimits::from_env_or_default(),
             tombstone_mode: DeltaTombstoneMode::from_env(),
+            wake_acknowledgement_ready: false,
             partition_materialization_order_ready: std::env::var(
                 "ARCO_FLOW_PARTITION_MATERIALIZATION_ORDER_READY",
             )
@@ -498,6 +500,19 @@ impl MicroCompactor {
         self
     }
 
+    /// Allows first publication of the wake-acknowledgement marker after every reader and
+    /// writer of the workspace supports it.
+    #[must_use]
+    pub(crate) const fn with_wake_acknowledgement_ready(mut self) -> Self {
+        self.wake_acknowledgement_ready = true;
+        self
+    }
+
+    /// Returns whether this compactor may first enable the wake-acknowledgement marker.
+    pub(crate) const fn wake_acknowledgement_ready(&self) -> bool {
+        self.wake_acknowledgement_ready
+    }
+
     /// Returns whether this compactor is configured to advertise lease expiry.
     #[must_use]
     pub const fn lease_expiry_fold_enabled(&self) -> bool {
@@ -521,6 +536,9 @@ impl MicroCompactor {
             | fold_capabilities::WORKER_PULL_IMMEDIATE_WAKE_V1 => true,
             fold_capabilities::PARTITION_MATERIALIZATION_ORDER_V1 => {
                 self.partition_materialization_order_ready
+            }
+            fold_capabilities::WORKER_PULL_WAKE_ACKNOWLEDGEMENT_V1 => {
+                self.wake_acknowledgement_ready
             }
             _ => false,
         }
@@ -933,13 +951,14 @@ impl MicroCompactor {
             refuse_durable_push_journal(&self.storage).await?;
         }
         let mut projection = None;
+        let capabilities = update.capability.map(str::to_owned).into_iter().collect();
         let result = Box::pin(self.compact_events_internal(
             Vec::new(),
             Some(fence),
             Some(orchestration_compaction_lock_path()),
             Some(update),
             capture_projection.then_some(&mut projection),
-            PublicationMode::Live(&BTreeSet::new()),
+            PublicationMode::Live(&capabilities),
         ))
         .await?;
         Ok((result, projection))

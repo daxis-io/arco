@@ -45,7 +45,7 @@ const WORKSPACE: &str = "workspace1";
 const ADMIN: &str = "user_admin";
 const READER: &str = "user_reader";
 const OTHER: &str = "user_other";
-/// A canonical UUIDv7, the only key shape the keyed mutations accept.
+/// A canonical `UUIDv7`, the only key shape the keyed mutations accept.
 const KEY: &str = "018f2a6e-0000-7000-8000-000000000001";
 const OTHER_KEY: &str = "018f2a6e-0000-7000-8000-000000000002";
 const ORDERS: &str = "/api/v1/namespaces/sales/tables/orders";

@@ -6,10 +6,11 @@ use std::ops::Range;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use arco_catalog::manifest::DomainManifestPointer;
+use arco_catalog::manifest::{DomainManifestPointer, RootManifest};
+use arco_catalog::parquet_util::NamespaceRecord;
 use arco_catalog::{
-    CatalogWriter, ColumnDefinition, RegisterTableInSchemaRequest, Tier1Compactor, Tier1Writer,
-    WriteOptions,
+    CatalogDdlEvent, CatalogError, CatalogWriter, ColumnDefinition, RegisterTableInSchemaRequest,
+    Tier1Compactor, Tier1Writer, WriteOptions,
 };
 use arco_core::storage::{ObjectMeta, StorageBackend, WritePrecondition, WriteResult};
 use arco_core::{CatalogDomain, CatalogPaths, Result, ScopedStorage};
@@ -19,8 +20,8 @@ use bytes::Bytes;
 use tokio::time::Instant;
 
 const DELAY: Duration = Duration::from_millis(10);
-const MANIFEST_WAITS: u32 = 8;
-const MANIFEST_PEAK: usize = 1;
+const MANIFEST_WAITS: u32 = 3;
+const MANIFEST_PEAK: usize = 4;
 const CATALOG: &str = "catalog_a";
 const SCHEMA: &str = "schema_a";
 
@@ -34,12 +35,22 @@ struct GetSample {
 struct ObservedBackend {
     inner: TracingMemoryBackend,
     gets: Mutex<Vec<GetSample>>,
+    slow_get: Mutex<Option<String>>,
 }
 
 #[async_trait]
 impl StorageBackend for ObservedBackend {
     async fn get(&self, path: &str) -> Result<Bytes> {
         let start = Instant::now();
+        let slow = self
+            .slow_get
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|suffix| path.ends_with(suffix.as_str()));
+        if slow {
+            tokio::time::sleep(DELAY * 4).await;
+        }
         let result = self.inner.get(path).await;
         self.gets.lock().unwrap().push(GetSample {
             path: path.to_owned(),
@@ -92,6 +103,7 @@ impl Fixture {
         let backend = Arc::new(ObservedBackend {
             inner: TracingMemoryBackend::with_latency(DELAY),
             gets: Mutex::default(),
+            slow_get: Mutex::default(),
         });
         let storage = ScopedStorage::new(backend.clone(), "acme", "production").unwrap();
         let catalog = CatalogWriter::new(storage.clone())
@@ -248,6 +260,9 @@ async fn composite_read() {
     let start = fixture.start_trace();
     let manifest = fixture.tier1.read_manifest().await.unwrap();
     fixture.check_trace("composite", start, &objects, 1);
+    let root: RootManifest = serde_json::from_slice(&objects[0].1).unwrap();
+    assert_eq!(manifest.version, root.version);
+    assert_eq!(manifest.created_at, root.updated_at);
     for (actual, index) in [
         (serde_json::to_value(manifest.catalog).unwrap(), 2),
         (serde_json::to_value(manifest.lineage).unwrap(), 4),
@@ -311,4 +326,137 @@ async fn table_create_and_forced_schema_drops() {
                 .ends_with(&format!("/{watermark}.json"))
         );
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn missing_unreadable_and_malformed_manifest_objects() {
+    let fixture = Fixture::new().await;
+    for (path, bytes) in fixture.manifest_objects().await {
+        fixture.storage.delete(&path).await.unwrap();
+        let missing = CatalogError::from(fixture.storage.get_raw(&path).await.unwrap_err());
+        assert!(matches!(missing, CatalogError::NotFound { .. }));
+        assert_eq!(
+            fixture.tier1.read_manifest().await.unwrap_err().to_string(),
+            missing.to_string()
+        );
+        for invalid in [b"!".as_slice(), b"{}".as_slice()] {
+            fixture
+                .storage
+                .put_raw(&path, Bytes::from_static(invalid), WritePrecondition::None)
+                .await
+                .unwrap();
+            assert!(matches!(
+                fixture.tier1.read_manifest().await.unwrap_err(),
+                CatalogError::Serialization { message }
+                    if message.starts_with(&format!("parse JSON at {path}:"))
+            ));
+        }
+        fixture
+            .storage
+            .put_raw(&path, bytes, WritePrecondition::None)
+            .await
+            .unwrap();
+        let key = fixture
+            .backend
+            .inner
+            .paths()
+            .into_iter()
+            .find(|key| key.ends_with(path.as_str()))
+            .unwrap();
+        fixture.backend.inner.inject_failure(key);
+        let unreadable = CatalogError::from(fixture.storage.get_raw(&path).await.unwrap_err());
+        assert_eq!(
+            fixture.tier1.read_manifest().await.unwrap_err().to_string(),
+            unreadable.to_string()
+        );
+        fixture.backend.inner.clear_failures();
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn mixed_errors_keep_serial_priority_even_when_a_later_domain_finishes_first() {
+    let fixture = Fixture::new().await;
+    let objects = fixture.manifest_objects().await;
+    // Root before Catalog, Catalog before Lineage, Lineage before Executions,
+    // and Executions before Search. Slow the higher-priority failure.
+    for (first, later) in [(0, 1), (2, 3), (4, 5), (5, 6)] {
+        for index in [first, later] {
+            fixture
+                .storage
+                .put_raw(
+                    &objects[index].0,
+                    Bytes::from_static(b"!"),
+                    WritePrecondition::None,
+                )
+                .await
+                .unwrap();
+        }
+        *fixture.backend.slow_get.lock().unwrap() = Some(objects[first].0.clone());
+        fixture.start_trace();
+        assert!(matches!(
+            fixture.tier1.read_manifest().await.unwrap_err(),
+            CatalogError::Serialization { message }
+                if message.starts_with(&format!("parse JSON at {}:", objects[first].0))
+        ));
+        let gets = std::mem::take(&mut *fixture.backend.gets.lock().unwrap());
+        if first == 0 {
+            assert_eq!(gets.len(), 1);
+        } else {
+            let completed = |index: usize| {
+                gets.iter()
+                    .find(|get| get.path.ends_with(objects[index].0.as_str()))
+                    .unwrap()
+                    .end
+            };
+            assert!(completed(later) < completed(first));
+        }
+        for index in [first, later] {
+            let (path, bytes) = &objects[index];
+            fixture
+                .storage
+                .put_raw(path, bytes.clone(), WritePrecondition::None)
+                .await
+                .unwrap();
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn append_still_checks_other_domains_after_initial_validation() {
+    let fixture = Fixture::new().await;
+    let objects = fixture.manifest_objects().await;
+    let guard = fixture
+        .tier1
+        .acquire_lock(Duration::from_secs(30), 1)
+        .await
+        .unwrap();
+    fixture.tier1.read_manifest().await.unwrap();
+
+    let search_manifest = &objects[7].0;
+    fixture.storage.delete(search_manifest).await.unwrap();
+    let expected = CatalogError::from(fixture.storage.get_raw(search_manifest).await.unwrap_err());
+    fixture.start_trace();
+    let event = CatalogDdlEvent::NamespaceCreated {
+        namespace: NamespaceRecord {
+            id: "01900000-0000-7000-8000-000000000001".into(),
+            catalog_id: None,
+            name: SCHEMA.into(),
+            description: None,
+            created_at: 1,
+            updated_at: 1,
+            properties_json: None,
+            storage_root: None,
+            owner_principal_id: None,
+        },
+    };
+    let error = fixture
+        .tier1
+        .append_ledger_event(&guard, CatalogDomain::Catalog, &event, "test")
+        .await
+        .unwrap_err();
+    assert_eq!(error.to_string(), expected.to_string());
+    assert!(!fixture.backend.inner.operations().iter().any(
+        |operation| matches!(operation, StorageOp::Put { path, .. } if path.contains("/ledger/"))
+    ));
+    guard.release().await.unwrap();
 }

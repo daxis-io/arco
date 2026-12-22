@@ -31,9 +31,17 @@ pub(in crate::orchestration) async fn prepare_lock_floor_checked(
     storage: &ScopedStorage,
     check: impl AsyncFnOnce(&LogicalPointer) -> Result<()>,
 ) -> Result<Option<u64>> {
+    prepare_lock_floor_at_least(storage, 0, check).await
+}
+
+pub(in crate::orchestration) async fn prepare_lock_floor_at_least(
+    storage: &ScopedStorage,
+    additional_floor: u64,
+    check: impl AsyncFnOnce(&LogicalPointer) -> Result<()>,
+) -> Result<Option<u64>> {
     let (pointer, _) = read(storage).await?;
     check(&pointer.logical).await?;
-    let floor = lease_floor(&pointer);
+    let floor = lease_floor(&pointer).max(additional_floor);
     if floor == 0 {
         return Ok(None);
     }
@@ -101,6 +109,7 @@ impl<'a> ClaimedPointer<'a> {
         storage: &ScopedStorage,
         guard: &'a LockGuard<dyn StorageBackend>,
     ) -> Result<Self> {
+        super::super::service::refuse_durable_push_journal(storage).await?;
         Self::acquire_checked(storage, guard, async |_| Ok(())).await
     }
 

@@ -156,54 +156,92 @@ async fn revoke(
     .await;
 }
 
-#[tokio::test]
-async fn permission_refresh_shares_replay_and_isolates_scopes() {
-    const OTHER_TENANT: &str = "tenant2";
+#[tokio::test(start_paused = true)]
+async fn permission_refresh_burst_shares_one_successful_replay() {
+    const REQUESTS: usize = 8;
     let memory = Arc::new(MemoryBackend::new());
-    for tenant in [TENANT, OTHER_TENANT] {
-        seed_principal(&scoped(&memory, tenant), "alice").await;
-    }
+    seed_principal(&scoped(&memory, TENANT), "alice").await;
     let backend = Arc::new(SpyBackend::new(memory));
     let source = MetastorePermissionSource::new(backend.clone());
     let listed = backend.hold_next_list();
-    let mut leader = Box::pin(source.compiled_permissions(TENANT, WORKSPACE));
-    assert!(futures::poll!(&mut leader).is_pending());
-    let mut waiter = Box::pin(source.compiled_permissions(TENANT, WORKSPACE));
-    assert!(futures::poll!(&mut waiter).is_pending());
-
-    let other = source
-        .compiled_permissions(OTHER_TENANT, WORKSPACE)
-        .now_or_never()
-        .expect("other scope must progress while the leader is held")
-        .expect("other scope view");
+    let mut burst = Box::pin(futures::future::join_all(
+        (0..REQUESTS).map(|_| source.compiled_permissions(TENANT, WORKSPACE)),
+    ));
+    assert!(futures::poll!(&mut burst).is_pending());
     listed.send(Ok(())).expect("release leader");
-    let first = leader
+    let views = burst
         .now_or_never()
-        .expect("leader ready")
-        .expect("leader view");
-    let second = waiter
-        .now_or_never()
-        .expect("waiter ready")
-        .expect("waiter view");
-    assert!(Arc::ptr_eq(&first, &second));
-    assert_eq!(first.ledger_watermark, other.ledger_watermark);
-    assert!(!Arc::ptr_eq(&first, &other));
+        .expect("leader and waiters ready")
+        .into_iter()
+        .map(|view| view.expect("compiled view"))
+        .collect::<Vec<_>>();
+    let first = views.first().expect("first view");
+    assert!(views.iter().all(|view| Arc::ptr_eq(first, view)));
     let ops = backend.ops();
     assert_eq!(
         ops.iter()
             .filter(|op| matches!(op, SpyOp::List { .. }))
             .count(),
-        2
+        1
     );
     assert_eq!(
         ops.iter()
             .filter(|op| matches!(op, SpyOp::Get { path, .. } if path.ends_with("/watermark.json")))
             .count(),
-        3
+        REQUESTS
     );
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
+async fn permission_refresh_isolates_workspaces_in_one_tenant() {
+    const OTHER_WORKSPACE: &str = "workspace2";
+    let memory = Arc::new(MemoryBackend::new());
+    for (workspace, privilege) in [(WORKSPACE, "SELECT"), (OTHER_WORKSPACE, "MODIFY")] {
+        let storage = ScopedStorage::new(memory.clone(), TENANT, workspace).expect("scope");
+        seed_principal(&storage, "alice").await;
+        seed_securable(&storage, "orders", "TABLE").await;
+        // Give both workspaces the same watermark and different grants.
+        append(
+            &storage,
+            "permission_cut",
+            MetastoreMutation::GrantUpserted(grant_record(
+                "orders",
+                "TABLE",
+                "alice",
+                privilege,
+                LifecycleState::Active,
+            )),
+        )
+        .await;
+    }
+    let backend = Arc::new(SpyBackend::new(memory));
+    let source = MetastorePermissionSource::new(backend.clone());
+    let listed = backend.hold_next_list();
+    let mut first = Box::pin(source.compiled_permissions(TENANT, WORKSPACE));
+    assert!(futures::poll!(&mut first).is_pending());
+    let second = source
+        .compiled_permissions(TENANT, OTHER_WORKSPACE)
+        .now_or_never()
+        .expect("other workspace must progress with the first held")
+        .expect("other workspace view");
+    listed.send(Ok(())).expect("release first workspace");
+    let first = first
+        .now_or_never()
+        .expect("first ready")
+        .expect("first view");
+    assert_eq!(first.ledger_watermark, second.ledger_watermark);
+    for (view, expected) in [(&first, Privilege::Select), (&second, Privilege::Modify)] {
+        let grants: Vec<_> = view
+            .rows()
+            .iter()
+            .filter(|row| row.principal_id == "alice" && row.object_id == "orders")
+            .map(|row| row.privilege)
+            .collect();
+        assert_eq!(grants, [expected]);
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn permission_refresh_waiter_observing_a_revoke_replays_again() {
     let memory = Arc::new(MemoryBackend::new());
     let storage = scoped(&memory, TENANT);
@@ -217,17 +255,16 @@ async fn permission_refresh_waiter_observing_a_revoke_replays_again() {
     assert!(futures::poll!(&mut leader).is_pending());
 
     revoke(&storage, "orders", "TABLE", "alice", "SELECT").await;
-    let mut waiter = Box::pin(source.compiled_permissions(TENANT, WORKSPACE));
-    assert!(futures::poll!(&mut waiter).is_pending());
+    let current = source
+        .compiled_permissions(TENANT, WORKSPACE)
+        .now_or_never()
+        .expect("post-revoke refresh must progress while the old refresh is held")
+        .expect("revoked cut");
     listed.send(Ok(())).expect("release old LIST snapshot");
     let old = leader
         .now_or_never()
         .expect("leader ready")
         .expect("old cut");
-    let current = waiter
-        .now_or_never()
-        .expect("waiter ready")
-        .expect("revoked cut");
     assert_eq!(old.ledger_watermark, "grant_alice_TABLE_orders_SELECT");
     assert_eq!(current.ledger_watermark, "revoke_alice_TABLE_orders_SELECT");
     let has_select = |view: &CompiledPermissionSet| {
@@ -239,6 +276,11 @@ async fn permission_refresh_waiter_observing_a_revoke_replays_again() {
     };
     assert!(has_select(&old));
     assert!(!has_select(&current));
+    let cached = source
+        .compiled_permissions(TENANT, WORKSPACE)
+        .await
+        .expect("current cached view");
+    assert!(Arc::ptr_eq(&current, &cached));
 }
 
 #[tokio::test]
@@ -350,7 +392,7 @@ async fn permission_refresh_failure_burst_cost() {
         assert_eq!(heads, 3 * REQUESTS as usize);
         assert_eq!(ops.len(), lists + gets + heads);
         assert_eq!(peak, REQUESTS as usize);
-        assert_eq!(elapsed, 2 * DELAY + REQUESTS * replay_time);
+        assert_eq!(elapsed, 2 * DELAY + 2 * replay_time);
         assert!(results.into_iter().all(|result| match result {
             Err(arco_catalog::CatalogError::Serialization { .. }) => malformed,
             Err(arco_catalog::CatalogError::Storage { .. }) => !malformed,

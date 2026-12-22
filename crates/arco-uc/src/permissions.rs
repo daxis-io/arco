@@ -27,6 +27,11 @@
 //! the credential-vending path compares against
 //! (`authz_*_denial_reason_for_watermark`), so a view that lags a committed
 //! event is rejected as stale instead of being served.
+//!
+//! Concurrent cache misses can share one refresh for the same tenant,
+//! workspace, and observed watermark. A request waits for at most one such
+//! refresh. If its exact-watermark view is still missing when the leader
+//! finishes or is cancelled, the request replays independently.
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, RwLock, Weak};
@@ -41,7 +46,7 @@ use arco_catalog::metastore::ledger::{MetastoreLedger, MetastoreLedgerWatermark}
 use arco_catalog::metastore::replay::MetastoreState;
 use arco_core::storage::StorageBackend;
 use arco_core::{ControlPlaneScope, ScopedStorage};
-use tokio::sync::Mutex as AsyncMutex;
+use tokio::sync::watch;
 
 /// Securable object type of the metastore root.
 const METASTORE_OBJECT_TYPE: &str = "METASTORE";
@@ -141,10 +146,16 @@ pub(crate) fn permission_view_failure_reason(error: &CatalogError) -> &'static s
 pub struct MetastorePermissionSource {
     storage: Arc<dyn StorageBackend>,
     cached: RwLock<BTreeMap<ScopeKey, CachedPermissionView>>,
-    refreshing: Mutex<BTreeMap<ScopeKey, Weak<AsyncMutex<()>>>>,
+    refreshing: Mutex<BTreeMap<RefreshKey, Weak<watch::Sender<()>>>>,
 }
 
 type ScopeKey = (String, String);
+type RefreshKey = (ScopeKey, Option<(u64, String)>);
+
+enum PermissionRefresh {
+    Leader(Arc<watch::Sender<()>>),
+    Waiter(watch::Receiver<()>),
+}
 
 struct CachedPermissionView {
     ledger_watermark: Option<MetastoreLedgerWatermark>,
@@ -182,22 +193,23 @@ impl MetastorePermissionSource {
         hit
     }
 
-    fn refresh_lock(&self, key: &ScopeKey) -> Result<Arc<AsyncMutex<()>>> {
+    fn join_refresh(&self, key: RefreshKey) -> Result<PermissionRefresh> {
         let mut refreshing =
             self.refreshing
                 .lock()
                 .map_err(|_| CatalogError::InvariantViolation {
-                    message: "permission refresh lock registry is poisoned".into(),
+                    message: "permission refresh registry is poisoned".into(),
                 })?;
-        if let Some(lock) = refreshing.get(key).and_then(Weak::upgrade) {
-            return Ok(lock);
+        if let Some(leader) = refreshing.get(&key).and_then(Weak::upgrade) {
+            drop(refreshing);
+            return Ok(PermissionRefresh::Waiter(leader.subscribe()));
         }
-        // Discard abandoned scope locks when registering a new refresh.
-        refreshing.retain(|_, lock| lock.strong_count() != 0);
-        let lock = Arc::new(AsyncMutex::new(()));
-        refreshing.insert(key.clone(), Arc::downgrade(&lock));
+        // Discard completed or cancelled refreshes when registering a new one.
+        refreshing.retain(|_, leader| leader.strong_count() != 0);
+        let leader = Arc::new(watch::Sender::new(()));
+        refreshing.insert(key, Arc::downgrade(&leader));
         drop(refreshing);
-        Ok(lock)
+        Ok(PermissionRefresh::Leader(leader))
     }
 }
 
@@ -227,8 +239,20 @@ impl CompiledPermissionSource for MetastorePermissionSource {
             return Ok(cached);
         }
 
-        let lock = self.refresh_lock(&key)?;
-        let _refresh = lock.lock().await;
+        let refresh_key = (
+            key.clone(),
+            latest
+                .as_ref()
+                .map(|watermark| (watermark.sequence, watermark.event_id.clone())),
+        );
+        let _leader = match self.join_refresh(refresh_key)? {
+            PermissionRefresh::Leader(leader) => Some(leader),
+            PermissionRefresh::Waiter(mut completion) => {
+                // Dropping the leader closes the channel, even on cancellation.
+                let _ = completion.changed().await;
+                None
+            }
+        };
         // A waiter can reuse a refresh only at the watermark it read itself.
         if let Some(cached) = self.cached_at_watermark(&key, latest.as_ref()) {
             return Ok(cached);
@@ -250,7 +274,16 @@ impl CompiledPermissionSource for MetastorePermissionSource {
             watermark.unwrap_or_default(),
         )?);
 
-        if let Ok(mut cached) = self.cached.write() {
+        let sequence = latest.as_ref().map(|watermark| watermark.sequence);
+        if let Ok(mut cached) = self.cached.write()
+            && cached.get(&key).is_none_or(|entry| {
+                entry
+                    .ledger_watermark
+                    .as_ref()
+                    .map(|watermark| watermark.sequence)
+                    <= sequence
+            })
+        {
             cached.insert(
                 key,
                 CachedPermissionView {

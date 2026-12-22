@@ -54,6 +54,7 @@ pub struct SpyBackend {
     reads_in_flight: AtomicUsize,
     peak_reads_in_flight: AtomicUsize,
     next_list: std::sync::Mutex<Option<oneshot::Receiver<Result<()>>>>,
+    held_get: std::sync::Mutex<Option<(String, oneshot::Receiver<()>)>>,
 }
 
 struct PendingRead<'a>(&'a AtomicUsize);
@@ -84,6 +85,7 @@ impl SpyBackend {
             reads_in_flight: AtomicUsize::new(0),
             peak_reads_in_flight: AtomicUsize::new(0),
             next_list: std::sync::Mutex::new(None),
+            held_get: std::sync::Mutex::new(None),
         }
     }
 
@@ -100,6 +102,12 @@ impl SpyBackend {
     pub fn hold_next_list(&self) -> oneshot::Sender<Result<()>> {
         let (release, hold) = oneshot::channel();
         *self.next_list.lock().expect("spy list lock") = Some(hold);
+        release
+    }
+
+    pub fn hold_get(&self, path: String) -> oneshot::Sender<()> {
+        let (release, hold) = oneshot::channel();
+        *self.held_get.lock().expect("spy get lock") = Some((path, hold));
         release
     }
 
@@ -150,6 +158,14 @@ impl SpyBackend {
 #[async_trait]
 impl StorageBackend for SpyBackend {
     async fn get(&self, path: &str) -> Result<Bytes> {
+        let hold = self
+            .held_get
+            .lock()
+            .expect("spy get lock")
+            .take_if(|(held, _)| held.as_str() == path);
+        if let Some((_, hold)) = hold {
+            hold.await.map_err(|_| Error::storage("get gate dropped"))?;
+        }
         if self.should_fail_get(path) {
             self.record(SpyOp::Get {
                 path: path.to_string(),

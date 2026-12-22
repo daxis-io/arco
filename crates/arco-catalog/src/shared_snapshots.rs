@@ -35,8 +35,8 @@ mod tests;
 /// Process-wide bound on the estimated bytes of retained decoded snapshots.
 ///
 /// 128 MiB is the decoded capacity `control/v1` already uses by default. The
-/// estimate counts every copy the model makes of a row, about 5 KiB for a table
-/// with ten columns, so the bound holds roughly 25,000 such tables over all
+/// estimate counts every copy the model makes of a row, about 8 KiB for a table
+/// with ten columns, so the bound holds roughly 16,000 such tables over all
 /// tenants. A snapshot that is larger on its own is served but not retained.
 ///
 /// This bounds what the process keeps between requests, not its peak memory: a

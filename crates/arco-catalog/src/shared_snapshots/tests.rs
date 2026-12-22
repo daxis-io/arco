@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::io::Write as _;
 use std::ops::Range;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
@@ -170,7 +171,7 @@ fn failure() -> CatalogError {
     }
 }
 
-#[allow(clippy::print_stdout)] // The log records the estimate behind the byte bound.
+#[allow(clippy::explicit_write)] // The test harness hides `println!` output of a passing test.
 #[test]
 fn estimate_covers_the_memory_a_decoded_model_allocates() {
     for (tables, columns) in [(0, 0), (1, 1), (100, 0), (100, 10), (1_000, 10)] {
@@ -179,7 +180,11 @@ fn estimate_covers_the_memory_a_decoded_model_allocates() {
         let allocated = allocation_counter::measure(|| built = Some(model(tables, columns)));
         let estimate = built.as_ref().expect("model").estimated_bytes();
         let current = usize::try_from(allocated.bytes_current).expect("allocated bytes");
-        println!("read_model_estimate {tables}x{columns}: allocated={current} estimate={estimate}");
+        writeln!(
+            std::io::stdout(),
+            "read_model_estimate {tables}x{columns}: allocated={current} estimate={estimate}"
+        )
+        .expect("record the estimate");
         assert!(
             estimate >= current,
             "{tables}x{columns}: {estimate} < {current}"
@@ -189,6 +194,11 @@ fn estimate_covers_the_memory_a_decoded_model_allocates() {
             estimate <= 3 * current + 4096,
             "{tables}x{columns}: {estimate} is far above {current}"
         );
+        // The size that the documentation of `MAX_RETAINED_BYTES` states.
+        if (tables, columns) == (1_000, 10) {
+            let per_table = estimate / tables;
+            assert!((7 * 1024..=9 * 1024).contains(&per_table), "{per_table}");
+        }
     }
 }
 
@@ -530,7 +540,21 @@ async fn catalogs_with_equal_snapshot_identities_do_not_share() {
         manifest.parent_hash = None;
         manifest.writer_session_id = None;
         manifest.watermark_event_id = None;
+        // The compactor's directory is unique to each attempt. Move the files to
+        // one common path, so that only the root and the content differ.
+        let common = CatalogPaths::snapshot_dir(CatalogDomain::Catalog, manifest.snapshot_version);
+        for file in ["catalogs", "namespaces", "tables", "columns"] {
+            let source = format!("{}{file}.parquet", manifest.snapshot_path);
+            let bytes = fixture.storage.get_raw(&source).await.expect("file");
+            let target = format!("{common}{file}.parquet");
+            let put = fixture
+                .storage
+                .put_raw(&target, bytes, WritePrecondition::None);
+            put.await.expect("copy snapshot file");
+        }
+        manifest.snapshot_path = common;
         fixture.put(&pointer.manifest_path, &manifest).await;
+        fixture.backend.take_snapshot_reads();
         fixtures.push((fixture, manifest, namespace));
     }
     let digests = fixtures

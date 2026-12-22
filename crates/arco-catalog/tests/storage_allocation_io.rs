@@ -868,6 +868,60 @@ mod indexed {
     }
 
     #[tokio::test]
+    async fn indexed_claim_and_layout_reads_overlap_before_reading_head() {
+        let fixture = Fixture::new();
+        fixture.owner().provision().await.unwrap();
+        let checked = ScopedStorage::new_metastore_scoped(
+            fixture.owner().open().await.unwrap(),
+            &fixture.scope,
+        )
+        .unwrap();
+        let prefix = checked.scope().prefix();
+        let registry = fixture
+            .registry
+            .hold(&format!("{prefix}/{ALLOCATION_RECORD}"));
+        let control = arco_catalog::state_store::control_mvp::ControlMvpPaths::new("catalog")
+            .current_pointer();
+        let gates = [
+            IDENTITY_CLAIM,
+            CatalogPaths::ROOT_MANIFEST,
+            CatalogPaths::BOOTSTRAP,
+            &control,
+        ]
+        .map(|path| fixture.data.hold(&format!("{prefix}/{path}")));
+        let head = fixture.data.hold(&format!("{prefix}/{HEAD}"));
+
+        let mut read = Box::pin(checked.get_bounded_with_meta(HEAD, 256 * 1024));
+        let mut context = Context::from_waker(Waker::noop());
+        assert!(read.as_mut().poll(&mut context).is_pending());
+        assert_eq!(registry.started.load(Ordering::SeqCst), 1);
+        assert!(
+            gates
+                .iter()
+                .all(|gate| gate.started.load(Ordering::SeqCst) == 0)
+        );
+
+        registry.release.add_permits(1);
+        assert!(read.as_mut().poll(&mut context).is_pending());
+        assert!(
+            gates
+                .iter()
+                .all(|gate| gate.started.load(Ordering::SeqCst) == 1)
+        );
+        for gate in &gates[..3] {
+            gate.release.add_permits(1);
+        }
+        assert!(read.as_mut().poll(&mut context).is_pending());
+        assert_eq!(head.started.load(Ordering::SeqCst), 0);
+
+        gates[3].release.add_permits(1);
+        assert!(read.as_mut().poll(&mut context).is_pending());
+        assert_eq!(head.started.load(Ordering::SeqCst), 1);
+        head.release.add_permits(1);
+        assert!(read.await.is_ok());
+    }
+
+    #[tokio::test]
     async fn checked_head_returns_one_verified_snapshot_with_its_cas_version() {
         let fixture = Fixture::new();
         fixture.owner().provision().await.unwrap();

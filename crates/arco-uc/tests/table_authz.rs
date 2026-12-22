@@ -327,6 +327,88 @@ async fn permission_refresh_waiter_retries_after_leader_failure_or_cancellation(
 }
 
 #[tokio::test(start_paused = true)]
+async fn permission_refresh_success_burst_across_watermarks() {
+    use std::io::Write as _;
+    use std::time::Duration;
+    use tokio::time::Instant;
+
+    const REQUESTS: usize = 8;
+    const DELAY: Duration = Duration::from_millis(22);
+    let memory = Arc::new(MemoryBackend::new());
+    let storage = scoped(&memory, TENANT);
+    seed_principal(&storage, "alice").await;
+    seed_securable(&storage, "orders", "TABLE").await;
+    let backend = Arc::new(SpyBackend::new(memory).with_read_latency(DELAY));
+    let source = MetastorePermissionSource::new(backend.clone());
+    let listed = backend.hold_next_list();
+
+    // Align the paused clock with a timer tick before measuring.
+    tokio::time::sleep(Duration::from_millis(1)).await;
+    let started = Instant::now();
+    let older = futures::future::join_all(
+        (0..REQUESTS).map(|_| source.compiled_permissions(TENANT, WORKSPACE)),
+    );
+    let advance_watermark = async {
+        // All older requests finish observing their cut and the leader captures its LIST.
+        tokio::time::sleep(4 * DELAY).await;
+        assert_eq!(
+            backend
+                .ops()
+                .iter()
+                .filter(|op| matches!(op, SpyOp::List { .. }))
+                .count(),
+            1
+        );
+        grant(&storage, "orders", "TABLE", "alice", "SELECT").await;
+        let newer = source
+            .compiled_permissions(TENANT, WORKSPACE)
+            .await
+            .expect("newer view must compile while the older LIST is held");
+        listed.send(Ok(())).expect("release older LIST snapshot");
+        newer
+    };
+    let (results, newer) = tokio::join!(older, advance_watermark);
+    let elapsed = started.elapsed();
+    let ops = backend.ops();
+    let lists = ops
+        .iter()
+        .filter(|op| matches!(op, SpyOp::List { .. }))
+        .count();
+    let gets = ops
+        .iter()
+        .filter(|op| matches!(op, SpyOp::Get { .. }))
+        .count();
+    let heads = ops
+        .iter()
+        .filter(|op| matches!(op, SpyOp::Head { .. }))
+        .count();
+    let peak = backend.peak_reads_in_flight();
+    let successes = results.iter().filter(|result| result.is_ok()).count();
+    writeln!(
+        std::io::stdout().lock(),
+        "permission refresh across watermarks N={REQUESTS}: LIST={lists}, GET={gets}, HEAD={heads}, peak={peak}, older successes={successes}, elapsed={elapsed:?} (paused)"
+    )
+    .expect("write cost measurement");
+    assert_eq!(lists, 9);
+    assert_eq!(gets, 44);
+    assert_eq!(heads, 27);
+    assert_eq!(ops.len(), lists + gets + heads);
+    assert_eq!(peak, 21);
+    assert_eq!(elapsed, 11 * DELAY);
+    assert_eq!(newer.ledger_watermark, "grant_alice_TABLE_orders_SELECT");
+    assert_eq!(successes, 1);
+    for result in results {
+        match result {
+            Ok(view) => assert_eq!(view.ledger_watermark, "securable_TABLE_orders"),
+            Err(error) => assert!(matches!(
+                error,
+                arco_catalog::CatalogError::CasFailed { .. }
+            )),
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn permission_refresh_failure_burst_cost() {
     use std::io::Write as _;
     use std::time::Duration;

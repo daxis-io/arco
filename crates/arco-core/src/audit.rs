@@ -1444,8 +1444,6 @@ impl AuditEvent {
 
 /// Patterns that indicate potential secrets in audit data.
 const SECRET_PATTERNS: &[(&str, &str)] = &[
-    ("Bearer ", "bearer_token"),
-    ("eyJ", "jwt_token"),
     ("sig=", "signature_param"),
     ("signature=", "signature_param"),
     ("token=", "token_param"),
@@ -1463,10 +1461,34 @@ const SECRET_PATTERNS: &[(&str, &str)] = &[
 
 fn detect_secret_pattern(value: &str) -> Option<&'static str> {
     let lower = value.to_lowercase();
+    if lower.contains("bearer ") {
+        return Some("bearer_token");
+    }
+    // Base64url is case-sensitive. Keep masking exact fragments and treat folded
+    // prefixes as token-like at a segment boundary.
+    if value.contains("eyJ")
+        || (lower.contains("eyj")
+            && lower
+                .split(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '-' | '_'))
+                .any(|segment| segment.starts_with("eyj")))
+    {
+        return Some("jwt_token");
+    }
     for (pattern, pattern_name) in SECRET_PATTERNS {
         if lower.contains(&pattern.to_lowercase()) {
             return Some(pattern_name);
         }
+    }
+    if lower.match_indices("authorization").any(|(start, label)| {
+        let before = &lower[..start];
+        let before = before.strip_suffix("proxy-").unwrap_or(before);
+        !before.ends_with(|c: char| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+            && lower[start + label.len()..]
+                .trim_start_matches(['"', '\'', '\\'])
+                .trim_start()
+                .starts_with([':', '='])
+    }) {
+        return Some("authorization_header");
     }
     None
 }
@@ -2077,6 +2099,52 @@ mod tests {
 
         assert_eq!(event.resource, "[REDACTED:jwt_token]");
         assert!(!event.resource.contains("eyJ"));
+    }
+
+    #[test]
+    fn test_audit_event_preserves_identifier_with_folded_jwt_marker() {
+        let id = "01J0000000000000000000EYJ0";
+        assert_eq!(ulid::Ulid::from_string(id).unwrap().to_string(), id);
+        let reason = format!("Fence approval {id} binding fixture");
+        let event = AuditEvent::builder()
+            .action(AuditAction::AuthAllow)
+            .actor("user:fixture")
+            .request_id(id)
+            .resource(format!("authorization-status/{id}"))
+            .decision_reason(&reason)
+            .try_build()
+            .unwrap();
+
+        assert_eq!(event.request_id, id);
+        assert_eq!(event.resource, format!("authorization-status/{id}"));
+        assert_eq!(event.decision_reason, reason);
+        assert!(event.detect_secrets().is_empty());
+    }
+
+    #[test]
+    fn test_audit_redacts_token_shapes_and_credential_fields() {
+        for (value, pattern) in [
+            ("jwt=eyJhbGciOiJIUzI1NiJ9.e30.fixture", "jwt_token"),
+            ("jwt=eyJhbGciOiJub25lIn0.e30.", "jwt_token"),
+            ("jwt=eyJhbGci", "jwt_token"),
+            ("jwt=EYJhbGci.", "jwt_token"),
+            ("jwt=eyJhbGci..fixture", "jwt_token"),
+            ("prefix=fixtureeyJhbGci", "jwt_token"),
+            ("Authorization: bEaReR fixture", "bearer_token"),
+            ("Authorization: Basic fixture", "authorization_header"),
+            (
+                r#"{"Proxy-Authorization":"fixture"}"#,
+                "authorization_header",
+            ),
+            ("token=01J0000000000000000000EYJ0", "token_param"),
+            ("/01J0000000000000000000EYJ0?sig=fixture", "signature_param"),
+            (
+                "Authorization: 01J0000000000000000000EYJ0",
+                "authorization_header",
+            ),
+        ] {
+            assert_eq!(redact_if_secret(value), format!("[REDACTED:{pattern}]"));
+        }
     }
 
     #[test]

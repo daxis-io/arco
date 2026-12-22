@@ -829,6 +829,23 @@ pub struct QualificationHttpObserver {
 pub static QUALIFICATION_HTTP_OBSERVER: std::sync::OnceLock<QualificationHttpObserver> =
     std::sync::OnceLock::new();
 
+/// One opted-in loopback attempt. Preserve the signed endpoint as the HTTP Host.
+#[cfg(feature = "qualification-http-observer")]
+pub struct QualificationHttpAttempt {
+    /// Authority of the loopback observer.
+    pub authority: http::uri::Authority,
+    /// Observe response headers before retries or body processing.
+    pub finish: Box<dyn FnOnce(Option<u16>, Option<&str>) + Send>,
+}
+
+/// Select observed attempts by method, encoded path and list prefix. The two
+/// numbers identify the logical request and its zero-based retry.
+#[cfg(feature = "qualification-http-observer")]
+#[doc(hidden)]
+pub static QUALIFICATION_LOOPBACK_ATTEMPT: std::sync::OnceLock<
+    fn(&http::Method, &str, Option<&str>, u64, usize) -> Option<QualificationHttpAttempt>,
+> = std::sync::OnceLock::new();
+
 /// Conditional request metadata for an opted-in qualification observer.
 #[cfg(feature = "qualification-http-observer")]
 #[derive(Clone, Copy, Debug)]

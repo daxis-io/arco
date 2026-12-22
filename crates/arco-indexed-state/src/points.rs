@@ -313,7 +313,34 @@ impl PointTxn {
         ))
     }
 
-    async fn publish_inner(&mut self, committed_at_ms: Option<i64>) -> Result<(Token, String)> {
+    /// Sizes the exact candidate frame before either HEAD byte check.
+    /// The continuation represents a hypothetical commit for subsequent previews.
+    /// These previews use synthetic versions and perform no selection writes.
+    #[cfg(feature = "test-utils")]
+    pub fn preview_framed_fixture(
+        &mut self,
+        committed_at_ms: i64,
+    ) -> Result<(head_frame::Comparison, Successor)> {
+        let (token, pending) = self.prepare_revision(Some(committed_at_ms))?;
+        let version = format!("preview:{}", token.revision());
+        let mut head = self.session.head.clone();
+        head.inline.extend(pending);
+        head.current = token.clone();
+        head.recent.push(token);
+        self.authority.validate_head(&head)?;
+        let sizes = head_frame::candidate_sizes_fixture(&head)?;
+        let continuation = Successor {
+            owner: self.authority.context.clone(),
+            head,
+            version,
+        };
+        Ok((sizes, continuation))
+    }
+
+    fn prepare_revision(
+        &mut self,
+        committed_at_ms: Option<i64>,
+    ) -> Result<(Token, BTreeMap<String, String>)> {
         if self.poisoned {
             return Err(invalid("poisoned transaction"));
         }
@@ -333,6 +360,11 @@ impl PointTxn {
         let mut reachable = BTreeMap::new();
         self.authority
             .reachable_pending(&token.state, &mut self.session, &mut reachable)?;
+        Ok((token, reachable))
+    }
+
+    async fn publish_inner(&mut self, committed_at_ms: Option<i64>) -> Result<(Token, String)> {
+        let (token, reachable) = self.prepare_revision(committed_at_ms)?;
         self.session.head.inline.extend(reachable);
         self.session.head.current = token.clone();
         self.session.head.recent.push(token.clone());

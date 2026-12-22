@@ -7,12 +7,37 @@ use crate::catalog_authority::{
     create_schema as interpret_create, name_index_key, object_key,
 };
 use arco_core::ReplayBinding;
-use arco_indexed_state::{HEAD, head_frame};
+use arco_indexed_state::{HEAD, Successor, head_frame};
 use serde::{Deserialize, de::IgnoredAny};
 
 const NOW: i64 = 1_700_000_000_000;
 const HEAD_LIMIT: usize = 256 * 1024;
 const VALUE_LIMIT: usize = 2048;
+const FULL: usize = 16;
+// An engine split leaves 8 and 9 entries. Use 12 as a midpoint between
+// recently split and full pages, for both leaves and branch fanout.
+const ORGANIC: usize = 12;
+
+#[derive(Clone, Copy)]
+enum Names {
+    Adjacent,
+    Scattered(usize),
+    Limits,
+}
+
+impl Names {
+    fn name(self, number: usize) -> String {
+        match self {
+            Self::Adjacent => format!("new_{number:06}"),
+            Self::Scattered(schemas) => {
+                // Rotate through nine evenly spaced gaps within the seeded names.
+                let slot = (2 * (5 * number % 9) + 1) * schemas / 18;
+                format!("existing_{slot:06}a")
+            }
+            Self::Limits => format!("{}{number:06}", "x".repeat(249)),
+        }
+    }
+}
 
 type FixtureRows = BTreeMap<String, (Vec<u8>, Option<i64>)>;
 
@@ -65,9 +90,9 @@ impl Fixture {
             .clone()
     }
 
-    async fn packed(&self, rows: FixtureRows) -> Bytes {
+    async fn packed(&self, rows: FixtureRows, fill: usize) -> Bytes {
         self.authority
-            .initialize_history_fixture(rows)
+            .initialize_history_fixture(rows, fill)
             .await
             .unwrap();
         self.authority.pack().await.unwrap();
@@ -92,7 +117,7 @@ impl Fixture {
             .unwrap();
     }
 
-    async fn seed(&self, count: usize, history: bool) -> Bytes {
+    fn rows(&self, count: usize, history: bool) -> FixtureRows {
         let mut rows = FixtureRows::new();
         let mut sequence = 0;
         for (raw, bytes) in schema_fixture_rows(count).unwrap() {
@@ -133,7 +158,7 @@ impl Fixture {
             rows.insert(key(&raw), (bytes.to_vec(), None));
         }
         assert_eq!(rows.len(), (count + 1) * if history { 4 } else { 2 });
-        self.packed(rows).await
+        rows
     }
 
     fn frozen(&self, id: &str, name: &str, description: Option<String>) -> FrozenMutation {
@@ -178,26 +203,22 @@ impl Fixture {
         frozen
     }
 
-    async fn publish(
+    async fn stage(
         &self,
-        start: usize,
-        count: usize,
+        txn: &mut PointTxn,
+        numbers: std::ops::Range<usize>,
+        names: Names,
         grouped: bool,
-        limits: bool,
-    ) -> std::result::Result<usize, String> {
-        let mut txn = self.authority.begin_points().await.unwrap();
+    ) -> std::result::Result<(), String> {
         let source = CommitSource {
             scope: self.scope.clone(),
             sequence: txn.revision(),
             manifest_id: txn.logical_id().to_string(),
         };
-        for number in start..start + count {
+        for number in numbers {
             let id = format!("00000000-0000-7000-8000-{number:012x}");
-            let name = if limits {
-                format!("{}{number:06}", "x".repeat(249))
-            } else {
-                format!("new_{number:06}")
-            };
+            let name = names.name(number);
+            let limits = matches!(names, Names::Limits);
             let mut command = self.frozen(&id, &name, None);
             if limits {
                 let binding = self.binding(&command);
@@ -228,7 +249,7 @@ impl Fixture {
             let response = if grouped {
                 // Names and keys are distinct and absent in this isolated packed fixture.
                 stage_schema(
-                    &mut FreshRows(&mut txn),
+                    &mut FreshRows(txn),
                     &id,
                     "parent-id".into(),
                     &name,
@@ -241,13 +262,13 @@ impl Fixture {
                 .await
             } else {
                 assert!(
-                    load_receipt(&mut txn, &command.receipt_key)
+                    load_receipt(txn, &command.receipt_key)
                         .await
                         .unwrap()
                         .is_none()
                 );
                 interpret_create(
-                    &mut txn,
+                    txn,
                     &id,
                     "parent",
                     &name,
@@ -275,16 +296,22 @@ impl Fixture {
                 .await
                 .map_err(engine_refusal)?;
         }
-        let (result, work) = txn.publish_tracked_at(NOW).await;
-        result.map_err(engine_refusal)?;
-        assert_eq!(work.put_attempts, 1);
-        Ok(usize::try_from(work.put_bytes).unwrap())
+        Ok(())
     }
+}
+
+async fn publish(txn: PointTxn) -> std::result::Result<usize, String> {
+    let (result, work) = txn.publish_tracked_at(NOW).await;
+    result.map_err(engine_refusal)?;
+    assert_eq!(work.put_attempts, 1);
+    Ok(usize::try_from(work.put_bytes).unwrap())
 }
 
 // The single-command writer owns admission and publication. The grouped probe
 // uses the same production schema interpreter and record codecs with four puts
 // per command, dropping per-command reads for known-new fixture keys.
+// With production reads, the 32-operation budget admits three creates.
+// Larger groups show byte capacity only.
 struct FreshRows<'a>(&'a mut PointTxn);
 
 impl SchemaPointTxn for FreshRows<'_> {
@@ -417,65 +444,142 @@ fn sample(
     )
 }
 
-async fn measure_case(count: usize, history: bool, output: &mut Vec<String>) {
-    let fixture = Fixture::new().await;
-    let packed = fixture.seed(count, history).await;
-    let case = format!("{count}/{}", if history { "history" } else { "empty" });
-    let mut before = packed.clone();
-    let mut commits = 0;
-    let refusal = loop {
-        match fixture.publish(commits, 1, false, false).await {
-            Ok(sent) => {
-                commits += 1;
-                let after = fixture.head().await;
-                output.push(sample(
-                    &case,
-                    &format!("single-{commits}"),
-                    1,
-                    &before,
-                    &after,
-                    sent,
-                ));
-                before = after;
-                assert!(commits <= 8);
-            }
-            Err(reason) => break reason,
-        }
-    };
-    assert!(commits > 0);
-    assert!(refusal.starts_with("HEAD byte limit") || refusal.starts_with("revision tail full"));
-    assert_eq!(fixture.head().await, before);
-    output.push(format!(
-        "{case} window {commits} packed_head={} refused={refusal}",
-        packed.len()
-    ));
+fn stored_fits(sizes: &head_frame::Comparison) -> bool {
+    assert!(sizes.framing_bytes <= 64 * 1024 + 12);
+    sizes.framed_bytes <= HEAD_LIMIT
+}
 
-    let mut best = None;
-    for commands in 1..=9 {
-        fixture.restore(&packed).await;
-        match fixture.publish(0, commands, true, false).await {
-            Ok(sent) => {
-                let after = fixture.head().await;
-                let row = sample(&case, "group", commands, &packed, &after, sent);
-                if matches!(commands, 2 | 4) {
-                    output.push(row.clone());
+async fn measure_window(
+    fixture: &Fixture,
+    packed: &Bytes,
+    case: &str,
+    names: Names,
+    output: &mut Vec<String>,
+) -> (usize, usize) {
+    let mut before = packed.clone();
+    let mut measured = 0;
+    let mut stored = 0;
+    let mut continuation: Option<Successor> = None;
+    for number in 0..8 {
+        let shadow = continuation.is_some();
+        let mut txn = match continuation.take() {
+            Some(next) => fixture.authority.begin_successor(next).unwrap(),
+            None => fixture.authority.begin_points().await.unwrap(),
+        };
+        fixture
+            .stage(&mut txn, number..number + 1, names, false)
+            .await
+            .unwrap();
+        let (sizes, next) = txn.preview_framed_fixture(NOW).unwrap();
+        if shadow {
+            output.push(format!(
+                "{case} computed-single-{} canonical={} framed={}",
+                number + 1,
+                sizes.json_bytes,
+                sizes.framed_bytes
+            ));
+        }
+        if !shadow {
+            match publish(txn).await {
+                Ok(sent) => {
+                    assert_eq!(sent, sizes.framed_bytes);
+                    measured += 1;
+                    let after = fixture.head().await;
+                    output.push(sample(
+                        case,
+                        &format!("single-{measured}"),
+                        1,
+                        &before,
+                        &after,
+                        sent,
+                    ));
+                    before = after;
                 }
-                best = Some((commands, row));
+                Err(reason) => {
+                    assert_eq!(fixture.head().await, before);
+                    assert!(reason.starts_with("HEAD byte limit"), "{reason}");
+                    output.push(format!(
+                        "{case} window {measured} refused={reason} canonical={} framed={}",
+                        sizes.json_bytes, sizes.framed_bytes
+                    ));
+                }
+            }
+        }
+        if !stored_fits(&sizes) {
+            break;
+        }
+        stored += 1;
+        if measured < stored {
+            continuation = Some(next);
+        }
+    }
+    if measured == 8 {
+        let mut txn = fixture.authority.begin_points().await.unwrap();
+        fixture.stage(&mut txn, 8..9, names, false).await.unwrap();
+        let reason = publish(txn).await.unwrap_err();
+        assert!(reason.starts_with("revision tail full"), "{reason}");
+        assert_eq!(fixture.head().await, before);
+        output.push(format!("{case} window 8 refused={reason}"));
+    }
+    (measured, stored)
+}
+
+async fn measure_groups(
+    fixture: &Fixture,
+    packed: &Bytes,
+    case: &str,
+    names: Names,
+    output: &mut Vec<String>,
+) -> (usize, usize) {
+    let mut measured = 0;
+    let mut stored = 0;
+    for commands in 1..=9 {
+        fixture.restore(packed).await;
+        let mut txn = fixture.authority.begin_points().await.unwrap();
+        if let Err(reason) = fixture.stage(&mut txn, 0..commands, names, true).await {
+            assert_eq!(commands, 9);
+            assert_eq!(reason, "point operation budget");
+            output.push(format!("{case} group {commands} refused={reason}"));
+            break;
+        }
+        let (sizes, _) = txn.preview_framed_fixture(NOW).unwrap();
+        let fits = stored_fits(&sizes);
+        if fits {
+            stored = commands;
+        }
+        match publish(txn).await {
+            Ok(sent) => {
+                assert_eq!(sent, sizes.framed_bytes);
+                measured = commands;
+                let after = fixture.head().await;
+                output.push(sample(case, "group", commands, packed, &after, sent));
             }
             Err(reason) => {
-                assert_eq!(fixture.head().await, packed);
-                assert!(
-                    reason.starts_with("HEAD byte limit") || reason == "point operation budget"
-                );
-                if matches!(commands, 2 | 4) || commands == 9 {
-                    output.push(format!("{case} group {commands} refused={reason}"));
-                }
+                assert_eq!(fixture.head().await, *packed);
+                assert!(reason.starts_with("HEAD byte limit"), "{reason}");
+                output.push(format!(
+                    "{case} group {commands} refused={reason} canonical={} framed={} stored-fit={fits}",
+                    sizes.json_bytes, sizes.framed_bytes
+                ));
             }
         }
     }
-    let (max, row) = best.unwrap();
-    assert!(max <= 8);
-    output.push(row.replacen(" group ", " group-max ", 1));
+    (measured, stored)
+}
+
+async fn measure_case(
+    fixture: &Fixture,
+    packed: &Bytes,
+    case: &str,
+    names: Names,
+    output: &mut Vec<String>,
+) {
+    fixture.restore(packed).await;
+    let (window, stored_window) = measure_window(fixture, packed, case, names, output).await;
+    let (group, stored_group) = measure_groups(fixture, packed, case, names, output).await;
+    output.push(format!(
+        "capacity {case} {window} {stored_window} {group} {stored_group}"
+    ));
 }
 
 #[tokio::test]
@@ -485,12 +589,57 @@ async fn indexed_commit_size_matrix() {
     let mut output = Vec::new();
     for count in [100, 1_000, 100_000] {
         for history in [false, true] {
-            measure_case(count, history, &mut output).await;
+            let fixture = Fixture::new().await;
+            let rows = fixture.rows(count, history);
+            let organic = (count > 100 && history).then(|| rows.clone());
+            let kind = if history { "history" } else { "empty" };
+            let packed = fixture.packed(rows, FULL).await;
+            measure_case(
+                &fixture,
+                &packed,
+                &format!("{count}/{kind}/full/adjacent"),
+                Names::Adjacent,
+                &mut output,
+            )
+            .await;
+            if count > 100 {
+                measure_case(
+                    &fixture,
+                    &packed,
+                    &format!("{count}/{kind}/full/scattered"),
+                    Names::Scattered(count),
+                    &mut output,
+                )
+                .await;
+            }
+            if let Some(rows) = organic {
+                drop(fixture);
+                let fixture = Fixture::new().await;
+                let packed = fixture.packed(rows, ORGANIC).await;
+                for (label, names) in [
+                    ("adjacent", Names::Adjacent),
+                    ("scattered", Names::Scattered(count)),
+                ] {
+                    measure_case(
+                        &fixture,
+                        &packed,
+                        &format!("{count}/{kind}/organic/{label}"),
+                        names,
+                        &mut output,
+                    )
+                    .await;
+                }
+            }
         }
     }
     let fixture = Fixture::new().await;
-    let packed = fixture.seed(1_000, true).await;
-    let sent = fixture.publish(0, 1, false, true).await.unwrap();
+    let packed = fixture.packed(fixture.rows(1_000, true), FULL).await;
+    let mut txn = fixture.authority.begin_points().await.unwrap();
+    fixture
+        .stage(&mut txn, 0..1, Names::Limits, false)
+        .await
+        .unwrap();
+    let sent = publish(txn).await.unwrap();
     output.push(sample(
         "1000/history-limits",
         "single-1",
@@ -500,7 +649,7 @@ async fn indexed_commit_size_matrix() {
         sent,
     ));
     println!(
-        "\nmeasured in memory (bytes)\ncase action cmds HEAD canonical inline new catalog receipt intent branch mixed HEAD/cmd growth/cmd new/cmd\n{}\nmeasured in {:.2}s",
+        "\nmeasured in memory (bytes)\ncase action cmds HEAD canonical inline new catalog receipt intent branch mixed HEAD/cmd growth/cmd new/cmd\ncapacity rows: case canonical-window computed-stored-window canonical-group computed-stored-group\n{}\nmeasured in {:.2}s",
         output.join("\n"),
         started.elapsed().as_secs_f64(),
     );
@@ -508,7 +657,7 @@ async fn indexed_commit_size_matrix() {
 
 #[tokio::test]
 #[ignore = "run in the indexed protocol job"]
-async fn one_schema_commit_can_exceed_empty_head_byte_limit() {
+async fn one_schema_commit_can_exceed_canonical_head_limit() {
     let fixture = Fixture::new().await;
     let id = "00000000-0000-7000-8000-000000000000";
     let name = format!("{}000000", "x".repeat(249));
@@ -519,7 +668,7 @@ async fn one_schema_commit_can_exceed_empty_head_byte_limit() {
         .map(|(raw, bytes)| (key(&raw), (bytes.to_vec(), None)))
         .collect();
     // Fill four disjoint leaves with maximum-size physical keys and values.
-    // These opaque neighbors isolate HEAD capacity from the catalog data distribution.
+    // Engine-legal rows that catalog commands cannot create.
     for (prefix, count) in [
         (key(&object_key(SCHEMA_KIND, id)), 15),
         (
@@ -534,13 +683,23 @@ async fn one_schema_commit_can_exceed_empty_head_byte_limit() {
             rows.insert(neighbor, (vec![b'x'; VALUE_LIMIT], None));
         }
     }
-    let packed = fixture.packed(rows).await;
-    let result = fixture.publish(0, 1, false, true).await;
+    let packed = fixture.packed(rows, FULL).await;
+    let mut txn = fixture.authority.begin_points().await.unwrap();
+    fixture
+        .stage(&mut txn, 0..1, Names::Limits, false)
+        .await
+        .unwrap();
+    let (sizes, _) = txn.preview_framed_fixture(NOW).unwrap();
+    let result = publish(txn).await;
     assert_eq!(fixture.head().await, packed);
     let refusal = result.unwrap_err();
     assert!(refusal.starts_with("HEAD byte limit"), "{refusal}");
+    assert!(sizes.json_bytes > HEAD_LIMIT);
     println!(
-        "isolated single at empty HEAD, packed_head={}, refused={refusal}",
-        packed.len()
+        "isolated single at empty HEAD, packed_head={}, canonical={}, framed={}, computed-stored-fit={}, refused={refusal}",
+        packed.len(),
+        sizes.json_bytes,
+        sizes.framed_bytes,
+        stored_fits(&sizes)
     );
 }

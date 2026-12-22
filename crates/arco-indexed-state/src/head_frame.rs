@@ -27,6 +27,19 @@ pub(super) fn encode_head(head: &Head) -> Result<Vec<u8>> {
     if encode(head)?.len() > MAX_HEAD_BYTES {
         return Err(Error::Backpressure("HEAD byte limit; pack before retry"));
     }
+    let (metadata, payload) = frame_parts(head, MAX_HEAD_BYTES)?;
+    if metadata.len() > MAX_METADATA || HEADER + metadata.len() + payload.len() > MAX_HEAD_BYTES {
+        return Err(Error::Backpressure("physical HEAD byte limit"));
+    }
+    let mut bytes = Vec::with_capacity(HEADER + metadata.len() + payload.len());
+    bytes.extend(MAGIC);
+    bytes.extend((metadata.len() as u32).to_be_bytes());
+    bytes.extend(metadata);
+    bytes.extend(payload);
+    Ok(bytes)
+}
+
+fn frame_parts(head: &Head, payload_limit: usize) -> Result<(Vec<u8>, Vec<u8>)> {
     let mut metadata = Metadata {
         head: head.clone(),
         pages: BTreeMap::new(),
@@ -38,7 +51,7 @@ pub(super) fn encode_head(head: &Head) -> Result<Vec<u8>> {
             return Err(invalid("framed page digest key"));
         }
         let bytes = byte_string::decode(text, MAX_NODE_BYTES)?;
-        if bytes.is_empty() || payload.len() + bytes.len() > MAX_HEAD_BYTES {
+        if bytes.is_empty() || payload.len() + bytes.len() > payload_limit {
             return Err(invalid("framed page payload bound"));
         }
         metadata.pages.insert(
@@ -50,16 +63,21 @@ pub(super) fn encode_head(head: &Head) -> Result<Vec<u8>> {
         );
         payload.extend(bytes);
     }
-    let metadata = encode(&metadata)?;
-    if metadata.len() > MAX_METADATA || HEADER + metadata.len() + payload.len() > MAX_HEAD_BYTES {
-        return Err(Error::Backpressure("physical HEAD byte limit"));
-    }
-    let mut bytes = Vec::with_capacity(HEADER + metadata.len() + payload.len());
-    bytes.extend(MAGIC);
-    bytes.extend((metadata.len() as u32).to_be_bytes());
-    bytes.extend(metadata);
-    bytes.extend(payload);
-    Ok(bytes)
+    Ok((encode(&metadata)?, payload))
+}
+
+#[cfg(feature = "test-utils")]
+pub(super) fn candidate_sizes_fixture(head: &Head) -> Result<Comparison> {
+    let (metadata, payload) = frame_parts(head, usize::MAX)?;
+    let framing_bytes = HEADER + metadata.len();
+    Ok(Comparison {
+        json_bytes: encode(head)?.len(),
+        framed_bytes: framing_bytes + payload.len(),
+        framing_bytes,
+        raw_page_bytes: payload.len(),
+        removed_outer_base64_bytes: head.inline.values().map(String::len).sum::<usize>()
+            - payload.len(),
+    })
 }
 
 pub(super) fn decode_head(bytes: &[u8]) -> Result<Head> {

@@ -1444,8 +1444,6 @@ impl AuditEvent {
 
 /// Patterns that indicate potential secrets in audit data.
 const SECRET_PATTERNS: &[(&str, &str)] = &[
-    ("Bearer ", "bearer_token"),
-    ("eyJ", "jwt_token"),
     ("sig=", "signature_param"),
     ("signature=", "signature_param"),
     ("token=", "token_param"),
@@ -1463,10 +1461,47 @@ const SECRET_PATTERNS: &[(&str, &str)] = &[
 
 fn detect_secret_pattern(value: &str) -> Option<&'static str> {
     let lower = value.to_lowercase();
+    if lower.contains("bearer ") {
+        return Some("bearer_token");
+    }
+    // Base64url is case-sensitive. Keep masking exact fragments and treat folded
+    // prefixes as token-like at a segment boundary.
+    if value.contains("eyJ")
+        || (lower.contains("eyj")
+            && lower
+                .split(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '-' | '_'))
+                .any(|segment| segment.starts_with("eyj")))
+    {
+        return Some("jwt_token");
+    }
     for (pattern, pattern_name) in SECRET_PATTERNS {
         if lower.contains(&pattern.to_lowercase()) {
             return Some(pattern_name);
         }
+    }
+    if lower.match_indices("authorization").any(|(start, label)| {
+        let before = &lower[..start];
+        let before = before.strip_suffix("proxy-").unwrap_or(before);
+        if before.ends_with(|c: char| c.is_ascii_alphanumeric() || matches!(c, '-' | '_')) {
+            return false;
+        }
+        let after = &lower[start + label.len()..];
+        let unquoted = after.trim_start_matches(['"', '\'', '\\']);
+        let Some(credentials) = unquoted.trim_start().strip_prefix([':', '=']) else {
+            return false;
+        };
+        // A header line or quoted field can carry opaque credentials. Inline
+        // prose needs an authentication scheme to distinguish it from a decision.
+        let line_prefix = before.trim_end_matches(|c: char| c != '\n' && c.is_whitespace());
+        line_prefix.is_empty()
+            || line_prefix.ends_with('\n')
+            || (before.ends_with(['"', '\'']) && unquoted.len() != after.len())
+            || matches!(
+                credentials.split_ascii_whitespace().next(),
+                Some("basic" | "bearer" | "digest" | "negotiate" | "ntlm")
+            )
+    }) {
+        return Some("authorization_header");
     }
     None
 }
@@ -2077,6 +2112,108 @@ mod tests {
 
         assert_eq!(event.resource, "[REDACTED:jwt_token]");
         assert!(!event.resource.contains("eyJ"));
+    }
+
+    #[test]
+    fn test_audit_event_preserves_identifier_with_folded_jwt_marker() {
+        let id = "01J0000000000000000000EYJ0";
+        assert_eq!(ulid::Ulid::from_string(id).unwrap().to_string(), id);
+        let lower_id = id.to_ascii_lowercase();
+        let mixed_id = id.replace("EYJ", "eyJ");
+        assert_eq!(ulid::Ulid::from_string(&mixed_id).unwrap().to_string(), id);
+
+        let reason = format!("Fence approval {id} binding fixture");
+        let resource = format!("authorization-status/{lower_id}.{id}");
+        let mut event = AuditEvent::builder()
+            .action(AuditAction::AuthAllow)
+            .actor("user:fixture")
+            .request_id(id)
+            .resource(&resource)
+            .decision_reason(&reason)
+            .try_build()
+            .unwrap();
+
+        assert_eq!(event.request_id, id);
+        assert_eq!(event.resource, resource);
+        assert_eq!(event.decision_reason, reason);
+        assert!(event.detect_secrets().is_empty());
+
+        event.request_id = mixed_id;
+        assert_eq!(
+            event.detect_secrets(),
+            vec![("request_id".to_owned(), "jwt_token".to_owned())]
+        );
+        event.redact_secrets();
+        assert_eq!(event.request_id, "[REDACTED:jwt_token]");
+    }
+
+    #[test]
+    fn test_audit_event_preserves_benign_authorization_prose() {
+        let reason = "catalog authorization: allow (allowlist_match); table authorization=allow";
+        let event = AuditEvent::builder()
+            .action(AuditAction::AuthAllow)
+            .actor("user:fixture")
+            .resource("table:orders")
+            .decision_reason(reason)
+            .try_build()
+            .unwrap();
+
+        assert_eq!(event.decision_reason, reason);
+        assert!(event.detect_secrets().is_empty());
+    }
+
+    #[test]
+    fn test_audit_redacts_token_shapes_and_credential_fields() {
+        for (value, pattern) in [
+            ("jwt=eyJhbGciOiJIUzI1NiJ9.e30.fixture", "jwt_token"),
+            ("jwt=eyJhbGciOiJub25lIn0.e30.", "jwt_token"),
+            ("jwt=eyJhbGci", "jwt_token"),
+            ("jwt=EYJhbGci.", "jwt_token"),
+            ("jwt=eyJhbGci..fixture", "jwt_token"),
+            ("prefix=fixtureeyJhbGci", "jwt_token"),
+            ("Authorization: bEaReR fixture", "bearer_token"),
+            (
+                "headers Authorization: Basic fixture",
+                "authorization_header",
+            ),
+            (
+                "headers Proxy-Authorization: Digest realm=fixture",
+                "authorization_header",
+            ),
+            (
+                r#"headers {"Proxy-Authorization":"fixture"}"#,
+                "authorization_header",
+            ),
+            (
+                "headers\n  Authorization: 01J0000000000000000000EYJ0",
+                "authorization_header",
+            ),
+            ("token=01J0000000000000000000EYJ0", "token_param"),
+            ("/01J0000000000000000000EYJ0?sig=fixture", "signature_param"),
+            (
+                "https://storage.invalid/object?X-Goog-Signature=fixture",
+                "signature_param",
+            ),
+            ("X-Goog-Signature: fixture", "gcs_signature"),
+            ("X-Amz-Security-Token=fixture", "token_param"),
+            ("X-Amz-Security-Token: fixture", "aws_session_token"),
+            ("password=fixture", "password_param"),
+        ] {
+            let mut event = AuditEvent::builder()
+                .action(AuditAction::AuthDeny)
+                .actor("user:fixture")
+                .resource(value)
+                .decision_reason("invalid_token")
+                .try_build()
+                .unwrap();
+            assert_eq!(event.resource, format!("[REDACTED:{pattern}]"));
+
+            event.resource = value.into();
+            assert_eq!(
+                event.detect_secrets(),
+                vec![("resource".to_owned(), pattern.to_owned())]
+            );
+        }
     }
 
     #[test]

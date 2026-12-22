@@ -196,6 +196,7 @@ impl MetastorePermissionSource {
         refreshing.retain(|_, lock| lock.strong_count() != 0);
         let lock = Arc::new(AsyncMutex::new(()));
         refreshing.insert(key.clone(), Arc::downgrade(&lock));
+        drop(refreshing);
         Ok(lock)
     }
 }

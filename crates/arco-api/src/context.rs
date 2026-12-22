@@ -17,7 +17,7 @@ use axum::http::request::Parts;
 use axum::http::{HeaderMap, HeaderValue, Request};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
-use jsonwebtoken::{Algorithm, DecodingKey, Validation};
+use jsonwebtoken::Validation;
 use serde_json::Value;
 use tracing::warn;
 use ulid::Ulid;
@@ -166,7 +166,10 @@ fn extract_from_jwt(
     let token = bearer_token(headers)
         .ok_or_else(|| ApiError::missing_auth().with_request_id(request_id.to_string()))?;
 
-    let (decoding_key, algorithm) = jwt_decoding_key(&state.config.jwt, request_id)?;
+    let (decoding_key, algorithm) =
+        state.config.jwt.decoding_key().map_err(|message| {
+            ApiError::internal(message).with_request_id(request_id.to_string())
+        })?;
     let mut validation = Validation::new(algorithm);
     validation.validate_nbf = true;
 
@@ -241,39 +244,6 @@ fn normalize_scope_id(raw: &str, field: &str, request_id: &str) -> Result<String
     }
 
     Ok(normalized)
-}
-
-fn jwt_decoding_key(
-    jwt: &crate::config::JwtConfig,
-    request_id: &str,
-) -> Result<(DecodingKey, Algorithm), ApiError> {
-    match (
-        jwt.hs256_secret
-            .as_ref()
-            .map(arco_core::Redacted::expose_str),
-        jwt.rs256_public_key_pem
-            .as_ref()
-            .map(arco_core::Redacted::expose_str),
-    ) {
-        (Some(secret), None) => Ok((
-            DecodingKey::from_secret(secret.as_bytes()),
-            Algorithm::HS256,
-        )),
-        (None, Some(pem)) => DecodingKey::from_rsa_pem(pem.as_bytes())
-            .map(|key| (key, Algorithm::RS256))
-            .map_err(|e| {
-                ApiError::internal(format!("failed to parse jwt.rs256_public_key_pem: {e}"))
-                    .with_request_id(request_id.to_string())
-            }),
-        (Some(_), Some(_)) => Err(ApiError::internal(
-            "jwt.hs256_secret and jwt.rs256_public_key_pem are mutually exclusive",
-        )
-        .with_request_id(request_id.to_string())),
-        (None, None) => Err(ApiError::internal(
-            "jwt.hs256_secret or jwt.rs256_public_key_pem is required when debug=false",
-        )
-        .with_request_id(request_id.to_string())),
-    }
 }
 
 pub(crate) fn request_id_from_headers(headers: &HeaderMap) -> Option<String> {

@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- ADR-045 P3d adds `arco-api authz-readiness --cutover-eligibility TENANT WORKSPACE` for the Legacy workspace-alias pilot. The standalone command reports a missing platform activation prerequisite until a trusted offline caller can bind the exact deployment and authorized drain. The assessor returns point-in-time evidence after verifying the ordinary bootstrap receipt's explicit identity configuration and settled ledger and probing the decision-audit diagnostic prefix on the configured catalog backend.
+
 - ADR-045 P3a ships the slot-ownership ledger APIs and audited offline `arco-api metastore-ledger-repair` for an already active scope. New deployments stay on legacy settlement. P3d owns the offline cutover command for activation and pre-marker retirement. P3b owns bootstrap recovery for a pre-marker orphan. Neither administrative command ships in P3a. The API needs intent read access on every deployment and intent create access for governance writers. Runtime roles cannot write the activation record. See [metastore ledger head recovery](docs/runbooks/metastore-ledger-head.md).
 
 - Flow push workspaces with recorded replay inputs from genesis can export a

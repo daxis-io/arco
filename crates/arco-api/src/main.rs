@@ -17,6 +17,7 @@
 )]
 mod authz_deployment;
 mod authz_migrate;
+mod authz_readiness;
 mod bootstrap;
 mod catalog_storage;
 mod ledger_repair;
@@ -73,6 +74,7 @@ async fn main() -> Result<ExitCode> {
         Some("healthcheck") => return Ok(healthcheck(args).await),
         Some("metastore-ledger-repair") => return ledger_repair::run(args).await,
         Some("authz-migrate") => return authz_migrate::run(args).await,
+        Some("authz-readiness") => return authz_readiness::run(args).await,
         Some("authz-cutover") => anyhow::bail!(
             "authz-cutover is unavailable in P3a; activation and retirement belong to P3d cutover"
         ),

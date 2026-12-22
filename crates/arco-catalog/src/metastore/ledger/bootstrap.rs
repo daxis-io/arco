@@ -1,6 +1,9 @@
 //! Offline metastore administration under ADR-045, sections 5.1–5.5.
 
+mod cutover;
 mod orphan;
+
+pub use cutover::CutoverLedgerEvidence;
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -596,15 +599,7 @@ impl MetastoreLedger {
         };
 
         self.check_receipt(&stored.record, activation, mode, spec, operator)?;
-        let attempt = self
-            .resume_audit(
-                &stored.record.attempt,
-                &stored.record.id,
-                operator,
-                mode.audit_reason(),
-                "bootstrap",
-            )
-            .await?;
+        let attempt = self.bootstrap_attempt(&stored.record).await?;
         let audited = self.audit_was_completed(&attempt).await?;
         if (audited && stored.record.phase == Phase::Prepared)
             || (!audited && stored.record.phase == Phase::Committed)
@@ -1129,6 +1124,17 @@ impl MetastoreLedger {
             return Err(CatalogError::AuditUnavailable);
         }
         Ok(attempt)
+    }
+
+    async fn bootstrap_attempt(&self, receipt: &Receipt) -> Result<DecisionAuditRecord> {
+        self.resume_audit(
+            &receipt.attempt,
+            &receipt.id,
+            &receipt.operator,
+            receipt.mode.audit_reason(),
+            "bootstrap",
+        )
+        .await
     }
 
     async fn resume_audit(

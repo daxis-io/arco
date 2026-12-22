@@ -1424,14 +1424,9 @@ async fn durable_push_terminal_cas_preserves_concurrent_successor_and_releases_l
 }
 
 #[cfg(feature = "test-utils")]
-#[allow(clippy::significant_drop_tightening)]
-#[path = "../../../../../examples/operator_owned_dispatcher/persistent_flow_backend.rs"]
-mod persistent_flow_backend;
-
-#[cfg(feature = "test-utils")]
 #[tokio::test]
 async fn durable_push_recovers_after_subprocess_exits_inside_original_put() -> Result<()> {
-    use persistent_flow_backend::PersistentFlowBackend;
+    use crate::orchestration::persistent_flow_backend::PersistentFlowBackend;
     use std::path::Path;
     use std::process::Command;
 

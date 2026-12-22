@@ -129,8 +129,13 @@ impl TableReadView {
 /// name resolved to. Without a receipt the target is the table the name
 /// resolves to, and an absent name is authorized at its schema, so the
 /// authority's not-found outcome is only reachable by a principal that could
-/// manage the schema. The returned expectation carries the same target into
-/// the mutation, which admits only that identity.
+/// manage the schema. The returned expectation carries that decision into the
+/// mutation, which admits only that live identity, and only a receipt the
+/// decision covers.
+///
+/// The mutation looks the receipt up again. One committed after the probe may
+/// need a different decision than the one made here; the mutation then refuses
+/// it, and a new request finds it and is authorized for it.
 ///
 /// The name is resolved before the probe runs, so a name that a concurrent
 /// attempt with the same key already dropped always has a receipt to find.

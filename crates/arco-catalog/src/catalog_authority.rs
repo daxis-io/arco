@@ -2528,14 +2528,21 @@ impl ProjectionOutboxHandler for CatalogProjectionMaterializer {
 /// fails closed before any durable effect, so a table that was dropped and
 /// recreated under the same name between authorization and commit is never
 /// written by the authorization for its predecessor.
+///
+/// It also states which decision the caller holds, and so which stored receipt
+/// may answer the request. A receipt the decision did not cover is refused
+/// even when it matches the request, because it may have been committed after
+/// the caller looked for one. A new request finds it and authorizes for it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TableExpectation {
     /// No identity check. This is the by-name contract of the unguarded
     /// methods, which callers outside the authorized native and UC routes use.
     Unchecked,
-    /// The name must resolve to exactly this stable table ID.
+    /// Authorized on this stable table ID. The name must resolve to it, and
+    /// only a receipt that records it replays.
     Existing(String),
-    /// The name must not resolve to any table.
+    /// Authorized on the schema. The name must not resolve to any table, and
+    /// only a receipt that records no table replays.
     Absent,
 }
 
@@ -2556,17 +2563,21 @@ impl TableExpectation {
     }
 
     /// Admits a stored replay whose receipt recorded `recorded`, the table ID
-    /// the original mutation committed. A replay writes nothing.
+    /// the original mutation committed, or `None` for an unbound drop receipt.
+    /// The receipt must need exactly the decision the caller holds.
     ///
-    /// `Absent` was authorized at the schema, which covers every table the
-    /// name ever resolved to. An unbound drop receipt records no table; it
-    /// replays as before, and the drop reports the target as unknown so a
-    /// caller with derived effects can refuse it.
+    /// The refusal is the one a changed live identity gets, so it does not
+    /// disclose that a receipt exists.
     pub(crate) fn admit_replay(&self, recorded: Option<&str>) -> Result<()> {
-        match (self, recorded) {
-            (Self::Unchecked | Self::Absent, _) | (_, None) => Ok(()),
-            (Self::Existing(expected), Some(id)) if expected == id => Ok(()),
-            _ => Err(table_identity_changed()),
+        let admitted = match self {
+            Self::Unchecked => true,
+            Self::Existing(authorized) => recorded == Some(authorized.as_str()),
+            Self::Absent => recorded.is_none(),
+        };
+        if admitted {
+            Ok(())
+        } else {
+            Err(table_identity_changed())
         }
     }
 }
@@ -8557,7 +8568,101 @@ mod adr045_writer_tests {
                 .unwrap()
                 .unwrap();
             assert_eq!(replay.table_id(), recorded.as_deref());
-            assert_eq!(drop().await.unwrap(), recorded);
+        }
+    }
+
+    /// A receipt answers only the decision it needs, whenever it was
+    /// committed: its own table's ID, or the schema when it records no table.
+    /// Neither a replay nor a refusal writes.
+    #[tokio::test]
+    async fn a_receipt_replays_only_for_the_decision_that_covers_it() {
+        fn admitted<T: std::fmt::Debug>(result: Result<T>) -> bool {
+            match result {
+                Ok(_) => true,
+                Err(CatalogError::PreconditionFailed { message })
+                    if message == "table identity changed after authorization" =>
+                {
+                    false
+                }
+                other => panic!("unexpected outcome {other:?}"),
+            }
+        }
+
+        // The receipt is bound from the start, unbound, or unbound and then
+        // replayed after the scope's marker.
+        for (bound, upgraded) in [(true, false), (false, false), (false, true)] {
+            let storage = storage();
+            if bound {
+                publish_marker(&storage).await;
+            }
+            let authority = authority(&storage);
+            let options = WriteOptions::default;
+            authority
+                .create_catalog("sales", None, options())
+                .await
+                .unwrap();
+            authority
+                .create_schema("sales", "emea", None, options())
+                .await
+                .unwrap();
+            let register = || {
+                authority.register_table_in_schema(
+                    "sales",
+                    "emea",
+                    table_request("orders"),
+                    options(),
+                )
+            };
+            let patch = TablePatch {
+                description: Some(Some("changed".into())),
+                ..Default::default()
+            };
+            let update = |expect, opts| {
+                authority.update_table_expecting(
+                    "sales",
+                    "emea",
+                    "orders",
+                    patch.clone(),
+                    expect,
+                    opts,
+                )
+            };
+            let drop = |expect, opts| {
+                authority.drop_table_expecting("sales", "emea", "orders", expect, opts)
+            };
+
+            let original = TableExpectation::Existing(register().await.unwrap().id);
+            update(original.clone(), as_("alice", KEY_A)).await.unwrap();
+            drop(original.clone(), as_("alice", KEY_A)).await.unwrap();
+            let replacement = TableExpectation::Existing(register().await.unwrap().id);
+            if upgraded {
+                publish_marker(&storage).await;
+            }
+
+            let before = authority.store.current_state_token().await.unwrap();
+            for (expect, update_replays, drop_replays) in [
+                (original.clone(), true, bound),
+                (replacement, false, false),
+                (TableExpectation::Absent, false, !bound),
+                (TableExpectation::Unchecked, true, true),
+            ] {
+                let what = format!("bound={bound} upgraded={upgraded} {expect:?}");
+                let updated = update(expect.clone(), as_("alice", KEY_A)).await;
+                assert_eq!(admitted(updated), update_replays, "{what} update");
+                let dropped = drop(expect, as_("alice", KEY_A)).await;
+                assert_eq!(admitted(dropped), drop_replays, "{what} drop");
+            }
+            if bound {
+                // A receipt that does not admit the caller stays the key
+                // conflict, whatever the caller was authorized for.
+                let error = drop(original, as_("bob", KEY_A)).await.unwrap_err();
+                assert_eq!(error.to_string(), idempotency_conflict().to_string());
+            }
+            assert_eq!(
+                authority.store.current_state_token().await.unwrap(),
+                before,
+                "bound={bound} upgraded={upgraded}"
+            );
         }
     }
 

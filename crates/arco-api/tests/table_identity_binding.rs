@@ -684,6 +684,15 @@ async fn unbound_drop_receipt_replays_only_with_schema_manage() {
     let (status, body) = drop_orders(&app, ADMIN, KEY).await;
     assert_eq!(status, StatusCode::NO_CONTENT, "schema manager: {body}");
     assert_unchanged(&backend, &before, "an unbound replay").await;
+
+    // The marker changes new receipts, not what this one needs.
+    publish_marker(&storage).await;
+    let before = settled(&backend).await;
+    let (status, body) = drop_orders(&app, READER, KEY).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "table-scoped: {body}");
+    let (status, body) = drop_orders(&app, ADMIN, KEY).await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "schema manager: {body}");
+    assert_unchanged(&backend, &before, "an unbound replay after the marker").await;
 }
 
 /// Documented limit: the legacy authority keeps no receipt for a drop, so a

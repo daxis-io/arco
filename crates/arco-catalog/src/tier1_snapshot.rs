@@ -70,11 +70,19 @@ pub async fn write_catalog_snapshot_in_dir(
     let cols_key = StateKey::snapshot_file_in_dir(snapshot_dir, "columns.parquet");
     let commits_key = StateKey::snapshot_file_in_dir(snapshot_dir, "commits.parquet");
 
-    put_state_if_absent(storage, &catalogs_key, catalogs_bytes.clone()).await?;
-    put_state_if_absent(storage, &ns_key, namespaces_bytes.clone()).await?;
-    put_state_if_absent(storage, &tables_key, tables_bytes.clone()).await?;
-    put_state_if_absent(storage, &cols_key, columns_bytes.clone()).await?;
-    put_state_if_absent(storage, &commits_key, commits_bytes.clone()).await?;
+    // Let every upload settle before propagating errors in snapshot file order.
+    let (catalogs, namespaces, tables, columns, commits) = tokio::join!(
+        put_state_if_absent(storage, &catalogs_key, catalogs_bytes.clone()),
+        put_state_if_absent(storage, &ns_key, namespaces_bytes.clone()),
+        put_state_if_absent(storage, &tables_key, tables_bytes.clone()),
+        put_state_if_absent(storage, &cols_key, columns_bytes.clone()),
+        put_state_if_absent(storage, &commits_key, commits_bytes.clone()),
+    );
+    catalogs?;
+    namespaces?;
+    tables?;
+    columns?;
+    commits?;
 
     let mut info = SnapshotInfo::new(version, ensure_dir(snapshot_dir));
     info.add_file(SnapshotFile {

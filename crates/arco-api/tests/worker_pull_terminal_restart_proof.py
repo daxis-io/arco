@@ -4,6 +4,7 @@ import base64
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from hashlib import sha256
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
@@ -13,7 +14,10 @@ import shutil
 import socket
 import subprocess
 import sys
+import threading
+from urllib.error import HTTPError
 from urllib.parse import quote
+from urllib.request import Request
 
 sys.dont_write_bytecode = True
 import worker_pull_pilot_proof as pilot
@@ -25,6 +29,10 @@ ACTOR = "worker_pull_pilot_tests::selected_terminal::packaged_terminal_fixture_a
 BUCKET = "arco-conformance"
 WAKE_KEY = "keyed-accepted-wake"
 WAKE_CAPABILITY = "worker_pull.immediate_wake.v1"
+WAKES = pilot.PULL + "/wakes"
+DELIVER = WAKES + "/deliver"
+DRIVER = (Path(__file__).resolve().parents[2]
+          / "arco-flow/examples/operator_owned_worker_pull/deliver_accepted_wakes.py")
 
 
 @contextmanager
@@ -41,6 +49,51 @@ def api_process(root, binary, digest, origin, env, phase):
         finally:
             pilot.stop(process)
             assert process.poll() is not None
+
+
+@contextmanager
+def drop_first_delivery_reply(origin, on_drop):
+    """Fault injection: forward every request, but close the connection instead of returning
+    the first 200 from the delivery route. The API has already sent that complete reply."""
+    exchanges = []
+
+    class Relay(BaseHTTPRequestHandler):
+        def log_message(self, *_args):
+            pass
+
+        def relay(self):
+            body = self.rfile.read(int(self.headers.get("Content-Length", 0))) or None
+            headers = {name: self.headers[name] for name in ("Authorization", "Content-Type")}
+            query = Request(origin + self.path, data=body, headers=headers, method=self.command)
+            try:
+                with pilot.OPENER.open(query, timeout=15) as response:
+                    status, reply = response.status, response.read()
+            except HTTPError as error:
+                status, reply = error.code, error.read()
+            dropped = (self.path == DELIVER and status == 200
+                       and not any(entry["dropped"] for entry in exchanges))
+            exchanges.append({"method": self.command, "path": self.path, "httpStatus": status,
+                              "request": body, "reply": reply, "dropped": dropped})
+            if dropped:
+                on_drop()
+                return
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(reply)))
+            self.end_headers()
+            self.wfile.write(reply)
+
+        do_GET = do_POST = relay
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Relay)
+    thread = threading.Thread(target=server.serve_forever)
+    thread.start()
+    try:
+        yield f"http://127.0.0.1:{server.server_port}", exchanges
+    finally:
+        server.shutdown()
+        thread.join()
+        server.server_close()
 
 
 def receipt(case, **details):
@@ -100,7 +153,7 @@ def assert_base_rewrite(before_path, before, after_path, after):
 
 def keyed_terminal_replay_survives_packaged_api_restart(binary, digest, actor, root, prefix,
                                                        rollback=None, direct_base=False,
-                                                       accepted_wake=False):
+                                                       accepted_wake=False, deliver_wake=False):
     expiry_producer = {"kind": "rust-test-executable", "test": ACTOR}
     if direct_base or accepted_wake:
         expected_actor_digest = os.environ["FIXTURE_ACTOR_SHA256"]
@@ -354,6 +407,132 @@ def keyed_terminal_replay_survives_packaged_api_restart(binary, digest, actor, r
             receipt("replacement-read", pid=replacement_pid, httpStatus=200, run=run,
                     inventoryUnchanged=True)
 
+            if deliver_wake:
+                def drive(endpoint):
+                    """Run the operator driver in its own process with only its bearer."""
+                    process = subprocess.Popen(
+                        [sys.executable, "-B", str(DRIVER), "--endpoint", endpoint,
+                         "--retry-delay-seconds", "0.5"],
+                        env={"PATH": os.defpath, "ARCO_PULL_BEARER": host["controlToken"]},
+                        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                    try:
+                        output, errors = process.communicate(timeout=60)
+                    finally:
+                        process.kill()
+                        process.wait()
+                    assert process.returncode == 0, output + errors
+                    return process.pid, [json.loads(line) for line in output.splitlines()]
+
+                # Captured after the API's complete 200 and before the driver can retry.
+                cuts = []
+                with drop_first_delivery_reply(
+                        origin, lambda: cuts.append(versions(include_lock=True))) as (relay, exchanges):
+                    driver_pid, log = drive(relay)
+                assert driver_pid not in (initial_pid, replacement_pid)
+                expected_wake = {
+                    "tenant": pilot.TENANT, "workspace": pilot.WORKSPACE, "runId": run_id,
+                    "planId": plan_id, "deliveryId": wake["delivery_id"], "generation": 1,
+                    "acceptanceRevision": accepted["revision_ulid"],
+                }
+                assert [(entry["method"], entry["path"], entry["httpStatus"], entry["dropped"])
+                        for entry in exchanges] == [
+                    ("GET", WAKES, 200, False), ("POST", DELIVER, 200, True),
+                    ("POST", DELIVER, 200, False),
+                ], exchanges
+                discovery, first, retry = exchanges
+                assert json.loads(discovery["reply"]) == [expected_wake]
+                assert first["request"] == retry["request"]
+                assert json.loads(first["request"]) == expected_wake
+                assert first["reply"] == retry["reply"], "the retry returned another outcome"
+                outcome = json.loads(retry["reply"])
+                assert [(entry["event"], entry.get("httpStatus")) for entry in log] == [
+                    ("try", 200), ("discovered", None), ("try", None), ("try", 200),
+                    ("acknowledged", None),
+                ], log
+                assert log[1]["wakes"] == [expected_wake] and log[-1]["result"] == outcome
+
+                [delivered] = cuts
+                next_logical, next_claim, next_chosen, successor, details = selected(
+                    "delivered", delivered)
+                assert next_claim["lease_sequence"] == next_chosen["epoch"] == claim["lease_sequence"] + 1
+                published = assert_transaction("delivery", barrier, delivered, logical, next_claim, True)
+                assert workspace + next_chosen["manifest_path"] in published
+                assert successor["previous_manifest_path"] == chosen["manifest_path"]
+                assert next_chosen["parent_pointer_hash"] == "sha256:" + sha256(logical).hexdigest()
+                updated = successor["worker_pull"]
+                # The one successor revision holds the only dispatch and the acknowledgement.
+                [event] = updated["events"]
+                dispatch = event["data"]
+                assert (dispatch["type"], dispatch["run_id"], dispatch["task_key"], dispatch["attempt"]) == (
+                    "dispatch_requested", run_id, task["taskKey"], 1)
+                acknowledgement = {
+                    "generation": wake["generation"], "acceptance_revision": wake["acceptance_revision"],
+                    "dispatched": [dispatch["dispatch_id"]],
+                    "acknowledged_at": outcome["acknowledgedAt"],
+                }
+                assert updated["accepted_runs"] == {run_id: {
+                    **identity, "wake": {**wake, "pending": False, "acknowledgement": acknowledgement}}}
+                assert outcome == {"wake": expected_wake, "dispatched": [dispatch["dispatch_id"]],
+                                   "acknowledgedAt": acknowledgement["acknowledged_at"]}
+                assert updated["config_id"] == authority["config_id"]
+                assert updated["permits"] == [None, None] and updated["receipts"] == {}
+                assert updated["last_generation"] == 0
+                receipt("wake-delivery-selected", apiPid=replacement_pid, driverPid=driver_pid,
+                        firstReplyDropped=True, dispatch=dispatch,
+                        wake=updated["accepted_runs"][run_id]["wake"], publishedKeys=published, **details)
+
+                def assert_unchanged(label, before, prior_claim):
+                    """One claimed transaction ran, and it published nothing."""
+                    after = versions(include_lock=True)
+                    after_logical, after_claim, _, manifest, details = selected(label, after)
+                    assert after_logical == next_logical and manifest == successor
+                    assert after_claim["lease_sequence"] == prior_claim["lease_sequence"] + 1
+                    assert assert_transaction(label, before, after, next_logical, after_claim, False) == []
+                    return after, after_claim, details
+
+                after, last_claim, details = assert_unchanged("redelivered", delivered, next_claim)
+                receipt("wake-redelivery-replayed", driverPid=driver_pid, deliveryId=wake["delivery_id"],
+                        reply=outcome, identicalReplyBytes=True, logicalPointerUnchanged=True,
+                        manifestUnchanged=True, otherVersionsUnchanged=True, **details)
+
+                stale = {
+                    "stale-generation": {**expected_wake, "generation": 2,
+                                         "deliveryId": f"wake:{run_id}:2"},
+                    "stale-acceptance": {**expected_wake,
+                                         "acceptanceRevision": successor["revision_ulid"]},
+                    "other-workspace": {**expected_wake, "workspace": "other"},
+                }
+                for label, body in stale.items():
+                    refused = call(replacement_pid, DELIVER, host["controlToken"], body, 409)
+                    assert refused == {"error": "wake delivery does not match the selected acceptance"}
+                    after, last_claim, _ = assert_unchanged(label, after, last_claim)
+                call(replacement_pid, DELIVER, host["sessions"]["left"], expected_wake, 401)
+                idle_pid, idle = drive(origin)
+                assert idle[-1] == {"event": "discovered", "wakes": []}, idle
+                run = call(replacement_pid, run_path, user)
+                assert [(entry["taskKey"], entry["attempt"]) for entry in run["tasks"]] == [
+                    (task["taskKey"], 1)]
+                assert versions(include_lock=True) == after, "a read or refusal changed durable state"
+                receipt("wake-delivery-fenced", refused=sorted(stale), idleDriverPid=idle_pid,
+                        pendingWakes=0, run=run)
+
+                # The proof sent no advance, claim or keyed resubmission to either process.
+                assert [(entry["pid"], entry["method"], entry["path"], entry["httpStatus"])
+                        for entry in trace] == [
+                    (initial_pid, "POST", pilot.BASE + "/manifests", 201),
+                    (initial_pid, "POST", RUNS, 201), (replacement_pid, "GET", run_path, 200),
+                    *[(replacement_pid, "POST", DELIVER, 409)] * len(stale),
+                    (replacement_pid, "POST", DELIVER, 401), (replacement_pid, "GET", run_path, 200),
+                ]
+                receipt("accepted-wake-delivery-http-order", requests=trace,
+                        relayed=[{key: entry[key] for key in ("method", "path", "httpStatus", "dropped")}
+                                 for entry in exchanges])
+                print(f"accepted_wake_delivery_survives_packaged_api_restart passed "
+                      f"(pids={initial_pid},{replacement_pid}, driver_pid={driver_pid}, "
+                      f"binary_sha256={digest}, store={store}, delivery_id={wake['delivery_id']})",
+                      flush=True)
+                return
+
             reply = call(replacement_pid, pilot.WAKE, host["controlToken"], {})
             assert (reply["advanced"], reply["immediateWork"], reply["nextDeadline"]) == (1, False, None)
             advanced = versions(include_lock=True)
@@ -571,7 +750,8 @@ def keyed_terminal_replay_survives_packaged_api_restart(binary, digest, actor, r
 if __name__ == "__main__":
     assert not sys.flags.optimize
     binary_arg, digest, actor_arg, root_arg, prefix, *rollback_args = sys.argv[1:]
-    accepted_wake = rollback_args == ["--accepted-wake"]
+    deliver_wake = rollback_args == ["--accepted-wake-delivery"]
+    accepted_wake = deliver_wake or rollback_args == ["--accepted-wake"]
     if accepted_wake:
         rollback_args.pop()
     direct_base = rollback_args[-1:] == ["--direct-base"]
@@ -581,7 +761,7 @@ if __name__ == "__main__":
         assert len(rollback_args) == 2
         scenario = "rollback-base"
     elif accepted_wake:
-        scenario = "accepted-wake"
+        scenario = "accepted-wake-delivery" if deliver_wake else "accepted-wake"
     assert re.fullmatch(rf"conformance/s3/terminal-{scenario}-[0-9]+-[0-9]+", prefix)
     binary = Path(binary_arg).resolve(strict=True)
     assert pilot.sha256(binary) == digest
@@ -594,5 +774,5 @@ if __name__ == "__main__":
         rollback = old_binary, old_digest
     keyed_terminal_replay_survives_packaged_api_restart(
         binary, digest, Path(actor_arg).resolve(strict=True), Path(root_arg).resolve(strict=True), prefix,
-        rollback, direct_base, accepted_wake,
+        rollback, direct_base, accepted_wake, deliver_wake,
     )

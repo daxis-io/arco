@@ -551,3 +551,39 @@ async fn fixture_budget_credits_settlement_without_selected_capture_binding() {
             .all(|identity| identity.terminal.is_none())
     );
 }
+
+#[tokio::test]
+async fn selected_terminal_capture_survives_a_wake_acknowledgement_in_the_same_update() {
+    let clock = ManualClock::new();
+    let storage = storage();
+    let host = host(&clock, &storage);
+    Box::pin(finish(&host, plan("settled", 1), WorkerOutcome::Succeeded)).await;
+    let (selected, fold) = host.compactor.load_state().await.unwrap();
+    let mut before = selected.worker_pull.unwrap();
+    before.accepted_runs.get_mut("settled").unwrap().wake = Some(ImmediateWake {
+        generation: 1,
+        delivery_id: wake_delivery_id("settled", 1),
+        acceptance_event_id: "event".into(),
+        acceptance_revision: Some("revision".into()),
+        binding_mac: None,
+        pending: true,
+        acknowledgement: None,
+    });
+    let mut next = before.clone();
+    let identity = next.accepted_runs.get_mut("settled").unwrap();
+    let wake = identity.wake.as_mut().unwrap();
+    wake.pending = false;
+    wake.acknowledgement = Some(WakeAcknowledgement {
+        generation: 1,
+        acceptance_revision: "revision".into(),
+        dispatched: Vec::new(),
+        acknowledged_at: (host.clock)(),
+    });
+    let expired = BTreeSet::from(["settled".to_string()]);
+    next.capture_expiring_terminal(&storage, &before, &fold, &expired)
+        .await;
+    assert_eq!(
+        next.accepted_runs["settled"].terminal,
+        Some(SelectedTerminal::Succeeded)
+    );
+}

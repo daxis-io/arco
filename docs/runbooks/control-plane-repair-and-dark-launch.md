@@ -118,6 +118,7 @@ these routes:
 | Pilot surface | Methods and paths |
 | --- | --- |
 | Control and claims | `POST /worker-pull/run`, `POST /worker-pull/api/v1/tasks/claim` |
+| Accepted wakes, only with `durableWakeDraft` | `GET /worker-pull/wakes`, `POST /worker-pull/wakes/deliver` |
 | Claimed-task callbacks | `POST /worker-pull/api/v1/tasks/{task_id}/started`, `POST /worker-pull/api/v1/tasks/{task_id}/heartbeat`, `POST /worker-pull/api/v1/tasks/{task_id}/completed` |
 | Native Delta publication | `POST /worker-pull/api/v1/tasks/{task_id}/delta/stage`, `POST /worker-pull/api/v1/tasks/{task_id}/delta/commit` |
 | Managed-root revocation when it drains a pilot table | `DELETE /api/v1/workspaces/{workspace_id}/storage-governance/managed-roots/{root_id}` |

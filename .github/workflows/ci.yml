@@ -259,6 +259,23 @@ jobs:
           timeout 180s python3 -B crates/arco-api/tests/worker_pull_terminal_restart_proof.py \
             "$CURRENT_BINARY" "$CURRENT_DIGEST" "$FIXTURE_ACTOR" "$root" \
             "conformance/s3/terminal-accepted-wake-${{ github.run_id }}-${{ github.run_attempt }}" --accepted-wake
+      - name: Accepted wake delivery and acknowledgement across packaged API restart
+        env:
+          SOURCE_HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
+          CURRENT_BINARY: ${{ steps.terminal-restart.outputs.binary }}
+          CURRENT_DIGEST: ${{ steps.terminal-restart.outputs.digest }}
+          FIXTURE_ACTOR: ${{ steps.terminal-restart.outputs.actor }}
+          FIXTURE_ACTOR_SHA256: ${{ steps.terminal-restart.outputs.actor_digest }}
+          AWS_ENDPOINT: http://127.0.0.1:9000
+          AWS_ACCESS_KEY_ID: arco-emulator
+          AWS_SECRET_ACCESS_KEY: arco-emulator-password
+        run: |
+          umask 077
+          test "$(git rev-parse HEAD)" = "$SOURCE_HEAD"
+          root="$(mktemp -d "$RUNNER_TEMP/worker-pull-wake-delivery.XXXXXX")"
+          timeout 180s python3 -B crates/arco-api/tests/worker_pull_terminal_restart_proof.py \
+            "$CURRENT_BINARY" "$CURRENT_DIGEST" "$FIXTURE_ACTOR" "$root" \
+            "conformance/s3/terminal-accepted-wake-delivery-${{ github.run_id }}-${{ github.run_attempt }}" --accepted-wake-delivery
       - name: Rehearse catalog reconciliation against versioned loopback S3
         id: recovery-s3-proof
         env:

@@ -17,12 +17,15 @@ mod snapshot_read;
 mod terminal_replay;
 #[cfg(test)]
 mod tests;
+mod wake_delivery;
 
 pub use native_delta::{
     DeltaLogIdentity, NativeDeltaClaim, NativeDeltaIntent, NativeDeltaReceipt, NativeDeltaStage,
 };
 
 pub use snapshot_read::{ManagedSnapshotRead, SnapshotReadRequest};
+
+pub use wake_delivery::{AcceptedWake, WakeDelivery};
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -310,8 +313,9 @@ struct AcceptedIdentity {
     wake: Option<ImmediateWake>,
 }
 
-/// Pending immediate-wake obligation kept on the accepted-run entry. The entry
-/// keeps these values across successor revisions; the draft issues no arm.
+/// Immediate-wake obligation kept on the accepted-run entry. The entry keeps these
+/// values across successor revisions. Only a wake delivery changes them, once, when it
+/// clears `pending` and records its acknowledgement.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ImmediateWake {
@@ -333,6 +337,21 @@ struct ImmediateWake {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     binding_mac: Option<String>,
     pending: bool,
+    // Absent until a delivery is selected, so a pending entry keeps its earlier bytes. A
+    // build without this field refuses an acknowledged entry instead of dropping the result.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    acknowledgement: Option<WakeAcknowledgement>,
+}
+
+/// Durable result of the one delivery that consumed a wake. It repeats the generation and
+/// acceptance revision it fenced on, and the validator requires both to match the entry.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WakeAcknowledgement {
+    generation: u64,
+    acceptance_revision: String,
+    dispatched: Vec<String>,
+    acknowledged_at: DateTime<Utc>,
 }
 
 /// The only wake generation a draft acceptance can carry.
@@ -602,7 +621,7 @@ impl PullState {
                 ));
             };
             if wake.generation != DRAFT_WAKE_GENERATION
-                || !wake.pending
+                || !wake.acknowledgement_matches()
                 || wake.delivery_id != wake_delivery_id(run_id, wake.generation)
             {
                 return Err(PullError::Conflict(
@@ -1129,6 +1148,7 @@ impl WorkerPull {
                             acceptance_revision: None,
                             binding_mac: None,
                             pending: true,
+                            acknowledgement: None,
                         }),
                     },
                 );

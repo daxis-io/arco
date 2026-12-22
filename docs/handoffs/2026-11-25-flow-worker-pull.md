@@ -27,6 +27,16 @@ The existing fenced orchestration manifest pointer selects every pull transition
 
 Call operator-authenticated `POST /run` on the pull router for one control invocation. The push service keeps its own `POST /run` contract. The pull response reports `observedRevision`, how many dispatches or releases advanced, whether immediate work remains, and the earliest lease or retry deadline. Schedule recurring invocations outside the HTTP or worker process. Use a fixed cadence that can observe new work before an old deadline hint. Storage, lock, or uncertain publication errors return a retryable response.
 
+### Accepted wake delivery (draft)
+
+A pilot file with `durableWakeDraft: true` records one pending wake for each keyed acceptance. `GET /wakes` on the pull router lists the pending wakes in the selected revision. `POST /wakes/deliver` takes one listed wake unchanged. Both routes need the operator credential, and neither is served without the draft.
+
+Flow checks the tenant, workspace, run, plan, delivery ID, generation and acceptance revision against the selected wake. Any difference returns `409` and publishes nothing. An unknown run returns `404`. A match selects the run's first dispatches and the acknowledgement in one revision. Repeating the same delivery returns the recorded result and dispatches nothing. If an earlier `POST /run` already dispatched the run, the delivery records an empty `dispatched` list.
+
+Run `deliver_accepted_wakes.py` from the example directory on the operator's own schedule, with the control credential in `ARCO_PULL_BEARER`. It discovers pending wakes, delivers each one and repeats the same delivery after a `503` or a lost reply. It keeps no state, so start it again after a crash. A wake covers first attempts only. Retry deadlines and lease expiry still need the recurring `POST /run`.
+
+A build without this support cannot read a workspace that holds an acknowledged wake, and fails closed. Do not roll such a workspace back to an older build.
+
 ### Packaged worker
 
 Run `arco_flow_worker pull-once <request-id>` for one managed Delta pilot task. Set `ARCO_FLOW_API_URL` to the Arco HTTP origin, `ARCO_FLOW_TENANT_ID` and `ARCO_FLOW_WORKSPACE_ID` to the pilot scope, and `ARCO_FLOW_WORKER_ID` and `ARCO_FLOW_WORKER_PULL_SESSION_TOKEN` to the configured worker session ID and credential. The pilot's callback base URL is that origin followed by `/worker-pull`.

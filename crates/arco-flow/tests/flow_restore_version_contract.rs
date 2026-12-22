@@ -797,6 +797,7 @@ async fn fresh_physical_allocation_cannot_be_addressed_by_old_scope_write() -> R
 }
 
 #[tokio::test]
+#[allow(clippy::too_many_lines)]
 async fn lower_layer_version_tokens_bind_physical_allocation_and_raw_bytes() -> Result<()> {
     let allocation_a = Arc::new(ContentVersionedBackend::new("alloc-a"));
     let allocation_b = Arc::new(ContentVersionedBackend::new("alloc-b"));

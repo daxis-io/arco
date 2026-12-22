@@ -76,13 +76,17 @@ no reader for earlier formats and no dual write.
   committed history of the active publication mode. In version 1 that is the
   history reached from HEAD.
 - A missing receipt leaves the outcome unclear while the attempt's original
-  HEAD predicate still matches, because a delayed write can still land. The
-  same command may be attempted again from that same HEAD version, since at
-  most one of the two can succeed. After a conflict, receipts are looked up
-  again before anything else runs.
-- A later HEAD fences a delayed write only because its predicate can never
-  match again. Every HEAD therefore has different bytes from every earlier
-  one, also after a restore. A write that would not change HEAD is not sent.
+  HEAD predicate still matches, because a delayed write can still land.
+- After current authorization and a receipt lookup, the same caller, key and
+  frozen command may compete again on that exact HEAD predicate, provided the
+  command has no independently visible effect outside HEAD.
+- After a conflict, the writer pins HEAD again and looks for this command's
+  receipt. If it is there, it is replayed. Otherwise the command is authorized
+  and evaluated on the new base, but only when the earlier attempt is fenced
+  and retained evidence proves that it did not publish.
+- Every successful publication consumes a predicate that the storage provider
+  enforces and that can never match again, also after a restore. A write that
+  would not change HEAD is not sent.
 - Automatic retries of conditional writes inside the storage client are
   disabled, because a retry's conflict could hide an earlier success.
 - Failure is reported only when the attempt is proved unpublished. Otherwise
@@ -105,25 +109,42 @@ no reader for earlier formats and no dual write.
   number of object reads per operation.
 - A deleted key is stored as a cell without a value. Emptiness checks before a
   drop must cover the whole child range, including deleted cells.
-
-- Every command within the declared limits can be published, whatever the
-  catalog size or the amount of retained history. Changed pages are stored in
-  HEAD while they fit. When the encoded commit would pass a byte threshold,
-  its changed pages go to one immutable object that HEAD references. This costs
-  one more upload on those commits only.
+- Every command within the declared limits for live catalog size, retained
+  state and encoded command size can be published after bounded maintenance.
+  HEAD and maintenance keep space in reserve for the largest command and its
+  reference. If protected state such as pins, unresolved attempts or
+  undelivered audit records prevents progress, new writes are held back, while
+  outstanding reads and outcomes are preserved.
+- Changed pages are stored in HEAD while they fit. When the encoded commit
+  would pass a byte threshold, its changed pages go to one immutable object
+  that HEAD references. Version 1 readers support both places. The object is
+  durable before HEAD selects it, so this adds one upload in sequence, on those
+  commits only.
+- The format has an authenticated index from page digest to location, with
+  bounded reads. Packing, checkpointing, restore and mode changes keep every
+  reachable page in a separate object, or move it atomically. Reclamation
+  follows the same references.
+- The place of a page does not change its digest, the commit's identity or any
+  token. The present fallback object, named only by its content, is removed.
 - That object follows the rules for large values: a name unique to the attempt,
   create-only upload, and a check of scope, type, length and digest before the
   HEAD conditional write, also when the upload's reply was lost. It is
   protected from reclamation while its attempt is unresolved.
 - To make the guarantee provable, the format declares limits for key size, cell
-  size, changes per command, tree depth, HEAD metadata, the size of that object
-  and the reads one command may need. Limits apply to encoded bytes. A page
-  that would pass its byte limit is split by bytes, not only by entry count.
+  size, changes per command, live catalog size, retained state, tree depth, HEAD
+  metadata, the size of that object and the reads one command may need. Limits
+  apply to encoded bytes. A page that would pass its byte limit is split by
+  bytes, not only by entry count.
 - A request outside the limits is refused before anything is written, with an
   error that says so. It is not reported as temporary. Pressure from unpacked
   history is temporary and is retryable after maintenance.
 - The threshold, the split rule and the packing schedule are implementation
   choices. The reference, its placement and its publication rules are format.
+- The format tests cover commits stored in HEAD and in a separate object, the
+  largest allowed command on an empty tail, exact reads of old revisions after
+  their pages have moved, a lost reply at the upload and at the HEAD write, and
+  bounded cold reads. Create and rename must also pass at
+  100,000 objects with accumulated history and values at their limits.
 
 ### 4. Names, versions and encodings
 
@@ -135,7 +156,8 @@ no reader for earlier formats and no dual write.
   stored bytes. The JSON form is removed, and so is the check of its size.
 - Audit payloads are stored as structured data, never as lists of byte numbers.
   Keeping the key form means shorter branch keys can be added in version 1 only
-  if routing and absence checks are proved with them. The present limits on frame metadata and decoded pages stay.
+  if routing and absence checks are proved with them.
+- The present limits on frame metadata and decoded pages stay.
 - Keys keep the present order-preserving hexadecimal form. Object names in the
   catalog are limited to 255 bytes.
 - Objects are not compressed in version 1.
@@ -183,13 +205,19 @@ no reader for earlier formats and no dual write.
   durable attempt binding for its idempotency key. A binding from an earlier
   generation can recover its outcome but cannot publish.
 - An idempotency key alone carries no generation. With neither a binding nor a
-  committed receipt, the request starts a fresh attempt under the current
-  generation and preconditions, but only within the idempotency window.
-- Keys are UUIDv7 and so carry their creation time. Receipts are kept for at
-  least the window plus an allowance for clock differences. A key older than
-  the window that has no receipt is refused with an outcome-unavailable error,
-  and so is a key dated too far in the future. A caller that wants a new change
-  sends a new key.
+  committed receipt, a request may start a fresh attempt under the current
+  generation and preconditions only within the key's window.
+- A route that promises exact retries requires a caller-supplied canonical
+  UUIDv7 key. After authorization, existing bindings and receipts are resolved
+  first. A key without either is admitted only if its timestamp is within the
+  documented window and not too far in the future, judged by server clocks with
+  a bounded error. Otherwise the answer is outcome unavailable. A caller that
+  wants a new change sends a new key.
+- Receipts and bindings are kept until no serving clock can still admit their
+  key and every attempt for it has settled.
+- A change without a key, where a route allows one, has no protection against
+  being repeated by a second request. The server never invents a key and
+  presents the change as safe to retry.
 - Affected table format writers and their recovery are fenced and settled
   before the restore is selected. The HEAD write alone cannot stop them.
 - A restore keeps current permissions, ownership protections, unexpired
@@ -331,16 +359,14 @@ and outcomes are protected. The decision that adds the log must define this.
 - Published catalog Parquet files are no longer an output.
 - Every write in a metastore competes for one HEAD. With one command per
   revision, throughput is limited by the time of one conditional write.
-  Grouping can be added later without a format change.
+  Groups that fit the limits of one commit need no later format change. They
+  share one HEAD write and store a page that several of them change only once.
+  Distinct changed pages and each command's own records still take space. Size
+  tests show how much fits. Throughput needs its own measurement.
 - Until reclamation is enabled, storage only grows.
 - Permission changes compete for HEAD with catalog changes.
 - S3 is the first qualification target. Each provider needs its own evidence
   for conditional writes and bounded reads.
-
-- The format tests cover commits stored in HEAD and in a separate object, the
-  largest allowed command on an empty tail, a lost reply at the upload and at
-  the HEAD write, and bounded cold reads. Create and rename must also pass at
-  100,000 objects with accumulated history and values at their limits.
 
 ## Alternatives considered
 

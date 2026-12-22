@@ -1,9 +1,10 @@
 # Evidence: durable-wake recovery across a real process restart
 
-Status: **verified by hosted CI (`pull_request` event) on code head `658c1a8a`.** A different vendor's review APPROVED code `aea4b69c` (PR head `33862688`) with no blockers.
+Status: **verified by hosted CI (`pull_request` event) on code head `81dc6953`.** A different vendor's review APPROVED code `aea4b69c` (PR head `33862688`) with no blockers.
 
 - Its four non-blocking items are applied: two test assertions in `f3062d8a`, and two wording fixes in this note.
-- `658c1a8a` merges `origin/main` `dc519e64` (#832) into the branch, so that the branch runs `main`'s newer workflow steps against matching scripts.
+- `658c1a8a` merges `origin/main` `dc519e64` into the branch. #817 and #832 are both on `main`, so the branch has the scripts that `main`'s newer workflow steps run.
+- `81dc6953` switches discovery to the production `WorkerPull::pending_wakes` (#832) and removes the test-only `pending_immediate_wakes` and `PendingImmediateWake`. This PR no longer changes `crates/arco-flow`.
 
 This is draft PR [#830](https://github.com/daxis-io/arco/pull/830) against `main`. It is a follow-up to #762 (squash `42aeb319`) and #814 (`0aa4d121`).
 
@@ -20,8 +21,9 @@ This is draft PR [#830](https://github.com/daxis-io/arco/pull/830) against `main
 | Boundary fix | `c72622c3`, the API-owned provisioning helper (see "Earlier runs") |
 | Approved code head | `aea4b69cf9b9c11d11b413acb2a004c0a6240c5d` (tree `fd58ed0dcdd9a57dae664ef30dd5b529a21b0ab6`), the merge of `origin/main` `3c1b8bcf` into the branch. Run [51118741126](https://github.com/daxis-io/arco/actions/runs/51118741126), `pull_request`, success. A different vendor's review APPROVED it with no blockers. |
 | Review follow-up commit | `f3062d8a3f001b264561152083957fd41f1cf34c` (tree `0e5dde64d6c78a0a6a7f4a1de4a9438d50d028ea`), run [51131995833](https://github.com/daxis-io/arco/actions/runs/51131995833), `pull_request`, success |
-| Verified code head | `658c1a8aa9ce2534007b1a965b8043e5083c21d1` (tree `ebfe1329526cbaf60d06eea11572d1c61fd4cd4d`), the merge of `origin/main` `dc519e64` into the branch |
-| Verifying run | [51143516774](https://github.com/daxis-io/arco/actions/runs/51143516774), `pull_request`, attempt 1, success |
+| Merge of `main` | `658c1a8aa9ce2534007b1a965b8043e5083c21d1` (tree `ebfe1329526cbaf60d06eea11572d1c61fd4cd4d`), the merge of `origin/main` `dc519e64` into the branch. Run [51143516774](https://github.com/daxis-io/arco/actions/runs/51143516774), `pull_request`, success |
+| Verified code head | `81dc6953489d835d465f3bc98bc02b2afd4e40f8` (tree `592734a80fa7298c088ac086e620351f5f25f332`), discovery through `pending_wakes` |
+| Verifying run | [51154056395](https://github.com/daxis-io/arco/actions/runs/51154056395), `pull_request`, attempt 2, success. Attempt 1 failed in an unrelated catalog test (see "Earlier runs"). |
 | Evidence commit | The docs-only commit that adds this file. Its SHA is reported with the PR, not inside this file. |
 
 ## Checkpoint proven (acceptance row 3, without provider delivery)
@@ -50,7 +52,8 @@ There is no cloud storage and no provider.
 3. **Independent reader.** The parent test process reads the state while A is dead, taking no lock or pointer claim.
    - Its read of the pointer version equals the version that A's selection write returned.
    - It captures the values below and checks each against the reservation and the persisted plan bytes.
-   - It validates the selection proof through the read-only discovery (next section) under the same configuration.
+   - It validates the selection proof through the production read-only discovery (next section) under the same configuration.
+   - It asserts that the stored wake carries no acknowledgement.
    - It asserts that A's lease is still live, and that the lock record matches the pointer claim in both lease sequence and acquisition ID (`acquisitionId` against the claim's `acquisition_id`): A died holding exactly the lease that its claim names.
    - It asserts that its own reads changed no stored object.
 4. **Lease.** The parent waits out A's lease (30 s TTL). Nothing deletes or rewrites the dead holder's lock record.
@@ -70,90 +73,92 @@ There is no cloud storage and no provider.
 
 ### Read-only discovery (no arm intent is written)
 
-`WorkerPull::pending_immediate_wakes` and `PendingImmediateWake` are in `crates/arco-flow/src/orchestration/worker_pull.rs`, gated by `#[cfg(feature = "test-utils")]`.
+Discovery uses the production `WorkerPull::pending_wakes` (#832, `crates/arco-flow/src/orchestration/worker_pull/wake_delivery.rs`), the same function that wake delivery uses. It is not feature-gated. This PR adds no discovery function of its own.
 
-- The function loads the selected state through the claim-aware reader (`MicroCompactor::load_state`). That reader checks the manifest ID against the pointer.
-- It then applies the existing `validate_authority` and `validate_wakes`, so it uses the same guards and messages as a transaction.
-- It returns the selected revision and each pending wake. Each `delivery_id` is re-derived from the run and generation with `wake_delivery_id`, which is the identity that an arming retry would reuse.
-- It takes no lock or claim and writes nothing. It implements no arm, delivery or acknowledgement.
-- `main` now also has a production, ungated `WorkerPull::pending_wakes` (#832, merged into this branch in `658c1a8a`). It performs the same read-only discovery, plus an acknowledgement-capability check, which is a no-op for unacknowledged wakes. This test still uses `pending_immediate_wakes`. Switching to `pending_wakes` and removing the test-only function is left as a follow-up decision.
-- Packaged release builds do not include it. It is gated by arco-flow's `test-utils` feature, which a build could enable explicitly. The packaged `arco-api --features full` build does not enable it, because only arco-api's dev-dependencies turn it on.
+- It requires the wake draft. It then loads the selected state through the claim-aware reader (`MicroCompactor::load_state`), which checks the manifest ID against the pointer. The deadline is bounded.
+- It applies the existing `validate_authority`, the acknowledgement-capability check (a no-op for an unacknowledged wake) and `validate_wakes`. That includes the binding MAC and the #814 selection proof, so it uses the same guards and messages as a transaction.
+- It takes no lock or claim and writes nothing. It returns each pending wake as `AcceptedWake`: tenant, workspace, run, plan, `delivery_id`, generation and acceptance revision. `validate_wakes` has already checked that `delivery_id` equals `wake_delivery_id(run, generation)`.
+- `AcceptedWake` omits three fields: the selected revision, the plan digest and the acceptance event. The test reads them from the selected manifest. It reads the logical pointer before and after the call, and asserts that it is unchanged, so those values belong to the revision that discovery validated. It also checks every `AcceptedWake` field against the stored wake.
+- The compared discovery keeps every earlier field. It also pins tenant, workspace, `pending: true` and an absent `acknowledgement`.
+- With no worker-pull authority in the selected manifest, `pending_wakes` returns an empty list. The removed helper returned a retryable error instead. Here the authority is present, and an empty list would fail the comparison.
 
-## Captured values (from the arco-api `--lib` step of run 51143516774)
+## Captured values (from the arco-api `--lib` step of run 51154056395, attempt 2)
 
 | Value | Process A's selected state (reader) | Process B |
 | --- | --- | --- |
-| Selected revision | `01MAFJK9ZPSGYDDDCMT3NRWE2V` | equal, before and after its replay |
+| Selected revision | `01MAFPH8Q8BV08N3VGAVGR0EVS` | equal, before and after its replay |
 | Manifest ID | `00000000000000000001` | unchanged, with the logical pointer unchanged |
-| Accepted run | `01MAFJK9YC9QGMZGEK7B8X7N7Q` | equal; the reply `runId` is equal |
-| Accepted plan | `01MAFJK9YCZ1G4QGQSDVYS6M27` | equal; the reply `planId` is equal |
-| Plan digest | `315ec12d89b53c488b0316ed5767ff05906bd6f21bfff4bc7889d67b568c9e71` | equal |
-| Acceptance event | `01MAFJK9YDVWZWCXFP5T1BC2BT` | equal |
+| Accepted run | `01MAFPH8NX25C5NSBCH8YBDTE2` | equal; the reply `runId` is equal |
+| Accepted plan | `01MAFPH8NX6W3N4F1ZSA92HHM9` | equal; the reply `planId` is equal |
+| Plan digest | `be978a8a5e8cdfd863be9541e7edf7f6f08380e07154143d3eb34738fecc1ff4` | equal |
+| Acceptance event | `01MAFPH8NYFHNRF6PFXRGZ05QP` | equal |
 | Wake generation | 1 | 1 |
-| Delivery ID | `wake:01MAFJK9YC9QGMZGEK7B8X7N7Q:1` | equal (`armRetryDeliveryId`) |
-| `acceptance_revision` | `01MAFJK9ZPSGYDDDCMT3NRWE2V`, the selected revision itself | equal |
+| Delivery ID | `wake:01MAFPH8NX25C5NSBCH8YBDTE2:1` | equal (`armRetryDeliveryId`) |
+| `acceptance_revision` | `01MAFPH8Q8BV08N3VGAVGR0EVS`, the selected revision itself | equal |
+| Tenant and workspace | `pilot-tenant`, `pilot-workspace` | equal |
 | Pending | true | true |
-| Selection proof | candidate proof, verified | verified, unchanged; no publication |
+| Acknowledgement | absent | absent |
+| Selection proof | candidate proof, verified by `pending_wakes` | verified by `pending_wakes`, unchanged; no publication |
 | Pointer claim lease sequence | 1; the live lock record matches it in sequence and acquisition ID | 2, a newer claim |
 | Selecting write precondition | `MatchesVersion`, asserted at the cut | n/a |
 | Projection | 1 ready task, 0 timers, 0 dispatches | the same |
 
-## Hosted gates (code head `658c1a8a`)
+## Hosted gates (code head `81dc6953`)
 
-**Run:** https://github.com/daxis-io/arco/actions/runs/51143516774, event `pull_request`, attempt 1, conclusion `success`.
+**Run:** https://github.com/daxis-io/arco/actions/runs/51154056395, event `pull_request`, attempt 2, conclusion `success`. Attempt 1 failed in API and Flow Tests (see "Earlier runs"); attempt 2 reran the failed jobs.
 
 | Job | Conclusion | Job ID |
 | --- | --- | --- |
-| Format | success | 157945145449 |
-| Clippy | success | 157945145468 |
-| Check | success | 157945145269 |
-| Core Tests | success | 157945144811 |
-| API and Flow Tests | success | 157945145774 |
-| Compile-Negative Tests | success | 157945145862 |
-| Doc Tests | success | 157945145202 |
-| Docs | success | 157945145648 |
-| Gates | success | 157945145627 |
-| Proto Compatibility | success | 157945145769 |
-| Python Tests | success | 157945145487 |
-| Cargo Deny | success | 157945145898 |
-| Cargo Deny (Advisories) | success | 157945145726 |
-| Dependency Review | success | 157945145134 |
-| Test (aggregate) | success | 157960400473 |
-| Release Tag Discipline | skipped (tag push only) | 157945147914 |
+| Format | success | 157997151175 |
+| Clippy | success | 157997237440 |
+| Check | success | 157997265280 |
+| Core Tests | success | 157997252898 |
+| API and Flow Tests | success | 157997146671 |
+| Compile-Negative Tests | success | 157997149933 |
+| Doc Tests | success | 157997250321 |
+| Docs | success | 157997150302 |
+| Gates | success | 157997220264 |
+| Proto Compatibility | success | 157997149145 |
+| Python Tests | success | 157997254265 |
+| Cargo Deny | success | 157997223971 |
+| Cargo Deny (Advisories) | success | 157997256486 |
+| Dependency Review | success | 157997256831 |
+| Test (aggregate) | success | 158011150769 |
+| Release Tag Discipline | skipped (tag push only) | 157997237227 |
 
 The API and Flow Tests packaged-restart steps (23 to 29) also passed on this head, including "Keyed accepted wake across packaged API restart before any advance" (#817) and "Accepted wake delivery and acknowledgement across packaged API restart" (#832).
 
 ### Where the restart proof ran
 
 The test is in the arco-api lib unit-test target, so it ran in two existing steps of API and Flow Tests. No workflow file changed:
-- `cargo test -p arco-api --all-features --tests -- --skip parity_m1_ --skip parity_m2_ --skip parity_m3_`, which includes the lib target. Its result line was `test result: ok. 416 passed; 0 failed; 4 ignored; 0 measured; 0 filtered out; finished in 35.58s`.
+- `cargo test -p arco-api --all-features --tests -- --skip parity_m1_ --skip parity_m2_ --skip parity_m3_`, which includes the lib target. Its result line was `test result: ok. 416 passed; 0 failed; 4 ignored; 0 measured; 0 filtered out; finished in 35.67s`.
 - `cargo test -p arco-api --all-features --lib`.
 
-### Log excerpts from the `--lib` step
+### Log excerpts from the `--lib` step (attempt 2)
 
 Each line below is a full log line, except the `recover` line. That line is abbreviated: its two `discovery` objects are replaced with `{...}`. In the log, each repeats the full `discovery` object from the `selected-before-restart` line, and the test asserts that they are equal.
 
 ```
 test routes::control_store::recovery_operator_tests::http::tests::process_restart::recovery_across_os_processes ... ok
 test worker_pull_pilot_tests::wake_process_restart::wake_restart_actor ... ignored, child actor for durable_wake_pending_obligation_survives_process_restart
-wake-process-restart accept-killed {"cut":"selection pointer CAS applied; parked inside StorageBackend::put before it returned","pid":14003,"pointerVersion":"15","reply":null,"signal":"SIGKILL"}
-wake-process-restart selected-before-restart {"discovery":{"revision":"01MAFJK9ZPSGYDDDCMT3NRWE2V","wakes":[{"acceptance_event_id":"01MAFJK9YDVWZWCXFP5T1BC2BT","acceptance_revision":"01MAFJK9ZPSGYDDDCMT3NRWE2V","delivery_id":"wake:01MAFJK9YC9QGMZGEK7B8X7N7Q:1","generation":1,"plan_id":"01MAFJK9YCZ1G4QGQSDVYS6M27","plan_sha256":"315ec12d89b53c488b0316ed5767ff05906bd6f21bfff4bc7889d67b568c9e71","run_id":"01MAFJK9YC9QGMZGEK7B8X7N7Q"}]},"dispatches":0,"lockLeaseLive":true,"manifestId":"00000000000000000001","pointerClaimLeaseSequence":1,"reader":"parent test process; process A dead; no lock or claim taken","readerWrites":0,"readyTasks":1,"selectionProof":"candidate proof, verified by validate_wakes","timers":0}
-wake-process-restart lease-expired {"waitedMs":30899}
-wake-process-restart recover {"armRetryDeliveryId":"wake:01MAFJK9YC9QGMZGEK7B8X7N7Q:1","changedObjects":["/locks/orchestration.compaction.lock.json","/tenant=pilot-tenant/workspace=pilot-workspace/state/orchestration/manifest.pointer.json"],"discoveryAfterReplay":{...},"discoveryBeforeReplay":{...},"dispatches":0,"logicalPointerUnchanged":true,"pid":14012,"pointerClaimLeaseSequence":2,"readyTasks":1,"reply":{"body":{"created":false,"createdAt":"2026-12-22T19:10:37.004842466Z","planId":"01MAFJK9YCZ1G4QGQSDVYS6M27","runId":"01MAFJK9YC9QGMZGEK7B8X7N7Q","state":"RUNNING"},"status":200},"selectedManifestUnchanged":true,"timers":0}
-wake-process-restart tampered {"discovery":{"conflict":"selected worker-pull wake revision was never selected"},"dispatches":0,"logicalPointerUnchanged":true,"pid":14014,"replyMessage":"selected worker-pull wake revision was never selected","replyStatus":409,"selectedManifestUnchanged":true}
-wake-process-restart rekeyed {"discovery":{"conflict":"worker-pull host configuration changed"},"dispatches":0,"logicalPointerUnchanged":true,"pid":14016,"replyMessage":"worker-pull host configuration changed","replyStatus":409,"selectedManifestUnchanged":true}
-wake-process-restart passed {"pids":{"accept":14003,"parent":13527,"recover":14012,"recovered":14018,"rekeyed":14016,"tampered":14014},"replay":{"body":{"created":false,"createdAt":"2026-12-22T19:10:37.004842466Z","planId":"01MAFJK9YCZ1G4QGQSDVYS6M27","runId":"01MAFJK9YC9QGMZGEK7B8X7N7Q","state":"RUNNING"},"status":200}}
+wake-process-restart accept-killed {"cut":"selection pointer CAS applied; parked inside StorageBackend::put before it returned","pid":13922,"pointerVersion":"15","reply":null,"signal":"SIGKILL"}
+wake-process-restart selected-before-restart {"discovery":{"revision":"01MAFPH8Q8BV08N3VGAVGR0EVS","wakes":[{"acceptance_event_id":"01MAFPH8NYFHNRF6PFXRGZ05QP","acceptance_revision":"01MAFPH8Q8BV08N3VGAVGR0EVS","acknowledgement":null,"delivery_id":"wake:01MAFPH8NX25C5NSBCH8YBDTE2:1","generation":1,"pending":true,"plan_id":"01MAFPH8NX6W3N4F1ZSA92HHM9","plan_sha256":"be978a8a5e8cdfd863be9541e7edf7f6f08380e07154143d3eb34738fecc1ff4","run_id":"01MAFPH8NX25C5NSBCH8YBDTE2","tenant":"pilot-tenant","workspace":"pilot-workspace"}]},"dispatches":0,"lockLeaseLive":true,"manifestId":"00000000000000000001","pointerClaimLeaseSequence":1,"reader":"parent test process; process A dead; no lock or claim taken","readerWrites":0,"readyTasks":1,"selectionProof":"candidate proof, verified by validate_wakes in pending_wakes","timers":0}
+wake-process-restart lease-expired {"waitedMs":30896}
+wake-process-restart recover {"armRetryDeliveryId":"wake:01MAFPH8NX25C5NSBCH8YBDTE2:1","changedObjects":["/locks/orchestration.compaction.lock.json","/tenant=pilot-tenant/workspace=pilot-workspace/state/orchestration/manifest.pointer.json"],"discoveryAfterReplay":{...},"discoveryBeforeReplay":{...},"dispatches":0,"logicalPointerUnchanged":true,"pid":13930,"pointerClaimLeaseSequence":2,"readyTasks":1,"reply":{"body":{"created":false,"createdAt":"2026-12-22T20:19:24.477753170Z","planId":"01MAFPH8NX6W3N4F1ZSA92HHM9","runId":"01MAFPH8NX25C5NSBCH8YBDTE2","state":"RUNNING"},"status":200},"selectedManifestUnchanged":true,"timers":0}
+wake-process-restart tampered {"discovery":{"conflict":"selected worker-pull wake revision was never selected"},"dispatches":0,"logicalPointerUnchanged":true,"pid":13932,"replyMessage":"selected worker-pull wake revision was never selected","replyStatus":409,"selectedManifestUnchanged":true}
+wake-process-restart rekeyed {"discovery":{"conflict":"worker-pull host configuration changed"},"dispatches":0,"logicalPointerUnchanged":true,"pid":13934,"replyMessage":"worker-pull host configuration changed","replyStatus":409,"selectedManifestUnchanged":true}
+wake-process-restart passed {"pids":{"accept":13922,"parent":13446,"recover":13930,"recovered":13936,"rekeyed":13934,"tampered":13932},"replay":{"body":{"created":false,"createdAt":"2026-12-22T20:19:24.477753170Z","planId":"01MAFPH8NX6W3N4F1ZSA92HHM9","runId":"01MAFPH8NX25C5NSBCH8YBDTE2","state":"RUNNING"},"status":200}}
 test worker_pull_pilot_tests::wake_process_restart::durable_wake_pending_obligation_survives_process_restart ... ok
-test result: ok. 416 passed; 0 failed; 4 ignored; 0 measured; 0 filtered out; finished in 35.32s
+test result: ok. 416 passed; 0 failed; 4 ignored; 0 measured; 0 filtered out; finished in 35.44s
 ```
 
 Notes:
-- The `MatchesVersion` precondition and the acquisition-ID match are assertions, not receipt fields. The test passing shows that both held.
-- The arco-api lib count is 416, one more than on earlier runs, because the merge with `main` (#832) added a test elsewhere in the crate.
+- The `MatchesVersion` precondition, the acquisition-ID match and the unmoved selection around discovery are assertions, not receipt fields. The test passing shows that they held.
+- The arco-api lib count is 416, one more than before the merge of `main`, because #832 added a test elsewhere in the crate.
 - The counts are test functions. Phases and fail-closed cases are steps inside one test function.
 - The 4 ignored functions are the four child or fixture actors, including the new `wake_restart_actor`.
 - The known flake `recovery_across_os_processes` passed (`... ok`, above).
-- Flow lib on this run: `test result: ok. 920 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 39.36s` (test-utils), and `948 passed` with legacy-scheduler. These are higher than on run 51118741126 (911 and 939) because each `pull_request` run tests the merge with the then-current `main`.
+- Flow lib on this run: `test result: ok. 933 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 40.29s` (test-utils), and `961 passed` with legacy-scheduler. Each `pull_request` run tests the merge with the then-current `main` (here `8c615216`), so these counts grow between runs.
 
 ## Earlier runs on this PR
 
@@ -163,13 +168,15 @@ Notes:
 | [51118741126](https://github.com/daxis-io/arco/actions/runs/51118741126) | `aea4b69c` | success | The approved code head. `arco-api` lib: `test result: ok. 415 passed; 0 failed; 4 ignored; 0 measured; 0 filtered out; finished in 38.79s`, with `durable_wake_pending_obligation_survives_process_restart ... ok`. The first evidence commit `33862688` then passed run [51125020442](https://github.com/daxis-io/arco/actions/runs/51125020442). |
 | [51131995833](https://github.com/daxis-io/arco/actions/runs/51131995833) | `f3062d8a` | success | The review follow-up assertions. `arco-api` lib: `test result: ok. 415 passed; 0 failed; 4 ignored; 0 measured; 0 filtered out; finished in 38.21s`, with `durable_wake_pending_obligation_survives_process_restart ... ok`. |
 | [51138144703](https://github.com/daxis-io/arco/actions/runs/51138144703) | `1d7f52cc` (docs only) | failure: API and Flow Tests only | The cause was a stale base again. The step "Accepted wake delivery and acknowledgement across packaged API restart" comes from newer `main` (#832) and ran the branch's older `worker_pull_terminal_restart_proof.py`, which predates `--accepted-wake-delivery`: `AssertionError` at line 585, the prefix match. The restart proof itself passed. `658c1a8a` merges `origin/main` (no rebase or force-push). |
+| [51143516774](https://github.com/daxis-io/arco/actions/runs/51143516774) | `658c1a8a` | success | The merge of `main`. `arco-api` lib: `test result: ok. 416 passed; 0 failed; 4 ignored; 0 measured; 0 filtered out; finished in 35.32s`, with `durable_wake_pending_obligation_survives_process_restart ... ok`. Evidence commit `f020a745` then passed CI run [51148305448](https://github.com/daxis-io/arco/actions/runs/51148305448). |
+| [51154056395](https://github.com/daxis-io/arco/actions/runs/51154056395) attempt 1 | `81dc6953` | failure: API and Flow Tests only | The restart proof passed (`durable_wake_pending_obligation_survives_process_restart ... ok`). An unrelated catalog test failed in `--test table_identity_binding`: `test a_changed_identity_is_refused_at_commit_without_effect ... FAILED`, panicking at `crates/arco-api/tests/table_identity_binding.rs:411:5` with `ControlV1 replaced table: changed objects ["tenant=tenant1/workspace=workspace1/control/v1/domains/projection-outbox-acks/head/current.json", ...]`, then `test result: FAILED. 9 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 3.19s`. This PR touches no catalog or control-plane code, and `main` CI at `8c615216` passed. The failed jobs were rerun once with no change, and attempt 2 passed, including `a_changed_identity_is_refused_at_commit_without_effect ... ok`. |
 
 ## Workflow changes and gate relaxations
 
 - **Workflow changes:** none.
 - **New `#[ignore]`:** one, the child actor `wake_restart_actor`. It is ignored only so that a plain test run skips it. The non-ignored parent test spawns it in every phase inside the existing arco-api lib steps. The log lines above show it running under distinct pids, and the parent asserts each child's exit status and receipt.
-- **Visibility:** `selected_terminal::persistent_flow_backend` changed from private `mod` to `pub(super) mod`, for reuse. Its existing `#[allow(clippy::significant_drop_tightening)]` is unchanged.
-- **Unchanged:** no `#[allow]` or allowlist entry was added. No guard, corruption row or assertion was weakened. The pointer envelope, #642 fence and claim semantics, and #814 proof semantics are not touched. Default-off behavior and packaged release builds are unchanged.
+- **Visibility:** `selected_terminal::persistent_flow_backend` changed from private `mod` to `pub(super) mod`, because the restart test reuses it. Its existing `#[allow(clippy::significant_drop_tightening)]` is unchanged.
+- **Unchanged:** no `#[allow]` or allowlist entry was added. No guard, corruption row or assertion was weakened. The pointer envelope, #642 fence and claim semantics, and #814 proof semantics are not touched. Default-off behavior is unchanged. Production code is unchanged: since `81dc6953` the PR changes no file under `crates/arco-flow`, and its arco-api changes are test-only.
 
 ## Acceptance rows
 
@@ -178,7 +185,7 @@ Notes:
 | 1. Staged, not yet selected | Proven earlier (#762) |
 | 2. Selected, reply lost, same-key recovery | Proven earlier (#762, #814), in-process |
 | 3. Exit after publication, before arming; a fresh process discovers the obligation and would retry with the same delivery identity | **Proven here**, across real OS processes with SIGKILL, for discovery and identity only. No arm is issued. |
-| 4. Arm response lost, or a newer claim intervenes; generation-fenced acknowledgement | Deferred |
+| 4. Arm response lost, or a newer claim intervenes; generation-fenced acknowledgement | Deferred here. #832 on `main` adds delivery and acknowledgement; this test does not exercise them. |
 
 Also still deferred:
 - provider arming and delivery;
@@ -193,5 +200,5 @@ Also still deferred:
 2. **Kill point.** The kill point is in the storage adapter after the selection write applied. A crash inside the store's own write, or between the write and its acknowledgement on a real object store, is the separate lost-reply case (#762, #814).
 3. **Lease wait.** Recovery waits out the dead holder's 30 s lease. Takeover before the lease expires is not exercised.
 4. **Key change.** The rekeyed case fails at the configuration-identity guard, before the wake MAC is checked. The MAC and selection-proof checks against another key are covered only because that guard runs first; they are not exercised independently here.
-5. **Discovery surface.** Discovery is a test-only, read-only surface. A production arm intent or arming retry is not implemented.
-6. **Review.** A different vendor's review approved `aea4b69c` with no blockers. Its non-blocking items are applied in `f3062d8a` and in this note. `f3062d8a` and the merge `658c1a8a` have passed hosted CI but have not been re-reviewed.
+5. **Discovery surface.** Discovery is the production `pending_wakes`. This test does not issue an arm, a delivery (`deliver_wake`) or an acknowledgement. The plan digest, acceptance event and selected revision come from the selected manifest, read around the call, because `AcceptedWake` does not carry them.
+6. **Review.** A different vendor's review approved `aea4b69c` with no blockers. Its non-blocking items are applied in `f3062d8a` and in this note. `f3062d8a`, the merge `658c1a8a` and the discovery switch `81dc6953` have passed hosted CI but have not been re-reviewed.

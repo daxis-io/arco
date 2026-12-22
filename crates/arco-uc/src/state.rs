@@ -31,6 +31,9 @@ pub struct GovernedCatalogReadConfig {
     pub workspace_id: String,
     /// Stable IDs of tables approved for whole-table delivery.
     pub table_ids: Vec<String>,
+    /// Subset explicitly approved for raw Delta snapshot preview.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub delta_preview_table_ids: Vec<String>,
 }
 
 impl GovernedCatalogReadConfig {
@@ -52,6 +55,14 @@ impl GovernedCatalogReadConfig {
             {
                 return Err(Error::InvalidInput(
                     "governed catalog read requires distinct canonical table UUIDs".to_string(),
+                ));
+            }
+        }
+        let mut preview = std::collections::BTreeSet::new();
+        for id in &self.delta_preview_table_ids {
+            if !unique.contains(id) || !preview.insert(id) {
+                return Err(Error::InvalidInput(
+                    "Delta preview requires distinct IDs from the governed table allowlist".into(),
                 ));
             }
         }
@@ -143,6 +154,7 @@ pub struct UnityCatalogState {
     pub storage_governance_cache: Arc<PublishedStorageGovernanceCache>,
     /// Optional security audit event emitter.
     pub audit_emitter: Option<AuditEmitter>,
+    pub(crate) durable_audit: Arc<arco_core::audit::DurableAuditSink>,
     /// Optional decision sink for the best-effort shadow records of catalog
     /// writes, such as the `would_deny` of a create without a principal
     /// (ADR-045 sections 4.1 and 15.3).
@@ -151,6 +163,7 @@ pub struct UnityCatalogState {
     pub catalog_authority_bindings: Arc<CatalogAuthorityBindings>,
     /// Arco-owned analytical storage for allocated Delta tables.
     pub managed_delta_storage: Option<arco_catalog::managed_delta::ManagedDeltaStorage>,
+    pub(crate) s3_table_read: Option<crate::s3_table_read::S3TableReadVending>,
     pub(crate) event_stream_batcher: Arc<EventStreamBatcher>,
     /// Optional publication guard for managed-root revocation.
     pub(crate) managed_root_revocation: Option<Arc<dyn ManagedRootRevocationGuard>>,
@@ -160,25 +173,16 @@ impl UnityCatalogState {
     /// Creates new Unity Catalog state with the given storage backend.
     #[must_use]
     pub fn new(storage: Arc<dyn StorageBackend>) -> Self {
-        Self {
-            storage,
-            config: UnityCatalogConfig::default(),
-            compiled_permissions: None,
-            permission_source: None,
-            storage_governance_cache: Arc::new(PublishedStorageGovernanceCache::default()),
-            audit_emitter: None,
-            decision_sink: None,
-            catalog_authority_bindings: Arc::new(CatalogAuthorityBindings::default()),
-            managed_delta_storage: None,
-            event_stream_batcher: Arc::new(EventStreamBatcher::default()),
-            managed_root_revocation: None,
-        }
+        Self::with_config(storage, UnityCatalogConfig::default())
     }
 
     /// Creates Unity Catalog state with explicit configuration.
     #[must_use]
     pub fn with_config(storage: Arc<dyn StorageBackend>, config: UnityCatalogConfig) -> Self {
         Self {
+            durable_audit: Arc::new(arco_core::audit::DurableAuditSink::new(Arc::clone(
+                &storage,
+            ))),
             storage,
             config,
             compiled_permissions: None,
@@ -188,9 +192,20 @@ impl UnityCatalogState {
             decision_sink: None,
             catalog_authority_bindings: Arc::new(CatalogAuthorityBindings::default()),
             managed_delta_storage: None,
+            s3_table_read: None,
             event_stream_batcher: Arc::new(EventStreamBatcher::default()),
             managed_root_revocation: None,
         }
+    }
+
+    /// Installs the operator-approved S3 table-read binding and issuer.
+    #[must_use]
+    pub fn with_s3_table_read(
+        mut self,
+        vending: Option<crate::s3_table_read::S3TableReadVending>,
+    ) -> Self {
+        self.s3_table_read = vending;
+        self
     }
 
     /// Sets the deployment's approved analytical storage.
@@ -235,6 +250,13 @@ impl UnityCatalogState {
     #[must_use]
     pub fn with_audit_emitter(mut self, audit_emitter: AuditEmitter) -> Self {
         self.audit_emitter = Some(audit_emitter);
+        self
+    }
+
+    /// Shares the service's durable audit sink for privileged credential attempts.
+    #[must_use]
+    pub fn with_durable_audit(mut self, sink: Arc<arco_core::audit::DurableAuditSink>) -> Self {
+        self.durable_audit = sink;
         self
     }
 

@@ -6,7 +6,7 @@
 //! - Event receipts
 //!
 //! GC rules:
-//! - `Committed`/`Failed` markers: delete after `lifetime + 24h` grace
+//! - `Committed`/`Failed` markers: retain for replay even after lifetime plus grace.
 //! - `InProgress` markers older than `timeout + 24h`: finalize by CAS only on an exact
 //!   effective pointer match and a version-bound marker read. Otherwise retain for retry.
 //!   On idle tables, unresolved claims can remain indefinitely.
@@ -35,7 +35,7 @@ use crate::pointer::{PointerStore, resolve_effective_metadata_location};
 use crate::transactions::TransactionStoreImpl;
 use crate::types::{ObjectVersion, TableMetadata};
 
-/// Default grace period added to marker lifetime before deletion.
+/// Default grace period for marker GC eligibility.
 pub const DEFAULT_GRACE_PERIOD_HOURS: i64 = 24;
 
 /// Default in-progress timeout (10 minutes).
@@ -53,11 +53,11 @@ pub const DEFAULT_PENDING_RECEIPT_EXPIRY_HOURS: i64 = 24;
 /// Configuration for idempotency marker GC.
 #[derive(Debug, Clone)]
 pub struct IdempotencyGcConfig {
-    /// Grace period added to marker lifetime before deletion.
+    /// Grace period added to the marker lifetime or in-progress timeout.
     pub grace_period: Duration,
     /// Age, before grace is added, at which GC starts checking in-progress markers.
     pub in_progress_timeout: Duration,
-    /// Total lifetime for committed/failed markers.
+    /// Lifetime used to check terminal marker age before adding grace.
     pub marker_lifetime: Duration,
 }
 
@@ -468,7 +468,8 @@ pub enum InProgressAction {
 impl<S: StorageBackend, P: PointerStore> IdempotencyGarbageCollector<S, P> {
     /// Checks whether a marker is old enough for GC to consider it.
     ///
-    /// In-progress markers qualify only for proof checks, never for deletion.
+    /// Terminal markers are retained even when eligible. In-progress markers
+    /// qualify only for proof checks.
     #[must_use]
     pub fn is_eligible_for_gc(&self, marker: &IdempotencyMarker, now: DateTime<Utc>) -> bool {
         match marker.status {
@@ -532,9 +533,8 @@ impl<S: StorageBackend, P: PointerStore> IdempotencyGarbageCollector<S, P> {
         }
 
         match entry.marker.status {
-            IdempotencyStatus::Committed | IdempotencyStatus::Failed => {
-                self.delete_marker(&entry.path).await
-            }
+            // Without version-conditional delete, a stale collector could erase a new claim.
+            IdempotencyStatus::Committed | IdempotencyStatus::Failed => CleanupOutcome::skipped(),
             IdempotencyStatus::InProgress => {
                 match self.check_in_progress_action(&entry.marker).await {
                     Ok(InProgressAction::FinalizeCommitted) => {
@@ -552,20 +552,6 @@ impl<S: StorageBackend, P: PointerStore> IdempotencyGarbageCollector<S, P> {
                         CleanupOutcome::failed().retain_in_progress()
                     }
                 }
-            }
-        }
-    }
-
-    /// Deletes a marker file.
-    async fn delete_marker(&self, path: &str) -> CleanupOutcome {
-        match self.storage.delete(path).await {
-            Ok(()) => {
-                tracing::debug!(path = %path, "Deleted marker");
-                CleanupOutcome::deleted()
-            }
-            Err(e) => {
-                tracing::warn!(path = %path, error = %e, "Failed to delete marker");
-                CleanupOutcome::failed()
             }
         }
     }
@@ -658,7 +644,6 @@ impl<S: StorageBackend, P: PointerStore> IdempotencyGarbageCollector<S, P> {
 
         for entry in &entries {
             let outcome = self.clean_marker(entry, now).await;
-            result.deleted += outcome.deleted;
             result.skipped += outcome.skipped;
             result.failed += outcome.failed;
             result.retained_in_progress += outcome.retained_in_progress;
@@ -706,7 +691,6 @@ impl<S: StorageBackend, P: PointerStore> IdempotencyGarbageCollector<S, P> {
 
             for entry in entries {
                 let outcome = self.clean_marker(entry, now).await;
-                table_result.deleted += outcome.deleted;
                 table_result.skipped += outcome.skipped;
                 table_result.failed += outcome.failed;
                 table_result.retained_in_progress += outcome.retained_in_progress;
@@ -743,7 +727,6 @@ impl<S: StorageBackend, P: PointerStore> IdempotencyGarbageCollector<S, P> {
 /// Result of cleaning a single marker.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 struct CleanupOutcome {
-    deleted: usize,
     skipped: usize,
     failed: usize,
     retained_in_progress: usize,
@@ -751,13 +734,6 @@ struct CleanupOutcome {
 }
 
 impl CleanupOutcome {
-    fn deleted() -> Self {
-        Self {
-            deleted: 1,
-            ..Default::default()
-        }
-    }
-
     fn skipped() -> Self {
         Self {
             skipped: 1,
@@ -2039,7 +2015,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_clean_table_deletes_expired_markers() {
+    async fn test_clean_table_retains_expired_terminal_markers() {
         let storage = Arc::new(MemoryBackend::new());
         let table_uuid = Uuid::new_v4();
 
@@ -2050,22 +2026,22 @@ mod tests {
         failed.failed_at = Some(Utc::now() - Duration::hours(72));
         let path2 = put_marker(storage.as_ref(), &failed).await;
 
-        // Verify they exist
-        assert!(storage.head(&path1).await.expect("head").is_some());
-        assert!(storage.head(&path2).await.expect("head").is_some());
+        let committed_before = storage.get(&path1).await.expect("committed marker");
+        let failed_before = storage.get(&path2).await.expect("failed marker");
 
         let pointer_store = Arc::new(MockPointerStore);
         let gc = IdempotencyGarbageCollector::new(Arc::clone(&storage), pointer_store);
 
         let result = gc.clean_table(&table_uuid).await.expect("clean_table");
 
-        assert_eq!(result.deleted, 2);
-        assert_eq!(result.skipped, 0);
+        assert_eq!(result.deleted, 0);
+        assert_eq!(result.skipped, 2);
         assert_eq!(result.failed, 0);
-
-        // Verify markers are deleted
-        assert!(storage.head(&path1).await.expect("head").is_none());
-        assert!(storage.head(&path2).await.expect("head").is_none());
+        assert_eq!(result.marked_failed, 0);
+        assert_eq!(result.retained_in_progress, 0);
+        assert_eq!(result.finalized_committed, 0);
+        assert_eq!(storage.get(&path1).await.unwrap(), committed_before);
+        assert_eq!(storage.get(&path2).await.unwrap(), failed_before);
     }
 
     #[tokio::test]
@@ -2082,12 +2058,11 @@ mod tests {
 
         let result = gc.clean_table(&table_uuid).await.expect("clean_table");
 
-        assert_eq!(result.deleted, 1);
-        assert_eq!(result.skipped, 1);
+        assert_eq!(result.deleted, 0);
+        assert_eq!(result.skipped, 2);
         assert_eq!(result.failed, 0);
 
-        // Expired marker is deleted, fresh marker remains
-        assert!(storage.head(&expired_path).await.expect("head").is_none());
+        assert!(storage.head(&expired_path).await.expect("head").is_some());
         assert!(storage.head(&fresh_path).await.expect("head").is_some());
     }
 
@@ -2111,9 +2086,12 @@ mod tests {
         let report = gc.clean_all().await.expect("clean_all");
 
         assert_eq!(report.tables.len(), 2);
-        assert_eq!(report.total_deleted, 3);
-        assert_eq!(report.total_skipped, 1);
+        assert_eq!(report.total_deleted, 0);
+        assert_eq!(report.total_skipped, 4);
         assert_eq!(report.total_failed, 0);
+        assert_eq!(report.total_marked_failed, 0);
+        assert_eq!(report.total_retained_in_progress, 0);
+        assert_eq!(report.total_finalized_committed, 0);
     }
 
     fn expired_in_progress_marker(table_uuid: Uuid, location: &str) -> IdempotencyMarker {

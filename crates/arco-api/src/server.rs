@@ -157,6 +157,7 @@ pub struct AppState {
     pub(crate) inline_catalog_fixture:
         Option<Arc<dyn arco_catalog::catalog_authority::InlineCatalogFixture>>,
     worker_pull_pilot: Option<Arc<crate::worker_pull_pilot::WorkerPullPilot>>,
+    s3_table_read: Option<arco_uc::s3_table_read::S3TableReadVending>,
     /// Permits for concurrent task output uploads and task input reads in
     /// this process, which buffer task data in memory.
     task_transfer_permits: Arc<tokio::sync::Semaphore>,
@@ -186,6 +187,7 @@ impl std::fmt::Debug for AppState {
             .field("durable_audit", &"<DurableAuditSink>")
             .field("catalog_authority_bindings", &"<exact-root bindings>")
             .field("worker_pull_pilot", &self.worker_pull_pilot.is_some())
+            .field("s3_table_read", &self.s3_table_read.is_some())
             .field(
                 "task_transfer_permits",
                 &self.task_transfer_permits.available_permits(),
@@ -263,6 +265,7 @@ impl AppState {
             #[cfg(feature = "test-utils")]
             inline_catalog_fixture: None,
             worker_pull_pilot: None,
+            s3_table_read: None,
             task_transfer_permits,
             task_log_upload_permits,
         }
@@ -945,6 +948,12 @@ impl Server {
                 .transpose()?,
         };
         state.worker_pull_pilot = worker_pull_pilot;
+        #[cfg(feature = "aws")]
+        if let Some(binding) = &self.config.unity_catalog.s3_table_read {
+            use arco_uc::s3_table_read::{AwsStsTableReadIssuer, S3TableReadVending};
+            let issuer = Arc::new(AwsStsTableReadIssuer::new(binding.region.clone()));
+            state.s3_table_read = Some(S3TableReadVending::new(binding.clone(), issuer)?);
+        }
         Ok(Arc::new(state))
     }
 
@@ -961,6 +970,9 @@ impl Server {
         let router = if let Some(profile) = state.config.governed_catalog_read.as_ref() {
             let uc_config = arco_uc::UnityCatalogConfig {
                 request_timeout: Some(Duration::from_secs(15)),
+                table_reads_enabled: state.config.unity_catalog.table_reads_enabled
+                    && state.config.posture == crate::config::Posture::Private
+                    && !state.config.debug,
                 table_read_storage_root: table_read_storage_root(
                     state.config.storage.bucket.as_deref(),
                 ),
@@ -993,8 +1005,10 @@ impl Server {
         let uc = UnityCatalogState::with_config(Arc::clone(&state.storage), config)
             .with_catalog_authority_bindings(state.catalog_authority_bindings())
             .with_audit_emitter(state.audit().clone())
+            .with_durable_audit(Arc::clone(&state.durable_audit))
             .with_decision_sink(state.catalog_decision_sink())
             .with_managed_delta_storage(state.managed_delta_storage.clone())
+            .with_s3_table_read(state.s3_table_read.clone())
             .with_permission_source(Arc::clone(&state.catalog_permissions));
         if let Some(pilot) = &state.worker_pull_pilot
             && pilot.native_delta_table_id.is_some()
@@ -1702,8 +1716,28 @@ impl Server {
         self.config.catalog_authority_bindings()?;
         self.config.event_stream_bindings()?;
         let governed = self.config.governed_catalog_read.as_ref();
+        if let Some(binding) = &self.config.unity_catalog.s3_table_read {
+            if !cfg!(feature = "aws")
+                || !self.config.unity_catalog.enabled
+                || self.config.debug
+                || governed.is_some()
+            {
+                return Err(arco_core::Error::InvalidInput(
+                    "UC S3 table READ sessions require the aws feature and authenticated UC facade"
+                        .into(),
+                ));
+            }
+            binding.validate()?;
+        }
         if let Some(profile) = governed {
             profile.validate()?;
+            if !profile.delta_preview_table_ids.is_empty()
+                && self.config.posture != crate::config::Posture::Private
+            {
+                return Err(arco_core::Error::InvalidInput(
+                    "Delta preview requires private posture".into(),
+                ));
+            }
             if self.config.debug
                 || self.config.catalog_control_v1_root.is_some()
                 || !table_read_storage_root(self.config.storage.bucket.as_deref())
@@ -2180,6 +2214,7 @@ mod tests {
             tenant_id: "pilot".to_string(),
             workspace_id: "analytics".to_string(),
             table_ids: vec![uuid::Uuid::now_v7().to_string()],
+            delta_preview_table_ids: Vec::new(),
         };
         let mut config = Config {
             posture: Posture::Private,
@@ -2192,6 +2227,19 @@ mod tests {
         config.jwt.audience = Some("reader-test-audience".to_string());
         let validate = |config: &Config| Server::new(config.clone()).validate_config();
         validate(&config)?;
+        let mut preview = profile.clone();
+        preview.delta_preview_table_ids = vec![uuid::Uuid::now_v7().to_string()];
+        config.governed_catalog_read = Some(preview.clone());
+        assert!(validate(&config).is_err());
+        preview
+            .delta_preview_table_ids
+            .clone_from(&profile.table_ids);
+        config.governed_catalog_read = Some(preview);
+        validate(&config)?;
+        config.posture = Posture::Public;
+        assert!(validate(&config).is_err());
+        config.posture = Posture::Private;
+        config.governed_catalog_read = Some(profile.clone());
         config.debug = true;
         assert!(validate(&config).is_err());
         config.debug = false;

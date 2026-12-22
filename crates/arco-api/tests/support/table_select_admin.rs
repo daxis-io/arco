@@ -2,19 +2,22 @@
 
 use std::{collections::BTreeMap, path::Path, sync::Arc};
 
+use arco_catalog::authz::privileges::Privilege;
 use arco_catalog::metastore::events::{
     LifecycleState, MetastoreEvent, MetastoreMutation, PrincipalKind, PrincipalRecord,
 };
-use arco_catalog::metastore::ledger::MetastoreLedger;
+use arco_catalog::metastore::ledger::{MetastoreLedger, MetastoreLedgerWatermark};
 use arco_catalog::metastore::projections::ProjectionRegistry;
 use arco_catalog::metastore::publish::{
     load_published_storage_governance, publish_current_metastore_projection,
 };
-use arco_core::storage::{MemoryBackend, StorageBackend};
+use arco_core::storage::{MemoryBackend, StorageBackend, WritePrecondition, WriteResult};
 use arco_core::{ControlPlaneScope, ScopedStorage};
+use arco_uc::{CompiledPermissionSource, MetastorePermissionSource};
 use axum::Router;
 use axum::body::{Body, to_bytes};
 use axum::http::{Method, Request, StatusCode, header};
+use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
 use tower::ServiceExt;
 
@@ -22,14 +25,15 @@ use super::{
     READER, STORAGE_ROOT, TENANT, TableReadFixture, WORKSPACE,
     append_unrelated_principal_with_publication, assert_delta_snapshot, commit_delta,
     delta_orders_commit, extension_path, managed_delta_fixture, next_fixture_sequence, post_json,
-    table_read_rs256_jwt,
+    production_rs256_router, table_read_rs256_jwt,
 };
 
-const OWNER: &str = "owner";
+pub const OWNER: &str = "owner";
 
 #[tokio::test]
 async fn production_table_select_admin_revokes_and_restores_an_existing_delta_pin() {
-    exercise(Arc::new(MemoryBackend::new()), STORAGE_ROOT, None).await;
+    let backend = Arc::new(MemoryBackend::new());
+    exercise(backend.clone(), STORAGE_ROOT, None, Some(&backend)).await;
 }
 
 #[cfg(feature = "aws")]
@@ -42,11 +46,18 @@ async fn production_table_select_admin_minio() {
         arco_storage::from_bucket(&bucket).unwrap(),
         &bucket,
         Some(Path::new(&evidence)),
+        None,
     )
     .await;
 }
 
-async fn exercise(backend: Arc<dyn StorageBackend>, bucket: &str, evidence: Option<&Path>) {
+async fn exercise(
+    backend: Arc<dyn StorageBackend>,
+    bucket: &str,
+    evidence: Option<&Path>,
+    snapshot_source: Option<&MemoryBackend>,
+) {
+    let permissions = MetastorePermissionSource::new(backend.clone());
     let (fixture, router, paths) = managed_delta_fixture(backend, bucket, WORKSPACE).await;
     let ledger = seed_owner(&fixture.storage).await;
 
@@ -66,23 +77,66 @@ async fn exercise(backend: Arc<dyn StorageBackend>, bucket: &str, evidence: Opti
     .await;
     assert_eq!(status, StatusCode::OK, "{descriptor}");
     let identity = descriptor.get("input_identity").unwrap();
+    assert_eq!(identity["tenant"], TENANT);
+    assert_eq!(identity["workspace"], WORKSPACE);
+    assert_eq!(identity["table_id"], table);
+    assert_eq!(identity["delta_version"], 0);
     let read =
         json!({"delta_version": 0, "expected_snapshot_id": identity.get("snapshot_id").unwrap()});
     let read_path = extension_path("table-reads", table);
-    let grant_path = format!(
-        "{}/{}",
-        extension_path("table-select-grants", table),
-        READER
-    );
+    let grant_path = format!("{}/{READER}", extension_path("table-select-grants", table));
+
+    let (produced_at, original_grant) = observe_select(&permissions, &ledger, table).await;
+    let original_grant = original_grant.expect("producing read has a direct TABLE SELECT grant");
+    let (status, original_bundle) = post_json(&router, &read_path, &reader, read.clone()).await;
+    assert_pinned_bundle(status, &original_bundle, identity, &produced_at);
+    assert_bundle_source(&original_bundle, &fixture.storage, paths.table_root()).await;
+    let prior_snapshot = match snapshot_source {
+        Some(source) => Some(copy_fixture_objects(source).await),
+        None => None,
+    };
 
     let response = request(&router, Method::DELETE, &grant_path, Some(&owner)).await;
     assert_eq!(response.status(), StatusCode::NO_CONTENT);
-    let (status, denied) = post_json(&router, &read_path, &reader, read).await;
+    let (status, denied) = post_json(&router, &read_path, &reader, read.clone()).await;
     assert_eq!(status, StatusCode::FORBIDDEN, "{denied}");
-    let revoked_at = ledger.latest_watermark().await.unwrap();
+    let (revoked_at, revoked_grant) = observe_select(&permissions, &ledger, table).await;
+    assert!(revoked_at.sequence > produced_at.sequence);
+    assert_eq!(revoked_grant, None);
     assert_rejected_grant_writes(&router, table, &grant_path, &owner, &reader).await;
-    assert_eq!(ledger.latest_watermark().await.unwrap(), revoked_at);
+    assert_eq!(
+        ledger.latest_watermark().await.unwrap().as_ref(),
+        Some(&revoked_at)
+    );
     restore_select_after_projection_retry(&router, &fixture, &ledger, &grant_path, &owner).await;
+
+    let (regranted_at, live_grant) = observe_select(&permissions, &ledger, table).await;
+    assert!(regranted_at.sequence > revoked_at.sequence);
+    let live_grant = live_grant.expect("owner PUT creates an active direct TABLE SELECT grant");
+    assert_ne!(live_grant, original_grant);
+    let (status, bundle) = post_json(&router, &read_path, &reader, read.clone()).await;
+    assert_pinned_bundle(status, &bundle, identity, &regranted_at);
+
+    if let Some(prior_snapshot) = prior_snapshot {
+        // The fresh server takes this copy as its backend, including for ordinary bundle reads.
+        let restored_storage =
+            ScopedStorage::new(prior_snapshot.clone(), TENANT, WORKSPACE).unwrap();
+        let restored_ledger = MetastoreLedger::new(restored_storage.clone()).unwrap();
+        let restored_permissions = MetastorePermissionSource::new(prior_snapshot.clone());
+        let restored_router = production_rs256_router(prior_snapshot, bucket);
+        let (restored_at, restored_grant) =
+            observe_select(&restored_permissions, &restored_ledger, table).await;
+        assert_eq!(restored_at, produced_at);
+        assert_eq!(restored_grant.as_deref(), Some(original_grant.as_str()));
+        let (status, restored_bundle) =
+            post_json(&restored_router, &read_path, &reader, read).await;
+        assert_eq!(status, StatusCode::OK, "{restored_bundle}");
+        assert_bundle_source(&restored_bundle, &restored_storage, paths.table_root()).await;
+        assert_eq!(
+            without_generated_audit_id(restored_bundle),
+            without_generated_audit_id(original_bundle)
+        );
+    }
 
     let permissions = assert_reader_select_assignment(&router, &owner).await;
     for result in [(0, 800, 2), (1, 1_100, 3)] {
@@ -104,6 +158,109 @@ async fn exercise(backend: Arc<dyn StorageBackend>, bucket: &str, evidence: Opti
             }),
         );
     }
+}
+
+async fn observe_select(
+    source: &MetastorePermissionSource,
+    ledger: &MetastoreLedger,
+    table: &str,
+) -> (MetastoreLedgerWatermark, Option<String>) {
+    let cut = ledger.latest_watermark().await.unwrap().unwrap();
+    let view = source
+        .compiled_permissions(TENANT, WORKSPACE)
+        .await
+        .unwrap();
+    assert!(view.fresh);
+    assert_eq!(view.ledger_watermark, cut.event_id);
+    let mut rows =
+        view.rows_for_principal_object_privilege(READER, table, "TABLE", Privilege::Select);
+    let grant = rows.next().map(|row| {
+        assert_eq!(row.source, "grant");
+        assert_eq!(row.privilege, Privilege::Select);
+        assert_eq!(row.source_principal_id, READER);
+        assert_eq!(row.source_object_id, table);
+        row.source_grant_id
+            .clone()
+            .expect("the compiler's direct TABLE SELECT grant row identifies its source grant")
+    });
+    assert!(
+        rows.next().is_none(),
+        "fixture has at most one effective SELECT row"
+    );
+    (cut, grant)
+}
+
+fn without_generated_audit_id(mut bundle: Value) -> Value {
+    // Each successful read generates its own audit event ID.
+    bundle
+        .get_mut("authorization")
+        .and_then(Value::as_object_mut)
+        .and_then(|authorization| authorization.remove("audit_event_id"))
+        .expect("successful bundle includes the read decision's audit event ID");
+    bundle
+}
+
+fn assert_pinned_bundle(
+    status: StatusCode,
+    bundle: &Value,
+    identity: &Value,
+    cut: &MetastoreLedgerWatermark,
+) {
+    assert_eq!(status, StatusCode::OK, "{bundle}");
+    assert_eq!(bundle.get("input_identity"), Some(identity));
+    assert_eq!(
+        bundle
+            .pointer("/authorization/permission_watermark")
+            .and_then(Value::as_str),
+        Some(cut.event_id.as_str())
+    );
+}
+
+async fn assert_bundle_source(bundle: &Value, storage: &ScopedStorage, table_root: &str) {
+    let objects = bundle["objects"].as_array().unwrap();
+    assert_eq!(objects.len(), 2);
+    for object in objects {
+        let relative_path = object["path"].as_str().unwrap();
+        let stored = storage
+            .get_raw(&format!("{table_root}/{relative_path}"))
+            .await
+            .unwrap();
+        assert_eq!(
+            STANDARD
+                .decode(object["data_base64"].as_str().unwrap())
+                .unwrap(),
+            stored.as_ref()
+        );
+    }
+}
+
+async fn copy_fixture_objects(source: &MemoryBackend) -> Arc<dyn StorageBackend> {
+    let copy = Arc::new(MemoryBackend::new());
+    let original_objects = source.list("").await.unwrap();
+    for object in &original_objects {
+        let bytes = source.get(&object.path).await.unwrap();
+        assert!(matches!(
+            copy.put(&object.path, bytes.clone(), WritePrecondition::DoesNotExist)
+                .await
+                .unwrap(),
+            WriteResult::Success { .. }
+        ));
+        assert_eq!(
+            copy.get(&object.path).await.unwrap(),
+            bytes,
+            "{}",
+            object.path
+        );
+    }
+    let copied_objects = copy.list("").await.unwrap();
+    assert!(
+        original_objects
+            .iter()
+            .map(|object| &object.path)
+            .eq(copied_objects.iter().map(|object| &object.path)),
+        "isolated copy must contain exactly the pre-DELETE fixture keys"
+    );
+    copy
 }
 
 async fn assert_rejected_grant_writes(
@@ -186,9 +343,10 @@ async fn assert_reader_select_assignment(router: &Router, owner: &str) -> Value 
     permissions
 }
 
-async fn seed_owner(storage: &ScopedStorage) -> MetastoreLedger {
+pub async fn seed_owner(storage: &ScopedStorage) -> MetastoreLedger {
     let ledger = MetastoreLedger::new(storage.clone()).unwrap();
-    let scope = ControlPlaneScope::workspace_alias(TENANT, WORKSPACE).unwrap();
+    let scope =
+        ControlPlaneScope::workspace_alias(storage.tenant_id(), storage.workspace_id()).unwrap();
     ledger
         .append_event(&MetastoreEvent::new_scoped(
             &scope,

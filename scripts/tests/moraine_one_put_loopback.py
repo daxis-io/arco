@@ -406,7 +406,9 @@ def error(status, code):
 
 
 class Actor:
-    def __init__(self, fixture, executable, label, workspace, command, args):
+    def __init__(
+        self, fixture, executable, label, workspace, command, args, *, prefix=""
+    ):
         self.fixture, self.label, self.workspace = fixture, label, workspace
         self.rows = []
         self.held, self.release = threading.Event(), threading.Event()
@@ -448,13 +450,16 @@ class Actor:
                         status, headers, data = fixture.list_objects(actor, row)
                     else:
                         assert not parsed.query and key.startswith(
-                            f"tenant={TENANT}/workspace={workspace}/"
+                            f"{prefix}tenant={TENANT}/workspace={workspace}/"
                         ), row
                         status, headers, data = fixture.dispatch(actor, row, request)
                     with fixture.lock:
                         row["response"] = status
                         if status != "dropped":
                             row["content_length"] = len(data)
+                        if prefix:
+                            row["response_etag"] = headers.get("ETag")
+                            row["response_version"] = headers.get("x-amz-version-id")
                         row["response_bytes"] = (
                             len(data) if self.command != "HEAD" else 0
                         )

@@ -207,8 +207,8 @@ const REGISTRY: &[UcOperationSupport] = &[
         "POST",
         "/temporary-table-credentials",
         "TemporaryCredentials",
-        "compiled authorization plus published storage-governance projection",
-        "provider token material, revocation metadata, and expiry exposure remain planned",
+        "compiled authorization plus published storage governance; opt-in exact external S3 table READ sessions with AWS expiry",
+        "general provider tokens and revocation metadata remain planned",
         true,
     ),
     partial(

@@ -69,11 +69,20 @@ pub const DEPENDENCY_RELEASE_VERIFIED_OUTPUT_V1: &str = "dependency_release.veri
 /// that rule, so their replay is unchanged.
 pub const PARTITION_MATERIALIZATION_ORDER_V1: &str = "partition_status.materialization_order.v1";
 
+/// Draft immediate-wake binding for a worker-pull keyed acceptance.
+///
+/// Enabling it is a compactor barrier change: a compactor released before this
+/// capability refuses the schema version and every compaction of the manifest.
+/// It changes no fold semantics; it records that the accepted run carries a
+/// pending immediate wake obligation in the selected revision. Opt-in and draft.
+pub const WORKER_PULL_IMMEDIATE_WAKE_V1: &str = "worker_pull.immediate_wake.v1";
+
 /// Every fold capability this build implements, sorted.
 pub const SUPPORTED_FOLD_CAPABILITIES: &[&str] = &[
     DEPENDENCY_RELEASE_VERIFIED_OUTPUT_V1,
     LEASE_EXPIRY_V1,
     PARTITION_MATERIALIZATION_ORDER_V1,
+    WORKER_PULL_IMMEDIATE_WAKE_V1,
 ];
 
 /// Returns whether this build implements `capability`.

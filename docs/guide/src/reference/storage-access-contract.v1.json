@@ -12,7 +12,8 @@
     "The registry is maintained from the code by hand and checked against it; a call site that writes, deletes or lists an unregistered family is not detected until a call-site tripwire exists.",
     "Anchors prove that the named code exists; they do not prove which binary reaches it.",
     "Gated access applies only when the named configuration enables it.",
-    "Conditional permission templates (key-prefix, path and list-prefix conditions) must be verified on the target provider before you rely on them."
+    "Conditional permission templates (key-prefix, path and list-prefix conditions) must be verified on the target provider before you rely on them.",
+    "Metastore-root library provisioning uses version-2 allocation records; deployed enrollment grants describe workspace CLI/server entry points only. Metastore-root serving and provisioning require an explicit deployment contract before activation."
   ],
   "operations": [
     {
@@ -3554,7 +3555,8 @@
           "file": "crates/arco-flow/src/orchestration/compactor/reconciler.rs",
           "item": "fn repair_with_scope",
           "shows": [
-            "delete"
+            "delete",
+            "caller"
           ]
         },
         {

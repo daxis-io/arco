@@ -651,6 +651,24 @@ impl CatalogReader {
         read_model.get_table(namespace, name)
     }
 
+    pub(crate) async fn tables_at_current_cut(
+        &self,
+    ) -> Result<(CatalogSnapshotIdentity, Vec<Table>)> {
+        let manifest = self.read_catalog_domain_manifest().await?;
+        let model = self.catalog_read_model(&manifest).await?;
+        Ok((
+            CatalogSnapshotIdentity::from(&manifest),
+            model.tables().cloned().collect(),
+        ))
+    }
+
+    pub(crate) async fn current_catalog_snapshot_identity(
+        &self,
+    ) -> Result<CatalogSnapshotIdentity> {
+        let manifest = self.read_catalog_domain_manifest().await?;
+        Ok(CatalogSnapshotIdentity::from(&manifest))
+    }
+
     /// Gets a table by table ID.
     ///
     /// # Returns

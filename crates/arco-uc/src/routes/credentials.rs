@@ -1,6 +1,8 @@
 //! Temporary credential routes for the Unity Catalog facade.
 //!
 
+mod s3_read;
+
 use std::sync::Arc;
 
 use arco_catalog::StateToken;
@@ -14,13 +16,14 @@ use arco_catalog::credential_vending::{
 use arco_catalog::error::CatalogError;
 use arco_catalog::metastore::ledger::MetastoreLedger;
 use arco_catalog::metastore::publish::ObservedStorageGovernance;
-use arco_catalog::storage_governance::{PathDecision, StorageGovernanceState};
+use arco_catalog::storage_governance::PathAuthorityKind;
 use axum::Json;
 use axum::Router;
 use axum::extract::{Extension, OriginalUri, State};
 use axum::http::Method;
 use axum::http::StatusCode;
 use axum::http::Uri;
+use axum::response::{IntoResponse, Response};
 use axum::routing::post;
 use serde::Deserialize;
 use serde_json::json;
@@ -148,7 +151,7 @@ pub async fn post_temporary_model_version_credentials(
     tag = "TemporaryCredentials",
     request_body = GenerateTemporaryTableCredentialRequestBody,
     responses(
-        (status = 200, description = "Successful response."),
+        (status = 200, description = "AWS credentials for an opted-in external table READ, or the standard credential decision.", body = s3_read::TemporaryCredentials),
         (status = 400, description = "Bad request.", body = UnityCatalogErrorResponse),
         (status = 403, description = "Credential request denied.", body = UnityCatalogErrorResponse),
         (status = 404, description = "Table not found.", body = UnityCatalogErrorResponse),
@@ -159,7 +162,7 @@ pub(crate) async fn post_temporary_table_credentials(
     State(state): State<UnityCatalogState>,
     Extension(ctx): Extension<UnityCatalogRequestContext>,
     payload: Json<GenerateTemporaryTableCredentialRequestBody>,
-) -> UnityCatalogResult<(StatusCode, Json<serde_json::Value>)> {
+) -> UnityCatalogResult<Response> {
     let Json(payload) = payload;
     let table_id = payload
         .table_id
@@ -171,11 +174,21 @@ pub(crate) async fn post_temporary_table_credentials(
         .ok_or_else(|| UnityCatalogError::BadRequest {
             message: "missing operation".to_string(),
         })?;
+    let table_read = operation.eq_ignore_ascii_case("READ");
     let Some(operation) = CredentialOperation::from_uc_operation(&operation) else {
         return Err(UnityCatalogError::BadRequest {
             message: format!("unknown table operation: {operation}"),
         });
     };
+    let vending = state.s3_table_read.as_ref().filter(|vending| {
+        table_read
+            && vending.binding.tenant == ctx.tenant
+            && vending.binding.workspace == ctx.workspace
+            && uuid::Uuid::parse_str(&table_id).ok() == Some(vending.binding.table_id)
+    });
+    // Only the opted-in request uses UUID identity. Legacy decision requests retain
+    // their original identifier lookup and error behavior.
+    let table_id = vending.map_or(table_id, |vending| vending.binding.table_id.to_string());
     let table_authorization = authorize_table_access(
         &state,
         &ctx,
@@ -183,6 +196,13 @@ pub(crate) async fn post_temporary_table_credentials(
         table_privilege_for_operation(operation),
     )
     .await?;
+
+    let requested_ttl = payload
+        .requested_ttl_seconds
+        .map_or(DEFAULT_CREDENTIAL_TTL, std::time::Duration::from_secs);
+    if let Some(vending) = vending {
+        return s3_read::vend(&state, &ctx, table_authorization, vending, requested_ttl).await;
+    }
 
     let table = crate::routes::common::catalog_authority_for_read(&state, &ctx)
         .await?
@@ -219,11 +239,10 @@ pub(crate) async fn post_temporary_table_credentials(
         operation,
         Some(table_authorization.target),
         Some(table_authorization.observed),
-        payload
-            .requested_ttl_seconds
-            .map_or(DEFAULT_CREDENTIAL_TTL, std::time::Duration::from_secs),
+        requested_ttl,
     )
     .await
+    .map(IntoResponse::into_response)
 }
 
 /// `POST /temporary-volume-credentials` (known UC operation; currently unsupported).
@@ -539,10 +558,15 @@ fn authorize_observed_path_access(
         return Err(credential_scope_denied("access_denied", None));
     };
 
-    let authz_target = match authz_target {
-        Some(target) => target,
-        None => storage_authz_target(storage_governance, &path_decision, operation)?,
+    let path_authority_object_type = match path_decision.authority_kind {
+        PathAuthorityKind::ExternalLocation => "EXTERNAL_LOCATION",
+        PathAuthorityKind::ManagedRoot => "MANAGED_ROOT",
     };
+    let authz_target = authz_target.unwrap_or_else(|| CredentialAuthzTarget {
+        object_id: path_decision.object_id.clone(),
+        object_type: path_authority_object_type,
+        privilege: path_privilege_for_operation(operation),
+    });
     if let Some(reason_code) = credential_authz_denial_reason_for_watermark(
         permissions,
         ctx,
@@ -570,15 +594,12 @@ fn authorize_observed_path_access(
                 freshness_observed_at: observed.observed_at,
                 authorization: Some(CredentialVendingAuthorization {
                     principal_id: ctx.user_id.clone().unwrap_or_default(),
-                    object_id: authz_target.object_id.clone(),
+                    object_id: authz_target.object_id,
                     object_type: authz_target.object_type.to_string(),
                     privilege: authz_target.privilege,
                     permission_ledger_watermark,
-                    path_authority_object_id: path_decision.object_id.clone(),
-                    path_authority_object_type: path_authority_object_type(
-                        storage_governance,
-                        &path_decision,
-                    )?,
+                    path_authority_object_id: path_decision.object_id,
+                    path_authority_object_type: path_authority_object_type.to_string(),
                 }),
             },
         )
@@ -655,29 +676,6 @@ fn credential_projection_error(err: &CatalogError) -> UnityCatalogError {
     }
 }
 
-fn storage_authz_target(
-    state: &StorageGovernanceState,
-    path_decision: &PathDecision,
-    operation: CredentialOperation,
-) -> UnityCatalogResult<CredentialAuthzTarget> {
-    let object_id = path_decision.object_id.clone();
-    let object_type = if state.get_external_location(&object_id).is_some() {
-        "EXTERNAL_LOCATION"
-    } else if state.get_managed_root(&object_id).is_some() {
-        "MANAGED_ROOT"
-    } else {
-        return Err(UnityCatalogError::Internal {
-            message: format!("unknown authorized storage governance object: {object_id}"),
-        });
-    };
-
-    Ok(CredentialAuthzTarget {
-        object_id,
-        object_type,
-        privilege: path_privilege_for_operation(operation),
-    })
-}
-
 fn credential_authz_denial_reason_for_watermark(
     permissions: Option<&CompiledPermissionSet>,
     ctx: &UnityCatalogRequestContext,
@@ -692,27 +690,6 @@ fn credential_authz_denial_reason_for_watermark(
         target.privilege,
         expected_ledger_watermark,
     )
-}
-
-fn path_authority_object_type(
-    state: &StorageGovernanceState,
-    path_decision: &PathDecision,
-) -> UnityCatalogResult<String> {
-    if state
-        .get_external_location(&path_decision.object_id)
-        .is_some()
-    {
-        Ok("EXTERNAL_LOCATION".to_string())
-    } else if state.get_managed_root(&path_decision.object_id).is_some() {
-        Ok("MANAGED_ROOT".to_string())
-    } else {
-        Err(UnityCatalogError::Internal {
-            message: format!(
-                "unknown authorized storage governance object: {}",
-                path_decision.object_id
-            ),
-        })
-    }
 }
 
 fn supports_vended_operation(operation: CredentialOperation) -> bool {

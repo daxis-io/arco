@@ -98,6 +98,30 @@ pub enum CatalogError {
         message: String,
     },
 
+    /// Another writer held the catalog lock for the whole bounded wait.
+    ///
+    /// Nothing was applied. A later retry can succeed, so this is a retryable
+    /// service condition and not a precondition or integrity failure. It has
+    /// no replayable status, so an idempotency record never caches it.
+    #[error("catalog write lock busy: {message}")]
+    LockContended {
+        /// The lock holder and attempt count, for operator logs.
+        message: String,
+    },
+
+    /// Concurrent writers kept winning the compare-and-set for the whole
+    /// conflict retry budget.
+    ///
+    /// Nothing was applied. A later retry of the same request can succeed, so
+    /// this is a retryable service condition and not a conflict the caller must
+    /// resolve. It has no replayable status, so an idempotency record never
+    /// caches it.
+    #[error("catalog conflict retry budget exhausted: {message}")]
+    ConflictBudgetExhausted {
+        /// Which loop gave up and, when known, the last conflict, for operator logs.
+        message: String,
+    },
+
     /// Restore recovery encountered authority from a retired/noncanonical
     /// durable layout that this kernel deliberately does not migrate.
     #[error("unsupported authority format: {message}")]
@@ -167,6 +191,8 @@ impl CatalogError {
             | Self::InvariantViolation { .. }
             | Self::AmbiguousAuthorityOutcome { .. }
             | Self::MaintenanceBackpressure { .. }
+            | Self::LockContended { .. }
+            | Self::ConflictBudgetExhausted { .. }
             | Self::UnsupportedAuthorityFormat { .. }
             | Self::FormatMarkerUnreadable { .. } => None,
         }
@@ -208,10 +234,53 @@ impl From<arco_core::Error> for CatalogError {
             arco_core::Error::PreconditionFailed { message } => {
                 Self::PreconditionFailed { message }
             }
+            error @ arco_core::Error::LockContended { .. } => Self::LockContended {
+                message: error.to_string(),
+            },
             arco_core::Error::Internal { message } => Self::InvariantViolation { message },
             error => Self::InvariantViolation {
                 message: error.to_string(),
             },
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::CatalogError;
+
+    #[test]
+    fn lock_contention_is_not_a_precondition_failure_and_has_no_replayable_status() {
+        let error = CatalogError::from(arco_core::Error::LockContended {
+            holder: "01HOLDER".to_string(),
+            retries: 10,
+        });
+        assert!(
+            matches!(&error, CatalogError::LockContended { message }
+                if message == "lock held by 01HOLDER after 10 retries"),
+            "unexpected error: {error:?}"
+        );
+        assert_eq!(error.http_status_code(), None);
+
+        let stale = CatalogError::from(arco_core::Error::PreconditionFailed {
+            message: "version mismatch".to_string(),
+        });
+        assert!(matches!(stale, CatalogError::PreconditionFailed { .. }));
+        assert_eq!(stale.http_status_code(), Some(412));
+    }
+
+    #[test]
+    fn conflict_budget_exhaustion_is_not_a_cas_conflict_and_has_no_replayable_status() {
+        let busy = CatalogError::ConflictBudgetExhausted {
+            message: "control catalog conflict retry budget exhausted after 1.5 seconds"
+                .to_string(),
+        };
+        assert_eq!(busy.http_status_code(), None);
+        assert!(!matches!(busy, CatalogError::CasFailed { .. }));
+
+        let conflict = CatalogError::CasFailed {
+            message: "head moved".to_string(),
+        };
+        assert_eq!(conflict.http_status_code(), Some(409));
     }
 }

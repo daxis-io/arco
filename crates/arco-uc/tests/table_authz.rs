@@ -284,6 +284,81 @@ async fn permission_refresh_waiter_retries_after_leader_failure_or_cancellation(
     }
 }
 
+#[tokio::test(start_paused = true)]
+async fn permission_refresh_failure_burst_cost() {
+    use std::io::Write as _;
+    use std::time::Duration;
+    use tokio::time::Instant;
+
+    const REQUESTS: u32 = 8;
+    const DELAY: Duration = Duration::from_millis(22);
+    const EVENT: &str = "ledger/metastore/principal_alice.json";
+    for malformed in [true, false] {
+        let memory = Arc::new(MemoryBackend::new());
+        let storage = scoped(&memory, TENANT);
+        seed_principal(&storage, "alice").await;
+        let backend = Arc::new(SpyBackend::new(memory).with_read_latency(DELAY));
+        let replay_time = if malformed {
+            storage
+                .put_raw(
+                    EVENT,
+                    bytes::Bytes::from_static(b"invalid JSON"),
+                    arco_core::storage::WritePrecondition::None,
+                )
+                .await
+                .expect("corrupt the event without changing its watermark");
+            2 * DELAY
+        } else {
+            backend.add_fail_get_prefix(format!("{}/{EVENT}", storage.scope().prefix()));
+            DELAY
+        };
+        let source = MetastorePermissionSource::new(backend.clone());
+        // Align the paused clock with a timer tick before measuring.
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        let started = Instant::now();
+        let results = futures::future::join_all(
+            (0..REQUESTS).map(|_| source.compiled_permissions(TENANT, WORKSPACE)),
+        )
+        .await;
+        let elapsed = started.elapsed();
+        let ops = backend.ops();
+        let lists = ops
+            .iter()
+            .filter(|op| matches!(op, SpyOp::List { .. }))
+            .count();
+        let gets = ops
+            .iter()
+            .filter(|op| matches!(op, SpyOp::Get { .. }))
+            .count();
+        let heads = ops
+            .iter()
+            .filter(|op| matches!(op, SpyOp::Head { .. }))
+            .count();
+        let peak = backend.peak_reads_in_flight();
+        let fault = if malformed {
+            "malformed event"
+        } else {
+            "failed GET"
+        };
+        writeln!(
+            std::io::stdout().lock(),
+            "permission refresh burst N={REQUESTS} ({fault}): LIST={lists}, GET={gets}, HEAD={heads}, peak={peak}, elapsed={elapsed:?} (paused)"
+        )
+        .expect("write cost measurement");
+        assert_eq!(lists, REQUESTS as usize);
+        assert_eq!(gets, 3 * REQUESTS as usize);
+        assert_eq!(heads, 3 * REQUESTS as usize);
+        assert_eq!(ops.len(), lists + gets + heads);
+        assert_eq!(peak, REQUESTS as usize);
+        assert_eq!(elapsed, 2 * DELAY + REQUESTS * replay_time);
+        assert!(results.into_iter().all(|result| match result {
+            Err(arco_catalog::CatalogError::Serialization { .. }) => malformed,
+            Err(arco_catalog::CatalogError::Storage { .. }) => !malformed,
+            _ => false,
+        }));
+    }
+}
+
 /// Creates `analytics.sales` with tables `orders` and `returns` in one scope,
 /// and registers the catalog, schema, and tables as securables. Returns the
 /// two table IDs, in that order.

@@ -230,28 +230,34 @@ takeover, routing and log cleanup, and version 1 is correct without them.
 
 Version 1 keeps these openings, and builds nothing else for it:
 
-- HEAD has a required publication mode. The only value is direct HEAD commit.
-  An unknown mode is refused by readers, writers, restore and reclamation.
-- Tokens and receipts identify a commit by allocation, logical revision and
-  authenticated root. Its physical position is a separate, tagged field with
-  one kind in version 1. The API never exposes a HEAD object version as a
-  revision.
+- HEAD declares a required publication mode. The only value is direct HEAD
+  commit. An unknown mode is refused by readers, writers, restore and
+  reclamation.
+- The logical identity of a commit is independent of where it is stored. It is
+  assigned before its receipts are rendered, so a receipt never contains the
+  digest of the state that contains it.
+- Tokens authenticate the selected root. Receipts resolve their logical commit
+  through selected history. Physical positions stay internal and are never
+  exposed by the API.
 - Logical revision numbers do not count HEAD writes, and one revision can hold
   several commands (section 2).
-- Command, receipt and audit identities do not depend on HEAD's object version
-  or on physical object names.
 - The history boundary is a logical revision. Reclamation refuses to run when
   it meets an object class it does not know.
 
-Adding the log needs a new publication mode, a new position kind and new log
-object formats. Every server must understand them before any root uses that
-mode, because an older server would miss commits in the log. Existing pages,
-packs, checkpoints, receipts and tokens stay valid and are not rewritten.
+A later log mode needs a new publication mode and new log object formats. It
+must carry forward authenticated retained history, and must resolve existing
+tokens and receipts unchanged across the switch and when checkpoints move.
+Under that condition, existing pages, packs and checkpoints need no rewrite.
+Every server must understand the mode before any root uses it, because an
+older server would miss commits in the log. Switching back to direct commits
+requires sealing the log and adopting its complete cut.
 
-Moving HEAD does not stop a writer from creating a log slot. In log mode, a
-revoke, tenant disable, restore, table fence or history trim must therefore
-first seal the log or be ordered in it. The HEAD rules in sections 5, 7, 8 and
-9 are not sufficient there. The decision that adds the log must define this.
+Moving HEAD does not stop a writer from creating a log slot, so the HEAD rules
+in sections 5, 7, 8 and 9 are not sufficient in log mode. Policy and lifecycle
+barriers must be ordered in the log, or the log must be sealed and its complete
+cut adopted. Delta and Iceberg keep their own publication fences. Slots and
+seals are reclaimed only after late creates are impossible and retained readers
+and outcomes are protected. The decision that adds the log must define this.
 
 ## Consequences
 

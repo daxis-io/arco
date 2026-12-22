@@ -295,15 +295,17 @@ fn supports_exact_delete(bucket: &str, builder: &AmazonS3Builder) -> bool {
 }
 
 /// S3 rejects a body that differs from its signed hash. Other providers behind a
-/// configured endpoint may not check it, so they are not trusted here.
+/// configured endpoint may not check it, so they are not trusted here. The client
+/// takes an endpoint from two settings, and the S3-specific one wins.
 fn signs_put_body(builder: &AmazonS3Builder) -> bool {
-    builder
-        .get_config_value(&AmazonS3ConfigKey::Endpoint)
-        .is_none()
+    [AmazonS3ConfigKey::Endpoint, AmazonS3ConfigKey::S3Endpoint]
+        .into_iter()
+        .all(|key| builder.get_config_value(&key).is_none())
         && [
             AmazonS3ConfigKey::UnsignedPayload,
             AmazonS3ConfigKey::SkipSignature,
             AmazonS3ConfigKey::S3Express,
+            AmazonS3ConfigKey::Client(ClientConfigKey::AllowInvalidCertificates),
         ]
         .into_iter()
         .all(|key| builder.get_config_value(&key).as_deref() == Some("false"))
@@ -521,6 +523,13 @@ mod tests {
         assert!(!signs_put_body(
             &base().with_endpoint("https://storage.example")
         ));
+        // The setting that `AWS_ENDPOINT_URL_S3` fills.
+        let key: AmazonS3ConfigKey = "aws_endpoint_url_s3".parse().unwrap();
+        let elsewhere = base().with_config(key, "https://storage.example");
+        assert!(!signs_put_body(&elsewhere));
+        assert!(!signs_put_body(&base().with_client_options(
+            object_store::ClientOptions::new().with_allow_invalid_certificates(true)
+        )));
     }
 
     #[derive(Debug, Default)]

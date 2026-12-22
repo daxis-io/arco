@@ -145,7 +145,15 @@ async fn serve(
     } else {
         storage
     };
-    let server = Server::with_storage_backend(config, storage);
+    let indexed_registry = config
+        .indexed_catalog
+        .as_ref()
+        .map(|binding| from_bucket(&binding.registry_bucket))
+        .transpose()?;
+    let mut server = Server::with_storage_backend(config, storage);
+    if let Some(registry) = indexed_registry {
+        server = server.open_indexed_catalog(registry).await?;
+    }
     // A signal during startup (for example while credentials are discovered)
     // exits cleanly before anything is served.
     if let Some(bound) = lifecycle

@@ -341,6 +341,15 @@ fn normalize_scope_id(raw: &str, field: &str, request_id: &str) -> Result<String
     Ok(normalized)
 }
 
+/// Whether the server has exactly one token verification key that can be used.
+pub(crate) fn has_usable_jwt_key(jwt: &crate::config::JwtConfig) -> bool {
+    let empty_secret = jwt
+        .hs256_secret
+        .as_ref()
+        .is_some_and(|secret| secret.expose_str().trim().is_empty());
+    !empty_secret && jwt_decoding_key(jwt, "startup").is_ok()
+}
+
 fn jwt_decoding_key(
     jwt: &crate::config::JwtConfig,
     request_id: &str,

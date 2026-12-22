@@ -1,357 +1,185 @@
 # Indexed table identity and commit fence
 
-Plan item 3.0 implements the rules in
-[ADR-049 sections 7-9](../adr/adr-049-indexed-catalog-authority.md#7-restore).
-Items 2.4 and 2.7 supply table rows, permissions and approved storage.
-Items 3.1-3.3 and 3.7 use this protocol.
+Plan item 3.0 applies [ADR-049 sections 7-9](../adr/adr-049-indexed-catalog-authority.md#7-restore).
+See [Iceberg](indexed-iceberg-commit-fence.md) and [root restore](indexed-table-restore.md)
+for the deferred operations.
 
-## Current behavior at `863c6fec`
+## Identity and authority
 
-- Delta reserves through coordinator CAS and selects data by creating the
-  numbered log. Recovery can create a missing log after reservation expiry.
-  **Inference:** closing coordinator state leaves an already reserved log
-  PUT live. `crates/arco-delta/src/coordinator.rs:622-658,720-735,825-862,936-1034`.
-- Native Delta checks table and MODIFY before staging, resolves separate
-  catalog and data stores for managed placement, and can replay a completed
-  outcome after drop. Unity Catalog preview also calls the coordinator.
-  `crates/arco-api/src/routes/delta.rs:255-288,345-385,434-454,922-956`,
-  `crates/arco-uc/src/routes/delta_commits.rs:848-869`.
-- Managed placement binds UUID, URI, approved root, tenant and workspace.
-  The resolver verifies placement against the table and configured backend.
-  Catalog authority and storage-object workspace bindings are separate.
-  `crates/arco-catalog/src/managed_delta.rs:195-253,393-415`,
-  `crates/arco-catalog/src/catalog_authority.rs:445-490`,
-  `crates/arco-catalog/src/storage_governance/bindings.rs:5-19`.
-- Iceberg create/register publish the row before metadata and pointer.
-  Single-table commit CASes the pointer. Drop removes the row, then tries to
-  delete the pointer. **Inference:** a pointer fence alone cannot cover the
-  transaction-record CAS that makes pending multi-table pointers visible.
-  `crates/arco-iceberg/src/routes/tables.rs:295-314,354-424,929-955,1215-1279`,
-  `crates/arco-iceberg/src/commit.rs:746-844,1619-1654`,
-  `crates/arco-iceberg/src/coordinator.rs:414-426`,
-  `crates/arco-iceberg/src/pointer.rs:288-308`.
+Within the authenticated metastore allocation and incarnation, HEAD selects
+a name-to-ID record and a versioned row keyed by the immutable Arco table UUID.
+Names use catalog and schema IDs. Recreating a name allocates a new UUID and
+storage prefix.
 
-Drafts [#787](https://github.com/daxis-io/arco/pull/787),
-[#838](https://github.com/daxis-io/arco/pull/838) and
-[#844](https://github.com/daxis-io/arco/pull/844) cover named Delta allocation,
-Delta ownership at admission and ID/format-guarded Iceberg drop, respectively.
-
-## Indexed records and authority
-
-Within one authenticated metastore allocation and incarnation, HEAD selects
-`name/<catalog-id>/<schema-id>/<name> -> table_id` and `table/<table_id> ->`
-the following versioned record. These are logical keys.
-
-| Field | Value |
+| Row field | Binding |
 | --- | --- |
-| `table_id` | Immutable Arco UUID, never reassigned. |
-| `placement` | Canonical provider/account/bucket or container and table prefix, approved root and storage binding IDs, and the owner locator (Delta coordinator key and exact log prefix, or Iceberg pointer key). The binding identifies the allocation and workspace and carries no credentials. |
-| `lifecycle_epoch` | Monotonically increasing per ID, including through restore. |
-| `format` | `delta` or `iceberg`. The owner object is the Delta coordinator state or Iceberg pointer respectively. |
-| `expected_version` | Exact format cut at activation or the last explicit cut recorded in this row. Delta stores log number and immutable log identity. Iceberg stores immutable metadata object identity (location plus version or digest) and snapshot ID, which can be absent. |
-| `state` | `creating`, `active`, `closing` or `dropped`, with the durable operation ID during transitions. |
+| `table_id`, `format` | Immutable Arco UUID and Delta or Iceberg. |
+| `placement` | Canonical provider, account, bucket or container and table prefix, approved root and storage binding IDs, and the exact owner keys. Delta binds its coordinator and numbered log prefix. Iceberg binds its pointer. |
+| `lifecycle_epoch`, `state` | Epoch advanced by lifecycle operations and preserved monotonically across restore. States are `creating`, `active`, `closing` and `dropped`. Transitions carry their operation ID. |
+| `recorded_cut` | Exact format version at activation or the last explicit catalog cut. Delta stores the log number and object identity. Iceberg stores metadata object identity and optional snapshot ID. |
 
-Only active names resolve for new work. A creating record reserves the name
-internally. Catalog HEAD selects identity, authorization and lifecycle. Only
-the numbered Delta log create or the Iceberg pointer CAS selects a new data
-version. An explicit cut can update the row's expected version through HEAD.
-Ordinary data commits compare the request's expected version with the format
-owner's current state and leave HEAD off the write path. Iceberg also binds
-the coherent pointer token used to evaluate REST requirements.
+Delta publishes by conditional create of the numbered log JSON. Iceberg
+publishes by CAS of its pointer. HEAD selects the binding and policy. Ordinary
+data commits check the expected base at the format owner and leave HEAD off
+their write path. The recorded cut can lag data publication.
 
-Key durable attempts by allocation, caller, operation and idempotency key.
-Bind the original table ID, placement, lifecycle epoch, restore generation,
-identity and permission revisions, expected version, request fingerprint and
-frozen publication predicate. Delta binds the slot via its reservation CAS.
-Check the binding before treating a current name as a new target. Authorize
-disclosure against the original ID under current policy. Require canonical
-UUIDv7 for exact retries and apply the key window and retention rules in
-ADR-049 section 7. A key outside the window without evidence returns outcome
-unavailable.
+A format owner stores monotone permission and tenant identity floors alongside
+the lifecycle epoch. Every attempt freezes its binding, decision revisions and
+owner predicate. A decision below either floor, an old lifecycle epoch or a
+stale restore generation requires fresh admission. Each admission and
+disclosure uses current policy. Recovery of an already reserved commit uses
+the frozen reservation.
 
-Object creation uses immutable keys with `If-None-Match: *`. Replacement
-uses CAS with the exact provider token (`If-Match`). Read bytes and token
-coherently. Each mutable rewrite includes a fresh revision so an old
-predicate can never match again. Disable automatic conditional-write retries.
-After a lost reply, read the exact object or retained outcome. Absence is
-inconclusive while the predicate can still match. A retry may repeat only
-the frozen write on its original live predicate.
+Use create-only PUT (`If-None-Match: *`) for immutable objects and exact
+provider CAS (`If-Match`) for mutable state. Read state and token coherently,
+change the token on every rewrite, and disable automatic conditional-write
+retries. After a lost reply, inspect exact objects and retained outcomes. A
+missing receipt alone leaves a live attempt unresolved. A keyed retry first
+authorizes, then matches the original table, caller and request fingerprint.
+Apply the key window and retention rules in ADR-049 section 7. For name-based
+routes, a durable key binding must resolve the original ID even after name
+reuse. The milestone commit route takes the immutable table ID.
 
-## Protocol and recovery
+Arco keeps publication rights and the access needed to settle until the
+operation is acknowledged. Clients may stage data but must lack rights to
+write publication objects or overwrite/delete selected files. Direct
+publication credentials can bypass the fence. Their expiry and revocation
+follow the provider.
 
-The catalog operation runner resumes durable lifecycle intents. The format
-owner resumes attempts and writes receipts. A retry can drive the same
-recovery. For every write below, a failure before it lands leaves the prior
-durable phase, and a failure after it lands (including a lost reply) leaves
-the stated new phase. Recover by reading the operation ID and the exact
-object or selected history, then resume at the first incomplete phase.
-Unprovable outcomes hold the operation closed. A reopen must CAS the exact
-closed owner version for the operation selected by HEAD. Serialize lifecycle
-operations on each affected binding through reopen. Privileged changes
-require acknowledged audit before taking effect.
+## Revoke
 
-### Create a named managed Delta table
+| Step | Storage and recovery |
+| --- | --- |
+| Select policy | After privileged audit is acknowledged, CAS HEAD once to select the permission prefix with the revoke and a durable keyed intent. The intent contains the target permission position, affected scope, and a pin to the pre-change membership revision. Before the CAS the old policy applies. After it, reads and new admissions use the new policy, even if the reply was lost. A retry finds the intent. SELECT-only revoke ends here. A tenant disable denies new requests at the tenant authority immediately and uses its identity revision as the fence target. |
+| Fence owners | The catalog runner walks the pinned affected IDs in bounded pages, conservatively including a scope's writable tables when a revoke is inherited. For each owner, apply a floor at least as high as the intent target. Delta raises the floor in one coordinator CAS that captures its outstanding reservation, if any. New reservations on that owner wait during settlement. Iceberg consumes its pointer predicate. Persist progress per intent in bounded records. Restart from pinned membership and verify each owner's durable evidence. |
+| Acknowledge | After verifying every required owner fence and settlement, persist the keyed completion and acknowledge. A lost reply replays that completion under current authorization. A stuck owner remains pending for its intents. Later permission changes can advance HEAD, and the runner keeps working on other owners and intents. Published later prefixes preserve the revoke in ledger order. |
 
-1. Authorize CREATE and verify the managed storage binding. GET HEAD and CAS
-   a hidden name reservation and `creating` row with the new UUID, unique
-   prefix, schema and keyed intent. Retry finds either no allocation or this
-   same reservation.
-2. Create-only PUT the closed coordinator and initial
-   `_delta_log/00000000000000000000.json` with valid protocol and metadata
-   and any initial data files already durable. Verify exact bytes on a
-   collision or unclear reply. The files remain unreachable via the name
-   until activation. The runner and format owner finish that same bootstrap.
-   On cancellation, settle the issued creates using the frozen bootstrap
-   bytes. Close the owner and tombstone the allocation before releasing the
-   name.
-3. Reauthorize, then CAS HEAD to publish the active row with expected version
-   0 and the create receipt. Open the coordinator by CAS for that operation
-   and epoch. A crash between writes leaves a readable table closed for
-   writes. The runner completes
-   the open before acknowledging. Retry replays the authorized allocation.
+The revoke CAS changes the permission position and bounded intent/receipt
+records. It rewrites zero table rows, within the 16-cell command limit in
+[draft PR #861](https://github.com/daxis-io/arco/pull/861). Scope enumeration
+uses the pinned revision and retains old placements until settled. A table
+activated after that revision requires admission under current policy. An
+intent racing activation, drop or relocation must be able to resolve the
+original owner or retained proof of its closure. Work is one successful
+owner CAS per affected table in the uncontended case, plus owner reads,
+settlement and batched progress. Bound and qualify fan-out before the default.
 
-### Commit and replay a Delta version
+A pre-revoke decision can win the reservation CAS until the owner fence
+wins. That reservation is captured and settled before acknowledgment.
+A delayed CAS holding the old token loses after the fence. A stale process
+that reloads owner state still fails the new floor. The row stays active,
+and anyone still allowed gets a fresh decision against the fenced owner.
+Only drop and restore put live rows into `closing`. A HEAD publisher may
+cross a revoke in ledger order only if its durable intent is already selected
+or is selected in that same CAS. It need not wait for owner settlement.
 
-1. Authorize MODIFY against current identity, HEAD and the storage binding.
-   Verify that referenced data is in scope and immutable. Create-only PUT
-   the staged actions or GET the immutable staged object. Abandoned staging
-   is eligible for cleanup after its retry and retention window.
-2. Create-only PUT the keyed attempt binding. GET coordinator state and CAS
-   the one in-flight reservation for `N + 1` only with matching open epoch,
-   placement and expected base `N`. Resume only in the bound open generation.
-   A landed reservation freezes one slot and its bytes.
-3. Create-only PUT `_delta_log/<N+1>.json`. The first winning PUT selects
-   that version. On an unknown result or a conflict, GET the slot and compare
-   exact identity with the staged commit and authorized seal. Commit bytes
-   prove success and a seal proves refusal. While open, recovery can send
-   the reserved PUT. During closure it resolves the slot at the
-   barrier below.
-4. Create-only PUT the outcome and CAS coordinator finalization. From a landed
-   log the owner repairs the receipt and finalized version without publishing.
-   On replay, authorize under current policy before looking up or disclosing
-   the bound outcome. Match key, caller and fingerprint, then return the
-   allowed stored result, proved refusal or unknown status. A changed request
-   conflicts. An old epoch can recover an outcome only.
+## Managed Delta
 
-### Read an exact version
+At `863c6fec`, native stage checks table and MODIFY and binds separate
+catalog and analytical storage for a verified managed placement. The
+coordinator reserves, creates the log, writes a receipt and finalizes.
+Recovery can create a missing log after expiry. The existing staged read
+checks the object version, and the state decoder lacks the proposed
+version/unknown-field checks. The indexed design requires validated actions
+and a digest for every reservation.
+`crates/arco-api/src/routes/delta.rs:255-288,922-956`,
+`crates/arco-catalog/src/managed_delta.rs:195-253,393-415`,
+`crates/arco-delta/src/coordinator.rs:530-538,622-658,849-862,1021-1037,1235-1243`.
+Draft [#787](https://github.com/daxis-io/arco/pull/787) supplies the named
+allocation shape. Draft [#838](https://github.com/daxis-io/arco/pull/838)
+tightens Delta ownership at admission.
 
-Given a governed descriptor, resolve the pinned catalog revision and exact
-format version together. GET Delta logs/checkpoints and files for precisely
-that log number, or GET the exact Iceberg metadata, manifests and files for
-that cut. Verify identities. Never infer the requested cut from latest, an
-Iceberg sequence number alone, or a name that may now point to another ID.
-Hold dependencies through the read and any outstanding pin. Reauthorize
-immediately before the response starts.
+| Step | Storage and recovery |
+| --- | --- |
+| Create | Authorize CREATE, verify approved storage, and CAS HEAD to reserve the name internally with a caller-bound intent, UUID, prefix and epoch. Create-only PUT a valid version 0 log and versioned coordinator initialized open at the reserved epoch and version 0. Use an explicit coordinator encoding version. Refuse unknown versions and fields, including in nested reservation records. Keep older writers off these objects. Verify both objects and reauthorize before the HEAD CAS that makes the table active and records the result. Before activation no writer can obtain admission. Before bootstrap PUTs land the catalog runner retries the frozen bytes. After either lands it verifies identity and completes the other. A lost activation reply replays the selected receipt. No extra open CAS. |
+| Stage and reserve | Authorize MODIFY under current policy. PUT staged actions create-only and read them at their immutable object identity. Validate the Delta actions and referenced data before reserving. GET the coordinator and check the key's receipt before testing the expected base or reserving. CAS its one in-flight slot for base + 1, binding UUID, placement, epochs and decision, caller, key, request fingerprint, staged identity and payload SHA-256. A failed CAS restarts from state and receipt lookup. Before reservation only staging exists. After reservation the owner recovers that exact slot. Retain staging from validation through settlement. Leave cleanup off until it can prove it cannot race reservation. |
+| Publish and replay | Verify the reserved digest and create-only PUT those bytes at the reserved slot. GET the slot on conflict or ambiguity and verify its identity. Create-only PUT the frozen receipt before the finalization CAS. A crash after log publication leaves the log as evidence. The format owner verifies the slot and finishes the receipt and finalization. A retry reauthorizes and matches the key, caller and fingerprint. Receipt lookup precedes a stale-base response. An old binding can recover its outcome only, and changed intent conflicts. |
+| Settle during a fence | The closer's epoch/floor CAS captures the at-most-one reservation. Verify staged bytes against its SHA-256, create-only PUT exactly those bytes, verify the winner, write the outcome, then finalize. A recoverer that paused before closure writes identical bytes to the same slot. A crash or lost reply resumes from the captured reservation, occupied slot or receipt. A different winner proves refusal while the slot stays occupied. Record the refusal and hold for repair. Missing or corrupt staging also holds the owner and acknowledgment, even if a paused writer may have the bytes. Automated settlement never writes a seal. An audited operator repair may use a seal later, with its bytes frozen first and the outcome decided by the verified winner. |
+| Drop and recreate | CAS HEAD with a keyed `closing` intent guarded by the observed ID, format and placement. Close the coordinator by CAS with a fresh lifecycle epoch and settle the captured reservation. CAS HEAD to tombstone that ID and remove its name. The runner resumes these phases by ID after a crash or lost reply. Recreate uses a fresh key, UUID and prefix. Keep old slots and owner state while old requests or retained reads can reach them. |
+| Read exact version | Resolve the catalog revision, table ID and exact log version together. GET and verify the required logs/checkpoints and data objects, retaining them through the read and any pin. Reauthorize immediately before responding. Retry reads the same cut after reauthorization. A missing dependency fails the read. To issue a durable cut, establish a hold before collection, then CAS HEAD against the same pinned revision to select the exact cut and hold. A crash before selection leaves an expirable hold. After selection, replay the cut and retain its dependencies. |
 
-To issue a new retained cut, protect the dependencies from reclamation
-starting before collection. Pin HEAD, read the settled format cut (wait for
-Delta reservation resolution when capturing the current head), then CAS a
-cut record with those references against the same HEAD. On conflict release
-the attempt's hold and retry from a new pin. Before the CAS the retention owner can expire the attempt's hold. After
-it the cut owns the hold and retry replays that cut under current permission.
-An unavailable dependency fails the read. A lost streaming reply repeats
-the same retained read after reauthorization.
+### Normal-path write cost
 
-### Revoke write, drop and recreate
+Successful native staged route at `863c6fec`, with caller-bound replay
+enabled. Counts exclude authorization and other reads, audit, conflict
+recovery and physical data uploads.
 
-1. Resolve all affected IDs and freeze them in a keyed intent. CAS HEAD to
-   close admission for them, guard ID/format/placement and keep the intent
-   across restarts. Cover indirect grants and managed storage binding
-   revocations. Before this lands, old admissions can proceed. After it, new ones wait or
-   are refused. Permission publishers cannot advance HEAD past an unsettled
-   revoke. Tenant disable denies new admissions immediately and remains
-   in progress until all affected owners settle.
-2. **Delta:** CAS coordinator state closed with a fresh epoch and the exact
-   reserved slot, if any. A racing reservation either won before this CAS and
-   is captured or loses its predicate. If a slot is reserved, race a
-   create-only PUT of a valid Delta `commitInfo`-only no-op seal at that
-   exact slot. The seal carries the closure ID and obeys enabled timestamp
-   rules. GET and verify the winner. A data winner is recorded as published
-   before closure completes. A seal winner proves the old data PUT can never
-   win and consumes the physical version. Finalize either winner before
-   reopening. A crash after the close CAS leaves the captured slot for the
-   owner to settle. A lost seal reply leaves that same slot for verification.
-   Keep the slot occupied while a delayed PUT can arrive, including after drop.
-3. **Iceberg:** GET pointer bytes and token coherently. CAS the same selected
-   metadata to a closed pointer with a fresh epoch and revision. If a commit
-   wins first, reconcile it from retained selected publication evidence and
-   fence the new pointer. A verified closed pointer consumes every earlier
-   open predicate. The owner proves landed attempts from the retained chain
-   and settles the rest as refused after the fence. A lost CAS reply means
-   read and verify the closed pointer and closure ID. Keep the tombstoned
-   pointer and the evidence for each CAS that won before the fence.
-4. CAS HEAD to select the settled permission prefix for revoke, or tombstone
-   the exact ID and remove its name for drop. Record the new epoch and
-   settled cut. Keep outcome, audit and retention references. A lost reply replays the selected operation. After
-   revoke, open only still-writable placements under the new epoch. Callers
-   need a fresh allow under the new prefix. Acknowledge after verifying the
-   prefix and every affected fence. A drop leaves the binding closed. If a
-   placement changes, close the old one before selecting the new binding
-   and retain the old settlement evidence.
-5. Recreate performs the create protocol with a fresh key, UUID and prefix.
-   Reuse the name after the drop CAS. Recover the new create intent on a lost
-   reply. Old attempts and drop retries stay bound to the old UUID.
+| Stage request | Today | Milestone |
+| --- | ---: | ---: |
+| Stage actions PUT | 1 | 1 |
+| One-time lazy root bind CAS on an unbound owner | 0 or 1 | 0 |
 
-### Restore the root
+The indexed create provisions the coordinator up front. Current staging
+calls the coordinator's root binding before the payload PUT.
+`crates/arco-delta/src/coordinator.rs:548-558,754-779`.
 
-1. CAS HEAD to publish a keyed restore intent and close root admission. Freeze
-   the source revision and all current or target format owners, including
-   hidden creates and the old side of any transition. Keep their references.
-   The runner resumes the same source after a lost reply. New writes wait.
-2. Finish or cancel hidden bootstraps as above and settle every affected
-   owner using the same format barriers. Keep all owners closed. A crash
-   midway leaves the root closed and each completed barrier verifiable.
-3. CAS the earlier catalog content as a new revision with a higher restore
-   generation and fresh table epochs. Carry forward current permissions,
-   ownership protections, audit, bindings and retained receipts. Restore
-   catalog names and metadata with the latest settled data at each retained
-   current placement. Derive format-owned schema and partition metadata from
-   that cut. Keep historical cuts addressable through their pins. For a dropped ID, require the original tombstoned authority,
-   retained dependencies and current placement approval before restoring
-   it. Refuse if any required binding cannot be verified. Never roll back a
-   format pointer, log number or write predicate. A lost reply resolves
-   against the selected restore receipt. Reopen only restored active owners
-   under the selected generation, using exact owner CASes. Retry resumes
-   any missing reopen. Acknowledge after the required owners are verified.
-   Abandoning a restore requires a durable decision and reopening under
-   fresh epochs, after settling every owner already touched.
+| Keyed commit request | Today | Milestone |
+| --- | ---: | ---: |
+| Replay-index reservation PUT | 1 | 0 |
+| Coordinator reservation CAS, including the indexed caller binding | 1 | 1 |
+| Numbered log PUT | 1 | 1 |
+| Receipt PUT | 1 | 1 |
+| Finalization CAS | 1 | 1 |
+| Replay-index completion CAS | 1 | 0 |
+| **Total** | **6** | **4** |
 
-### Iceberg create, register, commit and drop
+`crates/arco-api/src/routes/delta.rs:406-417,570-599,644-664`,
+`crates/arco-catalog/src/delta_replay_index.rs:475-495,553-594`,
+`crates/arco-delta/src/coordinator.rs:622-645`.
+Forward settlement preserves the ordinary Delta log. It can serve Spark Delta
+and delta-rs path readers for supported table features. Writers publish
+through Arco. An alternative is to stage and CAS an epoch-bearing Delta
+catalog-managed ratification, then PUT the numbered log at materialization.
+That moves selection to the CAS and can replace reservation/finalization, but
+requires a catalog-managed client integration. Iceberg already checks its
+pointer epoch at selection.
+[Delta protocol](https://github.com/delta-io/delta/blob/master/PROTOCOL.md#catalog-managed-tables).
 
-- **Create:** use the hidden reservation and activation steps above.
-  Create-only PUT initial valid metadata at the allocated prefix, then the
-  closed pointer with that exact metadata identity and no pending update.
-  Verify both before the HEAD activation CAS. A crash or unclear reply is
-  recovered from the frozen intent and exact objects. On cancellation,
-  settle issued creates before releasing the name.
-- **Register:** reserve the name and exclusively claim the canonical placement
-  (CAS in HEAD for the approved, exclusively owned storage scope). GET a
-  pinned source metadata object and validate its UUID and referenced locations.
-  Freeze its identity in the intent. Preserve the native Iceberg UUID
-  and use the Arco UUID as the catalog and pointer key. Create-only PUT the
-  adopted immutable metadata and closed pointer, then activate as for create.
-  Before adoption the old owner must prove it has stopped publishing. Refuse
-  writable registration without that proof or on placement overlap. A retry
-  finds the claim, verifies the exact source and resumes the same adoption.
-  An abandoned claim stays closed until issued writes are settled. Register
-  overwrite requires a distinct fenced drop of the observed ID.
-- **Commit:** authorize and read the open pointer coherently. Validate REST
-  requirements and freeze the exact pointer token, epoch and metadata
-  identity in the durable attempt. Data and manifests must already exist.
-  Create-only PUT the proposed metadata. CAS the pointer on that frozen
-  token, selecting both the metadata and a reference to the attempt as
-  publication evidence. Preserve a chain of selected attempts across commits
-  and fences for replay. A crash before the CAS leaves staged metadata. One
-  after it leaves authoritative selected evidence. The format owner repairs
-  the outcome without moving the pointer. An unresolved CAS may compete only
-  on its original open token. Known stale bases require a newly authorized
-  request. Disable multi-table transaction publication for these bindings.
-- **Drop:** use the common close, pointer barrier and ID/format-guarded
-  tombstone. Retry finishes the original operation by ID. Purge requires
-  separate retention proof.
+Keep the reservation and retained receipts reachable by immutable table ID.
+For the milestone, placement is fixed and reclamation is off. Establish
+placement-independent replay before enabling relocation.
 
-## Fence choice and client impact
+## First milestone
 
-Recommend consuming the format's existing publication predicate. Delta
-fills the one outstanding numbered slot with a seal if the data PUT has
-yet to win. Iceberg changes the exact pointer token through a closing CAS.
-The same rule protects both formats and preserves their current publication
-points. A prepublication metadata recheck, lease expiry or staging token
-leaves a delayed storage request able to land.
+Create a named managed Delta table with version 0, append version 1 and read
+exactly version 1. Revoke SELECT and verify the next read is refused. Revoke
+MODIFY and verify a fresh request and an old decision paused before
+reservation are refused after the fence. Settle a reservation captured by
+the fence before acknowledging. Resume any stale process and verify it
+selects no new version after acknowledgment.
 
-- **Existing predicates:** Delta keeps one log PUT and its reservation and
-  finalization CASes. The durable binding and outcome are one create-only PUT
-  each (reuse the keyed replay record and receipts where possible). Iceberg
-  uses one attempt PUT, one metadata PUT, one pointer CAS and one outcome
-  PUT. Both read current catalog/authorization evidence, the owner state and the
-  staged input. The epoch check rides on those reads and writes. There is no
-  catalog HEAD write per data commit. Counts exclude staging, audit,
-  prerequisite fetches and conflict recovery. Delta closure adds a state CAS and, with an outstanding
-  reservation, a competing log PUT plus settlement. Iceberg closure adds
-  a pointer CAS, with retries if commits win first. Spark Delta and delta-rs path readers can in principle
-  read ordinary logs with a valid no-op version, subject to their table
-  features. Qualify the seal with both. Delta writes use Arco's staged commit
-  route or an adapter to it. Iceberg Java RESTCatalog (including Spark) and
-  PyIceberg REST can use server-side pointer publication with ordinary REST
-  requirements and stage files in storage. Exact retries require a compatible
-  caller key. Qualify each supported client and version.
-- **Epoch checked at selection:** use the same epoch-bearing selector CAS
-  for both formats. Iceberg keeps the pointer. Delta must use catalog-managed
-  ratification: stage the commit, CAS a selector that carries the epoch and
-  next ratified version, and materialize the numbered JSON after ratification.
-  The selector then chooses visibility, even before materialization. This
-  keeps one selection CAS and adds a post-selection log PUT per Delta commit
-  if eagerly publishing, or defers that PUT to recovery/materialization.
-  The ratification CAS can replace reservation and finalization in that
-  design. Iceberg's request count stays the same. Delta clients need
-  `catalogManaged` support and an integration with Arco's catalog. Ordinary
-  Spark Delta and delta-rs path clients are outside that interface. Iceberg
-  REST clients keep their existing interface. A plain create-only Delta PUT
-  cannot match an epoch on another object.
-  [Delta protocol](https://github.com/delta-io/delta/blob/master/PROTOCOL.md#catalog-managed-tables)
-  and [Iceberg spec](https://iceberg.apache.org/spec/#optimistic-concurrency).
+| Item | Required slice |
+| --- | --- |
+| 1.1a | One revision can change the permission position and table rows together. Row values are versioned and unknown versions are refused. |
+| 2.4a | Hidden name reservation, creating and active rows, UUID, placement, lifecycle epoch and keyed create intent. |
+| 2.7a | Permission selection and durable revoke intent in one CAS, separate SELECT and MODIFY behavior, and per-owner settlement and acknowledgment. |
+| 2.7b | One approved managed root, immutable placement binding, approved credential and external location for governed reads, and server access through settlement without client publication rights. |
+| 3.1a | Open versioned coordinator at bootstrap, valid version 0, validated stage/reserve/publish with a durable caller binding, exact replay and settle-forward fencing. |
 
-The guarantee covers publication through Arco. Writers with direct
-publication credentials can bypass it: a Delta writer can create a later
-log slot, and a writer able to modify the Iceberg pointer can replace it.
-Credentials able to overwrite or delete selected dependencies can also
-break exact reads. Previously issued credentials follow provider revocation
-and expiry. Give clients only staging/data rights that exclude publication
-objects and overwrite/delete of selected files. Uncontrolled external placements
-are read-only for this contract.
+3.3a supplies the governed exact descriptor and read. Defer drop/recreate,
+relocation, Delta preview, other writers, public retained-cut tokens,
+Iceberg and restore. Keep alternative publication routes and reclamation
+disabled for these tables. Restore remains a default gate.
 
-## First milestone and verification
+Fault tests cover both sides of the hidden reservation, bootstrap PUTs and
+activation CAS, then duplicate create and name reuse. Pause before and after
+reservation, publication, receipt and finalization, including lost replies
+at each write. Exercise a stale CAS, a stale decision against a freshly
+loaded owner, a reservation winning before the closer, competing identical
+PUTs, different winner bytes and missing/corrupt staging. Interrupt the
+revoke after HEAD selection and each batched owner advance. Use a scope
+larger than 16 cells and verify unrelated grants and revokes complete while
+one owner is held. Exercise SELECT revocation during an exact read and
+before replay disclosure. Qualify coherent reads and conditional writes
+on the target provider before enabling it.
 
-Implement one named managed Delta path over 2.4a and 2.7a/b: create with
-version 0, append version 1, read exactly version 1, revoke MODIFY, then
-refuse both a fresh write and a paused old publication. Include caller-bound
-replay, one approved root, durable revoke recovery and an exact governed
-descriptor through the retained files. Keep reclamation off for this
-milestone. Defer drop/recreate, relocation, Delta preview and alternate
-writers, Iceberg, public retained-cut tokens and restore. Keep other
-publication paths disabled for these tables. Restore remains a default gate.
+## Proposed ADR wording
 
-- Inject crash and lost reply immediately before and after the create
-  reservation, each bootstrap PUT, activation, and open. Retry the same key
-  and race different keys on the same name.
-- Pause or lose replies at attempt binding, reservation, log PUT/pointer CAS,
-  outcome write and finalization. Test both data and barrier winners,
-  delayed delivery after acknowledged revoke/drop/restore, orphan staging,
-  key/body/caller mismatch, and recovery after the owner moves.
-- Interrupt closure before and after its root CAS, each format fence, policy
-  selection/tombstone/restore CAS, and each reopen. Race an old reservation,
-  a stale Iceberg retry, same-name recreation, an in-flight create and a
-  pending identity disable. Verify old outcomes with current authorization.
-- Read N after N+1, when a no-op wins, after drop or restore, and with a
-  stale or missing dependency. Race authorization with response start and
-  verify pins prevent reclamation. Verify actual clients parse the seal and
-  REST clients distinguish commit conflict from an unknown outcome.
-- Qualify coherent reads, conditional conflict, delayed/lost replies and
-  non-reuse on the target provider before enabling it. Deny alternate
-  publication paths and verify staging credentials cannot issue either
-  publication request.
-
-## Owner decisions and ADR follow-up
-
-- **Delta seal interoperability.** Default to a valid no-op version on the
-  native log. Require Spark Delta and delta-rs read proof before relying on
-  it. If supported clients reject the seal, settle the captured commit
-  before acknowledging closure until catalog-managed ratification is ready.
-- **Restore semantics.** Restore catalog content with the latest settled
-  format cut. Expose historical data through exact reads. Require a separate
-  format operation for logical data rollback.
-- **Iceberg registration and replay.** Start with exclusive handoff and no
-  overwrite. Use Arco identity for routing and preserve the native UUID.
-  Require canonical UUIDv7 on routes promising exact retries. Qualify clients
-  that supply it before claiming exact retry interoperability.
-- **Multi-table Iceberg.** Keep it disabled until the transaction record is
-  also fenced or a separate ADR defines how it participates.
-
-Clarify ADR-049 section 8 so acknowledgment of a data-write revoke requires
-both HEAD coverage and verified format fences. Clarify section 7 that a root
-restore preserves format publication history and needs a separate data
-rollback operation. Clarify section 9 that a Delta fence may consume a
-no-data log version before acknowledgment, and that enabling Iceberg
-multi-table transactions would need a decision about the transaction record
-as a publication authority. Update the ADR status from Proposed to Accepted
-if the merge was the acceptance decision.
+- **Section 8.** A data-write revoke is acknowledged only after HEAD covers
+  it and every affected format fence is verified. Settling a commit reserved
+  before its fence closed completes that commit. It is not a newly selected
+  change.
+- **Section 7.** A root restore keeps each table's latest settled data.
+  Rolling data back is a separate format operation.
+- **Section 9.** A Delta fence settles its one reserved version before
+  acknowledgment.

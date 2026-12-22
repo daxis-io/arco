@@ -6335,11 +6335,6 @@ impl CatalogWriter {
     /// - Table doesn't exist
     /// - `opts.if_match` doesn't match current version
     /// - Lock acquisition or storage operations fail
-    #[allow(
-        clippy::manual_let_else,
-        clippy::single_match_else,
-        clippy::too_many_lines
-    )]
     pub async fn update_table(
         &self,
         namespace: &str,
@@ -6358,6 +6353,11 @@ impl CatalogWriter {
     ///
     /// Returns `PreconditionFailed` when the identity changed after
     /// authorization, and the same errors as [`Self::update_table`].
+    #[allow(
+        clippy::manual_let_else,
+        clippy::single_match_else,
+        clippy::too_many_lines
+    )]
     pub async fn update_table_expecting(
         &self,
         namespace: &str,
@@ -6905,7 +6905,6 @@ impl CatalogWriter {
     /// Returns an error if:
     /// - Table doesn't exist
     /// - Lock acquisition or storage operations fail
-    #[allow(clippy::manual_let_else, clippy::single_match_else)]
     pub async fn drop_table(&self, namespace: &str, name: &str, opts: WriteOptions) -> Result<()> {
         self.drop_table_expecting(namespace, name, &TableExpectation::Unchecked, opts)
             .await
@@ -6918,6 +6917,7 @@ impl CatalogWriter {
     ///
     /// Returns `PreconditionFailed` when the identity changed after
     /// authorization, and the same errors as [`Self::drop_table`].
+    #[allow(clippy::manual_let_else, clippy::single_match_else)]
     pub async fn drop_table_expecting(
         &self,
         namespace: &str,
@@ -7169,11 +7169,6 @@ impl CatalogWriter {
     /// # Errors
     ///
     /// Returns the same errors as [`Self::drop_table`].
-    #[allow(
-        clippy::manual_let_else,
-        clippy::single_match_else,
-        clippy::too_many_lines
-    )]
     pub async fn drop_table_in_schema_transaction(
         &self,
         catalog: &str,
@@ -7200,6 +7195,11 @@ impl CatalogWriter {
     /// Returns `PreconditionFailed` when the identity changed after
     /// authorization, and the same errors as
     /// [`Self::drop_table_in_schema_transaction`].
+    #[allow(
+        clippy::manual_let_else,
+        clippy::single_match_else,
+        clippy::too_many_lines
+    )]
     pub async fn drop_table_in_schema_transaction_expecting(
         &self,
         catalog: &str,

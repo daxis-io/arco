@@ -50,7 +50,7 @@ inside receipts and audit rows can contain any text. There the only escapes are
 
 `scope` is the authenticated storage prefix, for example
 `tenant=acme/metastore=main`. It has at most 256 bytes. The domains are `page`, `pack`, `pack-index`,
-`checkpoint-page`, `value`, `commit` and `read-token`. A digest
+`checkpoint-page`, `value`, `commit`, `read-token` and `principal`. A digest
 therefore proves scope and type as well as content.
 
 **Object ID and attempt ID.** 128 random bits as 32 lowercase hexadecimal
@@ -231,11 +231,13 @@ the hexadecimal key. Families of the records tree are plain text.
 
 | Tree | Family | Key | Longest |
 |---|---|---|---|
-| Catalog | Catalog, schema or table row. A table row contains all columns | `kv/` hex(1, kind, ID) | 83 |
+| Catalog | Catalog, schema or table row: name, parent, comment, and the properties that belong to the catalog | `kv/` hex(1, kind, ID) | 83 |
 | Catalog | Name of a catalog, schema or table | `kv/` hex(2, kind, parent ID, name) | 597 |
-| Records | Receipt | `receipt/<32 hex of the UUID key>` | 40 |
+| Records | Receipt | `receipt/<32 hex of the UUID key>/<principal digest>` | 105 |
 | Records | Audit row | `audit/<revision, 20 digits>/<command, 2 digits>` | 29 |
 | Records | Object guard | `guard/<kind digit>/<ID>` | 136 |
+| Records | Table format state: recorded cut, columns, partitioning | `table/<ID>` | 134 |
+| Records | Durable intent of a create, revoke or restore, with its progress | `intent/create/<ID>`, `intent/revoke/<ID>`, `intent/restore/<ID>` | 143 |
 | Records | Governed path of a table | `path/table/<path>` | 640 |
 | Records | Governed path of an external location | `path/location/<path>` | 640 |
 | Records | Governed path of a managed root | `path/root/<path>` | 640 |
@@ -251,17 +253,33 @@ other IDs. UUIDs have 36. A new family needs a line in this table, its tree and 
 longest key before it is used.
 
 **Why these are records.** Restoring any of them could bring back access that was
-withdrawn, or free storage that is still in use.
+withdrawn, free storage that is still in use, or pair old columns with newer files.
 
 - An **object guard** is written when a catalog, schema or table is created. It
-  holds the current owner and, for a table, its placement, publication fence and
-  release state. Authorization reads the owner from here. An owner in a catalog row
-  is information only. A drop marks the guard and does not remove it.
+  holds the current owner and, for a table, its placement, lifecycle state and
+  epoch, and release state. Authorization reads the owner from here. An owner in a
+  catalog row is information only. A drop marks the guard and does not remove it.
+- The **table format state** holds what Arco derives from the settled state of the
+  Delta or Iceberg table: the recorded cut, the columns and the partitioning. They
+  are one value and always change together. The catalog row never repeats them.
+- An **intent** makes an operation of several steps resumable. It holds the target
+  and bounded progress. The live reservation of a table commit is not here. It stays
+  with the format owner, as do the lowest permission and identity positions that the
+  owner accepts.
 - A **path** row stays until the table's data is released, also after a drop or a
   restore that removes the table's name. Another table cannot take the path.
 
-**Governed paths.** The path is the canonical URI with a final `/`. Each byte is
-encoded alone:
+**Authorization reads one HEAD.** A request takes both trees and `permissions` from
+one pinned HEAD. A read of an older revision finds the data by object ID in the trees
+of that revision, including the format state of that time. It is authorized with
+the *current* guard, permissions and tenant identity. A missing guard, or one
+that says the object is released, is a refusal, also for old revisions. The final
+check before the answer is sent pins HEAD again.
+
+**Governed paths.** The path is the canonical URI with a final `/`, as path
+normalization returns it. Normalization runs once, before this encoding, and decides
+which spellings are the same path. The row holds the canonical URI, so the key is never
+decoded. Each byte is encoded alone:
 
 | Byte | Encoding |
 |---|---|
@@ -280,10 +298,23 @@ of another exactly when the paths are. A test checks all 256 words.
 An encoded key above 640 characters is refused before any write, as permanent. The
 longest path is 629 characters for a table and 626 for a location.
 
-*Overlap checks take two searches.* Paths within one family never contain each
-other. If A contains P, then every key between A and P also starts with A. So the
-only possible ancestor of P is the nearest key before it, and the only possible
-descendant needed is the nearest key after it. No read per path segment is needed.
+*Finding overlaps takes two searches in each family.* Paths within one family never
+contain each other. If A contains P, every key between A and P also starts with A.
+So for a new path P
+
+- the first key at or after P is P itself, or the only candidate inside P,
+- the last key before P is the only candidate that contains P.
+
+No read per path segment is needed. The final `/` keeps `/a/` apart from `/ab/`.
+
+| New path | Must not equal, contain or lie in | Must lie strictly inside |
+|---|---|---|
+| Table in managed storage | Any other table | Its approved managed root, read by ID |
+| Table in an external location | Any other table | One external location |
+| Managed root or external location | Any table, managed root or external location | - |
+
+A root or location cannot be removed while a table path lies in it. So a table path
+always has exactly one root or location above it.
 
 ## 6. Packs and checkpoints
 
@@ -304,7 +335,7 @@ for a readable revision is corruption.
 **Pointer:** `{"object":id,"offset":u64,"bytes":u64,"digest":digest,"level":u8,
 "count":u64,"first":u64,"last":u64}`. `count` is the number of packs below. `offset` counts from the start of the checkpoint object.
 `digest` uses the domain `checkpoint-page`. Entries must cover the pointer's range
-without gaps. A page has at most 65,536 bytes and level at most 3. A checkpoint
+without gaps, and their counts must add up to `count`. A page has at most 65,536 bytes and level at most 3. A checkpoint
 object has the metadata `{"scope":string,"base":u64}` and at most 1,048,576 bytes. Its
 payload is the new checkpoint pages, children first. Unchanged pages stay in
 older objects.
@@ -319,7 +350,9 @@ older objects.
 
 Consolidation can also replace packs inside the checkpoint. Pages there keep at
 least 64 entries, except on the right edge and in the root, and are joined and
-shared as in section 5. A tree of level 4 would then have at least 64^4 = 16,777,216
+shared as in section 5. The two packs can lie in different pages, so one consolidation
+changes up to 3 pages on each level below the root: the two that hold the packs, and a
+sibling. A tree of level 4 would then have at least 64^4 = 16,777,216
 packs, above the limit of section 12, so level 3 is enough.
 
 **Both packing and checkpointing are needed to keep writing.** Without checkpoints a
@@ -463,6 +496,11 @@ because they depend on the format. All must hold. Age alone is never a reason.
 3. **No admitted reader needs it.** Readers that pinned an older HEAD are finished or
    protected. How this is proved is part of item 5.2.
 
+**What a successor may select.** A HEAD write may only select objects that its
+predecessor reaches, or that were created for this very write. The predecessor
+reaches everything that a readable revision needs, so a restore keeps to this.
+Without this rule an old, unselected object could come back after rule 1 was checked.
+
 An object that belonged to HEAD earlier and was replaced by packing or
 consolidation passes rule 1 at once, so rules 2 and 3 decide. An upload that lands
 late, after a scan, is found by the next scan and judged by the same rules.
@@ -498,7 +536,16 @@ declared as 5 minutes. Revision k may be trimmed only when revision k+2 exists a
 now >= committed_at_ms(k+2) + retention_ms + 2 x D
 ```
 
-So `history.oldest` may become n only when this holds for n-1.
+So `history.oldest` may become n only when this holds for n-1, **and** nothing still
+needs a revision below n: no durable pin, capture, receipt, undelivered audit row or
+unresolved outcome. Without proof for one of them, `oldest` does not move.
+
+- *Audit rows and receipts.* A receipt is never removed before its audit row
+  (section 11), and audit rows are ordered by revision. So the first audit row gives
+  the lowest revision that either of them needs.
+- *Pins and captures.* A pin or capture is registered in the root before the
+  protection of its source ends. A token alone protects only until it expires.
+- *Unresolved outcomes.* Item 3.6 builds trimming and must bring this proof.
 
 *Why no token breaks.* A token for k as the current revision was timed before its
 issuer pinned a HEAD that still showed k, so before k+1 was published. The writer of
@@ -523,50 +570,66 @@ retention_ms`, and times never go down, so the same rule covers it.
 
 ## 10. Restore
 
-A restore is one ordinary commit with an exact HEAD write. It
+A restore brings back catalog names and catalog metadata. It never moves table data
+back. Placement, lifecycle and everything derived from the settled format state
+(columns, partitioning, recorded cut) come from the records tree, so a restored table
+has its latest settled data with the columns that match it. Rolling data back is a
+separate commit in the table format.
 
-1. takes the **catalog** Ref from the root of a readable earlier revision,
-2. keeps the current **records** Ref and adds only its own receipt and audit row,
-3. gets a new, higher revision and commit ID, and raises `restore_generation`.
+| Step | Effect |
+|---|---|
+| 1. Freeze | A commit writes the restore intent. It names the source revision, and new changes are refused from here on |
+| 2. Settle | The format owner of every affected table is fenced and its open commit settled, in bounded steps. Ordinary commits record the settled cuts and columns, the closed state and the progress |
+| 3. Select | One commit takes the **catalog** Ref from the source root and keeps the **records** Ref, plus its own changes: the intent, a receipt and an audit row. It gets a new, higher revision and commit ID, and raises `restore_generation` |
+| 4. Reopen | Tables that the restored catalog contains, and whose guard and data are still valid, are reopened in bounded steps. Others stay closed |
 
-Its size does not depend on the size of the catalog. Current receipts, undelivered
-audit rows, owners, storage access and path protection stay as they are. The reused
-pages keep their Refs, and coverage from revision 0 keeps them findable.
+Only step 3 has a fixed size. Steps 2 and 4 take work for every affected table. The
+restore is acknowledged after step 4. A crash resumes from the intent. The source
+root must still be readable, and the intent protects it like a pin. The reused pages
+keep their Refs, and coverage from revision 0 keeps them findable.
 
 - Every version that a client can send back in a precondition contains both
   `restore_generation` and the cell's generation. A version from an earlier restore
   generation is refused.
 - An attempt records the restore generation it pinned. It must not pin a HEAD of a
   later generation and publish.
-- A table's data commits are bound to its guard and the restore generation, so
-  commits from before the restore do not pass. Settling writers that are already
-  running is item 3.0 and comes before the restore is selected.
-- A restored table row is usable only if its guard still holds the same table ID and
-  its data is not released. Otherwise access is refused.
-- A table that the restore removes keeps its guard and path. Its data can be released
-  only by a later command.
+- A restored table row is usable only if its guard has the same table ID, is open and
+  is not released. Otherwise access is refused.
+- A table that the restore removes loses its name and stays closed. It keeps its
+  guard, format state, path and data. Only a later command can release them.
+- The engine provides step 3. Items 3.0 and 3.7 build the others.
 
 ## 11. Receipts and audit rows
 
 PR B writes these. The encodings are fixed here.
 
-**Receipt**, the value of `receipt/<key>`:
+**Receipt**, the value of `receipt/<key>/<principal digest>`:
 
 ```text
 {"version":1,"key":uuid,"principal":string,"family":string,
  "request_digest":digest,"commit_id":digest,"revision":u64,"command":u8,
- "restore_generation":u64,"replayable_until_ms":i64,
- "result":null | {"type":string,"body":JSON object}}
+ "restore_generation":u64,"target":string,"replayable_until_ms":i64,
+ "result":{"type":string,"object":string|null,"digest":digest}}
 ```
 
-- `key` is the caller's canonical UUIDv7. Its time order keeps new receipts next to
-  each other, so that they share pages.
-- `principal`, `family` and `request_digest` are the binding. A retry must match all
-  three. Each mismatch gives the same conflict error, so it does not show whether
-  the command ran. The scope is bound by the page digests.
-- `result` is the frozen response. If the row would pass 2,048 bytes, `result` is
-  `null` and the cell's `object` has the same JSON object, with type
-  `receipt-result.v1`. `null` without an object is corruption.
+- `key` is the caller's canonical UUIDv7. It comes first in the row key, so new
+  receipts are near each other and share pages.
+- The principal digest has the domain `principal` and covers the principal's bytes.
+  Because it is part of the row key, two callers can use the same UUID, and neither
+  can see or block the other.
+- `family` and `request_digest` are bound in the row. The same caller with another
+  family or body gets a conflict. The scope is bound by the page digests.
+- `target` is the immutable object on which the original request was authorized, as
+  type and ID. A replay is authorized on that object, even if its name now belongs to
+  another one.
+- `result` does not contain the response. It names the object and has the digest of
+  the exact response bytes. A replay builds the response again from the receipt and
+  the object's rows at `revision`, and compares the digest. `type` names the versioned
+  rule for this. `object` is `null` if the receipt is enough, for example after a drop.
+  Trimming keeps the revision as long as the receipt exists.
+- A key without a receipt is admitted only while its own time is inside the admission
+  window of ADR-049 section 7. A receipt is kept until no server can still admit its
+  key and every attempt for it has settled.
 - `expires_at_ms` of the cell equals `replayable_until_ms`.
 - A request without a key gets no receipt. The server does not invent one.
 
@@ -575,20 +638,17 @@ PR B writes these. The encodings are fixed here.
 ```text
 {"version":1,"commit_id":digest,"revision":u64,"command":u8,
  "restore_generation":u64,"receipt":uuid|null,"operation_id":uuid,
- "principal":string,"family":string,"request_digest":digest,
- "occurred_at_ms":i64,"identity":string,
+ "principal":string,"family":string,"request_id":string,
+ "request_digest":digest,"occurred_at_ms":i64,"identity":string,
  "permissions":{"sequence":u64,"event_id":string},
  "decisions":[Decision, ...]}
-Decision = {"id":string,"at_ms":i64,"request_id":string,"securable":string,
-            "privilege":string,"allow_via":string,"reason":string,
-            "operation":string}
+Decision = {"id":string,"at_ms":i64,"securable":string,"privilege":string,
+            "allow_via":string,"reason":string}
 ```
 
 - `identity` is the tenant identity revision and `permissions` the ledger prefix that
-  the decision used. There are 1 to 8 decisions, all of them allows, because a refused
-  command publishes nothing.
-- If the row would pass 2,048 bytes, `decisions` is empty and the cell's `object` has
-  the array, with type `audit-decisions.v1`.
+  the decision used. There is at least one decision, and all are allows, because a
+  refused command publishes nothing.
 - Everything is structured JSON. No part is a list of byte numbers.
 - The exact identity for delivery and removal is the commit ID and the command
   number. Delivery reads rows in key order, which is commit order.
@@ -598,8 +658,16 @@ is confirmed, and with it the receipt named in `receipt` when that has expired a
 attempt for it is unresolved. An audit row whose receipt cannot go yet also waits, so
 no second search is needed. Cleaning is an ordinary commit in the records tree only.
 
-`principal` has at most 256 bytes. `family`, `privilege`, `operation`, `allow_via` and
-`reason` have at most 64 each.
+**Neither row ever uses a large value.** Both must fit in 2,048 bytes. These limits
+apply to the length after JSON encoding: `principal` 256; `target` and `securable` 138;
+`event_id` and an object ID 128; `family`, `request_id`, `identity`, `reason` and a
+result `type` 64; `privilege` and `allow_via` 32; a decision `id` 26.
+
+- A receipt then has at most 1,148 bytes.
+- An audit row has at most 1,113 bytes without decisions and 387 for each one. Two
+  always fit. With IDs and names as they are today, one decision takes about 200
+  bytes, so four fit. Present commands make one. A command whose row would be larger
+  is refused before any write, as permanent.
 
 ## 12. Limits
 
@@ -610,7 +678,7 @@ no second search is needed. Cleaning is an ordinary commit in the records tree o
 | Inline value | 2,048 bytes before base64 |
 | Object names in the catalog | 255 bytes |
 | Large value object | 4,194,304 bytes with its frame |
-| Large values written per command | 2 |
+| Large values written per command | 1 |
 | Units per command, both trees together | 16. An insert or update is 1 unit, a removal is 2 |
 | Different keys read or written per command | 32. A removed key counts twice |
 | Commands per revision | 64, and the joining rule below |
@@ -621,21 +689,29 @@ no second search is needed. Cleaning is an ordinary commit in the records tree o
 | Pack | 4,194,304 bytes, 98,304 of index, 900 pages, 64 roots |
 | Checkpoint object | 1,048,576 bytes |
 
-A catalog object takes 2 cells in the catalog tree and one guard in the records
-tree, so the format holds more than 5,000,000 objects. This is a limit of the
+An object takes 2 cells in the catalog tree and at most 3 in the records tree (guard,
+format state and path of a table), so the format holds at least 5,000,000 objects. This is a limit of the
 encoding. Only the sizes that tests cover are claimed to work.
 
 A request above a per-command limit is refused before any write, as permanent. A
 full HEAD, tree or checkpoint is refused as temporary. The two are different errors.
 
-**Columns.** All columns of a table are one value in the table row. It is inline
+**Columns.** All columns of a table are one value in its format state row. It is inline
 while the row fits in 2,048 bytes, otherwise one large value of type
 `table-columns.v1`. There is no cell for each column, so a table with 1,000 columns
 is still one unit. A table whose columns pass 4 MiB is refused as permanent.
 
+**Uploads per commit.** Columns are the only part that can spill. Any other row above
+2,048 bytes, for example one with very long properties, is refused before any write, as
+permanent. So a commit uploads at most one columns object for each of its commands,
+one pack, and HEAD. The columns and the pack do not depend on each other and are sent
+at the same time. There are never more than two steps in sequence: the immutable
+objects, then HEAD.
+
 **Units in practice.** Create schema: object, name, guard, receipt, audit = 5.
-Create table also writes a path = 6. Rename: object, remove name, new name, receipt,
-audit = 6. Drop: remove object, remove name, guard, receipt, audit = 7.
+Create table: also format state and path = 7. Rename: object, remove name, new name,
+receipt, audit = 6. Drop: remove object, remove name, guard, receipt, audit = 7. A
+create in several steps also writes its intent.
 
 ### Read budgets
 
@@ -647,8 +723,12 @@ Each kind of read has its own budget. HEAD reads are not included.
 | Range: one page of a list | 256 reads, 16,777,216 bytes | Returns the rows so far and a cursor. One key costs less than the budget, so each page makes progress |
 | Large values: one command or request | 4 objects, 16,777,216 bytes | Refused before the first read, because the sizes are in the references. A list does not read them |
 | Recovery: one unclear commit | 2 HEAD reads and one read-back for each uploaded object, then a new point budget for each command | Outcome stays unclear |
-| Maintenance: one checkpoint | 4 reads, 262,144 bytes | - |
-| Maintenance: one consolidation | 2 packs, 8,388,608 bytes, and one checkpoint path | - |
+| Maintenance: one checkpoint | 4 reads, 128,742 bytes. Writes at most 8 pages, 257,484 bytes | - |
+| Maintenance: one consolidation of packs in HEAD | 2 packs, 8,388,608 bytes. Writes one pack | - |
+| Maintenance: one consolidation in the checkpoint | 12 reads, 8,714,366 bytes: 2 packs and 10 checkpoint pages. Writes one pack and at most 10 pages, 325,758 bytes, in one checkpoint object | Pairs whose union passes a pack limit are left alone |
+
+The 10 checkpoint pages are the root and 3 on each of the 3 levels below it. The same
+number is written, because joining and sharing never leaves more pages than it read.
 
 A point lookup of more than 32 keys is split by the caller at the same revision.
 
@@ -665,7 +745,9 @@ So the level is at most 7, and no command can raise it further.
 
 **Pages written.** A unit changes at most one page on each level: an insert changes
 one page, which may be cut in two, and a removal changes two siblings and counts as
-two. The bytes of a cut page stay the same apart from the new wrapper.
+two. The bytes of a cut page stay the same apart from the new wrapper. The table
+charges this wrapper (16 bytes) and one more child Ref to every unit on every level,
+and to both trees a cut of the root and a new root above it.
 
 | Part | Bytes |
 |---|---|
@@ -679,21 +761,27 @@ It has at most 2 x 16 x 7 + 6 = 230 pages. The writer reserves 3,145,728 bytes.
 **Object.** A pack has 4,194,304 - 98,304 = 4,096,000 bytes for pages. The recent
 pages take less than 262,144. That leaves 3,833,856, so the largest command fits
 whatever HEAD holds. With 512 recent pages it has at most 742, below 900. The index
-needs at most 93,766 bytes with 900 pages, 9 roots and the longest scope.
+needs at most 93,764 bytes with 900 pages, 9 roots and the longest scope.
 
 **HEAD afterwards.** With 16 packs, a checkpoint, no recent roots and no pages, HEAD
-has at most 8,895 bytes. The metadata limits cannot all be used at once: whichever is
+has at most 8,896 bytes. The metadata limits cannot all be used at once: whichever is
 reached first turns the commit into a packed one.
 
 **Groups.** A further command joins a revision only while recent and staged pages
 together have at most 950,272 bytes and 670 pages. A largest command then still fits.
+
+**Every output is checked before the first upload.** The writer renders HEAD, the pack,
+the checkpoint object and each large value completely and checks each limit. A commit
+that does not fit has sent nothing.
 
 **Capacity is reserved before a command is admitted.**
 
 - *Packs.* Maintenance leaves one of the 16 places free and starts before it is used.
   If all are used, a commit that needs one is refused as temporary. The root is never
   stuck: a checkpoint needs no free place, only makes HEAD smaller, and frees up to 16.
-- *Checkpoint.* A new pack is admitted only if the checkpoint's `count` plus the packs
+- *Checkpoint.* The `count` in HEAD is used only after the checkpoint page it points to
+  was read and its entries add up to it. A server does this once for each checkpoint.
+  A new pack is admitted only if this count plus the packs
   in HEAD, including the new one, is at most 2,097,152. So every pack in HEAD has a
   place in the checkpoint. When this is reached, commits that need a pack are refused
   as temporary. Consolidation of neighbouring packs frees places in steps that are
@@ -733,7 +821,7 @@ not encodings.
 | `mode`, `write` | Final | - |
 | `restore_generation` | Writes 0, carries any value | Restore (3.7) raises it |
 | `permissions` | Writes `null`, carries any value | PR B writes the settled prefix. From then on catalog routes refuse `null`. Until then only test code writes catalog commands |
-| Two trees in each root | Final. The engine writes both and restores the catalog tree in a test | PR B puts each family in its tree. 3.7 builds the restore command |
+| Two trees in each root | Final. The engine writes both and can select an earlier catalog tree | PR B puts each family in its tree. 3.0 and 3.7 build the other restore steps |
 | `history.oldest` | Writes 0, refuses reads of older revisions, carries any value | 1.1b raises it |
 | `history.retention_ms` | Writes the default | 1.1b |
 | Packs without old roots | Reads them | 1.1b and 1.1c write them |
@@ -776,7 +864,7 @@ Scope `tenant=acme/metastore=main`, allocation
 
 1. *A deleted key is stored as a cell without a value* (section 3), and *deleted cells
    leave the tree by an ordinary commit* (section 5). This format removes the cell at
-   once. Section 5 above gives the reason.
+   once. Section 5 above gives the reason. An emptiness check is one search.
 2. *Keys keep the present hexadecimal form* (section 4). Only the catalog tree does.
    Hexadecimal doubles a governed path, and a hash of it would lose the search for
    overlapping paths.
@@ -801,13 +889,17 @@ Scope `tenant=acme/metastore=main`, allocation
 7. One cell is written by at most one command of a revision.
 8. The key limit falls from 1,024 to 640. Longer governed paths are refused.
 9. `retention_ms` is stored and can only be raised.
-10. Owners, storage access and bindings are in the records tree. The ADR asks that a
-    restore keeps current permissions. An owner has access, so an owner in the catalog
-    tree would return with the old content.
+10. Owners, storage access, bindings and table columns are in the records tree. The
+    ADR asks that a restore keeps current permissions. An owner has access, so an owner
+    in the catalog tree would return with the old content. Old columns would not match
+    the table's settled data.
+11. Receipts and audit rows have a fixed largest size and are never stored outside the
+    tree. A receipt has the digest of the response and not the response.
 
 **Costs to know**
 
-11. A packed commit uploads up to 256 KiB of recent pages again.
-12. A read of a page in a cold pack also reads that pack's index, up to 96 KiB.
-13. The guard adds one cell to each create.
-14. The last superseded revision of an idle root stays readable longer than promised.
+12. A packed commit uploads up to 256 KiB of recent pages again.
+13. A read of a page in a cold pack also reads that pack's index, up to 96 KiB.
+14. The guard adds one cell to each create, and a table also has a format state row.
+15. A replay reads the object's rows at the original revision, not only the receipt.
+16. The last superseded revision of an idle root stays readable longer than promised.

@@ -10,7 +10,7 @@ use ulid::Ulid;
 
 #[allow(clippy::significant_drop_tightening)]
 #[path = "../../../arco-flow/examples/operator_owned_dispatcher/persistent_flow_backend.rs"]
-mod persistent_flow_backend;
+pub(super) mod persistent_flow_backend;
 
 const INTENT: &str = "proof/alpha";
 const KEY: &str = "keyed-terminal-replay";

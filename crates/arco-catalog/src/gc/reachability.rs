@@ -532,8 +532,7 @@ impl<'a> RetainedAuthorityRoots<'a> {
 
 /// Deterministic exact-object and prefix protection computed before deletion.
 ///
-/// Declared `pub` inside the crate-visible `gc::reachability` module: its
-/// effective visibility is crate-only.
+/// Exposed to integration tests through the `test-utils` feature.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ProtectionSet {
     exact_objects: BTreeSet<String>,
@@ -541,11 +540,14 @@ pub struct ProtectionSet {
 }
 
 impl ProtectionSet {
-    pub(crate) fn protects_object(&self, path: &str) -> bool {
+    /// Returns whether an exact object or one of its prefixes is protected.
+    #[must_use]
+    pub fn protects_object(&self, path: &str) -> bool {
         self.exact_objects.contains(path)
             || self.prefixes.iter().any(|prefix| path.starts_with(prefix))
     }
 
+    #[cfg(test)]
     pub(crate) fn protects_prefix(&self, prefix: &str) -> bool {
         let canonical = canonical_prefix(prefix);
         self.prefixes
@@ -637,7 +639,7 @@ pub(super) fn build_protection_set(
             #[cfg(feature = "experimental-indexed-capture")]
             RetentionTarget::ExperimentalIndexedCapture(_) => {}
             // The inventory loader has authenticated and discarded the closure.
-            // These objects are outside generic GC and Full repair namespaces.
+            // These objects are outside the Full repair namespaces.
             RetentionTarget::Maintenance(_) | RetentionTarget::ManagedDeltaSnapshot { .. } => {}
         }
     }

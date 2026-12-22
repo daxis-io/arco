@@ -100,10 +100,17 @@ pub(crate) fn request_context_from_headers(
     headers: &HeaderMap,
     state: &AppState,
 ) -> Result<RequestContext, ApiError> {
+    let debug_allowed = state.config.debug && state.config.posture.is_dev();
+    request_context(headers, state, debug_allowed)
+}
+
+fn request_context(
+    headers: &HeaderMap,
+    state: &AppState,
+    debug_allowed: bool,
+) -> Result<RequestContext, ApiError> {
     let request_id = request_id_from_headers(headers).unwrap_or_else(|| Ulid::new().to_string());
     let idempotency_key = header_string(headers, "Idempotency-Key");
-
-    let debug_allowed = state.config.debug && state.config.posture.is_dev();
 
     let (tenant, workspace, user_id, groups) = if debug_allowed {
         let tenant = header_string(headers, "X-Tenant-Id").ok_or_else(|| {
@@ -156,6 +163,97 @@ impl FromRequestParts<Arc<AppState>> for RequestContext {
         parts.extensions.insert(ctx.clone());
         Ok(ctx)
     }
+}
+
+/// The caller of one request, with proof of who vouched for it.
+///
+/// Enforcing authorization needs the issuer and claim behind a principal, not
+/// only its ID. This extractor verifies the request's own credentials instead
+/// of trusting a [`RequestContext`] that other server code may have built. The
+/// fields are private and extraction is the only constructor.
+///
+/// The identity always comes from a verified token: its issuer and the
+/// configured principal claim. Identity headers are ignored, in debug mode
+/// too, so local use of an enforcing route needs a signed token. The server
+/// must be configured with both an issuer and an audience, so a token minted
+/// for another service is refused.
+#[derive(Debug, Clone)]
+pub struct VerifiedCaller {
+    tenant: String,
+    workspace: String,
+    principal: String,
+    request_id: String,
+    identity: arco_catalog::authz::decision::IdentityBinding,
+}
+
+impl VerifiedCaller {
+    /// The catalog caller for `scope`, which the server's configuration chose.
+    ///
+    /// # Errors
+    ///
+    /// Refuses a scope of another tenant or workspace than the credentials.
+    pub fn for_scope(
+        &self,
+        scope: &arco_core::ControlPlaneScope,
+    ) -> Result<arco_catalog::authz::enforce::CatalogCaller, ApiError> {
+        if scope.tenant_id() != self.tenant || scope.workspace_id() != self.workspace {
+            return Err(ApiError::forbidden("caller_scope_mismatch")
+                .with_request_id(self.request_id.clone()));
+        }
+        Ok(arco_catalog::authz::enforce::CatalogCaller::new(
+            &self.principal,
+            scope.clone(),
+            Some(self.identity.clone()),
+        )
+        .with_client_request_id(&self.request_id))
+    }
+}
+
+#[async_trait]
+impl FromRequestParts<Arc<AppState>> for VerifiedCaller {
+    type Rejection = ApiError;
+
+    async fn from_request_parts(
+        parts: &mut Parts,
+        state: &Arc<AppState>,
+    ) -> Result<Self, Self::Rejection> {
+        let ctx = request_context(&parts.headers, state, false)?;
+        // Keep the ID the middleware already issued, for correlation only.
+        let request_id = parts
+            .extensions
+            .get::<RequestContext>()
+            .map_or(ctx.request_id, |existing| existing.request_id.clone());
+        let refused =
+            |reason: &str| ApiError::forbidden(reason).with_request_id(request_id.clone());
+        let identity = identity_configuration(&state.config)
+            .ok_or_else(|| refused("identity_not_verifiable"))?;
+        let principal = ctx
+            .user_id
+            .filter(|id| !id.is_empty())
+            .ok_or_else(|| refused("unauthenticated_principal"))?;
+        Ok(Self {
+            tenant: ctx.tenant,
+            workspace: ctx.workspace,
+            principal,
+            identity,
+            request_id,
+        })
+    }
+}
+
+/// The identity configuration tokens are verified with. Token extraction
+/// requires the token's issuer to equal the configured one, so the configured
+/// issuer is the verified issuer.
+fn identity_configuration(
+    config: &crate::config::Config,
+) -> Option<arco_catalog::authz::decision::IdentityBinding> {
+    use arco_catalog::authz::decision::IdentityBinding;
+
+    let configured =
+        |value: Option<&str>| value.filter(|value| !value.is_empty()).map(str::to_owned);
+    configured(config.jwt.audience.as_deref())?;
+    let issuer = configured(config.jwt.issuer.as_deref())?;
+    Some(IdentityBinding::new(issuer, &config.jwt.user_claim))
 }
 
 fn extract_from_jwt(

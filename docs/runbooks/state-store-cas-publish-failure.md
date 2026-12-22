@@ -89,9 +89,7 @@ Steps:
   pins for 30 days, and revalidates the head and retention epoch before each
   deletion; as of 2026-09-23 the scheduled `arco-control-store-worker` job
   runs it for the `catalog` and `projection-outbox-acks` domains
-  (`docs/runbooks/control-store-worker.md`). The generic catalog GC
-  (`crates/arco-catalog/src/gc/collector.rs`) never deletes under
-  `control/v1/`. Do not delete manually.
+  (`docs/runbooks/control-store-worker.md`). Do not delete manually.
 
 ## Current Wiring Status
 

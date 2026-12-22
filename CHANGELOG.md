@@ -17,6 +17,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   reading back the exact record, and requires storage whose version tokens are
   never reused. `LockGuard::extend` is unchanged.
 
+- The server can build an enforcing catalog authorizer from the metastore
+  ledger. No route uses it yet, so current routes keep their decisions.
+  `arco-api bootstrap-metastore` now requires `--issuer` and
+  `--principal-claim` on every run. On a new root that already has its format
+  marker it binds the administrator to that identity. **Breaking:** `--recover`
+  only resumes the existing receipt and no longer replaces an administrator,
+  and a receipt without an identity is refused, so its root must be created
+  again. On a scope with its format marker, existing routes refuse permissions
+  while a bootstrap is unfinished. See
+  [catalog authorization operations](docs/guide/src/reference/catalog-authorization-operations.md).
+
 - ADR-045 P3a ships the slot-ownership ledger APIs and audited offline `arco-api metastore-ledger-repair` for an already active scope. New deployments stay on legacy settlement. P3d owns the offline cutover command for activation and pre-marker retirement. P3b owns bootstrap recovery for a pre-marker orphan. Neither administrative command ships in P3a. The API needs intent read access on every deployment and intent create access for governance writers. Runtime roles cannot write the activation record. See [metastore ledger head recovery](docs/runbooks/metastore-ledger-head.md).
 
 - Flow push workspaces with recorded replay inputs from genesis can export a
@@ -433,6 +444,9 @@ The table-read, event-stream, Usage, activity-event and governed-read surfaces s
 
 ### Breaking (Rust API)
 
+- Removed the public legacy catalog collector API (`arco_catalog::gc::GarbageCollector`,
+  `GcReport`, and `GcResult`), including collection and dry-run methods and
+  collector-only retention settings.
 - `OrchestrationManifest` adds `fold_capabilities` and
   `fold_capability_base_schema_version`; `OrchestrationEvent` adds
   `server_heartbeat_version`; `MANIFEST_SCHEMA_VERSION_MAX` increases from 3 to 4;

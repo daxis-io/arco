@@ -276,13 +276,15 @@ when the API sets `ARCO_ORCH_COMPACTOR_URL` and every flow controller sets
 | `governance-projection-pointer-offline-metastore` | `metastore` | `manifests/metastore_projection.pointer.json` | if-absent | if-match | the storage-governance publisher, which the Unity Catalog governance routes and the native managed-root routes run, advances its pointer by version match; managed Delta reads it to resolve governed roots |
 | `bootstrap-watermark` | `workspace` | `ledger/metastore-latest/watermark.json` | if-absent | if-match | bootstrap advances only the monotonic pending and latest watermarks, never the protocol activation record |
 | `bootstrap-pending` | `workspace` | `ledger/metastore-latest/pending.json` | if-absent | if-match | bootstrap advances only the monotonic pending and latest watermarks, never the protocol activation record |
-| `bootstrap-receipts` | `workspace` | `admin/metastore-bootstrap/{initial.json\|orphan-recovery.json\|successors/{previous_id}.json}` | if-absent | if-match | offline operation receipts are created once and advance by version match |
+| `bootstrap-receipts` | `workspace` | `admin/metastore-bootstrap/initial.json` | if-absent | if-match | offline operation receipts are created once and advance by version match; the API reads them to refuse the grants of an unfinished bootstrap |
+| `bootstrap-orphan-receipts` | `workspace` | `admin/metastore-bootstrap/orphan-recovery.json` | if-absent | if-match | offline operation receipts are created once and advance by version match; the API reads them to refuse the grants of an unfinished bootstrap |
 | `bootstrap-audit-attempts` | `workspace` | `decision-audit/v1/attempts/{id}.json` | if-absent | - | offline class A write-ahead and outcomes are create-only; only the temporary read-back probe is deleted |
 | `bootstrap-audit-outcomes` | `workspace` | `decision-audit/v1/outcomes/{id}.json` | if-absent | - | offline class A write-ahead and outcomes are create-only; only the temporary read-back probe is deleted |
 | `bootstrap-audit-probes` | `workspace` | `decision-audit/v1/probes/{id}.json` | if-absent | - | offline class A write-ahead and outcomes are create-only; only the temporary read-back probe is deleted |
 | `metastore-bootstrap-watermark` | `metastore` | `ledger/metastore-latest/watermark.json` | if-absent | if-match | bootstrap advances only the monotonic pending and latest watermarks, never the protocol activation record |
 | `metastore-bootstrap-pending` | `metastore` | `ledger/metastore-latest/pending.json` | if-absent | if-match | bootstrap advances only the monotonic pending and latest watermarks, never the protocol activation record |
-| `metastore-bootstrap-receipts` | `metastore` | `admin/metastore-bootstrap/{initial.json\|orphan-recovery.json\|successors/{previous_id}.json}` | if-absent | if-match | offline operation receipts are created once and advance by version match |
+| `metastore-bootstrap-receipts` | `metastore` | `admin/metastore-bootstrap/initial.json` | if-absent | if-match | offline operation receipts are created once and advance by version match; the API reads them to refuse the grants of an unfinished bootstrap |
+| `metastore-bootstrap-orphan-receipts` | `metastore` | `admin/metastore-bootstrap/orphan-recovery.json` | if-absent | if-match | offline operation receipts are created once and advance by version match; the API reads them to refuse the grants of an unfinished bootstrap |
 | `metastore-bootstrap-audit-attempts` | `metastore` | `decision-audit/v1/attempts/{id}.json` | if-absent | - | offline class A write-ahead and outcomes are create-only; only the temporary read-back probe is deleted |
 | `metastore-bootstrap-audit-outcomes` | `metastore` | `decision-audit/v1/outcomes/{id}.json` | if-absent | - | offline class A write-ahead and outcomes are create-only; only the temporary read-back probe is deleted |
 | `metastore-bootstrap-audit-probes` | `metastore` | `decision-audit/v1/probes/{id}.json` | if-absent | - | offline class A write-ahead and outcomes are create-only; only the temporary read-back probe is deleted |
@@ -372,6 +374,8 @@ empty prefix covers the whole root.
 | `managed-delta-placements` | `workspace` | `delta/placements/` | create | `managed-delta` |
 | `managed-delta-probes` | `managed-delta` | `managed-delta/probes/` | read, create, delete | `managed-delta` |
 | `managed-delta-table-logs` | `managed-delta` | `tables/` | read, create, list | `managed-delta` |
+| `bootstrap-receipts` | `workspace` | `admin/metastore-bootstrap/initial.json` | read | always |
+| `bootstrap-orphan-receipts` | `workspace` | `admin/metastore-bootstrap/orphan-recovery.json` | read | always |
 
 ### `metastore-bootstrap` (`arco-api bootstrap-metastore`)
 
@@ -395,13 +399,15 @@ empty prefix covers the whole root.
 | `governance-projection-pointer-offline-metastore` | `metastore` | `manifests/metastore_projection.pointer.json` | read, create, overwrite | always |
 | `bootstrap-watermark` | `workspace` | `ledger/metastore-latest/watermark.json` | read, create, overwrite | always |
 | `bootstrap-pending` | `workspace` | `ledger/metastore-latest/pending.json` | read, create, overwrite | always |
-| `bootstrap-receipts` | `workspace` | `admin/metastore-bootstrap/` | read, create, overwrite | always |
+| `bootstrap-receipts` | `workspace` | `admin/metastore-bootstrap/initial.json` | read, create, overwrite | always |
+| `bootstrap-orphan-receipts` | `workspace` | `admin/metastore-bootstrap/orphan-recovery.json` | read, create, overwrite | always |
 | `bootstrap-audit-attempts` | `workspace` | `decision-audit/v1/attempts/` | read, create | always |
 | `bootstrap-audit-outcomes` | `workspace` | `decision-audit/v1/outcomes/` | read, create | always |
 | `bootstrap-audit-probes` | `workspace` | `decision-audit/v1/probes/` | read, create, delete | always |
 | `metastore-bootstrap-watermark` | `metastore` | `ledger/metastore-latest/watermark.json` | read, create, overwrite | always |
 | `metastore-bootstrap-pending` | `metastore` | `ledger/metastore-latest/pending.json` | read, create, overwrite | always |
-| `metastore-bootstrap-receipts` | `metastore` | `admin/metastore-bootstrap/` | read, create, overwrite | always |
+| `metastore-bootstrap-receipts` | `metastore` | `admin/metastore-bootstrap/initial.json` | read, create, overwrite | always |
+| `metastore-bootstrap-orphan-receipts` | `metastore` | `admin/metastore-bootstrap/orphan-recovery.json` | read, create, overwrite | always |
 | `metastore-bootstrap-audit-attempts` | `metastore` | `decision-audit/v1/attempts/` | read, create | always |
 | `metastore-bootstrap-audit-outcomes` | `metastore` | `decision-audit/v1/outcomes/` | read, create | always |
 | `metastore-bootstrap-audit-probes` | `metastore` | `decision-audit/v1/probes/` | read, create, delete | always |
